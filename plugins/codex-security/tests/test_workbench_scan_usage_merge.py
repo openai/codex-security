@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import uuid
 from contextlib import closing
 from datetime import datetime, timedelta
 
@@ -822,3 +823,69 @@ def test_retry_keeps_worker_times_when_an_older_rollout_supplies_writes(deep, re
         saved = deep.fail()["scan"]["usage"]
         assert saved["cachedInputTokens"] == (280 if restored < 6 else 140)
         assert saved["totalTokens"] == 400
+
+
+@pytest.mark.parametrize("replaced", [True, False])
+def test_retry_cannot_date_an_older_receipt_with_an_unrelated_rollout(deep, replaced):
+    def at(offset):
+        return deep.started_at + timedelta(microseconds=offset)
+
+    deep.write_parent_rollout([_token_event(at(6), 100, writes=4)])
+    if replaced:
+        deep.write_rollout("worker", [_token_event(at(1), 150, writes=None)], parent="scan-parent")
+    else:
+        sibling = deep.write_rollout("sibling", [_token_event(at(0), 150)], parent="scan-parent")
+    deep.receipt("worker", _tokens(150, writes=3), delay=2)
+    recent = deep.receipt("worker", _tokens(150, writes=12), delay=4, attempt=2)
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 16
+    recent.unlink()
+    _rollout(deep.target.parent, "scan-parent", [_token_event(at(5), 100, writes=4)])
+    if not replaced:
+        _append(sibling, _token_event(at(1), 150))
+    assert deep.read_usage()["cacheWriteInputTokens"] == 7
+    for _ in range(2):
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 16
+
+
+@pytest.mark.parametrize("delay", [3, 7])
+def test_first_worker_rollout_can_correct_a_saved_sdk_count(deep, delay):
+    def at(offset):
+        return deep.started_at + timedelta(microseconds=offset)
+
+    deep.write_parent_rollout([_token_event(at(2), 100, writes=None)])
+    deep.write_rollout(
+        "first", [_token_event(at(6), 150, cached_input_tokens=140)], parent="scan-parent"
+    )
+    deep.receipt("second", _tokens(150, cached_input_tokens=140), attempt=2, delay=2)
+    assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 280
+    _rollout(
+        deep.target.parent,
+        "first",
+        [_token_event(at(4), 150, cached_input_tokens=140)],
+        parent_thread_id="scan-parent",
+    )
+    deep.write_rollout("second", [_token_event(at(delay), 150)], parent="scan-parent")
+    assert deep.read_usage()["cachedInputTokens"] == 140
+    for _ in range(2):
+        saved = deep.fail()["scan"]["usage"]
+        assert saved["cachedInputTokens"] == (140 if delay > 6 else 280)
+
+
+@pytest.mark.parametrize("delay", [3, 7])
+def test_only_remaining_worker_can_correct_its_own_counts(deep, delay):
+    def at(offset):
+        return deep.started_at + timedelta(microseconds=offset)
+
+    parent = deep.write_parent_rollout([], originator="codex_security_deep_scan")
+    deep.write_rollout("worker", [_token_event(at(5), 150, cached_input_tokens=140)])
+    artifact = deep.scan_dir / "artifacts" / "worker"
+    deep.locate_threads({"worker": (artifact, at(0))})
+    deep.set_worker(str(uuid.uuid4()), artifact, 1, "worker")
+    assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 140
+    parent.unlink()
+    _rollout(deep.target.parent, "worker", [_token_event(at(delay), 150)])
+    assert deep.read_usage()["cachedInputTokens"] == 0
+    for _ in range(2):
+        saved = deep.fail()["scan"]["usage"]
+        assert saved["cachedInputTokens"] == (0 if delay > 5 else 140)
+        assert saved["coverage"] == "partial"

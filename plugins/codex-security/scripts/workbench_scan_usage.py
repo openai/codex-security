@@ -164,7 +164,9 @@ def merge_scan_usage_fields(
     # Earlier runtime records could use an SDK observation for the same field.
     if collected is not None:
         source = {"usage": collected, "rolloutTokenTime": True}
-        if rollout_events:
+        if rollout_events and (
+            len(rollout_events) > 1 or any(row.get("rolloutTimes") for row in observations)
+        ):
             # Failed and losing attempts belong in coverage only.
             source["tokenScope"] = sorted(rollout_events)
             source["rolloutTimes"] = {
@@ -689,7 +691,14 @@ def collect_retry_usage(
     # reading can still win on quality and needs the verified clocks.
     stale = False
     replayed = False
-    newer_event = False
+    # A worker that previously contributed only an SDK receipt can now
+    # have its first timed correction. Compare it with the saved scan time.
+    newer_event = any(
+        key not in times
+        and at is not None
+        and _timestamp_ns(at) > _timestamp_ns(previous["tokensUpdatedAt"])
+        for key, (at, _) in events.items()
+    )
     for key, at in surviving.items():
         if key not in events:
             stale = True
@@ -704,11 +713,11 @@ def collect_retry_usage(
             events[key] = (at, reading)
             if observed is not None:
                 replayed = True
-        elif _timestamp_ns(observed) > _timestamp_ns(at):
+        elif _timestamp_ns(observed) > _timestamp_ns(at) and counts.get(key) != reading:
             newer_event = True
-    # Replaying the same counts cannot date a change from an untimed
-    # receipt. Require a newer rollout to justify that correction.
-    if replayed and not newer_event and not replaced:
+    # A repeated subtotal cannot date an untimed change. A replacement
+    # matters only when it displaced a rollout used for the saved counts.
+    if replayed and not newer_event and len(surviving) == len(times):
         stale = True
     if stale and _token_quality(current) == _token_quality(previous):
         return stored, current, True
@@ -954,7 +963,9 @@ def collect_scan_usage(
             "token_breakdown_unavailable", warnings=warnings, rate_limits=rate_limits
         )
 
-    if rollout_events is not None and len(measured_threads) > 1:
+    # A retry can lose an empty parent and still need the surviving
+    # worker's event to distinguish a correction from a replay.
+    if rollout_events is not None:
         for identity, reading in measured_threads.items():
             at = rollout_times.get(identity)
             counts = {key: reading[key] for key in TOKEN_FIELDS.values()}
