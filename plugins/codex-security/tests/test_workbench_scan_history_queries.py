@@ -537,9 +537,12 @@ def test_unfocused_matching_uses_exact_start_order(
     workbench_api, workbench_db, tmp_path, second_start, expected
 ):
     db = workbench_db
-    add_scan(db, "z", tmp_path, target_id="target", started_at="2026-08-01T01:00:00.1234567Z")
-    add_scan(db, "a", tmp_path, target_id="target", started_at=second_start)
-    plan = workbench_api["scan_history"].list_unmatched_scan_pairs(
+    starts = {"z": "2026-08-01T01:00:00.1234567Z", "a": second_start}
+    for scan_id, started_at in starts.items():
+        add_scan(db, scan_id, tmp_path, target_id="target", started_at=started_at)
+        add_occurrence(db, scan_id, scan_id)
+    history = workbench_api["scan_history"]
+    plan = history.list_unmatched_scan_pairs(
         db,
         Namespace(repository=str(tmp_path), force=False),
         backfill_finding_details=lambda *_: None,
@@ -547,6 +550,9 @@ def test_unfocused_matching_uses_exact_start_order(
     )
     (batch,) = plan["batches"]
     assert [batch["beforeScans"][0]["scanId"], batch["afterScanId"]] == expected
+    link(db, *expected)
+    _, first, bounds = history.finding_matches(db, "z", "z", starts["z"])
+    assert (first, bounds) == (starts[expected[0]], expected)
 
 
 def test_matching_applies_saved_links_once_when_both_scans_are_visible(

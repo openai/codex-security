@@ -147,6 +147,23 @@ def test_history_orders_each_completed_scan_once(
     assert order.call_count == (2 if scoped else 3)
 
 
+@pytest.mark.cross_platform
+def test_global_findings_order_known_scans_by_exact_start(workbench_api, workbench_db, tmp_path):
+    db = workbench_db
+    starts = {
+        "z": "2026-08-01T01:00:00.1234567Z",
+        "a": "2026-08-01T01:00:00.1234568Z",
+        "b": "2026-08-01T02:00:00.123456700+01:00",
+    }
+    for scan_id, started_at in starts.items():
+        add_scan(db, scan_id, tmp_path, target_id="target", started_at=started_at)
+        add_occurrence(db, scan_id, scan_id, finding_id="shared")
+
+    (finding,) = workbench_api["native_indexes"].list_global_findings(db, query_args())["findings"]
+    assert finding["knownSince"] == starts["b"]
+    assert finding["knownScanIds"] == ["b", "z", "a"]
+
+
 @pytest.mark.parametrize("matched", [False, True])
 def test_latest_scan_confirmation_uses_group_membership(
     workbench_api, indexed_collections, matched

@@ -268,6 +268,7 @@ def _indexed_findings(
 
     # Findings from a scan share timestamps. Limit reuse to this query.
     parse_time = cache(timestamp_key)
+    scan_start_key = cache(scan_history.scan_start_key)
     findings = []
     for occurrences in finding_groups:
         latest = max(
@@ -296,7 +297,7 @@ def _indexed_findings(
             continue
         scans = sorted(
             {(row["scan_started_at"], row["scan_id"]) for row in occurrences},
-            key=lambda scan: (parse_time(scan[0]), scan[1]),
+            key=scan_start_key,
         )
         latest_scan_id = selected_latest_scan_id
         if scan_scope is None:

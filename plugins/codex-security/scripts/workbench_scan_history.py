@@ -1,6 +1,7 @@
 """Scan history projection for the native Codex Security workbench."""
 
 import argparse
+import datetime
 import fnmatch
 import hashlib
 import json
@@ -9,7 +10,6 @@ import sqlite3
 import sys
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from datetime import datetime
 from fractions import Fraction
 from functools import cache
 from itertools import chain
@@ -744,10 +744,14 @@ def _cross_mode_context(
     return {"crossModeOccurrenceIds": occurrences} if occurrences else {}
 
 
-def _matching_start_order(scan: sqlite3.Row) -> tuple[datetime, int | Fraction, str]:
-    started_at = scan["started_at"]
+def scan_start_key(scan: tuple[str, str]) -> tuple[datetime.datetime, int | Fraction, str]:
+    started_at, scan_id = scan
     # Retain legacy timestamp parsing, and distinguish starts within a microsecond.
-    return timestamp_key(started_at), _timestamp_ns(started_at) or 0, scan["id"]
+    return timestamp_key(started_at), _timestamp_ns(started_at) or 0, scan_id
+
+
+def _matching_start_order(scan: sqlite3.Row) -> tuple[datetime.datetime, int | Fraction, str]:
+    return scan_start_key((scan["started_at"], scan["id"]))
 
 
 def list_unmatched_scan_pairs(
@@ -1564,7 +1568,7 @@ def finding_matches(
     )
     known_scans = sorted(
         {(started_at, scan_id)} | {(row["started_at"], row["scan_id"]) for row in linked_rows},
-        key=lambda scan: (timestamp_key(scan[0]), scan[1]),
+        key=scan_start_key,
     )
     included = {occurrence_id, *(row["occurrence_id"] for row in rows)}
     rows.extend(
