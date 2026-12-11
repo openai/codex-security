@@ -84,6 +84,7 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
           { message, ruleIndex: 0 },
           { message },
           { message, ruleId: markup },
+          { message, ruleId: ":" },
         ],
       },
     ],
@@ -143,6 +144,12 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
             ruleId: markup,
             finding: { ...finding, summary: `Unsafe extraction per ${markup}` },
           },
+          {
+            ...first,
+            result: 3,
+            ruleId: ":",
+            finding: { ...finding, summary: "Caller: host:8080" },
+          },
         ),
       ).toBe(true);
     },
@@ -162,5 +169,9 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
   expect(rows[2]).toMatchObject({
     summary: "Unsafe extraction per report.sarif runs[1].results[3]",
     provenance: { lead: { run: 1, result: 3, ruleId: markup } },
+  });
+  expect(rows[3]).toMatchObject({
+    summary: "Caller: host:8080 (report.sarif runs[1].results[4])",
+    provenance: { lead: { ruleId: ":" } },
   });
 });

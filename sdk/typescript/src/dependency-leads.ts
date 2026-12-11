@@ -168,6 +168,7 @@ function dependencyAlerts(
     result.properties.advisories.push({
       id: record.id,
       aliases: record.aliases,
+      summary: record.summary,
       details: record.details,
       affected,
     });

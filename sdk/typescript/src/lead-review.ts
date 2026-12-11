@@ -93,7 +93,9 @@ function bindLead(
       ? ruleId
       : `${report} runs[${run}].results[${alert.result}]`;
   let summary = requiredText(finding.summary, "Finding summary");
-  if (ruleId && ruleId !== id) summary = summary.replaceAll(ruleId, id);
+  // Replace echoed markup, never arbitrary punctuation in the reviewer's text.
+  if (ruleId && /(?:\]\(|:\/\/|<)\S/u.test(ruleId))
+    summary = summary.replaceAll(ruleId, id);
   return {
     ...finding,
     identity: semanticIdentity.parse(finding.identity),

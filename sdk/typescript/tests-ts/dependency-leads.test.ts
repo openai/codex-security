@@ -82,7 +82,7 @@ test("deduplicates pins and groups aliases only for the same resolved versions",
       requests.push(url);
       return osvArchive(
         advisory("PYSEC-1", ["1.0", "2.0"]),
-        advisory("GHSA-1", ["1.0"]),
+        { ...advisory("GHSA-1", ["1.0"]), summary: "Requires legacy mode" },
         advisory("PYSEC-2", ["2.0"]),
       );
     },
@@ -97,7 +97,10 @@ test("deduplicates pins and groups aliases only for the same resolved versions",
   expect(resolved).toHaveLength(1);
   expect(resolved[0]!.properties).toMatchObject({
     package: "PyPI:test-dep",
-    advisories: [{ id: "PYSEC-1" }, { id: "GHSA-1" }],
+    advisories: [
+      { id: "PYSEC-1" },
+      { id: "GHSA-1", summary: "Requires legacy mode" },
+    ],
   });
   sources.set(next, "vendor/v2/test_dep/main.py");
   expect(alerts(sources)).toHaveLength(3);

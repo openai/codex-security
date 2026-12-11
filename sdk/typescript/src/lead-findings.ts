@@ -13,30 +13,31 @@ import { workbenchArgs } from "./workbench-arguments.js";
 export type DraftFinding = Partial<Finding> &
   Pick<Finding, "ruleId" | "title" | "locations">;
 
-function duplicateKeys({ ruleId, identity, title, locations }: DraftFinding) {
+function duplicateKey({ ruleId, identity, locations }: DraftFinding) {
   const ranges = locations.map(({ path, startLine, endLine }) => [
     posix.normalize(path),
     startLine,
     endLine ?? startLine,
   ]);
-  const site = [ruleId, ranges.sort(), identity?.instance];
-  const keys = [JSON.stringify([site, "title", title])];
-  if (identity) keys.push(JSON.stringify([site, "anchor", identity.anchor]));
-  return keys;
+  // The same title and location can describe different controls.
+  return JSON.stringify([
+    ruleId,
+    ranges.sort(),
+    identity?.anchor,
+    identity?.instance,
+  ]);
 }
 
 function groupLeads(standard: DraftFinding[], leads: DraftFinding[]) {
-  const seen = new Map<string, DraftFinding>();
-  for (const row of standard)
-    for (const key of duplicateKeys(row)) seen.set(key, row);
+  const seen = new Map(standard.map((row) => [duplicateKey(row), row]));
   const candidates: DraftFinding[] = [];
   const citations = [];
   for (const row of leads) {
-    const identifiers = duplicateKeys(row);
-    const prior = identifiers.map((key) => seen.get(key)).find(Boolean);
+    const key = duplicateKey(row);
+    const prior = seen.get(key);
     if (!prior) {
       candidates.push(row);
-      for (const key of identifiers) seen.set(key, row);
+      seen.set(key, row);
     }
     const lead = row.provenance?.["lead"];
     if (lead) citations.push({ finding: prior ?? row, lead });

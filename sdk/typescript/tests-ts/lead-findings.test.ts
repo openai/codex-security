@@ -142,9 +142,8 @@ test("alert review appends distinct findings to Standard and seals both together
     await review.append(
       [
         { ...finding, title: lead.title },
-        { ...finding, identity: lead.identity },
         repeated,
-        distinct,
+        { ...distinct, title: finding.title },
         lead,
         lead,
       ],
@@ -159,7 +158,7 @@ test("alert review appends distinct findings to Standard and seals both together
   const sealed = await review.seal();
   expect(sealed.findings.findings).toEqual([
     review.standard,
-    expect.objectContaining(distinct),
+    expect.objectContaining({ ...distinct, title: finding.title }),
     expect.objectContaining(lead),
   ]);
   expect(await readFile(join(scanDir, "report.md"), "utf8")).toContain(
