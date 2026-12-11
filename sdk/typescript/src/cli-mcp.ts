@@ -127,17 +127,17 @@ async function checkProjectConfig(root: string, file: string) {
 }
 
 // Keep server preferences independent of the selected transport.
-async function refreshCodexServer(
+async function registerCodexServer(
   path: string,
   name: string,
   launcher: unknown,
 ) {
   const text = await readFile(path, "utf8").catch(nullIfMissingFile);
-  if (text === null) return false;
-  const settings = parseCodexSettings(text);
-  const servers = settings["mcp_servers"];
-  if (!isRecord(servers) || !Object.hasOwn(servers, name)) return false;
-  const previous = servers[name];
+  const settings = parseCodexSettings(text ?? "");
+  const servers = settings["mcp_servers"] ?? {};
+  if (!isRecord(servers))
+    throw new Error(`Invalid Codex MCP settings in ${path}.`);
+  const previous = servers[name] ?? {};
   if (!isRecord(previous) || !isRecord(launcher))
     throw new Error(`Invalid Codex MCP server in ${path}.`);
   // Codex infers the transport and allows an empty argument list to be omitted.
@@ -147,28 +147,27 @@ async function refreshCodexServer(
     command: server["command"],
     args: server["args"] ?? [],
   });
-  if (isDeepStrictEqual(transport(previous), transport(launcher))) return true;
-  const retained = Object.fromEntries(
-    [
-      "enabled",
-      "required",
-      "enabled_tools",
-      "disabled_tools",
-      "tools",
-      "default_tools_approval_mode",
-      "startup_timeout_sec",
-      "startup_timeout_ms",
-      "tool_timeout_sec",
-    ]
-      .filter((key) => Object.hasOwn(previous, key))
-      .map((key) => [key, previous[key]]),
-  );
+  if (isDeepStrictEqual(transport(previous), transport(launcher))) return;
+  const retained: Record<string, unknown> = {};
+  for (const key of [
+    "enabled",
+    "required",
+    "enabled_tools",
+    "disabled_tools",
+    "tools",
+    "default_tools_approval_mode",
+    "startup_timeout_sec",
+    "startup_timeout_ms",
+    "tool_timeout_sec",
+  ]) {
+    if (Object.hasOwn(previous, key)) retained[key] = previous[key];
+  }
   const updated = {
     ...settings,
     mcp_servers: { ...servers, [name]: { ...retained, ...launcher } },
   };
+  if (text === null) await mkdir(dirname(path), { recursive: true });
   await writeFile(path, stringify(updated), { mode: 0o600 });
-  return true;
 }
 
 export async function registerMcp(
@@ -264,14 +263,13 @@ export async function registerMcp(
   const installed = [];
   for (const type of targets) {
     const agent = agents[type];
-    const refreshed =
-      type === "codex" &&
-      (await refreshCodexServer(
+    if (type === "codex") {
+      await registerCodexServer(
         local ? join(cwd, agent.localConfigPath!) : agent.configPath,
         cliName,
         agent.transformConfig(cliName, config),
-      ));
-    if (!refreshed) {
+      );
+    } else {
       const result = upsertServer(type, cliName, config, { local, cwd });
       if (!result.success)
         throw new Error(`${agent.displayName}: ${result.error}`);

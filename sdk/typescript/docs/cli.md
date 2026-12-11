@@ -3592,8 +3592,12 @@ A temporary installation such as an `npx` cache may be removed.
 
 To update an earlier registration, run `mcp add` again with the same scope and
 client selection. Repeat this if the runtime or CLI moves. Review any custom
-settings on that server entry before replacing it. Project configurations
-with absolute paths are specific to the machine where you created them.
+settings on that server entry before replacing it. For Codex, an unchanged
+launcher leaves the file untouched. A new launcher keeps enablement, tool
+preferences, and timeouts. Reapply any environment or HTTP settings the new
+launcher needs. Writing the updated TOML can remove comments and reformat
+the file. Project configurations with absolute paths are specific to the
+machine where you created them.
 
 To register a different executable, use its name or path with `--exec` and repeat
 `--arg=VALUE` for each argument. Each value is stored literally, including
