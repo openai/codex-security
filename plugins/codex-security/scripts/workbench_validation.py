@@ -301,7 +301,8 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
                 counts = cost.get("rolloutCounts")
                 if (
                     isinstance(counts, dict)
-                    and counts.keys() == times.keys()
+                    and times.keys() <= counts.keys()
+                    and all(key in scope and key.startswith("thread:") for key in counts)
                     and all(_valid_rollout_counts(row) for row in counts.values())
                 ):
                     allowed.add("rolloutCounts")

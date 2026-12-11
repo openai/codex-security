@@ -164,17 +164,15 @@ def merge_scan_usage_fields(
     # Earlier runtime records could use an SDK observation for the same field.
     if collected is not None:
         source = {"usage": collected, "rolloutTokenTime": True}
-        if rollout_events and (
-            len(rollout_events) > 1 or any(row.get("rolloutTimes") for row in observations)
-        ):
+        if rollout_events:
             # Failed and losing attempts belong in coverage only.
             source["tokenScope"] = sorted(rollout_events)
             source["rolloutTimes"] = {
                 key: at for key, (at, _) in rollout_events.items() if at is not None
             }
-            source["rolloutCounts"] = {
-                key: counts for key, (at, counts) in rollout_events.items() if at is not None
-            }
+            # A first rollout can confirm or correct a saved SDK reading.
+            # Keep the counts even for threads that have no rollout time yet.
+            source["rolloutCounts"] = {key: counts for key, (_, counts) in rollout_events.items()}
         observations = (*observations, source)
     sources = []
     merged: dict[str, Any] = {}
@@ -695,9 +693,11 @@ def collect_retry_usage(
     # have its first timed correction. Compare it with the saved scan time.
     newer_event = any(
         key not in times
+        and key in counts
+        and reading != counts[key]
         and at is not None
         and _timestamp_ns(at) > _timestamp_ns(previous["tokensUpdatedAt"])
-        for key, (at, _) in events.items()
+        for key, (at, reading) in events.items()
     )
     for key, at in surviving.items():
         if key not in events:
@@ -720,6 +720,19 @@ def collect_retry_usage(
     if replayed and not newer_event and len(surviving) == len(times):
         stale = True
     if stale and _token_quality(current) == _token_quality(previous):
+        # Even a rejected retry can confirm the saved counts for one worker.
+        # Advance only that clock so an older correction cannot win next time.
+        confirmed = {
+            key: at
+            for key, (at, reading) in events.items()
+            if at is not None
+            and counts.get(key) == reading
+            and _timestamp_ns(at) > _timestamp_ns(times.get(key, previous["tokensUpdatedAt"]))
+        }
+        if confirmed:
+            times = {**times, **confirmed}
+            previous = {**previous, "tokensUpdatedAt": max(times.values(), key=_timestamp_ns)}
+            stored = {**stored, "usage": previous, "rolloutTimes": times}
         return stored, current, True
     if surviving:
         latest = max(
@@ -730,8 +743,6 @@ def collect_retry_usage(
     if len(surviving) != len(times):
         previous = previous.copy()
         stored = {**stored, "usage": previous, "rolloutTimes": surviving}
-        if counts:
-            stored["rolloutCounts"] = {key: counts[key] for key in surviving}
         if surviving:
             previous["tokensUpdatedAt"] = max(surviving.values(), key=_timestamp_ns)
         else:

@@ -364,6 +364,7 @@ def test_sdk_clock_marker_is_private_to_saved_usage(deep, workbench_api):
     assert times == {"thread:scan-parent": public["usage"]["tokensUpdatedAt"]}
     counts = stored["rolloutCounts"]
     assert counts["thread:scan-parent"]["cacheWriteInputTokens"] == 4
+    assert counts["thread:worker"]["cacheWriteInputTokens"] == 12
     assert "rolloutCounts" not in public and "rolloutCounts" not in public["usage"]
     with pytest.raises(SystemExit, match="invalid measured"):
         workbench_api["parse_scan_cost"](
@@ -371,10 +372,16 @@ def test_sdk_clock_marker_is_private_to_saved_usage(deep, workbench_api):
         )
     record = {"usage": stored["usage"], "rolloutTimes": times, "rolloutCounts": counts}
     assert json.loads(workbench_api["encode_scan_cost"](record)) == record
-    with pytest.raises(SystemExit, match="invalid measured"):
-        workbench_api["encode_scan_cost"](
-            {**record, "rolloutCounts": {"thread:other": counts["thread:scan-parent"]}}
-        )
+    # Older records included only counts with rollout timestamps.
+    timed = {key: counts[key] for key in times}
+    old = {**record, "rolloutCounts": timed}
+    assert json.loads(workbench_api["encode_scan_cost"](old)) == old
+    for invalid in [
+        {"thread:worker": counts["thread:worker"]},
+        {**counts, "thread:other": counts["thread:worker"]},
+    ]:
+        with pytest.raises(SystemExit, match="invalid measured"):
+            workbench_api["encode_scan_cost"]({**record, "rolloutCounts": invalid})
     with pytest.raises(SystemExit, match="invalid measured"):
         workbench_api["encode_scan_cost"]({**record, "rolloutCounts": {"thread:scan-parent": {}}})
     for key, value in [
@@ -871,21 +878,76 @@ def test_first_worker_rollout_can_correct_a_saved_sdk_count(deep, delay):
         assert saved["cachedInputTokens"] == (140 if delay > 6 else 280)
 
 
-@pytest.mark.parametrize("delay", [3, 7])
-def test_only_remaining_worker_can_correct_its_own_counts(deep, delay):
+@pytest.mark.parametrize(("delay", "expected"), [(3, 140), (7, 0), (None, 140)])
+def test_only_remaining_worker_can_correct_its_own_counts(deep, delay, expected):
     def at(offset):
         return deep.started_at + timedelta(microseconds=offset)
 
     parent = deep.write_parent_rollout([], originator="codex_security_deep_scan")
-    deep.write_rollout("worker", [_token_event(at(5), 150, cached_input_tokens=140)])
+    worker = deep.write_rollout("worker", [_token_event(at(5), 150, cached_input_tokens=140)])
     artifact = deep.scan_dir / "artifacts" / "worker"
     deep.locate_threads({"worker": (artifact, at(0))})
     deep.set_worker(str(uuid.uuid4()), artifact, 1, "worker")
+    if delay is None:
+        parent.unlink()
     assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 140
-    parent.unlink()
-    _rollout(deep.target.parent, "worker", [_token_event(at(delay), 150)])
+    if delay is None:
+        worker.unlink()
+        deep.receipt("worker", _tokens(150), delay=1)
+    else:
+        parent.unlink()
+        _rollout(deep.target.parent, "worker", [_token_event(at(delay), 150)])
     assert deep.read_usage()["cachedInputTokens"] == 0
     for _ in range(2):
         saved = deep.fail()["scan"]["usage"]
-        assert saved["cachedInputTokens"] == (0 if delay > 5 else 140)
+        assert saved["cachedInputTokens"] == expected
         assert saved["coverage"] == "partial"
+
+
+@pytest.mark.parametrize("delay", [7, 9])
+def test_repeated_worker_advances_its_clock_even_if_the_parent_replays(deep, delay):
+    def at(offset):
+        return deep.started_at + timedelta(microseconds=offset)
+
+    def write_worker(offset, reads):
+        _rollout(
+            deep.target.parent,
+            "worker",
+            [_token_event(at(offset), 150, cached_input_tokens=reads)],
+            parent_thread_id="scan-parent",
+        )
+
+    deep.write_parent_rollout([_token_event(at(6), 100)])
+    deep.write_rollout(
+        "worker", [_token_event(at(1), 150, cached_input_tokens=140)], parent="scan-parent"
+    )
+    assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 140
+    _rollout(deep.target.parent, "scan-parent", [_token_event(at(5), 100)])
+    write_worker(8, 140)
+    repeated = deep.fail()["scan"]["usage"]
+    assert repeated["cachedInputTokens"] == 140
+    write_worker(delay, 0)
+    for _ in range(2):
+        saved = deep.fail()["scan"]["usage"]
+        assert saved["cachedInputTokens"] == (140 if delay < 8 else 0)
+    assert datetime.fromisoformat(repeated["tokensUpdatedAt"]) == at(8)
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_first_rollout_with_no_change_cannot_date_an_older_receipt(deep, existing):
+    def at(offset):
+        return deep.started_at + timedelta(microseconds=offset)
+
+    deep.write_parent_rollout([_token_event(at(6), 100, writes=4)])
+    deep.receipt("worker", _tokens(150, writes=3), delay=2)
+    recent = deep.receipt("worker", _tokens(150, writes=12), delay=8, attempt=2)
+    count = 150 if existing else 0
+    if existing:
+        deep.receipt("sibling", _tokens(count), delay=3, attempt=3)
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 16
+    recent.unlink()
+    _rollout(deep.target.parent, "scan-parent", [_token_event(at(5), 100, writes=4)])
+    deep.write_rollout("sibling", [_token_event(at(7), count)], parent="scan-parent")
+    assert deep.read_usage()["cacheWriteInputTokens"] == 7
+    for _ in range(2):
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 16
