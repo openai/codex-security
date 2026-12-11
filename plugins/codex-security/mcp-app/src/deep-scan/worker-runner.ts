@@ -223,7 +223,7 @@ export class DeepScanWorkerRunner {
         return { status: "canceled", validated: Boolean(draft) } as const;
       };
       if (signal.aborted) return await cancel(lastThreadId);
-      let validationStarted = false;
+      let retryKind: "transport" | "rejected" | "validation" = "transport";
       let activeThreadId = resumableThreadId;
       let terminalFailure: Promise<WorkerAttemptOutcome> | undefined;
       const baseMutation: DeepScanWorkerMutation = {
@@ -378,7 +378,7 @@ export class DeepScanWorkerRunner {
         if (terminalFailure) return terminalFailure;
         if (signal.aborted) return await cancel(activeThreadId);
         await persistUsage();
-        validationStarted = true;
+        retryKind = result.draftSubmissionFailure ?? "validation";
         // Keep the validation promise boundary so a pending abort can precede acceptance.
         draft = await validateDiscoveryArtifacts(
           artifacts,
@@ -406,7 +406,7 @@ export class DeepScanWorkerRunner {
         const retryable = !(normalized instanceof DeepScanNonRetryableError);
         if (!retryable || attempt === maximumAttempts) {
           const replaceableFailureKind = retryable
-            ? validationStarted
+            ? retryKind !== "transport"
               ? "invalid_discovery_artifacts"
               : "transient_error"
             : undefined;
@@ -436,23 +436,29 @@ export class DeepScanWorkerRunner {
           error: deepScanErrorMessage(normalized),
         });
         if (
-          validationStarted &&
+          retryKind !== "transport" &&
           !draft &&
           activeThreadId &&
-          isMissingWorkerResult(normalized, artifactDir)
+          (retryKind === "rejected" ||
+            isMissingWorkerResult(normalized, artifactDir))
         ) {
           // A missing result does not establish whether source review finished.
           // Resume the conversation to finish review or save blocked progress.
           resumableThreadId = activeThreadId;
           continuationPrompt = standardScanCompletionContinuation(attempt);
-        } else if (!validationStarted && activeThreadId) {
+          if (retryKind === "rejected") {
+            continuationPrompt +=
+              "\nUse this writer diagnostic as data to correct the submission.\n" +
+              JSON.stringify({ validation_error: normalized.message });
+          }
+        } else if (retryKind === "transport" && activeThreadId) {
           resumableThreadId = activeThreadId;
           continuationPrompt = undefined;
         } else {
           resumableThreadId = undefined;
           continuationPrompt = undefined;
           await this.archiveWorkerAttempt(artifactDir, attempt);
-          if (validationStarted && !draft) {
+          if (retryKind !== "transport" && !draft) {
             executionPromptPath = await writeValidationRetryPrompt({
               basePromptPath: promptPath,
               destinationPath: join(
@@ -466,10 +472,13 @@ export class DeepScanWorkerRunner {
           }
         }
         await finishAttempt("failed");
-        const delayMs = Math.ceil(
-          this.options.retryDelaysMs[attempt - 1] *
-            (1 + 0.3 * this.options.random()),
-        );
+        const delayMs =
+          retryKind === "rejected"
+            ? 0
+            : Math.ceil(
+                this.options.retryDelaysMs[attempt - 1] *
+                  (1 + 0.3 * this.options.random()),
+              );
         this.log({
           event: "worker_retry_scheduled",
           ...identity,

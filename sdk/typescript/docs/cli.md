@@ -1398,6 +1398,8 @@ hours. Explicit settings override lower-priority configuration across units.
 At the winning source, conflicting minute/hour durations are errors; equivalent
 durations are accepted.
 `stopAfterConsecutiveErrors` is an SDK/project-file setting, with no CLI flag.
+It limits consecutive unsuccessful workers and consecutive failed draft
+submissions within each worker attempt.
 `--codex` does not configure deep-scan settings.
 `--stop-after-no-new` counts consecutive runs without new issues. See
 [Deep settings and limits](https://github.com/openai/codex-security/blob/main/docs/project-configuration.md#deep-settings-and-limits).

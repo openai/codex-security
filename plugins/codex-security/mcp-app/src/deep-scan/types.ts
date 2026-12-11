@@ -97,6 +97,7 @@ export interface WorkerAttribution {
 }
 
 export interface CodexWorkerResult {
+  draftSubmissionFailure?: "rejected" | "transport";
   threadId?: string;
   turnId?: string;
   usage?: WorkerTokenUsage | null;

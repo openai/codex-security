@@ -432,6 +432,12 @@ without new findings and resets when new findings appear.
 `max_discovery_runs` includes failures. On resume, runs interrupted by
 coordinator shutdown no longer count toward the limit.
 
+`stop_after_consecutive_errors` (default 3) limits consecutive failed workers
+and consecutive failed draft submissions within each attempt. At the submission
+limit, the host stops the worker and checks for a complete draft. If another
+attempt is needed and available, the worker resumes immediately after a writer
+rejection and after the usual delay for a transport failure.
+
 `scan.max_time_minutes` accepts positive fractional minutes: an optional advisory
 allowance in Standard, or the enforced discovery limit in Deep (default and
 maximum: 5760 minutes). See [investigation time](../sdk/typescript/docs/cli.md#set-investigation-time)

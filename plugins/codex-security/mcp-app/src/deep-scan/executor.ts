@@ -173,9 +173,8 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
   }
 
   async run(request: CodexWorkerRequest): Promise<CodexWorkerResult> {
-    const { threadId, turnId, usage, diagnostics } =
-      await this.runTurn(request);
-    return { threadId, turnId, usage, ...(diagnostics && { diagnostics }) };
+    const { finalResponse, ...result } = await this.runTurn(request);
+    return result;
   }
 
   async compareFindings(
@@ -494,6 +493,13 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         request.kind === "compare"
           ? request.prompt
           : await fs.readFile(request.promptPath, "utf8");
+      const submissionErrorLimit = discovery
+        ? this.modelSettings.deepScanConfig?.stopAfterConsecutiveErrors
+        : undefined;
+      // Stopping after rejected drafts requires a process-exit barrier before validation.
+      const useSdk =
+        submissionErrorLimit === undefined &&
+        runtimeSettings.nativeProfile === undefined;
       const codexOptions = {
         codexPathOverride: executablePathForSpawn(executable.path),
         env: childEnv,
@@ -503,17 +509,15 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         // Raw overrides preserve literal filesystem and MCP keys.
         configOverrides,
       };
-      const codex =
-        runtimeSettings.nativeProfile === undefined
-          ? new Codex(codexOptions)
-          : createCodexProfileClient<ThreadEvent>({
-              ...codexOptions,
-              profileName: runtimeSettings.nativeProfile,
-            });
-      // The pinned SDK defaults missing cache writes to zero; native profiles
-      // preserve field presence before defaulting in our profile adapter.
-      const readUsage = (value: unknown) =>
-        workerTokenUsage(value, runtimeSettings.nativeProfile === undefined);
+      const codex = useSdk
+        ? new Codex(codexOptions)
+        : createCodexProfileClient<ThreadEvent>({
+            ...codexOptions,
+            profileName: runtimeSettings.nativeProfile,
+          });
+      // The pinned SDK defaults missing cache writes to zero; the native adapter
+      // preserves field presence.
+      const readUsage = (value: unknown) => workerTokenUsage(value, useSdk);
       const threadOptions = {
         ...(this.modelSettings.model
           ? { model: this.modelSettings.model }
@@ -554,6 +558,8 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
             parentProgram ?? runtimeSettings.cyberAccessProgram,
         });
         const diagnostics: CodexWorkerDiagnostic[] = [];
+        let failedSubmissions = 0;
+        let draftSubmissionFailure: CodexWorkerResult["draftSubmissionFailure"];
         let turnId: string | undefined;
         const turn = await readCodexSessionTurn({
           thread,
@@ -587,7 +593,26 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
             if (event.type === "thread.started") {
               await request.onThreadStarted?.(event.thread_id);
             } else if (event.type === "item.completed") {
-              appendItemDiagnostic(diagnostics, event.item);
+              if (
+                submissionErrorLimit !== undefined &&
+                item.type === "mcp_tool_call" &&
+                item.server === "cs_artifacts" &&
+                item.tool === "record_codex_security_scan_draft"
+              ) {
+                if (item.status === "completed") failedSubmissions = 0;
+                if (item.status === "failed") failedSubmissions++;
+                if (failedSubmissions >= submissionErrorLimit) {
+                  draftSubmissionFailure = isRecord(item.result)
+                    ? "rejected"
+                    : "transport";
+                  diagnostics.unshift({
+                    code: "artifact_tool_failed",
+                    message: `Deep Scan worker stopped after ${failedSubmissions} consecutive failed draft submissions.`,
+                  });
+                  await events.return(undefined);
+                }
+              }
+              appendItemDiagnostic(diagnostics, item);
             } else if (event.type === "turn.completed") {
               request.signal.removeEventListener("abort", forwardAbort);
             } else if (event.type === "turn.failed") {
@@ -612,7 +637,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
             }
           },
         });
-        if (turn.status !== "completed") {
+        if (turn.status !== "completed" && !draftSubmissionFailure) {
           const detail = turn.lastStreamError
             ? `: ${turn.lastStreamError}`
             : "";
@@ -622,6 +647,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         }
         return {
           finalResponse: turn.finalResponse,
+          ...(draftSubmissionFailure && { draftSubmissionFailure }),
           threadId: turn.threadId ?? thread.id ?? undefined,
           ...(turnId === undefined ? {} : { turnId }),
           usage: readUsage(turn.usage),

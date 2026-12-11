@@ -13,7 +13,7 @@ export function profileConfigOverrides(
 
 export interface CodexProfileOptions {
   codexPathOverride: string;
-  profileName: string;
+  profileName?: string;
   requestedPermissionProfile?: string;
   env?: Record<string, string>;
   apiKey?: string;

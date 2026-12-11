@@ -148,12 +148,9 @@ class ProfileThread {
 }
 
 function nativeArguments(options, thread, id, turn, schemaPath) {
-  const args = [
-    "exec",
-    "--experimental-json",
-    "--profile",
-    options.profileName,
-  ];
+  const args = ["exec", "--experimental-json"];
+  if (options.profileName !== undefined)
+    args.push("--profile", options.profileName);
   const config = (key, value) => args.push("--config", `${key}=${toml(value)}`);
   for (const override of profileConfigOverrides(options.config ?? {}))
     args.push("--config", override);
@@ -203,7 +200,11 @@ function toml(value) {
   throw new Error("Codex config overrides must contain finite TOML values");
 }
 
-async function* execute(options, args, input, signal) {
+async function* execute(options, args, input, parentSignal) {
+  const stream = new AbortController();
+  const signal = parentSignal
+    ? AbortSignal.any([parentSignal, stream.signal])
+    : stream.signal;
   const env = { ...(options.env ?? process.env) };
   env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE ||= "codex_sdk_ts";
   if (options.apiKey) env.CODEX_API_KEY = options.apiKey;
@@ -226,6 +227,19 @@ async function* execute(options, args, input, signal) {
   const stderr = [];
   child.stderr.on("data", (chunk) => stderr.push(chunk));
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  // spawn sends SIGTERM on abort. Start the grace period even while the
+  // iterator is waiting for output from a worker that ignores that signal.
+  let force;
+  function scheduleForceKill() {
+    force = setTimeout(() => {
+      child.kill("SIGKILL");
+      lines.close();
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }, 1_000);
+  }
+  if (signal.aborted) scheduleForceKill();
+  else signal.addEventListener("abort", scheduleForceKill, { once: true });
   child.stdin.end(input);
   try {
     for await (const line of lines) yield line;
@@ -240,6 +254,8 @@ async function* execute(options, args, input, signal) {
     if (inputError) throw inputError;
   } finally {
     lines.close();
-    if (child.exitCode === null && child.signalCode === null) child.kill();
+    stream.abort();
+    await closed;
+    clearTimeout(force);
   }
 }
