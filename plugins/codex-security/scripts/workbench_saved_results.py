@@ -1344,10 +1344,10 @@ def record_stopped_scan_usage(
 
     try:
         scan = db.require_scan(connection, scan_id)
+        stored = db.scan_usage.stored_scan_cost_fields(scan["cost_json"], for_merge=True)
+        stored, current = db.scan_usage.collect_retry_usage(connection, scan, stored)
         fields = db.scan_usage.merge_scan_usage_fields(
-            db.scan_usage.stored_scan_cost_fields(scan["cost_json"], for_merge=True),
-            db.scan_usage.stored_scan_cost_fields(cost_json),
-            {"usage": db.scan_usage.collect_scan_usage_safely(connection, scan)},
+            stored, db.scan_usage.stored_scan_cost_fields(cost_json), {"usage": current}
         )
         if fields:
             encoded = db.encode_scan_cost(fields)

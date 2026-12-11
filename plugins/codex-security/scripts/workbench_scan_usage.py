@@ -96,9 +96,10 @@ def reconcile_completed_scan_cost(
 
     stored = stored_scan_cost_fields(scan["cost_json"], for_merge=True)
     completion = stored.get("usage", {}).get("completion")
-    native = collect_scan_usage_safely(
+    stored, native = collect_retry_usage(
         connection,
         scan,
+        stored,
         thread_id=completion["threadId"] if completion else None,
         completed_turn_id=completion["turnId"] if completion and completion["finalized"] else None,
     )
@@ -557,6 +558,35 @@ def collect_scan_usage_safely(
         return _unavailable_usage("usage_collection_failed")
 
 
+def collect_retry_usage(
+    connection: sqlite3.Connection,
+    scan: sqlite3.Row,
+    stored: dict[str, Any],
+    **options: Any,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Distinguish older SDK timestamps from rollout events on a retry."""
+    receipt_times: dict[str, datetime] = {}
+    current = collect_scan_usage_safely(connection, scan, receipt_times=receipt_times, **options)
+    previous = stored.get("usage", {})
+    if previous.get("source") != "codex_runtime" or not receipt_times:
+        return stored, current
+    scope = set(previous.get("coverageScope", []))
+    attempts = {item for item in scope if item.startswith("worker-attempt:")}
+    updated = _timestamp_ns(previous.get("tokensUpdatedAt"))
+    # Older records could use an SDK observation as the event time. Only
+    # reconsider it when we can verify the receipt and the full saved scope.
+    if (
+        updated is not None
+        and scope.issubset(current.get("coverageScope", []))
+        and attempts.issubset(receipt_times)
+        and any(_timestamp_ns(receipt_times[key].isoformat()) == updated for key in attempts)
+    ):
+        previous = previous.copy()
+        previous.pop("tokensUpdatedAt")
+        stored = {**stored, "usage": previous}
+    return stored, current
+
+
 def collect_scan_usage(
     connection: sqlite3.Connection,
     scan: sqlite3.Row,
@@ -565,6 +595,7 @@ def collect_scan_usage(
     validation_thread_id: str | None = None,
     completed_at: str | None = None,
     completed_turn_id: str | None = None,
+    receipt_times: dict[str, datetime] | None = None,
 ) -> dict[str, Any]:
     """Count attributable session receipts during the scan window and report missing coverage.
 
@@ -589,7 +620,7 @@ def collect_scan_usage(
         return _unavailable_usage("scan_window_unavailable")
 
     receipts, missing_receipts, receipt_scope = _worker_usage_receipts(
-        scan, started_at, stopped_at, warnings
+        scan, started_at, stopped_at, warnings, receipt_times
     )
     state_database = _codex_state_database()
     sessions: list[RolloutSession] = []
@@ -620,7 +651,7 @@ def collect_scan_usage(
         return _unavailable_usage("scan_thread_unavailable", warnings=warnings)
 
     rate_limits: dict[str, dict[str, Any]] = {}
-    tokens_updated_at = None
+    rollout_times: dict[str, datetime] = {}
     accepted_thread_ids: set[str] = set()
     measured_threads: dict[str, dict[str, int]] = {}
     complete_native_thread_ids: set[str] = set()
@@ -677,9 +708,7 @@ def collect_scan_usage(
         if not usage.warnings:
             complete_native_thread_ids.add(session.thread_id)
         if usage.tokens_updated_at is not None:
-            tokens_updated_at = max(
-                tokens_updated_at or usage.tokens_updated_at, usage.tokens_updated_at
-            )
+            rollout_times[session.thread_id] = usage.tokens_updated_at
 
     runtime_receipts_used = False
     for receipt_thread_id, candidates in receipts.items():
@@ -702,6 +731,9 @@ def collect_scan_usage(
             measured_threads[receipt_thread_id] = best
             accepted_thread_ids.add(receipt_thread_id)
             runtime_receipts_used = True
+            if native is not None and _breakdown(best) != _breakdown(native):
+                # Only a contributing rollout can date this measurement.
+                rollout_times.pop(receipt_thread_id, None)
             if extends_native:
                 complete_native_thread_ids.discard(receipt_thread_id)
                 # Numeric SDK subtotals cannot establish that descendants and
@@ -741,6 +773,7 @@ def collect_scan_usage(
             "token_breakdown_unavailable", warnings=warnings, rate_limits=rate_limits
         )
 
+    tokens_updated_at = max(rollout_times.values(), default=None)
     if (completed_turn_id is not None or runtime_receipts_used) and tokens_updated_at is not None:
         stopped_at = max(stopped_at, tokens_updated_at)
     result: dict[str, Any] = {
@@ -777,6 +810,7 @@ def _worker_usage_receipts(
     started_at: datetime,
     completed_at: datetime,
     warnings: set[str],
+    receipt_times: dict[str, datetime] | None,
 ) -> tuple[dict[str, list[dict[str, Any]]], set[str], set[str]]:
     if scan["mode"] != "deep":
         return {}, set(), set()
@@ -826,6 +860,8 @@ def _worker_usage_receipts(
             if tokens is None:
                 missing.add(thread_id)
                 continue
+            if receipt_times is not None:
+                receipt_times[f"worker-attempt:{attempt_id}"] = observed
             readings.setdefault(thread_id, []).append(
                 {**tokens, "observedAt": receipt["observedAt"]}
             )

@@ -1166,9 +1166,10 @@ def finalize_scan_usage(connection: sqlite3.Connection, args: argparse.Namespace
         if completion["threadId"] != args.thread_id or completion["turnId"] != args.turn_id:
             raise SystemExit("The scan usage belongs to a different completion turn.")
         if not completion["finalized"]:
-            usage = scan_usage.collect_scan_usage_safely(
+            stored, usage = scan_usage.collect_retry_usage(
                 connection,
                 scan,
+                stored,
                 thread_id=args.thread_id,
                 completed_turn_id=args.turn_id,
             )

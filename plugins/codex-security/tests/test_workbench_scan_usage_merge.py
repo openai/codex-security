@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta
 
 import pytest
@@ -219,3 +221,44 @@ def test_another_worker_rollout_cannot_hide_a_cache_correction(deep, reported):
     assert retried["byRole"] == fresh["byRole"]
     assert datetime.fromisoformat(saved["tokensUpdatedAt"]) == deep.started_at
     assert datetime.fromisoformat(retried["tokensUpdatedAt"]) == at
+
+
+def test_superseded_worker_rollout_can_disappear_on_retry(deep):
+    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
+    worker = deep.write_rollout(
+        "worker",
+        [_token_event(deep.started_at + timedelta(microseconds=1), 100)],
+        parent="scan-parent",
+    )
+    deep.receipt("worker", _tokens(150, writes=12), delay=2)
+    saved = deep.fail()["scan"]["usage"]
+    assert saved["cacheWriteInputTokens"] == 12
+    worker.unlink()
+    deep.receipt("worker", _tokens(150, cached_input_tokens=140), attempt=2, delay=3)
+    fresh = deep.read_usage()
+    retried = deep.fail()["scan"]["usage"]
+    assert fresh["cachedInputTokens"] == retried["cachedInputTokens"] == 140
+    assert fresh["cacheWriteInputTokens"] == retried["cacheWriteInputTokens"] == 0
+    assert datetime.fromisoformat(saved["tokensUpdatedAt"]) == deep.started_at
+
+
+@pytest.mark.parametrize(
+    "saved_time, extra_ns, expected", [(2, "", 3), (1, "", 12), (2, "001", 12)]
+)
+def test_older_runtime_record_can_identify_an_sdk_observation(deep, saved_time, extra_ns, expected):
+    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
+    deep.receipt("worker", _tokens(150, writes=12), delay=2)
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
+    # Older collectors stamped the aggregate with the SDK observation at +2.
+    # A different timestamp can be a real rollout event and must still win.
+    at = deep.started_at + timedelta(microseconds=saved_time)
+    stamp = at.isoformat(timespec="microseconds").replace("+00:00", extra_ns + "Z")
+    with closing(sqlite3.connect(deep.state_dir / "workbench.sqlite3")) as db, db:
+        db.execute(
+            "UPDATE scans SET cost_json = json_set(cost_json, '$.usage.tokensUpdatedAt', ?) WHERE id = ?",
+            (stamp, deep.scan_id),
+        )
+    deep.receipt("worker", _tokens(150, writes=3), attempt=2, delay=3)
+    assert deep.read_usage()["cacheWriteInputTokens"] == 3
+    for _ in range(2):
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == expected
