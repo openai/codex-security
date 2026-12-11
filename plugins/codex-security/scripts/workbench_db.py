@@ -1177,6 +1177,7 @@ def finalize_scan_usage(connection: sqlite3.Connection, args: argparse.Namespace
                 if not usage.get("accountRateLimits"):
                     return scan_context(connection, scan_id)
                 usage = {**stored["usage"], "accountRateLimits": usage["accountRateLimits"]}
+                fields = scan_usage.merge_scan_usage_fields(stored, {"usage": usage})
             else:
                 if args.turn_status != "completed":
                     if usage["coverage"] == "complete":
@@ -1186,7 +1187,7 @@ def finalize_scan_usage(connection: sqlite3.Connection, args: argparse.Namespace
                         f"scan_turn_{args.turn_status}",
                     ]
                 usage["completion"] = {**completion, "finalized": True}
-            fields = scan_usage.merge_scan_usage_fields(stored, {"usage": usage})
+                fields = scan_usage.merge_scan_usage_fields(stored, collected=usage)
             fields["usage"]["completion"] = usage["completion"]
             cost_json = encode_scan_cost(fields)
             with connection:
@@ -1457,7 +1458,7 @@ def complete_scan_locked(
         completed_at=completion_timestamp,
     )
     cost_fields = scan_usage.merge_scan_usage_fields(
-        scan_usage.stored_scan_cost_fields(cost_json), {"usage": measured_usage}
+        scan_usage.stored_scan_cost_fields(cost_json), collected=measured_usage
     )
     measured_usage = cost_fields["usage"]
     if thread_id is not None and turn_id is not None:

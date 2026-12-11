@@ -71,6 +71,7 @@ def stored_scan_cost_fields(value: str | None, *, for_merge: bool = False) -> di
             ("multiThreadAt", (str, type(None))),
             ("tokenThreadCount", int),
             ("tokenTimeMissing", bool),
+            ("rolloutTokenTime", bool),
             ("tokenWrites", int),
             ("tokenRoles", dict),
             ("coverageRoles", dict),
@@ -103,7 +104,7 @@ def reconcile_completed_scan_cost(
         thread_id=completion["threadId"] if completion else None,
         completed_turn_id=completion["turnId"] if completion and completion["finalized"] else None,
     )
-    fields = merge_scan_usage_fields(stored, stored_scan_cost_fields(cost_json), {"usage": native})
+    fields = merge_scan_usage_fields(stored, stored_scan_cost_fields(cost_json), collected=native)
     if completion:
         usage = {**fields["usage"], "completion": completion}
         if not completion["finalized"]:
@@ -134,9 +135,16 @@ def _retain_rate_limit(limits: dict[str, dict[str, Any]], snapshot: dict[str, An
         limits[key] = snapshot
 
 
-def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
+def merge_scan_usage_fields(
+    *observations: Mapping[str, Any], collected: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """Reconcile overlapping measurements without summing the same execution twice."""
 
+    # Current collectors take event times only from contributing rollouts.
+    # Earlier runtime records could use an SDK observation for the same field.
+    if collected is not None:
+        observations = (*observations, {"usage": collected, "rolloutTokenTime": True})
+    rollout_times = set()
     merged: dict[str, Any] = {}
     latest_coverage: dict[str, Any] | None = None
     rate_limits: dict[str, dict[str, Any]] = {}
@@ -158,6 +166,8 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
             estimates.append((observation["cost"], observation.get("costObservedAt", observed)))
         if not isinstance(usage, dict):
             continue
+        if observation.get("rolloutTokenTime") and "tokensUpdatedAt" in usage:
+            rollout_times.add(usage["tokensUpdatedAt"])
         saved.extend(observation.get("partialWrites", []))
         for snapshot in usage.get("accountRateLimits", []):
             _retain_rate_limit(rate_limits, snapshot)
@@ -200,6 +210,8 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     if readings:
         usage, retained = _best_usage(readings, saved, restrictions)
         merged.update(retained)
+        if usage.get("source") == "codex_runtime" and usage.get("tokensUpdatedAt") in rollout_times:
+            merged["rolloutTokenTime"] = True
         # Older records kept a single price alongside the write subtotal.
         estimates[:0] = [(row["cost"], row.get("costObservedAt")) for row in saved if "cost" in row]
     if usage is not None and latest_coverage is not None and latest_coverage is not usage:
@@ -565,21 +577,44 @@ def collect_retry_usage(
     **options: Any,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Distinguish older SDK timestamps from rollout events on a retry."""
-    receipt_times: dict[str, datetime] = {}
-    current = collect_scan_usage_safely(connection, scan, receipt_times=receipt_times, **options)
     previous = stored.get("usage", {})
-    if previous.get("source") != "codex_runtime" or not receipt_times:
-        return stored, current
-    scope = set(previous.get("coverageScope", []))
-    attempts = {item for item in scope if item.startswith("worker-attempt:")}
-    updated = _timestamp_ns(previous.get("tokensUpdatedAt"))
-    # Older records could use an SDK observation as the event time. Only
-    # reconsider it when we can verify the receipt and the full saved scope.
     if (
-        updated is not None
-        and scope.issubset(current.get("coverageScope", []))
-        and attempts.issubset(receipt_times)
-        and any(_timestamp_ns(receipt_times[key].isoformat()) == updated for key in attempts)
+        stored.get("rolloutTokenTime")
+        or previous.get("source") != "codex_runtime"
+        or "tokensUpdatedAt" not in previous
+        or "byRole" not in previous
+    ):
+        return stored, collect_scan_usage_safely(connection, scan, **options)
+
+    receipts: dict[str, tuple[str, dict[str, Any]]] = {}
+    current = collect_scan_usage_safely(connection, scan, receipts_by_attempt=receipts, **options)
+    scope = set(previous.get("coverageScope", []))
+    attempts = {key for key in scope if key.startswith("worker-attempt:")}
+    roles = previous["byRole"]
+    if (
+        not attempts
+        or not scope.issubset(current.get("coverageScope", []))
+        or not attempts.issubset(receipts)
+        or roles["parent"] != current.get("byRole", {}).get("parent")
+    ):
+        return stored, current
+
+    # Reconstruct just the saved workers. A smaller attempt can share the
+    # parent's timestamp even though it contributed nothing to the count.
+    workers: dict[str, list[dict[str, Any]]] = {}
+    for key in sorted(attempts):
+        thread, reading = receipts[key]
+        workers.setdefault(thread, []).append(reading)
+    subtotal = {**_empty_token_usage(), "threadCount": len(workers)}
+    observed = []
+    for readings in workers.values():
+        best, _ = _best_usage(readings, [], [])
+        _add_token_usage(subtotal, best)
+        observed.append(_timestamp(best["observedAt"]))
+    # The old collector stored its latest contributing time at microsecond
+    # precision. Keep the saved event if either the totals or the time differ.
+    if subtotal == roles["workers"] and _timestamp_ns(max(observed).isoformat()) == _timestamp_ns(
+        previous["tokensUpdatedAt"]
     ):
         previous = previous.copy()
         previous.pop("tokensUpdatedAt")
@@ -595,7 +630,7 @@ def collect_scan_usage(
     validation_thread_id: str | None = None,
     completed_at: str | None = None,
     completed_turn_id: str | None = None,
-    receipt_times: dict[str, datetime] | None = None,
+    receipts_by_attempt: dict[str, tuple[str, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Count attributable session receipts during the scan window and report missing coverage.
 
@@ -620,7 +655,7 @@ def collect_scan_usage(
         return _unavailable_usage("scan_window_unavailable")
 
     receipts, missing_receipts, receipt_scope = _worker_usage_receipts(
-        scan, started_at, stopped_at, warnings, receipt_times
+        scan, started_at, stopped_at, warnings, receipts_by_attempt
     )
     state_database = _codex_state_database()
     sessions: list[RolloutSession] = []
@@ -725,14 +760,15 @@ def collect_scan_usage(
             if not candidates:
                 continue
         best, _ = _best_usage(candidates, [], [])
-        observed = _timestamp(best.pop("observedAt"))
+        observed = _timestamp(best["observedAt"])
         extends_native = native is None or best["totalTokens"] > native["totalTokens"]
         if native is None or _prefer_usage(best, native):
             measured_threads[receipt_thread_id] = best
             accepted_thread_ids.add(receipt_thread_id)
             runtime_receipts_used = True
-            if native is not None and _breakdown(best) != _breakdown(native):
-                # Only a contributing rollout can date this measurement.
+            if native is not None and _token_quality(best) > _token_quality(native):
+                # A complete receipt replaces a partial rollout even if the
+                # counts match. A partial write supplement keeps the event.
                 rollout_times.pop(receipt_thread_id, None)
             if extends_native:
                 complete_native_thread_ids.discard(receipt_thread_id)
@@ -810,7 +846,7 @@ def _worker_usage_receipts(
     started_at: datetime,
     completed_at: datetime,
     warnings: set[str],
-    receipt_times: dict[str, datetime] | None,
+    receipts_by_attempt: dict[str, tuple[str, dict[str, Any]]] | None,
 ) -> tuple[dict[str, list[dict[str, Any]]], set[str], set[str]]:
     if scan["mode"] != "deep":
         return {}, set(), set()
@@ -860,11 +896,10 @@ def _worker_usage_receipts(
             if tokens is None:
                 missing.add(thread_id)
                 continue
-            if receipt_times is not None:
-                receipt_times[f"worker-attempt:{attempt_id}"] = observed
-            readings.setdefault(thread_id, []).append(
-                {**tokens, "observedAt": receipt["observedAt"]}
-            )
+            reading = {**tokens, "observedAt": receipt["observedAt"]}
+            if receipts_by_attempt is not None:
+                receipts_by_attempt[f"worker-attempt:{attempt_id}"] = thread_id, reading
+            readings.setdefault(thread_id, []).append(reading)
         except (OSError, UnicodeError, ValueError) as exc:
             warnings.add("worker_usage_receipt_unavailable")
             missing.add(f"worker-attempt:{path.stem}")

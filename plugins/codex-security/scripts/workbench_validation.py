@@ -254,6 +254,14 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
             and "tokensObservedAt" not in cost["usage"]
         ):
             allowed.add("tokenTimeMissing")
+        if (
+            stored
+            and cost.get("rolloutTokenTime") is True
+            and isinstance(cost["usage"], dict)
+            and cost["usage"].get("source") == "codex_runtime"
+            and "tokensUpdatedAt" in cost["usage"]
+        ):
+            allowed.add("rolloutTokenTime")
         token_threads = cost.get("tokenThreadCount")
         if stored and type(token_threads) is int and token_threads > 0:
             allowed.add("tokenThreadCount")
