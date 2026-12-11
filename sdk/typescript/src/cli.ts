@@ -9941,10 +9941,16 @@ async function* workbenchFindings(
 ): AsyncGenerator<Finding & { scanId?: string }> {
   let offset: number | undefined;
   do {
-    const response = await dependencies.runWorkbench([
-      ...arguments_,
-      ...(offset === undefined ? [] : ["--offset", String(offset)]),
-    ]);
+    // Global ordering depends on live triage, so resolve IDs in one snapshot.
+    // External plugins can still return a next offset.
+    const response = await dependencies.runWorkbench(
+      arguments_[0] === "list-global-findings" && offset === undefined
+        ? ["list-global-findings", "--all-pages", ...arguments_.slice(1)]
+        : [
+            ...arguments_,
+            ...(offset === undefined ? [] : ["--offset", String(offset)]),
+          ],
+    );
     const page = (response["findingsPage"] ?? response) as {
       findings?: (Finding & { scanId?: string })[];
       nextOffset?: unknown;
@@ -9995,15 +10001,23 @@ async function selectSavedFindings(
       "No saved scan was found for this repository.",
     );
 
+  const pendingRecurring = new Set<string>();
   if (scanId === undefined) {
     const remaining = new Set(identifiers);
     const scanIds = new Set<string | undefined>();
     for await (const finding of workbenchFindings(
-      ["list-global-findings", "--status", "open"],
+      workbenchArgs("list-global-findings", {
+        status: "open",
+        identifier: identifiers,
+      }),
       dependencies,
     )) {
       for (const identifier of [finding.occurrenceId, finding.findingId]) {
-        if (remaining.delete(identifier)) scanIds.add(finding.scanId);
+        if (!remaining.delete(identifier)) continue;
+        scanIds.add(finding.scanId);
+        const count = finding["occurrenceCount"];
+        if (typeof count === "number" && count > 1)
+          pendingRecurring.add(finding.occurrenceId);
       }
       if (remaining.size === 0) break;
     }
@@ -10084,9 +10098,25 @@ async function selectSavedFindings(
     }
   }
 
+  // A scan only records local triage. A decision on an earlier occurrence
+  // can also close the selected finding while we read the scan.
+  if (pendingRecurring.size > 0) {
+    for await (const finding of workbenchFindings(
+      workbenchArgs("list-global-findings", {
+        status: "open",
+        identifier: [...pendingRecurring],
+      }),
+      dependencies,
+    )) {
+      if (finding.scanId !== scan.scanId) continue;
+      pendingRecurring.delete(finding.occurrenceId);
+      if (pendingRecurring.size === 0) break;
+    }
+  }
   const selected = findings.filter((finding) => {
     return (
       (finding["triage"] as JsonObject | undefined)?.["status"] !== "closed" &&
+      !pendingRecurring.has(finding.occurrenceId) &&
       (identifiers.length === 0 ||
         identifiers.includes(finding.occurrenceId) ||
         identifiers.includes(finding.findingId)) &&

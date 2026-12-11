@@ -1129,12 +1129,23 @@ export async function runWorkbench(
   const script = join(options.pluginRoot, "scripts", "workbench_db.py");
   const signal = options.signal;
   // Explicitly selected external plugins retain their own workbench protocol.
-  const requestPages =
-    args[0] === "list-global-findings" && args[1] === "--all-pages";
-  const bundle = requestPages ? await findBundledPluginRoot() : undefined;
-  const streamPages =
+  const globalFindings = args[0] === "list-global-findings";
+  const requestPages = globalFindings && args[1] === "--all-pages";
+  // Offset requests can still carry the saved IDs after the first page.
+  const filterIds = globalFindings && args.includes("--identifier");
+  const bundle =
+    requestPages || filterIds ? await findBundledPluginRoot() : undefined;
+  const bundled =
     bundle !== undefined && (await sameFile(options.pluginRoot, bundle));
-  if (requestPages && !streamPages) args = [args[0]!, ...args.slice(2)];
+  const streamPages = requestPages && bundled;
+  if ((requestPages || filterIds) && !bundled) {
+    args = args.filter(
+      (arg, index) =>
+        !(requestPages && index === 1) &&
+        arg !== "--identifier" &&
+        args[index - 1] !== "--identifier",
+    );
+  }
   const findings: JsonObject[] = [];
   let lastPage: JsonObject | undefined;
   function readPage(line: string) {

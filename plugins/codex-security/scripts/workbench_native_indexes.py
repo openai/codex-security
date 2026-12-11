@@ -61,7 +61,12 @@ def _finding_pages(
             requested = identities.for_row(target)
     findings = (
         row
-        for row in _indexed_findings(connection, identities=identities, scan_scope=scan_scope)
+        for row in _indexed_findings(
+            connection,
+            identities=identities,
+            scan_scope=scan_scope,
+            identifiers=set(getattr(args, "identifier", None) or ()),
+        )
         if (args.severity is None or row["severity"] == args.severity)
         and (args.status is None or row["status"] == args.status)
         and (
@@ -142,6 +147,7 @@ def _indexed_findings(
     scan_scope: RepositoryScanScope | None = None,
     legacy_generations: dict[str, str] | None = None,
     status_only: bool = False,
+    identifiers: set[str] | None = None,
 ) -> Iterator[dict[str, Any]]:
     identities = identities or RepositoryIdentityCache(connection)
 
@@ -297,6 +303,13 @@ def _indexed_findings(
             occurrences,
             key=lambda row: (parse_time(row["created_at"]), row["occurrence_id"]),
         )
+        # Resolve the visible row first. Earlier occurrences can still determine its triage.
+        if (
+            identifiers
+            and latest["finding_id"] not in identifiers
+            and latest["occurrence_id"] not in identifiers
+        ):
+            continue
         decision = max(
             (row for row in occurrences if row["decision_status"] is not None),
             key=lambda row: (parse_time(row["decision_updated_at"]), row["occurrence_id"]),
