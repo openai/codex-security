@@ -1067,12 +1067,28 @@ def _read_rollout_usage(
         return counter
 
     def confirm_worker_counts() -> None:
-        # The counter now represents the worker alone. Include confirmed
-        # subtotals in the next thread comparison, even if another gap has
-        # opened since the snapshot or the latest report omitted the field.
+        # A repeated parent snapshot can match the worker's input and
+        # output totals but have entirely different cache counts. Once we
+        # rule out the parent, use the worker's own subtotals for each gap.
+        if has_inherited_prefix and missing_since:
+            for worker in worker_totals.values():
+                total = worker["totalTokens"]
+                if total >= period_receipts["totalTokens"]:
+                    break
+                extra = sum(
+                    max(0, native_baseline[key] - period_receipts[key])
+                    for key, start in missing_since.items()
+                    if start < total
+                )
+                if extra > _uncached_input(worker):
+                    warnings.add("token_breakdown_unavailable")
+                    break
         for key, start in missing_since.items():
             extra = native_baseline[key] - period_receipts[key]
             if extra <= 0:
+                continue
+            period_receipts[key] += extra
+            if has_inherited_prefix:
                 continue
             # Later responses cannot lend space to an earlier missing count.
             for report, missing in worker_reports.get(key, ()):
@@ -1084,7 +1100,6 @@ def _read_rollout_usage(
                         break
                     # Reads and writes draw on the same remaining input.
                     report[key] += extra
-            period_receipts[key] += extra
 
     def remember_report(report: dict[str, int], missing: set[str]) -> None:
         for key in missing_since:
@@ -1856,13 +1871,17 @@ def _read_rollout_usage(
                     if baseline is not None:
                         # Keep responses that arrived after this worker total.
                         native_baseline = period_receipts.copy()
+                        corrections = {}
                         for key in cache_fields:
                             if not uncovered(key, worker["totalTokens"], baseline[key]):
                                 continue
-                            correction = baseline[key] - worker[key]
-                            native_baseline[key] += correction
-                            correct_worker_totals(key, worker["totalTokens"], correction)
+                            corrections[key] = baseline[key] - worker[key]
+                            native_baseline[key] += corrections[key]
+                        # Check capacity before applying the same correction to
+                        # the worker subtotals used in that check.
                         confirm_worker_counts()
+                        for key, correction in corrections.items():
+                            correct_worker_totals(key, worker["totalTokens"], correction)
                         matches_receipts = _same_token_totals(snapshot, period_receipts)
                         matched_earlier = not matches_receipts
                         requires_reset = True
