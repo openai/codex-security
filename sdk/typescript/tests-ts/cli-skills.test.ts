@@ -1367,6 +1367,50 @@ process.stdout.write(JSON.stringify({
     },
   );
 
+  test.each(["toon", "yaml", "md"])(
+    "marks interrupted validation as failed in %s envelopes",
+    async (format) => {
+      for (const flags of [
+        ["--filter-output", "report"],
+        ["--token-limit", "1"],
+        ["--token-count"],
+      ]) {
+        const cli = createCliTest(main);
+        expect(
+          await cli.runCli(
+            [
+              "validate",
+              "issue",
+              "--full-output",
+              "--format",
+              format,
+              ...flags,
+            ],
+            dependencies({
+              onCodex: (_args, output) => {
+                output!.stdout.write("Partial assessment with several words.");
+                output!.stderr.write("Interrupted.\n");
+                return 130;
+              },
+            }),
+          ),
+        ).toBe(130);
+        expect(cli.stderr.text()).toBe("Interrupted.\n");
+        const text = cli.stdout.text();
+        if (flags[0] === "--token-count") {
+          expect(text.trim()).toMatch(/^[1-9]\d*$/u);
+          continue;
+        }
+        expect(text).toMatch(/^(?:ok: |## ok\n\n)false\n/u);
+        expect(text).toContain("VALIDATION_FAILED");
+        if (flags[0] === "--token-limit") {
+          expect(text).toContain("nextOffset");
+          expect(text).not.toContain("several words");
+        } else expect(text).toContain("Partial assessment");
+      }
+    },
+  );
+
   test("does not emit a success envelope for validation failure without a report", async () => {
     const cli = createCliTest(main);
     expect(

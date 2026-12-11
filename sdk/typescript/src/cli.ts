@@ -2843,7 +2843,7 @@ export async function main(
   let structuredError = false;
   let failedResultOutput:
     | {
-        format: "json" | "jsonl" | "toon" | "yaml";
+        format: Formatter.Format;
         code?: string;
         message: string;
       }
@@ -7380,6 +7380,15 @@ export async function main(
         ),
       }),
       async run({ options, format }) {
+        const validationResult = (data: Record<string, unknown>) => {
+          if (exitCode !== 0 && fullOutput && !frameworkFlags.tokenView?.count)
+            failedResultOutput = {
+              format,
+              code: "VALIDATION_FAILED",
+              message: `Validation exited with status ${exitCode}.`,
+            };
+          return structuredReport(format, data);
+        };
         let knowledgeBase: PreparedKnowledgeBase | undefined;
         try {
           if (options.records)
@@ -7476,7 +7485,7 @@ export async function main(
                 results,
               );
               if (!useDefaultOutput(format)) {
-                return structuredReport(format, {
+                return validationResult({
                   schemaVersion: 1,
                   scanId: selected.scanId,
                   status,
@@ -7551,7 +7560,7 @@ export async function main(
             (text &&
               (frameworkFlags.tokenView || frameworkFlags.filters.length))
           )
-            return structuredReport(format, { report: text });
+            return validationResult({ report: text });
           if (text)
             await writeCliOutput(output, escapeTerminalText(text, true));
         } catch (error) {
@@ -9172,11 +9181,13 @@ export async function main(
             streamedLogs,
             frameworkOutput ? JSON.parse(frameworkOutput).cta : undefined,
           );
-    if (
-      failedResultOutput?.format === "toon" ||
-      failedResultOutput?.format === "yaml"
-    ) {
-      const success = Formatter.format({ ok: true }, failedResultOutput.format);
+    if (failedResultOutput && !isJsonFormat(failedResultOutput.format)) {
+      // Markdown uses section headings for nested envelopes and a table
+      // for a flat object such as { ok: true }.
+      const success =
+        failedResultOutput.format === "md"
+          ? "## ok\n\ntrue"
+          : Formatter.format({ ok: true }, failedResultOutput.format);
       const prefix = success.endsWith("\n") ? success : `${success}\n`;
       // Keep Incur's rendered data, metadata, and output controls intact.
       if (frameworkOutput.startsWith(prefix)) {
