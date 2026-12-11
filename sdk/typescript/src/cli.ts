@@ -255,6 +255,7 @@ import {
   isBedrockProvider,
   isExternalModelProvider,
   mergeCodexOverrides,
+  providerOverrideLayer,
   inlineToml,
   quoteTomlString,
   modelProviderConfigOverride,
@@ -6908,11 +6909,6 @@ export async function main(
             ...pickScanSettings({ ...options, workers: undefined }),
             knowledgeBasePaths: options.knowledgeBase,
             maxCostUsd: options.maxCost,
-            codexOverrides: await parseScanCodexOverrides(
-              options,
-              dependencies.environment,
-              project?.input.codex,
-            ),
           };
           const resolved = resolveScanSettings(
             project,
@@ -6960,6 +6956,15 @@ export async function main(
                     ).options,
                   ]),
                 );
+          // Validate provider options after repository selection, including
+          // the wizard's terminal check. The project layer is already normalized.
+          const cliLayer = providerOverrideLayer(
+            await parseScanCodexOverrides(
+              options,
+              dependencies.environment,
+              project?.input.codex,
+            ),
+          );
           let matchingNoticePending = options.maxTotalCost !== undefined;
           const result = await runMultiscan({
             inputPath,
@@ -6978,7 +6983,10 @@ export async function main(
             validationPromptFile: settings.validationPromptFile,
             postScanPromptFile: settings.postScanPromptFile,
             config: {
-              codexOverrides: resolved.config.codexOverrides,
+              codexOverrides: mergeCodexOverrides(
+                resolved.config.codexOverrides,
+                cliLayer,
+              ),
               pluginPath: options.pluginPath,
               pythonPath: options.python,
             },
