@@ -316,7 +316,7 @@ test.each([
       "<w:sdt><w:sdtPr><w:showingPlcHdr/></w:sdtPr><w:sdtContent>" +
       "<w:r><w:t>Click here to enter text.</w:t></w:r></w:sdtContent></w:sdt></w:p>" +
       '<w:p><w:r><w:t xml:space="preserve">Data: </w:t></w:r>' +
-      '<w:sdt><w:sdtPr><w:showingPlcHdr w:val="0"/></w:sdtPr><w:sdtContent>' +
+      '<w:sdt><w:sdtPr><w:showingPlcHdr w:val=" 0 "/></w:sdtPr><w:sdtContent>' +
       "<w:r><w:t>Confidential</w:t></w:r>" +
       "</w:sdtContent></w:sdt></w:p>",
 
@@ -353,6 +353,32 @@ test.each([
       "</w:txbxContent></v:textbox></v:rect></w:pict></w:r>" +
       "<w:r><w:t>Main-after</w:t></w:r></w:p>",
     "Main-before First text-box guidance.\nSecond text-box guidance.\nMain-after\n",
+  ],
+  [
+    "direct hidden run properties and a disabled toggle",
+    "<w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr>" +
+      "<w:r><w:t>Require MFA.</w:t></w:r>" +
+      "<w:r><w:rPr><w:vanish/></w:rPr>\n<w:tab/><w:t>Draft exception.</w:t></w:r>" +
+      '<w:r><w:rPr><w:vanish w:val="&#x20;false&#x20;"/></w:rPr><w:t xml:space="preserve"> Audit weekly.</w:t></w:r></w:p>',
+    "Require MFA. Audit weekly.\n",
+  ],
+  [
+    "field markers in hidden runs",
+    '<w:p xmlns:x="urn:extension"><w:r><w:rPr><w:vanish/></w:rPr><w:fldChar fldCharType="begin"><w:fldData>QUJD</w:fldData></w:fldChar></w:r>' +
+      "<w:r><w:instrText>AUTHOR</w:instrText></w:r>" +
+      '<w:r><w:rPr><w:vanish/></w:rPr><w:fldChar x:fldCharType="begin" w:fldCharType="separate"/></w:r>' +
+      "<w:r><w:t>Policy owner</w:t></w:r>" +
+      '<w:r><w:rPr><w:vanish/></w:rPr><w:fldChar w:fldCharType="end"/></w:r>' +
+      "<w:r><w:t>.</w:t></w:r></w:p>",
+    "Policy owner.\n",
+  ],
+  [
+    "hidden run properties in Word and extension namespaces",
+    '<w:p xmlns:s="http://purl.oclc.org/ooxml/wordprocessingml/main" xmlns:x="urn:vendor:extension">' +
+      "<w:r><w:rPr><x:vanish/></w:rPr><w:t>Enforce MFA.</w:t></w:r>" +
+      '<s:r><s:rPr><s:vanish x:val="0" s:val="1"/></s:rPr><s:t>Hidden.</s:t></s:r>' +
+      "<w:r><x:rPr><w:vanish/></x:rPr><w:t> Audit weekly.</w:t></w:r></w:p>",
+    "Enforce MFA. Audit weekly.\n",
   ],
   [
     "nested field results inside an unclosed field",
@@ -602,6 +628,13 @@ test.each([
   ["invalid.md", new Uint8Array([0xc3, 0x28]), "not valid UTF-8"],
   ["invalid.pdf", "not PDF", "Cannot extract text from knowledge base PDF"],
   [
+    "hidden.docx",
+    docxBody(
+      "<w:p><w:r><w:rPr><w:vanish/></w:rPr><w:t>Hidden</w:t></w:r></w:p>",
+    ),
+    "no extractable text",
+  ],
+  [
     "incomplete.docx",
     zipSync({ "README.md": strToU8("not DOCX") }),
     "Cannot extract text from knowledge base DOCX",
@@ -612,7 +645,7 @@ test.each([
     "Cannot extract text from knowledge base DOCX",
   ],
 ] as const)(
-  "diagnoses malformed knowledge in %s",
+  "diagnoses unusable knowledge in %s",
   async (name, bytes, message) => {
     const path = await document(name, bytes);
     const pending = prepareKnowledgeBase([path]);
