@@ -6,6 +6,7 @@ import { createInterface } from "node:readline";
 import { configuredCodexHome, readCodexHomeConfig } from "./auth.js";
 import { definedEnvironment } from "./codex-sdk-environment.js";
 import { CodexSecurityError } from "./errors.js";
+import { isRecord } from "./record.js";
 import {
   codexSecurityCredentialHome,
   executablePathForSpawn,
@@ -37,8 +38,15 @@ export async function sendFeedback(
   options.signal?.throwIfAborted();
   const codexHome = codexSecurityCredentialHome(environment);
   const config = await readCodexHomeConfig(environment);
-  const feedback = config["feedback"] as { enabled?: boolean } | undefined;
-  if (feedback?.enabled === false) {
+  const feedback = config["feedback"];
+  if (
+    feedback !== undefined &&
+    (!isRecord(feedback) ||
+      (feedback["enabled"] !== undefined &&
+        typeof feedback["enabled"] !== "boolean"))
+  )
+    throw new CodexSecurityError("Codex feedback.enabled must be a boolean.");
+  if (feedback?.["enabled"] === false) {
     throw new CodexSecurityError(
       "Sending feedback is disabled by configuration.",
     );

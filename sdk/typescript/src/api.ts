@@ -77,6 +77,7 @@ import {
   accountStatus,
   isChatGPTLogin,
   configuredCodexHome,
+  configuredEnvironmentEntry,
   environmentEntry,
   CodexLoginHandle,
   loginApiKey as persistApiKey,
@@ -6139,10 +6140,7 @@ export function createSecurity(
 
 // Scan settings accept case-insensitive environment keys on every platform.
 export function scanCodexHome(environment: ProcessEnvironment): string {
-  return configuredCodexHome({
-    ...environment,
-    CODEX_HOME: environmentValue(environment, "CODEX_HOME"),
-  });
+  return configuredCodexHome(environment);
 }
 
 export async function initialCredentialsAvailable(
@@ -6554,8 +6552,8 @@ function trustedAccessWarning(
 ): string {
   const apiOrganization =
     (authentication?.method === "api_key" &&
-      (authentication.source === "OPENAI_API_KEY" ||
-        authentication.source === "CODEX_API_KEY")) ||
+      (authentication.source.toUpperCase() === "OPENAI_API_KEY" ||
+        authentication.source.toUpperCase() === "CODEX_API_KEY")) ||
     (authentication?.method === "stored_credentials" &&
       authentication.credentialType === "api_key");
   const applicationUrl = apiOrganization
@@ -7303,8 +7301,8 @@ function environmentApiKeyEntry(
       ? ["OPENAI_API_KEY", "CODEX_API_KEY"]
       : [providerEnvKey];
   for (const requested of keys) {
-    const value = environmentValue(environment, requested)?.trim();
-    if (value) return { source: requested, value };
+    const entry = configuredEnvironmentEntry(environment, requested);
+    if (entry) return { source: entry.source, value: entry.value.trim() };
   }
   return null;
 }
@@ -8002,17 +8000,5 @@ export function environmentValue(
   environment: ProcessEnvironment,
   requested: string,
 ): string | undefined {
-  const exact = environment[requested];
-  if (exact !== undefined && exact.trim() !== "") return exact;
-  const upper = requested.toUpperCase();
-  for (const [name, value] of Object.entries(environment)) {
-    if (
-      name.toUpperCase() === upper &&
-      value !== undefined &&
-      value.trim() !== ""
-    ) {
-      return value;
-    }
-  }
-  return undefined;
+  return configuredEnvironmentEntry(environment, requested)?.value;
 }
