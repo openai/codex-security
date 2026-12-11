@@ -22,13 +22,14 @@ def check_selected_targets(
     root: Path, selections: list[str], file_paths: list[str], exclusions: Sequence[str] = ()
 ) -> None:
     files = set(file_paths)
+    omitted = set(exclusions)
 
     def excluded(path: Path) -> bool:
-        if not exclusions:
+        if not omitted:
             return False
-        name = path.relative_to(root).as_posix()
-        return any(
-            scope == "." or name == scope or name.startswith(scope + "/") for scope in exclusions
+        relative = path.relative_to(root)
+        return relative.as_posix() in omitted or any(
+            parent.as_posix() in omitted for parent in relative.parents
         )
 
     def check_path(selection: str) -> tuple[Path, bool]:
@@ -107,7 +108,7 @@ def check_selected_targets(
                 with os.scandir(target) as entries:
                     for entry in entries:
                         if entry.name in SOURCE_METADATA_DIRECTORIES or (
-                            exclusions and excluded(target / entry.name)
+                            omitted and excluded(target / entry.name)
                         ):
                             continue
                         if not entry.is_dir(follow_symlinks=False):
