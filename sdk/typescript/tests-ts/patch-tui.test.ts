@@ -266,10 +266,11 @@ test("buffered editing and PR toggles cannot submit stale instructions or consen
 });
 
 test("modified keys cannot submit a patch or enable publication", async () => {
-  // Ctrl+P / Ctrl+R and Alt+P / Alt+R.
+  // Ctrl, Alt, and Kitty protocol Shift with P, R, or Enter.
   for (const keys of [
     ["\u0010", "\u0012"],
     ["\u001bp", "\u001br"],
+    ["\u001b[112;2u", "\u001b[114;2u", "\u001b[13;2u"],
   ]) {
     const { app, selected } = renderSelection(findings(["high"]));
     await press(app, ...keys);
@@ -335,13 +336,24 @@ test("wraps wide details and preserves controls after a narrow resize", async ()
     else {
       await press(app, "\t");
       expect(app.lastFrame()).toContain("DETAILS");
+      await press(app, "\u001B[Z"); // Shift+Tab
+      expect(app.lastFrame()).toContain("FINDINGS");
     }
   }
 });
 
 test("returns only saved instructions for selected occurrences", async () => {
   const { app, selected } = renderSelection(findings(["high", "medium"]));
-  await press(app, "i", "Ask 👩‍💻", backspace, "the owner 👍🏽", backspace, enter);
+  await press(
+    app,
+    "i",
+    "A",
+    "sk 👩‍💻",
+    backspace,
+    "the owner 👍🏽",
+    backspace,
+    enter,
+  );
   expect(app.lastFrame()).toContain("Ask the owner");
   await press(app, down, "i", "Use middleware", enter);
   expect(app.lastFrame()).toContain("Use middleware");

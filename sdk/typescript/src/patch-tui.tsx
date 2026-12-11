@@ -612,6 +612,7 @@ export function PatchTui({
     if (finished.current || key.eventType === "release") return;
     if (key.ctrl && input === "c") return complete(null);
     if (key.ctrl || key.meta || key.super || key.hyper) return;
+    if (key.shift && !key.tab && latest.current.draft === null) return;
     if (input.length <= 1 || latest.current.draft !== null) {
       handleKey(input, key);
       return;
