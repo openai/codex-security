@@ -1149,37 +1149,66 @@ def test_worker_keeps_the_prefix_when_reset_writes_cannot_fit(
     assert not usage.warnings
 
 
-@pytest.mark.parametrize("snapshot_first", [False, True])
+@pytest.mark.parametrize("position", [0, 1, 2])
+@pytest.mark.parametrize("next_turn", ["legacy", "turn-scan-worker"])
 def test_worker_reset_can_explain_an_early_snapshot_that_excludes_the_parent(
-    scan_usage, tmp_path, snapshot_first
+    scan_usage, tmp_path, position, next_turn
 ):
+    usage = _worker_cache_reset(scan_usage, tmp_path, position, next_turn)
+    assert usage.tokens == _counts(60, 15, 6, cache_write_input_tokens=30)
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("reads", [20, 21])
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_worker_snapshot_checks_missing_reads_against_the_thread_total(
+    scan_usage, tmp_path, reads, position
+):
+    usage = _worker_cache_reset(scan_usage, tmp_path, position, thread_reads=reads)
+    assert usage.warnings == ({"token_breakdown_unavailable"} if reads == 21 else set())
+    # Thread totals constrain the snapshot, but only the first receipt reports reads.
+    assert usage.tokens["totalTokens"] == 55
+    assert usage.tokens["cachedInputTokens"] == 15
+    assert usage.tokens["cacheWriteInputTokensReported"] is False
+
+
+def _worker_cache_reset(scan_usage, tmp_path, position, next_turn=None, thread_reads=None):
     first = _response_event(START, "scan-worker", "first", 20, 2, cached_input_tokens=15)
     second = _response_event(START, "scan-worker", "second", 30, 3)
-    total = _tokens(50, 5, cached_input_tokens=15, writes=30)
-    second["payload"].update(
-        usage=_tokens(30, 3, writes=30),
-        thread_token_usage=total,
-        turn_token_usage=total,
-    )
-    # Parent and first receipt add up to 50 inputs too, but their 30 reads
-    # cannot fit alongside 30 writes. Both worker receipts together fit.
+    if thread_reads is None:
+        total = _tokens(50, 5, cached_input_tokens=15, writes=30)
+        second["payload"].update(
+            usage=_tokens(30, 3, writes=30),
+            thread_token_usage=total,
+            turn_token_usage=total,
+        )
+    else:
+        second["payload"].update(
+            usage=_tokens(30, 3, cached_input_tokens=None, writes=None),
+            thread_token_usage=_tokens(50, 5, cached_input_tokens=thread_reads, writes=None),
+            turn_token_usage=_tokens(50, 5, cached_input_tokens=None, writes=None),
+        )
+    # The parent and first receipt also add up to 50 inputs, but their
+    # 30 reads cannot fit alongside the snapshot's 30 writes.
     snapshot = _token_event(START, 50, 5, cached_input_tokens=None, writes=30)
-    receipts = [first, second]
-    receipts.insert(0 if snapshot_first else 2, snapshot)
+    events = [first, second]
+    events.insert(position, snapshot)
+    events.append(_task(START, "task_complete", "turn-scan-worker"))
+    if next_turn is not None:
+        events.extend(
+            [
+                _task(START, "task_started", next_turn),
+                _token_event(START, 60, 6, cached_input_tokens=15, writes=30),
+                _task(START, "task_complete", next_turn),
+            ]
+        )
     worker = _rollout(
         tmp_path,
         "scan-worker",
-        [
-            *receipts,
-            _task(START, "task_complete", "turn-scan-worker"),
-            _task(START, "task_started", "legacy"),
-            _token_event(START, 60, 6, cached_input_tokens=15, writes=30),
-        ],
+        events,
         parent_thread_id="scan-parent",
         copied_events=[_token_event(START, 30, 3, cached_input_tokens=15)],
     )
-    usage = _measure_rollout(
+    return _measure_rollout(
         scan_usage, worker, START, START, thread_id="scan-worker", parent_id="scan-parent"
     )
-    assert usage.tokens == _counts(60, 15, 6, cache_write_input_tokens=30)
-    assert not usage.warnings

@@ -1045,10 +1045,14 @@ def _read_rollout_usage(
         native_baseline = previous.copy()
 
     def finish_segment() -> None:
+        nonlocal continued_baseline
         check_pending_conflicts()
         # No later receipt in this segment claimed the snapshot.
         if continued_baseline is not None and _same_token_totals(previous, continued_baseline):
             reconcile_resumed_snapshot(continued_baseline)
+        if requires_reset:
+            # A restart of the same turn must not reuse the rejected counter.
+            continued_baseline = None
 
     def past_scan_end(timestamp: datetime, turn_id: object) -> bool:
         # The requested completion turn may finish after the scan was marked complete.
@@ -1406,12 +1410,19 @@ def _read_rollout_usage(
                         thread_usage is not None
                         and (restore or pending_conflicts)
                         and _same_token_totals(native_baseline, thread_usage)
-                        and thread_usage.get("cacheWriteInputTokensReported") is not False
                     ):
-                        native_baseline["cacheWriteInputTokens"] = thread_usage[
-                            "cacheWriteInputTokens"
-                        ]
-                        native_baseline.pop("cacheWriteInputTokensReported", None)
+                        # Fill gaps in the comparison only. Receipts still
+                        # determine how much of the scan is billed.
+                        if (
+                            "cached_input_tokens" not in payload["usage"]
+                            and "cached_input_tokens" in payload["thread_token_usage"]
+                        ):
+                            native_baseline["cachedInputTokens"] = thread_usage["cachedInputTokens"]
+                        if thread_usage.get("cacheWriteInputTokensReported") is not False:
+                            native_baseline["cacheWriteInputTokens"] = thread_usage[
+                                "cacheWriteInputTokens"
+                            ]
+                            native_baseline.pop("cacheWriteInputTokensReported", None)
                     if pending_conflicts:
                         check_pending_conflicts(native_baseline)
                     if continued_baseline is not None and _same_token_totals(
@@ -1518,7 +1529,27 @@ def _read_rollout_usage(
                 snapshot, native_baseline
             )
             if matches_receipts:
-                snapshot, missing = _with_receipt_details(snapshot, missing, native_baseline)
+                baseline, filled = _with_receipt_details(snapshot, missing, native_baseline)
+                if baseline is None and has_inherited_prefix and not reset:
+                    # As with a leading snapshot, the worker alone may still
+                    # reach this total on a later receipt.
+                    continued_baseline = native_baseline
+                    native_baseline = period_receipts.copy()
+                    pending_conflicts.append((snapshot, missing))
+                    previous, previous_missing = snapshot, missing
+                    continue
+                snapshot, missing = baseline, filled
+            elif (
+                has_inherited_prefix
+                and "cachedInputTokens" in missing
+                and last_thread_usage is not None
+                and _same_token_totals(snapshot, last_thread_usage)
+                and _same_token_totals(snapshot, period_receipts)
+                and last_thread_usage["cachedInputTokens"] > period_receipts["cachedInputTokens"]
+            ):
+                # When the snapshot arrives last, the worker total can
+                # already account for reads omitted by individual receipts.
+                snapshot, missing = _with_receipt_details(snapshot, missing, last_thread_usage)
                 baseline = snapshot
             else:
                 baseline = _retain_cache_baseline(
