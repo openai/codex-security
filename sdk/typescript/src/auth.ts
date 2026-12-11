@@ -57,12 +57,15 @@ export function configuredEnvironmentEntry(
   environment: ProcessEnvironment,
   requested: string,
 ): { source: string; value: string } | undefined {
-  const exact = environment[requested];
+  // Windows process.env lookups can succeed even when the spelling differs.
+  const names = Object.keys(environment);
+  const exact = names.includes(requested) ? environment[requested] : undefined;
   if (exact?.trim()) return { source: requested, value: exact };
   const upper = requested.toUpperCase();
-  for (const [source, value] of Object.entries(environment)) {
-    if (source.toUpperCase() === upper && value?.trim())
-      return { source, value };
+  for (const source of names) {
+    if (source.toUpperCase() !== upper) continue;
+    const value = environment[source];
+    if (value?.trim()) return { source, value };
   }
   return undefined;
 }

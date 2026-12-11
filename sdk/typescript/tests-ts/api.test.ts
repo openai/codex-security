@@ -663,6 +663,18 @@ describe("CodexSecurity orchestration", () => {
     }
   });
 
+  test("API key diagnostics use the configured name on case-insensitive systems", () => {
+    const environment = new Proxy(
+      { openai_api_key: "synthetic" },
+      {
+        get: (values, name) => Reflect.get(values, String(name).toLowerCase()),
+      },
+    );
+    expect(scanAuthentication(environment)).toMatchObject({
+      source: "openai_api_key",
+    });
+  });
+
   test("preflights key priority, case folding and explicit stored authentication", async () => {
     const { repository } = await repositoryDirectories();
     const environment = {
