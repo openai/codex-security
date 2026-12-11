@@ -10,18 +10,8 @@ import type { Finding } from "./models.js";
 import { matchScanFindingsInternal } from "./scan-comparison.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 
-type DraftFinding = Partial<Finding> &
+export type DraftFinding = Partial<Finding> &
   Pick<Finding, "ruleId" | "title" | "locations">;
-
-export async function validateLeadFindings(findings: unknown[]) {
-  const helper = await contractHelper();
-  const rows: DraftFinding[] = helper.parseCurrentFindings(findings);
-  if (rows.some((row) => row.writeup))
-    throw new Error(
-      "Alert findings must include their evidence inline. Omit writeup.",
-    );
-  return rows;
-}
 
 function keys({ ruleId, identity, title, locations }: DraftFinding) {
   const ranges = locations.map(({ path, startLine, endLine }) => [
@@ -146,8 +136,7 @@ export async function prepareLeadAppend({
   }).findings;
 
   return {
-    async append(submitted: unknown[], compare?: CompareLeads) {
-      let leads = await validateLeadFindings(submitted);
+    async append(leads: DraftFinding[], compare?: CompareLeads) {
       let original = draft;
       let records = findings.findings;
       if (scan.mode !== "repository" || scan.scope?.excludePaths?.length) {

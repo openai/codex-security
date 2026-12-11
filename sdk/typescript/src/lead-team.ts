@@ -43,7 +43,7 @@ export async function startLeadTeam(
 
   const cancel = new AbortController();
   const reviewSignal = AbortSignal.any([signal, cancel.signal]);
-  let pending: Promise<unknown[]> | undefined;
+  let pending: ReturnType<typeof reviewLeads> | undefined;
   const launch = (standardWorkers: number) => {
     pending ??= reviewLeads({
       reports,

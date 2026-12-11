@@ -1,16 +1,6 @@
 import { expect, test } from "bun:test";
-import { zipSync } from "fflate";
 import { matchDependencies, type PackagePin } from "../src/dependency-leads.js";
-
-function archive(...records: unknown[]) {
-  const files = Object.fromEntries(
-    records.map((record, i) => [
-      i + ".json",
-      Buffer.from(JSON.stringify(record)),
-    ]),
-  );
-  return new Response(Buffer.from(zipSync(files)));
-}
+import { osvArchive } from "./support/lead-tools.js";
 
 test("keeps eligible OSV ranges and symbols for the affected version only", async () => {
   const pin: PackagePin = {
@@ -40,7 +30,7 @@ test("keeps eligible OSV ranges and symbols for the affected version only", asyn
     [pin, { ...pin, version: "v2.0.0" }],
     new AbortController().signal,
     async () =>
-      archive(
+      osvArchive(
         advisory,
         { ...advisory, id: "withdrawn", withdrawn: "2024-01-01" },
         { ...advisory, id: "low", database_specific: { severity: "MODERATE" } },
@@ -85,7 +75,7 @@ test("deduplicates pins and groups aliases only for the same resolved versions",
     new AbortController().signal,
     async (url) => {
       requests.push(url);
-      return archive(
+      return osvArchive(
         advisory("PYSEC-1", ["1.0", "2.0"]),
         advisory("GHSA-1", ["1.0"]),
         advisory("PYSEC-2", ["2.0"]),

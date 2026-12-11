@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { prepareScanLeads, stageScanLeads } from "../src/scan-leads.js";
+import { prepareScanLeads } from "../src/scan-leads.js";
 import { reviewLeads } from "../src/lead-review.js";
 import { writeJson } from "./support/json.js";
 import { exampleLeadFinding, toolServer } from "./support/lead-tools.js";
@@ -10,9 +10,7 @@ import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 test("lead reviewer can correct invalid submissions and cite original filtered and unnamed alerts", async () => {
   await using tmp = await scopedTemporaryDirectory("codex-security-leads-");
   const repository = join(tmp.path, "repo");
-  const scanDir = join(tmp.path, "scan");
   await mkdir(repository);
-  await mkdir(scanDir);
   const file = join(tmp.path, "input.sarif");
   const ruleId = "CVE-2099-1234";
   const tool = { driver: { name: "example", rules: [{ id: ruleId }] } };
@@ -31,25 +29,14 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
     { leadSources: [file], leadWorkers: "50%" },
     repository,
   ))!;
-  const signal = new AbortController().signal;
-  const reports = (await stageScanLeads(leads, scanDir, {
-    repository,
-    scanDir,
-    signal,
-    paths: [],
-    excludePaths: [],
-    onSources() {},
-    async run() {
-      throw new Error("Supplied reports need no inventory.");
-    },
-  }))!;
+  const [report] = leads.supplied.values();
   const finding = await exampleLeadFinding();
   const first = { report: "report.sarif", run: 1, result: 0, ruleId, finding };
   const rows = await reviewLeads({
-    reports,
+    reports: new Map([[first.report, report!]]),
     percentage: leads.recipe.leadWorkers,
     standardWorkers: 3,
-    signal,
+    signal: new AbortController().signal,
     context: "",
     async run(prompt, overrides) {
       // 50% of three rounds up to two, including the reviewer.

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { contractHelper } from "./bundled-plugin.js";
 import { shellEnvironmentReference } from "./codex-prompt.js";
 import {
   leadToolOverrides,
@@ -9,7 +10,7 @@ import {
   startInvestigationTools,
   toolRegistry,
 } from "./exploitability/investigation-session.js";
-import { validateLeadFindings } from "./lead-findings.js";
+import type { DraftFinding } from "./lead-findings.js";
 import { asRecord } from "./record.js";
 import type { LeadReport } from "./scan-leads.js";
 import { requiredText } from "./scanner-import.js";
@@ -110,14 +111,14 @@ export async function reviewLeads({
   context,
   run,
   signal,
-}: Review): Promise<unknown[]> {
+}: Review): Promise<DraftFinding[]> {
   // The coordinator investigates too, even if the percentage rounds to zero.
   const team = Math.max(
     1,
     Math.round((standardWorkers * parseInt(percentage, 10)) / 100),
   );
   const prompt = instructions(reports, team - 1, context);
-  let findings: unknown[] | undefined;
+  let findings: DraftFinding[] | undefined;
   const bridge = await startInvestigationTools(async () =>
     toolRegistry(
       [
@@ -130,10 +131,10 @@ export async function reviewLeads({
             const rows = submission
               .parse(args)
               .findings.map((row) => bindLead(reports, row));
-            const validated = await validateLeadFindings(rows);
+            const helper = await contractHelper();
             if (findings) throw new Error("Lead findings already accepted.");
-            findings = validated;
-            return { accepted: findings.length };
+            findings = helper.parseCurrentFindings(rows);
+            return { accepted: rows.length };
           },
         },
       ],

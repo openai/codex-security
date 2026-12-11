@@ -1,9 +1,20 @@
 import { expect } from "bun:test";
+import { zipSync } from "fflate";
 import { join } from "node:path";
 import { parse } from "smol-toml";
 import type { JsonObject } from "../../src/config.js";
 import { PLUGIN_ROOT } from "../plugin-root.js";
 import { readJson } from "./json.js";
+
+export function osvArchive(...records: unknown[]) {
+  const files = Object.fromEntries(
+    records.map((record, i) => [
+      i + ".json",
+      Buffer.from(JSON.stringify(record)),
+    ]),
+  );
+  return new Response(Buffer.from(zipSync(files)));
+}
 
 export async function exampleLeadFinding() {
   const example = await readJson<{ findings: JsonObject[] }>(

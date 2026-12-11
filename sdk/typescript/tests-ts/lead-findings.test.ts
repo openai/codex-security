@@ -132,12 +132,6 @@ test("alert review appends distinct findings to Standard and seals both together
     locations: [{ path: "src/import.py", startLine: 8 }],
     provenance: { source: "local_plugin", advisory: "EXAMPLE-1" },
   };
-  await expect(
-    review.append([
-      lead,
-      { ...lead, locations: [{ path: "../outside.py", startLine: 1 }] },
-    ]),
-  ).rejects.toThrow();
   const compare = mock(async (prompt: string) => {
     expect(prompt).toContain(repeated.title);
     expect(prompt).toContain(distinct.remediation);

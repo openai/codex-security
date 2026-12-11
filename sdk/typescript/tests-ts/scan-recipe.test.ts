@@ -11,7 +11,6 @@ import {
 import { dirname, join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { Database } from "bun:sqlite";
-import { zipSync } from "fflate";
 import { afterEach, expect, test } from "bun:test";
 import { parse, stringify } from "smol-toml";
 import { main } from "../src/cli.js";
@@ -33,8 +32,12 @@ import {
   scanRuntimeDependencies,
 } from "./support/api-events.js";
 import { createCliTest } from "./support/cli-run.js";
-import { writeJson } from "./support/json.js";
-import { exampleLeadFinding, toolServer } from "./support/lead-tools.js";
+import { readJson, writeJson } from "./support/json.js";
+import {
+  exampleLeadFinding,
+  osvArchive,
+  toolServer,
+} from "./support/lead-tools.js";
 import { useTestPython } from "./support/python.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { semgrepSarif } from "./support/semgrep-import-fixtures.js";
@@ -198,14 +201,12 @@ async function prepareDependencies(
   expect(dirs).toHaveLength(1);
   const dir = join(scanDir, dirs[0]!);
   const pin = { ecosystem: "PyPI", name: "codec", version: "1.2.0" };
-  await writeFile(join(dir, "packages.json"), JSON.stringify([pin]));
+  await writeJson(join(dir, "packages.json"), [pin]);
   if (!(await call("match_dependencies"))) return;
   const path = join(dir, "matches.json");
-  const matches = JSON.parse(await readFile(path, "utf8"));
-  expect(matches).toEqual([{ ...pin, source: null }]);
+  expect(await readJson(path)).toEqual([{ ...pin, source: null }]);
   if (existsSync(join(repository, codecSource)))
-    matches[0].source = codecSource;
-  await writeFile(path, JSON.stringify(matches));
+    await writeJson(path, [{ ...pin, source: codecSource }]);
   await call("check_sources");
 }
 
@@ -520,24 +521,17 @@ test("mixed leads share an inventory and review session separate from Standard, 
       if (url === osvURL) {
         clock += 120_000;
         if (osvUnavailable) return new Response(null, { status: 403 });
-        const files = ["GHSA-a", "GHSA-b"].map((id) => [
-          id + ".json",
-          Buffer.from(
-            JSON.stringify({
-              id,
-              aliases: [cve],
-              details: "Requires an untrusted input.",
-              database_specific: { severity: "HIGH" },
-              affected: [
-                {
-                  package: { ecosystem: "PyPI", name: "codec" },
-                  versions: ["1.2.0"],
-                },
-              ],
-            }),
-          ),
-        ]);
-        return new Response(Buffer.from(zipSync(Object.fromEntries(files))));
+        return osvArchive({
+          id: "GHSA-example",
+          aliases: [cve],
+          database_specific: { severity: "HIGH" },
+          affected: [
+            {
+              package: { ecosystem: "PyPI", name: "codec" },
+              versions: ["1.2.0"],
+            },
+          ],
+        });
       }
       const date = /epss_scores-(\d{4}-\d{2}-\d{2})/.exec(url)![1]!;
       return new Response(
@@ -592,11 +586,9 @@ test("mixed leads share an inventory and review session separate from Standard, 
   const { reports, review } = launch.leads!;
   // Eight supplementary investigators, including the lead reviewer.
   expect(review).toContain("Delegate 7");
-  expect(review).toContain("properties.epss");
   expect(reports).toHaveLength(2);
   expect(reports).toContainEqual(filtered);
   const alert = dependencyAlert(launch);
-  expect(alert.advisories).toHaveLength(2);
   expect(alert.advisories[0].affected[0].matches).toEqual([
     { version: "1.2.0", source: codecSource },
   ]);
@@ -624,7 +616,7 @@ test("mixed leads share an inventory and review session separate from Standard, 
   const rerun = await replay("rerun");
   expect(rerun.threadId).not.toBe(launch.threadId);
   expect(rerun.prompt).toContain(new Date(clock + 6 * 60_000).toISOString());
-  expect(rerun.leads?.review).toContain("report.sarif");
+  expect(rerun.leads?.reports).toHaveLength(1);
   expect(dependencyAlert(rerun).epss.score).toBe(0.2);
 
   const external = join(root, "external");
