@@ -2000,6 +2000,8 @@ def test_price_correction_respects_only_reported_cache_writes(scan, writes) -> N
     corrected = {**original, "cacheWriteInputTokens": 10, "estimatedUsd": 0.012}
     updated = scan.fail("--cost-json", json.dumps(corrected))["scan"]
     assert updated["cost"] == (corrected if writes is None else original)
+    for _ in range(2):
+        assert scan.fail()["scan"]["cost"] == updated["cost"]
 
 
 @pytest.mark.parametrize("priced_writes", [10, 12])
@@ -3264,12 +3266,13 @@ def test_restored_token_threads_allow_another_save(scan_usage, workbench_api):
     assert "byRole" not in result["alternateUsage"]
 
 
+@pytest.mark.parametrize(("single_update", "worker_update"), [(2, 1), (1, 2)])
 def test_stale_worker_reading_cannot_prevent_reusing_single_thread_writes(
-    scan_usage, workbench_api
+    scan_usage, workbench_api, single_update, worker_update
 ):
     merge = scan_usage.merge_scan_usage_fields
-    original = _partial_usage_receipt(2, 10, 8, updated=2)
-    stale = _partial_usage_receipt(3, 10, 9, updated=1)
+    original = _partial_usage_receipt(2, 10, 8, updated=single_update)
+    stale = _partial_usage_receipt(3, 10, 9, updated=worker_update)
     stale["usage"]["threadCount"] = 2
     latest = _partial_usage_receipt(4, 10, 2, updated=3)
     saved = workbench_api["encode_scan_cost"](merge(original, stale))

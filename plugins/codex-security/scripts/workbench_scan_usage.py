@@ -136,6 +136,7 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     latest_coverage: dict[str, Any] | None = None
     rate_limits: dict[str, dict[str, Any]] = {}
     estimates = []
+    saved_prices = []
     saved = []
     readings = []
     for observation in observations:
@@ -147,7 +148,7 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(usage, dict):
             continue
         saved.extend(observation.get("partialWrites", []))
-        estimates.extend(
+        saved_prices.extend(
             (row["cost"], row.get("costObservedAt")) for row in observation.get("partialPrices", [])
         )
         for snapshot in usage.get("accountRateLimits", []):
@@ -182,7 +183,12 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
         if remaining:
             merged["partialWrites"] = remaining
         # Older records kept a single price alongside the write subtotal.
-        estimates.extend((row["cost"], row.get("costObservedAt")) for row in saved if "cost" in row)
+        saved_prices.extend(
+            (row["cost"], row.get("costObservedAt")) for row in saved if "cost" in row
+        )
+        # The last untimed estimate wins a tie. A saved alternative must
+        # never displace the displayed price or a fresh correction on retry.
+        estimates = saved_prices + estimates
     if alternate is not None:
         merged["alternateUsage"] = alternate
     if usage is not None and latest_coverage is not None and latest_coverage is not usage:
@@ -433,7 +439,7 @@ def _best_usage(
     # Reconcile workers per thread in _worker_usage_receipts. Equal scan
     # totals cannot tell us whether the same workers performed the writes.
     writes = {}
-    if not quality[1] and all(item.get("threadCount", 1) == 1 for item in current):
+    if not quality[1]:
         for row in [*tied, *saved]:
             if (
                 row.get("threadCount", 1) != 1
@@ -448,8 +454,12 @@ def _best_usage(
             ):
                 writes[key] = {field: row[field] for field in TOKEN_FIELDS.values()}
 
+    # A later correction may displace a multi-thread reading. Save the
+    # single-thread subtotals even while they cannot explain the current total.
+    can_reuse = all(item.get("threadCount", 1) == 1 for item in current)
+
     def strongest_writes(reading):
-        if not writes:
+        if not can_reuse or not writes:
             return reading
         best = writes.get(_breakdown(reading))
         if best is None or best["cacheWriteInputTokens"] == reading["cacheWriteInputTokens"]:
@@ -470,7 +480,7 @@ def _best_usage(
     best = strongest_writes(latest_reading)
     if alternate is not None:
         alternate = strongest_writes(alternate)
-    if writes:
+    if can_reuse and writes:
         writes.pop(_breakdown(best), None)
     return best, alternate, [writes[key] for key in sorted(writes)]
 
