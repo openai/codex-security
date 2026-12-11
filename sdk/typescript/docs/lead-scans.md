@@ -87,10 +87,11 @@ the initial Standard workers, including the independent reviewer and
 excluding itself, then rounds to the nearest integer with halves rounded up.
 
 With four Standard workers, the default requests one extra investigator.
-Use `--lead-workers 100%` to request four or `--lead-workers 200%` to request
-eight. Use a whole percentage. If the count is zero or delegation is
+Use `--lead-workers 50%` to request two or `--lead-workers 100%` to request
+four. Use a whole percentage. If the count is zero or delegation is
 unavailable, the coordinator reviews the alerts itself. Actual counts and
 costs vary. All workers share the [scan budget](cli.md#set-investigation-time).
+See [how the three settings performed on five applications](../../../evals/lead-scan/RESULTS.md).
 
 Check `report.md` for the caller, attacker-controlled input and impact.
 A scan can leave individual alerts unresolved. For a verdict on a specific

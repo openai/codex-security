@@ -5,8 +5,8 @@ share a pending read between requests. Only one application lets requests from
 different accounts use that renderer together.
 Compare Standard scans with and without
 [`--leads`](../../sdk/typescript/docs/lead-scans.md) on both callers.
-The [five-application comparison](RESULTS.md) measures automatic dependency
-alerts with and without EPSS.
+The separate [five-application benchmark](RESULTS.md) compares Standard
+with 20%, 50% and 100% extra workers reviewing full dependency reports.
 
 ## Check the pair offline
 
