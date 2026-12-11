@@ -14,7 +14,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { splitCommand } from "./command-words.js";
-import { parseCodexSettings } from "./config.js";
+import { isConfigTable, parseCodexSettings } from "./config.js";
 import { isRecord } from "./record.js";
 import { nullIfMissingFile } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
@@ -135,10 +135,10 @@ async function registerCodexServer(
   const text = await readFile(path, "utf8").catch(nullIfMissingFile);
   const settings = parseCodexSettings(text ?? "");
   const servers = settings["mcp_servers"] ?? {};
-  if (!isRecord(servers))
+  if (!isConfigTable(servers))
     throw new Error(`Invalid Codex MCP settings in ${path}.`);
   const previous = servers[name] ?? {};
-  if (!isRecord(previous) || !isRecord(launcher))
+  if (!isConfigTable(previous) || !isRecord(launcher))
     throw new Error(`Invalid Codex MCP server in ${path}.`);
   // Codex infers the transport and allows an empty argument list to be omitted.
   const transport = (server: Record<string, unknown>) => ({

@@ -409,6 +409,22 @@ args = ["--yes", "@openai/codex-security", "--mcp"]
     expect(await readFile(external, "utf8")).toBe("{}");
   });
 
+  test.each(["mcp_servers", "mcp_servers.codex-security"])(
+    "Codex registration does not overwrite a non-table %s",
+    async (key) => {
+      await using temp = await scopedTemporaryDirectory("mcp-invalid-");
+      const { env, run } = await isolatedCli(temp.path);
+      await mkdir(env.CODEX_HOME);
+      const config = join(env.CODEX_HOME, "config.toml");
+      const original = `${key} = 2026-01-01\n`;
+      await writeFile(config, original);
+      const result = await run("mcp", "add", "--agent=codex");
+      expect(result.status, result.stderr).toBe(2);
+      expect(result.stderr).toContain("Invalid Codex MCP");
+      expect(await readFile(config, "utf8")).toBe(original);
+    },
+  );
+
   test("initial Codex registration preserves mixed TOML arrays in other servers", async () => {
     await using temp = await scopedTemporaryDirectory("mcp-register-");
     const { env, run } = await isolatedCli(temp.path);
