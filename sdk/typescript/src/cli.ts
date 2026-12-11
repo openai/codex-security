@@ -421,7 +421,7 @@ import {
 } from "./scan-logs.js";
 import { sendFeedback } from "./feedback.js";
 import {
-  escapeHistoryOutput,
+  escapeReportOutput,
   renderScanHistory,
   savedScanTimestamps,
   type HistoryCommand,
@@ -2830,7 +2830,11 @@ export async function main(
   const frameworkCapture = captureOutput();
   let rawExportOutput = false;
   let escapeFrameworkOutput = false;
-  let historyOutput: { format: string; data: unknown } | undefined;
+  let reportOutput: { format: string; data: unknown } | undefined;
+  const structuredReport = <T>(format: string, data: T): T => {
+    reportOutput = { format, data };
+    return data;
+  };
   let batchedVerification = false;
   let deferredVerificationDiagnostic: string | undefined;
   let streamedLogs: Awaited<ReturnType<typeof readSavedScanLogs>> | undefined;
@@ -3102,10 +3106,8 @@ export async function main(
       missingRepositoryHistory?: boolean;
     } = {},
   ): T => {
-    if (result === undefined || !useInteractiveHistory(format)) {
-      historyOutput = { format, data: result };
-      return result;
-    }
+    if (result === undefined || !useInteractiveHistory(format))
+      return structuredReport(format, result);
     renderedOutput = renderScanHistory(result, command, {
       columns: output.columns,
       color:
@@ -3274,13 +3276,13 @@ export async function main(
             signal: controller.signal,
           },
         );
-        if (useInteractiveHistory(format))
-          renderedOutput = renderImportedFindings(
-            result.repository,
-            result.findings,
-            output.columns || 96,
-          );
-        else historyOutput = { format, data: result };
+        if (!useInteractiveHistory(format))
+          return structuredReport(format, result);
+        renderedOutput = renderImportedFindings(
+          result.repository,
+          result.findings,
+          output.columns || 96,
+        );
         return result;
       } catch (error) {
         if (controller.signal.aborted) {
@@ -6032,8 +6034,7 @@ export async function main(
         if (!options.dryRun && useDefaultOutput(format)) {
           return;
         }
-        historyOutput = { format, data: outcome.data };
-        return outcome.data;
+        return structuredReport(format, outcome.data);
       },
     });
   }
@@ -7474,12 +7475,12 @@ export async function main(
                 results,
               );
               if (!useDefaultOutput(format)) {
-                return {
+                return structuredReport(format, {
                   schemaVersion: 1,
                   scanId: selected.scanId,
                   status,
                   items,
-                };
+                });
               }
               await writeCliOutput(
                 output,
@@ -7540,14 +7541,14 @@ export async function main(
           );
           if (report) {
             const text = report.text();
-            if (exitCode === 0) return { report: text };
             // Preserve partial output on interruption without bypassing an
             // explicit token limit, count or output filter.
             if (
-              text &&
-              (frameworkFlags.tokenView || frameworkFlags.filters.length)
+              exitCode === 0 ||
+              (text &&
+                (frameworkFlags.tokenView || frameworkFlags.filters.length))
             )
-              return { report: text };
+              return structuredReport(format, { report: text });
             if (text) await writeCliOutput(output, text);
           }
         } catch (error) {
@@ -9235,10 +9236,10 @@ export async function main(
         fullOutput,
         frameworkFlags.tokenView,
       );
-    if (historyOutput)
-      response = escapeHistoryOutput(
+    if (reportOutput)
+      response = escapeReportOutput(
         response,
-        historyOutput,
+        reportOutput,
         frameworkFlags.filters.at(-1),
       );
     await writeCliOutput(output, logOutput ?? response);

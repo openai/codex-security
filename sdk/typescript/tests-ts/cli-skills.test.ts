@@ -1364,6 +1364,24 @@ process.stdout.write(JSON.stringify({
     },
   );
 
+  test("preserves filtered validation text with terminal controls", async () => {
+    const cli = createCliTest(main);
+    const report = "one\u001btwo\u009fthree\n";
+    expect(
+      await cli.runCli(
+        ["validate", "issue", "--filter-output", "report"],
+        dependencies({
+          onCodex: (_args, output) => {
+            output!.stdout.write(report);
+            return 0;
+          },
+        }),
+      ),
+    ).toBe(0);
+    expect(cli.stdout.text()).not.toMatch(/[\u001b\u009f]/u);
+    expect(JSON.parse(cli.stdout.text())).toBe(report);
+  });
+
   test("escapes native validation launch failures at the CLI boundary", async () => {
     await using temp = await scopedTemporaryDirectory(
       "validation-launch-failure-",

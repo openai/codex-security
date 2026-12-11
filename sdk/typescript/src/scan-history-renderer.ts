@@ -52,7 +52,7 @@ const KNOWN_SINCE_DATE = new Intl.DateTimeFormat("en-US", {
 
 // JSON and YAML quote strings containing controls. TOON can also emit
 // bare tokens, and the CLI formatter returns filtered scalars verbatim.
-export function escapeHistoryOutput(
+export function escapeReportOutput(
   output: string,
   { format, data }: { format: string; data: unknown },
   selector?: string,
