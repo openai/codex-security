@@ -1020,22 +1020,32 @@ def _read_rollout_usage(
     def parent_match(snapshot: dict[str, int]) -> dict[str, int] | None:
         # Subtract the parent to look up the earlier worker subtotal.
         # Equal token totals can have different input and output counts.
-        return worker_totals.get(
-            (
-                snapshot["inputTokens"]
-                - native_baseline["inputTokens"]
-                + period_receipts["inputTokens"],
-                snapshot["outputTokens"]
-                - native_baseline["outputTokens"]
-                + period_receipts["outputTokens"],
-            )
+        inputs = (
+            snapshot["inputTokens"]
+            - native_baseline["inputTokens"]
+            + period_receipts["inputTokens"]
         )
+        outputs = (
+            snapshot["outputTokens"]
+            - native_baseline["outputTokens"]
+            + period_receipts["outputTokens"]
+        )
+        if inputs == outputs == 0:
+            return _empty_token_usage()
+        return worker_totals.get((inputs, outputs))
 
     def worker_counter(receipts: dict[str, int]) -> dict[str, int]:
         counter = receipts.copy()
         for key, correction in worker_adjustments.items():
             counter[key] += correction
         return counter
+
+    def confirm_worker_counts() -> None:
+        # The counter now represents the worker alone. Include confirmed
+        # subtotals in the next thread comparison, even if another gap has
+        # opened since the snapshot or the latest report omitted the field.
+        for key in missing_since:
+            period_receipts[key] = max(period_receipts[key], native_baseline[key])
 
     def remember_report(report: dict[str, int], missing: set[str]) -> None:
         for key in missing_since:
@@ -1508,10 +1518,16 @@ def _read_rollout_usage(
                     if (
                         extends_period
                         and unmatched_snapshot is not None
-                        and worker_totals
-                        and native_baseline["totalTokens"] - period_receipts["totalTokens"]
-                        < previous["totalTokens"]
-                        <= native_baseline["totalTokens"]
+                        and has_inherited_prefix
+                        and (
+                            (snapshot_ahead and not period_receipts["totalTokens"])
+                            or (
+                                worker_totals
+                                and native_baseline["totalTokens"] - period_receipts["totalTokens"]
+                                < previous["totalTokens"]
+                                <= native_baseline["totalTokens"]
+                            )
+                        )
                         and _same_token_totals(unmatched_snapshot, previous)
                         and _same_token_totals(previous, thread_usage)
                         and parent_match(previous) is None
@@ -1520,6 +1536,7 @@ def _read_rollout_usage(
                         # excluding any cache counts inherited from the parent.
                         previous = unmatched_snapshot
                         native_baseline = worker_counter(period_receipts)
+                        confirm_worker_counts()
                         snapshot_ahead = True
                         requires_reset = True
                         drop_inherited_prefix()
@@ -1602,7 +1619,10 @@ def _read_rollout_usage(
                         reconcile_resumed_snapshot(continued_baseline, defer_conflict=True)
                     elif (
                         first_after_resume
-                        or (snapshot_ahead and period_receipts["totalTokens"] > 0)
+                        or (
+                            snapshot_ahead
+                            and (requires_reset or period_receipts["totalTokens"] > 0)
+                        )
                     ) and _same_token_totals(previous, native_baseline):
                         reconcile_resumed_snapshot(native_baseline)
                 last_thread_usage = thread_usage
@@ -1760,8 +1780,10 @@ def _read_rollout_usage(
                         native_baseline = period_receipts.copy()
                         for key in cache_fields:
                             native_baseline[key] += baseline[key] - worker[key]
+                        confirm_worker_counts()
                         matches_receipts = _same_token_totals(snapshot, period_receipts)
                         matched_earlier = not matches_receipts
+                        requires_reset = True
                         drop_inherited_prefix()
                         continued_baseline = None
                 snapshot, missing = baseline, filled

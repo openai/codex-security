@@ -1867,3 +1867,78 @@ def test_repeated_worker_snapshots_must_fit_the_same_input_total(scan_usage, tmp
     else:
         assert usage.tokens["cacheWriteInputTokens"] == 10
         assert not usage.warnings
+
+
+@pytest.mark.parametrize("position", [0, 1])
+def test_first_worker_snapshot_can_precede_its_receipt(scan_usage, tmp_path, position):
+    events = list(_worker_cache_receipts([(60, 0, 0, 0), (40, 0, 0, 0)]))
+    events.insert(position, _token_event(START, 60, 6))
+    events.append(_token_event(START, 100, 10))
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 40, 4),
+        events,
+        turn="legacy",
+        following=_token_event(START, 110, 11),
+    )
+    assert usage.tokens["totalTokens"] == 121
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_copied_parent_can_repeat_without_any_worker_tokens(scan_usage, tmp_path, position):
+    parent = _token_event(START, 20, 2, cached_input_tokens=20, writes=None)
+    events = list(_worker_cache_receipts([(20, 0, 20, 20), (10, 0, 0, 20)]))
+    events.insert(position, parent)
+    events.append(_token_event(START, 50, 5, cached_input_tokens=20, writes=20))
+    usage = _read_worker_snapshots(scan_usage, tmp_path, parent, events)
+    assert usage.tokens["totalTokens"] == 33
+    assert usage.tokens["cacheWriteInputTokens"] == 20
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("position", [2, 3])
+@pytest.mark.parametrize("extra", [0, 5])
+def test_late_writes_at_the_start_of_another_gap_count_once(scan_usage, tmp_path, position, extra):
+    events = list(
+        _worker_cache_receipts(
+            [(20, 0, None, None), (30, 30, 0, None), (10, 5, None, None), (10, 10, 0, 15 + extra)]
+        )
+    )
+    events.insert(position, _token_event(START, 50, 5, cached_input_tokens=30, writes=15))
+    events.append(_token_event(START, 70, 7, cached_input_tokens=45, writes=None))
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 40, 4),
+        events,
+        turn="legacy",
+        following=_token_event(START, 80, 8, cached_input_tokens=45, writes=15 + extra),
+    )
+    assert usage.tokens["totalTokens"] == 88
+    assert usage.tokens["cacheWriteInputTokens"] == 0
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("position", [4, 5])
+def test_rejecting_the_parent_keeps_the_earlier_write_correction(scan_usage, tmp_path, position):
+    events = list(
+        _worker_cache_receipts(
+            [(20, 0, None, None), (40, 0, 3, None), (10, 0, 0, None), (10, 0, 0, 15)]
+        )
+    )
+    events.insert(2, _token_event(START, 60, 6, writes=15))
+    events.insert(position, _token_event(START, 70, 7, writes=None))
+    events.append(_token_event(START, 80, 8, writes=None))
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 40, 4),
+        events,
+        turn="legacy",
+        following=_token_event(START, 90, 9, writes=15),
+    )
+    assert usage.tokens["totalTokens"] == 99
+    assert usage.tokens["cacheWriteInputTokens"] == 3
+    assert not usage.warnings
