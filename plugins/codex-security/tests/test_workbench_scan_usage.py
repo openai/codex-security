@@ -1942,7 +1942,18 @@ def test_receipt_replay_preserves_submicrosecond_corrections(scan_usage, cached)
     later = receipt("2026-01-01T10:00:00.123456999Z", cached, 0.009, 20)
     merge = scan_usage.merge_scan_usage_fields
     corrected = merge(earlier, later, earlier)
-    assert corrected == {**later, "costObservedAt": later["usage"]["observedAt"]}
+    # Save both arrival positions for future corrections. Only the newer
+    # estimate and its original timestamp should be visible on replay.
+    prices = [
+        {"cost": row["cost"], "costObservedAt": row["usage"]["observedAt"]}
+        for row in (later, earlier)
+    ]
+    assert corrected == {
+        **later,
+        "costObservedAt": later["usage"]["observedAt"],
+        "partialPrices": prices,
+    }
+    assert scan_usage.stored_scan_cost_fields(json.dumps(corrected)) == later
     # A later coverage observation does not change the time of the stored price.
     coverage = {"usage": {**later["usage"], "observedAt": "2026-01-01T10:00:01Z"}}
     stored = scan_usage.stored_scan_cost_fields(
@@ -1952,7 +1963,7 @@ def test_receipt_replay_preserves_submicrosecond_corrections(scan_usage, cached)
     repriced = merge(stored, later)
     assert repriced["cost"] == later["cost"]
     assert repriced["costObservedAt"] == later["usage"]["observedAt"]
-    assert merge(repriced, earlier) == repriced
+    assert merge(repriced, earlier) == {**repriced, "partialPrices": prices}
     # A new observation of the earlier event cannot undo a newer cache breakdown.
     earlier["usage"]["observedAt"] = "2026-01-01T10:00:01Z"
     assert merge(later, earlier)["usage"]["cachedInputTokens"] == cached
@@ -3498,6 +3509,29 @@ def test_native_worker_can_use_an_earlier_compatible_subtotal(deep):
     assert saved["byRole"] == fresh["byRole"]
 
 
+def test_sdk_subtotal_does_not_advance_a_native_worker_event(deep):
+    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
+    worker = deep.write_rollout(
+        "worker", [_token_event(deep.started_at, 150, writes=None)], parent="scan-parent"
+    )
+    for attempt, (reads, writes) in enumerate(((0, 12), (140, 0)), 1):
+        tokens = _tokens(150, cached_input_tokens=reads, writes=writes)
+        tokens["cache_write_input_tokens_reported"] = False
+        deep.receipt("worker", tokens, attempt=attempt, delay=attempt + 1)
+    saved = deep.fail()["scan"]["usage"]
+    assert saved["cacheWriteInputTokens"] == 12
+
+    # The correction predates both SDK observations but follows the rollout.
+    at = deep.started_at + timedelta(microseconds=1)
+    _append(worker, _token_event(at, 150, cached_input_tokens=140, writes=None))
+    fresh = deep.read_usage()
+    retried = deep.fail()["scan"]["usage"]
+    assert fresh["cachedInputTokens"] == retried["cachedInputTokens"] == 140
+    assert fresh["cacheWriteInputTokens"] == retried["cacheWriteInputTokens"] == 0
+    assert datetime.fromisoformat(saved["tokensUpdatedAt"]) == deep.started_at
+    assert datetime.fromisoformat(retried["tokensUpdatedAt"]) == at
+
+
 def test_complete_alternate_keeps_its_matching_price(scan_usage, workbench_api):
     merge = scan_usage.merge_scan_usage_fields
     runtime = _priced_reading(3, 10, 8)
@@ -3513,6 +3547,53 @@ def test_complete_alternate_keeps_its_matching_price(scan_usage, workbench_api):
     assert result["cost"] == runtime["cost"]
     assert not result["usage"].get("warnings")
     assert result == merge(runtime, rollout, delayed)
+
+
+def test_price_ahead_of_usage_survives_a_delayed_correction(scan_usage, workbench_api):
+    merge = scan_usage.merge_scan_usage_fields
+    runtime = _priced_reading(3, 10, 8)
+    rollout = _priced_reading(4, 10, 0)
+    rollout["usage"]["tokensUpdatedAt"] = (START + timedelta(seconds=1)).isoformat()
+    delayed = _partial_usage_receipt(2, 20, 0, updated=2)
+    for row in (runtime, rollout, delayed):
+        row["usage"]["cacheWriteInputTokensReported"] = True
+    ahead = {
+        "cost": scan_cost(
+            "fixture-model", input_tokens=110, output_tokens=0, cached=10, cache_write=0, usd=0.05
+        )
+    }
+    next_reading = _partial_usage_receipt(6, 10, 0, inputs=110)
+
+    def reload_receipt(fields):
+        stored = workbench_api["encode_scan_cost"](fields)
+        return scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+
+    saved = reload_receipt(merge(runtime, rollout))
+    corrected = reload_receipt(merge(saved, delayed, ahead))
+    assert corrected["cost"] == runtime["cost"]
+    result = merge(corrected, next_reading)
+    assert result["cost"] == ahead["cost"]
+    assert not result["usage"].get("warnings")
+    assert result == merge(runtime, rollout, delayed, ahead, next_reading)
+
+
+def test_same_total_prices_survive_complete_write_corrections(scan_usage, workbench_api):
+    merge = scan_usage.merge_scan_usage_fields
+    first = _priced_reading(1, 10, 8)
+    second = _priced_reading(2, 10, 2)
+    result = merge(first, second)
+    history = [first, second]
+    for observed, priced in enumerate((first, second), 3):
+        stored = workbench_api["encode_scan_cost"](result)
+        saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+        current = _partial_usage_receipt(observed, 10, priced["cost"]["cacheWriteInputTokens"])
+        current["usage"]["cacheWriteInputTokensReported"] = True
+        history.append(current)
+        result = merge(saved, current)
+        assert result["cost"] == priced["cost"]
+        assert not result["usage"].get("warnings")
+        assert result == merge(*history)
+    assert "partialPrices" not in merge(result, _partial_usage_receipt(5, 10, 0, inputs=110))
 
 
 def test_undated_token_reading_does_not_borrow_the_coverage_timestamp(scan_usage, workbench_api):
@@ -3531,6 +3612,8 @@ def test_undated_token_reading_does_not_borrow_the_coverage_timestamp(scan_usage
     assert merge(saved, delayed, smaller, low, high) == expected
     assert scan_usage.stored_scan_cost_fields(stored) == {"usage": saved["usage"]}
     with pytest.raises(SystemExit, match="invalid measured token usage"):
-        workbench_api["parse_scan_cost"](stored)
+        workbench_api["parse_scan_cost"](
+            json.dumps({"usage": saved["usage"], "tokenTimeMissing": True})
+        )
     with pytest.raises(SystemExit, match="invalid measured token usage"):
         workbench_api["encode_scan_cost"]({**saved, "tokenTimeMissing": 1})

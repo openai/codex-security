@@ -257,13 +257,8 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
         if "tokenRoles" in merged and "tokenWrites" not in merged:
             priced_usage = {**usage, "byRole": merged["tokenRoles"]}
     cost, cost_observed_at = _select_cost(estimates, priced_usage)
-    if (
-        cost is not None
-        and usage is not None
-        # A complete alternate can still win after a delayed correction.
-        and (usage.get("cacheWriteInputTokensReported") is False or "alternateUsage" in merged)
-    ):
-        extra = _partial_prices(estimates, usage["totalTokens"], cost)
+    if cost is not None and usage is not None and type(usage.get("totalTokens")) is int:
+        extra = _retained_prices(estimates, usage["totalTokens"], cost)
         if extra:
             merged["partialPrices"] = extra
     if cost is not None:
@@ -301,7 +296,7 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     return merged
 
 
-def _partial_prices(
+def _retained_prices(
     estimates: list[tuple[dict[str, Any], str | None]], total: int, selected: Mapping[str, Any]
 ) -> list[dict[str, Any]]:
     # The last arrival decides whether timestamps break a tie. If it is
@@ -310,7 +305,9 @@ def _partial_prices(
     last = {}
     newest = {}
     for index, (cost, observed) in enumerate(estimates):
-        if cost["inputTokens"] + cost["outputTokens"] != total:
+        # Corrections can change a complete breakdown. A price may also
+        # arrive before the corresponding usage. Only smaller totals expire.
+        if cost["inputTokens"] + cost["outputTokens"] < total:
             continue
         key = (
             cost["inputTokens"],
@@ -711,7 +708,11 @@ def collect_scan_usage(
                 # compaction requests are present when their rollouts are absent.
                 missing_thread_ids.add(receipt_thread_id)
                 warnings.add("worker_rollout_usage_incomplete")
-            if observed is not None:
+            # Filling in partial writes does not move the rollout event.
+            # A correction can arrive between that event and the SDK receipt.
+            if observed is not None and (
+                extends_native or best.get("cacheWriteInputTokensReported") is not False
+            ):
                 tokens_updated_at = max(tokens_updated_at or observed, observed)
     unresolved_receipts = missing_receipts - complete_native_thread_ids
     if unresolved_receipts:
