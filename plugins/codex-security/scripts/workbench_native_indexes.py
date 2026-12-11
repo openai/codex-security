@@ -158,9 +158,7 @@ def scan_finding_summary(
         raise SystemExit("The scan is not a completed scan in this repository.")
     previous_id = history[-2]["id"] if len(history) > 1 else None
     cached = connection.execute(
-        "SELECT result_json FROM scan_comparisons WHERE (before_scan_id = ? AND after_scan_id = ?) "
-        "OR (before_scan_id = ? AND after_scan_id = ?)",
-        (previous_id, scan_id, scan_id, previous_id),
+        "SELECT result_json " + scan_history.COMPARISON_PAIR_SQL, (previous_id, scan_id)
     ).fetchone()
     uncertain = scan_history.uncertainty_reasons(
         json.loads(cached["result_json"]) if cached else None

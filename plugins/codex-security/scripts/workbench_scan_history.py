@@ -1055,6 +1055,14 @@ def comparison_status(
     return "not_observed", "Not observed in the later scan; remediation has not been verified."
 
 
+# Both scan orders share one comparison. Keep save and summary lookups symmetric.
+COMPARISON_PAIR_SQL = (
+    "FROM scan_comparisons "
+    "WHERE (before_scan_id = ?1 AND after_scan_id = ?2) "
+    "OR (before_scan_id = ?2 AND after_scan_id = ?1)"
+)
+
+
 def _reverse_comparison_hash(
     connection: sqlite3.Connection, before_id: str, after_id: str
 ) -> str | None:
@@ -1357,21 +1365,16 @@ def _save_comparison(
     save_if_missing: bool,
     expected_reverse_hash: str | None,
 ) -> None:
-    pair = (
-        "FROM scan_comparisons "
-        "WHERE (before_scan_id = ? AND after_scan_id = ?) "
-        "OR (before_scan_id = ? AND after_scan_id = ?)"
-    )
-    ids = (before["id"], after["id"], after["id"], before["id"])
+    ids = (before["id"], after["id"])
     if save_if_missing:
-        if connection.execute("SELECT 1 " + pair, ids).fetchone():
+        if connection.execute("SELECT 1 " + COMPARISON_PAIR_SQL, ids).fetchone():
             raise SystemExit("A comparison was already saved. Rerun matching to refresh the plan.")
     else:
         if expected_reverse_hash is not None and expected_reverse_hash != _reverse_comparison_hash(
             connection, before["id"], after["id"]
         ):
             raise SystemExit("The saved comparison changed. Rerun matching to refresh the plan.")
-        connection.execute("DELETE " + pair, ids)
+        connection.execute("DELETE " + COMPARISON_PAIR_SQL, ids)
     connection.execute(
         """
         INSERT INTO scan_comparisons (
