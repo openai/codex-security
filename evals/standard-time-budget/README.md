@@ -422,8 +422,34 @@ behavior or establish that the workload and cache conditions matched.
 
 ## Interpretation and checks
 
-Use the `fixtures.mts` hash in `experiment.json` to identify the corpus revision.
-If two runs have different revisions, compare their results on the shared case IDs.
+To compare releases offline, retain each run's `experiment.json`,
+`fixture.json`, `runs.json`, and `pair-<number>-<variant>/result.json` for
+each completed attempt. Pass the two run directories in chronological order.
+
+```sh
+node --experimental-strip-types evals/standard-time-budget/compare.mts /path/to/reference /path/to/candidate
+```
+
+The command grades both sets of saved findings against their own fixtures
+using this checkout's `grade.mts`. The JSON records its hash and each run's
+original grader and fixture module hashes. Each arm's `meanRecall` covers its full corpus.
+`comparableRecall` and `caseRecall` cover positives with an unchanged ID,
+path, line span, set of expected CWE values, and source file hash.
+`comparableRecallDelta` is candidate minus reference across completed
+attempts, or `null` if either side lacks a measurement. Inspect
+`comparableHitsPerRun` for variation across pairs and check failed and
+missing attempts alongside recall.
+
+`comparableSafeControlFindings` counts findings that overlap any unchanged
+safe control. Divide by `completed` when comparing unequal run counts.
+It is `null` if the arm has no completed runs or the corpora share no controls.
+
+Inspect `corpus` for changes to other cases, controls and surrounding source.
+A change in a shared context file can affect discovery or how a citation
+in that file is graded. The original
+`experiment.json` files record tool versions and hashes. Review the output
+before sharing. Failed attempts retain their original error messages, which
+may contain local paths, command output, or secrets.
 
 [Review findings](blind-review.md)
 without variant labels and compare grounded recall, adjudicated false
