@@ -7,6 +7,63 @@ import { writeJson } from "./support/json.js";
 import { exampleLeadFinding, toolServer } from "./support/lead-tools.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
+test("lead citations resolve named SARIF extensions and reject conflicting references", async () => {
+  await using tmp = await scopedTemporaryDirectory("codex-security-leads-");
+  const file = join(tmp.path, "input.sarif");
+  const guid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  const extension = {
+    name: "checks",
+    rules: [{ id: "extension-a", guid }, { id: "extension-b" }],
+  };
+  const toolComponent = { name: extension.name };
+  const read = async (results: object[], extensions = [extension]) => {
+    const driver = { name: "scanner", rules: [{ id: "driver" }] };
+    const message = { text: "Check the decoder." };
+    await writeJson(file, {
+      version: "2.1.0",
+      runs: [
+        {
+          tool: { driver, extensions },
+          results: results.map((result) => ({ ...result, message })),
+        },
+      ],
+    });
+    return prepareScanLeads({ leadSources: [file] }, tmp.path);
+  };
+  const leads = await read([
+    { ruleIndex: 0 },
+    { rule: { toolComponent, index: 0 } },
+    { rule: { toolComponent: { index: 0 }, guid: guid.toUpperCase() } },
+    { ruleId: "standalone" },
+    {},
+  ]);
+  const [report] = leads!.supplied.values();
+  expect(report!.runs[0]!.map((result) => result.ruleId)).toEqual([
+    "driver",
+    "extension-a",
+    "extension-a",
+    "standalone",
+    null,
+  ]);
+
+  const rule = { toolComponent, index: 0 };
+  for (const result of [
+    { rule: { toolComponent, index: 1, guid } },
+    { rule: { ...rule, toolComponent: { index: 0, name: "scanner" } } },
+    { rule: { ...rule, toolComponent: { name: "missing" } } },
+    { rule: { ...rule, toolComponent: { id: "checks" } } },
+    { rule: { ...rule, toolComponent: "checks" } },
+    { rule: { ...rule, index: "0" } },
+    { rule: { guid } },
+    { rule: {} },
+    { ruleId: 42 },
+  ])
+    await expect(read([result])).rejects.toThrow("Invalid SARIF");
+  await expect(read([{ rule }], [extension, extension])).rejects.toThrow(
+    "Invalid SARIF",
+  );
+});
+
 test("lead reviewer can correct invalid submissions and cite original filtered and unnamed alerts", async () => {
   await using tmp = await scopedTemporaryDirectory("codex-security-leads-");
   const repository = join(tmp.path, "repo");

@@ -19,7 +19,6 @@ import {
   optionalArray,
   record,
   requiredText,
-  sarifReferences,
   text,
   validateSarifRun,
 } from "./scanner-import.js";
@@ -245,15 +244,61 @@ function activeResult(result: Record<string, unknown>) {
   return true;
 }
 
+// Unlike notification lookups, a citation must resolve every supplied
+// reference to the same entry. Component indexes start after the driver.
+function leadReferences<T>(
+  values: unknown[],
+  field: "name" | "id",
+  select: (entry: Record<string, unknown>) => T,
+) {
+  const aliases = new Map<string, number | null>();
+  function alias(key: string, value: string) {
+    return key === "guid" ? "guid:" + value.toLowerCase() : key + ":" + value;
+  }
+  const entries = values.map((value, index) => {
+    const entry = record(value, "SARIF descriptor");
+    for (const key of [field, "guid"]) {
+      const value = text(entry[key]);
+      if (!value) continue;
+      const name = alias(key, value);
+      aliases.set(name, aliases.has(name) ? null : index);
+    }
+    return select(entry);
+  });
+  return (ref: Record<string, unknown>) => {
+    const matches = new Set<number | null | undefined>();
+    const index = ref["index"];
+    if (index !== undefined && index !== -1) {
+      if (typeof index !== "number" || !Number.isInteger(index) || index < 0)
+        throw new Error("Invalid SARIF reference index.");
+      matches.add(index + (field === "name" ? 1 : 0));
+    }
+    for (const key of [field, "guid"]) {
+      if (ref[key] === undefined) continue;
+      const name = alias(key, requiredText(ref[key], `SARIF ${key}`));
+      // A rule ID may stand alone without a descriptor.
+      if (key === "id" && !aliases.has(name)) continue;
+      matches.add(aliases.get(name));
+    }
+    if (!matches.size && field === "id") return;
+    if (!matches.size && index === -1) return entries[0];
+    const [match] = matches;
+    if (matches.size !== 1 || match == null || match >= entries.length)
+      throw new Error("Invalid or ambiguous SARIF reference.");
+    return entries[match];
+  };
+}
+
 function resultRuleId(tool: Record<string, unknown>) {
-  const components = sarifReferences(
+  const components = leadReferences(
     [tool["driver"], ...optionalArray(tool["extensions"], "SARIF extensions")],
+    "name",
     (component) =>
-      sarifReferences(
+      leadReferences(
         optionalArray(component["rules"], "SARIF rules"),
+        "id",
         (rule) => text(rule["id"]),
       ),
-    -1,
   );
   return (result: Record<string, unknown>) => {
     const rule =
@@ -261,17 +306,24 @@ function resultRuleId(tool: Record<string, unknown>) {
     const indexes = [result["ruleIndex"], rule["index"]].filter(
       (index) => index !== undefined && index !== -1,
     );
-    const descriptor = components(rule["toolComponent"])?.({
-      ...rule,
+    const component = components(
+      rule["toolComponent"] === undefined
+        ? { index: -1 }
+        : record(rule["toolComponent"], "SARIF tool component"),
+    )!;
+    const ids = [result["ruleId"], rule["id"]]
+      .filter((id) => id !== undefined)
+      .map((id) => requiredText(id, "SARIF rule ID"));
+    const descriptor = component({
       index: indexes[0],
+      id: ids[0],
+      guid: rule["guid"],
     });
-    // Standalone IDs and genuinely unnamed results are valid. An explicit
-    // index must resolve, and all references must identify the same rule.
-    if (indexes.length && (!descriptor || new Set(indexes).size > 1))
-      throw new Error("Invalid SARIF rule index.");
-    const ids = [text(result["ruleId"]), text(rule["id"]), descriptor].filter(
-      Boolean,
-    );
+    if (descriptor === null || new Set(indexes).size > 1)
+      throw new Error("Invalid SARIF rule reference.");
+    if (descriptor) ids.push(descriptor);
+    if (result["rule"] !== undefined && !ids.length)
+      throw new Error("Unresolved SARIF rule reference.");
     if (new Set(ids).size > 1) throw new Error("SARIF rule IDs disagree.");
     return ids[0] ?? null;
   };
