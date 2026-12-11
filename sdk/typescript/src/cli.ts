@@ -255,7 +255,6 @@ import {
   isBedrockProvider,
   isExternalModelProvider,
   mergeCodexOverrides,
-  providerOverrideLayer,
   inlineToml,
   quoteTomlString,
   modelProviderConfigOverride,
@@ -6909,6 +6908,11 @@ export async function main(
             ...pickScanSettings({ ...options, workers: undefined }),
             knowledgeBasePaths: options.knowledgeBase,
             maxCostUsd: options.maxCost,
+            codexOverrides: await parseScanCodexOverrides(
+              options,
+              dependencies.environment,
+              project?.input.codex,
+            ),
           };
           const resolved = resolveScanSettings(
             project,
@@ -6974,14 +6978,7 @@ export async function main(
             validationPromptFile: settings.validationPromptFile,
             postScanPromptFile: settings.postScanPromptFile,
             config: {
-              codexOverrides: mergeCodexOverrides(
-                resolved.config.codexOverrides,
-                await parseScanCodexOverrides(
-                  options,
-                  dependencies.environment,
-                  project?.input.codex,
-                ),
-              ),
+              codexOverrides: resolved.config.codexOverrides,
               pluginPath: options.pluginPath,
               pythonPath: options.python,
             },
@@ -14707,7 +14704,6 @@ async function parseScanCodexOverrides(
 ): Promise<JsonObject> {
   const { codex: values, model, effort, provider } = options;
   const profileHome = scanCodexHome(environment);
-  if (defaults) defaults = providerOverrideLayer(defaults);
   const explicit = parseCodexOverrideValues(values, model, effort);
   const overrides = defaults
     ? mergeCodexOverrides(defaults, explicit)

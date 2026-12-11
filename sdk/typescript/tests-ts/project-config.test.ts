@@ -579,3 +579,14 @@ test("provider settings and their sources use the same precedence", () => {
   });
   expect(defaults.request_max_retries).toBe(3);
 });
+
+test("a CLI profile table can replace a project scalar before validation", () => {
+  const directory = process.cwd();
+  const profile = { model: "sample-model" };
+  const result = resolveScanSettings(
+    { directory, input: { codex: { profiles: { review: "old" } } } },
+    { codexOverrides: { profiles: { review: profile } } },
+    directory,
+  );
+  expect(result.config.codexOverrides["profiles"]).toEqual({ review: profile });
+});

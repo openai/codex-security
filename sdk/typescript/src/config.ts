@@ -832,7 +832,13 @@ function validateNativeMultiAgentV2Overrides(overrides: JsonObject): void {
 export function providerOverrideLayer(source: JsonObject = {}): JsonObject {
   validateOverrideKeys(source);
   const layer = structuredClone(source);
-  for (const [table] of overrideTables(layer)) normalizeProviderTables(table);
+  normalizeProviderTables(layer);
+  // Higher layers can replace a scalar profile. Validate the merged profiles later.
+  const profiles = layer["profiles"];
+  if (isObject(profiles)) {
+    for (const profile of Object.values(profiles))
+      if (isObject(profile)) normalizeProviderTables(profile);
+  }
   return layer;
 }
 

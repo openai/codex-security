@@ -605,7 +605,10 @@ test("bulk scans apply config and linked operator prompts, preserve CSV scope ov
       instructions_file: "linked/instructions.md",
       deep: { workers: 2, subagents_per_worker: 0 },
     },
-    codex: { model: "gpt-5.6-terra" },
+    codex: {
+      model: "gpt-5.6-terra",
+      model_providers: { sample: { query_params: { mode: "project" } } },
+    },
     limits: { max_cost_usd_per_scan: 5 },
     policy: { fail_on_severity: "high" },
     output: { directory: "../batch-results" },
@@ -641,6 +644,9 @@ test("bulk scans apply config and linked operator prompts, preserve CSV scope ov
   const deps = dependencies({ currentDirectory: input.root });
   deps.createSecurity = (native) => {
     expect(native.codexOverrides?.["model"]).toBe("gpt-5.6-terra");
+    expect(native.codexOverrides?.["model_providers"]).toEqual({
+      sample: { query_params: { mode: "cli" } },
+    });
     return fakeSecurity(async (repository, options = {}) => {
       selected.push(options);
       return completeRun(repository, options);
@@ -651,6 +657,8 @@ test("bulk scans apply config and linked operator prompts, preserve CSV scope ov
     csv,
     "-c",
     input.config,
+    "--codex",
+    "model_providers.sample={'query_params.mode'='cli'}",
     "--max-cost",
     "3",
     "--json",
