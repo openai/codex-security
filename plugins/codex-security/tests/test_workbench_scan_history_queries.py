@@ -157,6 +157,32 @@ def test_legacy_matching_inputs_only_include_prior_links_from_the_selected_check
     assert [row["occurrenceId"] for row in inputs["after"]] == ["selected-three"]
 
 
+@pytest.mark.cross_platform
+def test_matching_ignores_links_from_a_scan_that_started_fractionally_later(
+    workbench_api, workbench_db, tmp_path
+):
+    db = workbench_db
+    for scan_id, started_at in (
+        ("prior-one", "2026-08-01T01:00:00.1234561Z"),
+        ("prior-two", "2026-08-01T01:00:00.1234562Z"),
+        ("selected", "2026-08-01T01:00:00.1234563Z"),
+        ("future", "2026-08-01T02:00:00.1234564+01:00"),
+    ):
+        add_scan(db, scan_id, tmp_path, target_id="target", started_at=started_at)
+        add_occurrence(db, scan_id, scan_id)
+    link(db, "prior-one", "prior-two")
+    link(db, "prior-one", "future")
+
+    result = workbench_api["scan_history"].compare_scans(
+        db,
+        Namespace(before_scan_id="prior-two", after_scan_id="selected"),
+        require_scan=workbench_api["require_scan"],
+        read_coverage=lambda _: {},
+        include_matching_inputs="always",
+    )
+    assert result["matchingInputs"]["knownFindingGroups"] == [["prior-one", "prior-two"]]
+
+
 @pytest.mark.parametrize("before_version", [31, 33, 40])
 def test_comparison_migration_preserves_indexed_relations_in_both_directions(
     workbench_api, tmp_path, before_version
@@ -497,6 +523,30 @@ def test_automatic_matching_uses_completion_order(workbench_api, workbench_db, t
     assert planned("scan-0") == ([], 0)
     assert planned("scan-1") == ([("scan-0", "scan-1")], 0)
     assert planned("scan-2") == ([("scan-0", "scan-2"), ("scan-1", "scan-2")], 0)
+
+
+@pytest.mark.cross_platform
+@pytest.mark.parametrize(
+    ("second_start", "expected"),
+    [
+        ("2026-08-01T02:00:00.1234568+01:00", ["z", "a"]),
+        ("2026-08-01T02:00:00.123456700+01:00", ["a", "z"]),
+    ],
+)
+def test_unfocused_matching_uses_exact_start_order(
+    workbench_api, workbench_db, tmp_path, second_start, expected
+):
+    db = workbench_db
+    add_scan(db, "z", tmp_path, target_id="target", started_at="2026-08-01T01:00:00.1234567Z")
+    add_scan(db, "a", tmp_path, target_id="target", started_at=second_start)
+    plan = workbench_api["scan_history"].list_unmatched_scan_pairs(
+        db,
+        Namespace(repository=str(tmp_path), force=False),
+        backfill_finding_details=lambda *_: None,
+        read_coverage=lambda _: {},
+    )
+    (batch,) = plan["batches"]
+    assert [batch["beforeScans"][0]["scanId"], batch["afterScanId"]] == expected
 
 
 def test_matching_applies_saved_links_once_when_both_scans_are_visible(
