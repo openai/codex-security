@@ -24,7 +24,6 @@ from urllib.parse import urlsplit, urlunsplit
 # Some plugin hosts launch Python with safe-path isolation enabled.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from filesystem_identity import serialize_filesystem_identity, stored_filesystem_identity_matches
-from finalize_scan_contract import ContractError, _validate_remote
 from windows_scan_local_files import copy_directory_junction, pinned_root_git_marker
 from workbench_constants import GIT_REPOSITORY_ENVIRONMENT
 
@@ -1540,6 +1539,9 @@ def verify_repository_provenance(scan: sqlite3.Row, target: dict[str, Any]) -> N
 
 def git_repository_provenance(target: Path) -> tuple[str | None, str | None]:
     """Capture repository identity at scan start, without persisting remote credentials."""
+    # Setup inspection also loads this module, but never finalizes a scan.
+    from finalize_scan_contract import ContractError, _validate_remote
+
     root = git_output(target, "rev-parse", "--show-toplevel")
     if root is None:
         return None, None
