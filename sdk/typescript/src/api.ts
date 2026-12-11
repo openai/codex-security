@@ -120,6 +120,7 @@ import {
   estimateScanCost,
   readScanBudgetUsage,
   ScanCostTracker,
+  type ScanCostTrackerOptions,
   type ScanCost,
   type ScanUsageMeasurement,
   type ParentProgressSource,
@@ -3213,7 +3214,7 @@ export class CodexSecurity {
       const reviewDirectory = leads
         ? join(await realpath(stateDirectory), `lead-review-${scanId}`)
         : undefined;
-      const trackerOptions: ConstructorParameters<typeof ScanCostTracker>[0] = {
+      const budgetOptions: ScanCostTrackerOptions = {
         codexHome: runtime.codexHome,
         model,
         pricingContext,
@@ -3266,35 +3267,6 @@ export class CodexSecurity {
           options.onUsageObservation === undefined
             ? undefined
             : notifyObserver(options, "onUsageObservation"),
-        onActivity:
-          options.onActivity === undefined
-            ? undefined
-            : (activity) => notifyObserver(options, "onActivity")(activity),
-        onWorkerEvent:
-          options.onWorkerEvent === undefined
-            ? undefined
-            : (event) => notifyObserver(options, "onWorkerEvent")(event),
-        onSessionEvent:
-          options.onSessionEvent === undefined
-            ? undefined
-            : (event) => notifyObserver(options, "onSessionEvent")(event),
-        onProgress:
-          options.onProgress === undefined
-            ? undefined
-            : (progress, source) =>
-                reportProgress(
-                  {
-                    ...progress,
-                    // Only worker counts use the last accepted parent phase.
-                    phase:
-                      mode === "deep" ||
-                      (source !== undefined &&
-                        (source.reconciled !== true || !source.worker))
-                        ? progress.phase
-                        : latestPhase,
-                  },
-                  source,
-                ),
         onCost:
           options.onCost === undefined && options.maxCostUsd === undefined
             ? undefined
@@ -3378,7 +3350,39 @@ export class CodexSecurity {
               },
         onError: reportTrackingError,
       };
-      const tracker = new ScanCostTracker(trackerOptions);
+      // Replay all sessions once, including inventory, through the scan owner.
+      const tracker = new ScanCostTracker({
+        ...budgetOptions,
+        onActivity:
+          options.onActivity === undefined
+            ? undefined
+            : notifyObserver(options, "onActivity"),
+        onWorkerEvent:
+          options.onWorkerEvent === undefined
+            ? undefined
+            : notifyObserver(options, "onWorkerEvent"),
+        onSessionEvent:
+          options.onSessionEvent === undefined
+            ? undefined
+            : notifyObserver(options, "onSessionEvent"),
+        onProgress:
+          options.onProgress === undefined
+            ? undefined
+            : (progress, source) =>
+                reportProgress(
+                  {
+                    ...progress,
+                    // Only worker counts use the last accepted parent phase.
+                    phase:
+                      mode === "deep" ||
+                      (source !== undefined &&
+                        (source.reconciled !== true || !source.worker))
+                        ? progress.phase
+                        : latestPhase,
+                  },
+                  source,
+                ),
+      });
       costTracker = tracker;
       const targetRevision =
         registeredRevision === "unversioned" ? null : registeredRevision;
@@ -3818,7 +3822,7 @@ export class CodexSecurity {
                 tracker.recordUsage(null, leadThreadId);
                 // Enforce the cost limit even before the Standard owner starts.
                 if (initialInventory) {
-                  costTracker = new ScanCostTracker(trackerOptions);
+                  costTracker = new ScanCostTracker(budgetOptions);
                   costTracker.start(leadThreadId);
                 }
               },
@@ -3828,13 +3832,11 @@ export class CodexSecurity {
                   reconnectDetails(message),
                 ),
             });
-            if (
-              turn.status !== "completed" ||
-              !turn.threadId ||
-              turn.threadId !== leadThreadId
-            )
+            if (turn.status !== "completed")
+              throw incompleteScanTurn(turn.lastStreamError);
+            if (!turn.threadId || turn.threadId !== leadThreadId)
               throw new IncompleteScanError(
-                turn.lastStreamError ?? "Lead investigation did not complete.",
+                "Codex did not report the expected lead investigation thread.",
               );
             tracker.recordUsage(turn.usage, leadThreadId);
             if (initialInventory) {
@@ -6567,16 +6569,7 @@ export async function runScanEvents(
         options.scanDir,
       );
     }
-    if (status !== "completed") {
-      if (lastStreamError !== null) {
-        const error = codexTurnError(lastStreamError);
-        if (error instanceof CodexConnectionError) throw error;
-      }
-      throw new IncompleteScanError(
-        lastStreamError ??
-          "Codex Security event stream ended before the turn completed.",
-      );
-    }
+    if (status !== "completed") throw incompleteScanTurn(lastStreamError);
     if (threadId === null) {
       throw new IncompleteScanError(
         "Codex Security did not report a thread ID.",
@@ -6672,6 +6665,16 @@ export async function runScanEvents(
     }
     throw error;
   }
+}
+
+function incompleteScanTurn(message: string | null) {
+  if (message !== null) {
+    const error = codexTurnError(message);
+    if (error instanceof CodexConnectionError) return error;
+  }
+  return new IncompleteScanError(
+    message ?? "Codex Security event stream ended before the turn completed.",
+  );
 }
 
 function codexTurnError(error: unknown): CodexSecurityError {

@@ -226,7 +226,16 @@ async function campaign(
   const { root, repository, home, scanDir, environment } = dirs;
   const command = workbenchCommand(python()!, () => environment);
   let threads = 0;
-  async function attempt(args: string[], overrides?: JsonObject) {
+  async function attempt(
+    args: string[],
+    {
+      overrides,
+      inventoryFailure,
+    }: {
+      overrides?: JsonObject;
+      inventoryFailure?: (id: string) => ReturnType<typeof completedEvents>;
+    } = {},
+  ) {
     const { runCli, stdout, stderr } = createCliTest(main);
     let launch!: Launch;
     let inventory: { id: string; cwd: string } | undefined;
@@ -271,6 +280,8 @@ async function campaign(
                     if (!index) {
                       inventory = { id, cwd };
                       await recordTurnUsage(home, id, cwd);
+                      if (inventoryFailure)
+                        return { events: inventoryFailure(id) };
                       await prepareDependencies(investigation, cwd, repository);
                       return { events: completedEvents(id) };
                     }
@@ -350,7 +361,7 @@ async function campaign(
     };
   }
   async function run(args: string[], overrides?: JsonObject) {
-    const { status, stderr, launch } = await attempt(args, overrides);
+    const { status, stderr, launch } = await attempt(args, { overrides });
     expect(status, stderr).toBe(2);
     expect(stderr).toContain(interrupted);
     expect(launch).toBeDefined();
@@ -634,6 +645,17 @@ test("mixed leads share an inventory and review session separate from Standard, 
   expect(outage.stderr).toContain(`scans resume ${id}`);
   expect(outage.launch).toBeUndefined();
   osvUnavailable = false;
+  const disconnected = await attempt(["scans", "resume", id], {
+    async *inventoryFailure(thread_id) {
+      yield { type: "thread.started", thread_id };
+      yield {
+        type: "error",
+        message:
+          "Reconnecting... waiting for network (Connection failed: error sending request)",
+      };
+    },
+  });
+  expect(disconnected.stderr).toContain(`scans resume ${id}`);
   const resumed = await replay("resume");
   expect(resumed.threadId).toBe(launch.threadId);
   expect(resumed.leads?.reports).toEqual(reports);

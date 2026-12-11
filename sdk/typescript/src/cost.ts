@@ -336,7 +336,7 @@ function sessionObservation<T>(
 
 type MeasuredUsage = Awaited<ReturnType<typeof readScanBudgetUsage>>;
 
-interface ScanCostTrackerOptions {
+export interface ScanCostTrackerOptions {
   codexHome: string;
   pricingContext?: ScanPricingContext;
   model: string;
