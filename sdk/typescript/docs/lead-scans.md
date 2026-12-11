@@ -33,8 +33,12 @@ count to the SDK and continues without seeing the alerts. Leads runs in
 a separate session with the same scope and exclusions, without plugins,
 apps, web search or the scan workbench.
 
-If Standard omits the count, the SDK warns and starts Leads after Standard
-using the observed count. If no alerts are usable, Standard runs as usual.
+If Standard skips the announcement, Leads starts when the coordinator
+first reports a reviewed file. The SDK warns and uses the number of
+workers it has seen so far. Without that progress update, Leads starts
+when Standard finishes. The original investigation deadline still applies.
+
+If no alerts are usable, Standard runs as usual.
 
 ### Size the Leads team
 

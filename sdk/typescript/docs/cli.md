@@ -1362,7 +1362,8 @@ cs scan . --leads=dependencies --leads ../results.sarif --dry-run --json
 
 When usable alerts remain, Standard reports only its planned worker count.
 The SDK starts a separate Leads team in parallel. If Standard omits the
-count, the SDK warns and starts Leads after Standard using the observed count.
+count, the SDK warns and uses the [observed worker count](lead-scans.md#run-both-reviews-in-parallel)
+when Standard first reports a reviewed file or finishes.
 
 `--lead-workers` sets the [Leads team size](lead-scans.md#size-the-leads-team)
 across all sources. With 10 Standard workers, the default `20%` allows a

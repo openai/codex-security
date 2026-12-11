@@ -2762,6 +2762,7 @@ export class CodexSecurity {
         reviewedFileCount = progress.filesCompleted;
         if (liveEvent !== undefined)
           tracker.acceptParentProgress(progress, liveEvent);
+        leadTeam?.onProgress(progress.filesCompleted, liveEvent?.["item"]);
         if (
           source !== undefined ||
           mode === "deep" ||
@@ -3735,6 +3736,7 @@ export class CodexSecurity {
           excludePaths: options.excludePaths ?? [],
           signal,
           request: this.#dependencies.requestLeadData,
+          observedWorkers: () => tracker.observedWorkerCount(),
           onSources: notifyObserver(options, "onDependencySources"),
           warn: notifyObserver(options, "onWarning"),
           context: () =>
@@ -4090,17 +4092,14 @@ export class CodexSecurity {
         onFinalize: async (usage) => {
           if (leadTeam) {
             tracker.recordUsage(usage);
-            reportChanged = await leadTeam.finish(
-              {
-                scanDir,
-                scanId,
-                signal,
-                customValidation: options.validationPrompt !== undefined,
-                workbench: (args, input) =>
-                  workbench(workbenchOptions, args, input),
-              },
-              () => tracker.observedWorkerCount(),
-            );
+            reportChanged = await leadTeam.finish({
+              scanDir,
+              scanId,
+              signal,
+              customValidation: options.validationPrompt !== undefined,
+              workbench: (args, input) =>
+                workbench(workbenchOptions, args, input),
+            });
             checkOpen();
           }
           if (options.validationPrompt !== undefined) {

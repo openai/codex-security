@@ -239,8 +239,8 @@ When usable alerts remain, Standard sends the SDK only its planned worker
 count. The [Leads team](lead-scans.md#size-the-leads-team) runs in parallel.
 With 10 Standard workers, `"20%"` allows a Leads coordinator and one worker.
 Use `"0%"` for the Leads coordinator to review alerts alone. If Standard
-omits the count, `onWarning` reports the fallback to the observed count
-after Standard finishes.
+omits the count, `onWarning` reports the observed worker count the SDK
+uses when Standard first reports a reviewed file or finishes.
 
 ```ts
 import type { ScanOptions } from "@openai/codex-security";

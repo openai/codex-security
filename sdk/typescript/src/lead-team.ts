@@ -8,6 +8,7 @@ import {
 } from "./exploitability/investigation-session.js";
 import { prepareLeadAppend } from "./lead-findings.js";
 import { reviewLeads } from "./lead-review.js";
+import { isRecord } from "./record.js";
 import { disabledComparisonFeatures } from "./scan-comparison.js";
 import { stageScanLeads, type ScanLeads } from "./scan-leads.js";
 
@@ -20,6 +21,7 @@ type LeadTurn =
 
 interface LeadSession extends Omit<DependencyResolution, "run"> {
   context(): string;
+  observedWorkers(): Promise<number>;
   warn(message: string): void;
   run(
     turn: LeadTurn,
@@ -31,7 +33,7 @@ interface LeadSession extends Omit<DependencyResolution, "run"> {
 export async function startLeadTeam(
   leads: ScanLeads,
   reportDirectory: string,
-  { run, context, warn, ...resolution }: LeadSession,
+  { run, context, observedWorkers, warn, ...resolution }: LeadSession,
 ) {
   const { signal } = resolution;
   const reports = await stageScanLeads(leads, reportDirectory, {
@@ -44,20 +46,30 @@ export async function startLeadTeam(
   const cancel = new AbortController();
   const reviewSignal = AbortSignal.any([signal, cancel.signal]);
   let pending: ReturnType<typeof reviewLeads> | undefined;
-  const launch = (standardWorkers: number) => {
-    pending ??= reviewLeads({
+  const review = async (announced?: number) => {
+    const standardWorkers = announced ?? (await observedWorkers());
+    reviewSignal.throwIfAborted();
+    if (announced === undefined)
+      warn(
+        `Standard did not announce a team size. Using ${standardWorkers} observed workers for lead review.`,
+      );
+    return reviewLeads({
       reports,
       percentage: leads.recipe.leadWorkers,
       standardWorkers,
       context: context(),
       run: (...args) => run({ kind: "review" }, ...args),
       signal: reviewSignal,
-    }).catch((error: unknown) => {
+    });
+  };
+  function launch(announced?: number) {
+    pending ??= review(announced).catch((error: unknown) => {
       if (!reviewSignal.aborted)
         warn(`Lead review did not finish: ${errorMessage(error)}`);
       return [];
     });
-  };
+    return pending;
+  }
   const bridge = await startInvestigationTools(async () =>
     toolRegistry(
       [
@@ -67,7 +79,7 @@ export async function startLeadTeam(
             "Scan coordinator only. As soon as you choose your initial Standard review team, call once with the number of workers, including the independent reviewer and excluding yourself. Continue immediately.",
           inputSchema: z.toJSONSchema(teamSize),
           async run(args) {
-            launch(teamSize.parse(args).workers);
+            void launch(teamSize.parse(args).workers);
             return { acknowledged: true };
           },
         },
@@ -83,20 +95,20 @@ export async function startLeadTeam(
         default_tools_approval_mode: "approve",
       })}`,
     ],
-    async finish(
-      draft: Parameters<typeof prepareLeadAppend>[0],
-      observedWorkers: () => Promise<number>,
-    ) {
-      if (!pending) {
-        const count = await observedWorkers();
-        warn(
-          `Standard did not announce a team size. Using ${count} observed workers for lead review.`,
-        );
-        launch(count);
-      }
-      const proposals = await pending;
+    onProgress(filesCompleted: number, item: unknown) {
+      // Start on the coordinator's first reviewed file if it skipped the
+      // announcement. Ignore the initial inventory and any shell output.
+      if (
+        filesCompleted > 0 &&
+        isRecord(item) &&
+        item["type"] === "agent_message"
+      )
+        void launch();
+    },
+    async finish(draft: Parameters<typeof prepareLeadAppend>[0]) {
+      const proposals = await launch();
       signal.throwIfAborted();
-      if (!proposals?.length) return false;
+      if (!proposals.length) return false;
       const original = await prepareLeadAppend({ ...draft, warn });
       if (!original) {
         warn(

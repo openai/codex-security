@@ -415,7 +415,7 @@ function dependencyAlert(scan: Launch) {
   return results[0].properties;
 }
 
-test("without a team announcement, the SDK seals Standard and supplementary findings together", async () => {
+test("a reviewed file starts Leads before Standard finishes when the team size is missing", async () => {
   const { root, repository, home, scanDir, environment } = await directories();
   const workbench = workbenchCommand(python()!, () => environment);
   const file = join(root, "alerts.sarif");
@@ -437,6 +437,20 @@ test("without a team announcement, the SDK seals Standard and supplementary find
     codeEvidence: [{ ...write, path: "src/import.py", startLine: 1 }],
   };
   const ruleId = "example.synthetic-rule";
+  const submitted = Promise.withResolvers<void>();
+  async function* progress() {
+    for (const filesCompleted of [0, 1]) {
+      yield {
+        type: "item.completed" as const,
+        item: {
+          id: `progress-${filesCompleted}`,
+          type: "agent_message" as const,
+          text: `CODEX_SECURITY_SCAN_PROGRESS {"phase":"discovery","filesTotal":3,"filesCompleted":${filesCompleted}}`,
+        },
+      };
+    }
+    await submitted.promise;
+  }
   const runtime = preparedRuntime(home);
   runtime.plugin.version = (await pluginMetadata(PLUGIN_ROOT)).version;
   await using client = TestClient.withDependencies({
@@ -456,6 +470,7 @@ test("without a team announcement, the SDK seals Standard and supplementary find
               findings: [{ ...alert, finding: lead }],
             }),
           ).toBe(true);
+          submitted.resolve();
         } else {
           const scanId = env!["CODEX_SECURITY_SCAN_ID"]!;
           const draftPath = join(scanDir, "drafts", scanId + ".json");
@@ -474,7 +489,9 @@ test("without a team announcement, the SDK seals Standard and supplementary find
           );
         }
         await recordTurnUsage(home, threadId, env!["CODEX_SECURITY_SCAN_DIR"]!);
-        return { events: completedEvents(threadId) };
+        return {
+          events: completedEvents(threadId, index ? undefined : progress()),
+        };
       }),
   });
   const result = await client.run(repository, {
