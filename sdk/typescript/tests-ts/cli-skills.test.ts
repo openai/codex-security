@@ -102,7 +102,7 @@ describe("CLI skill commands", () => {
   test.each([
     [
       "valid",
-      '{"disposition":"deferred","report":"Missing deployment context."}',
+      '{"disposition":"deferred","report":"Missing\u009f deployment context."}',
       0,
     ],
     ["wrong shape", '{"disposition":42}', 2],
@@ -167,6 +167,7 @@ describe("CLI skill commands", () => {
         "Candidate B",
       ]);
       if (status === 0) {
+        expect(stdout.text()).not.toContain("\u009f");
         expect(JSON.parse(stdout.text())).toEqual(JSON.parse(response));
         expect(stderr.text()).toBe("");
       } else {
@@ -1339,6 +1340,7 @@ process.stdout.write(JSON.stringify({
 
   test.each([
     [0, []],
+    [0, ["--format", "yaml"]],
     [0, ["--token-count"]],
     [7, ["--full-output"]],
     [130, ["--format", "yaml", "--full-output"]],
@@ -1364,6 +1366,36 @@ process.stdout.write(JSON.stringify({
       expect(cli.stderr.text()).toBe("");
     },
   );
+
+  test("does not emit a success envelope for validation failure without a report", async () => {
+    const cli = createCliTest(main);
+    expect(
+      await cli.runCli(
+        ["validate", "issue", "--full-output"],
+        dependencies({ onCodex: () => 7 }),
+      ),
+    ).toBe(7);
+    expect(cli.stdout.text()).toBe("");
+  });
+
+  test("preserves split UTF-8 and validation prose on a late failure", async () => {
+    const cli = createCliTest(main);
+    expect(
+      await cli.runCli(
+        ["validate", "issue"],
+        dependencies({
+          onCodex: (_args, output) => {
+            const bytes = new TextEncoder().encode("é\u009f\n");
+            output!.stdout.write(bytes.subarray(0, 1));
+            output!.stdout.write(bytes.subarray(1));
+            throw new Error("Synthetic cleanup failure");
+          },
+        }),
+      ),
+    ).toBe(2);
+    expect(cli.stdout.text()).toBe("é\\u009f\n");
+    expect(cli.stderr.text()).toContain("Synthetic cleanup failure");
+  });
 
   test("preserves filtered validation text with terminal controls", async () => {
     const cli = createCliTest(main);

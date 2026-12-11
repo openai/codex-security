@@ -76,6 +76,7 @@ import {
 import { cwd } from "node:process";
 import { createInterface } from "node:readline";
 import { Readable, Writable as NodeWritable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   isDeepStrictEqual,
@@ -7536,18 +7537,23 @@ export async function main(
               knowledgeBasePath: knowledgeBase?.path,
               outputSchema: options.outputSchema,
             },
-          );
+          ).catch((error: unknown) => {
+            // Cleanup may fail after the skill emitted its response.
+            if (!report.text()) throw error;
+            writeCommandError(error);
+            return 2;
+          });
           const text = report.text();
-          if (exitCode !== 0 && !text) return;
           // Partial reports stay in prose unless a filter or token window
           // requires a structured value.
           if (
-            frameworkFlags.tokenView ||
-            frameworkFlags.filters.length ||
-            (fullOutput && exitCode === 0)
+            (exitCode === 0 && frameworkFlags.transformFlag) ||
+            (text &&
+              (frameworkFlags.tokenView || frameworkFlags.filters.length))
           )
             return structuredReport(format, { report: text });
-          await writeCliOutput(output, escapeTerminalText(text, true));
+          if (text)
+            await writeCliOutput(output, escapeTerminalText(text, true));
         } catch (error) {
           failCommand(error);
         } finally {
@@ -11161,15 +11167,19 @@ async function runFindingPatches(
 }
 
 function captureOutput() {
+  const decoder = new StringDecoder();
   let text = "";
   return {
     stream: {
       write(value: string | Uint8Array): boolean {
-        text += value.toString();
+        text +=
+          typeof value === "string"
+            ? decoder.end() + value
+            : decoder.write(value);
         return true;
       },
     },
-    text: () => text,
+    text: () => (text += decoder.end()),
   };
 }
 
