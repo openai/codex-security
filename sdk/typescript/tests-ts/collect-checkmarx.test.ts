@@ -16,9 +16,11 @@ import { pathToFileURL } from "node:url";
 import { zipSync, strToU8 } from "fflate";
 import { readCheckmarxFindings } from "../src/checkmarx-findings.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
+import { useTestPython } from "./support/python.js";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
 
 const windows = process.platform === "win32";
+const python = useTestPython();
 const node = Bun.which("node")!;
 const helper = join(PLUGIN_ROOT, "mcp", "helpers.mjs");
 const entry = windows
@@ -188,6 +190,21 @@ function fixture() {
     opts,
   };
 }
+
+test("the packaged Python collector still accepts the original isolated invocation", () => {
+  const { one, opts, source } = fixture();
+  const script = join(
+    PLUGIN_ROOT,
+    "skills/publish-findings/scripts/collect_checkmarx.py",
+  );
+  const result = spawnSync(
+    python()!,
+    ["-I", "-S", "-B", script, "--source-root", source, ...one],
+    opts,
+  );
+  expect(result.status, result.stderr).toBe(0);
+  expect(readFileSync(result.stdout.trimEnd(), "utf8")).toBe(json);
+});
 
 test("collects each selected One export in a fresh directory with a pinned launcher name", () => {
   const { one, root, env, config, ok } = fixture();
@@ -559,13 +576,15 @@ test.skipIf(windows)(
     expect(result.stderr).not.toContain("CHILD_PROCESS");
     expect(readdirSync(source)).toEqual(["hook.js"]);
     const decoy = join(source, "node");
-    writeFileSync(decoy, "#!/bin/sh\necho decoy\n", { mode: 0o755 });
+    writeFileSync(decoy, "#!/bin/sh\necho decoy > probed\n", { mode: 0o755 });
     env["CODEX_BROWSER_USE_NODE_PATH"] = decoy;
-    for (const path of ["", join(source, "missing"), "node"]) {
-      env["CODEX_MCP_NODE_PATH"] = path;
+    for (const path of [undefined, "", join(source, "missing"), "node"]) {
+      if (path === undefined) delete env["CODEX_MCP_NODE_PATH"];
+      else env["CODEX_MCP_NODE_PATH"] = path;
       const attempt = run(one);
       expect(attempt.status).not.toBe(0);
       expect(attempt.stdout).toBe("");
+      expect(existsSync(join(source, "probed"))).toBe(false);
     }
   },
 );
