@@ -3496,21 +3496,20 @@ interval does not establish that a scan is stuck. Completed assessments include
 `partial` checkpoints do not mean the command has stopped. The final result and
 exit code describe the outcome.
 
-Redraws are disabled when stderr is redirected, `CI` is set, or `TERM=dumb`.
-Use `--verbose` to retain timestamped milestones and observed Codex activity in
-those environments. Otherwise they keep the existing summary-only output.
-Interactive and verbose runs also report the artifact directory after the initial
-checkpoint is saved. All progress goes to stderr, including with `--json`:
+Redirecting stderr, setting `CI`, or using `TERM=dumb` disables live progress.
+Use `--verbose` to log timestamped milestones and Codex activity. Otherwise,
+you get only the summary. Both interactive and verbose runs print the artifact
+directory after saving the first checkpoint.
+
+With `--json`, stdout carries the result and stderr carries progress. Redirect
+both to an existing directory outside the repository. A growing log inside the
+repository can change the source snapshot and interrupt assessment.
 
 ```bash
 cs scan dependencies . --verbose --show-cost --json \
   > /path/outside/repository/dependency-result.json \
   2> /path/outside/repository/dependency-progress.log
 ```
-
-Choose an existing directory outside the scanned repository for redirected
-files. A growing progress log inside the repository changes the source snapshot
-and can interrupt assessment.
 
 ### Supported dependency inputs
 
