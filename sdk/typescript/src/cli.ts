@@ -2221,7 +2221,7 @@ async function runCodexSkillProcess(
           ...args,
           "--config",
           `permissions.dependency_investigation=${inlineToml(
-            dependencyAgentPermissions(
+            await dependencyAgentPermissions(
               output.stackTarget && !output.readOnly
                 ? output.directory
                 : undefined,
@@ -11148,15 +11148,23 @@ function captureOutput() {
   };
 }
 
-function dependencyAgentPermissions(
+async function dependencyAgentPermissions(
   writableDirectory: string | undefined,
   deniedHomes: string[],
-): JsonObject {
+): Promise<JsonObject> {
+  const homes = [
+    ...new Set(
+      await Promise.all(deniedHomes.map((home) => canonicalConfigPath(home))),
+    ),
+  ];
+  const denied = homes.filter(
+    (home) => !homes.some((other) => other !== home && isWithin(other, home)),
+  );
   return {
     filesystem: {
       ":root": "read",
       ...(writableDirectory && { [writableDirectory]: { ".": "write" } }),
-      ...Object.fromEntries(deniedHomes.map((path) => [path, { ".": "deny" }])),
+      ...Object.fromEntries(denied.map((path) => [path, { ".": "deny" }])),
     },
     network: { enabled: false },
   };
@@ -11313,13 +11321,12 @@ async function executeDependencyAgent(
       "Dependency checks cannot use provider definitions in a selected profile. Configure this provider at the top level with env_key for credentials.",
     );
   }
-  const deny = [
-    configuredCodexHome(dependencies.environment),
-    codexSecurityCredentialHome(dependencies.environment),
-  ];
-  const permissions = dependencyAgentPermissions(
+  const permissions = await dependencyAgentPermissions(
     request.readOnly ? undefined : request.directory,
-    deny,
+    [
+      configuredCodexHome(dependencies.environment),
+      codexSecurityCredentialHome(dependencies.environment),
+    ],
   );
   const evidence = request.onEvidence
     ? await import("./exploitability/evidence-sources.js")
