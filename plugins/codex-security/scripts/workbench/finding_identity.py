@@ -360,6 +360,14 @@ def unambiguous_finding_owner(value, owner, group, candidate_reports):
     } == {worker}
 
 
+def _published_provenance(finding: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in finding.get("provenance", {}).items()
+        if key not in ("previousFindings", "preservedIdentity")
+    }
+
+
 def same_published_finding(left: dict[str, Any], right: dict[str, Any], *, valid_finding) -> bool:
     if not valid_finding(left) or not valid_finding(right):
         return False
@@ -369,18 +377,7 @@ def same_published_finding(left: dict[str, Any], right: dict[str, Any], *, valid
             "identity" not in left
             or same_raw_value(_finding_identity(left), _finding_identity(right))
         )
-        and same_raw_value(
-            {
-                key: value
-                for key, value in left.get("provenance", {}).items()
-                if key not in ("previousFindings", "preservedIdentity")
-            },
-            {
-                key: value
-                for key, value in right.get("provenance", {}).items()
-                if key not in ("previousFindings", "preservedIdentity")
-            },
-        )
+        and same_raw_value(_published_provenance(left), _published_provenance(right))
     )
 
 

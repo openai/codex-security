@@ -53,6 +53,11 @@ def draft_fixture(tmp_path: Path, *, deep: bool = False, workers: int = 1):
     return state, home, scan_dir, scan_id
 
 
+def draft_findings(scan_dir: Path):
+    path = scan_dir / "findings.json"
+    return path, json.loads(path.read_text())
+
+
 def remove_draft(scan_dir):
     for name in ("findings.json", "scan-manifest.json", "coverage.json"):
         (scan_dir / name).unlink()
@@ -149,8 +154,7 @@ def test_recovered_parent_checkpoint_preserves_scope_filter(
 @pytest.mark.parametrize("earlier_history", [None, 1])
 def test_stopped_scan_keeps_history_after_an_opaque_checkpoint(tmp_path: Path, earlier_history):
     state, home, scan_dir, scan_id = draft_fixture(tmp_path)
-    path = scan_dir / "findings.json"
-    document = json.loads(path.read_text())
+    path, document = draft_findings(scan_dir)
     (finding,) = document["findings"]
     finding["provenance"]["previousFindings"] = earlier_history
     write_checkpoint(scan_dir / "checkpoints", saved_draft(scan_id, findings=[finding]))
@@ -169,8 +173,7 @@ def test_stopped_scan_keeps_history_after_an_opaque_checkpoint(tmp_path: Path, e
 
 def test_stopped_scan_retains_a_distinct_checkpoint_identity(tmp_path: Path):
     state, home, scan_dir, scan_id = draft_fixture(tmp_path)
-    path = scan_dir / "findings.json"
-    document = json.loads(path.read_text())
+    path, document = draft_findings(scan_dir)
     (parent,) = document["findings"]
     parent["provenance"]["candidateId"] = "shared"
     checkpoint = copy.deepcopy(parent)
@@ -325,8 +328,7 @@ def test_missing_finding_identity_is_stable_across_publication_retry(tmp_path: P
         root = tmp_path / str(retry)
         root.mkdir()
         state, home, scan_dir, scan_id = draft_fixture(root, deep=True)
-        path = scan_dir / "findings.json"
-        document = json.loads(path.read_text())
+        path, document = draft_findings(scan_dir)
         del document["findings"][0]["identity"]
         document["findings"][0]["provenance"]["candidateId"] = "candidate-a"
         path.write_text(json.dumps(document))
@@ -409,8 +411,7 @@ def test_stopped_parent_recovers_an_unidentified_sibling_on_publication_retry(tm
         if retry:
             scan_id, scan_dir = start_saved_scan(state, tmp_path / "target", tmp_path / "scans")
             write_completed_contract(scan_dir, scan_id, tmp_path / "target", relative_path="app.py")
-        path = scan_dir / "findings.json"
-        document = json.loads(path.read_text())
+        path, document = draft_findings(scan_dir)
         sibling = copy.deepcopy(document["findings"][0])
         sibling.pop("identity")
         sibling["title"] = "Recovered draft finding"
@@ -431,8 +432,7 @@ def test_stopped_parent_recovers_an_unidentified_sibling_on_publication_retry(tm
 
 def test_stopped_scan_keeps_distinct_identities_restored_from_history(tmp_path: Path):
     state, home, scan_dir, scan_id = draft_fixture(tmp_path)
-    path = scan_dir / "findings.json"
-    document = json.loads(path.read_text())
+    path, document = draft_findings(scan_dir)
     template = document["findings"].pop()
     del template["identity"]
     template["provenance"]["candidateId"] = "shared"
@@ -456,8 +456,7 @@ def test_stopped_scan_keeps_distinct_identities_restored_from_history(tmp_path: 
 
 def test_legacy_checkpoint_keeps_its_published_identity(tmp_path: Path):
     state, home, scan_dir, scan_id = draft_fixture(tmp_path)
-    path = scan_dir / "findings.json"
-    document = json.loads(path.read_text())
+    path, document = draft_findings(scan_dir)
     finding = document["findings"][0]
     finding["title"] = "Legacy candidate title"
     finding["identity"] = {"anchor": "legacy-candidate-title"}
@@ -477,8 +476,7 @@ def test_stopped_finding_keeps_explicit_identity_across_line_move(
     tmp_path: Path, retry: bool, candidate: bool
 ):
     state, home, scan_dir, scan_id = draft_fixture(tmp_path)
-    path = scan_dir / "findings.json"
-    document = json.loads(path.read_text())
+    path, document = draft_findings(scan_dir)
     finding = document["findings"][0]
     if candidate:
         finding["provenance"]["candidateId"] = "candidate-a"
@@ -502,8 +500,7 @@ def test_stopped_finding_keeps_explicit_identity_across_line_move(
 
 def test_completion_rejects_duplicate_authored_identity_across_candidates(tmp_path: Path):
     state, home, scan_dir, scan_id = draft_fixture(tmp_path)
-    path = scan_dir / "findings.json"
-    document = json.loads(path.read_text())
+    path, document = draft_findings(scan_dir)
     original = document["findings"][0]
     original["identity"]["instance"] = "first"
     original["provenance"]["candidateId"] = "candidate-a"
@@ -529,8 +526,7 @@ def test_completion_rejects_duplicate_authored_identity_across_candidates(tmp_pa
 @pytest.mark.parametrize("coexist", [False, True], ids=["revision", "siblings"])
 def test_checkpoint_reconciles_relabelled_authored_finding(tmp_path: Path, coexist: bool):
     state, home, scan_dir, scan_id = draft_fixture(tmp_path)
-    path = scan_dir / "findings.json"
-    document = json.loads(path.read_text())
+    path, document = draft_findings(scan_dir)
     original = document["findings"][0]
     original["provenance"]["candidateId"] = "candidate-a"
     path.write_text(json.dumps(document))
@@ -570,8 +566,7 @@ def test_explicit_replay_preserves_child_report_identity(
     tmp_path: Path, retry: bool, discriminator: str, independent: bool
 ):
     state, home, scan_dir, scan_id = draft_fixture(tmp_path)
-    path = scan_dir / "findings.json"
-    document = json.loads(path.read_text())
+    path, document = draft_findings(scan_dir)
     finding = document["findings"][0]
     finding["identity"] = {"anchor": "shared-report-identity"}
     finding["provenance"]["candidateId"] = "shared-candidate"
@@ -603,8 +598,7 @@ def test_explicit_replay_preserves_child_report_identity(
 @pytest.mark.parametrize("retry", [False, True])
 def test_parent_candidates_keep_their_own_moved_checkpoint_history(tmp_path: Path, retry: bool):
     state, home, scan_dir, scan_id = draft_fixture(tmp_path)
-    path = scan_dir / "findings.json"
-    document = json.loads(path.read_text())
+    path, document = draft_findings(scan_dir)
     template = document["findings"][0]
     template["identity"] = {"anchor": "shared-explicit-identity"}
     template["locations"][0].update(startLine=2, endLine=2)
@@ -712,8 +706,7 @@ def test_worker_source_uses_its_disambiguated_parent_position(
 @pytest.mark.parametrize("retry", [False, True])
 def test_source_reused_identity_keeps_independent_locations(tmp_path: Path, retry: bool):
     state, home, scan_dir, scan_id = draft_fixture(tmp_path)
-    path = scan_dir / "findings.json"
-    document = json.loads(path.read_text())
+    path, document = draft_findings(scan_dir)
     finding = document["findings"][0]
     finding["identity"] = {"anchor": "reused-source-identity"}
     observations = []
@@ -740,8 +733,7 @@ def test_ambiguous_parent_identity_keeps_stronger_independent_observation(
     tmp_path: Path, retry: bool
 ):
     state, home, scan_dir, scan_id = draft_fixture(tmp_path)
-    path = scan_dir / "findings.json"
-    document = json.loads(path.read_text())
+    path, document = draft_findings(scan_dir)
     template = document["findings"][0]
     template["identity"] = {"anchor": "reused-identity"}
     parents = []
@@ -778,8 +770,7 @@ def test_ambiguous_parent_identity_keeps_stronger_independent_observation(
 def test_represented_worker_finding_preserves_structured_provenance(tmp_path: Path, retry: bool):
     state, home, scan_dir, scan_id = draft_fixture(tmp_path, deep=True)
     worker_id, result_path = accepted_standard_worker(state, home, scan_dir, scan_id)
-    path = scan_dir / "findings.json"
-    document = json.loads(path.read_text())
+    path, document = draft_findings(scan_dir)
     finding = document["findings"][0]
     finding["provenance"].update(
         workerId=worker_id, candidateId="candidate-a", preservedIdentity={"anchor": []}
@@ -805,8 +796,7 @@ def test_represented_worker_finding_preserves_structured_provenance(tmp_path: Pa
 def test_older_worker_attempt_keeps_newer_parent_location(tmp_path: Path, retry: bool):
     state, home, scan_dir, scan_id = draft_fixture(tmp_path, deep=True)
     worker_id, result_path = accepted_standard_worker(state, home, scan_dir, scan_id)
-    path = scan_dir / "findings.json"
-    document = json.loads(path.read_text())
+    path, document = draft_findings(scan_dir)
     finding = document["findings"][0]
     finding["identity"] = {"anchor": "stable-worker-identity"}
     finding["provenance"].update(workerId=worker_id, candidateId="candidate-a")
@@ -921,8 +911,7 @@ def test_tied_parent_completion_coalesces_only_distinct_observations(
     tmp_path: Path, checkpoint_stronger: bool, canonical_duplicate: bool, checkpoint_complete: bool
 ):
     state, home, scan_dir, scan_id = draft_fixture(tmp_path)
-    path = scan_dir / "findings.json"
-    document = json.loads(path.read_text())
+    path, document = draft_findings(scan_dir)
     original = document["findings"][0]
     sibling = copy.deepcopy(original)
     sibling["identity"]["anchor"] = "independent-archive-write"
@@ -1455,8 +1444,7 @@ def test_restored_identity_keeps_an_independent_identityless_observation(
         root = tmp_path / str(retry)
         root.mkdir()
         state, home, scan_dir, scan_id = draft_fixture(root)
-        path = scan_dir / "findings.json"
-        document = json.loads(path.read_text())
+        path, document = draft_findings(scan_dir)
         stronger = document["findings"][0]
         stronger.update(
             title="Synthetic finding",
@@ -1498,8 +1486,7 @@ def test_raw_checkpoint_and_published_rows_reuse_saved_identities(
     tmp_path: Path, operation: str, candidate_siblings: bool | str
 ):
     state, home, scan_dir, scan_id = draft_fixture(tmp_path)
-    path = scan_dir / "findings.json"
-    document = json.loads(path.read_text())
+    path, document = draft_findings(scan_dir)
     finding = document["findings"][0]
     expected_anchor = "saved-original"
     finding["identity"] = {"anchor": expected_anchor}
@@ -1602,8 +1589,7 @@ def test_stopped_recovery_keeps_reviewed_outcome_over_historical_observation(
     tmp_path: Path, history: str, retry: bool
 ):
     state, home, scan_dir, scan_id = draft_fixture(tmp_path, deep=history == "worker source")
-    path = scan_dir / "findings.json"
-    document = json.loads(path.read_text())
+    path, document = draft_findings(scan_dir)
     reviewed = document["findings"][0]
     reviewed.update(title="Reviewed finding", identity={"anchor": "reviewed-finding"})
     reviewed["provenance"]["candidateId"] = "candidate-a"
@@ -1644,8 +1630,7 @@ def test_interleaved_candidate_observations_reuse_identities(tmp_path: Path, fir
         root = tmp_path / str(retry)
         root.mkdir()
         state, home, scan_dir, scan_id = draft_fixture(root)
-        path = scan_dir / "findings.json"
-        document = json.loads(path.read_text())
+        path, document = draft_findings(scan_dir)
         template = document["findings"][0]
         del template["identity"]
         other_candidate = "candidate-b" if first_candidate == "candidate-a" else "candidate-a"
@@ -1685,8 +1670,7 @@ def test_same_candidate_siblings_do_not_borrow_identities(
         root = tmp_path / str(retry)
         root.mkdir()
         state, home, scan_dir, scan_id = draft_fixture(root, deep=source == "worker")
-        path = scan_dir / "findings.json"
-        document = json.loads(path.read_text())
+        path, document = draft_findings(scan_dir)
         first = document["findings"][0]
         del first["identity"]
         first["title"] = "Alpha"
@@ -1780,8 +1764,7 @@ def test_restored_identity_does_not_absorb_a_sibling_without_candidate(
         root = tmp_path / str(retry)
         root.mkdir()
         state, home, scan_dir, scan_id = draft_fixture(root, deep=source == "worker")
-        path = scan_dir / "findings.json"
-        document = json.loads(path.read_text())
+        path, document = draft_findings(scan_dir)
         first = document["findings"][0]
         del first["identity"]
         first["title"] = "Alpha"
@@ -1926,8 +1909,7 @@ def test_candidate_less_identity_preserves_ambiguous_candidates(
 @pytest.mark.parametrize("worker_history", [False, True])
 def test_identity_restoration_matches_retained_history(tmp_path: Path, worker_history: bool):
     state, home, scan_dir, scan_id = draft_fixture(tmp_path, deep=worker_history)
-    path = scan_dir / "findings.json"
-    document = json.loads(path.read_text())
+    path, document = draft_findings(scan_dir)
     reviewed = document["findings"][0]
     reviewed.update(title="Reviewed finding", identity={"anchor": "reviewed"})
     reviewed["severity"]["level"] = "medium"
@@ -2198,8 +2180,7 @@ def test_saved_collision_reserves_finalizer_identity_with_optional_metadata(
     tmp_path: Path, retry: bool, identity_note: bool
 ):
     state, home, scan_dir, scan_id = draft_fixture(tmp_path)
-    path = scan_dir / "findings.json"
-    document = json.loads(path.read_text())
+    path, document = draft_findings(scan_dir)
     first = document["findings"][0]
     first["identity"] = {"anchor": "synthetic-collision"}
     first["provenance"]["candidateId"] = "candidate-a"
@@ -2235,8 +2216,7 @@ def test_saved_collision_reserves_finalizer_identity_with_optional_metadata(
 @pytest.mark.parametrize("raw_anchor", ["synthetic-collision", "Synthetic Collision"])
 def test_saved_collision_uses_recovered_identity_for_allocation(tmp_path, retry, raw_anchor):
     state, home, scan_dir, scan_id = draft_fixture(tmp_path)
-    path = scan_dir / "findings.json"
-    document = json.loads(path.read_text())
+    path, document = draft_findings(scan_dir)
     first = document["findings"][0]
     first["identity"] = {"anchor": raw_anchor}
     first["provenance"]["candidateId"] = "candidate-a"
@@ -2258,8 +2238,7 @@ def test_saved_collision_uses_recovered_identity_for_allocation(tmp_path, retry,
 @pytest.mark.parametrize("repeat", ["first", "second"])
 def test_repeated_collision_observations_keep_their_original_identity(tmp_path, retry, repeat):
     state, home, scan_dir, scan_id = draft_fixture(tmp_path)
-    path = scan_dir / "findings.json"
-    document = json.loads(path.read_text())
+    path, document = draft_findings(scan_dir)
     first = document["findings"][0]
     first["identity"] = {"anchor": "shared-observation"}
     first["provenance"].pop("candidateId", None)
@@ -2282,8 +2261,7 @@ def test_saved_identity_metadata_does_not_allocate_another_logical_finding(
     tmp_path, retry, changed_note
 ):
     state, home, scan_dir, scan_id = draft_fixture(tmp_path)
-    path = scan_dir / "findings.json"
-    document = json.loads(path.read_text())
+    path, document = draft_findings(scan_dir)
     first = document["findings"][0]
     first["identity"] = {"anchor": "synthetic-observation", "note": "Initial metadata."}
     first["provenance"]["candidateId"] = "same-candidate"
@@ -2365,8 +2343,7 @@ def test_stopped_explicit_replay_ignores_optional_identity_metadata(
     tmp_path: Path, retry: bool, candidate: bool, changed_note: bool
 ):
     state, home, scan_dir, scan_id = draft_fixture(tmp_path)
-    path = scan_dir / "findings.json"
-    document = json.loads(path.read_text())
+    path, document = draft_findings(scan_dir)
     finding = document["findings"][0]
     if candidate:
         finding["provenance"]["candidateId"] = "candidate-a"
@@ -2401,8 +2378,7 @@ def test_parent_alias_metadata_preserves_independent_worker(
     tmp_path, retry, current_identity, candidate
 ):
     state, home, scan_dir, scan_id = draft_fixture(tmp_path, deep=True)
-    path = scan_dir / "findings.json"
-    document = json.loads(path.read_text())
+    path, document = draft_findings(scan_dir)
     first = document["findings"][0]
     first["identity"] = {"anchor": "current-parent-observation"}
     first["provenance"]["candidateId"] = "parent-candidate"
@@ -2450,8 +2426,7 @@ def test_parent_history_preserves_opaque_provenance_during_worker_recovery(
     tmp_path, retry, historical_provenance
 ):
     state, home, scan_dir, scan_id = draft_fixture(tmp_path, deep=True)
-    path = scan_dir / "findings.json"
-    document = json.loads(path.read_text())
+    path, document = draft_findings(scan_dir)
     parent = document["findings"][0]
     parent["provenance"]["candidateId"] = "parent-candidate"
     worker = copy.deepcopy(parent)
@@ -2693,8 +2668,7 @@ def test_bound_worker_identity_restoration_ignores_stale_raw_ownership(
 @pytest.mark.parametrize("retry", [False, True])
 def test_unbound_parent_history_retains_each_saved_worker_context(tmp_path: Path, retry: bool):
     state, home, scan_dir, scan_id = draft_fixture(tmp_path)
-    path = scan_dir / "findings.json"
-    document = json.loads(path.read_text())
+    path, document = draft_findings(scan_dir)
     parent = document["findings"][0]
     parent["identity"] = {"anchor": "synthetic-parent-observation"}
     parent["provenance"].update(workerId="synthetic-parent-worker", candidateId="shared-candidate")
