@@ -471,6 +471,14 @@ async function patchAfterClose(requestBoth: boolean) {
 }
 
 test("patch finds a saved ID on the second page of an older external workbench", async () => {
+  await patchWithExternalPages(false);
+});
+
+test("patch stops both external lookups after confirming a recurring ID on page one", async () => {
+  await patchWithExternalPages(true);
+});
+
+async function patchWithExternalPages(recurring: boolean) {
   const fixture = await savedEvidence();
   const finding = fixture.canonical.findings[0]!;
   const scripts = join(fixture.root, "scripts");
@@ -481,17 +489,22 @@ test("patch finds a saved ID on the second page of an older external workbench",
 assert sys.stdin.read() == ""
 args = sys.argv[1:]
 assert args[:3] == ["list-global-findings", "--status", "open"]
-if len(args) == 3:
+with open(sys.argv[0] + ".json") as row:
+    finding = json.load(row)
+if finding.get("occurrenceCount") == 2:
+    assert len(args) == 3
+    print(json.dumps({"findings": [finding], "nextOffset": 1}))
+elif len(args) == 3:
     print(json.dumps({"findings": [{"occurrenceId": "occ_unrelated"}], "nextOffset": 1}))
 else:
     assert args[3:] == ["--offset", "1"]
-    with open(sys.argv[0] + ".json") as row:
-        print(json.dumps({"findings": [json.load(row)]}))
+    print(json.dumps({"findings": [finding]}))
 `,
   );
   await writeJson(join(scripts, "workbench_db.py.json"), {
     occurrenceId: finding.occurrenceId,
     scanId: fixture.scanId,
+    ...(recurring ? { occurrenceCount: 2 } : {}),
   });
   let globalCalls = 0;
   const received = await runSavedPatch(
@@ -514,7 +527,7 @@ else:
   );
   expect(globalCalls).toBe(2);
   expect(received).toEqual([finding.occurrenceId]);
-});
+}
 
 test("global ID lookup keeps closed findings out of mixed selections", async () => {
   const { workbench, canonical } = await savedEvidence();
