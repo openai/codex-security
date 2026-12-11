@@ -3931,7 +3931,56 @@ command="synthetic-auth"`,
     expect(plan.costLimitNote).toContain("short-context API prices");
     expect(plan.costLimitNote).toContain("In-flight requests");
     expect(plan.costLimitNote).toContain("ChatGPT allowance");
+    expect(plan.costLimitNote).not.toContain("before discovery finishes");
   });
+
+  test.each([
+    ["default", []],
+    ["json", ["--json"]],
+  ])(
+    "explains Deep Scan disk output on cost-limit exhaustion in %s dry runs",
+    async (kind, formatFlags) => {
+      const { stdout, stderr, runCli } = createCliTest(main);
+      const onRun = mock();
+
+      expect(
+        await runCli(
+          [
+            "scan",
+            "repo",
+            "--mode",
+            "deep",
+            "--max-cost",
+            "5",
+            "--dry-run",
+            ...formatFlags,
+          ],
+          dependencies({
+            onRun,
+            preflight: {
+              ...fakePreflight("repo"),
+              mode: "deep",
+              maxCostUsd: 5,
+            },
+          }),
+        ),
+      ).toBe(0);
+      expect(onRun).not.toHaveBeenCalled();
+      expect(stderr.text()).not.toContain("Running scan");
+      const note =
+        kind === "json"
+          ? (JSON.parse(stdout.text()).costLimitNote as string)
+          : stdout.text();
+      if (kind === "default") expect(note).toContain("costLimitNote:");
+      expect(note).toContain("short-context API prices");
+      expect(note).toMatch(/before discovery finishes.*checkpoints.*failed/i);
+      expect(note).toMatch(
+        /after discovery finishes.*partial result.*validated findings.*deferring unfinished validation/i,
+      );
+      expect(note).toContain("report.md");
+      expect(note).toContain("See scan-manifest.json for the scan status.");
+    },
+  );
 
   test("previews an existing output archive during a dry run", async () => {
     const { stdout, stderr, runCli } = createCliTest(main);

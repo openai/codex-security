@@ -13690,7 +13690,10 @@ async function executeScan(
           ? {}
           : {
               costLimitNote:
-                "The limit uses reported token usage at short-context API prices. In-flight requests can push the estimate above the limit. Actual charges and ChatGPT allowance depend on your account.",
+                "The limit uses reported token usage at short-context API prices. In-flight requests can push the estimate above the limit. Actual charges and ChatGPT allowance depend on your account." +
+                (effectivePreflight.mode === "deep"
+                  ? " If a Deep Scan hits the limit before discovery finishes, it fails; any saved worker or parent checkpoints can still be merged and sealed into failed scan-manifest.json, findings.json, and report.md (with best-effort exports/results.sarif), otherwise no sealed report or findings are written. If it hits the limit after discovery finishes and measured usage confirms the overrun, it can seal a partial result in scan-manifest.json, findings.json, and report.md (plus best-effort exports/results.sarif), keeping already-validated findings and deferring unfinished validation. See scan-manifest.json for the scan status."
+                  : ""),
             }),
         ...(effectivePreflight.maxTimeMinutes !== undefined && {
           timeLimitNote:

@@ -1366,6 +1366,26 @@ test("reports a fractional standard time limit only when provided", async () => 
   });
 });
 
+test("reports Deep Scan cost-limit disk output only when a cost limit is set", async () => {
+  const uncapped = await dryRun(await fixture({ scan: { mode: "deep" } }));
+  expect(uncapped).not.toHaveProperty("maxCostUsd");
+  expect(uncapped).not.toHaveProperty("costLimitNote");
+
+  const capped = await dryRun(
+    await fixture({
+      scan: { mode: "deep" },
+      limits: { max_cost_usd_per_scan: 12 },
+    }),
+  );
+  expect(capped).toMatchObject({
+    mode: "deep",
+    maxCostUsd: 12,
+    costLimitNote: expect.stringMatching(
+      /before discovery finishes.*after discovery finishes.*deferring unfinished validation/i,
+    ),
+  });
+});
+
 test.each([
   [{ output: { directory: "../repository/artifacts" } }, "outside"],
   [{ codex: { plugins: {} } }, "plugin"],

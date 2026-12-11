@@ -746,7 +746,9 @@ Pass boolean scan options as bare flags or use lowercase `=true` or `=false`.
 
 When a cost limit is configured, `scan --dry-run` shows the resolved
 `maxCostUsd` and a `costLimitNote` explaining how the scan measures usage
-against the limit and why in-flight requests can exceed it.
+against the limit and why in-flight requests can exceed it. For Deep scans,
+`costLimitNote` also explains what remains on disk if the limit is reached
+before or after discovery finishes.
 
 Whole-codebase and path scans also accept ordinary directories, including SVN
 working copies. Their source inventories exclude `.git` and `.svn` metadata.
