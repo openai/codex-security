@@ -110,21 +110,34 @@ export async function loadContract(
 export async function readSealedFindingsExport(
   scanDirectory: string,
   signal?: AbortSignal,
-): Promise<{ findingsBytes: Buffer; deferredCount: number | undefined }> {
+  findingsFormat: "json" | "csv" | "servicenow-avit" | "sarif" = "json",
+): Promise<
+  LoadedContract & {
+    findingsBytes: Buffer;
+    decimalFields: WeakMap<object, Set<string>>;
+    deferredCount: number | undefined;
+    deferredReasons: string[];
+  }
+> {
   return translateContractError(signal, async (helper) => {
-    const { findingsBytes, contract } = await helper.loadSealedContract(
-      scanDirectory,
-      {
+    const { findingsBytes, decimalFields, deferredReasons, contract } =
+      await helper.loadSealedContract(scanDirectory, {
         profile: "findings-export",
+        findingsFormat,
         signal,
-      },
-    );
+      });
     const { manifest, review } = contract as LoadedContract;
     // Tracking materializes synthetic coverage for inline manifests.
     const deferredCount = manifest.scan.coverageRef
       ? (review["deferredCount"] ?? 0)
       : manifest.scan.review?.["deferredCount"];
-    return { findingsBytes, deferredCount };
+    return {
+      ...(contract as LoadedContract),
+      findingsBytes,
+      decimalFields,
+      deferredCount,
+      deferredReasons,
+    };
   });
 }
 

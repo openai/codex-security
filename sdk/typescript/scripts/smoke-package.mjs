@@ -557,6 +557,38 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
     runWithoutPython("--input-type=module", "--eval", sdkExport),
     findings,
   );
+  if (process.platform === "linux" || process.platform === "darwin") {
+    const project = (format, ...args) =>
+      runWithoutPython(
+        launcher,
+        "export",
+        ".",
+        "--output",
+        "-",
+        "--export-format",
+        format,
+        ...args,
+      );
+    const id = trackingIds.trim();
+    assert.ok(project("csv").includes(id));
+    assert.equal(
+      JSON.parse(project("sarif")).runs[0].results[0].properties.findingId,
+      id,
+    );
+    const template = join(consumer, "avit.csv");
+    await writeFile(
+      template,
+      await readFile(
+        new URL(
+          "../../../examples/servicenow-avit-template.csv",
+          import.meta.url,
+        ),
+      ),
+    );
+    assert.ok(
+      project("servicenow-avit", "--avit-template", template).includes(id),
+    );
+  }
   await assert.rejects(readFile(`${python}.called`), { code: "ENOENT" });
   assert.match(runLauncher(["publish", "scan", "--help"]), /--skip-existing/u);
   const missingHistory = spawnSync(

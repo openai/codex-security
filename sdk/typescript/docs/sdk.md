@@ -27,7 +27,7 @@ Supported runtimes:
 
 - Node.js 22.13.0+ within 22.x, or Node.js 24.x or 26.x, on macOS, Linux, or Windows.
 - Python 3.10+ for scans, policy generation, scan history, saved findings, and
-  exports except [streaming findings JSON from a scan directory](#exports-and-ci).
+  exports except [streaming findings from a scan directory](#exports-and-ci).
   Python 3.10 also needs `tomli`.
 
 Compressed Codex session logs (`.jsonl.zst`) are readable on all supported Node.js
@@ -684,8 +684,11 @@ await exportArtifact({
 });
 ```
 
-Selecting a scan by ID, writing to a file, or choosing another artifact or
-format requires Python. Setting `pythonPath` uses that interpreter.
+On Linux and macOS the same call also accepts `format: "csv"`, `format: "sarif"`,
+or `format: "servicenow-avit"` with `avitTemplate` without invoking Python.
+Selecting a scan by ID, writing to a file, exporting a threat model, or
+providing `sourceRoot` for SARIF requires Python. Setting `pythonPath` uses
+that interpreter.
 
 See [exports and CI](cli.md#exports-and-ci) for source fingerprints, other
 formats, threat models, and the `exportArtifact()` SDK method. For repository or

@@ -15,6 +15,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { PassThrough, Writable } from "node:stream";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { createCliTest } from "./support/cli-run.js";
@@ -95,6 +96,76 @@ describe("offline artifact export", () => {
         await readFile(join(scanDir, "findings.json"), "utf8"),
       );
       expect(python).toHaveBeenCalled();
+    },
+  );
+
+  const native = process.platform === "linux" || process.platform === "darwin";
+  const formats = ["csv", "servicenow-avit", "sarif"] as const;
+  const template = fileURLToPath(
+    new URL("../../../examples/servicenow-avit-template.csv", import.meta.url),
+  );
+  function projection(scanDir: string, format: (typeof formats)[number]) {
+    return {
+      scanDir,
+      format,
+      output: "-",
+      savedDeferredCount: 3,
+      avitTemplate: format === "servicenow-avit" ? template : undefined,
+    };
+  }
+
+  test.skipIf(!native).each(formats)(
+    "directory %s stdout matches Python bytes and diagnostics without invoking it",
+    async (format) => {
+      const args = projection(scanDir, format);
+      const expected = new PassThrough();
+      const reference = await runArtifactExport(
+        { ...args, pythonPath: PYTHON },
+        undefined,
+        expected,
+      );
+      const actual = new PassThrough();
+      const output = new PassThrough();
+      using python = spyOn(runtime, "resolvePluginPython");
+      await runArtifactExport(args, output, actual);
+      expect(output.read()).toEqual(Buffer.from(reference!));
+      expect(actual.read()).toEqual(expected.read());
+      expect(python).not.toHaveBeenCalled();
+    },
+  );
+
+  test.skipIf(!native)(
+    "never retries rejected seals or emits partial findings",
+    async () => {
+      const dir = await copyCompletedScan(await fixtures.temporaryDirectory());
+      const path = join(dir, "scan-manifest.json");
+      const original = await readFile(path, "utf8");
+      const manifest = JSON.parse(original);
+      const output = new PassThrough();
+      using python = spyOn(runtime, "resolvePluginPython");
+      manifest.scan.target.snapshotDigest += "\n";
+      await writeFile(path, JSON.stringify(manifest));
+      await expect(
+        runArtifactExport(projection(dir, "csv"), output),
+      ).rejects.toThrow("snapshotDigest");
+      manifest.scan.artifacts = [];
+      await writeFile(path, JSON.stringify(manifest));
+      for (const format of formats) {
+        const purpose =
+          format === "sarif"
+            ? "SARIF projection"
+            : format.toUpperCase() + " export";
+        await expect(
+          runArtifactExport(projection(dir, format), output),
+        ).rejects.toThrow(purpose + " requires a sealed scan");
+      }
+      await writeFile(path, original);
+      await filesystem.appendFile(join(dir, "findings.json"), "\n");
+      await expect(
+        runArtifactExport(projection(dir, "sarif"), output),
+      ).rejects.toThrow(/digest|SHA-256|seal/iu);
+      expect(output.read()).toBeNull();
+      expect(python).not.toHaveBeenCalled();
     },
   );
 

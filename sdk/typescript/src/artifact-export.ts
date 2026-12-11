@@ -3,7 +3,7 @@ import type { ScanManifest } from "./models.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import { spawn } from "node:child_process";
 import { realpath as callbackRealpath } from "node:fs";
-import { access, constants, lstat, realpath } from "node:fs/promises";
+import { access, constants, lstat, readFile, realpath } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { finished as watchFinished, Writable } from "node:stream";
 import { finished, pipeline } from "node:stream/promises";
@@ -14,6 +14,8 @@ import {
   readCompletedThreatModelPath,
   readSealedFindingsExport,
 } from "./contract.js";
+import { renderFindingsCsv, renderServiceNowAvit } from "./findings-csv.js";
+import { findingsSarif } from "./findings-sarif.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   abortable,
@@ -271,8 +273,13 @@ export async function readThreatModelPath(
   }
 }
 
-async function supportsSealedFileLookup(): Promise<boolean> {
-  if (process.platform !== "linux") return true;
+async function supportsSealedFileLookup(
+  format: ExportFormat,
+): Promise<boolean> {
+  // Preserve the existing JSON route. New projections on Windows still
+  // rely on the Python reader's reparse-point and sharing checks.
+  if (process.platform !== "linux")
+    return process.platform === "darwin" || format === "json";
   // On Linux the Node reader walks children through held parent descriptors.
   try {
     await access("/proc/self/fd", constants.X_OK);
@@ -288,35 +295,67 @@ export async function runArtifactExport(
   diagnostics: ArtifactOutput = process.stderr,
 ): Promise<string | undefined> {
   const artifact = arguments_.artifact ?? "findings";
-  resolveArtifactFormat(artifact, arguments_.format, arguments_.avitTemplate);
+  const { format, scanDir, signal } = arguments_;
+  resolveArtifactFormat(artifact, format, arguments_.avitTemplate);
   if (
     artifact === "findings" &&
-    arguments_.format === "json" &&
     arguments_.output === "-" &&
     arguments_.pythonPath === undefined &&
-    (await supportsSealedFileLookup())
+    (format === "json" ||
+      format === "csv" ||
+      format === "servicenow-avit" ||
+      (format === "sarif" && arguments_.sourceRoot === undefined)) &&
+    (await supportsSealedFileLookup(format))
   ) {
     if (arguments_.sourceRoot !== undefined) {
       throw new CodexSecurityError(
         "source-root is only supported for SARIF exports",
       );
     }
-    const { scanDir, signal } = arguments_;
-    const { findingsBytes, deferredCount } = await readSealedFindingsExport(
-      scanDir,
-      signal,
-    );
-    const count = deferredCount ?? arguments_.savedDeferredCount;
-    if (count) {
-      writeOptionalDiagnostic(
-        diagnostics,
-        `codex-security: warning: Deferred review items: ${count}\n`,
-      );
+    const scan = await readSealedFindingsExport(scanDir, signal, format);
+    const count = scan.deferredCount ?? arguments_.savedDeferredCount;
+    let warnings =
+      count && format !== "sarif"
+        ? `codex-security: warning: Deferred review items: ${count}\n`
+        : "";
+    let bytes: Buffer;
+    switch (format) {
+      case "json":
+        bytes = scan.findingsBytes;
+        break;
+      case "csv":
+        bytes = renderFindingsCsv(scan.findings.findings, scan.mode);
+        break;
+      case "sarif":
+        bytes = findingsSarif(scan, arguments_.savedDeferredCount);
+        break;
+      case "servicenow-avit": {
+        const path = arguments_.avitTemplate!;
+        const template = await readFile(path, { signal }).catch(
+          (error: Error) => {
+            signal?.throwIfAborted();
+            throw new CodexSecurityError(
+              `Could not read AVIT template ${path}: ${error.message}`,
+              { cause: error },
+            );
+          },
+        );
+        const rendered = renderServiceNowAvit(
+          scan.findings.findings,
+          template,
+          path,
+        );
+        bytes = rendered.contents;
+        warnings += rendered.stderr;
+        break;
+      }
     }
-    if (output === undefined) return findingsBytes.toString("utf8");
+    signal?.throwIfAborted();
+    if (warnings) writeOptionalDiagnostic(diagnostics, warnings);
+    if (output === undefined) return bytes.toString("utf8");
     // Let the writer handle its pending callback and any late stream error.
     await abortable(
-      () => writeArtifactOutput(output, findingsChunks(findingsBytes, signal)),
+      () => writeArtifactOutput(output, findingsChunks(bytes, signal)),
       signal,
     );
     return;

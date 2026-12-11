@@ -10,14 +10,12 @@ import Ajv2020 from "ajv/dist/2020.js";
 import { z } from "zod";
 import Papa from "papaparse";
 import { CodexSecurityError, errorMessage } from "./errors.js";
+import { decodeExportedCsvCell } from "./findings-csv.js";
 import type { Finding, FindingsDocument } from "./models.js";
 
 export const CSV_TARGET_ID = "codex-security-csv-import";
 export type FindingsImportFormat = "csv" | "json";
 
-// Match the Python exporter's str.lstrip(), including its extra C0 separators.
-const EXPORTED_CSV_ESCAPE =
-  /^'(?:['\t\r\n]|[\p{White_Space}\u001c-\u001f]*[=+\-@＝＋－＠])/u;
 const csvFindingRowSchema = z
   .object({
     occurrence_id: z.string().regex(/^occ_[a-f0-9]{24}$/u, {
@@ -274,10 +272,6 @@ export function parseFindingsCsv(source: string): CsvFindingRow[] {
     occurrenceIds.add(row.occurrence_id);
     return row;
   });
-}
-
-function decodeExportedCsvCell(value: string): string {
-  return EXPORTED_CSV_ESCAPE.test(value) ? value.slice(1) : value;
 }
 
 export function csvRowFinding(row: CsvFindingRow): Finding {

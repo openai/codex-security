@@ -2972,8 +2972,11 @@ back to Python if that directory is unavailable.
 codex-security export /path/to/scan-results --export-format json --output -
 ```
 
-Selecting a saved scan by ID or latest, writing to a file, or choosing another
-artifact or format requires Python. Supplying `--python` uses that interpreter.
+On Linux and macOS you can also pipe CSV, ServiceNow AVIT CSV, or SARIF
+from the scan directory without Python. For ServiceNow AVIT, supply
+`--avit-template FILE`. Selecting a saved scan by ID or latest, writing to a
+file, exporting a threat model, or adding `--source-root` to SARIF requires
+Python. Supplying `--python` uses that interpreter.
 
 To select a saved scan by its ID and export JSON, run:
 
