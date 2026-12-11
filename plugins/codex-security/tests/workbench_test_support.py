@@ -135,7 +135,7 @@ def read_review_state(state_dir: Path | sqlite3.Connection, scan_dir: Path) -> d
         accepted_source_digests=accepted_digests,
         checkpoint_heads=summary.get("preservedCheckpointHeads", {}).copy(),
         scan_mode=scan["mode"],
-        finding_scope=db.requested_finding_scope(scan) if scan["mode"] == "deep" else None,
+        finding_scope=db.requested_finding_scope(scan),
         project_worker_coverage=scan["mode"] == "deep",
     )
     assert documents is not None
@@ -147,7 +147,7 @@ def read_review_state(state_dir: Path | sqlite3.Connection, scan_dir: Path) -> d
         draft_documents=documents,
         recover_unsealed=True,
         allow_missing_writeups=summary["status"] == "completed",
-        finding_scope=db.requested_finding_scope(scan) if scan["mode"] == "deep" else None,
+        finding_scope=db.requested_finding_scope(scan),
     ).coverage
 
 

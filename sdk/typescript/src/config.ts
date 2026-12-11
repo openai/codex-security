@@ -6,6 +6,7 @@ import { parse, stringify } from "smol-toml";
 import {
   NULL_TOML_VALUE_MESSAGE,
   normalizeCyberSettings,
+  validateOverrideKeys,
   isBedrockProvider,
   deepMerge,
   isObject,
@@ -78,6 +79,8 @@ export const MODEL_FILE_SETTINGS = [
   "model_catalog_json",
   "experimental_compact_prompt_file",
 ] as const;
+
+export const PREFERRED_PATCH_MODEL = "gpt-6.2-astra";
 
 export const DEFAULT_CODEX_CONFIG: Readonly<JsonObject> = Object.freeze({
   approval_policy: "on-request",
@@ -269,6 +272,7 @@ export function scanProviderAuth(
       : undefined;
   const provider = isObject(entry) ? entry : undefined;
   let providerEnvKey: string | undefined;
+  let providerManaged = false;
   if (
     typeof modelProvider === "string" &&
     !isBedrockProvider(modelProvider) &&
@@ -278,11 +282,16 @@ export function scanProviderAuth(
     if (typeof key === "string") providerEnvKey = key;
     else if (isExternalModelProvider(modelProvider))
       providerEnvKey = EXTERNAL_CODEX_PROVIDERS[modelProvider].env_key;
+    else
+      providerManaged =
+        provider?.["requires_openai_auth"] === false &&
+        provider["auth"] == null;
   }
   // Native Codex validates the auth table, including invalid selections.
   return {
     modelProvider,
     providerEnvKey,
+    providerManaged,
     commandAuth: provider?.["auth"] != null,
   };
 }
@@ -361,7 +370,6 @@ export function scanApprovalPolicy(
   return configured === "never" ? "never" : "on-request";
 }
 
-/** @internal */
 /** @internal */
 export function scanCyberAccessConfig(
   config: JsonObject,
@@ -535,20 +543,6 @@ export function normalizeLegacyWindowsSandboxOverride(
     ...(isObject(windows) ? windows : {}),
     sandbox: elevated ? "elevated" : "unelevated",
   };
-}
-
-function validateOverrideKeys(value: JsonValue): void {
-  if (Array.isArray(value)) {
-    for (const item of value) validateOverrideKeys(item);
-    return;
-  }
-  if (!isObject(value)) return;
-  for (const [key, item] of Object.entries(value)) {
-    if (["__proto__", "constructor", "prototype"].includes(key)) {
-      throw new ConfigurationError(`Invalid Codex override key: ${key}.`);
-    }
-    validateOverrideKeys(item);
-  }
 }
 
 // Validate the root before visiting profiles in configuration order.

@@ -296,7 +296,8 @@ export async function readScanLogs(options: ScanLogOptions) {
   // Keep the preamble and both boundary turns, even if a scan starts or
   // finishes mid-turn. Another start ends an interrupted turn.
   for (const session of sessions) {
-    let firstTurn: number | undefined;
+    let pendingTurn:
+      { index: number; start: number; beforeScan: boolean } | undefined;
     let inTurn = false;
     for await (const event of attributedSessionEvents(
       session.path,
@@ -309,7 +310,13 @@ export async function readScanLogs(options: ScanLogOptions) {
       const timestamp = event["timestamp"];
       if (taskStarted) {
         if (startsAfterCompletion(timestamp)) break;
-        firstTurn ??= events.length;
+        // Another start ends an interrupted turn. Keep the preamble.
+        if (pendingTurn?.beforeScan) events.length = pendingTurn.index;
+        pendingTurn = {
+          index: pendingTurn?.index ?? events.length,
+          start: events.length,
+          beforeScan: false,
+        };
       }
       // Bound orphaned messages by their own time.
       inTurn ||= taskStarted;
@@ -329,16 +336,28 @@ export async function readScanLogs(options: ScanLogOptions) {
       )
         inTurn = false;
       if (
+        pendingTurn &&
         logStart !== undefined &&
-        typeof timestamp === "string" &&
-        firstTurn !== undefined &&
-        (taskStarted ||
-          message?.["type"] === "task_complete" ||
-          message?.["type"] === "turn_aborted") &&
-        compareTimestamps(timestamp, logStart) < 0
+        typeof timestamp === "string"
       ) {
-        events.length = firstTurn;
-        if (!taskStarted) continue;
+        // A later event can place a turn even when its start has no timestamp.
+        const order = compareTimestamps(timestamp, logStart);
+        if (order >= 0) pendingTurn = undefined;
+        else if (order < 0) {
+          if (
+            message?.["type"] === "task_complete" ||
+            message?.["type"] === "turn_aborted"
+          ) {
+            events.length = pendingTurn.index;
+            pendingTurn = undefined;
+            continue;
+          }
+          // Earlier undated turns ended before the scan. The current turn
+          // may still cross the boundary, so keep it from its start.
+          const { index, start, beforeScan } = pendingTurn;
+          if (!beforeScan && index < start) events.splice(index, start - index);
+          pendingTurn.beforeScan = true;
+        }
       }
       events.push({ threadId: session.threadId, event });
     }

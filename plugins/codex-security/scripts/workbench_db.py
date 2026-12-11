@@ -155,6 +155,7 @@ from workbench_target_state import (
 )
 from workbench_validation import (
     bounded_output_text,
+    encode_scan_cost,
     optional_text,
     parse_scan_cost,
     read_json_object,
@@ -629,7 +630,7 @@ def start_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict
             target,
             target_identity,
             [scope],
-            diff_target_kind=diff_target["kind"] if diff_target is not None else None,
+            diff_target=diff_target,
         )
         target_root = scan_target_root(args.scan_root, target)
         require_working_tree_unchanged(target, diff_target)
@@ -740,7 +741,7 @@ def _start_prompt_driven_scan(
         target,
         target_identity,
         [scope],
-        diff_target_kind=diff_target["kind"] if diff_target is not None else None,
+        diff_target=diff_target,
     )
     target_root = scan_target_root(args.scan_root, target)
 
@@ -989,7 +990,7 @@ def finalize_scan_usage(connection: sqlite3.Connection, args: argparse.Namespace
     scan_id = require_uuid(args.scan_id, "scan-id")
     with scan_completion_lock(scan_id):
         scan = require_scan(connection, scan_id)
-        stored = json.loads(scan["cost_json"]) if scan["cost_json"] is not None else {}
+        stored = scan_usage.stored_scan_cost_fields(scan["cost_json"], for_merge=True)
         usage = stored.get("usage", {})
         completion = usage.get("completion")
         if scan["status"] != "complete" or not completion:
@@ -1018,7 +1019,7 @@ def finalize_scan_usage(connection: sqlite3.Connection, args: argparse.Namespace
                 usage["completion"] = {**completion, "finalized": True}
             fields = scan_usage.merge_scan_usage_fields(stored, {"usage": usage})
             fields["usage"]["completion"] = usage["completion"]
-            cost_json = parse_scan_cost(json.dumps(fields))
+            cost_json = encode_scan_cost(fields)
             with connection:
                 connection.execute(
                     "UPDATE scans SET cost_json = ? WHERE id = ?", (cost_json, scan_id)
@@ -1351,7 +1352,7 @@ def complete_scan_locked(
                     recover_unsealed=scan["mode"] != "deep",
                     allow_missing_writeups=True,
                     draft_documents=draft_documents,
-                    finding_scope=requested_finding_scope(scan) if scan["mode"] == "deep" else None,
+                    finding_scope=requested_finding_scope(scan),
                     require_complete=True,
                     accepted_findings=accepted,
                 )
@@ -1472,7 +1473,7 @@ def complete_scan_locked(
         measured_usage["warnings"] = sorted(
             {*measured_usage.get("warnings", []), "turn_in_progress"}
         )
-    cost_json = parse_scan_cost(json.dumps(cost_fields))
+    cost_json = encode_scan_cost(cost_fields)
     connection.execute("BEGIN IMMEDIATE")
     with connection:
         timestamp = manifest["scan"]["completedAt"]
@@ -1647,7 +1648,7 @@ def register_cli_scan(
         repository,
         target_identity,
         paths or ["."],
-        diff_target_kind=diff_target["kind"] if diff_target is not None else None,
+        diff_target=diff_target,
     )
     require_working_tree_unchanged(repository, diff_target)
     parent_scan_id = (
@@ -2762,14 +2763,8 @@ def scan_result(
     backfill_legacy_finding_details(connection, scan)
     # Recovery can replace findings and warnings together. Read them from one
     # snapshot after legacy backfill, preserving any transaction the caller owns.
-    owns_snapshot = not connection.in_transaction
-    if owns_snapshot:
-        connection.execute("BEGIN")
-    try:
+    with scan_history.read_snapshot(connection):
         return _scan_result(connection, scan["id"], occurrence_id, model_thread_id)
-    finally:
-        if owns_snapshot:
-            connection.rollback()
 
 
 def _scan_result(

@@ -27,6 +27,7 @@ import { createZstdDecompress } from "./session-decompression.js";
 import {
   estimateScanCost,
   estimateScanCostLowerBound,
+  subtractTokenUsage,
   tokenUsage,
   type ScanCost,
   type ScanPricingContext,
@@ -59,6 +60,7 @@ export { estimateScanCost, formatUsd, type ScanCost } from "./cost-model.js";
 
 function workbenchTokens(
   result: Record<string, unknown>,
+  cacheWritesReported: boolean,
 ): ScanTokenUsage | null {
   const counts = {
     input_tokens: result["inputTokens"],
@@ -68,7 +70,10 @@ function workbenchTokens(
     reasoning_output_tokens: result["reasoningOutputTokens"],
   };
   return Object.values(counts).every(Number.isSafeInteger)
-    ? tokenUsage(counts)
+    ? tokenUsage({
+        ...counts,
+        cache_write_input_tokens_reported: cacheWritesReported,
+      })
     : null;
 }
 
@@ -82,7 +87,11 @@ export async function readScanBudgetUsage(
   const result = await workbench(
     workbenchArgs("read-scan-usage", { scanId, threadId, validationThreadId }),
   );
-  const usage = workbenchTokens(result);
+  // Older workbenches sum writes without tracking omitted counters.
+  const usage = workbenchTokens(
+    result,
+    result["cacheWriteInputTokensReported"] === true,
+  );
   const scope = result["coverageScope"];
   const warnings = result["warnings"];
   const ownership = {
@@ -120,27 +129,17 @@ export async function readScanBudgetUsage(
   const modelUsage = Array.isArray(parts)
     ? parts.map((part) => {
         if (!isRecord(part)) return null;
-        const tokens = workbenchTokens(part);
+        const tokens = workbenchTokens(
+          part,
+          part["cacheWriteInputTokensReported"] !== false,
+        );
         if (!tokens || tokens.total_tokens !== part["totalTokens"]) return null;
-        return {
-          ...tokens,
-          model: part["model"],
-          ...(part["cacheWriteInputTokensReported"] === false
-            ? { cache_write_input_tokens_reported: false }
-            : {}),
-        };
+        return { ...tokens, model: part["model"] };
       })
     : undefined;
   return {
     ...ownership,
-    // Older workbenches sum cache writes without tracking omitted counters.
-    usage: {
-      ...usage,
-      ...(result["cacheWriteInputTokensReported"] === true
-        ? {}
-        : { cache_write_input_tokens_reported: false }),
-      ...(modelUsage === undefined ? {} : { modelUsage }),
-    },
+    usage: modelUsage === undefined ? usage : { ...usage, modelUsage },
     complete: coverage === "complete" && (!requireWorkerUsage || hasWorkers),
     ...(requireWorkerUsage && !hasWorkers
       ? { missingThreadCount: Math.max(1, ownership.missingThreadCount ?? 0) }
@@ -376,6 +375,8 @@ interface SessionUsage {
   startedAt: number | null;
   inheritedUsage: ScanTokenUsage | null;
   replaying: boolean;
+  ownedTurnStarted: boolean;
+  interrupted: boolean;
   firstReplayCounter: boolean;
   usage: ScanTokenUsage | null;
   tokensUpdatedAt: string | null;
@@ -506,6 +507,8 @@ function createSessionUsage(observeUsage: boolean): SessionUsage {
     startedAt: null as number | null,
     inheritedUsage: null as ScanTokenUsage | null,
     replaying: false,
+    ownedTurnStarted: false,
+    interrupted: false,
     firstReplayCounter: false,
     usage: null,
     tokensUpdatedAt: null,
@@ -2798,6 +2801,7 @@ export class ScanCostTracker {
     // Native rollouts also establish descendant coverage.
     const incomplete = new Set(workerReceipts.usages.keys());
     const usageSessions = new Map<string, SessionUsage>();
+    let interrupted = false;
     for (const [path, tracked] of this.#sessions) {
       const threadId = tracked.threadId;
       if (threadId === null || !included.has(threadId)) continue;
@@ -2862,6 +2866,7 @@ export class ScanCostTracker {
           collectionErrors.push(error);
         }
       }
+      interrupted ||= session.interrupted;
       // Choose one copy using both receipts and cumulative lower bounds.
       // Equal totals can still precede later corrections in the full log.
       const previous = usageSessions.get(threadId);
@@ -3019,12 +3024,18 @@ export class ScanCostTracker {
       if (
         session.usage !== null &&
         (session.usage.total_tokens > (receipt?.total_tokens ?? -1) ||
-          // The SDK inserts zero when the final receipt omits cache writes.
           (session.usage.total_tokens === receipt?.total_tokens &&
             (receipt === session.counterUsage ||
               receipt.cache_write_input_tokens_reported === false ||
+              // A full rollout may correct cache reads without changing the
+              // SDK's explicitly reported writes or the billed token totals.
               (receipt === this.#receipts.get(threadId) &&
-                receipt.cache_write_input_tokens === 0))))
+                session.usage.input_tokens === receipt.input_tokens &&
+                session.usage.cached_input_tokens >
+                  receipt.cached_input_tokens &&
+                session.usage.cache_write_input_tokens_reported !== false &&
+                session.usage.cache_write_input_tokens ===
+                  receipt.cache_write_input_tokens))))
       ) {
         usages.set(threadId, session.usage);
       }
@@ -3070,7 +3081,7 @@ export class ScanCostTracker {
     }
     if (collectionErrors.length > 0)
       missingThreadCount = Math.max(1, missingThreadCount);
-    const complete = missingThreadCount === 0 && usage !== null;
+    const complete = missingThreadCount === 0 && usage !== null && !interrupted;
     if (observeUsage) this.#reportUsageObservation(usages, complete);
     if (
       this.#options.readBudgetUsage &&
@@ -3195,6 +3206,7 @@ export class ScanCostTracker {
         threadCount,
         missingThreadCount,
         {
+          ...(interrupted && { warnings: ["turn_interrupted"] }),
           coverageScope:
             collectionErrors.length === 0
               ? [
@@ -4097,6 +4109,14 @@ function readSessionEvent(
     session.events?.push(sessionObservation(session, event));
     return;
   }
+  if (
+    event["type"] === "event_msg" &&
+    payload["type"] === "task_started" &&
+    sessionOwnsTurn(session, payload, event["timestamp"])
+  ) {
+    session.ownedTurnStarted = true;
+    session.replaying = false;
+  }
   if (session.replaying) {
     if (event["type"] !== "event_msg") return;
     if (payload["type"] === "token_count" && isRecord(payload["info"])) {
@@ -4112,14 +4132,6 @@ function readSessionEvent(
         session.firstReplayCounter = false;
         session.responseBaseline = usage.total_tokens;
       }
-    }
-    if (
-      payload["type"] === "task_started" &&
-      sessionOwnsTurn(session, payload)
-    ) {
-      session.replaying = false;
-      updateSessionTurn(session, payload["turn_id"]);
-      session.events?.push(sessionObservation(session, event));
     }
     return;
   }
@@ -4381,6 +4393,12 @@ function readSessionEvent(
     return;
   }
   if (event["type"] !== "event_msg") return;
+  // A worker can inherit aborts even without a second session_meta record.
+  if (
+    payload["type"] === "turn_aborted" &&
+    (session.parentThreadId === null || session.ownedTurnStarted)
+  )
+    session.interrupted = true;
   if (
     session.threadId === progressThread &&
     payload["type"] === "item_completed"
@@ -5007,32 +5025,6 @@ function reconcileModelUsage(
   // A final receipt can classify existing input as cache reads or writes.
   // When all tokens have one observed model, the classification belongs to it.
   return new Map([[model, usage]]);
-}
-
-function subtractTokenUsage(
-  usage: ScanTokenUsage,
-  inherited: ScanTokenUsage,
-): ScanTokenUsage | null {
-  const unknownWrites =
-    usage.cache_write_input_tokens_reported === false ||
-    inherited.cache_write_input_tokens_reported === false;
-  // An omitted count is a lower bound. Only writes beyond the parent's
-  // maximum possible writes can be attributed to the fork.
-  const parentWrites =
-    inherited.cache_write_input_tokens_reported === false
-      ? inherited.input_tokens - inherited.cached_input_tokens
-      : inherited.cache_write_input_tokens;
-  const writes = usage.cache_write_input_tokens - parentWrites;
-  return tokenUsage({
-    input_tokens: usage.input_tokens - inherited.input_tokens,
-    cached_input_tokens:
-      usage.cached_input_tokens - inherited.cached_input_tokens,
-    cache_write_input_tokens: unknownWrites ? Math.max(0, writes) : writes,
-    ...(unknownWrites ? { cache_write_input_tokens_reported: false } : {}),
-    output_tokens: usage.output_tokens - inherited.output_tokens,
-    reasoning_output_tokens:
-      usage.reasoning_output_tokens - inherited.reasoning_output_tokens,
-  });
 }
 
 function isBlockedLogRead(error: unknown): boolean {

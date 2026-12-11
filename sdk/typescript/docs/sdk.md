@@ -492,12 +492,16 @@ completes, fails, or is canceled.
 Costs estimate API-equivalent model usage, not your bill or ChatGPT subscription
 allowance. Use `cost.estimatedUsdRange` for reporting. `maxCostUsd` uses the
 short-context estimate; in-flight requests can exceed it. Post-scan prompts run
-outside that limit. Verifying that the scan stayed within the limit requires
-complete usage for the scan and its workers. After successful Deep discovery,
-an observed subtotal above the limit can still yield a completed report.
+outside that limit. Matching earlier findings can also make model calls.
+
+Verifying the limit requires complete usage for the scan and its workers.
+If a provider omits usage for a response, `maxCostUsd` can underestimate
+spending even when coverage appears complete.
+
+After successful Deep discovery, an observed subtotal above the limit can
+still yield a completed report.
 If usage is partial, `cost` and `turnResult.usage` are null. Use `onMeasurement`
 for the subtotal and `onWarning` for the cost stop.
-Matching earlier findings can also make model calls.
 See [progress and cost](cli.md#progress-and-cost) for accounting and budget callbacks.
 
 New Deep scans preserve the selected aggregate and original terminal reason through
@@ -848,6 +852,14 @@ third argument's `sourceRepositories` when they are absent from
 reports carry this platform in their repository inventory. If you export only the
 normalized finding rows to JSONL, supply that metadata separately; the original
 finding evidence does not include the surrounding inventory.
+
+For local Tenable, Tenzai and CrowdStrike imports, keep the exact clone path
+when mapping a report to a custom Git server. If the hosting service is unknown,
+`/team/project` and `/team/project.git` can identify different repositories.
+For a known GitHub or GitLab host, include `platform` in `sourceRepositories`
+when preparing a file or normalized report. This lets the reader and checkout
+use the same rules for SSH remotes and the `.git` suffix. The standalone
+`readTenableFindings()` reader accepts this list as its third argument.
 
 #### Collect and normalize scanner evidence
 
