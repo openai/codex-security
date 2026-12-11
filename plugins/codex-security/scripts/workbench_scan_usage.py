@@ -1012,12 +1012,13 @@ def _read_rollout_usage(
             inherited_counters.clear()
             worker_reports.clear()
 
-    def remember_report(report: dict[str, int]) -> None:
-        if has_inherited_prefix:
-            for key in missing_since:
-                worker_reports.setdefault(key, []).append((report, snapshot_missing))
+    def remember_report(report: dict[str, int], missing: set[str]) -> None:
+        for key in missing_since:
+            worker_reports.setdefault(key, []).append((report, missing))
 
-    def correct_counter(counter: dict[str, int], key: str, start: int, extra: int) -> bool:
+    def correct_counter(
+        counter: dict[str, int], key: str, start: int, extra: int, checked: dict[int, bool]
+    ) -> bool:
         # Only a snapshot that actually reported this field covers the gap.
         # A carry across a restart, or a later sparse snapshot, cannot tell us.
         prefix = counter["totalTokens"] - period_receipts["totalTokens"]
@@ -1026,8 +1027,14 @@ def _read_rollout_usage(
                 continue
             if key not in missing:
                 return True
-            # Check the original total, before later receipts added capacity.
-            if _uncached_input(report) < extra:
+            # The reset and continuing counters can share a snapshot.
+            # Check its original capacity and apply each correction once.
+            if id(report) in checked:
+                if not checked[id(report)]:
+                    return False
+                continue
+            checked[id(report)] = _uncached_input(report) >= extra
+            if not checked[id(report)]:
                 pending_conflicts.append((report, missing))
                 return False
             report[key] += extra
@@ -1051,13 +1058,18 @@ def _read_rollout_usage(
                 if earlier["totalTokens"] <= start:
                     break
                 earlier[key] += extra
-            if not correct_counter(native_baseline, key, start, extra):
+            checked = {}
+            if not correct_counter(native_baseline, key, start, extra, checked):
                 native_baseline = period_receipts.copy()
             if continued_baseline is not None and not correct_counter(
-                continued_baseline, key, start, extra
+                continued_baseline, key, start, extra, checked
             ):
                 continued_baseline = None
             worker_reports.pop(key, None)
+        # The correction can explain a snapshot at the old worker total.
+        # Check it before the current receipt advances beyond that total.
+        if pending_conflicts and _same_token_totals(native_baseline, period_receipts):
+            check_pending_conflicts(native_baseline)
 
     def check_pending_conflicts(counter: dict[str, int] | None = None) -> None:
         # A snapshot that conflicts with the continuing counter must fit
@@ -1079,6 +1091,8 @@ def _read_rollout_usage(
                         previous, previous_missing = matched, remaining
                     requires_reset = True
                     drop_inherited_prefix()
+                    # A later thread total must still fit this worker snapshot.
+                    remember_report(matched, missing)
                     continue
             warnings.add("token_breakdown_unavailable")
 
@@ -1101,7 +1115,8 @@ def _read_rollout_usage(
             previous = receipts.copy()
         else:
             previous = matched
-            remember_report(previous)
+            if has_inherited_prefix:
+                remember_report(previous, snapshot_missing)
         if receipts is continued_baseline:
             if pending_conflicts or requires_reset:
                 warnings.add("token_breakdown_unavailable")
@@ -1376,17 +1391,21 @@ def _read_rollout_usage(
                     else None
                 )
                 if thread_reset or not period_receipts["totalTokens"]:
+                    period_receipts = _empty_token_usage()
                     period_reads_missing = False
                     inherited_counters.clear()
                     missing_since.clear()
                     worker_reports.clear()
-                if "cached_input_tokens" not in payload["usage"]:
-                    period_reads_missing = True
-                    missing_since["cachedInputTokens"] = period_receipts["totalTokens"]
-                    worker_reports.pop("cachedInputTokens", None)
-                if usage.get("cacheWriteInputTokensReported") is False:
-                    missing_since["cacheWriteInputTokens"] = period_receipts["totalTokens"]
-                    worker_reports.pop("cacheWriteInputTokens", None)
+                # A fully classified input cannot account for a delayed read
+                # or write. Keep the evidence for earlier gaps in that case.
+                if _uncached_input(usage):
+                    if "cached_input_tokens" not in payload["usage"]:
+                        period_reads_missing = True
+                        missing_since["cachedInputTokens"] = period_receipts["totalTokens"]
+                        worker_reports.pop("cachedInputTokens", None)
+                    if usage.get("cacheWriteInputTokensReported") is False:
+                        missing_since["cacheWriteInputTokens"] = period_receipts["totalTokens"]
+                        worker_reports.pop("cacheWriteInputTokens", None)
                 if thread_reset:
                     check_pending_conflicts()
                     # When the response covers the reset period, fill only
@@ -1404,6 +1423,9 @@ def _read_rollout_usage(
                         if thread_usage is None:
                             warnings.add("token_breakdown_unavailable")
                             thread_usage = usage.copy()
+                        # The comparison period starts with the same counts
+                        # as the reset thread. Only the receipt is billed.
+                        comparison = thread_usage
                     # A worker's legacy snapshot may keep the parent prefix
                     # after a native reset. Accept it only if both counters
                     # advance by exactly the receipts, in either event order.
@@ -1447,7 +1469,6 @@ def _read_rollout_usage(
                             previous_missing = set()
                     prefix_unclassified = 0
                     pre_scan_baseline = False
-                    period_receipts = _empty_token_usage()
                 else:
                     # A snapshot may already include this receipt or cover
                     # only the receipts before a resume. In either case the
@@ -1488,7 +1509,7 @@ def _read_rollout_usage(
                     elif native_baseline["totalTokens"] == 0:
                         period_receipts = _empty_token_usage()
                         extends_period = covers_thread
-                    if has_inherited_prefix and extends_period:
+                    if (has_inherited_prefix or worker_reports) and extends_period:
                         comparison = _worker_receipt(
                             usage,
                             period_receipts,
@@ -1676,6 +1697,7 @@ def _read_rollout_usage(
                     if baseline is not None:
                         matches_receipts = True
                         drop_inherited_prefix()
+                        remember_report(baseline, snapshot_missing)
                         continued_baseline = None
                 snapshot, missing = baseline, filled
             else:
@@ -1738,8 +1760,8 @@ def _read_rollout_usage(
             ):
                 delta["cacheWriteInputTokensReported"] = False
             previous = baseline
-            if matched_parent or matches_receipts:
-                remember_report(baseline)
+            if has_inherited_prefix and (matched_parent or matches_receipts):
+                remember_report(baseline, snapshot_missing)
             unmatched_snapshot = not (matches_receipts or matched_parent or reset)
             pre_scan_baseline = timestamp < started_at
             if isinstance(current_turn_id, str):

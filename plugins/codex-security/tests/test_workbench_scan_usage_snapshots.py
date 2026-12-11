@@ -1406,19 +1406,25 @@ def test_late_cache_correction_reaches_the_next_snapshot_once(scan_usage, tmp_pa
 
 @pytest.mark.parametrize("position", [0, 1, 2, 3])
 @pytest.mark.parametrize("intervening", [False, True])
-@pytest.mark.parametrize("first_report", [1, 2])
+@pytest.mark.parametrize("first_report", [1, 2, 3])
 def test_thread_and_snapshot_can_supply_the_same_missing_reads(
     scan_usage, tmp_path, position, first_report, intervening
 ):
     events = []
-    for index, (size, total) in enumerate(((20, 20), (30, 50), (10, 60))):
+    sizes = [20, 30, 10]
+    if first_report == 3:
+        sizes.append(10)
+    total = 0
+    for index, size in enumerate(sizes):
+        total += size
         writes = total - 20
         response = _response_event(START, "scan-worker", str(index), size, size // 10)
         response["payload"].update(
             usage=_tokens(
                 size,
                 size // 10,
-                cached_input_tokens=0 if index else None,
+                # The second receipt has no room for any delayed reads.
+                cached_input_tokens=None if index == 0 or (first_report == 3 and index == 1) else 0,
                 writes=size if index else 0,
             ),
             thread_token_usage=_tokens(
@@ -1434,7 +1440,13 @@ def test_thread_and_snapshot_can_supply_the_same_missing_reads(
     if intervening and position <= 2:
         events.insert(3, _token_event(START, 80, 8, cached_input_tokens=None, writes=40))
     events.append(
-        _token_event(START, 90, 9, cached_input_tokens=25 if intervening else None, writes=50)
+        _token_event(
+            START,
+            total + 30,
+            total // 10 + 3,
+            cached_input_tokens=25 if intervening else None,
+            writes=total - 10,
+        )
     )
     usage = _read_worker_snapshots(
         scan_usage,
@@ -1442,7 +1454,7 @@ def test_thread_and_snapshot_can_supply_the_same_missing_reads(
         _token_event(START, 30, 3, cached_input_tokens=5, writes=10),
         events,
     )
-    assert usage.tokens == _counts(60, 0, 6, cache_write_input_tokens=40)
+    assert usage.tokens == _counts(total, 0, total // 10, cache_write_input_tokens=total - 20)
     assert not usage.warnings
 
 
@@ -1527,3 +1539,109 @@ def test_a_delayed_write_count_rechecks_the_original_snapshot(scan_usage, tmp_pa
     )
     assert usage.tokens["totalTokens"] == 66
     assert not usage.warnings
+
+
+def _worker_cache_receipts(rows, *, prior_inputs=0, prior_reads=0):
+    inputs = reads = 0
+    for index, (size, cached, writes, thread_writes) in enumerate(rows):
+        inputs += size
+        reads += cached
+        turn_inputs = prior_inputs + inputs
+        response = _response_event(START, "scan-worker", str(index), size, size // 10)
+        response["payload"].update(
+            usage=_tokens(size, size // 10, cached_input_tokens=cached, writes=writes),
+            thread_token_usage=_tokens(
+                inputs, inputs // 10, cached_input_tokens=reads, writes=thread_writes
+            ),
+            turn_token_usage=_tokens(
+                turn_inputs, turn_inputs // 10, cached_input_tokens=prior_reads + reads, writes=None
+            ),
+        )
+        yield response
+
+
+def test_restart_keeps_the_new_threads_explicit_snapshot(scan_usage, tmp_path):
+    first, second = _worker_cache_receipts(
+        [(20, 8, None, None), (30, 27, 3, 15)], prior_inputs=30, prior_reads=25
+    )
+    events = [
+        _response_event(START, "scan-worker", "before", 30, 3, cached_input_tokens=25),
+        _token_event(START, 40, 4, cached_input_tokens=25, writes=10),
+        _task(START, "task_started", "turn-scan-worker"),
+        first,
+        _token_event(START, 60, 6, cached_input_tokens=33, writes=22),
+        second,
+    ]
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 10, 1, writes=10),
+        events,
+        turn="legacy",
+        following=_token_event(START, 100, 10, cached_input_tokens=60, writes=25),
+    )
+    # Only the second response reports writes. The legacy turn adds none.
+    assert usage.tokens["cacheWriteInputTokens"] == 3
+    assert usage.tokens["totalTokens"] == 99
+    assert not usage.warnings
+
+
+def test_late_writes_can_confirm_a_worker_before_the_latest_receipt(scan_usage, tmp_path):
+    first, second, third = _worker_cache_receipts(
+        [(20, 8, None, None), (30, 22, 3, None), (10, 0, 0, 15)]
+    )
+    # The thread only confirms the 50-input snapshot on its next response.
+    events = [first, _token_event(START, 50, 5, cached_input_tokens=30, writes=None), second, third]
+    usage = _read_worker_snapshots(
+        scan_usage, tmp_path, _token_event(START, 30, 3, writes=10), events
+    )
+    assert usage.tokens["totalTokens"] == 66
+    assert usage.tokens["cacheWriteInputTokens"] == 3
+    assert not usage.warnings
+
+
+def test_restart_can_report_writes_missing_from_the_first_response(scan_usage, tmp_path):
+    events = [
+        _response_event(START, "scan-worker", "before", 10, 1),
+        _token_event(START, 20, 2, writes=10),
+        _task(START, "task_started", "turn-scan-worker"),
+        *_worker_cache_receipts([(20, 8, None, 12), (30, 27, 3, 15)], prior_inputs=10),
+        _token_event(START, 70, 7, cached_input_tokens=35, writes=None),
+    ]
+    usage = _read_worker_snapshots(
+        scan_usage, tmp_path, _token_event(START, 10, 1, writes=10), events
+    )
+    assert usage.tokens["totalTokens"] == 66
+    assert usage.tokens["cacheWriteInputTokens"] == 3
+    assert not usage.warnings
+
+
+def test_both_counters_share_one_write_correction(scan_usage, tmp_path):
+    first, second, third = _worker_cache_receipts(
+        [(20, 11, None, None), (10, 0, 10, None), (10, 10, 0, 18)]
+    )
+    events = [
+        first,
+        _token_event(START, 30, 3, cached_input_tokens=11, writes=None),
+        second,
+        _token_event(START, 40, 4, cached_input_tokens=21, writes=None),
+        third,
+    ]
+    usage = _read_worker_snapshots(
+        scan_usage, tmp_path, _token_event(START, 10, 1, writes=10), events
+    )
+    assert usage.tokens["totalTokens"] == 44
+    assert usage.tokens["cacheWriteInputTokens"] == 10
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_a_late_total_must_still_fit_a_confirmed_worker_snapshot(scan_usage, tmp_path, position):
+    events = list(_worker_cache_receipts([(20, 8, None, None), (30, 22, 3, None), (10, 0, 0, 21)]))
+    # The parent's 30 writes cannot fit. Neither can the worker's 21,
+    # even though the last response gives the thread enough room.
+    events.insert(position, _token_event(START, 50, 5, cached_input_tokens=30, writes=None))
+    usage = _read_worker_snapshots(
+        scan_usage, tmp_path, _token_event(START, 30, 3, writes=30), events
+    )
+    assert "token_breakdown_unavailable" in usage.warnings
