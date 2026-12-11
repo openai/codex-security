@@ -38,7 +38,7 @@ def list_global_findings(
     scan_scope = None
     allowed_ids = None
     if repository is not None:
-        repository = identities.history_path(str(Path(repository).expanduser().absolute()))
+        repository = identities.history_path(repository)
         requested = identities.for_path(repository)
         if (
             requested.stored_identity
@@ -48,9 +48,7 @@ def list_global_findings(
         ):
             scan_scope = identities.scope_for_path(repository)
         else:
-            clauses, parameters = scan_history.repository_scan_scope(
-                connection, repository, identities=identities
-            )
+            clauses, parameters = scan_history.history_scan_scope(identities, repository)
             allowed_ids = {
                 row[0]
                 for row in connection.execute(
