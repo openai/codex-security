@@ -153,7 +153,14 @@ test('inspector keyboard navigation preserves the selected route and detection b
   await press(' ');
   assert.equal(await evaluate('document.activeElement.dataset.step'), '0');
   assert.equal(await visibleFocus(), '0');
-  await click('#full');
+  await evaluate('document.querySelector("#full").focus()');
+  await press(' ');
+  assert.equal(await visibleFocus(), 'next');
+  await click('[data-panel="controls"]');
+  await evaluate('document.querySelector("#next").focus()');
+  await press(' ');
+  assert.equal(await visibleFocus(), 'full');
+  await press(' ');
   for (const panel of ['trace', 'map']) {
     await evaluate(`document.querySelector('#${panel} [data-control-inspect="filter"]').focus()`);
     await press(panel === 'trace' ? ' ' : 'Enter');

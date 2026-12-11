@@ -81,11 +81,14 @@ function focusTarget(el) {
 }
 function restoreFocus(selector) {
   if (!selector) return;
-  let target = document.querySelector(selector);
-  const moved = !target || target.disabled;
-  if (target?.disabled) target = document.querySelector('[data-step="' + state.step + '"]');
-  if (!target) target = document.querySelector('#rail button.active');
-  target?.focus({preventScroll:!moved});
+  const target = document.querySelector(selector);
+  if (target && !target.disabled) return target.focus({preventScroll:true});
+  if (target?.disabled) {
+    const step = document.querySelector('[data-step="' + state.step + '"]')
+      || document.querySelector('#trace-navigation button:enabled');
+    if (step) return step.focus();
+  }
+  document.querySelector('#rail button.active')?.focus();
 }
 function currentView() {
   const s = hypothesis();
