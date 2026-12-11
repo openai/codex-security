@@ -836,6 +836,72 @@ def test_final_continuation_validates_omitted_writes(measure, snapshot_first, re
     assert usage.tokens == _counts(50, 0, 5, cache_write_input_tokens=3)
 
 
+@pytest.mark.parametrize("completion_turn", [False, True])
+def test_late_snapshot_after_resume_only_counts_for_the_completion_turn(
+    scan_usage, tmp_path, completion_turn
+):
+    receipt = _response_event(START, "scan-parent", "r2", 30, 3, turn_id="first")
+    receipt["payload"].update(
+        usage=_tokens(30, 3, writes=3),
+        turn_token_usage=_tokens(50, 5, writes=3),
+        thread_token_usage=_tokens(30, 3, writes=3),
+    )
+    later = START + timedelta(seconds=1)
+    snapshot = _token_event(later, 50, 5, cached_input_tokens=48, writes=None)
+    done = _task(later if completion_turn else START, "task_complete", "first")
+    path = _rollout(
+        tmp_path,
+        "scan-parent",
+        [
+            _task(START, "task_started", "first"),
+            _response_event(START, "scan-parent", "r1", 20, 2, turn_id="first"),
+            _task(START, "task_started", "first"),
+            receipt,
+            *([snapshot, done] if completion_turn else [done, snapshot]),
+        ],
+    )
+    usage = _measure_rollout(
+        scan_usage, path, START, START, completed_turn_id="first" if completion_turn else None
+    )
+    assert usage.warnings == ({"token_breakdown_unavailable"} if completion_turn else set())
+    assert usage.tokens == _counts(50, 0, 5, cache_write_input_tokens=3)
+
+
+@pytest.mark.parametrize("snapshot_first", [False, True])
+@pytest.mark.parametrize("reads", [47, 48])
+def test_continuation_cache_conflict_survives_a_newer_snapshot(measure, snapshot_first, reads):
+    first = _response_event(START, "scan-parent", "r1", 20, 2, turn_id="first")
+    first["payload"].update(
+        usage=_tokens(20, 2, writes=3),
+        turn_token_usage=_tokens(20, 2, writes=3),
+        thread_token_usage=_tokens(20, 2, writes=3),
+    )
+    second = _response_event(START, "scan-parent", "r2", 30, 3, turn_id="first")
+    second["payload"].update(
+        usage=_tokens(30, 3, writes=None),
+        turn_token_usage=_tokens(50, 5, writes=None),
+        thread_token_usage=_tokens(30, 3, writes=None),
+    )
+    third = _response_event(START, "scan-parent", "r3", 40, 4, turn_id="first", turn_usage=(90, 9))
+    third["payload"]["thread_token_usage"] = _tokens(70, 7, writes=None)
+    snapshot = _token_event(START, 90, 9, cached_input_tokens=None, writes=None)
+    usage = measure(
+        _task(START, "task_started", "first"),
+        first,
+        _task(START, "task_started", "first"),
+        second,
+        _token_event(START, 50, 5, cached_input_tokens=reads, writes=None),
+        *([snapshot, third] if snapshot_first else [third, snapshot]),
+        _task(START, "task_complete", "first"),
+    )
+    # Three known writes leave room for at most 47 reads in the earlier snapshot.
+    assert usage.warnings == ({"token_breakdown_unavailable"} if reads == 48 else set())
+    assert usage.tokens == {
+        **_counts(90, 0, 9, cache_write_input_tokens=3),
+        "cacheWriteInputTokensReported": False,
+    }
+
+
 @pytest.mark.parametrize("snapshot_first", [False, True])
 def test_unreported_writes_keep_the_known_receipt_subtotal(measure, scan_usage, snapshot_first):
     first = _response_event(START, "scan-parent", "r1", 20, 2, turn_id="first")

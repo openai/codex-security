@@ -971,6 +971,7 @@ def _read_rollout_usage(
     previous = _empty_token_usage()
     native_baseline = previous.copy()
     continued_baseline = None
+    continued_cache_conflict = False
     last_thread_usage = None
     pre_scan_baseline = False
     has_inherited_prefix = False
@@ -1005,6 +1006,8 @@ def _read_rollout_usage(
         else:
             previous = matched
         if receipts is continued_baseline:
+            if continued_cache_conflict:
+                warnings.add("token_breakdown_unavailable")
             continued_baseline = None
         native_baseline = previous.copy()
 
@@ -1278,6 +1281,7 @@ def _read_rollout_usage(
                     continued_baseline = None
                     if covers_thread and native_baseline["totalTokens"] > 0:
                         continued_baseline = native_baseline.copy()
+                        continued_cache_conflict = False
                         _add_token_usage(continued_baseline, thread_usage)
                     if continued_baseline is not None and _same_token_totals(
                         previous, continued_baseline
@@ -1378,12 +1382,9 @@ def _read_rollout_usage(
             if event.get("type") != "event_msg" or payload.get("type") != "token_count":
                 continue
             timestamp = _timestamp(event.get("timestamp"))
-            in_window = (
-                timestamp is not None
-                and timestamp >= started_at
-                and not past_scan_end(timestamp, current_turn_id)
-            )
-            if in_window:
+            if timestamp is not None and past_scan_end(timestamp, current_turn_id):
+                continue
+            if timestamp is not None and timestamp >= started_at:
                 limit = _rate_limit_snapshot(payload.get("rate_limits"), timestamp)
                 _retain_rate_limit(result.rate_limits, limit)
             if "info" in payload and payload["info"] is None:
@@ -1414,7 +1415,9 @@ def _read_rollout_usage(
                         # Keep explicit counts on this candidate even if a newer
                         # snapshot arrives first. Report conflicts only if chosen.
                         candidate, _ = _with_receipt_details(snapshot, missing, continued_baseline)
-                        if candidate is not None:
+                        if candidate is None:
+                            continued_cache_conflict = True
+                        else:
                             continued_baseline = candidate
                     previous = snapshot
                     previous_missing = missing
@@ -1432,8 +1435,7 @@ def _read_rollout_usage(
                     previous, snapshot, missing - {"reasoningOutputTokens"}
                 )
             if snapshot is None or baseline is None:
-                if not past_scan_end(timestamp, current_turn_id):
-                    warnings.add("token_breakdown_unavailable")
+                warnings.add("token_breakdown_unavailable")
                 continue
             if matches_receipts:
                 native_baseline = baseline.copy()
@@ -1476,8 +1478,6 @@ def _read_rollout_usage(
                 delta["cacheWriteInputTokensReported"] = False
             previous = baseline
             pre_scan_baseline = timestamp < started_at
-            if past_scan_end(timestamp, current_turn_id):
-                continue
             if isinstance(current_turn_id, str):
                 measured_turns.add(current_turn_id)
             if pre_scan_baseline:
