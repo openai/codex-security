@@ -372,6 +372,17 @@ def test_sdk_clock_marker_is_private_to_saved_usage(deep, workbench_api):
         )
     record = {"usage": stored["usage"], "rolloutTimes": times, "rolloutCounts": counts}
     assert json.loads(workbench_api["encode_scan_cost"](record)) == record
+    at = (deep.started_at + timedelta(microseconds=1)).isoformat()
+    cutoffs = {"thread:worker": at}
+    saved = {**record, "sdkCutoffs": cutoffs}
+    assert json.loads(workbench_api["encode_scan_cost"](saved)) == saved
+    with pytest.raises(SystemExit, match="invalid measured"):
+        workbench_api["parse_scan_cost"](
+            json.dumps({"usage": stored["usage"], "sdkCutoffs": cutoffs})
+        )
+    for invalid in [{"thread:scan-parent": at}, {"thread:other": at}, {"thread:worker": "bad"}]:
+        with pytest.raises(SystemExit, match="invalid measured"):
+            workbench_api["encode_scan_cost"]({**record, "sdkCutoffs": invalid})
     # Older records included only counts with rollout timestamps.
     timed = {key: counts[key] for key in times}
     old = {**record, "rolloutCounts": timed}
@@ -855,7 +866,9 @@ def test_retry_cannot_date_an_older_receipt_with_an_unrelated_rollout(deep, repl
 
 
 @pytest.mark.parametrize("delay", [3, 7])
-def test_first_worker_rollout_can_correct_a_saved_sdk_count(deep, delay):
+@pytest.mark.parametrize("older_record", [False, True])
+@pytest.mark.parametrize("save_repeat", [None, False, True])
+def test_first_worker_rollout_can_correct_a_saved_sdk_count(deep, delay, older_record, save_repeat):
     def at(offset):
         return deep.started_at + timedelta(microseconds=offset)
 
@@ -863,14 +876,32 @@ def test_first_worker_rollout_can_correct_a_saved_sdk_count(deep, delay):
     deep.write_rollout(
         "first", [_token_event(at(6), 150, cached_input_tokens=140)], parent="scan-parent"
     )
+    if save_repeat is not None:
+        deep.write_rollout("third", [_token_event(at(1), 150)], parent="scan-parent")
     deep.receipt("second", _tokens(150, cached_input_tokens=140), attempt=2, delay=2)
     assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 280
+    if older_record:
+        # Older records stored counts only for threads with a rollout.
+        with closing(sqlite3.connect(deep.state_dir / "workbench.sqlite3")) as db, db:
+            db.execute(
+                """UPDATE scans SET cost_json = json_remove(cost_json,
+                       '$.rolloutCounts."thread:second"') WHERE id = ?""",
+                (deep.scan_id,),
+            )
     _rollout(
         deep.target.parent,
         "first",
         [_token_event(at(4), 150, cached_input_tokens=140)],
         parent_thread_id="scan-parent",
     )
+    if save_repeat is not None:
+        _rollout(
+            deep.target.parent, "third", [_token_event(at(8), 150)], parent_thread_id="scan-parent"
+        )
+    if save_repeat:
+        repeated = deep.fail()["scan"]
+        assert "sdkCutoffs" not in repeated and "sdkCutoffs" not in repeated["usage"]
+        assert datetime.fromisoformat(repeated["usage"]["tokensUpdatedAt"]) == at(8)
     deep.write_rollout("second", [_token_event(at(delay), 150)], parent="scan-parent")
     assert deep.read_usage()["cachedInputTokens"] == 140
     for _ in range(2):

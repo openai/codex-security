@@ -79,6 +79,7 @@ def stored_scan_cost_fields(value: str | None, *, for_merge: bool = False) -> di
             ("rolloutTokenTime", bool),
             ("rolloutTimes", dict),
             ("rolloutCounts", dict),
+            ("sdkCutoffs", dict),
             ("tokenScope", list),
             ("tokenAttempts", list),
             ("tokenWrites", int),
@@ -250,7 +251,21 @@ def merge_scan_usage_fields(
             if source.get("rolloutTimes"):
                 merged["rolloutTimes"] = source["rolloutTimes"]
                 if source.get("rolloutCounts"):
-                    merged["rolloutCounts"] = source["rolloutCounts"]
+                    counts = source["rolloutCounts"]
+                    merged["rolloutCounts"] = counts
+                    # A repeat can advance a sibling's clock without changing
+                    # when we first saw an SDK-only worker's counts.
+                    cutoffs = {
+                        key: at
+                        for prior in observations
+                        for key, at in prior.get("sdkCutoffs", {}).items()
+                        if key not in source["rolloutTimes"]
+                        and key in counts
+                        and counts[key] == prior.get("rolloutCounts", {}).get(key)
+                        and at != usage["tokensUpdatedAt"]
+                    }
+                    if cutoffs:
+                        merged["sdkCutoffs"] = cutoffs
             if usage.get("source") == "codex_runtime":
                 if source.get("rolloutTokenTime"):
                     merged["rolloutTokenTime"] = True
@@ -637,6 +652,36 @@ def collect_scan_usage_safely(
         return _unavailable_usage("usage_collection_failed")
 
 
+def _saved_rollout_counts(
+    stored: Mapping[str, Any], scope: set[str], roles: Mapping[str, Any]
+) -> dict[str, dict[str, int]]:
+    """Recover an omitted SDK subtotal only when a single thread accounts for the difference."""
+    times = stored.get("rolloutTimes", {})
+    counts = stored.get("rolloutCounts", {})
+    threads = {key for key in scope if key.startswith("thread:")}
+    missing = threads - counts.keys()
+    if (
+        times
+        and len(missing) == 1
+        and times.keys() <= counts.keys() <= threads
+        and len(threads) == sum(role["threadCount"] for role in roles.values())
+    ):
+        remainder = {
+            field: sum(role[field] for role in roles.values())
+            - sum(row[field] for row in counts.values())
+            for field in TOKEN_FIELDS.values()
+        }
+        if min(remainder.values()) >= 0 and _uncached_input(remainder) >= 0:
+            if any(
+                role.get("cacheWriteInputTokensReported") is False for role in roles.values()
+            ) and all(
+                row.get("cacheWriteInputTokensReported") is not False for row in counts.values()
+            ):
+                remainder["cacheWriteInputTokensReported"] = False
+            return {**counts, missing.pop(): remainder}
+    return counts
+
+
 def collect_retry_usage(
     connection: sqlite3.Connection,
     scan: sqlite3.Row,
@@ -684,19 +729,25 @@ def collect_retry_usage(
         for key, at in times.items()
         if key not in replaced or _timestamp_ns(replaced[key]) < _timestamp_ns(at)
     }
-    counts = stored.get("rolloutCounts", {})
+    counts = _saved_rollout_counts(stored, scope, roles)
+    cutoffs = {
+        key: stored.get("sdkCutoffs", {}).get(key, previous["tokensUpdatedAt"])
+        for key in counts.keys() - times.keys()
+    }
+    if cutoffs:
+        stored = {**stored, "rolloutCounts": counts, "sdkCutoffs": cutoffs}
+
     # Check every worker even when another one is stale. A more complete
     # reading can still win on quality and needs the verified clocks.
     stale = False
     replayed = False
     # A worker that previously contributed only an SDK receipt can now
-    # have its first timed correction. Compare it with the saved scan time.
+    # have its first timed correction. Compare it with that worker's cutoff.
     newer_event = any(
-        key not in times
-        and key in counts
+        key in cutoffs
         and reading != counts[key]
         and at is not None
-        and _timestamp_ns(at) > _timestamp_ns(previous["tokensUpdatedAt"])
+        and _timestamp_ns(at) > _timestamp_ns(cutoffs[key])
         for key, (at, reading) in events.items()
     )
     for key, at in surviving.items():
@@ -727,7 +778,7 @@ def collect_retry_usage(
             for key, (at, reading) in events.items()
             if at is not None
             and counts.get(key) == reading
-            and _timestamp_ns(at) > _timestamp_ns(times.get(key, previous["tokensUpdatedAt"]))
+            and _timestamp_ns(at) > _timestamp_ns(times.get(key) or cutoffs[key])
         }
         if confirmed:
             times = {**times, **confirmed}

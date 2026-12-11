@@ -306,6 +306,14 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
                     and all(_valid_rollout_counts(row) for row in counts.values())
                 ):
                     allowed.add("rolloutCounts")
+                    cutoffs = cost.get("sdkCutoffs")
+                    if (
+                        isinstance(cutoffs, dict)
+                        and cutoffs
+                        and cutoffs.keys() <= counts.keys() - times.keys()
+                        and all(usage_timestamp(at) is not None for at in cutoffs.values())
+                    ):
+                        allowed.add("sdkCutoffs")
             attempts = cost.get("tokenAttempts")
             if (
                 isinstance(attempts, list)
