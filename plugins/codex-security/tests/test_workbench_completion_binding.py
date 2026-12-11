@@ -1258,6 +1258,7 @@ def test_completion_recovers_malformed_hardening_portfolios(draft, hardening):
     assert "hardening" not in draft.manifest()
 
 
+@pytest.mark.parametrize("draft", ["standard", "deep"], indirect=True)
 def test_completion_includes_portfolio_saved_after_the_draft(draft):
     portfolio = draft.directory / "hardening/hardening.md"
     portfolio.parent.mkdir()
@@ -1265,3 +1266,10 @@ def test_completion_includes_portfolio_saved_after_the_draft(draft):
     draft.run()
     assert draft.manifest()["hardening"] == {"portfolioPath": "hardening/hardening.md"}
     assert "(hardening/hardening.md)" in (draft.directory / "report.md").read_text("utf-8")
+
+
+def test_deep_completion_rejects_a_missing_declared_portfolio(deep_draft):
+    manifest = deep_draft.read("scan-manifest")
+    manifest["scan"]["hardening"] = {"portfolioPath": "hardening/hardening.md"}
+    deep_draft.write("scan-manifest", manifest)
+    deep_draft.reject("portfolioPath")

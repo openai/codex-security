@@ -3205,6 +3205,7 @@ def _prepare_scan_finalization(
         _populate_unsealed_finding_identities(manifest, findings)
     if not was_sealed and recover_unsealed:
         _recover_unsealed_coverage(coverage, schema_dir, scan_dir, warnings, discarded_findings)
+    if not was_sealed and (recover_unsealed or "hardening" not in scan):
         _recover_unsealed_hardening(manifest, scan_dir, warnings)
     if was_sealed or scan["status"] != "completed":
         _validate_findings(manifest, findings_for_validation)
