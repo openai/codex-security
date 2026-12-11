@@ -3068,6 +3068,18 @@ even if the workflow has not completed or later failed. Missing models return
 an error rather than generating or substituting one. Historical models in sealed
 scans need a matching manifest digest.
 
+On macOS and Linux with procfs, the CLI and SDK can print a sealed scan's
+embedded model from a results directory without Python. They verify the indexed
+artifacts and render the manifest model even if `threatmodel.md` is missing
+or stale.
+
+```bash
+codex-security export /path/to/scan-results --artifact threat-model --output -
+```
+
+Saved-scan lookup, Windows, file output, drafts and legacy Markdown files still
+use Python. An explicit `--python` or SDK `pythonPath` also selects Python.
+
 To print a policy workflow's saved threat model, pass its results directory and
 `--output -`:
 

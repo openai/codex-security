@@ -1,10 +1,13 @@
 import { normalizedScanRelativePath } from "./contract-values.js";
-import { readCompletedThreatModelPath } from "./contract.js";
+import {
+  readCompletedThreatModelPath,
+  readSealedThreatModelExport,
+} from "./contract.js";
 import type { ScanManifest } from "./models.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import { spawn } from "node:child_process";
 import { realpath as callbackRealpath } from "node:fs";
-import { lstat, realpath } from "node:fs/promises";
+import { access, constants, lstat, realpath } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { finished as watchFinished, Writable } from "node:stream";
 import { finished, pipeline } from "node:stream/promises";
@@ -13,6 +16,7 @@ import type { JsonObject } from "./config.js";
 import { resolveConfigPath } from "./config-path.js";
 import { CodexSecurityError } from "./errors.js";
 import {
+  abortable,
   pathAncestors,
   relativePathIsOutside as isOutsidePath,
 } from "./targets.js";
@@ -267,6 +271,18 @@ export async function readThreatModelPath(
   }
 }
 
+async function supportsModelExport(): Promise<boolean> {
+  // Keep the Python reader's sharing and reparse-point checks on Windows.
+  if (process.platform !== "linux") return process.platform === "darwin";
+  // The Linux reader looks up files through held directory descriptors.
+  try {
+    await access("/proc/self/fd", constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function runArtifactExport(
   arguments_: ArtifactExportArguments,
   output?: ArtifactOutput,
@@ -274,6 +290,30 @@ export async function runArtifactExport(
 ): Promise<string | undefined> {
   const artifact = arguments_.artifact ?? "findings";
   resolveArtifactFormat(artifact, arguments_.format, arguments_.avitTemplate);
+  if (
+    artifact === "threat-model" &&
+    arguments_.output === "-" &&
+    arguments_.pythonPath === undefined &&
+    !arguments_.includeMetadata &&
+    (await supportsModelExport())
+  ) {
+    if (arguments_.sourceRoot !== undefined)
+      throw new CodexSecurityError(
+        "source-root is only supported for SARIF exports",
+      );
+    const { signal } = arguments_;
+    const markdown = await readSealedThreatModelExport(
+      arguments_.scanDir,
+      signal,
+    );
+    signal?.throwIfAborted();
+    if (markdown !== undefined) {
+      if (output === undefined) return markdown;
+      // Let a pending stdout write observe its eventual error even after abort.
+      await abortable(() => writeArtifactOutput(output, markdown), signal);
+      return;
+    }
+  }
   const source = await resolveArtifactSource(arguments_.sourceRoot);
   const result = await runArtifactHelper(
     [

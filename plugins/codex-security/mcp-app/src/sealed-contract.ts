@@ -59,6 +59,27 @@ export interface LoadedSealedContract {
   review: NonNullable<ScanManifest["scan"]["review"]>;
 }
 
+function savedModelInput(scan: ScanManifest["scan"], legacyDiff = false) {
+  const { target } = scan;
+  const baseRevision =
+    !legacyDiff && target.kind === "git_diff" ? target.baseRevision : undefined;
+  return {
+    threatModel: scan.threatModel,
+    provenance: {
+      source: "scan",
+      scanId: scan.id,
+      target: target.displayName,
+      baseRevision,
+      revision: baseRevision
+        ? target.headRevision || target.revision
+        : target.revision || target.headRevision,
+      snapshotDigest: target.snapshotDigest,
+      scanScope: scan.scope,
+      status: scan.status,
+    },
+  };
+}
+
 async function readThreatModelPath(
   root: ScanRoot,
   scan: ScanManifest["scan"],
@@ -67,25 +88,12 @@ async function readThreatModelPath(
   const name = "threatmodel.md";
   const matches = (text: string) =>
     root.reader.matches(name, Buffer.from(text), signal);
-  const { target, threatModel } = scan;
-  const base = target.kind === "git_diff" && target.baseRevision;
+  const model = savedModelInput(scan);
   // Earlier diff documents omitted the base and preferred revision over headRevision.
-  for (const baseRevision of base ? [base, undefined] : [undefined]) {
-    const input = {
-      threatModel,
-      provenance: {
-        source: "scan",
-        scanId: scan.id,
-        target: target.displayName,
-        baseRevision,
-        revision: baseRevision
-          ? target.headRevision || target.revision
-          : target.revision || target.headRevision,
-        snapshotDigest: target.snapshotDigest,
-        scanScope: scan.scope,
-        status: scan.status,
-      },
-    };
+  const versions = model.provenance.baseRevision
+    ? [model, savedModelInput(scan, true)]
+    : [model];
+  for (const input of versions) {
     const current = renderThreatModel(input);
     if (await matches(current)) return join(root.path, name);
     // Compare complete documents. Older structured bodies left block markers
@@ -106,23 +114,55 @@ async function readThreatModelPath(
   return null;
 }
 
-export async function loadSealedContract(
-  scanDirectory: string,
-  options: {
-    pluginRoot?: string;
-    expectedScanId?: string;
-    expectedManifestDigest?: string;
-    signal?: AbortSignal;
-    // Preserve the existing readers' admission rules without changing public SDK options.
-    profile?: ContractProfile;
-  } = {},
-): Promise<{
+type ContractOptions = {
+  pluginRoot?: string;
+  expectedScanId?: string;
+  expectedManifestDigest?: string;
+  signal?: AbortSignal;
+};
+
+type SealedFiles = {
   contract: LoadedSealedContract;
   threatModelPath: string | null;
   scanDirectory: string;
   fileDigests: ReadonlyMap<string, string>;
-}> {
+};
+
+/** Leave policy drafts, unsealed scans and older Markdown files to the legacy reader. */
+export async function readSealedThreatModelExport(
+  scanDirectory: string,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  const loaded = await loadSealedContract(scanDirectory, {
+    profile: "threat-model-export",
+    signal,
+  });
+  if (!loaded) return;
+  const { scan } = loaded.contract.manifest;
+  const { threatModel, provenance } = savedModelInput(scan);
+  return renderThreatModel({
+    threatModel,
+    provenance: { ...provenance, provisional: scan.status !== "completed" },
+  });
+}
+
+export function loadSealedContract(
+  scanDirectory: string,
+  options?: ContractOptions & { profile?: ContractProfile },
+): Promise<SealedFiles>;
+export function loadSealedContract(
+  scanDirectory: string,
+  options: ContractOptions & { profile: "threat-model-export" },
+): Promise<SealedFiles | undefined>;
+export async function loadSealedContract(
+  scanDirectory: string,
+  options: ContractOptions & {
+    profile?: ContractProfile | "threat-model-export";
+  } = {},
+): Promise<SealedFiles | undefined> {
   const operation = options.profile ?? "sdk";
+  const modelExport = operation === "threat-model-export";
+  const jsonProfile = modelExport ? "threat-model" : operation;
   // Saved models share tracking's file checks, but follow the current
   // projection rules for Markdown content and integral line numbers.
   const profile = operation === "sdk" ? "sdk" : "tracking";
@@ -136,7 +176,9 @@ export async function loadSealedContract(
         ),
       ),
     options.signal,
-    operation,
+    // The current Python exporter enforces ECMAScript patterns and RFC 3339
+    // offsets. Tracking and historical document lookup keep their own rules.
+    modelExport ? "sdk" : operation,
   );
   return withVerifiedScanRoot(
     scanDirectory,
@@ -159,9 +201,36 @@ export async function loadSealedContract(
       fileDigests.set(filename, hash("sha256", bytes));
       const path =
         profile === "tracking" ? filename : join(scanRoot.path, filename);
-      return parseJson(path, bytes, operation);
+      return parseJson(
+        path,
+        bytes,
+        jsonProfile,
+        modelExport && filename === manifestFile,
+      );
     }
-    const rawManifest = await readScanJson(manifestFile);
+    let rawManifest: Record<string, unknown>;
+    try {
+      rawManifest = await readScanJson(manifestFile);
+    } catch (error) {
+      if (
+        modelExport &&
+        error instanceof ContractValidationError &&
+        nodeErrorCode(error.cause) === "ENOENT"
+      )
+        return;
+      throw error;
+    }
+    if (modelExport) {
+      const scan = rawManifest["scan"];
+      if (isRecord(scan)) {
+        const artifacts = scan["artifacts"];
+        // Drafts can retain obsolete seal timestamps. Only an index claims a seal.
+        const unsealed =
+          artifacts == null || (Array.isArray(artifacts) && !artifacts.length);
+        if (unsealed || !("threatModel" in scan)) return;
+      }
+      validateParsedJson(rawManifest, manifestFile);
+    }
     if (
       options.expectedManifestDigest !== undefined &&
       options.expectedManifestDigest !==
@@ -980,6 +1049,7 @@ function parseJson(
   path: string,
   bytes: Uint8Array,
   profile: ContractProfile = "sdk",
+  selectModel = false,
 ): Record<string, unknown> {
   let text: string;
   try {
@@ -1026,6 +1096,9 @@ function parseJson(
   if (!isRecord(payload)) {
     throw new ContractValidationError(`${path}: expected a JSON object.`);
   }
+  // Unsealed drafts can contain non-Unicode paths. Validate the manifest
+  // in the caller after selecting a sealed model.
+  if (selectModel) return payload;
   const trackingFindings =
     profile !== "sdk" && payload["documentType"] === "codex-security.findings";
   validateParsedJson(payload, path, !trackingFindings);

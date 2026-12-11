@@ -170,6 +170,15 @@ export function safeScopePath(value: string): string {
   }
 }
 
+export async function readSealedThreatModelExport(
+  scanDirectory: string,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  return translateContractError(signal, (helper) =>
+    helper.readSealedThreatModelExport(scanDirectory, signal),
+  );
+}
+
 export async function readCompletedThreatModelPath(
   directory: string,
   manifest: ScanManifest,
