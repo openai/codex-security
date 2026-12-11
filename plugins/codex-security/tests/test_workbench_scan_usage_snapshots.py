@@ -1645,3 +1645,65 @@ def test_a_late_total_must_still_fit_a_confirmed_worker_snapshot(scan_usage, tmp
         scan_usage, tmp_path, _token_event(START, 30, 3, writes=30), events
     )
     assert "token_breakdown_unavailable" in usage.warnings
+
+
+@pytest.mark.parametrize("snapshot_first", [False, True])
+def test_later_worker_snapshot_can_already_include_the_missing_writes(
+    scan_usage, tmp_path, snapshot_first
+):
+    first, second, third, fourth = _worker_cache_receipts(
+        [(20, 8, None, None), (30, 22, 3, None), (10, 10, 0, None), (10, 0, 0, 15)]
+    )
+    # The first snapshot excludes the parent. The next one already has
+    # the twelve missing writes that the thread confirms on response four.
+    explicit = _token_event(START, 60, 6, cached_input_tokens=40, writes=15)
+    events = [
+        first,
+        second,
+        _token_event(START, 50, 5, cached_input_tokens=30, writes=None),
+        *([explicit, third] if snapshot_first else [third, explicit]),
+        fourth,
+        _token_event(START, 70, 7, cached_input_tokens=40, writes=None),
+    ]
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 40, 4, writes=10),
+        events,
+        turn="legacy",
+        following=_token_event(START, 80, 8, cached_input_tokens=40, writes=15),
+    )
+    assert usage.tokens["cacheWriteInputTokens"] == 3
+    assert usage.tokens["totalTokens"] == 88
+    assert not usage.warnings
+
+
+def test_a_leading_worker_snapshot_does_not_inherit_parent_writes(scan_usage, tmp_path):
+    events = list(
+        _worker_cache_receipts(
+            [
+                (20, 8, None, None),
+                (30, 22, 3, None),
+                (10, 0, 0, None),
+                (10, 0, 0, None),
+                (10, 0, 0, None),
+                (10, 0, 0, 15),
+            ]
+        )
+    )
+    # Fifty inputs can only describe the first two worker responses.
+    # Including the parent would take at least sixty.
+    events.insert(1, _token_event(START, 50, 5, cached_input_tokens=30, writes=None))
+    events.insert(4, _token_event(START, 60, 6, cached_input_tokens=30, writes=15))
+    events.append(_token_event(START, 90, 9, cached_input_tokens=30, writes=None))
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 40, 4, writes=10),
+        events,
+        turn="legacy",
+        following=_token_event(START, 100, 10, cached_input_tokens=30, writes=15),
+    )
+    assert usage.tokens["totalTokens"] == 110
+    assert usage.tokens["cacheWriteInputTokens"] == 3
+    assert not usage.warnings
