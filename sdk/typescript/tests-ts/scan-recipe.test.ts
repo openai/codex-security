@@ -415,7 +415,6 @@ test("mixed leads resolve local sources before Standard and guard supplied SARIF
     "--leads",
     file,
     "--lead-workers=200%",
-    "--on-lead-resolution-failure=warn",
     "--max-time=6",
   ];
   const preview = await attempt(["scan", repository, ...flags, "--dry-run"]);
@@ -471,21 +470,22 @@ test("mixed leads resolve local sources before Standard and guard supplied SARIF
   const external = join(root, "external");
   await rename(dirname(source), external);
   const auto = ["scan", repository, "--leads=dependencies"];
-  const missing = await attempt(auto);
+  const missing = await attempt([...auto, "--on-lead-resolution-failure=fail"]);
   expect(missing.status).toBe(2);
   expect(missing.stderr).toContain("PyPI:codec@1.2.0");
   expect(missing.stderr).toContain("--on-lead-resolution-failure=warn");
   expect(missing.launch).toBeUndefined();
 
-  const warn = [...auto, "--on-lead-resolution-failure=warn"];
   // A readable file outside the checkout is still unresolved.
   await symlink(external, dirname(source), "junction");
-  const skipped = await attempt(warn);
+  const skipped = await attempt(auto);
   expect(skipped.stderr).toContain("PyPI:codec@1.2.0");
+  expect(skipped.stderr).toContain("0 of 1 matched dependency version");
+  expect(skipped.stderr).toContain("No automatic dependency leads");
   expect(skipped.launch.leads).toBeUndefined();
 
   osvUnavailable = true;
-  const unavailable = await attempt(warn);
+  const unavailable = await attempt(auto);
   expect(unavailable.status).toBe(2);
   expect(unavailable.stderr).toContain("--leads ./advisories.sarif");
   expect(unavailable.launch).toBeUndefined();

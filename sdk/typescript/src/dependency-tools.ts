@@ -25,6 +25,11 @@ import { isWithin } from "./trusted-executable.js";
 const resolvedPin = packagePin.extend({ source: z.string().nullable() });
 type Matches = Awaited<ReturnType<typeof matchDependencies>>;
 
+export interface DependencySourceCounts {
+  matched: number;
+  resolved: number;
+}
+
 export interface DependencyResolution {
   repository: string;
   scanDir: string;
@@ -32,6 +37,7 @@ export interface DependencyResolution {
   excludePaths: readonly string[];
   signal: AbortSignal;
   request?: LeadRequest;
+  onSources: (counts: DependencySourceCounts) => void;
   warn?: (message: string) => void;
   run: (
     prompt: string,
@@ -183,6 +189,10 @@ export async function resolveDependencies(options: DependencyResolution) {
       throw new ConfigurationError(
         "Dependency discovery did not finish. Retry or supply a SARIF report with --leads ./advisories.sarif.",
       );
+    options.onSources({
+      matched: matched.matches.length,
+      resolved: sources?.size ?? 0,
+    });
     const missing = matched.matches.filter((pin) => !sources?.has(pin));
     if (missing.length) {
       const message =

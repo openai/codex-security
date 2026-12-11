@@ -13175,6 +13175,17 @@ async function executeScan(
         }
         refreshProgress(message);
       },
+      onDependencySources: ({ matched, resolved }) => {
+        const message = matched
+          ? `Readable local source for ${resolved} of ${matched} matched dependency ${matched === 1 ? "version" : "versions"}.`
+          : "No dependency versions matched.";
+        const summary = resolved
+          ? message
+          : `${message} No automatic dependency leads to review.`;
+        writeAboveProgress(() =>
+          errorOutput.write(`codex-security: ${summary}\n`),
+        );
+      },
       onWarning: (warning, details) => {
         const message = diagnosticValue(warning);
         if (details?.kind === "target_changed") {

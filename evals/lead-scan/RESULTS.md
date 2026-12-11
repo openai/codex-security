@@ -22,7 +22,7 @@ after the initial assignments.
   counted toward cost. The investigation clock started after preparation.
 - We used fixed OSV and EPSS data and local package source. Each run checked
   the versions the agent identified. With `--on-lead-resolution-failure=warn`,
-  matches without source were skipped. **The default `fail` policy would
+  matches without source were skipped. **The stricter `fail` policy would
   have stopped 60 of 75 guided scans in the later experiment.**
 - Two AI reviewers scored each completed report independently with the
   setting hidden. A hit required the operation, conditions and impact to

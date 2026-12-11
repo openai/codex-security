@@ -232,6 +232,7 @@ import {
   type LeadSourcePreview,
 } from "./scan-leads.js";
 import type { LeadRequest } from "./dependency-leads.js";
+import type { DependencySourceCounts } from "./dependency-tools.js";
 import {
   FindingWorkflow,
   scanArtifactDigest,
@@ -498,6 +499,8 @@ export interface ScanOptions extends ScanSettings {
   onAuthentication?: (authentication: ScanAuthentication) => void;
   onTrustedAccessStatus?: (status: ScanTrustedAccessStatus) => void;
   onScanStarted?: () => void;
+  /** Matched package versions and how many have readable local source. */
+  onDependencySources?: (counts: DependencySourceCounts) => void;
   onReconnect?: (
     attempt: number,
     maxAttempts: number,
@@ -749,6 +752,7 @@ type ScanObserverName =
   | "onScanRegistered"
   | "onLifecycle"
   | "onScanStarted"
+  | "onDependencySources"
   | "onTrustedAccessStatus"
   | "onReconnect"
   | "onActivity"
@@ -3800,6 +3804,7 @@ export class CodexSecurity {
           excludePaths: options.excludePaths ?? [],
           signal,
           request: this.#dependencies.requestLeadData,
+          onSources: notifyObserver(options, "onDependencySources"),
           warn:
             leads.preview.onLeadResolutionFailure === "warn"
               ? notifyObserver(options, "onWarning")

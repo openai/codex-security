@@ -67,16 +67,19 @@ For a confirmed match, look for an **application call site**, the
 corresponding implementation in the local release and evidence that the
 advisory's conditions apply. A package name or version alone is insufficient.
 
-By default, `--on-lead-resolution-failure=fail` stops the scan after
-preparation and before Standard discovery if any match lacks readable
-source. To skip those matches and keep the rest, use `warn`.
+The CLI reports on stderr how many matched package versions have readable
+local source. A version counts once even if several advisories apply.
+By default, `--on-lead-resolution-failure=warn` lists and skips versions
+without source. Supplied SARIF reports stay active. Standard discovery
+still runs even if no alerts remain.
+
+To stop before Standard discovery if any match lacks readable source,
+use `fail`.
 
 ```sh
-cs scan . --leads=dependencies --on-lead-resolution-failure=warn
+cs scan . --leads=dependencies --on-lead-resolution-failure=fail
 ```
 
-`warn` lists the skipped matches. Supplied SARIF reports remain active.
-If no alerts remain, the usual Standard investigations still run.
 Both settings stop on an OSV archive failure. To supply
 advisories yourself, replace the dependency flags with a
 [SARIF 2.1.0 report](#review-a-sarif-report).
@@ -137,7 +140,7 @@ unavailable, the coordinator reviews the alerts itself.
 [scan budget](cli.md#set-investigation-time), and dependency setup shares
 the coordinator's session. An alert review can change which application
 issues appear in the report. See the
-[prototype results and limitations](../../../evals/lead-scan/RESULTS.md).
+[five-application benchmark and limitations](../../../evals/lead-scan/RESULTS.md).
 
 Check `findings.json` for the SARIF rule ID. The Markdown report may omit
 it. An absent finding does not establish that the alert was ruled out.

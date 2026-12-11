@@ -32,8 +32,8 @@
           "pattern": "^\\d+%$"
         },
         "on_lead_resolution_failure": {
-          "default": "fail",
-          "description": "If a dependency match lacks readable source in the checkout, fail before Standard discovery (default) or warn and skip that version. Requires --leads=dependencies.",
+          "default": "warn",
+          "description": "If a matched version lacks readable local source, warn and skip it (default) or fail before Standard review. Requires --leads=dependencies.",
           "type": "string",
           "enum": ["fail", "warn"]
         },

@@ -86,8 +86,10 @@ cs scan . --mode deep
 
 To [check existing alerts](sdk/typescript/docs/lead-scans.md) during a local
 Standard scan, pass `--leads ../results.sarif`. Use `--leads=dependencies`
-to match pinned versions against OSV. That step uses the scan budget and
-requires local source for each match by default. It never installs packages.
+to match pinned versions against OSV. This uses the scan budget but never
+downloads or installs packages. By default, the scan warns and skips
+matches without readable local source. Use `--on-lead-resolution-failure=fail`
+to stop if any match lacks source.
 
 Use `cs scan . --max-time 15` for an advisory 15-minute Standard investigation
 allowance. See [investigation time](sdk/typescript/docs/cli.md#set-investigation-time)

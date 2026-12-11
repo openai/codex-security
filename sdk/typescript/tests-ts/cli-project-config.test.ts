@@ -247,7 +247,7 @@ test("--lead-workers requires inputs and a whole percentage", async () => {
   await dryRun(input, ["--lead-workers", "0.5%"], {}, "whole percentage");
 });
 
-test("missing local source defaults to fail and only applies to dependency leads", async () => {
+test("missing local source defaults to warn only for dependency leads", async () => {
   const input = await fixture({});
   const plain = await dryRun(input);
   expect(plain.projectConfig.sources["scan.inputs"]).toBeUndefined();
@@ -256,7 +256,7 @@ test("missing local source defaults to fail and only applies to dependency leads
     plain.projectConfig.sources["scan.on_lead_resolution_failure"],
   ).toBeUndefined();
   expect(await dryRun(input, ["--leads=dependencies"])).toMatchObject({
-    onLeadResolutionFailure: "fail",
+    onLeadResolutionFailure: "warn",
     projectConfig: {
       sources: {
         "scan.inputs": "cli",

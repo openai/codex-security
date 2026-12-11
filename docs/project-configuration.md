@@ -185,7 +185,7 @@ when `$CODEX_HOME` is unset.
 | `scan.mode`                       | `standard` or `deep`                                                                 | `standard`                         |
 | `scan.inputs`                     | SARIF paths or `dependencies` for a local Standard scan                              | Empty list                         |
 | `scan.lead_workers`               | Extra investigators as a percentage of the initial Standard workers                  | `"20%"` with inputs                |
-| `scan.on_lead_resolution_failure` | Missing local source for a matched dependency. Use `fail` or `warn`.                 | `fail` with `dependencies`         |
+| `scan.on_lead_resolution_failure` | Missing local source for a matched dependency. Use `warn` or `fail`.                 | `warn` with `dependencies`         |
 | `scan.max_time_minutes`           | Advisory Standard investigation allowance; enforced Deep discovery limit, in minutes | Unset in Standard; 5760 in Deep    |
 | `scan.cyber_access_program`       | Experimental OpenAI program: `standard`, `daybreak_blue`, or `daybreak_red`          | Blue when bundled Codex offers it  |
 | `scan.scope`                      | Exactly one of `paths: [src]`, `diff: {base: HEAD}`, or `working_tree: {}`           | Whole repository                   |
@@ -214,19 +214,20 @@ or installs packages.
 ```yaml
 scan:
   inputs: [dependencies, ../results.sarif]
-  on_lead_resolution_failure: warn
+  on_lead_resolution_failure: fail
 ```
 
-The default `fail` stops the scan before Standard discovery if any match
-lacks readable source. `warn` lists and skips those matches, keeping other
-leads and supplied SARIF reports. Both policies stop on OSV archive failures
-or invalid SARIF. Omit this setting for SARIF-only scans.
+By default, `warn` lists and skips matched package versions without readable
+local source. Other leads and supplied SARIF reports stay active. Choose
+`fail` to stop before Standard discovery if any match lacks source. Both
+policies stop on OSV archive failures or invalid SARIF. Omit this setting
+for SARIF-only scans.
 
 Paths resolve relative to the project file. Use `./dependencies` for a file
 literally named `dependencies`. Command-line `--leads` values replace the
 list and resolve from the current working directory. A SARIF-only override
 also clears the dependency policy. Use `--lead-workers` to override the
-percentage or `--on-lead-resolution-failure=fail` to require all matches.
+percentage or `--on-lead-resolution-failure` to override the policy.
 
 Patching, PR creation, publication, post-scan prompt files, and machine-specific
 plugin or Python selection remain explicit CLI/SDK inputs.

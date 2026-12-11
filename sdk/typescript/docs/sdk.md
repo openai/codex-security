@@ -200,7 +200,7 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 | `mode`                                      | `"standard"` (default) or `"deep"`. Deep scans support repositories and paths. |
 | `leadSources`                               | Local Standard inputs. List SARIF 2.1.0 paths and/or `"dependencies"`.         |
 | `leadWorkers`                               | Extra workers across all sources (default `"20%"`).                            |
-| `onLeadResolutionFailure`                   | If dependency source is missing, `"fail"` (default) or `"warn"` and skip.      |
+| `onLeadResolutionFailure`                   | Skip matches without readable source (`"warn"`, default) or stop (`"fail"`).   |
 | `knowledgeBasePaths`                        | Supporting text, PDF, DOCX files, or directories.                              |
 | `scanPrompt` / `scanPromptFile`             | Additional scan instructions. Inline text takes precedence.                    |
 | `validationPrompt` / `validationPromptFile` | Custom validation instructions for standard scans.                             |
@@ -229,16 +229,20 @@ data and optional
 [EPSS scores](lead-scans.md#prioritize-dependency-alerts-with-epss). It
 never downloads or installs packages.
 
-By default, missing source for a match stops the scan before Standard
-discovery. Use `"warn"` to skip those matches and receive details through
-`onWarning`.
+After setup, `onDependencySources` receives the number of distinct package
+versions that matched an advisory (`matched`) and how many have readable
+local source (`resolved`). Both counts are zero if nothing matched.
+By default, `run()` skips versions without source and lists them through
+`onWarning`. Set `onLeadResolutionFailure` to `"fail"` to stop before
+Standard discovery if any match lacks source.
 
 ```ts
 import type { ScanOptions } from "@openai/codex-security";
 
 const options: ScanOptions = {
   leadSources: ["dependencies", "../results.sarif"],
-  onLeadResolutionFailure: "warn",
+  onDependencySources: ({ matched, resolved }) =>
+    console.log(`${resolved} of ${matched} matched versions have local source`),
   onWarning: (message) => console.warn(message),
 };
 const plan = await security.preflight(".", options);

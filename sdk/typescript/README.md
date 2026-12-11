@@ -51,17 +51,18 @@ code `1` for high or critical findings.
 
 To [review alerts during a local Standard scan](docs/lead-scans.md), supply
 a SARIF report or check the pinned dependencies Codex finds against OSV.
-For the OSV check, prepare the [matching source](docs/lead-scans.md#prepare-local-source)
-in the checkout first. The scanner never downloads or installs packages.
+To investigate a dependency match, Codex needs
+[readable source in the checkout](docs/lead-scans.md#prepare-local-source).
+The scanner never downloads or installs packages.
 
 ```sh
 cs scan . --leads=dependencies
 cs scan . --leads ../results.sarif
 ```
 
-Dependency setup counts toward `--max-cost`. By default, missing
-source for a match stops the scan before Standard discovery. Add
-`--on-lead-resolution-failure=warn` to skip those matches with a warning.
+Dependency setup counts toward `--max-cost`. By default, Codex warns and
+skips matched versions without readable source. Add
+`--on-lead-resolution-failure=fail` to stop before Standard discovery instead.
 `--dry-run --json` previews SARIF counts offline and leaves dependency
 checks pending.
 

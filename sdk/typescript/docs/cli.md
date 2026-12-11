@@ -1356,7 +1356,7 @@ sources replace the [`scan.inputs` list](../../../docs/project-configuration.md#
 ```sh
 cs scan . --leads ../results.sarif
 cs scan . --leads=dependencies --lead-workers 100%
-cs scan . --leads=dependencies --on-lead-resolution-failure=warn
+cs scan . --leads=dependencies --on-lead-resolution-failure=fail
 cs scan . --leads=dependencies --leads ../results.sarif --dry-run --json
 ```
 
@@ -1367,9 +1367,12 @@ across all sources. Use `0%` for the coordinator to review alerts itself.
 With `--leads=dependencies`, Codex first looks for exact versions and
 [local source](lead-scans.md#prepare-local-source). This setup counts toward
 `--max-cost`. The `--max-time` investigation allowance starts after setup.
-It never downloads or installs packages. If a match lacks readable source,
-`--on-lead-resolution-failure=fail` (default) stops before Standard discovery.
-Use `warn` to list and skip those matches. Both policies stop on OSV errors.
+Codex never downloads or installs packages. Before Standard discovery,
+the CLI reports on stderr how many matched package versions have readable
+local source, even with `--json`. By default,
+`--on-lead-resolution-failure=warn` lists and skips versions without it.
+Use `fail` to stop before Standard discovery if any match lacks source.
+Both policies stop on OSV archive failures.
 
 A dry run previews SARIF counts and hashes offline. Dependency checks stay
 pending. To skip dependency preparation entirely, pass only a SARIF report.

@@ -11,7 +11,7 @@ export type ScanAuthMode = (typeof SCAN_AUTH_MODES)[number];
 export const DEFAULT_SCAN_AUTH = "auto";
 export const DEFAULT_SCAN_MODE = "standard";
 export const DEFAULT_LEAD_WORKERS = "20%";
-export const DEFAULT_ON_LEAD_RESOLUTION_FAILURE = "fail";
+export const DEFAULT_ON_LEAD_RESOLUTION_FAILURE = "warn";
 export const REPORTABLE_SEVERITIES = [
   "critical",
   "high",
@@ -122,7 +122,7 @@ export const ScanSettingsSchema = DeepScanSettingsSchema.extend({
   onLeadResolutionFailure: z.enum(["fail", "warn"]).optional().meta({
     default: DEFAULT_ON_LEAD_RESOLUTION_FAILURE,
     description:
-      "If a dependency match lacks readable source in the checkout, fail before Standard discovery (default) or warn and skip that version. Requires --leads=dependencies.",
+      "If a matched version lacks readable local source, warn and skip it (default) or fail before Standard review. Requires --leads=dependencies.",
   }),
   maxTimeMinutes: z
     .number()
