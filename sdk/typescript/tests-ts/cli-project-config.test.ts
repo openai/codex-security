@@ -493,25 +493,19 @@ test.each([123, "   "])(
   },
 );
 
-test.each(["--patch", "--validate"])(
-  "a project token budget excludes %s",
-  async (flag) => {
-    const input = await fixture({ limits: { max_tokens_per_scan: 100 } });
-    const stderr = captureCli(main, "stderr");
-    expect(
-      await stderr.run(
-        ["scan", input.repository, "-c", input.config, flag, "--json"],
-        dependencies({}),
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toContain("token limit");
-  },
-);
-
-test.each(["project", "flag"])(
-  "rejects patching before starting a scan with a %s budget",
-  async (source) => {
-    const input = await fixture({ limits: { max_cost_usd_per_scan: 1 } });
+test.each([
+  ["--patch", "project", "cost"],
+  ["--patch", "flag", "cost"],
+  ["--patch", "project", "token"],
+  ["--validate", "project", "token"],
+] as const)(
+  "rejects %s with a %s %s budget before starting a scan",
+  async (flag, source, kind) => {
+    const limits =
+      kind === "token"
+        ? { max_tokens_per_scan: 100 }
+        : { max_cost_usd_per_scan: 1 };
+    const input = await fixture({ limits });
     const onRun = mock(throwing("unexpected scan"));
     const onCodex = mock(throwing("unexpected patch"));
     const stderr = captureCli(main, "stderr");
@@ -519,12 +513,12 @@ test.each(["project", "flag"])(
       source === "project" ? ["-c", input.config] : ["--max-cost", "1"];
     expect(
       await stderr.run(
-        ["scan", input.repository, "--patch", ...budget, "--json"],
+        ["scan", input.repository, flag, ...budget, "--json"],
         dependencies({ onRun, onCodex }),
       ),
     ).toBe(2);
     expect(stderr.text()).toContain(
-      "--patch cannot be combined with a scan cost limit",
+      `${flag} cannot be combined with a scan ${kind} limit`,
     );
     expect(onRun).not.toHaveBeenCalled();
     expect(onCodex).not.toHaveBeenCalled();

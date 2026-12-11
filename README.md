@@ -135,13 +135,11 @@ Linked Git worktrees share scan history and saved findings when they use the sam
 Codex Security state directory. Keep `CODEX_SECURITY_STATE_DIR` stable to retain
 that shared history and sign-in scope. See the [scan history guide](sdk/typescript/docs/cli.md#scan-history-and-reruns).
 
-Plugin, CLI, and SDK scans share a local lifecycle record. Use
-`codex-security scans list --json` to see each scan's status, elapsed time,
-and final counts by severity. Add `--analytics` to compare scan settings,
-timing, findings and cost across the selected history. A completed scan
-can have zero findings and still report deferred work. Unknown counts stay null. The
-[measurement guide](sdk/typescript/docs/telemetry.md) explains which scans,
-attempts, and workers contribute to each metric.
+Run `codex-security scans list --analytics --json` to compare findings by
+severity, elapsed time, tokens, and estimated cost across local plugin, CLI,
+and SDK scans. Omit `--analytics` to see individual scans. See the
+[measurement guide](sdk/typescript/docs/telemetry.md#compare-registered-scans)
+for how to interpret missing data and deferred work.
 
 ## Read existing Cloud findings
 

@@ -1,5 +1,6 @@
 import { isSafeNonNegativeInteger } from "./value.js";
 import type { ScanPricingContext } from "./cost-model.js";
+import type { PricingWarning } from "./observed-runtime.js";
 import { statSync } from "node:fs";
 import { join } from "node:path";
 import type {
@@ -22,7 +23,7 @@ export interface TurnResultMetadata {
   status?: string;
   model?: string;
   /** Suppress repricing when the assumptions of a single-model estimate fail. */
-  pricingWarning?: "pricing_model_mismatch" | "pricing_route_unknown";
+  pricingWarning?: PricingWarning;
   pricingContext?: ScanPricingContext;
   /** Source region recorded for Bedrock scans. */
   bedrockRegion?: string | null;

@@ -1306,8 +1306,6 @@ export function resolveCliPath(directory: string, value: string): AbsolutePath {
 }
 
 interface ScanArguments extends ResolvedScanSettings {
-  outputFormat?: string;
-  fullOutput?: boolean;
   sources?: ConfigurationSources;
   rubricPath?: string;
   severityRubric?: ScanOptions["severityRubric"];
@@ -2911,17 +2909,11 @@ export async function main(
   };
   const runScan = (format: string, args: ScanArguments) =>
     withTerminalErrorsHandled(errorOutput, () =>
-      executeScan(
-        {
-          ...args,
-          outputFormat: useDefaultOutput(format) ? "default" : format,
-          fullOutput,
-        },
-        errorOutput,
-        dependencies,
-        format !== "json" && format !== "jsonl",
-        includeFailureResults(format),
-      ),
+      executeScan(args, errorOutput, dependencies, {
+        format: useDefaultOutput(format) ? "default" : format,
+        fullOutput,
+        retainFailureResults: includeFailureResults(format),
+      }),
     );
   const runImport = (options: ImportScanOptions) =>
     withTerminalErrorsHandled(errorOutput, () =>
@@ -5949,15 +5941,6 @@ export async function main(
           if (options.archiveExisting && settings.outputDir === undefined) {
             throw new CodexSecurityError(
               "--archive-existing requires --output-dir.",
-            );
-          }
-          if (
-            options.validate &&
-            (settings.maxTokens !== undefined ||
-              settings.maxCostUsd !== undefined)
-          ) {
-            throw new CodexSecurityError(
-              `--validate cannot be combined with a scan ${settings.maxTokens === undefined ? "cost" : "token"} limit because standalone validation is not cost-tracked.`,
             );
           }
           outcome = await runScan(format, {
@@ -12665,9 +12648,13 @@ async function executeScan(
   arguments_: ScanArguments,
   errorOutput: Writable,
   dependencies: CliDependencies,
-  interactive: boolean,
-  retainFailureResults: boolean,
+  output: {
+    format: string;
+    fullOutput: boolean;
+    retainFailureResults: boolean;
+  },
 ): Promise<ScanOutcome> {
+  const interactive = !isJsonFormat(output.format);
   let registeredScan:
     Parameters<NonNullable<ScanOptions["onScanRegistered"]>>[0] | undefined;
   let scanDir: string | null = null;
@@ -12692,10 +12679,14 @@ async function executeScan(
   let maxCostUsd = arguments_.maxCostUsd;
   const budgeted =
     arguments_.maxTokens !== undefined || maxCostUsd !== undefined;
-  if (budgeted && arguments_.patch)
+  if (budgeted && (arguments_.validate || arguments_.patch)) {
+    const kind = arguments_.maxTokens === undefined ? "cost" : "token";
     throw new CodexSecurityError(
-      `--patch cannot be combined with a scan ${arguments_.maxTokens === undefined ? "cost" : "token"} limit. Run the bounded scan first, then use \`codex-security patch --scan SCAN_ID\` separately.`,
+      arguments_.validate
+        ? `--validate cannot be combined with a scan ${kind} limit because standalone validation is not cost-tracked.`
+        : `--patch cannot be combined with a scan ${kind} limit. Run the bounded scan first, then use \`codex-security patch --scan SCAN_ID\` separately.`,
     );
+  }
   const showCost = arguments_.showCost === true || maxCostUsd !== undefined;
   let phase: string | null = null;
   const targetWarnings: string[] = [];
@@ -12915,9 +12906,7 @@ async function executeScan(
         ),
         costLimitBasis: arguments_.costLimitBasis,
         maxTokens: arguments_.maxTokens,
-        ...(arguments_.maxCostUsd === undefined
-          ? {}
-          : { maxCostUsd: arguments_.maxCostUsd }),
+        maxCostUsd,
         clock: dependencies,
         color: dependencies.environment["NO_COLOR"] === undefined,
         input: scanInput,
@@ -13010,8 +12999,8 @@ async function executeScan(
         validate: arguments_.validate,
         createPr: arguments_.createPr,
         headless: arguments_.headless,
-        outputFormat: arguments_.outputFormat,
-        fullOutput: arguments_.fullOutput,
+        outputFormat: output.format,
+        fullOutput: output.fullOutput,
       },
       ...(arguments_.rubricPath === undefined
         ? {}
@@ -13646,7 +13635,7 @@ async function executeScan(
   }
 
   let failureData: Record<string, unknown> | undefined;
-  if (retainFailureResults && (failed || requestedSignal !== null)) {
+  if (output.retainFailureResults && (failed || requestedSignal !== null)) {
     if (result !== null) {
       failureData = result.toJSON();
       if (validation !== undefined)
@@ -14295,11 +14284,8 @@ async function readDeepScanStop(
   runWorkbench: CliDependencies["runWorkbench"],
 ): Promise<DeepScanStop | undefined> {
   const cost = result.cost ?? measurement?.cost;
-  if (
-    maxCostUsd !== undefined &&
-    cost &&
-    (budgetUsd(cost, basis) ?? 0) > maxCostUsd
-  ) {
+  const observed = cost && budgetUsd(cost, basis);
+  if (maxCostUsd !== undefined && observed != null && observed > maxCostUsd) {
     return {
       reason: `Reached the ${formatUsd(maxCostUsd)} cost limit. More issues may remain.`,
       nextStep: "To scan further, rerun with a higher --max-cost.",

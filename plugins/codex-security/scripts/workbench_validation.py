@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import finalize_scan_contract as finalizer
 from workbench_constants import optional_text as optional_text
 from workbench_scan_usage import (
+    COST_WARNINGS,
     RUNTIME_LABELS,
     TOKEN_FIELDS,
     valid_account_rate_limit,
@@ -199,11 +200,7 @@ def _valid_measured_scan_usage(usage: object) -> bool:
     missing = usage.get("missingThreadCount", 0)
     if type(missing) is not int or missing < 0:
         return False
-    if coverage == "complete" and (
-        set(warnings)
-        - {"cost_estimate_covers_earlier_usage", "pricing_model_mismatch", "pricing_route_unknown"}
-        or missing
-    ):
+    if coverage == "complete" and (set(warnings) - COST_WARNINGS or missing):
         return False
     if coverage == "partial" and not (warnings or missing):
         return False

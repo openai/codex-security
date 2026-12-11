@@ -9,8 +9,10 @@ import type {
 import type { ScanUsageMeasurement } from "./cost.js";
 import type { SeverityLevel } from "./models.js";
 import { writeAtomicJson } from "./publication-state.js";
-import type { ScanResult } from "./result.js";
+import { deferredReviewCount, type ScanResult } from "./result.js";
 import type { ScanConfigurationTelemetry } from "./scan-configuration-telemetry.js";
+import { SCAN_MODES, type ScanMode } from "./scan-modes.js";
+import type { CostLimitBasis } from "./scan-settings.js";
 import {
   canonicalConfigPath,
   requireOutputOutsideRepositories,
@@ -57,7 +59,7 @@ export interface OperationTelemetryEvent {
     | "exploitability check"; // Older local journals.
   surface: "cli" | "sdk";
   packageVersion: string;
-  mode?: "standard" | "deep";
+  mode?: ScanMode;
   resumed: boolean;
   /** True when this call returned a saved result without starting new work. */
   reusedResult?: boolean;
@@ -72,7 +74,7 @@ export interface OperationTelemetryEvent {
   nativeFailure?:
     "policy_refusal" | ReturnType<typeof classifyConnectionFailure>;
   budgetStop?: {
-    basis: "tokens" | "baseline" | "upper";
+    basis: "tokens" | CostLimitBasis;
     limit: number;
     observed: number;
   };
@@ -250,19 +252,23 @@ export class OperationTelemetry {
   }
 
   scanOutcome(result: ScanResult) {
-    if (result.manifest.scan.status !== "completed")
-      return { artifactComplete: false };
+    const deferredCount = deferredReviewCount(result.review);
+    const status = {
+      artifactComplete: result.manifest.scan.status === "completed",
+      ...(deferredCount !== undefined && { deferredCount }),
+    };
+    if (!status.artifactComplete) return status;
     const severityCounts = emptySeverityCounts();
     for (const finding of result.findings.findings)
       severityCounts[finding.severity.level]++;
     const threshold = this.#scanConfiguration?.failureSeverity;
     return {
-      artifactComplete: true,
+      ...status,
       findingCount: result.findings.findings.length,
       severityCounts,
-      ...(threshold === undefined
-        ? {}
-        : { severityThresholdMet: result.hasFindingsAtOrAbove(threshold) }),
+      ...(threshold && {
+        severityThresholdMet: result.hasFindingsAtOrAbove(threshold),
+      }),
     };
   }
 
@@ -286,21 +292,17 @@ export class OperationTelemetry {
       this.#notify(this.#pendingStart);
     }
     this.#pendingStart = undefined;
+    const { nativeFailure, trustedAccessStatus, budgetStop, measurement } =
+      this;
     await this.#emit("attempt_finished", {
       outcome,
       reusedResult: this.reusedResult,
       durationMs: Math.max(0, performance.now() - this.#started),
       ...this.#registration,
-      ...(this.nativeFailure === undefined
-        ? {}
-        : { nativeFailure: this.nativeFailure }),
-      ...(this.trustedAccessStatus === undefined
-        ? {}
-        : { trustedAccessStatus: this.trustedAccessStatus }),
-      ...(this.budgetStop === undefined ? {} : { budgetStop: this.budgetStop }),
-      ...(this.measurement === undefined
-        ? {}
-        : { measurement: this.measurement }),
+      ...(nativeFailure && { nativeFailure }),
+      ...(trustedAccessStatus && { trustedAccessStatus }),
+      ...(budgetStop && { budgetStop }),
+      ...(measurement && { measurement }),
       ...this.#runtime,
       ...details,
     });
@@ -341,6 +343,8 @@ export class OperationTelemetry {
     details: Partial<OperationTelemetryEvent> = {},
   ): Promise<void> {
     const time = new Date().toISOString();
+    const mode = this.#options.mode;
+    const scanConfiguration = this.#scanConfiguration;
     const event: OperationTelemetryEvent = {
       schemaVersion: 1,
       eventId: `${this.attemptId}:${type}`,
@@ -352,13 +356,9 @@ export class OperationTelemetry {
       command: this.#options.command,
       surface: this.#options.surface,
       packageVersion: VERSION,
-      ...(this.#options.mode === "standard" || this.#options.mode === "deep"
-        ? { mode: this.#options.mode }
-        : {}),
+      ...(mode && SCAN_MODES.includes(mode) && { mode }),
       resumed: this.#options.resumeScanId !== undefined,
-      ...(this.#scanConfiguration === undefined
-        ? {}
-        : { scanConfiguration: this.#scanConfiguration }),
+      ...(scanConfiguration && { scanConfiguration }),
       ...details,
       collection: { ...this.#collection },
     };
@@ -439,10 +439,8 @@ export async function readOperationTelemetry(stateDirectory: string): Promise<{
   return { events, parseFailures };
 }
 
-/** Attempts without a terminal receipt remain unresolved, including process loss. */
-export function summarizeOperationTelemetry(
-  events: readonly OperationTelemetryEvent[],
-) {
+/** @internal Deduplicate replayed events and prefer a terminal to a late start. */
+export function collectAttempts(events: readonly OperationTelemetryEvent[]) {
   const seen = new Set<string>();
   const attempts = new Map<string, OperationTelemetryEvent>();
   let duplicates = 0;
@@ -459,6 +457,14 @@ export function summarizeOperationTelemetry(
     )
       attempts.set(event.attemptId, event);
   }
+  return { attempts, duplicates };
+}
+
+/** Attempts without a terminal receipt remain unresolved, including process loss. */
+export function summarizeOperationTelemetry(
+  events: readonly OperationTelemetryEvent[],
+) {
+  const { attempts, duplicates } = collectAttempts(events);
   // A damaged binding can assign multiple operation IDs to the same scope.
   // Join them before counting, including retries under any of those IDs.
   const aliases = new Map<string, string>();

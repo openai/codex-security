@@ -12,6 +12,13 @@ export type ScanPricingContext =
   | { provider: "amazon-bedrock"; region: string | null }
   | { provider: "gcp"; managedEndpoint?: boolean };
 
+/** Dedicated Vertex endpoints have no published token rate. */
+export function pricingRoute(context?: ScanPricingContext) {
+  return context?.provider === "gcp" && context.managedEndpoint === false
+    ? "unknown"
+    : context?.provider;
+}
+
 export interface ScanCost {
   model: string;
   inputTokens: number;
@@ -201,25 +208,16 @@ export function providerModelPricing(
   model: string,
   context?: ScanPricingContext | string | null,
 ) {
-  // Omitted context preserves the legacy standalone model-ID lookup.
-  // Scan callers pass an explicit route, including when it cannot be priced.
-  if (
-    context === undefined ||
-    (typeof context === "object" && context?.provider === "openai")
-  ) {
-    if (Object.hasOwn(directPricing, model)) return directPricing[model];
-    if (context !== undefined) return undefined;
-  }
-  if (context == null || typeof context === "string") {
+  if (context === null || typeof context === "string")
     return bedrockModelPricing(model, context);
-  }
-  if (context.provider === "amazon-bedrock") {
+  if (context?.provider === "amazon-bedrock")
     return bedrockModelPricing(model, context.region);
-  }
-  if (context.provider === "gcp" && context.managedEndpoint !== false) {
-    return vertexModelPricing(model);
-  }
-  return undefined;
+  const route = pricingRoute(context);
+  if (route === "gcp") return vertexModelPricing(model);
+  if (context !== undefined && route !== "openai") return undefined;
+  if (Object.hasOwn(directPricing, model)) return directPricing[model];
+  // Only standalone model-ID lookup can infer Bedrock from the model name.
+  return context === undefined ? bedrockModelPricing(model) : undefined;
 }
 
 /**

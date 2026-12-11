@@ -1839,25 +1839,15 @@ def test_budget_exhaustion_preserves_validated_standard_results_without_candidat
 
     raw = findings.read_bytes()
     findings.unlink()
-    args = (
-        state_dir,
-        "complete-budget-exhausted-scan",
-        scan_id,
-        "--cost-json",
-        json.dumps(
-            BUDGET_COST
-            if basis == "baseline"
-            else {
-                **BUDGET_COST,
-                "estimatedUsd": 0.003,
-                "estimatedUsdRange": {"min": 0.003, "max": 0.00625, "context": "unknown"},
-            }
-        ),
-    )
+    command = (state_dir, "complete-budget-exhausted-scan", scan_id, "--cost-json")
+    cost = dict(BUDGET_COST)
     if basis == "upper":
-        missing = scan_command(*args[:-1], json.dumps(BUDGET_COST), check=False)
+        missing = scan_command(*command, json.dumps(cost), check=False)
         assert missing["returncode"] != 0
         assert "has not exceeded" in missing["stderr"]
+        cost["estimatedUsd"] = 0.003
+        cost["estimatedUsdRange"] = {"min": 0.003, "max": 0.00625, "context": "unknown"}
+    args = (*command, json.dumps(cost))
     rejected = scan_command(*args, check=False)
     assert rejected["returncode"] != 0
     assert "incomplete canonical scan draft" in rejected["stderr"]

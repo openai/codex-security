@@ -16,6 +16,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import workbench_scan_history as scan_history
 from workbench_constants import (
+    FINDING_CLOSE_REASONS,
     FINDING_SUMMARY_BYTES,
     FINDING_TITLE_BYTES,
     FINDINGS_PAGE_MAX,
@@ -47,7 +48,7 @@ def _finding_history_counts(
     """Project indexed identities and decisions within this scan selection only."""
     selection = json.dumps(list(scan_counts))
     occurrences = sum(scan_counts.values())
-    triage = dict.fromkeys(("unreviewed", "open", "false_positive", "already_fixed", "wont_fix"), 0)
+    triage = dict.fromkeys(("unreviewed", "open", *FINDING_CLOSE_REASONS), 0)
     grouped = repeated = 0
     for finding in _indexed_findings(connection, scan_ids_json=selection, status_only=True):
         triage[finding["triage"]] += 1

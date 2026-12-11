@@ -1,23 +1,41 @@
 import type { ScanAuthentication, ScanOptions } from "./api.js";
 import type { JsonObject } from "./config.js";
-import { publicModelLabel, type ScanPricingContext } from "./cost-model.js";
+import {
+  pricingRoute,
+  publicModelLabel,
+  type ScanPricingContext,
+} from "./cost-model.js";
 import type { ResolvedDeepScanConfig } from "./deep-config.js";
 import type { ConfigurationSources, ProvenanceKey } from "./project-config.js";
 import { asRecord } from "./record.js";
-import { effortLabel, providerFamily } from "./runtime-labels.js";
 import {
+  effortLabel,
+  member,
+  providerFamily,
+  serviceTiers,
+} from "./runtime-labels.js";
+import {
+  COST_LIMIT_BASES,
+  CYBER_ACCESS_PROGRAMS,
   SCAN_AUTH_MODES,
   SCAN_SEVERITIES,
-  ScanSettingsSchema,
+  type DeepScanOptions,
 } from "./scan-settings.js";
 import { DiffTarget } from "./targets.js";
 
-// Keep public telemetry types independent of the native client's declarations.
+export const programSources = [
+  "discovery",
+  "fallback",
+  "disabled",
+  "rejected",
+  "explicit",
+  "saved",
+  "native_default",
+] as const;
+
 export interface ScanProgramSelection {
-  source: "discovery" | "fallback" | "disabled" | "rejected";
-  advertisedCyberAccessPrograms?: readonly NonNullable<
-    ScanOptions["cyberAccessProgram"]
-  >[];
+  source: (typeof programSources)[number];
+  advertisedCyberAccessPrograms?: readonly (typeof CYBER_ACCESS_PROGRAMS)[number][];
 }
 
 // Keep CLI context out of saved recipes, JSON and workflow request digests.
@@ -64,15 +82,56 @@ export const sourceKeys = {
   maxDiscoveryRuns: "scan.deep.max_discovery_runs",
 } as const satisfies Record<string, ProvenanceKey>;
 
-function member<T extends string>(values: readonly T[], value: unknown) {
-  return values.find((item) => item === value);
+type LaunchOptions = Omit<ScanOptions, "validationProvider">;
+
+// Keep the same numeric fields on receipts (absent if unknown) and cohorts (null).
+export function numericLimits<T extends null | undefined>(
+  options: Pick<ScanOptions, "maxTokens" | "maxCostUsd" | "maxTimeMinutes">,
+  deep: DeepScanOptions,
+  missing: T,
+) {
+  const amount = (value?: number) =>
+    value !== undefined && Number.isFinite(value) ? value : missing;
+  const hours = amount(deep.maxTimeHours);
+  return {
+    maxTokens: amount(options.maxTokens),
+    maxCostUsd: amount(options.maxCostUsd),
+    maxTimeMinutes:
+      amount(options.maxTimeMinutes) ??
+      (hours == null ? missing : amount(hours * 60)),
+    workers: amount(deep.workers),
+    subagents: amount(deep.subagents),
+    maxDiscoveryRuns: amount(deep.maxDiscoveryRuns),
+    stopAfterNoNew: amount(deep.stopAfterNoNew),
+    stopAfterConsecutiveErrors: amount(deep.stopAfterConsecutiveErrors),
+  };
 }
 
-function number(value: unknown) {
-  return typeof value === "number" && Number.isFinite(value)
-    ? value
-    : undefined;
+function featureFlags(options: LaunchOptions, overrides: JsonObject) {
+  const launch = options[scanLaunch];
+  return {
+    profile: overrides["profile"] !== undefined,
+    workflow: options.workflowId !== undefined,
+    knowledgeBase: Boolean(options.knowledgeBasePaths?.length),
+    scanPrompt: Boolean(options.scanPromptFile || options.scanPrompt),
+    validationPrompt: Boolean(
+      options.validationPromptFile || options.validationPrompt,
+    ),
+    postScanPrompt: Boolean(
+      options.postScanPromptFile || options.postScanPrompt,
+    ),
+    rubric: Boolean(options.rubricPath || options.severityRubric),
+    ownerSuggestions: options.ownerSuggestions === true,
+    patch: launch?.patch === true,
+    validate: launch?.validate === true,
+    createPr: launch?.createPr === true,
+    headless: launch?.headless === true,
+  };
 }
+
+export const featureKeys = Object.keys(
+  featureFlags({}, {}),
+) as (keyof ReturnType<typeof featureFlags>)[];
 
 function nativeSettings(config: JsonObject, resolved: boolean) {
   const model = config["model"];
@@ -89,12 +148,7 @@ function nativeSettings(config: JsonObject, resolved: boolean) {
       provider !== undefined || resolved ? providerFamily(provider) : undefined,
     reasoningEffort: effortLabel(effort),
     serviceTier:
-      tier === undefined
-        ? undefined
-        : (member(
-            ["auto", "default", "standard", "fast", "priority", "flex"],
-            tier,
-          ) ?? "custom"),
+      tier === undefined ? undefined : (member(serviceTiers, tier) ?? "custom"),
     apiKeyCyberAccessEnabled:
       typeof cyberFeature === "boolean" ? cyberFeature : undefined,
     daybreak: typeof daybreak === "boolean" ? daybreak : undefined,
@@ -107,7 +161,7 @@ export type ScanConfigurationTelemetry = ReturnType<
 >;
 
 export function scanConfigurationTelemetry(
-  options: Omit<ScanOptions, "validationProvider">,
+  options: LaunchOptions,
   overrides: JsonObject = {},
   runtime?: {
     config: JsonObject;
@@ -116,11 +170,9 @@ export function scanConfigurationTelemetry(
     deep?: ResolvedDeepScanConfig;
     cyberAccessProgram?: ScanOptions["cyberAccessProgram"];
     selection?: ScanProgramSelection;
-    savedProgram?: boolean;
   },
 ) {
   const launch = options[scanLaunch];
-  const programs = ScanSettingsSchema.shape.cyberAccessProgram.unwrap().options;
   const advertised = runtime?.selection?.advertisedCyberAccessPrograms;
   const provenance = launch?.sources;
   const sources =
@@ -135,7 +187,6 @@ export function scanConfigurationTelemetry(
     );
   const target = options.target;
   const deep = runtime?.deep?.settings ?? options;
-  const hours = number(deep.maxTimeHours);
   const metadata = asRecord(
     (runtime?.config ?? overrides)["responses_api_metadata"],
   );
@@ -165,7 +216,10 @@ export function scanConfigurationTelemetry(
     requested: Object.freeze({
       ...nativeSettings(overrides, false),
       auth: member(SCAN_AUTH_MODES, launch?.auth ?? options.auth ?? "auto"),
-      cyberAccessProgram: member(programs, options.cyberAccessProgram),
+      cyberAccessProgram: member(
+        CYBER_ACCESS_PROGRAMS,
+        options.cyberAccessProgram,
+      ),
     }),
     runtime:
       runtime &&
@@ -174,25 +228,19 @@ export function scanConfigurationTelemetry(
           runtime.config,
           runtime.authentication.method !== "host",
         ),
-        cyberAccessProgram: member(programs, runtime.cyberAccessProgram),
+        cyberAccessProgram: member(
+          CYBER_ACCESS_PROGRAMS,
+          runtime.cyberAccessProgram,
+        ),
         pricingRoute:
           runtime.authentication.method === "host"
             ? "unknown"
-            : runtime.pricingContext?.provider === "gcp" &&
-                runtime.pricingContext.managedEndpoint === false
-              ? "unknown"
-              : runtime.pricingContext?.provider,
+            : pricingRoute(runtime.pricingContext),
         advertisedCyberAccessPrograms:
           advertised && Object.freeze([...advertised]),
         programSource:
           runtime.selection?.source ??
-          (runtime.savedProgram
-            ? "saved"
-            : options.cyberAccessProgram !== undefined
-              ? "explicit"
-              : runtime.cyberAccessProgram !== undefined
-                ? "discovery"
-                : "native_default"),
+          (options.cyberAccessProgram ? "explicit" : "native_default"),
         authMethod: runtime.authentication.method,
         storedCredentialType:
           runtime.authentication.method === "stored_credentials"
@@ -200,36 +248,12 @@ export function scanConfigurationTelemetry(
             : undefined,
       }),
     limits: Object.freeze({
-      maxCostUsd: number(options.maxCostUsd),
-      costLimitBasis: member(["baseline", "upper"], options.costLimitBasis),
-      maxTokens: number(options.maxTokens),
-      maxTimeMinutes:
-        number(options.maxTimeMinutes) ??
-        (hours === undefined ? undefined : number(hours * 60)),
-      workers: number(deep.workers),
-      subagents: number(deep.subagents),
-      maxDiscoveryRuns: number(deep.maxDiscoveryRuns),
-      stopAfterNoNew: number(deep.stopAfterNoNew),
-      stopAfterConsecutiveErrors: number(deep.stopAfterConsecutiveErrors),
+      ...numericLimits(options, deep, undefined),
+      costLimitBasis: member(COST_LIMIT_BASES, options.costLimitBasis),
     }),
     features: Object.freeze({
-      profile: overrides["profile"] !== undefined,
-      workflow: options.workflowId !== undefined,
-      knowledgeBase: Boolean(options.knowledgeBasePaths?.length),
-      scanPrompt: Boolean(options.scanPromptFile || options.scanPrompt),
-      validationPrompt: Boolean(
-        options.validationPromptFile || options.validationPrompt,
-      ),
-      postScanPrompt: Boolean(
-        options.postScanPromptFile || options.postScanPrompt,
-      ),
-      rubric: Boolean(options.rubricPath || options.severityRubric),
-      ownerSuggestions: options.ownerSuggestions === true,
-      patch: launch?.patch === true,
+      ...featureFlags(options, overrides),
       patchSeverity: member(SCAN_SEVERITIES, launch?.patchSeverity),
-      validate: launch?.validate === true,
-      createPr: launch?.createPr === true,
-      headless: launch?.headless === true,
     }),
   });
 }

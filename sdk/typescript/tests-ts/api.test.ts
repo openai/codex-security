@@ -3180,11 +3180,7 @@ if __name__ == "__main__":
       let stopped: readonly string[] | undefined;
       await using client = TestClient.withDependencies({
         ...scanRuntimeDependencies(codexHome, scanDir),
-        createOperationTelemetry: (options) =>
-          new OperationTelemetry({
-            ...options,
-            directory: join(root, "journal"),
-          }),
+        createOperationTelemetry: testJournal(root),
         createCodex: codexFactory(async () => ({ events: events() })),
         runWorkbench: async (_options, args, input) => {
           if (args[0] === "fail-scan" || args[0] === "cancel-scan")
@@ -7031,85 +7027,59 @@ if __name__ == "__main__":
     }
   });
 
-  test("a pricing conflict during a USD-limited scan fails verification instead of canceling", async () => {
-    const { root, repository, codexHome, scanDir } = await scanDirectories();
-    const telemetry: Readonly<OperationTelemetryEvent>[] = [];
-    const commands: Array<readonly string[]> = [];
-    await using client = new TestClient(
-      { codexOverrides: { model: "gpt-6-sol" } },
-      {
-        ...scanRuntimeDependencies(codexHome, scanDir),
-        createCodex: completedCodex(root),
-        createOperationTelemetry: (options) =>
-          new OperationTelemetry({
-            ...options,
-            directory: join(root, "journal"),
-          }),
-        runWorkbench: recordingWorkbench(commands, {
-          ...measuredScanUsage(10, 2, 3),
-          observedRuntime: { parent: { models: ["gpt-6-luna"] } },
-        }),
-      },
-    );
-    const error = await client
-      .run(repository, {
-        maxCostUsd: 1,
-        onTelemetry: (event) => telemetry.push(event),
-      })
-      .catch((failure: unknown) => failure);
-    expect(error).toBeInstanceOf(IncompleteScanError);
-    expect(error).toMatchObject({
-      message: expect.stringContaining("Cannot verify the scan cost limit"),
-    });
-    expect(commands.map((args) => args[0])).toContain("fail-scan");
-    expect(telemetry.at(-1)).toMatchObject({
-      outcome: "failed",
-      measurement: { cost: null, warnings: ["pricing_model_mismatch"] },
-    });
-  });
-
-  test("a late pricing conflict clears the result and terminal receipt without losing tokens", async () => {
-    const { root, repository, codexHome, scanDir } = await scanDirectories();
-    const telemetry: Readonly<OperationTelemetryEvent>[] = [];
-    const onMeasurement = mock();
-    await using client = new TestClient(
-      { codexOverrides: { model: "gpt-6-sol" } },
-      {
-        ...scanRuntimeDependencies(codexHome, scanDir),
-        createCodex: completedCodex(root),
-        createOperationTelemetry: (options) =>
-          new OperationTelemetry({
-            ...options,
-            directory: join(root, "journal"),
-          }),
-        runWorkbench: async (_options, args, input) => {
-          const response = await mockWorkbench(args, input);
-          if (args[0] === "complete-scan")
-            return {
-              ...response,
-              scan: {
-                ...(response["scan"] as JsonObject),
-                usage: { warnings: ["pricing_route_unknown"] },
-              },
-            };
-          return response;
+  test.each(["live", "saved"])(
+    "invalidates the scan price on a %s pricing conflict",
+    async (phase) => {
+      const { root, repository, codexHome, scanDir } = await scanDirectories();
+      const commands: Array<readonly string[]> = [];
+      const onTelemetry = mock();
+      const onMeasurement = mock();
+      const limit = phase === "live" ? 1 : undefined;
+      const warning = limit
+        ? "pricing_model_mismatch"
+        : "pricing_route_unknown";
+      await using client = new TestClient(
+        { codexOverrides: { model: "gpt-6-sol" } },
+        {
+          ...scanRuntimeDependencies(codexHome, scanDir),
+          createCodex: completedCodex(root),
+          createOperationTelemetry: testJournal(root),
+          runWorkbench: async (_options, args, input): Promise<JsonObject> => {
+            commands.push(args);
+            if (limit && args[0] === "read-scan-usage")
+              return {
+                ...measuredScanUsage(10, 2, 3),
+                observedRuntime: { parent: { models: ["gpt-6-luna"] } },
+              };
+            if (!limit && args[0] === "complete-scan")
+              return { scan: { usage: { warnings: [warning] } } };
+            return mockWorkbench(args, input);
+          },
         },
-      },
-    );
-    const result = await client.run(repository, {
-      onTelemetry: (event) => telemetry.push(event),
-      onMeasurement,
-    });
-    expect(result.cost).toBeNull();
-    expect(onMeasurement.mock.lastCall?.[0]).toMatchObject({
-      cost: null,
-      usage: { total_tokens: 13 },
-    });
-    expect(telemetry.at(-1)?.measurement).toMatchObject({
-      cost: null,
-      warnings: ["pricing_route_unknown"],
-    });
-  });
+      );
+      const run = client.run(repository, {
+        maxCostUsd: limit,
+        onTelemetry,
+        onMeasurement,
+      });
+      if (limit) {
+        await expect(run).rejects.toBeInstanceOf(IncompleteScanError);
+        expect(commands.map((args) => args[0])).toContain("fail-scan");
+      } else {
+        expect((await run).cost).toBeNull();
+      }
+      const measurement = {
+        cost: null,
+        usage: { total_tokens: 13 },
+        warnings: [warning],
+      };
+      expect(onMeasurement.mock.lastCall?.[0]).toMatchObject(measurement);
+      expect(onTelemetry.mock.lastCall?.[0]).toMatchObject({
+        outcome: limit ? "failed" : "completed",
+        measurement,
+      });
+    },
+  );
 
   const prices = [
     {
@@ -7275,13 +7245,23 @@ if __name__ == "__main__":
   );
 
   test.each([
-    "cost",
-    "tokens",
-    "missing token limit",
-    "missing upper basis",
+    ["cost", {}, { maxCostUsd: 0.005 }, "ScanCostLimitExceededError"],
+    [
+      "tokens",
+      { maxTokens: 100 },
+      { maxTokens: 100 },
+      "ScanTokenLimitExceededError",
+    ],
+    ["missing token limit", { maxTokens: 100 }, {}, "ConfigurationError"],
+    [
+      "missing upper basis",
+      { costLimitBasis: "upper", maxCostUsd: 0.005 },
+      { maxCostUsd: 0.005 },
+      "ConfigurationError",
+    ],
   ] as const)(
     "checks the resumed budget before routing a Deep Scan failure follow-up (%s)",
-    async (basis) => {
+    async (_case, saved, limits, name) => {
       const { repository, codexHome, scanDir } = await scanDirectories();
       const scanId = "scan_example_001";
       const threadId = "thread-1";
@@ -7321,12 +7301,7 @@ if __name__ == "__main__":
               recipe: {
                 repository,
                 target: { kind: "repository", paths: [] },
-                ...(basis === "missing upper basis"
-                  ? { costLimitBasis: "upper", maxCostUsd: 0.005 }
-                  : {}),
-                ...(basis === "tokens" || basis === "missing token limit"
-                  ? { maxTokens: 100 }
-                  : {}),
+                ...saved,
               },
               contract: { target: { allowedKinds: ["git_revision"] } },
             };
@@ -7338,17 +7313,10 @@ if __name__ == "__main__":
           mode: "deep",
           resumeScanId: scanId,
           outputDir: scanDir,
-          ...(basis === "tokens" ? { maxTokens: 100 } : { maxCostUsd: 0.005 }),
+          ...limits,
           postScanPrompt: "Summarize the failed scan.",
         }),
-      ).rejects.toMatchObject({
-        name:
-          basis === "tokens"
-            ? "ScanTokenLimitExceededError"
-            : basis === "cost"
-              ? "ScanCostLimitExceededError"
-              : "ConfigurationError",
-      });
+      ).rejects.toMatchObject({ name });
       expect(readConfig).not.toHaveBeenCalled();
       expect(runStreamed).not.toHaveBeenCalled();
     },
@@ -7782,19 +7750,12 @@ if __name__ == "__main__":
       async (basis) => {
         using f = await overrun(true);
         const onTelemetry = mock();
-        const dependencies = {
-          ...f.dependencies,
-          createOperationTelemetry: (
-            options: ConstructorParameters<typeof OperationTelemetry>[0],
-          ) => new OperationTelemetry({ ...options, directory: f.root }),
-        };
-        await using client =
+        await using client = new TestClient(
           basis === "tokens"
-            ? new TestClient(
-                { codexOverrides: { model: "synthetic-unpriced" } },
-                dependencies,
-              )
-            : TestClient.withDependencies(dependencies);
+            ? { codexOverrides: { model: "synthetic-unpriced" } }
+            : {},
+          { ...f.dependencies, createOperationTelemetry: testJournal(f.root) },
+        );
         const limits =
           basis === "tokens"
             ? { maxTokens: 1279 }
@@ -7889,11 +7850,19 @@ if __name__ == "__main__":
       expect(existsSync(f.scanDir)).toBe(true);
     });
 
-    test.each(["completed", "missing worker", "failed", "unavailable"])(
+    test.each([
+      "completed",
+      "missing worker",
+      "late worker",
+      "failed",
+      "unavailable",
+    ])(
       "handles %s Deep Scan recovery after budget exhaustion",
       async (outcome) => {
         const missingWorker = outcome === "missing worker";
-        const completed = outcome === "completed" || missingWorker;
+        const lateWorker = outcome === "late worker";
+        const completed =
+          outcome === "completed" || missingWorker || lateWorker;
         using f = await overrun(missingWorker);
         const warnings: string[] = [];
         const statuses: string[] = [];
@@ -7938,6 +7907,16 @@ if __name__ == "__main__":
             }
             if (args[0] === "fail-scan")
               return { scan: { lifecycle: terminal } };
+            if (args[0] === "finalize-scan-usage" && lateWorker)
+              return {
+                scan: {
+                  usage: {
+                    coverage: "partial",
+                    missingThreadCount: 1,
+                    warnings: ["usage_scope_incomplete"],
+                  },
+                },
+              };
             if (args[0] !== recovery) return result;
             if (outcome === "unavailable")
               throw new Error("Discovery incomplete");
@@ -7971,7 +7950,7 @@ if __name__ == "__main__":
           const result = await scan;
           expect(result.threadId).toBe("scan-thread");
           expect(result.findings.findings).toHaveLength(1);
-          if (missingWorker) expect(result.cost).toBeNull();
+          if (missingWorker || lateWorker) expect(result.cost).toBeNull();
           else expect(result.cost).toMatchObject(cost);
           expect(warnings).toEqual([expect.stringMatching(overrunMessage)]);
           const finalize = f.commands.find(
@@ -9810,6 +9789,11 @@ if __name__ == "__main__":
     expect(existsSync(join(root, "codex-home"))).toBe(true);
   }, 30_000);
 });
+
+function testJournal(root: string) {
+  return (options: ConstructorParameters<typeof OperationTelemetry>[0]) =>
+    new OperationTelemetry({ ...options, directory: join(root, "journal") });
+}
 
 function flag(args: readonly string[], name: string): string | undefined {
   const index = args.indexOf(name);

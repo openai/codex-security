@@ -194,9 +194,9 @@ when `$CODEX_HOME` is unset.
 | `scan.owner_suggestions`       | Generate an owner-suggestions report after a committed Git scan                      | `false`                            |
 | `scan.deep`                    | Deep discovery settings shown below                                                  | Existing deep defaults             |
 | `codex`                        | Native Codex settings and profiles                                                   | Existing isolated configuration    |
-| `limits.max_tokens_per_scan`   | Measured input and output token limit for one scan attempt                           | No limit                           |
+| `limits.max_tokens_per_scan`   | Input and output token limit per scan                                                | No limit                           |
 | `limits.cost_limit_basis`      | USD estimate used for enforcement (`baseline` or `upper`)                            | `baseline`                         |
-| `limits.max_cost_usd_per_scan` | Estimated USD limit for one scan attempt                                             | No limit                           |
+| `limits.max_cost_usd_per_scan` | Estimated USD limit per scan                                                         | No limit                           |
 | `policy.fail_on_severity`      | Exit threshold: `critical`, `high`, `medium`, or `low`                               | Report-only                        |
 | `output.directory`             | Artifact directory outside the scanned Git worktree                                  | Existing private artifact location |
 
@@ -446,11 +446,7 @@ Explicit CLI values override project values across units; project values overrid
 legacy TOML. Only the winning source's duration is used: conflicting minute/hour
 aliases there are errors, while equivalent durations are accepted.
 
-`max_cost_usd_per_scan` has the same meaning as `--max-cost`: an estimated limit for one
-scan attempt. In-flight work may exceed it. It is not a total budget for a batch or
-follow-up actions. There is no built-in cost limit. `fail_on_severity` changes the exit status without filtering the
-retained findings. A bounded scan cannot run `--patch` or `--validate`. Select a
-finding from the saved scan to patch or validate separately.
+`policy.fail_on_severity` changes the exit status without filtering findings.
 
 ### Token limits and conservative cost estimates
 
@@ -461,31 +457,27 @@ limits:
   cost_limit_basis: upper
 ```
 
-Use `codex-security scan . -c codex-security.yaml --dry-run --json` to check
-the configuration. The SDK equivalents are `maxTokens`, `maxCostUsd` and
-`costLimitBasis`. These limits apply to individual scan attempts, including
-those in bulk and component scans. A resumed scan retains its limits and
-cumulative usage.
+Preview the settings with `codex-security scan . -c codex-security.yaml --dry-run --json`.
+Neither limit is set by default. They apply separately to each scan, including
+bulk and component scans. A resume retains the budget and cumulative usage.
 
-For an unpriced model or provider, set only `max_tokens_per_scan`. Supply a
-positive whole number. The count includes input and output tokens across
-tracked scan threads. Cache and reasoning counts are subsets and are counted
-once. A token overrun stops the attempt with `ScanTokenLimitExceededError`
-in the SDK. The error includes the limit and observed count. Successful
-verification requires complete usage from the discovered threads.
+- `max_tokens_per_scan` is a positive integer. It limits input plus output
+  tokens across tracked threads, counting cache and reasoning tokens once.
+  Use this limit alone when pricing is unavailable.
+- `max_cost_usd_per_scan` is equivalent to `--max-cost`. The default
+  `cost_limit_basis` is `baseline` (short-context rates). `upper` uses
+  the maximum of the published range for the model and billing route.
+  Preflight rejects a dollar limit if the required rates are unavailable.
+  The selected basis also applies to budget increase prompts and batch overruns.
 
-USD budgets use the short-context estimate by default. With `upper`, the scan
-uses the maximum of the published price range for the configured model and
-billing route. Preflight rejects a USD limit if the required rate is
-unavailable. The basis also applies to budget increase prompts and batch
-overruns. It has no effect without a USD limit.
+Exceeding either limit stops work. In-flight requests can push usage higher.
+A late overrun can fail an attempt after its report is sealed. See
+[progress and cost](../sdk/typescript/docs/cli.md#progress-and-cost) for
+verification and Deep Scan recovery.
 
-When both limits are set, exceeding either stops work. A partial subtotal
-can already exceed a limit, and in-flight work can push usage higher.
-If additional usage reported during finalization crosses a limit, the SDK
-reports the overrun and preserves any already sealed scan.
-Post-scan instructions and history matching can make separate requests
-outside these limits. Use provider-side controls for a hard cap.
+Budgeted scans cannot use `--patch` or `--validate`. Run `patch` or
+`validate` separately on a saved finding. Post-scan prompts and history matching can make requests
+outside the scan budget. Use provider-side controls for a hard cap.
 
 ## Batch and component scans
 
@@ -497,7 +489,7 @@ codex-security scan-components . --component src -c codex-security.yaml --output
 `output.directory` can supply the batch output directory; `--output-dir` overrides
 it. In the interactive bulk wizard, it supplies the proposed output directory.
 Both commands use the same config precedence, path anchoring, native settings,
-context, prompts, per-attempt cost and investigation limits, and severity policy
+context, prompts, per-scan token, cost, and investigation limits, and severity policy
 as `scan`. The investigation allowance applies independently to each scan, not
 planning, result matching, or total campaign time.
 

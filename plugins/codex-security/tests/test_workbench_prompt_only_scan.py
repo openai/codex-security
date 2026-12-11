@@ -198,23 +198,13 @@ def test_lifecycle_keeps_first_observed_phase_and_reportable_offsets(registratio
     assert lifecycle["firstReportableMs"] is None
     started = datetime.fromisoformat(lifecycle["startedAt"].replace("Z", "+00:00"))
     wb = api["_WORKBENCH_DB_CONTEXT"]
+    command = ["workbench", "update-progress", "--scan-id", scan_id]
 
     def observe(ms, phase, count):
         timestamp = (started + timedelta(milliseconds=ms)).isoformat()
         monkeypatch.setattr(wb, "now", lambda: timestamp)
         monkeypatch.setattr(
-            sys,
-            "argv",
-            [
-                "workbench",
-                "update-progress",
-                "--scan-id",
-                scan_id,
-                "--phase",
-                phase,
-                "--reportable-findings-count",
-                str(count),
-            ],
+            sys, "argv", [*command, "--phase", phase, "--reportable-findings-count", str(count)]
         )
         api["progress"].update_progress(wb, db, api["parse_args"](""))
 

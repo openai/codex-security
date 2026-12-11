@@ -589,12 +589,15 @@ def test_cli_scan_lifecycle_persists_recipes_lineage_and_filtered_history(tmp_pa
     (repository / "src").mkdir(parents=True)
     (repository / "tests").mkdir()
     root = tmp_path / "results"
-    first = create_cli_scan(state_dir, root, repository, surface="sdk", run=run_workbench)
+    first = create_cli_scan(
+        state_dir, root, repository, surface="sdk", run=run_workbench, current_timestamps=True
+    )
     rerun = create_cli_scan(
         state_dir,
         root,
         repository,
         run=run_workbench,
+        current_timestamps=True,
         parent_scan_id=first["scanId"],
         paths=["src", "tests"],
         finding=False,
@@ -607,15 +610,7 @@ def test_cli_scan_lifecycle_persists_recipes_lineage_and_filtered_history(tmp_pa
     detail = get_scan(state_dir, failed["scanId"])["scan"]
     assert detail["continuationThreadId"] == "thread-1"
     assert detail["threadIds"] == detail["executionThreadIds"] == ["thread-1"]
-    scan_command(
-        state_dir,
-        "fail-scan",
-        failed["scanId"],
-        "--message",
-        "interrupted",
-        "--stop-reason",
-        "token_limit",
-    )
+    fail_scan(state_dir, failed["scanId"], "interrupted", "--stop-reason", "token_limit")
     stopped = get_scan(state_dir, failed["scanId"])["scan"]
     for scan in (initial, stopped):
         assert scan["model"] == "gpt-5.6-sol"
@@ -682,10 +677,7 @@ def test_cli_scan_lifecycle_persists_recipes_lineage_and_filtered_history(tmp_pa
         }
         assert row["completedAt"]
         elapsed = row["lifecycle"]["elapsedMs"]
-        if row["completedAt"] < row["startedAt"]:
-            assert elapsed is None
-        else:
-            assert elapsed >= 0
+        assert elapsed >= 0
         count = None if has_findings is None else int(has_findings)
         assert row["lifecycle"] == {
             **launch["lifecycle"],

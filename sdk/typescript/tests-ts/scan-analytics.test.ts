@@ -206,6 +206,9 @@ test("CLI analytics joins registered attempts without exposing paths or charging
     join(directory, "telemetry", resume.attemptId + ".jsonl"),
     [
       last,
+      // Revised terminal receipts still represent a single attempt.
+      { ...last, eventId: randomUUID(), nativeFailure: "timeout" },
+      { ...last, eventId: randomUUID(), nativeFailure: "timeout" },
       {
         ...last,
         eventId: randomUUID(),
@@ -256,6 +259,7 @@ test("CLI analytics joins registered attempts without exposing paths or charging
       configuredScans: 1,
       cliOverrides: { samples: 1, counts: { cyberAccessProgram: 1, model: 0 } },
       resumedScans: 1,
+      nativeFailures: { timeout: 1 },
       features: { patch: 1 },
       registrationMs: { samples: 1 },
       trustedAccess: { granted: 1 },

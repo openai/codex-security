@@ -47,6 +47,8 @@ test.each([
   "standard",
   "late tokens",
   "late USD",
+  "late worker",
+  "legacy usage",
 ] as const)(
   "finalizes saved completion-turn usage when accounting is %s",
   async (scenario) => {
@@ -89,7 +91,24 @@ test.each([
         if (args[0] === "finalize-scan-usage") {
           expect(turnFinished).toBe(true);
           if (scenario === "unavailable") throw new Error(accountingFailure);
-          if (scenario === "late tokens" || scenario === "late USD")
+          if (scenario === "late worker")
+            return {
+              scan: {
+                usage: {
+                  ...measuredScanUsage(10, 2, 3),
+                  coverage: "partial",
+                  missingThreadCount: 1,
+                  coverageScope: ["thread:thread-1", "worker-attempt:late"],
+                },
+              },
+            };
+          if (scenario === "legacy usage")
+            return {
+              scan: {
+                usage: { coverage: "unavailable", missingThreadCount: 1 },
+              },
+            };
+          if (scenario.startsWith("late"))
             return { scan: { usage: measuredScanUsage(1000, 0, 3) } };
           return {};
         }
@@ -104,24 +123,29 @@ test.each([
         return { events: events() };
       }),
     });
-    if (scenario === "late tokens" || scenario === "late USD") {
+    if (
+      scenario === "late tokens" ||
+      scenario === "late USD" ||
+      scenario === "late worker"
+    ) {
+      const errors = {
+        "late tokens": "ScanTokenLimitExceededError",
+        "late USD": "ScanCostLimitExceededError",
+        "late worker": "IncompleteScanError",
+      };
       const limits =
-        scenario === "late tokens"
-          ? { maxTokens: 100 }
-          : { costLimitBasis: "upper" as const, maxCostUsd: 0.001 };
+        scenario === "late USD"
+          ? { costLimitBasis: "upper" as const, maxCostUsd: 0.001 }
+          : { maxTokens: 100 };
       await expect(
         client.run(repository, { mode, ...limits }),
-      ).rejects.toMatchObject({
-        name:
-          scenario === "late tokens"
-            ? "ScanTokenLimitExceededError"
-            : "ScanCostLimitExceededError",
-      });
+      ).rejects.toMatchObject({ name: errors[scenario] });
       expect(commands.map((args) => args[0])).not.toContain("fail-scan");
       return;
     }
     const result = await client.run(repository, {
       mode,
+      maxTokens: scenario === "legacy usage" ? 100 : undefined,
       onWarning: (warning) => {
         warnings.push(warning);
         if (warning.includes(accountingFailure))
@@ -133,7 +157,7 @@ test.each([
     const finalization = commands.filter(
       (args) => args[0] === "finalize-scan-usage",
     );
-    if (scenario === "pending" || scenario === "unavailable") {
+    if (scenario !== "standard" && scenario !== "finalized") {
       expect(finalization).toEqual([finalizationCommand("completed")]);
     } else {
       expect(finalization).toEqual([]);

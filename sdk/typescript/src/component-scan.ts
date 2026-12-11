@@ -1,5 +1,5 @@
-import { scanLaunch } from "./scan-configuration-telemetry.js";
 import { randomUUID } from "node:crypto";
+import { scanLaunch } from "./scan-configuration-telemetry.js";
 import { isNonEmptyString, notify } from "./value.js";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -234,6 +234,7 @@ export async function runComponentScans(
   if (options.planOnly) return base;
 
   const { maxCostUsd } = budget;
+  const basis = options.scanOptions?.costLimitBasis;
   const receipts: ComponentReceipt[] = plan.components.map(
     (component, index) => ({
       ...component,
@@ -288,10 +289,7 @@ export async function runComponentScans(
                   onWorkerStatus: (value) => emit({ type: "workers", value }),
                   onWarning: (value) => emit({ type: "warning", value }),
                 };
-          const reservation = pool?.tryReserve(
-            maxCostUsd,
-            options.scanOptions?.costLimitBasis,
-          );
+          const reservation = pool?.tryReserve(maxCostUsd);
           let cost: Readonly<ScanCost> | null = null;
           try {
             if (pool && !reservation)
@@ -327,14 +325,14 @@ export async function runComponentScans(
                 parentAttemptId,
               },
               onMeasurement: (measurement) => {
-                reservation?.record(measurement.cost);
+                reservation?.record(measurement.cost, basis);
                 receipt.measurement = measurement;
                 cost = measurement.cost;
                 notify(() => options.scanOptions?.onMeasurement?.(measurement));
                 emit({ type: "measurement", value: measurement });
               },
             });
-            reservation?.record(result.cost);
+            reservation?.record(result.cost, basis);
             if (result.manifest.scan.status !== "completed")
               throw new Error(`Component scan ${result.manifest.scan.status}.`);
             const deferred = deferredReviewCount(result.review);
@@ -349,7 +347,7 @@ export async function runComponentScans(
               receipt.threatModelPath = result.threatModelPath;
           } catch (error) {
             if (error instanceof ScanCostLimitExceededError) {
-              reservation?.record(error.cost);
+              reservation?.record(error.cost, basis);
               cost = error.costComplete ? error.cost : null;
             }
             if (receipt.status === "pending") receipt.notStarted = true;

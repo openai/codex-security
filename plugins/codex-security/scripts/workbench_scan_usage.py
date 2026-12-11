@@ -33,6 +33,9 @@ TOKEN_FIELDS = {
 }
 STATE_DATABASE_NAME = re.compile(r"state_(\d+)\.sqlite")
 STATE_DATABASE_TIMEOUT_SECONDS = 1.0
+PRICING_WARNINGS = frozenset(("pricing_model_mismatch", "pricing_route_unknown"))
+EARLIER_COST = "cost_estimate_covers_earlier_usage"
+COST_WARNINGS = PRICING_WARNINGS | {EARLIER_COST}
 
 # Reporting vocabulary only. Native models, providers and efforts remain open strings.
 # Never persist a private deployment name, endpoint or arbitrary native setting here.
@@ -62,7 +65,7 @@ def valid_observed_runtime(value: object) -> bool:
 
 
 def _runtime_label(key: str, value: object) -> str:
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not value or value == "unknown":
         return "unknown"
     if key == "providers" and value == "amazon-bedrock-runtime":
         return "amazon-bedrock"
@@ -220,12 +223,6 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
             usage.get(field) != latest_coverage.get(field) for field in TOKEN_FIELDS.values()
         ):
             usage.pop("byRole")
-    if usage is not None:
-        # A later SDK subtotal may lack native turn metadata, or only cover a
-        # subset of the threads. Retain previous selections across resumes.
-        if runtime:
-            usage = {**usage, "observedRuntime": runtime}
-        merged["usage"] = usage
     # Match complete usage first. For partial readings keep the fullest estimate.
     # Compare equally applicable prices by observation time. For legacy
     # corrections missing a timestamp, prefer the last receipt.
@@ -244,67 +241,50 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
             continue
         cost, quality, cost_time = estimate, candidate, observed
         cost_observed_at = timestamp
-    # A later native reading can disprove the single-model assumption in
-    # an earlier SDK estimate. Preserve measured tokens and their coverage.
-    mismatch = "pricing_model_mismatch"
     if usage is not None:
-        models = {model for role in runtime.values() for model in role["models"]} - {"unknown"}
-        priced_model = _runtime_label("models", cost.get("model")) if cost else "unknown"
-        unpriced = {
-            reason
-            for item in readings
-            for reason in item.get("warnings", [])
-            if reason in (mismatch, "pricing_route_unknown")
-        }
-        if len(models) > 1 or (models and priced_model != "unknown" and priced_model not in models):
-            unpriced.add(mismatch)
-        providers = {p for role in runtime.values() for p in role["providers"]} - {"unknown"}
+        usage = dict(usage)
+        merged["usage"] = usage
+        # Retain earlier selections and pricing conflicts across resumes,
+        # even when the newest measurement covers fewer threads.
+        if runtime:
+            usage["observedRuntime"] = runtime
+        models = {model for role in runtime.values() for model in role["models"]}
+        providers = {p for role in runtime.values() for p in role["providers"]}
         assumed = {item["pricedProvider"] for item in readings if "pricedProvider" in item}
-        if len(providers | assumed) > 1:
-            unpriced.add("pricing_route_unknown")
-        if assumed:
-            usage = {**usage}
-            usage.pop("pricedProvider", None)
-            if cost is not None and not unpriced:
-                usage["pricedProvider"] = next(iter(assumed))
-            merged["usage"] = usage
-        if unpriced:
+        conflicts = {
+            w for item in readings for w in item.get("warnings", []) if w in PRICING_WARNINGS
+        }
+        if cost is not None:
+            models.add(_runtime_label("models", cost.get("model")))
+        if len(models - {"unknown"}) > 1:
+            conflicts.add("pricing_model_mismatch")
+        if len((providers | assumed) - {"unknown"}) > 1:
+            conflicts.add("pricing_route_unknown")
+        if conflicts:
             cost = None
-            warnings = set(usage.get("warnings", []))
-            warnings.discard("cost_estimate_covers_earlier_usage")
-            merged["usage"] = {**usage, "warnings": sorted(warnings | unpriced)}
+        usage.pop("pricedProvider", None)
+        if cost is not None and assumed:
+            usage["pricedProvider"] = next(iter(assumed))
+        if conflicts or (cost is not None and type(usage.get("totalTokens")) is int):
+            # Price uncertainty is independent of token coverage.
+            warnings = (set(usage.get("warnings", [])) - {EARLIER_COST}) | conflicts
+            if cost is not None and not _cost_matches_usage(cost, usage):
+                warnings.add(EARLIER_COST)
+            if EARLIER_COST in usage.get("warnings", []) and not (
+                warnings or usage.get("missingThreadCount")
+            ):
+                # Legacy records could mark an earlier price as a token gap.
+                usage["coverage"] = "complete"
+            if warnings:
+                usage["warnings"] = sorted(warnings)
+            else:
+                usage.pop("warnings", None)
+        if rate_limits:
+            usage["accountRateLimits"] = list(rate_limits.values())
     if cost is not None:
         merged["cost"] = cost
         if cost_time is not None:
             merged["costObservedAt"] = cost_observed_at
-    cost_warning = "cost_estimate_covers_earlier_usage"
-    if (
-        cost is not None
-        and usage is not None
-        and usage.get("coverage") in ("complete", "partial")
-        and type(usage.get("totalTokens")) is int
-    ):
-        warnings = set(usage.get("warnings", []))
-        warnings.discard(cost_warning)
-        if not _cost_matches_usage(cost, usage):
-            warnings.add(cost_warning)
-        if warnings != set(usage.get("warnings", [])):
-            updated = {**usage}
-            updated["coverage"] = (
-                "partial"
-                if warnings - {cost_warning} or usage.get("missingThreadCount", 0)
-                else "complete"
-            )
-            if warnings:
-                updated["warnings"] = sorted(warnings)
-            else:
-                updated.pop("warnings", None)
-            merged["usage"] = updated
-    if rate_limits:
-        merged["usage"] = {
-            **merged["usage"],
-            "accountRateLimits": list(rate_limits.values()),
-        }
     return merged
 
 

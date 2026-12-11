@@ -12,10 +12,7 @@ import {
   type JsonObject,
 } from "../src/config.js";
 import { restoreProviderProfile } from "../src/provider-profile.js";
-import {
-  OperationTelemetry,
-  type OperationTelemetryEvent,
-} from "../src/operation-telemetry.js";
+import type { OperationTelemetryEvent } from "../src/operation-telemetry.js";
 import { resolveScanCyberAccessProgram } from "../src/scan-cyber-access.js";
 import * as runtime from "../src/runtime.js";
 import { withProtectedExecutableRoots } from "../src/trusted-executable.js";
@@ -172,8 +169,7 @@ test.each([
       {
         ...dependencies,
         createCodex: completedCodex(root),
-        createOperationTelemetry: (config) => new OperationTelemetry(config),
-        runWorkbench: async (_, args, input) => mockWorkbench(args, input),
+        createOperationTelemetry: undefined, // Enable the SDK's default journal.
       },
     );
     const attempt = client.run(repository, {

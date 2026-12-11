@@ -21,7 +21,8 @@ import { sessionLines } from "./session-lines.js";
 import {
   observedRuntime,
   type ObservedRuntime,
-  unpricedReason,
+  unpricedReasons,
+  isPricingWarning,
   pricingWarning,
   SessionRuntime,
 } from "./observed-runtime.js";
@@ -2566,6 +2567,7 @@ export class ScanCostTracker {
     // SDK totals retain measured usage when a rollout is unavailable.
     // Native rollouts also establish descendant coverage.
     const incomplete = new Set(workerReceipts.usages.keys());
+    const selections: ObservedRuntime[] = [];
     let interrupted = false;
     for (const [path, tracked] of this.#sessions) {
       const threadId = tracked.threadId;
@@ -2622,6 +2624,10 @@ export class ScanCostTracker {
         } catch (error) {
           collectionErrors.push(error);
         }
+      }
+      if (session.runtime.selection && !this.#options.readBudgetUsage) {
+        const role = threadId === this.#threadId ? "parent" : "workers";
+        selections.push({ [role]: session.runtime.selection });
       }
       interrupted ||= session.interrupted;
       const receipt = usages.get(threadId);
@@ -2756,17 +2762,6 @@ export class ScanCostTracker {
     }
     let usage: ScanTokenUsage | null = null;
     let missingThreadCount = workerReceipts.unknownAttempts;
-    const selections: ObservedRuntime[] = [];
-    for (const session of this.#sessions.values()) {
-      if (
-        session.threadId === null ||
-        !usages.has(session.threadId) ||
-        !session.runtime.selection
-      )
-        continue;
-      const role = session.threadId === this.#threadId ? "parent" : "workers";
-      selections.push({ [role]: session.runtime.selection });
-    }
     let threadCount = 0;
     for (const [threadId, value] of usages) {
       if (value === null) {
@@ -2821,10 +2816,17 @@ export class ScanCostTracker {
       this.#snapshot.measurement.observedRuntime,
       measured.observedRuntime,
     );
-    const warning =
-      pricingWarning(measured.warnings) ??
-      unpricedReason(this.#options, runtime);
-    const cost = warning
+    // Pricing conflicts persist across cumulative readings even when a later
+    // observation omits the worker or no longer reports the original warning.
+    const warnings = [
+      ...new Set([
+        ...unpricedReasons(this.#options, runtime),
+        ...(this.#snapshot.measurement.warnings?.filter(isPricingWarning) ??
+          []),
+        ...(measured.warnings ?? []),
+      ]),
+    ];
+    const cost = pricingWarning(warnings)
       ? null
       : estimateScanCost(
           this.#options.model,
@@ -2834,10 +2836,8 @@ export class ScanCostTracker {
     this.#setSnapshot(
       {
         ...measured,
-        ...(runtime && { observedRuntime: runtime }),
-        ...(warning && {
-          warnings: [...new Set([warning, ...(measured.warnings ?? [])])],
-        }),
+        observedRuntime: runtime,
+        warnings: warnings.length ? warnings : undefined,
       },
       cost,
     );
@@ -2873,7 +2873,8 @@ export class ScanCostTracker {
         usage === null ? "unavailable" : complete ? "complete" : "partial",
       threadCount: measured.threadCount ?? (usage === null ? 0 : 1),
       missingThreadCount:
-        measured.missingThreadCount ?? (complete || warnings?.length ? 0 : 1),
+        measured.missingThreadCount ??
+        (complete || warnings?.some((code) => !isPricingWarning(code)) ? 0 : 1),
       ...(coverageScope === undefined ? {} : { coverageScope }),
       ...(warnings === undefined ? {} : { warnings }),
     } as const;
@@ -3424,7 +3425,7 @@ function readSessionEvent(
       session.threadId = payload["id"];
     }
     if (typeof payload["model_provider"] === "string")
-      session.runtime.provider = providerFamily(payload["model_provider"]);
+      session.runtime.provider = payload["model_provider"];
     if (typeof payload["cwd"] === "string") {
       session.workingDirectory = payload["cwd"];
     }

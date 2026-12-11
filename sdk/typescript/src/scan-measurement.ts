@@ -8,7 +8,7 @@ import {
   type ScanTokenUsage,
 } from "./cost-model.js";
 import { compareTimestamps } from "./timestamps.js";
-import { observedRuntime } from "./observed-runtime.js";
+import { isPricingWarning, observedRuntime } from "./observed-runtime.js";
 import { unitsToUsd, usdUnits } from "./usd.js";
 
 export function measurementFromUsage(
@@ -113,10 +113,7 @@ export function measuredScanCost(
   const tokens = measurement.usage;
   const warnings = supportsRuntimeLabels
     ? measurement.warnings
-    : measurement.warnings?.filter(
-        (code) =>
-          code !== "pricing_model_mismatch" && code !== "pricing_route_unknown",
-      );
+    : measurement.warnings?.filter((code) => !isPricingWarning(code));
   return {
     usage: {
       source: "codex_runtime",

@@ -3839,31 +3839,32 @@ test("owned worker evidence invalidates a single-model price without hiding comp
   expect(JSON.stringify(snapshot)).not.toContain("private-");
 });
 
-test("indexed budget readings invalidate pricing on a model mismatch", async () => {
+test("pricing conflicts survive later cumulative readings that omit their evidence", async () => {
+  let first = true;
   const tracker = costTracker(await codexHome(), {
     maxCostUsd: 1,
     readBudgetUsage: (thread) =>
       readScanBudgetUsage(
         async () => ({
+          ...ownedPythonUsage,
           coverage: "complete",
-          inputTokens: 1,
-          outputTokens: 1,
-          totalTokens: 2,
-          reasoningOutputTokens: 0,
-          cachedInputTokens: 0,
-          cacheWriteInputTokens: 0,
-          observedRuntime: { parent: { models: ["private-deployment"] } },
+          ...(first && {
+            warnings: ["pricing_route_unknown"],
+            observedRuntime: { parent: { models: ["private-deployment"] } },
+          }),
         }),
         "scan",
         thread,
       ),
   });
   tracker.start("scan-thread");
+  await tracker.refresh();
+  first = false;
   const snapshot = await tracker.stop();
   expect(snapshot.measurement).toMatchObject({
     coverage: "complete",
     cost: null,
-    warnings: ["pricing_model_mismatch"],
+    warnings: ["pricing_model_mismatch", "pricing_route_unknown"],
   });
   expect(JSON.stringify(snapshot)).not.toContain("private-deployment");
 });
@@ -3882,12 +3883,7 @@ test.each([
         readScanBudgetUsage(
           async () => ({
             coverage: "complete",
-            inputTokens: 1,
-            outputTokens: 1,
-            totalTokens: 2,
-            reasoningOutputTokens: 0,
-            cachedInputTokens: 0,
-            cacheWriteInputTokens: 0,
+            ...ownedPythonUsage,
             observedRuntime: {
               parent: { models: ["gpt-5.6-sol"], providers: [observed] },
             },

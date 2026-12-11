@@ -7,6 +7,20 @@ import { SCAN_MODES, type ScanMode } from "./scan-modes.js";
 import type { ScanTarget } from "./targets.js";
 
 export const SCAN_AUTH_MODES = ["auto", "chatgpt", "api-key"] as const;
+export const CYBER_ACCESS_PROGRAMS = [
+  "standard",
+  "daybreak_blue",
+  "daybreak_red",
+] as const;
+export const COST_LIMIT_BASES = ["baseline", "upper"] as const;
+export const SCAN_STOP_REASONS = [
+  "saturated",
+  "capped",
+  "run_limit",
+  "time_limit",
+  "cost_limit",
+  "token_limit",
+] as const;
 export type ScanAuthMode = (typeof SCAN_AUTH_MODES)[number];
 export const DEFAULT_SCAN_AUTH = "auto";
 export const DEFAULT_SCAN_MODE = "standard";
@@ -98,7 +112,7 @@ export type ValidationProviderSettings = z.infer<
 export const ScanSettingsSchema = DeepScanSettingsSchema.extend({
   auth: z.enum(SCAN_AUTH_MODES).optional().meta({ default: DEFAULT_SCAN_AUTH }),
   cyberAccessProgram: z
-    .enum(["standard", "daybreak_blue", "daybreak_red"])
+    .enum(CYBER_ACCESS_PROGRAMS)
     .optional()
     .describe(
       "Experimental Cyber access program for OpenAI scan turns. With bundled Codex, scans request Daybreak Blue when the selected model advertises it for the scan credentials.",
@@ -131,7 +145,7 @@ export const ScanSettingsSchema = DeepScanSettingsSchema.extend({
       "Stop after observed input plus output tokens exceed this per-scan limit. Omit for no limit.",
     ),
   costLimitBasis: z
-    .enum(["baseline", "upper"])
+    .enum(COST_LIMIT_BASES)
     .optional()
     .describe(
       "USD limit basis. Defaults to the short-context baseline. Upper requires a known upper estimate.",

@@ -1212,24 +1212,14 @@ def complete_budget_exhausted_scan(
         recipe = json.loads(scan["recipe_json"], parse_constant=reject_non_finite_json)
         if not isinstance(recipe, dict) or recipe.get("mode") != "deep":
             raise SystemExit("Budget-exhausted scan completion requires a Deep Scan launch recipe.")
-        cost = json.loads(cost_json)
-        measured = cost.get("cost", cost)
+        measured = scan_usage.stored_scan_cost_fields(cost_json).get("cost", {})
         limit = recipe.get("maxCostUsd")
-        amount = None
-        if isinstance(measured, dict):
-            if recipe.get("costLimitBasis") == "upper":
-                bounds = measured.get("estimatedUsdRange")
-                if isinstance(bounds, dict):
-                    amount = bounds.get("max")
-            else:
-                amount = measured.get("estimatedUsd")
-        if (
-            not isinstance(limit, (int, float))
-            or isinstance(limit, bool)
-            or not isinstance(amount, (int, float))
-            or isinstance(amount, bool)
-            or amount <= limit
-        ):
+        upper = recipe.get("costLimitBasis") == "upper"
+        amount = measured.get("estimatedUsd")
+        if upper:
+            bounds = measured.get("estimatedUsdRange")
+            amount = bounds.get("max") if isinstance(bounds, dict) else None
+        if type(limit) not in (int, float) or type(amount) not in (int, float) or amount <= limit:
             raise SystemExit("Deep Scan has not exceeded its configured cost limit.")
         run = connection.execute(
             "SELECT status, terminal_reason, manifest_path FROM deep_scan_runs WHERE scan_id = ?",
@@ -1253,7 +1243,7 @@ def complete_budget_exhausted_scan(
         )
         warning = optional_text(args.message)
         if warning is None:
-            basis = "upper estimate" if recipe.get("costLimitBasis") == "upper" else "estimate"
+            basis = "upper estimate" if upper else "estimate"
             warning = (
                 f"The {basis} of ${amount:.6g} exceeded the Deep Scan cost limit of ${limit:.6g}. "
                 "Completed discovery was preserved."
@@ -1512,7 +1502,7 @@ def complete_scan_locked(
                 )
         connection.execute("DELETE FROM finding_occurrences WHERE scan_id = ?", (scan["id"],))
         index_findings(connection, scan["id"], findings, timestamp)
-        finding_count = len(findings.get("findings", []))
+        finding_count = len(findings["findings"])
         severity_counts = dict.fromkeys(FINDING_SEVERITIES, 0)
         for finding in findings["findings"]:
             severity_counts[finding["severity"]["level"]] += 1
