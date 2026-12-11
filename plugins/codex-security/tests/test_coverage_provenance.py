@@ -101,6 +101,16 @@ def test_candidate_deferred_id_is_reserved_during_recovery(workbench_api, tmp_pa
     assert origins.attempt("deferred", 2, worker, latest) == 2
 
 
+def v1_scan(publication_scan):
+    scan = publication_scan()
+    with scan.connection:
+        scan.connection.execute(
+            "UPDATE deep_scan_runs SET workflow_version = 'deep-scan-mcp/v1' WHERE scan_id = ?",
+            (scan.scan_id,),
+        )
+    return scan
+
+
 def add_discovery_attempt(scan, attempt, *, canonical_output=True):
     result = scan.add_worker(canonical=canonical_output, attempt=attempt)
     worker_id = result.parent.parent.name if canonical_output else result.parent.name
@@ -330,12 +340,7 @@ def test_recovered_surface_with_assigned_id_keeps_legacy_attempt(
 def test_recovered_malformed_surface_ids_preserve_valid_coverage(
     publication_scan, monkeypatch, malformed_id, malformed_current
 ):
-    scan = publication_scan()
-    with scan.connection:
-        scan.connection.execute(
-            "UPDATE deep_scan_runs SET workflow_version = 'deep-scan-mcp/v1' WHERE scan_id = ?",
-            (scan.scan_id,),
-        )
+    scan = v1_scan(publication_scan)
     worker_id, result = add_discovery_attempt(scan, 2)
     surface = {"disposition": "no_issue_found", "receiptRefs": []}
     old = {
@@ -601,12 +606,7 @@ def test_recovery_preserves_non_surface_occurrence_origins(
     string_questions = field == "openQuestionStrings"
     if string_questions:
         field = "openQuestions"
-    scan = publication_scan()
-    with scan.connection:
-        scan.connection.execute(
-            "UPDATE deep_scan_runs SET workflow_version = 'deep-scan-mcp/v1' WHERE scan_id = ?",
-            (scan.scan_id,),
-        )
+    scan = v1_scan(publication_scan)
     worker_id, result = add_discovery_attempt(scan, 2 if archived else 1, canonical_output=archived)
     row = {
         "deferred": {"reason": "Synthetic repeated remaining review."},
@@ -680,12 +680,7 @@ def test_recovery_preserves_non_surface_occurrence_origins(
 def test_selected_parent_projection_consumes_each_occurrence_once(
     publication_scan, monkeypatch, complete, retry
 ):
-    scan = publication_scan()
-    with scan.connection:
-        scan.connection.execute(
-            "UPDATE deep_scan_runs SET workflow_version = ? WHERE scan_id = ?",
-            ("deep-scan-mcp/v1", scan.scan_id),
-        )
+    scan = v1_scan(publication_scan)
     result = scan.add_worker()
     worker_id = result.parent.name
     task = {"reason": "Synthetic repeated accepted review."}
@@ -1355,12 +1350,7 @@ def test_recovery_matches_receipts_from_another_owned_archive(
 def test_closure_only_recovery_preserves_verified_origin_and_accepted_identity(
     publication_scan, monkeypatch, parent, change, attempt, retry
 ):
-    scan = publication_scan()
-    with scan.connection:
-        scan.connection.execute(
-            "UPDATE deep_scan_runs SET workflow_version = 'deep-scan-mcp/v1' WHERE scan_id = ?",
-            (scan.scan_id,),
-        )
+    scan = v1_scan(publication_scan)
     worker_id, result = add_discovery_attempt(scan, attempt)
     closure = {"id": "review", "reason": "Synthetic review completed."}
     current = {
@@ -1444,12 +1434,7 @@ def test_recovery_keeps_established_named_lineage(
     anonymous_intermediate,
     checkpoint_names,
 ):
-    scan = publication_scan()
-    with scan.connection:
-        scan.connection.execute(
-            "UPDATE deep_scan_runs SET workflow_version = 'deep-scan-mcp/v1' WHERE scan_id = ?",
-            (scan.scan_id,),
-        )
+    scan = v1_scan(publication_scan)
     worker_id, result = add_discovery_attempt(scan, 3)
     item = (
         {"label": "Synthetic review", "disposition": "no_issue_found", "receiptRefs": []}
@@ -1526,12 +1511,7 @@ def test_recovery_keeps_established_named_lineage(
 def test_recovery_retains_accepted_exclusion_occurrences(
     publication_scan, monkeypatch, count, changed
 ):
-    scan = publication_scan()
-    with scan.connection:
-        scan.connection.execute(
-            "UPDATE deep_scan_runs SET workflow_version = 'deep-scan-mcp/v1' WHERE scan_id = ?",
-            (scan.scan_id,),
-        )
+    scan = v1_scan(publication_scan)
     worker_id, result = add_discovery_attempt(scan, 2)
     row = {"pattern": "vendor/**", "reason": "Reviewed separately"}
     prior = {
@@ -1589,12 +1569,7 @@ def test_recovery_retains_accepted_exclusion_occurrences(
 def test_recovery_preserves_copied_checkpoint_observation_order(
     publication_scan, monkeypatch, retry, observation
 ):
-    scan = publication_scan()
-    with scan.connection:
-        scan.connection.execute(
-            "UPDATE deep_scan_runs SET workflow_version = 'deep-scan-mcp/v1' WHERE scan_id = ?",
-            (scan.scan_id,),
-        )
+    scan = v1_scan(publication_scan)
     attempt = 3 if observation == "twice" else 2
     worker_id, result = add_discovery_attempt(scan, attempt)
     task = {"id": "task", "reason": "Complete the synthetic review"}
@@ -1662,12 +1637,7 @@ def test_recovery_preserves_copied_checkpoint_observation_order(
 def test_recovery_keeps_reopened_work_after_copied_result(
     publication_scan, monkeypatch, retry, closure
 ):
-    scan = publication_scan()
-    with scan.connection:
-        scan.connection.execute(
-            "UPDATE deep_scan_runs SET workflow_version = 'deep-scan-mcp/v1' WHERE scan_id = ?",
-            (scan.scan_id,),
-        )
+    scan = v1_scan(publication_scan)
     worker_id, result = add_discovery_attempt(scan, 3)
     task = {"id": "task", "reason": "Complete the synthetic review"}
     closed = {"id": "task", "reason": "Synthetic review completed"}
@@ -1815,12 +1785,7 @@ def test_recovery_preserves_accepted_links_across_attempts(
 def test_recovery_preserves_matched_surface_task_links(
     publication_scan, monkeypatch, retry, duplicate_ids
 ):
-    scan = publication_scan()
-    with scan.connection:
-        scan.connection.execute(
-            "UPDATE deep_scan_runs SET workflow_version = 'deep-scan-mcp/v1' WHERE scan_id = ?",
-            (scan.scan_id,),
-        )
+    scan = v1_scan(publication_scan)
     worker_id, result = add_discovery_attempt(scan, 2)
     first = {
         "id": "api",
@@ -1922,12 +1887,7 @@ def test_recovery_preserves_matched_surface_task_links(
 
 @pytest.mark.parametrize("identical", [False, True])
 def test_recovery_reuses_accepted_legacy_task_occurrences(publication_scan, monkeypatch, identical):
-    scan = publication_scan()
-    with scan.connection:
-        scan.connection.execute(
-            "UPDATE deep_scan_runs SET workflow_version = 'deep-scan-mcp/v1' WHERE scan_id = ?",
-            (scan.scan_id,),
-        )
+    scan = v1_scan(publication_scan)
     worker_id, result = add_discovery_attempt(scan, 2)
     first = {"id": "api", "label": "First", "disposition": "needs_follow_up", "receiptRefs": []}
     second = {**first, "id": "api-2", "label": "First" if identical else "Second"}
