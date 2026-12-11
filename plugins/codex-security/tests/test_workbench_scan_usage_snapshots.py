@@ -2194,3 +2194,44 @@ def test_repeated_parent_writes_cannot_borrow_input_from_later_responses(
     usage = _read_worker_snapshots(scan_usage, tmp_path, parent, events)
     assert not usage.warnings
     assert usage.tokens["totalTokens"] == 88
+
+
+def test_reconciled_parent_snapshot_does_not_hide_a_worker_reset(scan_usage, tmp_path):
+    parent = _token_event(START, 60, 6, cached_input_tokens=60, writes=0)
+    events = [
+        _token_event(START, 70, 7, cached_input_tokens=60, writes=10),
+        *_worker_cache_receipts([(10, 0, 10, 10), (50, 0, 50, 60)]),
+        _token_event(START, 60, 6, cached_input_tokens=0, writes=60),
+    ]
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        parent,
+        events,
+        turn="next",
+        following=_token_event(START, 70, 7, cached_input_tokens=0, writes=60),
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 77
+    assert usage.tokens["cacheWriteInputTokens"] == 60
+
+
+@pytest.mark.parametrize("position", [2, 3, 4])
+def test_leading_worker_snapshot_and_thread_total_fill_writes_only_once(
+    scan_usage, tmp_path, position
+):
+    parent = _token_event(START, 60, 6, cached_input_tokens=50, writes=10)
+    first, second, third = _worker_cache_receipts(
+        [(60, 50, None, None), (10, 10, 0, 10), (10, 10, 0, 10)]
+    )
+    events = [
+        first,
+        parent,
+        _token_event(START, 70, 7, cached_input_tokens=60, writes=None),
+        second,
+        third,
+    ]
+    events.insert(position, _token_event(START, 80, 8, cached_input_tokens=70, writes=None))
+    usage = _read_worker_snapshots(scan_usage, tmp_path, parent, events)
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 88

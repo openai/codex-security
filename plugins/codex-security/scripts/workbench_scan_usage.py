@@ -1601,6 +1601,11 @@ def _read_rollout_usage(
                             leading = None
                         else:
                             native_baseline = worker_counter(period_receipts)
+                            # The thread delta below already includes any count
+                            # it confirms from a repeated parent snapshot.
+                            for key in missing_since:
+                                if thread_usage[key] > period_receipts[key] + usage[key]:
+                                    native_baseline[key] = period_receipts[key]
                             requires_reset = True
                             # Pending snapshots still belong to this worker.
                             # Discard any cache fields borrowed from the parent.
@@ -1803,6 +1808,7 @@ def _read_rollout_usage(
             if (
                 reset
                 and has_inherited_prefix
+                and unmatched_snapshot is not None
                 and leading_snapshots
                 and (
                     not period_receipts["totalTokens"]
