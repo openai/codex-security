@@ -526,6 +526,8 @@ export interface ValidationOptions extends Pick<
   | "outputDir"
   | "safetyIdentifier"
   | "signal"
+  | "onCost"
+  | "onMeasurement"
   | "onTelemetry"
   | "onObserverError"
 > {
@@ -1475,7 +1477,14 @@ export class CodexSecurity {
         onMeasurement: (measurement) => {
           if (this.#operationTelemetry !== null)
             this.#operationTelemetry.measurement = measurement;
+          notifyObserver(options, "onMeasurement")(measurement);
         },
+        onCost:
+          options.onCost === undefined
+            ? undefined
+            : (cost, complete) => {
+                if (complete) notifyObserver(options, "onCost")(cost);
+              },
       });
       const thread = codex.startThread({
         threadSource: CODEX_SECURITY_THREAD_SOURCES.validation,

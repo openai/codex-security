@@ -106,6 +106,7 @@ export function createValidationFixtures() {
     pythonPath = "/managed/python",
     fixtureRoot?: string,
     environmentOverrides: Record<string, string> = {},
+    model = "test-model",
   ) {
     const root = fixtureRoot ?? (await temporaryDirectory());
     const repository = join(root, "repository");
@@ -142,7 +143,7 @@ export function createValidationFixtures() {
         pluginPath: pluginRoot === PLUGIN_ROOT ? undefined : pluginRoot,
         pythonPath,
         codexOverrides: {
-          model: "test-model",
+          model,
           model_reasoning_effort: "high",
           approval_policy: "never",
           analytics: { enabled: false },
