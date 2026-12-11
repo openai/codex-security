@@ -1055,8 +1055,9 @@ def test_later_snapshot_confirms_reset_after_a_continuation_match(measure, leadi
 
 
 @pytest.mark.parametrize("snapshot_first", [False, True])
+@pytest.mark.parametrize("next_turn", [False, True])
 def test_resumed_worker_can_confirm_cache_counts_with_the_following_receipt(
-    scan_usage, tmp_path, snapshot_first
+    scan_usage, tmp_path, snapshot_first, next_turn
 ):
     second = _response_event(START, "scan-worker", "r2", 30, 3, cached_input_tokens=25)
     second["payload"]["turn_token_usage"] = _tokens(50, 5, cached_input_tokens=25)
@@ -1074,6 +1075,15 @@ def test_resumed_worker_can_confirm_cache_counts_with_the_following_receipt(
     )
     # This can only cover r3 + r4. The reads from r2 and 60 writes cannot fit.
     snapshot = _token_event(START, 80, 8, cached_input_tokens=None, writes=60)
+    following = []
+    if next_turn:
+        fifth = _response_event(START, "scan-worker", "r5", 30, 3)
+        fifth["payload"].update(
+            usage=_tokens(30, 3, writes=0),
+            thread_token_usage=_tokens(110, 11, writes=60),
+            turn_token_usage=_tokens(160, 16, cached_input_tokens=25, writes=60),
+        )
+        following = [_token_event(START, 110, 11, writes=60), fifth]
     worker = _rollout(
         tmp_path,
         "scan-worker",
@@ -1085,7 +1095,13 @@ def test_resumed_worker_can_confirm_cache_counts_with_the_following_receipt(
             _task(START, "task_started", "turn-scan-worker"),
             *([snapshot, third] if snapshot_first else [third, snapshot]),
             fourth,
+            *following,
             _task(START, "task_complete", "turn-scan-worker"),
+            *(
+                [_task(START, "task_started", "legacy"), _token_event(START, 120, 12, writes=60)]
+                if next_turn
+                else []
+            ),
         ],
         parent_thread_id="scan-parent",
         copied_events=[_token_event(START, 1000, 100)],
@@ -1093,5 +1109,41 @@ def test_resumed_worker_can_confirm_cache_counts_with_the_following_receipt(
     usage = _measure_rollout(
         scan_usage, worker, START, START, thread_id="scan-worker", parent_id="scan-parent"
     )
-    assert usage.tokens == _counts(130, 25, 13, cache_write_input_tokens=60)
+    inputs = 170 if next_turn else 130
+    assert usage.tokens == _counts(inputs, 25, inputs // 10, cache_write_input_tokens=60)
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("snapshot_first", [False, True])
+@pytest.mark.parametrize("writes", [None, 0])
+def test_worker_keeps_the_prefix_when_reset_writes_cannot_fit(
+    scan_usage, tmp_path, snapshot_first, writes
+):
+    first = _response_event(START, "scan-worker", "first", 20, 2)
+    second = _response_event(START, "scan-worker", "second", 30, 3)
+    second["payload"].update(
+        usage=_tokens(30, 3, writes=30),
+        thread_token_usage=_tokens(50, 5, writes=30),
+        turn_token_usage=_tokens(50, 5, writes=30),
+    )
+    # With the prefix, the snapshot covers the first receipt. Adding the
+    # second receipt's 30 writes to 25 reads would exceed its 50 inputs.
+    snapshot = _token_event(START, 50, 5, cached_input_tokens=25, writes=writes)
+    worker = _rollout(
+        tmp_path,
+        "scan-worker",
+        [
+            *([snapshot, first] if snapshot_first else [first, snapshot]),
+            second,
+            _task(START, "task_complete", "turn-scan-worker"),
+            _task(START, "task_started", "legacy"),
+            _token_event(START, 90, 9, cached_input_tokens=25, writes=30),
+        ],
+        parent_thread_id="scan-parent",
+        copied_events=[_token_event(START, 30, 3, cached_input_tokens=25)],
+    )
+    usage = _measure_rollout(
+        scan_usage, worker, START, START, thread_id="scan-worker", parent_id="scan-parent"
+    )
+    assert usage.tokens == _counts(60, 0, 6, cache_write_input_tokens=30)
     assert not usage.warnings

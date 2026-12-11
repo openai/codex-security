@@ -1001,7 +1001,7 @@ def _read_rollout_usage(
     def check_pending_conflicts(counter: dict[str, int] | None = None) -> None:
         # A snapshot that conflicts with the continuing counter must fit
         # the reset counter at that exact input and output total.
-        nonlocal requires_reset
+        nonlocal requires_reset, has_inherited_prefix
         while pending_conflicts:
             snapshot, missing = pending_conflicts[0]
             if counter is not None and counter["totalTokens"] < snapshot["totalTokens"]:
@@ -1015,6 +1015,7 @@ def _read_rollout_usage(
                     counter.clear()
                     counter.update(matched)
                     requires_reset = True
+                    has_inherited_prefix = False
                     continue
             warnings.add("token_breakdown_unavailable")
 
@@ -1420,7 +1421,12 @@ def _read_rollout_usage(
                         reconcile_resumed_snapshot(continued_baseline, defer_conflict=True)
                     elif (
                         first_after_resume
-                        or (snapshot_ahead and period_receipts["totalTokens"] > 0)
+                        # The first receipt can already explain a leading
+                        # snapshot when a worker inherited its parent's counts.
+                        or (
+                            snapshot_ahead
+                            and (has_inherited_prefix or period_receipts["totalTokens"] > 0)
+                        )
                     ) and _same_token_totals(previous, native_baseline):
                         reconcile_resumed_snapshot(native_baseline)
                 last_thread_usage = thread_usage
