@@ -2106,6 +2106,13 @@ function modelScanContext<T extends JsonObject>(
   context: T,
   options?: { omitHandoffClaim: boolean },
 ): T {
+  // Keep the Standard review independent of the SDK's saved lead inputs.
+  if (isRecord(context.recipe)) {
+    delete context.recipe.leadSources;
+    delete context.recipe.leadsSha256;
+    delete context.recipe.leadWorkers;
+    delete context.recipe.onLeadResolutionFailure;
+  }
   const workspace = asRecord(context.workspace);
   // Only a workbench action handoff authorizes a model to act on a finding.
   for (const scan of [context.scan, workspace?.results]) {

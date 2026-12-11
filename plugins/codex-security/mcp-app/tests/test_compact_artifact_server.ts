@@ -253,6 +253,43 @@ test("the parent binds artifact tools to a scan and hides worker-only operations
     /persisted scan is authoritative/,
   );
 });
+test("Standard context omits lead inputs while the app retains the replay recipe", async (t) => {
+  const { root, repo, connect, workbench } = await artifactFixture(t);
+  const scanDir = path.join(root, "scan");
+  await mkdir(scanDir, { mode: 0o700 });
+  const standard = {
+    config: {},
+    mode: "standard",
+    repository: repo,
+    target: { kind: "repository", paths: [] },
+  };
+  const recipe = {
+    ...standard,
+    leadSources: ["dependencies", path.join(root, "alerts.sarif")],
+    leadsSha256: "a".repeat(64),
+    leadWorkers: "20%",
+    onLeadResolutionFailure: "warn",
+  };
+  const { scanId } = workbench([
+    "register-cli-scan",
+    "--repository",
+    repo,
+    "--scan-dir",
+    scanDir,
+    "--recipe-json",
+    JSON.stringify(recipe),
+  ]);
+  workbench(["set-scan-thread", "--scan-id", scanId, "--thread-id", owner]);
+  const tools = await connect();
+  assert.deepEqual((await tools.call(getContext, { scanId })).recipe, standard);
+  const updated = await tools.call("update_codex_security_scan_context", {
+    scanId,
+    userContext: "Review the fixture",
+  });
+  assert.deepEqual(updated.recipe, standard);
+  const app = await tools.call("get_codex_security_scan", { scanId }, null);
+  assert.deepEqual(app.recipe, recipe);
+});
 test("a desktop retry rejoins its large prompt-only checkpoint", async (t) => {
   const { repo, connect } = await artifactFixture(t);
   const tools = await connect();

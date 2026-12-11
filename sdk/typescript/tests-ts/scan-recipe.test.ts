@@ -42,7 +42,10 @@ import { useTestPython } from "./support/python.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { semgrepSarif } from "./support/semgrep-import-fixtures.js";
 import {
+  appendRecord,
+  completedMessage,
   legacyUsageRecord,
+  nativeMessage,
   writeSession,
   writeSessionEvents,
 } from "./support/usage-rollout.js";
@@ -188,6 +191,7 @@ async function recordTurnUsage(home: string, id: string, cwd: string) {
     cwd,
     timestamp,
   );
+  return rollout;
 }
 
 async function prepareDependencies(
@@ -437,18 +441,16 @@ test("a reviewed file starts Leads before Standard finishes when the team size i
     codeEvidence: [{ ...write, path: "src/import.py", startLine: 1 }],
   };
   const ruleId = "example.synthetic-rule";
+  const polled = Promise.withResolvers<void>();
   const submitted = Promise.withResolvers<void>();
-  async function* progress() {
-    for (const filesCompleted of [0, 1]) {
-      yield {
-        type: "item.completed" as const,
-        item: {
-          id: `progress-${filesCompleted}`,
-          type: "agent_message" as const,
-          text: `CODEX_SECURITY_SCAN_PROGRESS {"phase":"discovery","filesTotal":3,"filesCompleted":${filesCompleted}}`,
-        },
-      };
-    }
+  async function* progress(rollout: string) {
+    const marker = (filesCompleted: number) =>
+      `CODEX_SECURITY_SCAN_PROGRESS {"phase":"discovery","filesTotal":3,"filesCompleted":${filesCompleted}}`;
+    yield completedMessage("inventory", marker(0));
+    // The CLI can observe saved progress before the same live message arrives.
+    await appendRecord(rollout, nativeMessage(marker(1), "reviewed"));
+    await polled.promise;
+    yield completedMessage("reviewed", marker(1));
     await submitted.promise;
   }
   const runtime = preparedRuntime(home);
@@ -488,9 +490,16 @@ test("a reviewed file starts Leads before Standard finishes when the team size i
             workbenchArgs("write-scan-draft", { scanId, draftPath }),
           );
         }
-        await recordTurnUsage(home, threadId, env!["CODEX_SECURITY_SCAN_DIR"]!);
+        const rollout = await recordTurnUsage(
+          home,
+          threadId,
+          env!["CODEX_SECURITY_SCAN_DIR"]!,
+        );
         return {
-          events: completedEvents(threadId, index ? undefined : progress()),
+          events: completedEvents(
+            threadId,
+            index ? undefined : progress(rollout),
+          ),
         };
       }),
   });
@@ -498,6 +507,9 @@ test("a reviewed file starts Leads before Standard finishes when the team size i
     outputDir: scanDir,
     leadSources: [file],
     maxCostUsd: 1,
+    onProgress({ filesCompleted }) {
+      if (filesCompleted === 1) polled.resolve();
+    },
   });
   expect(result.threadId).toBe("standard");
   expect(result.cost).toMatchObject({ inputTokens: 20, outputTokens: 6 });

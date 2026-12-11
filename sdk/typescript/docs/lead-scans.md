@@ -29,7 +29,7 @@ cs scan . --leads=dependencies --leads ../results.sarif --dry-run --json
 
 With usable alerts, Standard gets its usual prompt and one extra tool,
 `announce_review_team_size`. The coordinator sends only the planned worker
-count to the SDK and continues without seeing the alerts. Leads runs in
+count to the SDK. Only the Leads session receives the staged alerts. It runs in
 a separate session with the same scope and exclusions, without plugins,
 apps, web search or the scan workbench.
 
@@ -121,8 +121,9 @@ cs scan . --leads ../results.sarif
 ```
 
 OSV-Scanner can exit with code `1` when it finds vulnerabilities. Check
-that it wrote the file. A SARIF-only scan uses your configured model and
-skips dependency setup, including OSV and EPSS downloads.
+that it wrote the file. Keep it outside the checkout so Standard cannot
+encounter it as repository content. A SARIF-only scan uses your configured
+model and skips dependency setup, including OSV and EPSS downloads.
 
 Reviewers check whether scoped code can trigger active `fail` (default)
 or `review` results at any severity. The scanner skips absent results and
@@ -150,8 +151,10 @@ If that comparison fails, the SDK warns and keeps those findings separate.
 
 Each citation includes the staged report name, original zero-based `run`
 and `result`, and alert `ruleId` (`null` if absent). Supplied SARIF includes
-the file's `sha256`. OSV leads include `package`. The finding's own
-`ruleId` names the vulnerability family.
+the file's `sha256`. Use that digest to identify the original report.
+For automatic OSV leads, look up the `package` and advisory `ruleId`.
+The staged report is temporary. The finding's own `ruleId` names the
+vulnerability family.
 
 ```sh
 jq '.findings[] | select(.provenance.lead) | {title, lead: .provenance.lead}' findings.json

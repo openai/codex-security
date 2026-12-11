@@ -2735,6 +2735,8 @@ export class CodexSecurity {
       ): void => {
         const liveEvent =
           source?.reconciled === true ? undefined : source?.event;
+        // Polling can already have displayed this live coordinator message.
+        leadTeam?.onProgress(progress.filesCompleted, liveEvent?.["item"]);
         if (
           liveEvent !== undefined &&
           !tracker.recordParentProgress(progress, liveEvent)
@@ -2762,7 +2764,6 @@ export class CodexSecurity {
         reviewedFileCount = progress.filesCompleted;
         if (liveEvent !== undefined)
           tracker.acceptParentProgress(progress, liveEvent);
-        leadTeam?.onProgress(progress.filesCompleted, liveEvent?.["item"]);
         if (
           source !== undefined ||
           mode === "deep" ||
