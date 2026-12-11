@@ -8014,13 +8014,13 @@ export async function main(
                 )
               : undefined;
             if (structuredOutput) {
-              return {
+              return structuredReport(format, {
                 ...patchResult,
                 ...(patchRisk === undefined
                   ? {}
                   : { patchRisk: { report: patchRisk.report } }),
                 ...(pullRequest === undefined ? {} : { pullRequest }),
-              };
+              });
             }
             return;
           }
@@ -8136,11 +8136,11 @@ export async function main(
             );
           }
           if (structuredOutput)
-            return {
+            return structuredReport(format, {
               ...patchResult,
               ...(jsonOutput ? { report: report.text() } : {}),
               ...(pullRequest === undefined ? {} : { pullRequest }),
-            };
+            });
         } catch (error) {
           if (exitCode === 0) exitCode = 2;
           const message = errorMessage(error);
