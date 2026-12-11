@@ -176,13 +176,21 @@ export function firstNonGlobal(
 }
 
 type Commands = NonNullable<ReturnType<typeof Cli.toCommands.get>>;
+type CommandEntry = ReturnType<Commands["get"]>;
 
 /** Resolve the same leaf and output capabilities for dispatch and completion. */
 export function selectCommand(
-  entry: ReturnType<Commands["get"]>,
+  entry: CommandEntry,
   argv: readonly string[],
   commandIndex: number,
-) {
+): {
+  commandPath: string;
+  selected: CommandEntry;
+  selectedIndex: number;
+  unknownCommand: string | undefined;
+  optionFields: Record<string, unknown> | undefined;
+  dependencyReport: boolean;
+} {
   const command = argv[commandIndex];
   let commandPath = command ?? cliName;
   let selected = entry;
@@ -410,7 +418,20 @@ export function completeCli(
   const index = Number(process.env["_COMPLETE_INDEX"] ?? words.length - 1);
   if (!Number.isSafeInteger(index) || index < 0 || index > words.length)
     return "";
-  const before = words.slice(0, index);
+  // Bash splits --name=value in COMP_WORDS. Rejoin complete options on
+  // either side of the cursor, leaving the word being replaced alone.
+  function context(start: number, end: number) {
+    const args = words.slice(start, end);
+    if (shell === "bash") {
+      for (let i = 0; i + 2 < args.length; i++) {
+        if (args[i] === "--") break;
+        if (args[i]!.startsWith("--") && args[i + 1] === "=")
+          args.splice(i, 3, `${args[i]}=${args[i + 2]}`);
+      }
+    }
+    return args;
+  }
+  const before = context(0, index);
   if (before.includes("--")) return Completions.format(shell, []);
   let current = words[index] ?? "";
   // Replace the entire word unless Bash split off the equals sign.
@@ -433,7 +454,7 @@ export function completeCli(
   if (before.at(-1) === "--format") {
     // The command or its options can follow the cursor. Leave out the
     // format being edited and any literal arguments after the terminator.
-    const args = [...before.slice(1, -1), ...words.slice(index + 1)];
+    const args = [...before.slice(1, -1), ...context(index + 1, words.length)];
     const end = args.indexOf("--");
     if (end !== -1) args.length = end;
     const commandIndex = firstNonGlobal(args, 0, true);
