@@ -999,6 +999,7 @@ def _read_rollout_usage(
     period_receipts = _empty_token_usage()
     period_reads_missing = False
     reset_receipts = None
+    raw_reset = _empty_token_usage()
     reset_snapshots: dict[tuple[int, int], dict[str, int]] = {}
     tentative_writes = False
     leading_snapshots: dict[tuple[int, int], tuple[dict[str, int], set[str]]] = {}
@@ -1571,6 +1572,7 @@ def _read_rollout_usage(
                 # until the thread total distinguishes those two histories.
                 delayed_reset = None
                 if reset_receipts is not None:
+                    _add_token_usage(raw_reset, usage)
                     _add_token_usage(reset_receipts, usage)
                     _match_reset_snapshot(reset_receipts, reset_snapshots)
                     if thread_usage is not None and not extends_period:
@@ -1634,7 +1636,12 @@ def _read_rollout_usage(
                             missing.add("cacheWriteInputTokens")
                         if "reasoning_output_tokens" not in counters:
                             missing.add("reasoningOutputTokens")
-                        thread_usage, _ = _with_receipt_details(thread_usage, missing, reset_usage)
+                        report = thread_usage
+                        thread_usage, _ = _with_receipt_details(report, missing, reset_usage)
+                        if thread_usage is None and delayed_reset is not None:
+                            # A matching snapshot may describe the prior period.
+                            # Try the receipts alone before rejecting the thread.
+                            thread_usage, _ = _with_receipt_details(report, missing, raw_reset)
                         if thread_usage is None:
                             warnings.add("token_breakdown_unavailable")
                             thread_usage = reset_usage.copy()
@@ -2124,12 +2131,13 @@ def _read_rollout_usage(
                 # snapshot that still extends the pending reset.
                 if (
                     reset_receipts is None
-                    or response_usage is not None
+                    or (response_usage is not None and response_usage["totalTokens"] > 0)
                     or snapshot["inputTokens"] < reset_receipts["inputTokens"]
                     or snapshot["outputTokens"] < reset_receipts["outputTokens"]
                 ):
                     reset_snapshots.clear()
-                    reset_receipts = _empty_token_usage() if worker_reset else None
+                    raw_reset = _empty_token_usage()
+                    reset_receipts = raw_reset.copy() if worker_reset else None
                 received = received or worker_reset
                 if received and last_thread_usage is not None:
                     received = _same_token_totals(last_thread_usage, snapshot)
@@ -2137,16 +2145,24 @@ def _read_rollout_usage(
                 prefix_unclassified = 0
             if (
                 reset_receipts is not None
+                and baseline is not previous
                 and snapshot["totalTokens"] >= reset_receipts["totalTokens"]
             ):
                 # Sparse repeats should keep the counts already reported at
                 # this total, without borrowing any from the parent.
                 pair = snapshot["inputTokens"], snapshot["outputTokens"]
-                details = reset_snapshots.setdefault(pair, {})
-                for key in ("cachedInputTokens", "cacheWriteInputTokens", "reasoningOutputTokens"):
-                    if key not in snapshot_missing:
-                        details[key] = snapshot[key]
-                _match_reset_snapshot(reset_receipts, reset_snapshots)
+                details = {
+                    key: snapshot[key]
+                    for key in (
+                        "cachedInputTokens",
+                        "cacheWriteInputTokens",
+                        "reasoningOutputTokens",
+                    )
+                    if key not in snapshot_missing
+                }
+                if details:
+                    reset_snapshots.setdefault(pair, {}).update(details)
+                    _match_reset_snapshot(reset_receipts, reset_snapshots)
             if baseline is previous:
                 missing = previous_missing | missing
             refines_classification = (
