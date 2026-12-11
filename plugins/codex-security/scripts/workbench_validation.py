@@ -212,6 +212,18 @@ def _valid_measured_scan_usage(usage: object) -> bool:
     return True
 
 
+def _valid_rollout_counts(row: Any) -> bool:
+    fields = set(TOKEN_FIELDS.values())
+    return (
+        isinstance(row, dict)
+        and fields <= row.keys() <= fields | {"cacheWriteInputTokensReported"}
+        and all(type(row[key]) is int and row[key] >= 0 for key in fields)
+        and row.get("cacheWriteInputTokensReported", False) is False
+        and row["inputTokens"] + row["outputTokens"] == row["totalTokens"]
+        and row["cachedInputTokens"] + row["cacheWriteInputTokens"] <= row["inputTokens"]
+    )
+
+
 def _role_totals(roles: Any) -> dict[str, int] | None:
     keys = {*SCAN_USAGE_TOKEN_KEYS, "threadCount"}
     if not isinstance(roles, dict) or set(roles) != {"parent", "workers"}:
@@ -286,6 +298,13 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
                 and max(times.values(), key=usage_timestamp) == usage.get("tokensUpdatedAt")
             ):
                 allowed.add("rolloutTimes")
+                counts = cost.get("rolloutCounts")
+                if (
+                    isinstance(counts, dict)
+                    and counts.keys() == times.keys()
+                    and all(_valid_rollout_counts(row) for row in counts.values())
+                ):
+                    allowed.add("rolloutCounts")
             attempts = cost.get("tokenAttempts")
             if (
                 isinstance(attempts, list)

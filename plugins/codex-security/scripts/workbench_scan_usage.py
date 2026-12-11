@@ -35,6 +35,11 @@ STATE_DATABASE_NAME = re.compile(r"state_(\d+)\.sqlite")
 STATE_DATABASE_TIMEOUT_SECONDS = 1.0
 
 
+# Each thread contributes its final counts, including any SDK supplement,
+# and the time of its contributing rollout, if one exists.
+RolloutEvents = dict[str, tuple[str | None, dict[str, int]]]
+
+
 @dataclass(frozen=True)
 class RolloutSession:
     """Associate a thread and its optional parent with the path of the rollout used for usage accounting."""
@@ -73,6 +78,7 @@ def stored_scan_cost_fields(value: str | None, *, for_merge: bool = False) -> di
             ("tokenTimeMissing", bool),
             ("rolloutTokenTime", bool),
             ("rolloutTimes", dict),
+            ("rolloutCounts", dict),
             ("tokenScope", list),
             ("tokenAttempts", list),
             ("tokenWrites", int),
@@ -100,17 +106,17 @@ def reconcile_completed_scan_cost(
 
     stored = stored_scan_cost_fields(scan["cost_json"], for_merge=True)
     completion = stored.get("usage", {}).get("completion")
-    event_times = {}
+    rollout_events = {}
     stored, native = collect_retry_usage(
         connection,
         scan,
         stored,
-        event_times=event_times,
+        rollout_events=rollout_events,
         thread_id=completion["threadId"] if completion else None,
         completed_turn_id=completion["turnId"] if completion and completion["finalized"] else None,
     )
     fields = merge_scan_usage_fields(
-        stored, stored_scan_cost_fields(cost_json), collected=native, event_times=event_times
+        stored, stored_scan_cost_fields(cost_json), collected=native, rollout_events=rollout_events
     )
     if completion:
         usage = {**fields["usage"], "completion": completion}
@@ -145,17 +151,24 @@ def _retain_rate_limit(limits: dict[str, dict[str, Any]], snapshot: dict[str, An
 def merge_scan_usage_fields(
     *observations: Mapping[str, Any],
     collected: dict[str, Any] | None = None,
-    event_times: dict[str, str] | None = None,
+    rollout_events: RolloutEvents | None = None,
 ) -> dict[str, Any]:
     """Reconcile overlapping measurements without summing the same execution twice."""
 
     # Current collectors take event times only from contributing rollouts.
     # Earlier runtime records could use an SDK observation for the same field.
     if collected is not None:
-        observations = (
-            *observations,
-            {"usage": collected, "rolloutTokenTime": True, "rolloutTimes": event_times},
-        )
+        source = {"usage": collected, "rolloutTokenTime": True}
+        if rollout_events:
+            # Failed and losing attempts belong in coverage only.
+            source["tokenScope"] = sorted(rollout_events)
+            source["rolloutTimes"] = {
+                key: at for key, (at, _) in rollout_events.items() if at is not None
+            }
+            source["rolloutCounts"] = {
+                key: counts for key, (at, counts) in rollout_events.items() if at is not None
+            }
+        observations = (*observations, source)
     sources = []
     merged: dict[str, Any] = {}
     latest_coverage: dict[str, Any] | None = None
@@ -228,13 +241,22 @@ def merge_scan_usage_fields(
         if "tokensUpdatedAt" in usage:
             if source.get("rolloutTimes"):
                 merged["rolloutTimes"] = source["rolloutTimes"]
+                if source.get("rolloutCounts"):
+                    merged["rolloutCounts"] = source["rolloutCounts"]
             if usage.get("source") == "codex_runtime":
                 if source.get("rolloutTokenTime"):
                     merged["rolloutTokenTime"] = True
                 else:
-                    attempts = [key for key in token_scope if key.startswith("worker-attempt:")]
+                    # Older collectors used SDK observation times. Retain
+                    # the attempts needed to reconstruct their chosen time.
+                    attempts = source.get("tokenAttempts") or [
+                        key
+                        for key in selected.get("coverageScope", [])
+                        if key.startswith("worker-attempt:")
+                    ]
                     if attempts:
-                        merged["tokenAttempts"] = source.get("tokenAttempts", attempts)
+                        merged["tokenAttempts"] = attempts
+                        token_scope = sorted(set(token_scope).union(attempts))
         # Older records kept a single price alongside the write subtotal.
         estimates[:0] = [(row["cost"], row.get("costObservedAt")) for row in saved if "cost" in row]
     if usage is not None and latest_coverage is not None and latest_coverage is not usage:
@@ -622,14 +644,12 @@ def collect_retry_usage(
     legacy = previous.get("source") == "codex_runtime" and not stored.get("rolloutTokenTime")
     receipts: dict[str, tuple[str, dict[str, Any]]] = {}
     replaced: dict[str, str] = {}
-    retry_workers: dict[str, dict[str, int]] = {}
-    current_times = options.setdefault("event_times", {})
+    events = options.setdefault("rollout_events", {})
     current = collect_scan_usage_safely(
         connection,
         scan,
         receipts_by_attempt=receipts if legacy else None,
         replaced_rollouts=replaced,
-        retry_workers=retry_workers,
         **options,
     )
     scope = set(stored.get("tokenScope", previous.get("coverageScope", [])))
@@ -651,37 +671,38 @@ def collect_retry_usage(
         for key, at in times.items()
         if key not in replaced or _timestamp_ns(replaced[key]) < _timestamp_ns(at)
     }
-    if len(surviving) != len(times):
-        # Lowering the aggregate timestamp could let an old reading from a
-        # different worker win, even when the parent has not changed.
-        if any(
-            _timestamp_ns(current_times[key]) < _timestamp_ns(at)
-            for key, at in surviving.items()
-            if key in current_times
-        ):
+    counts = stored.get("rolloutCounts", {})
+    for key, at in surviving.items():
+        if key not in events:
             return stored, current
-        missing = surviving.keys() - current_times.keys()
-        if missing:
-            # An SDK receipt can stand in for a missing rollout only if the
-            # worker subtotal before applying the corrections still matches.
-            if missing.intersection(replaced) or not missing.issubset(retry_workers):
+        observed, reading = events[key]
+        if observed is None:
+            # An SDK fallback inherits the missing rollout's time only if
+            # this worker still contributes exactly the same counts.
+            if key in replaced or counts.get(key) != reading:
                 return stored, current
-            subtotal = {**_empty_token_usage(), "threadCount": len(retry_workers)}
-            for reading in retry_workers.values():
-                _add_token_usage(subtotal, reading)
-            if subtotal != roles["workers"]:
-                return stored, current
-            for key in missing:
-                del surviving[key]
+            events[key] = (at, reading)
+            latest = current.get("tokensUpdatedAt")
+            if latest is None or _timestamp_ns(at) > _timestamp_ns(latest):
+                current["tokensUpdatedAt"] = at
+        elif _timestamp_ns(observed) < _timestamp_ns(at):
+            return stored, current
+    if len(surviving) != len(times):
         previous = previous.copy()
+        stored = {**stored, "usage": previous, "rolloutTimes": surviving}
+        if counts:
+            stored["rolloutCounts"] = {key: counts[key] for key in surviving}
         if surviving:
             previous["tokensUpdatedAt"] = max(surviving.values(), key=_timestamp_ns)
         else:
             previous.pop("tokensUpdatedAt")
-        return {**stored, "usage": previous, "rolloutTimes": surviving}, current
+        return stored, current
 
     attempts = set(
-        stored.get("tokenAttempts", [key for key in scope if key.startswith("worker-attempt:")])
+        stored.get(
+            "tokenAttempts",
+            [key for key in previous.get("coverageScope", []) if key.startswith("worker-attempt:")],
+        )
     )
     if not legacy or not attempts or not attempts.issubset(receipts):
         return stored, current
@@ -721,8 +742,7 @@ def collect_scan_usage(
     completed_turn_id: str | None = None,
     receipts_by_attempt: dict[str, tuple[str, dict[str, Any]]] | None = None,
     replaced_rollouts: dict[str, str] | None = None,
-    retry_workers: dict[str, dict[str, int]] | None = None,
-    event_times: dict[str, str] | None = None,
+    rollout_events: RolloutEvents | None = None,
 ) -> dict[str, Any]:
     """Count attributable session receipts during the scan window and report missing coverage.
 
@@ -836,8 +856,6 @@ def collect_scan_usage(
             complete_native_thread_ids.add(session.thread_id)
         if usage.tokens_updated_at is not None:
             rollout_times[session.thread_id] = usage.tokens_updated_at
-            if retry_workers is not None and session.thread_id not in parent_ids:
-                retry_workers[f"thread:{session.thread_id}"] = usage.tokens
 
     runtime_receipts_used = False
     for receipt_thread_id, candidates in receipts.items():
@@ -857,8 +875,6 @@ def collect_scan_usage(
         observed = _timestamp(best["observedAt"])
         extends_native = native is None or best["totalTokens"] > native["totalTokens"]
         if native is None or _prefer_usage(best, native):
-            if retry_workers is not None and native is None and receipt_thread_id not in parent_ids:
-                retry_workers[f"thread:{receipt_thread_id}"] = best
             measured_threads[receipt_thread_id] = best
             accepted_thread_ids.add(receipt_thread_id)
             runtime_receipts_used = True
@@ -907,8 +923,13 @@ def collect_scan_usage(
             "token_breakdown_unavailable", warnings=warnings, rate_limits=rate_limits
         )
 
-    if event_times is not None and len(measured_threads) > 1:
-        event_times.update({f"thread:{key}": at.isoformat() for key, at in rollout_times.items()})
+    if rollout_events is not None and len(measured_threads) > 1:
+        for identity, reading in measured_threads.items():
+            at = rollout_times.get(identity)
+            counts = {key: reading[key] for key in TOKEN_FIELDS.values()}
+            if reading.get("cacheWriteInputTokensReported") is False:
+                counts["cacheWriteInputTokensReported"] = False
+            rollout_events[f"thread:{identity}"] = (at.isoformat() if at else None, counts)
     tokens_updated_at = max(rollout_times.values(), default=None)
     if (completed_turn_id is not None or runtime_receipts_used) and tokens_updated_at is not None:
         stopped_at = max(stopped_at, tokens_updated_at)
