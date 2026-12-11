@@ -263,7 +263,8 @@ def merge_scan_usage_fields(
                             if key in times or key not in counts or old is None:
                                 continue
                             if counts[key] != old and not (
-                                _token_quality(counts[key]) == _token_quality(old)
+                                counts[key].get("cacheWriteInputTokensReported") is False
+                                and old.get("cacheWriteInputTokensReported") is False
                                 and _breakdown(counts[key]) == _breakdown(old)
                             ):
                                 continue
@@ -720,6 +721,19 @@ def _sdk_cutoff(clocks: str | Mapping[str, str], surviving: Mapping[str, str]) -
     )
 
 
+def _sdk_cutoffs(
+    originals: Mapping[str, str | Mapping[str, str]],
+    times: Mapping[str, str],
+    surviving: Mapping[str, str],
+) -> dict[str, str | None]:
+    # Workers without overrides all share the same set of contributors.
+    default = _sdk_cutoff(times, surviving) if originals else None
+    return {
+        key: default if clocks is times else _sdk_cutoff(clocks, surviving)
+        for key, clocks in originals.items()
+    }
+
+
 def collect_retry_usage(
     connection: sqlite3.Connection,
     scan: sqlite3.Row,
@@ -771,7 +785,7 @@ def collect_retry_usage(
     }
     counts = _saved_rollout_counts(stored, scope, roles["workers"], parents)
     originals = _sdk_clocks(stored, counts, times)
-    cutoffs = {key: _sdk_cutoff(clocks, surviving) for key, clocks in originals.items()}
+    cutoffs = _sdk_cutoffs(originals, times, surviving)
     if originals or "sdkCutoffs" in stored:
         stored = {**stored, "rolloutCounts": counts, "sdkCutoffs": originals}
 
@@ -782,10 +796,11 @@ def collect_retry_usage(
         if key not in events or key in parents:
             continue
         at, reading = events[key]
-        if at is None or reading == counts[key]:
+        if at is None:
             continue
         if cutoff is None or _timestamp_ns(at) > _timestamp_ns(cutoff):
-            newer_event = True
+            if reading != counts[key]:
+                newer_event = True
         elif _token_quality(reading) == _token_quality(counts[key]):
             # Matching partial counts can still supply known writes.
             # Retain the larger subtotal without dating it with an old event.
@@ -795,7 +810,10 @@ def collect_retry_usage(
                 current[field] += delta
                 current["byRole"]["workers"][field] += delta
             events[key] = (None, best)
-            current["source"] = "codex_runtime"
+            # A matching native report can confirm coverage without
+            # changing the cutoff for future corrections.
+            if best != reading:
+                current["source"] = "codex_runtime"
 
     # Check every worker even when another one is stale. A more complete
     # reading can still win on quality and needs the verified clocks.
@@ -822,6 +840,9 @@ def collect_retry_usage(
     if replayed and not newer_event and len(surviving) == len(times):
         stale = True
     if stale and _token_quality(current) == _token_quality(previous):
+        # Rejecting a replacement also restores the clock it would retire.
+        if len(surviving) != len(times):
+            cutoffs = _sdk_cutoffs(originals, times, times)
         # Even a rejected retry can confirm the saved counts for one worker.
         # Advance only that clock so an older correction cannot win next time.
         confirmed = {

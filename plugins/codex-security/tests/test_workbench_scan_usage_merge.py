@@ -1116,7 +1116,8 @@ def test_sdk_replacement_retires_the_old_rollout_time(deep, save_replacement, re
         )
 
 
-def test_rejected_sdk_replacement_keeps_the_original_cutoff(deep):
+@pytest.mark.parametrize("confirm", [False, True])
+def test_rejected_sdk_replacement_keeps_the_original_cutoff(deep, confirm):
     def at(offset):
         return deep.started_at + timedelta(microseconds=offset)
 
@@ -1129,7 +1130,18 @@ def test_rejected_sdk_replacement_keeps_the_original_cutoff(deep):
     deep.write_rollout("third", [_token_event(at(3), 150, writes=1)], parent="scan-parent")
     deep.receipt("second", _tokens(150, cached_input_tokens=140), attempt=2, delay=2)
     assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 280
-    replacement = deep.receipt("first", _tokens(150, cached_input_tokens=140), attempt=1, delay=7)
+    if confirm:
+        _rollout(
+            deep.target.parent,
+            "first",
+            [_token_event(at(8), 150, cached_input_tokens=140, writes=None)],
+            parent_thread_id="scan-parent",
+        )
+        assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 280
+        deep.write_rollout(
+            "second", [_token_event(at(4), 150, cached_input_tokens=140)], parent="scan-parent"
+        )
+    replacement = deep.receipt("first", _tokens(150, cached_input_tokens=140), attempt=1, delay=9)
     _rollout(
         deep.target.parent, "third", [_token_event(at(1), 150)], parent_thread_id="scan-parent"
     )
@@ -1141,12 +1153,18 @@ def test_rejected_sdk_replacement_keeps_the_original_cutoff(deep):
         [_token_event(at(3), 150, writes=1)],
         parent_thread_id="scan-parent",
     )
-    _rollout(deep.target.parent, "scan-parent", [_token_event(at(1), 100, writes=None)])
-    deep.write_rollout("second", [_token_event(at(4), 150)], parent="scan-parent")
+    if confirm:
+        _rollout(
+            deep.target.parent, "second", [_token_event(at(5), 150)], parent_thread_id="scan-parent"
+        )
+    else:
+        _rollout(deep.target.parent, "scan-parent", [_token_event(at(1), 100, writes=None)])
+        deep.write_rollout("second", [_token_event(at(4), 150)], parent="scan-parent")
     assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 280
 
 
-def test_earlier_partial_rollout_can_supply_known_sdk_writes(deep):
+@pytest.mark.parametrize("retries", [1, 2])
+def test_earlier_partial_rollout_can_supply_known_sdk_writes(deep, retries):
     def at(offset):
         return deep.started_at + timedelta(microseconds=offset)
 
@@ -1159,7 +1177,31 @@ def test_earlier_partial_rollout_can_supply_known_sdk_writes(deep):
         parent="scan-parent",
     )
     assert deep.read_usage()["cacheWriteInputTokens"] == 12
-    for _ in range(2):
+    for _ in range(retries):
         saved = deep.fail()["scan"]["usage"]
         assert saved["cacheWriteInputTokens"] == 12
         assert datetime.fromisoformat(saved["tokensUpdatedAt"]) == at(6)
+
+    _rollout(
+        deep.target.parent,
+        "worker",
+        [_token_event(at(5), 150, writes=None)],
+        parent_thread_id="scan-parent",
+    )
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
+
+
+@pytest.mark.parametrize("save_first", [True, False])
+def test_complete_sdk_write_change_gets_a_new_cutoff(deep, save_first):
+    def at(offset):
+        return deep.started_at + timedelta(microseconds=offset)
+
+    deep.write_parent_rollout([_token_event(at(2), 100)])
+    deep.receipt("worker", _tokens(150, writes=3), delay=1)
+    if save_first:
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 3
+    _rollout(deep.target.parent, "scan-parent", [_token_event(at(8), 100)])
+    deep.receipt("worker", _tokens(150, writes=12), attempt=2, delay=9)
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
+    deep.write_rollout("worker", [_token_event(at(7), 150, writes=3)], parent="scan-parent")
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
