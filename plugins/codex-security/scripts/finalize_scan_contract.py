@@ -1622,14 +1622,10 @@ def _populate_unsealed_manifest_envelope(
 
     target = scan.setdefault("target", {})
     if isinstance(target, dict):
+        # Only the binding can supply repository provenance. Legacy drafts own the URL.
+        target.pop("repositoryPath", None)
         if completion_binding.get("repositoryProvenanceRecorded"):
-            # Reject malformed draft URLs before replacing them with the saved origin.
-            _validate_remote(target.get("remote"), "scan.target.remote")
-            for field in ("remote", "repositoryPath"):
-                if field not in completion_binding["target"]:
-                    target.pop(field, None)
-        else:
-            target.pop("repositoryPath", None)
+            _validate_remote(target.pop("remote", None), "scan.target.remote")
         allowed_kinds = completion_binding["allowedTargetKinds"]
         if len(allowed_kinds) == 1:
             target.setdefault("kind", allowed_kinds[0])
