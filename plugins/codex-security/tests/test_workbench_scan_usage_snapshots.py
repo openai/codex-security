@@ -2448,12 +2448,17 @@ def test_partial_writes_can_grow_before_the_thread_confirms_them(scan_usage, tmp
 
 
 @pytest.mark.parametrize("snapshot_first", [False, True])
-def test_equal_size_receipt_can_restart_the_worker_counter(scan_usage, tmp_path, snapshot_first):
-    parent = _token_event(START, 60, 6)
+@pytest.mark.parametrize("prior_snapshot", [False, True])
+def test_equal_size_receipt_can_restart_the_worker_counter(
+    scan_usage, tmp_path, snapshot_first, prior_snapshot
+):
+    parent = _token_event(START, 60, 6) if prior_snapshot else _token_event(START, 100, 10)
     first, second = _worker_cache_receipts([(60, 0, 0, 0), (60, 0, 5, 5)])
     second["payload"]["thread_token_usage"] = _tokens(60, 6, writes=5)
     snapshot = _token_event(START, 60, 6, writes=5)
-    events = [first, _token_event(START, 120, 12)]
+    events = [first]
+    if prior_snapshot:
+        events.append(_token_event(START, 120, 12))
     events.extend([snapshot, second] if snapshot_first else [second, snapshot])
     usage = _read_worker_snapshots(
         scan_usage,
@@ -2462,6 +2467,26 @@ def test_equal_size_receipt_can_restart_the_worker_counter(scan_usage, tmp_path,
         events,
         turn="next",
         following=_token_event(START, 70, 7, writes=5),
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 143
+    assert usage.tokens["cacheWriteInputTokens"] == 5
+
+
+def test_missing_thread_count_can_continue_the_worker_counter(scan_usage, tmp_path):
+    first, second, third = _worker_cache_receipts([(60, 60, 0, 0), (60, 0, 5, 5), (10, 0, 0, 5)])
+    del second["payload"]["thread_token_usage"]
+    events = [
+        first,
+        _token_event(START, 120, 12, cached_input_tokens=60, writes=0),
+        _token_event(START, 60, 6, cached_input_tokens=60, writes=0),
+        second,
+        _token_event(START, 60, 6, cached_input_tokens=60, writes=None),
+        third,
+        _token_event(START, 130, 13, cached_input_tokens=60, writes=5),
+    ]
+    usage = _read_worker_snapshots(
+        scan_usage, tmp_path, _token_event(START, 60, 6, writes=0), events
     )
     assert not usage.warnings
     assert usage.tokens["totalTokens"] == 143
@@ -2491,12 +2516,16 @@ def test_repeating_parent_cannot_erase_receipt_writes(scan_usage, tmp_path, posi
 
 
 @pytest.mark.parametrize("position", [2, 3])
+@pytest.mark.parametrize(
+    ("receipt_writes", "snapshot_writes", "thread_writes", "resume"),
+    [(5, None, 5, False), (5, 10, 10, False), (0, None, 5, True)],
+)
 def test_complete_thread_report_can_rule_out_tentative_parent_writes(
-    scan_usage, tmp_path, position
+    scan_usage, tmp_path, position, receipt_writes, snapshot_writes, thread_writes, resume
 ):
     parent = _token_event(START, 60, 6, cached_input_tokens=50, writes=5)
     first, second, third = _worker_cache_receipts(
-        [(60, 50, None, None), (10, 5, 5, 5), (10, 0, 0, 5)]
+        [(60, 50, None, None), (10, 5, receipt_writes, receipt_writes), (10, 0, 0, thread_writes)]
     )
     second["payload"]["thread_token_usage"]["cache_write_input_tokens_reported"] = False
     events = [
@@ -2506,15 +2535,19 @@ def test_complete_thread_report_can_rule_out_tentative_parent_writes(
         third,
         _token_event(START, 80, 8, cached_input_tokens=55, writes=None),
     ]
-    events.insert(position, _token_event(START, 70, 7, cached_input_tokens=55, writes=None))
+    events.insert(
+        position, _token_event(START, 70, 7, cached_input_tokens=55, writes=snapshot_writes)
+    )
+    if resume:
+        events.insert(events.index(third), _task(START, "task_started", "turn-scan-worker"))
     usage = _read_worker_snapshots(
         scan_usage,
         tmp_path,
         parent,
         events,
         turn="next",
-        following=_token_event(START, 90, 9, cached_input_tokens=55, writes=5),
+        following=_token_event(START, 90, 9, cached_input_tokens=55, writes=thread_writes),
     )
     assert not usage.warnings
     assert usage.tokens["totalTokens"] == 99
-    assert usage.tokens["cacheWriteInputTokens"] == 5
+    assert usage.tokens["cacheWriteInputTokens"] == receipt_writes

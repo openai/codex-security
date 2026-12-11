@@ -1394,7 +1394,7 @@ def _read_rollout_usage(
                     if ambiguous_legacy_cache:
                         warnings.add("token_breakdown_unavailable")
                 new_turn = payload.get("turn_id") != current_turn_id
-                provisional_reset = tentative_writes = False
+                provisional_reset = False
                 finish_segment()
                 thread_matches_period = (
                     last_thread_usage is not None
@@ -1442,6 +1442,7 @@ def _read_rollout_usage(
                 if new_turn:
                     if period_receipts["totalTokens"]:
                         pre_scan_baseline = False
+                    tentative_writes = False
                     # The thread counter can drop across turn boundaries.
                     continued_baseline = None
                     observed_response_usage = _empty_token_usage()
@@ -1545,10 +1546,11 @@ def _read_rollout_usage(
                     for key in ("inputTokens", "outputTokens")
                 )
                 # A new receipt can match the old period by size alone.
-                # Keep a provisional reset only for a confirmed extension.
-                if provisional_reset and not extends_period:
-                    native_baseline = _empty_token_usage()
-                provisional_reset = False
+                # A missing thread total leaves the continuation possible.
+                if provisional_reset and thread_usage is not None:
+                    if not extends_period:
+                        native_baseline = _empty_token_usage()
+                    provisional_reset = False
                 snapshot_ahead = previous["totalTokens"] > native_baseline["totalTokens"]
                 # A resumed response can exceed the old counter even when
                 # the thread restarted. Both counters must match the receipt.
@@ -1715,7 +1717,8 @@ def _read_rollout_usage(
                             # Keep possible parent writes out of the confirmed
                             # subtotal until the thread supplies a complete count.
                             tentative_writes = (
-                                native_baseline["cacheWriteInputTokens"]
+                                "cacheWriteInputTokens" in leading[1]
+                                and native_baseline["cacheWriteInputTokens"]
                                 > period_receipts["cacheWriteInputTokens"]
                             )
                             requires_reset = True
@@ -2081,7 +2084,9 @@ def _read_rollout_usage(
                 # A pre-resume receipt can match the reset by coincidence.
                 # Require a new receipt since the last snapshot or resume.
                 received = native_baseline["totalTokens"] > previous["totalTokens"]
-                provisional_reset = worker_reset and not received
+                # A receipt without its own snapshot can make either
+                # counter larger even when the next receipt restarts.
+                provisional_reset = worker_reset
                 received = received or worker_reset
                 if received and last_thread_usage is not None:
                     received = _same_token_totals(last_thread_usage, snapshot)
