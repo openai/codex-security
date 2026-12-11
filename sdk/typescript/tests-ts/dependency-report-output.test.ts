@@ -321,29 +321,29 @@ test("synthesis cannot discard an exploitable finding or publish a rejected resu
   }
 });
 
-test("synthesis cannot rule out a potentially exploitable finding", async () => {
-  const native = report([reviewed(1, { verdict: "potentially_exploitable" })]);
-  const entry = repositoryBatch(native).vulnerabilities[0]!;
-  const responses = [
-    {
-      verdict: "ruled_out",
-      reason: "No reachable use.",
-      questions: [],
-      findingRefs: [],
-    },
-    { status: "approved", reason: "Looks right." },
-  ];
-  await expect(
-    synthesizeVulnerabilityResult(entry, {
-      directory: ".",
-      signal,
-      async runAgent() {
-        return JSON.stringify(responses.shift());
-      },
-    }),
-  ).rejects.toThrow(/contradicts/u);
-  expect(responses.length).toBe(1);
-});
+test.each(["ruled_out", "unknown"] as const)(
+  "synthesis cannot lower a potentially exploitable finding to %s",
+  async (verdict) => {
+    const native = report([
+      reviewed(1, { verdict: "potentially_exploitable" }),
+    ]);
+    const entry = repositoryBatch(native).vulnerabilities[0]!;
+    const responses = [
+      { verdict, reason: "No reachable use.", questions: [], findingRefs: [] },
+      { status: "approved", reason: "Looks right." },
+    ];
+    await expect(
+      synthesizeVulnerabilityResult(entry, {
+        directory: ".",
+        signal,
+        async runAgent() {
+          return JSON.stringify(responses.shift());
+        },
+      }),
+    ).rejects.toThrow(/contradicts/u);
+    expect(responses.length).toBe(1);
+  },
+);
 
 test("report and progress aliases are rejected before investigation", async () => {
   await using dir = await scopedTemporaryDirectory("report-progress-");
