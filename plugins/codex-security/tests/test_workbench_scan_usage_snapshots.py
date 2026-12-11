@@ -1869,11 +1869,11 @@ def test_repeated_worker_snapshots_must_fit_the_same_input_total(scan_usage, tmp
         assert not usage.warnings
 
 
-@pytest.mark.parametrize("position", [0, 1])
-def test_first_worker_snapshot_can_precede_its_receipt(scan_usage, tmp_path, position):
+@pytest.mark.parametrize("first, second", [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3)])
+def test_first_worker_snapshot_can_precede_its_receipt(scan_usage, tmp_path, first, second):
     events = list(_worker_cache_receipts([(60, 0, 0, 0), (40, 0, 0, 0)]))
-    events.insert(position, _token_event(START, 60, 6))
-    events.append(_token_event(START, 100, 10))
+    events.insert(first, _token_event(START, 60, 6))
+    events.insert(second, _token_event(START, 100, 10))
     usage = _read_worker_snapshots(
         scan_usage,
         tmp_path,
@@ -1898,7 +1898,7 @@ def test_copied_parent_can_repeat_without_any_worker_tokens(scan_usage, tmp_path
     assert not usage.warnings
 
 
-@pytest.mark.parametrize("position", [2, 3])
+@pytest.mark.parametrize("position", [2, 3, 4])
 @pytest.mark.parametrize("extra", [0, 5])
 def test_late_writes_at_the_start_of_another_gap_count_once(scan_usage, tmp_path, position, extra):
     events = list(
@@ -1941,4 +1941,17 @@ def test_rejecting_the_parent_keeps_the_earlier_write_correction(scan_usage, tmp
     )
     assert usage.tokens["totalTokens"] == 99
     assert usage.tokens["cacheWriteInputTokens"] == 3
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("position", [0, 1, 2, 3])
+def test_worker_write_snapshot_can_arrive_before_both_gaps(scan_usage, tmp_path, position):
+    events = list(
+        _worker_cache_receipts([(60, 40, None, None), (10, 5, None, None), (10, 10, 0, 15)])
+    )
+    events.insert(position, _token_event(START, 60, 6, cached_input_tokens=40, writes=15))
+    events.append(_token_event(START, 80, 8, cached_input_tokens=55, writes=None))
+    usage = _read_worker_snapshots(scan_usage, tmp_path, _token_event(START, 40, 4), events)
+    assert usage.tokens["totalTokens"] == 88
+    assert usage.tokens["cachedInputTokens"] == 55
     assert not usage.warnings
