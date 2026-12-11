@@ -1109,10 +1109,14 @@ export async function changedPaths(
   mode: string,
 ): Promise<Change[]> {
   if (mode === "revisions") return changed(repo, [`${base}..${head}`]);
-  const unstaged = await changed(repo, [base]),
-    staged = await changed(repo, ["--cached", base]);
-  const result = new Map(staged.map((change) => [change.path, change]));
-  for (const change of unstaged) result.set(change.path, change);
+  // A staged removal may have been undone. Take removals only from the
+  // diff between the baseline and the working tree.
+  const result = new Map<string, string>();
+  for (const { path, status } of await changed(repo, ["--cached", base])) {
+    if (status !== "D") result.set(path, status);
+  }
+  for (const { path, status } of await changed(repo, [base]))
+    result.set(path, status);
   function localStatus(path: string, status: string): string | undefined {
     if (path.split("/").some((part) => sourceMetadata.has(part))) return;
     if (status === "D") return status;
@@ -1127,7 +1131,7 @@ export async function changedPaths(
   }
 
   const selected = new Map<string, string>();
-  for (const { path, status } of result.values()) {
+  for (const [path, status] of result) {
     const chosen = localStatus(path, status);
     if (chosen) selected.set(path, chosen);
   }

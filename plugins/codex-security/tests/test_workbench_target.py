@@ -2518,6 +2518,28 @@ def test_candidate_aliases_use_selected_tree_and_preserve_ambiguity(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX symlink fixture")
+def test_local_diff_uses_worktree_after_staged_type_change(tmp_path: Path) -> None:
+    target = tmp_path / "repository"
+    initialize_git_repository(target)
+    path = target / "rule.conf"
+    path.write_text("original\n")
+    git_in(target, "add", "rule.conf")
+    git_in(target, "commit", "-qm", "add rule")
+    path.unlink()
+    path.symlink_to("replacement")
+    git_in(target, "add", "rule.conf")
+    assert workbench_target.git_changed_paths(target, "HEAD", "HEAD", "local-patch") == [
+        (path, "D")
+    ]
+    path.unlink()
+    path.write_text("original\n")
+    assert workbench_target.git_changed_paths(target, "HEAD", "HEAD", "local-patch") == []
+    # Restored files should resolve on disk without a baseline blob override.
+    diff = {"kind": "working_tree", "baseRevision": "HEAD", "headRevision": "HEAD"}
+    assert workbench_target.candidate_source_lines(target, diff, [path.name], [path.name]) == {}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink fixture")
 def test_diff_removals_read_only_the_original_regular_blobs(tmp_path: Path) -> None:
     target = tmp_path / "repository"
     initialize_git_repository(target)

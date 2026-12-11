@@ -1028,6 +1028,24 @@ for (const mode of ["revisions", "local-patch"]) {
   });
 }
 
+testPosix(
+  "local patch follows the working tree after staging a type change",
+  () => {
+    const f = fixture();
+    const file = f.write("rule.conf", "original\n");
+    const base = f.commit();
+    rmSync(file);
+    symlinkSync("replacement", file);
+    git(f.repo, "add", "rule.conf");
+    f.diff(base, "local-patch", { "rule.conf": "" });
+    rmSync(file);
+    writeFileSync(file, "original\n");
+    f.diff(base, "local-patch", {});
+    writeFileSync(file, "revised\n");
+    f.diff(base, "local-patch", { "rule.conf": "revised" });
+  },
+);
+
 test("local patch skips external reads and distinguishes deleted and staged files beneath directory links", () => {
   const f = fixture();
   const inside = join(f.repo, "target");

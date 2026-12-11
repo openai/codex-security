@@ -396,8 +396,11 @@ def git_changed_paths(repo: Path, base: str, head: str, mode: str) -> list[tuple
             for name, status in run_git_changed_paths(repo, [f"{base}..{head}"])
         ]
     if mode == "local-patch":
-        unstaged = run_git_changed_paths(repo, [base])
         staged = run_git_changed_paths(repo, ["--cached", base])
+        # A staged removal may have been undone. Take removals only from the
+        # diff between the baseline and the working tree.
+        combined = {name: status for name, status in staged if status != "D"}
+        combined.update(run_git_changed_paths(repo, [base]))
         untracked = git_command(
             repo,
             "ls-files",
@@ -408,7 +411,6 @@ def git_changed_paths(repo: Path, base: str, head: str, mode: str) -> list[tuple
             offline=True,
         )
         untracked.check_returncode()
-        combined = dict([*staged, *unstaged])
         selected: dict[str, str] = {}
         linked_prefixes: dict[str, bool] = {}
 
