@@ -3,7 +3,7 @@ import { isAbsolute } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { resolvedPathText } from "../helpers/helper-files";
 import { databaseEncoding, openWorkbenchDatabase } from "./database";
-import { LegacyScanTimestamp, scanStartKey, scanSummary } from "./scan-summary";
+import { scanStartKey, scanSummary } from "./scan-summary";
 import { transaction } from "./transaction";
 
 export type ScanList = {
@@ -99,10 +99,16 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
   let order = `CASE WHEN scans.status = 'running' AND scans.canceled_at IS NULL THEN 0 ELSE 1 END,
     MAX(julianday(upper(scans.updated_at)), julianday(upper(progress.updated_at))) DESC,
     julianday(upper(scans.started_at)) DESC`;
+  let legacySort = false;
   if (request.sort) {
-    database.function("scan_start", { deterministic: true }, (value) =>
-      scanStartKey(decoder.decode(value as Uint8Array)),
-    );
+    // Some SQLite bindings swallow exceptions in callbacks. Remember legacy
+    // timestamps even if LIMIT excludes the affected row from the page.
+    database.function("scan_start", { deterministic: true }, (value) => {
+      const key = scanStartKey(decoder.decode(value as Uint8Array));
+      if (key !== "legacy") return key;
+      legacySort = true;
+      return null;
+    });
     const direction = request.sort === "started_asc" ? "ASC" : "DESC";
     order = `scan_start(CAST(scans.started_at AS BLOB)) ${direction} NULLS LAST`;
   }
@@ -126,13 +132,16 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
     for (const [column, value] of Object.entries(row)) {
       if (value instanceof Uint8Array) row[column] = decoder.decode(value);
     }
-    scans.push(scanSummary(row));
+    const summary = scanSummary(row);
+    if (!summary) return { requiresPython: true };
+    scans.push(summary);
   }
+  if (legacySort) return { requiresPython: true };
   return page(scans, total, limit, offset);
 }
 
 function page(
-  scans: ReturnType<typeof scanSummary>[],
+  scans: NonNullable<ReturnType<typeof scanSummary>>[],
   total: number,
   limit?: number,
   offset = 0,
@@ -168,9 +177,6 @@ export async function listScans(path: string, request: ScanList) {
     return transaction(database, "BEGIN", () =>
       readPage(database, request, limit),
     );
-  } catch (error) {
-    if (error instanceof LegacyScanTimestamp) return { requiresPython: true };
-    throw error;
   } finally {
     database.close();
   }

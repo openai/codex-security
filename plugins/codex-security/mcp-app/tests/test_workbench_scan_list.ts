@@ -94,5 +94,9 @@ test("Node and Python list the same unscoped scan history and pages", async (t) 
   db.exec(
     "UPDATE scans SET started_at='2026-01-01T00:00:00+01:00:00.500000' WHERE id='done'",
   );
-  assert.deepEqual(list({ sort: "started_desc" }), { requiresPython: true });
+  assert.deepEqual(list({ sort: "started_desc", limit: 1 }), {
+    requiresPython: true,
+  });
+  db.exec("UPDATE scans SET updated_at=started_at WHERE id='done'");
+  assert.deepEqual(list({ scanId: "done" }), { requiresPython: true });
 });

@@ -7,25 +7,23 @@ import {
 import { isRecord } from "../record.ts";
 import { completionTime } from "./migrations.ts";
 
-export class LegacyScanTimestamp extends Error {}
-
 // Shift UTC seconds into a nonnegative range for every supported year and
 // offset. The fractional digits are already normalized without rounding.
 const firstSecond = Date.parse("0000-01-01T00:00:00Z") / 1000;
 
 export function scanStartKey(timestamp: string): string | null {
   const time = completionTime(timestamp);
-  if (time === "legacy") throw new LegacyScanTimestamp("Legacy scan timestamp");
-  if (time === null) return null;
+  if (time === "legacy" || time === null) return time;
   return (
     String(time.second - firstSecond).padStart(12, "0") + "." + time.fraction
   );
 }
 
-function latestActivity(scan: string, progress: string): string {
+function latestActivity(scan: string, progress: string): string | undefined {
   if (scan === progress) return scan;
   const a = scanStartKey(scan) ?? "";
   const b = scanStartKey(progress) ?? "";
+  if (a === "legacy" || b === "legacy") return;
   if (a === b) return compareCodePoints(scan, progress) >= 0 ? scan : progress;
   return a > b ? scan : progress;
 }
@@ -42,6 +40,11 @@ function storedCost(value: SQLOutputValue) {
 }
 
 export function scanSummary(row: Record<string, SQLOutputValue>) {
+  const updatedAt = latestActivity(
+    String(row.updated_at),
+    String(row.progress_updated_at),
+  );
+  if (updatedAt === undefined) return;
   const summary = {
     completedAt: row.completed_at,
     logCompletedAt: row.log_completed_at,
@@ -78,10 +81,7 @@ export function scanSummary(row: Record<string, SQLOutputValue>) {
     targetPath: row.target_path,
     targetRevision: row.target_revision,
     targetSummary: row.target_summary,
-    updatedAt: latestActivity(
-      String(row.updated_at),
-      String(row.progress_updated_at),
-    ),
+    updatedAt,
   };
   requireFiniteNumbers(summary);
   return summary;
