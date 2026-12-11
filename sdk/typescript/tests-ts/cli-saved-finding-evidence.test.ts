@@ -404,6 +404,7 @@ async function runSavedPatch(
   fixture: Awaited<ReturnType<typeof savedEvidence>>,
   ids: string[],
   onWorkbench: (args: readonly string[], input?: string) => Promise<JsonObject>,
+  expectedExitCode = 0,
 ) {
   const received: string[] = [];
   const current = dependencies({
@@ -423,7 +424,7 @@ async function runSavedPatch(
   expect(
     await cli.runCli(["patch", ...ids, "--json"], current),
     cli.stderr.text(),
-  ).toBe(0);
+  ).toBe(expectedExitCode);
   return received;
 }
 
@@ -530,5 +531,73 @@ test("global ID lookup keeps closed findings out of mixed selections", async () 
   ]);
   expect(result["findings"]).toEqual([
     expect.objectContaining({ occurrenceId: open!.occurrenceId }),
+  ]);
+});
+
+test("patch skips a recurring finding dismissed on an older occurrence after selection", async () => {
+  const fixture = await savedEvidence();
+  const { root, repository, workbench } = fixture;
+  const older = fixture.canonical.findings[0]!;
+  const scanDir = join(root, "rescan");
+  await mkdir(scanDir, { mode: 0o700 });
+  const registered = await workbench(
+    scanRegistrationArguments(repository, scanDir),
+  );
+  const scanId = registered["scanId"] as string;
+  await copyRegisteredDraft(scanDir, scanId, {
+    kind: "directory_snapshot",
+    displayName: "repository",
+    targetId: registered["targetId"]!,
+  });
+  const path = join(scanDir, "findings.json");
+  const document = await readJson<FindingsDocument>(path);
+  const manifest = await readJson<ScanManifest>(
+    join(scanDir, "scan-manifest.json"),
+  );
+  const newer = document.findings[0]!;
+  newer.identity = older.identity;
+  setFindingIdentity(manifest.scan, newer);
+  await writeJson(path, document);
+  await workbench(["complete-scan", "--scan-id", scanId]);
+
+  let dismissed = false;
+  const received = await runSavedPatch(
+    fixture,
+    [older.findingId],
+    async (args, input) => {
+      const result = await workbench(args, input);
+      if (args[0] === "list-global-findings" && !dismissed) {
+        expect(result["findings"]).toEqual([
+          expect.objectContaining({ scanId, occurrenceCount: 2 }),
+        ]);
+        await workbench([
+          "set-finding-triage",
+          "--occurrence-id",
+          older.occurrenceId,
+          "--status",
+          "closed",
+          "--close-reason",
+          "false_positive",
+          "--note",
+          "Reviewed the earlier occurrence.",
+        ]);
+        dismissed = true;
+      }
+      return result;
+    },
+    2, // No open findings to patch.
+  );
+  expect(dismissed).toBe(true);
+  expect(received).toEqual([]);
+
+  await workbench([
+    "set-finding-triage",
+    "--occurrence-id",
+    older.occurrenceId,
+    "--status",
+    "open",
+  ]);
+  expect(await runSavedPatch(fixture, [older.findingId], workbench)).toEqual([
+    newer.occurrenceId,
   ]);
 });

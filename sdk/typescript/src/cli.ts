@@ -10001,6 +10001,7 @@ async function selectSavedFindings(
       "No saved scan was found for this repository.",
     );
 
+  const recurring = new Set<string>();
   if (scanId === undefined) {
     const remaining = new Set(identifiers);
     const scanIds = new Set<string | undefined>();
@@ -10012,7 +10013,11 @@ async function selectSavedFindings(
       dependencies,
     )) {
       for (const identifier of [finding.occurrenceId, finding.findingId]) {
-        if (remaining.delete(identifier)) scanIds.add(finding.scanId);
+        if (!remaining.delete(identifier)) continue;
+        scanIds.add(finding.scanId);
+        const count = finding["occurrenceCount"];
+        if (typeof count === "number" && count > 1)
+          recurring.add(finding.occurrenceId);
       }
       if (remaining.size === 0) break;
     }
@@ -10093,9 +10098,25 @@ async function selectSavedFindings(
     }
   }
 
+  // A scan only records local triage. A decision on an earlier occurrence
+  // can also close the selected finding while we read the scan.
+  const stillOpen = new Set<string>();
+  if (recurring.size > 0) {
+    for await (const finding of workbenchFindings(
+      workbenchArgs("list-global-findings", {
+        status: "open",
+        identifier: [...recurring],
+      }),
+      dependencies,
+    )) {
+      if (finding.scanId === scan.scanId) stillOpen.add(finding.occurrenceId);
+    }
+  }
   const selected = findings.filter((finding) => {
     return (
       (finding["triage"] as JsonObject | undefined)?.["status"] !== "closed" &&
+      (!recurring.has(finding.occurrenceId) ||
+        stillOpen.has(finding.occurrenceId)) &&
       (identifiers.length === 0 ||
         identifiers.includes(finding.occurrenceId) ||
         identifiers.includes(finding.findingId)) &&
