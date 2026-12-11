@@ -484,6 +484,8 @@ for (const {
     let completedArtifacts: Buffer<ArrayBuffer>[] = [];
     const modelInputs: string[] = [];
     const commands: string[] = [];
+    const callCount = (name: string) =>
+      commands.filter((command) => command === name).length;
     const reportedCosts: number[] = [];
     const usagePath = join(
       codexHome,
@@ -493,68 +495,256 @@ for (const {
       "01",
       `rollout-${threadId}.jsonl`,
     );
-    const recordBudgetUsage = (
+    function recordBudgetUsage(
       inputTokens = 1_250,
       outputTokens = 30,
       timestamp = new Date().toISOString(),
-    ) =>
-      appendFile(
-        usagePath,
-        JSON.stringify({
-          timestamp,
-          type: "turn_context",
-          payload: {
-            turn_id: "synthetic-scan-turn",
-            model: "gpt-5.6-sol",
+    ) {
+      function usage(model: string, tokens: number) {
+        return [
+          {
+            timestamp,
+            type: "turn_context",
+            payload: { turn_id: "synthetic-scan-turn", model },
           },
-        }) +
-          "\n" +
-          JSON.stringify({
+          {
             timestamp,
             type: "event_msg",
             payload: {
               type: "token_count",
               info: {
                 total_token_usage: {
-                  input_tokens: inputTokens,
+                  input_tokens: tokens,
                   cached_input_tokens: 200,
                   output_tokens: outputTokens,
                 },
               },
             },
-          }) +
-          "\n" +
-          (unpricedUsage
-            ? [
-                JSON.stringify({
-                  timestamp,
-                  type: "turn_context",
-                  payload: {
-                    turn_id: "synthetic-scan-turn",
-                    model: "synthetic-unpriced-model",
-                  },
-                }),
-                JSON.stringify({
-                  timestamp,
-                  type: "event_msg",
-                  payload: {
-                    type: "token_count",
-                    info: {
-                      total_token_usage: {
-                        input_tokens: 1_350,
-                        cached_input_tokens: 200,
-                        output_tokens: outputTokens,
-                      },
-                    },
-                  },
-                }),
-                "",
-              ].join("\n")
-            : ""),
+          },
+        ];
+      }
+      const events = usage("gpt-5.6-sol", inputTokens);
+      if (unpricedUsage)
+        events.push(...usage("synthetic-unpriced-model", 1_350));
+      return appendFile(
+        usagePath,
+        events.map((event) => JSON.stringify(event) + "\n").join(""),
       );
+    }
     let closePromise: Promise<void> | undefined;
     let resumedStartup = false;
     const warnings: string[] = [];
+
+    function readReportAndManifest() {
+      return Promise.all(
+        ["report.md", "scan-manifest.json"].map((name) =>
+          readFile(join(scanDir, name)),
+        ),
+      );
+    }
+
+    function withoutSignal() {
+      return { ...workbenchOptions, signal: undefined };
+    }
+
+    function readScan(options = workbenchOptions) {
+      return runWorkbench(options, ["get-scan", "--scan-id", scanId]);
+    }
+
+    function readDeepScan(options = workbenchOptions) {
+      return runWorkbench(options, [
+        "get-deep-scan",
+        "--scan-id",
+        scanId,
+        "--thread-id",
+        threadId,
+      ]);
+    }
+
+    const workbenchWithFaults: typeof runWorkbench = async (
+      options,
+      args,
+      input,
+    ) => {
+      const command = args[0]!;
+      workbenchOptions = options;
+      if (command === "get-cli-scan-resume")
+        originalResumeSignal = options.signal;
+      commands.push(command);
+      if (
+        completeBeforePreparation &&
+        resumedStartup &&
+        !completedBeforePreparation &&
+        command === "prepare-scan-completion"
+      ) {
+        // Another resume can complete after registration, before this call acquires its lock.
+        completedBeforePreparation = true;
+        await runWorkbench(options, ["complete-scan", ...args.slice(1)]);
+        const saved = await readScan(options);
+        expect(saved["scan"]).toMatchObject({
+          progress: { status: "complete" },
+        });
+        concurrentlyCompletedArtifacts = await readSealedArtifacts(scanDir);
+      }
+      if (
+        command === "get-deep-scan" &&
+        resumedStartup &&
+        resumeStatusFault &&
+        !resumeStatusInjected
+      ) {
+        resumeStatusInjected = true;
+        if (resumeStatusFault === "transport") throw resumeStatusError;
+        if (resumeStatusFault === "missing-selection") {
+          const result = await runWorkbench(options, args, input);
+          delete (result["deepScan"] as Record<string, unknown>)[
+            "finalizationInput"
+          ];
+          return result;
+        }
+        await runWorkbench(options, [
+          "cancel-scan",
+          "--scan-id",
+          scanId,
+          "--thread-id",
+          threadId,
+        ]);
+      }
+      if (
+        command === "get-deep-scan" &&
+        statusReadFault &&
+        originalFinalizationInput !== undefined &&
+        !selectionReadLost
+      ) {
+        selectionReadLost = true;
+        throw new Error("Synthetic SQLite status lookup failure");
+      }
+      if (
+        command === "get-scan" &&
+        cancellation.signal.aborted &&
+        cancellationFault === "status-read"
+      ) {
+        throw new Error("Synthetic lost cancellation status response");
+      }
+      if (
+        command === "write-scan-draft" &&
+        outcome === "restart-replaced-staged-draft" &&
+        resumedStartup &&
+        !replacedStagedDraft
+      ) {
+        const path = args[args.indexOf("--draft-path") + 1]!;
+        const draft = JSON.parse(await readFile(path, "utf8"));
+        draft.findings.findings[0].remediation = "Substituted remediation.";
+        const replacement = path + ".replacement";
+        await writeFile(replacement, JSON.stringify(draft));
+        await rename(replacement, path);
+        replacedStagedDraft = true;
+      }
+      if (command === "write-scan-draft" && publicationFails) {
+        publicationFails = false;
+        throw new Error("Synthetic publication write failure");
+      }
+      if (
+        command === "complete-scan" &&
+        outcome === "completion-before-commit-fails"
+      )
+        throw new Error("Synthetic completion failure before commit");
+      if (
+        command === "complete-budget-exhausted-scan" &&
+        budgetCompletionFault === "before-commit"
+      )
+        throw new Error("Synthetic budget completion failure before commit");
+      if (
+        command === "cancel-scan" &&
+        cancellationFault === "cancel-before-commit" &&
+        callCount("cancel-scan") === 1
+      )
+        throw new Error("Synthetic cancellation failure before commit");
+      const result = await runWorkbench(options, args, input);
+      if (
+        command === "get-deep-scan" &&
+        cancellation.signal.aborted &&
+        cancellationFault === "deep-state-read" &&
+        !cancellationReadLost
+      ) {
+        cancellationReadLost = true;
+        lostCancellationDeepState = result["deepScan"];
+        throw new Error("Synthetic lost cancellation Deep state response");
+      }
+      if (
+        command === "cancel-scan" &&
+        cancellationFault === "cancel-response"
+      ) {
+        completedArtifacts = await readReportAndManifest();
+        throw new Error("Synthetic lost cancellation response");
+      }
+      if (command === "complete-budget-exhausted-scan" && budgetReceiptLost) {
+        budgetReceiptLost = false;
+        if (budgetCompletionFault === "lost-and-canceled") {
+          completedArtifacts = await readReportAndManifest();
+          cancellation.abort("Synthetic cancellation after budget completion");
+        }
+        throw Object.assign(
+          new Error("Synthetic lost budget completion response"),
+          { code: "ETIMEDOUT" },
+        );
+      }
+      if (command === "complete-scan" && completionReceiptLost) {
+        completionReceiptLost = false;
+        throw new Error("Synthetic lost completion response");
+      }
+      if (
+        !budgetTriggered &&
+        ((command === "write-scan-draft" &&
+          (outcome === "budget-during-publication" ||
+            outcome === "budget-during-resumed-publication")) ||
+          (command === "finish-deep-scan" &&
+            outcome === "budget-after-deep-finish"))
+      ) {
+        budgetTriggered = true;
+        await recordBudgetUsage();
+        await new Promise<void>((resolve) => {
+          if (options.signal?.aborted) resolve();
+          else
+            options.signal!.addEventListener("abort", () => resolve(), {
+              once: true,
+            });
+        });
+      }
+      if (command === "write-scan-draft" && closed) {
+        closePromise = client.close();
+      }
+      if (
+        command === "write-scan-draft" &&
+        (outcome === "canceled-during-publication" ||
+          outcome === "canceled-during-resumed-publication" ||
+          outcome === "restart-canceled-runtime")
+      ) {
+        const published = await readDeepScan(options);
+        const { finalizationInput: bound } = published["deepScan"] as {
+          finalizationInput: typeof originalFinalizationInput;
+        };
+        expect(bound).toMatchObject(originalFinalizationInput);
+        expect(bound).toMatchObject({
+          publicationSha256: expect.stringMatching(/^[a-f0-9]{64}$/u),
+        });
+        originalFinalizationInput = bound;
+        if (initialResumeUsage) {
+          expect(originalResumeSignal?.reason).toBeInstanceOf(
+            ScanCostLimitExceededError,
+          );
+          expect(options.signal?.aborted).toBe(false);
+        }
+        cancellation.abort("Synthetic user cancellation");
+      }
+      if (
+        command === "complete-scan" &&
+        outcome === "published-before-cancellation"
+      ) {
+        cancellation.abort("Synthetic user cancellation after completion");
+      }
+      if (command === "register-cli-scan") scanId = result["scanId"] as string;
+      return result;
+    };
     const makeClient = () =>
       new TestClient(
         {},
@@ -580,218 +770,7 @@ for (const {
           },
           resolvePluginPython: async () => "python3",
           prepareOutputDir: async () => scanDir,
-          runWorkbench: async (options, args, input) => {
-            workbenchOptions = options;
-            if (args[0] === "get-cli-scan-resume")
-              originalResumeSignal = options.signal;
-            commands.push(args[0]!);
-            if (
-              completeBeforePreparation &&
-              resumedStartup &&
-              !completedBeforePreparation &&
-              args[0] === "prepare-scan-completion"
-            ) {
-              // Another resume can complete after registration, before this call acquires its lock.
-              completedBeforePreparation = true;
-              await runWorkbench(options, ["complete-scan", ...args.slice(1)]);
-              const saved = await runWorkbench(options, [
-                "get-scan",
-                "--scan-id",
-                scanId,
-              ]);
-              expect(saved["scan"]).toMatchObject({
-                progress: { status: "complete" },
-              });
-              concurrentlyCompletedArtifacts =
-                await readSealedArtifacts(scanDir);
-            }
-            if (
-              args[0] === "get-deep-scan" &&
-              resumedStartup &&
-              resumeStatusFault &&
-              !resumeStatusInjected
-            ) {
-              resumeStatusInjected = true;
-              if (resumeStatusFault === "transport") throw resumeStatusError;
-              if (resumeStatusFault === "missing-selection") {
-                const result = await runWorkbench(options, args, input);
-                delete (result["deepScan"] as Record<string, unknown>)[
-                  "finalizationInput"
-                ];
-                return result;
-              }
-              await runWorkbench(options, [
-                "cancel-scan",
-                "--scan-id",
-                scanId,
-                "--thread-id",
-                threadId,
-              ]);
-            }
-            if (
-              args[0] === "get-deep-scan" &&
-              statusReadFault &&
-              originalFinalizationInput !== undefined &&
-              !selectionReadLost
-            ) {
-              selectionReadLost = true;
-              throw new Error("Synthetic SQLite status lookup failure");
-            }
-            if (
-              args[0] === "get-scan" &&
-              cancellation.signal.aborted &&
-              cancellationFault === "status-read"
-            ) {
-              throw new Error("Synthetic lost cancellation status response");
-            }
-            if (
-              args[0] === "write-scan-draft" &&
-              outcome === "restart-replaced-staged-draft" &&
-              resumedStartup &&
-              !replacedStagedDraft
-            ) {
-              const path = args[args.indexOf("--draft-path") + 1]!;
-              const draft = JSON.parse(await readFile(path, "utf8"));
-              draft.findings.findings[0].remediation =
-                "Substituted remediation.";
-              const replacement = path + ".replacement";
-              await writeFile(replacement, JSON.stringify(draft));
-              await rename(replacement, path);
-              replacedStagedDraft = true;
-            }
-            if (args[0] === "write-scan-draft" && publicationFails) {
-              publicationFails = false;
-              throw new Error("Synthetic publication write failure");
-            }
-            if (
-              args[0] === "complete-scan" &&
-              outcome === "completion-before-commit-fails"
-            )
-              throw new Error("Synthetic completion failure before commit");
-            if (
-              args[0] === "complete-budget-exhausted-scan" &&
-              budgetCompletionFault === "before-commit"
-            )
-              throw new Error(
-                "Synthetic budget completion failure before commit",
-              );
-            if (
-              args[0] === "cancel-scan" &&
-              cancellationFault === "cancel-before-commit" &&
-              commands.filter((command) => command === "cancel-scan").length ===
-                1
-            )
-              throw new Error("Synthetic cancellation failure before commit");
-            const result = await runWorkbench(options, args, input);
-            if (
-              args[0] === "get-deep-scan" &&
-              cancellation.signal.aborted &&
-              cancellationFault === "deep-state-read" &&
-              !cancellationReadLost
-            ) {
-              cancellationReadLost = true;
-              lostCancellationDeepState = result["deepScan"];
-              throw new Error(
-                "Synthetic lost cancellation Deep state response",
-              );
-            }
-            if (
-              args[0] === "cancel-scan" &&
-              cancellationFault === "cancel-response"
-            ) {
-              completedArtifacts = await Promise.all(
-                ["report.md", "scan-manifest.json"].map((name) =>
-                  readFile(join(scanDir, name)),
-                ),
-              );
-              throw new Error("Synthetic lost cancellation response");
-            }
-            if (
-              args[0] === "complete-budget-exhausted-scan" &&
-              budgetReceiptLost
-            ) {
-              budgetReceiptLost = false;
-              if (budgetCompletionFault === "lost-and-canceled") {
-                completedArtifacts = await Promise.all(
-                  ["report.md", "scan-manifest.json"].map((name) =>
-                    readFile(join(scanDir, name)),
-                  ),
-                );
-                cancellation.abort(
-                  "Synthetic cancellation after budget completion",
-                );
-              }
-              throw Object.assign(
-                new Error("Synthetic lost budget completion response"),
-                { code: "ETIMEDOUT" },
-              );
-            }
-            if (args[0] === "complete-scan" && completionReceiptLost) {
-              completionReceiptLost = false;
-              throw new Error("Synthetic lost completion response");
-            }
-            if (
-              !budgetTriggered &&
-              ((args[0] === "write-scan-draft" &&
-                (outcome === "budget-during-publication" ||
-                  outcome === "budget-during-resumed-publication")) ||
-                (args[0] === "finish-deep-scan" &&
-                  outcome === "budget-after-deep-finish"))
-            ) {
-              budgetTriggered = true;
-              await recordBudgetUsage();
-              await new Promise<void>((resolve) => {
-                if (options.signal?.aborted) resolve();
-                else
-                  options.signal!.addEventListener("abort", () => resolve(), {
-                    once: true,
-                  });
-              });
-            }
-            if (args[0] === "write-scan-draft" && closed) {
-              closePromise = client.close();
-            }
-            if (
-              args[0] === "write-scan-draft" &&
-              (outcome === "canceled-during-publication" ||
-                outcome === "canceled-during-resumed-publication" ||
-                outcome === "restart-canceled-runtime")
-            ) {
-              const published = await runWorkbench(options, [
-                "get-deep-scan",
-                "--scan-id",
-                scanId,
-                "--thread-id",
-                threadId,
-              ]);
-              const { finalizationInput: bound } = published["deepScan"] as {
-                finalizationInput: typeof originalFinalizationInput;
-              };
-              expect(bound).toMatchObject(originalFinalizationInput);
-              expect(bound).toMatchObject({
-                publicationSha256: expect.stringMatching(/^[a-f0-9]{64}$/u),
-              });
-              originalFinalizationInput = bound;
-              if (initialResumeUsage) {
-                expect(originalResumeSignal?.reason).toBeInstanceOf(
-                  ScanCostLimitExceededError,
-                );
-                expect(options.signal?.aborted).toBe(false);
-              }
-              cancellation.abort("Synthetic user cancellation");
-            }
-            if (
-              args[0] === "complete-scan" &&
-              outcome === "published-before-cancellation"
-            ) {
-              cancellation.abort(
-                "Synthetic user cancellation after completion",
-              );
-            }
-            if (args[0] === "register-cli-scan")
-              scanId = result["scanId"] as string;
-            return result;
-          },
+          runWorkbench: workbenchWithFaults,
           createCodex: () => {
             const thread = {
               id: threadId,
@@ -870,11 +849,7 @@ for (const {
                       scanId,
                       outcome === "completed-owner-explicit",
                     );
-                    const saved = await runWorkbench(workbenchOptions, [
-                      "get-scan",
-                      "--scan-id",
-                      scanId,
-                    ]);
+                    const saved = await readScan();
                     const scan = saved["scan"] as {
                       progress: { status: string };
                       executionAttribution: { completedAt: string | null };
@@ -923,486 +898,413 @@ for (const {
         },
       );
     let client = makeClient();
+
     // Native usage polling is unref'ed; the transport double has no child process.
     const keepAlive = setTimeout(() => {}, 30_000);
     try {
-      if (restart) {
-        await expect(
-          client.run(repository, {
-            mode: "deep",
-            cyberAccessProgram: recoverOwners ? "daybreak_blue" : undefined,
-            excludePaths,
-            postScanPrompt: resumedStop ? undefined : followUp,
-            ...(budgeted || recoveryBudget ? { maxCostUsd: 0.004 } : {}),
-          }),
-        ).rejects.toThrow(
-          statusReadFault
-            ? parentError.message
-            : "Synthetic publication write failure",
-        );
-        const pending = await runWorkbench(workbenchOptions!, [
-          "get-deep-scan",
-          "--scan-id",
-          scanId,
-          "--thread-id",
-          threadId,
-        ]);
-        expect(pending["deepScan"]).toMatchObject({
-          status: "running",
-          terminalReason: "saturated",
-        });
-        expect(commands).not.toContain("fail-scan");
-        await client.close();
-        if (outcome === "restart-deleted-target")
-          await rm(repository, { recursive: true });
-        if (
-          outcome === "restart-missing-logs" ||
-          outcome === "restart-corrupt-selection"
-        )
-          await rm(usagePath);
-        if (outcome === "restart-changed-target")
-          await writeFile(
-            join(repository, "extract.py"),
-            "# Changed after selection\n",
-          );
-        if (outcome === "restart-corrupt-selection")
-          await appendFile(selectedPath, "\n");
-        resumedStartup = true;
-        client = makeClient();
-        if (initialResumeUsage) await recordBudgetUsage();
-      }
-      if (resumeValidation) {
-        const validationPrompt = "Remove findings without concrete evidence.";
-        const validationPromptFile = join(root, "validation.md");
-        await writeFile(validationPromptFile, validationPrompt);
-        const previousModelCalls = modelInputs.length;
-        const previousCommands = commands.length;
-        await expect(
-          client.run(repository, {
-            mode: "deep",
-            resumeScanId: scanId,
-            outputDir: scanDir,
-            ...(resumeValidation === "inline"
-              ? { validationPrompt }
-              : { validationPromptFile }),
-          }),
-        ).rejects.toThrow("Custom validation is not supported for Deep scans.");
-        expect(modelInputs).toHaveLength(previousModelCalls);
-        expect(commands).toHaveLength(previousCommands);
-        const pending = await runWorkbench(workbenchOptions!, [
-          "get-scan",
-          "--scan-id",
-          scanId,
-        ]);
-        expect(pending["scan"]).toMatchObject({
-          progress: { status: "running" },
-        });
-        expect(await readFile(selectedPath)).toEqual(selectedBytes!);
-        return;
-      }
+      if (restart) await restartAfterPublicationFailure();
       if (resumeStatusFault) {
-        const previousModelCalls = modelInputs.length;
-        const failure = await client
-          .run(repository, {
-            mode: "deep",
-            resumeScanId: scanId,
-            outputDir: scanDir,
-            postScanPrompt: followUp,
-          })
-          .catch((error: unknown) => error);
-        expect(resumeStatusInjected).toBe(true);
-        // Failure keeps the explicitly requested follow-up, but cannot restart scanning.
-        expect(modelInputs.slice(previousModelCalls)).toEqual([followUp]);
-        expect(modelInputs.filter((input) => input !== followUp)).toHaveLength(
-          1,
-        );
-        if (resumeStatusFault === "transport")
-          expect(failure).toBe(resumeStatusError);
-        else expect(failure).toBeInstanceOf(Error);
-        expect(commands).not.toContain("fail-scan");
-        const persisted = await runWorkbench(workbenchOptions!, [
-          "get-scan",
-          "--scan-id",
-          scanId,
-        ]);
-        expect(persisted["scan"]).toMatchObject({
-          progress: {
-            status: resumeStatusFault === "stopped" ? "canceled" : "running",
-          },
-        });
-        const deep = await runWorkbench(workbenchOptions!, [
-          "get-deep-scan",
-          "--scan-id",
-          scanId,
-          "--thread-id",
-          threadId,
-        ]);
-        expect(
-          (deep["deepScan"] as Record<string, unknown>)["finalizationInput"],
-        ).toEqual(originalFinalizationInput);
-        expect(await readFile(selectedPath)).toEqual(selectedBytes!);
+        await checkResumeStatusFault();
         if (resumeStatusFault === "stopped") return;
       }
-      if (budgeted || closed) {
-        const running = client.run(repository, {
+
+      if (resumeValidation) await rejectResumeValidation();
+      else if (budgeted) await finishAtBudget();
+      else if (closed) await closeDuringPublication();
+      else if (scenario.stop === "cancel") await cancelPublication();
+      else if (canceledFollowUp) await cancelFollowUp();
+      else if (outcome === "completion-before-commit-fails")
+        await failCompletion();
+      else if (outcome === "restart-canceled-runtime")
+        await cancelWithoutRuntime();
+      else if (
+        outcome === "restart-corrupt-selection" ||
+        outcome === "restart-replaced-staged-draft"
+      )
+        await rejectChangedInput();
+      else await completePublication();
+    } finally {
+      clearTimeout(keepAlive);
+      await client.close();
+    }
+
+    async function restartAfterPublicationFailure() {
+      await expect(
+        client.run(repository, {
           mode: "deep",
-          signal: cancellation.signal,
-          ...(budgeted ? { maxCostUsd: 0.004 } : {}),
-          ...(resumedStop ? { resumeScanId: scanId, outputDir: scanDir } : {}),
-          ...(unpricedUsage
-            ? { onCost: (cost) => reportedCosts.push(cost.estimatedUsd) }
-            : {}),
+          cyberAccessProgram: recoverOwners ? "daybreak_blue" : undefined,
+          excludePaths,
+          postScanPrompt: resumedStop ? undefined : followUp,
+          ...(budgeted || recoveryBudget ? { maxCostUsd: 0.004 } : {}),
+        }),
+      ).rejects.toThrow(
+        statusReadFault
+          ? parentError.message
+          : "Synthetic publication write failure",
+      );
+      const pending = await readDeepScan();
+      expect(pending["deepScan"]).toMatchObject({
+        status: "running",
+        terminalReason: "saturated",
+      });
+      expect(commands).not.toContain("fail-scan");
+      await client.close();
+      if (outcome === "restart-deleted-target")
+        await rm(repository, { recursive: true });
+      if (
+        outcome === "restart-missing-logs" ||
+        outcome === "restart-corrupt-selection"
+      )
+        await rm(usagePath);
+      if (outcome === "restart-changed-target")
+        await writeFile(
+          join(repository, "extract.py"),
+          "# Changed after selection\n",
+        );
+      if (outcome === "restart-corrupt-selection")
+        await appendFile(selectedPath, "\n");
+      resumedStartup = true;
+      client = makeClient();
+      if (initialResumeUsage) await recordBudgetUsage();
+    }
+
+    async function rejectResumeValidation() {
+      const validationPrompt = "Remove findings without concrete evidence.";
+      const validationPromptFile = join(root, "validation.md");
+      await writeFile(validationPromptFile, validationPrompt);
+      const previousModelCalls = modelInputs.length;
+      const previousCommands = commands.length;
+      await expect(
+        client.run(repository, {
+          mode: "deep",
+          resumeScanId: scanId,
+          outputDir: scanDir,
+          ...(resumeValidation === "inline"
+            ? { validationPrompt }
+            : { validationPromptFile }),
+        }),
+      ).rejects.toThrow("Custom validation is not supported for Deep scans.");
+      expect(modelInputs).toHaveLength(previousModelCalls);
+      expect(commands).toHaveLength(previousCommands);
+      const pending = await readScan();
+      expect(pending["scan"]).toMatchObject({
+        progress: { status: "running" },
+      });
+      expect(await readFile(selectedPath)).toEqual(selectedBytes!);
+    }
+
+    async function checkResumeStatusFault() {
+      const previousModelCalls = modelInputs.length;
+      const failure = await client
+        .run(repository, {
+          mode: "deep",
+          resumeScanId: scanId,
+          outputDir: scanDir,
           postScanPrompt: followUp,
-        });
-        if (budgeted) {
-          if (
-            budgetCompletionFault === "before-commit" ||
-            budgetCompletionFault === "lost-and-canceled"
-          ) {
-            await expect(running).rejects.toBeInstanceOf(
-              ScanCostLimitExceededError,
-            );
-            expect(
-              commands.filter(
-                (command) => command === "complete-budget-exhausted-scan",
-              ),
-            ).toHaveLength(1);
-            expect(commands).not.toContain("complete-scan");
-            expect(modelInputs).toHaveLength(1);
-            const saved = await runWorkbench(
-              { ...workbenchOptions!, signal: undefined },
-              ["get-scan", "--scan-id", scanId],
-            );
-            expect(saved["scan"]).toMatchObject({
-              progress: {
-                status:
-                  budgetCompletionFault === "before-commit"
-                    ? "failed"
-                    : "complete",
-              },
-              findingCount: 1,
-              reportAvailable: true,
-            });
-            if (budgetCompletionFault === "lost-and-canceled") {
-              expect(
-                await Promise.all(
-                  ["report.md", "scan-manifest.json"].map((name) =>
-                    readFile(join(scanDir, name)),
-                  ),
-                ),
-              ).toEqual(completedArtifacts);
-            }
-            return;
-          }
-          const result = await running;
-          const coverage = await readReviewState(scanDir);
-          expect(coverage).not.toHaveProperty("completeness");
-          expect(result.manifest.scan.warnings?.join(" ")).toMatch(
-            /cost limit|budget baseline .* exceeded .* limit/,
-          );
-          if (unpricedUsage) {
-            expect(result.cost).toBeNull();
-            expect(reportedCosts).toEqual([]);
-            const saved = await runWorkbench(workbenchOptions!, [
-              "get-scan",
-              "--scan-id",
-              scanId,
-            ]);
-            expect(
-              (saved["scan"] as { cost?: unknown }).cost ?? null,
-            ).toBeNull();
-          } else expect(result.cost?.estimatedUsd).toBeGreaterThan(0.004);
-          expect(result.threadId).toBe(threadId);
-          expect(modelInputs).toHaveLength(1);
-          expect(commands).toContain("complete-budget-exhausted-scan");
-          expect(commands).not.toContain("fail-scan");
-          expect(
-            commands.filter(
-              (command) => command === "complete-budget-exhausted-scan",
-            ),
-          ).toHaveLength(1);
-          if (budgetCompletionFault === "lost") {
-            expect(
-              commands.filter((command) => command === "complete-scan"),
-            ).toHaveLength(1);
-            expect(result.findings.findings[0]?.remediation).toBe(
-              "Validate the resolved destination before writing.",
-            );
-            const saved = await runWorkbench(workbenchOptions!, [
-              "get-scan",
-              "--scan-id",
-              scanId,
-            ]);
-            expect(saved["scan"]).toMatchObject({
-              progress: { status: "complete" },
-              findingCount: 1,
-              reportAvailable: true,
-            });
-          }
-          const completed = await runWorkbench(workbenchOptions!, [
-            "get-deep-scan",
-            "--scan-id",
-            scanId,
-            "--thread-id",
-            threadId,
-          ]);
-          expect(completed["deepScan"]).toMatchObject({
-            status: "succeeded",
-            finalizationInput: { terminalReason: "saturated" },
-          });
-          return;
-        }
-        await expect(running).rejects.toThrow(/closed/);
-        await closePromise;
-        const stopped = await runWorkbench(
-          { ...workbenchOptions!, signal: undefined },
-          ["get-scan", "--scan-id", scanId],
+        })
+        .catch((error: unknown) => error);
+      expect(resumeStatusInjected).toBe(true);
+      // Failure keeps the explicitly requested follow-up, but cannot restart scanning.
+      expect(modelInputs.slice(previousModelCalls)).toEqual([followUp]);
+      expect(modelInputs.filter((input) => input !== followUp)).toHaveLength(1);
+      if (resumeStatusFault === "transport")
+        expect(failure).toBe(resumeStatusError);
+      else expect(failure).toBeInstanceOf(Error);
+      expect(commands).not.toContain("fail-scan");
+      const persisted = await readScan();
+      expect(persisted["scan"]).toMatchObject({
+        progress: {
+          status: resumeStatusFault === "stopped" ? "canceled" : "running",
+        },
+      });
+      const deep = await readDeepScan();
+      expect(
+        (deep["deepScan"] as Record<string, unknown>)["finalizationInput"],
+      ).toEqual(originalFinalizationInput);
+      expect(await readFile(selectedPath)).toEqual(selectedBytes!);
+    }
+
+    async function finishAtBudget() {
+      const running = client.run(repository, {
+        mode: "deep",
+        signal: cancellation.signal,
+        maxCostUsd: 0.004,
+        ...(resumedStop ? { resumeScanId: scanId, outputDir: scanDir } : {}),
+        ...(unpricedUsage
+          ? { onCost: (cost) => reportedCosts.push(cost.estimatedUsd) }
+          : {}),
+        postScanPrompt: followUp,
+      });
+      if (
+        budgetCompletionFault === "before-commit" ||
+        budgetCompletionFault === "lost-and-canceled"
+      ) {
+        await expect(running).rejects.toBeInstanceOf(
+          ScanCostLimitExceededError,
         );
-        const deep = await runWorkbench(
-          { ...workbenchOptions!, signal: undefined },
-          ["get-deep-scan", "--scan-id", scanId, "--thread-id", threadId],
-        );
-        expect(stopped["scan"]).toMatchObject({
-          progress: { status: "failed" },
+        expect(callCount("complete-budget-exhausted-scan")).toBe(1);
+        expect(commands).not.toContain("complete-scan");
+        expect(modelInputs).toHaveLength(1);
+        const saved = await readScan(withoutSignal());
+        expect(saved["scan"]).toMatchObject({
+          progress: {
+            status:
+              budgetCompletionFault === "before-commit" ? "failed" : "complete",
+          },
           findingCount: 1,
           reportAvailable: true,
         });
-        expect(deep["deepScan"]).toMatchObject({
-          status: "failed",
-          finalizationInput: { terminalReason: "saturated" },
-        });
-        expect(await readFile(join(scanDir, "report.md"), "utf8")).toContain(
-          "Validate the resolved destination",
-        );
-        expect(await readReviewState(scanDir)).not.toHaveProperty(
-          "completeness",
-        );
-        expect(commands).toContain("fail-scan");
-        expect(modelInputs).toHaveLength(1);
-        await client.close();
-        client = makeClient();
-        await expect(
-          client.run(repository, {
-            mode: "deep",
-            resumeScanId: scanId,
-            outputDir: scanDir,
-          }),
-        ).rejects.toThrow();
-        expect(modelInputs).toHaveLength(1);
+        if (budgetCompletionFault === "lost-and-canceled") {
+          expect(await readReportAndManifest()).toEqual(completedArtifacts);
+        }
         return;
       }
-      if (scenario.stop === "cancel") {
-        const error = await client
-          .run(repository, {
-            mode: "deep",
-            signal: cancellation.signal,
-            ...(resumedStop
-              ? { resumeScanId: scanId, outputDir: scanDir }
-              : {}),
-            postScanPrompt: followUp,
-            ...(initialResumeUsage ? { maxCostUsd: 0.004 } : {}),
-          })
-          .catch((error: unknown) => error);
-        if (initialResumeUsage) {
-          expect(error).toBeInstanceOf(ScanCostLimitExceededError);
-          const interrupted = originalResumeSignal?.reason;
-          expect(interrupted).toBeInstanceOf(ScanCostLimitExceededError);
-          expect(interrupted.cost.coverage).toBe("partial");
-          const { coverage: _, ...confirmed } = interrupted.cost;
-          expect((error as ScanCostLimitExceededError).cost).toEqual(confirmed);
-        } else {
-          expect(error).toBeInstanceOf(ScanInterruptedError);
-          expect((error as ScanInterruptedError).cause).toBe(
-            outcome === "canceled-before-publication"
-              ? parentError
-              : cancellation.signal.reason,
-          );
-        }
-        expect(await readFile(selectedPath)).toEqual(selectedBytes!);
-        if (cancellationReadLost) {
-          expect(lostCancellationDeepState).toMatchObject({
-            status: "running",
-            finalizationInput: { terminalReason: "saturated" },
-          });
-        }
-        expect(originalFinalizationInput).toMatchObject({
-          terminalReason: "saturated",
-        });
-        const stopped = await runWorkbench(
-          { ...workbenchOptions!, signal: undefined },
-          ["get-scan", "--scan-id", scanId],
+      const result = await running;
+      const coverage = await readReviewState(scanDir);
+      expect(coverage).not.toHaveProperty("completeness");
+      expect(result.manifest.scan.warnings?.join(" ")).toMatch(
+        /cost limit|budget baseline .* exceeded .* limit/,
+      );
+      if (unpricedUsage) {
+        expect(result.cost).toBeNull();
+        expect(reportedCosts).toEqual([]);
+        const saved = await readScan();
+        expect((saved["scan"] as { cost?: unknown }).cost ?? null).toBeNull();
+      } else expect(result.cost?.estimatedUsd).toBeGreaterThan(0.004);
+      expect(result.threadId).toBe(threadId);
+      expect(modelInputs).toHaveLength(1);
+      expect(commands).toContain("complete-budget-exhausted-scan");
+      expect(commands).not.toContain("fail-scan");
+      expect(callCount("complete-budget-exhausted-scan")).toBe(1);
+      if (budgetCompletionFault === "lost") {
+        expect(callCount("complete-scan")).toBe(1);
+        expect(result.findings.findings[0]?.remediation).toBe(
+          "Validate the resolved destination before writing.",
         );
-        const deep = await runWorkbench(
-          { ...workbenchOptions!, signal: undefined },
-          ["get-deep-scan", "--scan-id", scanId, "--thread-id", threadId],
-        );
-        expect(stopped["scan"]).toMatchObject({
-          progress: { status: "canceled" },
-          findingCount: 1,
-          reportAvailable: true,
-        });
-        const { scan: published } = JSON.parse(
-          await readFile(join(scanDir, "scan-manifest.json"), "utf8"),
-        );
-        expect(published.review).toEqual({
-          excludedPaths: [],
-          deferredCount: 4,
-        });
-        expect(
-          published.preservedSources[originalFinalizationInput.resultPath],
-        ).toMatch(/^[a-f0-9]{64}$/);
-        expect(await readFile(join(scanDir, "report.md"), "utf8")).toContain(
-          "Validate the resolved destination",
-        );
-        expect(deep["deepScan"]).toMatchObject({
-          status: "canceled",
-        });
-        expect(
-          (deep["deepScan"] as Record<string, unknown>)["finalizationInput"],
-        ).toEqual(originalFinalizationInput);
-        expect(
-          commands.filter((command) => command === "cancel-scan"),
-        ).toHaveLength(
-          cancellationFault === "cancel-response" ||
-            cancellationFault === "cancel-before-commit"
-            ? 2
-            : 1,
-        );
-        expect(commands).not.toContain("fail-scan");
-        expect(modelInputs.length).toBe(1);
-        if (cancellationFault === "cancel-response") {
-          expect(
-            await Promise.all(
-              ["report.md", "scan-manifest.json"].map((name) =>
-                readFile(join(scanDir, name)),
-              ),
-            ),
-          ).toEqual(completedArtifacts);
-        }
-        await expect(
-          client.run(repository, {
-            mode: "deep",
-            resumeScanId: scanId,
-            outputDir: scanDir,
-          }),
-        ).rejects.toThrow();
-        expect(modelInputs.length).toBe(1);
-        return;
-      }
-      if (canceledFollowUp) {
-        await expect(
-          client.run(repository, {
-            mode: "deep",
-            signal: cancellation.signal,
-            postScanPrompt: followUp,
-          }),
-        ).rejects.toThrow(/interrupted/);
-        const completed = await runWorkbench(
-          { ...workbenchOptions!, signal: undefined },
-          ["get-scan", "--scan-id", scanId],
-        );
-        expect(completed["scan"]).toMatchObject({
+        const saved = await readScan();
+        expect(saved["scan"]).toMatchObject({
           progress: { status: "complete" },
           findingCount: 1,
           reportAvailable: true,
         });
-        expect(modelInputs.length).toBe(2);
-        expect(modelInputs[1]).toBe(followUp);
-        expect(
-          commands.filter((command) => command === "complete-scan"),
-        ).toHaveLength(loseCompletionResponse ? 2 : 1);
-        expect(commands).not.toContain("cancel-scan");
-        expect(commands).not.toContain("fail-scan");
-        expect(await readFile(join(scanDir, "report.md"), "utf8")).toBe(
-          acceptedReport,
-        );
-        return;
       }
-      if (outcome === "completion-before-commit-fails") {
-        await expect(client.run(repository, { mode: "deep" })).rejects.toThrow(
-          "Synthetic completion failure before commit",
-        );
-        expect(
-          commands.filter((command) => command === "complete-scan"),
-        ).toHaveLength(1);
-        expect(commands).not.toContain("fail-scan");
-        expect(modelInputs).toHaveLength(1);
-        const saved = await runWorkbench(workbenchOptions!, [
-          "get-scan",
-          "--scan-id",
-          scanId,
-        ]);
-        expect(saved["scan"]).toMatchObject({
-          progress: { status: "running" },
-        });
-        return;
-      }
-      if (outcome === "restart-canceled-runtime") {
-        await expect(
-          client.run(repository, {
-            mode: "deep",
-            resumeScanId: scanId,
-            outputDir: scanDir,
-            signal: cancellation.signal,
-          }),
-        ).rejects.toBeInstanceOf(ScanInterruptedError);
-        const stopped = await runWorkbench(
-          { ...workbenchOptions!, signal: undefined },
-          ["get-scan", "--scan-id", scanId],
-        );
-        expect(stopped["scan"]).toMatchObject({
-          progress: { status: "canceled" },
-        });
-        expect(
-          commands.filter((command) => command === "cancel-scan"),
-        ).toHaveLength(1);
-        expect(commands).not.toContain("fail-scan");
-        expect(await readFile(selectedPath)).toEqual(selectedBytes!);
-        return;
-      }
-      if (
-        outcome === "restart-corrupt-selection" ||
-        outcome === "restart-replaced-staged-draft"
-      ) {
-        const beforeResume = modelInputs.length;
-        const resumeOptions = {
-          mode: "deep" as const,
+      const completed = await readDeepScan();
+      expect(completed["deepScan"]).toMatchObject({
+        status: "succeeded",
+        finalizationInput: { terminalReason: "saturated" },
+      });
+    }
+
+    async function closeDuringPublication() {
+      const running = client.run(repository, {
+        mode: "deep",
+        signal: cancellation.signal,
+        ...(resumedStop ? { resumeScanId: scanId, outputDir: scanDir } : {}),
+        postScanPrompt: followUp,
+      });
+      await expect(running).rejects.toThrow(/closed/);
+      await closePromise;
+      const stopped = await readScan(withoutSignal());
+      const deep = await readDeepScan(withoutSignal());
+      expect(stopped["scan"]).toMatchObject({
+        progress: { status: "failed" },
+        findingCount: 1,
+        reportAvailable: true,
+      });
+      expect(deep["deepScan"]).toMatchObject({
+        status: "failed",
+        finalizationInput: { terminalReason: "saturated" },
+      });
+      expect(await readFile(join(scanDir, "report.md"), "utf8")).toContain(
+        "Validate the resolved destination",
+      );
+      expect(await readReviewState(scanDir)).not.toHaveProperty("completeness");
+      expect(commands).toContain("fail-scan");
+      expect(modelInputs).toHaveLength(1);
+      await client.close();
+      client = makeClient();
+      await expect(
+        client.run(repository, {
+          mode: "deep",
           resumeScanId: scanId,
           outputDir: scanDir,
-        };
-        await expect(client.run(repository, resumeOptions)).rejects.toThrow(
-          outcome === "restart-corrupt-selection"
-            ? "changed after acceptance"
-            : "staged Deep Scan publication changed",
-        );
-        const pending = await runWorkbench(workbenchOptions!, [
-          "get-scan",
-          "--scan-id",
-          scanId,
-        ]);
-        expect(pending["scan"]).toMatchObject({
-          progress: { status: "running" },
-        });
-        expect(commands).not.toContain("complete-scan");
-        expect(commands).not.toContain("fail-scan");
-        expect(modelInputs.filter((input) => input !== followUp)).toHaveLength(
-          1,
-        );
-        if (outcome === "restart-corrupt-selection") return;
-        expect(replacedStagedDraft).toBe(true);
-        expect(await readFile(selectedPath)).toEqual(selectedBytes!);
-        expect(modelInputs.slice(1, beforeResume)).toEqual([followUp]);
-        expect(modelInputs).toHaveLength(beforeResume);
-        const retry = await client.run(repository, {
-          ...resumeOptions,
+        }),
+      ).rejects.toThrow();
+      expect(modelInputs).toHaveLength(1);
+    }
+
+    async function cancelPublication() {
+      const error = await client
+        .run(repository, {
+          mode: "deep",
+          signal: cancellation.signal,
+          ...(resumedStop ? { resumeScanId: scanId, outputDir: scanDir } : {}),
           postScanPrompt: followUp,
-        });
-        expect(modelInputs.slice(beforeResume)).toEqual([followUp]);
-        expect(retry.findings.findings[0]?.remediation).toBe(
-          "Validate the resolved destination before writing.",
+          ...(initialResumeUsage ? { maxCostUsd: 0.004 } : {}),
+        })
+        .catch((error: unknown) => error);
+      if (initialResumeUsage) {
+        expect(error).toBeInstanceOf(ScanCostLimitExceededError);
+        const interrupted = originalResumeSignal?.reason;
+        expect(interrupted).toBeInstanceOf(ScanCostLimitExceededError);
+        expect(interrupted.cost.coverage).toBe("partial");
+        const { coverage: _, ...confirmed } = interrupted.cost;
+        expect((error as ScanCostLimitExceededError).cost).toEqual(confirmed);
+      } else {
+        expect(error).toBeInstanceOf(ScanInterruptedError);
+        expect((error as ScanInterruptedError).cause).toBe(
+          outcome === "canceled-before-publication"
+            ? parentError
+            : cancellation.signal.reason,
         );
-        return;
       }
+      expect(await readFile(selectedPath)).toEqual(selectedBytes!);
+      if (cancellationReadLost) {
+        expect(lostCancellationDeepState).toMatchObject({
+          status: "running",
+          finalizationInput: { terminalReason: "saturated" },
+        });
+      }
+      expect(originalFinalizationInput).toMatchObject({
+        terminalReason: "saturated",
+      });
+      const stopped = await readScan(withoutSignal());
+      const deep = await readDeepScan(withoutSignal());
+      expect(stopped["scan"]).toMatchObject({
+        progress: { status: "canceled" },
+        findingCount: 1,
+        reportAvailable: true,
+      });
+      const { scan: published } = JSON.parse(
+        await readFile(join(scanDir, "scan-manifest.json"), "utf8"),
+      );
+      expect(published.review).toEqual({
+        excludedPaths: [],
+        deferredCount: 4,
+      });
+      expect(
+        published.preservedSources[originalFinalizationInput.resultPath],
+      ).toMatch(/^[a-f0-9]{64}$/);
+      expect(await readFile(join(scanDir, "report.md"), "utf8")).toContain(
+        "Validate the resolved destination",
+      );
+      expect(deep["deepScan"]).toMatchObject({
+        status: "canceled",
+      });
+      expect(
+        (deep["deepScan"] as Record<string, unknown>)["finalizationInput"],
+      ).toEqual(originalFinalizationInput);
+      expect(callCount("cancel-scan")).toBe(
+        cancellationFault === "cancel-response" ||
+          cancellationFault === "cancel-before-commit"
+          ? 2
+          : 1,
+      );
+      expect(commands).not.toContain("fail-scan");
+      expect(modelInputs.length).toBe(1);
+      if (cancellationFault === "cancel-response") {
+        expect(await readReportAndManifest()).toEqual(completedArtifacts);
+      }
+      await expect(
+        client.run(repository, {
+          mode: "deep",
+          resumeScanId: scanId,
+          outputDir: scanDir,
+        }),
+      ).rejects.toThrow();
+      expect(modelInputs.length).toBe(1);
+    }
+
+    async function cancelFollowUp() {
+      await expect(
+        client.run(repository, {
+          mode: "deep",
+          signal: cancellation.signal,
+          postScanPrompt: followUp,
+        }),
+      ).rejects.toThrow(/interrupted/);
+      const completed = await readScan(withoutSignal());
+      expect(completed["scan"]).toMatchObject({
+        progress: { status: "complete" },
+        findingCount: 1,
+        reportAvailable: true,
+      });
+      expect(modelInputs.length).toBe(2);
+      expect(modelInputs[1]).toBe(followUp);
+      expect(callCount("complete-scan")).toBe(loseCompletionResponse ? 2 : 1);
+      expect(commands).not.toContain("cancel-scan");
+      expect(commands).not.toContain("fail-scan");
+      expect(await readFile(join(scanDir, "report.md"), "utf8")).toBe(
+        acceptedReport,
+      );
+    }
+
+    async function failCompletion() {
+      await expect(client.run(repository, { mode: "deep" })).rejects.toThrow(
+        "Synthetic completion failure before commit",
+      );
+      expect(callCount("complete-scan")).toBe(1);
+      expect(commands).not.toContain("fail-scan");
+      expect(modelInputs).toHaveLength(1);
+      const saved = await readScan();
+      expect(saved["scan"]).toMatchObject({
+        progress: { status: "running" },
+      });
+    }
+
+    async function cancelWithoutRuntime() {
+      await expect(
+        client.run(repository, {
+          mode: "deep",
+          resumeScanId: scanId,
+          outputDir: scanDir,
+          signal: cancellation.signal,
+        }),
+      ).rejects.toBeInstanceOf(ScanInterruptedError);
+      const stopped = await readScan(withoutSignal());
+      expect(stopped["scan"]).toMatchObject({
+        progress: { status: "canceled" },
+      });
+      expect(callCount("cancel-scan")).toBe(1);
+      expect(commands).not.toContain("fail-scan");
+      expect(await readFile(selectedPath)).toEqual(selectedBytes!);
+    }
+
+    async function rejectChangedInput() {
+      const beforeResume = modelInputs.length;
+      const resumeOptions = {
+        mode: "deep" as const,
+        resumeScanId: scanId,
+        outputDir: scanDir,
+      };
+      await expect(client.run(repository, resumeOptions)).rejects.toThrow(
+        outcome === "restart-corrupt-selection"
+          ? "changed after acceptance"
+          : "staged Deep Scan publication changed",
+      );
+      const pending = await readScan();
+      expect(pending["scan"]).toMatchObject({
+        progress: { status: "running" },
+      });
+      expect(commands).not.toContain("complete-scan");
+      expect(commands).not.toContain("fail-scan");
+      expect(modelInputs.filter((input) => input !== followUp)).toHaveLength(1);
+      if (outcome === "restart-corrupt-selection") return;
+      expect(replacedStagedDraft).toBe(true);
+      expect(await readFile(selectedPath)).toEqual(selectedBytes!);
+      expect(modelInputs.slice(1, beforeResume)).toEqual([followUp]);
+      expect(modelInputs).toHaveLength(beforeResume);
+      const retry = await client.run(repository, {
+        ...resumeOptions,
+        postScanPrompt: followUp,
+      });
+      expect(modelInputs.slice(beforeResume)).toEqual([followUp]);
+      expect(retry.findings.findings[0]?.remediation).toBe(
+        "Validate the resolved destination before writing.",
+      );
+    }
+
+    async function completePublication() {
       if (excludePaths) {
         await expect(
           client.run(repository, {
@@ -1462,9 +1364,7 @@ for (const {
           warnings.some((warning) => /changed|revision/.test(warning)),
         ).toBe(true);
       if (outcome === "lost-completion-response") {
-        expect(
-          commands.filter((command) => command === "complete-scan"),
-        ).toHaveLength(2);
+        expect(callCount("complete-scan")).toBe(2);
       }
       if (ownerSuffix) {
         expect(nativeOwnerStatus).toBe("running");
@@ -1524,10 +1424,7 @@ for (const {
           "Validate the resolved destination",
         );
       }
-      const completed = await runWorkbench(
-        { ...workbenchOptions!, signal: undefined },
-        ["get-scan", "--scan-id", scanId],
-      );
+      const completed = await readScan(withoutSignal());
       expect(completed["scan"]).toMatchObject({
         progress: { status: "complete" },
       });
@@ -1535,9 +1432,6 @@ for (const {
         "Validate the resolved destination",
       );
       expect(commands).not.toContain("fail-scan");
-    } finally {
-      clearTimeout(keepAlive);
-      await client.close();
     }
   };
   test(name, runCase, 120_000);
