@@ -53,7 +53,12 @@ import type {
   DeepScanLogEvent,
   DeepScanRunState,
 } from "./src/deep-scan/types.js";
-import { PLUGIN_ROOT, runWorkbench, scanRoot } from "./src/workbench-client.js";
+import {
+  PLUGIN_ROOT,
+  renameSavedScan,
+  runWorkbench,
+  scanRoot,
+} from "./src/workbench-client.js";
 import {
   bindValidationProviderConfiguration,
   validateCompletedScan,
@@ -1555,7 +1560,11 @@ export function createCodexSecurityServer(): McpServer {
       annotations: writingAnnotations,
       _meta: appMeta,
     },
-    workbenchAction("rename-scan", "Renamed Codex Security scan."),
+    async (input) =>
+      scanActionResult(
+        await renameSavedScan(input),
+        "Renamed Codex Security scan.",
+      ),
   );
 
   const updateRunningScanContext = async (input: {

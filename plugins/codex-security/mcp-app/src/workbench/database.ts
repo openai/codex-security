@@ -13,6 +13,11 @@ import { setTimeout } from "node:timers/promises";
 import { applyMigrations } from "./migrations";
 import { decodePosixBytes, encodePosixPath } from "../helpers/posix-path";
 
+export function databaseEncoding(database: DatabaseSync): string {
+  // CAST(TEXT AS BLOB) returns bytes in SQLite's database encoding.
+  return database.prepare("PRAGMA encoding").get()!.encoding as string;
+}
+
 export function requireSqliteText(
   values: readonly (string | null | undefined)[],
 ): void {

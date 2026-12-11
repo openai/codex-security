@@ -831,6 +831,57 @@ test("the packaged launcher starts without a system runtime and finds Python ins
   );
 });
 
+test("the bundled app renames a saved scan without Python", async (t) => {
+  const { root, stateDir, connect } = await fixture(t);
+  const command = "rename_codex_security_scan";
+  const scanId = randomUUID();
+  const env = {
+    CODEX_SECURITY_PYTHON_COMMAND: path.join(root, "absent-python"),
+  };
+  await mkdir(stateDir);
+  const server = await connect({ env });
+  await server.reject(
+    command,
+    { scanId, name: "" },
+    /^Codex Security scan not found\.$/,
+  );
+  withDatabase(stateDir, (db) => {
+    db.exec(
+      "INSERT INTO workspaces (id,created_at,updated_at) VALUES ('w','created','updated')",
+    );
+    db.prepare(
+      `
+      INSERT INTO scans (id, workspace_id, target_path, target_revision, scope, mode,
+                         scan_dir, status, phase, started_at, created_at, updated_at)
+      VALUES (?, 'w', '/repo', 'r', '.', 'standard', '/scan', 'complete',
+              'reporting', 'started', 'created', 'updated')
+    `,
+    ).run(scanId);
+  });
+  const renamed = await server.call(command, {
+    scanId,
+    name: "--audit=λ\0\ud800\u0085",
+  });
+  const name = "--audit=λ\0\ufffd";
+  assert.equal(renamed.content[0].text, "Renamed Codex Security scan.");
+  assert.deepEqual(renamed.structuredContent, { scanId, name });
+  await server.reject(
+    command,
+    { scanId, name: "\u001c " },
+    /^Scan name cannot be empty\.$/,
+  );
+  const alternate = await connect({
+    env: { ...env, CODEX_SECURITY_PLUGIN_ROOT: root },
+  });
+  await alternate.reject(command, { scanId, name: "other" }, /absent-python/);
+  withDatabase(stateDir, (db) => {
+    const row = db
+      .prepare("SELECT hex(name) AS bytes FROM scans WHERE id = ?")
+      .get(scanId);
+    assert.equal(row?.bytes, Buffer.from(name).toString("hex").toUpperCase());
+  });
+});
+
 test("Python spawn errors distinguish missing and inaccessible executables and a broken stdin pipe is recoverable", async (t) => {
   const { root, connect } = await fixture(t);
   const python = path.join(root, "python");

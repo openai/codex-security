@@ -30,6 +30,7 @@ import {
   severityCheckpoint,
   type SeverityCheckpoint,
 } from "./severity";
+import { readScanRecipe, renameScan } from "./scan-metadata";
 import { bindScanThread } from "./scan-thread";
 
 export async function workbenchCommand(
@@ -50,6 +51,13 @@ export async function workbenchCommand(
       workbenchDatabasePath(stateDirectory),
       selectedScanId,
     );
+  }
+  const metadata = payload as { scanId: string; name: string };
+  if (command === "get-scan-recipe" || command === "rename-scan") {
+    if (typeof metadata?.scanId !== "string")
+      throw new Error(`${command} requires payload.scanId.`);
+    if (command === "rename-scan" && typeof metadata.name !== "string")
+      throw new Error("rename-scan requires payload.name.");
   }
   const page = payload as { limit: number; offset: number };
   if (
@@ -97,6 +105,7 @@ export async function workbenchCommand(
         command !== "store-external-findings" &&
         command !== "record-external-finding-publications" &&
         command !== "store-dedupe-groups" &&
+        command !== "rename-scan" &&
         command !== "set-scan-thread" &&
         command !== "severity-classification",
     },
@@ -161,6 +170,10 @@ export async function workbenchCommand(
       );
     if (command === "list-dedupe-groups")
       return listDedupeGroups(database, selection.findingId);
+    if (command === "get-scan-recipe")
+      return readScanRecipe(database, metadata.scanId);
+    if (command === "rename-scan")
+      return renameScan(database, metadata.scanId, metadata.name);
     if (command === "set-scan-thread") return bindScanThread(database, payload);
     if (command === "find-potential-duplicates")
       return findPotentialDuplicates(
