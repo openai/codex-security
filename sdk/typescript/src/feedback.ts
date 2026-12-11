@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { configuredCodexHome, readCodexHomeConfig } from "./auth.js";
 import { definedEnvironment } from "./codex-sdk-environment.js";
+import { isConfigTable } from "./config.js";
 import { CodexSecurityError } from "./errors.js";
-import { isRecord } from "./record.js";
 import {
   codexSecurityCredentialHome,
   executablePathForSpawn,
@@ -39,10 +39,7 @@ export async function sendFeedback(
   const codexHome = codexSecurityCredentialHome(environment);
   const config = await readCodexHomeConfig(environment);
   const feedback = config["feedback"];
-  if (
-    feedback !== undefined &&
-    (!isRecord(feedback) || feedback instanceof Date)
-  )
+  if (feedback !== undefined && !isConfigTable(feedback))
     throw new CodexSecurityError(
       "Codex feedback must be a table. Use feedback.enabled = false to disable feedback.",
     );

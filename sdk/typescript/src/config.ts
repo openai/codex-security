@@ -852,3 +852,6 @@ function isObject(value: unknown): value is Record<string, JsonValue> {
   const prototype = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
 }
+
+/** @internal TOML tables are plain objects. Dates and arrays are separate value types. */
+export { isObject as isConfigTable };
