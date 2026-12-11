@@ -1,11 +1,13 @@
 # syntax=docker/dockerfile:1@sha256:87999aa3d42bdc6bea60565083ee17e86d1f3339802f543c0d03998580f9cb89
 
-FROM node:26.12.1-bookworm-slim@sha256:88e480776c6149ff1d098cd304f44bf18057fb5d284a3329b78162d29821e28c AS package
+FROM node:26.14-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c AS base
 
 RUN apt-get update \
-    && apt-get install --no-install-recommends --yes git python3 \
+    && apt-get upgrade --no-install-recommends --yes \
+    && apt-get install --no-install-recommends --yes ca-certificates git openssh-client python3 \
     && rm -rf /var/lib/apt/lists/*
 
+FROM base AS package
 WORKDIR /build/sdk/typescript
 
 COPY package.json /build/package.json
@@ -25,19 +27,11 @@ RUN pnpm run types \
     && pnpm pack --pack-destination /build/package \
     && node scripts/check-package.mjs /build/package/*.tgz
 
-FROM node:26.12.1-bookworm-slim@sha256:88e480776c6149ff1d098cd304f44bf18057fb5d284a3329b78162d29821e28c AS runtime
+FROM base AS runtime
 
 LABEL org.opencontainers.image.title="Codex Security" \
       org.opencontainers.image.description="Codex Security scanner" \
       org.opencontainers.image.source="https://github.com/openai/codex-security"
-
-RUN apt-get update \
-    && apt-get install --no-install-recommends --yes \
-        ca-certificates \
-        git \
-        openssh-client \
-        python3 \
-    && rm -rf /var/lib/apt/lists/*
 
 COPY --chmod=0555 docker/entrypoint.sh /usr/local/bin/codex-security-entrypoint
 COPY --chmod=0555 docker/git-credential.sh /usr/local/bin/codex-security-git-credential
@@ -72,14 +66,12 @@ USER 10001:10001
 
 # Local and pull request builds package the current checkout.
 FROM runtime AS scanner
-COPY --from=package /build/package/ /tmp/codex-security-package/
-
-RUN npm install --global --include=optional --no-audit --no-fund \
+RUN --mount=type=bind,from=package,source=/build/package,target=/tmp/codex-security-package \
+    npm install --global --include=optional --no-audit --no-fund \
         /tmp/codex-security-package/*.tgz \
     && node /usr/local/lib/node_modules/@openai/codex-security/node_modules/@openai/codex/bin/codex.js --version \
     && codex-security --version \
     && codex-security bulk-scan --help \
-    && rm -rf /tmp/codex-security-package \
     && npm cache clean --force
 ENV HOME=/state CODEX_HOME=/state
 USER 10001:10001

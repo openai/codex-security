@@ -1,5 +1,6 @@
 import { readFileSync, realpathSync } from "node:fs";
-import { basename, isAbsolute, relative, resolve, sep } from "node:path";
+import { basename, resolve } from "node:path";
+import { isWithin } from "./trusted-executable.js";
 import { stripVTControlCharacters } from "node:util";
 import { Box, Text, render, useApp, useInput, useStdout } from "ink";
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
@@ -163,14 +164,7 @@ function locationSource(
   try {
     const root = realpathSync(repository);
     const path = realpathSync(resolve(root, location.path));
-    const inside = relative(root, path);
-    if (
-      inside === ".." ||
-      inside.startsWith(`..${sep}`) ||
-      isAbsolute(inside)
-    ) {
-      return [];
-    }
+    if (!isWithin(root, path)) return [];
 
     const source = readFileSync(path, "utf8").split(/\r?\n/u);
     if (source.at(-1) === "") source.pop();

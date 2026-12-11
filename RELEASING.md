@@ -12,6 +12,12 @@ exact CLI version. The npm release contains the package archive and canonical
 changelog. The Action release contains its manifest and SBOM, links to that
 changelog, and lists the full distribution commit SHA for consumers to pin.
 
+## Release checklist
+
+1. Review the [rolling release PR](#rolling-release-prs). Verify the version, edit the [highlights and migration steps](#editing-the-release-notes), and complete the [pre-merge checks](#prepare-a-release). Squash-merge the reviewed revision.
+2. Wait for CI on the merged commit and the release verification jobs. Approve the **npm** deployment for the [package and container release](#publish). Follow the progress comment on the merged PR through the installation checks and applicable Action and container jobs.
+3. If the release includes the Action, [publish its companion release to Marketplace](#publish-to-github-marketplace). [Verify the public artifacts](#verify) before announcing the version. For a partial publication, use the [recovery procedure](#recover-or-repair-a-release) with the original tag.
+
 ## Pull request titles and categories
 
 Pull request titles must follow this form:
@@ -69,10 +75,12 @@ in place.
 
 The production dependency audit is a blocking step in CI package builds and npm
 release validation. `pnpm --dir sdk/typescript run audit:prod` checks the locked
-production graph at the existing high-severity threshold. High or critical
-advisories and audit service failures stop publication. Resolve dependency
-advisories with dependency and lockfile updates; retry service failures once
-the audit service is available.
+production graph. During release validation, npm can resolve different transitive
+versions when it installs the tarball in a fresh consumer project. The smoke test
+audits that project's generated lockfile before loading the SDK or CLI. High or
+critical advisories and audit service failures stop publication. Resolve
+advisories with dependency and lockfile updates. Retry service failures once the
+audit service is available.
 
 ## Version policy before 1.0
 
@@ -81,9 +89,6 @@ patch release. Breaking changes use a minor release and reset the patch to
 zero. For example, changes after `0.1.23` propose `0.1.24`, or `0.2.0` if any
 included change is breaking. The category of a feature remains **Features**;
 the category does not imply a minor version bump.
-
-[Release 0.8.3](https://github.com/openai/codex-security/pull/2144) uses a patch
-version as a one-time exception. Its upgrade notes list the compatibility changes.
 
 The release PR updater recognizes breaking changes from a `!` in a
 Conventional Commit title, a `BREAKING CHANGE:` or `BREAKING-CHANGE:` footer,
@@ -133,6 +138,9 @@ changes; other workflow content comes from the latest `main`. After the release
 PR merges, this example can reference the new version before npm publication
 finishes. Wait for publication before using that pin.
 
+The updater sets the `version` in [CITATION.cff](CITATION.cff) to the same
+package version. The tagged GitHub release supplies the publication date.
+
 After updating an existing release branch and its title, the updater waits briefly
 if GitHub still shows the exact commit it just replaced. A different head or a
 newer `main` stops that review handoff; the next updater can use the current branches.
@@ -155,25 +163,26 @@ pauses updates; restore its `main` base before resuming. Both ready proposals
 and existing drafts receive updates. Existing drafts can be marked ready
 without pausing the updater. Review the current head before merging if
 `main` has advanced. The updater rechecks pause conditions before advancing
-the branch. Changes to other files on the release branch, to package
-fields other than the version, or to the standalone example beyond its CLI
-version also pause the
-updater so those edits cannot be lost. These intentional pauses return
-`action: "held"` and leave the workflow successful. Preserve or merge the
-additional changes, then rerun the updater to resume.
+the branch. The updater also pauses for edits beyond the version in a package
+file, the citation, or the standalone example, and for edits to other files
+outside the release proposal. These intentional pauses return `action: "held"`
+and leave the workflow successful. Preserve or merge the additional changes,
+then rerun the updater to resume.
 
 ### Editing the release notes
 
 The committed `.github/release-notes.md` is authoritative. The updater
-drafts highlights from merged titles and lists marked breaking changes for
-migration review; it does not infer migration instructions from source code.
-Review and refine these suggestions before releasing.
+collects candidate highlights from merged titles in a disclosure and puts marked breaking changes in a separate draft section. Before merging, select the changes users will notice. Replace each breaking title with the affected audience, previous behavior and required action. Link to the versioned procedure when the migration needs several steps.
 
 Keep the published notes easy to scan:
 
 - Start with a short overview and the main user-facing highlights. Use bold
   topic labels to make the bullets easy to skim. Put secondary improvements
   in a `<details>` block when they would crowd out upgrade guidance.
+- When bundled instructions change how scans discover or validate findings
+  or assign severity, describe the change in the highlights or upgrade notes.
+  Name the affected scan modes and behaviors or finding categories. If a
+  benchmark measured the effect, report the result and its scope.
 - Keep breaking changes and required upgrade actions visible. Long migration
   procedures can go in a clearly named `<details>` block under the relevant
   upgrade note. Keep code fences, tables, and lists intact.
@@ -257,8 +266,9 @@ Generated PRs leave the disclosure attestations unchecked for maintainer review.
 ## Prepare a release
 
 1. Choose the next stable version and update `sdk/typescript/package.json`,
-   `github-action/package.json`, and both root version fields in
-   `github-action/package-lock.json`. The rolling release PR normally prepares
+   `github-action/package.json`, both root version fields in
+   `github-action/package-lock.json`, and the top-level `version` in
+   `CITATION.cff`. The rolling release PR normally prepares
    these changes. Keep the Action runtime pin on its published CLI baseline;
    release packaging updates it after npm publication.
 2. Update `.github/release-notes.md`. Its first line must be
@@ -288,9 +298,10 @@ for that exact commit:
 
 1. `node-release-cut` verifies that the version increased, checks the reviewed
    summary, and creates the exact `npm-vX.Y.Z` tag.
-2. `node-release` installs the committed dependency graph and packs the
-   package. Three TypeScript test shards and the MCP tests run in parallel
-   with package verification.
+2. For a new npm version, `node-release` packs the SDK and plugin from the tagged source.
+   An arm64 macOS runner extracts the packed npm archive and prepares a
+   diff inventory with a released desktop Node that enforces library validation.
+   Three TypeScript test shards and the MCP tests also run before publication.
    After every shard and package check passes, approve the **npm** deployment
    for **Publish npm and container images**. This authorizes the npm archive
    and the matching container images built from the tagged release. The job
@@ -315,6 +326,9 @@ for that exact commit:
    distribution commit SHA. It is never marked Latest. A final status job
    reports publication, installation smoke, Action, and container results.
 
+Recovery of an already published
+version uses the original npm archive.
+
 The Action tag points to a generated distribution commit whose parent is the
 CLI release commit. That additional commit contains the runnable Action bundle
 and runtime lockfile. Its release manifest records both commits, both tags,
@@ -326,10 +340,11 @@ Historical releases whose source predates `action.yml` skip Action publication
 and still run the exact-version installation checks. The workflow does not add
 Action code from a later commit to an older CLI release.
 
-After npm accepts a publication, its registry can take several minutes to expose
-the version. GitHub publication waits up to ten minutes for that version to
-become available before verifying its archive and signed provenance. Other
-registry errors fail immediately.
+After npm accepts a release, its publish-time scan can delay installation.
+GitHub publication retries a missing version every 30 seconds for up to
+30 minutes. Once the version is available, it verifies the archive and signed
+provenance. Other registry errors fail immediately. If the wait expires,
+[retry GitHub publication](#recover-or-repair-a-release) when the version is available.
 
 `node-release` generates the npm plugin payload from the canonical source under
 `plugins/codex-security/` during `prepack`. The generated
@@ -376,7 +391,7 @@ For new scanner releases, `node-github-release` publishes the matching Action
 before starting the Debian and Wolfi builders. The Action distribution records
 the runtime dependency lock used by both images with the verified npm tarball.
 Debian (amd64 and arm64) and Wolfi (amd64) use the tagged release recipes.
-After the native builds pass, the coordinator publishes the tested images
+After the image builds pass, the coordinator publishes the tested images
 under the release approval and verifies both public version tags.
 
 To recover a missing image, dispatch `node-github-release` on `main` with the
@@ -468,18 +483,21 @@ Do not retarget a release tag or publish a second package under the same
 version. The workflows are designed to recover from partial publication while
 keeping the original tag and package identity.
 
-When the package is already published, `node-release` requests **npm** approval
-for **Verify existing npm release**. This job verifies the original archive
-and its signed provenance. Container publication uses the approval from the
-run attempt that signed the package. If that attempt has no record of a
-combined approval, the coordinator requests **container** approval before
+`node-release` can recover only the highest stable version published on npm.
+A newer stable version stops recovery before approval. On eligible retries,
+**Verify existing npm release** requests **npm** approval to check the
+original archive and its signed provenance.
+
+Container publication reuses the signing attempt’s combined approval.
+If none was recorded, the coordinator requests **container** approval before
 publishing missing images.
 
-To retry GitHub publication, run `node-github-release` from `main` with the
-existing `npm-vX.Y.Z` tag. Supply the successful `node-release` run ID when
-automatic lookup is not enough. The workflow verifies the npm artifact and
-provenance again before it creates or updates the release, repeats the
-exact-version installation checks, and completes applicable Action publication.
+To retry GitHub publication or backfill an older release, run
+`node-github-release` from `main` with the existing `npm-vX.Y.Z` tag.
+If automatic lookup fails, pass the successful `node-release` run ID for that
+tag as `run_id`. The workflow rechecks the npm artifact and provenance before
+creating or updating the release, repeats exact-version installation checks
+and completes applicable Action publication.
 If `action-vX.Y.Z` already exists, recovery checks its package manifests and
 lockfiles against the reviewed source and CLI release identity before installing
 dependencies or running package scripts. It then reuses that distribution commit.
@@ -495,8 +513,12 @@ package or GitHub Release visible while later checks or Action publication
 remain incomplete; use the final workflow status to identify the remaining work.
 
 To repair categories on an existing release, correct the merged pull request's
-title or release label first, then rerun `node-github-release` for the tag. For
-a release that predates `.github/release-notes.md`, start the existing release
+title as needed and update its release labels directly. Automatic categorization
+uses title checks started while the PR was open. For a title changed from
+`test:` to `fix:` after merge, remove `skip-release-notes` and apply `bug` to
+include the PR under Fixes. Then rerun `node-github-release` for the tag.
+
+For a release that predates `.github/release-notes.md`, start the existing release
 body with this marker block. Keep a blank line between the end marker and the
 generated notes:
 

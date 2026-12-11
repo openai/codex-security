@@ -28,6 +28,22 @@ def _coverage_rows(coverage: dict[str, Any], field: str) -> list[Any]:
     return rows if isinstance(rows, list) else []
 
 
+def _normalize_worker_attempt_claims(coverage: dict[str, Any]) -> None:
+    # True and 1.0 equal attempt 1 even inside whole rows. Null keeps the
+    # malformed claim distinct from legacy rows with no attempt field.
+    for field in ("surfaces", "deferred", "explicitExclusions", "openQuestions", "reviews"):
+        for row in _coverage_rows(coverage, field):
+            if not isinstance(row, dict):
+                continue
+            claim = row if field == "reviews" else row.get("provenance")
+            if (
+                isinstance(claim, dict)
+                and isinstance(claim.get("workerId"), str)
+                and isinstance(claim.get("attempt"), (bool, float))
+            ):
+                claim["attempt"] = None
+
+
 def _inherit_coverage_sources(
     row: Any,
     originals: list[Any],
@@ -64,7 +80,8 @@ def _project_worker_coverage_row(item: Any, worker_id: str | None, field: str) -
         return row
     # Reconcile raw checkpoint identities first. Anonymous output rows use the
     # existing content identity, never their position in an earlier snapshot.
-    row.setdefault("id", _saved_coverage_id(row))
+    if "id" not in row:
+        row["id"] = _saved_coverage_id(row)
     if isinstance(row.get("id"), str):
         row["id"] = f"{worker_id}/{row['id']}"
     if field == "deferred" and isinstance(row.get("surfaceIds"), list):
@@ -250,7 +267,7 @@ def prepare_saved_coverage_projection(
 
 
 class SavedCoverageProjection:
-    """Keep worker source links stable while legacy and accepted rows converge."""
+    """Track which worker supplied a coverage row so reconstructed links can resolve to the retained surface."""
 
     def __init__(self, project_worker_coverage, legacy_surface_links, projection_origins):
         self.project_worker_coverage = project_worker_coverage
@@ -278,9 +295,12 @@ class SavedCoverageProjection:
             if qualified or not self.project_worker_coverage
             else _project_worker_coverage_row(item, owner, field)
         )
-        if retained not in output:
+        for existing in output:
+            if existing == retained:
+                retained = existing
+                break
+        else:
             output.append(retained)
-        retained = output[output.index(retained)]
         if isinstance(retained, dict) and original is not None:
             self.legacy_source_outputs[id(original)] = retained
         self.record_coverage_owner(
@@ -293,8 +313,7 @@ class SavedCoverageProjection:
         if field == "surfaces":
             # Canonical IDs can change while source content and ownership stay the same.
             item = {key: value for key, value in item.items() if key != "id"}
-        records = coverage.get(field, [])
-        for record in records if isinstance(records, list) else []:
+        for record in _coverage_rows(coverage, field):
             if not isinstance(record, dict):
                 continue
             original = dict(canonical_record(field, record))
@@ -312,11 +331,11 @@ class SavedCoverageProjection:
                 return record
         return None
 
-    def linked_surface(self, surface, outputs, named_outputs):
+    def linked_surface(self, surface):
         owner = self.source_owner(surface, surface.get("workerId"))
-        retained = outputs.get(id(surface))
+        retained = self.legacy_source_outputs.get(id(surface))
         if retained is None and isinstance(owner, str) and isinstance(surface.get("id"), str):
-            matches = named_outputs.get((owner, surface["id"]), {})
+            matches = self.worker_surface_outputs.get((owner, surface["id"]), {})
             if len(matches) == 1:
                 retained = next(iter(matches.values()))
         return retained
@@ -329,12 +348,11 @@ class SavedCoverageProjection:
             or worker["merge_state"] != "merged"
         ):
             return False
-        reviews = canonical.get("reviews", [])
         return any(
             isinstance(review, dict)
             and review.get("workerId") == worker["id"]
             and review.get("attempt") == worker["attempt"]
-            for review in (reviews if isinstance(reviews, list) else [])
+            for review in _coverage_rows(canonical, "reviews")
         )
 
     def repair_reviewed_surface(self, coverage, canonical, worker, source, surface):
@@ -373,7 +391,10 @@ class SavedCoverageProjection:
             coverage["surfaces"], retained, worker["id"], "surfaces", source, True
         )
 
-    def task_surface_links(self, candidates):
+    def bind_task_surface_links(self, candidates, *, require_id):
+        """Bind the first eligible worker surface, or plan its first parent fallback."""
+        links_by_task = {}
+        missing = {}
         for task, published_id, surface, parent_surface, task_source in self.legacy_surface_links:
             expected = None
             if task_source is not None:
@@ -381,6 +402,9 @@ class SavedCoverageProjection:
                 expected = self.legacy_source_outputs.get(id(task_source))
                 if expected is None:
                     expected = _project_worker_coverage_row(task_source, task_owner, "deferred")
+            bound = self.linked_surface(surface)
+            if require_id and bound is not None and not isinstance(bound.get("id"), str):
+                bound = None
             for owner, retained in candidates:
                 if retained == task or (
                     expected is not None
@@ -395,7 +419,14 @@ class SavedCoverageProjection:
                         )
                     )
                 ):
-                    yield retained, published_id, surface, parent_surface
+                    _, links = links_by_task.setdefault(id(retained), (retained, {}))
+                    key = (id(retained), published_id)
+                    if bound is not None:
+                        links.setdefault(published_id, bound)
+                        missing.pop(key, None)
+                    elif published_id not in links:
+                        missing.setdefault(key, (surface, parent_surface))
+        return links_by_task, missing
 
     def finalize(
         self,
@@ -405,6 +436,7 @@ class SavedCoverageProjection:
         *,
         preserve_canonical_parent,
         all_sources,
+        source_owners,
         source_order,
         coverage_sources,
         surface_ids_by_source,
@@ -412,12 +444,10 @@ class SavedCoverageProjection:
         resolved,
     ):
 
-        source_owners = {relative: owner for relative, _, owner in all_sources}
-        recovered_worker_ids = {
-            worker_id for _, _, worker_id in all_sources if worker_id is not None
-        }
+        recovered_worker_ids = set(source_owners.values())
         surface_positions: dict[str, int] = {}
-        resolved_surface_targets: dict[tuple[str | None, str], list[str]] = {}
+        historical_sources = {}
+        resolved_surface_targets = {}
 
         def remember_surface_id(item: dict[str, Any], local_id: str) -> None:
             final_id = item["id"]
@@ -439,50 +469,55 @@ class SavedCoverageProjection:
                 if isinstance(candidate_id, str):
                     key = (source_owners[relative], candidate_id)
                     if key in resolved and resolved[key] == item.get("disposition"):
-                        targets = resolved_surface_targets.setdefault(key, [])
-                        if final_id not in targets:
-                            targets.append(final_id)
+                        resolved_surface_targets.setdefault(key, set()).add(final_id)
 
-        retained_legacy_surface_links: dict[
-            int, tuple[dict[str, Any], dict[str, dict[str, Any]]]
-        ] = {}
-        output_tasks = coverage.get("deferred", [])
-        task_candidates = [
-            (self.worker_row_owners.get(id(row)), row)
-            for row in (output_tasks if isinstance(output_tasks, list) else [])
-        ]
-        for task, published_id, surface, _ in self.task_surface_links(task_candidates):
-            retained_surface = self.linked_surface(
-                surface,
-                self.legacy_source_outputs,
-                self.worker_surface_outputs,
-            )
-            if retained_surface is not None and isinstance(retained_surface.get("id"), str):
-                _, links = retained_legacy_surface_links.setdefault(id(task), (task, {}))
-                links.setdefault(published_id, retained_surface)
-        # A newer worker checkpoint may omit a surface still needed by a retained
-        # task. Restore its parent copy only when no worker replacement survived.
-        for task, published_id, surface, parent_surface in self.task_surface_links(task_candidates):
-            _, links = retained_legacy_surface_links.setdefault(id(task), (task, {}))
-            if published_id not in links and isinstance(coverage.get("surfaces"), list):
-                retained_surface = self.retain_coverage_row(
+        def surface_targets(item, local_id) -> list[str] | None:
+            sources = set()
+            for relative in coverage_sources.get(id(item), (item, []))[1]:
+                if (relative, local_id) in surface_ids_by_source:
+                    sources.add(relative)
+                else:
+                    # Only deferred links need history. By now all surface IDs are final.
+                    if not historical_sources:
+                        for path, identity in surface_ids_by_source:
+                            historical_sources.setdefault(
+                                (source_owners[path], identity), []
+                            ).append(path)
+                    sources.update(
+                        historical
+                        for historical in historical_sources.get(
+                            (source_owners[relative], local_id), ()
+                        )
+                        if source_order[historical] <= source_order[relative]
+                    )
+            # No declaration preserves an unknown link. An empty target list drops it.
+            if not sources:
+                return None
+            targets = {
+                target for path in sources for target in surface_ids_by_source[path, local_id]
+            }
+            return sorted(targets, key=surface_positions.__getitem__)
+
+        output_tasks = _coverage_rows(coverage, "deferred")
+        task_candidates = [(self.worker_row_owners.get(id(row)), row) for row in output_tasks]
+        links_by_task, missing = self.bind_task_surface_links(task_candidates, require_id=True)
+        if isinstance(coverage.get("surfaces"), list):
+            for (task_id, published_id), (surface, parent_surface) in missing.items():
+                bound = self.retain_coverage_row(
                     coverage["surfaces"], parent_surface, None, "surfaces"
                 )
                 self.record_coverage_owner(
-                    retained_surface,
-                    surface,
-                    self.source_owner(surface, surface.get("workerId")),
-                    "surfaces",
+                    bound, surface, self.source_owner(surface, surface.get("workerId")), "surfaces"
                 )
-                _inherit_coverage_sources(retained_surface, [parent_surface], coverage_sources)
-                links[published_id] = retained_surface
+                _inherit_coverage_sources(bound, [parent_surface], coverage_sources)
+                _, links = links_by_task[task_id]
+                links[published_id] = bound
         if self.project_worker_coverage:
             worker_surfaces: dict[tuple[str, str], dict[str, Any]] = {}
             named_surface_outputs = {
                 identity for outputs in self.worker_surface_outputs.values() for identity in outputs
             }
-            surfaces = coverage.get("surfaces", [])
-            for surface in surfaces if isinstance(surfaces, list) else []:
+            for surface in _coverage_rows(coverage, "surfaces"):
                 if not isinstance(surface, dict):
                     continue
                 owner, identity = self.worker_row_owners.get(id(surface)), surface.get("id")
@@ -496,7 +531,7 @@ class SavedCoverageProjection:
                         and id(existing) not in named_surface_outputs
                     ):
                         worker_surfaces[key] = surface
-            for task in output_tasks if isinstance(output_tasks, list) else []:
+            for task in output_tasks:
                 if (
                     not isinstance(task, dict)
                     or (owner := self.worker_row_owners.get(id(task))) is None
@@ -508,10 +543,10 @@ class SavedCoverageProjection:
                         isinstance(identity, str)
                         and (surface := worker_surfaces.get((owner, identity))) is not None
                     ):
-                        _, links = retained_legacy_surface_links.setdefault(id(task), (task, {}))
+                        _, links = links_by_task.setdefault(id(task), (task, {}))
                         links.setdefault(identity, surface)
         for field in ("surfaces", "explicitExclusions", "deferred"):
-            used: set[str] = set()
+            used: dict[str, list[dict[str, Any]]] = {}
             items = coverage.setdefault(field, [])
             reserved = {
                 row["id"]
@@ -525,11 +560,12 @@ class SavedCoverageProjection:
                     continue
                 if id(item) in canonical_rows:
                     if isinstance(item.get("id"), str):
-                        used.add(item["id"])
+                        used.setdefault(item["id"], []).append(item)
                         if field == "surfaces":
                             remember_surface_id(item, item["id"])
                     continue
-                item.setdefault("id", _saved_coverage_id(item))
+                if "id" not in item:
+                    item["id"] = _saved_coverage_id(item)
                 if not isinstance(item["id"], str):
                     # Preserve malformed rows for per-record recovery, including frozen replay.
                     continue
@@ -545,47 +581,22 @@ class SavedCoverageProjection:
                 if isinstance(item.get("surfaceIds"), list):
                     links: list[Any] = []
                     for surface_id in item["surfaceIds"]:
-                        targets: list[str] = []
-                        declared = False
+                        targets = None
                         if field == "deferred" and isinstance(surface_id, str):
-                            for relative in coverage_sources.get(id(item), (item, []))[1]:
-                                source_key = (relative, surface_id)
-                                history_keys = [source_key]
-                                if source_key not in surface_ids_by_source:
-                                    # A deferred-only checkpoint can refer to an earlier
-                                    # observation from this logical worker, including retries.
-                                    # Reused IDs can denote several retained observations.
-                                    history_keys = [
-                                        (historical, surface_id)
-                                        for historical, _, owner in all_sources
-                                        if owner == source_owners[relative]
-                                        and source_order[historical] <= source_order[relative]
-                                    ]
-                                for key in history_keys:
-                                    declared |= key in surface_ids_by_source
-                                    for target in surface_ids_by_source.get(key, []):
-                                        if target not in targets:
-                                            targets.append(target)
-                        if targets:
-                            targets.sort(key=surface_positions.__getitem__)
+                            targets = surface_targets(item, surface_id)
+                        if targets is not None:
                             for target in targets:
                                 if target not in links:
                                     links.append(target)
-                        elif not declared:
+                        else:
                             links.append(
                                 f"{worker_id}/{surface_id}"
                                 if scoped and isinstance(surface_id, str)
                                 else surface_id
                             )
                     item["surfaceIds"] = links
-                if scoped:
-                    if preserve_canonical_parent and item in normalized_items[:-1]:
-                        # A previous finish may have published files before its DB commit.
-                        if field == "surfaces":
-                            remember_surface_id(item, local_id)
-                        normalized_items.pop()
-                        continue
-                if item["id"] in used:
+                # A previous finish may have published this scoped row before its DB commit.
+                if item["id"] in used and not (scoped and item in used[item["id"]]):
                     if self.project_worker_coverage:
                         base = item["id"]
                         suffix = 2
@@ -594,12 +605,12 @@ class SavedCoverageProjection:
                             suffix += 1
                     else:
                         item["id"] = f"{item['id']}-{digest(item)[:16]}"
-                if preserve_canonical_parent and item in normalized_items[:-1]:
+                if preserve_canonical_parent and item in used.get(item["id"], ()):
                     if field == "surfaces":
                         remember_surface_id(item, local_id)
                     normalized_items.pop()
                     continue
-                used.add(item["id"])
+                used.setdefault(item["id"], []).append(item)
                 if field == "surfaces":
                     item.setdefault("receiptRefs", [])
                     remember_surface_id(item, local_id)
@@ -610,8 +621,7 @@ class SavedCoverageProjection:
                 # tasks. Preserve their original links, even when the outcome changes ID
                 # or a distinct retained surface shares the old source-local ID.
                 for relative, draft, owner in all_sources:
-                    originals = draft["reviewState"].get("surfaces", [])
-                    for original in originals if isinstance(originals, list) else []:
+                    for original in _coverage_rows(draft["reviewState"], "surfaces"):
                         if (
                             not isinstance(original, dict)
                             or id(original) in retained_surface_rows
@@ -621,10 +631,10 @@ class SavedCoverageProjection:
                         ):
                             continue
                         targets = surface_ids_by_source.setdefault((relative, local_id), [])
-                        for target in resolved_surface_targets.get((owner, candidate_id), []):
+                        for target in resolved_surface_targets.get((owner, candidate_id), ()):
                             if target not in targets:
                                 targets.append(target)
-        for task, links in retained_legacy_surface_links.values():
+        for task, links in links_by_task.values():
             task["surfaceIds"] = [
                 links[identity]["id"]
                 if isinstance(identity, str) and identity in links
@@ -639,55 +649,39 @@ class SavedCoverageProjection:
         prospective_tasks,
         *,
         surface_is_retained,
-        ambiguous_surface_ids,
+        ambiguous_pending_surface,
     ):
-        fallback_surfaces = []
-        if self.legacy_surface_links and isinstance(coverage.get("surfaces"), list):
-            # Plan the surviving associations before historical receipts can claim
-            # a spelling needed by a surface that must be restored for its task.
-            prospective_tasks = [
-                (owner, _project_worker_coverage_row(row, owner, "deferred"))
-                for owner, row in prospective_tasks
-            ]
-            prospective_surfaces = {}
-            prospective_named = {}
-            for relative, draft, owner in all_sources:
-                rows = draft["reviewState"].get("surfaces", [])
-                for row in rows if isinstance(rows, list) else []:
-                    if owner is None or not isinstance(row, dict):
-                        continue
-                    emitted = surface_is_retained(relative, owner, row)
-                    ambiguous = (
-                        isinstance(row.get("id"), str)
-                        and (owner, row["id"]) in ambiguous_surface_ids
-                        and row.get("disposition") == "needs_follow_up"
-                        and not any(key in row for key in ("candidateId", "candidate", "finding"))
+        if not self.legacy_surface_links or not isinstance(coverage.get("surfaces"), list):
+            return []
+        # Plan the surviving associations before historical receipts can claim
+        # a spelling needed by a surface that must be restored for its task.
+        candidates = [
+            (owner, _project_worker_coverage_row(row, owner, "deferred"))
+            for owner, row in prospective_tasks
+        ]
+        prospective = SavedCoverageProjection(
+            True, self.legacy_surface_links, self.projection_origins
+        )
+        named = {}
+        for relative, draft, owner in all_sources:
+            if owner is None:
+                continue
+            for row in _coverage_rows(draft["reviewState"], "surfaces"):
+                if not isinstance(row, dict):
+                    continue
+                emitted = surface_is_retained(relative, owner, row)
+                if emitted or ambiguous_pending_surface(row, owner):
+                    # Coalesce equal observations within one worker's explicit ID.
+                    output = (
+                        named.setdefault((owner, row["id"]), [])
+                        if isinstance(row.get("id"), str)
+                        else []
                     )
-                    if not emitted and not ambiguous:
-                        continue
-                    projected = _project_worker_coverage_row(row, owner, "surfaces")
-                    if isinstance(row.get("id"), str):
-                        named = prospective_named.setdefault((owner, row["id"]), {})
-                        projected = next(
-                            (existing for existing in named.values() if existing == projected),
-                            projected,
-                        )
-                        named[id(projected)] = projected
-                    if emitted:
-                        prospective_surfaces[id(row)] = projected
-            bound = {
-                (id(retained), published_id)
-                for retained, published_id, surface, _ in self.task_surface_links(prospective_tasks)
-                if self.linked_surface(surface, prospective_surfaces, prospective_named) is not None
-            }
-            for retained, published_id, _, parent_surface in self.task_surface_links(
-                prospective_tasks
-            ):
-                key = (id(retained), published_id)
-                if key not in bound:
-                    fallback_surfaces.append(parent_surface)
-                    bound.add(key)
-        return fallback_surfaces
+                    prospective.retain_coverage_row(
+                        output, row, owner, "surfaces", row if emitted else None
+                    )
+        _, missing = prospective.bind_task_surface_links(candidates, require_id=False)
+        return [parent for _, parent in missing.values()]
 
 
 def _resolved_deferred_rows(draft: dict[str, Any], schema: dict[str, Any]) -> list[dict[str, Any]]:

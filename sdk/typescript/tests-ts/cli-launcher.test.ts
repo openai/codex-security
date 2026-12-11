@@ -1,4 +1,12 @@
-import { copyFile, mkdir, symlink, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import {
+  copyFile,
+  mkdir,
+  readFile,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { VERSION } from "../src/index.js";
@@ -15,24 +23,16 @@ describe("CLI launcher", () => {
     );
     const root = temp.path;
     const launcher = join(packageRoot, "src", "cli.ts");
-    const bins =
-      process.platform === "win32"
-        ? [launcher]
-        : ["codex-security", "cs"].map((name) => join(root, name));
-    for (const bin of bins) {
-      if (process.platform !== "win32") {
-        await symlink(launcher, bin);
-      }
-      const { status, stdout, stderr } = await runCommand(
-        process.execPath,
-        [bin, "--version"],
-        { timeout: 30_000 },
-      );
-
-      expect(status, stderr).toBe(0);
-      expect(stderr).toBe("");
-      expect(stdout).toBe(`${VERSION}\n`);
-    }
+    const bin = process.platform === "win32" ? launcher : join(root, "cs");
+    if (process.platform !== "win32") await symlink(launcher, bin);
+    const { status, stdout, stderr } = await runCommand(
+      process.execPath,
+      [bin, "--version"],
+      { timeout: 30000 },
+    );
+    expect(status, stderr).toBe(0);
+    expect(stdout).toBe(`${VERSION}\n`);
+    expect(stderr).toBe("");
   });
 
   test("maps unexpected source-entrypoint failures to exit 2", async () => {
@@ -40,10 +40,10 @@ describe("CLI launcher", () => {
       "codex-security-cli-failure-",
     );
     const root = temp.path;
-    const preload = join(root, "unavailable-cwd.mjs");
+    const preload = join(root, "unavailable-argv.mjs");
     await writeFile(
       preload,
-      'Object.defineProperty(process, "cwd", { value() { throw new Error(process.env.TEST_DIAGNOSTIC); } });\n',
+      'Object.defineProperty(process.argv, "slice", { value() { throw new Error(process.env.TEST_DIAGNOSTIC); } });\n',
     );
     const { status, stdout, stderr } = await runCommand(
       process.execPath,
@@ -51,7 +51,7 @@ describe("CLI launcher", () => {
       {
         env: {
           ...process.env,
-          TEST_DIAGNOSTIC: `working directory is unavailable: ${SYNTHETIC_CREDENTIALS}`,
+          TEST_DIAGNOSTIC: `command arguments are unavailable: ${SYNTHETIC_CREDENTIALS}`,
         },
         timeout: 30_000,
       },
@@ -60,11 +60,11 @@ describe("CLI launcher", () => {
     expect(status, stderr).toBe(2);
     expect(stdout).toBe("");
     expect(stderr).toBe(
-      `working directory is unavailable: ${SYNTHETIC_CREDENTIALS}\n`,
+      `codex-security: command arguments are unavailable: ${SYNTHETIC_CREDENTIALS}\n`,
     );
   });
 
-  test.each(["import", "main", "missing", "success"])(
+  test.each(["import", "runCli", "missing", "success"])(
     "preserves installed-launcher %s results",
     async (scenario) => {
       await using temp = await scopedTemporaryDirectory(
@@ -75,15 +75,15 @@ describe("CLI launcher", () => {
       await mkdir(join(root, "bin"), { recursive: true });
       await mkdir(join(root, "dist"), { recursive: true });
       await copyFile(join(packageRoot, "bin", "codex-security.mjs"), launcher);
-      const detail = `EACCES: failed ${SYNTHETIC_CREDENTIALS}\u001b[31m\rnext\nline café 🔒\u001b]52;c;U1lOVEhFVElD\u0007 C1 \u0080\u009b2J\u009bH\u009d52;c;U1lOVEhFVElD\u009c\u009f end`;
-      const display = `EACCES: failed ${SYNTHETIC_CREDENTIALS} [31m next\nline café 🔒 ]52;c;U1lOVEhFVElD  C1   2J H 52;c;U1lOVEhFVElD   end`;
+      const detail = `EACCES: failed ${SYNTHETIC_CREDENTIALS}\u001b[31m\rnext\nline café 🔒\u001b]52;c;U1lOVEhFVElD\u0007 C1 \u007f\u0080\u009b2J\u009bH\u009d52;c;U1lOVEhFVElD\u009c\u009f end`;
+      const display = `EACCES: failed ${SYNTHETIC_CREDENTIALS} [31m next\nline café 🔒 ]52;c;U1lOVEhFVElD  C1    2J H 52;c;U1lOVEhFVElD   end`;
       if (scenario !== "missing")
         await writeFile(
           join(root, "dist", "cli.js"),
           scenario === "success"
-            ? "export const main = () => 7;\n"
-            : scenario === "main"
-              ? "export const main = async () => { throw process.env.TEST_DIAGNOSTIC; };\n"
+            ? "export const runCli = () => 7;\n"
+            : scenario === "runCli"
+              ? "export const runCli = async () => { throw process.env.TEST_DIAGNOSTIC; };\n"
               : "throw new Error(process.env.TEST_DIAGNOSTIC);\n",
         );
       const child = await runCommand("node", [launcher], {
@@ -105,6 +105,70 @@ describe("CLI launcher", () => {
         expect(child.stderr).toBe(
           `codex-security: Failed to start Codex Security: ${display}\n`,
         );
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "exits after interrupting a native login with a full stderr pipe",
+    async () => {
+      await using temp = await scopedTemporaryDirectory("cli-login-signal-");
+      const root = temp.path;
+      const native = join(root, "native.cjs");
+      const pid = join(root, "native.pid");
+      await writeFile(
+        native,
+        `#!/usr/bin/env node
+        require("node:fs").writeFileSync(${JSON.stringify(pid)}, String(process.pid));
+        process.stderr.write("Open the sign-in URL.\\n");
+        setInterval(() => {}, 30000);`,
+        { mode: 0o700 },
+      );
+      const preload = join(root, "fill-stderr.mjs");
+      await writeFile(
+        preload,
+        `import { writeSync } from "node:fs";
+        const write = process.stderr.write.bind(process.stderr);
+        const padding = Buffer.alloc(4096);
+        try { while (true) writeSync(2, padding); }
+        catch (error) { if (error.code !== "EAGAIN") throw error; }
+        process.stderr.write = (...args) => {
+          const result = write(...args);
+          process.kill(process.pid, process.env.TEST_SIGNAL);
+          return result;
+        };`,
+      );
+
+      for (const [signal, status] of [
+        ["SIGINT", 130],
+        ["SIGTERM", 143],
+      ] as const) {
+        const child = spawn(
+          process.execPath,
+          ["--preload", preload, join(packageRoot, "src", "cli.ts"), "login"],
+          {
+            env: {
+              PATH: process.env["PATH"],
+              HOME: root,
+              CODEX_SECURITY_STATE_DIR: join(root, "state"),
+              CODEX_CLI_PATH: native,
+              NO_UPDATE_NOTIFIER: "1",
+              TEST_SIGNAL: signal,
+            },
+            stdio: ["ignore", "ignore", "pipe"],
+            timeout: 8000,
+            killSignal: "SIGKILL",
+          },
+        );
+        const [code, exitSignal] = await once(child, "exit");
+        child.stderr.destroy();
+        const nativePid = Number(await readFile(pid, "utf8"));
+        expect(nativePid).toBeGreaterThan(1);
+        // Clean up a leaked native child if the launcher failed to reap it.
+        expect(() => process.kill(nativePid, "SIGKILL")).toThrow(
+          expect.objectContaining({ code: "ESRCH" }),
+        );
+        expect([code, exitSignal]).toEqual([status, null]);
+      }
     },
   );
 });

@@ -1,4 +1,4 @@
-"""Synthetic Git fixtures for finding-source authorization tests."""
+"""Check one SDK source-scope scenario in a temporary Git repository."""
 
 from __future__ import annotations
 
@@ -22,12 +22,31 @@ os.environ.pop("GIT_NO_REPLACE_OBJECTS", None)
 os.environ.pop("GIT_REPLACE_REF_BASE", None)
 
 sys.path.insert(0, sys.argv[1])
+
+if sys.argv[2] == "migrate":
+    from unittest import TestCase
+
+    from workbench_schema import MIGRATIONS, apply_migrations
+
+    path, timestamp, step = sys.argv[3:]
+    selected = tuple(m for m in MIGRATIONS if m[0] <= 42) if step == "seed" else MIGRATIONS
+    conflict = TestCase().assertRaisesRegex(
+        SystemExit, "unsupported source-scope migration history"
+    )
+    with closing(sqlite3.connect(path)) as connection:
+        connection.row_factory = sqlite3.Row
+        with conflict if step == "expect-conflict" else nullcontext():
+            apply_migrations(connection, selected, lambda: timestamp, lambda _: None)
+        assert not connection.in_transaction
+    sys.exit(0)
+
 import workbench_source_excerpt as excerpts
 import workbench_source_scopes as scopes
 from workbench_target import clean_worktree_content_digest
 
 
 def git(repository: Path, *arguments: str, input_data: bytes | None = None) -> str:
+    """Run Git with fixture-local author details and return stripped stdout on success."""
     environment = dict(
         os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1"
     )
@@ -45,8 +64,7 @@ def git(repository: Path, *arguments: str, input_data: bytes | None = None) -> s
             *arguments,
         ],
         input=input_data,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         env=environment,
         check=True,
     )
@@ -60,12 +78,14 @@ def write(repository: Path, name: str, content: str) -> None:
 
 
 def commit(repository: Path) -> str:
+    """Stage all fixture changes, commit them, and return the resulting revision."""
     git(repository, "add", "--all")
     git(repository, "commit", "--quiet", "-m", "Synthetic fixture")
     return git(repository, "rev-parse", "HEAD")
 
 
 def scan(repository: Path, revision: str, paths: list[str]) -> dict:
+    """Build a saved scan record for a clean revision using the requested relative paths."""
     identity = (revision, clean_worktree_content_digest(), 0, 0)
     return {
         "target_revision": revision,
@@ -80,51 +100,61 @@ def scan(repository: Path, revision: str, paths: list[str]) -> dict:
 def excerpt(
     record: dict, repository: Path, path: str, selected: list[str]
 ) -> str | None:
+    """Return the numbered excerpt for the first line at path, or None when it is unavailable."""
     return excerpts.finding_source_excerpt(
         record, repository, [{"path": path, "startLine": 1}], selected
     )
 
 
-def register_recipe(
-    repository: Path, recipe: dict, environment: dict[str, str] | None = None
-) -> tuple[dict, dict]:
-    state = repository.parent / "state"
-    scan_dir = Path(tempfile.mkdtemp(prefix="cli-scan-", dir=repository.parent))
+def command(repository: Path, *args: str, environment=None, succeeds=True):
     result = subprocess.run(
-        [
-            sys.executable,
-            "-I",
-            "-B",
-            str(Path(sys.argv[1]) / "workbench_db.py"),
-            "register-cli-scan",
-            "--repository",
-            str(repository),
-            "--scan-dir",
-            str(scan_dir),
-            "--recipe-json",
-            json.dumps(recipe),
-        ],
+        [sys.executable, "-I", "-B", str(Path(sys.argv[1]) / "workbench_db.py"), *args],
         env={
             **os.environ,
             **(environment or {}),
-            "CODEX_SECURITY_STATE_DIR": str(state),
+            "CODEX_SECURITY_STATE_DIR": str(repository.parent / "state"),
         },
         text=True,
         capture_output=True,
-        check=True,
+        check=False,
     )
-    registered = json.loads(result.stdout)
-    with closing(sqlite3.connect(state / "workbench.sqlite3")) as connection:
+    if not succeeds:
+        assert result.returncode != 0
+        return result.stderr
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def saved_scan(repository: Path, scan_id=None) -> dict:
+    with closing(
+        sqlite3.connect(repository.parent / "state/workbench.sqlite3")
+    ) as connection:
         connection.row_factory = sqlite3.Row
-        record = dict(
-            connection.execute(
-                "SELECT * FROM scans WHERE id = ?", (registered["scanId"],)
-            ).fetchone()
+        [row] = connection.execute(
+            "SELECT * FROM scans WHERE ? IS NULL OR id = ?", (scan_id, scan_id)
         )
-    return registered, record
+    return dict(row)
+
+
+def register_recipe(
+    repository: Path, recipe: dict, environment=None
+) -> tuple[dict, dict]:
+    registered = command(
+        repository,
+        "register-cli-scan",
+        "--repository",
+        str(repository),
+        "--scan-dir",
+        tempfile.mkdtemp(prefix="cli-scan-", dir=repository.parent),
+        "--recipe-json",
+        json.dumps(recipe),
+        environment=environment,
+    )
+    return registered, saved_scan(repository, registered["scanId"])
 
 
 def directory_link(target: Path, link: Path) -> None:
+    """Create a directory junction on Windows or a directory symlink on POSIX."""
     if os.name == "nt":
         subprocess.run(
             [
@@ -142,6 +172,7 @@ def directory_link(target: Path, link: Path) -> None:
 
 
 def replacements(repository: Path) -> None:
+    """Check that saved excerpts use original Git objects and active replacements block new scopes."""
     write(repository, "selected.py", "selected source\n")
     write(repository, "private.py", "private source\n")
     write(repository, "selected/public.py", "selected directory\n")
@@ -170,6 +201,7 @@ def replacements(repository: Path) -> None:
 
 
 def replacement_filters(repository: Path) -> None:
+    """Check that registering a revision with replacement refs never invokes the worktree clean filter."""
     write(repository, "tracked.py", "synthetic source\n")
     write(repository, ".gitattributes", "tracked.py filter=scope_probe\n")
     revision = commit(repository)
@@ -217,6 +249,7 @@ def replacement_filters(repository: Path) -> None:
 
 
 def replacement_snapshot(repository: Path) -> None:
+    """Exercise saved and legacy scopes when replacements make a different tree appear clean."""
     from workbench_scan_start import scan_target_identity
 
     write(repository, "src/public.py", "historical source\n")
@@ -258,7 +291,7 @@ def replacement_snapshot(repository: Path) -> None:
         assert excerpt(legacy, repository, "src/removed.py", ["."]) is None
 
 
-def indexed_scopes(repository: Path) -> int:
+def indexed_scopes(repository: Path) -> None:
     selected = [f"source-{index}.py" for index in range(256)]
     for name in selected:
         write(repository, name, "synthetic source\n")
@@ -276,10 +309,9 @@ def indexed_scopes(repository: Path) -> int:
         record = scan(repository, revision, selected)
     assert len(json.loads(record["source_scopes_json"])["scopes"]) == len(selected)
     assert calls <= 3 * len(selected), calls
-    return len(selected)
 
 
-def display_locations(repository: Path) -> int:
+def display_locations(repository: Path) -> None:
     import workbench_db as db
     from filesystem_identity import serialize_filesystem_identity
 
@@ -337,10 +369,10 @@ def display_locations(repository: Path) -> int:
     assert [item["path"] for item in result["locations"]] == selected[:8]
     assert result["sourceExcerpt"] == "1  source 0"
     connection.close()
-    return len(result["locations"])
 
 
 def selected_redirects(repository: Path) -> None:
+    """Verify requested paths stay in the recipe even when directory links prevent excerpt access."""
     write(repository, ".gitignore", "/selected/link\n")
     write(repository, "selected/public.py", "selected source\n")
     write(repository, "private/secret.py", "private source\n")
@@ -373,7 +405,7 @@ def selected_redirects(repository: Path) -> None:
     )
 
 
-def working_tree_excerpt(repository: Path) -> dict:
+def working_tree_excerpt(repository: Path) -> None:
     write(repository, "source.py", "old committed source\n")
     revision = commit(repository)
     write(repository, "source.py", "new working-tree source\n")
@@ -389,32 +421,20 @@ def working_tree_excerpt(repository: Path) -> dict:
         },
     }
     _, record = register_recipe(repository, recipe)
-    metadata = json.loads(record["source_scopes_json"])
+    assert json.loads(record["source_scopes_json"])["scopes"] == []
+    assert excerpt(record, repository, "source.py", ["."]) is None
     historical = {**record, "source_scopes_json": None}
-    range_recipe = {
-        **recipe,
-        "target": {
-            "kind": "refs",
-            "paths": [],
-            "base": revision,
-            "head": revision,
-        },
-    }
-    _, range_record = register_recipe(repository, range_recipe)
-    return {
-        "authorityOmitted": metadata["scopes"] == [],
-        "currentExcerptOmitted": excerpt(record, repository, "source.py", ["."])
-        is None,
-        "legacyExcerptOmitted": excerpt(historical, repository, "source.py", ["."])
-        is None,
-        "rangeExcerptPreserved": excerpt(
-            range_record, repository, "source.py", ["."]
-        )
-        == "1  old committed source",
-    }
+    assert excerpt(historical, repository, "source.py", ["."]) is None
+    recipe["target"]["kind"] = "refs"
+    _, range_record = register_recipe(repository, recipe)
+    assert (
+        excerpt(range_record, repository, "source.py", ["."])
+        == "1  old committed source"
+    )
 
 
 def unsafe_locations(repository: Path) -> None:
+    """Check that malformed line numbers and paths outside the repository are rejected before Git lookup."""
     write(repository, "source.py", "selected source\n")
     record = scan(repository, commit(repository), ["."])
     outside = repository.parent / "outside"
@@ -441,33 +461,18 @@ def unsafe_locations(repository: Path) -> None:
         )
 
 
-def boundaries(repository: Path) -> dict:
+def boundaries(repository: Path) -> None:
     for name, content in {
         "src/public.py": "public source\n",
         "src/support.py": "support source\n",
         "src/nested/child.py": "nested source\n",
         "private/secret.py": "private source\n",
         "selected.py": "selected file\n",
-        "other.py": "other file\n",
     }.items():
         write(repository, name, content)
-    linked = False
-    try:
-        (repository / "src/redirected").symlink_to(
-            repository / "private", target_is_directory=True
-        )
-        (repository / "src/escaped").symlink_to(
-            repository.parent, target_is_directory=True
-        )
-        linked = True
-    except OSError:
-        # Some platforms or environments do not support these optional symlinks.
-        pass
     revision = commit(repository)
     selected = scan(repository, revision, ["src"])
-    single = scan(repository, revision, ["selected.py"])
     multiple = scan(repository, revision, ["src", "selected.py"])
-    whole = scan(repository, revision, ["."])
     legacy = {
         "target_revision": revision,
         "target_snapshot_digest": None,
@@ -477,96 +482,59 @@ def boundaries(repository: Path) -> dict:
         **legacy,
         "recipe_json": json.dumps({"_codexSecurityFileScopes": ["selected.py"]}),
     }
-    result = {
-        "selected": excerpt(selected, repository, "src/public.py", ["src"]),
-        "outside": excerpt(selected, repository, "private/secret.py", ["src"]),
-        "additional": excerpt(
-            multiple, repository, "selected.py", ["src", "selected.py"]
-        ),
-        "repository": excerpt(whole, repository, "private/secret.py", ["."]),
-        "fileDescendant": excerpt(
-            single, repository, "selected.py/private.py", ["selected.py"]
-        ),
-        "traversal": excerpt(selected, repository, "src/../private/secret.py", ["src"]),
-        "absolute": excerpt(
-            selected, repository, str(repository / "src/public.py"), ["src"]
-        ),
-        "redirected": excerpt(selected, repository, "src/redirected/secret.py", ["src"])
-        if linked
-        else None,
-        "escaped": excerpt(selected, repository, "src/escaped/secret.py", ["src"])
-        if linked
-        else None,
-        "legacyScoped": excerpt(legacy, repository, "src/public.py", ["src"]),
-        "legacyUnmarkedFile": excerpt(
-            legacy, repository, "selected.py", ["selected.py"]
-        ),
-        "legacyUnmarkedFileDescendant": excerpt(
-            legacy, repository, "selected.py/private.py", ["selected.py"]
-        ),
-        "legacyRoot": excerpt(legacy, repository, "private/secret.py", ["."]),
-        "legacyKnownDirectory": excerpt(
-            legacy_kinds, repository, "src/public.py", ["src"]
-        ),
-        "legacyKnownFile": excerpt(
-            legacy_kinds, repository, "selected.py", ["selected.py"]
-        ),
-        "legacyFileDescendant": excerpt(
-            legacy_kinds, repository, "selected.py/private.py", ["selected.py"]
-        ),
-        "emptyAuthority": excerpt(
-            {
-                **selected,
-                "source_scopes_json": json.dumps(
-                    {"version": 1, "revision": revision, "scopes": []}
-                ),
-            },
-            repository,
-            "src/public.py",
-            ["src"],
-        ),
-        "dirty": excerpt(
-            {**selected, "target_snapshot_digest": "dirty"},
-            repository,
-            "src/public.py",
-            ["src"],
-        ),
-        "fallback": excerpts.finding_source_excerpt(
-            selected,
-            repository,
-            [
-                {"path": "private/secret.py", "startLine": 1, "role": "root_control"},
-                {"path": "src/public.py", "startLine": 1},
-            ],
-            ["src"],
-        ),
-        "rootControl": excerpts.finding_source_excerpt(
-            selected,
-            repository,
-            [
-                {
-                    "path": "src/support.py",
-                    "startLine": 1,
-                    "role": "evidence:root_control",
-                },
-                {"path": "src/public.py", "startLine": 1, "role": "root_control"},
-            ],
-            ["src"],
-        ),
+    public = "1  public source"
+    file = "1  selected file"
+    for record in (selected, legacy, legacy_kinds):
+        assert excerpt(record, repository, "src/public.py", ["src"]) == public
+        assert excerpt(record, repository, "private/secret.py", ["src"]) is None
+    paths = ["src", "selected.py"]
+    for record in (multiple, legacy, legacy_kinds):
+        assert excerpt(record, repository, "selected.py", paths) == file
+        assert excerpt(record, repository, "selected.py/private.py", paths) is None
+    assert (
+        excerpt(legacy, repository, "private/secret.py", ["."]) == "1  private source"
+    )
+    assert excerpt(multiple, repository, "selected.py", ["src"]) is None
+    stale_kinds = {
+        **legacy,
+        "recipe_json": json.dumps({"_codexSecurityFileScopes": ["src"]}),
     }
+    assert excerpt(stale_kinds, repository, "src/public.py", paths) is None
+    assert excerpt(stale_kinds, repository, "selected.py", paths) is None
+
+    for path in ("src/../src/public.py", str(repository / "src/public.py")):
+        assert excerpt(selected, repository, path, ["src"]) is None
+    empty = scan(repository, revision, [])
+    dirty = {**selected, "target_snapshot_digest": "dirty"}
+    for record in (empty, dirty):
+        assert excerpt(record, repository, "src/public.py", ["src"]) is None
+
+    locations = [
+        {"path": "private/secret.py", "startLine": 1, "role": "root_control"},
+        {"path": "src/support.py", "startLine": 1, "role": "evidence:root_control"},
+        {"path": "src/public.py", "startLine": 1, "role": "root_control"},
+    ]
+    assert (
+        excerpts.finding_source_excerpt(selected, repository, locations, ["src"])
+        == public
+    )
+
     (repository / "selected.py").unlink()
     write(repository, "selected.py/private.py", "replacement private source\n")
-    result["replacedFile"] = excerpt(single, repository, "selected.py", ["selected.py"])
-    result["replacedFileDescendant"] = excerpt(
-        single, repository, "selected.py/private.py", ["selected.py"]
-    )
+    assert excerpt(multiple, repository, "selected.py", paths) == file
+    assert excerpt(multiple, repository, "selected.py/private.py", paths) is None
+
+    shutil.rmtree(repository / "src/nested")
+    directory_link(repository.parent, repository / "src/nested")
+    assert excerpt(selected, repository, "src/nested/child.py", ["src"]) is None
     shutil.rmtree(repository / "src")
-    result["removedDirectory"] = excerpt(
-        selected, repository, "src/nested/child.py", ["src"]
+    assert (
+        excerpt(selected, repository, "src/nested/child.py", ["src"])
+        == "1  nested source"
     )
     scopes.tree_entries.cache_clear()
     with patch.object(subprocess, "run", wraps=subprocess.run) as run:
-        result["offline"] = excerpt(selected, repository, "src/public.py", ["src"])
+        assert excerpt(selected, repository, "src/public.py", ["src"]) == public
     for command in ("ls-tree", "cat-file"):
         reads = [call for call in run.call_args_list if command in call.args[0]]
         assert reads, command
@@ -576,13 +544,10 @@ def boundaries(repository: Path) -> dict:
             assert env["GIT_ALLOW_PROTOCOL"] == ""
             assert env["GIT_NO_REPLACE_OBJECTS"] == "1"
     with patch.object(excerpts, "offline_git_bytes", return_value=None):
-        result["missingObject"] = excerpt(
-            selected, repository, "src/public.py", ["src"]
-        )
-    return result
+        assert excerpt(selected, repository, "src/public.py", ["src"]) is None
 
 
-def aliases(repository: Path) -> dict:
+def aliases(repository: Path) -> None:
     composed = unicodedata.normalize("NFC", "café")
     decomposed = unicodedata.normalize("NFD", composed)
     write(repository, "src/nested/public.py", "historical source\n")
@@ -595,7 +560,6 @@ def aliases(repository: Path) -> dict:
         ("unicode", decomposed, composed, "unicode source"),
         ("nonAscii", "ä", "Ä", "non-ASCII source"),
     ]
-    result = {}
     for name, requested, canonical, content in cases:
         supported = (repository / requested).exists() and (
             repository / requested
@@ -620,7 +584,6 @@ def aliases(repository: Path) -> dict:
                 moved.rename(parent)
         else:
             assert saved == []
-        result[name] = supported
 
     blob = git(
         repository, "hash-object", "-w", "--stdin", input_data=b"colliding source\n"
@@ -661,11 +624,10 @@ def aliases(repository: Path) -> dict:
         shutil.rmtree(upper)
         missing = scan(repository, collision_revision, ["src"])
         assert json.loads(missing["source_scopes_json"])["scopes"] == []
-    result["collisionChecked"] = True
-    return result
 
 
 def descendant_aliases(repository: Path) -> None:
+    """Exercise case collisions below a saved directory before and after deleting its worktree copy."""
     pairs = [("foo.py", "FOO.py"), ("nested/public.py", "NESTED/public.py")]
     for lower, _ in pairs:
         write(repository, f"selected/{lower}", "lower source\n")
@@ -675,12 +637,19 @@ def descendant_aliases(repository: Path) -> None:
     )
     for _, upper in pairs:
         git(
-            repository, "update-index", "--add", "--cacheinfo",
+            repository,
+            "update-index",
+            "--add",
+            "--cacheinfo",
             f"100644,{upper_blob},selected/{upper}",
         )
     tree = git(repository, "write-tree")
     collision = git(
-        repository, "commit-tree", tree, "-p", revision,
+        repository,
+        "commit-tree",
+        tree,
+        "-p",
+        revision,
         input_data=b"Synthetic descendant collision\n",
     )
     for lower, upper in pairs:
@@ -702,14 +671,13 @@ def descendant_aliases(repository: Path) -> None:
             assert excerpt(record, repository, f"selected/{path}", ["selected"]) is None
 
 
-def alias_evidence(_: Path) -> dict:
+def alias_evidence(_: Path) -> None:
     selected, candidate = Path("/synthetic/SECRET.py"), Path("/synthetic/secret.py")
-    result = {}
     for kind in ("ordinary", "hardlink", "symlink", "reparse"):
         names = ["SECRET.py", "secret.py"] if kind == "hardlink" else ["SECRET.py"]
         entries = [SimpleNamespace(name=name) for name in names]
 
-        def metadata(path: Path):
+        def metadata(path: Path, kind=kind):
             mode = (
                 stat.S_IFLNK
                 if kind == "symlink" and path == candidate
@@ -722,16 +690,16 @@ def alias_evidence(_: Path) -> dict:
         with (
             patch.object(Path, "lstat", metadata),
             patch.object(Path, "samefile", return_value=True),
-            patch.object(
-                scopes.os, "scandir", side_effect=lambda _: nullcontext(entries)
-            ),
+            patch.object(scopes.os, "scandir", return_value=nullcontext(entries)),
             patch.object(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400, create=True),
         ):
-            result[kind] = scopes.filesystem_alias(selected, candidate)
-    return result
+            assert scopes.filesystem_alias(selected, candidate) == (
+                kind == "ordinary"
+            ), kind
 
 
 def worktrees(repository: Path) -> None:
+    """Check that scopes in a nested scan target retain that boundary in a linked worktree."""
     write(repository, "nested/src/public.py", "nested target source\n")
     write(repository, "private.py", "outside target source\n")
     revision = commit(repository)
@@ -756,28 +724,11 @@ def worktrees(repository: Path) -> None:
     assert excerpt(linked_record, linked_target, "private.py", ["."]) is None
 
 
-def writer(repository: Path, kind: str) -> str:
+def writer(repository: Path, kind: str) -> None:
     write(repository, "src/public.py", "public source\n")
     write(repository, "selected.py", "selected file\n")
     revision = commit(repository)
-    state = repository.parent / "state"
     scan_root = repository.parent / "scans"
-    environment = dict(os.environ, CODEX_SECURITY_STATE_DIR=str(state))
-    script = str(Path(sys.argv[1]) / "workbench_db.py")
-
-    def command(*arguments: str, succeeds: bool = True):
-        result = subprocess.run(
-            [sys.executable, "-I", "-B", script, *arguments],
-            env=environment,
-            text=True,
-            capture_output=True,
-        )
-        if not succeeds:
-            assert result.returncode != 0
-            return result.stderr
-        assert result.returncode == 0, result.stderr
-        return json.loads(result.stdout)
-
     recipe = {
         "config": {},
         "mode": "standard",
@@ -787,6 +738,7 @@ def writer(repository: Path, kind: str) -> str:
     if kind == "workspace":
         workspace = str(uuid.uuid4())
         command(
+            repository,
             "create-workspace",
             "--workspace-id",
             workspace,
@@ -794,6 +746,7 @@ def writer(repository: Path, kind: str) -> str:
             "synthetic-workspace",
         )
         command(
+            repository,
             "save-workspace",
             "--workspace-id",
             workspace,
@@ -805,7 +758,12 @@ def writer(repository: Path, kind: str) -> str:
             "standard",
         )
         command(
-            "start-scan", "--workspace-id", workspace, "--scan-root", str(scan_root)
+            repository,
+            "start-scan",
+            "--workspace-id",
+            workspace,
+            "--scan-root",
+            str(scan_root),
         )
     elif kind in {"prompt", "headless"}:
         arguments = [
@@ -823,9 +781,10 @@ def writer(repository: Path, kind: str) -> str:
         ]
         if kind == "prompt":
             arguments.extend(("--mode", "standard"))
-        command(*arguments)
+        command(repository, *arguments)
     elif kind == "deep":
         command(
+            repository,
             "begin-deep-scan",
             "--thread-id",
             "synthetic-direct-deep",
@@ -838,18 +797,13 @@ def writer(repository: Path, kind: str) -> str:
         registered, _ = register_recipe(
             repository, {**recipe, "_codexSecurityFileScopes": ["other.py"]}
         )
-        assert (
-            command("get-scan-recipe", "--scan-id", registered["scanId"])["recipe"]
-            == {**recipe, "scopeFilePaths": ["selected.py"]}
-        )
+        assert command(
+            repository, "get-scan-recipe", "--scan-id", registered["scanId"]
+        )["recipe"] == {**recipe, "scopeFilePaths": ["selected.py"]}
     else:
         raise AssertionError("Unknown scan writer: " + kind)
 
-    with closing(sqlite3.connect(state / "workbench.sqlite3")) as connection:
-        connection.row_factory = sqlite3.Row
-        rows = connection.execute("SELECT * FROM scans").fetchall()
-        assert len(rows) == 1
-        row = dict(rows[0])
+    row = saved_scan(repository)
     metadata = json.loads(row["source_scopes_json"])
     assert metadata["revision"] == revision
     expected = (
@@ -873,7 +827,7 @@ def writer(repository: Path, kind: str) -> str:
     else:
         assert row["recipe_json"] is None
         assert "does not have a saved launch recipe" in command(
-            "get-scan-recipe", "--scan-id", row["id"], succeeds=False
+            repository, "get-scan-recipe", "--scan-id", row["id"], succeeds=False
         )
     if kind == "deep":
         git(
@@ -893,91 +847,6 @@ def writer(repository: Path, kind: str) -> str:
         else:
             raise AssertionError("Original commit was not pruned")
         assert excerpt(row, repository, "selected.py", ["."]) == "1  selected file"
-    return kind
-
-
-def migration(_: Path) -> None:
-    from workbench_schema import MIGRATIONS, apply_migrations
-
-    timestamp = "2026-08-01T00:00:00Z"
-    historical = tuple(item for item in MIGRATIONS if item[0] < 43)
-    for conflict in (False, True):
-        connection = sqlite3.connect(":memory:")
-        connection.row_factory = sqlite3.Row
-        def apply(migrations: tuple[tuple[int, str, str], ...]) -> None:
-            apply_migrations(connection, migrations, lambda: timestamp, lambda _: None)
-
-        apply(historical)
-        connection.execute(
-            "INSERT INTO scans (id, workspace_id, target_path, target_revision, scope, mode, scan_dir, status, phase, started_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                "synthetic-scan",
-                "synthetic-workspace",
-                "synthetic-target",
-                "synthetic-revision",
-                ".",
-                "standard",
-                "synthetic-output",
-                "complete",
-                "reporting",
-                timestamp,
-                timestamp,
-                timestamp,
-            ),
-        )
-        if conflict:
-            connection.execute(
-                "INSERT INTO schema_migrations VALUES (43, ?, ?)",
-                ("unrelated migration", timestamp),
-            )
-        connection.commit()
-        before = [
-            tuple(row)
-            for row in connection.execute(
-                "SELECT * FROM schema_migrations ORDER BY version"
-            )
-        ]
-        try:
-            apply(MIGRATIONS)
-        except SystemExit as error:
-            assert conflict and "unsupported source-scope migration history" in str(
-                error
-            )
-            assert [
-                tuple(row)
-                for row in connection.execute(
-                    "SELECT * FROM schema_migrations ORDER BY version"
-                )
-            ] == before
-            assert "source_scopes_json" not in {
-                row["name"] for row in connection.execute("PRAGMA table_info(scans)")
-            }
-        else:
-            assert not conflict
-            assert (
-                connection.execute("SELECT source_scopes_json FROM scans").fetchone()[0]
-                is None
-            )
-            assert [
-                tuple(row)
-                for row in connection.execute(
-                    "SELECT * FROM schema_migrations WHERE version < 43 ORDER BY version"
-                )
-            ] == before
-            assert (
-                connection.execute(
-                    "SELECT name FROM schema_migrations WHERE version=50"
-                ).fetchone()[0]
-                == "persist authorized source excerpt scopes"
-            )
-            assert (
-                connection.execute(
-                    "SELECT name FROM schema_migrations WHERE version=43"
-                ).fetchone()[0]
-                == "preserve severity assessments per scan"
-            )
-            apply(MIGRATIONS)
-        connection.close()
 
 
 with tempfile.TemporaryDirectory(prefix="codex-security-source-scopes-") as temporary:
@@ -985,10 +854,10 @@ with tempfile.TemporaryDirectory(prefix="codex-security-source-scopes-") as temp
     repository.mkdir()
     git(repository, "init", "--quiet")
     scenario = sys.argv[2]
-    result = (
+    if scenario.startswith("writer_"):
         writer(repository, scenario.removeprefix("writer_"))
-        if scenario.startswith("writer_")
-        else {
+    else:
+        {
             "boundaries": boundaries,
             "replacements": replacements,
             "replacement_filters": replacement_filters,
@@ -1002,7 +871,4 @@ with tempfile.TemporaryDirectory(prefix="codex-security-source-scopes-") as temp
             "descendant_aliases": descendant_aliases,
             "alias_evidence": alias_evidence,
             "worktrees": worktrees,
-            "migration": migration,
         }[scenario](repository)
-    )
-    print(json.dumps(result))

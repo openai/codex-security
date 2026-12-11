@@ -30,10 +30,13 @@ function reviewer() {
 }
 
 test.each(["\n", "\r\n"])(
-  "CLI streams native CEF across partial UTF-8 chunks with %j framing",
+  "CLI handles split UTF-8 and strips only the initial BOM with %j framing",
   async (separator) => {
     const inputRecords = records.map((r) => r.replace("Example", "Exämple"));
-    const bytes = Buffer.from(inputRecords.join(separator) + separator);
+    inputRecords[1] = "\uFEFF" + inputRecords[1];
+    const bytes = Buffer.from(
+      "\uFEFF" + inputRecords.join(separator) + separator,
+    );
     const chunks = Array.from(bytes, (byte) => Buffer.from([byte]));
     const deps = dependencies();
     deps.recordsInput = Readable.from(chunks);
@@ -59,6 +62,31 @@ test.each(["\n", "\r\n"])(
       inputRecords.slice(0, 2),
       inputRecords.slice(2),
     ]);
+  },
+);
+
+test.each([Buffer.from([0xff, 0x0a]), Buffer.from([0xe2, 0x82])])(
+  "invalid UTF-8 on line 2 preserves the earlier window in the same chunk (%j)",
+  async (tail) => {
+    const deps = dependencies();
+    deps.recordsInput = Readable.from([
+      Buffer.concat([
+        Buffer.from(records[0] + "\n" + records[1] + " msg="),
+        tail,
+      ]),
+    ]);
+    const { evidence, review } = reviewer();
+    deps.reviewSecurityEvents = review;
+    const cli = createCliTest(main);
+    expect(
+      await cli.runCli(["review-events", "--live", "--batch-size", "1"], deps),
+    ).toBe(2);
+    expect(cli.stderr.text()).toContain("Invalid UTF-8 on event input line 2");
+    expect(evidence.map((b) => b.groups[0]!.events)).toEqual([[records[0]!]]);
+    expect(JSON.parse(cli.stdout.text())).toMatchObject({
+      firstLine: 1,
+      lastLine: 1,
+    });
   },
 );
 

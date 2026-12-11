@@ -88,7 +88,10 @@ export type {
   ClassifyScanSeverityOptions,
   ScanSeverityClassification,
 } from "./classify-scan-severity.js";
-export { runComponentScans } from "./component-scan.js";
+export {
+  resumeComponentMatching,
+  runComponentScans,
+} from "./component-scan.js";
 export type {
   ComponentDeduplicationSummary,
   ComponentReceipt,
@@ -107,12 +110,26 @@ export type {
   ScanAccountRateLimitWindow,
   ScanCost,
   ScanSessionEvent,
+  ScanUsageMeasurement,
   ScanUsageObservation,
   ScanWorkerEvent,
 } from "./cost.js";
-export type { ScanTokenUsage } from "./cost-model.js";
+export type { ScanPricingContext, ScanTokenUsage } from "./cost-model.js";
 export type { DeepScanProgress } from "./scan-progress.js";
 export type { CustomValidationResult } from "./custom-validation.js";
+export type {
+  ValidationProvider,
+  ValidationProviderAssessment,
+  ValidationProviderContext,
+  ValidationProvenance,
+  ValidationItemRecord,
+  ValidationResultScope,
+  ValidationBasis,
+  ValidationClaimMatch,
+} from "./validation-provider.js";
+export { ContinuumValidationProvider } from "./continuum-validation-provider.js";
+export type { ContinuumValidationOptions } from "./continuum-validation-provider.js";
+export type { ValidationProviderSettings } from "./scan-settings.js";
 export type { ScanActivity, ScanActivityStatus } from "./scan-activity.js";
 export { matchScanFindings } from "./scan-comparison.js";
 export type {
@@ -191,6 +208,15 @@ export type {
   SecurityPolicyStage,
   SecurityPolicyTarget,
 } from "./security-policy.js";
+
+import * as github from "@octokit/core";
+import * as linear from "@linear/sdk";
+import { loadGitHubSdk, loadLinearSdk } from "./integration-clients.js";
+
+// A host can delegate workspace writes to another process before it publishes.
+loadGitHubSdk(github);
+loadLinearSdk(linear);
+
 export { checkScanPublication, publishScan } from "./publish.js";
 export { publishScanToCustom } from "./custom-publish.js";
 export type {
@@ -220,10 +246,18 @@ export type {
 export type { DeduplicationRefusal } from "./deduplication/deduplication.js";
 export type { FindingEmbeddingBinding } from "./deduplication/local.js";
 export type {
+  PublicationTelemetry,
+  PublicationTelemetryObserver,
+} from "./publication-telemetry.js";
+export type {
   DeduplicationDiagnostic,
   DeduplicationDiagnosticObserver,
 } from "./deduplication/diagnostics.js";
-export type { FindingEmbedder } from "./server/embeddings.js";
+export type {
+  FindingEmbedder,
+  EmbeddingUsageObservation,
+  EmbeddingUsageObserver,
+} from "./server/embeddings.js";
 export {
   ExternalPublicationError,
   prepareExternalPublication,
@@ -240,9 +274,17 @@ export type {
 } from "./external-findings-publish.js";
 export {
   prepareNormalizedLocalImport,
+  listLocalExternalImports,
   listLocalExternalFindings,
+  listLocalFindingPublications,
+  selectLocalExternalFindings,
 } from "./external-findings-local.js";
 export type {
+  ExternalFindingProvenance,
+  LocalExternalFindingSelection,
+  SelectedLocalExternalFindings,
+  StoredExternalImport,
+  StoredFindingPublication,
   StoredExternalFinding,
   NormalizedLocalImportOptions,
   LocalExternalImportDependencies,
@@ -250,10 +292,11 @@ export type {
   LocalExternalImportResult,
   PreparedLocalExternalImport,
 } from "./external-findings-local.js";
-export type {
-  ExternalFinding,
-  ExternalFindings,
-  ExternalSourceRepository,
+export {
+  NoPublishableFindingsError,
+  type ExternalFinding,
+  type ExternalFindings,
+  type ExternalSourceRepository,
 } from "./external-findings.js";
 export type {
   ExternalFindingEvidence,
@@ -336,6 +379,8 @@ export type {
   ClassifySeverityRecordsResult,
   CanonicalSeverityAssessment,
   SeverityClassificationReviewRequest,
+  SeverityDiagnosticCode,
+  SeverityRecordDiagnosticCode,
 } from "./classify-severity-records.js";
 export { validateRecords } from "./validation-records.js";
 export type {
@@ -344,7 +389,28 @@ export type {
   ValidationReviewRequest,
 } from "./validation-records.js";
 
-export { prepareLocalExternalImport } from "./external-findings-import.js";
+export {
+  readOperationTelemetry,
+  summarizeOperationTelemetry,
+} from "./operation-telemetry.js";
+export type {
+  OperationTelemetryEvent,
+  OperationOutcome,
+  OperationFailureCategory,
+} from "./operation-telemetry.js";
+
+export {
+  prepareLocalExternalImport,
+  type LocalExternalImportOptions,
+} from "./external-findings-import.js";
+export {
+  prepareStoredFindingsPublication,
+  type StoredFindingsPublication,
+  type StoredFindingsPublicationGroup,
+} from "./stored-findings-publication.js";
+export { readTenableFindings } from "./tenable-findings.js";
+export { readCrowdStrikeFindings } from "./crowdstrike-findings.js";
+export { readTenzaiFindings } from "./tenzai-findings.js";
 export {
   normalizeOpenGrepFindings,
   readOpenGrepFindings,
@@ -359,6 +425,7 @@ export {
   normalizeVeracodeFindings,
   readVeracodeFindings,
 } from "./veracode-findings.js";
+export { normalizeTrivyFindings, readTrivyFindings } from "./trivy-findings.js";
 export {
   normalizeBlackDuckFindings,
   readBlackDuckFindings,
@@ -367,6 +434,7 @@ export {
   normalizeContinuumFindings,
   readContinuumFindings,
 } from "./continuum-findings.js";
+export { readCheckmarxFindings } from "./checkmarx-findings.js";
 export {
   normalizeInspectorFindings,
   readInspectorFindings,

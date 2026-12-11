@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, readFile, rm } from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Codex, CodexOptions } from "@openai/codex-sdk";
 import { parse } from "smol-toml";
-import { configuredCodexHome } from "./auth.js";
+import { configuredCodexHome, environmentEntry } from "./auth.js";
+import { startXaiAdapter } from "./responses-compat-proxy.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   resolveCodexProfile,
@@ -16,13 +17,12 @@ import {
   type JsonObject,
 } from "./config.js";
 import { isRecord } from "./record.js";
-import { bundledCodexSdkEnvironment } from "./codex-sdk-environment.js";
+import { nativeCodexLaunch } from "./codex-sdk-environment.js";
 import {
   bundledPluginRoot,
   acquireCodexSecurityCredentialHomeLock,
   codexSecurityCredentialHome,
   executablePathForSpawn,
-  requirePrivateCredentialHome,
   requireSecureCredentialHome,
   resolveCodexCommand,
   type CodexCommand,
@@ -32,10 +32,50 @@ import {
 export interface ProviderProfile {
   name: string;
   path: string;
+  environment?: Record<string, string>;
+  configOverrides?: string[];
   cleanup(): Promise<void>;
 }
 
-/** Native no-turn commands need provider metadata when managed policy selects it. */
+/** Keep the saved workspace login on its own route when inference uses separate credentials. */
+export function workspacePolicyConfig<T extends Record<string, unknown>>(
+  config: T,
+  projectKey: string | null | undefined,
+  operation: "preflight" | "inference",
+  providerManaged = false,
+) {
+  if (
+    !providerManaged &&
+    (!projectKey || (config["model_provider"] ?? "openai") !== "openai")
+  )
+    return config;
+  const workspace = { ...config };
+  delete workspace["chatgpt_base_url"];
+  if (operation === "preflight") delete workspace["openai_base_url"];
+  return workspace;
+}
+
+/** Match the flags the selected launcher will pass to Codex. */
+export async function preflightConfigOverrides(
+  config: JsonObject,
+  nativeProfile = false,
+): Promise<string[]> {
+  if (nativeProfile)
+    return (await nativeProfileClient()).profileConfigOverrides(config);
+  return sdkConfigFlags(config);
+}
+
+// The stock SDK emits one flag per leaf, including literal dotted keys in order.
+function sdkConfigFlags(config: JsonObject, prefix = ""): string[] {
+  return Object.entries(config).flatMap(([key, value]) => {
+    const path = prefix ? `${prefix}.${key}` : key;
+    return isRecord(value) && Object.keys(value).length
+      ? sdkConfigFlags(value, path)
+      : [`${path}=${inlineToml(value)}`];
+  });
+}
+
+/** Keep provider metadata, analytics consent, and attribution on no-turn commands. */
 export async function providerPreflightCommand(
   command: CodexCommand,
   config: JsonObject,
@@ -54,6 +94,12 @@ export async function providerPreflightCommand(
   }
   if (resolved["model_provider"] !== undefined)
     overrides.push(`model_provider=${inlineToml(resolved["model_provider"])}`);
+  // These commands cannot load a private profile while preserving their auth
+  // home. Exporter headers stay in native configuration, never copied into argv.
+  for (const key of ["analytics", "responses_api_metadata"]) {
+    const value = resolved[key];
+    if (value !== undefined) overrides.push(`${key}=${inlineToml(value)}`);
+  }
   if (overrides.length === 0) return command;
   return {
     ...command,
@@ -89,32 +135,69 @@ export function privateReplayOverrides(
 export async function createProviderProfile(
   codexHome: string,
   config: JsonObject,
-  options: Parameters<typeof requirePrivateCredentialHome>[2] & {
+  options: {
     replay?: boolean;
+    environment?: ProcessEnvironment;
+    headerEnvironment?: ProcessEnvironment;
   } = {},
 ): Promise<ProviderProfile> {
   const name = `codex_security_${randomUUID()}`;
-  const path = join(
-    codexHome,
-    `${name}.config.${options.replay ? "json" : "toml"}`,
-  );
-  if ((options.platform ?? process.platform) === "win32") {
+  let home = codexHome;
+  if (process.platform === "win32") {
     await mkdir(codexHome, { recursive: true, mode: 0o700 });
-    await requirePrivateCredentialHome(
-      await lstat(codexHome),
-      codexHome,
-      options,
-    );
+    const metadata = await lstat(codexHome, { bigint: true });
+    home = await realpath(codexHome);
+    await requireSecureCredentialHome(home, { metadata });
   }
+  const path = join(home, `${name}.config.${options.replay ? "json" : "toml"}`);
+  const cleanup = () => rm(path, { force: true });
   if (options.replay) {
     await writePrivateConfig(path, JSON.stringify(config));
-  } else {
-    const providers = resolveCodexProfile(config)["model_providers"];
-    await writeCodexConfig(path, {
-      model_providers: isRecord(providers) ? providers : {},
-    });
+    return { name, path, cleanup };
   }
-  return { name, path, cleanup: () => rm(path, { force: true }) };
+
+  const settings = resolveCodexProfile(config);
+  const definitions = settings["model_providers"];
+  const selected = settings["model_provider"];
+  const provider =
+    isRecord(definitions) && typeof selected === "string"
+      ? definitions[selected]
+      : undefined;
+  const headers = isRecord(provider) ? provider["env_http_headers"] : undefined;
+  const headerEnvironment: Record<string, string> = {};
+  // Passing the original key name also selects API-key auth for workspace policy.
+  if (options.headerEnvironment && isRecord(headers)) {
+    for (const [header, key] of Object.entries(headers)) {
+      if (
+        typeof key !== "string" ||
+        !["OPENAI_API_KEY", "CODEX_API_KEY"].includes(key.toUpperCase())
+      )
+        continue;
+      const value = environmentEntry(options.headerEnvironment, key);
+      if (value === undefined) continue;
+      const alias = `${name}_${key}`;
+      headers[header] = alias;
+      headerEnvironment[alias] = value;
+    }
+  }
+  const adapter = await startXaiAdapter(settings, options.environment);
+  try {
+    const config = {
+      model_providers: isRecord(definitions) ? definitions : {},
+    };
+    await writeCodexConfig(path, deepMerge(config, adapter?.config ?? {}));
+  } catch (error) {
+    await adapter?.close();
+    throw error;
+  }
+  return {
+    name,
+    path,
+    environment: { ...adapter?.environment, ...headerEnvironment },
+    configOverrides:
+      adapter && sdkConfigFlags({ features: adapter.config.features }),
+    cleanup: adapter ? () => adapter.close().finally(cleanup) : cleanup,
+  };
 }
 
 /** Restore private replay settings from the credential home, never scan artifacts. */
@@ -136,12 +219,15 @@ export async function restoreProviderProfile(
       "The saved scan contains an invalid provider profile.",
     );
   }
-  const codexHome =
+  let codexHome =
     profile["home"] === "ambient"
       ? configuredCodexHome(environment)
       : codexSecurityCredentialHome(environment);
-  if (profile["home"] === "managed")
-    await requireSecureCredentialHome(codexHome);
+  if (profile["home"] === "managed") {
+    const metadata = await lstat(codexHome, { bigint: true });
+    codexHome = await realpath(codexHome);
+    await requireSecureCredentialHome(codexHome, { metadata });
+  }
   let saved: unknown;
   try {
     saved = JSON.parse(
@@ -179,17 +265,17 @@ export async function createProfileCodex(
   profileName: string,
   requestedPermissionProfile?: string,
 ): Promise<Codex> {
-  const command =
-    options.codexPathOverride ?? resolveCodexCommand(options.env).command;
+  const { command, environment } = await nativeCodexLaunch(
+    options.codexPathOverride ?? resolveCodexCommand(options.env).command,
+    options.env,
+  );
   const client = await nativeProfileClient();
   return client.createCodexProfileClient({
     ...options,
     codexPathOverride: executablePathForSpawn(command),
     profileName,
     requestedPermissionProfile,
-    ...(options.env === undefined
-      ? {}
-      : { env: bundledCodexSdkEnvironment(command, options.env) }),
+    env: environment,
   }) as Codex;
 }
 
@@ -209,23 +295,24 @@ export async function preflightReadOnlyProfileCodex(
     `default_permissions=${JSON.stringify(permissionProfileId)}`,
     `permissions.${permissionProfileId}=${inlineToml(expectedProfile)}`,
   ];
-  const command =
-    options.codexPathOverride ?? resolveCodexCommand(options.env).command;
+  const { command, environment: env } = await nativeCodexLaunch(
+    options.codexPathOverride ?? resolveCodexCommand(options.env).command,
+    options.env,
+  );
   const client = await nativeProfileClient();
   const providers = resolveCodexProfile(providerConfig)["model_providers"];
   const definitions = isRecord(providers)
     ? (client.preflightProviderDefinitions(providers) as JsonObject)
     : {};
-  const env =
-    options.env === undefined
-      ? undefined
-      : bundledCodexSdkEnvironment(command, options.env);
   await withCodexPreflightLock(env, signal, async () => {
     await preflight.preflightDeepScanWorkerPermissionProfile({
       codexPath: executablePathForSpawn(command),
       cwd,
       configOverrides: [
-        ...client.profileConfigOverrides(options.config ?? {}),
+        // The metadata table below replaces any literal provider overrides.
+        ...client
+          .profileConfigOverrides(options.config ?? {})
+          .filter((flag: string) => !flag.startsWith("model_providers.")),
         ...configOverrides,
       ],
       providerConfigOverrides: modelProviderConfigOverride({

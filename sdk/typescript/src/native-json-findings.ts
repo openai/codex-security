@@ -1,8 +1,9 @@
+import { posix } from "node:path";
 import {
   type ExternalImportTarget,
-  validateExternalEvidence,
+  validateExternalEvidenceFields,
+  validateExternalEvidenceJson,
 } from "./external-import-contract.js";
-import type { ExternalFindingEvidence } from "./external-import-models.js";
 import { isRecord } from "./record.js";
 import {
   record,
@@ -59,10 +60,23 @@ export function position(value: unknown, label: string): number {
   return value;
 }
 
+// Validate both POSIX filenames and Windows separators before a reader emits a path.
+export function nativeResultPath(
+  raw: string,
+  relative = relativePath(raw),
+): string | null {
+  if (relative === null) return null;
+  const path = posix.normalize(raw);
+  return relativePath(posix.normalize(path.replaceAll("\\", "/")))
+    ? path
+    : null;
+}
+
 /** Parse the native code-result fields shared by Semgrep and OpenGrep. */
 export function parseNativeJsonResult(
   value: unknown,
   origin: "Semgrep" | "OpenGrep",
+  projectPath: (raw: string) => string | null,
 ) {
   const result = record(value, `${origin} result`);
   const extra = record(result["extra"], `${origin} extra`);
@@ -100,7 +114,7 @@ export function parseNativeJsonResult(
     metadata,
     rule,
     rawPath,
-    path: relativePath(rawPath),
+    path: projectPath(rawPath),
     line,
     column,
     endLine,
@@ -114,15 +128,14 @@ export function projectNativeJsonResult(
     origin: string;
     repositoryUrl: string;
     severity: (value: unknown) => string;
-    reportContext: Record<string, unknown>;
+    sourceData: (result: Record<string, unknown>) => Record<string, unknown>;
     target: ExternalImportTarget;
-    scanErrorCount?: number;
-    observations?: Record<string, unknown>[];
+    additionalCloudBytes?: number;
   },
-): ExternalFindingEvidence {
+) {
   const { result, extra, metadata, rule, path, line, endLine } = parsed;
   const lines = extra["lines"];
-  return validateExternalEvidence(
+  const evidence = validateExternalEvidenceFields(
     {
       title: rule,
       description: messageText(extra["message"], options.origin),
@@ -148,16 +161,14 @@ export function projectNativeJsonResult(
               : "open"
             : null,
       },
-      source_data: structuredClone({
-        report: options.reportContext,
-        ...(options.scanErrorCount === undefined
-          ? {}
-          : { scan_error_count: options.scanErrorCount }),
-        ...(options.observations
-          ? { results: options.observations }
-          : { result }),
-      }),
+      source_data: options.sourceData(result),
     },
     options.target,
   );
+  const bytes = validateExternalEvidenceJson(
+    evidence,
+    options.target,
+    options.additionalCloudBytes,
+  );
+  return { evidence, bytes };
 }

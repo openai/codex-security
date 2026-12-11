@@ -4,6 +4,10 @@ import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
 import stripAnsi from "strip-ansi";
 import stringWidth from "string-width";
+import {
+  TerminalErrorListener,
+  type TerminalStream,
+} from "./terminal-stream.js";
 import { fitCell, fitLine, graphemes } from "./terminal-columns.js";
 import { isRecord } from "./record.js";
 import type { ScanAuthMode, ScanBudget } from "./api.js";
@@ -17,6 +21,7 @@ import {
   formatUsd,
   type ScanCost,
   type ScanSessionEvent,
+  type ScanUsageMeasurement,
   type ScanUsageObservation,
 } from "./cost.js";
 import {
@@ -25,8 +30,15 @@ import {
   formatScanCosts,
   formatScanCostTokens,
   formatTokenUsage,
+  type ScanPricingContext,
   type ScanTokenUsage,
 } from "./cost-model.js";
+import {
+  formatComponentFailures,
+  formatComponentSummary,
+  formatDeepScanReviews,
+  formatItemCount,
+} from "./scan-progress.js";
 import type { ScanActivity } from "./scan-activity.js";
 import {
   ACCOUNT_LIMITS_UNAVAILABLE,
@@ -38,6 +50,7 @@ import {
 import type { ScanMode } from "./targets.js";
 import {
   scanPhaseLabel,
+  formatScanProgressCount,
   scanProgressCount,
   type ScanProgress,
 } from "./worker-progress.js";
@@ -58,11 +71,8 @@ const COMPONENT_STATUS = {
   failed: "Failed",
 } as const;
 
-interface DashboardStream {
+interface DashboardStream extends TerminalStream {
   readonly writableNeedDrain?: boolean;
-  write(chunk: string, callback?: (error?: Error | null) => void): unknown;
-  on?(event: "error", listener: (error: Error) => void): unknown;
-  off?(event: "error", listener: (error: Error) => void): unknown;
   readonly columns?: number;
   readonly rows?: number;
 }
@@ -90,7 +100,9 @@ interface ScanDashboardOptions {
   componentName?: string;
   mode?: ScanMode;
   model?: ScanModelConfiguration;
+  pricingContext?: ScanPricingContext;
   maxCostUsd?: number;
+  maxTotalCostUsd?: number;
   showCost?: boolean;
   clock: DashboardClock;
   color?: boolean;
@@ -144,6 +156,10 @@ const LINE_STYLES: Record<DashboardActivityLine["kind"] | "title", string> = {
   warning: "33",
 };
 
+function beforeDeduplication(count = 0) {
+  return `${formatItemCount(count, "finding")} before deduplication`;
+}
+
 export class ScanDashboard {
   readonly #stream: DashboardStream;
   readonly #options: ScanDashboardOptions;
@@ -152,7 +168,7 @@ export class ScanDashboard {
   #components: ComponentView[] = [];
   #selectedComponent = 0;
   #showComponent = false;
-  #componentResult: ComponentScanResult | null = null;
+  #componentSummary: string | null = null;
   readonly #activities: TimedScanActivity[] = [];
   readonly #activityCache = new WeakMap<
     TimedScanActivity,
@@ -168,9 +184,11 @@ export class ScanDashboard {
   } | null = null;
   #stage = "Preparing scan";
   #files: ScanProgress | null = null;
+  #componentReviews: string | null = null;
   #publicationProgress: { completed: number; total: number } | null = null;
   #cost: Readonly<ScanCost> | null = null;
   #tokens: string | null = null;
+  #usageCoverage: ScanUsageMeasurement["coverage"] | null = null;
   #usageFreshness: string | null = null;
   #accountLimits: string | null = null;
   #chatGptAuth = false;
@@ -187,33 +205,31 @@ export class ScanDashboard {
   #source: "all" | "main" | number = "all";
   #inputWasRaw = false;
   #noteCount = 0;
-  #observingStreamErrors = false;
-  readonly #onStreamError = (): void => {};
+  readonly #terminalErrors: TerminalErrorListener;
   #keyInput: PassThrough | null = null;
-  #ss3Parameters = false;
   #inputKeys: {
     keys: string[];
     continued: boolean;
-    replay: boolean | string;
+    replay: string;
     text: string;
   } | null = null;
   readonly #onInput = (chunk: string | Uint8Array): void => {
     const batch = {
       keys: [] as string[],
       continued: false,
-      replay: false as boolean | string,
+      replay: "",
       text: "",
     };
     let current = chunk;
     do {
-      batch.replay = false;
+      batch.replay = "";
       this.#inputKeys = batch;
       try {
         this.#keyInput?.write(current);
       } finally {
         this.#inputKeys = null;
       }
-      if (typeof batch.replay === "string") current = batch.replay;
+      current = batch.replay;
     } while (batch.replay);
     this.#handleKeys(batch.keys);
   };
@@ -233,7 +249,7 @@ export class ScanDashboard {
     this.#keyInput = input;
     if (input === null) return;
     let pending = 0;
-    this.#ss3Parameters = false;
+    let ss3Parameters = false;
     input.setEncoding("utf8");
     input.on("data", (text: string) => {
       if (this.#inputKeys !== null) {
@@ -250,9 +266,9 @@ export class ScanDashboard {
         key: { sequence: string; meta?: boolean; code?: string },
       ) => {
         pending -= key.sequence.length;
-        if (this.#ss3Parameters) {
+        if (ss3Parameters) {
           if (/^[ -?]+$/u.test(key.sequence)) return;
-          this.#ss3Parameters = false;
+          ss3Parameters = false;
           if (/^[@-~]$/u.test(key.sequence)) return;
         }
         const escapes =
@@ -260,13 +276,11 @@ export class ScanDashboard {
             ? undefined
             : key.sequence.match(/^\u001B+(?=\u001B)/u)?.[0];
         // Readline ends modified SS3 keys at the parameter separator.
-        const modifiedSs3 =
+        ss3Parameters =
           key.code !== undefined &&
           /^\u001BO[0-?]+$/u.test(key.sequence.slice(escapes?.length ?? 0));
-        if (modifiedSs3) this.#ss3Parameters = true;
-        const keys = modifiedSs3
-          ? [...(escapes ?? ""), key.sequence.slice(escapes?.length ?? 0)]
-          : key.code !== undefined && key.sequence.endsWith("\u001B")
+        const keys =
+          key.code !== undefined && key.sequence.endsWith("\u001B")
             ? ["\u001B"]
             : (key.meta && key.code === undefined) ||
                 key.sequence.includes("\u0003")
@@ -275,10 +289,10 @@ export class ScanDashboard {
                 ? [...escapes, key.sequence.slice(escapes.length)]
                 : [key.sequence];
         const batch = this.#inputKeys;
-        const continued = batch?.continued === true;
-        if (batch !== null) batch.continued = false;
-        if (batch === null) this.#handleKeys(keys);
-        else if (
+        if (batch === null) return this.#handleKeys(keys);
+        const continued = batch.continued;
+        batch.continued = false;
+        if (
           this.#budget !== null &&
           batch.keys.length === 0 &&
           keys.length > 1 &&
@@ -394,6 +408,7 @@ export class ScanDashboard {
 
   public constructor(stream: DashboardStream, options: ScanDashboardOptions) {
     this.#stream = stream;
+    this.#terminalErrors = new TerminalErrorListener(stream);
     this.#options = options;
     this.#startedAt = options.clock.now();
   }
@@ -406,10 +421,7 @@ export class ScanDashboard {
     }
     this.#timer = this.#options.clock.setInterval(() => this.#refresh(), 1_000);
     try {
-      if (!this.#observingStreamErrors && this.#stream.on !== undefined) {
-        this.#stream.on("error", this.#onStreamError);
-        this.#observingStreamErrors = true;
-      }
+      this.#terminalErrors.start();
       this.#stream.write(`${ENTER_ALTERNATE_SCREEN}${HIDE_CURSOR}`);
       if (input?.isTTY === true) {
         this.#setKeyInput(new PassThrough());
@@ -451,21 +463,7 @@ export class ScanDashboard {
         `${input?.isTTY === true ? DISABLE_ALTERNATE_SCROLL : ""}${SHOW_CURSOR}${EXIT_ALTERNATE_SCREEN}`,
       );
     } finally {
-      if (this.#observingStreamErrors) {
-        try {
-          this.#stream.write("", () => {
-            queueMicrotask(() => {
-              if (this.#timer === null && this.#observingStreamErrors) {
-                this.#stream.off?.("error", this.#onStreamError);
-                this.#observingStreamErrors = false;
-              }
-            });
-          });
-        } catch {
-          this.#stream.off?.("error", this.#onStreamError);
-          this.#observingStreamErrors = false;
-        }
-      }
+      this.#terminalErrors.stop();
     }
   }
 
@@ -479,8 +477,8 @@ export class ScanDashboard {
       const dashboard = new ScanDashboard(this.#stream, {
         ...this.#options,
         presentation: "scan",
-        mode: "standard",
         componentName: receipt.name,
+        maxCostUsd: receipt.maxCostUsd ?? this.#options.maxCostUsd,
       });
       dashboard.setStage(COMPONENT_STATUS.pending);
       dashboard.note(`Scope: ${receipt.paths.join(", ")}`);
@@ -497,19 +495,26 @@ export class ScanDashboard {
     const { dashboard } = component;
     if (receipt.status !== component.receipt.status) {
       if (receipt.status === "started") {
+        if (receipt.maxCostUsd !== undefined)
+          dashboard.#options.maxCostUsd = receipt.maxCostUsd;
         dashboard.#startedAt = this.#options.clock.now();
         dashboard.setStage("Preparing scan");
       } else if (receipt.status !== "pending") {
-        const status = COMPONENT_STATUS[receipt.status];
+        const status = receipt.notStarted
+          ? "Not started"
+          : COMPONENT_STATUS[receipt.status];
+        dashboard.#componentReviews = null;
         dashboard.#finishedAt = this.#options.clock.now();
         dashboard.setStage(status);
         dashboard.note(
           receipt.error ??
-            `${status} · ${receipt.findingCount ?? 0} findings before deduplication`,
+            `${status} · ${beforeDeduplication(receipt.findingCount)}`,
         );
       }
     }
-    if (receipt.cost !== undefined) dashboard.setCost(receipt.cost);
+    if (receipt.measurement !== undefined)
+      dashboard.setMeasurement(receipt.measurement);
+    else if (receipt.cost !== undefined) dashboard.setCost(receipt.cost);
     component.receipt = { ...receipt };
     this.#refresh();
   }
@@ -527,6 +532,13 @@ export class ScanDashboard {
         dashboard.setFiles(event.value);
         dashboard.setStage(scanPhaseLabel(event.value.phase));
         break;
+      case "deep-progress":
+        dashboard.#componentReviews = `${event.value.completed} done, ${event.value.active} active`;
+        dashboard.setStage(
+          event.value.consolidating ? "consolidating results" : "discovery",
+        );
+        dashboard.note(formatDeepScanReviews(event.value));
+        break;
       case "activity":
         dashboard.record(event.value);
         break;
@@ -543,6 +555,9 @@ export class ScanDashboard {
         break;
       case "usage":
         dashboard.setUsage(event.value);
+        break;
+      case "measurement":
+        dashboard.setMeasurement(event.value);
         break;
       case "usage-observation":
         dashboard.setUsageObservation(event.value);
@@ -563,7 +578,7 @@ export class ScanDashboard {
   }
 
   public finishComponents(result: ComponentScanResult): void {
-    this.#componentResult = result;
+    this.#componentSummary = formatComponentSummary(result);
     this.showComponents(
       result.failed || result.deduplication?.status === "failed"
         ? "Finished with errors"
@@ -585,13 +600,23 @@ export class ScanDashboard {
     cost: Readonly<ScanCost>,
     maxCostUsd = this.#options.maxCostUsd,
   ): void {
+    this.#usageCoverage = "complete";
     this.#cost = cost;
     this.#tokens = formatScanCostTokens(cost);
     this.#options.maxCostUsd = maxCostUsd;
     this.#refresh();
   }
 
+  public setMeasurement(measurement: Readonly<ScanUsageMeasurement>): void {
+    this.#usageCoverage = measurement.coverage;
+    this.#cost = measurement.cost;
+    this.#tokens =
+      measurement.usage === null ? null : formatTokenUsage(measurement.usage);
+    this.#refresh();
+  }
+
   public setUsage(usage: Readonly<ScanTokenUsage>): void {
+    this.#usageCoverage = "complete";
     this.#tokens = formatTokenUsage(usage);
     this.#refresh();
   }
@@ -655,25 +680,44 @@ export class ScanDashboard {
           isFileInventory(entry) &&
           isFileInventory(activity)),
     );
-    const previousRows =
-      this.#scrollOffset === 0 ? 0 : this.#activityLines(this.#width()).length;
     const recordedAt =
       existing < 0
         ? this.#options.clock.now()
         : this.#activities[existing]!.recordedAt;
     const entry = { ...activity, recordedAt };
+    if (this.#view === "activity" && this.#scrollOffset !== 0) {
+      const width = this.#width();
+      const newRows = this.#summaryLines(width, [entry]).length;
+      if (existing < 0) {
+        // Count the append before evicting the oldest entry.
+        this.#scrollOffset += newRows;
+      } else {
+        const oldRows = this.#summaryLines(width, [
+          this.#activities[existing]!,
+        ]).length;
+        if (newRows !== oldRows) {
+          const rowsAfter = this.#summaryLines(
+            width,
+            this.#activities.slice(existing + 1),
+          ).length;
+          const topFromEnd =
+            this.#scrollOffset +
+            this.#activityRows(this.#usageLayout().footer.length);
+          if (rowsAfter < topFromEnd) {
+            // Changes above the viewport move its index but not its distance from the end.
+            this.#scrollOffset = Math.max(
+              0,
+              this.#scrollOffset +
+                Math.max(newRows - oldRows, rowsAfter - topFromEnd),
+            );
+          }
+        }
+      }
+    }
     if (existing < 0) {
       this.#activities.push(entry);
     } else {
       this.#activities[existing] = entry;
-    }
-    // Count the added rows before dropping old entries above the view, so a
-    // scrolled view stays in place once history reaches its cap.
-    if (this.#scrollOffset !== 0) {
-      this.#scrollOffset += Math.max(
-        0,
-        this.#activityLines(this.#width()).length - previousRows,
-      );
     }
     if (this.#activities.length > MAX_HISTORY_ENTRIES) {
       this.#activities.splice(0, this.#activities.length - MAX_HISTORY_ENTRIES);
@@ -914,16 +958,14 @@ export class ScanDashboard {
     this.#refresh();
   }
 
-  #componentRows(): number {
-    return Math.max(
-      1,
-      (this.#stream.rows ?? 24) - 10 - this.#componentCostLines().length,
-    );
+  #componentRows(costLines = this.#componentCostLines()): number {
+    return Math.max(1, (this.#stream.rows ?? 24) - 10 - costLines.length);
   }
 
   #componentFrame(): string {
     const width = this.#width();
-    const rows = this.#componentRows();
+    const costLines = this.#componentCostLines();
+    const rows = this.#componentRows(costLines);
     const first = Math.max(
       0,
       Math.min(
@@ -934,30 +976,27 @@ export class ScanDashboard {
     const visible = this.#components
       .slice(first, first + rows)
       .map(({ receipt, dashboard }) => {
-        const count =
-          dashboard.#files === null
-            ? null
-            : scanProgressCount(dashboard.#files);
         const progress =
-          count === null
+          dashboard.#componentReviews ??
+          (dashboard.#files === null
             ? "—"
-            : `${formatCount(count.completed)}/${formatCount(count.total)} ${count.label}`;
+            : formatScanProgressCount(dashboard.#files, "component"));
         const status =
           receipt.status === "started"
             ? dashboard.#stage
-            : COMPONENT_STATUS[receipt.status];
-        return { receipt, dashboard, status, progress };
+            : receipt.notStarted
+              ? "Not started"
+              : COMPONENT_STATUS[receipt.status];
+        return { receipt, status, progress };
       });
     const progressWidth = Math.max(
       "Progress".length,
       ...visible.map(({ progress }) => progress.length),
     );
-    const costWidth = Math.max(
-      8,
-      ...this.#components.map(({ dashboard }) =>
-        dashboard.#cost === null ? 1 : formatScanCost(dashboard.#cost).length,
-      ),
-    );
+    const costs = this.#showCost
+      ? this.#components.map(({ dashboard }) => dashboard.#componentCostLabel())
+      : [];
+    const costWidth = Math.max(8, ...costs.map((label) => label.length));
     const nameAndStatusWidth =
       width - 17 - progressWidth - (this.#showCost ? costWidth + 1 : 0);
     // When space is tight, share the original 35 status and progress columns
@@ -979,45 +1018,47 @@ export class ScanDashboard {
       cost: string,
     ): string =>
       `  ${marker} ${fitCell(terminalText(name), nameWidth)} ${fitCell(terminalText(status), statusWidth)} ${progress.padStart(progressWidth)} ${findings.padStart(8)}${this.#showCost ? ` ${cost}` : ""}`;
-    const table = visible.map(
-      ({ receipt, dashboard, status, progress }, index) =>
-        row(
-          first + index === this.#selectedComponent ? "›" : " ",
-          receipt.name,
-          status,
-          progress,
-          receipt.findingCount === undefined
-            ? "—"
-            : formatCount(receipt.findingCount),
-          dashboard.#cost === null ? "—" : formatScanCost(dashboard.#cost),
-        ),
+    const table = visible.map(({ receipt, status, progress }, index) =>
+      row(
+        first + index === this.#selectedComponent ? "›" : " ",
+        receipt.name,
+        status,
+        progress,
+        receipt.findingCount === undefined
+          ? "—"
+          : formatCount(receipt.findingCount),
+        costs[first + index] ?? "",
+      ),
     );
     if (table.length === 0) table.push(`  ${this.#stage}…`);
     while (table.length < rows) table.push("");
     const count = (status: ComponentReceipt["status"]) =>
       this.#components.filter(({ receipt }) => receipt.status === status)
         .length;
+    const notStarted = this.#components.filter(
+      ({ receipt }) => receipt.notStarted,
+    ).length;
     const selected = this.#components[this.#selectedComponent]?.receipt;
-    const rawFindings = this.#components.reduce(
-      (sum, { receipt }) => sum + (receipt.findingCount ?? 0),
-      0,
-    );
     const findings =
-      this.#componentResult === null
-        ? `${rawFindings} findings before deduplication`
-        : `${this.#componentResult.sourceFindingCount} findings → ${this.#componentResult.findingCount} groups${this.#componentResult.deduplication?.status === "failed" ? " · matching failed" : ""}`;
+      this.#componentSummary ??
+      beforeDeduplication(
+        this.#components.reduce(
+          (sum, { receipt }) => sum + (receipt.findingCount ?? 0),
+          0,
+        ),
+      );
     const divider = `  ${"─".repeat(Math.max(0, width - 4))}`;
     return this.#formatFrame([
       `  CODEX SECURITY  ·  COMPONENTS  ·  ${basename(this.#options.repository)}`,
       divider,
-      `  ${count("completed")} complete · ${count("started")} running · ${count("pending")} queued · ${count("failed")} failed`,
+      `  ${count("completed")} complete · ${count("started")} running · ${count("pending")} queued · ${formatComponentFailures(count("failed"), notStarted)}`,
       "",
       row(" ", "Component", "Status", "Progress", "Findings", "Cost"),
       ...table,
       divider,
       `  SCOPE    ${selected?.paths.join(", ") ?? "waiting for component plan"}`,
       `  STATUS   ${selected?.error ?? findings}`,
-      ...this.#componentCostLines(),
+      ...costLines,
       `  STAGE    ${this.#stage}`,
       `  TIME     ${formatElapsed(Math.max(0, Math.floor((this.#options.clock.now() - this.#startedAt) / 1_000)))} · ↑↓ select · Enter activity · Ctrl+C cancel`,
     ]);
@@ -1025,8 +1066,17 @@ export class ScanDashboard {
 
   get #showCost(): boolean {
     return (
-      this.#options.showCost === true || this.#options.maxCostUsd !== undefined
+      this.#options.showCost === true ||
+      this.#options.maxCostUsd !== undefined ||
+      this.#options.maxTotalCostUsd !== undefined
     );
+  }
+
+  #componentCostLabel(): string {
+    if (this.#cost === null) return "—";
+    const cost = formatScanCost(this.#cost);
+    // Narrow terminals can clip everything after the price range.
+    return this.#usageCoverage === "partial" ? `(partial) ${cost}` : cost;
   }
 
   #componentCostLines(): string[] {
@@ -1034,11 +1084,29 @@ export class ScanDashboard {
     const costs = this.#components.flatMap(({ dashboard }) =>
       dashboard.#cost === null ? [] : [dashboard.#cost],
     );
-    return wrapActivity(
-      "  COST     ",
-      `${costs.length === 0 ? "waiting for usage" : formatScanCosts(costs)} · component scans only`,
-      this.#width(),
-    );
+    let summary: string;
+    if (costs.length) {
+      const partial = this.#components.some(
+        ({ dashboard, receipt }) =>
+          !receipt.notStarted &&
+          (dashboard.#cost === null || dashboard.#usageCoverage !== "complete"),
+      );
+      summary = formatScanCosts(costs) + (partial ? " (partial)" : "");
+    } else {
+      const waiting = this.#components.every(
+        ({ dashboard, receipt }) =>
+          dashboard.#usageCoverage === null &&
+          (receipt.status === "pending" || receipt.status === "started"),
+      );
+      summary = waiting ? "waiting for usage" : "unavailable";
+    }
+    const lines = [summary, "component scans only"];
+    if (this.#options.maxTotalCostUsd !== undefined)
+      lines.push(`${formatUsd(this.#options.maxTotalCostUsd)} total limit`);
+    const perComponent = this.#components[0]?.receipt.maxCostUsd;
+    if (perComponent !== undefined)
+      lines.push(`up to ${formatUsd(perComponent)} per component`);
+    return wrapActivity("  COST     ", lines.join(" · "), this.#width());
   }
 
   #width(): number {
@@ -1071,16 +1139,18 @@ export class ScanDashboard {
       return { footer: [], details: [] };
     }
     const width = this.#width();
+    // Short terminals can move the end of a reading into the details view.
+    const prefix = this.#usageCoverage === "partial" ? "(partial) " : "";
+    const tokens =
+      this.#usageCoverage === "unavailable"
+        ? "usage unavailable"
+        : prefix + (this.#tokens ?? "waiting for usage");
     const limits =
       this.#accountLimits ??
       (this.#chatGptAuth ? ACCOUNT_LIMITS_UNAVAILABLE : null);
     const lines = [
-      ...wrapActivity(
-        "  TOKENS   ",
-        this.#tokens ?? "waiting for usage",
-        width,
-      ),
-      ...this.#costLines(),
+      ...wrapActivity("  TOKENS   ", tokens, width),
+      ...this.#costLines(prefix),
       ...(this.#tokens === null
         ? []
         : wrapActivity(
@@ -1108,25 +1178,37 @@ export class ScanDashboard {
     return { footer, details: [] };
   }
 
-  #costLines(): string[] {
+  #costLines(prefix: string): string[] {
     if (!this.#showCost) return [];
-    if (
-      this.#cost === null &&
-      this.#options.maxCostUsd === undefined &&
-      estimateScanCost(this.#options.model?.model, {
-        input_tokens: 0,
-        output_tokens: 0,
-      }) === null
-    ) {
-      return [];
+    const limit = this.#options.maxCostUsd;
+    let cost: string;
+    if (this.#cost === null) {
+      if (limit === undefined) {
+        if (
+          estimateScanCost(
+            this.#options.model?.model,
+            { input_tokens: 0, output_tokens: 0 },
+            this.#options.pricingContext,
+          ) === null
+        )
+          return [];
+        return wrapActivity(
+          "  COST     ",
+          this.#usageCoverage === null ? "waiting for usage" : "unavailable",
+          this.#width(),
+        );
+      }
+      cost = `— / ${formatUsd(limit)}`;
+    } else {
+      cost = formatScanCost(this.#cost);
+      if (limit !== undefined)
+        cost += `; short-context budget baseline: ${formatUsd(this.#cost.estimatedUsd)} / ${formatUsd(limit)} · ${budgetBar(this.#cost.estimatedUsd, limit)}`;
     }
-    const cost =
-      this.#cost === null
-        ? this.#options.maxCostUsd === undefined
-          ? "waiting for usage"
-          : `— / ${formatUsd(this.#options.maxCostUsd)}`
-        : `${formatScanCost(this.#cost)}${this.#options.maxCostUsd === undefined ? "" : `; short-context budget baseline: ${formatUsd(this.#cost.estimatedUsd)} / ${formatUsd(this.#options.maxCostUsd)} · ${budgetBar(this.#cost.estimatedUsd, this.#options.maxCostUsd)}`}`;
-    return wrapActivity("  COST     ", cost, this.#width());
+    return wrapActivity(
+      "  COST     ",
+      `${prefix}${cost}${this.#usageCoverage === "unavailable" ? " (usage unavailable)" : ""}`,
+      this.#width(),
+    );
   }
 
   #activityLines(width: number): DashboardActivityLine[] {
@@ -1152,10 +1234,13 @@ export class ScanDashboard {
         if (this.#source !== "all" && this.#source !== (worker ?? "main")) {
           continue;
         }
-        let description = detailsDescription(event);
+        const type =
+          typeof event["type"] === "string" ? event["type"] : "event";
+        const raw = event["payload"];
+        let description = detailsDescription(type, raw);
         if (description === undefined) continue;
 
-        const payload = isRecord(event["payload"]) ? event["payload"] : {};
+        const payload = isRecord(raw) ? raw : {};
         const itemType = payload["type"];
         const prose =
           typeof itemType === "string" &&
@@ -1175,10 +1260,7 @@ export class ScanDashboard {
                 seen.add(part["text"]);
               }
             }
-            description = detailsDescription({
-              ...event,
-              payload: { ...payload, summary },
-            });
+            description = detailsDescription(type, { ...payload, summary });
           }
           if (description === undefined || seen.has(description)) continue;
           seen.add(description);
@@ -1229,6 +1311,13 @@ export class ScanDashboard {
       }
       return cache.lines;
     }
+    return this.#summaryLines(width, this.#activities);
+  }
+
+  #summaryLines(
+    width: number,
+    activities: readonly TimedScanActivity[],
+  ): DashboardActivityLine[] {
     const elapsed = Math.max(
       0,
       Math.floor((this.#options.clock.now() - this.#startedAt) / 1_000),
@@ -1295,7 +1384,7 @@ export class ScanDashboard {
         }
       }
     };
-    for (const entry of this.#activities) {
+    for (const entry of activities) {
       const kind: DashboardActivityKind = entry.id.startsWith("scan-note-")
         ? /\b(?:warning|unavailable|interrupted|retrying)\b|could not be confirmed|capacity changed/iu.test(
             entry.description,
@@ -1334,10 +1423,9 @@ export class ScanDashboard {
 }
 
 function detailsDescription(
-  event: Record<string, unknown>,
+  type: string,
+  payload: unknown,
 ): string | undefined {
-  const type = typeof event["type"] === "string" ? event["type"] : "event";
-  const payload = event["payload"];
   if (!isRecord(payload)) return type.replaceAll("_", " ");
 
   if (type === "session_meta") {
@@ -1690,5 +1778,8 @@ function budgetBar(cost: number, limit: number): string {
 }
 
 function terminalText(value: string): string {
-  return stripAnsi(value).replaceAll(/[\u0000-\u001F\u007F]/gu, " ");
+  return stripAnsi(value).replaceAll(
+    /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/gu,
+    " ",
+  );
 }

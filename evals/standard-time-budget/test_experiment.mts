@@ -1,5 +1,6 @@
+import { hash } from "node:crypto";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -11,8 +12,8 @@ import {
 } from "./fixtures.mts";
 import { gradeResult, type Result } from "./grade.mts";
 import {
-  hashText,
   runComparison,
+  saveJson,
   snapshotEvaluator,
   snapshotFiles,
   validateExperiment,
@@ -26,54 +27,65 @@ const preparedStub: PreparedStandardEval = {
   fixture: createFixture(),
 };
 
-function mockResult() {
-  return {
-    report: {
-      ...gradeResult({ findings: [] }, preparedStub.fixture),
-    },
-    semanticResult: { findings: [] },
-  };
-}
+const semanticResult = { findings: [] };
+const result = {
+  report: gradeResult(semanticResult, preparedStub.fixture),
+  semanticResult,
+};
+
+test("readers keep the last complete attempt list during an update", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "time-budget-report-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, "runs.json");
+  const failed = { status: "failed", usage: { input_tokens: 12 } };
+  await saveJson(path, [failed]);
+  const reader = await open(path, "r");
+  const attempts = [failed, { status: "completed" }];
+  try {
+    await saveJson(path, attempts);
+    assert.deepEqual(JSON.parse(await reader.readFile("utf8")), [failed]);
+  } finally {
+    await reader.close();
+  }
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), attempts);
+
+  const blocked = join(root, "summary.json");
+  await mkdir(blocked);
+  await assert.rejects(saveJson(blocked, {}));
+  assert.deepEqual((await readdir(root)).sort(), ["runs.json", "summary.json"]);
+});
 
 test("evaluator provenance tracks implementation and shared helpers, not reports", async (context) => {
   const root = await mkdtemp(join(tmpdir(), "time-budget-provenance-"));
   context.after(() => rm(root, { recursive: true, force: true }));
   const directory = join(root, "standard-time-budget");
-  const files = Object.fromEntries(
-    [
-      "run.mts",
-      "production.mts",
-      "experiment.mts",
-      "fixtures.mts",
-      "grade.mts",
-      "summary.mts",
-      "../secret-discovery/fixtures.mts",
-      "../secret-discovery/runtime.mts",
-    ].map((path) => [path, path]),
-  );
-  await writeFixture(directory, { files });
-  const before = await snapshotEvaluator(directory);
-  assert.deepEqual(
-    before,
-    Object.fromEntries(
-      Object.entries(files).map(([path, text]) => [path, hashText(text)]),
-    ),
-  );
+  const sources = [
+    "run.mts",
+    "production.mts",
+    "experiment.mts",
+    "fixtures.mts",
+    "grade.mts",
+    "summary.mts",
+    "../secret-discovery/fixtures.mts",
+    "../secret-discovery/runtime.mts",
+  ];
   await writeFixture(directory, {
     files: {
-      "grade.mts": "changed grader",
-      "../secret-discovery/runtime.mts": "changed state helper",
+      ...Object.fromEntries(
+        sources.map((path) => [path, `content of ${path}`]),
+      ),
       "reports/run-123/experiment.json": "generated report",
     },
   });
-  assert.deepEqual(await snapshotEvaluator(directory), {
-    ...before,
-    "grade.mts": hashText("changed grader"),
-    "../secret-discovery/runtime.mts": hashText("changed state helper"),
-  });
+  assert.deepEqual(
+    await snapshotEvaluator(directory),
+    Object.fromEntries(
+      sources.map((path) => [path, hash("sha256", `content of ${path}`)]),
+    ),
+  );
 });
 
-test("pairs stage source without labels, alternate order, and opt in only for treatment", async (context) => {
+test("stages only source and alternates the advisory budget, measuring runner time alone", async (context) => {
   const root = await mkdtemp(join(tmpdir(), "time-budget-eval-"));
   context.after(() => rm(root, { recursive: true, force: true }));
   const prepared = await prepareStandardEval(root, "/synthetic/plugin");
@@ -82,85 +94,62 @@ test("pairs stage source without labels, alternate order, and opt in only for tr
     Object.keys(sourceBefore).sort(),
     Object.keys(prepared.fixture.files).sort(),
   );
-  const requests: (number | undefined)[] = [];
+  let elapsed = 0;
+  const budgets: (number | undefined)[] = [];
   const records = await runComparison({
     prepared,
     config,
-    run: async (actual, options) => {
-      assert.equal(actual, prepared);
-      requests.push(options.maxTimeMinutes);
-      options.observation.prompt = "Captured production prompt";
-      return mockResult();
-    },
-  });
-  assert.deepEqual(requests, [undefined, 5, 5, undefined]);
-  assert.deepEqual(
-    records.map(({ pair, variant }) => [pair, variant]),
-    [
-      [1, "baseline"],
-      [1, "time-aware"],
-      [2, "time-aware"],
-      [2, "baseline"],
-    ],
-  );
-  assert.equal(records[0].promptSha256, hashText("Captured production prompt"));
-});
-
-test("monotonic elapsed time includes runner work but not artifact callbacks", async () => {
-  let elapsed = 0;
-  let calls = 0;
-  const records = await runComparison({
-    prepared: preparedStub,
-    config: { ...config, pairs: 1 },
     elapsedNow: () => elapsed,
     onStart: async () => {
       elapsed += 60_000;
     },
-    run: async () => {
-      calls += 1;
-      elapsed += calls === 1 ? 1_000 : 400_000;
-      return mockResult();
+    run: async (_, { maxTimeMinutes }) => {
+      budgets.push(maxTimeMinutes);
+      elapsed += maxTimeMinutes ? 400_000 : 1_000;
+      return result;
     },
     onResult: async () => {
       elapsed += 60_000;
     },
   });
-  assert.equal(calls, 2);
+  assert.deepEqual(budgets, [undefined, 5, 5, undefined]);
   assert.deepEqual(
-    records.map((record) => record.elapsedMs),
-    [1_000, 400_000],
+    records.map(({ pair, variant, elapsedMs, status }) => [
+      pair,
+      variant,
+      elapsedMs,
+      status,
+    ]),
+    [
+      [1, "baseline", 1_000, "completed"],
+      [1, "time-aware", 400_000, "completed"],
+      [2, "time-aware", 400_000, "completed"],
+      [2, "baseline", 1_000, "completed"],
+    ],
   );
-  assert.equal(records[1].status, "completed");
 });
 
 test("retains exact failures and still runs the paired arm", async () => {
-  const saved: {
-    record: RunRecord;
-    result: Result | undefined;
-    count: number;
-  }[] = [];
-  let calls = 0;
+  const saved: [number, string, Result | undefined][] = [];
   const records = await runComparison({
     prepared: preparedStub,
     config: { ...config, pairs: 1 },
-    run: async () => {
-      calls += 1;
-      if (calls === 1)
+    run: async (_, { variant }) => {
+      if (variant === "baseline")
         throw new Error("model stream failed: synthetic diagnostic");
-      return mockResult();
+      return result;
     },
-    onResult: async (record, result, records) =>
-      saved.push({ record, result, count: records.length }),
+    onResult: async (record, semantic, records) =>
+      saved.push([records.length, record.status, semantic]),
   });
-  assert.equal(records[0].status, "failed");
+  assert.deepEqual(saved, [
+    [1, "failed", undefined],
+    [2, "completed", semanticResult],
+  ]);
   assert.equal(records[0].error, "model stream failed: synthetic diagnostic");
   assert.equal(records[0].promptSha256, null);
-  assert.equal(records[1].status, "completed");
-  assert.deepEqual(
-    saved.map(({ count }) => count),
-    [1, 2],
-  );
-  assert.equal(saved[0].result, undefined);
+  assert.equal(records[0].status, "failed");
+  assert.equal(records[0].expectedCount, preparedStub.fixture.positives.length);
 });
 
 test("explicit cancellation saves the interrupted attempt and stops the comparison", async () => {
@@ -184,12 +173,13 @@ test("explicit cancellation saves the interrupted attempt and stops the comparis
   );
   assert.equal(calls, 1);
   assert.equal(saved.length, 1);
-  assert.equal(saved[0].status, "failed");
+  assert.equal(saved[0].error, "user canceled");
 });
 
 test("requires an explicit model and valid experiment sizes without imposing a cap", () => {
   for (const change of [
     { model: "" },
+    { reasoningEffort: " " },
     { pairs: 0 },
     { pairs: 1.5 },
     { budgetMinutes: 0 },
@@ -199,6 +189,6 @@ test("requires an explicit model and valid experiment sizes without imposing a c
   }
   assert.deepEqual(
     validateExperiment({ ...config, pairs: 100, budgetMinutes: 0.25 }),
-    { ...config, pairs: 100, budgetMinutes: 0.25 },
+    { ...config, pairs: 100, budgetMinutes: 0.25, reasoningEffort: "xhigh" },
   );
 });

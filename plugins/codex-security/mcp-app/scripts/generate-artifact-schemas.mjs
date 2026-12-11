@@ -8,6 +8,7 @@ import * as z from "zod/v4";
 const bundled = await build({
   stdin: {
     contents: `export * from "../src/artifact-contracts.ts";
+      export { forbiddenProperty } from "../src/artifact-schema-loader.ts";
       export * from "./canonical-schemas.mts";`,
     resolveDir: fileURLToPath(new URL(".", import.meta.url)),
   },
@@ -20,6 +21,7 @@ const {
   artifactSchemaDocuments,
   artifactJsonMetadata,
   canonicalSchemaDocuments,
+  forbiddenProperty,
 } = await import(
   `data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].contents).toString("base64")}`
 );
@@ -80,8 +82,7 @@ for (const [path, { $defs, ...header }] of Object.entries(
       ...header,
       $defs: definitions,
     },
-    (_key, schema) =>
-      JSON.stringify(schema) === '{"not":{}}' ? false : schema,
+    (_key, schema) => (forbiddenProperty(schema) ? false : schema),
   );
 }
 for (const [path, { title, schema, definitions = {} }] of Object.entries(
@@ -123,13 +124,18 @@ for (const [path, { title, schema, definitions = {} }] of Object.entries(
 // Run after Zod resolves reused branches. Only explicitly marked canonical
 // unions use this historical representation; other anyOf schemas stay intact.
 function legacyTypeArrays(_key, schema) {
-  if (!Array.isArray(schema?.type) || !schema.anyOf) return schema;
-  const { anyOf, ...rest } = schema;
-  return Object.assign(
-    {},
-    ...anyOf.map((part) => legacyTypeArrays("", part)),
-    rest,
-  );
+  if (schema?.legacyTypeArray !== true) return schema;
+  const { legacyTypeArray, anyOf, ...rest } = schema;
+  const parts = anyOf?.map((part) => legacyTypeArrays("", part)) ?? [];
+  const types = parts.flatMap((part) => part.type);
+  if (
+    types.length === 0 ||
+    types.some((type) => typeof type !== "string") ||
+    new Set(types).size !== types.length
+  ) {
+    throw new Error("Cannot publish this union as a JSON Schema type array.");
+  }
+  return Object.assign({}, ...parts, { ...rest, type: types });
 }
 async function save(path, schema, replacer) {
   const contents = await format(JSON.stringify(schema, replacer), {

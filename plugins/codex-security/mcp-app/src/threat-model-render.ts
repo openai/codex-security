@@ -12,44 +12,46 @@ const sections = [
 ] as const;
 const shapes = threatModelSchemas(
   z.array(z.string().min(1)),
-  z.string().refine(nonblank),
+  z.string().regex(/\S/u),
 );
 
 const fields = [
   ["source", "Source"],
   ["scanId", "Scan"],
   ["target", "Target"],
+  ["baseRevision", "Diff base"],
   ["revision", "Revision"],
   ["snapshotDigest", "Snapshot"],
   ["status", "Result status"],
 ] as const;
 export interface ThreatModelRenderInput {
   threatModel: unknown;
-  provenance?: {
-    source?: string;
-    scanId?: string;
-    target?: string;
-    revision?: string;
-    snapshotDigest?: string;
-    status?: string;
+  provenance?: Partial<Record<(typeof fields)[number][0], string>> & {
     provisional?: boolean;
     scanScope?: {
-      includePaths: string[];
-      excludePaths?: string[];
+      includePaths: readonly string[];
+      excludePaths?: readonly string[];
       summary?: string;
     };
   };
 }
 
 function markdownContent(model: Record<string, unknown>): string | undefined {
-  return model.format === "markdown" &&
-    typeof model.content === "string" &&
-    nonblank(model.content)
-    ? model.content
+  return model.format === "markdown"
+    ? shapes.markdown.shape.content.safeParse(model.content).data
     : undefined;
 }
 
-function body(model: Record<string, unknown>): string {
+// Match report_projection._escape_block_marker, including padded legacy fields.
+const blockMarker =
+  /^[ \t\r\n]*(?:#{1,6}|\+|>|-(?: ?-)*|\*(?: ?\*)*|_(?: ?_){2,}|~{3,}|`{3,}|[0-9]{1,9}[.)])[ \t\r\n]*$/u;
+function escapeMarker(value: string): string {
+  return blockMarker.test(value)
+    ? value.replace(/[^0-9 \t\r\n]/u, "\\$&")
+    : value;
+}
+
+function body(model: Record<string, unknown>, legacyMarkers: boolean): string {
   const markdown = markdownContent(model);
   const structured = shapes.schema.options[0].safeParse(model);
   if (markdown !== undefined) {
@@ -71,10 +73,12 @@ function body(model: Record<string, unknown>): string {
         : `threatModel.${String(key)}[${String(index)}]: expected a non-empty string`,
     );
   }
+  const field = (value: string) =>
+    legacyMarkers ? value : escapeMarker(value);
   const { summary } = structured.data;
   const result = [
     nonblank(summary)
-      ? summary
+      ? field(summary)
       : "No explicit canonical threat-model summary was recorded.",
   ];
   for (const [heading, key] of sections) {
@@ -82,7 +86,9 @@ function body(model: Record<string, unknown>): string {
     if (values?.length)
       result.push(
         `## ${heading}`,
-        values.map((value) => "- " + value.replaceAll("\n", "\n  ")).join("\n"),
+        values
+          .map((value) => "- " + field(value).replaceAll("\n", "\n  "))
+          .join("\n"),
       );
   }
   return "# Threat Model\n\n" + result.join("\n\n");
@@ -108,47 +114,48 @@ function validateMarkdownMetadata(model: Record<string, unknown>): void {
   }
 }
 
-function scopeLines(scope: unknown, label: string): string[] {
-  if (
-    !isRecord(scope) ||
-    !Array.isArray(scope.includePaths) ||
-    !scope.includePaths.every((path) => typeof path === "string")
-  ) {
+function isPathList(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) && value.every((path) => typeof path === "string")
+  );
+}
+
+function scopeLines(
+  scope: unknown,
+  label: string,
+  field: (value: unknown) => string,
+): string[] {
+  if (!isRecord(scope) || !isPathList(scope.includePaths))
     return [`- ${label}: not recorded`];
-  }
-  const lines = [
-    `- ${label}: ${scope.includePaths.map(pathText).join(", ") || "none"}`,
-  ];
-  if (
-    Array.isArray(scope.excludePaths) &&
-    scope.excludePaths.length &&
-    scope.excludePaths.every((path) => typeof path === "string")
-  ) {
-    lines.push(
-      `- ${label} exclusions: ${scope.excludePaths.map(pathText).join(", ") || "none"}`,
-    );
-  }
+  const { includePaths, excludePaths } = scope;
+  const paths = (items: string[]) => items.map(pathText).join(", ") || "none";
+  const lines = [`- ${label}: ${paths(includePaths)}`];
+  if (isPathList(excludePaths) && excludePaths.length)
+    lines.push(`- ${label} exclusions: ${paths(excludePaths)}`);
   if (typeof scope.summary === "string" && scope.summary)
-    lines.push(
-      `- ${label} description: ${text(scope.summary, "not recorded")}`,
-    );
+    lines.push(`- ${label} description: ${field(scope.summary)}`);
   return lines;
 }
 
-export function renderThreatModel(input: ThreatModelRenderInput): string {
+export function renderThreatModel(
+  input: ThreatModelRenderInput,
+  urlPattern?: RegExp,
+  legacyMarkers = false,
+): string {
+  const field = (value: unknown) => text(value, "not recorded", urlPattern);
   const model = input.threatModel;
   if (!isRecord(model)) throw new Error("threatModel: expected an object");
   const provenance = input.provenance ?? {};
-  const rendered = body(model);
+  const rendered = body(model, legacyMarkers);
   const footer = ["---", "", "## Saved Model Context", ""];
   for (const [key, label] of fields) {
     const value = provenance[key];
-    if (value) footer.push(`- ${label}: ${text(value, "not recorded")}`);
+    if (value) footer.push(`- ${label}: ${field(value)}`);
   }
-  footer.push(`- Model origin: ${text(model.origin, "not recorded")}`);
-  footer.push(...scopeLines(model.scope, "Model scope"));
+  footer.push(`- Model origin: ${field(model.origin)}`);
+  footer.push(...scopeLines(model.scope, "Model scope", field));
   if (isRecord(provenance.scanScope))
-    footer.push(...scopeLines(provenance.scanScope, "Scan scope"));
+    footer.push(...scopeLines(provenance.scanScope, "Scan scope", field));
   if (provenance.provisional)
     footer.push(
       "",

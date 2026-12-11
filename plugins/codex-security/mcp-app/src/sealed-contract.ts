@@ -7,6 +7,8 @@ import { setImmediate } from "node:timers/promises";
 import Ajv2020, { type ErrorObject } from "ajv/dist/2020.js";
 import { regexes } from "zod";
 import { normalizePersistedFindingDetails } from "./finding-normalization.js";
+import { earlierUrlLiterals } from "./threat-model-format.js";
+import { renderThreatModel } from "./threat-model-render.js";
 import { isRecord } from "./record.js";
 import {
   adaptTrackingSchema,
@@ -19,12 +21,8 @@ import type {
   FindingsDocument,
   ScanManifest,
 } from "./models.js";
-import { openScanReadRoot, windowsBinding } from "./native.js";
-import { widePath, windowsFileSystem } from "../../native/windows-files.mjs";
-import {
-  filesystemErrorMessage,
-  resolvedPathText,
-} from "./helpers/helper-files.js";
+import { openScanReadRoot } from "./scan-read-root.js";
+import { filesystemErrorMessage, fsPath } from "./helpers/helper-files.js";
 import { decodePosixBytes, encodePosixPath } from "./helpers/posix-path.js";
 import { escapeControls } from "./helpers/json.js";
 import {
@@ -45,12 +43,14 @@ const DOCUMENTS = {
   "coverage.json": "coverage.schema.json",
 } as const;
 
-type ContractProfile = "sdk" | "tracking";
+type AdmissionProfile = "sdk" | "tracking";
+type ContractProfile = AdmissionProfile | "threat-model";
 
 type ScanRoot = {
   path: string;
+  digestBuffer?: Buffer;
   reader: ReturnType<typeof openScanReadRoot>;
-  profile: ContractProfile;
+  profile: AdmissionProfile;
 };
 export interface LoadedSealedContract {
   mode: NonNullable<ScanManifest["scan"]["mode"]>;
@@ -59,21 +59,73 @@ export interface LoadedSealedContract {
   review: NonNullable<ScanManifest["scan"]["review"]>;
 }
 
+async function readThreatModelPath(
+  root: ScanRoot,
+  scan: ScanManifest["scan"],
+  signal?: AbortSignal,
+): Promise<string | null> {
+  const name = "threatmodel.md";
+  const matches = (text: string) =>
+    root.reader.matches(name, Buffer.from(text), signal);
+  const { target, threatModel } = scan;
+  const base = target.kind === "git_diff" && target.baseRevision;
+  // Earlier diff documents omitted the base and preferred revision over headRevision.
+  for (const baseRevision of base ? [base, undefined] : [undefined]) {
+    const input = {
+      threatModel,
+      provenance: {
+        source: "scan",
+        scanId: scan.id,
+        target: target.displayName,
+        baseRevision,
+        revision: baseRevision
+          ? target.headRevision || target.revision
+          : target.revision || target.headRevision,
+        snapshotDigest: target.snapshotDigest,
+        scanScope: scan.scope,
+        status: scan.status,
+      },
+    };
+    const current = renderThreatModel(input);
+    if (await matches(current)) return join(root.path, name);
+    // Compare complete documents. Older structured bodies left block markers
+    // unescaped, independently of the URL spelling in the generated footer.
+    const patterns = current.includes("_")
+      ? [undefined, ...earlierUrlLiterals]
+      : [undefined];
+    for (const pattern of patterns) {
+      const rendered = pattern ? renderThreatModel(input, pattern) : current;
+      if (pattern && rendered === current) continue;
+      if (pattern && (await matches(rendered))) return join(root.path, name);
+      if (!rendered.includes("\\")) continue;
+      const earlier = renderThreatModel(input, pattern, true);
+      if (earlier !== rendered && (await matches(earlier)))
+        return join(root.path, name);
+    }
+  }
+  return null;
+}
+
 export async function loadSealedContract(
   scanDirectory: string,
   options: {
     pluginRoot?: string;
     expectedScanId?: string;
+    expectedManifestDigest?: string;
     signal?: AbortSignal;
     // Preserve the existing readers' admission rules without changing public SDK options.
     profile?: ContractProfile;
   } = {},
 ): Promise<{
   contract: LoadedSealedContract;
+  threatModelPath: string | null;
   scanDirectory: string;
   fileDigests: ReadonlyMap<string, string>;
 }> {
-  const profile = options.profile ?? "sdk";
+  const operation = options.profile ?? "sdk";
+  // Saved models share tracking's file checks, but follow the current
+  // projection rules for Markdown content and integral line numbers.
+  const profile = operation === "sdk" ? "sdk" : "tracking";
   const validators = await loadContractValidators(
     options.pluginRoot ??
       dirname(
@@ -84,69 +136,81 @@ export async function loadSealedContract(
         ),
       ),
     options.signal,
-    profile,
+    operation,
   );
-  const scanRoot = await requireScanRoot(
+  return withVerifiedScanRoot(
     scanDirectory,
     options.signal,
+    readContract,
     profile,
   );
-  try {
+
+  async function readContract(scanRoot: ScanRoot) {
     const fileDigests = new Map<string, string>();
     const payloads: Record<string, unknown> = {};
     const manifestFile = "scan-manifest.json";
-    const rawManifest = await readScanJson(
-      scanRoot,
-      manifestFile,
-      fileDigests,
-      options.signal,
-    );
+    async function readScanJson(filename: keyof typeof DOCUMENTS) {
+      const bytes = await readHeldFile(
+        scanRoot,
+        filename,
+        filename,
+        options.signal,
+      );
+      fileDigests.set(filename, hash("sha256", bytes));
+      const path =
+        profile === "tracking" ? filename : join(scanRoot.path, filename);
+      return parseJson(path, bytes, operation);
+    }
+    const rawManifest = await readScanJson(manifestFile);
+    if (
+      options.expectedManifestDigest !== undefined &&
+      options.expectedManifestDigest !==
+        `sha256:${fileDigests.get(manifestFile)}`
+    ) {
+      throw new ContractValidationError(
+        "The sealed scan manifest changed after completion.",
+      );
+    }
     payloads[manifestFile] = rawManifest;
     const hasCoverage =
       isRecord(rawManifest["scan"]) &&
       rawManifest["scan"]["coverageRef"] !== undefined;
     for (const filename of ["findings.json", "coverage.json"] as const) {
       if (filename === "coverage.json" && !hasCoverage) continue;
-      payloads[filename] = await readScanJson(
-        scanRoot,
-        filename,
-        fileDigests,
-        options.signal,
-      );
+      payloads[filename] = await readScanJson(filename);
     }
     throwIfAborted(options.signal);
 
     for (const { filename, schemaName, validate } of validators) {
-      let payload = payloads[filename];
       if (filename === "coverage.json" && !hasCoverage) {
         if (profile === "sdk") continue;
-        payload = trackingReviewState(
-          (payloads[manifestFile] as ScanManifest).scan,
+        // Inline coverage shares nested data with the returned manifest.
+        payloads[filename] = structuredClone(
+          trackingReviewState((payloads[manifestFile] as ScanManifest).scan),
         );
       }
+      const payload = payloads[filename];
       if (profile === "tracking" && filename === "findings.json") {
         // The tracking reader historically validates the normalized legacy view.
         // Seals continue to bind the original bytes read above.
-        payload = normalizePersistedFindings(payload, profile);
+        normalizePersistedFindings(payload, profile);
         validateParsedJson(payload, filename);
       } else if (profile === "tracking" && filename === "coverage.json") {
-        payload = normalizeTrackingCoverage(payload);
+        normalizeTrackingCoverage(payload);
       }
       let valid: boolean;
       try {
-        const validatePayload = (payload: unknown) => {
-          const result = validate(payload);
-          if (typeof result !== "boolean") {
-            throw new Error(
-              "asynchronous JSON Schema validation is unsupported",
-            );
-          }
-          return result;
-        };
-        valid = validatePayload(payload);
-        if (!valid && filename === "findings.json") {
-          payload = normalizePersistedFindings(payload);
-          valid = validatePayload(payload);
+        valid = validate(payload);
+        if (
+          valid === false &&
+          profile === "sdk" &&
+          filename === "findings.json"
+        ) {
+          normalizePersistedFindings(payload, profile);
+          valid = validate(payload);
+        }
+        if (typeof valid !== "boolean") {
+          throw new Error("asynchronous JSON Schema validation is unsupported");
         }
       } catch {
         throw new ContractSchemaError(`${schemaName}: invalid JSON Schema.`);
@@ -154,7 +218,6 @@ export async function loadSealedContract(
       if (!valid) {
         throw schemaError(filename, validate.errors ?? []);
       }
-      payloads[filename] = payload;
       throwIfAborted(options.signal);
     }
     const manifest = payloads["scan-manifest.json"] as ScanManifest;
@@ -163,6 +226,10 @@ export async function loadSealedContract(
     const mode = coverage?.mode ?? manifest.scan.mode!;
     const review = coverage
       ? {
+          // Tracking also validates synthetic coverage for inline reports.
+          ...(hasCoverage && Array.isArray(coverage.deferred)
+            ? { deferredCount: coverage.deferred.length }
+            : {}),
           excludedPaths: (coverage.explicitExclusions ?? []).map(
             (entry) => entry.pattern,
           ),
@@ -211,16 +278,17 @@ export async function loadSealedContract(
       fileDigests,
       options.signal,
     );
-    if (profile === "tracking")
+    if (operation === "tracking")
       await checkScanFile(scanRoot, "report.md", "report.md", options.signal);
-    await verifyScanRoot(scanRoot, options.signal);
     return {
       contract: { mode, manifest, findings, review },
+      threatModelPath:
+        operation === "threat-model"
+          ? await readThreatModelPath(scanRoot, manifest.scan, options.signal)
+          : null,
       scanDirectory: scanRoot.path,
       fileDigests,
     };
-  } finally {
-    scanRoot.reader.close();
   }
 }
 
@@ -250,29 +318,20 @@ function trackingReviewState(scan: ScanManifest["scan"]) {
   };
 }
 
-/** Normalize optional legacy details on a copy, without changing saved artifacts. */
+/** Normalize freshly parsed legacy details. Seals always cover the original bytes. */
 function normalizePersistedFindings(
   payload: unknown,
-  profile: ContractProfile = "sdk",
-): unknown {
-  const compatible = structuredClone(payload);
-  if (!isRecord(compatible) || !Array.isArray(compatible["findings"])) {
-    return compatible;
+  profile: AdmissionProfile,
+): void {
+  if (!isRecord(payload) || !Array.isArray(payload["findings"])) return;
+  for (const finding of payload["findings"]) {
+    if (isRecord(finding)) normalizePersistedFindingDetails(finding, profile);
   }
-  for (const finding of compatible["findings"]) {
-    if (!isRecord(finding)) continue;
-    normalizePersistedFindingDetails(finding, profile);
-  }
-  return compatible;
 }
 
-/** Tracking validates normalized receipt references but seals the original bytes. */
-function normalizeTrackingCoverage(payload: unknown): unknown {
-  const compatible = structuredClone(payload);
-  if (!isRecord(compatible) || !Array.isArray(compatible["surfaces"])) {
-    return compatible;
-  }
-  for (const [surfaceIndex, surface] of compatible["surfaces"].entries()) {
+function normalizeTrackingCoverage(payload: unknown): void {
+  if (!isRecord(payload) || !Array.isArray(payload["surfaces"])) return;
+  for (const [surfaceIndex, surface] of payload["surfaces"].entries()) {
     if (!isRecord(surface) || !Array.isArray(surface["receiptRefs"])) continue;
     for (const [refIndex, reference] of surface["receiptRefs"].entries()) {
       if (typeof reference !== "string") continue;
@@ -282,14 +341,13 @@ function normalizeTrackingCoverage(payload: unknown): unknown {
       );
     }
   }
-  return compatible;
 }
 
 function validateCanonicalContract(
   manifest: ScanManifest,
   findings: FindingsDocument,
   coverage: CoverageDocument | undefined,
-  profile: ContractProfile,
+  profile: AdmissionProfile,
 ): void {
   const requireText = (value: string | undefined, context: string) => {
     if (profile === "sdk" && value === undefined) return;
@@ -537,7 +595,7 @@ function validateCanonicalContract(
 function portableContractPath(
   value: string,
   context: string,
-  profile: ContractProfile,
+  profile: AdmissionProfile,
 ): string {
   return profile === "tracking"
     ? trackingPortableRelativePath(value, context)
@@ -553,9 +611,9 @@ async function validateSeal(
   signal?: AbortSignal,
 ): Promise<void> {
   const scan = manifest.scan;
-  if (scan.sealedAt !== scan.completedAt) {
+  if (scan.status === "completed" && scan["complete"] === false) {
     throw new ContractValidationError(
-      "Manifest sealedAt must match completedAt.",
+      "Cannot validate an incomplete scan as completed.",
     );
   }
 
@@ -579,7 +637,7 @@ async function validateSeal(
     artifactCollisionKeys.add(collisionKey);
     const digest =
       fileDigests.get(normalized) ??
-      (await sha256ScanFile(root, normalized, context, signal));
+      (await sha256ScanFile(root, normalized, context, signal)).sha256;
     if (digest !== artifact.sha256) {
       throw new ContractValidationError(
         `${context}: sealed artifact changed or is missing.`,
@@ -644,20 +702,32 @@ async function validateSeal(
   }
 }
 
+async function withVerifiedScanRoot<T>(
+  directory: string,
+  signal: AbortSignal | undefined,
+  read: (root: ScanRoot) => Promise<T>,
+  profile?: ScanRoot["profile"],
+): Promise<T> {
+  const root = await requireScanRoot(directory, signal, profile);
+  try {
+    const result = await read(root);
+    await verifyScanRoot(root, signal);
+    return result;
+  } finally {
+    root.reader.close();
+  }
+}
+
 export async function requireSealedScanFile(
   scanDirectory: string,
   relativePath: string,
   context: string,
   signal?: AbortSignal,
 ): Promise<string> {
-  const root = await requireScanRoot(scanDirectory, signal);
-  try {
+  return withVerifiedScanRoot(scanDirectory, signal, async (root) => {
     await checkScanFile(root, relativePath, context, signal);
-    await verifyScanRoot(root, signal);
     return join(root.path, portableRelativePath(relativePath, context));
-  } finally {
-    root.reader.close();
-  }
+  });
 }
 
 export async function readSealedScanFile(
@@ -666,20 +736,15 @@ export async function readSealedScanFile(
   context: string,
   signal?: AbortSignal,
 ): Promise<Buffer> {
-  const root = await requireScanRoot(scanDirectory, signal);
-  try {
-    const bytes = await readHeldFile(root, relativePath, context, signal);
-    await verifyScanRoot(root, signal);
-    return bytes;
-  } finally {
-    root.reader.close();
-  }
+  return withVerifiedScanRoot(scanDirectory, signal, (root) =>
+    readHeldFile(root, relativePath, context, signal),
+  );
 }
 
 async function requireScanRoot(
   scanDirectory: string,
   signal?: AbortSignal,
-  profile: ContractProfile = "sdk",
+  profile: AdmissionProfile = "sdk",
 ): Promise<ScanRoot> {
   throwIfAborted(signal);
   const absolute = resolve(scanDirectory);
@@ -688,7 +753,7 @@ async function requireScanRoot(
     const identity = await scanDirectoryIdentity(absolute);
     const path =
       process.platform === "win32"
-        ? resolvedPathText(absolute)
+        ? await realpath(absolute)
         : decodePosixBytes(
             await realpath(encodePosixPath(absolute), { encoding: "buffer" }),
           );
@@ -726,12 +791,7 @@ async function requireScanRoot(
 }
 
 async function scanDirectoryIdentity(path: string) {
-  if (process.platform === "win32") {
-    return windowsFileSystem(windowsBinding()).directoryIdentity(
-      widePath(path),
-    );
-  }
-  const metadata = await lstat(encodePosixPath(path), { bigint: true });
+  const metadata = await lstat(fsPath(path), { bigint: true });
   if (!metadata.isDirectory()) throw new Error("not a directory");
   return { dev: metadata.dev, ino: metadata.ino };
 }
@@ -807,7 +867,7 @@ function openHeldFile(
       error instanceof Error
     )
       throw new ContractValidationError(
-        `${context}: unable to open the checked regular file.`,
+        `${context}: unable to open the checked regular file. ${filesystemErrorMessage(error)}`,
         {
           cause: Object.assign(error, { path: join(root.path, normalized) }),
         },
@@ -833,40 +893,30 @@ async function readHeldFile(
   relativePath: string,
   context: string,
   signal?: AbortSignal,
-  digest?: ReturnType<typeof createHash>,
+  // Consume each chunk before its buffer is reused, in place of collecting it.
+  consume?: (chunk: Buffer) => void,
 ): Promise<Buffer> {
-  const file = openHeldFile(root, relativePath, context, signal);
+  const chunkSize = 64 * 1024;
+  const scratch = consume
+    ? (root.digestBuffer ??= Buffer.allocUnsafe(chunkSize))
+    : undefined;
   const chunks: Buffer[] = [];
+  const onChunk = consume ?? ((chunk: Buffer) => chunks.push(chunk));
+  const file = openHeldFile(root, relativePath, context, signal);
   try {
     while (true) {
       throwIfAborted(signal);
-      const chunk = file.read(64 * 1024);
+      const chunk = file.read(scratch ?? Buffer.allocUnsafe(chunkSize));
       if (chunk.length === 0) break;
-      if (digest) digest.update(chunk);
-      else chunks.push(chunk);
+      onChunk(chunk);
       await setImmediate();
     }
     throwIfAborted(signal);
     root.reader.verify();
-    return Buffer.concat(chunks);
   } finally {
     file.close();
   }
-}
-
-async function readScanJson(
-  root: ScanRoot,
-  relativePath: keyof typeof DOCUMENTS,
-  fileDigests: Map<string, string>,
-  signal?: AbortSignal,
-): Promise<Record<string, unknown>> {
-  const bytes = await readHeldFile(root, relativePath, relativePath, signal);
-  fileDigests.set(relativePath, hash("sha256", bytes));
-  return parseJson(
-    root.profile === "tracking" ? relativePath : join(root.path, relativePath),
-    bytes,
-    root.profile,
-  );
+  return Buffer.concat(chunks);
 }
 
 async function sha256ScanFile(
@@ -874,10 +924,36 @@ async function sha256ScanFile(
   relativePath: string,
   context: string,
   signal?: AbortSignal,
-): Promise<string> {
+) {
   const digest = createHash("sha256");
-  await readHeldFile(root, relativePath, context, signal, digest);
-  return digest.digest("hex");
+  let bytes = 0;
+  await readHeldFile(root, relativePath, context, signal, (chunk) => {
+    digest.update(chunk);
+    bytes += chunk.byteLength;
+  });
+  return { path: relativePath, sha256: digest.digest("hex"), bytes };
+}
+
+export async function digestSealedScanFiles(
+  scanDirectory: string,
+  relativePaths: readonly string[],
+  expected: ReadonlyMap<string, string>,
+) {
+  return withVerifiedScanRoot(scanDirectory, undefined, async (root) => {
+    const digests = [];
+    for (const path of relativePaths) {
+      const digest = await sha256ScanFile(root, path, path);
+      const seal = expected.get(path);
+      if (seal !== undefined && seal !== digest.sha256) {
+        throw new ContractValidationError(
+          `The sealed file ${path} changed before the hosted receipt was created.`,
+        );
+      }
+      digests.push(digest);
+      if (digest.bytes === 0) await setImmediate();
+    }
+    return digests;
+  });
 }
 
 async function readJson(
@@ -914,7 +990,8 @@ function parseJson(
     });
   }
   let payload: unknown;
-  const decimalFields = new WeakMap<object, Set<string>>();
+  // Tracking must distinguish integer line tokens from 41.0 or 41e0.
+  const decimalFields = new Map<object, string>();
   try {
     payload = JSON.parse(
       text,
@@ -928,12 +1005,11 @@ function parseJson(
           profile === "tracking" &&
           (key === "startLine" || key === "endLine") &&
           typeof value === "number" &&
-          context?.source !== undefined &&
-          /[.eE]/u.test(context.source)
+          /[.eE]/u.test(context?.source ?? "") &&
+          // Report startLine first regardless of JSON field order.
+          (key === "startLine" || !decimalFields.has(this))
         ) {
-          const fields = decimalFields.get(this) ?? new Set<string>();
-          fields.add(key);
-          decimalFields.set(this, fields);
+          decimalFields.set(this, key);
         }
         return value;
       },
@@ -941,7 +1017,7 @@ function parseJson(
   } catch (error) {
     const message = `${path}: invalid JSON: ${String(error)}`;
     throw new ContractValidationError(
-      profile === "tracking" && error instanceof SyntaxError
+      profile !== "sdk" && error instanceof SyntaxError
         ? escapeControls(message)
         : message,
       { cause: error },
@@ -950,35 +1026,23 @@ function parseJson(
   if (!isRecord(payload)) {
     throw new ContractValidationError(`${path}: expected a JSON object.`);
   }
-  validateParsedJson(
-    payload,
-    path,
-    !(
-      profile === "tracking" &&
-      payload["documentType"] === "codex-security.findings"
-    ),
-  );
-  // Canonical line numbers are authored as JSON integers by the producer.
-  // JSON.parse otherwise loses the distinction between 41, 41.0, and 41e0.
-  if (
-    profile === "tracking" &&
-    payload["documentType"] === "codex-security.findings" &&
-    Array.isArray(payload["findings"])
-  ) {
-    for (const [findingIndex, finding] of payload["findings"].entries()) {
-      if (!isRecord(finding)) continue;
-      for (const field of ["locations", "codeEvidence"]) {
-        const rows = finding[field];
-        if (!Array.isArray(rows)) continue;
-        for (const [rowIndex, row] of rows.entries()) {
-          if (!isRecord(row)) continue;
-          for (const line of ["startLine", "endLine"]) {
-            if (decimalFields.get(row)?.has(line)) {
-              throw new ContractValidationError(
-                `${path}.findings[${findingIndex}].${field}[${rowIndex}].${line}: expected an integer JSON number.`,
-              );
-            }
-          }
+  const trackingFindings =
+    profile !== "sdk" && payload["documentType"] === "codex-security.findings";
+  validateParsedJson(payload, path, !trackingFindings);
+  const findings = payload["findings"];
+  if (!trackingFindings || !decimalFields.size || !Array.isArray(findings))
+    return payload;
+  for (const [findingIndex, finding] of findings.entries()) {
+    if (!isRecord(finding)) continue;
+    for (const field of ["locations", "codeEvidence"]) {
+      const rows = finding[field];
+      if (!Array.isArray(rows)) continue;
+      for (const [rowIndex, row] of rows.entries()) {
+        const line = decimalFields.get(row);
+        if (line) {
+          throw new ContractValidationError(
+            `${path}.findings[${findingIndex}].${field}[${rowIndex}].${line}: expected an integer JSON number.`,
+          );
         }
       }
     }
@@ -1046,7 +1110,7 @@ async function loadContractValidators(
   ajv.addFormat("date-time", {
     type: "string",
     validate:
-      profile === "tracking"
+      profile !== "sdk"
         ? (value: string) => isTrackingDateTime(value, validRfc3339DateTime)
         : validRfc3339DateTime,
   });
@@ -1059,7 +1123,7 @@ async function loadContractValidators(
       throwIfAborted(signal);
       const message = error instanceof Error ? error.message : String(error);
       throw new ContractSchemaError(
-        profile === "tracking" &&
+        profile !== "sdk" &&
           error instanceof ContractValidationError &&
           (error.cause instanceof SyntaxError ||
             (error.cause instanceof Error &&
@@ -1069,7 +1133,7 @@ async function loadContractValidators(
         { cause: error },
       );
     });
-    if (profile === "tracking") adaptTrackingSchema(filename, schema);
+    if (profile !== "sdk") adaptTrackingSchema(filename, schema, profile);
     try {
       const validate = ajv.compile(schema);
       if ("$async" in validate && validate.$async === true) {

@@ -1,7 +1,5 @@
 /** @internal */
-export function isSafeNonNegativeInteger(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
+export { isSafeNonNegativeInteger } from "./token-usage.js";
 
 /** @internal */
 export function isNonEmptyString(value: unknown): value is string {
@@ -25,6 +23,7 @@ export const findingEntry = <T extends { findingId: string }>(
 /** @internal Optional observers must not block or interrupt their operation. */
 export function notify(callback: () => unknown): void {
   try {
-    void Promise.resolve(callback()).catch(() => {});
+    const result = callback();
+    if (result !== undefined) void Promise.resolve(result).catch(() => {});
   } catch {}
 }

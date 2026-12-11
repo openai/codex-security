@@ -1,5 +1,5 @@
 import { workbenchArgs } from "./workbench-arguments.js";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import {
   lstat,
@@ -24,7 +24,12 @@ import {
   bindImportedFindings,
   parseImportedFindings,
 } from "./findings-import.js";
+import { pathAncestors } from "./targets.js";
 import { ScanResult } from "./result.js";
+import {
+  recoverScanRegistration,
+  type RegisteredScan,
+} from "./saved-scan-bootstrap.js";
 import {
   bundledPluginRoot,
   cleanupSdkDirectory,
@@ -82,14 +87,13 @@ async function readImportSource(
   if (!selected.isFile()) {
     throw new CodexSecurityError("Import source must be a regular file.");
   }
-  for (let parent = dirname(inputPath); ; parent = dirname(parent)) {
+  for (const parent of pathAncestors(dirname(inputPath))) {
     signal?.throwIfAborted();
     if ((await lstat(parent)).isSymbolicLink()) {
       throw new CodexSecurityError(
         "Import source must not traverse directory links. Use the direct filesystem path.",
       );
     }
-    if (dirname(parent) === parent) break;
   }
   const path = join(await realpath(dirname(inputPath)), basename(inputPath));
   const file = await open(
@@ -132,7 +136,7 @@ export async function importScan(
     join(await realpath(tmpdir()), "codex-security-import-"),
   );
   const workbench = dependencies.runWorkbench ?? runWorkbench;
-  let activeScan: { id: string; options: WorkbenchCommandOptions } | undefined;
+  let activeScan: RegisteredScan | undefined;
   let scanDir = "";
   try {
     const pluginRoot = await resolvePluginPath(
@@ -229,6 +233,7 @@ export async function importScan(
       failureMessage: "Could not save the imported scan",
     };
     signal?.throwIfAborted();
+    const requestedScanId = randomUUID();
     const registration = await workbench(
       workbenchOptions,
       workbenchArgs("register-cli-scan", {
@@ -239,6 +244,7 @@ export async function importScan(
         parentScanId: options.parentScanId,
       }),
       JSON.stringify({
+        scanId: requestedScanId,
         surface: "cli",
         packageVersion: VERSION,
         recipe: {
@@ -250,7 +256,10 @@ export async function importScan(
           import: { format: options.format, sourcePath },
         },
       }),
-    );
+    ).catch((error: unknown) => {
+      activeScan = recoverScanRegistration(workbenchOptions, requestedScanId);
+      throw error;
+    });
     const scanId = registration["scanId"];
     const targetId = registration["targetId"];
     if (

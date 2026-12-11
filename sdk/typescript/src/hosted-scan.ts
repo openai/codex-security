@@ -1,13 +1,14 @@
 import { hash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
-  readScanFile,
+  digestScanFiles,
   safeScopePath,
   validatedFileDigests,
 } from "./contract.js";
 import { isRecord } from "./record.js";
 import { VERSION } from "./version.js";
 import {
+  hostedScanFailureStatus,
   ScanExecutionError,
   type ScanExecutor,
   type ScanExecutionResult,
@@ -20,21 +21,29 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import { CodexSecurity, type CodexSecuritySurface } from "./api.js";
 import { severityRubricSnapshotSchema } from "./classify-severity-records.js";
-import { ScanInterruptedError, errorMessage } from "./errors.js";
+import { errorMessage, ScanInterruptedError } from "./errors.js";
 import {
   abortable,
+  DiffTarget,
+  normalizeExcludedPaths,
   normalizeRepository,
   repositoryRevision,
+  resolveGitRef,
 } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
 
-/** Hosted v2 mirrors repository/paths targets; only Standard scans are supported. */
+const commitId = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
+
 export const HostedScanInputSchema = z.strictObject({
   version: z.literal(2),
   repository: z.string().min(1),
-  revision: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+  revision: commitId,
+  baseRevision: commitId.optional(),
   scope: z
-    .strictObject({ paths: z.array(z.string().min(1)).min(1) })
+    .strictObject({
+      paths: z.array(z.string().min(1)).min(1),
+      excludePaths: z.array(z.string().min(1)).optional(),
+    })
     .optional(),
   outputDirectory: z.string().min(1),
   stateDirectory: z.string().min(1),
@@ -118,6 +127,18 @@ export function normalizeHostedPaths(
       "Repository scope cannot be mixed with narrower paths.",
     );
   return normalized;
+}
+
+function normalizeHostedExclusions(
+  paths: readonly string[] | undefined,
+): string[] {
+  try {
+    const normalized = normalizeExcludedPaths(paths);
+    for (const path of normalized) safeScopePath(path);
+    return normalized.sort(comparePaths);
+  } catch (error) {
+    throw new HostedScanPreparationError("scope_syntax", errorMessage(error));
+  }
 }
 
 /** Validate every path at the frozen commit before registering a scan/executing. */
@@ -210,21 +231,36 @@ export function runHostedScan(
 export async function runHostedScanInternal(
   surface: CodexSecuritySurface,
   value: HostedScanInput,
-  options: HostedScanOptions,
+  options: HostedScanOptions & { diff?: string },
 ) {
   const input = HostedScanInputSchema.parse(value);
+  const baseRef = options.diff ?? input.baseRevision;
+  const excludePaths = normalizeHostedExclusions(input.scope?.excludePaths);
   const context = {
     repository: input.repository,
     revision: input.revision,
-    scope: { paths: normalizeHostedPaths(input.scope?.paths) },
+    ...(input.baseRevision && { baseRevision: input.baseRevision }),
+    scope: {
+      paths: normalizeHostedPaths(input.scope?.paths),
+      ...(excludePaths.length ? { excludePaths } : {}),
+    },
     identity: input.identity,
     ...(input.severityRubric === undefined
       ? {}
       : { severityRubric: input.severityRubric }),
   };
+  if (
+    baseRef !== undefined &&
+    (context.scope.paths[0] !== "." || excludePaths.length > 0)
+  )
+    throw new HostedScanPreparationError(
+      "scope_syntax",
+      "Hosted diff scans cannot be combined with a path scope.",
+    );
   let execution: ScanExecutionResult | undefined;
   let request: ScanExecutionRequest | undefined;
   let scanId: string | undefined;
+  let stoppedStatus: "canceled" | "failed" | undefined;
   let outputDirectory = resolve(input.outputDirectory);
   const base = () => ({
     version: 2 as const,
@@ -247,18 +283,33 @@ export async function runHostedScanInternal(
   });
   try {
     context.repository = await prepareHostedRepository(context, options.signal);
+    if (baseRef !== undefined) {
+      const resolvedBase = await resolveGitRef(
+        context.repository,
+        baseRef,
+        options.signal,
+      );
+      if (input.baseRevision && resolvedBase !== input.baseRevision)
+        throw new HostedScanPreparationError(
+          "revision_mismatch",
+          "Diff base does not match the frozen baseRevision.",
+        );
+      context.baseRevision = resolvedBase;
+    }
   } catch (error) {
     if (
       options.signal?.aborted &&
       (Object.is(error, options.signal.reason) ||
         (error instanceof DOMException && error.name === "AbortError"))
-    )
+    ) {
+      const status = hostedScanFailureStatus(undefined, options.signal);
       return {
         ...base(),
-        status: "canceled" as const,
-        error: `Canceled before checkout verification finished: ${errorMessage(error)}`,
+        status,
+        error: `${status === "canceled" ? "Canceled" : "Failed"} before checkout verification finished: ${errorMessage(error)}`,
         artifacts: [],
       };
+    }
     throw error;
   }
   const onEvent = (event: ScanExecutionEvent): void => {
@@ -293,12 +344,15 @@ export async function runHostedScanInternal(
     { surface },
   );
   try {
+    const { baseRevision, revision } = context;
     const result = await client.run(context.repository, {
-      target:
-        context.scope.paths[0] === "."
+      target: baseRevision
+        ? DiffTarget.refs({ base: baseRevision, head: revision })
+        : context.scope.paths[0] === "."
           ? "repository"
           : context.scope.paths.map((path) => `./${path}`),
       mode: "standard",
+      excludePaths,
       outputDir: outputDirectory,
       signal: options.signal,
       ownerSuggestions: input.ownerSuggestions,
@@ -309,6 +363,14 @@ export async function runHostedScanInternal(
         scanId = scan.scanId;
         outputDirectory = scan.scanDir;
       },
+      onLifecycle(scan) {
+        if (scan.status === "canceled" || scan.status === "failed")
+          stoppedStatus = scan.status;
+      },
+      onTelemetry({ outcome }) {
+        if (outcome === "canceled" || outcome === "failed")
+          stoppedStatus ??= outcome;
+      },
       onProgress(progress) {
         onEvent({ type: "progress", progress });
       },
@@ -316,24 +378,32 @@ export async function runHostedScanInternal(
         onEvent({ type: "activity", activity });
       },
     });
+    const { target } = result.manifest.scan;
     if (
-      result.manifest.scan.target.revision !== context.revision ||
+      (baseRevision ? target.headRevision : target.revision) !== revision ||
       // Owner cancellation cannot invalidate an already sealed base scan.
-      (await repositoryRevision(context.repository)) !== context.revision
+      (await repositoryRevision(context.repository)) !== revision
     )
       throw new Error(
         "Checkout changed from the frozen revision during execution.",
       );
     if (
+      baseRevision &&
+      (target.kind !== "git_diff" || target.baseRevision !== baseRevision)
+    )
+      throw new Error("Completed artifacts do not match the requested diff.");
+    if (
       !isDeepStrictEqual(
         [...result.manifest.scan.scope.includePaths].sort(comparePaths),
         context.scope.paths,
       ) ||
-      result.manifest.scan.scope.excludePaths.length !== 0
+      !isDeepStrictEqual(
+        [...result.manifest.scan.scope.excludePaths].sort(comparePaths),
+        excludePaths,
+      )
     )
       throw new Error("Completed artifacts do not match the requested scope.");
     const sources = result.manifest.scan["preservedSources"];
-    const sealedDigests = validatedFileDigests.get(result.manifest)!;
     const names = new Set([
       "scan-manifest.json",
       "findings.json",
@@ -343,25 +413,11 @@ export async function runHostedScanInternal(
     ]);
     if (result.ownerSuggestionsPath !== undefined)
       names.add("owner-suggestions.json");
-    const artifacts = await Promise.all(
-      [...names].sort().map(async (path) => {
-        const contents = await readScanFile(outputDirectory, path, path);
-        return {
-          path,
-          sha256: hash("sha256", contents),
-          bytes: contents.byteLength,
-        };
-      }),
+    const artifacts = await digestScanFiles(
+      outputDirectory,
+      [...names].sort(),
+      validatedFileDigests.get(result.manifest)!,
     );
-    // Report a seal mismatch after the concurrent reads have closed their files.
-    for (const { path, sha256 } of artifacts) {
-      const expected = sealedDigests.get(path);
-      if (expected !== undefined && expected !== sha256) {
-        throw new Error(
-          `The sealed file ${path} changed before the hosted receipt was created.`,
-        );
-      }
-    }
     return {
       ...base(),
       status: "completed" as const,
@@ -371,17 +427,16 @@ export async function runHostedScanInternal(
       artifacts,
     };
   } catch (error) {
+    // A late abort cannot turn a preparation or integrity error into cancellation.
+    let signal = options.signal;
     if (error instanceof ScanExecutionError) execution = error.result;
+    else if (!(error instanceof ScanInterruptedError)) signal = undefined;
+    const status = hostedScanFailureStatus(error, signal, execution);
     return {
       ...base(),
+      // A late abort during cleanup cannot change an already committed failure.
       status:
-        execution?.status === "acceptance_unknown"
-          ? ("acceptance_unknown" as const)
-          : options.signal?.aborted ||
-              execution?.status === "canceled" ||
-              error instanceof ScanInterruptedError
-            ? ("canceled" as const)
-            : ("failed" as const),
+        status === "acceptance_unknown" ? status : (stoppedStatus ?? status),
       error: errorMessage(error),
       artifacts: [],
     };

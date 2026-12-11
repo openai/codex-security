@@ -1,20 +1,41 @@
+export { startDependencyToolServer } from "./src/dependency-trace/host-server.js";
 import { closeSync, readFileSync, existsSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 export {
   parseCanonicalScanDraft,
   parseCurrentFindings,
 } from "./src/artifact-scan-draft.js";
+export { scanRestorationIdentity } from "./src/scan-read-root.js";
 export {
+  digestSealedScanFiles,
   loadSealedContract,
   readSealedScanFile,
   requireSealedScanFile,
 } from "./src/sealed-contract.js";
+import { withInventoryToolPaths } from "./src/helpers/inventory-git.js";
+export {
+  inventoryToolPath,
+  protectedHostPathResolver,
+} from "./src/helpers/inventory-git.js";
 export { validateTrackingSource } from "./src/helpers/validate-tracking-source.js";
+export async function validatePatchRiskAssessment(value: unknown) {
+  const validator =
+    await import("./src/helpers/validate-patch-risk-assessment.js");
+  return validator.validatePatchRiskAssessment(value);
+}
+export async function createDependencyGraphSession(
+  ...args: Parameters<
+    typeof import("./src/dependency-trace/session.js").createDependencyGraphSession
+  >
+) {
+  const { createDependencyGraphSession } =
+    await import("./src/dependency-trace/session.js");
+  return createDependencyGraphSession(...args);
+}
 import { parseArgs } from "node:util";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import { resolveSecurityMdCommand } from "./src/helpers/resolve-security-md";
 import { decodePosixBytes } from "./src/helpers/posix-path";
-import { windowsBinding } from "./src/native";
 import {
   normalizeCandidateBatch,
   normalizeCandidatesCommand,
@@ -46,12 +67,6 @@ if (
 
 function runHelper(): void {
   let commandLine = process.argv.slice(2);
-  if (process.platform === "win32") {
-    const original = windowsBinding().windowsArguments();
-    commandLine = original
-      .slice(original.length - commandLine.length)
-      .map((argument) => argument.toString("utf16le"));
-  }
   let posixHome = process.env.HOME;
   if (commandLine[0] === "--helper") {
     if (process.platform === "win32") {
@@ -78,22 +93,28 @@ function runHelper(): void {
       "Usage: store-findings\nReads a JSON object from stdin with an absolute stateDirectory and payload.entries containing finding and embedding records; payload.repositoryId is optional.",
     "list-stored-findings":
       "Usage: list-stored-findings\nReads a JSON object from stdin with an absolute stateDirectory, positive payload.limit and non-negative payload.offset.",
-    ...(process.env.CODEX_SECURITY_ENABLE_EXTERNAL_IMPORTS === "1"
-      ? {
-          "store-external-findings":
-            "Usage: store-external-findings\nReads a JSON object from stdin with an absolute stateDirectory and payload containing repository, provider, sourceKey and findings with source_finding_id and evidence.",
-          "list-external-findings":
-            "Usage: list-external-findings\nReads a JSON object from stdin with an absolute stateDirectory and payload.repository; payload.id optionally selects one external finding.",
-        }
-      : {}),
+    "finding-workflow-review":
+      "Usage: finding-workflow-review\nReads a JSON object from stdin with an absolute stateDirectory and a get-review or save-review payload.",
+    "store-external-findings":
+      "Usage: store-external-findings\nReads a JSON object from stdin with an absolute stateDirectory and payload containing repository, provider, sourceKey and findings with source_finding_id and evidence.",
+    "read-external-findings":
+      "Usage: read-external-findings\nReads a JSON object from stdin with an absolute stateDirectory and payload.repository. Select an id, an importId, or a list of findings with id and version.",
+    "list-external-imports":
+      "Usage: list-external-imports\nReads a JSON object from stdin with an absolute stateDirectory and payload.repository.",
+    "record-external-finding-publications":
+      "Usage: record-external-finding-publications\nReads a JSON object from stdin with an absolute stateDirectory and publication receipts for stored finding versions.",
+    "list-external-finding-publications":
+      "Usage: list-external-finding-publications\nReads a JSON object from stdin with an absolute stateDirectory and payload.repository. Select an optional finding id.",
     "find-potential-duplicates":
       "Usage: find-potential-duplicates\nReads a JSON object from stdin with an absolute stateDirectory, payload.findingId and payload.scope containing either repositoryId or allRepositories: true.",
     "store-dedupe-groups":
       "Usage: store-dedupe-groups\nReads a JSON object from stdin with an absolute stateDirectory and payload.groups containing arrays of finding IDs.",
     "list-dedupe-groups":
       "Usage: list-dedupe-groups\nReads a JSON object from stdin with an absolute stateDirectory and payload.findingId.",
+    "set-scan-thread":
+      "Usage: set-scan-thread\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId, threadId and optional timeBudgetStartedAt. Use the full scanId exactly as returned by scan registration, including case.",
     "severity-classification":
-      "Usage: severity-classification\nReads a JSON object from stdin with an absolute stateDirectory and payload describing the begin or save action.",
+      "Usage: severity-classification\nReads a JSON object from stdin with an absolute stateDirectory and payload describing the begin, save, or finish action.",
     "read-severity-classification":
       "Usage: read-severity-classification --scan-id <id>\nReads a JSON object from stdin with an absolute stateDirectory. Reads saved assessments without updating the database.",
   };
@@ -103,9 +124,11 @@ function runHelper(): void {
     command === "make-hosted-repo-scope-input" ||
     command === "make-diff-rank-input"
   ) {
-    void inventoryCommand(command, args).then((code) => {
-      process.exitCode = code;
-    });
+    void withInventoryToolPaths(() => inventoryCommand(command, args)).then(
+      (code) => {
+        process.exitCode = code;
+      },
+    );
   } else if (command === "resolve-security-md") {
     process.exitCode = resolveSecurityMdCommand(args, posixHome);
   } else if (command === "normalize-candidates") {

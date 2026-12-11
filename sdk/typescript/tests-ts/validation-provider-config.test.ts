@@ -1,0 +1,227 @@
+import { expect, test, spyOn } from "bun:test";
+import { mkdir, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { ContinuumValidationProvider } from "../src/continuum-validation-provider.js";
+import { ScanResult } from "../src/index.js";
+import { resolveProjectConfig } from "../src/project-config.js";
+import type {
+  ValidationItemRecord,
+  ValidationProviderAssessment,
+} from "../src/validation-provider.js";
+import { main } from "../src/cli.js";
+import { dependencies, fakeResult } from "./cli-fixtures.js";
+import { createCliTest } from "./support/cli-run.js";
+import { readJson, writeJson } from "./support/json.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+
+async function configuration(dir: string, provider = "continuum") {
+  const file = join(dir, "config.json");
+  await writeJson(file, {
+    scan: {
+      validation: {
+        provider,
+        continuum: {
+          environment_id: "environment-1",
+          include_local_validation: true,
+        },
+      },
+    },
+  });
+  return file;
+}
+
+function assessment(
+  itemId: string,
+  fields: Partial<ValidationItemRecord>,
+): ValidationProviderAssessment {
+  return {
+    record: {
+      itemId,
+      provider: "continuum",
+      severityBefore: "high",
+      severityAfter: "high",
+      verdict: "EXPLOITABLE",
+      reasons: [],
+      claimMatch: "unknown",
+      freshness: { stale: false, reasons: [] },
+      ...fields,
+    },
+    report: "Report for " + itemId,
+    unavailable: fields.unavailable,
+    disposition:
+      fields.unavailable || fields.terminalStatus ? "deferred" : "reportable",
+    provenance: { provider: "continuum", providerVersion: "1" },
+  };
+}
+
+function scanResult(scanDir: string) {
+  const result = new ScanResult({ ...fakeResult(["high", "high"]), scanDir });
+  for (const [i, finding] of result.findings.findings.entries()) {
+    finding.occurrenceId = "occ_" + i;
+    finding.findingId = "csf_" + i;
+  }
+  return result;
+}
+
+test("project settings preserve the configured Continuum AWS profile", () => {
+  const profile = "synthetic-profile";
+  const validation = {
+    provider: "continuum",
+    continuum: { environment_id: "environment-1", aws_profile: profile },
+  };
+  const { options } = resolveProjectConfig({ scan: { validation } });
+  expect(options.validationProvider?.continuum?.aws_profile).toBe(profile);
+});
+
+test("saved validation rejects a stopped scan and limits retry guidance to the pending occurrence", async () => {
+  await using dir = await scopedTemporaryDirectory("saved-validation-");
+  const file = await configuration(dir.path);
+  const findings = scanResult(dir.path).findings.findings;
+  const scan = {
+    scanId: "scan",
+    targetPath: dir.path,
+    progress: { status: "failed" },
+    sealManifestDigest: "sha256:" + "a".repeat(64),
+    findings: findings.map(({ occurrenceId, findingId }) => ({
+      occurrenceId,
+      findingId,
+    })),
+  };
+  const deps = dependencies({
+    currentDirectory: dir.path,
+    onWorkbench: () => ({ scan }),
+    readSavedFindings: async () => findings,
+  });
+  const args = ["validate", "--scan", "scan", "-c", file, "occ_1"];
+  const pending = assessment("occ_1", {
+    findingId: "accepted",
+    verdict: "UNAVAILABLE",
+    unavailable: "pending",
+  });
+  using provider = spyOn(
+    ContinuumValidationProvider.prototype,
+    "validateBatch",
+  ).mockResolvedValue([pending]);
+  const stopped = createCliTest(main);
+  expect(await stopped.runCli(args, deps)).toBe(2);
+  expect(stopped.stderr.text()).toContain("requires a completed scan");
+  expect(provider).not.toHaveBeenCalled();
+  scan.progress.status = "complete";
+  const retry = createCliTest(main);
+  expect(await retry.runCli([...args, "--json"], deps)).toBe(1);
+  expect(provider.mock.calls[0]?.[0]).toEqual([findings[1]!]);
+  expect(JSON.parse(retry.stdout.text())).toMatchObject({
+    status: "incomplete",
+    items: [pending.record],
+  });
+  expect(retry.stderr.text()).toContain("including any secrets");
+  expect(retry.stderr.text()).toContain("environment-1");
+  expect(retry.stderr.text()).toContain(
+    "Submitting or polling 1 selected finding.",
+  );
+  expect(retry.stderr.text()).toMatch(/validate --scan scan -c .*occ_1/);
+  expect(retry.stderr.text()).not.toContain("occ_0");
+  provider.mockResolvedValue([
+    assessment("occ_1", { terminalStatus: "PARTIAL", findingId: "accepted" }),
+  ]);
+  const partial = createCliTest(main);
+  expect(await partial.runCli(args, deps)).toBe(0);
+  expect(partial.stdout.text()).toContain("incomplete (1 finding)");
+  expect(partial.stdout.text()).toContain("occ_1 — deferred");
+  expect(partial.stderr.text()).not.toContain("To retry");
+});
+
+test.each([
+  [
+    "--validate=true",
+    "continuum",
+    { verdict: "UNCERTAIN", terminalStatus: "FAILED" },
+  ],
+  [
+    "--validate=continuum",
+    "unknown",
+    { verdict: "UNAVAILABLE", unavailable: "Try again" },
+  ],
+] as const)(
+  "%s writes both available and pending findings",
+  async (flag, configured, failed) => {
+    await using dir = await scopedTemporaryDirectory("scan-validation-");
+    const scanDir = join(dir.path, "scan");
+    const repository = join(dir.path, "repository");
+    await mkdir(scanDir);
+    await mkdir(repository);
+    const file = await configuration(dir.path, configured);
+    const result = scanResult(scanDir);
+    const deps = dependencies({ currentDirectory: repository, result });
+    const items = [
+      assessment("occ_0", {
+        providerSeverity: "critical",
+        reasons: [{ basis: "GRAPH", reason: "Exposed deployment" }],
+      }),
+      assessment("occ_1", failed),
+    ];
+    using provider = spyOn(
+      ContinuumValidationProvider.prototype,
+      "validateBatch",
+    ).mockResolvedValue(items);
+    const cli = createCliTest(main);
+    const args = [".", "-c", file, "--json"];
+    if (configured === "unknown") {
+      const rejected = createCliTest(main);
+      expect(await rejected.runCli(["scan", "--validate", ...args], deps)).toBe(
+        2,
+      );
+      expect(rejected.stderr.text()).toContain(
+        "Unknown validation provider: unknown",
+      );
+    }
+    expect(
+      await cli.runCli(["scan", flag, ...args], deps),
+      cli.stderr.text(),
+    ).toBe(0);
+    expect(provider.mock.calls[0]?.[0]).toEqual(result.findings.findings);
+    expect(provider.mock.calls[0]?.[1]).toMatchObject({
+      repositoryPath: repository,
+      checkSubmissionTarget: expect.any(Function),
+    });
+    const recordsPath = join(scanDir, "validation.json");
+    expect(JSON.parse(cli.stdout.text()).validation).toMatchObject({
+      status: "incomplete",
+      recordsPath,
+    });
+    expect(await readJson(recordsPath)).toEqual({
+      schemaVersion: 1,
+      items: items.map((i) => i.record),
+    });
+    expect(await readFile(join(scanDir, "validation.md"), "utf8")).toContain(
+      "Report for occ_0",
+    );
+    if (configured === "unknown") {
+      expect(cli.stderr.text()).toContain(
+        "scan.validation.provider to continuum",
+      );
+      expect(cli.stderr.text()).toContain("validate --scan");
+    }
+  },
+);
+
+test("explicit false suppresses a configured provider and local validation", async () => {
+  await using dir = await scopedTemporaryDirectory("disabled-validation-");
+  const file = await configuration(dir.path, "unknown");
+  const result = scanResult(dir.path);
+  const deps = dependencies({
+    currentDirectory: dir.path,
+    result,
+    onValidate: () => {
+      throw new Error("Unexpected local validation");
+    },
+  });
+  const cli = createCliTest(main);
+  expect(
+    await cli.runCli(
+      ["scan", "--validate=false", ".", "-c", file, "--json"],
+      deps,
+    ),
+  ).toBe(0);
+  expect(JSON.parse(cli.stdout.text()).validation).toBeUndefined();
+});

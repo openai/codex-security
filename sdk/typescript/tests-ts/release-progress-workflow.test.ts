@@ -1,22 +1,9 @@
-import { readFileSync } from "node:fs";
 import { expect, test } from "bun:test";
+import { renderProgress } from "../../../.github/scripts/release-progress.mjs";
+import { workflow, expression, interpolate } from "./support/workflow.js";
 
-const workflow = Bun.YAML.parse(
-  readFileSync(
-    new URL("../../../.github/workflows/release-progress.yml", import.meta.url),
-    "utf8",
-  ),
-) as {
-  on: { workflow_run: { workflows: string[]; types: string[] } };
-  concurrency: { group: string };
-  jobs: {
-    identify: {
-      permissions: Record<string, string>;
-      steps: Array<{ uses?: string; run: string }>;
-    };
-    report: { concurrency: { group: string; queue: string } };
-  };
-};
+const progress = workflow("release-progress");
+const identifyJob = progress.jobs["identify"]!;
 
 const sha = "a".repeat(40);
 const releasePull = {
@@ -42,7 +29,7 @@ function identify(
   const execute = new Function(
     "require",
     "process",
-    workflow.jobs.identify.steps[0]!.run,
+    identifyJob.steps![0]!.run!,
   );
   execute(
     (name: string) => {
@@ -81,30 +68,71 @@ function identify(
   return { output: output.join(""), calls };
 }
 
+function completed(name: string, conclusion = "success") {
+  return { name, status: "completed", conclusion };
+}
+
+test("release verification reports a failed packaged macOS check when publication is skipped", () => {
+  const release = workflow("node-release");
+  const jobName = release.jobs["macos-review-items"]!.name!;
+  const progress = renderProgress(
+    { "node-release": { status: "completed", conclusion: "failure" } },
+    {
+      "node-release": [
+        completed("verify"),
+        completed(jobName, "failure"),
+        completed("Publish npm and container images", "skipped"),
+      ],
+    },
+    false,
+  );
+  expect(progress).toContain("| Release verification | Failed |");
+});
+
+test("connects the coordinator's job names to their release stages", () => {
+  const stage = "node-github-release";
+  const jobs = workflow(stage).jobs;
+  const verified = workflow("container-publish").jobs["complete"]!.name;
+  const finished = [
+    completed(jobs["release"]!.name!),
+    completed(`${jobs["installed"]!.name} / linux`),
+    completed(jobs["action-verify"]!.name!),
+  ];
+  const render = () =>
+    renderProgress(
+      { [stage]: { status: "in_progress" } },
+      { [stage]: finished },
+      false,
+    );
+  const waiting = render();
+  expect(waiting).toContain("| GitHub Action | Waiting to publish |");
+  expect(waiting).toContain("| Final release status | Running |");
+  finished.push(
+    completed(jobs["action"]!.name!),
+    completed(`${jobs["container"]!.name} / ${verified}`),
+  );
+  expect(render()).toContain("| Final release status | Running |");
+  finished.push(completed(jobs["complete"]!.name!));
+  const body = render();
+  for (const row of [
+    "Public npm package and provenance",
+    "Published installation checks",
+    "GitHub Action",
+    "Container image",
+    "Final release status",
+  ])
+    expect(body).toContain(`| ${row} | Passed |`);
+});
+
 test("main CI completions report independently of cutting a release", () => {
-  expect(workflow.on).toHaveProperty("workflow_call");
-  expect(workflow.on.workflow_run).toEqual({
+  expect(progress.on).toHaveProperty("workflow_call");
+  expect(progress.on["workflow_run"]).toEqual({
     workflows: ["node-release", "node-github-release"],
     types: ["in_progress", "completed"],
   });
-  const cut = Bun.YAML.parse(
-    readFileSync(
-      new URL(
-        "../../../.github/workflows/node-release-cut.yml",
-        import.meta.url,
-      ),
-      "utf8",
-    ),
-  ) as {
-    on: Record<string, unknown>;
-    jobs: {
-      progress: { if: string; uses: string };
-      cut: {
-        env: { RELEASE_SHA: string };
-        steps: { uses?: string; with?: { ref?: string } }[];
-      };
-    };
-  };
+  const cut = workflow("node-release-cut");
+  const cutJob = cut.jobs["cut"]!;
+  const report = cut.jobs["progress"]!;
   expect(cut.on).toEqual({
     workflow_run: {
       workflows: ["node-ci"],
@@ -114,21 +142,19 @@ test("main CI completions report independently of cutting a release", () => {
     workflow_dispatch: null,
   });
   const verifiedSha = "${{ github.event.workflow_run.head_sha || github.sha }}";
-  expect(cut.jobs.cut.env.RELEASE_SHA).toBe(verifiedSha);
+  expect(cutJob.env!["RELEASE_SHA"]).toBe(verifiedSha);
   expect(
-    cut.jobs.cut.steps.find(({ uses }) => uses?.startsWith("actions/checkout@"))
-      ?.with?.ref,
+    cutJob.steps!.find(({ uses }) => uses?.startsWith("actions/checkout@"))
+      ?.with?.["ref"],
   ).toBe(verifiedSha);
-  expect(cut.jobs.progress.uses).toBe(
-    "./.github/workflows/release-progress.yml",
-  );
-  expect(cut.jobs.cut).not.toHaveProperty("needs");
-  expect(cut.jobs.progress).not.toHaveProperty("needs");
-  expect(cut.jobs.cut).toHaveProperty("concurrency", {
+  expect(report.uses).toBe("./.github/workflows/release-progress.yml");
+  expect(cutJob).not.toHaveProperty("needs");
+  expect(report).not.toHaveProperty("needs");
+  expect(cutJob).toHaveProperty("concurrency", {
     group: "node-release-cut",
     queue: "max",
   });
-  const selected = new Function("github", `return (${cut.jobs.progress.if})`);
+  const selected = (github: unknown) => expression(report.if!, { github });
   const context = {
     repository: "openai/codex-security",
     event_name: "workflow_run",
@@ -162,8 +188,8 @@ test("ordinary CI commits do not reach release checkout or reporting", () => {
     expect(identify(ciRun, [[pull]]).output).toBe("");
   }
   expect(identify(ciRun, [[]]).output).toBe("");
-  expect(workflow.jobs.identify.steps.every((step) => !step.uses)).toBe(true);
-  expect(workflow.jobs.identify.permissions).toEqual({
+  expect(identifyJob.steps!.every((step) => !step.uses)).toBe(true);
+  expect(identifyJob.permissions).toEqual({
     actions: "read",
     contents: "read",
     "pull-requests": "read",
@@ -218,20 +244,10 @@ function refreshGroup(
   name: string,
   inputs: Record<string, unknown> = {},
 ) {
-  return workflow.concurrency.group.replace(
-    /\$\{\{(.*?)\}\}/gu,
-    (_, expression) =>
-      String(
-        new Function(
-          "github",
-          "inputs",
-          `return ${expression.replaceAll("inputs.run-id", 'inputs["run-id"]')}`,
-        )(
-          { run_id: id, event: { action, workflow_run: { id: 101, name } } },
-          inputs,
-        ),
-      ),
-  );
+  return interpolate(progress.concurrency!.group, {
+    github: { run_id: id, event: { action, workflow_run: { id: 101, name } } },
+    inputs,
+  });
 }
 
 test("same-run refreshes coalesce without blocking observers or other stages", () => {
@@ -242,9 +258,52 @@ test("same-run refreshes coalesce without blocking observers or other stages", (
     refresh,
   );
   expect(refreshGroup(205, "", "", { "run-id": "102" })).not.toBe(refresh);
-  expect(workflow.jobs.report.concurrency).toEqual({
+  expect(progress.jobs["report"]!.concurrency).toEqual({
     group:
       "release-progress-${{ github.repository }}-${{ needs.identify.outputs.version }}",
     queue: "max",
   });
+});
+
+test("optional progress updates use main and keep write permissions scoped to their job", () => {
+  const report = progress.jobs["report"]!;
+  const watch = progress.jobs["watch"]!;
+  expect(progress.concurrency?.["cancel-in-progress"]).toBe(false);
+  expect(report.needs).toBe("identify");
+  expect(watch.needs).toBe("report");
+  expect(report.permissions).toEqual({
+    actions: "read",
+    contents: "read",
+    "pull-requests": "write",
+  });
+  expect(watch.permissions).toEqual({ actions: "write", contents: "read" });
+  for (const job of [report, watch]) {
+    expect(job["continue-on-error"]).toBe(true);
+    const checkout = job.steps!.find((step) =>
+      step.uses?.startsWith("actions/checkout@"),
+    );
+    expect(checkout?.with).toMatchObject({
+      ref: "refs/heads/main",
+      "persist-credentials": false,
+    });
+  }
+  expect(watch.steps!.at(-1)!.env?.["RELEASE_PROGRESS_WATCH"]).toBe("true");
+});
+test("a progress observer requires a PR and an active run or explicit watch request", () => {
+  const enabled = (
+    event_name: string,
+    action: string,
+    watch: boolean,
+    pull = "23",
+  ) =>
+    expression(progress.jobs["watch"]!.if!, {
+      needs: { report: { outputs: { pull } } },
+      github: { event_name, event: { action } },
+      inputs: { watch },
+    });
+  expect(enabled("workflow_run", "in_progress", false)).toBe(true);
+  expect(enabled("workflow_run", "completed", false)).toBe(false);
+  expect(enabled("workflow_dispatch", "", false)).toBe(false);
+  expect(enabled("workflow_dispatch", "", true)).toBe(true);
+  expect(enabled("workflow_dispatch", "", true, "")).toBe(false);
 });

@@ -40,7 +40,7 @@ export interface PrepareScanPublicationOptions {
   environment?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
   expectedScanId?: string;
-  /** Publish only these finding IDs from the supplied scan; dedupe representatives may belong to other scans. */
+  /** Publish only these finding IDs from the supplied scan. Use scanRepresentativeFindingIds from saved-scan dedupe. */
   findingIds?: readonly string[];
   /** Use this assessment; otherwise use the scan's saved classification when present. */
   classification?: SeverityClassification | ScanSeverityClassification;
@@ -62,21 +62,29 @@ export interface PreparedScanPublication {
 }
 
 export function linearPublicationArguments(
-  destination: LinearPublicationDestination,
-  issue: PreparedPublicationIssue,
-): Pick<PreparedPublicationIssue, "title" | "description" | "priority"> & {
-  team: string;
-  project?: string;
-} {
+  { teamId, projectId }: LinearPublicationDestination,
+  { title, description, priority }: PreparedPublicationIssue,
+) {
   return {
-    team: destination.teamId,
-    ...(destination.projectId === undefined
-      ? {}
-      : { project: destination.projectId }),
-    title: issue.title,
-    description: issue.description,
-    ...(issue.priority === undefined ? {} : { priority: issue.priority }),
+    team: teamId,
+    ...(projectId === undefined ? {} : { project: projectId }),
+    title,
+    description,
+    ...(priority === undefined ? {} : { priority }),
   };
+}
+
+export type PlannedLinearIssue = ReturnType<typeof planLinearIssues>[number];
+
+export function planLinearIssues({
+  destination,
+  issues,
+}: PreparedScanPublication) {
+  return issues.map((issue) => ({
+    findingId: issue.findingId,
+    occurrenceId: issue.occurrenceId,
+    arguments: linearPublicationArguments(destination, issue),
+  }));
 }
 
 const LINEAR_PRIORITIES = {

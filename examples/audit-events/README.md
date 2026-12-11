@@ -1,7 +1,6 @@
 # Review CEF audit events
 
-These synthetic CEF records demonstrate an audit-event review; they do not describe
-any customer's logging system. Run from this directory with a CLI built from these PRs:
+Run these synthetic examples from this directory with the Codex Security CLI.
 
 ```sh
 codex-security review-events --json < events.cef
@@ -14,12 +13,12 @@ optional grouping/history envelope: `events` and `contextEvents` contain the sam
 unchanged CEF strings. No collector or conversion to a proprietary event schema is
 needed. Collection, durable history, checkpoints, and paging belong to the caller.
 
-CEF 0 and 1 headers are supported, with or without a syslog prefix. Header framing
-and severity are checked; extension values are retained verbatim, including spaces,
-pipes, escaped equals signs, backslashes, and escaped newlines. This is not a complete
-CEF conformance validator or a syslog receiver. Physical newlines delimit records.
+Use UTF-8 with one CEF 0 or 1 record per line. The CLI ignores an optional byte
+order mark at the start of stdin and rejects invalid UTF-8. It checks framing,
+header escapes and severity while preserving the optional syslog prefix, spaces,
+pipes, escaped equals signs, backslashes, and escaped newlines.
 
-The header's event class ID names an event type, not an occurrence. Citation IDs use
+The header's event class ID names an event type. Citation IDs use
 `sha256:` followed by the SHA-256 of each complete UTF-8 record, including its optional
 syslog prefix and original escaping, excluding the transport line terminator. The
 model receives parallel `eventReferences` arrays; the records are not modified.

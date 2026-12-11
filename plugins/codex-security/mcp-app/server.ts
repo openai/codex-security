@@ -1,11 +1,14 @@
-import { workbenchArgs } from "./src/workbench-arguments.js";
+import {
+  workbenchArgs,
+  type WorkbenchFields,
+} from "./src/workbench-arguments.js";
 import { CodexSecurityStdioTransport } from "./src/stdio-transport.js";
 import {
   readingAnnotations,
   writingAnnotations,
 } from "./src/server/tool-annotations.js";
 import type { JsonObject } from "./src/types.js";
-import { isRecord as isJsonObject } from "./src/record.js";
+import { asRecord, isNonEmptyString, isRecord } from "./src/record.js";
 import { randomUUID } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
@@ -13,6 +16,10 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import * as z from "zod/v4";
 import { resolvePythonCommand } from "./src/python_command.js";
+import {
+  readSkillRuntimeInstructions,
+  skillRuntimeTopics,
+} from "../scripts/skill_instructions.mjs";
 import { version as MCP_APP_VERSION } from "./package.json";
 import {
   handoffClaimTokenSchema,
@@ -34,10 +41,29 @@ import {
   resolveDeepWorkerParentSandbox,
   type DeepWorkerParentSandbox,
 } from "./src/deep-scan/parent-sandbox.js";
-import { WorkbenchDeepScanStore } from "./src/deep-scan/store.js";
-import { readDeepScanProjectConfig } from "./src/deep-scan/project-config.js";
-import type { DeepScanRunState } from "./src/deep-scan/types.js";
+import {
+  ConcurrentDeepScanConfirmation,
+  WorkbenchDeepScanStore,
+} from "./src/deep-scan/store.js";
+import {
+  readDeepScanProjectConfig,
+  readSelectedProjectConfig,
+} from "./src/deep-scan/project-config.js";
+import type {
+  DeepScanLogEvent,
+  DeepScanRunState,
+} from "./src/deep-scan/types.js";
 import { PLUGIN_ROOT, runWorkbench, scanRoot } from "./src/workbench-client.js";
+import {
+  bindValidationProviderConfiguration,
+  validateCompletedScan,
+  validationCompletionText,
+  withAssignedAssessment,
+} from "./src/validation-provider.js";
+import {
+  validationProviderFromConfiguration,
+  type ValidationProviderConfiguration,
+} from "#validation-runtime";
 
 const USER_INPUT_WAIT_TIMEOUT_MS = 14 * 60 * 1000;
 const trimmedText = z.string().trim();
@@ -148,12 +174,31 @@ const openSchema = {
     .describe("Optional security focus supplied by the user."),
 };
 const sessionSchema = { sessionId: z.string().uuid() };
+const confirmedConcurrentScanIdsSchema = z
+  .array(z.string().uuid())
+  .optional()
+  .describe(
+    "Pass the scan IDs in a confirmationRequired result only after the user explicitly chooses Continue.",
+  );
 const startScanSchema = {
+  workspaceVersion: z
+    .string()
+    .optional()
+    .describe(
+      "Return the workspaceVersion from confirmationRequired with confirmedConcurrentScanIds.",
+    ),
+  confirmedConcurrentScanIds: confirmedConcurrentScanIdsSchema,
   ...sessionSchema,
   model: requiredText.max(200).optional(),
-  reasoningEffort: requiredText.max(32).optional(),
+  reasoningEffort: z.string().min(1).optional(),
 };
+const selectedProjectConfigSchema = pathSchema
+  .optional()
+  .describe(
+    "Project YAML/JSON configuration explicitly selected by the user. Never discover a repository configuration automatically.",
+  );
 const startPromptOnlyScanSchema = {
+  projectConfigPath: selectedProjectConfigSchema,
   diffTarget: diffTargetSchema
     .optional()
     .describe("Exact local Git revisions for Review changes mode."),
@@ -175,6 +220,7 @@ const startPromptOnlyScanSchema = {
     .describe("Optional security focus supplied by the user."),
 };
 const startHeadlessStandardScanSchema = {
+  projectConfigPath: selectedProjectConfigSchema,
   targetPath: pathSchema.describe("Resolved local target path."),
   scope: pathSchema
     .optional()
@@ -189,9 +235,9 @@ const startHeadlessStandardScanSchema = {
     .optional()
     .describe("Optional security focus supplied by the user."),
 };
-type PromptOnlyScanInput = z.output<
-  z.ZodObject<typeof startPromptOnlyScanSchema>
->;
+type ConversationScanInput =
+  | z.output<z.ZodObject<typeof startPromptOnlyScanSchema>>
+  | z.output<z.ZodObject<typeof startHeadlessStandardScanSchema>>;
 const userInputOptionSchema = z.strictObject({
   description: requiredText.max(1200),
   label: requiredText.max(200),
@@ -253,7 +299,7 @@ const targetInspectionSchema = {
 const projectConfigPathSchema = pathSchema
   .optional()
   .describe(
-    "Project YAML/JSON configuration explicitly selected by the user. Never discover or select a repository file automatically. Supported for Deep Scan only.",
+    "Project YAML/JSON configuration explicitly selected by the user. Never discover or select a repository file automatically. Provider validation runs host-side after sealing.",
   );
 const submissionSchema = {
   projectConfigPath: projectConfigPathSchema,
@@ -274,6 +320,7 @@ const setupInspectionSchema = {
 };
 const scanSchema = { scanId: z.string().uuid() };
 const startDeepScanSchema = {
+  confirmedConcurrentScanIds: confirmedConcurrentScanIdsSchema,
   projectConfigPath: projectConfigPathSchema,
   scanId: z
     .string()
@@ -309,9 +356,18 @@ const continuationMutationClaimSchema = {
 const scanContextUpdateSchema = {
   ...scanSchema,
   ...continuationMutationClaimSchema,
-  userContext: trimmedText.describe(
-    "Complete replacement context for the running scan. Pass an empty string to clear it.",
-  ),
+  maxTimeMinutes: z
+    .number()
+    .positive()
+    .optional()
+    .describe(
+      "Investigation minutes explicitly requested by the user for a native Standard or diff scan. The first allowance is retained across retries and resumes.",
+    ),
+  userContext: trimmedText
+    .optional()
+    .describe(
+      "Complete replacement context for the running scan. Pass an empty string to clear it. Omit it when setting only the investigation allowance.",
+    ),
 };
 const appScanContextUpdateSchema = {
   ...scanSchema,
@@ -393,6 +449,8 @@ const scanReadSchema = {
 };
 const scanContextSchema = {
   ...scanReadSchema,
+  requestId: z.string().uuid().optional(),
+  actionToken: z.string().uuid().optional(),
   handoffClaimToken: handoffClaimTokenSchema
     .optional()
     .describe(
@@ -469,6 +527,11 @@ const targetCollectionFiltersSchema = {
   targetId: requiredText.max(256).optional(),
 };
 const findingsPageSchema = {
+  occurrenceHash: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
+  sort: z.enum(["severity_asc", "severity_desc"]).optional(),
   ...collectionPageSchema,
   ...findingCollectionFiltersSchema,
   scanId: z.string().uuid(),
@@ -480,12 +543,19 @@ const globalFindingsPageSchema = {
   targetId: requiredText.max(256).optional(),
 };
 const scanListSchema = {
+  scanId: z.string().uuid().optional(),
+  sort: z
+    .enum(["started_desc", "started_asc", "name_desc", "name_asc"])
+    .optional(),
   ...collectionPageSchema,
   ...targetCollectionFiltersSchema,
   mode: z.enum(["diff", "standard", "deep"]).optional(),
   status: z.enum(["running", "complete", "failed", "canceled"]).optional(),
 };
 const repositoryListSchema = {
+  sort: z
+    .enum(["updated_desc", "updated_asc", "name_desc", "name_asc"])
+    .optional(),
   ...collectionPageSchema,
   ...targetCollectionFiltersSchema,
   status: z.enum(["scanned", "not_scanned", "open_findings"]).optional(),
@@ -506,6 +576,7 @@ export function createCodexSecurityServer(): McpServer {
     },
   );
   const deepScanCoordinators = new DeepScanCoordinatorRegistry();
+  const deepScanHost = new AbortController();
   const deepScanCompletions = new WeakMap<
     DeepScanCoordinator,
     Promise<ReturnType<typeof deepScanTerminalResult>>
@@ -520,10 +591,32 @@ export function createCodexSecurityServer(): McpServer {
       threadId: string;
     }
   >();
-  server.server.onclose = () =>
+  server.server.onclose = () => {
+    deepScanHost.abort();
     deepScanCoordinators.shutdown("mcp_transport_closed");
+  };
   const appMeta = { ui: { visibility: ["app"] as const } };
   const modelActionMeta = { ui: { visibility: ["model"] as const } };
+  server.registerTool(
+    "get_codex_security_skill_instructions",
+    {
+      title: "Read Codex Security workflow instructions",
+      description:
+        "Read the installed instructions for a workflow on this host. For scan setup, pass desktop only when the client identifies itself as the Codex desktop app.",
+      inputSchema: z.strictObject({
+        topic: z.enum(skillRuntimeTopics),
+        clientSurface: z.enum(["desktop", "headless"]).optional(),
+      }),
+      annotations: readingAnnotations,
+      _meta: modelActionMeta,
+    },
+    async ({ topic, clientSurface }) => {
+      const text = await readSkillRuntimeInstructions(PLUGIN_ROOT, topic, {
+        clientSurface,
+      });
+      return { content: [{ type: "text", text }] };
+    },
+  );
   const destructiveAnnotations = {
     ...writingAnnotations,
     destructiveHint: true,
@@ -547,55 +640,14 @@ export function createCodexSecurityServer(): McpServer {
       },
     },
     (_input, extra) => {
-      const metadata = requestMetadataFromExtra(extra);
-      const threadId =
-        typeof metadata?.threadId === "string" && metadata.threadId.trim()
-          ? metadata.threadId.trim()
-          : undefined;
-      const parsed = threadId
-        ? daybreakEntitlementContextSchema.safeParse(
-            metadata?.["openai/entitlementContext"],
-          )
-        : undefined;
-      const snapshot = parsed?.success
-        ? parsed.data.entitlements.cyber_trusted_access
-        : {
-            schemaVersion: 1 as const,
-            status: "unknown" as const,
-            grants: [],
-            checkedAt: new Date().toISOString(),
-            stale: false,
-          };
-      const status = snapshot.stale ? "unknown" : snapshot.status;
-      const programs =
-        status === "granted"
-          ? [
-              ...new Set(
-                snapshot.grants.map(({ level }) =>
-                  level === "tac3" || level === "government"
-                    ? "Daybreak Red"
-                    : "Daybreak Blue",
-                ),
-              ),
-            ]
-          : [];
-      const access = {
-        schemaVersion: snapshot.schemaVersion,
-        status,
-        programs,
-        checkedAt: snapshot.checkedAt,
-        stale: snapshot.stale,
-        ...(snapshot.enrollmentUrl
-          ? { enrollmentUrl: snapshot.enrollmentUrl }
-          : {}),
-      };
+      const access = daybreakAccess(extra);
       const warning =
         access.status === "not_granted"
           ? " This ChatGPT account check is advisory: a scan may run, but protected results associated with this account may not be displayable. It does not determine Amazon Bedrock model access or access to local CLI results."
           : "";
       return scanActionResult(
         access,
-        `Codex Security Daybreak access: status=${access.status}; programs=${programs.join(", ") || "none"}; checkedAt=${access.checkedAt}; stale=${access.stale}.${warning}`,
+        `Codex Security Daybreak access: status=${access.status}; programs=${access.programs.join(", ") || "none"}; checkedAt=${access.checkedAt}; stale=${access.stale}.${warning}`,
       );
     },
   );
@@ -605,67 +657,64 @@ export function createCodexSecurityServer(): McpServer {
     {
       title: "Start or Join Codex Security Standard Scan",
       description:
-        "Headless and CLI only. Start or rejoin a Standard security scan. Do not use for desktop scans, Review changes, Deep Scan, or an existing SDK-owned scan. Use the returned authoritative scanId, scanDir, and handoffClaimToken throughout preflight, reporting, and completion.",
+        "Start or rejoin a Standard scan from its owning conversation. Returns the bound target, scope, progress and handoff token.",
       inputSchema: startHeadlessStandardScanSchema,
       annotations: writingAnnotations,
       _meta: modelActionMeta,
     },
-    async ({ targetPath, scope, targetSummary, userContext }, extra) => {
+    async (input, extra) => {
       const threadId = threadIdFromExtra(extra);
       if (!threadId) {
         return toolErrorResult(
           "Starting a Standard scan requires the owning Codex thread context.",
         );
       }
-      const started = await startHeadlessStandardScan(
-        { targetPath, scope, targetSummary, userContext },
-        threadId,
-        codexModelSettingsFromExtra(extra),
-      );
-      const scan = isJsonObject(started.scan) ? started.scan : undefined;
-      const progress = isJsonObject(scan?.progress) ? scan.progress : undefined;
-      const workspace = isJsonObject(started.workspace)
-        ? started.workspace
-        : undefined;
-      const workspaceResults = isJsonObject(workspace?.results)
-        ? workspace.results
-        : undefined;
-      const scanId = scan?.scanId;
-      const scanDir = scan?.scanDir;
+      const started = await startConversationScan(input, threadId, extra);
+      const scan = startedScanSchema.safeParse(started).data?.scan;
+      const progress = asRecord(scan?.progress);
       const handoffClaimToken = scan?.handoffClaimToken;
       if (
-        (started.startDisposition !== "created" &&
-          started.startDisposition !== "joined") ||
-        typeof scanId !== "string" ||
-        !z.string().uuid().safeParse(scanId).success ||
+        !scan ||
         typeof handoffClaimToken !== "string" ||
-        !z.string().uuid().safeParse(handoffClaimToken).success ||
-        typeof scanDir !== "string" ||
-        !scanDir.trim() ||
-        scan?.mode !== "standard" ||
-        scan.handoffStatus !== "delivered" ||
+        !scanSchema.scanId.safeParse(handoffClaimToken).success ||
+        scan.mode !== "standard" ||
         scan.continuationThreadId !== threadId ||
         progress?.status !== "running" ||
         (started.startDisposition === "created" &&
-          progress.phase !== "preflight") ||
-        workspaceResults?.scanId !== scanId
+          progress.phase !== "threat_model")
       ) {
         return toolErrorResult(
-          "Codex Security returned malformed Standard scan ownership; no headless scan can continue.",
+          "Codex Security returned malformed Standard scan ownership.",
         );
       }
+      const { scanId, scanDir } = scan;
       authenticatedArtifactClaims.set(scanId, {
         claimToken: handoffClaimToken,
         threadId,
       });
+      const advisory =
+        started.startDisposition === "created"
+          ? standardAccessGuidance
+          : undefined;
       return scanActionResult(
         {
-          ...redactHandoffClaimToken(started),
+          startDisposition: started.startDisposition,
           scanId,
           scanDir,
           handoffClaimToken,
+          investigationPolicy: started.investigationPolicy,
+          reviewerFeedbackPath: started.reviewerFeedbackPath,
+          scan: modelScanContext({ scan }, { omitHandoffClaim: true }).scan,
         },
-        `${started.startDisposition === "created" ? "Started" : "Rejoined"} Standard scan ${scanId}. When the scan is in preflight, follow references/scan-runtime.md, then advance to threat_model before reviewing the target. Use available workers or parent fallback. Preserve the returned handoffClaimToken for scan progress, the semantic draft, and completion.`,
+        [
+          advisory,
+          validationNotice(started.workspace),
+          `${started.startDisposition === "created" ? "Started" : "Rejoined"} Standard scan ${scanId}. Use its target, scope and token for this review.`,
+          typeof started.reviewerFeedbackPath === "string" &&
+            `Read the saved reviewer feedback at ${started.reviewerFeedbackPath}.`,
+        ]
+          .filter(Boolean)
+          .join("\n"),
         scanId,
       );
     },
@@ -681,10 +730,8 @@ export function createCodexSecurityServer(): McpServer {
       annotations: writingAnnotations,
       _meta: modelActionMeta,
     },
-    async (
-      { mode, targetPath, scope, targetSummary, userContext, diffTarget },
-      extra,
-    ) => {
+    async (input, extra) => {
+      const { mode, diffTarget, scope, targetPath } = input;
       if (mode === "diff" && !diffTarget) {
         return toolErrorResult(
           "Review changes prompt-only scans require diffTarget.",
@@ -706,12 +753,9 @@ export function createCodexSecurityServer(): McpServer {
           "Starting a prompt-only scan requires the owning Codex thread context.",
         );
       }
-      const promptOnly = await startPromptOnlyScan(
-        { mode, targetPath, scope, targetSummary, userContext, diffTarget },
-        threadId,
-        codexModelSettingsFromExtra(extra),
+      return promptOnlyScanResult(
+        await startConversationScan(input, threadId, extra),
       );
-      return promptOnlyScanResult(promptOnly);
     },
   );
 
@@ -726,38 +770,12 @@ export function createCodexSecurityServer(): McpServer {
       _meta: modelActionMeta,
     },
     async ({ questions }, extra) => {
-      const signal = abortSignalFromExtra(extra);
-      if (!server.server.getClientCapabilities()?.elicitation?.form) {
-        return userInputToolResult("unavailable");
-      }
-      try {
-        const result = await server.server.elicitInput(
-          buildUserInputElicitation(questions),
-          {
-            timeout: USER_INPUT_WAIT_TIMEOUT_MS,
-            ...(signal ? { signal } : {}),
-          },
-        );
-        if (result.action !== "accept") {
-          return userInputToolResult(
-            result.action === "decline" ? "declined" : "cancelled",
-          );
-        }
-        if (!isJsonObject(result.content)) {
-          throw new Error(
-            "Accepted user input did not contain structured answers.",
-          );
-        }
-        // elicitInput validates accepted content against requestedSchema.
-        const answers = Object.fromEntries(
-          questions.map(({ id }) => [id, result.content![id] as string]),
-        );
-        return userInputToolResult("accepted", answers);
-      } catch (error) {
-        if (signal?.aborted) throw error;
-        await logUserInputFailure(server, error);
-        return userInputToolResult("unavailable");
-      }
+      const answer = await elicitUserInput(
+        server,
+        questions,
+        abortSignalFromExtra(extra),
+      );
+      return userInputToolResult(answer.status, answer.answers);
     },
   );
 
@@ -795,19 +813,35 @@ export function createCodexSecurityServer(): McpServer {
         );
       }
       const threadId = threadIdFromExtra(extra);
-      if (!threadId && !input.sessionId) {
-        return openWorkspaceResult(await createWorkspace({ ...input, mode }));
-      }
-      if (!threadId) {
-        throw new Error(
-          "Thread metadata is required to create or reopen a Codex Security workspace.",
+      let workspace;
+      if (input.sessionId) {
+        if (!threadId) {
+          throw new Error(
+            "Thread metadata is required to create or reopen a Codex Security workspace.",
+          );
+        }
+        workspace = await workbench("get-workspace", {
+          workspaceId: input.sessionId,
+          threadId,
+        });
+      } else {
+        workspace = await workbench(
+          "create-workspace",
+          {
+            workspaceId: randomUUID(),
+            threadId,
+            mode,
+            targetPath: input.targetPath,
+            targetTitle: input.targetTitle,
+            targetSummary: input.targetSummary,
+            scope: input.scope,
+            userContextStdin: Boolean(input.userContext),
+            ...diffTargetFields(input.diffTarget),
+          },
+          input.userContext,
         );
       }
-      return openWorkspaceResult(
-        input.sessionId
-          ? await getWorkspace(input.sessionId, threadId)
-          : await createWorkspace({ ...input, mode }, threadId),
-      );
+      return openWorkspaceResult(workspace as WorkspaceState);
     },
   );
 
@@ -822,9 +856,7 @@ export function createCodexSecurityServer(): McpServer {
       _meta: appMeta,
     },
     async ({ targetPath }) => {
-      const target = await runWorkbench(
-        workbenchArgs("inspect-target", { targetPath }),
-      );
+      const target = await workbench("inspect-target", { targetPath });
       return scanActionResult(
         { target },
         "Validated the local Codex Security target.",
@@ -843,24 +875,21 @@ export function createCodexSecurityServer(): McpServer {
       _meta: { ui: { visibility: ["app", "model"] } },
     },
     async ({ targetPath, scope, mode, diffTarget, projectConfigPath }) => {
-      const selected = await deepScanProjectSetup(
+      const selected = await projectSetup(
         targetPath,
         projectConfigPath,
         "preview",
-      );
-      const setup = await runWorkbench([
-        "inspect-setup",
-        "--target-path",
-        selected.targetPath,
-        `--scope=${scope}`,
-        "--mode",
         mode,
-        ...diffTargetArgs(diffTarget),
-        ...optionalArg("--deep-scan-project-json", selected.projectConfigJson),
-      ]);
+      );
+      const setup = await workbench("inspect-setup", {
+        ...selected,
+        scope,
+        mode,
+        ...diffTargetFields(diffTarget),
+      });
       return scanActionResult(
         { setup },
-        "Validated the local Codex Security setup.",
+        "Validated the local Codex Security setup." + validationNotice(setup),
       );
     },
   );
@@ -885,30 +914,24 @@ export function createCodexSecurityServer(): McpServer {
       diffTarget,
       projectConfigPath,
     }) => {
-      const selected = await deepScanProjectSetup(
+      const selected = await projectSetup(
         targetPath,
         projectConfigPath,
         "save",
+        mode,
       );
       return workspaceResult(
-        (await runWorkbench(
-          [
-            "save-workspace",
-            "--workspace-id",
-            sessionId,
-            "--target-path",
-            selected.targetPath,
-            `--scope=${scope}`,
-            "--mode",
+        (await workbench(
+          "save-workspace",
+          {
+            workspaceId: sessionId,
+            ...selected,
+            scope,
             mode,
-            ...definedArg("--target-summary", targetSummary),
-            ...(userContext ? ["--user-context-stdin"] : []),
-            ...diffTargetArgs(diffTarget),
-            ...optionalArg(
-              "--deep-scan-project-json",
-              selected.projectConfigJson,
-            ),
-          ],
+            targetSummary,
+            userContextStdin: Boolean(userContext),
+            ...diffTargetFields(diffTarget),
+          },
           userContext,
         )) as WorkspaceState,
       );
@@ -925,17 +948,83 @@ export function createCodexSecurityServer(): McpServer {
       annotations: nonIdempotentWritingAnnotations,
       _meta: appMeta,
     },
-    async ({ sessionId, model, reasoningEffort }) => {
-      const workspace = (await runWorkbench([
-        "start-scan",
-        "--workspace-id",
+    async (
+      {
         sessionId,
-        ...optionalArg("--model", model),
-        ...optionalArg("--reasoning-effort", reasoningEffort),
-        "--scan-root",
-        await scanRoot(),
-      ])) as WorkspaceState;
-      return workspaceResult(workspace, workspace.results?.scanId);
+        model,
+        reasoningEffort,
+        confirmedConcurrentScanIds,
+        workspaceVersion,
+      },
+      extra,
+    ) => {
+      let confirmed = confirmedConcurrentScanIds;
+      const fields = {
+        workspaceId: sessionId,
+        model,
+        reasoningEffort,
+        scanRoot: await scanRoot(),
+      };
+      for (;;) {
+        const result = await startWithValidation("start-scan", {
+          ...fields,
+          confirmedConcurrentScanId: confirmed,
+          workspaceVersion,
+        });
+        if (result.confirmationRequired !== true) {
+          const workspace = result as WorkspaceState;
+          return workspaceResult(workspace, workspace.results?.scanId);
+        }
+        workspaceVersion = z.string().parse(result.workspaceVersion);
+        const active = z
+          .array(
+            z.object({
+              scanId: z.string().uuid(),
+              targetPath: z.string(),
+              phase: z.string(),
+              startedAt: z.string(),
+            }),
+          )
+          .parse(result.otherRunningDeepScans);
+        const answer = await elicitUserInput(
+          server,
+          [
+            {
+              id: "concurrent_deep_scan",
+              header: "Concurrent Deep Scan",
+              question:
+                "These Deep scans are running:\n" +
+                active
+                  .map(
+                    (scan) =>
+                      `${scan.targetPath} — ${scan.phase}, started ${scan.startedAt}`,
+                  )
+                  .join("\n") +
+                "\nStarting another uses additional CPU, memory and tokens. Continue?",
+              options: [
+                {
+                  label: "Cancel (Recommended)",
+                  description: "Leave the existing scans running.",
+                },
+                {
+                  label: "Continue",
+                  description: "Start the new scan alongside the listed scans.",
+                },
+              ],
+            },
+          ],
+          abortSignalFromExtra(extra),
+        );
+        const choice = answer.answers?.concurrent_deep_scan;
+        if (choice === "Cancel (Recommended)")
+          return scanActionResult(
+            { status: "cancelled" },
+            "The new Deep Scan was cancelled.",
+          );
+        if (choice !== "Continue")
+          return concurrentDeepScanResult(active, workspaceVersion);
+        confirmed = active.map((scan) => scan.scanId);
+      }
     },
   );
 
@@ -954,6 +1043,7 @@ export function createCodexSecurityServer(): McpServer {
         scanId,
         targetPath,
         scope,
+        confirmedConcurrentScanIds,
         userContext,
         handoffClaimToken,
         projectConfigPath,
@@ -972,10 +1062,11 @@ export function createCodexSecurityServer(): McpServer {
         hasScanId &&
         (scope !== undefined ||
           normalizedUserContext !== undefined ||
+          confirmedConcurrentScanIds !== undefined ||
           projectConfigPath !== undefined)
       ) {
         return toolErrorResult(
-          "When scanId is present, omit targetPath, scope, userContext, and projectConfigPath; the persisted scan is authoritative.",
+          "When scanId is present, omit targetPath, scope, userContext, confirmedConcurrentScanIds, and projectConfigPath; the persisted scan is authoritative.",
         );
       }
       if (hasTarget && !wholeTargetScope(scope, targetPath)) {
@@ -1007,29 +1098,37 @@ export function createCodexSecurityServer(): McpServer {
         if (run.status !== "succeeded" || run.sdkOwnsCompletion)
           return deepScanTerminalResult(run);
         try {
-          const turnMetadata = codexTurnMetadataFromExtra(extra);
-          const turnId =
-            turnMetadata?.thread_source === "security_scan"
-              ? turnMetadata.turn_id
-              : undefined;
-          const completion = await runWorkbench([
-            "complete-scan",
-            "--scan-id",
-            run.scanId,
-            ...optionalArg("--claim-token", handoffClaimToken),
-            ...optionalArg("--thread-id", threadId),
-            ...optionalArg(
-              "--turn-id",
-              typeof turnId === "string" ? turnId : undefined,
-            ),
-          ]);
+          const completion = await workbench("complete-scan", {
+            scanId: run.scanId,
+            claimToken: handoffClaimToken,
+            threadId,
+            turnId: securityScanTurnId(extra),
+          });
           // Full findings and workspace history can exceed the host's tool-result limit.
-          const { progress, reportAvailable } = completion.scan as {
-            progress: { status: string };
-            reportAvailable: boolean;
-          };
+          const { progress, reportAvailable, usage, cost } =
+            completion.scan as {
+              progress: { status: string };
+              reportAvailable: boolean;
+              usage?: JsonObject;
+              cost?: { model: string; estimatedUsd: number };
+            };
+          // Rate-limit snapshots can grow independently of the measured scan totals.
+          const { accountRateLimits: _limits, ...scanUsage } = usage ?? {};
+          const validation = await validateCompletedScan(
+            completion.scan as JsonObject,
+            undefined,
+            deepScanHost.signal,
+          );
           return deepScanTerminalResult(run, {
-            scan: { progress: { status: progress.status }, reportAvailable },
+            ...(validation ? { validation } : {}),
+            scan: {
+              progress: { status: progress.status },
+              reportAvailable,
+              ...(usage && { usage: scanUsage }),
+              ...(cost && {
+                cost: { model: cost.model, estimatedUsd: cost.estimatedUsd },
+              }),
+            },
           });
         } catch (error) {
           logDeepScanEvent({
@@ -1051,9 +1150,11 @@ export function createCodexSecurityServer(): McpServer {
           scanId,
           targetPath,
           scope: hasTarget ? (scope ?? ".") : undefined,
+          confirmedConcurrentScanIds,
           userContext: normalizedUserContext,
           handoffClaimToken,
           threadId,
+          modelThreadId: threadId,
           projectConfigPath,
           ...modelSettings,
           serviceTier:
@@ -1135,6 +1236,18 @@ export function createCodexSecurityServer(): McpServer {
               scanId: begun.scanId,
             });
           }
+          if (begun.validationNotice && projectConfigPath !== undefined) {
+            const instructions = `The local Deep Scan continues. Call start_codex_security_deep_scan with only scanId ${begun.scanId} to await the result.`;
+            return scanActionResult(
+              {
+                scanId: begun.scanId,
+                validationNotice: begun.validationNotice,
+                instructions,
+              },
+              begun.validationNotice + "\n" + instructions,
+              begun.scanId,
+            );
+          }
           const terminal = await coordinator.wait(abortSignalFromExtra(extra));
           result = preparation.completion.result
             ? await preparation.completion.result
@@ -1160,11 +1273,9 @@ export function createCodexSecurityServer(): McpServer {
           transport.afterResultSent(extra.requestId, extra.signal, () =>
             deepScanStartLock.run(async () => {
               try {
-                await runWorkbench(
-                  workbenchArgs("acknowledge-deep-scan-result", {
-                    scanId: begun.scanId,
-                  }),
-                );
+                await workbench("acknowledge-deep-scan-result", {
+                  scanId: begun.scanId,
+                });
               } catch (error) {
                 logDeepScanEvent({
                   event: "target_result_acknowledgment_failed",
@@ -1176,6 +1287,8 @@ export function createCodexSecurityServer(): McpServer {
           );
         }
       } catch (error) {
+        if (error instanceof ConcurrentDeepScanConfirmation)
+          return concurrentDeepScanResult(error.activeScans);
         // Preparation has a recovery message; waiter failures retain their MCP error text.
         const message = !preparation
           ? deepScanInvocationFailureMessage(error)
@@ -1193,12 +1306,7 @@ export function createCodexSecurityServer(): McpServer {
     threadId?: string,
   ) => {
     const scanId = requestedScanId.toLowerCase();
-    const args = [
-      "cancel-scan",
-      "--scan-id",
-      scanId,
-      ...optionalArg("--thread-id", threadId),
-    ];
+    const cancelParent = () => workbench("cancel-scan", { scanId, threadId });
     let workspace: Awaited<ReturnType<typeof runWorkbench>> | undefined;
     if (threadId && deepScanCoordinators.get(scanId)) {
       await deepScanStore.get(scanId, threadId);
@@ -1207,32 +1315,30 @@ export function createCodexSecurityServer(): McpServer {
       scanId,
       "user_canceled_scan",
       async () => {
-        workspace = await runWorkbench(args);
+        workspace = await cancelParent();
       },
       async () => {
-        const current = (await runWorkbench(["get-scan", "--scan-id", scanId]))[
+        const current = (await workbench("get-scan", { scanId }))[
           "workspace"
         ] as JsonObject;
-        const scan = current["results"];
-        const progress = isJsonObject(scan) ? scan["progress"] : undefined;
+        const scan = asRecord(current.results);
+        const progress = asRecord(scan?.progress);
         return {
           status:
-            isJsonObject(progress) && typeof progress["status"] === "string"
-              ? progress["status"]
-              : undefined,
+            typeof progress?.status === "string" ? progress.status : undefined,
           failureMessage:
-            isJsonObject(scan) && typeof scan["failureMessage"] === "string"
-              ? scan["failureMessage"]
+            typeof scan?.failureMessage === "string"
+              ? scan.failureMessage
               : undefined,
         };
       },
     );
     if (workspace === undefined && canceledLocally) {
       // A joined caller did not perform the write. Read the requested parent.
-      const saved = (await runWorkbench(workbenchArgs("get-scan", { scanId })))
+      const saved = (await workbench("get-scan", { scanId }))
         .workspace as WorkspaceState;
       const scan = saved.results;
-      const progress = isJsonObject(scan?.progress) ? scan.progress : undefined;
+      const progress = asRecord(scan?.progress);
       if (progress?.status !== "running") {
         return workspaceResult(
           saved,
@@ -1244,7 +1350,7 @@ export function createCodexSecurityServer(): McpServer {
     }
     // The displayed workspace may already have a replacement scan.
     const { canceledScanId, ...displayedWorkspace } =
-      workspace ?? (await runWorkbench(args));
+      workspace ?? (await cancelParent());
     return workspaceResult(
       displayedWorkspace as unknown as WorkspaceState,
       canceledScanId === scanId ? canceledScanId : undefined,
@@ -1268,7 +1374,9 @@ export function createCodexSecurityServer(): McpServer {
           "Open the scan's continuation thread and try again, or cancel it from the Codex Security workbench.",
         );
       }
-      return cancelSecurityScan(scanId, threadId);
+      const canceled = await cancelSecurityScan(scanId, threadId);
+      modelScanContext(canceled.structuredContent);
+      return canceled;
     },
   );
 
@@ -1295,11 +1403,10 @@ export function createCodexSecurityServer(): McpServer {
       annotations: destructiveAnnotations,
       _meta: appMeta,
     },
-    async ({ scanId }) =>
-      scanActionResult(
-        await runWorkbench(workbenchArgs("recover-scan-results", { scanId })),
-        "Recovered retained Codex Security scan results.",
-      ),
+    workbenchAction(
+      "recover-scan-results",
+      "Recovered retained Codex Security scan results.",
+    ),
   );
 
   registerScanHandoffTools(server, { appMeta, runWorkbench, workspaceResult });
@@ -1315,15 +1422,8 @@ export function createCodexSecurityServer(): McpServer {
       _meta: appMeta,
     },
     async ({ scanId, occurrenceId }) => {
-      const context = await runWorkbench([
-        "get-scan",
-        "--scan-id",
-        scanId,
-        ...optionalArg("--occurrence-id", occurrenceId),
-      ]);
-      const loadedId = isJsonObject(context.scan)
-        ? context.scan.scanId
-        : undefined;
+      const context = await workbench("get-scan", { scanId, occurrenceId });
+      const loadedId = asRecord(context.scan)?.scanId;
       return scanActionResult(
         context,
         "Loaded Codex Security scan state.",
@@ -1337,24 +1437,12 @@ export function createCodexSecurityServer(): McpServer {
     {
       title: "List Codex Security Scans",
       description:
-        "App-only. Read persisted plugin-owned scan summaries for native Security navigation.",
+        "App-only. Search saved scans by full or partial ID or select an exact scanId. Sort by start time or folder name before paging. Bounded pages include the matching total.",
       inputSchema: scanListSchema,
       annotations: readingAnnotations,
       _meta: appMeta,
     },
-    async ({ limit, mode, offset, query, status, targetId }) =>
-      scanActionResult(
-        await runWorkbench([
-          "list-scans",
-          ...optionalArg("--query", query),
-          ...optionalArg("--target-id", targetId),
-          ...optionalArg("--status", status),
-          ...optionalArg("--mode", mode),
-          ...optionalNumberArg("--offset", offset),
-          ...optionalNumberArg("--limit", limit),
-        ]),
-        "Loaded Codex Security scan summaries.",
-      ),
+    workbenchAction("list-scans", "Loaded Codex Security scan summaries."),
   );
 
   server.registerTool(
@@ -1367,19 +1455,10 @@ export function createCodexSecurityServer(): McpServer {
       annotations: readingAnnotations,
       _meta: appMeta,
     },
-    async ({ limit, offset, query, severity, status, targetId }) =>
-      scanActionResult(
-        await runWorkbench([
-          "list-global-findings",
-          ...optionalArg("--query", query),
-          ...optionalArg("--severity", severity),
-          ...optionalArg("--status", status),
-          ...optionalArg("--target-id", targetId),
-          ...optionalNumberArg("--offset", offset),
-          ...optionalNumberArg("--limit", limit),
-        ]),
-        "Loaded Codex Security global findings.",
-      ),
+    workbenchAction(
+      "list-global-findings",
+      "Loaded Codex Security global findings.",
+    ),
   );
 
   server.registerTool(
@@ -1387,23 +1466,12 @@ export function createCodexSecurityServer(): McpServer {
     {
       title: "List Codex Security Repositories",
       description:
-        "App-only. Read plugin-owned repository summaries and their latest scan state.",
+        "App-only. Read saved repository summaries. Sort by folder name or latest update before paging. Sorted results flag duplicate folder names and unavailable finding counts.",
       inputSchema: repositoryListSchema,
       annotations: readingAnnotations,
       _meta: appMeta,
     },
-    async ({ limit, offset, query, status, targetId }) =>
-      scanActionResult(
-        await runWorkbench([
-          "list-repositories",
-          ...optionalArg("--query", query),
-          ...optionalArg("--target-id", targetId),
-          ...optionalArg("--status", status),
-          ...optionalNumberArg("--offset", offset),
-          ...optionalNumberArg("--limit", limit),
-        ]),
-        "Loaded Codex Security repositories.",
-      ),
+    workbenchAction("list-repositories", "Loaded Codex Security repositories."),
   );
 
   server.registerTool(
@@ -1411,41 +1479,52 @@ export function createCodexSecurityServer(): McpServer {
     {
       title: "Get Codex Security Scan Context",
       description:
-        "Load the authoritative target, mode, optional user context, artifact directory, live progress, and optional selected finding for a launched scan. Validated legacy finding details may be migrated.",
+        "Load the authoritative target, mode, optional user context, artifact directory, live progress, and optional selected finding for a launched scan. For a remediation stage, pass the supplied occurrenceId, requestId and actionToken to read only its assigned finding. Providing a launch token records delivery. Loading a running Standard scan with its token from the owning conversation advances preflight to threat_model unless a finding was selected. Validated legacy finding details may be migrated.",
       inputSchema: scanContextSchema,
       annotations: writingAnnotations,
       _meta: modelActionMeta,
     },
-    async ({ scanId, occurrenceId, handoffClaimToken }, extra) => {
-      const threadId = threadIdFromExtra(extra);
-      if (handoffClaimToken) {
-        await runWorkbench([
-          "mark-handoff-delivered",
-          "--scan-id",
+    async (
+      { scanId, occurrenceId, requestId, actionToken, handoffClaimToken },
+      extra,
+    ) => {
+      if (requestId || actionToken) {
+        if (!occurrenceId || !requestId || !actionToken) {
+          throw new Error(
+            "Remediation context requires occurrenceId, requestId and actionToken.",
+          );
+        }
+        const assigned = await workbench("get-scan", {
           scanId,
-          "--claim-token",
-          handoffClaimToken,
-          ...optionalArg("--thread-id", threadId),
-        ]);
-      }
-      const scanContext = await runWorkbench([
-        "get-scan",
-        "--scan-id",
-        scanId,
-        ...optionalArg("--occurrence-id", occurrenceId),
-      ]);
-      const scan = isJsonObject(scanContext.scan)
-        ? scanContext.scan
-        : undefined;
-      if (!handoffClaimToken && scan?.handoffStatus === "pending") {
-        const detail =
-          typeof scan.handoffClaimToken === "string"
-            ? "Pass the handoffClaimToken returned by the Codex Security scan launcher."
-            : "Claim the pending Codex Security scan handoff before loading its context.";
-        throw new Error(
-          `This Codex Security scan handoff has not been delivered. ${detail}`,
+          occurrenceId,
+          requestId,
+          actionToken,
+        });
+        return scanActionResult(
+          await withAssignedAssessment(assigned),
+          "Loaded the assigned remediation finding.",
         );
       }
+      const threadId = threadIdFromExtra(extra);
+      const cached = authenticatedArtifactClaims.get(scanId);
+      const { beganStandardReview, ...scanContext } = handoffClaimToken
+        ? await workbench("mark-handoff-delivered", {
+            scanId,
+            claimToken: handoffClaimToken,
+            threadId,
+            returnContext: true,
+            occurrenceId,
+          })
+        : await workbench("get-scan", {
+            scanId,
+            occurrenceId,
+            modelThreadId: threadId ?? "",
+            contextClaimToken:
+              threadId && cached?.threadId === threadId
+                ? cached.claimToken
+                : "",
+          });
+      const scan = asRecord(scanContext.scan);
       if (
         handoffClaimToken &&
         threadId &&
@@ -1460,8 +1539,9 @@ export function createCodexSecurityServer(): McpServer {
         });
       }
       return scanActionResult(
-        redactHandoffClaimToken(scanContext),
-        "Loaded Codex Security scan context.",
+        modelScanContext(scanContext, { omitHandoffClaim: true }),
+        (beganStandardReview === true && standardAccessGuidance) ||
+          "Loaded Codex Security scan context.",
       );
     },
   );
@@ -1475,38 +1555,33 @@ export function createCodexSecurityServer(): McpServer {
       annotations: writingAnnotations,
       _meta: appMeta,
     },
-    async ({ scanId, name }) =>
-      scanActionResult(
-        await runWorkbench([
-          "rename-scan",
-          "--scan-id",
-          scanId,
-          `--name=${name}`,
-        ]),
-        "Renamed Codex Security scan.",
-      ),
+    workbenchAction("rename-scan", "Renamed Codex Security scan."),
   );
 
   const updateRunningScanContext = async (input: {
     claimToken?: string;
     scanId: string;
     threadId?: string;
-    userContext: string;
+    userContext?: string;
+    maxTimeMinutes?: number;
     workspaceId?: string;
   }) => {
-    const updated = await runWorkbench(
-      [
-        "update-scan-context",
-        "--scan-id",
-        input.scanId,
-        "--user-context-stdin",
-        ...definedArg("--workspace-id", input.workspaceId),
-        ...definedArg("--thread-id", input.threadId),
-        ...optionalArg("--claim-token", input.claimToken),
-      ],
+    const updated = await workbench(
+      "update-scan-context",
+      {
+        scanId: input.scanId,
+        userContextStdin: input.userContext !== undefined,
+        maxTimeMinutes: input.maxTimeMinutes,
+        workspaceId: input.workspaceId,
+        threadId: input.threadId,
+        claimToken: input.claimToken,
+      },
       input.userContext,
     );
-    return scanActionResult(updated, "Updated Codex Security scan context.");
+    return scanActionResult(
+      input.threadId ? modelScanContext(updated) : updated,
+      "Updated Codex Security scan context.",
+    );
   };
 
   server.registerTool(
@@ -1514,12 +1589,15 @@ export function createCodexSecurityServer(): McpServer {
     {
       title: "Update Codex Security Scan Context",
       description:
-        "Replace the context for a running scan. The next phase uses the new value; workers in the current phase keep their original context.",
+        "Update the context for a running scan or set its native investigation allowance. Context replacements apply to the next phase.",
       inputSchema: scanContextUpdateSchema,
       annotations: writingAnnotations,
       _meta: modelActionMeta,
     },
-    async ({ scanId, userContext, handoffClaimToken }, extra) => {
+    async (
+      { scanId, userContext, handoffClaimToken, maxTimeMinutes },
+      extra,
+    ) => {
       const threadId = threadIdFromExtra(extra);
       if (!threadId) {
         return toolErrorResult(
@@ -1528,6 +1606,7 @@ export function createCodexSecurityServer(): McpServer {
       }
       return updateRunningScanContext({
         claimToken: handoffClaimToken,
+        maxTimeMinutes,
         scanId,
         threadId,
         userContext,
@@ -1546,10 +1625,8 @@ export function createCodexSecurityServer(): McpServer {
       _meta: appMeta,
     },
     async ({ scanId, userContext }) => {
-      const current = await runWorkbench(workbenchArgs("get-scan", { scanId }));
-      const workspace = isJsonObject(current.workspace)
-        ? current.workspace
-        : undefined;
+      const current = await workbench("get-scan", { scanId });
+      const workspace = asRecord(current.workspace);
       if (typeof workspace?.id !== "string") {
         return toolErrorResult(
           "Updating scan context requires its owning workspace.",
@@ -1573,72 +1650,22 @@ export function createCodexSecurityServer(): McpServer {
       annotations: writingAnnotations,
       _meta: modelActionMeta,
     },
-    async (
-      {
-        scanId,
-        deepReviewPass,
-        phase,
-        phaseItemsTotal,
-        phaseItemsCompleted,
-        phaseProgressUnit,
-        reviewItemsTotal,
-        reviewItemsCompleted,
-        reportableFindingsCount,
-        handoffClaimToken,
-      },
-      extra,
-    ) => {
+    async ({ scanId, handoffClaimToken, ...progress }, extra) => {
       const modelSettings = codexModelSettingsFromExtra(extra);
-      const current = await runWorkbench(workbenchArgs("get-scan", { scanId }));
-      const scan = isJsonObject(current.scan) ? current.scan : undefined;
-      const progress =
-        scan && isJsonObject(scan.progress) ? scan.progress : undefined;
-      if (
-        progress?.status === "running" &&
-        typeof scan?.handoffClaimToken === "string" &&
-        scan.handoffClaimToken !== handoffClaimToken
-      ) {
-        return toolErrorResult(
-          "Scan updates are owned by another continuation.",
-        );
-      }
-      if (
-        scan?.mode === "deep" &&
-        progress?.phase === "preflight" &&
-        progress.status === "running"
-      ) {
-        return scanActionResult(
-          redactHandoffClaimToken(current),
-          "Deep Scan is still preparing. Discovery progress begins after its setup worker succeeds.",
-        );
-      }
+      const { scan, deepPreflight } = await workbench("update-progress", {
+        scanId,
+        ...progress,
+        modelUpdate: true,
+        modelThreadId: threadIdFromExtra(extra) ?? "",
+        coordinatorGeneration: deepScanStore.coordinatorGeneration(scanId),
+        ...modelSettings,
+        claimToken: handoffClaimToken,
+      });
       return scanActionResult(
-        await runWorkbench([
-          "update-progress",
-          "--scan-id",
-          scanId,
-          ...(scan?.mode === "deep"
-            ? deepScanStore.coordinatorLeaseArgs(scanId)
-            : []),
-          ...optionalArg("--model", modelSettings.model),
-          ...optionalArg("--reasoning-effort", modelSettings.reasoningEffort),
-          ...optionalArg("--claim-token", handoffClaimToken),
-          ...optionalNumberArg("--deep-review-pass", deepReviewPass),
-          ...optionalArg("--phase", phase),
-          ...optionalNumberArg("--phase-items-total", phaseItemsTotal),
-          ...optionalNumberArg("--phase-items-completed", phaseItemsCompleted),
-          ...optionalArg("--phase-progress-unit", phaseProgressUnit),
-          ...optionalNumberArg("--review-items-total", reviewItemsTotal),
-          ...optionalNumberArg(
-            "--review-items-completed",
-            reviewItemsCompleted,
-          ),
-          ...optionalNumberArg(
-            "--reportable-findings-count",
-            reportableFindingsCount,
-          ),
-        ]),
-        "Updated Codex Security scan progress.",
+        { scan },
+        deepPreflight === true
+          ? "Deep Scan is still preparing. Discovery progress begins after its setup worker succeeds."
+          : "Updated Codex Security scan progress.",
       );
     },
   );
@@ -1648,33 +1675,37 @@ export function createCodexSecurityServer(): McpServer {
     {
       title: "Complete Codex Security Scan",
       description:
-        "Finalization only: validate and seal already-authored scan-manifest.json and findings.json, generate report.md, index findings, and mark the scan complete. For an app-backed running scan, scan-manifest.json is an unsealed draft and must omit scan.sealedAt and scan.artifacts; this tool supplies the exact workbench timestamps, seal, artifact digests, and derived finding identities. Call only after those canonical files exist; this tool does not create missing artifacts or run skipped phases. If it fails, surface the exact error and stop the current response without retrying completion or returning a final, no-findings, structured, or benchmark response.",
+        "On a completed scan, call again only if the user explicitly asks to retry or refresh supplemental validation. Finalization only for new scans: validate and seal already-authored scan-manifest.json and findings.json, generate report.md, index findings, and mark the scan complete. For an app-backed running scan, scan-manifest.json is an unsealed draft and must omit scan.artifacts; this tool supplies the exact workbench timestamps, seal, artifact digests, and derived finding identities. Call only after those canonical files exist; this tool does not create missing artifacts or run skipped phases. If it fails, surface the exact error and stop the current response without retrying completion or returning a final, no-findings, structured, or benchmark response.",
       inputSchema: completeScanSchema,
       annotations: writingAnnotations,
       _meta: modelActionMeta,
     },
     async ({ scanId, handoffClaimToken }, extra) => {
-      const turnMetadata = codexTurnMetadataFromExtra(extra);
-      const turnId =
-        turnMetadata?.thread_source === "security_scan"
-          ? turnMetadata.turn_id
-          : undefined;
       try {
-        const completed = await runWorkbench([
-          "complete-scan",
-          "--scan-id",
+        const threadId = threadIdFromExtra(extra);
+        const completed = await workbench("complete-scan", {
           scanId,
-          ...optionalArg("--claim-token", handoffClaimToken),
-          ...optionalArg("--thread-id", threadIdFromExtra(extra)),
-          ...optionalArg(
-            "--turn-id",
-            typeof turnId === "string" ? turnId : undefined,
-          ),
-        ]);
+          claimToken: handoffClaimToken,
+          threadId,
+          modelThreadId: threadId ?? "",
+          turnId: securityScanTurnId(extra),
+        });
+        const scan = asRecord(completed.scan);
+        const validation = scan
+          ? await validateCompletedScan(
+              scan,
+              undefined,
+              abortSignalFromExtra(extra),
+            )
+          : undefined;
         return scanActionResult(
-          completed,
-          "Validated and indexed the completed Codex Security scan.",
-          isJsonObject(completed.scan) ? completed.scan.scanId : undefined,
+          modelScanContext({
+            ...completed,
+            ...(validation ? { validation } : {}),
+          }),
+          "Validated and indexed the completed Codex Security scan." +
+            validationCompletionText(validation),
+          scan?.scanId,
         );
       } catch (error) {
         throw new Error(completionFailureMessage(error));
@@ -1697,18 +1728,10 @@ export function createCodexSecurityServer(): McpServer {
       annotations: writingAnnotations,
       _meta: appMeta,
     },
-    async ({ scanId, threadId, turnId, turnStatus }) =>
-      scanActionResult(
-        await runWorkbench(
-          workbenchArgs("finalize-scan-usage", {
-            scanId,
-            threadId,
-            turnId,
-            turnStatus,
-          }),
-        ),
-        "Recorded final Codex Security scan usage.",
-      ),
+    workbenchAction(
+      "finalize-scan-usage",
+      "Recorded final Codex Security scan usage.",
+    ),
   );
 
   server.registerTool(
@@ -1721,22 +1744,23 @@ export function createCodexSecurityServer(): McpServer {
       annotations: destructiveAnnotations,
       _meta: modelActionMeta,
     },
-    async ({ scanId, message, handoffClaimToken }) => {
-      const failed = await runWorkbench([
-        "fail-scan",
-        "--scan-id",
+    async ({ scanId, message, handoffClaimToken }, extra) => {
+      const failed = await workbench("fail-scan", {
         scanId,
-        `--message=${message}`,
-        ...optionalArg("--claim-token", handoffClaimToken),
-      ]);
-      const scan = failed["scan"];
-      const progress = isJsonObject(scan) ? scan["progress"] : undefined;
-      if (isJsonObject(progress) && progress["status"] === "failed")
+        modelThreadId: threadIdFromExtra(extra) ?? "",
+        message,
+        claimToken: handoffClaimToken,
+      });
+      const scan = asRecord(failed.scan);
+      const status = asRecord(scan?.progress)?.status;
+      if (status === "failed")
         deepScanCoordinators.get(scanId)?.failExternallyPersisted(message);
       return scanActionResult(
-        failed,
-        "Recorded the Codex Security scan failure.",
-        isJsonObject(scan) ? scan.scanId : undefined,
+        modelScanContext(failed),
+        status === "canceled"
+          ? "The Codex Security scan was already canceled."
+          : "Recorded the Codex Security scan failure.",
+        scan?.scanId,
       );
     },
   );
@@ -1751,19 +1775,10 @@ export function createCodexSecurityServer(): McpServer {
       annotations: writingAnnotations,
       _meta: appMeta,
     },
-    async ({ occurrenceId, status, closeReason, note }) =>
-      scanActionResult(
-        await runWorkbench([
-          "set-finding-triage",
-          "--occurrence-id",
-          occurrenceId,
-          "--status",
-          status,
-          ...optionalArg("--close-reason", closeReason),
-          ...definedArg("--note", note),
-        ]),
-        "Updated the local Codex Security finding status.",
-      ),
+    workbenchAction(
+      "set-finding-triage",
+      "Updated the local Codex Security finding status.",
+    ),
   );
 
   server.registerTool(
@@ -1776,17 +1791,10 @@ export function createCodexSecurityServer(): McpServer {
       annotations: writingAnnotations,
       _meta: appMeta,
     },
-    async ({ occurrenceId, requestId, actionToken }) =>
-      scanActionResult(
-        await runWorkbench(
-          workbenchArgs("request-finding-remediation", {
-            occurrenceId,
-            requestId,
-            actionToken,
-          }),
-        ),
-        "Queued the local Codex Security finding remediation request.",
-      ),
+    workbenchAction(
+      "request-finding-remediation",
+      "Queued the local Codex Security finding remediation request.",
+    ),
   );
 
   server.registerTool(
@@ -1799,18 +1807,10 @@ export function createCodexSecurityServer(): McpServer {
       annotations: writingAnnotations,
       _meta: appMeta,
     },
-    async ({ occurrenceId, requestId, expectedVersion, action, actionToken }) =>
+    async (input) =>
       scanActionResult(
-        await runWorkbench(
-          workbenchArgs("request-finding-remediation-action", {
-            occurrenceId,
-            requestId,
-            expectedVersion: String(expectedVersion),
-            action,
-            actionToken,
-          }),
-        ),
-        `Queued the local Codex Security finding remediation ${action} request.`,
+        await workbench("request-finding-remediation-action", input),
+        `Queued the local Codex Security finding remediation ${input.action} request.`,
       ),
   );
 
@@ -1862,19 +1862,7 @@ export function createCodexSecurityServer(): McpServer {
         annotations,
         _meta: appMeta,
       },
-      async ({ occurrenceId, requestId, actionToken }) =>
-        scanActionResult(
-          await runWorkbench([
-            command,
-            "--occurrence-id",
-            occurrenceId,
-            "--request-id",
-            requestId,
-            "--action-token",
-            actionToken,
-          ]),
-          message,
-        ),
+      workbenchAction(command, message),
     );
   }
 
@@ -1890,11 +1878,9 @@ export function createCodexSecurityServer(): McpServer {
     },
     async ({ patch, ...fields }) =>
       scanActionResult(
-        await runWorkbench(
-          workbenchArgs("set-finding-remediation", {
-            ...fields,
-            patchStdin: patch !== undefined,
-          }),
+        await workbench(
+          "set-finding-remediation",
+          { ...fields, patchStdin: patch !== undefined, assignedFinding: true },
           typeof patch === "object"
             ? Buffer.from(patch.content, patch.encoding)
             : patch,
@@ -1913,20 +1899,24 @@ export function createCodexSecurityServer(): McpServer {
       annotations: writingAnnotations,
       _meta: appMeta,
     },
-    async ({ scanId, artifact, format }) =>
-      scanActionResult(
-        await runWorkbench([
-          "export-findings",
-          "--scan-id",
-          scanId,
-          "--artifact",
-          artifact,
-          ...optionalArg("--format", format),
-        ]),
+    async ({ scanId, artifact, format }) => {
+      const result = await workbench("export-findings", {
+        scanId,
+        artifact,
+        format,
+      });
+      const count = asRecord(result.export)?.deferredCount;
+      const summary =
         artifact === "threat-model"
           ? "Exported the saved Codex Security threat model as Markdown."
-          : `Exported Codex Security findings as ${(format ?? "csv").toUpperCase()}.`,
-      ),
+          : `Exported Codex Security findings as ${(format ?? "csv").toUpperCase()}.`;
+      return scanActionResult(
+        result,
+        typeof count === "number" && count > 0
+          ? `${summary} Deferred review items: ${count}`
+          : summary,
+      );
+    },
   );
 
   server.registerTool(
@@ -1934,30 +1924,21 @@ export function createCodexSecurityServer(): McpServer {
     {
       title: "List Codex Security Findings",
       description:
-        "App-only. Load one bounded page of indexed findings for a completed local scan, migrating validated legacy finding details when needed.",
+        "App-only. Load one bounded page of indexed findings for a completed local scan, migrating validated legacy finding details when needed. Sort by severity or select one occurrence by the SHA-256 hex digest of its occurrence ID.",
       inputSchema: findingsPageSchema,
       annotations: writingAnnotations,
       _meta: appMeta,
     },
-    async ({ limit, offset, query, scanId, severity, status }) =>
-      scanActionResult(
-        await runWorkbench([
-          "list-findings",
-          "--scan-id",
-          scanId,
-          ...optionalArg("--query", query),
-          ...optionalArg("--severity", severity),
-          ...optionalArg("--status", status),
-          ...optionalNumberArg("--offset", offset),
-          ...optionalNumberArg("--limit", limit),
-        ]),
-        "Loaded a local Codex Security findings page.",
-      ),
+    workbenchAction(
+      "list-findings",
+      "Loaded a local Codex Security findings page.",
+    ),
   );
 
   registerFindingIssueTools(server, runWorkbench);
   registerCompactArtifactTools(server, {
     runWorkbench,
+    threadIdFromExtra,
     pluginRoot: PLUGIN_ROOT,
     resolveScanRoot: scanRoot,
     resolveHandoffClaimToken: (scanId, requestContext) => {
@@ -1971,121 +1952,105 @@ export function createCodexSecurityServer(): McpServer {
   return server;
 }
 
-async function createWorkspace(
-  input: {
-    diffTarget?: z.infer<typeof diffTargetSchema>;
-    mode?: "diff" | "standard" | "deep";
-    scope?: string;
-    targetPath?: string;
-    targetSummary?: string;
-    targetTitle?: string;
-    userContext?: string;
-  },
-  threadId?: string,
-): Promise<WorkspaceState> {
-  return (await runWorkbench(
-    [
-      "create-workspace",
-      "--workspace-id",
-      randomUUID(),
-      ...optionalArg("--thread-id", threadId),
-      ...optionalArg("--mode", input.mode),
-      ...optionalArg("--target-path", input.targetPath),
-      ...optionalArg("--target-title", input.targetTitle),
-      ...optionalArg("--target-summary", input.targetSummary),
-      ...optionalArg("--scope", input.scope),
-      ...(input.userContext ? ["--user-context-stdin"] : []),
-      ...diffTargetArgs(input.diffTarget),
-    ],
-    input.userContext,
-  )) as WorkspaceState;
-}
-
-async function getWorkspace(
-  workspaceId: string,
-  threadId?: string,
-): Promise<WorkspaceState> {
-  return (await runWorkbench([
-    "get-workspace",
-    "--workspace-id",
-    workspaceId,
-    ...optionalArg("--thread-id", threadId),
-  ])) as WorkspaceState;
-}
-
-async function startPromptOnlyScan(
-  input: PromptOnlyScanInput,
+async function startConversationScan(
+  input: ConversationScanInput,
   threadId: string,
-  modelSettings: { model?: string; reasoningEffort?: string } = {},
+  extra: unknown,
 ): Promise<JsonObject> {
-  const { mode, targetPath, scope, targetSummary, userContext, diffTarget } =
-    input;
-  return await runWorkbench(
-    [
-      "start-prompt-only-scan",
-      "--thread-id",
+  const prompt = "mode" in input ? input : undefined;
+  return startWithValidation(
+    prompt ? "start-prompt-only-scan" : "start-headless-standard-scan",
+    {
       threadId,
-      "--target-path",
-      targetPath,
-      `--scope=${scope}`,
-      "--mode",
-      mode,
-      ...optionalArg("--model", modelSettings.model),
-      ...optionalArg("--reasoning-effort", modelSettings.reasoningEffort),
-      ...optionalArg("--target-summary", targetSummary),
-      ...(userContext ? ["--user-context-stdin"] : []),
-      ...diffTargetArgs(diffTarget),
-      "--scan-root",
-      await scanRoot(),
-    ],
+      targetPath: input.targetPath,
+      scope: input.scope ?? ".",
+      mode: prompt?.mode,
+      ...codexModelSettingsFromExtra(extra),
+      targetSummary: input.targetSummary || undefined,
+      userContextStdin: Boolean(input.userContext),
+      ...diffTargetFields(prompt?.diffTarget),
+      scanRoot: await scanRoot(),
+    },
+    input.projectConfigPath,
+    input.userContext,
+  );
+}
+
+async function startWithValidation(
+  command: string,
+  args: WorkbenchFields,
+  projectConfigPath?: string,
+  userContext?: string,
+): Promise<JsonObject> {
+  let started = await workbench(
+    command,
+    { ...args, joinOnly: projectConfigPath !== undefined },
     userContext,
   );
+  if (
+    projectConfigPath !== undefined &&
+    typeof started.newScanTarget === "string"
+  ) {
+    const selected = await validationProjectSetup(
+      projectConfigPath,
+      started.newScanTarget,
+    );
+    started = await workbench(command, { ...args, ...selected }, userContext);
+  }
+  const configuration = started.validationProviderConfiguration as
+    ValidationProviderConfiguration | undefined;
+  if (configuration) {
+    const { scanId, targetPath } = (started.scan ?? started.results) as {
+      scanId: string;
+      targetPath: string;
+    };
+    const notice = await bindValidationProviderConfiguration(
+      scanId,
+      configuration,
+      started.startDisposition !== "joined",
+      projectConfigPath === undefined
+        ? undefined
+        : { file: projectConfigPath, target: targetPath, mode: "standard" },
+    );
+    if (notice)
+      ((started.workspace ?? started) as JsonObject).validationNotice = notice;
+    delete started.validationProviderConfiguration;
+  }
+  return started;
 }
 
-async function startHeadlessStandardScan(
-  input: {
-    targetPath: string;
-    scope?: string;
-    targetSummary?: string;
-    userContext?: string;
-  },
-  threadId: string,
-  modelSettings: { model?: string; reasoningEffort?: string } = {},
-): Promise<JsonObject> {
-  return await runWorkbench(
-    [
-      "start-headless-standard-scan",
-      "--thread-id",
-      threadId,
-      "--target-path",
-      input.targetPath,
-      `--scope=${input.scope ?? "."}`,
-      ...optionalArg("--model", modelSettings.model),
-      ...optionalArg("--reasoning-effort", modelSettings.reasoningEffort),
-      ...optionalArg("--target-summary", input.targetSummary),
-      ...(input.userContext ? ["--user-context-stdin"] : []),
-      "--scan-root",
-      await scanRoot(),
-    ],
-    input.userContext,
+async function validationProjectSetup(path: string, targetPath: string) {
+  const { input } = await readSelectedProjectConfig(
+    path,
+    targetPath,
+    "standard",
   );
+  const validation = input.scan?.validation;
+  if (!validation) return { targetPath };
+  validationProviderFromConfiguration(validation);
+  return { targetPath, validationProjectJson: JSON.stringify({ validation }) };
 }
 
-async function deepScanProjectSetup(
+async function projectSetup(
   targetPath: string,
   projectConfigPath: string | undefined,
   action: "preview" | "save",
+  mode: "standard" | "deep" | "diff",
 ) {
   if (projectConfigPath === undefined) return { targetPath };
   const inspectWithSetup =
     action === "preview" && (await isCanonicalDirectory(targetPath));
   if (!inspectWithSetup) targetPath = await inspectProjectTarget(targetPath);
   try {
+    if (mode !== "deep")
+      return await validationProjectSetup(projectConfigPath, targetPath);
     const project = await readDeepScanProjectConfig(
       projectConfigPath,
       targetPath,
     );
-    return { targetPath, projectConfigJson: JSON.stringify(project) };
+    if (project?.validation)
+      validationProviderFromConfiguration(project.validation);
+    return { targetPath, deepScanProjectJson: JSON.stringify(project) };
   } catch (error) {
     // Target or Git errors take precedence over an invalid project file.
     if (inspectWithSetup) await inspectProjectTarget(targetPath);
@@ -2112,9 +2077,7 @@ async function isCanonicalDirectory(targetPath: string): Promise<boolean> {
 }
 
 async function inspectProjectTarget(targetPath: string): Promise<string> {
-  const inspected = await runWorkbench(
-    workbenchArgs("inspect-target", { targetPath }),
-  );
+  const inspected = await workbench("inspect-target", { targetPath });
   if (typeof inspected.targetPath !== "string")
     throw new Error("Missing scan target path.");
   return inspected.targetPath;
@@ -2125,7 +2088,10 @@ function wholeTargetScope(
   targetPath: string | undefined,
 ): boolean {
   if (scope === undefined || scope === ".") return true;
-  return Boolean(targetPath && resolve(scope) === resolve(targetPath));
+  // A relative scope is inside the target, as in the workbench.
+  return Boolean(
+    targetPath && resolve(targetPath, scope) === resolve(targetPath),
+  );
 }
 
 function openWorkspaceResult(workspace: WorkspaceState) {
@@ -2136,22 +2102,29 @@ function openWorkspaceResult(workspace: WorkspaceState) {
   return result;
 }
 
-function redactHandoffClaimToken(result: JsonObject) {
-  const scan = isJsonObject(result.scan) ? result.scan : undefined;
-  if (scan) {
-    delete scan.handoffClaimToken;
+function modelScanContext<T extends JsonObject>(
+  context: T,
+  options?: { omitHandoffClaim: boolean },
+): T {
+  const workspace = asRecord(context.workspace);
+  // Only a workbench action handoff authorizes a model to act on a finding.
+  for (const scan of [context.scan, workspace?.results]) {
+    if (!isRecord(scan)) continue;
+    if (options?.omitHandoffClaim) delete scan.handoffClaimToken;
+    if (!Array.isArray(scan.findings)) continue;
+    for (const finding of scan.findings) {
+      if (isRecord(finding) && isRecord(finding.remediationState)) {
+        delete finding.remediationState.actionClaimToken;
+      }
+    }
   }
-  const workspace = isJsonObject(result.workspace)
-    ? result.workspace
-    : undefined;
-  const workspaceResults =
-    workspace && isJsonObject(workspace.results)
-      ? workspace.results
-      : undefined;
-  if (workspaceResults) {
-    delete workspaceResults.handoffClaimToken;
-  }
-  return result;
+  return context;
+}
+
+function validationNotice(value: unknown): string {
+  return isRecord(value) && typeof value.validationNotice === "string"
+    ? "\n" + value.validationNotice
+    : "";
 }
 
 function workspaceResult(workspace: WorkspaceState, scanId?: unknown) {
@@ -2165,37 +2138,43 @@ function workspaceResult(workspace: WorkspaceState, scanId?: unknown) {
       : "";
   return scanActionResult(
     { workspace },
-    `${setupSummary}${resultsSummary}`,
+    `${setupSummary}${resultsSummary}${validationNotice(workspace)}`,
     scanId,
   );
 }
 
+const standardAccessGuidance =
+  "For a ChatGPT-backed scan, follow the optional account check in the plugin's references/access-advisory.md before review. Skip it for Amazon Bedrock or API-key-only scans.";
+const startedScanSchema = z
+  .object({
+    startDisposition: z.enum(["created", "joined"]),
+    scan: z.looseObject({
+      scanId: scanSchema.scanId,
+      scanDir: z.string().refine((value) => value.trim().length > 0),
+      handoffStatus: z.literal("delivered"),
+    }),
+    workspace: z.object({ results: z.object({ scanId: z.string() }) }),
+  })
+  .refine(({ scan, workspace }) => scan.scanId === workspace.results.scanId);
+
 function promptOnlyScanResult(promptOnly: JsonObject) {
-  const startDisposition = promptOnly.startDisposition;
-  const scan = isJsonObject(promptOnly.scan) ? promptOnly.scan : undefined;
-  const workspace = isJsonObject(promptOnly.workspace)
-    ? promptOnly.workspace
-    : undefined;
-  const workspaceResults = isJsonObject(workspace?.results)
-    ? workspace.results
-    : undefined;
-  const scanId = scan?.scanId;
-  const scanDir = scan?.scanDir;
-  if (
-    (startDisposition !== "created" && startDisposition !== "joined") ||
-    !z.string().uuid().safeParse(scanId).success ||
-    typeof scanDir !== "string" ||
-    !scanDir.trim() ||
-    scan?.handoffStatus !== "delivered" ||
-    workspaceResults?.scanId !== scanId
-  ) {
+  const start = startedScanSchema.safeParse(promptOnly).data;
+  if (!start) {
     return toolErrorResult(
       "Codex Security prompt-only scan returned malformed context; no prompt-driven scan was started.",
     );
   }
+  const {
+    startDisposition,
+    scan: { scanId },
+  } = start;
+  const advisory =
+    start.scan.mode === "standard" && startDisposition === "created"
+      ? standardAccessGuidance
+      : undefined;
   return scanActionResult(
-    promptOnly,
-    `${startDisposition === "joined" ? "Rejoined" : "Started"} prompt-driven scan ${scanId}. Use the returned scanId and scanDir for every phase. Save progress and the final semantic draft with record_codex_security_scan_draft; the workbench writes the unsealed canonical files. Then call complete_codex_security_scan once to seal and index the completed findings.`,
+    modelScanContext(promptOnly),
+    `${advisory ? advisory + "\n" : ""}${startDisposition === "joined" ? "Rejoined" : "Started"} prompt-driven scan ${scanId}. Use the returned scanId and scanDir for every phase. Save progress and the final semantic draft with record_codex_security_scan_draft; the workbench writes the unsealed canonical files. Then call complete_codex_security_scan once to seal and index the completed findings.${validationNotice(promptOnly.workspace)}`,
     scanId,
   );
 }
@@ -2213,6 +2192,20 @@ function withScanTarget<T extends CallToolResult>(result: T, scanId: unknown) {
   };
 }
 
+function concurrentDeepScanResult(
+  activeScans: unknown[],
+  workspaceVersion?: string,
+) {
+  return scanActionResult(
+    {
+      confirmationRequired: true,
+      otherRunningDeepScans: activeScans,
+      ...(workspaceVersion && { workspaceVersion }),
+    },
+    `Other Deep scans are running: ${JSON.stringify(activeScans)}. Show their targets, phases and start times. Another scan uses additional CPU, memory and tokens. Ask the user to choose Cancel (Recommended) or Continue using the host's question UI or chat. Only after explicit Continue, retry the same launch with the listed scan IDs as confirmedConcurrentScanIds${workspaceVersion ? " and workspaceVersion " + workspaceVersion : ""}. A dismissal leaves the decision pending. Cancel leaves the running scans alone.`,
+  );
+}
+
 function scanActionResult<T extends JsonObject>(
   result: T,
   summary: string,
@@ -2220,7 +2213,15 @@ function scanActionResult<T extends JsonObject>(
 ) {
   return withScanTarget(
     {
-      content: [{ type: "text" as const, text: summary }],
+      content: [
+        {
+          type: "text" as const,
+          text:
+            typeof result.investigationPolicy === "string"
+              ? summary + "\n\n" + result.investigationPolicy
+              : summary,
+        },
+      ],
       structuredContent: result,
     },
     scanId,
@@ -2272,8 +2273,46 @@ function buildUserInputElicitation(
   };
 }
 
+type UserInputStatus = "accepted" | "declined" | "cancelled" | "unavailable";
+
+async function elicitUserInput(
+  server: McpServer,
+  questions: z.infer<typeof userInputQuestionsSchema>,
+  signal?: AbortSignal,
+): Promise<{ status: UserInputStatus; answers?: Record<string, string> }> {
+  if (!server.server.getClientCapabilities()?.elicitation?.form) {
+    return { status: "unavailable" };
+  }
+  try {
+    const result = await server.server.elicitInput(
+      buildUserInputElicitation(questions),
+      {
+        timeout: USER_INPUT_WAIT_TIMEOUT_MS,
+        ...(signal ? { signal } : {}),
+      },
+    );
+    if (result.action !== "accept") {
+      return { status: result.action === "decline" ? "declined" : "cancelled" };
+    }
+    if (!isRecord(result.content)) {
+      throw new Error(
+        "Accepted user input did not contain structured answers.",
+      );
+    }
+    // elicitInput validates accepted content against requestedSchema.
+    const answers = Object.fromEntries(
+      questions.map(({ id }) => [id, result.content![id] as string]),
+    );
+    return { status: "accepted", answers };
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    await logUserInputFailure(server, error);
+    return { status: "unavailable" };
+  }
+}
+
 function userInputToolResult(
-  status: "accepted" | "declined" | "cancelled" | "unavailable",
+  status: UserInputStatus,
   answers?: Record<string, string>,
 ) {
   const text =
@@ -2329,20 +2368,26 @@ function deepScanTerminalResult(
 ) {
   if (run.status === "succeeded") {
     if (!run.manifestPath) return undefined;
+    const outcome =
+      run.terminalReason === "capped" && run.completionSequence === 0
+        ? "The discovery deadline expired before any Standard scan completed. Report the coverage limitation."
+        : "Report the retained findings from completed Standard scans.";
     const instructions = run.sdkOwnsCompletion
-      ? `Deep Scan ${run.scanId} aggregated its validated findings under ${run.scanDir}. End this turn with the returned scanId and manifestPath. The SDK owns finalization and report generation after the turn ends.`
-      : `Deep Scan ${run.scanId} completed. The coordinator validated and sealed scan-manifest.json and findings.json and generated report.md under ${run.scanDir}. Independent Standard scans have already performed validation and attack-path analysis. Use the returned authoritative scanId, scanDir, and manifestPath. Do not call complete_codex_security_scan again, rerun worker phases, list candidates, submit another draft, or start a replacement scan. Report the completed results and link the generated report.`;
+      ? `Deep Scan ${run.scanId} stopped. ${outcome} End this turn with the returned scanId and manifestPath. The SDK owns finalization and report generation after the turn ends.`
+      : `Deep Scan ${run.scanId} completed. ${outcome} The coordinator sealed scan-manifest.json and findings.json and generated report.md under ${run.scanDir}. Use the returned authoritative scanId, scanDir, and manifestPath. Do not call complete_codex_security_scan again during this turn. Do not rerun worker phases, list candidates, submit another draft, or start a replacement scan. Link the generated report.`;
     return scanActionResult(
       {
         scanId: run.scanId,
         scanDir: run.scanDir,
         manifestPath: run.manifestPath,
+        completedAudits: run.completionSequence,
+        terminalReason: run.terminalReason,
         ...(completion === undefined
           ? {}
           : { completion, reportPath: resolve(run.scanDir, "report.md") }),
         instructions,
       },
-      instructions,
+      instructions + validationCompletionText(asRecord(completion?.validation)),
     );
   }
   if (run.status === "canceled") {
@@ -2364,98 +2409,112 @@ function deepScanTerminalResult(
   return undefined;
 }
 
-function logDeepScanEvent(event: {
-  event: string;
-  scanId: string;
-  workerId?: string;
-  kind?: string;
-  attempt?: number;
-  count?: number;
-  completed?: number;
-  newFindings?: number;
-  pass?: number;
-  reason?: string;
-  threadId?: string;
-  total?: number;
-}): void {
+function logDeepScanEvent(event: DeepScanLogEvent): void {
   console.error(
     JSON.stringify({ component: "codex_security_deep_scan", ...event }),
   );
 }
 
-function optionalArg(name: string, value: string | undefined): string[] {
-  return value ? [`${name}=${value}`] : [];
+function workbench(
+  command: string,
+  fields: WorkbenchFields,
+  input?: string | Buffer,
+) {
+  return runWorkbench(workbenchArgs(command, fields), input);
 }
 
-function definedArg(name: string, value: string | undefined): string[] {
-  return value === undefined ? [] : [`${name}=${value}`];
+function workbenchAction(command: string, summary: string) {
+  return async (input: WorkbenchFields) =>
+    scanActionResult(await workbench(command, input), summary);
 }
 
-function optionalNumberArg(name: string, value: number | undefined): string[] {
-  return value === undefined ? [] : [name, String(value)];
-}
-
-function diffTargetArgs(
+function diffTargetFields(
   target: z.infer<typeof diffTargetSchema> | undefined,
-): string[] {
-  if (!target) return [];
-  return [
-    "--diff-target-kind",
-    target.kind,
-    ...optionalArg(
-      "--diff-base-revision",
-      "baseRevision" in target ? target.baseRevision : undefined,
-    ),
-    ...optionalArg(
-      "--diff-head-revision",
-      "headRevision" in target ? target.headRevision : undefined,
-    ),
-    ...optionalArg(
-      "--diff-content-digest",
-      "contentDigest" in target ? target.contentDigest : undefined,
-    ),
-  ];
+) {
+  if (!target) return {};
+  return {
+    diffTargetKind: target.kind,
+    diffBaseRevision: target.baseRevision,
+    diffHeadRevision: target.headRevision,
+    diffContentDigest:
+      target.kind === "working_tree" ? target.contentDigest : undefined,
+  };
+}
+
+function securityScanTurnId(extra: unknown): string | undefined {
+  const metadata = codexTurnMetadataFromExtra(extra);
+  return metadata?.thread_source === "security_scan" &&
+    typeof metadata.turn_id === "string" &&
+    metadata.turn_id
+    ? metadata.turn_id
+    : undefined;
+}
+
+function daybreakAccess(extra: unknown) {
+  const metadata = requestMetadataFromExtra(extra);
+  const parsed = isNonEmptyString(metadata?.threadId)
+    ? daybreakEntitlementContextSchema.safeParse(
+        metadata?.["openai/entitlementContext"],
+      )
+    : undefined;
+  const snapshot = parsed?.success
+    ? parsed.data.entitlements.cyber_trusted_access
+    : {
+        schemaVersion: 1 as const,
+        status: "unknown" as const,
+        grants: [],
+        checkedAt: new Date().toISOString(),
+        stale: false,
+      };
+  const status = snapshot.stale ? "unknown" : snapshot.status;
+  const programs =
+    status === "granted"
+      ? [
+          ...new Set(
+            snapshot.grants.map(({ level }) =>
+              level === "tac3" || level === "government"
+                ? "Daybreak Red"
+                : "Daybreak Blue",
+            ),
+          ),
+        ]
+      : [];
+  return {
+    schemaVersion: snapshot.schemaVersion,
+    status,
+    programs,
+    checkedAt: snapshot.checkedAt,
+    stale: snapshot.stale,
+    ...(snapshot.enrollmentUrl
+      ? { enrollmentUrl: snapshot.enrollmentUrl }
+      : {}),
+  };
 }
 
 function requestMetadataFromExtra(extra: unknown): JsonObject | undefined {
-  if (!isJsonObject(extra)) return undefined;
-  const requestInfo = isJsonObject(extra.requestInfo)
-    ? extra.requestInfo
-    : undefined;
-  return isJsonObject(requestInfo?._meta)
-    ? requestInfo._meta
-    : isJsonObject(extra._meta)
-      ? extra._meta
-      : undefined;
+  const request = asRecord(extra);
+  const forwarded = asRecord(request?.requestInfo);
+  return asRecord(forwarded?._meta) ?? asRecord(request?._meta);
 }
 
 function threadIdFromExtra(extra: unknown): string | undefined {
   const metadata = requestMetadataFromExtra(extra);
-  for (const key of [
-    "openai/threadId",
-    "openai/thread_id",
-    "codexThreadId",
-    "codex_thread_id",
-    "threadId",
-    "thread_id",
-  ]) {
-    const value = metadata?.[key];
-    if (typeof value === "string" && value.trim()) return value.trim();
-  }
-  const thread = isJsonObject(metadata?.thread) ? metadata.thread : undefined;
-  if (typeof thread?.id === "string" && thread.id.trim())
-    return thread.id.trim();
-  const threadId = codexTurnMetadataFromExtra(extra)?.thread_id;
-  return typeof threadId === "string" && threadId.trim()
-    ? threadId.trim()
-    : undefined;
+  return [
+    metadata?.["openai/threadId"],
+    metadata?.["openai/thread_id"],
+    metadata?.codexThreadId,
+    metadata?.codex_thread_id,
+    metadata?.threadId,
+    metadata?.thread_id,
+    asRecord(metadata?.thread)?.id,
+    asRecord(metadata?.["x-codex-turn-metadata"])?.thread_id,
+  ]
+    .find(isNonEmptyString)
+    ?.trim();
 }
 
 function codexTurnMetadataFromExtra(extra: unknown): JsonObject | undefined {
-  const metadata = requestMetadataFromExtra(extra);
-  return isJsonObject(metadata?.["x-codex-turn-metadata"])
-    ? metadata["x-codex-turn-metadata"]
-    : undefined;
+  return asRecord(requestMetadataFromExtra(extra)?.["x-codex-turn-metadata"]);
 }
 
 function codexParentTurnFromExtra(
@@ -2478,22 +2537,16 @@ function codexModelSettingsFromExtra(extra: unknown): {
 } {
   // Codex supplies the already-resolved runtime model and effective effort on every MCP call.
   const turnMetadata = codexTurnMetadataFromExtra(extra);
-  const model =
-    typeof turnMetadata?.model === "string"
-      ? turnMetadata.model.trim()
-      : undefined;
-  const reasoningEffort =
-    typeof turnMetadata?.reasoning_effort === "string"
-      ? turnMetadata.reasoning_effort.trim()
-      : undefined;
+  const model = turnMetadata?.model;
+  const effort = turnMetadata?.reasoning_effort;
   return {
-    ...(model ? { model } : {}),
-    ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(isNonEmptyString(model) ? { model: model.trim() } : {}),
+    ...(isNonEmptyString(effort) ? { reasoningEffort: effort } : {}),
   };
 }
 
 function abortSignalFromExtra(extra: unknown): AbortSignal | undefined {
-  if (!isJsonObject(extra)) return undefined;
+  if (!isRecord(extra)) return undefined;
   return extra.signal instanceof AbortSignal ? extra.signal : undefined;
 }
 

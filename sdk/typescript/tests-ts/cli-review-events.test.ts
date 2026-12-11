@@ -3,6 +3,7 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { main } from "../src/cli.js";
+import { readEventLines } from "../src/event-input.js";
 import { reviewSecurityEventsInternal } from "../src/review-events.js";
 import { loadProjectConfig } from "../src/project-config.js";
 import { dependencies, FakeSignals } from "./cli-fixtures.js";
@@ -19,6 +20,45 @@ const batch = {
   source: "synthetic-audit",
   groups: [{ id: "g", events: [] }],
 };
+
+test("review-events preserves split UTF-8 and removes only the initial stream BOM", async () => {
+  const record = "CEF:0|Example|Audit|1|100|Login|5|msg=café  ";
+  const records = [record, "\uFEFF" + record];
+  const bytes = Buffer.from("\uFEFF" + records.join("\r\n") + "\r\n");
+  const input = () =>
+    Readable.from(Array.from(bytes, (byte) => Buffer.of(byte)));
+  expect(await Array.fromAsync(readEventLines(input()))).toEqual(records);
+  const deps = dependencies();
+  deps.recordsInput = input();
+  deps.reviewSecurityEvents = async (value) => {
+    expect(value).toEqual(records);
+    return { schemaVersion: 1, source: "cef", groups: [] };
+  };
+  const cli = createCliTest(main);
+  expect(await cli.runCli(["review-events", "--json"], deps)).toBe(0);
+});
+
+test.each([Buffer.of(0xff), Buffer.of(0xe2, 0x82)])(
+  "review-events rejects invalid UTF-8 before reviewing any group",
+  async (suffix) => {
+    const record = "CEF:0|Example|Audit|1|100|Login|5|msg=";
+    const deps = dependencies();
+    deps.recordsInput = Readable.from([
+      Buffer.concat([Buffer.from(record + "ok\n" + record), suffix]),
+    ]);
+    let calls = 0;
+    deps.reviewSecurityEvents = async () => {
+      calls++;
+      return { schemaVersion: 1, source: "cef", groups: [] };
+    };
+    const cli = createCliTest(main);
+    expect(await cli.runCli(["review-events", "--json"], deps)).toBe(2);
+    expect(cli.stderr.text()).toContain("Invalid UTF-8 on event input line 2");
+    expect(cli.stdout.text()).toBe("");
+    expect(calls).toBe(0);
+  },
+);
+
 test("review-events reads one batch and forwards the explicit screening and reviewer settings", async () => {
   const deps = dependencies();
   deps.recordsInput = Readable.from([JSON.stringify(batch)]);
