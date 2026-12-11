@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Mapping
 
 
@@ -24,6 +25,28 @@ def _same_token_totals(left: Mapping[str, int], right: Mapping[str, int]) -> boo
         left["inputTokens"] == right["inputTokens"]
         and left["outputTokens"] == right["outputTokens"]
     )
+
+
+@dataclass
+class _CacheLimits:
+    """Maximum cache counts that fit the receipts in one possible thread."""
+
+    reads: int = 0
+    writes: int = 0
+    combined: int = 0
+
+    def add(self, usage: dict[str, int], reads_missing: bool) -> None:
+        # A delayed count can use free input only from responses that omitted it.
+        writes_missing = usage.get("cacheWriteInputTokensReported") is False
+        free = _uncached_input(usage)
+        self.reads += usage["cachedInputTokens"] + (free if reads_missing else 0)
+        self.writes += usage["cacheWriteInputTokens"] + (free if writes_missing else 0)
+        # Reads and writes can draw on the same missing input only once.
+        self.combined += usage["inputTokens"] - (0 if reads_missing or writes_missing else free)
+
+    def exceeded(self, thread: dict[str, int]) -> bool:
+        reads, writes = thread["cachedInputTokens"], thread["cacheWriteInputTokens"]
+        return reads > self.reads or writes > self.writes or reads + writes > self.combined
 
 
 def _worker_receipt(
@@ -92,6 +115,58 @@ def _retain_cache_baseline(
     ):
         return previous
     return baseline
+
+
+def _reset_thread_usage(
+    thread: dict[str, int],
+    missing: set[str],
+    receipts: dict[str, int],
+    raw: dict[str, int],
+    limits: _CacheLimits,
+) -> dict[str, int] | None:
+    result, _ = _with_receipt_details(thread, missing, receipts)
+    if result is not None and not limits.exceeded(result):
+        return result
+    # Cache counts can predate the reset. Drop them without losing the
+    # reasoning count from a matching output snapshot.
+    fallback = {**raw, "reasoningOutputTokens": receipts["reasoningOutputTokens"]}
+    result, _ = _with_receipt_details(thread, missing, fallback)
+    if result is None or limits.exceeded(result):
+        return None
+    return result
+
+
+def _record_reset_snapshot(
+    snapshot: dict[str, int],
+    missing: set[str],
+    receipts: dict[str, int],
+    snapshots: dict[tuple[int, int], dict[str, int]],
+    *,
+    repeated: bool,
+    raw: dict[str, int],
+) -> None:
+    if snapshot["totalTokens"] < receipts["totalTokens"]:
+        return
+    # The continuing counter ignores a lower repeat. It can still match
+    # the receipts since a reset, even at the same input and output totals.
+    if repeated and (
+        not _same_token_totals(snapshot, raw)
+        or any(
+            key not in missing and snapshot[key] != raw[key]
+            for key in ("cachedInputTokens", "cacheWriteInputTokens")
+        )
+    ):
+        return
+    # A sparse repeat fills only the fields it reports.
+    details = {
+        key: snapshot[key]
+        for key in ("cachedInputTokens", "cacheWriteInputTokens", "reasoningOutputTokens")
+        if key not in missing
+    }
+    if details:
+        pair = snapshot["inputTokens"], snapshot["outputTokens"]
+        snapshots.setdefault(pair, {}).update(details)
+        _match_reset_snapshot(receipts, snapshots)
 
 
 def _match_reset_snapshot(

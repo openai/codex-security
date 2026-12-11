@@ -22,8 +22,11 @@ from typing import Any, Mapping
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from snapshot_sqlite import readonly_sqlite_uri
 from workbench.receipt_snapshots import (
+    _CacheLimits,
     _match_reset_snapshot,
     _missing_cache_fields,
+    _record_reset_snapshot,
+    _reset_thread_usage,
     _retain_cache_baseline,
     _same_token_totals,
     _uncached_input,
@@ -1006,7 +1009,8 @@ def _read_rollout_usage(
     worker_totals: dict[tuple[int, int], dict[str, int]] = {}
     worker_adjustments: dict[str, tuple[dict[str, int], int]] = {}
     missing_since: dict[str, int] = {}
-    cache_limits: dict[str, int] = {}
+    cache_limits: _CacheLimits | None = None
+    reset_limits = _CacheLimits()
     snapshot_missing: set[str] = set()
     worker_reports: dict[str, list[tuple[dict[str, int], set[str]]]] = {}
     observed_response_usage = _empty_token_usage()
@@ -1167,12 +1171,13 @@ def _read_rollout_usage(
     def check_worker_cache(
         usage: dict[str, int], thread: dict[str, int] | None, reads_missing: bool
     ) -> None:
+        nonlocal cache_limits
         # Snapshot order can change while the same thread keeps growing.
         # Only compare a continuous sequence of responses from its start.
         if thread is not None and _same_token_totals(thread, usage):
-            cache_limits.update(cachedInputTokens=0, cacheWriteInputTokens=0, combined=0)
+            cache_limits = _CacheLimits()
         elif (
-            not cache_limits
+            cache_limits is None
             or thread is None
             or last_thread_usage is None
             or any(
@@ -1180,27 +1185,10 @@ def _read_rollout_usage(
                 for key in ("inputTokens", "outputTokens")
             )
         ):
-            cache_limits.clear()
+            cache_limits = None
             return
-        # A delayed count can use free input only from responses that omitted it.
-        writes_missing = usage.get("cacheWriteInputTokensReported") is False
-        free = _uncached_input(usage)
-        cache_limits["cachedInputTokens"] += usage["cachedInputTokens"] + (
-            free if reads_missing else 0
-        )
-        cache_limits["cacheWriteInputTokens"] += usage["cacheWriteInputTokens"] + (
-            free if writes_missing else 0
-        )
-        # Reads and writes can draw on the same missing input only once.
-        cache_limits["combined"] += usage["inputTokens"] - (
-            0 if reads_missing or writes_missing else free
-        )
-        if (
-            thread["cachedInputTokens"] > cache_limits["cachedInputTokens"]
-            or thread["cacheWriteInputTokens"] > cache_limits["cacheWriteInputTokens"]
-            or thread["cachedInputTokens"] + thread["cacheWriteInputTokens"]
-            > cache_limits["combined"]
-        ):
+        cache_limits.add(usage, reads_missing)
+        if cache_limits.exceeded(thread):
             warnings.add("token_breakdown_unavailable")
 
     def backfill_worker_counts(
@@ -1553,10 +1541,9 @@ def _read_rollout_usage(
                     continue
                 response_ids.add(response_id)
                 thread_usage = _usage_counts(payload.get("thread_token_usage"))
+                reads_missing = "cached_input_tokens" not in payload["usage"]
                 if session.parent_thread_id is not None:
-                    check_worker_cache(
-                        usage, thread_usage, "cached_input_tokens" not in payload["usage"]
-                    )
+                    check_worker_cache(usage, thread_usage, reads_missing)
                 first_after_resume = (
                     receipt_turn_id == current_turn_id
                     and response_usage["totalTokens"] == 0
@@ -1572,6 +1559,7 @@ def _read_rollout_usage(
                 # until the thread total distinguishes those two histories.
                 delayed_reset = None
                 if reset_receipts is not None:
+                    reset_limits.add(usage, reads_missing)
                     _add_token_usage(raw_reset, usage)
                     _add_token_usage(reset_receipts, usage)
                     _match_reset_snapshot(reset_receipts, reset_snapshots)
@@ -1636,12 +1624,13 @@ def _read_rollout_usage(
                             missing.add("cacheWriteInputTokens")
                         if "reasoning_output_tokens" not in counters:
                             missing.add("reasoningOutputTokens")
-                        report = thread_usage
-                        thread_usage, _ = _with_receipt_details(report, missing, reset_usage)
-                        if thread_usage is None and delayed_reset is not None:
-                            # A matching snapshot may describe the prior period.
-                            # Try the receipts alone before rejecting the thread.
-                            thread_usage, _ = _with_receipt_details(report, missing, raw_reset)
+                        if delayed_reset is None:
+                            thread_usage, _ = _with_receipt_details(thread_usage, missing, usage)
+                        else:
+                            cache_limits = reset_limits
+                            thread_usage = _reset_thread_usage(
+                                thread_usage, missing, delayed_reset, raw_reset, reset_limits
+                            )
                         if thread_usage is None:
                             warnings.add("token_breakdown_unavailable")
                             thread_usage = reset_usage.copy()
@@ -2136,6 +2125,7 @@ def _read_rollout_usage(
                     or snapshot["outputTokens"] < reset_receipts["outputTokens"]
                 ):
                     reset_snapshots.clear()
+                    reset_limits = _CacheLimits()
                     raw_reset = _empty_token_usage()
                     reset_receipts = raw_reset.copy() if worker_reset else None
                 received = received or worker_reset
@@ -2143,26 +2133,15 @@ def _read_rollout_usage(
                     received = _same_token_totals(last_thread_usage, snapshot)
                 native_baseline = snapshot.copy() if received else _empty_token_usage()
                 prefix_unclassified = 0
-            if (
-                reset_receipts is not None
-                and baseline is not previous
-                and snapshot["totalTokens"] >= reset_receipts["totalTokens"]
-            ):
-                # Sparse repeats should keep the counts already reported at
-                # this total, without borrowing any from the parent.
-                pair = snapshot["inputTokens"], snapshot["outputTokens"]
-                details = {
-                    key: snapshot[key]
-                    for key in (
-                        "cachedInputTokens",
-                        "cacheWriteInputTokens",
-                        "reasoningOutputTokens",
-                    )
-                    if key not in snapshot_missing
-                }
-                if details:
-                    reset_snapshots.setdefault(pair, {}).update(details)
-                    _match_reset_snapshot(reset_receipts, reset_snapshots)
+            if reset_receipts is not None:
+                _record_reset_snapshot(
+                    snapshot,
+                    snapshot_missing,
+                    reset_receipts,
+                    reset_snapshots,
+                    repeated=baseline is previous,
+                    raw=raw_reset,
+                )
             if baseline is previous:
                 missing = previous_missing | missing
             refines_classification = (

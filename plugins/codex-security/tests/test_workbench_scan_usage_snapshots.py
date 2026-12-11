@@ -2595,6 +2595,56 @@ def test_thread_reads_can_rule_out_a_snapshot_from_before_the_reset(scan_usage, 
     assert usage.tokens["cacheWriteInputTokens"] == 5
 
 
+@pytest.mark.parametrize("writes", [10, 11])
+def test_delayed_thread_writes_fit_only_where_receipts_omitted_them(scan_usage, tmp_path, writes):
+    first, second, third = _worker_cache_receipts(
+        [(60, 60, 0, 0), (60, 50, None, None), (10, 0, 0, writes)]
+    )
+    del second["payload"]["thread_token_usage"]
+    third["payload"]["thread_token_usage"] = _tokens(70, 7, cached_input_tokens=None, writes=writes)
+    events = [
+        first,
+        _token_event(START, 120, 12, cached_input_tokens=60),
+        _token_event(START, 60, 6, cached_input_tokens=60),
+        second,
+        third,
+    ]
+    usage = _read_worker_snapshots(scan_usage, tmp_path, _token_event(START, 60, 6), events)
+    # Only the second receipt omits writes, with ten inputs left after reads.
+    assert usage.warnings == ({"token_breakdown_unavailable"} if writes > 10 else set())
+
+
+@pytest.mark.parametrize("snapshot_first", [False, True])
+def test_stale_cache_counts_do_not_discard_reasoning_after_reset(
+    scan_usage, tmp_path, snapshot_first
+):
+    first, second, third = _worker_cache_receipts(
+        [(60, 55, 5, 5), (60, 60, 0, None), (10, 10, 0, None)]
+    )
+    del second["payload"]["thread_token_usage"]
+    third["payload"]["thread_token_usage"] = _tokens(70, 7, cached_input_tokens=70, writes=None)
+    snapshot = _token_event(START, 70, 7, cached_input_tokens=None, writes=None, reasoning=1)
+    events = [
+        first,
+        _token_event(START, 120, 12, cached_input_tokens=55, writes=5),
+        _token_event(START, 60, 6, cached_input_tokens=55, writes=5),
+        second,
+    ]
+    events.extend([snapshot, third] if snapshot_first else [third, snapshot])
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 60, 6),
+        events,
+        turn="next",
+        following=_token_event(START, 80, 8, cached_input_tokens=70, reasoning=1),
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 154
+    assert usage.tokens["cacheWriteInputTokens"] == 5
+    assert usage.tokens["reasoningOutputTokens"] == 0
+
+
 @pytest.mark.parametrize("replay_first", [False, True])
 def test_replayed_receipt_does_not_end_a_pending_reset(scan_usage, tmp_path, replay_first):
     first, second, third = _worker_cache_receipts([(60, 0, 0, 0), (60, 0, 5, 5), (10, 0, 0, 5)])
@@ -2652,6 +2702,35 @@ def test_repeated_parent_cannot_reduce_known_writes_after_a_reset(scan_usage, tm
     assert not usage.warnings
     assert usage.tokens["totalTokens"] == 154
     assert usage.tokens["cacheWriteInputTokens"] == 5
+
+
+def test_lower_write_count_matches_receipts_after_a_reset(scan_usage, tmp_path):
+    first, second, third = _worker_cache_receipts([(60, 0, 10, 10), (60, 0, 5, 5), (10, 0, 5, 10)])
+    del second["payload"]["thread_token_usage"]
+    third["payload"]["thread_token_usage"] = {
+        **_tokens(70, 7, writes=10),
+        "cache_write_input_tokens_reported": False,
+    }
+    events = [
+        first,
+        _token_event(START, 120, 12, writes=10),
+        _token_event(START, 60, 6, writes=10),
+        second,
+        _token_event(START, 60, 6, writes=5),
+        _token_event(START, 70, 7, writes=None),
+        third,
+    ]
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 60, 6),
+        events,
+        turn="next",
+        following=_token_event(START, 80, 8, writes=10),
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 154
+    assert usage.tokens["cacheWriteInputTokens"] == 20
 
 
 @pytest.mark.parametrize("resume", [None, "before_receipt", "after_receipt"])
