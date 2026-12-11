@@ -310,6 +310,11 @@ const sealedScopes = [
       "~",
     ],
   },
+  {
+    name: "a folder and a file in that folder",
+    paths: ["service-a", "service-a/index.ts"],
+    files: [],
+  },
   ...(process.platform === "win32"
     ? []
     : [
@@ -593,6 +598,7 @@ test("the protocol rejects the entire selection with a typed reason before execu
     ["scope_syntax", [...syntax, "../escape"]],
     ["scope_outside_repository", ["escape"]],
     ["scope_alias", ["alias", "root-alias"]],
+    ["scope_missing", ["service-a/index.ts/child"]],
     ["scope_missing", posix ? ["missing", " ", " service-a "] : ["missing"]],
   ] as const) {
     for (const path of paths)
@@ -921,7 +927,7 @@ test("a path only present on disk cannot enter the frozen scope", async () => {
   const path = "service-a/local.ts";
   await appendFile(join(input.repository, path), "untracked");
   expect(
-    await protocolError({ ...input, scope: { paths: [path] } }),
+    await protocolError({ ...input, scope: { paths: ["service-a", path] } }),
   ).toMatchObject({
     data: { reason: "scope_missing" },
   });
