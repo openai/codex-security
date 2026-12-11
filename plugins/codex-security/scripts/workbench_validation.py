@@ -248,8 +248,15 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
             and isinstance(partial, list)
             and all(
                 isinstance(row, dict)
-                and set(row) == set(SCAN_USAGE_TOKEN_KEYS)
-                and all(type(count) is int and count >= 0 for count in row.values())
+                and set(row).issubset({*SCAN_USAGE_TOKEN_KEYS, "cost", "costObservedAt"})
+                and all(
+                    type(row.get(key)) is int and row[key] >= 0 for key in SCAN_USAGE_TOKEN_KEYS
+                )
+                and ("cost" not in row or _valid_legacy_scan_cost(row["cost"]))
+                and (
+                    "costObservedAt" not in row
+                    or ("cost" in row and usage_timestamp(row["costObservedAt"]) is not None)
+                )
                 and row["cachedInputTokens"] + row["cacheWriteInputTokens"] <= row["inputTokens"]
                 for row in partial
             )

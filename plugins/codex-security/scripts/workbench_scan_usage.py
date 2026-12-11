@@ -130,6 +130,7 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     latest_coverage: dict[str, Any] | None = None
     rate_limits: dict[str, dict[str, Any]] = {}
     estimates = []
+    saved = []
     readings = []
     for observation in observations:
         usage = observation.get("usage")
@@ -139,6 +140,7 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
             estimates.append((observation["cost"], observation.get("costObservedAt", observed)))
         if not isinstance(usage, dict):
             continue
+        saved.extend(observation.get("partialWrites", []))
         for snapshot in usage.get("accountRateLimits", []):
             _retain_rate_limit(rate_limits, snapshot)
         # The saved alternative contributes counts only, never coverage or price.
@@ -157,10 +159,29 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
         )
     usage = alternate = None
     if readings:
-        saved = [row for item in observations for row in item.get("partialWrites", [])]
         usage, alternate, remaining = _best_usage(readings, saved)
+        saved_prices = [(row["cost"], row.get("costObservedAt")) for row in saved if "cost" in row]
         if remaining:
+            # A later correction can restore a subtotal whose price is no
+            # longer the one displayed for this scan.
+            by_counts = {}
+            for estimate, timestamp in [*saved_prices, *estimates]:
+                by_counts.setdefault(_price_key(estimate), []).append((estimate, timestamp))
+            for row in remaining:
+                matching = by_counts.get(_price_key(row), [])
+                partial = {**row, "cacheWriteInputTokensReported": False}
+                price, timestamp = _select_cost(matching, partial)
+                if price is not None and _cost_matches_usage(price, partial):
+                    row["cost"] = price
+                    if timestamp is not None:
+                        row["costObservedAt"] = timestamp
             merged["partialWrites"] = remaining
+        # Only a matching saved estimate can re-enter price selection.
+        estimates = [
+            (price, timestamp)
+            for price, timestamp in saved_prices
+            if _cost_matches_usage(price, usage)
+        ] + estimates
     if alternate is not None:
         merged["alternateUsage"] = alternate
     if usage is not None and latest_coverage is not None and latest_coverage is not usage:
@@ -191,27 +212,10 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
             usage.pop("byRole")
     if usage is not None:
         merged["usage"] = usage
-    # Match complete usage first. For partial readings keep the fullest estimate.
-    # Compare equally applicable prices by observation time. For legacy
-    # corrections missing a timestamp, prefer the last receipt.
-    cost = None
-    quality = None
-    cost_time = None
-    cost_observed_at = None
-    for estimate, timestamp in reversed(estimates):
-        candidate = _cost_quality(estimate, usage)
-        observed = _timestamp_ns(timestamp)
-        if quality is not None and candidate < quality:
-            continue
-        if candidate == quality and (
-            observed is None or cost_time is None or observed <= cost_time
-        ):
-            continue
-        cost, quality, cost_time = estimate, candidate, observed
-        cost_observed_at = timestamp
+    cost, cost_observed_at = _select_cost(estimates, usage)
     if cost is not None:
         merged["cost"] = cost
-        if cost_time is not None:
+        if cost_observed_at is not None:
             merged["costObservedAt"] = cost_observed_at
     cost_warning = "cost_estimate_covers_earlier_usage"
     if (
@@ -242,6 +246,35 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
             "accountRateLimits": list(rate_limits.values()),
         }
     return merged
+
+
+def _price_key(value: Mapping[str, Any]) -> tuple[int, int, int]:
+    return value["inputTokens"], value["outputTokens"], value["cachedInputTokens"]
+
+
+def _select_cost(
+    estimates: list[tuple[dict[str, Any], str | None]],
+    usage: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    # Match complete usage first. For partial readings keep the fullest estimate.
+    # Compare equally applicable prices by observation time. For legacy
+    # corrections missing a timestamp, prefer the last receipt.
+    cost = None
+    quality = None
+    cost_time = None
+    cost_observed_at = None
+    for estimate, timestamp in reversed(estimates):
+        candidate = _cost_quality(estimate, usage)
+        observed = _timestamp_ns(timestamp)
+        if quality is not None and candidate < quality:
+            continue
+        if candidate == quality and (
+            observed is None or cost_time is None or observed <= cost_time
+        ):
+            continue
+        cost, quality, cost_time = estimate, candidate, observed
+        cost_observed_at = timestamp
+    return cost, cost_observed_at if cost_time is not None else None
 
 
 def _cost_matches_usage(cost: Mapping[str, Any], usage: Mapping[str, Any]) -> bool:
@@ -319,8 +352,8 @@ def _breakdown(usage: Mapping[str, Any]) -> tuple[int, ...]:
 
 def _best_usage(
     readings: list[dict[str, Any]],
-    saved: list[dict[str, int]],
-) -> tuple[dict[str, Any], dict[str, Any] | None, list[dict[str, int]]]:
+    saved: list[dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any] | None, list[dict[str, Any]]]:
     """Select readings by time and retain compatible partial writes for future corrections."""
     quality = max(map(_token_quality, readings))
     tied = [item for item in reversed(readings) if _token_quality(item) == quality]
@@ -336,10 +369,10 @@ def _best_usage(
         observed = _timestamp_ns(reading.get("observedAt"))
         return observed is not None, observed
 
-    # Only the best token total can win again. A different breakdown of
-    # that total can recur even after both observation times have advanced.
+    # Reconcile workers per thread in _worker_usage_receipts. Equal scan
+    # totals cannot tell us whether the same workers performed the writes.
     writes = {}
-    if not quality[1]:
+    if not quality[1] and all(item.get("threadCount", 1) == 1 for item in tied):
         for row in [*tied, *saved]:
             if row["totalTokens"] != quality[0] or not row["cacheWriteInputTokens"]:
                 continue
@@ -372,11 +405,9 @@ def _best_usage(
     best = strongest_writes(latest_reading)
     if alternate is not None:
         alternate = strongest_writes(alternate)
-    # Both selected readings already carry their own best subtotal.
+    # Only the primary reading carries its price outside the subtotals.
     if writes:
         writes.pop(_breakdown(best), None)
-        if alternate is not None:
-            writes.pop(_breakdown(alternate), None)
     return best, alternate, [writes[key] for key in sorted(writes)]
 
 
