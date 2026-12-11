@@ -1,114 +1,150 @@
-# Do dependency alerts improve a Standard scan?
+# Do dependency leads find more bugs?
 
-[Review alerts](../../sdk/typescript/docs/lead-scans.md) · [Try the offline example](README.md)
+[Usage guide](../../sdk/typescript/docs/lead-scans.md) · [Try the offline example](README.md)
 
-**The prototypes reported more known dependency issues. Their coverage of
-application bugs varied.** Keep plain Standard as the default for broad
-review. Add leads when you have specific alerts to check.
+**Use plain Standard for broad review.** It found more known issues per
+pass at a lower cost per hit than any of the three leads settings.
+**Add `--leads=dependencies` to investigate how an application uses a
+vulnerable library.** Each leads setting found a fourth dependency path
+that Standard missed in all five passes.
 
-These are two experiments on the same five applications. **Neither measured
-the version in this PR.** The later prototype changed how the coordinator
-assigned ordinary work and let extra reviewers read SARIF directly. This PR
-keeps Standard's usual team planning and has the coordinator read the alerts
-after the initial assignments.
+## Results on five applications
 
-## What we measured
+We tested [this CLI and plugin revision](https://github.com/openai/codex-security/commit/1ebf1e3057c7f966d8099c6a48bbeedc55a83e65).
+One pass scanned all five checkouts. Each setting ran five passes in fresh
+sessions. The percentages request extra reviewers relative to the initial
+Standard team. For +20%, the only added flag was `--leads=dependencies`.
 
-- One pass covered five fixed checkouts. Each setting ran five passes in
-  fresh sessions, for 25 completed scans per setting and 100 per experiment.
-  We chose applications where previous scans had missed dependency issues.
-- We held the model, medium reasoning effort, six-minute investigation
-  allowance and $12 estimated cost limit per scan constant. Preparation
-  counted toward cost. The investigation clock started after preparation.
-- We used fixed OSV and EPSS data and local package source. Each run checked
-  the versions the agent identified. With `--on-lead-resolution-failure=warn`,
-  matches without source were skipped. **The stricter `fail` policy would
-  have stopped 60 of 75 guided scans in the later experiment.**
-- Two AI reviewers scored each completed report independently with the
-  setting hidden. A hit required the operation, conditions and impact to
-  match one of 32 application bugs or five dependency paths. Two paths
-  involved the same library issue. The scanner never saw the list.
+### What did an average pass find?
 
-## Later prototype
+A hit is a reported issue that matched the reference list. Each issue
+counts once per pass. Critical and High are subsets of the 37 known issues.
+Costs use the CLI’s short-context token estimate and include preparation.
 
-Each figure is an average per five-application pass. Critical and High
-are subsets of the 37 reference issues. The percentage is the requested
-number of extra workers relative to the initial Standard team.
+| Setting     | Known / 37 | App / 32 | Dependency / 5 | Critical / 2 | High / 28 | Cost / pass | Cost / hit |
+| ----------- | ---------: | -------: | -------------: | -----------: | --------: | ----------: | ---------: |
+| Standard    |       14.4 |     11.4 |            3.0 |          0.4 |      12.8 |      $13.75 |      $0.95 |
+| Leads +20%  |       13.8 |     10.2 |            3.6 |          0.0 |      12.0 |      $17.05 |      $1.24 |
+| Leads +50%  |       12.8 |      9.0 |            3.8 |          0.2 |      10.6 |      $18.07 |      $1.41 |
+| Leads +100% |       12.6 |      8.8 |            3.8 |          0.0 |      10.6 |      $18.96 |      $1.50 |
 
-| Setting  | Known / 37 | App / 32 | Dependency / 5 | Critical / 2 | High / 28 | Cost / pass | Cost / hit |
-| -------- | ---------: | -------: | -------------: | -----------: | --------: | ----------: | ---------: |
-| Standard |       12.6 |     10.0 |            2.6 |          0.4 |      11.2 |      $13.00 |      $1.03 |
-| +20%     |       13.4 |      9.8 |            3.6 |          0.0 |      11.6 |      $13.53 |      $1.01 |
-| +50%     |       14.8 |     11.0 |            3.8 |          0.2 |      12.6 |      $15.64 |      $1.06 |
-| +100%    |       13.2 |      9.2 |            4.0 |          0.0 |      11.0 |      $16.92 |      $1.28 |
+At +20%, dependency hits rose by 0.6 per pass and application hits fell
+by 1.2. Cost rose by 24% per pass and 29% per hit using unrounded estimates.
+Leads beat Standard on total hits in two passes and trailed it in three.
+Omitting either of the first two passes reverses their ranking by hit
+count. Standard has the lowest cost per hit whichever pass we omit.
 
-At +20%, the prototype reported one more dependency path and 0.2 fewer
-application bugs per pass. It beat Standard twice, tied twice and lost
-once. Excluding pass 4 leaves both at 12.75 hits per pass. At +50%, the
-prototype had the highest average. At +100%, it had the highest cost per hit.
+| Setting     | Pass 1 | Pass 2 | Pass 3 | Pass 4 | Pass 5 | Found once | All five |
+| ----------- | -----: | -----: | -----: | -----: | -----: | ---------: | -------: |
+| Standard    |     17 |     17 |     12 |     13 |     13 |          8 |        6 |
+| Leads +20%  |     12 |     12 |     17 |     12 |     16 |          4 |        6 |
+| Leads +50%  |     13 |     14 |     11 |     11 |     15 |          8 |        3 |
+| Leads +100% |     12 |      6 |     15 |     14 |     16 |          4 |        3 |
 
-### Which issues did the scans have in common?
+The last two columns count issues found in exactly one pass or in all five.
 
-Each pass counts an issue once. Distinct counts each issue once across all
-five passes. Added and missed compare that set with Standard's.
+### Did the scans find the same issues?
 
-| Setting  | Pass 1 | Pass 2 | Pass 3 | Pass 4 | Pass 5 | Distinct / 37 | Added | Missed |
-| -------- | -----: | -----: | -----: | -----: | -----: | ------------: | ----: | -----: |
-| Standard |     15 |     14 |     12 |     12 |     10 |            22 |     0 |      0 |
-| +20%     |     15 |     12 |     12 |     16 |     12 |            22 |     4 |      4 |
-| +50%     |     13 |     16 |     15 |     14 |     16 |            24 |     6 |      4 |
-| +100%    |     12 |     12 |     14 |     15 |     13 |            23 |     5 |      4 |
+Each issue counts once across five passes. Shared, added and missed
+compare each setting's set of issues with Standard's.
 
-Standard and +20% shared **18 of their 22 distinct issues**. The four
-additions were three application bugs and one dependency path. The four
-misses were application bugs, including one Critical. None of the settings
-covered both Critical issues.
+| Setting     | Distinct / 37 | App / 32 | Dependency / 5 | Critical / 2 | High / 28 | Shared | Added | Missed |
+| ----------- | ------------: | -------: | -------------: | -----------: | --------: | -----: | ----: | -----: |
+| Standard    |            25 |       22 |              3 |            1 |        21 |     25 |     0 |      0 |
+| Leads +20%  |            23 |       19 |              4 |            0 |        19 |     19 |     4 |      6 |
+| Leads +50%  |            23 |       19 |              4 |            1 |        18 |     18 |     5 |      7 |
+| Leads +100% |            22 |       18 |              4 |            0 |        17 |     18 |     4 |      7 |
 
-### What else appeared in the reports?
+- **Application bugs.** At +20%, leads added three application bugs and
+  missed six that Standard found, including one rated Critical.
+- **Dependency paths.** Standard found the same three in every pass. The
+  fourth involved a different application exposed to one of the same
+  advisories. Leads found it in three, five and four passes at +20%, +50%
+  and +100%. None of the scans found the fifth path.
+- **Repeat scans.** Two different Standard passes covered 18.90 distinct
+  issues on average. Pairing Standard with +20% covered 18.25. These
+  averages reuse the same runs across 20 pairs of different pass numbers.
 
-These are totals across 25 completed reports per setting. We removed exact
-copies within a report and kept repeats across runs. Severity comes from
-the scanner. **Items outside the fixed list were not independently verified.**
+### What appeared in the full reports?
 
-| Setting  | Reported | Copies removed | Remaining | Critical | High |
-| -------- | -------: | -------------: | --------: | -------: | ---: |
-| Standard |      319 |             21 |       298 |       24 |  234 |
-| +20%     |      312 |              0 |       312 |        6 |  237 |
-| +50%     |      364 |              9 |       355 |        6 |  263 |
-| +100%    |      319 |              8 |       311 |       13 |  214 |
+These totals cover 25 reports per setting. We removed exact copies within
+each report and kept repeats across runs. Severity here comes from the
+scanner. **Findings outside the reference list were not verified.**
 
-All 57 guided dependency hits cited the CVE in the saved rule ID. Only 21
-displayed it in Markdown. Check `findings.json` when reviewing attribution.
+| Setting     | Reported | Copies removed | Remaining | Critical | High |
+| ----------- | -------: | -------------: | --------: | -------: | ---: |
+| Standard    |      335 |              5 |       330 |       18 |  264 |
+| Leads +20%  |      316 |              0 |       316 |       10 |  249 |
+| Leads +50%  |      337 |              6 |       331 |       10 |  241 |
+| Leads +100% |      321 |              5 |       316 |       15 |  223 |
 
-### How we counted workers and cost
+## What happened when source was missing?
 
-The coordinator launched 20 of 20 expected extra workers at +20%, 46 of
-46 at +50% and 65 of 70 at +100%. We used the team size at the first
-extra launch, or the full ordinary team if none launched. Ordinary worker
-counts were 78 for Standard and 81, 84 and 82 for the three guided settings.
-The percentage is an instruction to the coordinator.
+All four settings saw the same checkouts. Before scanning, we added cached
+source for 121 of 237 package versions matched in an earlier inventory,
+counting a version separately in each application. A fresh checkout may
+have less source. The scanner downloaded no packages.
 
-Cost per hit divides the estimated short-context token cost of completed
-scans by their combined pass scores. It includes preparation and workers.
-Two +50% attempts failed the cost check and were repeated with identical
-settings. Their estimated $5.79 of partial usage and all grading costs are
-excluded from the table. Eight disputed grades were resolved before the
-settings were revealed.
+All 75 guided scans used the default `warn` policy. The CLI printed how
+many matched versions had readable local source and listed any it skipped.
+Across scans, **1,784 of 4,895 matched versions** had readable files.
+The scanner skipped 3,111 versions and kept 5,497 alerts, of which 5,259
+had an EPSS score. These totals include repeats across runs.
 
-## Earlier prototype
+| Local source for matched versions | Scans | Known dependency hits |
+| --------------------------------- | ----: | --------------------: |
+| All                               |    15 |                    15 |
+| Some                              |    54 |                    41 |
+| None                              |     6 |                     0 |
 
-The coordinator read the alerts. Each row again averages five passes
-with EPSS enabled for dependency leads and missing source skipped.
+Strict `--on-lead-resolution-failure=fail` would have stopped the last
+two groups before Standard review. With the default, the six scans without
+leads still reported 11 known application hits. Counts include repeats.
+All 15 scans with complete coverage were of one application. We did not
+vary source availability within a checkout.
 
-| Setting  | Known / 37 | App / 32 | Dependency / 5 | Critical / 2 | High / 28 | Cost / pass |
-| -------- | ---------: | -------: | -------------: | -----------: | --------: | ----------: |
-| Standard |       13.2 |     10.4 |            2.8 |          0.2 |      11.6 |      $15.03 |
-| +20%     |       10.6 |      7.2 |            3.4 |          0.2 |       8.8 |      $13.52 |
-| +50%     |       11.8 |      8.0 |            3.8 |          0.0 |      10.2 |      $14.18 |
-| +100%    |       11.8 |      8.0 |            3.8 |          0.0 |       9.8 |      $16.35 |
+The frozen OSV data covered four of the five reference paths. Each ran
+15 times with leads. All 60 of those scans received the advisory and a
+file from the right release. **56 reported the reference path** with
+both caller and library evidence. The fifth path had no OSV entry and
+remained in the score.
 
-The earlier +20% runs averaged 0.6 more dependency paths and 3.2 fewer
-application bugs than Standard. All requested extra workers started.
-Ordinary worker counts varied, even between the two Standard samples.
-These experiments changed how work was assigned and how alerts were read.
-They do not isolate the effects of either change or of EPSS.
+Search the entire finding in `findings.json` for the CVE. All 56 hits
+included it somewhere, 12 in `ruleId` and 43 in `report.md`.
+
+Readability alone cannot verify the agent’s selection. In one of the
+1,784 selections across runs, the file was a maintenance script.
+
+## How to interpret the comparison
+
+- **Selection.** Earlier Standard scans had missed dependency paths in
+  these five applications. One application accounts for 15 of the 32
+  application bugs. An earlier source review identified those 32 bugs.
+  The reference list is incomplete.
+- **Grading.** Two AI reviewers independently checked each final report
+  against the fixed list with settings hidden. Credit required the affected
+  operation, call path, preconditions and impact. A third reviewer decided
+  one disagreement. The scanner never saw the list. Severity for known issues
+  comes from the list.
+- **Inputs.** We held the checkouts, model and medium reasoning effort
+  fixed and replayed the same OSV and FIRST EPSS data locally. The
+  agent inventoried versions afresh for each guided scan.
+- **Workers.** Ordinary assignments preceded alert review in all 69
+  scans with alerts. Teams varied. Standard launched 84 ordinary workers.
+  Leads launched 95, 88 and 86, plus 24, 46 and 76 extra workers.
+  In the application with the most reference bugs, ordinary workers fell
+  from 28 to 21 at +20%. Application hits fell from 35 to 28 there and
+  rose from 22 to 23 across the other four applications. At +50%, the
+  first application again had 21 ordinary reviewers and yielded 23 hits.
+  Team size alone does not explain the difference. Counts include repeats.
+- **Cost.** All workers shared a six-minute investigation target and a
+  $12 estimated limit per scan. Preparation counted toward cost and
+  preceded the investigation clock. Cost per hit divides the completed
+  scans' estimated short-context token cost by their combined pass
+  scores. Long-context pricing gives the same cost ranking. Costs exclude
+  grading. Three +100% attempts had incomplete usage
+  records and were repeated once each. Including the $12.13 of recorded
+  partial usage raises +100% from $1.50 to $1.70 per hit.
+
+For comparisons using different worker prompts or source requirements,
+see the [earlier prototype results](https://github.com/openai/codex-security/blob/659c0b60bd9a0fe918984921b845b99debfeaf56/evals/lead-scan/RESULTS.md).

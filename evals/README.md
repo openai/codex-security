@@ -7,7 +7,7 @@ Start with the [deterministic triage checks](triage-finding/README.md#check-the-
 - [Scanning with alerts](lead-scan/README.md) compares Standard scans with
   and without a SARIF report. Two apps pin the same dependency. Only one
   exposes another account's private page. See also the
-  [five-application prototype results](lead-scan/RESULTS.md).
+  [five-application benchmark](lead-scan/RESULTS.md).
 - [Triage finding](triage-finding/README.md): Promptfoo input contracts, OSS
   calibration, and SastBench. This suite owns its private package and lockfile.
 - [Secret discovery](secret-discovery/README.md): checks whether the production
