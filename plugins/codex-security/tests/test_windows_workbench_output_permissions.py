@@ -297,7 +297,7 @@ def test_legacy_stat_match_can_resume_without_native_identity(running_scan, monk
 
         def checkout():
             row = workbench_db.require_scan(connection, scan_id)
-            return workbench_db.scan_history._windows_resume_checkout(row)
+            return workbench_db.scan_history.require_resume_target(row)
 
         assert checkout() == target
         connection.execute("UPDATE scans SET target_inode=0 WHERE id=?", (scan_id,))

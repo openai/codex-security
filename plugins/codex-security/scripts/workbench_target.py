@@ -17,6 +17,7 @@ import unicodedata
 from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Callable, cast
 
@@ -726,18 +727,7 @@ def require_scan_target_unchanged(scan: sqlite3.Row) -> None:
         scan, expected_digest=expected_digest, head_changed_message=head_changed_message
     )
     if scan["diff_target_kind"] in {"commit", "range"}:
-        target = Path(scan["target_path"])
-        tracked = git_bytes(target, "ls-files", "-v", "-z")
-        if tracked is None:
-            raise SystemExit("Could not inspect tracked files in the scan target.")
-        entries = tracked.split(b"\0")
-        if any(entry.startswith((b"S ", b"s ")) for entry in entries):
-            raise SystemExit(
-                "Committed-diff scans require a full repository checkout. "
-                "Sparse checkouts are not supported; materialize skipped tracked files and retry."
-            )
-        if any(entry.startswith(b"h ") for entry in entries):
-            verify_assumed_unchanged_files(target)
+        require_no_hidden_changes(Path(scan["target_path"]), committed_diff=True)
     if current_digest != expected_digest:
         raise SystemExit(
             "Scan target contents changed since the scan. "
@@ -745,37 +735,49 @@ def require_scan_target_unchanged(scan: sqlite3.Row) -> None:
         )
 
 
-def verify_assumed_unchanged_files(target: Path) -> None:
-    index = git_output(target, "rev-parse", "--path-format=absolute", "--git-path", "index")
-    if index is None:
-        raise SystemExit("Could not locate the Git index for the scan target.")
+def require_no_hidden_changes(target: Path, *, committed_diff: bool = False) -> None:
+    """Check tracked files omitted from Git's diff without changing the user's index."""
+    tracked = git_bytes(target, "ls-files", "--full-name", "--stage", "-v", "-z")
+    if tracked is None:
+        raise SystemExit("Could not inspect tracked files in the scan target.")
+    hidden = [entry for entry in tracked.split(b"\0") if entry.startswith((b"S ", b"s ", b"h "))]
+    if not hidden:
+        return
+    if committed_diff and any(entry.startswith((b"S ", b"s ")) for entry in hidden):
+        raise SystemExit(
+            "Committed-diff scans require a full repository checkout. "
+            "Sparse checkouts are not supported; materialize skipped tracked files and retry."
+        )
+    # Rebuild only the hidden entries, without their flags or cached file metadata.
+    # Ordinary edits are already covered by the worktree digest.
     with tempfile.TemporaryDirectory(prefix="codex-security-git-index-") as directory:
-        # Refresh a private index without running checkout hooks or updating its shared index.
-        index_copy = Path(directory) / "index"
-        shutil.copyfile(index, index_copy)
-        result = git_command(
+        git = partial(
+            git_command,
             target,
             "-c",
             f"core.hooksPath={directory}",
             "-c",
             "core.splitIndex=false",
-            "update-index",
-            "--really-refresh",
             text=False,
-            environment_overrides={"GIT_INDEX_FILE": str(index_copy)},
+            environment_overrides={"GIT_INDEX_FILE": str(Path(directory) / "index")},
             # A repository's clean filter can run while Git compares working-tree bytes.
             inherit_git_environment=False,
             offline=True,
         )
+        records = b"".join(entry[2:] + b"\0" for entry in hidden)
+        result = git("update-index", "-z", "--index-info", input_data=records)
+        if result.returncode:
+            raise SystemExit(os.fsdecode(result.stderr) or "Could not prepare the Git index.")
+        result = git(
+            "diff", "--quiet", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none"
+        )
     if result.returncode == 1:
         raise SystemExit(
-            "A tracked file marked assume-unchanged changed since the scan. "
-            "Run a new scan before validating its findings."
+            "A tracked file marked assume-unchanged or skip-worktree changed. "
+            "Restore the original checkout before retrying."
         )
-    if result.returncode != 0:
-        raise SystemExit(
-            os.fsdecode(result.stderr) or "Could not refresh the scan target's Git index."
-        )
+    if result.returncode:
+        raise SystemExit(os.fsdecode(result.stderr) or "Could not verify the Git index.")
 
 
 def worktree_content_digest_for_context(
@@ -1704,6 +1706,7 @@ def scan_target_warning(scan: sqlite3.Row) -> str | None:
                     "Working-tree contents changed while the scan was running; "
                     "results were saved for the original snapshot."
                 )
+            require_no_hidden_changes(target)
     except (OSError, SystemExit) as error:
         return (
             f"Could not verify the scan target after scanning: {error}; "

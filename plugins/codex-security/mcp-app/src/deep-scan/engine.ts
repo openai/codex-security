@@ -33,14 +33,16 @@ export function startDeepScanEngine(options: {
 }) {
   const { run, runWorkbench, pluginRoot, threadId, handoffClaimToken } =
     options;
+  const { model, reasoningEffort } = options;
   return startOrJoinDeepScanCoordinator({
     run,
     registry: options.registry,
     options: {
       store: options.store,
+      modelSettings: { model, reasoningEffort },
       executor: new CodexSdkWorkerExecutor({
-        model: options.model,
-        reasoningEffort: options.reasoningEffort,
+        model,
+        reasoningEffort,
         serviceTier: run.serviceTier,
         deepScanConfig: run.config,
         parentSandbox: options.parentSandbox,

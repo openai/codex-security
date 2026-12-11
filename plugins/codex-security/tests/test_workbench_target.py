@@ -39,6 +39,39 @@ CASE_ALIAS = pytest.param("case", marks=pytest.mark.native_macos)
 
 
 @pytest.mark.cross_platform
+@pytest.mark.parametrize("flag", ["assume-unchanged", "skip-worktree"])
+def test_scan_warning_checks_hidden_edits_without_changing_index(tmp_path: Path, flag: str):
+    repository = tmp_path / "repository"
+    initialize_git_repository(repository)
+    target = repository / "nested"
+    target.mkdir()
+    source = target / "source file.py"
+    source.write_text("original\n")
+    visible = target / "visible.py"
+    visible.write_text("original\n")
+    git_in(target, "add", ".")
+    git_in(target, "commit", "-qm", "Add scoped sources")
+    visible.write_text("existing worktree edit\n")
+    scan = {
+        "target_path": str(target.resolve()),
+        "target_inode": target.stat().st_ino,
+        "target_revision": workbench_target.git_revision(target),
+        "target_snapshot_digest": workbench_target.worktree_content_digest(target),
+        "diff_target_kind": None,
+    }
+    git_in(target, "update-index", f"--{flag}", source.name)
+    # A hidden edit outside the selected directory does not affect this scan.
+    git_in(repository, "update-index", f"--{flag}", "README.md")
+    (repository / "README.md").write_text("out of scope\n")
+    before = workbench_target.git_bytes(target, "ls-files", "-v", "-z")
+    assert workbench_target.scan_target_warning(scan) is None
+    source.write_text("modified\n")
+    warning = workbench_target.scan_target_warning(scan)
+    assert warning is not None and "skip-worktree changed" in warning
+    assert workbench_target.git_bytes(target, "ls-files", "-v", "-z") == before
+
+
+@pytest.mark.cross_platform
 def test_local_diff_expands_untracked_repositories(tmp_path: Path) -> None:
     target = tmp_path / "repository"
     initialize_git_repository(target)

@@ -40,6 +40,8 @@ import {
   errorMessage,
   deepScanErrorMessage,
   DeepScanNonRetryableError,
+  shouldPauseForUsageLimit,
+  codexWorkerTurnError,
 } from "./errors.js";
 import type {
   CodexWorkerExecutor,
@@ -75,6 +77,7 @@ export interface CoordinatorOptions {
   run: DeepScanRunState;
   store: DeepScanStore;
   executor: CodexWorkerExecutor;
+  modelSettings?: Pick<DeepScanRunState, "model" | "reasoningEffort">;
   pluginRoot: string;
   clock?: DeepScanClock;
   random?: () => number;
@@ -181,6 +184,10 @@ export class DeepScanCoordinator {
       this.logFailure("coordinator_unhandled_error", error);
       if (this.stopLocally()) this.terminalResult.reject(error);
     });
+  }
+
+  get generation(): number | undefined {
+    return this.state.coordinatorGeneration;
   }
 
   snapshot(): DeepScanRunState {
@@ -336,9 +343,10 @@ export class DeepScanCoordinator {
   }
 
   private async run(): Promise<void> {
+    let unconfirmedPause: Error | undefined;
     try {
       // A replacement coordinator must honor a worker failure committed before handoff.
-      if (this.state.error) throw new Error(this.state.error);
+      if (this.state.error) throw codexWorkerTurnError(this.state.error);
       await ensureDeepScanDirectories(this.artifacts);
       if (this.canceled || this.externallyFailed) return;
 
@@ -427,13 +435,16 @@ export class DeepScanCoordinator {
       }
       this.abortController.abort(message);
       if (this.canceled || this.externallyFailed) return;
+      const pause = shouldPauseForUsageLimit(this.state, error);
       try {
-        const failed = await this.options.store.fail(
-          this.state.scanId,
-          persistedMessage,
-          "failed",
-        );
-        if (this.canceled || this.externallyFailed) return;
+        const failed = pause
+          ? await this.persistPause(persistedMessage)
+          : await this.options.store.fail(
+              this.state.scanId,
+              persistedMessage,
+              "failed",
+            );
+        if (!failed || this.canceled || this.externallyFailed) return;
         this.state = failed;
         this.failurePersisted ||= this.state.status === "failed";
       } catch (persistError) {
@@ -446,12 +457,19 @@ export class DeepScanCoordinator {
           ))
         )
           return;
-        this.state = {
-          ...this.state,
-          status: "failed",
-          error: persistedMessage,
-        };
         this.logFailure("coordinator_failure_persistence_error", persistError);
+        if (pause) {
+          unconfirmedPause = new Error(
+            `Could not confirm a usage limit pause for Deep Scan ${this.state.scanId}: ${deepScanErrorMessage(persistError)}\n${persistedMessage}`,
+            { cause: persistError },
+          );
+        } else {
+          this.state = {
+            ...this.state,
+            status: "failed",
+            error: persistedMessage,
+          };
+        }
       }
       this.logFailure("coordinator_failed", error);
     } finally {
@@ -475,6 +493,15 @@ export class DeepScanCoordinator {
             this.logFailure("coordinator_terminal_state_read_failed", error);
           }
         } while (persistence !== this.cancellationPersistence?.promise);
+        if (
+          unconfirmedPause &&
+          current?.status === "interrupted" &&
+          current.resumeAvailable &&
+          current.coordinatorGeneration ===
+            this.options.run.coordinatorGeneration
+        ) {
+          this.state = current;
+        }
         if (current?.status === "failed" || current?.status === "canceled") {
           this.state = current;
           this.failurePersisted = current.status === "failed";
@@ -528,8 +555,28 @@ export class DeepScanCoordinator {
       }
       if (this.canceled && !this.failurePersisted)
         this.state = { ...this.state, status: "canceled" };
+      if (unconfirmedPause && this.state.status === "running")
+        throw unconfirmedPause;
       if (this.stopLocally())
         this.terminalResult.resolve(cloneState(this.state));
+    }
+  }
+
+  private async persistPause(message: string) {
+    const { store, threadId } = this.options;
+    const { scanId } = this.state;
+    try {
+      return await store.fail(scanId, message, "usage_limit");
+    } catch (error) {
+      // A lost reply can hide a committed pause or a subsequent takeover.
+      if (
+        this.canceled ||
+        (await this.stopAfterOwnershipChange(threadId, error))
+      )
+        return;
+      // Replay only the idempotent pause for this generation.
+      if (!this.canceled && !this.externallyFailed)
+        return store.fail(scanId, message, "usage_limit");
     }
   }
 
@@ -761,6 +808,7 @@ export class DeepScanCoordinator {
       scanId,
       phase: "discovery",
       handoffClaimToken: this.options.handoffClaimToken,
+      ...this.options.modelSettings,
     });
 
     this.logProgress(acceptedCount);
@@ -890,8 +938,12 @@ export class DeepScanCoordinator {
         try {
           return await this.compareReports(prompt, schema, read);
         } catch (error) {
-          // Finish checkpointing accepted workers before stopping discovery.
-          if (error instanceof DeepScanNonRetryableError) stop = error;
+          // A terminal sibling failure takes precedence over a quota pause.
+          if (
+            error instanceof DeepScanNonRetryableError &&
+            (!stop || shouldPauseForUsageLimit(this.state, stop))
+          )
+            stop = error;
           throw error;
         }
       },
@@ -904,6 +956,12 @@ export class DeepScanCoordinator {
         });
       },
     );
+    // Wait for all comparisons before pausing. At the deadline publish the
+    // separate reports with the comparison limitation recorded by mergeBatch.
+    if (shouldPauseForUsageLimit(this.state, stop)) {
+      if (!this.discoveryDeadlineReached) throw stop;
+      stop = undefined;
+    }
     return { counts, stop };
   }
 

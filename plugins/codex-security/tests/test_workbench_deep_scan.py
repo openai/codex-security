@@ -26,7 +26,10 @@ from workbench_test_support import (
     finish_deep_scan,
     get_deep_scan,
     get_scan,
+    git_in,
+    initialize_git_repository,
     load_script,
+    make_draft_contract,
     mark_deep_coordinator_succeeded,
     read_review_state,
     register_scan,
@@ -259,6 +262,17 @@ class DeepScan:
 
     def db(self):
         return sqlite3.connect(self.state_dir / "workbench.sqlite3")
+
+    def pause_for_quota(self, message, generation=None):
+        args = () if generation is None else ("--coordinator-generation", str(generation))
+        return self.command(
+            "fail-deep-scan", "--deep-status", "usage_limit", "--message", message, *args
+        )["deepScan"]
+
+    def resume(self, *extra: str, check=True):
+        return self.command(
+            "begin-deep-scan", "--thread-id", "thread-deep-scan", *extra, check=check
+        )
 
     def claim(self, *args, thread="thread-deep-scan", check=True):
         return self.command(
@@ -1912,3 +1926,124 @@ def test_saturated_run_without_manifest_can_be_marked_failed_or_interrupted(
     assert scan["progress"]["independentReviews"]["consolidating"] is False
     assert scan["failureMessage"] == terminal["error"]
     assert scan["logCompletedAt"] == terminal["completedAt"]
+
+
+@pytest.mark.cross_platform
+def test_repeated_usage_limit_refunds_only_unfinished_attempts(tmp_path):
+    deep = start_target_scan(tmp_path)
+    generation = deep.claim()["deepScan"]["coordinatorGeneration"]
+    deep.dispatch_discovery_worker("accepted", coordinator_generation=generation)
+    for name in ("first", "second"):
+        deep.dispatch_discovery_worker(name, succeed=False, coordinator_generation=generation)
+        paused = deep.pause_for_quota("usage limit", generation)
+        assert deep.pause_for_quota("usage limit", generation) == paused
+        assert paused["resumeAvailable"]
+        reject("Only a running Deep Scan", deep.claim, "--coordinator-generation", str(generation))
+        assert deep.command("complete-scan", "--thread-id", "thread-deep-scan", check=False)[
+            "returncode"
+        ]
+        resumed = deep.resume()["deepScan"]
+        generation += 1
+        assert resumed["coordinatorGeneration"] == generation
+        assert resumed["dispatchedCount"] == resumed["completionSequence"] == 1
+
+
+@pytest.mark.cross_platform
+def test_quota_resume_requires_consent_only_for_running_scans(tmp_path):
+    first = start_target_scan(tmp_path)
+    paused = first.pause_for_quota("usage limit")
+    second = target_request(tmp_path)(thread_id="second")["deepScan"]["scanId"]
+
+    pending = first.resume()
+    assert pending["confirmationRequired"]
+    assert [scan["scanId"] for scan in pending["otherRunningDeepScans"]] == [second]
+    assert first.read() == paused
+    resumed = first.resume("--confirmed-concurrent-scan-id", second)
+    assert resumed["deepScan"]["status"] == "running"
+    assert resumed["coordinatorDisposition"] == "adopted"
+
+
+@pytest.mark.cross_platform
+def test_changed_target_blocks_quota_resume_and_still_allows_cancel(tmp_path):
+    deep = start_target_scan(tmp_path)
+    paused = deep.pause_for_quota("usage limit")
+    (tmp_path / "target" / "changed.py").write_text("print('changed')\n")
+    reject("checkout revision or contents changed", deep.resume)
+    assert deep.read() == paused
+    deep.command("cancel-scan", "--thread-id", "thread-deep-scan")
+    assert deep.read()["status"] == "canceled"
+
+
+@pytest.mark.cross_platform
+def test_paused_deep_scan_rejects_drafts_until_resumed(tmp_path):
+    deep = start_target_scan(tmp_path)
+    generation = deep.claim()["deepScan"]["coordinatorGeneration"]
+    paused = deep.pause_for_quota("usage limit", generation)
+    draft = make_draft_contract(
+        deep.directory, tmp_path / "target", coverage_mode="deep_repository"
+    )
+    staged = deep.directory / "drafts" / f"{uuid.uuid4()}.json"
+    staged.parent.mkdir(exist_ok=True)
+    for complete in (False, True):
+        draft["manifest"]["scan"]["complete"] = complete
+        staged.write_text(json.dumps(draft))
+        reject(
+            "Resume the paused Deep Scan",
+            deep.command,
+            "write-scan-draft",
+            "--draft-path",
+            str(staged),
+        )
+    assert deep.read() == paused
+    for name in ("checkpoint-head.json", "scan-manifest.json", "findings.json"):
+        assert not (deep.directory / name).exists()
+
+
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("flag", ["assume-unchanged", "skip-worktree"])
+def test_quota_resume_checks_changes_hidden_by_git(tmp_path, flag):
+    target = tmp_path / "target"
+    initialize_git_repository(target)
+    deep = start_target_scan(tmp_path)
+    paused = deep.pause_for_quota("usage limit")
+    git_in(target, "update-index", f"--{flag}", "README.md")
+    (target / "README.md").write_text("changed while paused\n")
+    reject("changed", deep.resume)
+    assert deep.read() == paused
+
+
+@pytest.mark.parametrize("during_wait", ["new_pause", "edit"])
+def test_quota_resume_rechecks_after_waiting_for_completion_lock(
+    tmp_path, monkeypatch, workbench_api, during_wait
+):
+    deep = start_target_scan(tmp_path)
+    paused = deep.pause_for_quota("first interruption")
+    module = load_script("deep_scan_workbench")
+    context = workbench_api["_WORKBENCH_DB_CONTEXT"]
+    module.configure(context)
+    lock = context.scan_completion_lock
+
+    def wait_for_lock(scan_id):
+        if during_wait == "new_pause":
+            run = deep.resume()["deepScan"]
+            deep.pause_for_quota("second interruption", run["coordinatorGeneration"])
+        else:
+            (tmp_path / "target" / "changed.py").write_text("changed\n")
+        return lock(scan_id)
+
+    monkeypatch.setattr(context, "scan_completion_lock", wait_for_lock)
+    with closing(deep.db()) as db:
+        db.row_factory = sqlite3.Row
+        thread = "thread-deep-scan"
+        args = argparse.Namespace(
+            scan_id=deep.id, thread_id=thread, claim_token=None, join_only=False
+        )
+        if during_wait == "edit":
+            with pytest.raises(SystemExit, match="checkout revision or contents changed"):
+                module.begin_deep_scan_for_scan(db, deep.id, thread, args)
+            assert deep.read() == paused
+            return
+        result = module.begin_deep_scan_for_scan(db, deep.id, thread, args)
+    assert result["startDisposition"] == "joined"
+    assert result["deepScan"]["status"] == "interrupted"
+    assert result["deepScan"]["error"] == "second interruption"

@@ -8,7 +8,7 @@ import os
 import sqlite3
 import sys
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from fractions import Fraction
 from functools import cache
 from itertools import chain
@@ -30,6 +30,7 @@ from workbench_constants import ARTIFACTS, FINDINGS_PAGE_MAX, PRIMARY_FINDING_LO
 from workbench_scan_usage import stored_scan_cost_fields
 from workbench_source_scopes import public_scan_recipe
 from workbench_target import (
+    require_no_hidden_changes,
     require_remediation_target,
     require_scan_target_identity,
     verified_windows_checkout,
@@ -128,21 +129,38 @@ def preserve_sealed_completion(
     return binding
 
 
-def _windows_resume_checkout(scan: sqlite3.Row) -> Path:
+def require_resume_target(scan: sqlite3.Row) -> Path:
+    """Check the saved checkout and its contents before resuming a review."""
     from workbench_scan_start import scan_target_identity
 
+    windows = os.name == "nt"
     replaced = "Cannot resume: the original checkout is missing or was replaced."
     try:
-        repository = require_remediation_target(scan["target_path"])
+        if windows:
+            repository = require_remediation_target(scan["target_path"])
+            binding = verified_windows_checkout(scan, repository, replaced_message=replaced)
+        else:
+            repository = require_scan_target_identity(scan)
+            binding = nullcontext()
     except SystemExit as exc:
         raise SystemExit(replaced) from exc
-    with verified_windows_checkout(scan, repository, replaced_message=replaced):
-        expected = (scan["target_revision"], scan["target_snapshot_digest"])
-        current = scan_target_identity(
-            repository, None, expected_digest=scan["target_snapshot_digest"]
-        )
-        if current[:2] != expected:
-            raise SystemExit("Cannot resume: the original checkout revision or contents changed.")
+
+    expected = (scan["target_revision"], scan["target_snapshot_digest"])
+    try:
+        with binding:
+            current = scan_target_identity(repository, None, expected_digest=expected[1])
+            if current[:2] != expected or (
+                not windows and current[2:] != (scan["target_device"], scan["target_inode"])
+            ):
+                raise SystemExit(
+                    "Cannot resume: the original checkout revision or contents changed."
+                )
+            if current[0] != "unversioned":
+                require_no_hidden_changes(repository)
+    except OSError as exc:
+        if windows:
+            raise SystemExit(f"Cannot verify the original Windows checkout: {exc}") from exc
+        raise
     return repository
 
 
@@ -176,29 +194,7 @@ def cli_scan_resume(
         run["status"] not in {"running", "succeeded"} or run["cancel_requested"]
     ):
         raise SystemExit("This Deep Scan has stopped and cannot resume.")
-    if os.name == "nt":
-        try:
-            repository = _windows_resume_checkout(scan)
-        except OSError as exc:
-            raise SystemExit(f"Cannot verify the original Windows checkout: {exc}") from exc
-    else:
-        from workbench_scan_start import scan_target_identity
-
-        try:
-            repository = require_scan_target_identity(scan)
-        except SystemExit as exc:
-            raise SystemExit(
-                "Cannot resume: the original checkout is missing or was replaced."
-            ) from exc
-        if scan_target_identity(
-            repository, None, expected_digest=scan["target_snapshot_digest"]
-        ) != (
-            scan["target_revision"],
-            scan["target_snapshot_digest"],
-            scan["target_device"],
-            scan["target_inode"],
-        ):
-            raise SystemExit("Cannot resume: the original checkout revision or contents changed.")
+    repository = require_resume_target(scan)
     recipe = wb.parse_scan_recipe(scan["recipe_json"], repository)
     scan_dir = wb.require_canonical_scan_directory(Path(scan["scan_dir"]))
     if os.name == "nt":
@@ -420,14 +416,38 @@ def _same_repository(
     )
 
 
+def can_pause_for_quota(scan: sqlite3.Row) -> bool:
+    # Lightweight history and progress rows omit the launch recipe itself.
+    has_recipe = (
+        scan["recipe_available"]
+        if "recipe_available" in scan.keys()
+        else scan["recipe_json"] is not None
+    )
+    return not has_recipe and scan["status"] == "running" and scan["seal_manifest_digest"] is None
+
+
+def resumable_interruption(run_status: str | None, scan: sqlite3.Row) -> bool:
+    return run_status == "interrupted" and can_pause_for_quota(scan)
+
+
+def scan_progress_status(scan: sqlite3.Row, run_status: str | None) -> dict[str, Any]:
+    status = "canceled" if scan["canceled_at"] else scan["status"]
+    if resumable_interruption(run_status, scan):
+        return {"status": status, "resumeAvailable": True, "pauseReason": "usage_limit"}
+    return {"status": status}
+
+
 SCAN_SUMMARY_COLUMNS = """
     scans.id, scans.name, scans.parent_scan_id, scans.continuation_thread_id,
     scans.target_id, scans.target_path, scans.target_revision, scans.target_summary,
     scans.mode, scans.scope, scans.scan_dir, scans.model, scans.reasoning_effort,
     scans.status, scans.phase, scans.handoff_status, scans.canceled_at,
     scans.started_at, scans.updated_at, scans.completed_at, scans.log_completed_at,
-    scans.cost_json, scans.completion_warnings_json,
+    scans.cost_json, scans.completion_warnings_json, scans.seal_manifest_digest,
     scans.recipe_json IS NOT NULL AS recipe_available,
+    CASE WHEN scans.mode = 'deep' AND scans.status = 'running' THEN
+        (SELECT status FROM deep_scan_runs WHERE scan_id = scans.id)
+    END AS deep_status,
     lifecycle.snapshot AS lifecycle_json,
     progress.reportable_findings_count,
     progress.scope_file_count,
@@ -518,7 +538,7 @@ def scan_summary(row: sqlite3.Row) -> dict[str, Any]:
                 "worklistRows": row["review_items_total"],
             },
             "phase": row["phase"],
-            "status": "canceled" if row["canceled_at"] else row["status"],
+            **scan_progress_status(row, row["deep_status"]),
             "updatedAt": row["progress_updated_at"],
         },
         "recipeAvailable": bool(row["recipe_available"]),

@@ -2587,6 +2587,7 @@ def get_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[s
         scan = connection.execute(
             """
             SELECT scans.id, scans.mode, scans.phase, scans.status, scans.canceled_at,
+                   scans.recipe_json IS NOT NULL AS recipe_available, scans.seal_manifest_digest,
                    progress.*, progress.updated_at AS progress_updated_at
             FROM scans JOIN scan_progress AS progress ON progress.scan_id = scans.id
             WHERE scans.id = ?

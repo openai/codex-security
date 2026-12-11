@@ -13,6 +13,15 @@ export class DeepScanNonRetryableError extends Error {
   }
 }
 
+class DeepScanUsageLimitError extends DeepScanNonRetryableError {}
+
+export function shouldPauseForUsageLimit(
+  run: DeepScanRunState,
+  error: unknown,
+) {
+  return !run.sdkOwnsCompletion && error instanceof DeepScanUsageLimitError;
+}
+
 const USAGE_LIMIT_MESSAGES = new Set([
   "Quota exceeded. Check your plan and billing details.",
   "To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus.",
@@ -25,13 +34,17 @@ const USAGE_LIMIT_MESSAGES = new Set([
 // Classify only terminal turn failures; diagnostics can contain arbitrary output.
 export function codexWorkerTurnError(message: string): Error {
   const reason = message.replace(/^Error running remote compact task: /, "");
+  const resumable =
+    reason.startsWith("You’ve hit your usage limit.") ||
+    reason.startsWith("You’ve hit your usage limit for ");
   if (
     isPolicyRefusal(message) ||
     USAGE_LIMIT_MESSAGES.has(reason) ||
-    reason.startsWith("You’ve hit your usage limit.") ||
-    reason.startsWith("You’ve hit your usage limit for ")
+    resumable
   ) {
-    return new DeepScanNonRetryableError(message);
+    return resumable
+      ? new DeepScanUsageLimitError(message)
+      : new DeepScanNonRetryableError(message);
   }
   return new Error(message);
 }

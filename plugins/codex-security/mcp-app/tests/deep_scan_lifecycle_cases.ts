@@ -634,7 +634,8 @@ export async function testDeepScanLifecycle(context: TestContext) {
     const heartbeat = coordinator.renewHeartbeat();
     await new Promise(setImmediate);
     registry.shutdown("fixture transport closed");
-    const terminal = await coordinator.wait(undefined, 100);
+    // Terminal status arrives after local worker cleanup settles.
+    const terminal = await coordinator.wait(undefined, 5_000);
     // Release the old implementation's detached observer even on failure.
     store.run.status = "succeeded";
     await heartbeat;

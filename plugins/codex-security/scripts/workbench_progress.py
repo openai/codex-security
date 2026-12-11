@@ -19,6 +19,7 @@ from workbench.handoff import (
     require_tokenless_scan_owner,
 )
 from workbench_constants import PHASES
+from workbench_scan_history import scan_progress_status
 from workbench_validation import optional_text, require_uuid, user_context_argument
 
 
@@ -128,6 +129,7 @@ def scan_progress_result(
         if scan["mode"] == "deep"
         else None
     )
+    run_status = str(independent_reviews.pop("runStatus")) if independent_reviews else None
     progress_result = {
         "candidates": {"reportable": scan["reportable_findings_count"]},
         "coverage": {
@@ -147,7 +149,7 @@ def scan_progress_result(
         },
         "preflightIssues": json.loads(scan["preflight_issues_json"]),
         "reviewPass": scan["deep_review_pass"],
-        "status": "canceled" if scan["canceled_at"] else scan["status"],
+        **scan_progress_status(scan, run_status),
         "updatedAt": scan["progress_updated_at"],
     }
     review_updated_at = ""
@@ -294,10 +296,17 @@ def update_progress(
             coordinator = connection.execute(
                 "SELECT * FROM deep_scan_runs WHERE scan_id = ?", (scan_id,)
             ).fetchone()
-            if coordinator is not None and (
-                coordinator["status"] == "running" or args.coordinator_generation is not None
-            ):
-                require_current_coordinator(coordinator, args)
+            if coordinator is not None:
+                if coordinator["status"] == "interrupted":
+                    raise SystemExit("Resume the paused Deep Scan before updating progress.")
+                running = coordinator["status"] == "running"
+                if running or args.coordinator_generation is not None:
+                    require_current_coordinator(coordinator, args)
+                if running and scan["recipe_json"] is None and args.model_update:
+                    if args.phase and PHASES.index(args.phase) > PHASES.index("discovery"):
+                        raise SystemExit("Wait for Deep Scan discovery to finish before advancing.")
+                    # Plugin worker settings belong to the coordinator lease.
+                    model = reasoning_effort = None
         elif args.coordinator_generation is not None:
             raise SystemExit("Coordinator leases apply only to Deep Scan progress.")
         require_current_continuation(
