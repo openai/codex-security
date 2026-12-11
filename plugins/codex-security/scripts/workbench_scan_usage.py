@@ -988,7 +988,8 @@ def _read_rollout_usage(
     response_usage: dict[str, int] | None = None
     period_receipts = _empty_token_usage()
     period_reads_missing = False
-    inherited_counters: deque[tuple[int, dict[str, int]]] = deque()
+    worker_totals: dict[tuple[int, int], dict[str, int]] = {}
+    worker_adjustments: dict[str, int] = {}
     missing_since: dict[str, int] = {}
     snapshot_missing: set[str] = set()
     worker_reports: dict[str, list[tuple[dict[str, int], set[str]]]] = {}
@@ -1009,14 +1010,32 @@ def _read_rollout_usage(
             has_inherited_prefix = False
             prefix_unclassified = 0
             prefix_missing_cache = set()
-            inherited_counters.clear()
+            worker_totals.clear()
+            worker_adjustments.clear()
             worker_reports.clear()
 
-    def discard_earlier_totals(total: int) -> None:
-        # A late snapshot can include the parent plus fewer receipts.
-        # Only totals the worker has not passed can still match.
-        while inherited_counters and inherited_counters[0][0] < total:
-            inherited_counters.popleft()
+    def tracking_worker() -> bool:
+        return has_inherited_prefix or requires_reset or bool(worker_reports)
+
+    def parent_match(snapshot: dict[str, int]) -> dict[str, int] | None:
+        # Subtract the parent to look up the earlier worker subtotal.
+        # Equal token totals can have different input and output counts.
+        return worker_totals.get(
+            (
+                snapshot["inputTokens"]
+                - native_baseline["inputTokens"]
+                + period_receipts["inputTokens"],
+                snapshot["outputTokens"]
+                - native_baseline["outputTokens"]
+                + period_receipts["outputTokens"],
+            )
+        )
+
+    def worker_counter(receipts: dict[str, int]) -> dict[str, int]:
+        counter = receipts.copy()
+        for key, correction in worker_adjustments.items():
+            counter[key] += correction
+        return counter
 
     def remember_report(report: dict[str, int], missing: set[str]) -> None:
         for key in missing_since:
@@ -1060,7 +1079,8 @@ def _read_rollout_usage(
             del missing_since[key]
             comparison[key] = receipt[key]
             period_receipts[key] += extra
-            for _, earlier in reversed(inherited_counters):
+            worker_adjustments.pop(key, None)
+            for earlier in reversed(worker_totals.values()):
                 if earlier["totalTokens"] <= start:
                     break
                 earlier[key] += extra
@@ -1121,7 +1141,7 @@ def _read_rollout_usage(
             previous = receipts.copy()
         else:
             previous = matched
-            if has_inherited_prefix or worker_reports or requires_reset:
+            if tracking_worker():
                 remember_report(previous, snapshot_missing)
         if receipts is continued_baseline:
             if pending_conflicts or requires_reset:
@@ -1289,7 +1309,8 @@ def _read_rollout_usage(
                     # The thread counter can drop across turn boundaries.
                     continued_baseline = None
                     observed_response_usage = _empty_token_usage()
-                    inherited_counters.clear()
+                    worker_totals.clear()
+                    worker_adjustments.clear()
                     period_receipts = _empty_token_usage()
                 response_usage = None
                 current_turn_id = payload.get("turn_id")
@@ -1399,7 +1420,8 @@ def _read_rollout_usage(
                 if thread_reset or not period_receipts["totalTokens"]:
                     period_receipts = _empty_token_usage()
                     period_reads_missing = False
-                    inherited_counters.clear()
+                    worker_totals.clear()
+                    worker_adjustments.clear()
                     missing_since.clear()
                     worker_reports.clear()
                 # A fully classified input cannot account for a delayed read
@@ -1483,21 +1505,21 @@ def _read_rollout_usage(
                         thread_usage[key] == period_receipts[key] + usage[key]
                         for key in ("inputTokens", "outputTokens")
                     )
-                    if extends_period and unmatched_snapshot is not None:
-                        discard_earlier_totals(thread_usage["totalTokens"])
                     if (
                         extends_period
                         and unmatched_snapshot is not None
-                        and inherited_counters
+                        and worker_totals
                         and native_baseline["totalTokens"] - period_receipts["totalTokens"]
                         < previous["totalTokens"]
-                        < inherited_counters[0][0]
+                        <= native_baseline["totalTokens"]
                         and _same_token_totals(unmatched_snapshot, previous)
                         and _same_token_totals(previous, thread_usage)
+                        and parent_match(previous) is None
                     ):
                         # No parent total fits. Carry the worker's own fields,
                         # excluding any cache counts inherited from the parent.
                         previous = unmatched_snapshot
+                        native_baseline = worker_counter(period_receipts)
                         snapshot_ahead = True
                         requires_reset = True
                         drop_inherited_prefix()
@@ -1534,9 +1556,7 @@ def _read_rollout_usage(
                     elif native_baseline["totalTokens"] == 0:
                         period_receipts = _empty_token_usage()
                         extends_period = covers_thread
-                    if (
-                        has_inherited_prefix or worker_reports or requires_reset
-                    ) and extends_period:
+                    if tracking_worker() and extends_period:
                         comparison = _worker_receipt(
                             usage,
                             period_receipts,
@@ -1604,12 +1624,12 @@ def _read_rollout_usage(
                 _add_token_usage(response_usage, usage)
                 if receipt_turn_id == current_turn_id:
                     _add_token_usage(period_receipts, comparison)
-                    if has_inherited_prefix:
-                        discard_earlier_totals(period_receipts["totalTokens"])
-                        if native_baseline["totalTokens"] > period_receipts["totalTokens"]:
-                            inherited_counters.append(
-                                (native_baseline["totalTokens"], period_receipts.copy())
-                            )
+                    if (
+                        has_inherited_prefix
+                        and native_baseline["totalTokens"] > period_receipts["totalTokens"]
+                    ):
+                        pair = period_receipts["inputTokens"], period_receipts["outputTokens"]
+                        worker_totals[pair] = period_receipts.copy()
                 if (
                     resume_owner
                     and receipt_turn_id == current_turn_id
@@ -1657,7 +1677,7 @@ def _read_rollout_usage(
             snapshot_missing = missing.copy()
             # A snapshot can rule out the parent before the thread fills
             # a gap. Keep later reports until that correction arrives.
-            track_worker = has_inherited_prefix or bool(worker_reports)
+            track_worker = tracking_worker()
             reset = snapshot["totalTokens"] < previous["totalTokens"]
             if reset:
                 check_pending_conflicts()
@@ -1690,7 +1710,7 @@ def _read_rollout_usage(
             matches_receipts = period_receipts["totalTokens"] > 0 and _same_token_totals(
                 snapshot, native_baseline
             )
-            matched_parent = False
+            matched_earlier = False
             if matches_receipts:
                 baseline, filled = _with_receipt_details(snapshot, missing, native_baseline)
                 if baseline is None and has_inherited_prefix and not reset:
@@ -1706,33 +1726,42 @@ def _read_rollout_usage(
                 has_inherited_prefix
                 and not reset
                 and last_thread_usage is not None
-                and _same_token_totals(snapshot, last_thread_usage)
-                and _same_token_totals(snapshot, period_receipts)
+                and _same_token_totals(last_thread_usage, period_receipts)
+                and (snapshot["inputTokens"], snapshot["outputTokens"]) in worker_totals
             ):
-                # Try the parent and earlier receipts before treating this
-                # as a worker reset. Never rewind newer receipts on a match.
+                # Either explanation may fit. Keep the worker's own cache
+                # counts until a later snapshot distinguishes the two.
+                worker = worker_totals[snapshot["inputTokens"], snapshot["outputTokens"]]
+                worker_match, worker_missing = _with_receipt_details(
+                    snapshot, missing, worker_counter(worker)
+                )
+                earlier = parent_match(snapshot)
                 baseline = None
-                if inherited_counters and inherited_counters[0][0] == snapshot["totalTokens"]:
-                    # Subtract only the newer receipts. Earlier corrections
-                    # then carry through every queued counter exactly once.
-                    _, earlier = inherited_counters[0]
+                if earlier is not None:
                     candidate = native_baseline.copy()
                     for key in TOKEN_FIELDS.values():
                         candidate[key] -= period_receipts[key] - earlier[key]
-                    if _same_token_totals(snapshot, candidate):
-                        baseline, filled = _with_receipt_details(snapshot, missing, candidate)
+                    baseline, filled = _with_receipt_details(snapshot, missing, candidate)
+                cache_fields = (
+                    "cachedInputTokens",
+                    "cacheWriteInputTokens",
+                    "reasoningOutputTokens",
+                )
                 if baseline is not None:
-                    matched_parent = True
-                    for key in (
-                        "cachedInputTokens",
-                        "cacheWriteInputTokens",
-                        "reasoningOutputTokens",
-                    ):
+                    matched_earlier = True
+                    for key in cache_fields:
                         native_baseline[key] += baseline[key] - candidate[key]
+                        if worker_match is not None:
+                            worker_adjustments[key] = worker_match[key] - worker[key]
                 else:
-                    baseline, filled = _with_receipt_details(snapshot, missing, period_receipts)
+                    baseline, filled = worker_match, worker_missing
                     if baseline is not None:
-                        matches_receipts = True
+                        # Keep responses that arrived after this worker total.
+                        native_baseline = period_receipts.copy()
+                        for key in cache_fields:
+                            native_baseline[key] += baseline[key] - worker[key]
+                        matches_receipts = _same_token_totals(snapshot, period_receipts)
+                        matched_earlier = not matches_receipts
                         drop_inherited_prefix()
                         continued_baseline = None
                 snapshot, missing = baseline, filled
@@ -1796,9 +1825,9 @@ def _read_rollout_usage(
             ):
                 delta["cacheWriteInputTokensReported"] = False
             previous = baseline
-            if track_worker and (matched_parent or matches_receipts):
+            if track_worker and (matched_earlier or matches_receipts):
                 remember_report(baseline, snapshot_missing)
-            unmatched_snapshot = None if matches_receipts or matched_parent or reset else snapshot
+            unmatched_snapshot = None if matches_receipts or matched_earlier or reset else snapshot
             pre_scan_baseline = timestamp < started_at
             if isinstance(current_turn_id, str):
                 measured_turns.add(current_turn_id)
@@ -1999,8 +2028,8 @@ def _retain_cache_baseline(
         and snapshot["outputTokens"] >= previous["outputTokens"]
     ):
         baseline = {**snapshot, **{key: previous[key] for key in missing}}
-        if _uncached_input(baseline) < 0:
-            return None
+    if _uncached_input(baseline) < 0:
+        return None
     if (
         baseline["inputTokens"] == previous["inputTokens"]
         and baseline["outputTokens"] == previous["outputTokens"]

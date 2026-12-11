@@ -1714,7 +1714,7 @@ def test_a_leading_worker_snapshot_does_not_inherit_parent_writes(scan_usage, tm
     assert not usage.warnings
 
 
-@pytest.mark.parametrize("position", [2, 3])
+@pytest.mark.parametrize("position", [2, 3, 4])
 def test_worker_total_can_fall_between_two_parent_totals(scan_usage, tmp_path, position):
     events = list(_worker_cache_receipts([(size, 0, 0, 0) for size in (20, 30, 20, 20)]))
     # The parent plus one response would have 60 inputs, and two would
@@ -1782,3 +1782,88 @@ def test_sparse_extension_keeps_confirmed_worker_reads(
     assert usage.tokens["cachedInputTokens"] == 0
     assert usage.tokens["totalTokens"] == 77
     assert not usage.warnings
+
+
+@pytest.mark.parametrize("position", [1, 2, 3])
+def test_equal_totals_can_have_different_input_and_output_counts(scan_usage, tmp_path, position):
+    events = []
+    for index, (inputs, outputs, total_in, total_out) in enumerate(
+        [(20, 2, 20, 2), (39, 5, 59, 7), (40, 4, 99, 11)]
+    ):
+        response = _response_event(START, "scan-worker", str(index), inputs, outputs)
+        cumulative = _tokens(total_in, total_out)
+        response["payload"].update(thread_token_usage=cumulative, turn_token_usage=cumulative)
+        events.append(response)
+    # The parent plus the first response has the same 66 tokens, split 60/6.
+    events.insert(position, _token_event(START, 59, 7))
+    events.append(_token_event(START, 99, 11))
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 40, 4),
+        events,
+        turn="legacy",
+        following=_token_event(START, 109, 12),
+    )
+    assert usage.tokens["totalTokens"] == 121
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("position", [3, 4])
+def test_worker_keeps_its_cache_count_when_a_later_snapshot_rules_out_the_parent(
+    scan_usage, tmp_path, position
+):
+    events = list(_worker_cache_receipts([(20, 0, None, None), (40, 0, 3, None), (10, 0, 0, None)]))
+    events.insert(2, _token_event(START, 60, 6, writes=15))
+    events.insert(position, _token_event(START, 70, 7, writes=None))
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 40, 4),
+        events,
+        turn="legacy",
+        following=_token_event(START, 80, 8, writes=15),
+    )
+    assert usage.tokens["cacheWriteInputTokens"] == 3
+    assert usage.tokens["totalTokens"] == 88
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("position", [3, 4])
+def test_worker_can_report_missing_writes_after_the_parent_is_excluded(
+    scan_usage, tmp_path, position
+):
+    events = list(
+        _worker_cache_receipts(
+            [(20, 20, 0, 0), (30, 30, 0, 0), (20, 5, None, None), (10, 5, 0, 15)]
+        )
+    )
+    events.insert(1, _token_event(START, 50, 5, cached_input_tokens=50))
+    events.insert(position, _token_event(START, 70, 7, cached_input_tokens=55, writes=15))
+    events.append(_token_event(START, 80, 8, cached_input_tokens=60, writes=None))
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 40, 4, cached_input_tokens=40),
+        events,
+    )
+    assert usage.tokens["totalTokens"] == 88
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("writes", [10, 15])
+def test_repeated_worker_snapshots_must_fit_the_same_input_total(scan_usage, tmp_path, writes):
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 10, 1, cached_input_tokens=10),
+        [
+            _token_event(START, 50, 5, cached_input_tokens=40, writes=None),
+            _token_event(START, 50, 5, cached_input_tokens=None, writes=writes),
+        ],
+    )
+    if writes == 15:
+        assert "token_breakdown_unavailable" in usage.warnings
+    else:
+        assert usage.tokens["cacheWriteInputTokens"] == 10
+        assert not usage.warnings
