@@ -22,20 +22,24 @@ function run(executable: string, args: string[], env: NodeJS.ProcessEnv) {
 
 function directoryEvidence(stat: string, paths: string[]) {
   const read = (...args: string[]) =>
-    run(stat, [...args, "--", ...paths], { LC_ALL: "C" }).split("\n");
-  // GNU stat reports zero when statx has no birth time. Node's birthtime
-  // may instead report ctime, which cannot authenticate a generation.
-  const metadata = read("--format=%f %i %.9W");
+    run(stat, [...args, "--", ...paths], { LC_ALL: "C", TZ: "UTC0" }).split(
+      "\n",
+    );
+  // GNU stat and uutils both print nanoseconds with %w. Only GNU
+  // honors precision on %W. A missing birth time prints "-" for %w.
+  const metadata = read("--format=%f %i %W %w");
   const filesystems = read("--file-system", "--format=%i");
   const evidence: string[] = [];
   for (const [index, path] of paths.entries()) {
-    const row = /^([a-f0-9]+) (\d+) (\d+)\.(\d{9})$/u.exec(metadata[index]);
+    const row = /^([a-f0-9]+) (\d+) (\d+) [^.]+\.(\d{9}) \+0000$/u.exec(
+      metadata[index],
+    );
     const filesystem = filesystems[index];
     if (!row || !/^[a-f0-9]{1,16}$/u.test(filesystem)) return;
     const [, mode, inode, seconds, nanos] = row;
     const birth = BigInt(seconds + nanos);
     if ((parseInt(mode, 16) & 0o170000) !== 0o040000 || birth === 0n) return;
-    // GNU stat prints fsid_t's two words in array order. Reconstruct
+    // Linux coreutils stat prints fsid_t's two words in array order. Reconstruct
     // the 64-bit f_fsid with word 0 in the low 32 bits.
     const words = filesystem.padStart(16, "0");
     const fsid = BigInt("0x" + words.slice(8) + words.slice(0, 8));
@@ -50,7 +54,7 @@ function directoryEvidence(stat: string, paths: string[]) {
   return evidence;
 }
 
-/** The caller selects trusted Git and GNU stat and verifies the saved digest. */
+/** The caller selects trusted Git and stat and verifies the saved digest. */
 export function linuxGitGeneration(
   path: string,
   git: string,

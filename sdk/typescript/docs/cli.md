@@ -2791,8 +2791,8 @@ and command selection defaults are unchanged.
 
 On Linux and macOS, the bundled Node.js CLI can list scans under
 `scans list --scan-root DIR` without Python. On Linux x64 and arm64 it can
-also list a Git repository and select its latest scan using Git and GNU
-`stat` to verify the checkout. It uses Python when it cannot verify the
+also list a Git repository and select its latest scan using Git and
+`/usr/bin/stat` to verify the checkout. It uses Python when it cannot verify the
 saved identity or the database needs a legacy repair. A fresh profile returns
 an empty list without creating a history database.
 
