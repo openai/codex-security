@@ -1,4 +1,6 @@
-import { createHash } from "node:crypto";
+import { createHash, hash } from "node:crypto";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { expect } from "bun:test";
 import type {
   CreateImportedScan,
@@ -14,6 +16,26 @@ export const nativeCloudDestination: ImportDestination = {
   repository_remote: "https://github.com/example/repo.git",
   connector_id: "connector-1",
 };
+
+export async function saveCloudProvenance(scanDir: string) {
+  const path = join(scanDir, "scan-manifest.json");
+  const manifest = JSON.parse(await readFile(path, "utf8"));
+  const repositoryProvenance = {
+    remote: "https://github.com/example/repo",
+    repositoryPath: ".",
+  };
+  const targetRevision = "a".repeat(40);
+  Object.assign(manifest.scan.target, repositoryProvenance, {
+    revision: targetRevision,
+  });
+  const raw = JSON.stringify(manifest);
+  await writeFile(path, raw);
+  return {
+    repositoryProvenance,
+    targetRevision,
+    sealManifestDigest: "sha256:" + hash("sha256", raw),
+  };
+}
 
 export function nativeCloudServer(
   options: {

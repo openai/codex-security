@@ -1,5 +1,5 @@
-import { hash } from "node:crypto";
 import {
+  saveCloudProvenance,
   nativeCloudServer,
   nativeCloudDestination,
 } from "./support/cloud-import.js";
@@ -64,22 +64,8 @@ async function savedScansFixture(signals = new FakeSignals()) {
       const scanId = `${String(index).repeat(8)}-1111-4111-8111-111111111111`;
       const scanDir = await copyCompletedScan(join(root, `batch ${index}`));
       await writePublicationFindings(scanDir, scanId, 1);
-      const path = join(scanDir, "scan-manifest.json");
-      const manifest = JSON.parse(await readFile(path, "utf8"));
-      const repositoryProvenance = {
-        remote: "https://github.com/example/repo",
-        repositoryPath: ".",
-      };
-      const targetRevision = "a".repeat(40);
-      Object.assign(manifest.scan.target, repositoryProvenance, {
-        revision: targetRevision,
-      });
-      const raw = JSON.stringify(manifest);
-      await writeFile(path, raw);
       return {
-        repositoryProvenance,
-        targetRevision,
-        sealManifestDigest: "sha256:" + hash("sha256", raw),
+        ...(await saveCloudProvenance(scanDir)),
         scanId,
         scanDir,
         targetSummary: `example/repo-${index}`,

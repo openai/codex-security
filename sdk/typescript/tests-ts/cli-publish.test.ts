@@ -11,6 +11,7 @@ import {
   checkScanPublicationInternal,
 } from "../src/publish.js";
 import { ContractValidationError } from "../src/errors.js";
+import { saveCloudProvenance } from "./support/cloud-import.js";
 import { copyCompletedScan } from "./plugin-root.js";
 import { publishScanToCustomInternal } from "../src/custom-publish.js";
 import { rejecting } from "./support/errors.js";
@@ -56,6 +57,7 @@ test.each(["linear", "custom", "cloud"] as const)(
     const root = await publicationDirectory();
     const scanDir = await copyCompletedScan(root);
     const scan = {
+      ...(destination === "cloud" ? await saveCloudProvenance(scanDir) : {}),
       scanId: "stale-scan",
       scanDir,
       progress: { status: "complete" },
