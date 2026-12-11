@@ -7,6 +7,7 @@ import {
   readFile,
   rename,
   rm,
+  stat,
   symlink,
 } from "node:fs/promises";
 import { join, resolve, relative } from "node:path";
@@ -536,10 +537,11 @@ test.each(["GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"] as const)(
 
     let launches = 0;
     let rootCommands = 0;
+    let privateStore: string | undefined;
     const outcome = await runIssuePatch(root, {
       environment: selectedEnvironment,
       onRepositoryCommand: (command, args, cwd, options) => {
-        const effectiveEnvironment = {
+        const effectiveEnvironment: NodeJS.ProcessEnv = {
           ...selectedEnvironment,
           ...options?.environment,
         };
@@ -553,9 +555,20 @@ test.each(["GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"] as const)(
           !objectDirectoryProbe
         ) {
           expect(effectiveEnvironment[setting]).toBeDefined();
-          expect(
-            resolve(options?.directory ?? cwd, effectiveEnvironment[setting]!),
-          ).toBe(selectedPath);
+          const active = resolve(
+            options?.directory ?? cwd,
+            effectiveEnvironment[setting]!,
+          );
+          if (setting === "GIT_OBJECT_DIRECTORY" && active !== selectedPath) {
+            // Local snapshots write privately but must read the selected store.
+            const alternate =
+              effectiveEnvironment["GIT_ALTERNATE_OBJECT_DIRECTORIES"];
+            expect(resolve(JSON.parse(alternate!))).toBe(selectedPath);
+            privateStore ??= active;
+            expect(active).toBe(privateStore);
+          } else {
+            expect(active).toBe(selectedPath);
+          }
           rootCommands++;
         }
         return runGitRepositoryCommand(command, args, cwd, {
@@ -577,6 +590,16 @@ test.each(["GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"] as const)(
     expect(outcome.exitCode, outcome.stderr).toBe(0);
     expect(launches).toBe(1);
     expect(rootCommands).toBeGreaterThan(0);
+    if (setting === "GIT_OBJECT_DIRECTORY") {
+      expect(privateStore).toBeDefined();
+      await expect(stat(privateStore!)).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+      const edited = git(["hash-object", "source/app.ts"], selectedEnvironment);
+      expect(() =>
+        git(["cat-file", "-e", edited], selectedEnvironment),
+      ).toThrow();
+    }
     expect(await readFile(source, "utf8")).toBe("after\n");
     expect(await readFile(join(marker, "HEAD"), "utf8")).toBe(markerHead);
     expect(git(["rev-parse", "HEAD"], selectedEnvironment)).toBe(head);

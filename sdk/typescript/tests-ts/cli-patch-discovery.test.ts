@@ -688,7 +688,7 @@ test.each(
         },
         onCodex: async (_args, output) => {
           if (modelCalls++ > 0) {
-            output?.stdout.write(JSON.stringify(patchRiskAssessment()));
+            output?.stdout.write(patchRiskAssessment().report);
             return 0;
           }
           await rm(replacement);

@@ -17,6 +17,7 @@ const configPath = join(process.env.CODEX_HOME, "config.toml");
 record({
   args: process.argv.slice(2),
   home: process.env.CODEX_HOME,
+  searchPath: process.env.PATH,
   credentialNames: Object.keys(process.env).filter((name) =>
     /^(OPENAI|CODEX)_API_KEY$/iu.test(name),
   ),
@@ -84,8 +85,11 @@ if (process.env.SYNTHETIC_SKILL_COMMAND === "validate") {
     } else if (request.method === "config/read") {
       const config = process.env.SYNTHETIC_PREFLIGHT_RESPONSE
         ? { permissions: { codex_security_patch: { extends: ":workspace" } } }
-        : undefined;
-      send({ id: request.id, result: { layers: [], config } });
+        : {};
+      const result = process.env.SYNTHETIC_CONFIG_RESPONSE
+        ? JSON.parse(process.env.SYNTHETIC_CONFIG_RESPONSE)
+        : { config, layers: [] };
+      send({ id: request.id, result });
     } else if (request.method === "experimentalFeature/list") {
       send({
         id: request.id,

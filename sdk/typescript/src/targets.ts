@@ -1,12 +1,13 @@
 import { isNonEmptyString } from "./value.js";
 import { isUtf8 } from "node:buffer";
 import { execFile as execFileCallback } from "node:child_process";
-import { realpathSync, type Stats } from "node:fs";
+import { constants, realpathSync, type Stats } from "node:fs";
 import {
   copyFile,
   lstat,
   mkdtemp,
   readFile,
+  readlink,
   realpath,
   rm,
   stat,
@@ -358,6 +359,45 @@ export function* pathAncestors(path: string) {
   }
 }
 
+function requireDirectGitEntry(path: string, entry: Stats) {
+  if (entry.isSymbolicLink())
+    throw new InvalidTargetError(
+      `Unexpected symbolic link in Git metadata: ${path}`,
+    );
+}
+
+function requireGitPointer(path: string, entry: Stats) {
+  requireDirectGitEntry(path, entry);
+  if (!entry.isFile())
+    throw new InvalidTargetError(`Git pointer must be a regular file: ${path}`);
+}
+
+/** @internal Git pointers may name relocated storage, but must be regular files. */
+export async function readGitPointer(
+  path: string,
+  signal?: AbortSignal,
+  encoding: "utf8" | "latin1" = "utf8",
+) {
+  requireGitPointer(path, await lstat(path));
+  return readFile(path, {
+    encoding,
+    flag: constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
+    signal,
+  });
+}
+
+/** @internal Git checks HEAD before consulting a common directory pointer. */
+export async function isGitHead(
+  directory: string,
+  head: Stats,
+  signal?: AbortSignal,
+) {
+  const path = join(directory, "HEAD");
+  if (head.isSymbolicLink()) return (await readlink(path)).startsWith("refs/");
+  const contents = await readGitPointer(path, signal);
+  return /^(?:ref:\s*refs\/|[a-fA-F0-9]{40})/u.test(contents);
+}
+
 export async function isGitMetadataDirectory(
   repository: string,
   signal?: AbortSignal,
@@ -370,12 +410,22 @@ export async function isGitMetadataDirectory(
   if (head === null) {
     // A common directory can outlive its main worktree's HEAD. Require both
     // Git storage directories and its format declaration, not names alone.
-    if (!(await metadata("config", true))?.isFile()) return false;
+    const config = await metadata("config");
+    if (!config?.isFile() && !config?.isSymbolicLink()) return false;
     const [objects, refs] = await Promise.all([
       metadata("objects", true),
       metadata("refs", true),
     ]);
     if (!objects?.isDirectory() || !refs?.isDirectory()) return false;
+    // A linked config cannot establish the Git format. Look for storage
+    // initialized by Git before rejecting the link, without opening it.
+    if (
+      config.isSymbolicLink() &&
+      !(await metadata("refs/heads")) &&
+      !(await metadata("objects/pack"))?.isDirectory()
+    )
+      return false;
+    requireDirectGitEntry(join(repository, "config"), config);
     try {
       const version = await gitOutput(
         repository,
@@ -407,6 +457,11 @@ export async function isGitMetadataDirectory(
     }
   }
   if (!head.isFile() && !head.isSymbolicLink()) return false;
+  const common = await metadata("commondir");
+  if (common && !common.isFile()) {
+    if (!(await isGitHead(repository, head, signal))) return false;
+    requireGitPointer(join(repository, "commondir"), common);
+  }
   try {
     // Resolve from outside the candidate so Git does not load its configuration.
     const directory = await gitOutput(
@@ -533,11 +588,17 @@ export async function gitObjectDirectories(
     if (directory === null || visited.has(directory)) continue;
     if (!(await stat(directory)).isDirectory()) continue;
     visited.add(directory);
-    const contents = await readFile(join(directory, "info", "alternates"), {
+    const info = join(directory, "info");
+    const entry = await lstat(info).catch(nullIfMissingPath);
+    if (!entry) continue;
+    requireDirectGitEntry(info, entry);
+    const contents = await readGitPointer(
+      join(info, "alternates"),
       signal,
-    }).catch(nullIfMissingPath);
+      "latin1",
+    ).catch(nullIfMissingPath);
     if (contents === null) continue;
-    for (const path of gitAlternatePaths(contents)) {
+    for (const path of gitAlternatePaths(Buffer.from(contents, "latin1"))) {
       throwIfAborted(signal);
       pending.push(resolve(directory, path));
     }
@@ -622,7 +683,7 @@ async function requireGitWorktreeBinding(
       );
       if (relative(worktreesDirectory, dirname(directory)) === "") {
         const contents = await abortable(
-          () => readFile(join(directory, "gitdir"), "utf8"),
+          () => readGitPointer(join(directory, "gitdir"), signal),
           signal,
         );
         const backlink = resolve(directory, contents.trimEnd());
@@ -968,16 +1029,19 @@ export async function gitHistoryIdentity(
         git.executable,
         ["-c", "core.fsmonitor=false", "-C", repository, ...args],
         {
-          encoding: "utf8",
+          encoding: "buffer",
           signal,
           env: isolatedGitEnvironment(true, git.environment),
           maxBuffer: Infinity,
         },
       );
-      const value = stdout.replace(
-        process.platform === "win32" ? /\r?\n$/u : /\n$/u,
-        "",
-      );
+      // Lossy decoding can make distinct checkouts appear identical.
+      if (!isUtf8(stdout)) return null;
+      const newline =
+        process.platform === "win32" && args[0] !== "remote"
+          ? /\r?\n$/u
+          : /\n$/u;
+      const value = stdout.toString().replace(newline, "");
       return value || (allowEmpty ? "" : null);
     } catch {
       throwIfAborted(signal);
