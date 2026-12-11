@@ -181,8 +181,10 @@ def _record_reset_snapshot(
             ("cachedInputTokens", reads_missing),
             ("cacheWriteInputTokens", raw.get("cacheWriteInputTokensReported") is False),
         ):
-            if key not in missing and (snapshot[key] != raw[key] or (omitted and raw[key] == 0)):
+            if key not in missing and snapshot[key] != raw[key]:
                 return
+            if omitted and raw[key] == 0:
+                missing = missing | {key}
     # A sparse repeat fills only the fields it reports.
     details = {
         key: snapshot[key]

@@ -2623,12 +2623,22 @@ def test_delayed_thread_writes_fit_only_where_receipts_omitted_them(
 
 
 @pytest.mark.parametrize("snapshot_first", [False, True])
-def test_matching_writes_survive_a_stale_read_count(scan_usage, tmp_path, snapshot_first):
-    first, second, third = _worker_cache_receipts(
-        [(60, 60, 0, 0), (60, 50, None, None), (10, 0, 0, None)]
-    )
+@pytest.mark.parametrize("delayed", [False, True])
+def test_matching_writes_survive_a_stale_read_count(scan_usage, tmp_path, snapshot_first, delayed):
+    rows = [(60, 60, 0, 0), (60, 50, None, None), (10, 0, 0, None)]
+    if delayed:
+        rows.append((10, 0, 0, None))
+    first, second, third, *later = _worker_cache_receipts(rows)
     del second["payload"]["thread_token_usage"]
-    third["payload"]["thread_token_usage"] = _tokens(70, 7, cached_input_tokens=None, writes=None)
+    if delayed:
+        del third["payload"]["thread_token_usage"]
+        later[0]["payload"]["thread_token_usage"] = _tokens(
+            80, 8, cached_input_tokens=50, writes=None
+        )
+    else:
+        third["payload"]["thread_token_usage"] = _tokens(
+            70, 7, cached_input_tokens=None, writes=None
+        )
     snapshot = _token_event(START, 70, 7, cached_input_tokens=None, writes=5)
     events = [
         first,
@@ -2637,16 +2647,18 @@ def test_matching_writes_survive_a_stale_read_count(scan_usage, tmp_path, snapsh
         second,
     ]
     events.extend([snapshot, third] if snapshot_first else [third, snapshot])
+    events.extend(later)
+    inputs = 90 if delayed else 80
     usage = _read_worker_snapshots(
         scan_usage,
         tmp_path,
         _token_event(START, 60, 6),
         events,
         turn="next",
-        following=_token_event(START, 80, 8, cached_input_tokens=None, writes=5),
+        following=_token_event(START, inputs, inputs // 10, cached_input_tokens=None, writes=5),
     )
     assert not usage.warnings
-    assert usage.tokens["totalTokens"] == 154
+    assert usage.tokens["totalTokens"] == (165 if delayed else 154)
     assert usage.tokens["cacheWriteInputTokens"] == 0
 
 
@@ -2805,9 +2817,13 @@ def test_omitted_reads_cannot_confirm_a_repeated_parent_zero(scan_usage, tmp_pat
     assert usage.tokens["cachedInputTokens"] == 0
 
 
-def test_lower_write_count_matches_receipts_after_a_reset(scan_usage, tmp_path):
+@pytest.mark.parametrize("partial", [False, True])
+def test_lower_write_count_matches_receipts_after_a_reset(scan_usage, tmp_path, partial):
     first, second, third = _worker_cache_receipts([(60, 0, 10, 10), (60, 0, 5, 5), (10, 0, 5, 10)])
     del second["payload"]["thread_token_usage"]
+    if partial:
+        del second["payload"]["usage"]["cached_input_tokens"]
+        third["payload"]["usage"]["cache_write_input_tokens_reported"] = False
     third["payload"]["thread_token_usage"] = {
         **_tokens(70, 7, writes=10),
         "cache_write_input_tokens_reported": False,
