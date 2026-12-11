@@ -50,6 +50,8 @@ import {
   writeSession,
   writeSessionEvents,
   ownershipRollout,
+  uuid7TaskComplete,
+  uuid7TokenSnapshot,
   readPythonRolloutUsage,
   scanThreadId,
 } from "./support/usage-rollout.js";
@@ -776,7 +778,7 @@ test("failed collection preserves a newly overflowed thread before any successfu
 });
 
 async function forkCostTracker(
-  inherited: Record<string, number>,
+  inherited: Record<string, number>[],
   ...events: Record<string, unknown>[]
 ) {
   const home = await codexHome();
@@ -784,7 +786,11 @@ async function forkCostTracker(
   const path = await writeRollout(
     home,
     childUuid7Thread,
-    ownershipRollout([], legacyUsageRecord(inherited), events),
+    ownershipRollout(
+      [],
+      inherited.map((usage) => legacyUsageRecord(usage)),
+      events,
+    ),
   );
   const tracker = costTracker(home);
   tracker.start(scanThreadId);
@@ -792,15 +798,10 @@ async function forkCostTracker(
 }
 
 test("a smaller replay cannot replace a larger parent when both totals round to the same number", async () => {
-  const home = await codexHome();
-  await writeSession(home, scanThreadId, basicUsage(0, 0));
-  const record = (output: number) =>
-    legacyUsageRecord(basicUsage(Number.MAX_SAFE_INTEGER, output));
-  const rollout = ownershipRollout([], record(2), [record(5)]);
-  rollout.splice(3, 0, record(1));
-  await writeRollout(home, childUuid7Thread, rollout);
-  const tracker = costTracker(home);
-  tracker.start(scanThreadId);
+  const { tracker } = await forkCostTracker(
+    [inexact, basicUsage(Number.MAX_SAFE_INTEGER, 1)],
+    legacyUsageRecord(basicUsage(Number.MAX_SAFE_INTEGER, 5)),
+  );
   expect((await tracker.stop()).usage).toMatchObject(basicUsage(0, 3));
 });
 
@@ -812,7 +813,7 @@ test.each([maximum, inexact])(
         basicUsage(baseline.input_tokens, baseline.output_tokens + output),
       );
     const { tracker } = await forkCostTracker(
-      baseline,
+      [baseline],
       nativeUsageRecord(childUuid7Thread, "first", basicUsage(0, 2)),
       snapshot(2),
       snapshot(3),
@@ -826,7 +827,7 @@ test.each([maximum, inexact])(
 
 test("an exact cumulative legacy delta restores coverage across archived fork copies", async () => {
   const { tracker, path, home } = await forkCostTracker(
-    basicUsage(Number.MAX_SAFE_INTEGER, 2),
+    [inexact],
     legacyUsageRecord(basicUsage(40, 3)),
   );
   await filesystem.copyFile(path, await archivePath(home));
@@ -856,7 +857,7 @@ test.each([
   async (_, baseline, snapshot) => {
     const first = basicUsage(40, 3);
     const { tracker, path, home } = await forkCostTracker(
-      baseline,
+      [baseline],
       nativeUsageRecord(childUuid7Thread, "first", first),
       legacyUsageRecord(snapshot),
     );
@@ -953,16 +954,21 @@ test.each([
 describe("scan cost", () => {
   test("ignores token-count events without a usage snapshot in both readers", async () => {
     const home = await codexHome();
-    const rollout = ownershipRollout([]);
-    rollout.splice(2, 0, {
-      type: "event_msg",
-      timestamp: "2026-07-26T12:04:00Z",
-      payload: {
-        type: "token_count",
-        info: null,
-        rate_limits: { limit_id: "replayed" },
-      },
-    });
+    const rollout = ownershipRollout(
+      [],
+      [
+        {
+          type: "event_msg",
+          timestamp: "2026-07-26T12:04:00Z",
+          payload: {
+            type: "token_count",
+            info: null,
+            rate_limits: { limit_id: "replayed" },
+          },
+        },
+        uuid7TokenSnapshot(1_000, 100),
+      ],
+    );
     rollout.push({
       type: "event_msg",
       timestamp: "2026-07-26T12:03:00Z",
@@ -1366,20 +1372,17 @@ describe("live scan cost tracking", () => {
       const home = await codexHome();
       const parent = { ...basicUsage(1000, 100), cache_write_input_tokens: 12 };
       await writeSession(home, scanThreadId, parent);
-      const rollout = ownershipRollout([lowerUuid7Turn]);
-      // After the 1,100-token parent snapshot, replay a smaller total
-      // immediately before the worker's first turn.
-      rollout.splice(
-        -4,
-        1,
-        legacyUsageRecord(parent),
-        ...(newReplay
-          ? [{ type: "session_meta", payload: { id: "other" } }]
-          : []),
-        legacyUsageRecord(basicUsage(500, 50)),
+      const rollout = ownershipRollout(
+        [lowerUuid7Turn],
+        [
+          legacyUsageRecord(parent),
+          ...(newReplay
+            ? [{ type: "session_meta", payload: { id: "other" } }]
+            : []),
+          legacyUsageRecord(basicUsage(500, 50)),
+        ],
+        [legacyUsageRecord(basicUsage(1100, 110)), uuid7TaskComplete()],
       );
-      // The worker omits writes from its cumulative snapshot.
-      rollout.splice(-2, 1, legacyUsageRecord(basicUsage(1100, 110)));
       await writeRollout(home, childUuid7Thread, rollout);
       const tracker = costTracker(home);
       tracker.start(scanThreadId);
@@ -1400,20 +1403,16 @@ describe("live scan cost tracking", () => {
         cache_write_input_tokens: writes,
       };
       await writeSession(home, scanThreadId, parent);
-      const rollout = ownershipRollout([lowerUuid7Turn]);
-      rollout.splice(
-        -4,
-        1,
-        legacyUsageRecord(parent),
-        legacyUsageRecord(basicUsage(1000, 100)),
-      );
-      rollout.splice(
-        -2,
-        1,
-        legacyUsageRecord({
-          ...basicUsage(1100, 110),
-          cache_write_input_tokens: 20,
-        }),
+      const rollout = ownershipRollout(
+        [lowerUuid7Turn],
+        [legacyUsageRecord(parent), legacyUsageRecord(basicUsage(1000, 100))],
+        [
+          legacyUsageRecord({
+            ...basicUsage(1100, 110),
+            cache_write_input_tokens: 20,
+          }),
+          uuid7TaskComplete(),
+        ],
       );
       await writeRollout(home, childUuid7Thread, rollout);
       const tracker = costTracker(home);
@@ -1433,11 +1432,17 @@ describe("live scan cost tracking", () => {
     const receipt = nativeUsageRecord(scanThreadId, "parent", inherited);
     const parent = await writeSession(home, scanThreadId, inherited);
     await appendRecord(parent, receipt);
-    const rollout = ownershipRollout([lowerUuid7Turn]);
-    rollout.splice(3, 0, receipt, {
-      type: "event_msg",
-      payload: { type: "turn_aborted", turn_id: lowerUuid7Turn },
-    });
+    const rollout = ownershipRollout(
+      [lowerUuid7Turn],
+      [
+        receipt,
+        {
+          type: "event_msg",
+          payload: { type: "turn_aborted", turn_id: lowerUuid7Turn },
+        },
+        uuid7TokenSnapshot(1_000, 100),
+      ],
+    );
     rollout.push(
       nativeUsageRecord(childUuid7Thread, "first", ownedSdkUsage),
       nativeUsageRecord(scanThreadId, "foreign", inherited),

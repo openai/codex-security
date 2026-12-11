@@ -2429,13 +2429,12 @@ export class ScanCostTracker {
       this.#snapshot.measurement.warnings?.includes("token_usage_overflow")
     )
       return this.#snapshot;
-    const fallback = new TokenUsageSum();
-    const usage = fallback.add(fallbackUsage);
+    const fallback = parseTokenUsage(fallbackUsage);
     this.#updateCost({
-      usage,
-      complete: usage !== null,
+      usage: fallback === "overflow" ? null : fallback,
+      complete: fallback !== null && fallback !== "overflow",
       missingThreadCount: 0,
-      ...(fallback.overflowed && { warnings: ["token_usage_overflow"] }),
+      ...(fallback === "overflow" && { warnings: ["token_usage_overflow"] }),
     });
     return this.#snapshot;
   }
