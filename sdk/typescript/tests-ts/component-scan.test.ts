@@ -39,9 +39,12 @@ import {
   type ComponentScanEvent,
   type ComponentScanOptions,
 } from "../src/component-scan.js";
+import { formatUsd } from "../src/cost-model.js";
 import * as deepScan from "../src/deep-scan.js";
+import { ScanCostLimitExceededError } from "../src/errors.js";
 import type { Finding, SeverityLevel } from "../src/models.js";
 import { ScanResult } from "../src/result.js";
+import { measurementFromUsage } from "../src/scan-measurement.js";
 import * as runtime from "../src/runtime.js";
 import { normalizeTarget, nullIfMissingFile } from "../src/targets.js";
 import {
@@ -327,6 +330,38 @@ test("keeps partial component costs out of receipt totals", async () => {
   expect(saved.components[1].cost).toBeUndefined();
 });
 
+test("keeps a lower final reading separate from the component budget stop", async () => {
+  const reading = (tokens: number) =>
+    measurementFromUsage(
+      { input_tokens: tokens, output_tokens: 0, cache_write_input_tokens: 0 },
+      "gpt-5.6-sol",
+    );
+  const stop = reading(2_000);
+  const lower = reading(1_000);
+  const maxCostUsd = reading(1_500).cost!.estimatedUsd;
+  const summary = await scan(await fixture(), {
+    components: pair,
+    scanOptions: { maxCostUsd },
+    createSecurity: client(async (repository, options) => {
+      const confirmed = scope(repository, options) === "apps/web";
+      options.onMeasurement?.(stop);
+      if (!confirmed) options.onMeasurement?.(lower);
+      throw new ScanCostLimitExceededError(
+        options.maxCostUsd!,
+        stop.cost!,
+        options.outputDir!,
+        confirmed,
+      );
+    }),
+  });
+  const saved = await json(summary.summaryPath!);
+  expect(saved.components).toMatchObject([
+    { status: "failed", measurement: lower },
+    { status: "failed", measurement: stop, cost: stop.cost },
+  ]);
+  expect(saved.components[0].cost).toBeUndefined();
+});
+
 test("retains component models and failed usage without a scan event observer", async () => {
   const paths = await fixture();
   git(paths.repository, "init", "-q");
@@ -417,8 +452,12 @@ test("omits a failed component's stale model link while retaining its model", as
 test.each([
   [9, 2],
   [3, 1],
+  [0.0024, 0.0008],
+  [2.4e-9, 8e-10],
+  // A limit just below 27 nanodollars must not allow three 9-nanodollar scans.
+  [2.6999999999999997e-8, 8.999999999999998e-9],
 ])(
-  "divides a $%i budget across concurrent components",
+  "divides a $%p budget across concurrent components",
   async (total, expected) => {
     const paths = await fixture();
     const config = join(paths.root, "settings.yaml");
@@ -453,7 +492,7 @@ test.each([
       findingCount: 3,
       deduplication: { status: "skipped" },
     });
-    expect(stderr).toContain(`$${expected}.00 per component`);
+    expect(stderr).toContain(`${formatUsd(expected)} per component`);
     expect(matchFindings).not.toHaveBeenCalled();
   },
 );
@@ -530,21 +569,91 @@ test("resumed matches keep input order and severity ties without changing the sa
   expect(saved).toEqual(await json(summary.findingsPath!));
 });
 
+test("resumed component and finding IDs cannot alias across separators", async () => {
+  const paths = await fixture();
+  const summary = await scan(paths, { components: pair, maxTotalCostUsd: 9 });
+  const saved = await json(summary.findingsPath!);
+  const [first, second] = saved.findings;
+  first.sources[0].componentId = "app";
+  first.finding.findingId = "api:issue";
+  second.sources[0].componentId = "app:api";
+  second.finding.findingId = "issue";
+  const result = await resumeComponentMatching(saved, {
+    repository: paths.repository,
+    matchFindings: matcher(() => noMatches),
+  });
+  expect(groups(result)).toEqual([["apps/api"], ["apps/web"]]);
+});
+
+test("a transitive join keeps the earliest finding tied for highest severity", async () => {
+  const paths = await fixture();
+  const batches = [
+    [finding("a"), finding("b", "critical")],
+    [finding("c", "critical")],
+    [finding("d")],
+  ];
+  const summary = await scan(paths, {
+    maxTotalCostUsd: 9,
+    createSecurity: client(async (repository, options) =>
+      completed(repository, options, batches.shift()),
+    ),
+  });
+  const saved = await json(summary.findingsPath!);
+  const result = await resumeComponentMatching(saved, {
+    repository: paths.repository,
+    matchFindings: matcher(({ after }) => ({
+      matches: [
+        after[0]!.occurrenceId === "c"
+          ? match(["a"], ["c"])
+          : match(["b", "c"], ["d"]),
+      ],
+      uncertain: [],
+    })),
+  });
+  expect(groups(result)).toEqual([["a", "b", "c", "d"]]);
+  expect(result.findings[0]!.finding.occurrenceId).toBe("b");
+});
+
 test("rejects already matched or inconsistent component results before matching", async () => {
   const paths = await fixture();
   const summary = await scan(paths, { maxTotalCostUsd: 9 });
   const saved = await json(summary.findingsPath!);
   const matchFindings = mock(rejecting("unexpected model call"));
-  const resume = () =>
-    resumeComponentMatching(saved, {
+  const resume = (document = saved) =>
+    resumeComponentMatching(document, {
       repository: paths.repository,
       matchFindings,
     });
-  saved.findings.push(saved.findings[0]);
-  await expect(resume()).rejects.toThrow("distinct source");
-  saved.findings.pop();
+  await expect(resume(null)).rejects.toThrow("skipped matching");
+  const [first, second] = saved.findings;
+  const source = second.sources[0];
+  for (const invalid of [
+    first,
+    { ...second, sources: [{ ...source, scanId: undefined }] },
+    { ...second, sources: [{ ...source, scanDir: undefined }] },
+    { ...second, sources: [{ ...source, componentId: 42 }] },
+    { ...second, sources: undefined },
+    { ...second, sources: [{ ...source, occurrenceId: "different" }] },
+    { ...second, finding: null },
+    null,
+  ]) {
+    await expect(
+      resume({ ...saved, findings: [first, invalid] }),
+    ).rejects.toThrow("distinct source");
+  }
   saved.deduplication.status = "completed";
   await expect(resume()).rejects.toThrow("skipped matching");
+  saved.deduplication.status = "skipped";
+  const originalFinding = saved.findings[0].finding;
+  for (const invalid of [
+    { findingId: undefined },
+    { findingId: " " },
+    { severity: { level: "unknown" } },
+    { severity: undefined },
+  ]) {
+    saved.findings[0].finding = { ...originalFinding, ...invalid };
+    await expect(resume()).rejects.toThrow("finding ID and a known severity");
+  }
   expect(matchFindings).not.toHaveBeenCalled();
 });
 
@@ -566,6 +675,67 @@ test("rejects unmetered planning and post-scan prompts under a total limit", asy
     }),
   ).rejects.toThrow("post-scan prompt");
 });
+
+test.each([
+  { budget: ["--max-total-cost", "3"], charges: [3], expectedLimits: [1] },
+  {
+    budget: ["--max-total-cost", "1", "--max-cost", "0.01"],
+    charges: [0.99, 0.01],
+    expectedLimits: [0.01, 0.01],
+  },
+])(
+  "distinguishes components never dispatched after a budget overrun ($budget)",
+  async ({ budget, charges, expectedLimits }) => {
+    const paths = await fixture();
+    const limits: number[] = [];
+    const { code, stderr, stdout } = await cli(
+      paths,
+      [
+        ...components.flatMap(({ paths }) => ["--component", paths[0]!]),
+        "--workers",
+        "1",
+        ...budget,
+      ],
+      {
+        createSecurity: client(async (_, options) => {
+          limits.push(options.maxCostUsd!);
+          throw new ScanCostLimitExceededError(
+            options.maxCostUsd!,
+            {
+              ...fakeResult([], "complete", { input_tokens: 100 }).cost!,
+              estimatedUsd: charges[limits.length - 1]!,
+            },
+            options.outputDir!,
+          );
+        }),
+      },
+    );
+    expect(limits).toEqual([...expectedLimits]);
+    expect(code).toBe(2);
+    const summary = JSON.parse(stdout);
+    const notStarted = components.length - expectedLimits.length;
+    const failures = `${expectedLimits.length} failed, ${notStarted} not started`;
+    expect(summary).toMatchObject({ failed: 3, notStarted });
+    expect(stderr).toContain(failures);
+    const saved = await json(summary.summaryPath);
+    const retry = await json(summary.retryPlanPath);
+    expect(retry.components).toHaveLength(3);
+    const report = await readFile(summary.reportPath, "utf8");
+    expect(report).toContain(failures);
+    for (const [index, component] of saved.components.entries()) {
+      if (index < expectedLimits.length) {
+        expect(component.notStarted).toBeUndefined();
+        continue;
+      }
+      expect(component).toMatchObject({ status: "failed", notStarted: true });
+      expect(report).not.toContain(`./${component.id}/`);
+      expect(retry.components).toContainEqual({
+        name: component.name,
+        paths: component.paths,
+      });
+    }
+  },
+);
 
 test("bounds standard scans, continues after failure, and preserves partial results", async () => {
   const paths = await fixture();
@@ -697,6 +867,7 @@ test("records the same scan ID before and after the registered client aborts", a
   });
   const [receipt] = (await json(summary.summaryPath!)).components;
   expect(receipt.status).toBe("failed");
+  expect(receipt.outcome).toBe("canceled");
   expect(typeof receipt.scanId).toBe("string");
   expect(events.filter((event) => event.type === "lifecycle")).toMatchObject(
     ["running", "canceled"].map((status) => ({
@@ -704,6 +875,27 @@ test("records the same scan ID before and after the registered client aborts", a
       value: { status, scanId: receipt.scanId },
     })),
   );
+});
+
+test("a deadline fails both running and pending components", async () => {
+  const paths = await fixture();
+  const controller = new AbortController();
+  const reason = new DOMException("Timed out", "TimeoutError");
+  await expect(
+    scan(paths, {
+      components: pair,
+      signal: controller.signal,
+      createSecurity: client(async () => {
+        controller.abort(reason);
+        throw reason;
+      }),
+    }),
+  ).rejects.toBe(reason);
+  const summary = await json(join(paths.outputDir, "summary.json"));
+  expect(summary.components).toMatchObject([
+    { outcome: "failed" },
+    { outcome: "failed" },
+  ]);
 });
 
 test("forwards scan events with their component identity without letting observers stop scans", async () => {
@@ -1034,7 +1226,7 @@ test("CLI restores the dashboard and reports saved partial results on cancellati
   expect(await json(join(paths.outputDir, "retry-components.json"))).toEqual({
     components: [{ name: "apps/web", paths: ["apps/web"] }],
   });
-  expect(stderr).toContain("1 complete, 1 failed");
+  expect(stderr).toContain("1 complete, 0 failed, 1 not started");
   expect(stderr).toContain("Retry with --components-file");
   expect(stderr).toMatch(/\u001b\[\?1049l[\s\S]*Component scans:/u);
   expect(groups(await json(join(paths.outputDir, "findings.json")))).toEqual([
@@ -1297,13 +1489,18 @@ test("rejects escaped component paths and output inside the enclosing worktree",
   ).rejects.toThrow("outside the repository");
   expect(observeRuns).toHaveBeenCalledTimes(0);
   git(paths.repository, "init", "-q");
-  await expect(
-    scan(paths, {
-      repository: join(paths.repository, "apps"),
-      outputDir: join(paths.repository, "results"),
-      components: [{ name: "API", paths: ["api"] }],
-    }),
-  ).rejects.toThrow("must be outside the protected scan root");
+  const apps = join(paths.repository, "apps");
+  const rejectOutput = () =>
+    expect(
+      scan(paths, {
+        repository: apps,
+        outputDir: join(paths.repository, "results"),
+        components: [{ name: "API", paths: ["api"] }],
+      }),
+    ).rejects.toThrow("must be outside the protected scan root");
+  await rejectOutput();
+  git(apps, "init", "-q");
+  await rejectOutput();
 });
 
 test.skipIf(process.platform === "win32")(
