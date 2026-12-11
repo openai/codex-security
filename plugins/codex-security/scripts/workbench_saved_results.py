@@ -12,7 +12,7 @@ import re
 import sqlite3
 import sys
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -22,13 +22,16 @@ from finalize_scan_contract import (
     ScanLocalIOError,
     _populate_unsealed_artifact_envelope,
     _populate_unsealed_manifest_envelope,
+    _prepare_derived_writeups,
     _prepare_scan_finalization,
     _read_saved_threat_model,
     _read_scan_local_json,
     _read_scan_local_json_bytes,
+    _read_sealed_scan,
     _recover_unsealed_coverage,
     _recover_unsealed_findings,
     _remove_scan_local_file_if_exists,
+    _require_hardening_portfolio_file,
     _validate_completion_binding,
     _write_prepared_scan_finalization,
     finalize_scan,
@@ -139,7 +142,7 @@ def refresh_completed_scan(
     return db.scan_context(connection, scan["id"])
 
 
-def _saved_results_changed(db: Any, connection: Any, scan: Any) -> bool:
+def _saved_results_need_publication(db: Any, connection: Any, scan: Any) -> bool:
     try:
         scan_dir = db.require_canonical_scan_directory(Path(scan["scan_dir"]))
         manifest_path = db.artifact_path(scan_dir, db.ARTIFACTS["manifest"], required=False)
@@ -167,11 +170,7 @@ def _saved_results_changed(db: Any, connection: Any, scan: Any) -> bool:
             except (ContractError, OSError, ValueError):
                 pass
             return has_saved_source()
-        manifest = _read_scan_local_json(
-            scan_dir,
-            manifest_path.relative_to(scan_dir).as_posix(),
-            "Saved scan manifest",
-        )
+        manifest = _read_scan_local_json(scan_dir, db.ARTIFACTS["manifest"], "Saved scan manifest")
         manifest_scan = manifest.get("scan")
         if not isinstance(manifest_scan, dict):
             return True
@@ -179,7 +178,7 @@ def _saved_results_changed(db: Any, connection: Any, scan: Any) -> bool:
             manifest_scan.get("preservedSources", {}),
             "Published scan source digests are malformed.",
         )
-        _, pending_recovery = _retained_checkpoint_state(scan)
+        retained_heads, pending_recovery = _retained_checkpoint_state(scan)
         if pending_recovery:
             return True
         published_heads = manifest_scan.get("preservedCheckpointHeads")
@@ -195,7 +194,7 @@ def _saved_results_changed(db: Any, connection: Any, scan: Any) -> bool:
             if "." in legacy_heads:
                 published_heads = {**published_heads, ".": legacy_heads["."]}
         checkpoint_heads = dict(published_heads)
-        current_sources = dict(published_sources)
+        observations = {}
         paths.update({path: None for path in published_sources if _is_source_order_snapshot(path)})
         for path in paths:
             try:
@@ -208,7 +207,14 @@ def _saved_results_changed(db: Any, connection: Any, scan: Any) -> bool:
                     write=False,
                     checkpoint_heads=checkpoint_heads,
                 )
-                current_sources.update({path: value[0] for path, value in captured.items()})
+                if any(
+                    published_sources.get(name) != digest for name, (digest, _) in captured.items()
+                ):
+                    return True
+                # A live head can describe a snapshot that is no longer on disk.
+                # Only reuse the file we opened directly for this status read.
+                if path in captured:
+                    observations[path] = captured[path]
                 directory = Path(path).parent.as_posix()
                 previous_head = published_heads.get(directory)
                 if (
@@ -223,9 +229,65 @@ def _saved_results_changed(db: Any, connection: Any, scan: Any) -> bool:
                         checkpoint_heads[directory] = previous_head
             except (ContractError, OSError, ValueError):
                 _restore_checkpoint_head(checkpoint_heads, published_heads, published_sources, path)
-        return current_sources != published_sources or checkpoint_heads != published_heads
-    except (ContractError, OSError, SystemExit, ValueError):
+        if checkpoint_heads != published_heads:
+            return True
+        with suppress(FileNotFoundError):
+            (scan_dir / db.ARTIFACTS["markdownReport"]).lstat()
+            return False
+        db.require_recorded_manifest_digest(scan, scan_dir)
+        manifest, findings, coverage, _ = _read_sealed_scan(scan_dir, None, "report recovery")
+        db.verify_manifest_binding(scan, manifest)
+        _require_hardening_portfolio_file(scan_dir, manifest["scan"])
+        _prepare_derived_writeups(scan_dir, findings)
+        retained = _retained_source_state(frozen_sources)
+        sources, _ = _sealed_recovery_sources(manifest["scan"], retained.get("sources"))
+        _verify_frozen_sources(scan_dir, scan["id"], sources, retained_heads, paths, observations)
+        return coverage["mode"] == db.expected_coverage_mode(scan)
+    except (OSError, RecursionError, SystemExit, ValueError):
         return False
+
+
+def _sealed_recovery_sources(
+    manifest_scan: dict[str, Any], retained: dict[str, str] | None
+) -> tuple[dict[str, str], bool]:
+    published = _source_digests(
+        manifest_scan.get("preservedSources", {}),
+        "Published scan source digests are malformed.",
+    )
+    if published and retained not in (None, published):
+        raise ContractError("Stopped scan sources changed after terminal publication.")
+    return published or retained or {}, not published
+
+
+def _verify_frozen_sources(
+    scan_dir: Path,
+    scan_id: str,
+    sources: dict[str, str],
+    heads: dict[str, str | None] | None,
+    paths: dict[str, str | None],
+    observations: dict[str, tuple[str, int]] | None = None,
+) -> tuple[dict[str, str | None], dict[str, int], dict[str, str]]:
+    """Verify the frozen set without writing files. Recovery always rereads it under lock."""
+    if heads is None:
+        heads = _frozen_checkpoint_heads(scan_dir, scan_id, sources)
+    parent_context: dict[str, str] = {}
+    source_times = _frozen_source_times(scan_dir, scan_id, sources, parent_context)
+    for relative, expected_digest in sources.items():
+        if _is_source_order_snapshot(relative):
+            continue  # _frozen_source_times already checked this digest.
+        if observations is not None and relative in observations:
+            digest, observed = observations[relative]
+        else:
+            try:
+                _, digest, observed = _read_saved_result(
+                    scan_dir, relative, scan_id, kind=paths.get(relative)
+                )
+            except (OSError, ValueError) as exc:
+                raise ContractError("Frozen stopped-scan checkpoint set is incomplete.") from exc
+        if digest != expected_digest:
+            raise ContractError("checkpoint changed after the scan stopped")
+        source_times.setdefault(relative, observed)
+    return heads, source_times, parent_context
 
 
 def _recovery_source_digests(
@@ -254,55 +316,21 @@ def _recovery_source_digests(
     if pending_recovery:
         return frozen_sources, False, checkpoint_heads
 
-    manifest_path = db.artifact_path(scan_dir, db.ARTIFACTS["manifest"], required=False)
-    if manifest_path is not None:
-        manifest = _read_scan_local_json(
-            scan_dir,
-            manifest_path.relative_to(scan_dir).as_posix(),
-            "Saved scan manifest",
-        )
+    if db.artifact_path(scan_dir, db.ARTIFACTS["manifest"], required=False):
+        manifest = _read_scan_local_json(scan_dir, db.ARTIFACTS["manifest"], "Saved scan manifest")
         manifest_scan = manifest.get("scan")
         if not isinstance(manifest_scan, dict):
             raise ContractError("Saved scan manifest has no scan object")
         if scan["seal_manifest_digest"] is not None or manifest_is_sealed(manifest_scan):
-            if "preservedSources" in manifest_scan:
-                published_sources = _source_digests(
-                    manifest_scan["preservedSources"],
-                    "Published scan source digests are malformed.",
-                )
-                include_parent = not published_sources
-                if published_sources:
-                    if frozen_sources is not None and frozen_sources != published_sources:
-                        raise ContractError(
-                            "Stopped scan sources changed after terminal publication."
-                        )
-                    frozen_sources = published_sources
-                elif frozen_sources is None:
-                    frozen_sources = {}
-            else:
-                include_parent = True
+            frozen_sources, include_parent = _sealed_recovery_sources(manifest_scan, frozen_sources)
 
     workers = saved_deep_workers(connection, scan)
-    previous_heads = checkpoint_heads
-    if previous_heads is None:
-        previous_heads = _frozen_checkpoint_heads(scan_dir, scan["id"], frozen_sources or {})
-    checkpoint_heads = dict(previous_heads)
     paths = dict(_saved_result_paths(scan_dir, workers))
     recovery_sources = dict(frozen_sources or {})
-    parent_context: dict[str, str] = {}
-    source_times = _frozen_source_times(scan_dir, scan["id"], recovery_sources, parent_context)
-    for relative, expected_digest in recovery_sources.items():
-        try:
-            _, digest, observed = _read_saved_result(
-                scan_dir, relative, scan["id"], kind=paths.get(relative)
-            )
-        except (ContractError, OSError, ValueError) as exc:
-            raise ContractError("Frozen stopped-scan checkpoint set is incomplete.") from exc
-        if digest != expected_digest:
-            raise ContractError("checkpoint changed after the scan stopped")
-        if not _is_source_order_snapshot(relative):
-            source_times.setdefault(relative, observed)
-
+    previous_heads, source_times, parent_context = _verify_frozen_sources(
+        scan_dir, scan["id"], recovery_sources, checkpoint_heads, paths
+    )
+    checkpoint_heads = dict(previous_heads)
     snapshot_error = None
     captured_records = {}
     for relative in paths.keys() - recovery_sources.keys():
@@ -352,7 +380,7 @@ def _recovery_source_digests(
 
 
 def scan_results_recovery_needed(db: Any, connection: Any, scan: Any) -> bool:
-    """Return whether a failed, uncanceled scan has a publication error or saved evidence to recover."""
+    """Return whether a failed, uncanceled scan needs its saved results published again."""
     if scan["status"] != "failed" or scan["canceled_at"] is not None:
         return False
     warnings = json.loads(scan["completion_warnings_json"])
@@ -364,7 +392,7 @@ def scan_results_recovery_needed(db: Any, connection: Any, scan: Any) -> bool:
     ).fetchone()
     if publication_error is not None and publication_error["publication_error_message"]:
         return True
-    return _saved_results_changed(db, connection, scan)
+    return _saved_results_need_publication(db, connection, scan)
 
 
 def _read_optional_draft_file(scan_dir: Path, filename: str, context: str) -> bytes | None:

@@ -4,12 +4,88 @@ from __future__ import annotations
 
 import copy
 import json
+import sys
+from argparse import Namespace
 
 import pytest
 from workbench_test_support import (
     read_review_state,
     review_surface,
 )
+
+
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("mode", ["standard", "deep"])
+def test_failed_scan_offers_recovery_when_only_markdown_is_missing(
+    publication_scan, mode, monkeypatch
+):
+    scan = publication_scan(mode=mode)
+    writeup = "findings/example/example.md"
+    portfolio = "hardening/hardening.md"
+    for name in (writeup, portfolio):
+        linked = scan.scan_dir / name
+        linked.parent.mkdir(parents=True)
+        linked.write_text("Details")
+    manifest = scan.scan_dir / "scan-manifest.json"
+    draft = json.loads(manifest.read_bytes())
+    draft["scan"]["hardening"] = {"portfolioPath": portfolio}
+    manifest.write_text(json.dumps(draft))
+    scan.findings[0]["writeup"] = {"reportPath": writeup}
+    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": scan.findings}))
+
+    failed = scan.fail()
+    report = scan.scan_dir / "report.md"
+    expected = report.read_bytes()
+    report.unlink()
+    report.mkdir()
+    assert not scan.needs_recovery()
+    report.rmdir()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "finalize_scan_contract._generate_report_projection",
+            lambda *_: pytest.fail("Status reads must not render Markdown"),
+        )
+        assert scan.needs_recovery()
+    assert not report.exists()
+    for name in (writeup, portfolio, "findings.json", *scan.manifest()["preservedSources"]):
+        path = scan.scan_dir / name
+        hidden = path.rename(path.with_suffix(".hidden"))
+        assert not scan.needs_recovery(), name
+        hidden.rename(path)
+
+    recovered = scan.recover()
+    assert report.read_bytes() == expected
+    assert recovered["sealManifestDigest"] == failed["sealManifestDigest"]
+    assert recovered["progress"]["status"] == "failed"
+    assert not recovered["resultsRecoveryNeeded"]
+
+
+@pytest.mark.cross_platform
+def test_deeply_nested_findings_do_not_hide_scan_or_committed_triage(publication_scan):
+    scan = publication_scan(mode="standard")
+    failed = scan.fail()
+    (scan.scan_dir / "report.md").unlink()
+    findings = scan.scan_dir / "findings.json"
+    original = findings.read_bytes()
+    depth = sys.getrecursionlimit() + 1
+    findings.write_text('{"findings":' + "[" * depth + "]" * depth + "}")
+
+    assert not scan.needs_recovery()
+    response = scan.api["set_finding_triage"](
+        scan.connection,
+        Namespace(
+            occurrence_id=failed["findings"][0]["occurrenceId"],
+            status="closed",
+            close_reason="false_positive",
+            note="Reviewed",
+        ),
+    )
+    assert response["scan"]["findings"][0]["triage"]["status"] == "closed"
+    assert not response["scan"]["resultsRecoveryNeeded"]
+    findings.write_bytes(original)
+    assert scan.needs_recovery()
+    assert scan.recover()["findings"][0]["triage"]["status"] == "closed"
 
 
 @pytest.mark.parametrize(
