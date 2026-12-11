@@ -250,12 +250,15 @@ def test_superseded_worker_rollout_does_not_date_a_retry(deep, keep_partial):
     assert datetime.fromisoformat(saved["tokensUpdatedAt"]) == deep.started_at
 
 
+@pytest.mark.parametrize("interrupted", [False, True])
 @pytest.mark.parametrize(
     "saved_time, extra_ns, expected", [(2, "", 3), (1, "", 12), (2, "001", 12)]
 )
-def test_older_runtime_record_can_identify_an_sdk_observation(deep, saved_time, extra_ns, expected):
+def test_older_runtime_record_can_identify_an_sdk_observation(
+    deep, saved_time, extra_ns, expected, interrupted
+):
     deep.write_parent_rollout([_token_event(deep.started_at, 0)])
-    deep.receipt("worker", _tokens(150, writes=12), delay=2)
+    receipt = deep.receipt("worker", _tokens(150, writes=12), delay=2)
     assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
     # Older collectors stamped the aggregate with the SDK observation at +2.
     # A different timestamp can be a real rollout event and must still win.
@@ -267,6 +270,11 @@ def test_older_runtime_record_can_identify_an_sdk_observation(deep, saved_time, 
             "'$.usage.tokensUpdatedAt', ?) WHERE id = ?",
             (stamp, deep.scan_id),
         )
+    if interrupted:
+        data = receipt.read_bytes()
+        receipt.unlink()
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
+        receipt.write_bytes(data)
     deep.receipt("worker", _tokens(150, writes=3), attempt=2, delay=3)
     assert deep.read_usage()["cacheWriteInputTokens"] == 3
     for _ in range(2):
@@ -330,3 +338,54 @@ def test_sdk_clock_marker_is_private_to_saved_usage(deep, workbench_api):
         workbench_api["parse_scan_cost"](json.dumps(receipt))
     with pytest.raises(SystemExit, match="invalid measured"):
         workbench_api["encode_scan_cost"]({**receipt, "rolloutTokenTime": 1})
+
+
+@pytest.mark.parametrize("stale_parent", [False, True])
+def test_partial_parent_does_not_hide_a_new_worker_write_count(deep, stale_parent):
+    parent = deep.started_at + timedelta(microseconds=1)
+    deep.write_parent_rollout([_token_event(parent, 100, cached_input_tokens=10, writes=None)])
+    at = parent + timedelta(microseconds=1)
+    deep.write_rollout("worker", [_token_event(at, 150, writes=None)], parent="scan-parent")
+    saved = deep.fail()["scan"]["usage"]
+    assert saved["cacheWriteInputTokens"] == 0
+    assert datetime.fromisoformat(saved["tokensUpdatedAt"]) == at
+    if stale_parent:
+        _rollout(
+            deep.target.parent, "scan-parent", [_token_event(deep.started_at, 100, writes=None)]
+        )
+    deep.receipt("worker", _tokens(150, writes=12), delay=3)
+    assert deep.read_usage()["cacheWriteInputTokens"] == 12
+    for _ in range(2):
+        retried = deep.fail()["scan"]["usage"]
+        assert retried["cachedInputTokens"] == 10
+        if stale_parent:
+            assert datetime.fromisoformat(retried["tokensUpdatedAt"]) == at
+        else:
+            assert retried["cacheWriteInputTokens"] == 12
+            assert datetime.fromisoformat(retried["tokensUpdatedAt"]) == parent
+
+
+@pytest.mark.parametrize("tied", [False, True])
+def test_legacy_worker_receipts_use_the_original_winner(deep, tied):
+    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
+    partial = {**_tokens(150), "cache_write_input_tokens_reported": False}
+    deep.receipt("worker", {**partial, "cache_write_input_tokens": 12}, delay=2 if tied else 1)
+    deep.receipt("worker", partial, attempt=2, delay=2)
+    usage = deep.fail()["scan"]["usage"]
+    # The old collector kept the first attempt on ties, otherwise the latest.
+    # It never filled in a missing write count from an earlier attempt.
+    usage["tokensUpdatedAt"] = (deep.started_at + timedelta(microseconds=2)).isoformat()
+    usage["cacheWriteInputTokens"] = usage["byRole"]["workers"]["cacheWriteInputTokens"] = (
+        12 if tied else 0
+    )
+    with closing(sqlite3.connect(deep.state_dir / "workbench.sqlite3")) as db, db:
+        db.execute(
+            "UPDATE scans SET cost_json = ? WHERE id = ?",
+            (json.dumps({"usage": usage}), deep.scan_id),
+        )
+    deep.receipt("worker", {**partial, "cached_input_tokens": 140}, attempt=3, delay=3)
+    assert deep.read_usage()["cachedInputTokens"] == 140
+    for _ in range(2):
+        retried = deep.fail()["scan"]["usage"]
+        assert retried["cachedInputTokens"] == 140
+        assert retried["cacheWriteInputTokens"] == 0

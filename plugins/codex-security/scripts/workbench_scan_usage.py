@@ -253,7 +253,15 @@ def merge_scan_usage_fields(
                 and sum(role["totalTokens"] for role in roles.values()) == usage["totalTokens"]
             ):
                 merged["coverageRoles"] = roles
-        if partial:
+        # A retry may see only the parent. Keep the original worker split
+        # until we can verify the source of an older runtime timestamp.
+        legacy_runtime = (
+            usage.get("source") == "codex_runtime"
+            and "tokensUpdatedAt" in usage
+            and "rolloutTokenTime" not in merged
+            and token_roles is not None
+        )
+        if partial or legacy_runtime:
             # Even with the same thread count, coverage alone can have roles.
             # On reload the token reading must still have none in that case.
             if token_threads is not None and (
@@ -578,25 +586,43 @@ def collect_retry_usage(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Distinguish older SDK timestamps from rollout events on a retry."""
     previous = stored.get("usage", {})
-    if (
-        stored.get("rolloutTokenTime")
-        or previous.get("source") != "codex_runtime"
-        or "tokensUpdatedAt" not in previous
-        or "byRole" not in previous
-    ):
+    roles = stored.get("tokenRoles", previous.get("byRole"))
+    if "tokensUpdatedAt" not in previous or roles is None:
         return stored, collect_scan_usage_safely(connection, scan, **options)
 
+    legacy = previous.get("source") == "codex_runtime" and not stored.get("rolloutTokenTime")
     receipts: dict[str, tuple[str, dict[str, Any]]] = {}
-    current = collect_scan_usage_safely(connection, scan, receipts_by_attempt=receipts, **options)
+    replaced: dict[str, str] = {}
+    current = collect_scan_usage_safely(
+        connection,
+        scan,
+        receipts_by_attempt=receipts if legacy else None,
+        replaced_rollouts=replaced,
+        **options,
+    )
     scope = set(previous.get("coverageScope", []))
-    attempts = {key for key in scope if key.startswith("worker-attempt:")}
-    roles = previous["byRole"]
-    if (
-        not attempts
-        or not scope.issubset(current.get("coverageScope", []))
-        or not attempts.issubset(receipts)
-        or roles["parent"] != current.get("byRole", {}).get("parent")
+    current_roles = current.get("byRole", {})
+    if not scope.issubset(current.get("coverageScope", [])) or roles["parent"] != current_roles.get(
+        "parent"
     ):
+        return stored, current
+
+    # A newly complete receipt can replace the rollout that dated the
+    # previous subtotal. Compare the surviving events on both sides.
+    saved_time = previous["tokensUpdatedAt"]
+    if any(key in scope and time == saved_time for key, time in replaced.items()):
+        surviving = current.get("tokensUpdatedAt")
+        if surviving is not None and _timestamp_ns(surviving) >= _timestamp_ns(saved_time):
+            return stored, current
+        previous = previous.copy()
+        if surviving is None:
+            previous.pop("tokensUpdatedAt")
+        else:
+            previous["tokensUpdatedAt"] = surviving
+        return {**stored, "usage": previous}, current
+
+    attempts = {key for key in scope if key.startswith("worker-attempt:")}
+    if not legacy or not attempts or not attempts.issubset(receipts):
         return stored, current
 
     # Reconstruct just the saved workers. A smaller attempt can share the
@@ -608,7 +634,9 @@ def collect_retry_usage(
     subtotal = {**_empty_token_usage(), "threadCount": len(workers)}
     observed = []
     for readings in workers.values():
-        best, _ = _best_usage(readings, [], [])
+        # The old collector compared microseconds and kept the first
+        # sorted attempt on ties. It never borrowed another attempt's writes.
+        best = max(readings, key=lambda row: (*_token_quality(row), _timestamp(row["observedAt"])))
         _add_token_usage(subtotal, best)
         observed.append(_timestamp(best["observedAt"]))
     # The old collector stored its latest contributing time at microsecond
@@ -631,6 +659,7 @@ def collect_scan_usage(
     completed_at: str | None = None,
     completed_turn_id: str | None = None,
     receipts_by_attempt: dict[str, tuple[str, dict[str, Any]]] | None = None,
+    replaced_rollouts: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Count attributable session receipts during the scan window and report missing coverage.
 
@@ -769,7 +798,9 @@ def collect_scan_usage(
             if native is not None and _token_quality(best) > _token_quality(native):
                 # A complete receipt replaces a partial rollout even if the
                 # counts match. A partial write supplement keeps the event.
-                rollout_times.pop(receipt_thread_id, None)
+                replaced_at = rollout_times.pop(receipt_thread_id, None)
+                if replaced_at is not None and replaced_rollouts is not None:
+                    replaced_rollouts[f"thread:{receipt_thread_id}"] = replaced_at.isoformat()
             if extends_native:
                 complete_native_thread_ids.discard(receipt_thread_id)
                 # Numeric SDK subtotals cannot establish that descendants and
