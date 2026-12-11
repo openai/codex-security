@@ -1735,6 +1735,11 @@ describe("scan and patch workflow", () => {
       { status: "no_change", verification: " \n\t " },
       "Patch verification was not reported.",
     ],
+    [{ status: "blocked" }, "The patch failure or blocker was not explained."],
+    [
+      { status: "failed", reason: " \n " },
+      "The patch failure or blocker was not explained.",
+    ],
   ] as const)("keeps %j unresolved", async (report, reason) => {
     const outcome = await runWorkflow(
       ["scan", "--patch", "--fail-on-severity", "high", "--json"],
