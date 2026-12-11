@@ -262,6 +262,39 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
             and "tokensUpdatedAt" in cost["usage"]
         ):
             allowed.add("rolloutTokenTime")
+        if stored and isinstance(cost["usage"], dict):
+            usage = cost["usage"]
+            keys = usage.get("coverageScope")
+            scope = (
+                {key for key in keys if isinstance(key, str)} if isinstance(keys, list) else set()
+            )
+            times = cost.get("rolloutTimes")
+            if (
+                isinstance(times, dict)
+                and times
+                and all(
+                    isinstance(key, str)
+                    and key.startswith("thread:")
+                    and key in scope
+                    and usage_timestamp(at) is not None
+                    for key, at in times.items()
+                )
+                and max(times.values(), key=usage_timestamp) == usage.get("tokensUpdatedAt")
+            ):
+                allowed.add("rolloutTimes")
+            attempts = cost.get("tokenAttempts")
+            if (
+                isinstance(attempts, list)
+                and attempts
+                and usage.get("source") == "codex_runtime"
+                and "tokensUpdatedAt" in usage
+                and all(
+                    isinstance(key, str) and key.startswith("worker-attempt:") and key in scope
+                    for key in attempts
+                )
+                and len(set(attempts)) == len(attempts)
+            ):
+                allowed.add("tokenAttempts")
         token_threads = cost.get("tokenThreadCount")
         if stored and type(token_threads) is int and token_threads > 0:
             allowed.add("tokenThreadCount")

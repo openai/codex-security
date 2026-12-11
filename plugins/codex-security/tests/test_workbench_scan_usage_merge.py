@@ -250,7 +250,7 @@ def test_superseded_worker_rollout_does_not_date_a_retry(deep, keep_partial):
     assert datetime.fromisoformat(saved["tokensUpdatedAt"]) == deep.started_at
 
 
-@pytest.mark.parametrize("interrupted", [False, True])
+@pytest.mark.parametrize("interrupted", ["none", "missing", "corrected"])
 @pytest.mark.parametrize(
     "saved_time, extra_ns, expected", [(2, "", 3), (1, "", 12), (2, "001", 12)]
 )
@@ -266,14 +266,33 @@ def test_older_runtime_record_can_identify_an_sdk_observation(
     stamp = at.isoformat(timespec="microseconds").replace("+00:00", extra_ns + "Z")
     with closing(sqlite3.connect(deep.state_dir / "workbench.sqlite3")) as db, db:
         db.execute(
-            "UPDATE scans SET cost_json = json_set(json_remove(cost_json, '$.rolloutTokenTime'), "
+            "UPDATE scans SET cost_json = json_set(json_remove(cost_json, '$.rolloutTokenTime', '$.rolloutTimes'), "
             "'$.usage.tokensUpdatedAt', ?) WHERE id = ?",
             (stamp, deep.scan_id),
         )
-    if interrupted:
+    if interrupted != "none":
         data = receipt.read_bytes()
         receipt.unlink()
+        if interrupted == "corrected":
+            deep.receipt("worker", _tokens(150, writes=3), attempt=2, delay=3)
         assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
+        with closing(sqlite3.connect(deep.state_dir / "workbench.sqlite3")) as db:
+            (raw,) = db.execute(
+                "SELECT cost_json FROM scans WHERE id = ?", (deep.scan_id,)
+            ).fetchone()
+        retained = json.loads(raw)
+        assert retained["tokenAttempts"] == [f"worker-attempt:{receipt.stem}"]
+        if interrupted == "corrected":
+            assert (
+                len(
+                    [
+                        key
+                        for key in retained["usage"]["coverageScope"]
+                        if key.startswith("worker-attempt:")
+                    ]
+                )
+                == 2
+            )
         receipt.write_bytes(data)
     deep.receipt("worker", _tokens(150, writes=3), attempt=2, delay=3)
     assert deep.read_usage()["cacheWriteInputTokens"] == 3
@@ -291,7 +310,7 @@ def _save_overlapping_attempts(deep, *, legacy, smaller):
     if legacy:
         with closing(sqlite3.connect(deep.state_dir / "workbench.sqlite3")) as db, db:
             db.execute(
-                "UPDATE scans SET cost_json = json_remove(cost_json, '$.rolloutTokenTime') WHERE id = ?",
+                "UPDATE scans SET cost_json = json_remove(cost_json, '$.rolloutTokenTime', '$.rolloutTimes') WHERE id = ?",
                 (deep.scan_id,),
             )
     return at
@@ -332,6 +351,33 @@ def test_sdk_clock_marker_is_private_to_saved_usage(deep, workbench_api):
         (raw,) = db.execute("SELECT cost_json FROM scans WHERE id = ?", (deep.scan_id,)).fetchone()
     stored = json.loads(raw)
     assert stored["rolloutTokenTime"] is True
+    times = stored["rolloutTimes"]
+    assert times == {"thread:scan-parent": public["usage"]["tokensUpdatedAt"]}
+    for key, value in [
+        ("rolloutTimes", times),
+        (
+            "tokenAttempts",
+            [
+                item
+                for item in stored["usage"]["coverageScope"]
+                if item.startswith("worker-attempt:")
+            ],
+        ),
+    ]:
+        assert key not in public and key not in public["usage"]
+        item = {"usage": stored["usage"], key: value}
+        assert json.loads(workbench_api["encode_scan_cost"](item)) == item
+        with pytest.raises(SystemExit, match="invalid measured"):
+            workbench_api["parse_scan_cost"](json.dumps(item))
+        with pytest.raises(SystemExit, match="invalid measured"):
+            workbench_api["encode_scan_cost"](
+                {
+                    **item,
+                    key: ["other"]
+                    if key == "tokenAttempts"
+                    else {"thread:other": public["usage"]["tokensUpdatedAt"]},
+                }
+            )
     receipt = {"usage": stored["usage"], "rolloutTokenTime": True}
     assert json.loads(workbench_api["encode_scan_cost"](receipt)) == receipt
     with pytest.raises(SystemExit, match="invalid measured"):
@@ -389,3 +435,61 @@ def test_legacy_worker_receipts_use_the_original_winner(deep, tied):
         retried = deep.fail()["scan"]["usage"]
         assert retried["cachedInputTokens"] == 140
         assert retried["cacheWriteInputTokens"] == 0
+
+
+def test_worker_clock_does_not_belong_to_a_late_rollout_with_the_same_time(deep):
+    deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])
+    at = deep.started_at + timedelta(microseconds=3)
+    deep.write_rollout(
+        "worker-b", [_token_event(at, 150, cached_input_tokens=140)], parent="scan-parent"
+    )
+    partial = {**_tokens(150, writes=12), "cache_write_input_tokens_reported": False}
+    deep.receipt("worker-a", partial, delay=5)
+    assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 140
+    deep.write_rollout("worker-a", [_token_event(at, 150, writes=None)], parent="scan-parent")
+    deep.receipt("worker-a", _tokens(150, writes=12), attempt=2, delay=4)
+    earlier = deep.started_at + timedelta(microseconds=1)
+    _rollout(
+        deep.target.parent, "worker-b", [_token_event(earlier, 150)], parent_thread_id="scan-parent"
+    )
+    assert deep.read_usage()["cachedInputTokens"] == 0
+    for _ in range(2):
+        saved = deep.fail()["scan"]["usage"]
+        assert saved["cachedInputTokens"] == 140
+        assert datetime.fromisoformat(saved["tokensUpdatedAt"]) == at
+
+
+def test_worker_clock_survives_a_smaller_reading(deep):
+    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
+    at = deep.started_at + timedelta(microseconds=3)
+    middle = deep.started_at + timedelta(microseconds=2)
+    earlier = deep.started_at + timedelta(microseconds=1)
+    deep.write_rollout(
+        "worker-a",
+        [_token_event(at, 150, cached_input_tokens=10, writes=None)],
+        parent="scan-parent",
+    )
+    deep.write_rollout("worker-b", [_token_event(middle, 100, writes=None)], parent="scan-parent")
+    saved = deep.fail()["scan"]["usage"]
+    assert saved["cachedInputTokens"] == 10
+    _rollout(
+        deep.target.parent,
+        "worker-b",
+        [_token_event(earlier, 50, writes=None)],
+        parent_thread_id="scan-parent",
+    )
+    receipt = deep.receipt("worker-a", _tokens(150, cached_input_tokens=10), delay=4)
+    assert deep.read_usage()["inputTokens"] == 200
+    smaller = deep.fail()["scan"]["usage"]
+    assert smaller["inputTokens"] == 250
+    assert datetime.fromisoformat(smaller["tokensUpdatedAt"]) == at
+    receipt.unlink()
+    for worker, count in (("worker-a", 150), ("worker-b", 100)):
+        _rollout(
+            deep.target.parent,
+            worker,
+            [_token_event(middle, count, writes=None)],
+            parent_thread_id="scan-parent",
+        )
+    assert deep.read_usage()["cachedInputTokens"] == 0
+    assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 10

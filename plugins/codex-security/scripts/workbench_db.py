@@ -1166,10 +1166,12 @@ def finalize_scan_usage(connection: sqlite3.Connection, args: argparse.Namespace
         if completion["threadId"] != args.thread_id or completion["turnId"] != args.turn_id:
             raise SystemExit("The scan usage belongs to a different completion turn.")
         if not completion["finalized"]:
+            event_times = {}
             stored, usage = scan_usage.collect_retry_usage(
                 connection,
                 scan,
                 stored,
+                event_times=event_times,
                 thread_id=args.thread_id,
                 completed_turn_id=args.turn_id,
             )
@@ -1187,7 +1189,9 @@ def finalize_scan_usage(connection: sqlite3.Connection, args: argparse.Namespace
                         f"scan_turn_{args.turn_status}",
                     ]
                 usage["completion"] = {**completion, "finalized": True}
-                fields = scan_usage.merge_scan_usage_fields(stored, collected=usage)
+                fields = scan_usage.merge_scan_usage_fields(
+                    stored, collected=usage, event_times=event_times
+                )
             fields["usage"]["completion"] = usage["completion"]
             cost_json = encode_scan_cost(fields)
             with connection:
@@ -1451,14 +1455,18 @@ def complete_scan_locked(
         context["targetWarnings"] = target_warnings
         return context
 
+    event_times = {}
     measured_usage = scan_usage.collect_scan_usage_safely(
         connection,
         scan,
+        event_times=event_times,
         thread_id=thread_id,
         completed_at=completion_timestamp,
     )
     cost_fields = scan_usage.merge_scan_usage_fields(
-        scan_usage.stored_scan_cost_fields(cost_json), collected=measured_usage
+        scan_usage.stored_scan_cost_fields(cost_json),
+        collected=measured_usage,
+        event_times=event_times,
     )
     measured_usage = cost_fields["usage"]
     if thread_id is not None and turn_id is not None:
