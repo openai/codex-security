@@ -130,6 +130,76 @@ test("SARIF resolves extension descriptors by index, ID and GUID before applying
   expect(() => check()).toThrow("missing coverage");
 });
 
+test("SARIF resolves named components only when the supplied identifiers agree", () => {
+  const name = "coverage-pack";
+  const guid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  const id = "coverage";
+  const error = { id, defaultConfiguration: { level: "error" } };
+  const driver = { name: "scanner", notifications: [{ id }] };
+  const pack = { name, notifications: [error] };
+  const warning = { name, guid, notifications: [{ id }] };
+  function check(extensions: object[], toolComponent?: object, level?: string) {
+    const notice = {
+      message: { text: "missing coverage" },
+      descriptor: { id, toolComponent },
+      level,
+    };
+    const invocation = {
+      executionSuccessful: true,
+      toolConfigurationNotifications: [notice],
+    };
+    validateSarifRun(
+      { tool: { driver, extensions }, invocations: [invocation], results: [] },
+      "Snyk",
+    );
+  }
+  expect(() => check([pack], { name })).toThrow("scan error notifications");
+  for (const extensions of [[], [pack, warning], [warning, pack]]) {
+    expect(() => check(extensions, { name })).toThrow("cannot resolve");
+  }
+  const sameAsDriver = { ...pack, name: driver.name };
+  check([sameAsDriver]);
+  expect(() => check([sameAsDriver], { name: driver.name })).toThrow(
+    "cannot resolve",
+  );
+  check([pack, warning], { name, index: 1 });
+  check([pack, warning], { name, guid: guid.toUpperCase() });
+  check([], { name }, "warning");
+  expect(() => check([], { name }, "error")).toThrow("missing coverage");
+  for (const component of [
+    { name: driver.name, index: 0 },
+    { name: driver.name, guid },
+    { index: 0, guid: "bbbbbbbb-cccc-dddd-eeee-ffffffffffff" },
+  ]) {
+    expect(() => check([warning], component)).toThrow("cannot resolve");
+  }
+});
+
+test("SARIF rejects ambiguous notification IDs and inconsistent overrides", () => {
+  const name = "coverage-pack";
+  const id = "coverage";
+  const descriptor = { id, toolComponent: { name } };
+  function check(notifications: object[], override: object, level?: string) {
+    const tool = { extensions: [{ name, notifications }] };
+    const invocation = {
+      executionSuccessful: true,
+      toolConfigurationNotifications: [
+        { descriptor, message: { text: "missing coverage" }, level },
+      ],
+      notificationConfigurationOverrides: [
+        { descriptor: override, configuration: { level: "error" } },
+      ],
+    };
+    validateSarifRun({ tool, invocations: [invocation] }, "Endor");
+  }
+  const indexed = { index: 0, toolComponent: { index: 0 } };
+  expect(() => check([{ id }], indexed)).toThrow("missing coverage");
+  expect(() => check([{ id }, { id }], indexed)).toThrow("cannot resolve");
+  const conflict = { ...indexed, id: "other" };
+  expect(() => check([{ id }], conflict)).toThrow("cannot resolve");
+  check([{ id }], conflict, "warning");
+});
+
 test("malformed SARIF invocations cannot hide a scanner error", () => {
   const check = (
     executionSuccessful: unknown,
@@ -144,6 +214,9 @@ test("malformed SARIF invocations cannot hide a scanner error", () => {
   expect(() => check("false")).toThrow("executionSuccessful must be a boolean");
   expect(() => check(true, { level: "error" })).toThrow("must be an array");
   expect(() => check(true, [null])).toThrow("must be an object");
+  expect(() => check(true, [{ descriptor: "coverage" }])).toThrow(
+    "must be an object",
+  );
 });
 
 test("SARIF validates converter failures separately from scanner invocations", () => {
