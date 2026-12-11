@@ -350,6 +350,7 @@ export function restoredDeepScanWorkerSettings(
   cyberAccessProgram?: CyberAccessProgram;
   parentSandbox: DeepWorkerParentSandbox;
   runtimeSettings?: { config: Record<string, unknown> };
+  nativeProfileHome: string;
 } {
   const originalSandbox = settings.parentSandbox;
   const depths = [
@@ -380,6 +381,9 @@ export function restoredDeepScanWorkerSettings(
     model: settings.model,
     reasoningEffort: settings.reasoningEffort,
     cyberAccessProgram: settings.cyberAccessProgram,
+    get nativeProfileHome() {
+      return environment().CODEX_HOME || join(homedir(), ".codex");
+    },
     ...(settings.codexHome === undefined
       ? {}
       : { runtimeSettings: { config: {} } }),

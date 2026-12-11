@@ -71,6 +71,7 @@ export interface CodexSdkWorkerModelSettings {
   cyberAccessProgram?: CyberAccessProgram;
   /** Recorded selections override defaults while preserving private SDK transport. */
   runtimeSettings?: CodexSdkWorkerRuntimeSettings;
+  nativeProfileHome?: string;
   serviceTier?: string;
   deepScanConfig?: DeepScanConfig;
   artifactContext?: CodexSdkWorkerArtifactContext;
@@ -135,7 +136,10 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
     const childEnv = await snapshotWorkerEnvironment(resolved?.env);
     // Snapshot the SDK's per-scan config once for this coordinator, including resumes.
     const inheritedRuntime = await (this.runtimeSettings ??=
-      workerRuntimeSettings(childEnv).catch((error: unknown) => {
+      workerRuntimeSettings(
+        childEnv,
+        this.modelSettings.nativeProfileHome,
+      ).catch((error: unknown) => {
         // A failed read produced no snapshot. Let the next worker retry it.
         this.runtimeSettings = undefined;
         throw error;
@@ -1159,6 +1163,7 @@ function mergeConfigTables(
 
 export async function workerRuntimeSettings(
   environment: Record<string, string>,
+  nativeProfileHome?: string,
 ): Promise<CodexSdkWorkerRuntimeSettings> {
   const configPath = environmentVariable(
     environment,
@@ -1215,6 +1220,17 @@ export async function workerRuntimeSettings(
     const codexHome =
       environmentVariable(environment, "CODEX_HOME", process.platform) ||
       join(homedir(), ".codex");
+    // A resumed worker keeps its original account. A private profile belongs
+    // to the invocation that created it, even if both homes use the same name.
+    if (
+      nativeProfileHome !== undefined &&
+      nativeProfileHome !== codexHome &&
+      (await fs.realpath(nativeProfileHome)) !== (await fs.realpath(codexHome))
+    ) {
+      throw new DeepScanNonRetryableError(
+        "Resume this Deep Scan from its original Codex home to use a private provider profile.",
+      );
+    }
     const nativeProfileConfig = parseToml(
       await fs.readFile(
         join(codexHome, `${nativeProfile}.config.toml`),
