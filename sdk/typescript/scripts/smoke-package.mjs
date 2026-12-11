@@ -154,7 +154,7 @@ async function smokeNestedDeepScanWorker(installedRoot, consumer, sdk) {
   const controller = new AbortController();
   const timeout = setTimeout(
     () => controller.abort(new Error("The nested Codex worker did not start.")),
-    15_000,
+    PACKAGE_SMOKE_TIMEOUT_MS,
   );
   let started = false;
   try {
