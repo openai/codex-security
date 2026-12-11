@@ -245,6 +245,28 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
         token_threads = cost.get("tokenThreadCount")
         if stored and type(token_threads) is int and token_threads > 0:
             allowed.add("tokenThreadCount")
+        if stored and "tokenRoles" in cost and isinstance(cost["usage"], dict):
+            original = {**cost["usage"], "byRole": cost["tokenRoles"]}
+            if token_threads is not None:
+                original["threadCount"] = token_threads
+            if _valid_measured_scan_usage(original):
+                allowed.add("tokenRoles")
+        prices = cost.get("partialPrices")
+        if (
+            stored
+            and isinstance(prices, list)
+            and all(
+                isinstance(row, dict)
+                and set(row).issubset({"cost", "costObservedAt"})
+                and _valid_legacy_scan_cost(row.get("cost"))
+                and (
+                    "costObservedAt" not in row
+                    or usage_timestamp(row["costObservedAt"]) is not None
+                )
+                for row in prices
+            )
+        ):
+            allowed.add("partialPrices")
         partial = cost.get("partialWrites")
         if (
             stored

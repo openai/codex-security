@@ -3168,13 +3168,23 @@ def test_recurring_partial_write_count_keeps_its_matching_price(
         assert result == merge(first, second, last)
 
 
-def test_saved_write_price_requires_a_valid_estimate_and_timestamp(scan_usage, workbench_api):
-    original = _partial_usage_receipt(1, 10, 8)
-    original["cost"] = scan_cost(
-        "fixture-model", input_tokens=100, output_tokens=0, cached=10, cache_write=8, usd=0.01
+def _priced_reading(second, reads, writes):
+    item = _partial_usage_receipt(second, reads, writes)
+    item["cost"] = scan_cost(
+        "fixture-model",
+        input_tokens=100,
+        output_tokens=0,
+        cached=reads,
+        cache_write=writes,
+        usd=second / 100,
     )
-    fields = scan_usage.merge_scan_usage_fields(original, _partial_usage_receipt(2, 20, 1))
-    subtotal = fields["partialWrites"][0]
+    return item
+
+
+def test_saved_write_price_requires_a_valid_estimate_and_timestamp(scan_usage, workbench_api):
+    original = _priced_reading(1, 10, 8)
+    fields = scan_usage.merge_scan_usage_fields(original, _priced_reading(2, 20, 1))
+    subtotal = fields["partialPrices"][0]
     assert subtotal["costObservedAt"] == original["usage"]["observedAt"]
     subtotal["costObservedAt"] = "invalid"
     with pytest.raises(SystemExit, match="invalid measured token usage"):
@@ -3185,23 +3195,8 @@ def test_saved_write_price_requires_a_valid_estimate_and_timestamp(scan_usage, w
         workbench_api["encode_scan_cost"](fields)
 
 
-@pytest.mark.parametrize(("priced", "matches"), [(5, True), (6, False), (8, False)])
-def test_saved_price_cannot_exceed_possible_writes_across_roles(
-    scan_usage, workbench_api, priced, matches
-):
-    first = _partial_usage_receipt(1, 10, priced)
-    second = _partial_usage_receipt(2, 20, 1)
-    for item in (first, second):
-        usage = item["usage"]
-        item["cost"] = scan_cost(
-            "fixture-model",
-            input_tokens=100,
-            output_tokens=0,
-            cached=usage["cachedInputTokens"],
-            cache_write=usage["cacheWriteInputTokens"],
-            usd=0.01,
-        )
-    latest = _partial_usage_receipt(3, 10, 0)
+def _worker_limited_receipt(updated=None):
+    latest = _partial_usage_receipt(3, 10, 0, updated=updated)
     latest["usage"].update(
         threadCount=2,
         byRole={
@@ -3213,6 +3208,16 @@ def test_saved_price_cannot_exceed_possible_writes_across_roles(
             },
         },
     )
+    return latest
+
+
+@pytest.mark.parametrize(("priced", "matches"), [(5, True), (6, False), (8, False)])
+def test_saved_price_cannot_exceed_possible_writes_across_roles(
+    scan_usage, workbench_api, priced, matches
+):
+    first = _priced_reading(1, 10, priced)
+    second = _priced_reading(2, 20, 1)
+    latest = _worker_limited_receipt()
     merge = scan_usage.merge_scan_usage_fields
     stored = workbench_api["encode_scan_cost"](merge(first, second))
     saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
@@ -3245,3 +3250,67 @@ def test_partial_writes_follow_token_threads_when_newer_coverage_is_smaller(
         workbench_api["parse_scan_cost"](stored)
     with pytest.raises(SystemExit, match="invalid measured token usage"):
         workbench_api["encode_scan_cost"]({**saved, "tokenThreadCount": False})
+
+
+def test_restored_token_threads_allow_another_save(scan_usage, workbench_api):
+    merge = scan_usage.merge_scan_usage_fields
+    original = _partial_usage_receipt(2, 10, 0, updated=2)
+    coverage = _worker_limited_receipt(updated=1)
+    saved = workbench_api["encode_scan_cost"](merge(original, coverage))
+    restored = scan_usage.stored_scan_cost_fields(saved, for_merge=True)
+    result = merge(restored, _partial_usage_receipt(4, 20, 0))
+    assert workbench_api["encode_scan_cost"](result)
+    assert result["alternateUsage"]["threadCount"] == 1
+    assert "byRole" not in result["alternateUsage"]
+
+
+def test_stale_worker_reading_cannot_prevent_reusing_single_thread_writes(
+    scan_usage, workbench_api
+):
+    merge = scan_usage.merge_scan_usage_fields
+    original = _partial_usage_receipt(2, 10, 8, updated=2)
+    stale = _partial_usage_receipt(3, 10, 9, updated=1)
+    stale["usage"]["threadCount"] = 2
+    latest = _partial_usage_receipt(4, 10, 2, updated=3)
+    saved = workbench_api["encode_scan_cost"](merge(original, stale))
+    restored = scan_usage.stored_scan_cost_fields(saved, for_merge=True)
+    result = merge(original, stale, latest)
+    assert result["usage"]["cacheWriteInputTokens"] == 8
+    assert result == merge(restored, latest)
+
+
+def test_smaller_coverage_preserves_the_worker_write_limit(scan_usage, workbench_api):
+    merge = scan_usage.merge_scan_usage_fields
+    original = _priced_reading(1, 10, 8)
+    second = _priced_reading(2, 20, 1)
+    saved = merge(original, second)
+    latest = _worker_limited_receipt()
+    smaller = _partial_usage_receipt(4, 10, 0, inputs=80)
+    stored = workbench_api["encode_scan_cost"](merge(latest, smaller))
+    restored = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+    result = merge(saved, restored)
+    assert result["cost"] == second["cost"]
+    assert result["usage"]["warnings"] == ["cost_estimate_covers_earlier_usage"]
+    assert result == merge(saved, latest, smaller)
+    assert scan_usage.stored_scan_cost_fields(stored) == {"usage": restored["usage"]}
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["parse_scan_cost"](stored)
+
+
+def test_new_worker_limit_can_select_an_earlier_price_for_the_same_reads(scan_usage, workbench_api):
+    merge = scan_usage.merge_scan_usage_fields
+    first = _priced_reading(1, 10, 5)
+    second = _priced_reading(2, 10, 6)
+    latest = _worker_limited_receipt()
+    stored = workbench_api["encode_scan_cost"](merge(first, second))
+    saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+    result = merge(saved, latest)
+    assert result["cost"] == first["cost"]
+    assert result["costObservedAt"] == first["usage"]["observedAt"]
+    assert not result["usage"].get("warnings")
+    assert result == merge(first, second, latest)
+
+    assert "partialPrices" not in scan_usage.stored_scan_cost_fields(stored)
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["parse_scan_cost"](stored)
+    assert "partialPrices" not in merge(saved, _partial_usage_receipt(5, 10, 0, inputs=110))

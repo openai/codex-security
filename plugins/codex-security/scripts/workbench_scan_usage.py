@@ -65,12 +65,16 @@ def stored_scan_cost_fields(value: str | None, *, for_merge: bool = False) -> di
     if "usage" not in stored:
         return {"cost": stored}
     fields = {"usage": stored["usage"]}
-    if for_merge and isinstance(stored.get("alternateUsage"), dict):
-        fields["alternateUsage"] = stored["alternateUsage"]
-    if for_merge and "tokenThreadCount" in stored:
-        fields["tokenThreadCount"] = stored["tokenThreadCount"]
-    if for_merge and isinstance(stored.get("partialWrites"), list):
-        fields["partialWrites"] = stored["partialWrites"]
+    if for_merge:
+        for key, expected in (
+            ("alternateUsage", dict),
+            ("tokenThreadCount", int),
+            ("tokenRoles", dict),
+            ("partialWrites", list),
+            ("partialPrices", list),
+        ):
+            if isinstance(stored.get(key), expected):
+                fields[key] = stored[key]
     if isinstance(stored.get("cost"), dict):
         fields["cost"] = stored["cost"]
         if for_merge:
@@ -143,6 +147,9 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(usage, dict):
             continue
         saved.extend(observation.get("partialWrites", []))
+        estimates.extend(
+            (row["cost"], row.get("costObservedAt")) for row in observation.get("partialPrices", [])
+        )
         for snapshot in usage.get("accountRateLimits", []):
             _retain_rate_limit(rate_limits, snapshot)
         # The saved alternative contributes counts only, never coverage or price.
@@ -150,12 +157,19 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
             readings.append(observation["alternateUsage"])
         # The latest coverage can describe a different set of threads.
         reading = usage
-        if "tokensObservedAt" in usage or "tokenThreadCount" in observation:
+        if (
+            "tokensObservedAt" in usage
+            or "tokenThreadCount" in observation
+            or "tokenRoles" in observation
+        ):
             reading = usage.copy()
             if "tokensObservedAt" in usage:
                 reading["observedAt"] = usage["tokensObservedAt"]
             if "tokenThreadCount" in observation:
                 reading["threadCount"] = observation["tokenThreadCount"]
+                reading.pop("byRole", None)
+            if "tokenRoles" in observation:
+                reading["byRole"] = observation["tokenRoles"]
         readings.append(reading)
         if usage.get("coverage") not in ("complete", "partial"):
             continue
@@ -165,32 +179,15 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     usage = alternate = None
     if readings:
         usage, alternate, remaining = _best_usage(readings, saved)
-        saved_prices = [(row["cost"], row.get("costObservedAt")) for row in saved if "cost" in row]
         if remaining:
-            # A later correction can restore a subtotal whose price is no
-            # longer the one displayed for this scan.
-            by_counts = {}
-            for estimate, timestamp in [*saved_prices, *estimates]:
-                by_counts.setdefault(_price_key(estimate), []).append((estimate, timestamp))
-            for row in remaining:
-                matching = by_counts.get(_price_key(row), [])
-                partial = {**row, "cacheWriteInputTokensReported": False}
-                price, timestamp = _select_cost(matching, partial)
-                if price is not None and _cost_matches_usage(price, partial):
-                    row["cost"] = price
-                    if timestamp is not None:
-                        row["costObservedAt"] = timestamp
             merged["partialWrites"] = remaining
-        # Only a matching saved estimate can re-enter price selection.
-        estimates = [
-            (price, timestamp)
-            for price, timestamp in saved_prices
-            if _cost_matches_usage(price, usage)
-        ] + estimates
+        # Older records kept a single price alongside the write subtotal.
+        estimates.extend((row["cost"], row.get("costObservedAt")) for row in saved if "cost" in row)
     if alternate is not None:
         merged["alternateUsage"] = alternate
     if usage is not None and latest_coverage is not None and latest_coverage is not usage:
         token_time = usage.get("observedAt")
+        token_roles = usage.get("byRole")
         if (
             usage.get("cacheWriteInputTokensReported") is False
             and "threadCount" in usage
@@ -221,9 +218,27 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
             usage.get(field) != latest_coverage.get(field) for field in TOKEN_FIELDS.values()
         ):
             usage.pop("byRole")
+        if (
+            usage.get("cacheWriteInputTokensReported") is False
+            and token_roles is not None
+            and token_roles != usage.get("byRole")
+        ):
+            merged["tokenRoles"] = token_roles
+    priced_usage = usage
     if usage is not None:
         merged["usage"] = usage
-    cost, cost_observed_at = _select_cost(estimates, usage)
+        # A newer, smaller coverage report cannot relax the workers' write limit.
+        if "tokenRoles" in merged:
+            priced_usage = {**usage, "byRole": merged["tokenRoles"]}
+    cost, cost_observed_at = _select_cost(estimates, priced_usage)
+    if (
+        cost is not None
+        and usage is not None
+        and usage.get("cacheWriteInputTokensReported") is False
+    ):
+        extra = _partial_prices(estimates, usage["totalTokens"], cost)
+        if extra:
+            merged["partialPrices"] = extra
     if cost is not None:
         merged["cost"] = cost
         if cost_observed_at is not None:
@@ -237,7 +252,7 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     ):
         warnings = set(usage.get("warnings", []))
         warnings.discard(cost_warning)
-        if not _cost_matches_usage(cost, usage):
+        if not _cost_matches_usage(cost, priced_usage):
             warnings.add(cost_warning)
         if warnings != set(usage.get("warnings", [])):
             updated = {**usage}
@@ -259,8 +274,32 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     return merged
 
 
-def _price_key(value: Mapping[str, Any]) -> tuple[int, int, int]:
-    return value["inputTokens"], value["outputTokens"], value["cachedInputTokens"]
+def _partial_prices(
+    estimates: list[tuple[dict[str, Any], str | None]], total: int, selected: Mapping[str, Any]
+) -> list[dict[str, Any]]:
+    # A later worker breakdown may rule out a price that currently fits.
+    # Retain one estimate per distinct set of billable counts at this total.
+    def counts(cost):
+        return (
+            cost["inputTokens"],
+            cost["outputTokens"],
+            cost["cachedInputTokens"],
+            cost["cacheWriteInputTokens"],
+        )
+
+    groups = {}
+    displayed = counts(selected)
+    for cost, observed in estimates:
+        if cost["inputTokens"] + cost["outputTokens"] == total and counts(cost) != displayed:
+            groups.setdefault(counts(cost), []).append((cost, observed))
+    prices = []
+    for key in sorted(groups):
+        cost, observed = _select_cost(groups[key], None)
+        row = {"cost": cost}
+        if observed is not None:
+            row["costObservedAt"] = observed
+        prices.append(row)
+    return prices
 
 
 def _select_cost(
@@ -394,9 +433,13 @@ def _best_usage(
     # Reconcile workers per thread in _worker_usage_receipts. Equal scan
     # totals cannot tell us whether the same workers performed the writes.
     writes = {}
-    if not quality[1] and all(item.get("threadCount", 1) == 1 for item in tied):
+    if not quality[1] and all(item.get("threadCount", 1) == 1 for item in current):
         for row in [*tied, *saved]:
-            if row["totalTokens"] != quality[0] or not row["cacheWriteInputTokens"]:
+            if (
+                row.get("threadCount", 1) != 1
+                or row["totalTokens"] != quality[0]
+                or not row["cacheWriteInputTokens"]
+            ):
                 continue
             key = _breakdown(row)
             if (
@@ -427,7 +470,6 @@ def _best_usage(
     best = strongest_writes(latest_reading)
     if alternate is not None:
         alternate = strongest_writes(alternate)
-    # Only the primary reading carries its price outside the subtotals.
     if writes:
         writes.pop(_breakdown(best), None)
     return best, alternate, [writes[key] for key in sorted(writes)]
