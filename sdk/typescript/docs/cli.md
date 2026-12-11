@@ -2790,9 +2790,11 @@ the original custom prompt files for reruns. Structured history and log output
 and command selection defaults are unchanged.
 
 On Linux and macOS, the bundled Node.js CLI can list scans under
-`scans list --scan-root DIR` without Python. Adding a repository uses Python
-to verify checkout identity. A fresh profile returns an empty list without
-creating a history database.
+`scans list --scan-root DIR` without Python. On Linux x64 and arm64 it can
+also list a Git repository and select its latest scan using Git and GNU
+`stat` to verify the checkout. It uses Python when it cannot verify the
+saved identity or the database needs a legacy repair. A fresh profile returns
+an empty list without creating a history database.
 
 Run `codex-security scans rerun` with no ID to select the latest completed scan
 in the current worktree. Omit the word `latest` for this command.
@@ -2800,7 +2802,7 @@ If only a related checkout has a completed scan, rerun shows its ID, path, and
 revision. Pass that ID to run the saved recipe using the files currently at its
 saved checkout and context paths. Reruns do not reload project files.
 With the bundled plugin on Node.js, the CLI can read the recipe for an explicit
-scan ID without Python. Selecting the latest scan and launching a new scan
+scan ID without Python. Loading full scan details and launching a new scan
 still require Python.
 
 The readable scan recipe records your authentication choice. A separate private

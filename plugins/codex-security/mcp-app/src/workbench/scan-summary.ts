@@ -50,6 +50,9 @@ export function scanSummary(row: Record<string, SQLOutputValue>) {
     logCompletedAt: row.log_completed_at,
     continuationThreadId: row.continuation_thread_id,
     ...storedCost(row.cost_json),
+    ...("in_current_worktree" in row
+      ? { inCurrentWorktree: Boolean(row.in_current_worktree) }
+      : {}),
     lifecycle: parseJson(String(row.lifecycle_json)),
     ...(row.completion_warnings_json === "[]"
       ? {}

@@ -1320,13 +1320,49 @@ export async function runWorkbench(
   return result as JsonObject;
 }
 
+function scanListPayload(args: readonly string[]): JsonObject | undefined {
+  const payload: JsonObject = {};
+  for (let i = 1; i < args.length; i++) {
+    const flag = args[i];
+    if (flag === "--prefer-worktree") {
+      payload["preferWorktree"] = true;
+      continue;
+    }
+    const value = args[++i];
+    if (value === undefined) return;
+    if (flag === "--repository" || flag === "--scan-root") {
+      // Leave unresolved parent traversal to Python so symlink/.. keeps its meaning.
+      if (process.platform === "win32" || value !== resolve(value)) return;
+      if (flag === "--repository" && process.platform !== "linux") return;
+      payload[flag === "--repository" ? "repository" : "scanRoot"] =
+        value.toWellFormed();
+    } else if (flag === "--status" && value === "complete") {
+      payload["status"] = value;
+    } else if (
+      flag === "--sort" &&
+      (value === "started_desc" || value === "started_asc")
+    ) {
+      payload["sort"] = value;
+    } else if (flag === "--limit" && /^[1-9]\d*$/u.test(value)) {
+      const limit = Number(value);
+      if (!Number.isSafeInteger(limit)) return;
+      payload["limit"] = limit;
+    } else return;
+  }
+  if (
+    "repository" in payload ||
+    (args.length === 3 && ("status" in payload || "scanRoot" in payload))
+  )
+    return payload;
+}
+
 export async function tryBundledScanHistory(
   options: Omit<WorkbenchCommandOptions, "python" | "pluginRoot">,
   args: readonly string[],
 ): Promise<JsonObject | undefined> {
   if (process.versions["bun"]) return;
   const [command, flag, value] = args;
-  let payload: JsonObject;
+  let payload: JsonObject | undefined;
   if (command === "get-scan-recipe") {
     const scanId =
       args.length === 3 && flag === "--scan-id" && !value?.startsWith("-")
@@ -1336,17 +1372,9 @@ export async function tryBundledScanHistory(
           : undefined;
     if (scanId === undefined) return;
     payload = { scanId: scanId.toWellFormed() };
-  } else if (command === "list-scans" && args.length === 3) {
-    if (flag === "--status" && value === "complete") {
-      payload = { status: value };
-    } else if (
-      flag === "--scan-root" &&
-      process.platform !== "win32" &&
-      value !== undefined &&
-      value === resolve(value)
-    ) {
-      payload = { scanRoot: value.toWellFormed() };
-    } else return;
+  } else if (command === "list-scans") {
+    payload = scanListPayload(args);
+    if (payload === undefined) return;
   } else return;
   const bundled = { ...options, pluginRoot: await bundledPluginRoot() };
   const stateDirectory = await bundledWorkbenchStateDirectory(bundled);

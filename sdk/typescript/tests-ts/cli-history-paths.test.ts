@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -5,14 +6,36 @@ import { join } from "node:path";
 import { expect, test, mock, onTestFinished } from "bun:test";
 import { main } from "../src/cli.js";
 import { dependencies } from "./cli-fixtures.js";
+import { initGitFixture } from "./git-fixture.js";
 import { captureCli } from "./support/cli-run.js";
 import { useTestPython } from "./support/python.js";
 import { nodeCommand, runCommand } from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
 import { seedAliasFindings } from "./support/workbench-command.js";
+import { registerFixtureScans } from "./support/workbench-fixtures.js";
 
 const python = useTestPython();
+
+async function bundledScans(cwd: string, state: string, path = "") {
+  const bundle = await mkdtemp(join(import.meta.dir, "..", ".scan-list-"));
+  onTestFinished(() => rm(bundle, { recursive: true, force: true }));
+  const cli = await buildNodeModule(
+    join(import.meta.dir, "../src/cli.ts"),
+    bundle,
+  );
+  const node = nodeCommand().command;
+  return (...args: string[]) =>
+    runCommand(node, [cli, "scans", ...args, "--json"], {
+      cwd,
+      timeout: 30_000,
+      env: {
+        PATH: path,
+        PYTHON: join(state, "missing-python"),
+        CODEX_SECURITY_STATE_DIR: state,
+      },
+    });
+}
 
 test.skipIf(process.platform === "win32")(
   "Node lists saved scans under an output root without Python or creating absent state",
@@ -20,23 +43,8 @@ test.skipIf(process.platform === "win32")(
     await using dir = await scopedTemporaryDirectory("scan-list-");
     const root = await realpath(dir.path);
     const state = join(root, "state");
-    const bundle = await mkdtemp(join(import.meta.dir, "..", ".scan-list-"));
-    onTestFinished(() => rm(bundle, { recursive: true, force: true }));
-    const cli = await buildNodeModule(
-      join(import.meta.dir, "../src/cli.ts"),
-      bundle,
-    );
-    const node = nodeCommand().command;
-    const list = (...args: string[]) =>
-      runCommand(node, [cli, "scans", "list", ...args, "--json"], {
-        cwd: root,
-        timeout: 30_000,
-        env: {
-          PATH: "",
-          PYTHON: join(root, "missing-python"),
-          CODEX_SECURITY_STATE_DIR: state,
-        },
-      });
+    const scans = await bundledScans(root, state);
+    const list = (...args: string[]) => scans("list", ...args);
 
     const empty = await list("--scan-root", ".");
     expect(empty.status, empty.stderr).toBe(0);
@@ -62,6 +70,47 @@ test.skipIf(process.platform === "win32")(
     const scoped = await list(repository, "--scan-root", state);
     expect(scoped.status).toBe(2);
     expect(scoped.stderr).toContain("missing-python");
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "Node lists the current Git checkout and selects its completed scan without Python",
+  async () => {
+    await using dir = await scopedTemporaryDirectory("scan-history-");
+    const root = await realpath(dir.path);
+    const state = join(root, "state");
+    const repository = join(root, "repo");
+    const other = join(root, "other");
+    for (const target of [repository, other])
+      initGitFixture(target, { "source.py": "value = 1\n" });
+    const [local] = await registerFixtureScans(
+      python()!,
+      { CODEX_SECURITY_STATE_DIR: state, PATH: "/usr/bin" },
+      [
+        { target: repository, scanDir: join(root, "local-results") },
+        { target: other, scanDir: join(root, "other-results") },
+      ],
+    );
+    // Stop rerun at recipe lookup so the test never launches a scan.
+    const db = new Database(join(state, "workbench.sqlite3"));
+    try {
+      db.exec(
+        "UPDATE scans SET status = 'complete', completed_at = updated_at, recipe_json = NULL",
+      );
+    } finally {
+      db.close();
+    }
+
+    const scans = await bundledScans(repository, state, "/usr/bin");
+    const listed = await scans("list");
+    expect(listed.status, listed.stderr).toBe(0);
+    expect(JSON.parse(listed.stdout).scans).toMatchObject([
+      { scanId: local!.scanId, targetPath: repository, recipeAvailable: false },
+    ]);
+
+    const rerun = await scans("rerun");
+    expect(rerun.status, rerun.stderr).toBe(2);
+    expect(rerun.stderr).toContain("does not have a saved launch recipe");
   },
 );
 

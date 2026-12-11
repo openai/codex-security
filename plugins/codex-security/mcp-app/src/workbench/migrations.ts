@@ -316,10 +316,13 @@ function migrateWorkflowResults(database: DatabaseSync): void {
   }
 }
 
+export class DeferredRepositoryRepair extends Error {}
+
 export function applyMigrations(
   database: DatabaseSync,
   selected: readonly Migration[] = migrations,
   immediate = false,
+  requireRepository = false,
 ): void {
   transaction(database, immediate ? "BEGIN IMMEDIATE" : "BEGIN", () => {
     database.exec(
@@ -391,6 +394,13 @@ export function applyMigrations(
       if (addColumn(database, threshold)) database.exec(backfillThreshold);
       addColumn(database, count);
     }
+    // Older receipts can remain present while target or completion-order
+    // repair is deferred. Scoped history must let Python finish the upgrade.
+    if (
+      requireRepository &&
+      (repository === "deferred" || !canUpgradeLinuxGenerations(database))
+    )
+      throw new DeferredRepositoryRepair();
     if (repository === "deferred") return;
     if (targets || repository === "backfill") {
       if (targets && recordedRepository) {
