@@ -67,6 +67,8 @@ def stored_scan_cost_fields(value: str | None, *, for_merge: bool = False) -> di
     fields = {"usage": stored["usage"]}
     if for_merge and isinstance(stored.get("alternateUsage"), dict):
         fields["alternateUsage"] = stored["alternateUsage"]
+    if for_merge and "tokenThreadCount" in stored:
+        fields["tokenThreadCount"] = stored["tokenThreadCount"]
     if for_merge and isinstance(stored.get("partialWrites"), list):
         fields["partialWrites"] = stored["partialWrites"]
     if isinstance(stored.get("cost"), dict):
@@ -146,12 +148,15 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
         # The saved alternative contributes counts only, never coverage or price.
         if isinstance(observation.get("alternateUsage"), dict):
             readings.append(observation["alternateUsage"])
-        # Rank the token counts by their own observation time, separately from coverage.
-        readings.append(
-            {**usage, "observedAt": usage["tokensObservedAt"]}
-            if "tokensObservedAt" in usage
-            else usage
-        )
+        # The latest coverage can describe a different set of threads.
+        reading = usage
+        if "tokensObservedAt" in usage or "tokenThreadCount" in observation:
+            reading = usage.copy()
+            if "tokensObservedAt" in usage:
+                reading["observedAt"] = usage["tokensObservedAt"]
+            if "tokenThreadCount" in observation:
+                reading["threadCount"] = observation["tokenThreadCount"]
+        readings.append(reading)
         if usage.get("coverage") not in ("complete", "partial"):
             continue
         latest_coverage = (
@@ -186,6 +191,12 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
         merged["alternateUsage"] = alternate
     if usage is not None and latest_coverage is not None and latest_coverage is not usage:
         token_time = usage.get("observedAt")
+        if (
+            usage.get("cacheWriteInputTokensReported") is False
+            and "threadCount" in usage
+            and usage["threadCount"] != latest_coverage.get("threadCount")
+        ):
+            merged["tokenThreadCount"] = usage["threadCount"]
         usage = usage.copy()
         usage.pop("tokensObservedAt", None)
         if token_time is not None and token_time != latest_coverage.get("observedAt"):
@@ -286,6 +297,17 @@ def _cost_matches_usage(cost: Mapping[str, Any], usage: Mapping[str, Any]) -> bo
         fields.append("cacheWriteInputTokens")
     elif cost["cacheWriteInputTokens"] < usage["cacheWriteInputTokens"]:
         return False
+    elif "byRole" in usage:
+        # Unreported writes can only fill uncached input in roles that
+        # have not reported a complete write count.
+        maximum = sum(
+            role["inputTokens"] - role["cachedInputTokens"]
+            if role.get("cacheWriteInputTokensReported") is False
+            else role["cacheWriteInputTokens"]
+            for role in usage["byRole"].values()
+        )
+        if cost["cacheWriteInputTokens"] > maximum:
+            return False
     return all(usage.get(field) == cost[field] for field in fields)
 
 

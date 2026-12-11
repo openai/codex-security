@@ -242,6 +242,9 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
         allowed = {"usage", "cost"}
         if stored and "cost" in cost and usage_timestamp(cost.get("costObservedAt")) is not None:
             allowed.add("costObservedAt")
+        token_threads = cost.get("tokenThreadCount")
+        if stored and type(token_threads) is int and token_threads > 0:
+            allowed.add("tokenThreadCount")
         partial = cost.get("partialWrites")
         if (
             stored

@@ -3183,3 +3183,65 @@ def test_saved_write_price_requires_a_valid_estimate_and_timestamp(scan_usage, w
     subtotal["cost"] = {**original["cost"], "estimatedUsd": -1}
     with pytest.raises(SystemExit, match="invalid measured token usage"):
         workbench_api["encode_scan_cost"](fields)
+
+
+@pytest.mark.parametrize(("priced", "matches"), [(5, True), (6, False), (8, False)])
+def test_saved_price_cannot_exceed_possible_writes_across_roles(
+    scan_usage, workbench_api, priced, matches
+):
+    first = _partial_usage_receipt(1, 10, priced)
+    second = _partial_usage_receipt(2, 20, 1)
+    for item in (first, second):
+        usage = item["usage"]
+        item["cost"] = scan_cost(
+            "fixture-model",
+            input_tokens=100,
+            output_tokens=0,
+            cached=usage["cachedInputTokens"],
+            cache_write=usage["cacheWriteInputTokens"],
+            usd=0.01,
+        )
+    latest = _partial_usage_receipt(3, 10, 0)
+    latest["usage"].update(
+        threadCount=2,
+        byRole={
+            "parent": {**_counts(95, 10, 0), "threadCount": 1},
+            "workers": {
+                **_counts(5, 0, 0),
+                "threadCount": 1,
+                "cacheWriteInputTokensReported": False,
+            },
+        },
+    )
+    merge = scan_usage.merge_scan_usage_fields
+    stored = workbench_api["encode_scan_cost"](merge(first, second))
+    saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+    result = merge(saved, latest)
+    assert result["cost"] == (first if matches else second)["cost"]
+    assert result["usage"].get("warnings", []) == (
+        [] if matches else ["cost_estimate_covers_earlier_usage"]
+    )
+    assert result == merge(first, second, latest)
+
+
+@pytest.mark.parametrize(("threads", "coverage_threads", "expected"), [(1, 2, 8), (2, 1, 2)])
+def test_partial_writes_follow_token_threads_when_newer_coverage_is_smaller(
+    scan_usage, workbench_api, threads, coverage_threads, expected
+):
+    first = _partial_usage_receipt(1, 10, 8)
+    delayed = _partial_usage_receipt(2, 10, 2)
+    smaller = _partial_usage_receipt(3, 10, 0, inputs=80)
+    first["usage"]["threadCount"] = threads
+    smaller["usage"]["threadCount"] = coverage_threads
+    merge = scan_usage.merge_scan_usage_fields
+    stored = workbench_api["encode_scan_cost"](merge(first, smaller))
+    saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+    result = merge(saved, delayed)
+    assert result["usage"]["cacheWriteInputTokens"] == expected
+    assert result["usage"]["threadCount"] == coverage_threads
+    assert result == merge(first, smaller, delayed)
+    assert scan_usage.stored_scan_cost_fields(stored) == {"usage": saved["usage"]}
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["parse_scan_cost"](stored)
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["encode_scan_cost"]({**saved, "tokenThreadCount": False})
