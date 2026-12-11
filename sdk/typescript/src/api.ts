@@ -1001,8 +1001,13 @@ export class CodexSecurity {
     if (state.scanId && state.scanDir) {
       let metadata = state.stages.scan.result as ScanMetadata | undefined;
       let completed = state.stages.scan.status === "completed";
+      let expectedManifestDigest: string | undefined;
       if (!completed) {
         const { scan, recipe } = await workflow.registeredScan(state.scanId);
+        // Sealing can finish before the workflow has bound an artifact digest.
+        // Authenticate recovery against the seal of the original registered scan.
+        if (typeof scan["sealManifestDigest"] === "string")
+          expectedManifestDigest = scan["sealManifestDigest"];
         notifyScanLifecycle(options, scan, true);
         completed =
           (scan["progress"] as JsonObject | undefined)?.["status"] ===
@@ -1019,11 +1024,22 @@ export class CodexSecurity {
         const contract = await loadContract(state.scanDir, {
           pluginRoot: await bundledPluginRoot(),
           expectedScanId: state.scanId,
+          expectedManifestDigest,
           signal,
         });
-        const verified = await workflow.bind({
-          artifactDigest: scanArtifactDigest(contract),
-        });
+        const target = contract.manifest.scan.target;
+        if (
+          local.target.base !== undefined &&
+          (local.target.base !== target.baseRevision ||
+            local.target.head !== target.headRevision)
+        )
+          throw new CodexSecurityError(
+            "The diff revisions changed. Use a new workflow ID.",
+          );
+        const verified = await workflow.verifyScan(
+          state.scanId,
+          scanArtifactDigest(contract),
+        );
         metadata ??= { threadId: "", turnResult: { status: "completed" } };
         await workflow.complete("scan", metadata);
         const result = new ScanResult({

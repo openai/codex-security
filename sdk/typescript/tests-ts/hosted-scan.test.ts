@@ -916,6 +916,37 @@ test("hosted exclusions are normalized, sealed, and checked before dispatch", as
   expect(rejected.run).not.toHaveBeenCalled();
 });
 
+test("a path only present on disk cannot enter the frozen scope", async () => {
+  const input = await fixture();
+  const path = "service-a/local.ts";
+  await appendFile(join(input.repository, path), "untracked");
+  expect(
+    await protocolError({ ...input, scope: { paths: [path] } }),
+  ).toMatchObject({
+    data: { reason: "scope_missing" },
+  });
+});
+
+test.each([false, true])(
+  "a tracked edit at unchanged HEAD fails hosted execution (diff=%s)",
+  async (diff) => {
+    const input = await fixture();
+    if (diff) {
+      delete input.scope;
+      input.baseRevision = input.revision;
+      git(input.repository, "commit", "--allow-empty", "-qm", "next");
+      input.revision = git(input.repository, "rev-parse", "HEAD");
+    }
+    const result = await runHostedScan(input, {
+      executor: draftExecutor(() =>
+        appendFile(join(input.repository, "service-a/index.ts"), "changed"),
+      ),
+    });
+    expect(result.status).toBe("failed");
+    expect(result.artifacts).toEqual([]);
+  },
+);
+
 test("a changed checkout cannot produce accepted completed output", async () => {
   const input = await fixture();
   input.severityRubric = severityRubric;

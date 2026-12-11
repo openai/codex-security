@@ -19,6 +19,8 @@ from workbench_target import (
     directory_content_digest,
     git_bytes,
     git_revision,
+    require_scan_target_unchanged,
+    saved_scan_target_warning,
 )
 from workbench_validation import _valid_legacy_scan_cost
 
@@ -226,6 +228,21 @@ def finding_workflow(
     workflow_id = payload["id"]
     if not isinstance(workflow_id, str) or not workflow_id.strip():
         raise SystemExit("workflowId must be a nonempty string.")
+    if payload.get("verifyScanId") is not None:
+        # Recheck completed scans (including recovery after a lost receipt)
+        # before acquiring the write lock for the artifact binding.
+        scan = connection.execute(
+            "SELECT * FROM scans WHERE id = ? AND status = 'complete'",
+            (payload["verifyScanId"],),
+        ).fetchone()
+        if scan is None:
+            raise SystemExit("Cannot verify the saved scan. Use a new workflow ID.")
+        if warning := saved_scan_target_warning(scan):
+            raise SystemExit(f"{warning} Use a new workflow ID.")
+        try:
+            require_scan_target_unchanged(scan)
+        except (OSError, SystemExit) as exc:
+            raise SystemExit(f"{exc} Use a new workflow ID.") from exc
     if payload["action"] == "get":
         return {"workflow": read_workflow(connection, workflow_id)}
     if payload["action"] == "source":

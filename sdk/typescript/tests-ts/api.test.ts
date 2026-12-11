@@ -8565,7 +8565,7 @@ if __name__ == "__main__":
     const paths = [
       "src, v2.ts",
       `${policyDirectory}/entry.ts`,
-      ...(windows ? [] : [`audit${injected}.ts`]),
+      ...(windows ? [] : [`audit${injected.trimStart()}.ts`]),
       ...Array.from(
         { length: 1024 },
         (_, i) =>
@@ -8580,6 +8580,8 @@ if __name__ == "__main__":
       join(repository, policyDirectory, "SECURITY.md"),
       "Report verified risks",
     );
+    const state = join(root, "state");
+    await mkdir(join(state, "codex-home"), { recursive: true, mode: 0o700 });
     await mkdir(codexHome);
     await mkdir(scanDir, { mode: 0o700 });
     await Promise.all(
@@ -8608,6 +8610,7 @@ if __name__ == "__main__":
       },
       {
         ...scanRuntimeDependencies(codexHome, scanDir),
+        environment: { CODEX_SECURITY_STATE_DIR: state },
         prepareRuntime: runtimePreparer(codexHome, () => ({
           environment: { PATH: process.env["PATH"] ?? "" },
         })),

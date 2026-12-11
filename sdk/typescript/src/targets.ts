@@ -1,3 +1,4 @@
+import { normalizedScanRelativePath } from "./contract-values.js";
 import { isNonEmptyString } from "./value.js";
 import { isUtf8 } from "node:buffer";
 import { execFile as execFileCallback } from "node:child_process";
@@ -664,6 +665,22 @@ export function validatedGitEnvironment(
 }
 
 export async function normalizeTarget(
+  repository: string,
+  target: ScanTarget,
+  signal?: AbortSignal,
+): Promise<NormalizedTarget> {
+  const resolved = await normalizeSourceTarget(repository, target, signal);
+  for (const normalized of resolved.paths) {
+    if (normalizedScanRelativePath(normalized, true) === undefined)
+      throw new InvalidTargetError(
+        `Path target cannot be stored in a scan manifest: ${JSON.stringify(normalized)}`,
+      );
+  }
+  return resolved;
+}
+
+// Policy drafts share checkout safeguards but do not store scan path targets.
+export async function normalizeSourceTarget(
   repository: string,
   target: ScanTarget,
   signal?: AbortSignal,

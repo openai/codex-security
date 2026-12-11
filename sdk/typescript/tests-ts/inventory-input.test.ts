@@ -946,6 +946,7 @@ for (const mode of ["revisions", "local-patch"]) {
         "changed.py": "unstaged",
         "deleted.py": "",
         "moved.py": "rename",
+        "renamed.py": "",
         staged: "index",
         untracked: "local",
       });
@@ -983,12 +984,13 @@ test("local diff retains the historical text when a rename destination cannot be
     "excluded.py": "",
     "linked.py": "",
     "live.py": "still selectable",
+    "moved.py": "",
     "removed.py": "",
   });
 });
 
 for (const mode of ["revisions", "local-patch"]) {
-  test(mode + " filters Git type changes by their final file type", () => {
+  test(mode + " reviews replaced files from the base", () => {
     const f = fixture();
     const file = join(f.repo, "to-file");
     const undone = join(f.repo, "undone");
@@ -1018,7 +1020,11 @@ for (const mode of ["revisions", "local-patch"]) {
       git(f.repo, "add", "undone");
       git(f.repo, "commit", "-qm", "type changes");
     }
-    f.diff(base, mode, { "to-file": "source" });
+    f.diff(base, mode, {
+      "to-file": "source",
+      "to-link": "",
+      "to-submodule": "",
+    });
   });
 }
 

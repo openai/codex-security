@@ -25,6 +25,8 @@ import { errorMessage, ScanInterruptedError } from "./errors.js";
 import {
   abortable,
   DiffTarget,
+  gitOutput,
+  validateCommittedDiffCheckout,
   normalizeExcludedPaths,
   normalizeRepository,
   repositoryRevision,
@@ -183,6 +185,26 @@ async function prepareHostedRepository(
         `${path} resolves to ${canonical}. Use the canonical repository path and start a new scan.`,
       );
     }
+    if (
+      path !== "." &&
+      !(await gitOutput(
+        repository,
+        [
+          "--literal-pathspecs",
+          "ls-tree",
+          "--name-only",
+          "-z",
+          input.revision,
+          "--",
+          path,
+        ],
+        signal,
+      ))
+    )
+      throw new HostedScanPreparationError(
+        "scope_missing",
+        `${path} does not exist at the selected revision. Update the paths and start a new scan.`,
+      );
   }
   return repository;
 }
@@ -345,7 +367,11 @@ export async function runHostedScanInternal(
   );
   try {
     const { baseRevision, revision } = context;
+    let targetWarning: string | undefined;
     const result = await client.run(context.repository, {
+      onWarning(warning, details) {
+        if (details?.kind === "target_changed") targetWarning ??= warning;
+      },
       target: baseRevision
         ? DiffTarget.refs({ base: baseRevision, head: revision })
         : context.scope.paths[0] === "."
@@ -378,7 +404,17 @@ export async function runHostedScanInternal(
         onEvent({ type: "activity", activity });
       },
     });
+    if (targetWarning !== undefined) throw new Error(targetWarning);
     const { target } = result.manifest.scan;
+    if (target.kind === "git_worktree")
+      throw new Error("Checkout contents differ from the frozen revision.");
+    if (baseRevision)
+      await validateCommittedDiffCheckout(context.repository, {
+        kind: "refs",
+        paths: [],
+        base: baseRevision,
+        head: revision,
+      });
     if (
       (baseRevision ? target.headRevision : target.revision) !== revision ||
       // Owner cancellation cannot invalidate an already sealed base scan.

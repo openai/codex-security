@@ -161,6 +161,17 @@ export class FindingWorkflow {
     }
   }
 
+  async verifyScan(
+    scanId: string,
+    artifactDigest: string,
+  ): Promise<WorkflowState> {
+    return (await this.command({
+      action: "bind",
+      binding: { scanId, artifactDigest },
+      verifyScanId: scanId,
+    }))!;
+  }
+
   async registeredScan(scanId: string) {
     const { scan, recipe } = await this.call(["get-scan", "--scan-id", scanId]);
     return { scan: scan as JsonObject, recipe };

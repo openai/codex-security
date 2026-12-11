@@ -56,9 +56,9 @@ def test_local_diff_expands_untracked_repositories(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("destination", "missing", "selected"),
     [
-        ("new.py", False, ("new.py", "R")),
-        ("new.py", True, ("old.py", "D")),
-        (".svn/new.py", False, ("old.py", "D")),
+        ("new.py", False, [("new.py", "R"), ("old.py", "D")]),
+        ("new.py", True, [("old.py", "D")]),
+        (".svn/new.py", False, [("old.py", "D")]),
     ],
 )
 def test_local_diff_selects_renamed_source(tmp_path, destination, missing, selected):
@@ -75,7 +75,7 @@ def test_local_diff_selects_renamed_source(tmp_path, destination, missing, selec
         (target / destination).unlink()
 
     assert workbench_target.git_changed_paths(target, "HEAD", "HEAD", "local-patch") == [
-        (target / selected[0], selected[1])
+        (target / name, status) for name, status in selected
     ]
 
 
@@ -2515,3 +2515,26 @@ def test_candidate_aliases_use_selected_tree_and_preserve_ambiguity(
         )
     for name in ("LINK.TS", "FOLDER"):
         assert sources[name] == {"error": "not_file" if case_insensitive else "missing"}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink fixture")
+def test_diff_removals_read_only_the_original_regular_blobs(tmp_path: Path) -> None:
+    target = tmp_path / "repository"
+    initialize_git_repository(target)
+    (target / "strict.conf").write_text("deny\n")
+    (target / "entry.py").write_text("safe()\n")
+    git_in(target, "add", ".")
+    git_in(target, "commit", "-qm", "initial policy")
+    git_in(target, "mv", "strict.conf", "retired.conf")
+    (target / "entry.py").unlink()
+    (target / "entry.py").symlink_to(tmp_path / "missing")
+    git_in(target, "add", ".")
+    git_in(target, "commit", "-qm", "remove original controls")
+    diff = {"kind": "range", "baseRevision": "HEAD~1", "headRevision": "HEAD"}
+    for detection in ("true", "false"):
+        git_in(target, "config", "diff.renames", detection)
+        changes = dict(workbench_target.git_changed_paths(target, "HEAD~1", "HEAD", "revisions"))
+        assert changes[target / "strict.conf"] == changes[target / "entry.py"] == "D"
+        for path in ("strict.conf", "entry.py"):
+            source = workbench_target.candidate_source_lines(target, diff, [path], [path])
+            assert source[path] == {"path": path, "lineCount": 1}
