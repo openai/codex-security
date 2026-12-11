@@ -169,7 +169,9 @@ class ScanFixture:
         return path
 
 
-def _start_scan(tmp_path: Path, *, mode="standard", registered=False) -> ScanFixture:
+def _start_scan(
+    tmp_path: Path, *, mode="standard", registered=False, recipe_options=None
+) -> ScanFixture:
     state = tmp_path / "workbench-state"
     target = tmp_path / "target"
     env = {
@@ -189,7 +191,8 @@ def _start_scan(tmp_path: Path, *, mode="standard", registered=False) -> ScanFix
     if registered:
         scan_dir = tmp_path / "scan"
         scan_dir.mkdir(mode=0o700)
-        scan_id = register_scan(state, target, scan_dir, environment=env)["scanId"]
+        recipe = {**repository_recipe(target), **(recipe_options or {})}
+        scan_id = register_scan(state, target, scan_dir, recipe=recipe, environment=env)["scanId"]
     else:
         call = partial(call_workbench, state, environment=env)
         call("create-workspace", *args, "--thread-id", "scan-parent")
@@ -1515,6 +1518,32 @@ def test_budget_usage_includes_final_receipts_and_validation_after_completion(
     assert usage["totalTokens"] == (60 if missing_child else 85)
     assert usage["byRole"]["parent"]["threadCount"] == 2
     assert scan.saved()["usage"] == stored
+
+
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("leads", [False, True])
+def test_lead_budget_and_completion_include_prior_attempts_and_validation(tmp_path, leads):
+    options = {"leadSources": ["dependencies"], "validationMode": "custom"} if leads else {}
+    scan = _start_scan(tmp_path, registered=True, recipe_options=options)
+    scan.command("set-scan-thread", "--thread-id", "scan-parent")
+    at = scan.started_at
+    scan.write_parent_rollout([_token_event(at, 10)])
+    cwd = scan.state_dir / f"lead-review-{scan.scan_id}"
+    for thread, directory, tokens in [
+        ("first", cwd, 20),
+        ("current", cwd, 30),
+        ("validation", scan.scan_dir / "artifacts", 40),
+        ("other-scan", scan.state_dir / "lead-review-other", 100),
+    ]:
+        scan.write_rollout(thread, [_token_event(at, tokens)], session_started_at=at)
+        scan.locate_threads({thread: (directory, at)})
+    scan.write_rollout("child", [_token_event(at, 5)], parent="first")
+
+    live = scan.read_usage("--validation-thread-id", "current") if leads else scan.read_usage()
+    scan.complete("--cost-json", json.dumps({"usage": live}))
+    for usage in [live, scan.saved()["usage"]]:
+        assert usage["coverage"] == "complete"
+        assert (usage["totalTokens"], usage["threadCount"]) == ((105, 5) if leads else (10, 1))
 
 
 @pytest.mark.parametrize("input_tokens", [15, 40])

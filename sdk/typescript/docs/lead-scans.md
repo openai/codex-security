@@ -1,16 +1,12 @@
 # Check alerts during a Standard scan
 
-A version match can flag the same decoder in two applications. One may use
-it only for bundled assets. The other may use it for uploads from users.
-Leads let you check a known alert against the application's actual use
-of that code.
+Two applications pin the same vulnerable decoder. One decodes only bundled
+assets. The other accepts user uploads. Can an attacker reach the flaw?
+
+Add `--leads` to investigate that question alongside a local Standard scan.
+A separate team checks the alerts while Standard reviews the application.
 
 ## Choose a workflow
-
-Use plain Standard for a broad application review. Add leads when you
-have alerts to triage or pinned dependencies with local source to check.
-For a verdict on one advisory, use
-[`cs exploitability check`](dependency-exploitability.md).
 
 | Goal                                                                 | Command                              |
 | -------------------------------------------------------------------- | ------------------------------------ |
@@ -18,95 +14,99 @@ For a verdict on one advisory, use
 | Check [pinned dependencies with local source](#prepare-local-source) | `cs scan . --leads=dependencies`     |
 | Investigate alerts in a [SARIF report](#review-a-sarif-report)       | `cs scan . --leads ../results.sarif` |
 
-Repeat `--leads` to combine sources in a local Standard scan. Save them
-in [`scan.inputs`](../../../docs/project-configuration.md#settings) for reuse.
-Without either input, the CLI skips dependency setup and alert review.
-To preview inputs without contacting OSV, FIRST or the model, run
+For a verdict on one advisory, use [`cs exploitability check`](dependency-exploitability.md).
+
+Repeat `--leads` to combine inputs or save them in
+[`scan.inputs`](../../../docs/project-configuration.md#settings). Preview
+SARIF paths, hashes and active alert counts offline. Dependency checks
+stay pending until you run the scan.
 
 ```sh
 cs scan . --leads=dependencies --leads ../results.sarif --dry-run --json
 ```
 
-In `leadSources`, each SARIF report shows its path, `sha256` and active
-`alerts` count. The entry `{"source":"dependencies"}` means resolution is
-pending. The preview shows the policy in `onLeadResolutionFailure`.
-Dependency checks start only when you run the scan.
+## Run both reviews in parallel
+
+With usable alerts, Standard gets its usual prompt and one extra tool,
+`announce_review_team_size`. The coordinator sends only the planned worker
+count to the SDK and continues without seeing the alerts. Leads runs in
+a separate session with the same scope and exclusions, without plugins,
+apps, web search or the scan workbench.
+
+If Standard omits the count, the SDK warns and starts Leads after Standard
+using the observed count. If no alerts are usable, Standard runs as usual.
+
+### Size the Leads team
+
+`--lead-workers` sets a whole percentage across all inputs (default `20%`).
+Count the initial Standard workers, including the independent reviewer
+and excluding the Standard coordinator. Multiply by the percentage and
+round to the nearest integer, with halves rounded up.
+
+**The Leads coordinator counts as the first extra reviewer.** It reviews
+usable alerts even when the count is zero. It can launch workers if there
+are enough distinct leads and available slots.
+
+| Standard workers | `--lead-workers` | Leads team                             |
+| ---------------: | ---------------: | -------------------------------------- |
+|               10 |            `20%` | Coordinator + 1 worker                 |
+|                3 |            `50%` | Coordinator + 1 worker (1.5 rounds up) |
+|                2 |            `20%` | Coordinator alone (0.4 rounds to zero) |
+|               10 |             `0%` | Coordinator alone                      |
+
+To skip Leads, omit the alert flags and corresponding project settings.
+Setup, both reviews and matching share `--max-cost`. The
+[investigation allowance](cli.md#set-investigation-time) starts after setup.
 
 ## Match dependency advisories
 
-With `--leads=dependencies`, package discovery counts toward `--max-cost`
-and adds to elapsed time. The [investigation allowance](cli.md#set-investigation-time)
-starts after setup. Resuming a scan keeps the original deadline.
+`--leads=dependencies` looks for exact direct and transitive versions in
+local lockfiles and installed metadata. It checks the versions it finds
+against OSV for npm, PyPI, Go, Maven and crates.io. It includes High and
+Critical advisories and unrated entries that name affected functions.
 
-As in [exploitability analysis](dependency-exploitability.md), the agent
-uses local tools. It reads the project's own lockfiles
-and installed metadata to identify exact direct and transitive versions.
-It can miss packages. Only the versions it identifies get checked.
-
-The `match_dependencies` tool matches those versions locally against OSV for
-npm, PyPI, Go, Maven and crates.io. It downloads public advisory archives by ecosystem
-from `osv-vulnerabilities.storage.googleapis.com`. These downloads can be
-large, especially for npm. Requests to OSV contain no package names or versions.
-
-The scanner includes High and Critical advisories and unrated entries
-that name affected functions. If there are no matches, Standard discovery
-continues as usual.
+The scanner downloads public archives by ecosystem from
+`osv-vulnerabilities.storage.googleapis.com` and matches versions locally.
+It sends no package names or versions to OSV and never installs or downloads
+packages. An unavailable archive stops the scan.
 
 ### Prepare local source
 
-Make the dependency implementation available inside the checkout, for
-example in `node_modules` or a vendored source tree. There is no required
-directory layout. The scanner never downloads or installs packages.
-
-For each match, the agent selects an implementation file for that release.
-The `check_sources` tool rejects missing, unreadable, empty or excluded
-files and paths outside the checkout. It cannot establish that the file
-belongs to the right package or release.
-
-For a confirmed match, look for an **application call site**, the
-corresponding implementation in the local release and evidence that the
-advisory's conditions apply. A package name or version alone is insufficient.
-
-The CLI reports on stderr how many matched package versions have readable
-local source. A version counts once even if several advisories apply.
-By default, `--on-lead-resolution-failure=warn` lists and skips versions
-without source. Supplied SARIF reports stay active. Standard discovery
-still runs even if no alerts remain.
-
-To stop before Standard discovery if any match lacks readable source,
-use `fail`.
+Keep the matching release in the checkout, for example in `node_modules`
+or a vendored directory. The CLI reports how many matched versions have
+readable source outside excluded paths. By default, it warns and skips
+versions without usable source. To stop before Standard in that case, run
 
 ```sh
 cs scan . --leads=dependencies --on-lead-resolution-failure=fail
 ```
 
-Both settings stop on an OSV archive failure. To supply
-advisories yourself, replace the dependency flags with a
-[SARIF 2.1.0 report](#review-a-sarif-report).
+A readable file alone doesn't prove which release the application uses.
+Reviewers check the version and cite lines in **both the in-scope caller
+and the affected implementation**. They trace attacker-controlled input
+through the caller's options and guards to the advisory's trigger.
+
+For the decoder, could a small upload exhaust memory despite size limits
+and cleanup? If the upload handlers are in `src/uploads`, focus both
+reviews there.
 
 ```sh
-cs scan . --leads ./advisories.sarif
+cs scan . --path src/uploads --leads=dependencies
 ```
 
 ### Prioritize dependency alerts with EPSS
 
-If any remaining dependency lead identifies a CVE, the scanner downloads
-the previous UTC day’s [FIRST EPSS file](https://github.com/empiricalsec/epss_scores) once.
-The scanner matches CVEs locally. The request to `raw.githubusercontent.com`
-contains only the public file path. Dry runs and SARIF-only scans skip it.
-
-[EPSS](https://www.first.org/epss/data) estimates the probability of exploitation
-in the wild in the 30 days after the score date. Investigators use it to
-break ties after considering exposure and reachability. Low or missing
-scores never exclude alerts. If the download fails, the scan continues
-without scores.
+For dependency leads with CVEs, the scanner downloads the previous UTC
+day's [FIRST EPSS file](https://github.com/empiricalsec/epss_scores)
+from `raw.githubusercontent.com` and matches CVEs locally.
+[EPSS](https://www.first.org/epss/data) estimates the chance of exploitation
+in the wild over 30 days. It breaks ties between similarly exposed,
+reachable paths. Low or unavailable scores never exclude alerts.
 
 ## Review a SARIF report
 
-Supply a self-contained SARIF 2.1.0 file from another scanner or a
-[previous scan](cli.md#export-findings). For example, use
-[OSV-Scanner](https://google.github.io/osv-scanner/output/#sarif) to generate
-a report from the checkout.
+Supply a self-contained SARIF 2.1.0 report from a [previous scan](cli.md#export-findings)
+or another scanner such as [OSV-Scanner](https://google.github.io/osv-scanner/output/#sarif).
 
 ```sh
 osv-scanner scan -r --format sarif --output-file ../results.sarif .
@@ -114,38 +114,46 @@ cs scan . --leads ../results.sarif
 ```
 
 OSV-Scanner can exit with code `1` when it finds vulnerabilities. Check
-that it wrote the report before continuing. A SARIF-only scan skips the
-dependency preparation step entirely. Omit `--on-lead-resolution-failure`
-unless you also use `--leads=dependencies`. Invalid SARIF always stops the scan.
+that it wrote the file. A SARIF-only scan uses your configured model and
+skips dependency setup, including OSV and EPSS downloads.
 
-The scanner keeps active `fail` (default) and `review` results at any
-severity. It skips absent results and accepted suppressions. The report
-retains rules, metadata and embedded code. Only supply content you can
-share with the scan provider.
+Reviewers check whether scoped code can trigger active `fail` (default)
+or `review` results at any severity. The scanner skips absent results and
+accepted suppressions. Invalid SARIF stops the scan. Rules, metadata and
+embedded code can reach your model provider.
+Try the [example with two callers](../../../evals/lead-scan/README.md).
 
-## How Standard assigns alerts
+## Read the combined report
 
-When there are active alerts, the coordinator is instructed to make the
-usual Standard assignments first, then read the reports. The default requests
-**20% extra workers** across all reports. It counts
-the initial Standard workers, including the independent reviewer and
-excluding itself, then rounds to the nearest integer with halves rounded up.
+**Leads cannot edit or drop a Standard finding.** The SDK checks each
+proposal's format and alert reference, then looks for duplicates by
+identity or exact title and source ranges. If a remaining proposal cites
+the same file as a Standard finding, the SDK reuses its
+[read-only matcher](cli.md#matching-saved-scans) in one fresh model turn
+without tools. Only high-confidence matches on root cause and fix count.
+If that comparison fails, the SDK warns and keeps those findings separate.
 
-With four Standard workers, the default requests one extra investigator.
-Use `--lead-workers 50%` to request two or `--lead-workers 100%` to request
-four. Use a whole percentage. If the count is zero or delegation is
-unavailable, the coordinator reviews the alerts itself.
+- **New issue.** The SDK appends the finding to `findings.json` with
+  `provenance.lead`.
+- **Existing issue.** The original record stays intact. The SDK lists
+  the supporting alert under **Corroborating alerts** in `report.md`
+  and in `scan.extensions.corroboratingLeads` in `scan-manifest.json`,
+  keyed by `findingId`.
 
-**The percentage is a request.** All reviewers share the
-[scan budget](cli.md#set-investigation-time), and dependency setup shares
-the coordinator's session. An alert review can change which application
-issues appear in the report. See the
-[five-application benchmark and limitations](../../../evals/lead-scan/RESULTS.md).
+Each citation includes the staged report name, original zero-based `run`
+and `result`, and alert `ruleId` (`null` if absent). Supplied SARIF includes
+the file's `sha256`. OSV leads include `package`. The finding's own
+`ruleId` names the vulnerability family.
 
-Check `findings.json` for the SARIF rule ID. The Markdown report may omit
-it. An absent finding does not establish that the alert was ruled out.
+```sh
+jq '.findings[] | select(.provenance.lead) | {title, lead: .provenance.lead}' findings.json
+jq '.scan.extensions.corroboratingLeads // {}' scan-manifest.json
+```
 
-[Resume](cli.md#resuming-an-interrupted-scan) reuses the saved scan settings
-and checks the hashes of supplied SARIF reports. If needed, Codex resolves
-dependencies again from the current checkout. Resume does not verify local
-package files against a saved inventory. Start a new scan if they changed.
+[Custom validation](cli.md#custom-validation), if requested, can revise or
+dismiss either team's findings before sealing. Matching can miss duplicates,
+and an unreported alert is inconclusive. See the
+[benchmark results and limitations](../../../evals/lead-scan/RESULTS.md).
+
+[Resume](cli.md#resuming-an-interrupted-scan) keeps the deadline and
+checks SARIF hashes. Start a new scan if local dependency files changed.

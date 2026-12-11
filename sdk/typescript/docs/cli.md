@@ -1348,25 +1348,32 @@ not to planning, result matching, or the total campaign.
 
 ### Review alerts in Standard
 
-Use [`--leads`](lead-scans.md) to add alerts to a local Standard scan.
+Use [`--leads`](lead-scans.md) to check alerts alongside a local Standard scan.
 Pass a SARIF 2.1.0 file or use `dependencies` to check the pinned versions
 Codex finds against OSV. Repeat the flag to combine sources. Command-line
 sources replace the [`scan.inputs` list](../../../docs/project-configuration.md#settings).
 
 ```sh
 cs scan . --leads ../results.sarif
-cs scan . --leads=dependencies --lead-workers 100%
+cs scan . --leads=dependencies --lead-workers 0%
 cs scan . --leads=dependencies --on-lead-resolution-failure=fail
 cs scan . --leads=dependencies --leads ../results.sarif --dry-run --json
 ```
 
-`--lead-workers` requests [extra investigators](lead-scans.md#how-standard-assigns-alerts)
-as a percentage of the initial Standard workers. The default is `20%`
-across all sources. Use `0%` for the coordinator to review alerts itself.
+When usable alerts remain, Standard reports only its planned worker count.
+The SDK starts a separate Leads team in parallel. If Standard omits the
+count, the SDK warns and starts Leads after Standard using the observed count.
+
+`--lead-workers` sets the [Leads team size](lead-scans.md#size-the-leads-team)
+across all sources. With 10 Standard workers, the default `20%` allows a
+Leads coordinator and one worker. Set `0%` for the Leads coordinator to
+review alerts alone. The [combined report](lead-scans.md#read-the-combined-report)
+adds new findings and cites alerts that support existing ones. Leads cannot
+change a Standard finding.
 
 With `--leads=dependencies`, Codex first looks for exact versions and
-[local source](lead-scans.md#prepare-local-source). This setup counts toward
-`--max-cost`. The `--max-time` investigation allowance starts after setup.
+[local source](lead-scans.md#prepare-local-source). Setup, both reviews and
+matching share `--max-cost`. The `--max-time` allowance starts after setup.
 Codex never downloads or installs packages. Before Standard discovery,
 the CLI reports on stderr how many matched package versions have readable
 local source, even with `--json`. By default,

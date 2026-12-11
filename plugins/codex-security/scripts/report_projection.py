@@ -528,6 +528,39 @@ def _finding_sort_key(finding: dict[str, Any]) -> tuple[int, str, str]:
     )
 
 
+def _corroborating_leads(scan: dict[str, Any], findings: list[dict[str, Any]]) -> list[str]:
+    extensions = scan.get("extensions")
+    citations = extensions.get("corroboratingLeads") if isinstance(extensions, dict) else None
+    if not isinstance(citations, dict):
+        return []
+    rows = []
+    for number, finding in enumerate(findings, 1):
+        leads = citations.get(finding.get("findingId"))
+        if not isinstance(leads, list):
+            continue
+        for lead in leads:
+            if not isinstance(lead, dict):
+                continue
+            run, result = lead.get("run"), lead.get("result")
+            if not isinstance(run, int) or not isinstance(result, int):
+                continue
+            rows.append(
+                f"| [#{number} {_cell(finding['title'])}](#finding-{number}) "
+                f"| {_cell(lead.get('ruleId'))} "
+                f"| {_cell(lead.get('report'))} `runs[{run}].results[{result}]` |"
+            )
+    if not rows:
+        return []
+    return [
+        "",
+        "### Corroborating alerts",
+        "",
+        "| Finding | Rule ID | SARIF result |",
+        "| --- | --- | --- |",
+        *rows,
+    ]
+
+
 def _target_scope_lines(target: dict[str, Any]) -> list[str]:
     lines = [
         f"- Target kind: {_text(target.get('kind'), 'not recorded')}",
@@ -1013,6 +1046,7 @@ def build_report_markdown(
                     f"| {finding_link} | {finding['severity']['level']} "
                     f"| {finding['confidence']['level']} | {writeup_link} |"
                 )
+        lines.extend(_corroborating_leads(scan, findings))
         lines.extend(
             [
                 "",

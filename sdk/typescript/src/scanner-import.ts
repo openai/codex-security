@@ -24,7 +24,7 @@ export function optionalArray(value: unknown, label: string): unknown[] {
 }
 
 // SARIF uses the same index/GUID/ID references for components and descriptors.
-function sarifReferences<T>(
+export function sarifReferences<T>(
   entries: unknown[],
   select: (entry: Record<string, unknown>) => T,
   first = 0,

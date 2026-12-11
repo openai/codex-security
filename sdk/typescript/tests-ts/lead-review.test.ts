@@ -1,0 +1,98 @@
+import { expect, test } from "bun:test";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
+import { prepareScanLeads, stageScanLeads } from "../src/scan-leads.js";
+import { reviewLeads } from "../src/lead-review.js";
+import { writeJson } from "./support/json.js";
+import { exampleLeadFinding, toolServer } from "./support/lead-tools.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+
+test("lead reviewer can correct invalid submissions and cite original filtered and unnamed alerts", async () => {
+  await using tmp = await scopedTemporaryDirectory("codex-security-leads-");
+  const repository = join(tmp.path, "repo");
+  const scanDir = join(tmp.path, "scan");
+  await mkdir(repository);
+  await mkdir(scanDir);
+  const file = join(tmp.path, "input.sarif");
+  const ruleId = "CVE-2099-1234";
+  const tool = { driver: { name: "example", rules: [{ id: ruleId }] } };
+  const message = { text: "Unsafe archive extraction" };
+  await writeJson(file, {
+    version: "2.1.0",
+    runs: [
+      { tool },
+      {
+        tool,
+        results: [{ kind: "pass" }, { message, ruleIndex: 0 }, { message }],
+      },
+    ],
+  });
+  const leads = (await prepareScanLeads(
+    { leadSources: [file], leadWorkers: "50%" },
+    repository,
+  ))!;
+  const signal = new AbortController().signal;
+  const reports = (await stageScanLeads(leads, scanDir, {
+    repository,
+    scanDir,
+    signal,
+    paths: [],
+    excludePaths: [],
+    onSources() {},
+    async run() {
+      throw new Error("Supplied reports need no inventory.");
+    },
+  }))!;
+  const finding = await exampleLeadFinding();
+  const first = { report: "report.sarif", run: 1, result: 0, ruleId, finding };
+  const rows = await reviewLeads({
+    reports,
+    percentage: leads.recipe.leadWorkers,
+    standardWorkers: 3,
+    signal,
+    context: "",
+    async run(prompt, overrides) {
+      // 50% of three rounds up to two, including the reviewer.
+      expect(prompt).toContain("Delegate 1 ");
+      const call = toolServer(overrides, "dependency_investigation")!;
+      const submit = (...findings: unknown[]) =>
+        call("submit_lead_findings", { findings });
+      for (const row of [
+        { ...first, run: 0 },
+        { ...first, result: 1 },
+        { ...first, ruleId: "invented" },
+        { ...first, finding: { ...finding, identity: undefined } },
+        {
+          ...first,
+          finding: { ...finding, identity: { anchor: "not a slug" } },
+        },
+        { ...first, finding: { ...finding, findingId: "forged" } },
+        { ...first, finding: { ...finding, provenance: { source: "forged" } } },
+        { ...first, finding: { ...finding, ruleId: ruleId.toLowerCase() } },
+        {
+          ...first,
+          finding: {
+            ...finding,
+            locations: [{ path: "../other", startLine: 1 }],
+          },
+        },
+      ])
+        expect(await submit(row)).toBe(false);
+      expect(await submit(first, { ...first, result: 1, ruleId: null })).toBe(
+        true,
+      );
+    },
+  });
+  expect(rows[0]).toMatchObject({
+    ruleId: finding["ruleId"],
+    summary: expect.stringContaining(ruleId),
+    provenance: {
+      source: "local_plugin",
+      lead: { run: 1, result: 1, ruleId, sha256: leads.recipe.leadsSha256 },
+    },
+  });
+  expect(rows[1]).toMatchObject({
+    summary: expect.stringContaining("runs[1].results[2]"),
+    provenance: { lead: { run: 1, result: 2, ruleId: null } },
+  });
+});

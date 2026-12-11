@@ -8831,9 +8831,15 @@ if __name__ == "__main__":
     expect(working).not.toContain(base);
   });
 
-  test("only active alerts add a separate review to Standard discovery", async () => {
+  test("active alerts only add a team size notification to the Standard launch", async () => {
     const dirs = await scanDirectories();
-    await using start = captureScanStart(dirs);
+    const state = join(dirs.root, "state");
+    await mkdir(state, { mode: 0o700 });
+    await using start = captureScanStart(
+      dirs,
+      {},
+      { environment: { CODEX_SECURITY_STATE_DIR: state } },
+    );
     const file = join(dirs.root, "alerts.sarif");
     const options = { leadSources: [file] };
     const tool = { driver: { name: "Example" } };
@@ -8845,21 +8851,29 @@ if __name__ == "__main__":
     const inactive = await start.run(options);
     expect(inactive.prompt).toBe(standard.prompt);
     expect(inactive.codex.env?.["CODEX_SECURITY_LEAD_INDEX"]).toBeUndefined();
+    expect(inactive.codex.configOverrides).toEqual(
+      standard.codex.configOverrides,
+    );
 
     const active = report([result]);
     await writeFile(file, active);
-    const { prompt, recipe, codex } = await start.run(options);
+    const { prompt, recipe, codex, thread } = await start.run(options);
     expect(recipe).toMatchObject({
       leadWorkers: "20%",
       leadsSha256: hash("sha256", active),
     });
-    expect(prompt).toStartWith(standard.prompt + "\n");
-    expect(prompt).toContain("review.md");
-    expect(prompt).not.toContain("report.sarif");
-    expect(prompt).not.toContain(result.message.text);
-    expect(prompt).not.toContain("20%");
-    const index = codex.env!["CODEX_SECURITY_LEAD_INDEX"]!;
-    await expect(stat(index)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(prompt).toBe(standard.prompt);
+    expect(codex.env).not.toHaveProperty("CODEX_SECURITY_LEAD_INDEX");
+    expect(codex.config).toEqual(standard.codex.config);
+    expect(thread).toEqual(standard.thread);
+    const overrides = codex.configOverrides!;
+    const progress = overrides.find((entry) =>
+      entry.startsWith("mcp_servers.scan_progress="),
+    );
+    expect(progress).toBeDefined();
+    expect(overrides.filter((entry) => entry !== progress)).toEqual(
+      standard.codex.configOverrides!,
+    );
 
     const next = await start.run();
     expect(next.prompt).toBe(standard.prompt);

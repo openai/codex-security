@@ -342,6 +342,7 @@ interface ScanCostTrackerOptions {
   model: string;
   repository?: string;
   scanDirectory?: string;
+  reviewDirectory?: string;
   /** Host-bound store outside model-writable scan artifacts, for Deep scans only. */
   workerReceipts?: { directory: string; scanId: string };
   maxCostUsd?: number;
@@ -2300,6 +2301,20 @@ export class ScanCostTracker {
     }
   }
 
+  /** Exclude other coordinators, including lead reviews from earlier attempts. */
+  public async observedWorkerCount(): Promise<number> {
+    // Budget-only callers may never have tailed the session logs.
+    this.#pending = this.#pending
+      .then(() => this.#readSessions())
+      .catch((error) => this.#options.onObservationError?.(error));
+    await this.#pending;
+    const workers = new Set<string>();
+    for (const { parentThreadId, threadId } of this.#sessions.values())
+      if (threadId && parentThreadId && parentThreadId === this.#threadId)
+        workers.add(threadId);
+    return workers.size;
+  }
+
   public start(threadId: string): void {
     if (this.#threadId !== null) return;
     this.#threadId = threadId;
@@ -2499,13 +2514,14 @@ export class ScanCostTracker {
           !usages.has(session.threadId) &&
           session.parentThreadId === null &&
           session.workingDirectory !== null &&
-          scanStartedAt !== null &&
-          session.startedAt !== null &&
-          session.startedAt >= scanStartedAt &&
-          isScanArtifactDirectory(
-            this.#options.scanDirectory,
-            session.workingDirectory,
-          )
+          (session.workingDirectory === this.#options.reviewDirectory ||
+            (scanStartedAt !== null &&
+              session.startedAt !== null &&
+              session.startedAt >= scanStartedAt &&
+              isScanArtifactDirectory(
+                this.#options.scanDirectory,
+                session.workingDirectory,
+              )))
         ) {
           usages.set(session.threadId, null);
         }

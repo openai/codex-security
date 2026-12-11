@@ -117,7 +117,7 @@ export const ScanSettingsSchema = DeepScanSettingsSchema.extend({
     .regex(/^\d+%$/u, "Use a whole percentage such as 20%, 100% or 200%.")
     .optional()
     .describe(
-      `Extra investigators for all --leads inputs as a percentage of the initial Standard workers (default ${DEFAULT_LEAD_WORKERS}).`,
+      `Size the extra review team as a percentage of Standard's initial workers (default ${DEFAULT_LEAD_WORKERS}). Its coordinator counts as one reviewer and runs even at 0%.`,
     ),
   onLeadResolutionFailure: z.enum(["fail", "warn"]).optional().meta({
     default: DEFAULT_ON_LEAD_RESOLUTION_FAILURE,

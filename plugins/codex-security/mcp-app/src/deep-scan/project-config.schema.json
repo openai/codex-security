@@ -27,7 +27,7 @@
           "items": { "type": "string", "minLength": 1 }
         },
         "lead_workers": {
-          "description": "Extra investigators for all --leads inputs as a percentage of the initial Standard workers (default 20%).",
+          "description": "Size the extra review team as a percentage of Standard's initial workers (default 20%). Its coordinator counts as one reviewer and runs even at 0%.",
           "type": "string",
           "pattern": "^\\d+%$"
         },

@@ -1,0 +1,219 @@
+import { expect, mock, test } from "bun:test";
+import { mkdir, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { deriveFindingIdentity, loadContract } from "../src/contract.js";
+import { prepareLeadAppend } from "../src/lead-findings.js";
+import type { FindingsDocument } from "../src/models.js";
+import { workbenchArgs } from "../src/workbench-arguments.js";
+import { PLUGIN_ROOT } from "./plugin-root.js";
+import { readJson, writeJson } from "./support/json.js";
+import { useTestPython } from "./support/python.js";
+import { readReviewState } from "./support/review-state.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+import {
+  scanRegistrationArguments,
+  workbenchCommand,
+} from "./support/workbench-command.js";
+
+const python = useTestPython();
+
+function match(before = "standard-0") {
+  return JSON.stringify({
+    matches: [
+      {
+        beforeOccurrenceIds: [before],
+        afterOccurrenceIds: ["lead-0"],
+        confidence: "high",
+        reason: "Same failed control and fix.",
+      },
+    ],
+    uncertain: [],
+    related: [],
+  });
+}
+
+async function standardDraft(path: string, customValidation = false) {
+  const repo = join(path, "repo");
+  const scanDir = join(path, "scan");
+  await mkdir(repo);
+  await mkdir(scanDir, { mode: 0o700 });
+  const workbench = workbenchCommand(python()!, join(path, "state"));
+  const registration = await workbench(
+    scanRegistrationArguments(repo, scanDir),
+  );
+  const scanId = String(registration["scanId"]);
+  const options = {
+    scanDir,
+    scanId,
+    workbench,
+    customValidation,
+    warn: mock(),
+  };
+  const example = await readJson<FindingsDocument>(
+    join(PLUGIN_ROOT, "examples/completed-scan/findings.json"),
+  );
+  const { findingId, occurrenceId, fingerprints, ...finding } =
+    example.findings[0]!;
+  const standard = {
+    ...finding,
+    ...(customValidation && {
+      extensions: { customValidationSurfaceIds: ["original"] },
+    }),
+    ...deriveFindingIdentity(
+      scanId,
+      String(registration["targetId"]),
+      finding.ruleId,
+      finding.identity,
+    ),
+  };
+  const reviewState = {
+    surfaces: [
+      {
+        id: "original",
+        label: finding.title,
+        disposition: "reported" as const,
+        receiptRefs: [],
+      },
+    ],
+    explicitExclusions: [],
+    deferred: [],
+  };
+  const draftPath = join(scanDir, "drafts", `${scanId}.json`);
+  await mkdir(join(scanDir, "drafts"), { recursive: true });
+  await writeJson(draftPath, {
+    manifest: { scan: { complete: true, extensions: { retained: true } } },
+    findings: { findings: [standard] },
+    reviewState,
+  });
+  await workbench(workbenchArgs("write-scan-draft", { scanId, draftPath }));
+  const { append } = (await prepareLeadAppend(options))!;
+  const repeated = {
+    ...finding,
+    title: "Files escape the extraction root",
+    identity: { anchor: "reworded" },
+  };
+  const distinct = {
+    ...finding,
+    title: "Unbounded extraction",
+    identity: { anchor: "size" },
+    rootCause: "No limit on extracted bytes",
+    remediation: "Enforce a size limit",
+  };
+  return {
+    ...options,
+    append,
+    finding,
+    standard,
+    reviewState,
+    repeated,
+    distinct,
+    async seal() {
+      await workbench(["complete-scan", "--scan-id", scanId]);
+      return loadContract(scanDir, {
+        pluginRoot: PLUGIN_ROOT,
+        expectedScanId: scanId,
+      });
+    },
+  };
+}
+
+test("alert review appends distinct findings to Standard and seals both together", async () => {
+  await using tmp = await scopedTemporaryDirectory("codex-security-alerts-");
+  const review = await standardDraft(tmp.path);
+  const { scanDir, finding, repeated, distinct } = review;
+  const lead = {
+    ...finding,
+    title: "A second archive entry point",
+    identity: { anchor: "second-entry-point" },
+    locations: [{ path: "src/import.py", startLine: 8 }],
+    provenance: { source: "local_plugin", advisory: "EXAMPLE-1" },
+  };
+  await expect(
+    review.append([
+      lead,
+      { ...lead, locations: [{ path: "../outside.py", startLine: 1 }] },
+    ]),
+  ).rejects.toThrow();
+  const compare = mock(async (prompt: string) => {
+    expect(prompt).toContain(repeated.title);
+    expect(prompt).toContain(distinct.remediation);
+    expect(prompt).not.toContain(lead.title);
+    return match();
+  });
+  expect(
+    await review.append(
+      [
+        { ...finding, title: lead.title },
+        { ...finding, identity: lead.identity },
+        repeated,
+        distinct,
+        lead,
+        lead,
+      ],
+      compare,
+    ),
+  ).toBe(true);
+  await expect(review.append([lead], compare)).rejects.toThrow(
+    "scan_draft_conflict",
+  );
+  expect(compare).toHaveBeenCalledTimes(1);
+  expect(await readReviewState(scanDir)).toEqual(review.reviewState);
+  const sealed = await review.seal();
+  expect(sealed.findings.findings).toEqual([
+    review.standard,
+    expect.objectContaining(distinct),
+    expect.objectContaining(lead),
+  ]);
+  expect(await readFile(join(scanDir, "report.md"), "utf8")).toContain(
+    lead.title,
+  );
+  expect(await prepareLeadAppend(review)).toBeUndefined();
+});
+
+test("exact and reworded alerts cite the sealed finding without adding or editing it", async () => {
+  await using tmp = await scopedTemporaryDirectory("codex-security-citations-");
+  const review = await standardDraft(tmp.path);
+  const { scanDir, finding, standard, repeated } = review;
+  const first = { report: "report.sarif", run: 0, result: 3, ruleId: null };
+  const second = { ...first, result: 7, ruleId: "EXAMPLE|[link]" };
+  const exact = {
+    ...finding,
+    provenance: { source: "local_plugin", lead: first },
+  };
+  repeated.provenance = { source: "local_plugin", lead: second };
+  expect(await review.append([exact, repeated], async () => match())).toBe(
+    true,
+  );
+  const retry = (await prepareLeadAppend(review))!;
+  expect(await retry.append([exact])).toBe(false);
+  const sealed = await review.seal();
+  expect(sealed.findings.findings).toEqual([standard]);
+  expect(sealed.manifest.scan["extensions"]).toEqual({
+    retained: true,
+    corroboratingLeads: { [standard.findingId]: [first, second] },
+  });
+  const report = await readFile(join(scanDir, "report.md"), "utf8");
+  expect(report).toContain(`#1 ${standard.title}`);
+  expect(report).toContain("runs[0].results[3]");
+  expect(report).toContain("EXAMPLE\\|\\[link\\]");
+});
+
+test("an unsupported match keeps the candidate for custom validation on its own surface", async () => {
+  await using tmp = await scopedTemporaryDirectory("codex-security-surfaces-");
+  const review = await standardDraft(tmp.path, true);
+  await review.append([review.distinct], async () => match("unknown"));
+  expect(review.warn).toHaveBeenCalledTimes(1);
+  const { findings } = await readJson<FindingsDocument>(
+    join(review.scanDir, "findings.json"),
+  );
+  const { surfaces } = await readReviewState(review.scanDir);
+  expect(findings[0]).toEqual(review.standard);
+  expect(surfaces[0]).toEqual(review.reviewState.surfaces[0]);
+  expect(surfaces[1]).toMatchObject({
+    label: review.distinct.title,
+    disposition: "reported",
+  });
+  expect(findings[1]!.extensions?.["customValidationSurfaceIds"]).toEqual([
+    surfaces[1]!.id,
+  ]);
+});

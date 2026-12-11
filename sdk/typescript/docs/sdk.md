@@ -199,7 +199,7 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 | `target`                                    | Whole repository (default), repository-relative paths, or a `DiffTarget`.      |
 | `mode`                                      | `"standard"` (default) or `"deep"`. Deep scans support repositories and paths. |
 | `leadSources`                               | Local Standard inputs. List SARIF 2.1.0 paths and/or `"dependencies"`.         |
-| `leadWorkers`                               | Extra workers across all sources (default `"20%"`).                            |
+| `leadWorkers`                               | Leads team size as a share of initial Standard workers (default `"20%"`).      |
 | `onLeadResolutionFailure`                   | Skip matches without readable source (`"warn"`, default) or stop (`"fail"`).   |
 | `knowledgeBasePaths`                        | Supporting text, PDF, DOCX files, or directories.                              |
 | `scanPrompt` / `scanPromptFile`             | Additional scan instructions. Inline text takes precedence.                    |
@@ -220,12 +220,11 @@ worker percentage and resolution policy offline. Only supplied SARIF files
 have `sha256` and `alerts` values. The entry `{ source: "dependencies" }`
 means dependency checks are pending.
 
-With `"dependencies"`, `run()` starts with an agent turn that checks the
-exact versions it finds against OSV and locates
+With `"dependencies"`, `run()` starts a separate Leads session to check
+pinned versions against OSV and locate
 [implementation files in the checkout](lead-scans.md#prepare-local-source).
-This step counts toward `maxCostUsd`. The `maxTimeMinutes` investigation
-allowance starts after setup. The scanner downloads advisory
-data and optional
+Setup, both reviews and matching share `maxCostUsd`. The `maxTimeMinutes`
+allowance starts after setup. The scanner downloads advisories and optional
 [EPSS scores](lead-scans.md#prioritize-dependency-alerts-with-epss). It
 never downloads or installs packages.
 
@@ -236,11 +235,19 @@ By default, `run()` skips versions without source and lists them through
 `onWarning`. Set `onLeadResolutionFailure` to `"fail"` to stop before
 Standard discovery if any match lacks source.
 
+When usable alerts remain, Standard sends the SDK only its planned worker
+count. The [Leads team](lead-scans.md#size-the-leads-team) runs in parallel.
+With 10 Standard workers, `"20%"` allows a Leads coordinator and one worker.
+Use `"0%"` for the Leads coordinator to review alerts alone. If Standard
+omits the count, `onWarning` reports the fallback to the observed count
+after Standard finishes.
+
 ```ts
 import type { ScanOptions } from "@openai/codex-security";
 
 const options: ScanOptions = {
   leadSources: ["dependencies", "../results.sarif"],
+  leadWorkers: "20%",
   onDependencySources: ({ matched, resolved }) =>
     console.log(`${resolved} of ${matched} matched versions have local source`),
   onWarning: (message) => console.warn(message),
@@ -252,6 +259,11 @@ const result = await security.run(".", options);
 
 Both policies stop on OSV archive failures or invalid SARIF. For a
 SARIF-only scan, omit `"dependencies"` and `onLeadResolutionFailure`.
+
+In the [combined report](lead-scans.md#read-the-combined-report), new
+findings have `provenance.lead`. For duplicates, the SDK keeps the original
+record and puts the alert citation in `scan.extensions.corroboratingLeads`
+in the manifest, keyed by `findingId`.
 
 Set `ownerSuggestions: true` or run `codex-security scan --owner-suggestions`
 to write `owner-suggestions.json` beside a completed committed Git scan. Project

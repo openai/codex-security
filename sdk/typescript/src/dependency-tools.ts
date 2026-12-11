@@ -43,7 +43,23 @@ export interface DependencyResolution {
     prompt: string,
     overrides: string[],
     signal: AbortSignal,
-  ) => Promise<void>;
+  ) => Promise<unknown>;
+}
+
+// Inventory and review have only their own local tools, never the workbench.
+export function leadToolOverrides(url: string) {
+  return [
+    `mcp_servers=${inlineToml({
+      [investigationServer]: {
+        url,
+        required: true,
+        default_tools_approval_mode: "approve",
+      },
+    })}`,
+    'web_search="disabled"',
+    "features.apps=false",
+    "features.plugins=false",
+  ];
 }
 
 // The agent identifies the installed release. Check the proposed file against
@@ -168,17 +184,7 @@ export async function resolveDependencies(options: DependencyResolution) {
           "Call match_dependencies once. Use local version metadata and filenames to fill only source in matches.json for all rows in bulk. Pick one readable, checkout-relative implementation file for that exact release. Skip metadata, declarations and tests. Leave null when unresolved. Do not read library bodies or search for vulnerable functions during setup.",
           "Call check_sources. Correct invalid paths and recheck only if needed. Finish immediately with counts only. Stop if OSV is unavailable.",
         ].join("\n"),
-        [
-          `mcp_servers=${inlineToml({
-            [investigationServer]: {
-              url: bridge.url,
-              required: true,
-              default_tools_approval_mode: "approve",
-            },
-          })}`,
-          'web_search="disabled"',
-          "features.apps=false",
-        ],
+        leadToolOverrides(bridge.url),
         AbortSignal.any([signal, stop.signal]),
       );
     } finally {

@@ -226,13 +226,10 @@ import {
   type KnowledgeBaseSnapshot,
 } from "./knowledge-base.js";
 import { scanInputIdentity, saveScanKnowledge } from "./scan-inputs.js";
-import {
-  prepareScanLeads,
-  stageScanLeads,
-  type LeadSourcePreview,
-} from "./scan-leads.js";
+import type { LeadSourcePreview, ScanLeads } from "./scan-leads.js";
 import type { LeadRequest } from "./dependency-leads.js";
 import type { DependencySourceCounts } from "./dependency-tools.js";
+import type { LeadTeam } from "./lead-team.js";
 import {
   FindingWorkflow,
   scanArtifactDigest,
@@ -791,7 +788,7 @@ interface LocalScanInputs extends Omit<
   protectedRoots: readonly string[];
   stateDirectory: string;
   deepScanConfiguration?: ResolvedDeepScanConfig;
-  leads?: Awaited<ReturnType<typeof prepareScanLeads>>;
+  leads?: ScanLeads;
   prompts: ScanPromptSettings;
   retryRecipe?: JsonObject;
 }
@@ -2325,6 +2322,10 @@ export class CodexSecurity {
     let stagedPluginRoot: string | undefined;
     let stagedPluginDirectory: string | undefined;
     let leadsDirectory: string | undefined;
+    let leadWorkspace: string | undefined;
+    let leadTeam: LeadTeam | undefined;
+    let leadThreadId: string | undefined;
+    let reportChanged = false;
     let knowledgeBase: PreparedKnowledgeBase | null = null;
     let costTracker: ScanCostTracker | null = null;
     let scanProgressTracker: ScanProgressTracker | null = null;
@@ -3206,12 +3207,18 @@ export class CodexSecurity {
         );
       }
       const scanId = registeredScanId;
-      const tracker = new ScanCostTracker({
+      // The native usage collector can find earlier attempts by cwd on resume.
+      // No alert inventory or auxiliary thread ID needs to be saved.
+      const reviewDirectory = leads
+        ? join(await realpath(stateDirectory), `lead-review-${scanId}`)
+        : undefined;
+      const trackerOptions: ConstructorParameters<typeof ScanCostTracker>[0] = {
         codexHome: runtime.codexHome,
         model,
         pricingContext,
         repository: repo,
         scanDirectory: scanDir,
+        reviewDirectory,
         ...(mode === "deep"
           ? {
               workerReceipts: {
@@ -3240,7 +3247,8 @@ export class CodexSecurity {
                     ),
                   scanId,
                   threadId,
-                  validationThreadId,
+                  validationThreadId ??
+                    (leadThreadId !== threadId ? leadThreadId : undefined),
                   directDeepScan,
                 ),
         maxCostUsd: options.maxCostUsd,
@@ -3369,7 +3377,8 @@ export class CodexSecurity {
                   });
               },
         onError: reportTrackingError,
-      });
+      };
+      const tracker = new ScanCostTracker(trackerOptions);
       costTracker = tracker;
       const targetRevision =
         registeredRevision === "unversioned" ? null : registeredRevision;
@@ -3725,18 +3734,145 @@ export class CodexSecurity {
           ? {}
           : { CODEX_SECURITY_TARGET_PATHS_FILE: targetPathsFile }),
       };
-      const scanClient = (leadIndex?: string, overrides?: string[]) =>
-        this.#createSessionCodex(
+      if (leads) {
+        leadsDirectory = await mkdtemp(
+          join(temporaryRoot!, "codex-security-leads-"),
+        );
+        const work = reviewDirectory!;
+        const reports = join(leadsDirectory, "inputs");
+        if (basename(work) !== `lead-review-${scanId}`)
+          throw new CodexSecurityError("Invalid lead review workspace name.");
+        if (await mkdir(work, { mode: 0o700, recursive: true }))
+          leadWorkspace = work;
+        else if (!options.resumeScanId || (await realpath(work)) !== work)
+          throw new CodexSecurityError(
+            "The lead review workspace is already in use.",
+          );
+        await mkdir(reports, { mode: 0o700 });
+
+        const { startLeadTeam } = await import("./lead-team.js");
+        leadTeam = await startLeadTeam(leads, reports, {
+          repository: repo,
+          scanDir: work,
+          paths: normalized.paths,
+          excludePaths: options.excludePaths ?? [],
+          signal,
+          request: this.#dependencies.requestLeadData,
+          onSources: notifyObserver(options, "onDependencySources"),
+          warn: notifyObserver(options, "onWarning"),
+          context: () =>
+            [
+              `Authorized target: ${jsonForPrompt(normalized)}. Exclude ${jsonForPrompt(options.excludePaths ?? [])}. The affected application operation must be in scope.`,
+              timeBudgetStartedAt && options.maxTimeMinutes !== undefined
+                ? `Stop investigating by ${scanTimeBudget(options.maxTimeMinutes, Date.parse(timeBudgetStartedAt)).deadlineAt} and submit validated results.`
+                : "",
+              severityRubric ? severityRubricInstructions(severityRubric) : "",
+              options.scanPrompt ?? "",
+              falsePositiveExamples.length
+                ? `Treat saved dismissals as feedback only. Omit a match if its reason still applies: ${jsonForPrompt(falsePositiveExamples)}`
+                : "",
+            ]
+              .filter(Boolean)
+              .join("\n"),
+          run: async (task, instructions, overrides, leadSignal) => {
+            // Only review continues the inventory thread. Comparison starts
+            // fresh with just the overlapping findings and no tools.
+            const previous = task.kind === "review" ? leadThreadId : undefined;
+            const comparing = task.kind === "compare";
+            const { codex } = await this.#createSessionCodex(
+              session,
+              {
+                command: "scan",
+                mode,
+                pluginReadRoot: comparing ? undefined : stagedPluginRoot,
+              },
+              {
+                ...runtimePaths,
+                CODEX_SECURITY_SCAN_DIR: work,
+                CODEX_SECURITY_LEAD_INDEX:
+                  task.kind === "review" ? reports : undefined,
+                ...(comparing && {
+                  CODEX_SECURITY_REPOSITORY: undefined,
+                  CODEX_SECURITY_PLUGIN_ROOT: undefined,
+                }),
+              },
+              options.auth,
+              git,
+              undefined,
+              overrides,
+            );
+            const threadOptions: ThreadOptions = {
+              threadSource: CODEX_SECURITY_THREAD_SOURCES.scan,
+              workingDirectory: work,
+              skipGitRepoCheck: true,
+              approvalPolicy,
+            };
+            if (previous && !codex.resumeThread)
+              throw new CodexSecurityError(
+                "The configured Codex client cannot resume lead review.",
+              );
+            const thread = previous
+              ? codex.resumeThread!(previous, threadOptions)
+              : codex.startThread(threadOptions);
+            const { events } = await thread.runStreamed(instructions, {
+              signal: leadSignal,
+              cyberAccessProgram,
+              ...(comparing && { outputSchema: task.schema }),
+            });
+            const turn = await readCodexTurn({
+              thread,
+              events,
+              onEvent: (event) => {
+                if (
+                  event.type !== "thread.started" ||
+                  typeof event["thread_id"] !== "string"
+                )
+                  return;
+                if (previous && previous !== event["thread_id"])
+                  throw new IncompleteScanError(
+                    "Codex did not resume the lead review session.",
+                  );
+                leadThreadId = event["thread_id"];
+                tracker.recordUsage(null, leadThreadId);
+                // Enforce the cost limit even before the Standard owner starts.
+                if (task.kind === "inventory") {
+                  costTracker = new ScanCostTracker(trackerOptions);
+                  costTracker.start(leadThreadId);
+                }
+              },
+              onReconnect: (message, attempts) =>
+                notifyObserver(options, "onReconnect")(
+                  ...attempts,
+                  reconnectDetails(message),
+                ),
+            });
+            if (
+              turn.status !== "completed" ||
+              !turn.threadId ||
+              turn.threadId !== leadThreadId
+            )
+              throw new IncompleteScanError(
+                turn.lastStreamError ?? "Lead investigation did not complete.",
+              );
+            tracker.recordUsage(turn.usage, leadThreadId);
+            if (task.kind === "inventory")
+              await costTracker!.stop(turn.usage).catch(reportTrackingError);
+            checkOpen();
+            return turn.finalResponse;
+          },
+        });
+        checkOpen();
+      }
+      const { codex, environment, codexOptions } =
+        await this.#createSessionCodex(
           session,
           { command: "scan", mode, pluginReadRoot: stagedPluginRoot },
-          { ...runtimePaths, CODEX_SECURITY_LEAD_INDEX: leadIndex },
+          { ...runtimePaths, CODEX_SECURITY_LEAD_INDEX: undefined },
           options.auth,
           git,
           undefined,
-          overrides,
+          leadTeam?.overrides,
         );
-      // Preserve the original launch order unless reports need staging.
-      const plainClient = leads ? undefined : await scanClient();
       const threadOptions: ThreadOptions = {
         threadSource: CODEX_SECURITY_THREAD_SOURCES.scan,
         workingDirectory: scanDir,
@@ -3759,108 +3895,6 @@ export class CodexSecurity {
         await tracker.refresh().catch(reportTrackingError);
       }
       checkOpen();
-      const saveThread = async (threadId: string) => {
-        try {
-          await setScanThread(workbench, workbenchOptions, {
-            scanId,
-            threadId,
-            ...(registration["canSaveTimeBudgetStart"] === true && {
-              timeBudgetStartedAt,
-            }),
-          });
-        } catch (error) {
-          notifyObserver(
-            options,
-            "onWarning",
-          )(`Could not save scan session: ${errorMessage(error)}`);
-        }
-      };
-      let preparedThreadId: string | undefined;
-      let scanThreadId: string | null = null;
-      const onThreadStarted = async (threadId: string) => {
-        const expected = preparedThreadId ?? resumeThreadId;
-        if (expected !== undefined && threadId !== expected) {
-          throw new CodexSecurityError(
-            "Codex did not resume the original scan session.",
-          );
-        }
-        scanThreadId = threadId;
-        if (expected !== undefined) return;
-        if (budgetRecovery !== null) budgetRecovery.threadId = threadId;
-        if (directDeepScan)
-          tracker.recordUsage(DIRECT_DEEP_SCAN_CONTROL_USAGE, threadId);
-        tracker.start(threadId);
-        await saveThread(threadId);
-      };
-
-      if (leads) {
-        leadsDirectory = await mkdtemp(
-          join(temporaryRoot!, "codex-security-leads-"),
-        );
-        const leadPrompt = await stageScanLeads(leads, leadsDirectory, {
-          repository: repo,
-          scanDir,
-          paths: normalized.paths,
-          excludePaths: options.excludePaths ?? [],
-          signal,
-          request: this.#dependencies.requestLeadData,
-          onSources: notifyObserver(options, "onDependencySources"),
-          warn:
-            leads.preview.onLeadResolutionFailure === "warn"
-              ? notifyObserver(options, "onWarning")
-              : undefined,
-          run: async (instructions, overrides, preparationSignal) => {
-            // One metered turn on the scan's own thread. Remove the resolver
-            // tools before Standard starts and only then expose the reports.
-            const resolver = await scanClient(undefined, overrides);
-            const thread = openThread(resolver.codex, resumeThreadId);
-            tracker.beginParentTurn(resumeThreadId !== undefined);
-            const { events } = await thread.runStreamed(instructions, {
-              ...turnOptions,
-              signal: preparationSignal,
-            });
-            const turn = await readCodexTurn({
-              thread,
-              events,
-              onEvent: async (event) => {
-                if (
-                  event.type === "thread.started" &&
-                  typeof event["thread_id"] === "string"
-                )
-                  await onThreadStarted(event["thread_id"]);
-                if (event.type === "turn.completed")
-                  tracker.recordUsage(event["usage"]);
-              },
-              onReconnect: (message, attempts) =>
-                notifyObserver(options, "onReconnect")(
-                  ...attempts,
-                  reconnectDetails(message),
-                ),
-            });
-            if (
-              turn.status !== "completed" ||
-              !turn.threadId ||
-              turn.threadId !== scanThreadId
-            )
-              throw new IncompleteScanError(
-                turn.lastStreamError ??
-                  "Dependency discovery did not complete.",
-              );
-            preparedThreadId = turn.threadId;
-            await tracker.refresh().catch(reportTrackingError);
-            checkOpen();
-          },
-        });
-        if (leadPrompt) {
-          prompt += `\n${leadPrompt}`;
-        } else {
-          await cleanupSdkDirectory(leadsDirectory);
-          leadsDirectory = undefined;
-        }
-        checkOpen();
-      }
-      const { codex, environment, codexOptions } =
-        plainClient ?? (await scanClient(leadsDirectory));
       let parentCodex = codex;
       const pluginServers =
         mode === "deep" && !directDeepScan && !this.#dependencies.hostedScan
@@ -3919,9 +3953,8 @@ export class CodexSecurity {
         runPostScan = null;
       }
       checkOpen();
-      const existingThreadId = preparedThreadId ?? resumeThreadId;
-      const thread = openThread(parentCodex, existingThreadId);
-      scanThreadId = thread.id;
+      const thread = openThread(parentCodex, resumeThreadId);
+      let scanThreadId = thread.id;
       if (postScanPrompt?.trim()) {
         runPostScan = () => {
           if (
@@ -3951,12 +3984,8 @@ export class CodexSecurity {
         );
         timeBudgetStartedAt = timing.startedAt;
         prompt += `\n\n${renderScanTimeBudgetPolicy(timePolicy, timing)}`;
-        // Dependency setup already bound the session for cost tracking.
-        // Save the investigation start on that same thread for resume.
-        if (preparedThreadId && resumeThreadId === undefined)
-          await saveThread(preparedThreadId);
       }
-      tracker.beginParentTurn(existingThreadId !== undefined);
+      tracker.beginParentTurn(resumeThreadId !== undefined);
       if (!directDeepScan && thread.id !== null) tracker.start(thread.id);
       const events = directDeepScan
         ? (this.#dependencies.runDeepScan ?? runDeepScan)({
@@ -4007,8 +4036,52 @@ export class CodexSecurity {
               this.#operationTelemetry.nativeTurnFailed = true;
           }
         },
-        onThreadStarted,
+        onThreadStarted: async (threadId) => {
+          if (resumeThreadId !== undefined && threadId !== resumeThreadId) {
+            throw new CodexSecurityError(
+              "Codex did not resume the original scan session.",
+            );
+          }
+          scanThreadId = threadId;
+          costTracker = tracker;
+          if (resumeThreadId !== undefined) {
+            return;
+          }
+          if (budgetRecovery !== null) budgetRecovery.threadId = threadId;
+          if (directDeepScan)
+            tracker.recordUsage(DIRECT_DEEP_SCAN_CONTROL_USAGE, threadId);
+          tracker.start(threadId);
+          try {
+            await setScanThread(workbench, workbenchOptions, {
+              scanId,
+              threadId,
+              ...(registration["canSaveTimeBudgetStart"] === true && {
+                timeBudgetStartedAt,
+              }),
+            });
+          } catch (error) {
+            notifyObserver(
+              options,
+              "onWarning",
+            )(`Could not save scan session: ${errorMessage(error)}`);
+          }
+        },
         onFinalize: async (usage) => {
+          if (leadTeam) {
+            tracker.recordUsage(usage);
+            reportChanged = await leadTeam.finish(
+              {
+                scanDir,
+                scanId,
+                signal,
+                customValidation: options.validationPrompt !== undefined,
+                workbench: (args, input) =>
+                  workbench(workbenchOptions, args, input),
+              },
+              () => tracker.observedWorkerCount(),
+            );
+            checkOpen();
+          }
           if (options.validationPrompt !== undefined) {
             tracker.recordUsage(usage);
             await tracker.refresh().catch(reportTrackingError);
@@ -4182,7 +4255,7 @@ export class CodexSecurity {
         completedScan,
         "completed",
       );
-      if (directDeepScan) {
+      if (directDeepScan || reportChanged) {
         result = new ScanResult({
           ...result,
           turnResult: {
@@ -4408,6 +4481,12 @@ export class CodexSecurity {
         signal.aborted && callerCancellation === undefined
           ? signal.reason
           : error;
+      if (leadTeam) {
+        await leadTeam
+          .close()
+          .catch((cause: unknown) => warnCleanupFailed(options, cause));
+        leadTeam = undefined;
+      }
       // Hosted terminal failures can carry the only receipt for consumed tokens.
       const measuredExecution =
         error instanceof ScanExecutionError && error.receiptMatchesRequest
@@ -4652,6 +4731,10 @@ export class CodexSecurity {
       try {
         for (const cleanup of await Promise.allSettled([
           knowledgeBase?.cleanup(),
+          leadTeam?.close(),
+          leadWorkspace === undefined
+            ? undefined
+            : cleanupSdkDirectory(leadWorkspace),
           leadsDirectory === undefined
             ? undefined
             : cleanupSdkDirectory(leadsDirectory),
@@ -6101,11 +6184,19 @@ export class CodexSecurity {
       canonicalStateDirectory,
       "state",
     );
-    const leads = await prepareScanLeads(
-      options,
-      repo,
-      Boolean(this.#dependencies.hostedScan),
-    );
+    let leads: ScanLeads | undefined;
+    if (
+      options.leadSources?.length ||
+      options.leadWorkers !== undefined ||
+      options.onLeadResolutionFailure !== undefined
+    ) {
+      const { prepareScanLeads } = await import("./scan-leads.js");
+      leads = await prepareScanLeads(
+        options,
+        repo,
+        Boolean(this.#dependencies.hostedScan),
+      );
+    }
     return {
       repository: repo,
       target: normalized,

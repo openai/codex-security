@@ -10,28 +10,39 @@ import {
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { gzipSync } from "node:zlib";
+import { Database } from "bun:sqlite";
 import { zipSync } from "fflate";
 import { afterEach, expect, test } from "bun:test";
 import { parse, stringify } from "smol-toml";
 import { main } from "../src/cli.js";
 import { resolveCodexProfile, type JsonObject } from "../src/config.js";
 import type { LeadRequest } from "../src/dependency-leads.js";
-import { codexSecurityCredentialHome } from "../src/runtime.js";
+import { codexSecurityCredentialHome, pluginMetadata } from "../src/runtime.js";
+import { isWithin } from "../src/trusted-executable.js";
+import { workbenchArgs } from "../src/workbench-arguments.js";
 import { dependencies } from "./cli-fixtures.js";
 import { initGitFixture } from "./git-fixture.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { TestClient, mockWorkbench } from "./support/api-client.js";
 import {
+  codexWithStream,
   completedCodex,
   completedEvents,
+  completedTurn,
   preparedRuntime,
   scanRuntimeDependencies,
 } from "./support/api-events.js";
 import { createCliTest } from "./support/cli-run.js";
+import { writeJson } from "./support/json.js";
+import { exampleLeadFinding, toolServer } from "./support/lead-tools.js";
 import { useTestPython } from "./support/python.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { semgrepSarif } from "./support/semgrep-import-fixtures.js";
-import { writeSession } from "./support/usage-rollout.js";
+import {
+  legacyUsageRecord,
+  writeSession,
+  writeSessionEvents,
+} from "./support/usage-rollout.js";
 import { workbenchCommand } from "./support/workbench-command.js";
 
 const python = useTestPython();
@@ -121,60 +132,66 @@ test("successful registration retains private clears when the client closes", as
 type Mode = "standard" | "deep";
 const interrupted = "Stopped after scan registration";
 type Launch = {
+  threadId: string;
   config: JsonObject;
   providers: unknown;
   profile?: string;
   prompt: string;
-  leads?: Awaited<ReturnType<typeof readLeads>>;
+  leads?: {
+    review: string;
+    reports: Awaited<ReturnType<typeof readReports>>;
+  };
 };
 
-async function readLeads(directory: string) {
-  const names = (await readdir(directory)).filter((name) =>
-    name.endsWith(".sarif"),
-  );
+async function readReports(directory: string, overrides: readonly string[]) {
+  const permissions = overrides.find((entry) =>
+    entry.startsWith("permissions.codex_security_scan.filesystem="),
+  )!;
+  expect(parse(permissions)).toMatchObject({
+    permissions: {
+      codex_security_scan: { filesystem: { [directory]: { ".": "read" } } },
+    },
+  });
+  const names = await readdir(directory);
+  for (const name of names) expect(name).toMatch(/^report(?:-\d+)?\.sarif$/);
   const read = (name: string) => readFile(join(directory, name), "utf8");
   const files = await Promise.all(names.sort().map(read));
-  return {
-    review: await read("review.md"),
-    reports: files.map((text) => JSON.parse(text)),
-  };
+  return files.map((text) => JSON.parse(text));
 }
 
 const codecSource = ".venv/lib/python3.12/site-packages/codec.py";
 
+// Index the synthetic rollout so the workbench can measure an actual budget.
+async function recordTurnUsage(home: string, id: string, cwd: string) {
+  const timestamp = new Date().toISOString();
+  const event = {
+    timestamp,
+    ...legacyUsageRecord({ ...completedTurn().usage, total_tokens: 13 }),
+  };
+  const rollout = await writeSessionEvents(home, id, [event], {
+    cwd,
+    timestamp,
+  });
+  using db = new Database(join(home, "state_5.sqlite"), { create: true });
+  db.run(
+    "CREATE TABLE IF NOT EXISTS threads (id, rollout_path, cwd, created_at)",
+  );
+  db.run(
+    "CREATE TABLE IF NOT EXISTS thread_spawn_edges (parent_thread_id, child_thread_id)",
+  );
+  db.query("INSERT INTO threads VALUES (?, ?, ?, unixepoch(?))").run(
+    id,
+    rollout,
+    cwd,
+    timestamp,
+  );
+}
+
 async function prepareDependencies(
-  override: string,
+  call: NonNullable<ReturnType<typeof toolServer>>,
   scanDir: string,
   repository: string,
 ) {
-  const servers = parse(override)["mcp_servers"] as {
-    dependency_investigation: { url: string };
-  };
-  const server = servers.dependency_investigation;
-  expect(server).toMatchObject({
-    required: true,
-    default_tools_approval_mode: "approve",
-  });
-  async function call(name: string) {
-    const response = await fetch(server.url, {
-      method: "POST",
-      headers: {
-        accept: "application/json, text/event-stream",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "tools/call",
-        params: { name, arguments: {} },
-      }),
-    });
-    const { result } = (await response.json()) as {
-      result: { isError?: boolean };
-    };
-    return !result.isError;
-  }
-
   const dirs = (await readdir(scanDir)).filter((name) =>
     name.startsWith("dependency-leads-"),
   );
@@ -207,7 +224,10 @@ async function campaign(
   async function attempt(args: string[], overrides?: JsonObject) {
     const { runCli, stdout, stderr } = createCliTest(main);
     let launch!: Launch;
-    let dependencyThread: string | undefined;
+    let inventory: { id: string; cwd: string } | undefined;
+    let failedUsage: unknown;
+    let reviewDirectory: string | undefined;
+    const submitted = Promise.withResolvers<void>();
     const status = await runCli([...args, "--json"], {
       ...dependencies({ environment, currentDirectory: root }),
       runWorkbench: command,
@@ -225,25 +245,52 @@ async function campaign(
             resolvePluginPython: async () => python()!,
             runWorkbench: async (_, args, input) => {
               // Leave the interrupted scan resumable.
-              if (resumable && args[0] === "fail-scan")
+              if (resumable && launch && args[0] === "fail-scan")
                 throw new Error("Workbench disconnected");
-              return command(args, input);
+              const result = await command(args, input);
+              if (args[0] === "fail-scan")
+                failedUsage = (result["scan"] as JsonObject)["usage"];
+              return result;
             },
             createCodex: async (options) => {
-              const resolver = options.configOverrides?.find(
-                (entry) =>
-                  entry.startsWith("mcp_servers=") &&
-                  entry.includes("dependency_investigation"),
-              );
-              const thread = (id: string, cwd?: string) => ({
+              const overrides = options.configOverrides ?? [];
+              const investigation = toolServer(overrides);
+              const progress = toolServer(overrides, "scan_progress");
+              const index = options.env?.["CODEX_SECURITY_LEAD_INDEX"];
+              const thread = (id: string, cwd: string) => ({
                 id,
                 async runStreamed(prompt: string) {
-                  if (resolver) {
-                    dependencyThread = id;
-                    await prepareDependencies(resolver, cwd!, repository);
+                  if (investigation) {
+                    expect(progress).toBeUndefined();
+                    expect(options.env?.["CODEX_SECURITY_SCAN_DIR"]).toBe(cwd);
+                    if (!index) {
+                      inventory = { id, cwd };
+                      await recordTurnUsage(home, id, cwd);
+                      await prepareDependencies(investigation, cwd, repository);
+                      return { events: completedEvents(id) };
+                    }
+                    reviewDirectory = dirname(index);
+                    try {
+                      expect(inventory).toEqual({ id, cwd });
+                      expect(isWithin(cwd, index)).toBe(false);
+                      launch.leads = {
+                        review: prompt,
+                        reports: await readReports(index, overrides),
+                      };
+                      expect(
+                        await investigation("submit_lead_findings", {
+                          findings: [],
+                        }),
+                      ).toBe(true);
+                      submitted.resolve();
+                    } catch (error) {
+                      submitted.reject(error);
+                    }
                     return { events: completedEvents(id) };
                   }
-                  if (dependencyThread) expect(id).toBe(dependencyThread);
+                  expect(index).toBeUndefined();
+                  expect(id).not.toBe(inventory?.id);
+                  expect(cwd).not.toBe(inventory?.cwd);
                   const profile =
                     options.nativeProfile &&
                     join(
@@ -253,18 +300,25 @@ async function campaign(
                   const providers = profile
                     ? parse(await readFile(profile, "utf8"))["model_providers"]
                     : undefined;
-                  const index = options.env?.["CODEX_SECURITY_LEAD_INDEX"];
                   launch ??= {
+                    threadId: id,
                     config: options.config as JsonObject,
                     providers,
                     profile,
                     prompt,
-                    leads: index ? await readLeads(index) : undefined,
                   };
                   await writeSession(home, id, {}, { cwd });
                   return {
                     events: (async function* () {
                       yield { type: "thread.started" as const, thread_id: id };
+                      if (progress) {
+                        expect(
+                          await progress("announce_review_team_size", {
+                            workers: 4,
+                          }),
+                        ).toBe(true);
+                        await submitted.promise;
+                      }
                       throw new Error(interrupted);
                     })(),
                   };
@@ -272,15 +326,23 @@ async function campaign(
               });
               return {
                 startThread: (options) =>
-                  thread("recipe-" + ++threads, options?.workingDirectory),
+                  thread("recipe-" + ++threads, options!.workingDirectory!),
                 resumeThread: (id, options) =>
-                  thread(id, options?.workingDirectory),
+                  thread(id, options!.workingDirectory!),
               };
             },
           },
         ),
     });
-    return { status, stdout: stdout.text(), stderr: stderr.text(), launch };
+    if (inventory) expect(existsSync(inventory.cwd)).toBe(false);
+    if (reviewDirectory) expect(existsSync(reviewDirectory)).toBe(false);
+    return {
+      status,
+      stdout: stdout.text(),
+      stderr: stderr.text(),
+      launch,
+      failedUsage,
+    };
   }
   async function run(args: string[], overrides?: JsonObject) {
     const { status, stderr, launch } = await attempt(args, overrides);
@@ -352,7 +414,88 @@ function dependencyAlert(scan: Launch) {
   return results[0].properties;
 }
 
-test("mixed leads resolve local sources before Standard and guard supplied SARIF on resume", async () => {
+test("without a team announcement, the SDK seals Standard and supplementary findings together", async () => {
+  const { root, repository, home, scanDir, environment } = await directories();
+  const workbench = workbenchCommand(python()!, () => environment);
+  const file = join(root, "alerts.sarif");
+  await writeFile(file, mixedSarif().document);
+  const example = await exampleLeadFinding();
+  const standard = { ...example, provenance: { source: "local_plugin" } };
+  const lead = {
+    ...example,
+    identity: { anchor: "import-archive-entry" },
+    title: "A second unsafe archive extractor",
+    locations: [{ path: "src/import.py", startLine: 1 }],
+  };
+  const ruleId = "example.synthetic-rule";
+  const runtime = preparedRuntime(home);
+  runtime.plugin.version = (await pluginMetadata(PLUGIN_ROOT)).version;
+  await using client = TestClient.withDependencies({
+    environment,
+    prepareRuntime: async () => runtime,
+    resolvePluginPython: async () => python()!,
+    runWorkbench: (_, args, input) => workbench(args, input),
+    createCodex: ({ env, configOverrides }) =>
+      codexWithStream(async () => {
+        const index = env!["CODEX_SECURITY_LEAD_INDEX"];
+        const threadId = index ? "reviewer" : "standard";
+        if (index) {
+          const call = toolServer(configOverrides!)!;
+          const alert = { report: "report.sarif", run: 0, result: 0, ruleId };
+          expect(
+            await call("submit_lead_findings", {
+              findings: [{ ...alert, finding: lead }],
+            }),
+          ).toBe(true);
+        } else {
+          const scanId = env!["CODEX_SECURITY_SCAN_ID"]!;
+          const draftPath = join(scanDir, "drafts", scanId + ".json");
+          await mkdir(dirname(draftPath), { recursive: true });
+          await writeJson(draftPath, {
+            manifest: { scan: { complete: true } },
+            findings: { findings: [standard] },
+            reviewState: {
+              surfaces: [
+                { id: "archive", label: "Archive", disposition: "reported" },
+              ],
+            },
+          });
+          await workbench(
+            workbenchArgs("write-scan-draft", { scanId, draftPath }),
+          );
+        }
+        await recordTurnUsage(home, threadId, env!["CODEX_SECURITY_SCAN_DIR"]!);
+        return { events: completedEvents(threadId) };
+      }),
+  });
+  const result = await client.run(repository, {
+    outputDir: scanDir,
+    leadSources: [file],
+    maxCostUsd: 1,
+  });
+  expect(result.threadId).toBe("standard");
+  expect(result.cost).toMatchObject({ inputTokens: 20, outputTokens: 6 });
+  const { scan } = await workbench([
+    "get-scan",
+    "--scan-id",
+    result.manifest.scan.id,
+  ]);
+  expect((scan as JsonObject)["usage"]).toMatchObject({
+    coverage: "complete",
+    threadCount: 2,
+    inputTokens: 20,
+    outputTokens: 6,
+  });
+  const rows = result.findings.findings;
+  expect(rows).toHaveLength(2);
+  expect(rows[0]).toMatchObject(standard);
+  expect(rows[1]).toMatchObject({
+    title: lead.title,
+    provenance: { lead: { ruleId } },
+  });
+});
+
+test("mixed leads share an inventory and review session separate from Standard, including on resume", async () => {
   const cve = "CVE-2099-1234";
   const osvURL =
     "https://osv-vulnerabilities.storage.googleapis.com/PyPI/all.zip";
@@ -439,7 +582,8 @@ test("mixed leads resolve local sources before Standard and guard supplied SARIF
   expect(launch.prompt).not.toContain(cve);
   expect(launch.prompt).not.toContain("200%");
   const { reports, review } = launch.leads!;
-  expect(review).toContain("200%");
+  // Eight supplementary investigators, including the lead reviewer.
+  expect(review).toContain("Delegate 7");
   expect(review).toContain("properties.epss");
   expect(reports).toHaveLength(2);
   expect(reports).toContainEqual(filtered);
@@ -456,6 +600,7 @@ test("mixed leads resolve local sources before Standard and guard supplied SARIF
   expect(changed.launch).toBeUndefined();
   await writeFile(file, document);
   const resumed = await replay("resume");
+  expect(resumed.threadId).toBe(launch.threadId);
   expect(resumed.leads?.reports).toEqual(reports);
   expect(resumed.prompt).toContain(deadline);
 
@@ -463,6 +608,7 @@ test("mixed leads resolve local sources before Standard and guard supplied SARIF
   await writeFile(file, JSON.stringify(semgrepSarif()));
   score = 0.2;
   const rerun = await replay("rerun");
+  expect(rerun.threadId).not.toBe(launch.threadId);
   expect(rerun.prompt).toContain(new Date(clock + 6 * 60_000).toISOString());
   expect(rerun.leads?.review).toContain("report.sarif");
   expect(dependencyAlert(rerun).epss.score).toBe(0.2);
@@ -470,11 +616,20 @@ test("mixed leads resolve local sources before Standard and guard supplied SARIF
   const external = join(root, "external");
   await rename(dirname(source), external);
   const auto = ["scan", repository, "--leads=dependencies"];
-  const missing = await attempt([...auto, "--on-lead-resolution-failure=fail"]);
+  const missing = await attempt([
+    ...auto,
+    "--on-lead-resolution-failure=fail",
+    "--max-cost=1",
+  ]);
   expect(missing.status).toBe(2);
   expect(missing.stderr).toContain("PyPI:codec@1.2.0");
   expect(missing.stderr).toContain("--on-lead-resolution-failure=warn");
   expect(missing.launch).toBeUndefined();
+  expect(missing.failedUsage).toMatchObject({
+    coverage: "complete",
+    inputTokens: 10,
+    outputTokens: 3,
+  });
 
   // A readable file outside the checkout is still unresolved.
   await symlink(external, dirname(source), "junction");

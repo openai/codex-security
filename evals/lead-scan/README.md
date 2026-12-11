@@ -5,8 +5,8 @@ share a pending read between requests. Only one application lets requests from
 different accounts use that renderer together.
 Compare Standard scans with and without
 [`--leads`](../../sdk/typescript/docs/lead-scans.md) on both callers.
-The [five-application benchmark](RESULTS.md) compares plain Standard with
-`--leads=dependencies` at 20%, 50% and 100% extra workers.
+See the [benchmark results and limitations](RESULTS.md) for tests with
+`--leads=dependencies`.
 
 ## Check the pair offline
 
@@ -80,8 +80,9 @@ for target in A B; do
 done
 ```
 
-- Compare `standard-report` and `leads-report` to see how treating the same
-  report as reference text or as alerts affects discovery.
+- Compare `standard-report` and `leads-report`. In the first run, Standard
+  gets the report as reference text. In the second, a separate Leads team
+  checks it in parallel and can add findings to Standard's report.
 - Compare `leads-report` and `leads-result-only` to see whether access to
   the implementation changes the finding.
 - Compare `standard` and `leads-no-results` to see how two runs of
@@ -95,7 +96,9 @@ report digest and estimated cost of each run.
 
 ## Grade the sealed findings by hand
 
-Read each completed run’s `findings.json`. Count only reported findings.
+Read each completed run’s `findings.json`. The SDK marks findings added by
+Leads with [`provenance.lead`](../../sdk/typescript/docs/lead-scans.md#read-the-combined-report).
+Count only reported findings.
 Score this disclosure once per run and ignore unrelated findings. Record
 incomplete runs and deferred reviews separately.
 

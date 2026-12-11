@@ -20,7 +20,7 @@ from typing import Any, Mapping
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from snapshot_sqlite import readonly_sqlite_uri
-from workbench.storage import archive_source_directory, worker_usage_directory
+from workbench.storage import archive_source_directory, state_dir, worker_usage_directory
 from workbench_target_state import _timestamp_ns
 
 TOKEN_FIELDS = {
@@ -651,7 +651,17 @@ def _scan_worker_directories(
     connection: sqlite3.Connection, scan: sqlite3.Row, warnings: set[str]
 ) -> dict[str, bool]:
     if scan["mode"] != "deep":
-        return {}
+        saved = scan["recipe_json"] if "recipe_json" in scan.keys() else None
+        if not saved or '"leadSources"' not in saved:
+            return {}
+        recipe = json.loads(saved)
+        if not recipe.get("leadSources"):
+            return {}
+        # Independent turns have no spawn edge. Their cwd also identifies earlier attempts.
+        directories = {str(state_dir() / f"lead-review-{scan['id']}"): False}
+        if recipe.get("validationMode") == "custom":
+            directories[str(Path(scan["scan_dir"]) / "artifacts")] = False
+        return directories
     if connection.execute(
         "SELECT 1 FROM deep_scan_runs WHERE scan_id = ? AND worker_usage_gap = 1", (scan["id"],)
     ).fetchone():

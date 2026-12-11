@@ -184,7 +184,7 @@ when `$CODEX_HOME` is unset.
 | `auth`                            | Credential source: `auto`, `chatgpt`, or `api-key`; never a credential value         | `auto`                             |
 | `scan.mode`                       | `standard` or `deep`                                                                 | `standard`                         |
 | `scan.inputs`                     | SARIF paths or `dependencies` for a local Standard scan                              | Empty list                         |
-| `scan.lead_workers`               | Extra investigators as a percentage of the initial Standard workers                  | `"20%"` with inputs                |
+| `scan.lead_workers`               | Leads reviewers as a whole percentage of the initial Standard workers                | `"20%"` with inputs                |
 | `scan.on_lead_resolution_failure` | Missing local source for a matched dependency. Use `warn` or `fail`.                 | `warn` with `dependencies`         |
 | `scan.max_time_minutes`           | Advisory Standard investigation allowance; enforced Deep discovery limit, in minutes | Unset in Standard; 5760 in Deep    |
 | `scan.cyber_access_program`       | Experimental OpenAI program: `standard`, `daybreak_blue`, or `daybreak_red`          | Blue when bundled Codex offers it  |
@@ -214,8 +214,15 @@ or installs packages.
 ```yaml
 scan:
   inputs: [dependencies, ../results.sarif]
+  lead_workers: "20%"
   on_lead_resolution_failure: fail
 ```
+
+The [Leads team](../sdk/typescript/docs/lead-scans.md#size-the-leads-team)
+reviews usable alerts in parallel with Standard across all inputs. With
+10 Standard workers, `"20%"` allows a Leads coordinator and one worker.
+At `"0%"`, the Leads coordinator reviews alerts alone. Remove `inputs`,
+`lead_workers` and `on_lead_resolution_failure` to return to plain Standard.
 
 By default, `warn` lists and skips matched package versions without readable
 local source. Other leads and supplied SARIF reports stay active. Choose
