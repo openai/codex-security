@@ -1562,7 +1562,7 @@ def _read_rollout_usage(
                     reset_limits.add(usage, reads_missing)
                     _add_token_usage(raw_reset, usage)
                     _add_token_usage(reset_receipts, usage)
-                    _match_reset_snapshot(reset_receipts, reset_snapshots)
+                    reset_details = _match_reset_snapshot(reset_receipts, reset_snapshots)
                     if thread_usage is not None and not extends_period:
                         if not covers_thread and _same_token_totals(thread_usage, reset_receipts):
                             delayed_reset = reset_receipts
@@ -1629,7 +1629,12 @@ def _read_rollout_usage(
                         else:
                             cache_limits = reset_limits
                             thread_usage = _reset_thread_usage(
-                                thread_usage, missing, delayed_reset, raw_reset, reset_limits
+                                thread_usage,
+                                missing,
+                                delayed_reset,
+                                raw_reset,
+                                reset_limits,
+                                reset_details,
                             )
                         if thread_usage is None:
                             warnings.add("token_breakdown_unavailable")
@@ -2141,6 +2146,7 @@ def _read_rollout_usage(
                     reset_snapshots,
                     repeated=baseline is previous,
                     raw=raw_reset,
+                    reads_missing=reset_limits.reads_missing,
                 )
             if baseline is previous:
                 missing = previous_missing | missing
