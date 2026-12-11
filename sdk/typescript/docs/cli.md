@@ -1352,7 +1352,9 @@ not to planning, result matching, or the total campaign.
 
 Use Leads to check whether alerts from [OSV-Scanner or another tool](lead-scans.md#review-a-sarif-report)
 apply to a local repository or selected paths. Pass a self-contained
-SARIF 2.1.0 report and preview the input before scanning.
+SARIF 2.1.0 report and preview the input before scanning. For OSV-Scanner
+reports, you can [add public advisory and source evidence](lead-scans.md#add-evidence-from-public-sources)
+with the SDK before you run the command.
 
 ```sh
 cs scan . --mode leads --leads-file ../results.sarif --dry-run --json

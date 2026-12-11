@@ -47,6 +47,10 @@ export type {
 } from "./project-config-schema.js";
 export type { ScanSettings } from "./scan-settings.js";
 export type { LeadCatalogSummary } from "./scan-leads.js";
+export {
+  hydrateLeadSarif,
+  type HydrateLeadSarifOptions,
+} from "./hydrate-lead-sarif.js";
 export type { SeverityRubricSnapshot } from "./severity-rubric.js";
 export { classifySeverity } from "./classify-severity.js";
 export { suggestOwners, suggestOwnersFromScan } from "./suggest-owners.js";

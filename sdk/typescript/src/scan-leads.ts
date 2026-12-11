@@ -81,9 +81,8 @@ interface LeadGroup {
 function referencedArtifacts(
   run: Record<string, unknown>,
   results: unknown[],
-  store: Store,
+  artifacts: unknown[],
 ) {
-  const artifacts = optionalArray(run["artifacts"], "SARIF artifacts");
   const cached = optionalArray(
     run["threadFlowLocations"],
     "SARIF thread flow locations",
@@ -99,7 +98,7 @@ function referencedArtifacts(
       for (const ref of sarifArtifactReferences(flow).locations)
         locations.push(ref);
     }
-    threadFlowLocations = store(JSON.stringify(Object.fromEntries(selected)));
+    threadFlowLocations = JSON.stringify(Object.fromEntries(selected));
   }
   const indexes = new Set<number>();
   const uris = new Set<string>();
@@ -110,18 +109,15 @@ function referencedArtifacts(
       indexes.add(location["index"]);
     else if (text(location["uri"])) uris.add(key(location));
   }
-  let sources = 0;
-  const lines: string[] = [];
+  const files = [];
   for (const [index, value] of artifacts.entries()) {
     const artifact = record(value, "SARIF artifact");
     const location = asRecord(artifact["location"]);
     if (!indexes.has(index) && !(location && uris.has(key(location)))) continue;
     const content = asRecord(artifact["contents"])?.["text"];
-    const blob = typeof content === "string" ? store(content) : undefined;
-    if (blob) sources++;
-    lines.push(JSON.stringify({ index, location, blob }));
+    files.push({ index, location, content });
   }
-  return { artifacts: lines, sources, threadFlowLocations };
+  return { files, threadFlowLocations };
 }
 
 function activeResult(result: Record<string, unknown>) {
@@ -140,41 +136,104 @@ function messageText(value: unknown) {
   return text(message?.["text"]) ?? text(message?.["markdown"]);
 }
 
-function sarifGroups(input: unknown, store: Store) {
-  const document = record(input, "SARIF report");
-  if (document["version"] !== "2.1.0")
-    throw new Error("Expected version 2.1.0.");
-  const groups: LeadGroup[] = [];
-  for (const [runIndex, value] of array(
-    document["runs"],
-    "SARIF runs",
-  ).entries()) {
-    const run = record(value, "SARIF run");
-    const tool = record(run["tool"], "SARIF tool");
-    const driver = record(tool["driver"], "SARIF driver");
-    const origin = requiredText(driver["name"], "SARIF driver name");
-    validateSarifRun(run, origin);
+// Resolve references and check every run before any optional public lookup.
+export function parseLeadSarif(bytes: Buffer) {
+  try {
+    const input = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    const report = record(JSON.parse(input), "SARIF report");
+    if (report["version"] !== "2.1.0")
+      throw new Error("Expected version 2.1.0.");
+    return {
+      report,
+      runs: array(report["runs"], "SARIF runs").map(parseLeadRun),
+    };
+  } catch (cause) {
+    throw new ConfigurationError(
+      `Invalid SARIF 2.1.0 leads file: ${errorMessage(cause)}`,
+      { cause },
+    );
+  }
+}
 
-    const resolveRule = sarifDescriptors(tool, "rules");
+function parseLeadRun(value: unknown, runIndex: number) {
+  const run = record(value, "SARIF run");
+  const tool = record(run["tool"], "SARIF tool");
+  const driver = record(tool["driver"], "SARIF driver");
+  const origin = requiredText(driver["name"], "SARIF driver name");
+  validateSarifRun(run, origin);
+
+  const resolveRule = sarifDescriptors(tool, "rules");
+  const active = [];
+  for (const [index, entry] of optionalArray(
+    run["results"],
+    "SARIF results",
+  ).entries()) {
+    const result = record(entry, "SARIF result");
+    if (!activeResult(result)) continue;
+    const ref = asRecord(result["rule"]);
+    const id = text(result["ruleId"]) ?? text(ref?.["id"]);
+    const { descriptor: rule, owner } = resolveRule({
+      ...ref,
+      id,
+      index: result["ruleIndex"] ?? ref?.["index"],
+    });
+    if (rule && id && id !== rule["id"])
+      throw new Error("SARIF ruleIndex and ruleId disagree.");
+    const ruleId = id ?? text(rule?.["id"]);
+    const message = record(result["message"], "SARIF message");
+    const summary = messageText(message);
+    let template: string | undefined;
+    if (!summary) {
+      const key = requiredText(message["id"], "SARIF message id");
+      const value =
+        asRecord(rule?.["messageStrings"])?.[key] ??
+        asRecord(owner?.["globalMessageStrings"])?.[key];
+      template = requiredText(messageText(value), "SARIF message template");
+    }
+    const related = optionalArray(
+      result["relatedLocations"],
+      "SARIF related locations",
+    );
+    const first = optionalArray(result["locations"], "SARIF locations")[0];
+    const physical = asRecord(asRecord(first)?.["physicalLocation"]);
+    active.push({
+      index,
+      result,
+      ruleId,
+      rule,
+      summary,
+      template,
+      related,
+      physical,
+    });
+  }
+  const artifacts = optionalArray(run["artifacts"], "SARIF artifacts");
+  const linked = referencedArtifacts(
+    run,
+    active.map((a) => a.result),
+    artifacts,
+  );
+  return { run, runIndex, origin, active, artifacts, linked };
+}
+
+function sarifGroups(bytes: Buffer, store: Store) {
+  const groups: LeadGroup[] = [];
+  for (const { runIndex, origin, active, linked } of parseLeadSarif(bytes)
+    .runs) {
     const ruleFiles = new Map<Record<string, unknown>, string>();
     const terms = new Set<string>();
     const leads = new Set<string>();
-    const active = [];
-    for (const [index, entry] of optionalArray(
-      run["results"],
-      "SARIF results",
-    ).entries()) {
-      const result = record(entry, "SARIF result");
-      if (!activeResult(result)) continue;
-      const ref = asRecord(result["rule"]);
-      const id = text(result["ruleId"]) ?? text(ref?.["id"]);
-      const { descriptor: rule, owner } = resolveRule({
-        ...ref,
-        id,
-        index: result["ruleIndex"] ?? ref?.["index"],
-      });
-      if (rule && id && id !== rule["id"])
-        throw new Error("SARIF ruleIndex and ruleId disagree.");
+    for (const alert of active) {
+      const {
+        result,
+        index,
+        rule,
+        ruleId,
+        summary,
+        template,
+        related,
+        physical,
+      } = alert;
       if (rule && !ruleFiles.has(rule)) {
         ruleFiles.set(rule, store(JSON.stringify(rule)));
         addSearchTerms(
@@ -185,24 +244,9 @@ function sarifGroups(input: unknown, store: Store) {
           messageText(rule["help"]),
         );
       }
-      const ruleId = id ?? text(rule?.["id"]);
-      const message = record(result["message"], "SARIF message");
-      const summary = messageText(message);
-      let template: string | undefined;
-      if (summary) addSearchTerms(terms, [], summary);
-      else {
-        // Shared templates can be large. Keep their arguments in the original result.
-        const key = requiredText(message["id"], "SARIF message id");
-        const value =
-          asRecord(rule?.["messageStrings"])?.[key] ??
-          asRecord(owner?.["globalMessageStrings"])?.[key];
-        template = store(
-          requiredText(messageText(value), "SARIF message template"),
-        );
-      }
-      const first = optionalArray(result["locations"], "SARIF locations")[0];
-      const physical = asRecord(asRecord(first)?.["physicalLocation"]);
-      active.push(result);
+      addSearchTerms(terms, [], summary);
+      for (const location of related)
+        addSearchTerms(terms, [], messageText(asRecord(location)?.["message"]));
       leads.add(
         JSON.stringify({
           id: `${ruleId ?? "result"}@${runIndex}:${index}`,
@@ -210,7 +254,7 @@ function sarifGroups(input: unknown, store: Store) {
           ruleId,
           level: result["level"],
           summary: summary ?? undefined,
-          template,
+          template: template && store(template),
           artifactLocation: physical?.["artifactLocation"],
           startLine: asRecord(physical?.["region"])?.["startLine"],
           rule: rule && ruleFiles.get(rule),
@@ -218,13 +262,20 @@ function sarifGroups(input: unknown, store: Store) {
         }),
       );
     }
-    if (leads.size)
-      groups.push({
-        run: runIndex,
-        leads,
-        terms,
-        ...referencedArtifacts(run, active, store),
+    if (!leads.size) continue;
+    const group: LeadGroup = { run: runIndex, leads, terms };
+    if (linked) {
+      let sources = 0;
+      group.artifacts = linked.files.map(({ index, location, content }) => {
+        const blob = typeof content === "string" ? store(content) : undefined;
+        if (blob) sources++;
+        return JSON.stringify({ index, location, blob });
       });
+      group.sources = sources;
+      if (linked.threadFlowLocations)
+        group.threadFlowLocations = store(linked.threadFlowLocations);
+    }
+    groups.push(group);
   }
   return groups;
 }
@@ -342,15 +393,7 @@ export async function readScanLeads(
   };
   let groups: LeadGroup[];
   if ("sarif" in input) {
-    try {
-      const json = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-      groups = sarifGroups(JSON.parse(json), store);
-    } catch (cause) {
-      throw new ConfigurationError(
-        `Invalid SARIF 2.1.0 leads file: ${errorMessage(cause)}`,
-        { cause },
-      );
-    }
+    groups = sarifGroups(bytes, store);
   } else {
     const database = await dependencyGroups(bytes, repository, scope, store);
     groups = database.groups;

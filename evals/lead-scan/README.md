@@ -4,8 +4,8 @@ Two applications pin the same fictional npm dependency. Its page renderer can
 share a pending read between requests. Only one application lets requests from
 different accounts use that renderer together.
 Use the same SARIF report to compare [Leads](../../sdk/typescript/docs/lead-scans.md)
-and Standard on both callers. The [historical results](RESULTS.md) cover
-earlier experiments that predate SARIF imports.
+and Standard on both callers. See the [benchmark results](RESULTS.md)
+for a separate test of adding evidence to OSV-Scanner reports.
 
 ## Check the pair offline
 

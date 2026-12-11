@@ -232,6 +232,30 @@ Omit `leadsFile` to [match dependencies](lead-scans.md#match-dependency-advisori
 against the local advisory cache when available. With no leads, the
 scan uses Standard discovery.
 
+To [add public advisory details and dependency code](lead-scans.md#add-evidence-from-public-sources)
+to OSV-Scanner results, prepare a new SARIF file explicitly. This step sends
+public advisory IDs, package coordinates and source requests to external
+services. Set `includeSource: false` to limit requests to advisory lookup.
+Pass `signal` to cancel or `fetch` to supply a host transport.
+
+```ts
+import { writeFile } from "node:fs/promises";
+import { hydrateLeadSarif } from "@openai/codex-security";
+
+const { report, resolved, matched, sources, warnings } = await hydrateLeadSarif(
+  "/path/to/repository",
+  "/path/to/results.sarif",
+);
+console.log({ resolved, matched, sources, warnings });
+await writeFile("/path/to/enriched.sarif", JSON.stringify(report), {
+  flag: "wx",
+  mode: 0o600,
+});
+```
+
+Use the saved file as `leadsFile`. Previewing or running a scan does
+not repeat the lookups.
+
 Set `ownerSuggestions: true` or run `codex-security scan --owner-suggestions`
 to write `owner-suggestions.json` beside a completed committed Git scan. Project
 files can set `scan.owner_suggestions: true`. The report uses the scan's finding

@@ -1,12 +1,71 @@
-# Historical Leads benchmarks
-
-**All results on this page predate SARIF support in Leads.** These tests
-used an advisory database, an earlier experimental catalog or the checkout
-alone. They include the synthetic pair below. See the [current benchmark](README.md)
-to run a new comparison with SARIF.
+# Leads benchmarks
 
 [Choose a workflow](../../sdk/typescript/docs/lead-scans.md#choose-a-workflow) ·
-[See the test conditions](#how-to-read-the-numbers)
+[Run the synthetic example](README.md) · [Test conditions](#how-to-read-the-numbers)
+
+## Adding evidence to SARIF
+
+Does it help to [look up public records and library source](../../sdk/typescript/docs/lead-scans.md#add-evidence-from-public-sources)
+before running Leads? We kept the scanner, alerts and budget fixed and
+changed only the evidence in the report.
+
+| Input to Leads                   | Verified paths | Findings citing an alert | Scan USD |
+| -------------------------------- | -------------: | -----------------------: | -------: |
+| Original alerts and descriptions |            4/5 |                     9/59 |   $13.00 |
+| Plus matched advisory details    |            5/5 |                     9/54 |   $11.36 |
+| Plus matching dependency source  |            5/5 |                     9/57 |   $13.11 |
+
+Each row covers one scan per application. A hit requires the verified
+caller, trigger and effect. The citation column counts all published
+findings that cite an input via `provenance.suppliedLeads`, including
+findings outside those five paths. All three inputs produced citations for
+the same nine application and alert pairs. A citation alone earns no credit.
+
+**What changed?** The original report already described two ways to
+trigger one defect. On one application, the first scan cited the
+correct alert and found a different trigger from the one we tested.
+The second found the tested trigger too. Its only new evidence was
+the version, manifest and two advisory links.
+
+**Did the gain repeat?** We reran just that application with each
+input after seeing the difference. The original report and the one
+with source both identified the tested trigger. The advisory-only
+run named the operation without specifying the trigger. It also cost
+the most on the repeat ($7.12 versus $4.00 for the original and $4.11
+with source). These follow-up scans are separate from the table.
+
+**When is source worth adding?** Start with the original report.
+The extra code helped verify a timing condition that the advisory left
+unclear. The scan identified a second way to trigger the same defect.
+Source added no primary hits over advisory details alone. Check fixes
+independently. In two applications, even the source-backed reports
+recommended a release that left one trigger open.
+
+**What we tested.** We reconstructed OSV-Scanner-style SARIF from
+previously selected advisories for the same five historical applications
+as below. We included a sixth application with a protective control.
+Two applications share a library defect. This tests how Leads uses
+given alerts. It cannot measure how often a live dependency scanner
+would flag them or compare Leads with Standard.
+
+- The helper resolved nine distinct CVEs and matched affected versions
+  for 9 of 12 alerts. It preserved the other three and added 20 source
+  files across five applications, counting repeated files per report.
+  One application received identical inputs for the last two rows.
+- We replayed recorded public responses during preparation. Across
+  all six checkouts the helper made 28 advisory requests. Including
+  source added 45 requests for release metadata and files. Some files
+  were unavailable. Scan workers had no public network access.
+- None of the three completed control scans claimed either blocked
+  behavior. We replaced one incomplete control scan after a usage
+  accounting error. The table excludes the control and retries.
+- We used the same [SARIF reader](https://github.com/openai/codex-security/commit/f00df764dbc0ef8454688048b2d44eaecb2bc009)
+  for all scans. The newer index also extracts search terms from related
+  locations. This changed the term list for one application. Reviewers
+  could see the input condition. Costs exclude preparation and grading.
+
+**All experiments below predate SARIF imports.** They used the
+checkout alone, an advisory database or an earlier input format.
 
 ## Five-repository benchmark
 

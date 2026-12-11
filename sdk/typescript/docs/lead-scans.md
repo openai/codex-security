@@ -20,7 +20,7 @@ osv-scanner scan -r --format sarif --output-file ../results.sarif .
 OSV-Scanner can exit with code `1` when it finds vulnerabilities. Check
 that it wrote the report before continuing.
 
-Preview the alert count without calling the model, then run the scan.
+Start with the original report. Preview the alert count, then run the scan.
 
 ```sh
 cs scan . --mode leads --leads-file ../results.sarif --dry-run --json
@@ -55,6 +55,56 @@ context and in the scan results.
 
 `--leads-file` overrides [`scan.leads_file`](../../../docs/project-configuration.md#settings).
 In the [TypeScript SDK](sdk.md#scan-options-and-output), set `leadsFile`.
+
+## Add evidence from public sources
+
+A lockfile can tell you which decoder a service uses. To check whether
+a size limit runs before decoding, the reviewer may need the decoder's
+implementation. The optional `hydrateLeadSarif` SDK helper looks up active
+OSV-Scanner alerts and embeds evidence in a new SARIF file. It runs
+before the scan and makes no model calls. Use it when an alert leaves a
+specific question about the installed library unanswered. The
+[five-application comparison](../../../evals/lead-scan/RESULTS.md#adding-evidence-to-sarif)
+shows why we keep this step optional.
+
+**Public requests.** Only run this step if you can share advisory IDs
+with OSV and GitHub and matching package names and versions with the npm
+registry, the Go module proxy or GitHub. Source requests include a public
+repository, commit and path. The helper never sends the checkout or the
+report. It builds requests from recognized IDs and public metadata.
+The normal scan, preview and resume never run this step.
+
+From a Codex Security checkout with the [SDK built](../TESTING.md),
+run the [example](../../../examples/hydrate-leads.mjs). Use a new output
+path outside the application checkout.
+
+```sh
+node examples/hydrate-leads.mjs /path/to/app results.sarif enriched.sarif
+cs scan /path/to/app --mode leads --leads-file enriched.sarif --dry-run --json
+cs scan /path/to/app --mode leads --leads-file enriched.sarif
+```
+
+- `resolved` counts distinct rule IDs with an active public record.
+  The helper recognizes CVE, GHSA, GO, PYSEC and RUSTSEC identifiers
+  from the `osv-scanner` driver.
+- `matched` counts alerts with an affected version in the checkout's
+  [supported manifests](#match-dependency-advisories). Check the listed
+  manifests against the application build. A version match alone does
+  not establish exposure.
+- `sources` counts newly embedded files. The helper uses npm `gitHead`,
+  the Go module proxy's Git origin or a PyPI project's matching release
+  tag on GitHub. It uses advisory references, patch filenames and affected
+  functions to locate candidates, then reads files at the affected
+  revision. A source file can differ from a packaged or deployed build.
+- Check `warnings` for missing matches and unavailable source. An
+  unsupported release, failed lookup or missing file leaves the original
+  alert in the report. Source retrieval requires a numeric release and
+  a GitHub commit. Some Go releases lack a public origin hash. Maven
+  alerts can receive advisory details without Java source.
+
+The lookup covers the repository you give the helper. Keep the output
+private. It can include manifest paths, public dependency code and the
+original report. Reuse the saved file for repeated scans and for resume.
 
 ## Choose a workflow
 

@@ -279,5 +279,5 @@ export async function dependencyInventory(
     }
     return matches.length ? { severity: priority, matches } : undefined;
   }
-  return { via, match, summary };
+  return { via, match, summary, releases };
 }

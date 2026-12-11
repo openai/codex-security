@@ -76,9 +76,8 @@ of an unfamiliar project, or a Git diff.
 - Choose [Deep mode](sdk/typescript/docs/cli.md#configure-deep-scans)
   for repeated discovery across the same scope.
 
-Try the [paired example](evals/lead-scan/README.md). The historical
-[five-repository benchmark](evals/lead-scan/RESULTS.md#five-repository-benchmark)
-predates SARIF support in Leads.
+Try the [paired example](evals/lead-scan/README.md) or see
+[what adding dependency source changed](evals/lead-scan/RESULTS.md#adding-evidence-to-sarif).
 
 ```bash
 # Scan selected paths.

@@ -150,6 +150,8 @@ const distModules = [
   "deep-config",
   "deep-scan-defaults",
   "dependency-leads",
+  "hydrate-lead-sarif",
+  "lead-source",
   "project-config",
   "project-config-schema",
   "prompt-files",

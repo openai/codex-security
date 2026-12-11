@@ -6,8 +6,8 @@ Start with the [deterministic triage checks](triage-finding/README.md#check-the-
   package investigations against controlled application builds and measured stack evidence.
 - [Leads scan](lead-scan/README.md) compares Standard and Leads on two apps
   with the same dependency pin and SARIF report. Only one exposes another
-  account's private page. The [historical benchmarks](lead-scan/RESULTS.md)
-  used an earlier input format.
+  account's private page. The [results](lead-scan/RESULTS.md) also compare
+  SARIF alerts alone, added advisory details and versioned dependency code.
 - [Triage finding](triage-finding/README.md): Promptfoo input contracts, OSS
   calibration, and SastBench. This suite owns its private package and lockfile.
 - [Secret discovery](secret-discovery/README.md): checks whether the production
