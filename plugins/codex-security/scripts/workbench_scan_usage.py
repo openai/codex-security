@@ -1311,16 +1311,20 @@ def _read_rollout_usage(
                     # after a native reset. Accept it only if both counters
                     # advance by exactly the receipts, in either event order.
                     if covers_thread and native_baseline["totalTokens"] > 0:
-                        # A worker can resume again before its next cumulative
-                        # snapshot. Keep the inherited prefix provisional.
-                        if not (
+                        # A second resume can continue either the worker's
+                        # reset counter or the one with the inherited prefix.
+                        resumed = native_baseline.copy()
+                        _add_token_usage(resumed, thread_usage)
+                        if (
                             first_after_resume
                             and has_inherited_prefix
                             and continued_baseline is not None
+                            and not _same_token_totals(previous, resumed)
                         ):
-                            continued_baseline = native_baseline.copy()
+                            _add_token_usage(continued_baseline, thread_usage)
+                        else:
+                            continued_baseline = resumed
                         requires_reset = False
-                        _add_token_usage(continued_baseline, thread_usage)
                     else:
                         continued_baseline = None
                     if continued_baseline is not None and _same_token_totals(
@@ -1333,8 +1337,14 @@ def _read_rollout_usage(
                         reconcile_resumed_snapshot(thread_usage)
                     else:
                         native_baseline = thread_usage.copy()
-                        previous = thread_usage
-                        previous_missing = set()
+                        # A leading snapshot can include more than one receipt.
+                        # Keep it while the continuing counter can still catch up.
+                        if continued_baseline is None or any(
+                            previous[key] < continued_baseline[key]
+                            for key in ("inputTokens", "outputTokens")
+                        ):
+                            previous = thread_usage
+                            previous_missing = set()
                     prefix_unclassified = 0
                     pre_scan_baseline = False
                     period_receipts = _empty_token_usage()

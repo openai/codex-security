@@ -884,8 +884,35 @@ def test_thread_counter_drop_across_completed_turns(measure, order):
     assert not usage.warnings
 
 
+@pytest.mark.parametrize("receipts_before_snapshot", [0, 1, 2])
+def test_leading_snapshot_can_include_two_receipts_after_a_thread_reset(
+    measure, receipts_before_snapshot
+):
+    receipts = [
+        _response_event(START, "scan-parent", "r2", 30, 3, turn_id="second"),
+        _response_event(START, "scan-parent", "r3", 20, 2, turn_id="second", turn_usage=(50, 5)),
+    ]
+    usage = measure(
+        _task(START, "task_started", "first"),
+        _response_event(START, "scan-parent", "r1", 60, 6, turn_id="first"),
+        _token_event(START, 60, 6),
+        _task(START, "task_complete", "first"),
+        _task(START, "task_started", "second"),
+        _token_event(START, 90, 9),
+        *receipts[:receipts_before_snapshot],
+        _token_event(START, 110, 11),
+        *receipts[receipts_before_snapshot:],
+        _task(START, "task_complete", "second"),
+        _task(START, "task_started", "legacy"),
+        _token_event(START, 120, 12),
+        _task(START, "task_complete", "legacy"),
+    )
+    assert usage.tokens == _counts(120, 0, 12)
+    assert not usage.warnings
+
+
 @pytest.mark.parametrize("snapshot_first", [False, True])
-@pytest.mark.parametrize("snapshot_input", [50, 1100])
+@pytest.mark.parametrize("snapshot_input", [50, 80, 1100])
 def test_worker_resumes_twice_before_the_next_snapshot(
     scan_usage, tmp_path, snapshot_first, snapshot_input
 ):
