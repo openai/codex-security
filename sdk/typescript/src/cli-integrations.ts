@@ -7,10 +7,17 @@ import { registerMcp } from "./cli-mcp.js";
 
 const cliName = "codex-security";
 const formats = ["toon", "json", "yaml", "md", "jsonl"] as const;
-export const cliOutputFormats = (
-  dependencyReport: boolean,
-): readonly string[] => (dependencyReport ? [...formats, "html"] : formats);
-export const completionShell = z.enum(["bash", "fish", "nushell", "zsh"]);
+export function cliOutputFormats(command: string, dependencyReport: boolean) {
+  const all = dependencyReport ? [...formats, "html"] : formats;
+  const scan = ["scan", "scan import", "scans rerun", "scans resume"].includes(
+    command,
+  );
+  return {
+    all,
+    result: scan ? formats.filter((format) => format !== "md") : all,
+  };
+}
+const completionShell = z.enum(["bash", "fish", "nushell", "zsh"]);
 const depth = z
   .number()
   .int()
@@ -266,19 +273,32 @@ function integrationGroups(
   return { skills, mcp, register };
 }
 
+export function cliCompletion(argv: readonly string[]) {
+  const shell = completionShell.safeParse(process.env["COMPLETE"]).data;
+  if (!shell) return;
+  const words = argv.slice(argv[0] === "--" ? 1 : 0);
+  const index = Number(process.env["_COMPLETE_INDEX"] ?? words.length - 1);
+  // Bash splits --flag=value into three words. Keep the original cursor for
+  // replacement, including a bare "=" when the value is still empty.
+  const args = words.filter((word, i) => {
+    if (i === 0) return false;
+    if (shell !== "bash" || word !== "=" || i === index) return true;
+    return !FRAMEWORK_VALUE_OPTIONS.has(words[i - 1]!);
+  });
+  return { shell, words, index, args };
+}
+
 /** Complete shell words without dispatching or validating any command. */
 export function completeCli(
   cli: Cli.Cli,
   cliOptions: Cli.create.Options,
-  shell: z.infer<typeof completionShell>,
-  argv: readonly string[],
+  { shell, words, index }: NonNullable<ReturnType<typeof cliCompletion>>,
+  outputFormats: readonly string[],
 ) {
-  const words = argv[0] === "--" ? argv.slice(1) : [...argv];
   if (words.length === 0)
     return [cliName, ...(cliOptions.aliases ?? [])]
       .map((name) => Completions.register(shell, name))
       .join("\n");
-  const index = Number(process.env["_COMPLETE_INDEX"] ?? words.length - 1);
   if (!Number.isSafeInteger(index) || index < 0 || index > words.length)
     return "";
   const before = words.slice(0, index);
@@ -299,22 +319,13 @@ export function completeCli(
   }
   integrationGroups(cli, cliOptions).register();
   const commands = Cli.toCommands.get(cli)!;
-  const complete = (value: string, reportFormat = false) =>
-    Completions.complete(
-      commands,
-      undefined,
-      [...before, value],
-      before.length,
-      {
-        schema: z.object({ format: z.enum(cliOutputFormats(reportFormat)) }),
-      },
-    );
-  // Only report-producing operations offer HTML as an output format.
-  const reportFormat =
-    before.at(-1) === "--format" &&
-    before.includes("exploitability") &&
-    complete("--report-file").some(({ value }) => value === "--report-file");
-  const candidates = complete(current, reportFormat);
+  const candidates = Completions.complete(
+    commands,
+    undefined,
+    [...before, current],
+    before.length,
+    { schema: z.object({ format: z.enum(outputFormats) }) },
+  );
   if (prefix === undefined) return Completions.format(shell, candidates);
   return Completions.format(
     shell,
