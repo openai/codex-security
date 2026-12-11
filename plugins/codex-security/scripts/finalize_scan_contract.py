@@ -1010,7 +1010,11 @@ def _write_scan_local_json(scan_dir: Path, relative_path: str, payload: Any) -> 
     write_scan_local_bytes(scan_dir, relative_path, _contract_json_bytes(relative_path, payload))
 
 
-def _validate_remote(remote: str, context: str) -> None:
+def _validate_remote(remote: object, context: str) -> None:
+    if remote is None:
+        return
+    if not isinstance(remote, str):
+        raise ContractError(f"{context}: expected a string")
     if REMOTE_CONTROL_RE.search(remote):
         raise ContractError(f"{context}: expected a sanitized canonical absolute URL")
     try:
@@ -1069,11 +1073,7 @@ def _validate_target(target: dict[str, Any]) -> None:
         raise ContractError(f"scan.target.kind: unsupported target kind: {kind}")
     _require_str(target, "targetId", "scan.target")
     _require_str(target, "displayName", "scan.target")
-    remote = target.get("remote")
-    if remote is not None:
-        if not isinstance(remote, str):
-            raise ContractError("scan.target.remote: expected a string")
-        _validate_remote(remote, "scan.target.remote")
+    _validate_remote(target.get("remote"), "scan.target.remote")
     if kind == "git_revision":
         _require_str(target, "revision", "scan.target")
     elif kind in ("git_worktree", "git_diff", "directory_snapshot"):
@@ -1623,6 +1623,8 @@ def _populate_unsealed_manifest_envelope(
     target = scan.setdefault("target", {})
     if isinstance(target, dict):
         if completion_binding.get("repositoryProvenanceRecorded"):
+            # Reject malformed draft URLs before replacing them with the saved origin.
+            _validate_remote(target.get("remote"), "scan.target.remote")
             for field in ("remote", "repositoryPath"):
                 if field not in completion_binding["target"]:
                     target.pop(field, None)

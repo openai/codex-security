@@ -583,6 +583,7 @@ def test_completion_uses_the_registered_target_and_scope(tmp_path, kind, authore
     if revision:
         assert registered["targetRevision"] == revision
         expected["revision"] = revision
+        expected["repositoryPath"] = "."
     if kind == "git_revision":
         assert "requiredSnapshotDigest" not in contract
     else:
@@ -837,7 +838,7 @@ def test_rejected_completion_restores_parent_head_before_corrected_retry(
         saved_results._capture_saved_source(scan_dir, "checkpoint-head.json", scan_id)
 
     if defect == "target":
-        # The workbench binding never owns the remote, so this stays a draft error.
+        # Invalid URLs must fail even when the workbench supplies the final origin.
         manifest["scan"]["target"]["remote"] = "not-a-url"
     else:
         coverage["deferred"][0]["reason"] = "Invalid review: \ud800"
