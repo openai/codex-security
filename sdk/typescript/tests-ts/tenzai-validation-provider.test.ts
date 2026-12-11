@@ -805,6 +805,21 @@ test.each(["organization", "state directory"])(
   },
 );
 
+test("cancellation just before a POST leaves no uncertain receipt", async () => {
+  const service = tenzai();
+  const { validate } = await fixture(service);
+  const controller = new AbortController();
+  await expect(
+    validate({
+      signal: controller.signal,
+      checkSubmissionTarget: async () =>
+        controller.abort(new Error("Stop before upload")),
+    }),
+  ).rejects.toThrow("Stop before upload");
+  expect(service.calls).toHaveLength(0);
+  expect((await validate()).disposition).toBe("reportable");
+});
+
 test("canceling after acceptance preserves the receipt and skips untouched claims", async () => {
   const service = tenzai();
   const controller = new AbortController();
@@ -865,23 +880,35 @@ test("a batch retry cannot replace a blocked test created by a concurrent retry"
   expect(started(service)).toHaveLength(3);
 });
 
-test("a later poll cannot leave a replaced verdict in the batch", async () => {
-  const service = tenzai({ outcome: blockedOutcome });
-  let replace: (() => Promise<unknown>) | undefined;
-  const { provider, context, validate } = await fixture(service, {
-    async fetch(url, init) {
-      if (url.pathname.endsWith("002/leads")) await replace?.();
-      return service.fetch(url, init);
-    },
-  });
-  const approved = retry((await validate()).provenance.referenceId!);
-  replace = () => validate(approved);
-  const [first, second] = await provider.validateBatch(
-    [finding(), finding(2)],
-    context,
-  );
-  expect(first?.unavailable).toContain("replaced");
-  expect(first?.record?.restartRequired).toBeUndefined();
-  expect(second?.record?.restartRequired).toBe(true);
-  expect(service.tests.size).toBe(3);
-});
+test.each(["poll", "refresh"])(
+  "a later replacement invalidates the batch's earlier %s",
+  async (mode) => {
+    const service = tenzai({ outcome: blockedOutcome });
+    let replace: (() => Promise<unknown>) | undefined;
+    const { provider, context, validate } = await fixture(service, {
+      async fetch(url, init) {
+        if (url.pathname.endsWith("002/leads")) await replace?.();
+        return service.fetch(url, init);
+      },
+    });
+    const original = (await validate()).provenance.referenceId!;
+    const approved = retry(original);
+    const state = service.tests.get(original)!;
+    Object.assign(state, {
+      status: "SUCCESS",
+      lead: { status: "INVALIDATED" },
+    });
+    replace = () => {
+      Object.assign(state, blockedOutcome());
+      return validate(approved);
+    };
+    const [first, second] = await provider.validateBatch(
+      [finding(), finding(2)],
+      mode === "refresh" ? { ...context, ...approved } : context,
+    );
+    expect(first?.unavailable).toContain("replaced");
+    expect(first?.record?.restartRequired).toBeUndefined();
+    expect(second?.record?.restartRequired).toBe(true);
+    expect(service.tests.size).toBe(3);
+  },
+);

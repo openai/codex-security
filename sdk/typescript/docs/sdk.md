@@ -261,8 +261,7 @@ with an existing application UUID, an authorized target URL and
 set `TENZAI_ORG_ID` to the application's organization UUID. A call can wait up to `wait_minutes`
 for the test to finish. A blocked test retains its receipt. To authorize
 a paid replacement, pass `OCCURRENCE_ID@TEST_ID` to the CLI's `validate --scan`
-command. When calling the provider directly, map the occurrence ID to that
-failed test's UUID in `ValidationProviderContext.restartFailedOccurrences`. See [Tenzai validation](https://github.com/openai/codex-security/blob/main/docs/tenzai-validation.md).
+command. See [Tenzai validation](https://github.com/openai/codex-security/blob/main/docs/tenzai-validation.md).
 
 Public types are `ValidationProviderSettings`, `ValidationProvider`,
 `ValidationProviderContext`, `ValidationProviderAssessment`,

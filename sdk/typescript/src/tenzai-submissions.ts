@@ -82,25 +82,30 @@ export async function tenzaiSubmissions(
     );
     const path = join(state, `${key}.receipt.json`);
     const read = () => readReceipt(path, orgId);
-    const accepted = await withPublicationLock(state, key, signal, async () => {
+    const accepted: TenzaiReceipt & {
+      assessment?: ValidationProviderAssessment;
+    } = await withPublicationLock(state, key, signal, async () => {
       const previous = await read();
       const approved = approvals.get(itemId);
       if (previous) {
         if (approved !== previous.testId) return previous;
-        const result = await refresh(previous);
-        if (!result?.record?.restartRequired) return result ?? previous;
+        const assessment = await refresh(previous);
+        if (!assessment?.record?.restartRequired)
+          return { ...previous, assessment };
       } else if (approved !== undefined) {
         throw new Error(
           "No matching Tenzai submission. Restore the original host state, destination and finding before retrying.",
         );
       }
 
-      await context.checkSubmissionTarget?.(signal);
-      signal?.throwIfAborted();
       const submittedAt = now().toISOString();
       // There is no idempotency key. A lost response must block another POST.
       await writeAtomicJson(path, { pending: true, submittedAt });
+      let sending = false;
       try {
+        await context.checkSubmissionTarget?.(signal);
+        signal?.throwIfAborted();
+        sending = true;
         const created = await api.call(
           `/v1/applications/${applicationId}/tests`,
           { profileConfig: lead },
@@ -113,12 +118,12 @@ export async function tenzaiSubmissions(
         await writeAtomicJson(path, saved);
         return saved;
       } catch (error) {
-        if (
+        const rejected =
           error instanceof ScannerHttpError &&
           error.status >= 400 &&
           error.status < 500 &&
-          error.status !== 408
-        ) {
+          error.status !== 408;
+        if (!sending || rejected) {
           if (previous) await writeAtomicJson(path, previous);
           else await rm(path);
           throw error;
@@ -128,7 +133,6 @@ export async function tenzaiSubmissions(
         });
       }
     });
-    if ("disposition" in accepted) return accepted;
     return {
       ...accepted,
       isCurrent: async () => (await read())?.testId === accepted.testId,

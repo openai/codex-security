@@ -7513,6 +7513,7 @@ export async function main(
                 selected.scanId,
                 project.path,
                 results,
+                restartFailedOccurrences,
               );
               if (isJsonFormat(format)) {
                 return {
@@ -14671,6 +14672,7 @@ function showValidationRetry(
   scanId: string,
   file: string | undefined,
   results: readonly ValidationProviderAssessment[],
+  approvals?: ReadonlyMap<string, string>,
 ) {
   const pending = results.flatMap((item) =>
     item.record &&
@@ -14688,13 +14690,13 @@ function showValidationRetry(
   const config =
     file && escapeTerminalText(file) === file ? quoteCliPath(file) : "FILE";
   const ids = pending
-    .map(({ itemId, restartRequired, findingId }) =>
-      quoteCliPath(
-        diagnosticValue(
-          restartRequired && findingId ? `${itemId}@${findingId}` : itemId,
-        ),
-      ),
-    )
+    .map(({ itemId, restartRequired, findingId }) => {
+      // Losing a receipt must not turn a scoped retry into a fresh paid submission.
+      const testId = restartRequired ? findingId : approvals?.get(itemId);
+      return quoteCliPath(
+        diagnosticValue(testId ? `${itemId}@${testId}` : itemId),
+      );
+    })
     .join(" ");
   stderr.write(
     `To retry pending findings, make sure the file sets scan.validation.provider to ${provider}. Keep the other settings and host state, then run${cliShellLabel(config)} codex-security validate --scan ${quoteCliPath(diagnosticValue(scanId))} -c ${config} ${ids}\n${warning}\n`,

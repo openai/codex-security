@@ -292,6 +292,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
     const deadline = now().getTime() + wait;
     const claims = items.map((item) => prepareClaim(item, this.#target));
     const results: ValidationProviderAssessment[] = [];
+    const pending = new Map<number, Submission>();
     const submissions = new Map<number, Submission>();
     let api: Api;
     let submit;
@@ -322,17 +323,14 @@ export class TenzaiValidationProvider implements ValidationProvider {
             this.#pending(claim, error, previous),
           ),
         );
-        if ("disposition" in submission) {
-          results[i] = submission;
-          continue;
-        }
         submissions.set(i, submission);
-        results[i] = this.#pending(claim, waiting, submission);
+        if (!submission.assessment) pending.set(i, submission);
+        results[i] =
+          submission.assessment ?? this.#pending(claim, waiting, submission);
       } catch (error) {
         results[i] = this.#pending(claim, error);
       }
     }
-    const pending = new Map(submissions);
     while (pending.size && !signal.aborted && now().getTime() < deadline) {
       for (const [i, submission] of pending) {
         if (signal.aborted) break;

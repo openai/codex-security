@@ -124,7 +124,12 @@ test("Tenzai replacement approval names one occurrence and its failed test", asy
   expect(provider.mock.calls[0]?.[1].restartFailedOccurrences?.size).toBe(0);
   const approval = `occ_1@${testId}`;
   expect(poll.stderr.text()).toContain(approval);
-  expect(await createCliTest(main).runCli([...args, approval], deps)).toBe(1);
+  provider.mockResolvedValue([
+    assessment("occ_1", { provider: "tenzai", unavailable: "missing receipt" }),
+  ]);
+  const missing = createCliTest(main);
+  expect(await missing.runCli([...args, approval], deps)).toBe(1);
+  expect(missing.stderr.text()).toContain(approval);
   expect(provider.mock.calls[1]?.[0]).toEqual([findings[1]!]);
   expect(
     provider.mock.calls[1]?.[1].restartFailedOccurrences?.get("occ_1"),
