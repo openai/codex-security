@@ -1083,7 +1083,8 @@ test("patch model and clean filters cannot read selected authentication files", 
     GIT_SSH_COMMAND: `ssh -o 'IdentityFile="${policyIdentity}" # comment'`,
     KUBECONFIG: clusterList([...clusterFiles, policyCluster]),
     FILTER_FIXTURE_SETTING: "from shell policy",
-    NODE_OPTIONS: "--require ./preload.cjs",
+    // Like the filter entry point, the preload must avoid probing the private Windows test root.
+    NODE_OPTIONS: "--preserve-symlinks --require ./preload.cjs",
     SQLCMDPASSWORD: "synthetic sqlcmd password",
   };
   const environment = {
