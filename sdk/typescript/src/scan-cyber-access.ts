@@ -21,6 +21,7 @@ import {
   DAYBREAK_FEATURES,
   CODEX_AUTH_CONFIG_KEYS,
   inlineToml,
+  structuredCodexConfig,
   writeCodexConfig,
   type JsonObject,
   type JsonValue,
@@ -341,7 +342,11 @@ export async function resolveScanCyberAccessProgram(
     );
     const policyOverrides = await preflightConfigOverrides(
       {
-        ...workspacePolicyConfig(projected, apiKey, "preflight"),
+        ...workspacePolicyConfig(
+          structuredCodexConfig(projected),
+          Boolean(apiKey),
+          "preflight",
+        ),
         ...pickSettings(resolved, ["analytics", "analytics.enabled"]),
         sqlite_home: sqliteHome,
         // A catalog read needs no background refresh of the user's plugins.

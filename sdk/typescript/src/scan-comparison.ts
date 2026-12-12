@@ -681,6 +681,8 @@ export async function withReadOnlyCodex<T>(
       environmentEntry(environment, "CODEX_API_KEY")?.trim() ||
       undefined;
   const openAI = (modelProvider ?? "openai") === "openai";
+  const independentCredentials =
+    Boolean(apiKey) || nativeCredentials || commandAuth;
   const projectKey = openAI ? apiKey : undefined;
   if (componentRoot !== undefined && projectKey) {
     // Workspace policy belongs to the same dedicated home as the scan, even
@@ -712,7 +714,7 @@ export async function withReadOnlyCodex<T>(
       windows,
       mcp_servers: await disabledMcpServers(
         await providerPreflightCommand(command, providerSettings),
-        config,
+        sdkConfig,
         environment,
         options,
       ),
@@ -740,22 +742,32 @@ export async function withReadOnlyCodex<T>(
   } satisfies CodexOptions;
   codexOptions.config = workspacePolicyConfig(
     codexOptions.config,
-    projectKey,
+    independentCredentials,
     "inference",
-    hostAuth,
   );
   const providers = providerSettings["model_providers"];
+  const profileSettings = workspacePolicyConfig(
+    { ...providerSettings },
+    independentCredentials,
+    "inference",
+  );
+  // Comparisons disable MCP and supply their own shell policy. Native
+  // merging would retain the scan's shell variables from a shared profile.
+  delete profileSettings["mcp_servers"];
+  delete profileSettings["shell_environment_policy"];
+  const inheritedProfile = options.nativeProfile?.hasShellOverrides
+    ? undefined
+    : options.nativeProfile;
   const ownProfile =
-    options.nativeProfile === undefined &&
-    isRecord(providers) &&
-    Object.keys(providers).length > 0
+    inheritedProfile === undefined &&
+    Object.keys(splitCodexConfig(profileSettings).privateConfig).length > 0
       ? await createProviderProfile(
           configuredCodexHome(environment),
-          providerSettings,
+          profileSettings,
           { environment, headerEnvironment: hostAuth ? source : undefined },
         )
       : undefined;
-  const profile = options.nativeProfile ?? ownProfile;
+  const profile = inheritedProfile ?? ownProfile;
   try {
     let requestedPermissionProfile: string | undefined;
     if (profile !== undefined) {
@@ -770,9 +782,8 @@ export async function withReadOnlyCodex<T>(
           }),
           config: workspacePolicyConfig(
             codexOptions.config,
-            projectKey,
+            independentCredentials,
             "preflight",
-            hostAuth,
           ),
         },
         {
@@ -789,6 +800,15 @@ export async function withReadOnlyCodex<T>(
       );
       codexOptions.configOverrides = permissions.configOverrides;
       requestedPermissionProfile = permissions.permissionProfileId;
+      if (profile.mcpServerNames?.length) {
+        // These transports only exist in the scan's profile at exec time.
+        codexOptions.config["mcp_servers"] = {
+          ...(codexOptions.config["mcp_servers"] as typeof codexOptions.config),
+          ...Object.fromEntries(
+            profile.mcpServerNames.map((name) => [name, { enabled: false }]),
+          ),
+        };
+      }
     }
     if (
       providerEnvKey !== undefined &&

@@ -307,6 +307,34 @@ async function checkReviewed(source: "inline" | "native") {
             "model_reasoning_effort"
           ],
         ).toBe(payload.claims ? "low" : "high");
+        const bridge = output!.investigationServers![
+          "dependency_investigation"
+        ] as {
+          url: string;
+          bearer_token_env_var: string;
+        };
+        const secret = _environment![bridge.bearer_token_env_var]!;
+        expect(secret).toBeTruthy();
+        expect(args.join(" ")).not.toContain(secret);
+        for (const token of [undefined, "incorrect", secret]) {
+          const response = await fetch(bridge.url, {
+            method: "POST",
+            headers: {
+              Accept: "application/json, text/event-stream",
+              "Content-Type": "application/json",
+              ...(token && { Authorization: "Bearer " + token }),
+            },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "tools/list",
+              params: {},
+            }),
+          });
+          expect(response.status).toBe(token === secret ? 200 : 401);
+          if (token === secret)
+            expect(await response.text()).toContain('"tools"');
+        }
         if (payload.claims) {
           reviewed = true;
           expect(Object.keys(output!.investigationServers!)).toEqual([
@@ -365,9 +393,7 @@ async function checkReviewed(source: "inline" | "native") {
             max_concurrent_threads_per_session: 49,
             default_subagent_reasoning_effort: "xhigh",
           });
-          expect(args.find((s) => s.startsWith("mcp_servers="))).toContain(
-            "read_build",
-          );
+          expect(args.join(" ")).not.toContain("read_build");
         }
         return answer(args, output, _environment, prompt);
       },

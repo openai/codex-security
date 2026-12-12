@@ -2365,6 +2365,7 @@ import {join} from "node:path";
 for await(const chunk of process.stdin) {}
 const auth=join(process.env.CODEX_HOME,"auth.json");
 const config=process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH;
+const profile=process.argv[process.argv.indexOf("--profile")+1];
 writeFileSync(${JSON.stringify(receipt)},JSON.stringify({
   home:process.env.CODEX_HOME,
   state:process.env.CODEX_SECURITY_STATE_DIR,
@@ -2373,6 +2374,8 @@ writeFileSync(${JSON.stringify(receipt)},JSON.stringify({
   value:process.env.SYNTHETIC_COMPONENT,
   python:process.env.PYTHON,
   args:process.argv,
+  profile,
+  profileConfig:readFileSync(join(process.env.CODEX_HOME,profile+".config.toml"),"utf8"),
   workerConfig:config?readFileSync(config,"utf8"):null
 }));
 // Stop once the environment reaches the Codex child.
@@ -2398,6 +2401,7 @@ process.exit(1);
           true,
         );
         const child = await json(receipt);
+        expect(JSON.stringify(child.args)).not.toContain(`worker-${mode}`);
         expect(saved.attemptId).toBeString();
         expect(requestMetadata(child.args)).toMatchObject({
           codex_security_parent_attempt_id: saved.attemptId,
@@ -2411,13 +2415,15 @@ process.exit(1);
           value: mode,
           python: "/managed/python",
         });
+        expect(parseToml(child.profileConfig)).toMatchObject({
+          shell_environment_policy: {
+            set: { SYNTHETIC_COMPONENT: `worker-${mode}` },
+          },
+        });
         if (mode === "deep") {
+          expect(child.workerConfig).not.toContain(`worker-${mode}`);
           expect(parseToml(child.workerConfig)).toMatchObject({
-            worker_runtime: {
-              shell_environment_policy: {
-                set: { SYNTHETIC_COMPONENT: `worker-${mode}` },
-              },
-            },
+            worker_runtime: { native_profile: child.profile },
           });
         } else expect(child.workerConfig).toBeNull();
         expect(environment).toEqual(original);

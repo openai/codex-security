@@ -9,6 +9,7 @@ import { startXaiAdapter } from "./responses-compat-proxy.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   resolveCodexProfile,
+  splitCodexConfig,
   deepMerge,
   modelProviderConfigOverride,
   inlineToml,
@@ -34,21 +35,18 @@ export interface ProviderProfile {
   path: string;
   environment?: Record<string, string>;
   configOverrides?: string[];
+  mcpServerNames?: string[];
+  hasShellOverrides?: boolean;
   cleanup(): Promise<void>;
 }
 
 /** Keep the saved workspace login on its own route when inference uses separate credentials. */
 export function workspacePolicyConfig<T extends Record<string, unknown>>(
   config: T,
-  projectKey: string | null | undefined,
+  independentCredentials: boolean,
   operation: "preflight" | "inference",
-  providerManaged = false,
 ) {
-  if (
-    !providerManaged &&
-    (!projectKey || (config["model_provider"] ?? "openai") !== "openai")
-  )
-    return config;
+  if (!independentCredentials) return config;
   const workspace = { ...config };
   delete workspace["chatgpt_base_url"];
   if (operation === "preflight") delete workspace["openai_base_url"];
@@ -156,7 +154,7 @@ export async function createProviderProfile(
     return { name, path, cleanup };
   }
 
-  const settings = resolveCodexProfile(config);
+  const { resolved: settings, privateConfig } = splitCodexConfig(config);
   const definitions = settings["model_providers"];
   const selected = settings["model_provider"];
   const provider =
@@ -182,10 +180,10 @@ export async function createProviderProfile(
   }
   const adapter = await startXaiAdapter(settings, options.environment);
   try {
-    const config = {
-      model_providers: isRecord(definitions) ? definitions : {},
-    };
-    await writeCodexConfig(path, deepMerge(config, adapter?.config ?? {}));
+    await writeCodexConfig(
+      path,
+      deepMerge(privateConfig, adapter?.config ?? {}),
+    );
   } catch (error) {
     await adapter?.close();
     throw error;
@@ -194,6 +192,8 @@ export async function createProviderProfile(
     name,
     path,
     environment: { ...adapter?.environment, ...headerEnvironment },
+    mcpServerNames: Object.keys(privateConfig["mcp_servers"] ?? {}),
+    hasShellOverrides: privateConfig["shell_environment_policy"] !== undefined,
     configOverrides:
       adapter && sdkConfigFlags({ features: adapter.config.features }),
     cleanup: adapter ? () => adapter.close().finally(cleanup) : cleanup,

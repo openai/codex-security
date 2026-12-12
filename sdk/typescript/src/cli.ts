@@ -21,8 +21,11 @@ import type {
 import type { DependencyAgentRequest } from "./exploitability/cli.js";
 import { investigationSkill } from "./exploitability/instructions.js";
 import {
+  createProviderProfile,
   preflightConfigOverrides,
   providerPreflightCommand,
+  nativeProfileClient,
+  type ProviderProfile,
   restoreProviderProfile,
   withCodexPreflightLock,
 } from "./provider-profile.js";
@@ -269,6 +272,7 @@ import {
   inlineToml,
   quoteTomlString,
   modelProviderConfigOverride,
+  splitCodexConfig,
   resolveCommandAuthConfig,
   resolveCodexProfile,
   selectedScanProfile,
@@ -2011,10 +2015,12 @@ async function runCodexSkillProcess(
   let releaseCredentialHome: (() => Promise<void>) | undefined;
   let isolatedHome: string | undefined;
   let adapter: Awaited<ReturnType<typeof startXaiAdapter>>;
+  let adapterProfile: ProviderProfile | undefined;
   try {
     let apiKey: string | undefined;
     let authentication: ScanAuthentication | null = null;
     let modelProvider: string | undefined;
+    let threadSettings: JsonObject = {};
     // runSkill selects auth; other process callers supply their own environment.
     if (output?.auth !== undefined) {
       const directory = await realpath(
@@ -2051,6 +2057,10 @@ async function runCodexSkillProcess(
         processEnvironment,
         output.signal,
       );
+      // Native Codex owns ambient servers. Their names are not skill overrides
+      // and must not affect credential selection.
+      delete ambientAuthConfig["mcp_servers"];
+      delete selectedScanProfile(ambientAuthConfig)?.["mcp_servers"];
       const ambientConfig = resolveCodexProfile(ambientAuthConfig);
       const resolved = resolveSkillAuthentication(
         { ...output, auth: output.auth },
@@ -2069,11 +2079,9 @@ async function runCodexSkillProcess(
       // Load just the selected provider in a private home, keeping inherited
       // headers and credentials out of the process arguments.
       const validationProvider =
-        output.command === "validate" &&
+        !output.appServer &&
         typeof provider === "string" &&
-        providerConfiguration !== undefined &&
-        (authentication.method === "command" ||
-          asRecord(ambientConfig["model_providers"])?.[provider] !== undefined);
+        providerConfiguration !== undefined;
       let credentialConfig: JsonObject | undefined;
       let selected = (
         await inspectCodexTools(
@@ -2082,10 +2090,22 @@ async function runCodexSkillProcess(
           resolved.config,
         )
       ).environment;
-      args = [
-        ...args,
-        ...resolved.configOverrides.flatMap((value) => ["--config", value]),
-      ];
+      if (output.appServer) {
+        // App-server cannot load a per-invocation profile. Register provider
+        // identity for startup and send private fields through thread/start.
+        threadSettings = splitCodexConfig(resolved.overrides).privateConfig;
+        if (isJsonObject(threadSettings["model_providers"])) {
+          const client = await nativeProfileClient();
+          args = [
+            ...args,
+            ...modelProviderConfigOverride({
+              model_providers: client.preflightProviderDefinitions(
+                threadSettings["model_providers"],
+              ),
+            }).flatMap((value) => ["--config", value]),
+          ];
+        }
+      }
       const stored =
         authentication.method === "stored_credentials" && requiresOpenAiAuth;
       const isolated =
@@ -2241,7 +2261,8 @@ async function runCodexSkillProcess(
           "--disable",
           "plugins",
         ];
-      } else if (isolatedHome) {
+      }
+      if (isolatedHome && output.command === "exploitability") {
         credentialConfig = ambientConfig;
         args = [
           ...args,
@@ -2290,22 +2311,28 @@ async function runCodexSkillProcess(
         await releaseCredentialHome?.();
       adapter = await startXaiAdapter(resolved.config, selected, provider);
       if (adapter) {
-        const routed = mergeCodexOverrides(resolved.overrides, adapter.config);
+        // Keep the private loopback URL out of argv. A second provider flag
+        // would also replace the identity needed for app-server startup.
+        if (output.appServer) {
+          threadSettings = mergeCodexOverrides(threadSettings, adapter.config);
+        } else {
+          adapterProfile = await createProviderProfile(
+            configuredCodexHome(selected),
+            adapter.config,
+          );
+          args = [...args, "--profile", adapterProfile.name];
+        }
         const overrides = await preflightConfigOverrides({
           features: adapter.config.features,
         });
-        args = [
-          ...args,
-          ...overrides
-            .concat(modelProviderConfigOverride(routed))
-            .flatMap((value) => ["--config", value]),
-        ];
+        args = [...args, ...overrides.flatMap((value) => ["--config", value])];
         selected = { ...selected, ...adapter.environment };
       }
       processEnvironment = selected;
     }
+    // Authenticated skill launches must use the same home checked above.
     const configuredHome =
-      process.platform === "win32"
+      output?.auth !== undefined || process.platform === "win32"
         ? environmentValue(processEnvironment, "CODEX_HOME")
         : processEnvironment["CODEX_HOME"];
     const environment = { ...processEnvironment };
@@ -2343,10 +2370,12 @@ async function runCodexSkillProcess(
               `Evidence source ${JSON.stringify(name)} conflicts with an inherited MCP server. Use a distinct name in the project config.`,
             );
         }
+        const servers = { ...inherited, ...output.investigationServers };
+        if (output.appServer) threadSettings["mcp_servers"] = servers;
         args = [
           ...args,
           "--config",
-          `mcp_servers=${inlineToml({ ...inherited, ...output.investigationServers })}`,
+          `mcp_servers=${inlineToml(output.appServer ? inherited : servers)}`,
         ];
       } finally {
         await rm(emptyHome, { recursive: true, force: true });
@@ -2454,6 +2483,7 @@ async function runCodexSkillProcess(
                       ...output.appServer,
                       apiKey,
                       modelProvider,
+                      threadSettings,
                       onThreadStarted: releaseCredentialHome,
                       recovery,
                       input: invocation.stdin!,
@@ -2571,7 +2601,7 @@ async function runCodexSkillProcess(
     }
   } finally {
     try {
-      await adapter?.close();
+      await adapter?.close().finally(() => adapterProfile?.cleanup());
     } finally {
       await releaseCredentialHome?.();
       if (isolatedHome)
@@ -11273,12 +11303,7 @@ async function runDependencyAgent(
     await import("./exploitability/investigation-session.js");
   const bridge = await startInvestigationTools(request.investigationTools);
   try {
-    return await executeDependencyAgent(
-      request,
-      dependencies,
-      stderr,
-      bridge.url,
-    );
+    return await executeDependencyAgent(request, dependencies, stderr, bridge);
   } finally {
     await bridge.close();
   }
@@ -11288,7 +11313,7 @@ async function executeDependencyAgent(
   request: DependencyAgentRequest,
   dependencies: CliDependencies,
   stderr: Writable,
-  toolsUrl?: string,
+  bridge?: { url: string; token: string },
 ): Promise<string> {
   const project = await selectedProjectConfig(request.config, dependencies);
   const explicit = parseCodexOverrideValues(
@@ -11477,7 +11502,8 @@ async function executeDependencyAgent(
           }),
         }
       : undefined;
-  if (toolsUrl) {
+  const bridgeTokenName = "_CODEX_SECURITY_DEPENDENCY_TOKEN";
+  if (bridge) {
     const { investigationServer } =
       await import("./exploitability/evidence-sources.js");
     if (Object.hasOwn(servers, investigationServer))
@@ -11487,7 +11513,8 @@ async function executeDependencyAgent(
     // This endpoint is created and authenticated by this process. Its tools are
     // the CLI's own investigation operations, including writes to the temporary ledger.
     servers[investigationServer] = {
-      url: toolsUrl,
+      url: bridge.url,
+      bearer_token_env_var: bridgeTokenName,
       required: true,
       default_tools_approval_mode: "approve",
     };
@@ -11499,7 +11526,7 @@ async function executeDependencyAgent(
     providerResolved: provider !== undefined || !linkedEvidence,
   });
   const settings: JsonObject = {
-    ...overrides,
+    ...splitCodexConfig(overrides).structured,
     developer_instructions: investigationSkill("Search the checkout"),
     responses_api_metadata: metadata,
     model: model.model,
@@ -11518,7 +11545,7 @@ async function executeDependencyAgent(
     project_doc_max_bytes: 0,
     project_root_markers: [],
     projects: untrustedProject(request.directory),
-    mcp_servers: servers,
+    mcp_servers: linkedEvidence ? {} : servers,
     features: {
       // App tools are discovered independently of the native MCP server table.
       apps: false,
@@ -11612,7 +11639,9 @@ async function executeDependencyAgent(
       },
       stderr,
     },
-    dependencies.environment,
+    bridge
+      ? { ...dependencies.environment, [bridgeTokenName]: bridge.token }
+      : dependencies.environment,
     linkedEvidence ? undefined : request.prompt,
   );
   request.signal.throwIfAborted();
@@ -11659,6 +11688,7 @@ async function runSkill(
     );
   }
   Object.assign(overrides, options.scanOverrides);
+  if (options.otel !== undefined) overrides["otel"] = options.otel;
   const { model, reasoningEffort } = scanModelConfiguration(
     await mergedCodexConfig({ codexOverrides: overrides }),
   );
@@ -11834,8 +11864,10 @@ async function runSkill(
       const configure = (value: string) => args.push("--config", value);
       configure(`model=${quoteTomlString(model)}`);
       configure(`model_reasoning_effort=${quoteTomlString(reasoningEffort)}`);
+      const { structured } = splitCodexConfig(effectiveOverrides);
       for (const [key, value] of Object.entries(options.scanOverrides ?? {}))
-        configure(`${key}=${inlineToml(value)}`);
+        if (Object.hasOwn(structured, key))
+          configure(`${key}=${inlineToml(value)}`);
       if (overrides["daybreak"] !== undefined)
         configure(`daybreak=${inlineToml(overrides["daybreak"])}`);
       for (const [key, value] of Object.entries(options.daybreakFeatures ?? {}))
@@ -11843,12 +11875,10 @@ async function runSkill(
       for (const value of codex)
         if (value.startsWith("analytics.") || value.startsWith("analytics="))
           configure(value);
-      if (options.otel !== undefined)
-        configure(`otel=${inlineToml(options.otel)}`);
+      if (structured["otel"] !== undefined)
+        configure(`otel=${inlineToml(structured["otel"])}`);
       if (provider !== undefined)
         configure(`model_provider=${JSON.stringify(provider)}`);
-      for (const value of modelProviderConfigOverride(effectiveOverrides))
-        configure(value);
       configure(
         readOnlyReview
           ? 'approval_policy="on-request"'
@@ -11967,6 +11997,7 @@ export async function readSkillCommandOutput(
   appServer?: {
     readonly apiKey?: string;
     readonly modelProvider?: string;
+    readonly threadSettings?: JsonObject;
     readonly onThreadStarted?: () => Promise<void>;
     readonly directory?: string;
     readonly prompt: string;
@@ -12121,6 +12152,14 @@ export async function readSkillCommandOutput(
   };
   const startThread = (threadConfig?: JsonObject): void => {
     if (appServer === undefined) return;
+    if (
+      appServer.threadSettings &&
+      Object.keys(appServer.threadSettings).length
+    )
+      threadConfig = deepMerge(
+        structuredClone(appServer.threadSettings),
+        threadConfig ?? {},
+      );
     send({
       id: 2,
       method: resumeId ? "thread/resume" : "thread/start",
@@ -12296,7 +12335,9 @@ export async function readSkillCommandOutput(
             continue;
           }
           const repositoryServers = new Set<string>();
-          const configuredServers = new Set<string>();
+          const configuredServers = new Set(
+            Object.keys(appServer.threadSettings?.["mcp_servers"] ?? {}),
+          );
           for (const layer of layers) {
             if (typeof layer !== "object" || layer === null) continue;
             const name = layer["name"];
@@ -13963,9 +14004,10 @@ async function executeScan(
     };
     if (providerOptions.provider === "openai" && openai_base_url != null)
       scanOverrides["openai_base_url"] = openai_base_url;
-    // A project API key must leave workspace routing to the saved login.
+    // Independent credentials leave workspace routing to the saved login.
     if (
-      selectedAuthentication?.method !== "api_key" &&
+      (selectedAuthentication === null ||
+        selectedAuthentication.method === "stored_credentials") &&
       chatgpt_base_url != null
     )
       scanOverrides["chatgpt_base_url"] = chatgpt_base_url;

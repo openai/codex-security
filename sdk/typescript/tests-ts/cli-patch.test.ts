@@ -684,13 +684,9 @@ describe("scan and patch workflow", () => {
               "synthetic.gateway": { env_key: "SYNTHETIC_KEY" },
             },
           });
-          expect(
-            parseToml(args.find((arg) => arg.startsWith("model_providers="))!),
-          ).toMatchObject({
-            model_providers: {
-              "synthetic.gateway": { env_key: "SYNTHETIC_KEY" },
-            },
-          });
+          expect(args.some((arg) => arg.startsWith("model_providers="))).toBe(
+            false,
+          );
           if (
             output?.appServer?.prompt.includes(
               "$codex-security:assess-patch-risk",
@@ -1014,6 +1010,7 @@ describe("scan and patch workflow", () => {
                   auth: {
                     command: "./synthetic-auth",
                     args: ["--json"],
+                    cwd: home,
                   },
                 },
               },
@@ -1024,14 +1021,7 @@ describe("scan and patch workflow", () => {
         },
       );
       expect(outcome.exitCode, outcome.stderr).toBe(0);
-      expect(parseToml(providerOverride!)).toEqual({
-        model_providers: {
-          [provider]: {
-            name: "Synthetic",
-            auth: { command: "./synthetic-auth", args: ["--json"], cwd: home },
-          },
-        },
-      });
+      expect(providerOverride).toBeUndefined();
     },
   );
 

@@ -1290,11 +1290,19 @@ describe("CodexSecurity orchestration", () => {
                 ...auth,
                 model_context_window: 96000,
               };
-              expect(effective).toMatchObject({
-                ...expected,
-                ...files,
-                otel: otel(""),
-              });
+              expect(effective).toMatchObject({ ...expected, ...files });
+              expect(JSON.stringify(effective)).not.toContain("private-token");
+              expect(JSON.stringify(worker)).not.toContain("private-token");
+              const profileName = (worker["worker_runtime"] as JsonObject)[
+                "native_profile"
+              ];
+              const privateConfig = parseToml(
+                await readFile(
+                  join(env["CODEX_HOME"]!, `${profileName}.config.toml`),
+                  "utf8",
+                ),
+              );
+              expect(privateConfig["otel"]).toEqual(otel(scanDir));
               expect(projected).toMatchObject({
                 ...native,
                 model_provider: "amazon-bedrock",
@@ -1307,7 +1315,6 @@ describe("CodexSecurity orchestration", () => {
               });
               expect(worker["worker_runtime"]).toMatchObject({
                 ...expected,
-                otel: otel(scanDir),
                 analytics: { enabled: !!index },
                 model_instructions_file: join(scanDir, "instructions.md"),
                 model_catalog_json: join(scanDir, "catalog.json"),
@@ -8342,8 +8349,15 @@ if __name__ == "__main__":
         const { codex, prompt } = turn.captured;
         expect(prompt).toContain("references/scoped-paths.md");
         expect(existsSync(output)).toBe(false);
-        expect(resolveCodexProfile(codex!.config as JsonObject)).toMatchObject(
-          source === "dotted" ? { [dotted]: nativeGitConfig } : selected,
+        expect(JSON.stringify(codex!.config)).not.toContain(
+          "GIT_CONFIG_GLOBAL",
+        );
+        const profile = join(
+          codex!.env!["CODEX_HOME"]!,
+          `${codex!.nativeProfile}.config.toml`,
+        );
+        expect(parseToml(await readFile(profile, "utf8"))).toMatchObject(
+          selected,
         );
         yield { type: "turn.started" };
         yield* events(codex!.env!);

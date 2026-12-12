@@ -982,11 +982,11 @@ describe("CLI skill commands", () => {
         model,
         model_reasoning_effort: effort,
         model_provider: "gateway",
-        model_providers: { gateway },
         analytics: { enabled: analytics },
         daybreak,
         approval_policy: command === "verify-fix" ? "on-request" : "never",
       });
+      expect(config).not.toHaveProperty("model_providers");
       expect(output?.modelProvider).toBe("gateway");
       expect(output?.codexOverrides).toMatchObject({
         model_providers: { gateway },

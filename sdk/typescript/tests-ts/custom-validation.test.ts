@@ -1,4 +1,6 @@
 import { execFileSync } from "node:child_process";
+import { parse } from "smol-toml";
+import { createProviderProfile } from "../src/provider-profile.js";
 import { resolveCodexProfile } from "../src/config.js";
 import { git } from "./git-fixture.js";
 import { sha256 } from "./support/finding-identity.js";
@@ -682,6 +684,9 @@ describe("custom validation", () => {
               mcp_servers: {
                 "codex-security": {
                   disabled_tools: diff ? ["profile_disabled_tool"] : [],
+                  ...(diff
+                    ? { env: { SYNTHETIC_TOKEN: "synthetic-mcp-secret" } }
+                    : {}),
                 },
               },
             },
@@ -708,13 +713,26 @@ describe("custom validation", () => {
             return {
               id: discovery ? "thread-1" : validationThreadId,
               async runStreamed(prompt, optionsForTurn) {
+                const profile = parse(
+                  await readFile(
+                    join(
+                      options.env!["CODEX_HOME"]!,
+                      `${options.nativeProfile}.config.toml`,
+                    ),
+                    "utf8",
+                  ),
+                );
+                expect(options.config).not.toHaveProperty("mcp_servers");
+                expect(JSON.stringify(options.configOverrides)).not.toContain(
+                  "synthetic-mcp-secret",
+                );
                 turns.push({
                   prompt,
                   cwd: thread.workingDirectory,
                   source: thread.threadSource,
                   program: optionsForTurn.cyberAccessProgram,
                   schema: optionsForTurn.outputSchema,
-                  servers: structuredClone(options.config?.["mcp_servers"]),
+                  servers: profile["mcp_servers"],
                 });
                 if (discovery) {
                   const documents = await draft(
@@ -948,6 +966,7 @@ describe("custom validation", () => {
     for (const t of f.turns)
       expect(t.servers).toMatchObject({
         "codex-security": {
+          env: { SYNTHETIC_TOKEN: "synthetic-mcp-secret" },
           disabled_tools: expect.arrayContaining([
             "profile_disabled_tool",
             "complete_codex_security_scan",
@@ -1120,16 +1139,18 @@ describe("custom validation", () => {
         PLUGIN_ROOT,
       ),
     );
-    const server = (config["mcp_servers"] as Record<string, unknown>)[
-      "codex-security"
-    ] as Record<string, unknown>;
-    const overrides = Object.entries(server).flatMap(([key, value]) => [
-      "-c",
-      `mcp_servers.codex-security.${key}=${JSON.stringify(value)}`,
-    ]);
+    const profile = await createProviderProfile(home, config);
     const effective = JSON.parse(
-      run([...overrides, "mcp", "get", "codex-security", "--json"]),
+      run([
+        "--profile",
+        profile.name,
+        "mcp",
+        "get",
+        "codex-security",
+        "--json",
+      ]),
     );
+    await profile.cleanup();
     expect(effective.disabled_tools).toContain("complete_codex_security_scan");
     expect(effective.disabled_tools).toContain("user_disabled_tool");
     expect(config).not.toHaveProperty("profile");

@@ -289,7 +289,8 @@ export function scanProviderAuth(
       providerEnvKey = EXTERNAL_CODEX_PROVIDERS[modelProvider].env_key;
     else
       providerManaged =
-        provider?.["requires_openai_auth"] === false &&
+        (provider?.["requires_openai_auth"] === false ||
+          typeof provider?.["experimental_bearer_token"] === "string") &&
         provider["auth"] == null;
   }
   // Native Codex validates the auth table, including invalid selections.
@@ -341,7 +342,45 @@ export function modelProviderConfigOverride(config: JsonObject): string[] {
 export function splitCodexConfig(config: JsonObject = {}) {
   const resolved = resolveCodexProfile(config);
   const { projects, permissions, model_providers, ...structured } = resolved;
-  return { resolved, structured };
+  const privateConfig: JsonObject = {};
+  if (isObject(model_providers) && Object.keys(model_providers).length)
+    privateConfig["model_providers"] = model_providers;
+  // Exporter transports, MCP transports and URL credentials belong in a
+  // private native configuration layer. Plain consent and route flags still
+  // apply to no-turn commands, which cannot load a profile.
+  const otel = resolved["otel"];
+  const servers = resolved["mcp_servers"];
+  const shell = resolved["shell_environment_policy"];
+  const keepPrivate = (key: string) => {
+    privateConfig[key] = structured[key]!;
+    delete structured[key];
+  };
+  if (isObject(shell) && isObject(shell["set"]))
+    keepPrivate("shell_environment_policy");
+  if (
+    isObject(otel) &&
+    ["exporter", "trace_exporter", "metrics_exporter"].some((key) =>
+      isObject(otel[key]),
+    )
+  )
+    keepPrivate("otel");
+  if (
+    isObject(servers) &&
+    Object.values(servers).some(
+      (server) =>
+        isObject(server) &&
+        ["args", "env", "url", "http_headers", "bearer_token"].some(
+          (key) => key in server,
+        ),
+    )
+  )
+    keepPrivate("mcp_servers");
+  for (const key of ["openai_base_url", "chatgpt_base_url"]) {
+    const endpoint = resolved[key];
+    if (typeof endpoint === "string" && /[?@#]/u.test(endpoint))
+      keepPrivate(key);
+  }
+  return { resolved, structured, privateConfig };
 }
 
 export function structuredCodexConfig(config: JsonObject = {}): JsonObject {
@@ -436,47 +475,59 @@ function normalizeCyberSettings(layer: JsonObject): void {
     layer["features"] = features;
     delete layer[key];
   }
-  // Literal SDK overrides and nested provider tables must share the same
-  // private profile. Merge provider tables last so they win over sibling fields.
-  const providerFields: JsonObject = {};
-  const nested = [layer["model_providers"]];
-  const providerTables: JsonObject[] = [];
+  // Fold all spellings of private settings before splitting out native flags.
+  const privateTables: JsonObject = {};
+  for (const [key, value] of Object.entries(layer)) {
+    const name = key.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+    if (/^(?:otel|shell_environment_policy)(?:\.|$)/u.test(name)) {
+      privateTables[name] = value;
+      delete layer[key];
+    }
+  }
+  Object.assign(layer, expandPrivateSettings(privateTables));
+  normalizeDefinitions(layer, "model_providers");
+  normalizeDefinitions(layer, "mcp_servers");
+}
+
+// Merge complete definitions last and preserve literal names (including dots).
+function normalizeDefinitions(layer: JsonObject, tableName: string): void {
+  const leaves: JsonObject = {};
+  const nested = [layer[tableName]];
+  const tables: JsonObject[] = [];
   for (const [key, value] of Object.entries(layer)) {
     const [table, id, ...fields] = key
       .replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "")
       .split(".");
-    if (table !== "model_providers" || key === table) continue;
+    if (table !== tableName || key === table) continue;
     if (id === undefined) {
       if (!isObject(value)) nested.length = 0;
       nested.push(value);
-      layer["model_providers"] = value;
+      layer[tableName] = value;
     } else if (fields.length) {
       const field = { [id]: { [fields.join(".")]: value } };
       validateOverrideKeys(field);
-      deepMerge(providerFields, field);
+      deepMerge(leaves, field);
     } else if (isObject(value)) {
-      providerTables.push({ [id]: value });
+      tables.push({ [id]: value });
     } else continue;
     delete layer[key];
   }
   // Expand each source first so a dotted override can replace a nested value.
-  const providers: JsonObject = {};
-  for (const source of [providerFields, ...nested, ...providerTables]) {
+  const definitions: JsonObject = {};
+  for (const source of [leaves, ...nested, ...tables]) {
     if (!isObject(source)) continue;
     validateOverrideKeys(source);
-    for (const [id, provider] of Object.entries(source)) {
-      const settings = isObject(provider)
-        ? expandProviderSettings(provider)
-        : provider;
-      deepMerge(providers, { [id]: settings });
+    for (const [id, entry] of Object.entries(source)) {
+      const settings = isObject(entry) ? expandPrivateSettings(entry) : entry;
+      deepMerge(definitions, { [id]: settings });
     }
   }
-  if (Object.keys(providers).length) layer["model_providers"] = providers;
+  if (Object.keys(definitions).length) layer[tableName] = definitions;
 }
 
 // Dotted paths can start inside a table too. Expand each level before merging
 // its explicit tables, without splitting literal header and query names.
-function expandProviderSettings(settings: JsonObject): JsonObject {
+function expandPrivateSettings(settings: JsonObject): JsonObject {
   const dotted: JsonObject = {};
   const direct: JsonObject = {};
   for (const [key, value] of Object.entries(settings)) {
@@ -493,11 +544,15 @@ function expandProviderSettings(settings: JsonObject): JsonObject {
     for (const [name, value] of Object.entries(source)) {
       if (
         isObject(value) &&
+        name !== "tools" &&
+        name !== "headers" &&
+        name !== "env" &&
+        name !== "set" &&
         name !== "http_headers" &&
         name !== "env_http_headers" &&
         name !== "query_params"
       )
-        source[name] = expandProviderSettings(value);
+        source[name] = expandPrivateSettings(value);
     }
   }
   return deepMerge(dotted, direct);

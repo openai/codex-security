@@ -101,6 +101,7 @@ interface CodexSdkWorkerRuntimeSettings {
   config: Record<string, unknown>;
   preflightProviderOverrides?: string[];
   nativeProfile?: string;
+  profileOverlay?: Record<string, unknown>;
   profileMcpServerNames?: string[];
   completeToolCatalog?: boolean;
   cyberAccessProgram?: CyberAccessProgram;
@@ -270,6 +271,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       !discovery || this.modelSettings.deepScanConfig === undefined
         ? undefined
         : resolve(dirname(discovery.promptPath), `limits-${randomUUID()}.toml`);
+    let overlayPath: string | undefined;
     try {
       request.signal.throwIfAborted();
       const parentSandbox = this.modelSettings.parentSandbox;
@@ -513,17 +515,30 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         // Raw overrides preserve literal filesystem and MCP keys.
         configOverrides,
       };
+      let nativeProfile = runtimeSettings.nativeProfile;
+      if (runtimeSettings.profileOverlay) {
+        nativeProfile = `codex_security_${randomUUID()}`;
+        const path = join(
+          childEnv.CODEX_HOME || join(homedir(), ".codex"),
+          nativeProfile + ".config.toml",
+        );
+        await writePrivateFile(
+          path,
+          stringifyToml(runtimeSettings.profileOverlay),
+        );
+        overlayPath = path;
+      }
       const codex =
-        runtimeSettings.nativeProfile === undefined
+        nativeProfile === undefined
           ? new Codex(codexOptions)
           : createCodexProfileClient<ThreadEvent>({
               ...codexOptions,
-              profileName: runtimeSettings.nativeProfile,
+              profileName: nativeProfile,
             });
       // The pinned SDK defaults missing cache writes to zero; native profiles
       // preserve field presence before defaulting in our profile adapter.
       const readUsage = (value: unknown) =>
-        workerTokenUsage(value, runtimeSettings.nativeProfile === undefined);
+        workerTokenUsage(value, nativeProfile === undefined);
       const threadOptions = {
         ...(this.modelSettings.model
           ? { model: this.modelSettings.model }
@@ -646,6 +661,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         throw error;
       throw classifyCodexWorkerError(error);
     } finally {
+      if (overlayPath !== undefined) await fs.rm(overlayPath, { force: true });
       if (includePathsFile !== undefined)
         await fs.rm(includePathsFile, { force: true });
       if (deepConfigFile !== undefined)
@@ -1128,6 +1144,7 @@ export async function workerRuntimeSettings(
   if (isRecord(workerEnvironment)) {
     settings.environment = workerEnvironment as Record<string, string>;
   }
+  let nativeProfileConfig: Record<string, unknown> = {};
   if (typeof nativeProfile === "string") {
     // Match Codex's plain profile-v2 names before constructing a private file path.
     if (nativeProfile.length === 0 || /[^A-Za-z0-9_-]/.test(nativeProfile)) {
@@ -1139,7 +1156,7 @@ export async function workerRuntimeSettings(
     const codexHome =
       environmentVariable(environment, "CODEX_HOME", process.platform) ||
       join(homedir(), ".codex");
-    const nativeProfileConfig = parseToml(
+    nativeProfileConfig = parseToml(
       await fs.readFile(
         join(codexHome, `${nativeProfile}.config.toml`),
         "utf8",
@@ -1227,6 +1244,43 @@ export async function workerRuntimeSettings(
   ]) {
     delete settings.config[key];
   }
+  // Older snapshots and inline profiles put private shell and exporter values in the
+  // worker settings. Neither app-server preflight may receive them as flags.
+  // Give each exec (including resume) its own overlay of the pinned profile.
+  let privateSettings: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(settings.config)) {
+    const name = key.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+    if (
+      // Keep plain telemetry choices (including exporter = "none") in
+      // preflight too. Exporter tables and dotted fields can carry headers.
+      (name === "otel" &&
+        isRecord(value) &&
+        Object.entries(value).some(
+          ([field, setting]) => field.includes(".") || isRecord(setting),
+        )) ||
+      name.startsWith("otel.") ||
+      (name === "shell_environment_policy" &&
+        isRecord(value) &&
+        isRecord(value.set)) ||
+      /^shell_environment_policy\.set(?:\.|$)/u.test(name) ||
+      ((name === "openai_base_url" || name === "chatgpt_base_url") &&
+        typeof value === "string" &&
+        /[?@#]/u.test(value))
+    ) {
+      const setting = name.includes(".")
+        ? parseToml(profileConfigOverrides({ [name]: value })[0]!)
+        : { [name]: value };
+      privateSettings = mergeConfigTables(privateSettings, setting);
+      delete settings.config[key];
+    } else if (/^(?:model_providers|mcp_servers)(?:\.|$)/u.test(name)) {
+      delete settings.config[key];
+    }
+  }
+  if (Object.keys(privateSettings).length)
+    settings.profileOverlay = mergeConfigTables(
+      nativeProfileConfig,
+      privateSettings,
+    );
   const parentScanDirectory = environmentVariable(
     environment,
     "CODEX_SECURITY_SCAN_DIR",

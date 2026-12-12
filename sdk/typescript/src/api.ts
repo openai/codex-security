@@ -2529,6 +2529,12 @@ export class CodexSecurity {
       }
       checkOpen();
 
+      if (options.validationPrompt !== undefined)
+        session.sessionConfig = await customValidationConfig(
+          session.sessionConfig,
+          runtime.plugin.installedRoot,
+        );
+      if (!hosted) await this.#prepareSessionProfile(session, scanDir, "scan");
       const workerProviderEnvironment = {
         ...withoutOpenAiApiKeys(
           selectedScanEnvironment(
@@ -2567,7 +2573,7 @@ export class CodexSecurity {
         }).metadata;
       if (deepScanConfiguration !== undefined) {
         // Provider definitions stay in the private native profile.
-        const { model_providers, ...workerSnapshot } = workerRuntimeConfig;
+        const workerSnapshot = structuredCodexConfig(workerRuntimeConfig);
         if (workerEnvironment)
           workerSnapshot["environment"] = workerEnvironment;
         if (runtime.providerProfile)
@@ -2577,9 +2583,8 @@ export class CodexSecurity {
           deepScanConfiguration,
           workspacePolicyConfig(
             workerSnapshot,
-            session.apiKey,
+            !hosted && session.authentication.method !== "stored_credentials",
             "inference",
-            !hosted && session.authentication.method === "host",
           ),
         );
       }
@@ -2659,11 +2664,6 @@ export class CodexSecurity {
               skillName,
               standard,
             );
-      if (discoveryPrompt !== undefined)
-        session.sessionConfig = await customValidationConfig(
-          resolveCodexProfile(session.sessionConfig),
-          runtime.plugin.installedRoot,
-        );
       const skillPath = join(shellPluginRoot, "skills", skillName, "SKILL.md");
       if (!(await lstat(skillPath).catch(() => null))?.isFile()) {
         throw new IncompleteScanError(
@@ -2856,6 +2856,8 @@ export class CodexSecurity {
           "openai_base_url",
           "chatgpt_base_url",
           "model_providers",
+          "otel",
+          "mcp_servers",
         ]) {
           const value = workerRuntimeConfig[key];
           if (
@@ -4872,6 +4874,39 @@ export class CodexSecurity {
     }
   }
 
+  async #prepareSessionProfile(
+    session: PreparedSession,
+    directory: string,
+    command: string,
+  ) {
+    const { runtime, authentication } = session;
+    const config = workspacePolicyConfig(
+      resolveCodexProfile(session.sessionConfig),
+      authentication.method !== "stored_credentials",
+      "inference",
+    );
+    if (command === "policy") {
+      delete config["mcp_servers"];
+      delete config["shell_environment_policy"];
+    }
+    resolveNestedConfigPaths(config, directory);
+    await runtime.providerProfile?.cleanup();
+    delete runtime.providerProfile;
+    if (Object.keys(splitCodexConfig(config).privateConfig).length) {
+      runtime.providerProfile = await createProviderProfile(
+        session.runtimeHome,
+        config,
+        {
+          environment: runtime.environment,
+          headerEnvironment:
+            authentication.method === "host"
+              ? this.#dependencies.environment
+              : undefined,
+        },
+      );
+    }
+  }
+
   async #createSessionCodex(
     session: PreparedSession,
     {
@@ -5031,6 +5066,11 @@ export class CodexSecurity {
       sessionConfig,
     } = session;
     if (command !== "scan") {
+      await this.#prepareSessionProfile(
+        session,
+        runtimePaths["CODEX_SECURITY_REPOSITORY"]!,
+        command,
+      );
       git = await inspectCodexTools(
         git?.environment ?? runtime.environment,
         session.toolRoots,
@@ -5070,9 +5110,8 @@ export class CodexSecurity {
     }
     const sdkCodexConfig = workspacePolicyConfig(
       structuredCodexConfig(config ?? sessionConfig),
-      apiKey,
+      method !== "stored_credentials",
       "inference",
-      method === "host",
     );
     // Windows configures sandbox ACL access for named roots, including private sources.
     const sourceReadRoot =
@@ -5338,22 +5377,6 @@ export class CodexSecurity {
       const providers = resolvedConfig["model_providers"];
       const runtimeHome = await realpath(runtime.codexHome);
       requireOutputOutsideRepositories(protectedRoots, runtimeHome, "runtime");
-      await runtime.providerProfile?.cleanup();
-      if (isRecord(providers) && Object.keys(providers).length > 0) {
-        runtime.providerProfile = await createProviderProfile(
-          runtimeHome,
-          effectiveConfig,
-          {
-            environment: runtime.environment,
-            headerEnvironment:
-              authentication.method === "host"
-                ? this.#dependencies.environment
-                : undefined,
-          },
-        );
-      } else {
-        delete runtime.providerProfile;
-      }
       const sessionConfig = scanRuntimeCodexConfig(
         effectiveConfig,
         runtimeHome,
@@ -7825,7 +7848,8 @@ function selectedWorkerRuntimeConfig(
 ): JsonObject {
   const provider =
     typeof selectedProvider === "string" ? selectedProvider : undefined;
-  const { resolved, structured } = splitCodexConfig(config);
+  const { resolved, structured, privateConfig } = splitCodexConfig(config);
+  Object.assign(structured, privateConfig);
   const providers = resolved["model_providers"];
   resolveNestedConfigPaths(structured, workingDirectory);
   const providerEnvironment = {

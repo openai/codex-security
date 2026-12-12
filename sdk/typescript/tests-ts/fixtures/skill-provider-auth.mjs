@@ -14,6 +14,7 @@ const record = (value) =>
     `${JSON.stringify(value)}\n`,
   );
 const configPath = join(process.env.CODEX_HOME, "config.toml");
+const profileIndex = process.argv.indexOf("--profile");
 record({
   args: process.argv.slice(2),
   home: process.env.CODEX_HOME,
@@ -22,6 +23,16 @@ record({
     /^(OPENAI|CODEX)_API_KEY$/iu.test(name),
   ),
   config: existsSync(configPath) ? readFileSync(configPath, "utf8") : "",
+  profile:
+    profileIndex < 0
+      ? undefined
+      : readFileSync(
+          join(
+            process.env.CODEX_HOME,
+            process.argv[profileIndex + 1] + ".config.toml",
+          ),
+          "utf8",
+        ),
   environment: {
     GATEWAY_API_KEY: process.env.GATEWAY_API_KEY,
     OPENAI_API_KEY: process.env.OPENAI_API_KEY,

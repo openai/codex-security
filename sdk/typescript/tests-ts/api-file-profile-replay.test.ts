@@ -334,7 +334,17 @@ test.each([
         stopped,
       );
       expect(registration?.recipe).toBeDefined();
-      return registration!;
+      const worker = parse(await readFile(runtime.deepScanConfigPath!, "utf8"))[
+        "worker_runtime"
+      ] as JsonObject;
+      expect(worker).not.toHaveProperty("shell_environment_policy");
+      const privateSettings = parse(
+        await readFile(
+          join(runtimeHome, `${worker["native_profile"]}.config.toml`),
+          "utf8",
+        ),
+      );
+      return { ...registration!, worker: { ...worker, ...privateSettings } };
     }
 
     const first = await start(explicit, scanDir);
@@ -357,9 +367,7 @@ test.each([
       { model: "initial-model", reasoningEffort: "low" },
       { model: "updated-model", reasoningEffort: "high" },
     ]);
-    const restored = parse(await readFile(runtime.deepScanConfigPath!, "utf8"))[
-      "worker_runtime"
-    ] as JsonObject;
+    const restored = second.worker as JsonObject;
     expect(restored).toMatchObject({
       ...ambientAuth,
       ...authOverrides,

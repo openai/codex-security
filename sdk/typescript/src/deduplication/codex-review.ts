@@ -272,11 +272,22 @@ export class CodexReviewRunner {
       }
       const sqliteHome = reviewSqliteHome(environment, executionConfig);
       if (hasCommandAuth(config)) {
-        args.push(
-          ...modelProviderConfigOverride(
-            resolveCommandAuthConfig(config, configuredCodexHome(environment)),
-          ).flatMap((value) => ["--config", value]),
+        // Native Codex merges this sparse table with the provider in its home.
+        const resolved = resolveCodexProfile(
+          resolveCommandAuthConfig(config, configuredCodexHome(environment)),
         );
+        const id = String(resolved["model_provider"]);
+        const providers = resolved["model_providers"] as Record<
+          string,
+          JsonObject
+        >;
+        const { cwd } = providers[id]!["auth"] as JsonObject;
+        if (cwd !== undefined)
+          args.push(
+            ...modelProviderConfigOverride({
+              model_providers: { [id]: { auth: { cwd } } },
+            }).flatMap((value) => ["--config", value]),
+          );
       }
       const stateDatabase = join(
         codexSecurityStateDirectory(environment),

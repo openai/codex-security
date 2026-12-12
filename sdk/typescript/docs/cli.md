@@ -294,9 +294,10 @@ model's catalog entry for the scan credentials. They prefer Blue, then Standard.
 If automatic selection finds only Red in the catalog, the scan stops before inference.
 `init` and `scan --dry-run` stay offline.
 
-When a scan uses a separate OpenAI API key, Codex reads workspace policy using
-the saved workspace login and its `chatgpt_base_url`. The project's
-`openai_base_url` routes model requests.
+When a scan uses independent credentials, such as a provider key or auth
+command, the saved workspace login keeps its own `chatgpt_base_url`. Model
+requests use the selected provider endpoint, including the project's
+`openai_base_url` for OpenAI.
 
 If metadata is missing, policy prevents discovery, or a saved login cannot use
 a private catalog URL, the scan warns and requests Standard. This can override
@@ -2824,7 +2825,7 @@ If only a related checkout has a completed scan, rerun shows its ID, path, and
 revision. Pass that ID to run the saved recipe using the files currently at its
 saved checkout and context paths. Reruns do not reload project files.
 The readable scan recipe records your authentication choice. A separate private
-replay profile stores explicit `openai_base_url`, `chatgpt_base_url`, and custom
+replay profile stores explicit endpoints, telemetry, MCP settings and custom
 `model_providers` settings, including any credentials written directly in
 `http_headers`. If you use `env_key` or `env_http_headers`, the profile stores
 the variable names. Set those variables when you rerun or resume. Settings

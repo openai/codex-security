@@ -1526,7 +1526,7 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
       inherit: "none",
       include_only: ["PATH"],
       exclude: ["EXCLUDED"],
-      set: { SHELL_MARKER: mode },
+      set: { SHELL_MARKER: `private-input-shell-${mode}` },
     },
     features: {
       goals: true,
@@ -1600,6 +1600,9 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     config,
     stringifyToml({
       ...parent,
+      ...(!explicit && {
+        "shell_environment_policy.set.SHELL_MARKER": `private-input-shell-${mode}`,
+      }),
       ...forbidden,
       profile: "selected",
       profiles: {
@@ -1779,6 +1782,18 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     const { model_providers, ...before } = overrides(preflight.argv);
     const { mcp_servers, ...runtime } = overrides(worker.argv);
     assert.deepEqual(before, runtime);
+    for (const child of [preflight, worker]) {
+      assert.doesNotMatch(
+        JSON.stringify(child.argv),
+        /X-Scan|token=sample|otlp-http/,
+      );
+    }
+    const overlay = worker.argv[worker.argv.indexOf("--profile") + 1];
+    assert.notEqual(overlay, mode);
+    await assert.rejects(readFile(path.join(home, overlay + ".config.toml")), {
+      code: "ENOENT",
+    });
+    Object.assign(runtime, plainToml(worker.profileContents));
     if (explicit) {
       assert.deepEqual(model_providers, {
         [provider]: {
@@ -1787,7 +1802,6 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
           requires_openai_auth: false,
         },
       });
-      assertFlagPair(worker.argv, "--profile", mode);
       assert.deepEqual(plainToml(worker.profileContents).model_providers, {
         [provider]: providerConfig,
       });
@@ -1803,6 +1817,9 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
       ...parent,
       ...selected,
       analytics: parent.analytics,
+      shell_environment_policy: {
+        set: { SHELL_MARKER: `private-input-shell-${mode}` },
+      },
       otel: {
         ...parent.otel,
         environment: "profile",
@@ -1888,10 +1905,12 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
       );
       const launch = launches.find((l) => l.args[0] === "exec");
       assert.ok(launch);
-      const overrides = nativeConfigOverrides(
-        (await readJson(launch.markerPath)).argv,
-      );
-      const selected = plainToml(overrides.join("\n"));
+      const invocation = await readJson(launch.markerPath);
+      const overrides = nativeConfigOverrides(invocation.argv);
+      const selected = {
+        ...plainToml(invocation.profileContents),
+        ...plainToml(overrides.join("\n")),
+      };
       for (const name of [
         "analytics",
         "cli_auth_credentials_store",

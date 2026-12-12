@@ -397,9 +397,13 @@ describe("semantic scan comparison", () => {
     },
   );
 
-  test.each(["amazon-bedrock", "fireworks"])(
-    "automatic comparison selects %s privately and respects the profile owner",
-    async (id) => {
+  test.each([
+    ["amazon-bedrock", false],
+    ["fireworks", false],
+    ["fireworks", true],
+  ] as const)(
+    "automatic comparison selects %s privately and respects the profile owner (shell overrides %p)",
+    async (id, shellOverrides) => {
       const home = await temporaryDirectory();
       const definition = {
         ...(id === "amazon-bedrock"
@@ -412,7 +416,12 @@ describe("semantic scan comparison", () => {
             }),
         http_headers: { "X-Private": "secret-marker" },
       };
-      const settings = selection(definition, id);
+      const settings = {
+        ...selection(definition, id),
+        ...(shellOverrides && {
+          shell_environment_policy: { set: { TOKEN: "secret-marker-shell" } },
+        }),
+      };
       const parent =
         id === "fireworks"
           ? await providerProfiles.createProviderProfile(home, settings)
@@ -456,7 +465,13 @@ describe("semantic scan comparison", () => {
         expect(turn.args).not.toContain("--sandbox");
         for (const { args } of model.launches)
           expect(args.join(" ")).not.toContain("secret-marker");
-        if (parent) {
+        if (parent && shellOverrides) {
+          expect(turn.profile).not.toBe(parent.path);
+          expect(existsSync(turn.profile!)).toBe(false);
+          expect(await readFile(parent.path, "utf8")).toContain(
+            "secret-marker-shell",
+          );
+        } else if (parent) {
           expect(turn.profile).toBe(parent.path);
           expect(parse(await readFile(parent.path, "utf8"))).toEqual(
             turn.privateConfig!,

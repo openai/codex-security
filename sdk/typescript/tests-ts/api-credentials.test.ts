@@ -304,8 +304,9 @@ describe("CodexSecurity credentials", () => {
       show_raw_agent_reasoning: true,
     };
     let path!: string;
+    let profilePath!: string;
     {
-      let captured!: CodexOptions;
+      let captured!: CodexOptions & { nativeProfile?: string };
       await using client = new TestClient(
         {
           pluginPath,
@@ -329,12 +330,19 @@ describe("CodexSecurity credentials", () => {
       path = captured.env!["CODEX_SECURITY_CONFIG_PATH"]!;
       expect(relative(managed, path).startsWith("..")).toBe(true);
       expect(captured.config).toMatchObject({
-        ...privateSettings,
         ...reasoning,
         default_permissions: "codex_security_scan",
         allow_login_shell: false,
         windows: { sandbox: "elevated" },
       });
+      expect(captured.config).not.toHaveProperty("mcp_servers");
+      expect(
+        JSON.stringify([captured.config, captured.configOverrides]),
+      ).not.toMatch(/private-(shell|mcp)-secret/u);
+      profilePath = join(managed, `${captured.nativeProfile}.config.toml`);
+      expect(await toml(profilePath)).toMatchObject(privateSettings);
+      if (process.platform !== "win32")
+        expect((await stat(profilePath)).mode & 0o777).toBe(0o600);
       expect(captured.config).not.toHaveProperty("projects");
       expect(captured.config).not.toHaveProperty("permissions");
       const persistent = await toml(join(managed, "config.toml"));
@@ -361,6 +369,7 @@ describe("CodexSecurity credentials", () => {
       );
     }
     expect(existsSync(path)).toBe(false);
+    expect(existsSync(profilePath)).toBe(false);
     expect(existsSync(managed)).toBe(true);
   });
 
