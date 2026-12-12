@@ -4,7 +4,11 @@ Select a **Code Repository** in Tenable Exposure Management Inventory. Copy its 
 
 ## Export the selection
 
-The [download and CSV capture helpers](../../examples/tenable-one/) are part of the Codex Security source repository. Run the Python commands from that repository's root. Set `TENABLE_ACCESS_KEY` and `TENABLE_SECRET_KEY` for a tenant with Inventory Export API access on `cloud.tenable.com`, or [use existing CSV exports](#from-existing-csv-exports). Keep the reports outside both the source repository and the checkout whose findings you are importing.
+Run the [TypeScript download and capture helpers](../../examples/tenable-one/) from the source repository's root with Node.js 22.18 or later on Linux. They use built-in Node.js modules and require no package installation. On other systems, run `python3 examples/tenable-one/download.py` or `python3 examples/tenable-one/capture.py` with the same arguments.
+
+Use a directory outside both repositories that you own and only you can write to. The Node.js helpers use `/proc/self/fd` to keep the directory open and publish a new file with owner-only permissions. Choose a fresh output filename for each export.
+
+For API downloads, set `TENABLE_ACCESS_KEY` and `TENABLE_SECRET_KEY` in the environment for a tenant with Inventory Export API access on `cloud.tenable.com`. The helper does not follow redirects. You can also [use existing CSV exports](#from-existing-csv-exports) without API credentials.
 
 ```sh
 umask 077
@@ -13,7 +17,7 @@ mkdir -p "$reports"
 asset_id=SELECTED_ASSET_UUID
 repository_url=https://github.com/example/project
 checkout=/path/to/project
-python3 examples/tenable-one/download.py --asset-id "$asset_id" \
+node examples/tenable-one/download.mts --asset-id "$asset_id" \
   --finding-id SELECTED_FINDING_UUID --repository-url "$repository_url" \
   --output "$reports/selection.json"
 ```
@@ -25,7 +29,7 @@ Repeat `--finding-id` for additional findings. The helper requests separate asse
 Use uncompressed CSVs with machine headers (`use_readable_name=false`). The asset export needs `asset_id,asset_class,asset_name`. The findings export needs `asset_id,finding_id,finding_name,finding_severity,state` for the selected repository. The default title header `finding_detection_name` is also accepted. Include `finding_description` and `finding_solution` when available. [Asset properties](https://developer.tenable.com/reference/inventory-asset-properties-list) · [Finding properties](https://developer.tenable.com/reference/inventory-finding-properties-list)
 
 ```sh
-python3 examples/tenable-one/capture.py --assets "$reports/assets.csv" \
+node examples/tenable-one/capture.mts --assets "$reports/assets.csv" \
   --findings "$reports/findings.csv" --asset-id "$asset_id" \
   --repository-url "$repository_url" --output "$reports/selection.json"
 ```
