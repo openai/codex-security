@@ -20,6 +20,9 @@ permissions:
 
 env:
   CODEX_SECURITY_VERSION: "0.1.30"
+  INVOICE_DESK_MODEL: "gpt-5.6-sol"
+  INVOICE_DESK_EFFORT: "high"
+  INVOICE_DESK_MODE: "standard"
 
 jobs:
   target:
@@ -45,7 +48,7 @@ jobs:
           persist-credentials: false
       - &set-up-node-js
         name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           package-manager-cache: false
@@ -144,6 +147,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           node trusted-workflow/.github/scripts/invoice-desk-target.mjs
+          # Keep the pinned reporter as one step output across checkout cleanup.
+          jq -Rrs '"metrics-source=" + tojson' trusted-workflow/.github/scripts/invoice-desk-metrics.mts >> "$GITHUB_OUTPUT"
           # The scanner can read outside its target; remove the guide and answer key.
           rm -rf -- "$GITHUB_WORKSPACE/source" "$GITHUB_WORKSPACE/trusted-workflow"
       - name: Scan with OpenAI inference
@@ -166,7 +171,7 @@ jobs:
           "$RUNNER_TEMP/codex-security-cli/node_modules/.bin/codex-security" scan . \
             --provider openai --auth api-key \
             --codex 'openai_base_url="https://us.api.openai.com/v1"' \
-            --model gpt-5.6-sol --effort high --mode standard \
+            --model "$INVOICE_DESK_MODEL" --effort "$INVOICE_DESK_EFFORT" --mode "$INVOICE_DESK_MODE" \
             --headless --format json \
             --output-dir "$RUNNER_TEMP/invoice-desk-scan" \
             > "$RUNNER_TEMP/invoice-desk-result.json" || scan_status=$?
@@ -193,72 +198,8 @@ jobs:
           SCAN_ELAPSED_SECONDS: ${{ steps.scan.outputs.elapsed-seconds }}
           PREVIOUS_CACHE_HIT: ${{ needs.target.outputs.cache-hit }}
           SCAN_CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
-        run: |
-          python3 - <<'PYTHON'
-          from collections import Counter
-          import json
-          import os
-          from pathlib import Path
-
-          root = Path(os.environ["RUNNER_TEMP"])
-          completed = os.environ["SCAN_EXIT_CODE"] == "0"
-          counts, total, usage, cost_range = {}, None, None, None
-          result = {}
-          result_path = root / "invoice-desk-result.json"
-          if result_path.is_file() and result_path.stat().st_size:
-              try:
-                  result = json.loads(result_path.read_text())
-              except json.JSONDecodeError:
-                  if completed:
-                      raise
-          raw_usage = (result.get("turn") or {}).get("usage")
-          if raw_usage is not None:
-              usage = {key: raw_usage.get(key) for key in (
-                  "input_tokens", "cached_input_tokens", "cache_write_input_tokens",
-                  "cache_write_input_tokens_reported", "output_tokens"
-              )}
-          cost_range = (result.get("cost") or {}).get("estimatedUsdRange")
-          coverage = result.get("coverage") or {}
-          if completed:
-              findings = json.loads((root / "invoice-desk-scan/findings.json").read_text())["findings"]
-              coverage = json.loads((root / "invoice-desk-scan/coverage.json").read_text())
-              counts = Counter(finding["severity"]["level"] for finding in findings)
-              total = len(findings)
-          metrics = {
-              "schemaVersion": 2,
-              "sourceSha": os.environ["SOURCE_SHA"],
-              "workflowSha": os.environ["GITHUB_SHA"],
-              "pullRequest": int(os.environ["PR_NUMBER"]) or None,
-              "cliVersion": os.environ["CODEX_SECURITY_VERSION"],
-              "model": "gpt-5.6-sol", "mode": "standard", "effort": "high",
-              "exitCode": int(os.environ["SCAN_EXIT_CODE"]),
-              "completed": completed,
-              "elapsedSeconds": int(os.environ["SCAN_ELAPSED_SECONDS"]),
-              "packageCacheReusedFromPreviousRun": os.environ["PREVIOUS_CACHE_HIT"] == "true",
-              "packageCacheRestoredForScan": os.environ["SCAN_CACHE_HIT"] == "true",
-              "findings": total, "findingsBySeverity": dict(counts),
-              "scope": {key: coverage.get(key, []) for key in ("includePaths", "excludePaths")},
-              "tokenUsage": usage, "estimatedUsdRange": cost_range,
-              "seedRecall": None,
-          }
-          (root / "invoice-desk-metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
-          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
-              summary.write("## Invoice Desk security scan\n\n")
-              summary.write("Source commit: `" + metrics["sourceSha"] + "`.\n\n")
-              if metrics["pullRequest"]:
-                  summary.write(f"Pull request: #{metrics['pullRequest']}.\n\n")
-              summary.write(f"Scan elapsed: **{metrics['elapsedSeconds']} seconds**. Package cache reused from an earlier run: **{metrics['packageCacheReusedFromPreviousRun']}**.\n\n")
-              if not completed:
-                  summary.write("The scan did not complete. Check the scan step and any saved reports; this is not a clean security result.\n")
-              else:
-                  summary.write(f"Scan completed. Reported findings: **{total}**.\n\n")
-                  summary.write("Scope:\n\n```json\n" + json.dumps(metrics["scope"], indent=2) + "\n```\n\n")
-                  summary.write("| Severity | Count |\n| --- | --- |\n")
-                  for severity in ("critical", "high", "medium", "low", "informational"):
-                      summary.write(f"| {severity} | {counts[severity]} |\n")
-                  summary.write("\nDownload the report and metrics artifacts to compare distinct root causes with the ten seeded cases. Extra reports and duplicates need review; raw counts do not measure recall.\n")
-              summary.write("\nScanner: @openai/codex-security@" + metrics["cliVersion"] + "; OpenAI gpt-5.6-sol; standard mode; high effort.\n")
-          PYTHON
+          METRICS_SOURCE: ${{ fromJSON(steps.recheck.outputs.metrics-source) }}
+        run: node --experimental-strip-types --eval "${METRICS_SOURCE:?}"
 
       - name: Save reports and metrics
         if: ${{ !cancelled() && steps.scan.outputs.exit-code != '' }}
