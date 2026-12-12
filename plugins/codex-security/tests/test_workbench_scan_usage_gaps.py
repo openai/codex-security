@@ -304,7 +304,7 @@ def test_missing_response_details_preserve_confirmed_thread_counts(
 
 @pytest.mark.parametrize("late_position", [0, 1, 2, 3])
 @pytest.mark.parametrize("reads", [0, 6, 10])
-@pytest.mark.parametrize("writes, thread_reads", [(0, 0), (20, None)])
+@pytest.mark.parametrize("writes, thread_reads", [(0, 0), (0, None), (10, None), (20, None)])
 def test_later_missing_reads_cannot_validate_a_parent_replay(
     scan_usage, tmp_path, late_position, reads, writes, thread_reads
 ):

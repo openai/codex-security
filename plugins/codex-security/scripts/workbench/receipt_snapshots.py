@@ -141,7 +141,14 @@ class _CacheLimits:
             self.known_reasoning,
             prior.known_reasoning + turn.known_reasoning + delta.known_reasoning,
         )
-        self.reads = min(self.reads, prior.reads + turn.reads + delta.reads)
+        # Closing the gap also narrows the last thread report. Receipts
+        # after that report cannot account for reads at its earlier total.
+        corrected = prior.reads + turn.reads + delta.reads
+        if self.read_limit is not None and corrected < self.reads:
+            at_inputs, at_outputs, limit = self.read_limit
+            later_reads = self.reads - limit
+            self.read_limit = (at_inputs, at_outputs, max(0, corrected - later_reads))
+        self.reads = min(self.reads, corrected)
         self.writes = min(self.writes, prior.writes + turn.writes + delta.writes)
         self.combined = min(self.combined, prior.combined + turn.combined + delta.combined)
         self.unclassified_outputs = min(
