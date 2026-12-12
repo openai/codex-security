@@ -328,6 +328,39 @@ def git_command(
         empty_output = "" if text else b""
         return subprocess.CompletedProcess(full_command, 127, empty_output, empty_output)
     try:
+        index = 0
+        while index < len(args) and args[index].startswith("-"):
+            index += 2 if args[index] in {"-c", "-C", "--git-dir", "--work-tree"} else 1
+        if index < len(args) and args[index] in {"diff", "status", "apply", "update-index"}:
+            context = [*command, *args[:index]]
+            # GIT_CONFIG selects a different file for git-config only.
+            environment.pop("GIT_CONFIG", None)
+            config = subprocess.run(
+                [*context, "config", "--name-only", "--null", "--list"],
+                capture_output=True,
+                env=environment,
+                check=False,
+            )
+            if config.returncode:
+                return subprocess.CompletedProcess(
+                    full_command,
+                    config.returncode,
+                    "" if text else b"",
+                    os.fsdecode(config.stderr) if text else config.stderr,
+                )
+            options = ["-c", "core.hooksPath=/dev/null"]
+            drivers = {
+                key.rsplit(b".", 1)[0]
+                for key in config.stdout.split(b"\0")
+                if key.startswith(b"filter.") and key.endswith((b".clean", b".process", b".smudge"))
+            }
+            # A required driver with no command fails only if Git needs conversion.
+            for driver in sorted(drivers):
+                if b"=" in driver:
+                    raise SystemExit("Cannot override the configured Git filter.")
+                for setting in ("clean=", "process=", "smudge=", "required=true"):
+                    options.extend(["-c", f"{os.fsdecode(driver)}.{setting}"])
+            full_command = [*context, *options, *args[index:]]
         output_options = (
             {"capture_output": True}
             if stdout_file is None
@@ -766,7 +799,6 @@ def verify_assumed_unchanged_files(target: Path) -> None:
             "--really-refresh",
             text=False,
             environment_overrides={"GIT_INDEX_FILE": str(index_copy)},
-            # A repository's clean filter can run while Git compares working-tree bytes.
             inherit_git_environment=False,
             offline=True,
         )
@@ -859,7 +891,8 @@ def _git_content_digest(
         "--full-index",
         "--no-ext-diff",
         "--no-textconv",
-        "--ignore-submodules=none",
+        # Populated submodules are checked separately with their own configuration.
+        "--ignore-submodules=dirty",
         "HEAD",
         "--",
         *source_pathspecs,
@@ -994,7 +1027,7 @@ def require_clean_submodule_worktrees(target: Path) -> None:
             "--porcelain=v1",
             "-z",
             "--untracked-files=all",
-            "--ignore-submodules=none",
+            "--ignore-submodules=dirty",
         )
         if status is None:
             raise SystemExit(f"Could not inspect Git submodule contents: {relative_path}")

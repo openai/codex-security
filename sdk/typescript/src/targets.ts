@@ -1,3 +1,4 @@
+import { worktreeConfig } from "./git-worktree.js";
 import { normalizedScanRelativePath } from "./contract-values.js";
 import { isNonEmptyString } from "./value.js";
 import { isUtf8 } from "node:buffer";
@@ -813,9 +814,23 @@ export async function validateCommittedDiffCheckout(
     );
   }
 
+  await requireCleanWorktree(repository, signal);
+}
+
+async function requireCleanWorktree(
+  repository: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  // Inspect each populated checkout with its own filter settings. Git still
+  // checks the recorded submodule revision in the parent.
   const status = await gitOutput(
     repository,
-    ["status", "--porcelain=v1", "--untracked-files=all"],
+    [
+      "status",
+      "--porcelain=v1",
+      "--untracked-files=all",
+      "--ignore-submodules=dirty",
+    ],
     signal,
   );
   if (status.length !== 0) {
@@ -825,8 +840,17 @@ export async function validateCommittedDiffCheckout(
   }
 
   const tracked = (
-    await gitOutput(repository, ["ls-files", "-v", "-z"], signal)
-  ).split("\0");
+    await gitOutput(
+      repository,
+      ["ls-files", "-v", "--stage", "-z"],
+      signal,
+      undefined,
+      undefined,
+      "buffer",
+    )
+  )
+    .toString("latin1")
+    .split("\0");
   if (tracked.some((entry) => /^[Ss] /u.test(entry))) {
     throw new InvalidTargetError(
       "Committed-diff scans require a full repository checkout. Sparse checkouts are not supported; materialize skipped tracked files and retry.",
@@ -834,6 +858,27 @@ export async function validateCommittedDiffCheckout(
   }
   if (tracked.some((entry) => entry.startsWith("h "))) {
     await verifyAssumedUnchangedFiles(repository, signal);
+  }
+  for (const entry of tracked) {
+    if (!/^\S 160000 /u.test(entry)) continue;
+    const path = Buffer.from(entry.slice(entry.indexOf("\t") + 1), "latin1");
+    const child = resolve(repository, path.toString());
+    if (
+      !isUtf8(path) ||
+      !relative(repository, child) ||
+      relativePathIsOutside(relative(repository, child))
+    )
+      throw new InvalidTargetError("Could not inspect the Git submodule path.");
+    const canonical = await realpath(child).catch(nullIfMissingPath);
+    if (!canonical) continue;
+    if (relative(child, canonical))
+      throw new InvalidTargetError("The Git submodule path is linked.");
+    const marker = join(child, ".git");
+    const metadata = await lstat(marker).catch(nullIfMissingPath);
+    if (!metadata) continue;
+    requireDirectGitEntry(marker, metadata);
+    await requireGitRepository(child, signal);
+    await requireCleanWorktree(child, signal);
   }
 }
 
@@ -1094,16 +1139,24 @@ export async function gitOutput(
   );
   throwIfAborted(signal);
   const remoteUrl = args[0] === "remote" && args[1] === "get-url";
-  const { stdout } = await execFile(
-    command.executable,
-    ["-c", "core.fsmonitor=false", "-C", workingDirectory, ...args],
-    {
-      encoding: remoteUrl ? "buffer" : encoding,
+  const base = ["-c", "core.fsmonitor=false", "-C", workingDirectory];
+  const env = { ...command.environment, ...environment };
+  const config = worktreeConfig(args);
+  if (config) {
+    const cfg = await execFile(command.executable, [...base, ...config.query], {
+      encoding: "buffer",
       signal,
-      env: { ...command.environment, ...environment },
+      env,
       maxBuffer: Infinity,
-    },
-  );
+    });
+    args = config.command(cfg.stdout);
+  }
+  const { stdout } = await execFile(command.executable, [...base, ...args], {
+    encoding: remoteUrl ? "buffer" : encoding,
+    signal,
+    env,
+    maxBuffer: Infinity,
+  });
   if (encoding === "buffer") return stdout;
   if (Buffer.isBuffer(stdout) && !isUtf8(stdout))
     throw new Error(
