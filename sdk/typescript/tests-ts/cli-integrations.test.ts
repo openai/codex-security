@@ -471,6 +471,106 @@ args = ["--yes", "@openai/codex-security", "--mcp"]
     expect(await readFile(external, "utf8")).toBe("{}");
   });
 
+  test.each(["mcp_servers", "mcp_servers.codex-security"])(
+    "Codex registration does not overwrite a non-table %s",
+    async (key) => {
+      await using temp = await scopedTemporaryDirectory("mcp-invalid-");
+      const { env, run } = await isolatedCli(temp.path);
+      await mkdir(env.CODEX_HOME);
+      const config = join(env.CODEX_HOME, "config.toml");
+      const original = `${key} = 2026-01-01\n`;
+      await writeFile(config, original);
+      const result = await run("mcp", "add", "--agent=codex");
+      expect(result.status, result.stderr).toBe(2);
+      expect(result.stderr).toContain("Invalid Codex MCP");
+      expect(await readFile(config, "utf8")).toBe(original);
+    },
+  );
+
+  test("initial Codex registration preserves mixed TOML arrays in other servers", async () => {
+    await using temp = await scopedTemporaryDirectory("mcp-register-");
+    const { env, run } = await isolatedCli(temp.path);
+    await mkdir(env.CODEX_HOME);
+    const config = join(env.CODEX_HOME, "config.toml");
+    await writeFile(
+      config,
+      `[mcp_servers.other]
+command = "other"
+env_vars = ["ONE", { name = "TWO", source = "local" }]
+`,
+    );
+    const result = await run("mcp", "add", "--agent=codex", "--json");
+    expect(result.status, result.stderr).toBe(0);
+    expect(Bun.TOML.parse(await readFile(config, "utf8"))).toEqual({
+      mcp_servers: {
+        "codex-security": defaultLauncher,
+        other: {
+          command: "other",
+          env_vars: ["ONE", { name: "TWO", source: "local" }],
+        },
+      },
+    });
+  });
+
+  test("Codex registration retains server preferences across launcher updates", async () => {
+    await using temp = await scopedTemporaryDirectory("mcp-policy-");
+    const { env, run } = await isolatedCli(temp.path);
+    await mkdir(env.CODEX_HOME);
+    const config = join(env.CODEX_HOME, "config.toml");
+    await writeFile(
+      config,
+      `[mcp_servers.codex-security]
+command = "example-server"
+env = { MODE = "example" }
+enabled = false
+disabled_tools = ["info"]
+[mcp_servers.other]
+command = "other"
+`,
+    );
+    const result = await run("mcp", "add", "--json");
+    expect(result.status, result.stderr).toBe(0);
+    expect(Bun.TOML.parse(await readFile(config, "utf8"))).toEqual({
+      mcp_servers: {
+        "codex-security": {
+          ...defaultLauncher,
+          enabled: false,
+          disabled_tools: ["info"],
+        },
+        other: { command: "other" },
+      },
+    });
+    const unchanged = "# user notes\n" + (await readFile(config, "utf8"));
+    await writeFile(config, unchanged);
+    expect((await run("mcp", "add", "--agent=codex", "--json")).status).toBe(0);
+    expect(await readFile(config, "utf8")).toBe(unchanged);
+  });
+
+  test.each([
+    ["sample-server", 'command = "sample-server"\nenv = { MODE = "test" }'],
+    ["https://mcp.example.invalid", 'url = "https://mcp.example.invalid"'],
+  ])(
+    "Codex keeps the existing config for %s with implicit launcher defaults",
+    async (command, settings) => {
+      await using temp = await scopedTemporaryDirectory("mcp-defaults-");
+      const { env, run } = await isolatedCli(temp.path);
+      await mkdir(env.CODEX_HOME);
+      const path = join(env.CODEX_HOME, "config.toml");
+      const original = `# Server settings\n[mcp_servers.codex-security]\n${settings}\n`;
+      await writeFile(path, original);
+      const result = await run(
+        "mcp",
+        "add",
+        "--agent=codex",
+        "--command",
+        command,
+        "--json",
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(await readFile(path, "utf8")).toBe(original);
+    },
+  );
+
   const grouping = "lists installed guidance at the selected grouping depth";
   test(grouping, async () => {
     await using temp = await scopedTemporaryDirectory("cli-skill-grouping-");
