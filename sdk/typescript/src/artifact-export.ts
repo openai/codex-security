@@ -1,18 +1,22 @@
 import { normalizedScanRelativePath } from "./contract-values.js";
-import { readCompletedThreatModelPath } from "./contract.js";
 import type { ScanManifest } from "./models.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import { spawn } from "node:child_process";
 import { realpath as callbackRealpath } from "node:fs";
-import { lstat, realpath } from "node:fs/promises";
+import { access, constants, lstat, realpath } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { finished as watchFinished, Writable } from "node:stream";
 import { finished, pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import type { JsonObject } from "./config.js";
 import { resolveConfigPath } from "./config-path.js";
+import {
+  readCompletedThreatModelPath,
+  readSealedFindingsExport,
+} from "./contract.js";
 import { CodexSecurityError } from "./errors.js";
 import {
+  abortable,
   pathAncestors,
   relativePathIsOutside as isOutsidePath,
 } from "./targets.js";
@@ -267,6 +271,17 @@ export async function readThreatModelPath(
   }
 }
 
+async function supportsSealedFileLookup(): Promise<boolean> {
+  if (process.platform !== "linux") return true;
+  // On Linux the Node reader walks children through held parent descriptors.
+  try {
+    await access("/proc/self/fd", constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function runArtifactExport(
   arguments_: ArtifactExportArguments,
   output?: ArtifactOutput,
@@ -274,6 +289,38 @@ export async function runArtifactExport(
 ): Promise<string | undefined> {
   const artifact = arguments_.artifact ?? "findings";
   resolveArtifactFormat(artifact, arguments_.format, arguments_.avitTemplate);
+  if (
+    artifact === "findings" &&
+    arguments_.format === "json" &&
+    arguments_.output === "-" &&
+    arguments_.pythonPath === undefined &&
+    (await supportsSealedFileLookup())
+  ) {
+    if (arguments_.sourceRoot !== undefined) {
+      throw new CodexSecurityError(
+        "source-root is only supported for SARIF exports",
+      );
+    }
+    const { scanDir, signal } = arguments_;
+    const { findingsBytes, deferredCount } = await readSealedFindingsExport(
+      scanDir,
+      signal,
+    );
+    const count = deferredCount ?? arguments_.savedDeferredCount;
+    if (count) {
+      writeOptionalDiagnostic(
+        diagnostics,
+        `codex-security: warning: Deferred review items: ${count}\n`,
+      );
+    }
+    if (output === undefined) return findingsBytes.toString("utf8");
+    // Let the writer handle its pending callback and any late stream error.
+    await abortable(
+      () => writeArtifactOutput(output, findingsChunks(findingsBytes, signal)),
+      signal,
+    );
+    return;
+  }
   const source = await resolveArtifactSource(arguments_.sourceRoot);
   const result = await runArtifactHelper(
     [
@@ -504,6 +551,14 @@ export async function exportArtifact(
     path: arguments_.output === "-" ? null : arguments_.output,
     provenance: description?.provenance ?? null,
   };
+}
+
+async function* findingsChunks(bytes: Buffer, signal?: AbortSignal) {
+  const chunkSize = 64 * 1024;
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    if (signal?.aborted) return;
+    yield bytes.subarray(offset, offset + chunkSize);
+  }
 }
 
 export function writeOptionalDiagnostic(

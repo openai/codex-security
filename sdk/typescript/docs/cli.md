@@ -3009,6 +3009,18 @@ An existing default output file is preserved. Pass `--output FILE` to choose
 a filename or explicitly replace it. Use `--output -` to pipe the complete
 artifact. Response filters, token controls, and `--full-output` require a
 command that returns a formatted response.
+
+Supply a sealed scan directory to verify and pipe its original `findings.json`
+bytes to stdout with Node.js. On Linux, this uses `/proc/self/fd` and falls
+back to Python if that directory is unavailable.
+
+```bash
+codex-security export /path/to/scan-results --export-format json --output -
+```
+
+Selecting a saved scan by ID or latest, writing to a file, or choosing another
+artifact or format requires Python. Supplying `--python` uses that interpreter.
+
 To select a saved scan by its ID and export JSON, run:
 
 ```bash

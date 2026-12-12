@@ -107,6 +107,27 @@ export async function loadContract(
   return (await loadContractWithScanDirectory(scanDirectory, options)).contract;
 }
 
+export async function readSealedFindingsExport(
+  scanDirectory: string,
+  signal?: AbortSignal,
+): Promise<{ findingsBytes: Buffer; deferredCount: number | undefined }> {
+  return translateContractError(signal, async (helper) => {
+    const { findingsBytes, contract } = await helper.loadSealedContract(
+      scanDirectory,
+      {
+        profile: "findings-export",
+        signal,
+      },
+    );
+    const { manifest, review } = contract as LoadedContract;
+    // Tracking materializes synthetic coverage for inline manifests.
+    const deferredCount = manifest.scan.coverageRef
+      ? (review["deferredCount"] ?? 0)
+      : manifest.scan.review?.["deferredCount"];
+    return { findingsBytes, deferredCount };
+  });
+}
+
 export async function loadContractWithScanDirectory(
   scanDirectory: string,
   options: LoadContractOptions,

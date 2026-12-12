@@ -114,17 +114,20 @@ export async function loadSealedContract(
     expectedManifestDigest?: string;
     signal?: AbortSignal;
     // Preserve the existing readers' admission rules without changing public SDK options.
-    profile?: ContractProfile;
+    profile?: ContractProfile | "findings-export";
   } = {},
 ): Promise<{
   contract: LoadedSealedContract;
   threatModelPath: string | null;
   scanDirectory: string;
   fileDigests: ReadonlyMap<string, string>;
+  findingsBytes: Buffer | undefined;
 }> {
   const operation = options.profile ?? "sdk";
   // Saved models share tracking's file checks, but follow the current
   // projection rules for Markdown content and integral line numbers.
+  const validationProfile =
+    operation === "findings-export" ? "tracking" : operation;
   const profile = operation === "sdk" ? "sdk" : "tracking";
   const validators = await loadContractValidators(
     options.pluginRoot ??
@@ -136,7 +139,7 @@ export async function loadSealedContract(
         ),
       ),
     options.signal,
-    operation,
+    validationProfile,
   );
   return withVerifiedScanRoot(
     scanDirectory,
@@ -149,6 +152,7 @@ export async function loadSealedContract(
     const fileDigests = new Map<string, string>();
     const payloads: Record<string, unknown> = {};
     const manifestFile = "scan-manifest.json";
+    let findingsBytes: Buffer | undefined;
     async function readScanJson(filename: keyof typeof DOCUMENTS) {
       const bytes = await readHeldFile(
         scanRoot,
@@ -156,10 +160,12 @@ export async function loadSealedContract(
         filename,
         options.signal,
       );
+      if (operation === "findings-export" && filename === "findings.json")
+        findingsBytes = bytes;
       fileDigests.set(filename, hash("sha256", bytes));
       const path =
         profile === "tracking" ? filename : join(scanRoot.path, filename);
-      return parseJson(path, bytes, operation);
+      return parseJson(path, bytes, validationProfile);
     }
     const rawManifest = await readScanJson(manifestFile);
     if (
@@ -172,9 +178,16 @@ export async function loadSealedContract(
       );
     }
     payloads[manifestFile] = rawManifest;
-    const hasCoverage =
-      isRecord(rawManifest["scan"]) &&
-      rawManifest["scan"]["coverageRef"] !== undefined;
+    const scan = rawManifest["scan"];
+    if (
+      operation === "findings-export" &&
+      isRecord(scan) &&
+      (!Array.isArray(scan["artifacts"]) || scan["artifacts"].length === 0)
+    )
+      throw new ContractValidationError(
+        "manifest.scan: JSON export requires a sealed scan",
+      );
+    const hasCoverage = isRecord(scan) && scan["coverageRef"] !== undefined;
     for (const filename of ["findings.json", "coverage.json"] as const) {
       if (filename === "coverage.json" && !hasCoverage) continue;
       payloads[filename] = await readScanJson(filename);
@@ -288,6 +301,7 @@ export async function loadSealedContract(
           : null,
       scanDirectory: scanRoot.path,
       fileDigests,
+      findingsBytes,
     };
   }
 }
