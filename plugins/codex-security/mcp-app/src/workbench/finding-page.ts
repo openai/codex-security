@@ -1,8 +1,15 @@
 import type { DatabaseSync } from "node:sqlite";
 import { hash } from "node:crypto";
+import { compareCodePoints } from "../helpers/json";
+import type { FindingsDocument } from "../models";
+import { sourceForScan } from "./scan-source";
 import { databaseEncoding, readHistory } from "./database";
 import { severityOrder, validPage } from "./finding-index";
-import { renderFindings } from "./finding-result";
+import {
+  locationLimit,
+  previewLocations,
+  renderFindings,
+} from "./finding-result";
 import { caseFold, stripScanText } from "./scan-text";
 import { resolveScanId } from "./scan-thread";
 
@@ -39,6 +46,41 @@ const rank = severityOrder
   .join(" ");
 
 export const scanFindingLimit = 20;
+
+// New occurrences share one timestamp. Probe the same first page and sites
+// renderFindings will read after indexing, while Python can still take over.
+export function canPreviewFindings(
+  db: DatabaseSync,
+  scanId: string,
+  { findings }: FindingsDocument,
+) {
+  if (!findings.length) return true;
+  const source = sourceForScan(db, scanId);
+  if (!source) return false;
+  const page = [...findings]
+    .sort(
+      (a, b) =>
+        severityOrder.indexOf(a.severity.level) -
+          severityOrder.indexOf(b.severity.level) ||
+        compareCodePoints(a.occurrenceId, b.occurrenceId),
+    )
+    .slice(0, scanFindingLimit);
+  return page.every(({ locations }) => {
+    const sites = [...locations]
+      .sort(
+        (a, b) =>
+          Number(b.role === "root_control") - Number(a.role === "root_control"),
+      )
+      .slice(0, locationLimit)
+      .map(({ path, role, startLine, endLine }) => ({
+        path,
+        role: role ?? null,
+        startLine,
+        endLine: endLine ?? startLine,
+      }));
+    return previewLocations(source, sites) !== undefined;
+  });
+}
 
 function needsPython(
   database: DatabaseSync,
