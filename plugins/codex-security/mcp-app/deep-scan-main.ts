@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import {
+  savedScanCommand,
   PLUGIN_ROOT,
   runWorkbench as runWorkbenchCommand,
 } from "./src/workbench-client.js";
@@ -40,7 +41,7 @@ export async function runCliDeepScan(): Promise<void> {
     scanId = input.scanId;
     const pluginRoot = PLUGIN_ROOT;
     process.chdir(pluginRoot);
-    const store = new WorkbenchDeepScanStore(runWorkbench);
+    const store = new WorkbenchDeepScanStore(runWorkbench, savedScanCommand);
     const parentSandbox = resolveDeepWorkerParentSandbox({
       _meta: {
         "codex/sandbox-state-meta": {

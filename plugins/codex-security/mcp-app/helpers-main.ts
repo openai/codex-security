@@ -119,6 +119,14 @@ function runHelper(): void {
       "Usage: list-repositories\nReads stateDirectory and repository filters from JSON on stdin. Lists repositories or returns requiresPython for unsupported history.",
     "list-scans":
       "Usage: list-scans\nReads stateDirectory and scan filters from JSON on stdin. Lists scans or returns requiresPython for unsupported filters, checkout identities or timestamps.",
+    "get-deep-scan":
+      "Usage: get-deep-scan\nReads stateDirectory and payload.scanId and payload.threadId from JSON on stdin. Returns requiresPython for unsupported requests.",
+    "upsert-deep-scan-worker":
+      "Usage: upsert-deep-scan-worker\nReads stateDirectory and a worker mutation payload from JSON on stdin. Returns requiresPython for unsupported requests.",
+    "record-deep-scan-iteration":
+      "Usage: record-deep-scan-iteration\nReads stateDirectory and a checkpoint payload with ordered inputWorkerId entries from JSON on stdin. Returns requiresPython for unsupported requests.",
+    "acknowledge-deep-scan-result":
+      "Usage: acknowledge-deep-scan-result\nReads stateDirectory and payload.scanId from JSON on stdin. Returns requiresPython for unsupported requests.",
     "rename-scan":
       "Usage: rename-scan\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId and name. Changes only the scan's display name.",
     "get-scan-feedback":

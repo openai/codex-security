@@ -80,9 +80,14 @@ export async function savedScanCommand(
     | "update-progress"
     | "list-scans"
     | "list-findings"
+    | "get-deep-scan"
+    | "upsert-deep-scan-worker"
+    | "record-deep-scan-iteration"
+    | "acknowledge-deep-scan-result"
     | "list-global-findings"
     | "list-repositories",
   fields: WorkbenchFields,
+  fallback: (args: string[]) => Promise<JsonObject> = runWorkbench,
 ): Promise<JsonObject> {
   const stateDirectory = bundledDirectory(process.env.CODEX_SECURITY_STATE_DIR);
   if (
@@ -101,7 +106,7 @@ export async function savedScanCommand(
     if (command === "rename-scan" || result.requiresPython !== true)
       return result;
   }
-  return runWorkbench(workbenchArgs(command, fields));
+  return fallback(workbenchArgs(command, fields));
 }
 
 interface WorkbenchOptions {

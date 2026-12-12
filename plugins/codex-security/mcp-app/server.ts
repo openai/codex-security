@@ -577,7 +577,10 @@ export function createCodexSecurityServer(): McpServer {
   >();
   // Serialize start-or-join so a scan creates only one coordinator.
   const deepScanStartLock = new AsyncLock();
-  const deepScanStore = new WorkbenchDeepScanStore(runWorkbench);
+  const deepScanStore = new WorkbenchDeepScanStore(
+    runWorkbench,
+    savedScanCommand,
+  );
   const authenticatedArtifactClaims = new Map<
     string,
     {
@@ -2423,6 +2426,7 @@ function workbench(
       fields.requestId === undefined &&
       fields.actionToken === undefined) ||
     command === "list-findings" ||
+    command === "acknowledge-deep-scan-result" ||
     command === "list-global-findings" ||
     command === "list-repositories" ||
     (command === "update-progress" &&
