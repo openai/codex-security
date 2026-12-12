@@ -41,6 +41,10 @@ const campaignScope = new AsyncLocalStorage<{
   ) => ToolPathView;
 }>();
 
+export function protectedExecutableRoots(): readonly string[] {
+  return campaignScope.getStore()?.roots ?? [];
+}
+
 function canonicalRoot(root: string): Promise<string> {
   return realpath(root).catch(() => resolve(root));
 }
@@ -75,9 +79,7 @@ export async function withProtectedExecutableRoots<T>(
 ): Promise<T> {
   const canonical = await Promise.all(roots.map(canonicalRoot));
   const scope = {
-    roots: [
-      ...new Set([...(campaignScope.getStore()?.roots ?? []), ...canonical]),
-    ],
+    roots: [...new Set([...protectedExecutableRoots(), ...canonical])],
     views: new Map<string, ToolPathView>(),
     project: await campaignPathHelper(),
   };

@@ -40,6 +40,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { errorMonitor } from "node:events";
 import {
   accessSync,
+  type BigIntStats,
   constants,
   createReadStream,
   existsSync,
@@ -203,6 +204,7 @@ import {
   listLocalFindingPublications,
   readLocalImportHistory,
   selectLocalExternalFindings,
+  resolveLocalImportCheckout,
   readLocalExternalFindings,
   type CloudFindingDestination,
   type LocalExternalImportPreview,
@@ -494,6 +496,7 @@ import {
   inspectTrustedExecutable,
   isWithin,
   resolveTrustedExecutable,
+  withProtectedExecutableRoots,
 } from "./trusted-executable.js";
 import {
   BUNDLED_PLUGIN_VERSION,
@@ -842,6 +845,12 @@ function publicationIssueUrl(value: string | undefined): string | undefined {
   }
 
   return value;
+}
+
+function createIsolatedRuntimeHome(protectedRoots: string[]) {
+  return createIsolatedHome(undefined, (path) =>
+    requireOutputOutsideRepositories(protectedRoots, path, "runtime"),
+  );
 }
 
 function renderImportedFindings(
@@ -1864,13 +1873,10 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
     const workspace =
       pluginPath === undefined
         ? undefined
-        : await createIsolatedHome(undefined, (path) =>
-            requireOutputOutsideRepositories(
-              [...protectedRoots, ...gitProtectedRoots],
-              path,
-              "runtime",
-            ),
-          );
+        : await createIsolatedRuntimeHome([
+            ...protectedRoots,
+            ...gitProtectedRoots,
+          ]);
     try {
       return await runWorkbench(
         {
@@ -4662,7 +4668,10 @@ export async function main(
       });
     },
   });
-  for (const verb of ["import", "upload"] as const) {
+  function findingsCommand(
+    verb: "import" | "upload",
+    collector?: { name: string; checkoutIdentity: BigIntStats },
+  ) {
     const local = verb === "import";
     const file = local
       ? z.string().describe("Saved scanner report.")
@@ -4670,7 +4679,7 @@ export async function main(
           .string()
           .optional()
           .describe("Saved scanner report. Omit when using --import-id.");
-    findingFeedback.command(verb, {
+    return Cli.command({
       description: local
         ? "Save scanner evidence locally without contacting Cloud."
         : "Upload a scanner report or a saved import to Cloud.",
@@ -4974,7 +4983,10 @@ export async function main(
                   return (
                     dependencies.prepareLocalExternalImport ??
                     prepareLocalExternalImport
-                  )(report, publicationOptions, readerDependencies);
+                  )(report, publicationOptions, {
+                    ...readerDependencies,
+                    checkoutIdentity: collector?.checkoutIdentity,
+                  });
                 }
                 return prepareExternalPublication(report, publicationOptions, {
                   ...cloudDependencies,
@@ -4993,7 +5005,7 @@ export async function main(
                   showExclusions(preview.excluded);
                   showFindingSample(preview.findings);
                   writeDiagnostic(
-                    `Evidence file: ${diagnosticValue(report)}\nImported evidence remains not assessed by Codex.\nUse --dry-run --format json to inspect all normalized findings and complete evidence before storing them.\n`,
+                    `${collector ? `Collected from: ${collector.name}` : `Evidence file: ${diagnosticValue(report)}`}\nImported evidence remains not assessed by Codex.\nUse --dry-run --format json to inspect all normalized findings and complete evidence before storing them.\n`,
                   );
                 };
                 const disposition = externalImportDisposition(preview);
@@ -5159,6 +5171,9 @@ export async function main(
       },
     });
   }
+  const importFile = findingsCommand("import");
+  findingFeedback.command("import", importFile);
+  findingFeedback.command("upload", findingsCommand("upload"));
   publication.command("check", {
     description:
       "Check saved scan history and Linear access without creating issues.",
@@ -5207,7 +5222,149 @@ export async function main(
   const imports = Cli.create("import", {
     description:
       "Collect findings from Continuum, GitHub, Semgrep, Snyk or Sonar.",
-  }).command("github", {
+  });
+  const collect = Cli.create("collect", {
+    description: "Fetch findings from a scanner and save them locally.",
+  });
+  findingFeedback.command(collect);
+  // Expose only the local workbench flags, preserving the file command's defaults.
+  const fileOptions = importFile.options!.shape;
+  const localOptions = z.object({
+    repository: fileOptions.repository,
+    sourceKey: fileOptions.sourceKey,
+    dryRun: fileOptions.dryRun,
+    yes: fileOptions.yes.describe("Confirm local storage without prompting."),
+  });
+  const collectors = {
+    command<
+      Args extends z.ZodObject,
+      Options extends z.ZodObject,
+      Output extends z.ZodType,
+    >(
+      name: "github" | "github-advisories" | "snyk" | "semgrep" | "continuum",
+      definition: Cli.FileCommand<Args, undefined, Options, Output>,
+    ) {
+      imports.command(name, definition);
+      type CollectorOptions = Parameters<typeof definition.run>[0]["options"];
+      // Keep credentials, selectors, validation and pagination on the same path
+      // as the raw collector. Output filtering applies only to the receipt.
+      const singleContinuumFinding = (options?: Record<string, unknown>) =>
+        name === "continuum" && options?.["findingId"] !== undefined;
+      const options = definition
+        .options!.safeExtend({
+          ...localOptions.shape,
+          ...(name === "continuum" && {
+            sourceRepositoryUrl: fileOptions.sourceRepositoryUrl.describe(
+              "Verified repository URL required with --finding-id.",
+            ),
+          }),
+        })
+        .refine(
+          (options) =>
+            !singleContinuumFinding(options) ||
+            options["sourceRepositoryUrl"] !== undefined,
+          { message: "--finding-id requires --source-repository-url." },
+        );
+
+      collect.command<typeof name, Args, undefined, typeof options>(name, {
+        args: definition.args,
+        description: definition.description + " Save the selection locally.",
+        usage: definition.usage,
+        examples: definition.examples?.map(({ args, options }) => ({
+          args,
+          options: {
+            ...options,
+            ...(singleContinuumFinding(options) && {
+              sourceRepositoryUrl: "https://github.com/example/project",
+            }),
+            dryRun: true,
+          },
+        })),
+        hint: "Use --dry-run to preview the selection. Confirm to store it locally, then use findings upload --import-id ID to upload it separately.",
+        destructive: true,
+        options,
+        async run(context) {
+          // safeExtend preserves provider checks, including cross-field refinements.
+          const selected = context.options as CollectorOptions &
+            z.output<typeof localOptions> & { sourceRepositoryUrl?: string };
+          const {
+            repository = ".",
+            sourceKey,
+            dryRun,
+            yes,
+            sourceRepositoryUrl,
+          } = selected;
+          const location = {
+            environment: dependencies.environment,
+            cwd: dependencies.currentDirectory(),
+          };
+          const { repository: checkout, protectedRoot: roots } =
+            await resolveLocalImportCheckout(repository, location);
+          // Delegated import also launches tools after collection finishes.
+          const source = context.options["sourceRoot"];
+          if (typeof source === "string" && source !== checkout) {
+            const { protectedRoot } = await resolveLocalImportCheckout(
+              source,
+              location,
+            );
+            roots.push(...protectedRoot);
+          }
+          const checkoutIdentity = await lstat(checkout, { bigint: true });
+          return withProtectedExecutableRoots(roots, async () => {
+            const capture = await definition.run({
+              ...context,
+              options: selected,
+            });
+            if (exitCode !== 0 || capture === undefined) return capture;
+            const rows =
+              name === "continuum" && isJsonObject(capture)
+                ? capture["issues"]
+                : capture;
+            if (Array.isArray(rows) && !rows.length) {
+              if (!context.formatExplicit && useDefaultOutput(context.format))
+                renderedOutput = "No findings collected. Nothing was stored.\n";
+              return {
+                read: 0,
+                findings: [],
+                excluded: [],
+                imported: false,
+                dryRun,
+              };
+            }
+            // Run the same file reader over a private capture, outside the checkout.
+            const directory = await createIsolatedRuntimeHome(roots);
+            try {
+              const file = join(directory, "report.json");
+              await writeFile(file, JSON.stringify(capture), {
+                mode: 0o600,
+                flag: "wx",
+              });
+              return await findingsCommand("import", {
+                name,
+                checkoutIdentity,
+              }).run({
+                ...context,
+                args: { file },
+                options: {
+                  repository: checkout,
+                  provider: name === "github-advisories" ? "github" : name,
+                  sourceKey,
+                  sourceRepositoryUrl,
+                  dryRun,
+                  yes,
+                  rememberSource: false,
+                },
+              });
+            } finally {
+              await cleanupSdkDirectory(directory);
+            }
+          });
+        },
+      });
+      return this;
+    },
+  };
+  collectors.command("github", {
     examples: [{ args: { repository: "owner/repo" } }],
     description: "Read GitHub code scanning alerts without changing GitHub.",
     hint: "Save complete --format json output for findings import --provider github. This command reads code-scanning alerts; Dependabot and secret-scanning alerts are not supported. To save CSV or JSON findings as a local scan, use codex-security scan import --help.",
@@ -5337,7 +5494,7 @@ export async function main(
     escapeFrameworkOutput =
       format === "md" || (format === "toon" && output.isTTY === true);
   }
-  imports
+  collectors
     .command("continuum", {
       examples: [
         { args: { environmentId: "abc123" } },
@@ -5351,8 +5508,8 @@ export async function main(
         },
       ],
       description:
-        "Read all AWS Continuum issues or collect one finding with its matching validation evidence and patches.",
-      hint: "Requires AWS CLI v2.38.5 or later installed outside the checkout. Bulk collection requires exactly one Git repository and allows S3 sources. For one finding, pass --finding-id and --source-root. The CLI checks for one Git repository and no S3 sources when --repository-name is omitted. Save --format json output for findings import --provider continuum.",
+        "Read all AWS Continuum issues or collect one finding with its matching validation evidence and patches. Requires AWS CLI v2.38.5 or later installed outside the checkout.",
+      hint: "Bulk collection requires exactly one Git repository and allows S3 sources. For one finding, pass --finding-id and --source-root. The CLI checks for one Git repository and no S3 sources when --repository-name is omitted. Save --format json output for findings import --provider continuum.",
       destructive: false,
       args: z.object({ environmentId: continuumEnvironmentId }),
       options: z
@@ -5503,7 +5660,7 @@ export async function main(
         },
       ],
       description:
-        "Read Snyk Open Source or Code issues for one monitored project.",
+        "Read Snyk Open Source or Code issues for one monitored project. Requires SNYK_TOKEN.",
       examples: [
         {
           args: { project: "PROJECT_ID" },
@@ -5513,7 +5670,7 @@ export async function main(
           },
         },
       ],
-      hint: "Requires SNYK_TOKEN. Save the complete --format json output. Use findings import or findings upload with --provider snyk.",
+      hint: "Save the complete --format json output. Use findings import or findings upload with --provider snyk.",
       destructive: false,
       args: z.object({
         project: z.string().min(1).describe("Snyk project ID."),
@@ -5579,7 +5736,7 @@ export async function main(
         },
       ],
       description:
-        "Read a full Semgrep Platform project and ref through the Web API.",
+        "Read a full Semgrep Platform project and ref through the Web API. Requires SEMGREP_APP_TOKEN with Web API access.",
       examples: [
         {
           args: { project: "owner/project" },
@@ -5589,7 +5746,7 @@ export async function main(
           },
         },
       ],
-      hint: "Requires SEMGREP_APP_TOKEN with Web API access. Import the saved --format json output with findings import or findings upload and --provider semgrep. Selected Guardian MCP captures also support both destinations.",
+      hint: "Import the saved --format json output with findings import or findings upload and --provider semgrep. Selected Guardian MCP captures also support both destinations.",
       destructive: false,
       args: z.object({
         project: z
@@ -5648,8 +5805,11 @@ export async function main(
           ),
         );
       },
-    })
-    .command("sonar", {
+    });
+
+  // Sonar owns its reviewed capture and imports it directly.
+  function sonarCommand(mode: "collect" | "import") {
+    return Cli.command({
       usage: [
         { suffix: "[--sonar-project KEY] [options]" },
         { suffix: "CAPTURE [options]" },
@@ -5660,7 +5820,10 @@ export async function main(
         { options: { sonarProject: "PROJECT_KEY", dryRun: true } },
         { args: { capture: "../reports/sonar.json" } },
       ],
-      hint: "Uses the active sonar CLI login. --to cloud also publishes the locally imported selection to the connected Cloud repository. --dry-run saves a private evidence copy for live and saved inputs and prints its path for confirmation.",
+      hint:
+        mode === "collect"
+          ? "Uses the active Sonar CLI login. Preview with --dry-run, then use the returned capture path to confirm that selection locally."
+          : "Uses the active sonar CLI login. --to cloud also publishes the locally imported selection to the connected Cloud repository. --dry-run saves a private evidence copy for live and saved inputs and prints its path for confirmation.",
       destructive: true,
       args: z.object({
         capture: optionalArgument.describe(
@@ -5683,10 +5846,14 @@ export async function main(
         sourceRepositoryUrl: optionalValue("--source-repository-url").describe(
           "Verified repository URL when Sonar has no SCM binding.",
         ),
-        to: z
-          .enum(["local", "cloud"])
-          .default("local")
-          .describe("Store locally, or also publish to Codex Security Cloud."),
+        ...(mode === "import" && {
+          to: z
+            .enum(["local", "cloud"])
+            .default("local")
+            .describe(
+              "Store locally, or also publish to Codex Security Cloud.",
+            ),
+        }),
         dryRun: optInFlag(
           "Save a private evidence copy and preview the selected findings and destinations.",
         ),
@@ -5722,6 +5889,8 @@ export async function main(
                 exitCode,
               });
             }
+            const to =
+              mode === "import" && options.to === "cloud" ? "cloud" : "local";
             const prepared = await prepareSonarImport(
               {
                 cwd: dependencies.currentDirectory(),
@@ -5731,7 +5900,7 @@ export async function main(
                 pullRequest: options.sonarPullRequest,
                 issueKeys: options.sonarIssue,
                 sourceRepositoryUrl: options.sourceRepositoryUrl,
-                to: options.to,
+                to,
                 dryRun: options.dryRun,
                 yes: options.yes,
               },
@@ -5771,7 +5940,7 @@ export async function main(
                 `Cloud: ${cloud.findings.length} ready, ${cloud.excluded.length} excluded.`,
               );
             }
-            if (options.to === "cloud" && local.read === 0)
+            if (to === "cloud" && local.read === 0)
               note("No Sonar findings to publish to Cloud.");
             if (cloudError)
               note(`Cloud unavailable: ${diagnosticValue(cloudError)}`);
@@ -5847,6 +6016,8 @@ export async function main(
             if (humanSummary) {
               const { created, updated, unchanged } = result.local.counts;
               renderedOutput = `Local import: ${created} created, ${updated} updated, ${unchanged} unchanged.\n${importedFindingsCommand(info.repository)}\n`;
+              if (!result.cloud && result.local.importId)
+                renderedOutput += `Preview an upload: cs findings upload --import-id ${quoteCliPath(result.local.importId)} --dry-run\n`;
               if (result.cloud)
                 renderedOutput += renderExternalPublicationSummary(
                   result.cloud,
@@ -5867,6 +6038,9 @@ export async function main(
         });
       },
     });
+  }
+  imports.command("sonar", sonarCommand("import"));
+  collect.command("sonar", sonarCommand("collect"));
   const configuredApiKeyVariables = () =>
     Object.keys(dependencies.environment).filter(
       (name) =>
@@ -9933,6 +10107,11 @@ function normalizeImportArguments(
   subcommand: string | undefined,
 ): { args: readonly string[]; error?: string } {
   const scanImport = command === "scan" && subcommand === "import";
+  if (command === "findings" && subcommand === "collect") {
+    verbIndex = firstNonGlobal(argv, verbIndex + 1);
+    command = "import";
+    subcommand = argv[verbIndex];
+  }
   const providerAliases: Record<string, string> =
     command === "import" && subcommand === "semgrep"
       ? { "--semgrep-deployment": "--deployment", "--semgrep-ref": "--ref" }

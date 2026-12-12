@@ -76,6 +76,7 @@ import {
   localGitProtectionRoots,
   commandGitProtectionRoots,
 } from "./local-git-metadata.js";
+import { protectedExecutableRoots } from "./trusted-executable.js";
 import {
   blackDuckReportRepositories,
   projectedBlackDuckRepositoryUrl,
@@ -795,6 +796,7 @@ export async function resolveLocalImportCheckout(
   const protectedRoot = [
     ...new Set([
       repository,
+      ...protectedExecutableRoots(),
       ...(mode === "read" ? [lexicalRepository] : []),
       ...(await abortable(
         () =>

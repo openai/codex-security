@@ -1,3 +1,4 @@
+import type { BigIntStats } from "node:fs";
 import { stat } from "node:fs/promises";
 import { InvalidTargetError } from "./errors.js";
 import {
@@ -31,7 +32,9 @@ export interface LocalExternalImportOptions
 export async function prepareLocalExternalImport(
   path: string,
   options: LocalExternalImportOptions,
-  dependencies: LocalExternalImportDependencies = {},
+  dependencies: LocalExternalImportDependencies & {
+    checkoutIdentity?: BigIntStats;
+  } = {},
 ) {
   dependencies.signal?.throwIfAborted();
   const settings = snapshotImportOptions(options);
@@ -43,10 +46,12 @@ export async function prepareLocalExternalImport(
     process.cwd(),
     dependencies.environment,
   );
-  const selected = await abortable(
-    () => stat(requested, { bigint: true }).catch(() => null),
-    dependencies.signal,
-  );
+  const selected =
+    dependencies.checkoutIdentity ??
+    (await abortable(
+      () => stat(requested, { bigint: true }).catch(() => null),
+      dependencies.signal,
+    ));
   const parsed = await abortable(
     () => readExternalFindings(path, settings, "local", readerSources),
     dependencies.signal,
