@@ -92,6 +92,17 @@ describe("multiscan", () => {
   }
 
   testPosix(
+    "skips a FIFO when Git selects the suffixed repository",
+    async () => {
+      const root = await temporaryDirectory();
+      const source = join(root, "source");
+      const selected = await repository(root, "source.git");
+      expect(Bun.spawnSync(["mkfifo", source]).exitCode).toBe(0);
+      await expectProtectedSource(source, selected);
+    },
+  );
+
+  testPosix(
     "refuses a linked gitfile during local source discovery",
     async () => {
       const root = await temporaryDirectory();

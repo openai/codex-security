@@ -173,6 +173,7 @@ export async function localFetchProtectionRoots(
   for (const { source, path } of candidates) {
     try {
       const entry = await abortable(() => stat(pathBytes(path)), signal);
+      if (!entry.isDirectory() && !entry.isFile()) continue;
       if (path !== source) sources.add(source);
       // Match Git's gitfile size bound, including for a local bundle source.
       if (entry.isFile() && entry.size > 1024 * 1024) break;
