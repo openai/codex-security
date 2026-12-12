@@ -43,9 +43,11 @@ from posix_scan_local_files import managed_fd, stage_write
 from report_projection import _has_identity_text
 from review_state import checkpoint_review_state, review_state, review_summary
 from scan_schema_values import (
+    _schema_values_equal,
     matches_sealed_path_exclusion,
     normalize_finding_lines,
     normalize_integers,
+    schema_items_unique,
     schema_pattern,
 )
 
@@ -677,12 +679,22 @@ def _open_scan_local_file_with_path(
                     location=relative_path,
                 ) from exc
             raise ContractError(str(exc)) from exc
+    return _open_posix_file_with_path(
+        scan_dir, PurePosixPath(relative_path), context, resolve_spelling
+    )
+
+
+def _open_posix_file_with_path(
+    scan_dir: Path, relative: PurePosixPath, context: str, resolve_spelling: bool = False
+) -> tuple[int, str]:
+    parts = relative.parts
+    if not parts or relative.is_absolute() or ".." in parts:
+        raise ContractError(f"{context}: expected a file inside the scan directory")
     root_fd: int | None = None
     parent_fd: int | None = None
     descriptor: int | None = None
     try:
         root_fd = _open_verified_scan_directory(scan_dir)
-        parts = PurePosixPath(relative_path).parts
         try:
             parent_fd = _open_scan_local_directory(root_fd, parts[:-1], create=False)
             descriptor = os.open(
@@ -695,7 +707,7 @@ def _open_scan_local_file_with_path(
                 raise MissingScanLocalFileError(
                     f"{context}: expected a file inside the scan directory",
                     reason="missing_artifact",
-                    location=relative_path,
+                    location=relative.as_posix(),
                 ) from exc
             if exc.errno == errno.ELOOP:
                 try:
@@ -723,11 +735,11 @@ def _open_scan_local_file_with_path(
                     except FileNotFoundError:
                         continue
                     if os.path.samestat(metadata, entry):
-                        relative_path = PurePosixPath(relative_path).with_name(name).as_posix()
+                        relative = relative.with_name(name)
                         break
         result = descriptor
         descriptor = None
-        return result, relative_path
+        return result, relative.as_posix()
     finally:
         if descriptor is not None:
             os.close(descriptor)
@@ -2094,28 +2106,6 @@ def _schema_type_matches(value: Any, expected: str) -> bool:
     )
 
 
-def _schema_values_equal(left: Any, right: Any) -> bool:
-    if (
-        isinstance(left, (int, float))
-        and not isinstance(left, bool)
-        and isinstance(right, (int, float))
-        and not isinstance(right, bool)
-    ):
-        return left == right
-    if type(left) is not type(right):
-        return False
-    if isinstance(left, dict):
-        return left.keys() == right.keys() and all(
-            _schema_values_equal(left[key], right[key]) for key in left
-        )
-    if isinstance(left, list):
-        return len(left) == len(right) and all(
-            _schema_values_equal(left_item, right_item)
-            for left_item, right_item in zip(left, right, strict=True)
-        )
-    return left == right
-
-
 def _resolve_schema_reference(
     root_schema: dict[str, Any], reference: str, context: str
 ) -> dict[str, Any]:
@@ -2197,10 +2187,9 @@ def _validate_schema_node(
             raise ContractError(f"{context}: array has too few items")
         if "maxItems" in schema and len(value) > schema["maxItems"]:
             raise ContractError(f"{context}: array has too many items")
-        if schema.get("uniqueItems") is True:
-            for index, item in enumerate(value):
-                if any(_schema_values_equal(item, candidate) for candidate in value[:index]):
-                    raise ContractError(f"{context}: array items must be unique")
+        item_schema = schema.get("items")
+        if schema.get("uniqueItems") is True and not schema_items_unique(value, item_schema):
+            raise ContractError(f"{context}: array items must be unique")
         contains = schema.get("contains")
         if isinstance(contains, dict):
             matches = 0
@@ -2215,7 +2204,6 @@ def _validate_schema_node(
                 raise ContractError(f"{context}: array contains too few matching items")
             if "maxContains" in schema and matches > schema["maxContains"]:
                 raise ContractError(f"{context}: array contains too many matching items")
-        item_schema = schema.get("items")
         if isinstance(item_schema, dict):
             for index, item in enumerate(value):
                 _validate_schema_node(item, item_schema, f"{context}[{index}]", root_schema)
@@ -3382,6 +3370,7 @@ def finalize_scan(
     expected_coverage_mode: str | None = None,
     completion_binding: dict[str, Any] | None = None,
     projection_warnings: list[str] | None = None,
+    verify_manifest: Callable[[dict[str, Any]], None] | None = None,
     refresh_projections: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     prepared = _prepare_scan_finalization(
@@ -3390,6 +3379,8 @@ def finalize_scan(
         expected_coverage_mode=expected_coverage_mode,
         completion_binding=completion_binding,
     )
+    if verify_manifest is not None:
+        verify_manifest(prepared.manifest)
     if prepared.was_sealed and not refresh_projections:
         # Export validation must preserve other projections, including SARIF
         # previously generated with an explicit source root.

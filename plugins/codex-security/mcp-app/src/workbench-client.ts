@@ -14,6 +14,12 @@ import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
 import { codexSecurityStateDirectory } from "./standalone-validation.js";
 
 const execFileAsync = promisify(execFile);
+const INSTRUCTION_COMMANDS = new Set([
+  "begin-deep-scan",
+  "start-headless-standard-scan",
+  "start-prompt-only-scan",
+  "start-scan",
+]);
 const configuredScanRoot = process.env.CODEX_SECURITY_SCAN_ROOT;
 // A padded absolute or home-relative override must keep its original base.
 const CONFIGURED_SCAN_ROOT =
@@ -66,6 +72,7 @@ async function resolveScanRoot(): Promise<string> {
 
 interface WorkbenchOptions {
   isolatedPython?: boolean;
+  workerInstructionDigest?: string;
   signal?: AbortSignal;
 }
 
@@ -156,6 +163,13 @@ async function executeWorkbench(
         ...process.env,
         CODEX_MCP_NODE_PATH:
           process.env.CODEX_MCP_NODE_PATH || process.execPath,
+        _CODEX_SECURITY_INSTRUCTION_ROOT: INSTRUCTION_COMMANDS.has(
+          args[0] ?? "",
+        )
+          ? PLUGIN_ROOT
+          : undefined,
+        _CODEX_SECURITY_WORKER_INSTRUCTION_DIGEST:
+          options.workerInstructionDigest,
       },
       encoding: "utf8" as const,
       maxBuffer: Infinity,

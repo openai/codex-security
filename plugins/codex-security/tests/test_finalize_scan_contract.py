@@ -986,6 +986,14 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
                 )
                 self.assertEqual(output.read_bytes(), sealed_export)
 
+    def test_sealed_export_still_verifies_the_manifest_when_skipping_projections(self) -> None:
+        manifest, _, _ = self.write_sealed_scan()
+        checked = []
+        FINALIZER.finalize_scan(
+            self.scan_dir, verify_manifest=checked.append, refresh_projections=False
+        )
+        self.assertEqual(checked, [manifest])
+
     @pytest.mark.cross_platform
     def test_finalization_preserves_sealed_projection_aliases_and_distinct_paths(self) -> None:
         root = self.scan_dir
@@ -2333,6 +2341,23 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assertEqual(coverage["mode"], "repository")
         self.assertEqual(coverage["includePaths"], ["src/"])
         self.assertEqual(coverage["excludePaths"], [])
+
+    def test_existing_seal_rejects_changed_bound_instruction_digest(self) -> None:
+        self.write_scan()
+        binding = self.completion_binding()
+        original = "sha256:" + "1" * 64
+        substituted = "sha256:" + "2" * 64
+        binding["producer"]["instructionDigests"] = [original]
+        FINALIZER.finalize_scan(self.scan_dir, completion_binding=binding)
+
+        manifest_path = self.scan_dir / "scan-manifest.json"
+        sealed = manifest_path.read_bytes()
+        self.assertIn(original.encode(), sealed)
+        manifest_path.write_bytes(sealed.replace(original.encode(), substituted.encode()))
+        canonical = self.scan_file_bytes(*CANONICAL_FILES)
+        with self.assertRaisesRegex(FINALIZER.ContractError, "manifest.scan.producer"):
+            FINALIZER.finalize_scan(self.scan_dir, completion_binding=binding)
+        self.assertEqual(self.scan_file_bytes(*CANONICAL_FILES), canonical)
 
     def test_completion_filters_findings_located_only_in_excluded_paths(self) -> None:
         binding = self.completion_binding()

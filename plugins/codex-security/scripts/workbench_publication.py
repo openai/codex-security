@@ -330,9 +330,13 @@ def export_findings(
             )
     scan_dir = db.require_canonical_scan_directory(Path(scan["scan_dir"]))
     db.require_recorded_manifest_digest(scan, scan_dir)
+
+    def verify_manifest(manifest: dict[str, Any]) -> None:
+        db.verify_manifest_binding(scan, manifest, connection)
+
     manifest_path = scan_dir / db.ARTIFACTS["manifest"]
     manifest = db.read_json_object(manifest_path)
-    db.verify_manifest_binding(scan, manifest)
+    verify_manifest(manifest)
     saved = {"scanId": scan["id"], "scanDir": str(scan_dir)}
     # Older inline manifests recorded the deferred list only in the workbench.
     saved_count = None
@@ -360,11 +364,11 @@ def export_findings(
         manifest, findings_document, coverage = finalize_scan(
             scan_dir,
             expected_coverage_mode=db.expected_coverage_mode(scan),
+            verify_manifest=verify_manifest,
             refresh_projections=False,
         )
     except ContractError as exc:
         raise SystemExit(str(exc)) from exc
-    db.verify_manifest_binding(scan, manifest)
     manifest_digest = db.published_manifest_digest(scan_dir, manifest)
     db.pin_legacy_manifest_digest(connection, scan["id"], manifest_digest)
     if args.format == "json":

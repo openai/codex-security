@@ -146,7 +146,9 @@ export async function publishCoverageFixture(
     outcome === "frozen recovery",
     workbenchAbort.signal,
   );
-  const store = new WorkbenchDeepScanStore(runWorkbench);
+  const store = new WorkbenchDeepScanStore((args, input) =>
+    runWorkbench(args, input),
+  );
   let run = await store.begin({
     targetPath,
     scope: ".",

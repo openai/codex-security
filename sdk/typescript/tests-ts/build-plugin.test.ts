@@ -172,6 +172,7 @@ describe("bundled plugin build", () => {
     );
 
     await copyPaths(plugin, source, [
+      "references/deep-scan",
       "mcp-app",
       "schemas",
       "shared",

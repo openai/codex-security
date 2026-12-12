@@ -1077,6 +1077,18 @@ describe("custom validation", () => {
     await client.close();
   });
 
+  test("custom discovery records the digest of the workflow it reads", async () => {
+    const { sourceDigests } = await customDiscoveryPrompt(
+      PLUGIN_ROOT,
+      "security-scan",
+      true,
+    );
+    const source = "references/core-scan.md";
+    expect(sourceDigests[source]).toBe(
+      sha256(await readFile(join(PLUGIN_ROOT, source))),
+    );
+  });
+
   test("a changed diff workflow requires a compatible SDK", async () => {
     const changed = await temporaryDirectory();
     await mkdir(join(changed, "skills/security-diff-scan"), {

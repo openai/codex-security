@@ -353,3 +353,90 @@ test("begin, progress and failure transitions report contention without repeatin
     await assert.rejects(request, (error) => error === busy);
   assert.equal(command.mock.callCount(), 3);
 });
+
+test("owner samples instructions once without blocking worker startup", async () => {
+  const request = {
+    pluginRoot: "plugin",
+    roleDigests: { discovery: "a".repeat(64) },
+  };
+  const measurement = Promise.withResolvers<{ instructionDigest: string }>();
+  const worker = {
+    id: workerId,
+    scanId,
+    kind: "discovery",
+    status: "running",
+    mergeState: "none",
+    promptPath: "prompt",
+    artifactDir: "output",
+    attempt: 1,
+  };
+  const responses = state({ workers: [worker], coordinatorGeneration: 2 });
+  const digests: (string | undefined)[] = [];
+  let measured = 0;
+  const store = new WorkbenchDeepScanStore(
+    async (
+      args: string[],
+      input?: string,
+      options?: { workerInstructionDigest?: string },
+    ) => {
+      if (args[0] === "measure-deep-scan-instructions") {
+        assert.deepEqual(JSON.parse(input!), request);
+        measured++;
+        return measurement.promise;
+      }
+      if (args[0] === "claim-deep-scan-coordinator")
+        return { ...responses, coordinatorDisposition: "claimed" };
+      digests.push(options?.workerInstructionDigest);
+      return responses;
+    },
+    { ...request, signal: new AbortController().signal },
+  );
+  await store.claimCoordinator(lease);
+  await store.updateWorker(worker);
+  const digest = "sha256:" + "b".repeat(64);
+  measurement.resolve({ instructionDigest: digest });
+  await store.claimCoordinator(lease);
+  await store.updateWorker(worker);
+  await store.updateWorker({ ...worker, status: "failed" });
+  assert.equal(measured, 1);
+  assert.deepEqual(digests, [undefined, digest, undefined]);
+});
+
+for (const disposition of ["observing", "failed", "claimed"])
+  test(
+    "aborts a pending instruction measurement when its claim ends (" +
+      disposition +
+      ")",
+    async () => {
+      const shutdown = new AbortController();
+      let signal: AbortSignal | undefined;
+      const store = new WorkbenchDeepScanStore(
+        async (
+          args: string[],
+          _input?: string,
+          options?: { signal?: AbortSignal },
+        ) => {
+          if (args[0] === "measure-deep-scan-instructions") {
+            signal = options?.signal;
+            return {};
+          }
+          if (disposition === "failed") throw new Error("failed claim");
+          return {
+            ...state({ coordinatorGeneration: 2 }),
+            coordinatorDisposition: disposition,
+          };
+        },
+        {
+          pluginRoot: "plugin",
+          roleDigests: { discovery: "a".repeat(64) },
+          signal: shutdown.signal,
+        },
+      );
+      const claim = store.claimCoordinator(lease);
+      if (disposition === "failed") await assert.rejects(claim, /failed claim/);
+      else await claim;
+      assert.equal(signal?.aborted, disposition !== "claimed");
+      shutdown.abort();
+      assert.equal(signal?.aborted, true);
+    },
+  );

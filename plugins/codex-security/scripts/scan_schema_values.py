@@ -1,4 +1,4 @@
-"""Match scan schema patterns and integer fields across Python and JavaScript."""
+"""Compare and normalize scan schema values across Python and JavaScript."""
 
 from __future__ import annotations
 
@@ -27,6 +27,45 @@ def schema_pattern(pattern: str) -> re.Pattern[str]:
         r"\S": f"[^{spaces}]",
     }
     return re.compile(re.sub(tokens, lambda match: replacements.get(match[0], match[0]), pattern))
+
+
+def _schema_values_equal(left: Any, right: Any) -> bool:
+    if (
+        isinstance(left, (int, float))
+        and not isinstance(left, bool)
+        and isinstance(right, (int, float))
+        and not isinstance(right, bool)
+    ):
+        return left == right
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            _schema_values_equal(left[key], right[key]) for key in left
+        )
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            _schema_values_equal(left_item, right_item)
+            for left_item, right_item in zip(left, right, strict=True)
+        )
+    return left == right
+
+
+def schema_items_unique(items: list[Any], item_schema: Any) -> bool:
+    if isinstance(item_schema, dict) and item_schema.get("type") == "string":
+        seen = set()
+        for item in items:
+            if not isinstance(item, str):
+                continue  # Item validation reports the type mismatch.
+            if item in seen:
+                return False
+            seen.add(item)
+        return True
+    return not any(
+        _schema_values_equal(item, previous)
+        for index, item in enumerate(items)
+        for previous in items[:index]
+    )
 
 
 def matches_sealed_path_exclusion(value: str, one_of: Any) -> bool:
