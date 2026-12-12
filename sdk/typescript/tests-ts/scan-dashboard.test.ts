@@ -556,6 +556,8 @@ test.each([
       showCost: true,
     });
     expect(/^\s*COST\b/m.test(t.frame())).toBe(priced);
+    t.dashboard.setMeasurement(measurementFromUsage(null, model));
+    expect(/COST\s+unavailable/.test(t.frame())).toBe(priced);
   },
 );
 
@@ -694,7 +696,8 @@ function components(names: string[]): ComponentReceipt[] {
 }
 
 test("component costs distinguish unpriced usage from pending and priced scans", () => {
-  using t = terminal({ presentation: "components", showCost: true }, 110, 20);
+  const model = { model: "gpt-5.6-sol", reasoningEffort: "high" };
+  using t = terminal({ presentation: "components", showCost: true, model });
   const receipts = components(["API", "Web"]);
   t.dashboard.setComponents(receipts);
   expect(t.frame()).toContain("waiting for usage");
@@ -707,6 +710,9 @@ test("component costs distinguish unpriced usage from pending and priced scans",
     t.dashboard.updateComponent({ ...receipt, status: "started", measurement });
   expect(t.frame()).toMatch(/COST\s+unavailable/);
   expect(t.frame()).not.toContain("waiting for usage");
+  t.send("\r");
+  expect(t.frame()).toMatch(/COST\s+unavailable/);
+  t.send("b");
 
   for (const [index, receipt] of receipts.entries()) {
     t.dashboard.recordComponentEvent({
@@ -1469,3 +1475,45 @@ test("milestones and warnings stay distinguishable with and without color", () =
     } else expect(t.raw()).not.toMatch(/\u001B\[[\d;]*m/u);
   }
 });
+
+test.each(["complete", "partial", "missing"] as const)(
+  "unstarted components preserve %s cost coverage for dispatched scans",
+  (coverage) => {
+    using t = terminal({ presentation: "components", showCost: true }, 110, 20);
+    const receipts = components(["API", "Web", "Shared"]);
+    t.dashboard.setComponents(receipts);
+    t.dashboard.updateComponent({
+      ...receipts[0]!,
+      status: "completed",
+      cost: fakeCost(),
+    });
+    t.dashboard.updateComponent({
+      ...receipts[1]!,
+      status: "failed",
+      notStarted: true,
+    });
+    t.dashboard.updateComponent({
+      ...receipts[2]!,
+      status: coverage === "complete" ? "completed" : "failed",
+      measurement:
+        coverage === "missing"
+          ? undefined
+          : {
+              ...measurementFromUsage(
+                { input_tokens: 100, output_tokens: 5 },
+                "gpt-5.6-sol",
+              ),
+              coverage,
+              cost: fakeCost(),
+              missingThreadCount: coverage === "partial" ? 1 : 0,
+            },
+    });
+    expect(t.frame()).toContain("Not started");
+    const cost = t
+      .frame()
+      .split("\n")
+      .find((line) => line.includes("COST"));
+    expect(cost).toMatch(/COST\s+(?:at least )?\$/);
+    expect(cost?.includes("(partial)")).toBe(coverage !== "complete");
+  },
+);

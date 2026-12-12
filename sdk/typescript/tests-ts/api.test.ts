@@ -3176,13 +3176,15 @@ if __name__ == "__main__":
 
   const refusal = "This content was flagged for possible biological risk.";
   test.each([
-    ["turn.failed", true],
-    ["turn.failed", false],
-    ["error", true],
-    ["error", false],
+    ["turn.failed", true, "scan"],
+    ["turn.failed", false, "scan"],
+    ["error", true, "scan"],
+    ["error", false, "scan"],
+    ["turn.failed", true, "inventory"],
+    ["turn.failed", false, "inventory"],
   ] as const)(
-    "records a native failure only when %s preceded cancellation (failure first: %p)",
-    async (type, failureFirst) => {
+    "records a native failure only when %s preceded cancellation (failure first: %p, phase: %s)",
+    async (type, failureFirst, phase) => {
       const { root, repository, codexHome, scanDir } = await scanDirectories();
       const controller = new AbortController();
       const message =
@@ -3215,6 +3217,7 @@ if __name__ == "__main__":
       });
       await expect(
         client.run(repository, {
+          ...(phase === "inventory" && { leadSources: ["dependencies"] }),
           signal: controller.signal,
           onTelemetry: (event) => telemetry.push(event),
         }),
@@ -7699,15 +7702,41 @@ if __name__ == "__main__":
     };
     const postScanPrompt = "Summarize the failure.";
 
+    test("a final usage refresh can stop a retry after a turn failure", async () => {
+      using f = await budgetFixture();
+      let input = 0;
+      const { createCodex } = captureCodexTurn(async function* () {
+        yield thread;
+        input = 2000;
+        throw new Error("Turn failed");
+      });
+      await using client = TestClient.withDependencies({
+        ...f.dependencies,
+        createCodex,
+        runWorkbench: recordingWorkbench(f.commands, () =>
+          measuredScanUsage(input, 0, 0),
+        ),
+      });
+      await expect(
+        client.run(f.repository, { maxCostUsd }),
+      ).rejects.toBeInstanceOf(ScanCostLimitExceededError);
+    });
+
     test("records the overrun with the measured cost and skips the requested follow-up", async () => {
       using f = await overrun();
       const onCost = mock();
-      await using client = TestClient.withDependencies(f.dependencies);
+      const onTelemetry = mock();
+      await using client = TestClient.withDependencies({
+        ...f.dependencies,
+        createOperationTelemetry: (options) =>
+          new OperationTelemetry({ ...options, directory: f.root }),
+      });
       const scan = client.run(f.repository, {
         maxCostUsd,
         maxTimeMinutes: 5,
         postScanPrompt,
         onCost,
+        onTelemetry,
       });
       await expect(scan).rejects.toMatchObject({
         name: ScanCostLimitExceededError.name,
@@ -7717,6 +7746,10 @@ if __name__ == "__main__":
       });
       expect(f.events).toHaveBeenCalledTimes(1);
       expect(onCost.mock.lastCall?.[0]).toMatchObject(cost);
+      expect(onTelemetry.mock.lastCall?.[0]).toMatchObject({
+        outcome: "failed",
+        failureCategory: "budget",
+      });
       expect(costReceipt(f.commands, "fail-scan")).toMatchObject({
         cost,
         usage,

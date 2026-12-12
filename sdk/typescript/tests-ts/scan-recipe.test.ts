@@ -279,9 +279,9 @@ async function campaign(
                     expect(options.env?.["CODEX_SECURITY_SCAN_DIR"]).toBe(cwd);
                     if (!index) {
                       inventory = { id, cwd };
-                      await recordTurnUsage(home, id, cwd);
                       if (inventoryFailure)
                         return { events: inventoryFailure(id) };
+                      await recordTurnUsage(home, id, cwd);
                       await prepareDependencies(investigation, cwd, repository);
                       return { events: completedEvents(id) };
                     }
@@ -541,6 +541,21 @@ test("a reviewed file starts Leads before Standard finishes when the team size i
   expect(rows[1]).toMatchObject({
     title: lead.title,
     provenance: { lead: { ruleId } },
+  });
+});
+
+test("a failed inventory stream retains completed usage without a local rollout", async () => {
+  const { repository, attempt } = await campaign("standard");
+  const result = await attempt(["scan", repository, "--leads=dependencies"], {
+    async *inventoryFailure(id) {
+      yield* completedEvents(id);
+      throw new Error("inventory cleanup failed");
+    },
+  });
+  expect(result.stderr).toContain("inventory cleanup failed");
+  expect(result.failedUsage).toMatchObject({
+    inputTokens: 10,
+    outputTokens: 3,
   });
 });
 
