@@ -5,6 +5,7 @@ import {
   createReadStream,
   fstatSync,
   lstatSync,
+  mkdirSync,
   openSync,
   read,
   readSync,
@@ -25,6 +26,21 @@ const searchDirectoryFlags =
   (linux ? 0x200000 | noFollow : fileFlags) | constants.O_DIRECTORY;
 const metadata = (path: string) => lstatSync(fsPath(path), { bigint: true });
 const identity = (fd: number) => fstatSync(fd, { bigint: true });
+
+function verifyDescriptorPath(fd: number, expected: BigIntStats) {
+  verifyIdentity(expected, metadata("/proc/self/fd/" + fd + "/."));
+}
+
+// Select the writer before looking up the artifact root. Retrying a failed
+// root lookup by name could publish into a replacement directory.
+export function requireDescriptorPaths() {
+  const fd = openSync("/", searchDirectoryFlags);
+  try {
+    verifyDescriptorPath(fd, identity(fd));
+  } finally {
+    closeSync(fd);
+  }
+}
 
 function verifyIdentity(before: BigIntStats, after: BigIntStats) {
   if (before.dev !== after.dev || before.ino !== after.ino)
@@ -81,8 +97,17 @@ export function openScanReadRoot(path: string, readable = false) {
   const bytes = fsPath(path);
   const root = metadata(path);
   if (!root.isDirectory()) throw new Error("Expected a scan directory");
+  if (readable) verifyCanonical();
   const rootFd = windows ? undefined : openSync(bytes, directoryFlags);
   let closed = false;
+
+  function verifyCanonical() {
+    if (
+      Buffer.isBuffer(bytes) &&
+      !realpathSync.native(bytes, { encoding: "buffer" }).equals(bytes)
+    )
+      throw new Error("Scan directory must remain canonical");
+  }
 
   function verify() {
     if (closed) throw new Error("Scan directory is closed");
@@ -90,24 +115,23 @@ export function openScanReadRoot(path: string, readable = false) {
     verifyIdentity(root, current);
     if (rootFd !== undefined) {
       verifyIdentity(root, identity(rootFd));
-      if (
-        Buffer.isBuffer(bytes) &&
-        !realpathSync.native(bytes, { encoding: "buffer" }).equals(bytes)
-      )
-        throw new Error("Scan directory must remain canonical");
+      verifyCanonical();
     }
     return current;
   }
 
   // On Linux, look up each child from a held parent descriptor. Walk again
   // to verify each identity without keeping every ancestor open at once.
-  function withLeaf<T>(
+  function holdLeaf(
     parts: string[],
     parents: BigIntStats[],
-    use: (path: string) => T,
-  ): T {
+    createDirectories = false,
+  ) {
     let current = path;
     let parent = rootFd;
+    function close() {
+      if (parent !== rootFd) closeSync(parent!);
+    }
     try {
       for (const [index, part] of parts.entries()) {
         const info = linux ? identity(parent!) : metadata(current);
@@ -122,14 +146,36 @@ export function openScanReadRoot(path: string, readable = false) {
         } else parents.push(info);
         current = join(linux ? "/proc/self/fd/" + parent : current, part);
         if (linux && index < parts.length - 1) {
-          const next = openSync(fsPath(current), directoryFlags);
-          if (parent !== rootFd) closeSync(parent!);
-          parent = next;
+          if (createDirectories) {
+            try {
+              mkdirSync(current, { mode: 0o700 });
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== "EEXIST")
+                throw error;
+            }
+          }
+          const previous = parent;
+          parent = openSync(fsPath(current), directoryFlags);
+          if (previous !== rootFd) closeSync(previous!);
         }
       }
-      return use(current);
+      return { path: current, close };
+    } catch (error) {
+      close();
+      throw error;
+    }
+  }
+
+  function withLeaf<T>(
+    parts: string[],
+    parents: BigIntStats[],
+    use: (path: string) => T,
+  ): T {
+    const leaf = holdLeaf(parts, parents);
+    try {
+      return use(leaf.path);
     } finally {
-      if (parent !== rootFd) closeSync(parent!);
+      leaf.close();
     }
   }
 
@@ -175,6 +221,20 @@ export function openScanReadRoot(path: string, readable = false) {
         )
           return null;
         throw error;
+      }
+    },
+    // The caller validates the relative path and keeps the root open until publication.
+    prepareWrite(relativePath: string) {
+      if (!linux || !readable || closed)
+        throw new Error("Expected an open, readable Linux directory");
+      verifyDescriptorPath(rootFd!, root);
+      try {
+        return holdLeaf(relativePath.split("/"), [root], true);
+      } catch (cause) {
+        throw new Error(
+          `${relativePath}: expected a path inside the scan directory`,
+          { cause },
+        );
       }
     },
     verify,

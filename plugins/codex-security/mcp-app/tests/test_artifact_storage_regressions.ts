@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import syncFs, { promises as fs } from "node:fs";
 import path from "node:path";
+import { syncBuiltinESMExports } from "node:module";
 import { test } from "node:test";
 
 import { applicationRoot } from "./build-server.ts";
@@ -318,6 +319,67 @@ for (const [operation, storage, replacement] of [
       assert.equal(
         await fs.readFile(path.join(outside, "proof.bin"), "utf8"),
         "outside",
+      );
+    },
+  );
+}
+
+for (const relativePath of ["report_validation.md", "artifacts/note"]) {
+  test(
+    `publication of ${relativePath} cleans up and follows its held directory on retry`,
+    { skip: process.platform !== "linux" },
+    async (t) => {
+      const dirs = createTemporaryDirectories(true);
+      t.after(() => dirs.cleanup());
+      const fixture = await dirs.create("storage-retry-");
+      const root = path.join(fixture, "root");
+      const note = path.join(root, relativePath);
+      const name = path.basename(note);
+      const parent = path.dirname(note);
+      const moved = path.join(fixture, "moved");
+      await fs.mkdir(parent, { recursive: true });
+      await fs.writeFile(note, "previous");
+      const write = () =>
+        save(
+          { root },
+          { storage: "persistent", path: relativePath, content: "published" },
+          noWorkbench,
+        );
+
+      const error = new Error("interrupted");
+      const interrupted = t.mock.method(fs, "rename", async () => {
+        throw error;
+      });
+      await assert.rejects(write(), error);
+      assert.equal(await fs.readFile(note, "utf8"), "previous");
+      assert.deepEqual(await fs.readdir(parent), [name]);
+      interrupted.mock.restore();
+
+      const open = syncFs.openSync;
+      const mock = t.mock.method(
+        syncFs,
+        "openSync",
+        (...args: Parameters<typeof open>) => {
+          const fd = open(...args);
+          if (syncFs.realpathSync.native(args[0]) === parent) {
+            syncFs.renameSync(parent, moved);
+            syncFs.mkdirSync(parent);
+          }
+          return fd;
+        },
+      );
+      syncBuiltinESMExports();
+      try {
+        await write();
+      } finally {
+        mock.mock.restore();
+        syncBuiltinESMExports();
+      }
+      assert.deepEqual(await fs.readdir(parent), []);
+      assert.deepEqual(await fs.readdir(moved), [name]);
+      assert.equal(
+        await fs.readFile(path.join(moved, name), "utf8"),
+        "published",
       );
     },
   );
