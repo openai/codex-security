@@ -278,7 +278,9 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
     // Coordinator publication also carries retained historical payloads.
     if (finalDeepDraft && publication === undefined)
       requireFiniteNumbers({ ...parsed, findings: scopedFindings });
-    const findings = buildFindings(scopedFindings, context.mode);
+    const findings = buildFindings(scopedFindings, {
+      independentWorkers: context.mode === "deep",
+    });
     const reviewState = buildCoverage(
       context,
       contract,
@@ -3107,7 +3109,10 @@ function buildScope(
   };
 }
 
-function buildFindings(findings: JsonObject[], mode?: string): JsonObject[] {
+export function buildFindings(
+  findings: JsonObject[],
+  { independentWorkers }: { independentWorkers: boolean },
+): JsonObject[] {
   const anchorCounts = new Map<string, number>();
   const anchors = findings.map((finding, index) => {
     const identitySource =
@@ -3159,7 +3164,7 @@ function buildFindings(findings: JsonObject[], mode?: string): JsonObject[] {
   const used = new Set<string>();
   return identified.map((finding, index) => {
     const explicit = findings[index]!.identity !== undefined;
-    if (mode !== "deep" && explicit) return finding;
+    if (!independentWorkers && explicit) return finding;
     const key = scanFindingIdentity(finding);
     if (!used.has(key) && (explicit || !authored.has(key))) {
       used.add(key);
