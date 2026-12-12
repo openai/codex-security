@@ -2346,11 +2346,6 @@ def _sarif_rule(rule_id: str, findings: list[dict[str, Any]]) -> dict[str, Any]:
     if cwes:
         description += f" Weaknesses: {', '.join(cwes)}."
     remediation = "\n\n".join(sorted({finding["remediation"] for finding in findings}))
-    fence = report_projection._code_fence(remediation)
-    markdown = (
-        f"{report_projection._block_text(description, '')}\n\n## Remediation\n\n"
-        f"{fence}\n{remediation}\n{fence}"
-    )
     properties: dict[str, Any] = {"tags": sorted(tags)}
     # GitHub assigns security severity to the shared rule, not each result.
     score = max(
@@ -2366,7 +2361,7 @@ def _sarif_rule(rule_id: str, findings: list[dict[str, Any]]) -> dict[str, Any]:
         "fullDescription": {"text": description},
         "help": {
             "text": f"{description}\n\nRemediation:\n\n{remediation}",
-            "markdown": markdown,
+            "markdown": report_projection.sarif_help(description, remediation),
         },
         "properties": properties,
     }

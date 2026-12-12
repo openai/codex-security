@@ -528,6 +528,11 @@ def _code_fence(code: str, minimum: int = 3) -> str:
     return "`" * max(minimum, longest_run + 1)
 
 
+def sarif_help(description: str, remediation: str) -> str:
+    fence = _code_fence(remediation)
+    return f"{_block_text(description, '')}\n\n## Remediation\n\n{fence}\n{remediation}\n{fence}"
+
+
 def _code_evidence_lines(evidence: list[dict[str, Any]]) -> list[str]:
     lines: list[str] = []
     for index, item in enumerate(evidence):
