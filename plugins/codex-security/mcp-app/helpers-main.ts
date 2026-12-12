@@ -117,6 +117,12 @@ function runHelper(): void {
       "Usage: list-global-findings\nReads stateDirectory and finding filters from JSON on stdin. Lists indexed findings or returns requiresPython for unsupported history.",
     "list-repositories":
       "Usage: list-repositories\nReads stateDirectory and repository filters from JSON on stdin. Lists repositories or returns requiresPython for unsupported history.",
+    "list-unmatched-scan-pairs":
+      "Usage: list-unmatched-scan-pairs\nReads stateDirectory, payload.repository and optional matching filters from JSON on stdin.",
+    "compare-scans":
+      "Usage: compare-scans\nReads stateDirectory, payload.beforeScanId, afterScanId and optional matching filters from JSON on stdin.",
+    "save-scan-comparison":
+      "Usage: save-scan-comparison\nReads stateDirectory, payload.beforeScanId, afterScanId, matchesJson and optional write guards from JSON on stdin.",
     "list-scans":
       "Usage: list-scans\nReads stateDirectory and scan filters from JSON on stdin. Lists scans or returns requiresPython for unsupported filters, checkout identities or timestamps.",
     "get-deep-scan":

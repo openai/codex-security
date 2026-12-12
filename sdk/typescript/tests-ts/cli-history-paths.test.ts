@@ -13,7 +13,12 @@ import { nodeCommand, runCommand } from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
 import { seedAliasFindings } from "./support/workbench-command.js";
-import { registerFixtureScans } from "./support/workbench-fixtures.js";
+import { writeJson } from "./support/json.js";
+import {
+  completeFixtureScans,
+  copyRegisteredDraft,
+  registerFixtureScans,
+} from "./support/workbench-fixtures.js";
 
 const python = useTestPython();
 
@@ -128,6 +133,57 @@ test.skipIf(process.platform !== "linux")(
     expect(rerun.status, rerun.stderr).toBe(2);
     expect(rerun.stderr).toContain("does not have a saved launch recipe");
   },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "Node matches empty Git scans, saves a batch via stdin, and reads the comparison without Python",
+  async () => {
+    await using dir = await scopedTemporaryDirectory("scan-matching-");
+    const root = await realpath(dir.path);
+    const state = join(root, "state");
+    const target = join(root, "repo");
+    initGitFixture(target, { "source.py": "value=1\n" });
+    const environment = { CODEX_SECURITY_STATE_DIR: state, PATH: "/usr/bin" };
+    const scans = await registerFixtureScans(
+      python()!,
+      environment,
+      [1, 2, 3].map((n) => ({ target, scanDir: join(root, "results-" + n) })),
+    );
+    for (const { scanId, scanDir } of scans) {
+      await copyRegisteredDraft(scanDir, scanId, { kind: "git_revision" });
+      await writeJson(join(scanDir, "findings.json"), { findings: [] });
+    }
+    await completeFixtureScans(python()!, environment, scans);
+    const history = await bundledHistory(target, state, "/usr/bin");
+    const match = await history("scans", "match", "--all");
+    expect(match.status, match.stderr).toBe(0);
+    expect(JSON.parse(match.stdout)).toMatchObject({
+      scanCount: 3,
+      matchedPairs: 3,
+      skippedPairs: 0,
+    });
+    const again = await history("scans", "match", "--all");
+    expect(again.status, again.stderr).toBe(0);
+    expect(JSON.parse(again.stdout)).toMatchObject({
+      matchedPairs: 0,
+      skippedPairs: 3,
+    });
+    const beforeScanId = scans[0]!.scanId,
+      afterScanId = scans[2]!.scanId;
+    const compared = await history(
+      "scans",
+      "compare",
+      beforeScanId,
+      afterScanId,
+    );
+    expect(compared.status, compared.stderr).toBe(0);
+    expect(JSON.parse(compared.stdout)).toMatchObject({
+      beforeScanId,
+      afterScanId,
+      findings: [],
+    });
+  },
+  60_000,
 );
 
 test.skipIf(process.platform !== "win32")(
