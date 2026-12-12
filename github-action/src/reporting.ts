@@ -19,7 +19,7 @@ export function resultTitle(result: ScanResults, inputs: Inputs): string {
   if (result.scanStatus !== 'completed') return 'Scan could not complete.';
   if (result.reportStatus === 'failed') return 'Scan completed, but required reporting failed.';
   if (result.policyStatus === 'failed') return 'Scan completed. Findings meet the configured failure threshold.';
-  if (inputs.failOnSeverity === 'none') return 'Scan completed. Findings are reported without failing the job.';
+  if (inputs.failOnSeverity === 'none') return 'Scan completed. Findings are report-only.';
   return 'Scan completed. No findings meet the failure threshold.';
 }
 export function formatEstimatedCost(result: ScanResults): string {
@@ -48,14 +48,14 @@ export function resultSummary(result: ScanResults, inputs: Inputs, target: Targe
     `**Commit:** ${code(target.scannedSha)}`,
     `**Configured provider:** ${code(inputs.provider)} · **Model:** ${code(inputs.model)} · **Reasoning effort:** ${code(inputs.effort)}`,
     `**Tokens:** ${tokens} · **Estimated cost:** ${formatEstimatedCost(result)}`,
-    `**Failure threshold:** ${inputs.failOnSeverity === 'none' ? 'report-only findings' : inputs.failOnSeverity + ' and above'}. Findings at or above the configured threshold fail the action. Scanner and required reporting errors also fail the action.`,
+    `**Failure threshold:** ${inputs.failOnSeverity === 'none' ? 'none (findings are report-only)' : inputs.failOnSeverity + ' and above (findings fail the Action)'}. Scanner and required reporting errors also fail the Action.`,
     ...(inputs.maxCost !== undefined ? [`**Stop threshold:** $${inputs.maxCost} (estimated; in-flight requests can exceed it)`] : []),
-    'Applicable root and nested SECURITY.md policy is discovered by the scanner.',
+    'The scanner uses applicable root and nested SECURITY.md guidance.',
   ];
   const notices = [];
   if (result.reportStatus === 'partial') notices.push('SARIF report is unavailable; scan results and other reports are still available.');
   if (result.scanStatus !== 'completed') notices.push('**Scan execution failed. Retained findings may be incomplete, and absence of findings is inconclusive.**');
-  const footer = 'Use the action outputs for full JSON and SARIF. Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.';
+  const footer = 'Use the action outputs to locate available JSON and SARIF reports. Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.';
   const notes = result.scopeLimitations ?? [];
   const omitted = {metadata: parts.length, diagnostics: result.errors.length, findings: result.findings.length, 'scope limitations': notes.length};
   const blocks: {kind: keyof typeof omitted, text: string}[] = [];

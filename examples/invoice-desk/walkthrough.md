@@ -1,14 +1,12 @@
 # Invoice Desk: scan, inspect, patch, and verify
 
-Use the synthetic Invoice Desk app to follow one finding from a source scan to
-an explicit patch and a separate verification. This guide supplies commands and
-an illustrative finding; it is **not a recorded model run**. Finding counts,
-severity, evidence, and coverage must come from your own saved results.
+Follow one finding in the synthetic Invoice Desk app from a source scan through
+a patch and a separate verification. The finding below is illustrative; use
+your saved scan for actual counts, severity, evidence, and coverage.
 
-The app is deliberately insecure. Use only its synthetic data on loopback, and
-keep the [QA guide](qa/README.md) outside the scan input. Ten seeded scenarios do
-not guarantee ten findings. The behavior tests establish the sample's behavior,
-not scanner recall.
+The app is deliberately vulnerable. Use only its synthetic data on loopback, and
+keep the [QA guide](qa/README.md) outside the scan input. The app contains ten
+seeded scenarios; a scan may report fewer or additional findings.
 
 ## 1. Prepare a standalone copy
 
@@ -39,7 +37,7 @@ contains no sample guide, threat model, QA harness, answer key, or prior report.
 Keep the scanner's working directory here and do not supply the original checkout
 as additional context. You do not need to start the HTTP server for a source scan.
 
-## 2. Run and retain the scan
+## 2. Run and save the scan
 
 ```bash
 codex-security scan . --mode standard --effort high --format json \
@@ -117,7 +115,7 @@ from an unrelated scan. If it does not report the issue, record a miss or
 uncertainty when evaluating recall. A later patch from a supplied description
 would test remediation, not retroactively count as scanner discovery.
 
-## 4. Explicitly request one patch
+## 4. Patch one finding
 
 Continue only after choosing a source-supported finding from the saved scan.
 Set `invoice_occurrence` to its actual ID and preserve that finding before patching:
@@ -136,7 +134,7 @@ writeFileSync(output, JSON.stringify(finding, null, 2) + "\n");
 JS
 ```
 
-Now explicitly authorize changes to the standalone app associated with that finding:
+Run the patch command to authorize changes for that finding in the standalone app:
 
 ```bash
 codex-security patch "$invoice_occurrence" --json > "$invoice_run/patch-result.json"
@@ -155,7 +153,7 @@ The saved-finding result distinguishes `verified`, `no_change`, `blocked`, and
 failed check; do not relabel it as fixed. Keep unrelated seeded scenarios out of
 this patch. The original app in the source checkout remains the vulnerable sample.
 
-## 5. Explicitly verify the original boundary
+## 5. Verify the original boundary
 
 After reviewing the patch, request a separate read-only assessment from the
 patched app directory. Use the preserved original finding file to assess the
@@ -169,8 +167,7 @@ codex-security verify-fix "$invoice_run/finding.json" --json \
   > "$invoice_run/verify-result.json"
 ```
 
-For the illustrated finding, the evidence should establish all of the following
-against the patched standalone app:
+For the example finding, check that the evidence shows:
 
 - A North Studio member's request for a Cedar Workshop invoice is rejected,
   following the application's existing not-found behavior.

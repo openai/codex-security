@@ -54542,7 +54542,7 @@ function validateEvent(event) {
     throw new Error(`Unsupported event: ${event.eventName}. Use pull_request, schedule, workflow_dispatch, or push. Privileged PR source-scanning triggers are not supported.`);
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(event.repository)) throw new Error("GITHUB_REPOSITORY is invalid.");
   if (!/^https:\/\/(?:github\.com|[a-z0-9-]+\.ghe\.com)$/.test(event.serverUrl))
-    throw new Error("This release supports GitHub.com and GitHub Enterprise Cloud on *.ghe.com; GitHub Enterprise Server has not been validated.");
+    throw new Error("This release supports GitHub.com and GitHub Enterprise Cloud on *.ghe.com. GitHub Enterprise Server is unsupported.");
   if (event.eventName === "pull_request") {
     const pr = event.payload.pull_request;
     if (!pr || pr.head?.repo?.full_name !== event.repository || pr.base?.repo?.full_name !== event.repository)
@@ -98239,7 +98239,7 @@ function resultTitle(result, inputs) {
   if (result.scanStatus !== "completed") return "Scan could not complete.";
   if (result.reportStatus === "failed") return "Scan completed, but required reporting failed.";
   if (result.policyStatus === "failed") return "Scan completed. Findings meet the configured failure threshold.";
-  if (inputs.failOnSeverity === "none") return "Scan completed. Findings are reported without failing the job.";
+  if (inputs.failOnSeverity === "none") return "Scan completed. Findings are report-only.";
   return "Scan completed. No findings meet the failure threshold.";
 }
 function formatEstimatedCost(result) {
@@ -98267,14 +98267,14 @@ function resultSummary(result, inputs, target, artifactUrl) {
     `**Commit:** ${code(target.scannedSha)}`,
     `**Configured provider:** ${code(inputs.provider)} \xB7 **Model:** ${code(inputs.model)} \xB7 **Reasoning effort:** ${code(inputs.effort)}`,
     `**Tokens:** ${tokens} \xB7 **Estimated cost:** ${formatEstimatedCost(result)}`,
-    `**Failure threshold:** ${inputs.failOnSeverity === "none" ? "report-only findings" : inputs.failOnSeverity + " and above"}. Findings at or above the configured threshold fail the action. Scanner and required reporting errors also fail the action.`,
+    `**Failure threshold:** ${inputs.failOnSeverity === "none" ? "none (findings are report-only)" : inputs.failOnSeverity + " and above (findings fail the Action)"}. Scanner and required reporting errors also fail the Action.`,
     ...inputs.maxCost !== void 0 ? [`**Stop threshold:** $${inputs.maxCost} (estimated; in-flight requests can exceed it)`] : [],
-    "Applicable root and nested SECURITY.md policy is discovered by the scanner."
+    "The scanner uses applicable root and nested SECURITY.md guidance."
   ];
   const notices = [];
   if (result.reportStatus === "partial") notices.push("SARIF report is unavailable; scan results and other reports are still available.");
   if (result.scanStatus !== "completed") notices.push("**Scan execution failed. Retained findings may be incomplete, and absence of findings is inconclusive.**");
-  const footer = "Use the action outputs for full JSON and SARIF. Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.";
+  const footer = "Use the action outputs to locate available JSON and SARIF reports. Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.";
   const notes = result.scopeLimitations ?? [];
   const omitted = { metadata: parts.length, diagnostics: result.errors.length, findings: result.findings.length, "scope limitations": notes.length };
   const blocks2 = [];

@@ -1,6 +1,6 @@
 # Dependency reachability eval
 
-This suite runs the installed dependency exploitability CLI against two small Git projects. One supplies measured stack evidence for a synthetic availability bug. The other tests how the independently reviewed workflow distinguishes two configured deployments of the same public dependency. The grader lives outside both checkouts.
+Run the dependency exploitability CLI against two small Git projects: one supplies measured stack evidence for a synthetic availability bug, and the other tests whether the investigator distinguishes two deployments of the same public dependency. The grader stays outside both checkouts.
 
 | Case              | Inputs and deciding outcome                                                                                                                                                                                                                                                                                                                           |
 | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -23,7 +23,7 @@ The mixed-services project uses the published linkify-it CVE-2026-48801, npm dis
 
 Use Node.js 22.13 or later, Git and a built CLI. The offline harness supplies a frozen synthetic advisory and uses the built CLI to initialize, draft and finalize an investigation. Point `CLI` to the JavaScript entry point of the installed package to test packed resources. For a local build use `sdk/typescript/bin/codex-security.mjs`. The runner sets `CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1` on its CLI processes. Live cases use the CLI's normal model credentials. Repository cases also use OSV and OpenGrep.
 
-From the repository root, capture the ground truth and run the offline host contracts. Every `--out` path must be new. Omitting it creates a temporary output directory.
+From the repository root, capture the expected behavior and run the offline host contracts. Each `--out` path must be new. If you omit it, the runner creates a temporary output directory.
 
 ```sh
 runner=evals/dependency-reachability/run.mjs
@@ -34,7 +34,7 @@ node "$runner" contracts --cli "$CLI" --packets "$outputs/observed/packets" --ou
 node --test evals/dependency-reachability/test-eval.mjs
 ```
 
-The offline contract drives the public `run` commands from a scripted caller and checks a finalized fixed-version report against the package attributed to the observed library frame. It also alters the returned evidence and checks that the grader detects it. This measures the host and grader. The live run measures the model's investigation.
+The offline contract calls the public `run` commands from a script. It checks a finalized fixed-version report against the package attributed to the observed library frame and verifies that the grader detects altered evidence. This tests the host and grader; the live run measures the model's investigation.
 
 Run all cases through actual CLI sessions or select one with `--case positive`. Set `--model MODEL` to use the same model across builds. Supplying `--packets` reuses the original input bytes, frame order and timestamps. Each investigator still gets its own clean checkout. Without that option the suite takes new measurements.
 
@@ -47,7 +47,7 @@ node "$runner" benchmark --cli "$CLI" --packets "$outputs/observed/packets" --ou
 
 Both live runners save `stderr.log` in each case's output directory. If the CLI exits unsuccessfully, they also save its stdout byte-for-byte in `stdout.log`, even when it produced no report. Both logs use file mode `0600`. Successful CLI runs save the finalized JSON for grading. The grader checks scope, original frame indices, Git source and capture citations, exact claim revisions, and the deciding evidence. For a live stack check it verifies the review decision for the assessment, the linked observation and the original frames selected as evidence. For a repository or package check it also checks independent claim approval and each service's selected lockfile. The suite exits nonzero for an execution failure or a failed grade. A valid `unknown` conclusion is an assessment and is graded against its case. See `results.json` for the per-case status, source and fixture fingerprints and elapsed time.
 
-The benchmark initializes five fresh SQLite investigations. Each timed trial writes one batch of ten source-backed claims and reads them back in another CLI process. It checks all ten IDs, revisions, hashes and statements and records the median, including CLI startup time. Fixture preparation and state initialization take place before timing.
+The benchmark initializes five fresh SQLite investigations. In each timed trial, it writes ten source-backed claims and reads them back in another CLI process, checking every ID, revision, hash, and statement. The reported median includes CLI startup time but excludes case preparation and state initialization.
 
 ## Pinned upstream suites
 
@@ -96,7 +96,7 @@ node "$runner" --cache "$CACHE" --cli "$OLD_CLI" --model "$MODEL" --jobs 3 --out
 node "$runner" --cache "$CACHE" --cli "$NEW_CLI" --model "$MODEL" --jobs 3 --out "$OUT/candidate"
 ```
 
-To run the standalone attack-path skill baseline, build the SDK and install its eval dependencies, then run the following command. It uses each case’s historical caller question, the production skill, an isolated Codex home, and an offline read-only checkout. The baseline answer contains a version, verdict, reason and exact source quotations. Its grader checks the submitted quotes against the pinned Git blobs. The saved prompt digest and checkout SHA identify the inputs. Reviewed CLI grades use the separate per-use evidence rubric.
+For the standalone attack-path skill baseline, build the SDK and install its eval dependencies. The baseline uses each case's historical caller question, the production skill, an isolated Codex home, and an offline read-only checkout. It returns a version, verdict, reason, and exact source quotations, which the grader checks against the pinned Git blobs. The saved prompt digest and checkout SHA identify the inputs. Reviewed CLI grades use the separate per-use evidence rubric.
 
 ```sh
 node --experimental-strip-types "$runner" --cache "$CACHE" --skill-baseline --model "$MODEL" --jobs 3 --out "$OUT/skill"

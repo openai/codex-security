@@ -6,8 +6,8 @@ It accepts the JSON array returned by the Tenzai CLI's `--paginate` option, a
 complete single-page `items` response, or one `tenzai finding get` response
 for a native per-Test finding UUID (containing `testId`).
 Incomplete pages are rejected; export all pages before selecting findings.
-Application-level finding summaries, PDF reports and DOCX reports are not inputs
-to this reader.
+The reader does not accept application-level finding summaries, PDF reports, or
+DOCX reports.
 
 ## Export and preview
 

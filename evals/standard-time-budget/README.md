@@ -1,10 +1,6 @@
-# Standard Scan time allowance comparison
+# Standard Scan time budget comparison
 
-Compare production Standard scans with and without `maxTimeMinutes`. Both
-arms call `CodexSecurity.run`, including setup, delegation, canonical artifact
-validation, report generation, and completion. The treatment uses the shared
-[investigation-time-budget.md](../../plugins/codex-security/references/investigation-time-budget.md)
-policy, not an eval-only prompt.
+Compare production Standard scans with and without `maxTimeMinutes`. Both runs call `CodexSecurity.run` through setup, delegation, artifact validation, report generation, and completion. The timed run uses the production [investigation time budget policy](../../plugins/codex-security/references/investigation-time-budget.md).
 
 The SDK stamps one shared UTC deadline after setup, immediately before the
 first scan turn. The allowance is advisory: there is no abort timer, automatic
@@ -347,10 +343,10 @@ counts once. A zero means measured zero. A null means no readings.
 If any input or output is missing, `usage.total_tokens` stays null.
 Paired comparisons use complete token totals only.
 
-Elapsed time is monotonic and includes SDK setup, investigation, finalization,
-scan archival, cleanup, and grading, but not subsequent evaluator JSON writing.
-A canonical scan that misses a bug still completed successfully. The runner
-exits nonzero for execution failures, not low recall.
+Elapsed time uses a monotonic clock and includes SDK setup, investigation,
+finalization, scan archival, cleanup, and grading, but not subsequent evaluator
+JSON writing. A scan can complete successfully while missing a seeded bug. The
+runner exits nonzero for execution failures, not low recall.
 
 Each attempt in `runs.json` and `report.json` lists the Codex `sessions`
 observed before success or failure. Check each session’s CLI version and
@@ -425,12 +421,12 @@ behavior or establish that the workload and cache conditions matched.
 Use the `fixtures.mts` hash in `experiment.json` to identify the corpus revision.
 If two runs have different revisions, compare their results on the shared case IDs.
 
-[Review findings](blind-review.md)
-without variant labels and compare grounded recall, adjudicated false
-positives, completion, tokens, and elapsed time together. More findings or a
-longer run alone is not an improvement, and these arms do not have matched
-spend. Expand the corpus if both arms saturate the fixture; use more pairs and
-pinned public repository revisions before drawing quality/cost conclusions.
+[Review findings](blind-review.md) without variant labels. Compare grounded recall,
+adjudicated false positives, completion, tokens, and elapsed time together.
+The runs do not match spend, so more findings or longer runs alone cannot
+establish an improvement. Expand the corpus if both runs saturate the fixture.
+Use more pairs and pinned public repository revisions before drawing conclusions
+about quality or cost.
 
 After the builds above, run deterministic checks without model calls:
 

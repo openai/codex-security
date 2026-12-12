@@ -46,7 +46,7 @@ export function registerScanHandoffTools(
   for (const { name, title, description, inputSchema, command } of [
     {
       name: "mark_codex_security_scan_handoff_delivered",
-      title: "Record Delivered Codex Security Handoff",
+      title: "Record Codex Security Handoff Delivery",
       description:
         "App-only. Record that the launched scan instructions were delivered to Codex.",
       inputSchema: handoffClaimSchema,
@@ -56,7 +56,7 @@ export function registerScanHandoffTools(
       name: "claim_codex_security_scan_handoff_delivery",
       title: "Claim Codex Security Handoff Delivery",
       description:
-        "App-only. Durably claim scan handoff delivery before sending continuation instructions to Codex.",
+        "App-only. Save a scan handoff delivery claim before sending continuation instructions to Codex.",
       inputSchema: handoffTakeoverSchema,
       command: "claim-handoff-delivery",
     },
@@ -72,7 +72,7 @@ export function registerScanHandoffTools(
       name: "attach_codex_security_scan_continuation_thread",
       title: "Attach Codex Security Scan Thread",
       description:
-        "App-only. Persist the normal local Codex thread created for a claimed scan handoff.",
+        "App-only. Save the local Codex thread created for a claimed scan handoff.",
       inputSchema: scanContinuationThreadSchema,
       command: "attach-scan-continuation-thread",
     },

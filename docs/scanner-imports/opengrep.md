@@ -5,8 +5,7 @@ parse errors or timeouts. The preview shows both.
 
 ## Quick start
 
-Run these commands from the root of the scanned checkout. Use a saved report or
-generate one with OpenGrep.
+Run these commands from the root of the scanned checkout.
 
 **Saved report.** Set the path to your OpenGrep JSON file.
 

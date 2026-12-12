@@ -2,7 +2,7 @@
 
 ## Install dependencies
 
-Use [the repository’s pinned pnpm version](../../package.json) and [CI’s Bun version](../../.bun-version). From the repository root, enter the SDK directory and install both packages:
+Use [the repository’s pinned pnpm version](../../package.json) and [CI’s Bun version](../../.bun-version). From the repository root, install the SDK and MCP app dependencies:
 
 ```sh
 cd sdk/typescript
@@ -10,7 +10,7 @@ pnpm install --frozen-lockfile
 pnpm --dir ../../plugins/codex-security/mcp-app install --frozen-lockfile
 ```
 
-The commands below run from `sdk/typescript` unless a different directory is named. The SDK’s `test`, `test:ci`, `test:mcp` and `prepack` scripts all build the bundled plugin.
+Run the commands below from `sdk/typescript` unless another directory is named. The SDK’s `test`, `test:ci`, `test:mcp`, and `prepack` scripts all build the bundled plugin.
 
 ## Run the CLI from your checkout
 
@@ -85,7 +85,7 @@ the ignored `_bundled_plugin` runtime payload from `plugins/codex-security/plugi
 `prepack`, including the MCP runtime built from `mcp-app`; do not edit generated
 files there. Run `pnpm run build:plugin` when you need to inspect the staged
 payload locally. Rebuilding replaces the entire generated directory, including
-any numbered Brotli parts from earlier builds. Each MCP entrypoint now loads
+any numbered Brotli parts from earlier builds. Each MCP entrypoint loads
 its matching `.mjs.br` file.
 `pnpm run check:plugin-source` fails if any file beneath `_bundled_plugin` is
 tracked by Git. Required CI runs the same check before installing dependencies.
@@ -115,7 +115,7 @@ CI and the Windows runner diagnostics allow 120 seconds for slower native
 credential and document checks. `test:ci` writes `reports/junit.xml` and
 `coverage/lcov.info`. Coverage measures loaded
 JavaScript and TypeScript, not the Python helpers or child processes. It is
-diagnostic for now. Use several successful CI runs to establish a baseline
+diagnostic. Use several successful CI runs to establish a baseline
 before proposing a coverage floor.
 
 ## Python test dependencies

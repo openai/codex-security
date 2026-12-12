@@ -6,9 +6,9 @@ findings are excluded.
 
 ## Quick start
 
-Open the matching checkout. Verify the repository's Git URL in your SCM integration. If
+Open the matching checkout. Verify the repository's Git URL in your source-control integration. If
 the report identifies the repository only by an Inspector project ARN, verify
-that full ARN against the same URL in the SCM integration before importing.
+that full ARN against the same URL in the integration before importing.
 
 **Saved report.** Use a complete repository export or select full native rows
 by ARN within its `findings` array. Set `report` and skip to the preview.

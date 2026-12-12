@@ -1,8 +1,8 @@
 # Invoice Desk QA
 
-Invoice Desk is an intentionally vulnerable sample. This directory is the answer
-key and HTTP harness; it must stay outside the application source given to the
-scanner. The application contains no QA-specific branches or vulnerability labels.
+This directory contains the answer key and HTTP test harness for the vulnerable
+Invoice Desk sample. Keep it outside the application source given to the scanner.
+The app has no QA-specific branches or vulnerability labels.
 
 ## Expected scenarios
 
@@ -19,10 +19,10 @@ scanner. The application contains no QA-specific branches or vulnerability label
 | ID-009 | Mass assignment                     | Profile updates reach the administrative role.                      |
 | ID-010 | Stored HTML injection               | Notes become unescaped HTML in another user's invoice view.         |
 
-These are ten distinct root causes, not ten disjoint OWASP Top Ten groups. Some
-share broader authorization or disclosure classifications. The [scenario manifest](expected-findings.json) gives
-suggested CWE tags and source symbols; equivalent, more precise classifications
-are acceptable. Multiple reports of the same root cause count once.
+Count each root cause once, even when a scan reports it more than once. Several
+scenarios share broader authorization or disclosure categories. The
+[scenario manifest](expected-findings.json) suggests CWE tags and source symbols;
+equivalent or more precise classifications are acceptable.
 
 The approval case is a deterministic version-binding error, not a timing race.
 The import mismatch uses outer document metadata and nested invoice metadata;
@@ -71,5 +71,5 @@ claimed boundary carefully: an ownership check on preview requests does not
 remove the separate cache-isolation defect. Run the harness after changes to
 confirm that all ten intended scenarios are still reachable.
 
-No model scan runs as part of this HTTP suite, and no detection score is asserted
-until actual scanner output has been reviewed.
+The HTTP suite does not run a model scan. Score detection only after reviewing
+actual scanner output.

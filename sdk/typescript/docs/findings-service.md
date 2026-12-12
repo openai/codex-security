@@ -1,12 +1,13 @@
 # Findings storage and deduplication
 
-Choose where the duplicate candidates and groups should live.
+Choose where Codex Security searches for duplicate candidates and stores reviewed
+groups:
 
 - **Local workbench.** The CLI stores saved scans and findings in SQLite.
   Use this default to search the current checkout's stored findings. New
   embeddings and fresh reviews still need provider access.
-- **Independently operated endpoint.** To search a shared corpus, use a
-  [compatible findings endpoint](#compatible-endpoint-contract) that already
+- **Shared endpoint.** To search a shared corpus, use an independently
+  operated [compatible findings endpoint](#compatible-endpoint-contract) that already
   holds your candidates. [Publish the scan](#publish-a-scan) or import its
   findings into the service with the matching `repositoryId` first.
 
@@ -59,7 +60,7 @@ For older history, use an absolute `PYTHON` path when selecting system Python.
 If Bun cannot locate a trusted Node.js helper, run local deduplication with
 Node.js.
 
-By default, candidates come from its manifest's `scan.target.targetId`. Use
+By default, candidates come from the scan manifest's `scan.target.targetId`. Use
 `--all-repositories` to search the whole selected database or service.
 
 ```typescript
@@ -169,12 +170,13 @@ By default, deduplication retrieves all candidate neighborhoods, screens them
 with `gpt-5.6-luna` at `xhigh`, then independently reviews nominated pairs with
 `gpt-5.6-sol` at `high`. The host's Codex `model` and `model_reasoning_effort`
 settings override these defaults for both stages. Provider selection uses the
-existing Codex configuration; embedding configuration is separate. Screening
-and pair-review permissions stay attached to their stages regardless of model name.
-Accepted pairs form groups only when no reviewed `DISTINCT` decision or refusal
-contradicts the group. Saved-scan pair reviews return a decision and rationale;
-they do not generate replacement findings. The host chooses representatives
-from the original records. Host-provided records reviews retain their full
+existing Codex configuration; configure embeddings separately. Screening and
+pair-review permissions stay attached to their stages regardless of model name.
+
+Accepted pairs form a group only when no reviewed `DISTINCT` decision or refusal
+contradicts it. For saved scans, pair reviews return a decision and rationale,
+not replacement findings; the host chooses representatives from the original
+records. Host-provided records reviews retain their full
 merged-finding contract.
 
 Local reviews receive the stored repository associations separately from the
@@ -195,13 +197,14 @@ For the built-in OpenAI provider, `OPENAI_API_KEY` or `CODEX_API_KEY` takes
 precedence over an existing sign-in. To keep using a sign-in, leave those keys
 unset and put the embedding credential in `CODEX_SECURITY_EMBEDDINGS_API_KEY`
 or a custom SDK embedding adapter. Review credentials are not sent to the
-findings service. Each review receives complete
-original findings and may inspect the approved local checkout. Reviews preserve
-severity and priority rather than reassessing them. The baseline filesystem is
+findings service.
+
+Each review receives complete original findings and may inspect the approved
+local checkout. It preserves severity and priority. The baseline filesystem is
 read-only and excludes credentials and Codex state. Screening denies approval
-requests; pair reviews use Codex's automatic approval reviewer. Web, plugins,
-and inherited MCP servers are disabled. Finding content and linked tickets do
-not authorize access to another target.
+requests. Pair reviews use Codex's automatic approval reviewer. Web, plugins,
+and inherited MCP servers are disabled. Findings and linked tickets do not
+authorize access to another target.
 
 Reviews are ephemeral and reuse Codex's configured SQLite storage. They do not
 rebuild a temporary copy of the caller's session history for every pair. Explicit
@@ -548,7 +551,7 @@ these `payload` fields:
 | `list-dedupe-groups`        | `findingId`.                                                                                                                                                                                |
 | `local-dedupe`              | `action: "prepare"` with `findings`, `repositoryPath`, `anchorRepositoryId`, optional `repositoryId`, and `space`; or `action: "embed"` with `entries`, `space`, `model`, and `dimensions`. |
 
-Local embedding preparation and cache writes now use the bundled Node helper
+Local embedding preparation and cache writes use the bundled Node helper
 instead of `workbench_db.py local-dedupe`. Each embed entry contains `findingId`,
 the preparation response's `cacheKey`, and an `embedding` with `model` and
 `vector`. Preparation returns `cacheKeys` and `findingsToEmbed`; embedding returns

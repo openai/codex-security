@@ -1,4 +1,4 @@
 interface:
   display_name: "Fix Security Finding"
-  short_description: "Fix and verify a given security finding"
+  short_description: "Fix a security finding and verify the change"
   default_prompt: "Use $fix-finding to fix a given security finding and verify the issue no longer reproduces."

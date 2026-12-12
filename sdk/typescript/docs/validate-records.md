@@ -1,9 +1,9 @@
 # Host-provided standalone validation (protocol v1)
 
-Run `codex-security validate --records` with that flag alone to assess findings
-against source evidence. Your host provides the authorized checkout, runs the
-model and decides whether to update stored findings. For the CLI-managed model
-and sandbox, use [standalone validation](cli.md#validate-and-patch-findings).
+`codex-security validate --records` assesses findings against source
+evidence. Pass `--records` alone. Your host provides the authorized checkout,
+runs the model, and decides whether to update stored findings. To let the CLI
+manage the model and sandbox, use [standalone validation](cli.md#validate-and-patch-findings).
 
 ## Send the findings
 
@@ -46,11 +46,10 @@ nonempty host ID and enough source evidence to assess it.
 }
 ```
 
-The `finding` value preserves the caller's format. Optional `context` supplies
-deployment facts or reviewer feedback. Optional `knowledgeBasePath` points to a
-directory already present in the host's review environment. Treat its contents
-and reviewer feedback as evidence to check against source. Optional `model`
-and `effort` override the SDK defaults.
+Each `finding` keeps the caller's format. Use `context` for deployment facts or
+reviewer feedback and `knowledgeBasePath` for a directory already available in
+the host's review environment. Check that material against source as evidence.
+Set `model` and `effort` to override the SDK defaults. All four fields are optional.
 
 ## Run the review
 

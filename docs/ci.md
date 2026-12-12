@@ -1,6 +1,11 @@
 # How this repository tests pull requests
 
-To scan your own repository in CI, follow the [GitHub Action guide](../github-action/README.md). For contributions to Codex Security, [`node-ci`](../.github/workflows/node-ci.yml) selects jobs from the complete PR diff. Static checks and the final `ci` gate run on every path. The [selection rules](../.github/scripts/select-ci-checks.mjs) define the individual paths and matrices.
+This guide covers CI for contributions to Codex Security. For scans in your own
+pipeline, see the [GitHub Action guide](../github-action/README.md). The
+[`node-ci`](../.github/workflows/node-ci.yml) workflow selects jobs from the full
+pull request diff. Static checks and the final `ci` gate always run; the
+[selection rules](../.github/scripts/select-ci-checks.mjs) determine which other
+jobs and version matrices run.
 
 ## Which checks run
 
@@ -23,20 +28,21 @@ The two Linux MCP jobs split the same test files as local MCP testing. Each star
 
 Every push to `main`, nightly run, manual `node-ci` dispatch, and pull-request
 retarget runs the complete version matrices. Release automation still requires
-successful CI for the exact main commit before publication. Title and body edits
-leave source CI running. On an edit, CI checks the source result for the same
-pull request, base, head and test merge. It waits for a running source check and
-reports a verified result, including static checks, through the required checks.
+successful CI for the exact main commit before publication. Editing a title or
+body leaves source CI running. CI checks that the source result matches the pull
+request, base, head, and test merge, waits if that check is still running, and
+reports the verified source result, including static-check results, through the
+required checks.
 If the PR event reports an older base, CI can verify the edit on a newer test
 merge whose first parent is the current tip of that same branch. A stale merge
 or a retarget with different parents needs a fresh PR event after the merge ref
 updates. Reopening the PR or pushing a commit starts one.
-Only the original source run and an uninterrupted sequence of successful edits
-can carry a green result. A failed source run stays red if all subsequent edits
-failed or were cancelled for that same target. A cancelled source run, a retry,
-a changed target, missing evidence or conflicting results require full
-qualification. Use **Re-run all jobs** to retry an edit. A partial retry cannot
-refresh a previous attempt's required checks.
+CI can carry forward a green result only from the original source run through an
+uninterrupted sequence of successful edits. A failed source run stays red if all
+later edits for the same target failed or were cancelled. A cancelled source run,
+retry, changed target, missing evidence, or conflicting results require full
+qualification. To retry an edit, use **Re-run all jobs**; a partial retry cannot
+refresh the previous attempt's required checks.
 
 ## Required gate
 
@@ -46,9 +52,9 @@ job can be skipped. Static checks are always required. The separate `test-qualit
 workflow runs weekly property and mutation tests. Dispatch it to compare full SDK
 shard layouts.
 
-The required GitHub Actions checks on `main` are `ci` and `Validate PR Title`.
-The title check runs on pull request edits. To diagnose a failed `ci`, open
-the selected job named in the gate output.
+The required GitHub Actions checks on `main` are `ci` and `Validate PR Title`;
+the title check also runs on pull request edits. If `ci` fails, open the selected
+job named in the gate output.
 
 ## Diagnostics and local checks
 
@@ -71,7 +77,7 @@ score. Ordinary report upload failures do not replace the test result.
 Only the same pull request can reuse caches saved on `refs/pull/<number>/merge`.
 After the PR merges into `main`, a maintenance job deletes those caches.
 
-When measuring CI changes, separate time to required-green from summed job
-execution time, prerequisite waits, runner scheduling, approval waits, and
-manual retry delays. Compare matching revisions and test configurations, and
-record failures as well as successful runs.
+Measure time until required checks pass separately from summed job execution
+time, prerequisite waits, runner scheduling, approval waits, and manual retry
+delays. Compare matching revisions and test configurations, including failed
+runs.

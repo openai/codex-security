@@ -48,7 +48,7 @@ const ControlEffects = (() => {
       declared: 'DECLARED · IF ENFORCED',
       verified: 'VERIFIED · SUPPLIED EVIDENCE',
       unverified: 'EXISTING · EFFECT UNVERIFIED'
-    }[control.effect?.basis] || 'EXISTING · SOURCE-QUALIFIED';
+    }[control.effect?.basis] || 'EXISTING · SUPPLIED ASSESSMENT';
   }
 
   // Split an authored polyline at a fraction of its length. The stop marker is

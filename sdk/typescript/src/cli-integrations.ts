@@ -65,15 +65,12 @@ const depth = z
   .int()
   .nonnegative()
   .optional()
-  .describe("Grouping depth for generated skill files (default: 1).");
+  .describe("Command depth used to group generated skill files (default: 1).");
 const scope = z
   .enum(["project", "user"])
   .optional()
-  .describe("Installation scope (default: user).");
-const noGlobal = z
-  .boolean()
-  .optional()
-  .describe("Compatibility spelling for --scope project.");
+  .describe("Apply to the current user or project (default: user).");
+const noGlobal = z.boolean().optional().describe("Alias for --scope project.");
 function projectScope(options: {
   scope?: "project" | "user" | undefined;
   noGlobal?: boolean | undefined;
@@ -84,10 +81,13 @@ function projectScope(options: {
 }
 
 const descriptions = {
+  completions: "Generate a shell completion script.",
   skills:
-    "Manage generated CLI command guidance. The Codex Security plugin provides scan and remediation workflows.",
-  mcp: "Register the read-only info tool or check its server startup and catalog.",
+    "Install or list generated CLI guidance for agents. The Codex Security plugin provides security workflow skills.",
+  mcp: "Register the read-only info MCP server or check that it starts and lists tools.",
 };
+
+export const integrationDescriptions: Record<string, string> = descriptions;
 
 // Node's tokenizer rejects surplus positionals and missing values such as
 // --command --no-global before an installer can consume the scope switch.
@@ -261,7 +261,7 @@ function integrationGroups(
   })
     .command("add", {
       description:
-        "Install generated CLI command guidance in the user profile or current project.",
+        "Install generated CLI guidance for the current user or project.",
       options: z.object({ depth, scope, noGlobal }),
       async run({ options }) {
         const { depth } = options;
@@ -287,7 +287,7 @@ function integrationGroups(
     .command("list", {
       aliases: ["ls"],
       description:
-        "List generated CLI guidance for one grouping depth. Use the same depth as skills add to check an installation.",
+        "List generated CLI guidance at one depth. Use the depth selected for skills add to check what is installed.",
       options: z.object({ depth }),
       async run({ options: { depth } }) {
         const entries = await SyncSkills.list(cliName, commands, {
@@ -330,7 +330,7 @@ function integrationGroups(
   })
     .command("doctor", {
       description:
-        "Check the current CLI's MCP startup and tool catalog. Connect from your client to test its registered launcher.",
+        "Check whether this CLI starts its MCP server and lists tools. To test the registered launcher, connect from your client.",
       run: async () => JSON.parse(await builtin(["mcp", "doctor", "--json"])),
     })
     .command("add", {
@@ -340,7 +340,7 @@ function integrationGroups(
         agent: z
           .array(z.string().min(1))
           .optional()
-          .describe("Target a specific agent. Repeat to select more agents."),
+          .describe("Select an agent. Repeat for additional agents."),
         all: z
           .boolean()
           .optional()
@@ -349,7 +349,7 @@ function integrationGroups(
           .string()
           .min(1)
           .optional()
-          .describe("Literal executable name or path."),
+          .describe("Executable name or path, passed literally."),
         package: z
           .string()
           .min(1)
@@ -359,7 +359,7 @@ function integrationGroups(
           .array(z.string())
           .optional()
           .describe(
-            "Literal argument to --exec or --package. Repeat in order. Use --arg=VALUE for flags.",
+            "Argument passed literally to --exec or --package. Repeat in order; use --arg=VALUE for flags.",
           ),
         command: z
           .string()
@@ -380,7 +380,7 @@ function integrationGroups(
         );
         if (plain)
           return [
-            `✓ Registered ${cliName} as MCP server`,
+            `✓ Registered ${cliName} as an MCP server`,
             ...(result.agents.length
               ? [`  Agents: ${result.agents.join(", ")}`]
               : []),
