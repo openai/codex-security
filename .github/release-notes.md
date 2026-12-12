@@ -28,6 +28,7 @@
 - read UTF-16 XML in DOCX files ([#3688](https://github.com/openai/codex-security/pull/3688))
 - honor npm update opt-outs with mixed-case variable names ([#3692](https://github.com/openai/codex-security/pull/3692))
 - share the host output close listener across progress writes ([#3691](https://github.com/openai/codex-security/pull/3691))
+- warn on unrecognized scan approval policies ([#2891](https://github.com/openai/codex-security/pull/2891))
 
 </details>
 
