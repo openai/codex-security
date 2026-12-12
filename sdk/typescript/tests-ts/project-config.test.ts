@@ -12,7 +12,11 @@ import {
   ProjectConfigInputSchema,
   type ProjectConfigInput,
 } from "../src/project-config-schema.js";
-import { mergedCodexConfig, type JsonValue } from "../src/config.js";
+import {
+  mergedCodexConfig,
+  resolveCodexProfile,
+  type JsonValue,
+} from "../src/config.js";
 import { ConfigurationError } from "../src/errors.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
@@ -589,4 +593,23 @@ test("a CLI profile table can replace a project scalar before validation", () =>
     directory,
   );
   expect(result.config.codexOverrides["profiles"]).toEqual({ review: profile });
+});
+
+test("ambient sign-in settings cannot select an inactive project credential helper", async () => {
+  const directory = await temporaryDirectory();
+  await writeFile(join(directory, "config.toml"), 'profile = "helper"\n');
+  const codex = {
+    profiles: {
+      helper: { "model_providers.openrouter.auth.command": "sample-helper" },
+    },
+  };
+  const { config } = resolveScanSettings(
+    { directory, input: { codex } },
+    { codexOverrides: { model_provider: "openrouter" } },
+    directory,
+  );
+  const settings = resolveCodexProfile(
+    await mergedCodexConfig(config, directory),
+  );
+  expect(settings).not.toHaveProperty("model_providers.openrouter.auth");
 });

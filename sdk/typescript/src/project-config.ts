@@ -17,6 +17,7 @@ import {
   deepMerge,
   isExternalModelProvider,
   providerOverrideLayer,
+  selectedScanProfile,
   type JsonObject,
 } from "./config.js";
 import { ConfigurationError, errorMessage } from "./errors.js";
@@ -332,13 +333,13 @@ export function resolveNativeConfig(project?: JsonObject, cli?: JsonObject) {
 
   const projectLayer = providerOverrideLayer(project);
   const cliLayer = providerOverrideLayer(cli);
-  // A CLI preset must never activate or modify a credential command from
-  // the project file. A profile selected outside the project can apply too.
+  // Check project credentials before the merge loses their origin.
   const provider = cliLayer["model_provider"];
   if (isExternalModelProvider(provider)) {
-    const profiles = table(projectLayer, "profiles") ?? {};
-    for (const config of [projectLayer, ...Object.values(profiles)]) {
-      if (!isRecord(config)) continue;
+    const { profile = projectLayer["profile"] ?? null } = cliLayer;
+    const selected = selectedScanProfile({ ...projectLayer, profile });
+    for (const config of [projectLayer, selected]) {
+      if (!config) continue;
       const settings = asRecord(table(config, "model_providers")?.[provider]);
       if (settings?.["auth"] != null) {
         throw new ConfigurationError(

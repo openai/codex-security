@@ -1525,6 +1525,9 @@ test.each(["dotted", "nested"])(
     const input = await fixture({
       codex: {
         model: "sample-model",
+        profiles: {
+          unused: { "model_providers.openrouter.auth.command": "helper" },
+        },
         ...(form === "dotted"
           ? { "model_providers.openrouter": provider }
           : { model_providers: { openrouter: provider } }),
@@ -1603,6 +1606,31 @@ test.each(["openrouter", "fireworks"] as const)(
     expect(onConfig).not.toHaveBeenCalled();
   },
 );
+
+test("the CLI profile selection determines which project credentials apply", () => {
+  const parse = (project: string, cli: string) =>
+    parseCodexOverrides(
+      [`profile='${cli}'`],
+      "sample-model",
+      undefined,
+      "openrouter",
+      {
+        profile: project,
+        profiles: {
+          key: {},
+          helper: {
+            "model_providers.openrouter.auth.command": "sample-helper",
+          },
+        },
+      },
+    );
+  expect(parse("helper", "key")).toMatchObject({
+    model_providers: { openrouter: { env_key: "OPENROUTER_API_KEY" } },
+  });
+  expect(() => parse("key", "helper")).toThrow(
+    "cannot set model_providers.openrouter.auth",
+  );
+});
 
 test("presets leave non-table provider settings for native validation", () => {
   const projectLayers: JsonObject[] = [
