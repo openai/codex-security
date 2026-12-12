@@ -1,3 +1,4 @@
+import { isRecord } from "./record.js";
 import { parseGitRemote } from "./git-remote.js";
 
 export interface PatchReviewRequest {
@@ -10,7 +11,7 @@ export interface PatchReviewRequest {
 export interface PatchReviewPublisher {
   readonly label: string;
   /** Return the existing review URL, or an empty string when none exists. */
-  findExisting(branch: string): Promise<string>;
+  findExisting(branch: string, commit: string): Promise<string>;
   createDraft(request: PatchReviewRequest): Promise<string>;
 }
 
@@ -21,13 +22,15 @@ export type RunPatchReviewCommand = (
 
 export async function publishPatchReview({
   publisher,
+  commit,
   pushBranch,
   ...request
 }: PatchReviewRequest & {
   publisher: PatchReviewPublisher;
+  commit: string;
   pushBranch(branch: string): Promise<void>;
 }): Promise<string> {
-  const existing = await publisher.findExisting(request.branch);
+  const existing = await publisher.findExisting(request.branch, commit);
   if (existing) return existing;
   await pushBranch(request.branch);
   return publisher.createDraft(request);
@@ -57,24 +60,46 @@ export function resolvePatchReviewPublisher(
     : createGitHubPatchPublisher(run);
 }
 
+// A branch name can outlive a review. Recover a lost create response only
+// when the provider confirms that the review contains this exact commit.
+function existingReview(raw: string, commit: string, gitlab: boolean): string {
+  if (!raw) return "";
+  const reviews: unknown = JSON.parse(raw);
+  if (!Array.isArray(reviews))
+    throw new Error("Expected a list of reviews with commit metadata.");
+  for (const review of reviews) {
+    if (!isRecord(review)) continue;
+    const sameProject = gitlab
+      ? review["source_project_id"] != null &&
+        review["source_project_id"] === review["target_project_id"]
+      : review["isCrossRepository"] === false;
+    const head = review[gitlab ? "sha" : "headRefOid"];
+    const url = review[gitlab ? "web_url" : "url"];
+    if (sameProject && head === commit && typeof url === "string") return url;
+  }
+  return "";
+}
+
 export function createGitHubPatchPublisher(
   run: RunPatchReviewCommand,
 ): PatchReviewPublisher {
   return {
     label: "Pull request",
-    findExisting: (branch) =>
-      run("gh", [
-        "pr",
-        "list",
-        "--head",
-        branch,
-        "--state",
-        "all",
-        "--json",
-        "url",
-        "--jq",
-        ".[0].url // empty",
-      ]),
+    findExisting: async (branch, commit) =>
+      existingReview(
+        await run("gh", [
+          "pr",
+          "list",
+          "--head",
+          branch,
+          "--state",
+          "all",
+          "--json",
+          "url,headRefOid,isCrossRepository",
+        ]),
+        commit,
+        false,
+      ),
     createDraft: ({ branch, title, body }) =>
       run("gh", [
         "pr",
@@ -104,20 +129,22 @@ export function createGitLabPatchPublisher({
     : project;
   return {
     label: "Merge request",
-    findExisting: (branch) =>
-      run("glab", [
-        "mr",
-        "list",
-        "--all",
-        "--source-branch",
-        branch,
-        "--output",
-        "json",
-        "--jq",
-        "map(select(.source_project_id == .target_project_id))[0].web_url // empty",
-        "--repo",
-        repository,
-      ]),
+    findExisting: async (branch, commit) =>
+      existingReview(
+        await run("glab", [
+          "mr",
+          "list",
+          "--all",
+          "--source-branch",
+          branch,
+          "--output",
+          "json",
+          "--repo",
+          repository,
+        ]),
+        commit,
+        true,
+      ),
     createDraft: ({ branch, title, body }) =>
       run("glab", [
         "mr",

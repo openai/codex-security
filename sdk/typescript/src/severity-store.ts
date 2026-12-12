@@ -43,6 +43,7 @@ export class SeverityStore {
       load: async (result) => {
         const response = await this.run("severity-classification", {
           action: "begin",
+          reprocess,
           scanId,
           findingIds,
           assessedAt: result.assessedAt,
@@ -63,9 +64,7 @@ export class SeverityStore {
             row["inputSha256"] as string,
           );
         }
-        return reprocess
-          ? []
-          : matchingClassification(stored, result).assessments;
+        return matchingClassification(stored, result).assessments;
       },
       save: async (finding, assessment, result) => {
         await this.run("severity-classification", {
@@ -123,7 +122,9 @@ export class SeverityStore {
     const saved = await this.run("read-severity-classification", { scanId });
     if (saved["scanId"] === undefined) return undefined;
     const rubric = saved["rubric"] as
-      { sha256: string | null; revision?: number } | null | undefined;
+      | { sha256: string | null; revision?: number; pending?: boolean }
+      | null
+      | undefined;
     const rubricCheckpointSha256 = saved["rubricSha256"] as string | null;
     const result = matchingClassification(
       saved["assessments"] as JsonObject[],
@@ -141,7 +142,7 @@ export class SeverityStore {
       },
     );
     const findingIds = saved["findingIds"] as string[];
-    if (result.assessments.length !== findingIds.length) {
+    if (rubric?.pending || result.assessments.length !== findingIds.length) {
       throw new CodexSecurityError(
         "Severity classification is incomplete or its inputs changed. Rerun classify-severity before publishing.",
       );

@@ -387,3 +387,24 @@ test("returns cancellation and removes signal handlers", async () => {
   expect(signals.listeners.get("SIGINT")?.size).toBe(0);
   expect(signals.listeners.get("SIGTERM")?.size).toBe(0);
 });
+
+test("rejects malformed successful alert lists before requesting details", async () => {
+  for (const body of [
+    "bad data",
+    [null],
+    [{}],
+    [{ number: "2" }],
+    [{ number: 0 }],
+  ]) {
+    let calls = 0;
+    await expect(
+      collect(() => {
+        calls++;
+        return typeof body === "string"
+          ? new Response(body)
+          : Response.json(body);
+      }),
+    ).rejects.toThrow("invalid code scanning alert");
+    expect(calls).toBe(1);
+  }
+});
