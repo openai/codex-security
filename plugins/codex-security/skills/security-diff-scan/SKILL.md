@@ -15,7 +15,7 @@ Read `../../references/artifact-storage.md` for storage and `../../references/sc
 
 ## Review
 
-The inventory includes changed text files regardless of filename, extension, or directory. Tracked changes remain in scope even when ignored; local patches also include non-ignored untracked files. Inspect deleted files at the baseline revision. Assess security relevance from behavior and reachability, including build, deployment, and CI use.
+The inventory includes changed text files regardless of filename, extension, or directory. Tracked changes remain in scope even when ignored; local patches also include non-ignored untracked files. Inspect deleted files and the removed side of renames or type changes at the baseline revision. For an empty changed file, cite line 1 as a file-level anchor and describe the added flag or removed content in the evidence. For a shortened file, cite a remaining line at the change boundary and identify removed baseline lines in the evidence. Assess security relevance from behavior and reachability, including build, deployment, and CI use.
 
 Use `cancel_codex_security_scan` only when the user explicitly cancels. Reserve `fail_codex_security_scan` for a confirmed unrecoverable blocker; preserve durable scans while recovery is possible.
 
