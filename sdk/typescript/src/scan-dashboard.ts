@@ -26,6 +26,8 @@ import {
 } from "./cost.js";
 import {
   estimateScanCost,
+  budgetUsd,
+  formatBudgetUsd,
   formatScanCost,
   formatScanCosts,
   formatScanCostTokens,
@@ -102,6 +104,8 @@ interface ScanDashboardOptions {
   model?: ScanModelConfiguration;
   pricingContext?: ScanPricingContext;
   maxCostUsd?: number;
+  maxTokens?: number;
+  costLimitBasis?: ScanBudget["costLimitBasis"];
   maxTotalCostUsd?: number;
   showCost?: boolean;
   clock: DashboardClock;
@@ -334,7 +338,10 @@ export class ScanDashboard {
           const limit = Number(value);
           const minimum = Math.max(
             budget.request.maxCostUsd,
-            this.#cost?.estimatedUsd ?? budget.request.cost.estimatedUsd,
+            budgetUsd(
+              this.#cost ?? budget.request.cost,
+              this.#options.costLimitBasis,
+            ) ?? Infinity,
           );
           if (value === "") budget.finish();
           else if (Number.isFinite(limit) && limit > minimum)
@@ -1183,10 +1190,12 @@ export class ScanDashboard {
     const width = this.#width();
     // Short terminals can move the end of a reading into the details view.
     const prefix = this.#usageCoverage === "partial" ? "(partial) " : "";
-    const tokens =
+    let tokens =
       this.#usageCoverage === "unavailable"
         ? "usage unavailable"
         : prefix + (this.#tokens ?? "waiting for usage");
+    if (this.#options.maxTokens !== undefined)
+      tokens += ` · ${formatCount(this.#options.maxTokens)} token limit`;
     const limits =
       this.#accountLimits ??
       (this.#chatGptAuth ? ACCOUNT_LIMITS_UNAVAILABLE : null);
@@ -1243,8 +1252,11 @@ export class ScanDashboard {
       cost = `— / ${formatUsd(limit)}`;
     } else {
       cost = formatScanCost(this.#cost);
-      if (limit !== undefined)
-        cost += `; short-context budget baseline: ${formatUsd(this.#cost.estimatedUsd)} / ${formatUsd(limit)} · ${budgetBar(this.#cost.estimatedUsd, limit)}`;
+      if (limit !== undefined) {
+        const amount = budgetUsd(this.#cost, this.#options.costLimitBasis);
+        cost += `; ${formatBudgetUsd(this.#cost, this.#options.costLimitBasis)} / ${formatUsd(limit)}`;
+        if (amount !== null) cost += ` · ${budgetBar(amount, limit)}`;
+      }
     }
     return wrapActivity(
       "  COST     ",

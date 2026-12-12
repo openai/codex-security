@@ -21,6 +21,7 @@ import { hostname } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import Papa from "papaparse";
+import { scanLaunch } from "./scan-configuration-telemetry.js";
 import type { CodexSecurity, ScanOptions } from "./api.js";
 import type { CodexSecurityConfig, JsonObject } from "./config.js";
 import {
@@ -43,6 +44,7 @@ import {
   OutputDirectoryNotEmptyError,
   errorMessage,
   ScanCostLimitExceededError,
+  ScanTokenLimitExceededError,
 } from "./errors.js";
 import {
   readKnowledgeBaseSnapshot,
@@ -68,6 +70,7 @@ import {
 import {
   meetsSeverity,
   type ScanPromptSettings,
+  type CostLimitBasis,
   type ScanSettings,
 } from "./scan-settings.js";
 import { workflowDigest } from "./finding-workflow.js";
@@ -144,7 +147,7 @@ export interface MultiscanOptions extends ScanPromptSettings {
     prompts: ScanPromptSettings &
       Pick<ScanOptions, "onMeasurement" | "onTelemetry" | "onWarning"> & {
         maxTotalCostShareUsd?: number;
-        onResume(maxCostUsd: number | undefined): void;
+        onResume(maxCostUsd: number | undefined, basis?: CostLimitBasis): void;
         pluginRoot?: string;
         knowledgeBaseSnapshot?: KnowledgeBaseSnapshot;
         /** @internal Preserve correlation when the resumed SDK has no saved binding. */
@@ -610,6 +613,7 @@ async function runCampaign(
       for (let retry = 0; retry < options.maxAttempts; retry += 1) {
         options.signal?.throwIfAborted();
         const reservation = pool?.tryReserve(budget.maxCostUsd);
+        let basis = scanSettings?.costLimitBasis;
         if (pool && !reservation) {
           // A denied retry still leaves a real failure from the prior attempt.
           if (retry > 0) failed += 1;
@@ -636,7 +640,7 @@ async function runCampaign(
         let deferredCount: number | undefined;
         const observers: Pick<ScanOptions, "onMeasurement" | "onTelemetry"> = {
           onMeasurement: (value) => {
-            reservation?.record(value.cost);
+            reservation?.record(value.cost, basis);
             measurement = value;
             cost = value.cost;
           },
@@ -663,13 +667,19 @@ async function runCampaign(
         try {
           const maxCostUsd = reservation?.maxCostUsd ?? budget.maxCostUsd;
           await ensureOutputDirectory(artifactRoot);
-          const notifyStarted = (limit: number | undefined) =>
+          const notifyStarted = (
+            limit: number | undefined,
+            effective?: CostLimitBasis,
+          ) => {
+            // On resume the saved recipe supplies the basis, including the legacy default.
+            basis = effective;
             notifyProgress(options, {
               repository: task.id,
               attempt,
               status: "started",
               maxCostUsd: limit,
             });
+          };
           let result: BulkAttemptResult | undefined;
           if (
             options.recoverScan !== undefined &&
@@ -721,7 +731,7 @@ async function runCampaign(
           if (result === undefined) {
             if (options.recoverScan !== undefined) attempt = nextAttempt();
             scanDir = join(artifactRoot, `attempt-${attempt}`);
-            notifyStarted(maxCostUsd);
+            notifyStarted(maxCostUsd, scanSettings?.costLimitBasis);
             if (options.recoverScan === undefined)
               await validateOutputDir(scanDir);
             if (knowledge?.failure !== undefined) {
@@ -794,6 +804,7 @@ async function runCampaign(
                 ? { knowledgeBasePaths: options.knowledgeBasePaths }
                 : {}),
               mode: task.mode,
+              [scanLaunch]: { origin: "bulk-scan" },
               telemetryContext: { operationId },
               outputDir: scanDir,
               ...(scanPrompt ? { scanPrompt } : {}),
@@ -819,7 +830,7 @@ async function runCampaign(
             (Array.isArray(warnings) &&
               warnings.includes("cost_estimate_covers_earlier_usage"));
           cost = result.alreadyCompleted && partialPrice ? null : result.cost;
-          if (!result.alreadyCompleted) reservation?.record(cost);
+          if (!result.alreadyCompleted) reservation?.record(cost, basis);
           savedUsage = result.usage;
           const count =
             result.review?.deferredCount ??
@@ -844,10 +855,12 @@ async function runCampaign(
           failureOutcome ??= explicitlyCanceled(options.signal)
             ? "canceled"
             : "failed";
+          if (error instanceof ScanTokenLimitExceededError)
+            exhaustedBudget = true;
           if (error instanceof ScanCostLimitExceededError) {
             // The last measurement may cover every session but price less usage
             // than the estimate that stopped the scan.
-            reservation?.record(error.cost);
+            reservation?.record(error.cost, basis);
             cost = error.costComplete ? error.cost : null;
             exhaustedBudget = true;
           }

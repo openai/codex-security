@@ -163,6 +163,7 @@ export {
   PluginPythonUnavailableError,
   SandboxUnavailableError,
   ScanCostLimitExceededError,
+  ScanTokenLimitExceededError,
   ScanInterruptedError,
 } from "./errors.js";
 export type {
@@ -376,6 +377,11 @@ export {
   readOperationTelemetry,
   summarizeOperationTelemetry,
 } from "./operation-telemetry.js";
+export type { ScanConfigurationTelemetry } from "./scan-configuration-telemetry.js";
+export {
+  summarizeScanAnalytics,
+  type ScanAnalyticsSnapshot,
+} from "./scan-analytics.js";
 export type {
   OperationTelemetryEvent,
   OperationOutcome,

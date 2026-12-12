@@ -1,13 +1,23 @@
-import { vertexModelPricing } from "./vertex-pricing.js";
-import { bedrockModelPricing } from "./bedrock-pricing.js";
+import { vertexModelNames, vertexModelPricing } from "./vertex-pricing.js";
+import { bedrockModelNames, bedrockModelPricing } from "./bedrock-pricing.js";
+import type { CostLimitBasis } from "./scan-settings.js";
 import { isRecord } from "./record.js";
 import { normalizeTokenUsage, type ScanTokenUsage } from "./token-usage.js";
 import { unitsToUsd, usdUnits } from "./usd.js";
 export type { ScanTokenUsage } from "./token-usage.js";
 
 export type ScanPricingContext =
+  | { provider: "openai" }
+  | { provider: "unknown" }
   | { provider: "amazon-bedrock"; region: string | null }
   | { provider: "gcp"; managedEndpoint?: boolean };
+
+/** Dedicated Vertex endpoints have no published token rate. */
+export function pricingRoute(context?: ScanPricingContext) {
+  return context?.provider === "gcp" && context.managedEndpoint === false
+    ? "unknown"
+    : context?.provider;
+}
 
 export interface ScanCost {
   model: string;
@@ -44,6 +54,27 @@ type ModelPricing = readonly [
   cacheWriteInput: number,
   output: number,
 ];
+
+/** Upper enforcement requires a verified price range. Unknown is never zero. */
+export function budgetUsd(
+  cost: Readonly<ScanCost>,
+  basis?: CostLimitBasis,
+): number | null {
+  return basis === "upper"
+    ? (cost.estimatedUsdRange?.max ?? null)
+    : cost.estimatedUsd;
+}
+
+export function formatBudgetUsd(
+  cost: Readonly<ScanCost>,
+  basis?: CostLimitBasis,
+  separator = ": ",
+): string {
+  const amount = budgetUsd(cost, basis);
+  const label =
+    basis === "upper" ? "upper cost estimate" : "short-context budget baseline";
+  return `${label}${separator}${amount === null ? "unavailable" : formatUsd(amount)}`;
+}
 
 // Direct Standard rates in nanodollars per token. Omit the long-context
 // rate when there is no verified upper estimate for a model.
@@ -117,6 +148,23 @@ const directPricing: Readonly<Record<string, ReturnType<typeof directRate>>> = {
   ),
 };
 
+/** Telemetry labels never expose private deployment names. */
+const publicModels = new Set([
+  ...Object.keys(directPricing),
+  ...bedrockModelNames,
+  ...vertexModelNames,
+  // Recognizing an alias for reporting never assigns a price or access grant.
+  "gpt-daybreak-blue-latest",
+  "gpt-daybreak-red-latest",
+  "openai.gpt-daybreak-blue-latest",
+  "openai.gpt-daybreak-red-latest",
+]);
+export const publicModelNames = Object.freeze([...publicModels].sort());
+
+export function publicModelLabel(model: string): string {
+  return publicModels.has(model) ? model : "custom";
+}
+
 function usdPerMillionTokens(pricing: ModelPricing, unitsPerUsd: number) {
   const [input, cacheRead, cacheWrite, output] = pricing;
   const unitsPerMillion = unitsPerUsd / 1_000_000;
@@ -160,18 +208,16 @@ export function providerModelPricing(
   model: string,
   context?: ScanPricingContext | string | null,
 ) {
-  if (context === undefined && Object.hasOwn(directPricing, model))
-    return directPricing[model];
-  if (context == null || typeof context === "string") {
+  if (context === null || typeof context === "string")
     return bedrockModelPricing(model, context);
-  }
-  if (context.provider === "amazon-bedrock") {
+  if (context?.provider === "amazon-bedrock")
     return bedrockModelPricing(model, context.region);
-  }
-  if (context.provider === "gcp" && context.managedEndpoint !== false) {
-    return vertexModelPricing(model);
-  }
-  return undefined;
+  const route = pricingRoute(context);
+  if (route === "gcp") return vertexModelPricing(model);
+  if (context !== undefined && route !== "openai") return undefined;
+  if (Object.hasOwn(directPricing, model)) return directPricing[model];
+  // Only standalone model-ID lookup can infer Bedrock from the model name.
+  return context === undefined ? bedrockModelPricing(model) : undefined;
 }
 
 /**

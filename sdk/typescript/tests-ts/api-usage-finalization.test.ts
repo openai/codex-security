@@ -4,7 +4,11 @@ import type { ThreadEvent } from "@openai/codex-sdk";
 import { afterEach, expect, test } from "bun:test";
 import type { JsonObject } from "../src/config.js";
 import { copyCompletedScan } from "./plugin-root.js";
-import { mockWorkbench, TestClient } from "./support/api-client.js";
+import {
+  measuredScanUsage,
+  mockWorkbench,
+  TestClient,
+} from "./support/api-client.js";
 import {
   codexFactory,
   completedEvents,
@@ -36,7 +40,18 @@ function finalizationCommand(status: string) {
   ];
 }
 
-test.each(["pending", "finalized", "unavailable", "standard"] as const)(
+test.each([
+  "pending",
+  "finalized",
+  "unavailable",
+  "standard",
+  "late tokens",
+  "late USD",
+  "late worker",
+  "missing receipt",
+  "earlier price",
+  "legacy usage",
+] as const)(
   "finalizes saved completion-turn usage when accounting is %s",
   async (scenario) => {
     const mode = scenario === "standard" ? "standard" : "deep";
@@ -78,6 +93,40 @@ test.each(["pending", "finalized", "unavailable", "standard"] as const)(
         if (args[0] === "finalize-scan-usage") {
           expect(turnFinished).toBe(true);
           if (scenario === "unavailable") throw new Error(accountingFailure);
+          if (scenario === "late worker")
+            return {
+              scan: {
+                usage: {
+                  ...measuredScanUsage(10, 2, 3),
+                  coverage: "partial",
+                  missingThreadCount: 1,
+                  coverageScope: ["thread:thread-1", "worker-attempt:late"],
+                },
+              },
+            };
+          if (scenario === "missing receipt" || scenario === "earlier price")
+            return {
+              scan: {
+                usage: {
+                  ...measuredScanUsage(10, 2, 3),
+                  coverage: "partial",
+                  missingThreadCount: 0,
+                  warnings: [
+                    scenario === "missing receipt"
+                      ? "token_record_incomplete"
+                      : "cost_estimate_covers_earlier_usage",
+                  ],
+                },
+              },
+            };
+          if (scenario === "legacy usage")
+            return {
+              scan: {
+                usage: { coverage: "unavailable", missingThreadCount: 1 },
+              },
+            };
+          if (scenario.startsWith("late"))
+            return { scan: { usage: measuredScanUsage(1000, 0, 3) } };
           return {};
         }
         return mockWorkbench(args, input);
@@ -91,8 +140,34 @@ test.each(["pending", "finalized", "unavailable", "standard"] as const)(
         return { events: events() };
       }),
     });
+    if (
+      scenario === "late tokens" ||
+      scenario === "late USD" ||
+      scenario === "late worker" ||
+      scenario === "missing receipt"
+    ) {
+      const errors = {
+        "late tokens": "ScanTokenLimitExceededError",
+        "late USD": "ScanCostLimitExceededError",
+        "late worker": "IncompleteScanError",
+        "missing receipt": "IncompleteScanError",
+      };
+      const limits =
+        scenario === "late USD"
+          ? { costLimitBasis: "upper" as const, maxCostUsd: 0.001 }
+          : { maxTokens: 100 };
+      await expect(
+        client.run(repository, { mode, ...limits }),
+      ).rejects.toMatchObject({ name: errors[scenario] });
+      expect(commands.map((args) => args[0])).not.toContain("fail-scan");
+      return;
+    }
     const result = await client.run(repository, {
       mode,
+      maxTokens:
+        scenario === "legacy usage" || scenario === "earlier price"
+          ? 100
+          : undefined,
       onWarning: (warning) => {
         warnings.push(warning);
         if (warning.includes(accountingFailure))
@@ -104,7 +179,7 @@ test.each(["pending", "finalized", "unavailable", "standard"] as const)(
     const finalization = commands.filter(
       (args) => args[0] === "finalize-scan-usage",
     );
-    if (scenario === "pending" || scenario === "unavailable") {
+    if (scenario !== "standard" && scenario !== "finalized") {
       expect(finalization).toEqual([finalizationCommand("completed")]);
     } else {
       expect(finalization).toEqual([]);

@@ -274,6 +274,7 @@ def _rollout(
     session_started_at: datetime | None = None,
     copied_events: list[dict[str, Any]] | None = None,
     originator: str | None = None,
+    model_provider: str | None = None,
 ) -> Path:
     directory = root / "rollouts"
     directory.mkdir(exist_ok=True)
@@ -290,6 +291,8 @@ def _rollout(
     ]
     if originator is not None:
         records[0]["payload"]["originator"] = originator
+    if model_provider is not None:
+        records[0]["payload"]["model_provider"] = model_provider
     if session_started_at is not None:
         records[0]["payload"]["timestamp"] = session_started_at.isoformat().replace("+00:00", "Z")
     if parent_thread_id is not None and include_task_start:
@@ -742,6 +745,101 @@ def test_completion_counts_only_scan_owned_parent_and_descendants(tmp_path, mode
     assert completed["workspace"]["results"]["usage"] == usage
     listed = run_workbench(scan.state_dir, "list-scans", environment=scan.environment)
     assert listed["scans"][0]["usage"] == usage
+
+
+def test_saved_runtime_uses_owned_measured_turns_and_bounded_labels(
+    scan, workbench_api, scan_usage
+):
+    at = scan.started_at
+    before = at - timedelta(seconds=1)
+    turn = "turn-scan-parent"
+    # The plugin launch can happen in a turn already underway. Native response
+    # model wins over the turn default, even if a legacy counter appeared first.
+    context = _event(
+        before,
+        "turn_context",
+        {
+            "turn_id": turn,
+            "model": "gpt-6-luna",
+            "effort": "high",
+            "cyber_access_program": "daybreak_blue",
+        },
+    )
+    first = _response_event(at, "scan-parent", "first", 10, 2)
+    first["payload"]["model"] = "gpt-6-sol"
+    second = _response_event(at, "scan-parent", "second", 20, 2)
+    second["payload"]["model"] = "gpt-6.2-sol"
+    scan.write_rollout(
+        "scan-parent",
+        [
+            _event(before, "event_msg", {"type": "task_started", "turn_id": turn}),
+            context,
+            _token_event(at, 10, 2),
+            first,
+            second,
+            _event(at, "event_msg", {"type": "task_complete", "turn_id": turn}),
+        ],
+        model_provider="openai",
+    )
+    scan.write_rollout(
+        "worker",
+        [
+            _event(
+                at,
+                "turn_context",
+                {
+                    "turn_id": "turn-worker",
+                    "effort": "private",
+                    "model": "private/deployment",
+                    "cyber_access_program": "standard",
+                },
+            ),
+            _token_event(at, 20, 1),
+        ],
+        parent="scan-parent",
+        copied_events=[context],
+        model_provider="private",
+    )
+    scan.write_rollout("unknown", [_token_event(at, 5)], parent="scan-parent")
+    usage = scan.complete()["scan"]["usage"]
+    runtime = usage["observedRuntime"]
+    assert runtime == {
+        "parent": {
+            "models": ["gpt-6-sol", "gpt-6.2-sol"],
+            "efforts": ["high"],
+            "providers": ["openai"],
+            "cyberAccessPrograms": ["daybreak_blue"],
+        },
+        "workers": {
+            "models": ["custom", "unknown"],
+            "efforts": ["custom", "unknown"],
+            "providers": ["custom", "unknown"],
+            "cyberAccessPrograms": ["standard", "unknown"],
+        },
+    }
+    assert scan.saved()["usage"]["observedRuntime"] == runtime
+    assert usage["byRole"]["parent"]["totalTokens"] == 34
+    assert workbench_api["parse_scan_cost"](json.dumps({"usage": usage}))
+    without_runtime = {key: value for key, value in usage.items() if key != "observedRuntime"}
+    merged = scan_usage.merge_scan_usage_fields({"usage": usage}, {"usage": without_runtime})
+    assert merged["usage"]["observedRuntime"] == runtime
+    runtime["parent"]["models"].append("private/model")
+    with pytest.raises(SystemExit):
+        workbench_api["parse_scan_cost"](json.dumps({"usage": usage}))
+
+
+def test_bedrock_selection_is_observable_without_claiming_an_access_grant(scan):
+    receipt = _response_event(scan.started_at, "scan-parent", "first", 10, 2)
+    receipt["payload"]["model"] = "openai.gpt-daybreak-blue-6-sol"
+    scan.write_rollout("scan-parent", [receipt], model_provider="amazon-bedrock-runtime")
+    assert scan.complete()["scan"]["usage"]["observedRuntime"] == {
+        "parent": {
+            "models": ["openai.gpt-daybreak-blue-6-sol"],
+            "providers": ["amazon-bedrock"],
+            "efforts": ["unknown"],
+            "cyberAccessPrograms": ["unknown"],
+        },
+    }
 
 
 def test_scan_usage_helper_preserves_cached_token_totals(scan_usage):

@@ -32,6 +32,7 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { parse as parseToml } from "smol-toml";
 import { strToU8, zipSync } from "fflate";
 import { main } from "../src/cli.js";
+import { ScanCostLimitExceededError } from "../src/errors.js";
 import { scanPreflightCodexConfig, type ScanOptions } from "../src/api.js";
 import { writeCodexConfig, type JsonObject } from "../src/config.js";
 import { resolvePluginSource, runWorkbench } from "../src/runtime.js";
@@ -64,10 +65,13 @@ afterEach(cleanup);
 type ResumeOptions = {
   mode?: "deep" | "standard";
   bulk?: boolean;
+  pendingRow?: boolean;
   settings?: Pick<
     ScanOptions,
     | "safetyIdentifier"
     | "maxCostUsd"
+    | "maxTokens"
+    | "costLimitBasis"
     | "maxTimeMinutes"
     | "ownerSuggestions"
     | "postScanPrompt"
@@ -134,6 +138,7 @@ const context = "Keep the original scan instructions.";
 async function interruptedScan({
   mode = "deep",
   bulk = false,
+  pendingRow = false,
   settings = {},
   resolvedDeep = false,
   legacyKnowledge = false,
@@ -168,14 +173,22 @@ async function interruptedScan({
       revision: git(repository, "rev-parse", "HEAD"),
       mode,
     };
+    if (pendingRow)
+      await mkdir(join(root, "artifacts", "pending", "attempt-1"), {
+        recursive: true,
+      });
+    const tasks = pendingRow ? [task, { ...task, id: "pending" }] : [task];
     await writeFile(
       input,
-      `id,repository,revision,mode\nrepo,${source},${task.revision},${mode}\n`,
+      "id,repository,revision,mode\n" +
+        tasks
+          .map(({ id }) => `${id},${source},${task.revision},${mode}\n`)
+          .join(""),
     );
 
     await writeJson(join(root, "manifest.json"), {
       version: 2,
-      tasks: [task],
+      tasks,
       knowledgeBaseDigests: knowledge
         ? { [mode]: workflowDigest(knowledge.documents) }
         : undefined,
@@ -1041,7 +1054,12 @@ test.each([
   async (savedLimit, expected) => {
     const f = await interruptedScan({
       bulk: true,
-      settings: { maxCostUsd: savedLimit, ownerSuggestions: true },
+      settings: {
+        maxCostUsd: savedLimit,
+        costLimitBasis: "upper",
+        maxTokens: 100,
+        ownerSuggestions: true,
+      },
     });
     const seen: ScanOptions[] = [];
     const deps = dependencies({
@@ -1066,12 +1084,59 @@ test.each([
       {
         resumeScanId: f.scanId,
         maxCostUsd: expected,
+        costLimitBasis: "upper",
+        maxTokens: 100,
         skipFindingMatching: true,
         ownerSuggestions: false,
       },
     ]);
   },
 );
+
+test("a saved upper estimate exhausts the bulk pool before the next row", async () => {
+  const f = await interruptedScan({
+    bulk: true,
+    pendingRow: true,
+    settings: { maxCostUsd: 3, costLimitBasis: "upper" },
+  });
+  const onTurn = mock((_repository: string, options: ScanOptions) => {
+    throw new ScanCostLimitExceededError(
+      options.maxCostUsd!,
+      {
+        model: "synthetic",
+        inputTokens: 100,
+        cachedInputTokens: 0,
+        cacheWriteInputTokens: 0,
+        outputTokens: 0,
+        estimatedUsd: 1,
+        estimatedUsdRange: { min: 1, max: 4, context: "unknown" },
+      },
+      f.scanDir,
+      true,
+      options.costLimitBasis,
+    );
+  });
+  const deps = dependencies({
+    environment: f.environment,
+    currentDirectory: f.root,
+    onTurn,
+  });
+  const { output } = await f.resume(
+    { ...deps, runWorkbench: f.command },
+    "--workers",
+    "1",
+    "--max-attempts",
+    "1",
+    "--max-total-cost",
+    "4",
+  );
+  expect(onTurn).toHaveBeenCalledTimes(1);
+  expect(onTurn.mock.lastCall?.[1]).toMatchObject({
+    maxCostUsd: 2,
+    costLimitBasis: "upper",
+  });
+  expect(JSON.parse(output)).toMatchObject({ failed: 1, deferred: 1 });
+});
 
 test("resuming reports a committed cancellation once", async () => {
   const f = await interruptedScan();

@@ -1,5 +1,6 @@
 /// <reference lib="esnext.disposable" preserve="true" />
 import { preloadIntegrationClients } from "./integration-clients.js";
+import { isPricingWarning, pricingWarning } from "./observed-runtime.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 
 import { isSafeNonNegativeInteger as safeInteger } from "./value.js";
@@ -56,7 +57,7 @@ import {
 } from "./artifact-export.js";
 import { scanSkillConfig } from "./scan-skill-paths.js";
 import { resolveScanCyberAccessProgram } from "./scan-cyber-access.js";
-import { isRecord } from "./record.js";
+import { asRecord, isRecord } from "./record.js";
 import {
   STANDALONE_REMEDIATION_EVIDENCE,
   standaloneRemediationText,
@@ -122,6 +123,7 @@ import {
 import {
   estimateScanCost,
   readScanBudgetUsage,
+  savedScanMeasurement,
   ScanCostTracker,
   type ScanCost,
   type ScanUsageMeasurement,
@@ -132,6 +134,7 @@ import {
 } from "./cost.js";
 import {
   providerModelPricing,
+  budgetUsd,
   type ScanPricingContext,
   type ScanTokenUsage,
 } from "./cost-model.js";
@@ -168,6 +171,8 @@ import {
   DEFAULT_SCAN_AUTH,
   DEFAULT_SCAN_MODE,
   SCAN_AUTH_MODES,
+  SCAN_SEVERITIES,
+  SCAN_STOP_REASONS,
   ScanSettingsSchema,
   type DeepScanOptions,
   type ScanAuthMode,
@@ -220,6 +225,8 @@ import {
   OutputDirectoryNotEmptyError,
   errorMessage,
   ScanCostLimitExceededError,
+  ScanTokenLimitExceededError,
+  isScanBudgetExceeded,
   ScanInterruptedError,
 } from "./errors.js";
 import {
@@ -233,7 +240,6 @@ import { scanInputIdentity, saveScanKnowledge } from "./scan-inputs.js";
 import { FindingWorkflow, workflowDigest } from "./finding-workflow.js";
 import { reviewSqliteHome } from "./deduplication/codex-review.js";
 import {
-  deferredReviewCount,
   ScanResult,
   type RepositoryFinding,
   type TurnResultMetadata,
@@ -278,6 +284,12 @@ import {
   OperationTelemetry,
   type OperationTelemetryEvent,
 } from "./operation-telemetry.js";
+import {
+  scanConfigurationTelemetry,
+  scanLaunch,
+  type ScanLaunch,
+  type ScanProgramSelection,
+} from "./scan-configuration-telemetry.js";
 import {
   CODEX_EXECUTABLE_VERSION,
   CODEX_SDK_VERSION,
@@ -428,6 +440,7 @@ interface PreparedSession {
 const DEEP_SCAN_CONFIG_PATH_ENVIRONMENT =
   "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH";
 
+const lifecycleCount = z.int().nonnegative();
 const scanLifecycleSchema = z.object({
   scanId: z.string(),
   mode: z.enum([...SCAN_MODES, "diff", "import"]),
@@ -435,6 +448,14 @@ const scanLifecycleSchema = z.object({
   status: z.enum(["running", "completed", "failed", "canceled"]),
   finishedAt: z.string().nullable(),
   hasReportableFindings: z.boolean().nullable(),
+  elapsedMs: lifecycleCount.nullish(),
+  firstReportableMs: lifecycleCount.nullish(),
+  phaseStartedMs: z.partialRecord(scanPhaseSchema, lifecycleCount).nullish(),
+  findingCount: lifecycleCount.nullish(),
+  severityCounts: z.record(z.enum(SCAN_SEVERITIES), lifecycleCount).nullish(),
+  limitationCount: lifecycleCount.nullish(),
+  deferredCount: lifecycleCount.nullish(),
+  stopReason: z.enum(SCAN_STOP_REASONS).nullish(),
   surface: z.enum(["plugin", "cli", "sdk"]).nullable(),
   packageVersion: z.string().nullable(),
   pluginVersion: z.string().nullable(),
@@ -444,6 +465,8 @@ const scanLifecycleSchema = z.object({
 export type ScanLifecycle = Readonly<z.infer<typeof scanLifecycleSchema>>;
 
 export interface ScanOptions extends ScanSettings {
+  /** @internal Invocation source and requested CLI follow-ups. */
+  [scanLaunch]?: ScanLaunch;
   /** @internal A bounded batch omits unmetered model calls after the scan. */
   skipFindingMatching?: boolean;
   /** Explicit policy for the initial scan and its workers. */
@@ -726,6 +749,7 @@ export interface ScanWarningDetails {
 }
 
 export interface ScanBudget {
+  costLimitBasis?: ScanSettings["costLimitBasis"];
   maxCostUsd: number;
   cost: Readonly<ScanCost>;
   signal: AbortSignal;
@@ -767,6 +791,8 @@ export interface ScanPreflight extends DeepScanOptions, ScanModelConfiguration {
   authentication: ScanAuthentication;
   modelProvider?: string;
   maxCostUsd?: number;
+  maxTokens?: number;
+  costLimitBasis?: ScanSettings["costLimitBasis"];
   deepScanSources?: DeepScanSources;
 }
 
@@ -914,6 +940,13 @@ export class CodexSecurity {
     options = {
       ...options,
       severityRubric: options.severityRubric && { ...options.severityRubric },
+      [scanLaunch]: options[scanLaunch] ?? {
+        origin: this.#dependencies.hostedScan
+          ? "hosted"
+          : this.#surface === "cli"
+            ? "scan"
+            : "run",
+      },
     };
     return await this.#trackOperation(
       () =>
@@ -1857,6 +1890,7 @@ export class CodexSecurity {
       options.maxCostUsd,
       model.model,
       scanPricingContext(configuration, this.#dependencies.environment),
+      options.costLimitBasis,
     );
     const archiveDir =
       options.archiveExisting === true
@@ -1891,6 +1925,8 @@ export class CodexSecurity {
       ...(options.maxCostUsd === undefined
         ? {}
         : { maxCostUsd: options.maxCostUsd }),
+      ...(options.maxTokens !== undefined && { maxTokens: options.maxTokens }),
+      ...(options.costLimitBasis && { costLimitBasis: options.costLimitBasis }),
       ...(inputs.deepScanConfiguration !== undefined
         ? {
             maxTimeMinutes:
@@ -2306,9 +2342,11 @@ export class CodexSecurity {
     ]);
     let cyberAccessProgram = options.cyberAccessProgram;
     let maxCostUsd = options.maxCostUsd;
-    let latestCost: Readonly<ScanCost> | null = null;
-    let latestCostComplete = false;
+    const { maxTokens, costLimitBasis = "baseline" } = options;
+    const budgeted = maxCostUsd !== undefined || maxTokens !== undefined;
     let latestMeasurement: Readonly<ScanUsageMeasurement> | null = null;
+    let priceWarning: ReturnType<typeof pricingWarning>;
+    let supportsRuntimeLabels = false;
     let notifiedLimit: number | undefined;
     let scanDir = "";
     let releaseStandardScan: (() => void) | undefined;
@@ -2350,41 +2388,160 @@ export class CodexSecurity {
         : signal.aborted
           ? ("interrupted" as const)
           : null;
-    const finalizeScanUsage = async (
-      scanId: string,
-      workbenchOptions: WorkbenchCommandOptions,
-      completedScan: unknown,
-      turnStatus: "completed" | "failed" | "interrupted",
-    ): Promise<void> => {
-      const measuredUsage = isRecord(completedScan)
-        ? completedScan["usage"]
-        : undefined;
-      const usageCompletion = isRecord(measuredUsage)
-        ? measuredUsage["completion"]
-        : undefined;
+    const journal = this.#operationTelemetry;
+    const warn = notifyObserver(options, "onWarning");
+    const incompleteBudget = () =>
+      new IncompleteScanError(
+        `Could not verify the requested scan ${maxTokens === undefined ? "cost" : "token"} limit because scan-owned token usage is incomplete.`,
+      );
+    const budgetError = (
+      tokens: number | undefined,
+      cost: Readonly<ScanCost> | null | undefined,
+      complete: boolean,
+    ): Error | undefined => {
       if (
-        isRecord(usageCompletion) &&
-        usageCompletion["finalized"] === false &&
-        typeof usageCompletion["threadId"] === "string" &&
-        typeof usageCompletion["turnId"] === "string"
+        maxTokens !== undefined &&
+        tokens !== undefined &&
+        tokens > maxTokens
+      ) {
+        if (journal)
+          journal.budgetStop ??= {
+            basis: "tokens",
+            limit: maxTokens,
+            observed: tokens,
+          };
+        return new ScanTokenLimitExceededError(maxTokens, tokens, scanDir);
+      }
+      if (maxCostUsd === undefined) return;
+      if (priceWarning)
+        return new IncompleteScanError(
+          "Cannot verify the scan cost limit because the observed model or provider differs from the priced configuration.",
+        );
+      if (!cost) return;
+      const observed = budgetUsd(cost, costLimitBasis);
+      if (observed === null)
+        return new IncompleteScanError(
+          "Cannot verify the upper scan cost limit.",
+        );
+      if (observed <= maxCostUsd) return;
+      if (journal)
+        journal.budgetStop ??= {
+          basis: costLimitBasis,
+          limit: maxCostUsd,
+          observed,
+        };
+      return new ScanCostLimitExceededError(
+        maxCostUsd,
+        cost,
+        scanDir,
+        complete,
+        costLimitBasis,
+      );
+    };
+
+    const recordMeasurement = (measurement: Readonly<ScanUsageMeasurement>) => {
+      priceWarning ??= pricingWarning(measurement.warnings);
+      // Late evidence can invalidate the price without invalidating the token count.
+      if (priceWarning && measurement.cost) {
+        const corrected = {
+          ...measurement,
+          cost: null,
+          warnings: [
+            ...new Set([priceWarning, ...(measurement.warnings ?? [])]),
+          ],
+        };
+        delete corrected.pricedProvider;
+        measurement = corrected;
+      }
+      latestMeasurement = measurement;
+      if (journal) journal.measurement = measurement;
+      notifyObserver(options, "onMeasurement")(measurement);
+    };
+
+    const finalizeScanUsage = async (
+      scan: RegisteredScan,
+      completed: unknown,
+      turnStatus: ReturnType<typeof terminalScanTurnStatus>,
+      price?: (usage: ScanTokenUsage) => ScanCost | null,
+    ) => {
+      // The tracker has stopped. A refresh after sealing could overwrite
+      // reconciled usage or count a post-scan turn against this limit.
+      costTracker = null;
+      activeScan = null;
+      notifyScanLifecycle(options, completed);
+      let saved = asRecord(asRecord(completed)?.["usage"]);
+      const pending = asRecord(saved?.["completion"]);
+      if (
+        turnStatus &&
+        pending?.["finalized"] === false &&
+        typeof pending["threadId"] === "string" &&
+        typeof pending["turnId"] === "string"
       ) {
         try {
-          await workbench(
-            { ...workbenchOptions, signal: undefined },
+          const finalized = await workbench(
+            { ...scan.options, signal: undefined },
             workbenchArgs("finalize-scan-usage", {
-              scanId,
-              threadId: usageCompletion["threadId"],
-              turnId: usageCompletion["turnId"],
+              scanId: scan.id,
+              threadId: pending["threadId"],
+              turnId: pending["turnId"],
               turnStatus,
             }),
           );
+          saved = asRecord(asRecord(finalized["scan"])?.["usage"]) ?? saved;
         } catch (error) {
-          notifyObserver(
-            options,
-            "onWarning",
-          )(`Could not finalize scan token usage: ${errorMessage(error)}`);
+          warn(`Could not finalize scan token usage: ${errorMessage(error)}`);
         }
       }
+      priceWarning ??= pricingWarning(saved?.["warnings"]);
+      if (priceWarning && latestMeasurement?.cost)
+        recordMeasurement(latestMeasurement);
+      if (!budgeted) return latestMeasurement;
+      // Deep USD recovery already exceeded its cost limit. Still verify prices
+      // and token limits against any additional usage discovered at sealing.
+      const { usage, complete, missingThreadCount, coverageScope, warnings } =
+        savedScanMeasurement(saved ?? {});
+      // Partial accounting can invalidate the live total even within one
+      // thread. Older workbenches also marked price-only gaps as partial.
+      const priceOnly =
+        usage !== null &&
+        !missingThreadCount &&
+        warnings?.every(
+          (code) =>
+            code === "cost_estimate_covers_earlier_usage" ||
+            isPricingWarning(code),
+        );
+      const incomplete = saved?.["coverage"] === "partial" && !priceOnly;
+      const prior = latestMeasurement;
+      if (incomplete && prior?.coverage === "complete")
+        recordMeasurement({
+          ...prior,
+          coverage: "partial",
+          missingThreadCount: missingThreadCount ?? prior.missingThreadCount,
+          ...(warnings && {
+            warnings: [...new Set([...(prior.warnings ?? []), ...warnings])],
+          }),
+          coverageScope: [
+            ...new Set([
+              ...(prior.coverageScope ?? []),
+              ...(coverageScope ?? []),
+            ]),
+          ],
+        });
+      const cost =
+        usage && maxCostUsd !== undefined && !priceWarning
+          ? price?.(usage)
+          : null;
+      // A partial subtotal already proves a recovered USD overrun, but cannot
+      // certify a separate token ceiling or an ordinary within-budget finish.
+      const verifyCoverage = maxTokens !== undefined || price !== undefined;
+      const error =
+        budgetError(usage?.total_tokens, cost, complete) ??
+        (incomplete && verifyCoverage ? incompleteBudget() : undefined);
+      if (error) {
+        runPostScan = null;
+        throw error;
+      }
+      return latestMeasurement;
     };
     try {
       const checkOpen = (): void => {
@@ -2565,7 +2722,7 @@ export class CodexSecurity {
         typeof sqliteHome === "string" ? { CODEX_SQLITE_HOME: sqliteHome } : {};
       workerRuntimeConfig["responses_api_metadata"] =
         codexSecurityRequestContext(effectiveConfig, {
-          ...this.#operationTelemetry?.context,
+          ...journal?.context,
           surface: this.#surface,
           command: "scan",
           pluginVersion: runtime.plugin.version,
@@ -2690,7 +2847,12 @@ export class CodexSecurity {
       };
       const { model, reasoningEffort } =
         scanModelConfiguration(effectiveConfig);
-      validateScanCostLimit(options.maxCostUsd, model, pricingContext);
+      validateScanCostLimit(
+        options.maxCostUsd,
+        model,
+        pricingContext,
+        costLimitBasis,
+      );
       const modelPathOptions = this.#modelPathOptions(
         protectedRoot,
         session.python,
@@ -2804,13 +2966,10 @@ export class CodexSecurity {
           if (reportedInaccessibleSessionLogs.has(path)) return;
           reportedInaccessibleSessionLogs.add(path);
         }
-        notifyObserver(
-          options,
-          "onWarning",
-        )(`Could not track scan activity: ${errorMessage(error)}`);
+        warn(`Could not track scan activity: ${errorMessage(error)}`);
       };
       const reportTrackingError = (error: unknown): void => {
-        if (options.maxCostUsd !== undefined) costAbortController.abort(error);
+        if (budgeted) costAbortController.abort(error);
         else warnTrackingError(error);
       };
       // Saved launches reload the native file; preflight uses resolved values.
@@ -2949,6 +3108,15 @@ export class CodexSecurity {
         signal,
         failureMessage: "Could not save the Codex Security scan",
       };
+      // Older external workbenches reject new usage fields and price-only
+      // warnings on complete measurements. The schema ships with its labels.
+      const labels = join(
+        workbenchOptions.pluginRoot,
+        "shared",
+        "workbench-runtime-labels.json",
+      );
+      supportsRuntimeLabels =
+        (await stat(labels).catch(() => null))?.isFile() ?? false;
       checkOpen();
       const resumeRegistration =
         options.resumeScanId !== undefined
@@ -2958,6 +3126,18 @@ export class CodexSecurity {
               options.resumeScanId,
             ])
           : undefined;
+      let selection: ScanProgramSelection | undefined;
+      const recordConfiguration = () =>
+        journal?.configure(
+          scanConfigurationTelemetry(options, this.config.codexOverrides, {
+            config: resolveCodexProfile(effectiveConfig),
+            authentication,
+            pricingContext,
+            deep: deepScanConfiguration,
+            cyberAccessProgram,
+            selection,
+          }),
+        );
       const discover = this.#dependencies.resolveScanCyberAccessProgram;
       if (resumeRegistration || inputs.retryRecipe) {
         const savedProgram = savedCyberAccessProgram(
@@ -2970,6 +3150,7 @@ export class CodexSecurity {
         }
         validateScanCyberAccessProgram(modelProvider, savedProgram);
         cyberAccessProgram = savedProgram;
+        selection = { source: "saved" };
       } else if (
         cyberAccessProgram === undefined &&
         discover &&
@@ -2992,13 +3173,20 @@ export class CodexSecurity {
             config: workerRuntimeConfig,
             model,
             signal,
-            onWarning: notifyObserver(options, "onWarning"),
+            onSelection: (observed) => {
+              selection = observed;
+              // A Red-only catalog rejects before discovery can return a program.
+              if (observed.source === "rejected") recordConfiguration();
+            },
+            onWarning: warn,
           });
+          if (cyberAccessProgram) selection ??= { source: "discovery" };
         } finally {
           if (archiveWorkspace !== undefined)
             await cleanupSdkDirectory(archiveWorkspace);
         }
       }
+      recordConfiguration();
       if (cyberAccessProgram !== undefined) {
         // A continuation restores the selection. A new rerun uses the caller's original choice.
         if (options.cyberAccessProgram === undefined)
@@ -3105,6 +3293,21 @@ export class CodexSecurity {
             "The workbench returned mismatched scan resume context.",
           );
         }
+        // Bulk recovery may tighten a USD limit to fit the remaining allocation.
+        const savedTokens = savedRecipe["maxTokens"];
+        const savedUsd = savedRecipe["maxCostUsd"];
+        if (
+          (typeof savedTokens === "number" &&
+            (maxTokens ?? Infinity) > savedTokens) ||
+          (typeof savedUsd === "number" &&
+            (maxCostUsd ?? Infinity) > savedUsd) ||
+          (savedRecipe["costLimitBasis"] === "upper" &&
+            costLimitBasis !== "upper")
+        ) {
+          throw new ConfigurationError(
+            "Cannot resume a scan with weaker limits than its saved budget.",
+          );
+        }
         const originalStart =
           savedRecipe["timeBudgetStartedAt"] ?? registration["startedAt"];
         if (typeof originalStart === "string")
@@ -3186,6 +3389,11 @@ export class CodexSecurity {
       const scanId = registeredScanId;
       const tracker = new ScanCostTracker({
         codexHome: runtime.codexHome,
+        provider: hosted
+          ? undefined
+          : typeof modelProvider === "string"
+            ? modelProvider
+            : "openai",
         model,
         pricingContext,
         repository: repo,
@@ -3203,51 +3411,44 @@ export class CodexSecurity {
             }
           : {}),
         onObservationError: warnTrackingError,
-        readBudgetUsage:
-          options.maxCostUsd === undefined
-            ? undefined
-            : (threadId) =>
-                readScanBudgetUsage(
-                  (args) =>
-                    workbench(
-                      {
-                        ...workbenchOptions,
-                        signal: signal.aborted ? undefined : signal,
-                      },
-                      args,
-                    ),
-                  scanId,
-                  threadId,
-                  validationThreadId,
-                  directDeepScan,
-                ),
+        readBudgetUsage: !budgeted
+          ? undefined
+          : (threadId) =>
+              readScanBudgetUsage(
+                (args) =>
+                  workbench(
+                    {
+                      ...workbenchOptions,
+                      signal: signal.aborted ? undefined : signal,
+                    },
+                    args,
+                  ),
+                scanId,
+                threadId,
+                validationThreadId,
+                directDeepScan,
+              ),
         maxCostUsd: options.maxCostUsd,
         onMeasurement: (measurement) => {
-          latestMeasurement = measurement;
-          if (this.#operationTelemetry !== null)
-            this.#operationTelemetry.measurement = measurement;
-          notifyObserver(options, "onMeasurement")(measurement);
+          recordMeasurement(measurement);
+          if (budgeted && !signal.aborted) {
+            const error = budgetError(
+              measurement.usage?.total_tokens,
+              measurement.cost,
+              measurement.coverage === "complete",
+            );
+            if (error) costAbortController.abort(error);
+          }
         },
-        onUsage:
-          options.onUsage === undefined
-            ? undefined
-            : (usage) => notifyObserver(options, "onUsage")(usage),
+        onUsage: options.onUsage && notifyObserver(options, "onUsage"),
         onUsageObservation:
-          options.onUsageObservation === undefined
-            ? undefined
-            : notifyObserver(options, "onUsageObservation"),
-        onActivity:
-          options.onActivity === undefined
-            ? undefined
-            : (activity) => notifyObserver(options, "onActivity")(activity),
+          options.onUsageObservation &&
+          notifyObserver(options, "onUsageObservation"),
+        onActivity: options.onActivity && notifyObserver(options, "onActivity"),
         onWorkerEvent:
-          options.onWorkerEvent === undefined
-            ? undefined
-            : (event) => notifyObserver(options, "onWorkerEvent")(event),
+          options.onWorkerEvent && notifyObserver(options, "onWorkerEvent"),
         onSessionEvent:
-          options.onSessionEvent === undefined
-            ? undefined
-            : (event) => notifyObserver(options, "onSessionEvent")(event),
+          options.onSessionEvent && notifyObserver(options, "onSessionEvent"),
         onProgress:
           options.onProgress === undefined
             ? undefined
@@ -3269,40 +3470,25 @@ export class CodexSecurity {
           options.onCost === undefined && options.maxCostUsd === undefined
             ? undefined
             : (cost, complete) => {
-                latestCost = cost;
-                latestCostComplete = complete;
                 if (complete)
                   notifyObserver(options, "onCost")(cost, maxCostUsd);
-                if (
-                  maxCostUsd !== undefined &&
-                  cost.estimatedUsd > maxCostUsd
-                ) {
-                  costAbortController.abort(
-                    new ScanCostLimitExceededError(
-                      maxCostUsd,
-                      cost,
-                      scanDir,
-                      complete,
-                    ),
-                  );
-                  return;
-                }
                 const request = options.onBudgetApproaching;
+                const limit = maxCostUsd;
                 if (
-                  request === undefined ||
-                  maxCostUsd === undefined ||
+                  !request ||
                   budgetSignal.aborted ||
-                  notifiedLimit === maxCostUsd ||
-                  cost.estimatedUsd < maxCostUsd * 0.8
+                  limit === undefined ||
+                  notifiedLimit === limit ||
+                  (budgetUsd(cost, costLimitBasis) ?? 0) < limit * 0.8
                 )
                   return;
-                const limit = maxCostUsd;
                 notifiedLimit = limit;
                 void Promise.resolve()
                   .then(async () => {
                     if (budgetSignal.aborted) return;
                     const next = await request({
                       maxCostUsd: limit,
+                      costLimitBasis,
                       cost,
                       signal: budgetSignal,
                     });
@@ -3312,10 +3498,8 @@ export class CodexSecurity {
                       activeScan === null
                     )
                       return;
-                    if (
-                      !Number.isFinite(next) ||
-                      next <= Math.max(limit, latestCost!.estimatedUsd)
-                    ) {
+                    // An overrun aborts budgetSignal before an increase can be applied.
+                    if (!Number.isFinite(next) || next <= limit) {
                       throw new CodexSecurityError(
                         "The new cost limit must exceed the current limit and estimated cost.",
                       );
@@ -3329,18 +3513,18 @@ export class CodexSecurity {
                     );
                     if (budgetSignal.aborted) return;
                     maxCostUsd = next;
-                    if (latestCostComplete)
+                    if (
+                      latestMeasurement?.coverage === "complete" &&
+                      latestMeasurement.cost
+                    )
                       notifyObserver(options, "onCost")(
-                        latestCost!,
+                        latestMeasurement.cost,
                         maxCostUsd,
                       );
                   })
                   .catch((error: unknown) => {
                     if (!budgetSignal.aborted) {
-                      notifyObserver(
-                        options,
-                        "onWarning",
-                      )(
+                      warn(
                         `Could not increase scan cost limit: ${errorMessage(error)}`,
                       );
                     }
@@ -3377,7 +3561,7 @@ export class CodexSecurity {
       if (targetKind === "git_revision")
         targetInstructions.push("Omit scan.target.snapshotDigest.");
       activeScan = { id: scanId, options: workbenchOptions };
-      await this.#operationTelemetry?.bindScan(scanId);
+      await journal?.bindScan(scanId);
       if (options.resumeScanId === undefined)
         notifyScanLifecycle(options, registration);
       notifyObserver(
@@ -3453,10 +3637,7 @@ export class CodexSecurity {
             readRepositoryRevision(repo, revisionSignal),
           signal,
           onDrift: () =>
-            notifyObserver(
-              options,
-              "onWarning",
-            )(
+            warn(
               `Repository HEAD changed while the scan was running. This scan remains bound to ${registeredRevision}. To scan the new revision, stop this scan and restart it.`,
             ),
         });
@@ -3527,10 +3708,7 @@ export class CodexSecurity {
           onError: (error) => {
             if (progressWarningReported) return;
             progressWarningReported = true;
-            notifyObserver(
-              options,
-              "onWarning",
-            )(
+            warn(
               `Could not track ${mode === "deep" ? "Deep Scan" : "scan"} progress: ${errorMessage(error)}`,
             );
           },
@@ -3559,7 +3737,7 @@ export class CodexSecurity {
           typeof registration["userContext"] === "string"
           ? registration["userContext"]
           : options.scanPrompt,
-        hosted || options.maxCostUsd !== undefined,
+        hosted || budgeted,
         discoveryPrompt,
         modelProvider,
         options.ownerSuggestions,
@@ -3869,6 +4047,11 @@ export class CodexSecurity {
             !signal.aborted
           ) {
             if (refused && mode === "standard") runPostScan = null;
+            if (journal) {
+              journal.nativeFailure = refused
+                ? "policy_refusal"
+                : classifyConnectionFailure(message);
+            }
             nativeTurnFailure = message;
           }
         },
@@ -3895,10 +4078,7 @@ export class CodexSecurity {
               }),
             });
           } catch (error) {
-            notifyObserver(
-              options,
-              "onWarning",
-            )(`Could not save scan session: ${errorMessage(error)}`);
+            warn(`Could not save scan session: ${errorMessage(error)}`);
           }
         },
         onFinalize: async (usage) => {
@@ -3971,10 +4151,12 @@ export class CodexSecurity {
                       "The custom validation turn did not complete.",
                   );
                 budgetAbortController.abort();
-                if (turn.threadId === null && maxCostUsd !== undefined) {
+                if (turn.threadId === null && budgeted) {
                   runPostScan = null;
                   throw new CodexSecurityError(
-                    "Could not verify the cost of the custom validation turn.",
+                    maxTokens === undefined
+                      ? "Could not verify the cost of the custom validation turn."
+                      : "Could not verify token usage of the custom validation turn.",
                   );
                 }
                 validationThreadId = turn.threadId ?? undefined;
@@ -3987,7 +4169,7 @@ export class CodexSecurity {
           }
           budgetAbortController.abort();
           const snapshot = await tracker.stop(usage).catch((error: unknown) => {
-            if (options.maxCostUsd !== undefined) {
+            if (budgeted) {
               runPostScan = null;
               throw error;
             }
@@ -3997,14 +4179,17 @@ export class CodexSecurity {
             return { usage: null, cost: null, measurement: latestMeasurement };
           });
           throwIfAborted(signal, scanDir);
-          if (maxCostUsd !== undefined && snapshot.cost === null) {
+          if (
+            budgeted &&
+            (snapshot.usage === null ||
+              (maxCostUsd !== undefined && !snapshot.cost))
+          ) {
             runPostScan = null;
-            throw new IncompleteScanError(
-              "Could not verify the requested scan cost limit because scan-owned token usage is incomplete.",
-            );
+            throw incompleteBudget();
           }
           completionCost =
-            measuredScanCost(snapshot.measurement) ?? snapshot.cost;
+            measuredScanCost(snapshot.measurement, supportsRuntimeLabels) ??
+            snapshot.cost;
           let preparation: JsonObject;
           try {
             preparation = await workbench(
@@ -4037,7 +4222,10 @@ export class CodexSecurity {
           return snapshot.usage;
         },
         onScanStarted: options.onScanStarted,
-        onTrustedAccessStatus: options.onTrustedAccessStatus,
+        onTrustedAccessStatus: (status) => {
+          if (journal) journal.trustedAccessStatus = status;
+          notifyObserver(options, "onTrustedAccessStatus")(status);
+        },
         onReconnect: options.onReconnect,
         onActivity: options.onActivity,
         onProgressItem:
@@ -4060,15 +4248,22 @@ export class CodexSecurity {
           : ["--cost-json", JSON.stringify(completionCost)]),
       ]);
       stopHeadDriftMonitor?.();
-      activeScan = null;
-      const completedScan = completion["scan"];
-      notifyScanLifecycle(options, completedScan);
       await finalizeScanUsage(
-        scanId,
-        workbenchOptions,
-        completedScan,
+        activeScan,
+        completion["scan"],
         "completed",
+        (usage) => estimateScanCost(model, usage, pricingContext),
       );
+      if (priceWarning !== undefined) {
+        result = new ScanResult({
+          ...result,
+          turnResult: { ...result.turnResult, pricingWarning: priceWarning },
+        });
+        if (priceWarning === "pricing_model_mismatch")
+          warn(
+            "No scan price is available because measured native model selections differ.",
+          );
+      }
       if (directDeepScan) {
         result = new ScanResult({
           ...result,
@@ -4083,8 +4278,6 @@ export class CodexSecurity {
       notifyCompletionWarnings(options, completion, preparedTargetWarnings);
       scanProgressTracker?.stop();
       if (runPostScan !== null) {
-        // Error cleanup must not refresh scan usage with follow-up events.
-        costTracker = null;
         const followUp = runPostScan;
         runPostScan = null;
         const completedArtifacts = await Promise.all(
@@ -4168,10 +4361,7 @@ export class CodexSecurity {
             true,
             modelPathOptions,
           );
-          notifyObserver(
-            options,
-            "onWarning",
-          )(`Could not run post-scan instructions: ${errorMessage(error)}`);
+          warn(`Could not run post-scan instructions: ${errorMessage(error)}`);
         }
       }
       const inferenceRuntimeConfig = structuredClone(workerRuntimeConfig);
@@ -4215,10 +4405,7 @@ export class CodexSecurity {
           );
         } catch (error) {
           result.ownerSuggestionsError = errorMessage(error);
-          notifyObserver(
-            options,
-            "onWarning",
-          )(`Could not generate owner suggestions: ${errorMessage(error)}`);
+          warn(`Could not generate owner suggestions: ${errorMessage(error)}`);
         }
       }
       result.requestedCyberAccessProgram = cyberAccessProgram;
@@ -4245,7 +4432,7 @@ export class CodexSecurity {
                 comparisonOptions,
                 {
                   surface: this.#surface,
-                  singleTurn: options.maxCostUsd !== undefined,
+                  singleTurn: budgeted,
                   nativeProviderEnvironment: session.nativeProviderEnvironment,
                 },
               ),
@@ -4259,10 +4446,7 @@ export class CodexSecurity {
           )) as RepositoryFinding[] | undefined;
         }
       } catch (error) {
-        notifyObserver(
-          options,
-          "onWarning",
-        )(`Could not update repository findings: ${errorMessage(error)}`);
+        warn(`Could not update repository findings: ${errorMessage(error)}`);
       }
       return result;
     } catch (error) {
@@ -4303,10 +4487,14 @@ export class CodexSecurity {
       if (artifactRestorationFailure !== null) throw artifactRestorationFailure;
       const terminalTurnStatus = terminalScanTurnStatus();
       const verifiedCost = snapshot?.measurement.cost;
-      if (failure instanceof ScanCostLimitExceededError) {
+      const verifiedUsd =
+        verifiedCost && budgetUsd(verifiedCost, costLimitBasis);
+      if (costTracker && failure instanceof ScanCostLimitExceededError) {
         // A missing or smaller reading cannot confirm the amount that stopped the scan.
         const finalCost =
-          verifiedCost && verifiedCost.estimatedUsd >= failure.cost.estimatedUsd
+          verifiedCost &&
+          verifiedUsd != null &&
+          verifiedUsd >= (budgetUsd(failure.cost, costLimitBasis) ?? Infinity)
             ? verifiedCost
             : null;
         failure = new ScanCostLimitExceededError(
@@ -4314,13 +4502,19 @@ export class CodexSecurity {
           finalCost ?? failure.cost,
           scanDir,
           finalCost !== null && snapshot?.measurement.coverage === "complete",
+          costLimitBasis,
         );
       }
       if (
         failure instanceof ScanCostLimitExceededError &&
         snapshot &&
         verifiedCost &&
-        verifiedCost.estimatedUsd > failure.maxCostUsd &&
+        verifiedUsd != null &&
+        verifiedUsd > failure.maxCostUsd &&
+        (maxTokens === undefined ||
+          (failure.costComplete &&
+            snapshot.measurement.usage !== null &&
+            snapshot.measurement.usage.total_tokens <= maxTokens)) &&
         (customValidation.status !== "running" ||
           validationThreadId !== undefined) &&
         budgetRecovery !== null &&
@@ -4328,36 +4522,35 @@ export class CodexSecurity {
         activeScan !== null &&
         !callerSignal.aborted
       ) {
-        try {
-          const completion = await workbench(
-            { ...activeScan.options, signal: undefined },
-            [
-              "complete-budget-exhausted-scan",
-              "--scan-id",
-              activeScan.id,
-              "--cost-json",
-              JSON.stringify(
-                measuredScanCost(snapshot.measurement) ?? verifiedCost,
-              ),
-              `--message=${failure.message}`,
-            ],
-          );
-          if (terminalTurnStatus !== null)
-            await finalizeScanUsage(
-              activeScan.id,
-              activeScan.options,
-              completion["scan"],
-              terminalTurnStatus,
-            );
-          activeScan = null;
-          notifyScanLifecycle(options, completion["scan"]);
+        // Discovery and artifact recovery are best effort. Budget verification
+        // after a successful seal must still surface any late conflict.
+        const completion = await workbench(
+          { ...activeScan.options, signal: undefined },
+          [
+            "complete-budget-exhausted-scan",
+            "--scan-id",
+            activeScan.id,
+            "--cost-json",
+            JSON.stringify(
+              measuredScanCost(snapshot.measurement, supportsRuntimeLabels) ??
+                verifiedCost,
+            ),
+            `--message=${failure.message}`,
+          ],
+        ).catch(() => null);
+        if (completion) {
           runPostScan = null;
+          const final = await finalizeScanUsage(
+            activeScan,
+            completion["scan"],
+            terminalTurnStatus,
+          );
           const result = await collectResult(
             {
               status: "completed",
               model: budgetRecovery.model,
               ...turnPricingMetadata(budgetRecovery.pricingContext),
-              usage: snapshot.usage,
+              usage: final?.coverage === "partial" ? null : snapshot.usage,
             },
             budgetRecovery.threadId,
             scanDir,
@@ -4366,16 +4559,18 @@ export class CodexSecurity {
             callerSignal,
             true,
             budgetRecovery.modelPathOptions,
-          );
-          result.requestedCyberAccessProgram = cyberAccessProgram;
-          notifyCompletionWarnings(
-            options,
-            completion,
-            preparedTargetWarnings,
-            failure.message,
-          );
-          return result;
-        } catch {}
+          ).catch(() => null);
+          if (result) {
+            result.requestedCyberAccessProgram = cyberAccessProgram;
+            notifyCompletionWarnings(
+              options,
+              completion,
+              preparedTargetWarnings,
+              failure.message,
+            );
+            return result;
+          }
+        }
       }
       if (activeScan !== null && scanTurnStatus !== null) {
         try {
@@ -4384,27 +4579,11 @@ export class CodexSecurity {
             cleanupOptions,
             workbenchArgs("get-scan", { scanId: activeScan.id }),
           );
-          const completedScan = saved["scan"];
-          const progress = isRecord(completedScan)
-            ? completedScan["progress"]
-            : undefined;
-          if (isRecord(progress) && progress["status"] === "complete") {
-            const scanId = activeScan.id;
-            activeScan = null;
-            notifyScanLifecycle(options, completedScan);
-            if (terminalTurnStatus !== null)
-              await finalizeScanUsage(
-                scanId,
-                cleanupOptions,
-                completedScan,
-                terminalTurnStatus,
-              );
-          }
+          const completed = asRecord(saved["scan"]);
+          if (asRecord(completed?.["progress"])?.["status"] === "complete")
+            await finalizeScanUsage(activeScan, completed, terminalTurnStatus);
         } catch (cleanupError) {
-          notifyObserver(
-            options,
-            "onWarning",
-          )(
+          warn(
             `Could not finalize scan token usage: ${errorMessage(cleanupError)}`,
           );
         }
@@ -4453,8 +4632,10 @@ export class CodexSecurity {
         }
         try {
           const measured =
-            measuredScanCost(snapshot?.measurement ?? latestMeasurement) ??
-            snapshot?.cost;
+            measuredScanCost(
+              snapshot?.measurement ?? latestMeasurement,
+              supportsRuntimeLabels,
+            ) ?? snapshot?.cost;
           await stopRegisteredScan(
             workbench,
             activeScan,
@@ -4479,10 +4660,7 @@ export class CodexSecurity {
             }
           }
         } catch (postScanError) {
-          notifyObserver(
-            options,
-            "onWarning",
-          )(
+          warn(
             `Could not run post-scan instructions: ${errorMessage(postScanError)}`,
           );
         }
@@ -4493,7 +4671,15 @@ export class CodexSecurity {
         !(failure instanceof ScanExecutionError)
       ) {
         // Final usage can still trigger a budget stop during cleanup.
-        throwIfAborted(aborted ? signal : costAbortController.signal, scanDir);
+        const stopped = aborted ? signal : costAbortController.signal;
+        // A failed price check stops inference internally. Only caller-supplied
+        // cancellations should wrap this reason as an interruption.
+        if (
+          callerCancellation === undefined &&
+          stopped.reason instanceof IncompleteScanError
+        )
+          throw stopped.reason;
+        throwIfAborted(stopped, scanDir);
       }
       throw failure;
     } finally {
@@ -4817,6 +5003,13 @@ export class CodexSecurity {
                 "onWarning",
               )(`Could not save operation telemetry: ${errorMessage(error)}`),
           });
+          if (telemetry.command === "scan")
+            active.journal?.configure(
+              scanConfigurationTelemetry(
+                telemetry.options,
+                this.config.codexOverrides,
+              ),
+            );
           active.journalStarted = active.journal?.start().catch(warn);
         } catch (error) {
           warn(error);
@@ -4826,18 +5019,10 @@ export class CodexSecurity {
       pending = operation();
       const result = await pending;
       await active.journalStarted;
-      const deferred =
-        result instanceof ScanResult
-          ? deferredReviewCount(result.review)
-          : undefined;
       await active.journal?.finish(
         "completed",
         result instanceof ScanResult
-          ? {
-              findingCount: result.findings.findings.length,
-              ...(deferred !== undefined ? { deferredCount: deferred } : {}),
-              artifactComplete: result.manifest.scan.status === "completed",
-            }
+          ? active.journal.scanOutcome(result)
           : telemetry?.command === "validate"
             ? {
                 validationDisposition: (result as ValidationResult).disposition,
@@ -4860,7 +5045,7 @@ export class CodexSecurity {
         {
           failureCategory: canceled
             ? "canceled"
-            : error instanceof ScanCostLimitExceededError ||
+            : isScanBudgetExceeded(error) ||
                 error instanceof PolicyCostLimitExceededError
               ? "budget"
               : error instanceof AuthenticationRequiredError
@@ -5882,6 +6067,19 @@ export class CodexSecurity {
       );
     }
     if (
+      !ScanSettingsSchema.shape.maxTokens.safeParse(options.maxTokens).success
+    )
+      throw new ConfigurationError(
+        "The scan token limit must be a positive safe integer.",
+      );
+    if (
+      !ScanSettingsSchema.shape.costLimitBasis.safeParse(options.costLimitBasis)
+        .success
+    )
+      throw new ConfigurationError(
+        "The scan cost limit basis must be baseline or upper.",
+      );
+    if (
       options.maxCostUsd !== undefined &&
       !ScanSettingsSchema.shape.maxCostUsd.safeParse(options.maxCostUsd).success
     ) {
@@ -6359,7 +6557,7 @@ export async function runScanEvents(
     }
     return result;
   } catch (error) {
-    if (options.signal.reason instanceof ScanCostLimitExceededError) {
+    if (isScanBudgetExceeded(options.signal.reason)) {
       throw options.signal.reason;
     }
     if (options.signal.aborted && !(error instanceof ScanInterruptedError)) {
@@ -6771,6 +6969,8 @@ function scanRecipe({
     failOnSeverity: options.failureSeverity,
     knowledgeBasePaths,
     maxCostUsd: options.maxCostUsd,
+    maxTokens: options.maxTokens,
+    costLimitBasis: options.costLimitBasis,
     maxTimeMinutes: options.maxTimeMinutes,
   } satisfies Partial<JsonObject>;
   return {
@@ -6840,19 +7040,29 @@ function validateScanCostLimit(
   maxCostUsd: number | undefined,
   model: string,
   pricingContext?: ScanPricingContext,
+  basis?: ScanSettings["costLimitBasis"],
 ): void {
-  if (maxCostUsd === undefined || providerModelPricing(model, pricingContext))
+  if (maxCostUsd === undefined) return;
+  const pricing = providerModelPricing(model, pricingContext);
+  if (pricing !== undefined) {
+    if (basis === "upper" && pricing.long === undefined)
+      throw new ConfigurationError(
+        "An upper scan cost limit requires a verified upper estimate for the configured model and provider.",
+      );
     return;
+  }
   const region =
     pricingContext?.provider === "amazon-bedrock"
       ? pricingContext.region
       : undefined;
   const location =
-    pricingContext?.provider === "gcp"
-      ? " on Google Cloud"
-      : region
-        ? ` in ${region}`
-        : "";
+    pricingContext?.provider === "unknown"
+      ? " on an unpriced inference route"
+      : pricingContext?.provider === "gcp"
+        ? " on Google Cloud"
+        : region
+          ? ` in ${region}`
+          : "";
   const detail =
     region === null
       ? " Set the Bedrock billing region to check its regional price."
@@ -7218,13 +7428,33 @@ async function stopRegisteredScan(
         throw cause;
     }
   }
-  const failed = await workbench(cleanupOptions, [
+  const failArgs = [
     "fail-scan",
     "--scan-id",
     activeScan.id,
     `--message=${errorMessage(error)}`,
     ...costArgs,
-  ]);
+  ];
+  const reason =
+    error instanceof ScanTokenLimitExceededError
+      ? "token_limit"
+      : error instanceof ScanCostLimitExceededError
+        ? "cost_limit"
+        : undefined;
+  const failed = reason
+    ? await workbench(cleanupOptions, [
+        ...failArgs,
+        "--stop-reason",
+        reason,
+      ]).catch((cause: unknown) => {
+        // Older external plugins still need to commit the failure.
+        if (
+          !errorMessage(cause).includes("unrecognized arguments: --stop-reason")
+        )
+          throw cause;
+        return workbench(cleanupOptions, failArgs);
+      })
+    : await workbench(cleanupOptions, failArgs);
   notifyScanLifecycle(options, failed["scan"], true);
 }
 
@@ -7923,7 +8153,7 @@ async function pluginSupportsIsolatedDeepScanConfig(
 
 function throwIfAborted(signal?: AbortSignal, scanDir = ""): void {
   if (!signal?.aborted) return;
-  if (signal.reason instanceof ScanCostLimitExceededError) throw signal.reason;
+  if (isScanBudgetExceeded(signal.reason)) throw signal.reason;
   const message = scanDir
     ? `Codex Security scan was interrupted; output directory: ${scanDir}.`
     : "Codex Security scan was interrupted during preparation.";

@@ -7,6 +7,42 @@ import {
 
 const usage = { input_tokens: 10, output_tokens: 2 };
 
+test("older workbenches get their original envelope without changing the SDK measurement", () => {
+  const base = measurementFromUsage(usage, "gpt-6-sol");
+  const measured = {
+    ...base,
+    pricedProvider: "openai",
+    observedRuntime: {
+      parent: {
+        models: ["gpt-6-sol"],
+        providers: ["openai"],
+        efforts: ["high"],
+        cyberAccessPrograms: ["unknown"],
+      },
+    },
+  };
+  expect(measuredScanCost(measured, false)).toEqual(measuredScanCost(base));
+  expect(measuredScanCost(measured)?.usage).toMatchObject({
+    observedRuntime: measured.observedRuntime,
+    pricedProvider: "openai",
+  });
+  const warnings = [
+    "pricing_model_mismatch",
+    "pricing_route_unknown",
+    "turn_in_progress",
+  ];
+  const conflict = {
+    ...measured,
+    coverage: "partial" as const,
+    cost: null,
+    warnings,
+  };
+  const legacy = measuredScanCost(conflict, false);
+  expect(legacy?.usage.warnings).toEqual(["turn_in_progress"]);
+  expect(legacy).not.toHaveProperty("cost");
+  expect(measuredScanCost(conflict)?.usage.warnings).toEqual(warnings);
+});
+
 test("combined usage retains its newest observation through delayed reconciliation", () => {
   const model = "synthetic-unpriced-model";
   const base = measurementFromUsage(usage, model);

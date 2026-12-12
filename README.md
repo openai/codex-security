@@ -135,6 +135,12 @@ Linked Git worktrees share scan history and saved findings when they use the sam
 Codex Security state directory. Keep `CODEX_SECURITY_STATE_DIR` stable to retain
 that shared history and sign-in scope. See the [scan history guide](sdk/typescript/docs/cli.md#scan-history-and-reruns).
 
+Run `codex-security scans list --analytics --json` to compare findings by
+severity, elapsed time, tokens, and estimated cost across local plugin, CLI,
+and SDK scans. Omit `--analytics` to see individual scans. See the
+[measurement guide](sdk/typescript/docs/telemetry.md#compare-registered-scans)
+for how to interpret missing data and deferred work.
+
 ## Read existing Cloud findings
 
 When Codex Security Cloud is available to your account, the Security plugin's

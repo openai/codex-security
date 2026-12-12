@@ -72,6 +72,8 @@ const PROJECT_SETTING_KEYS = {
   validationProvider: "scan.validation.provider",
   outputDir: "output.directory",
   failureSeverity: "policy.fail_on_severity",
+  maxTokens: "limits.max_tokens_per_scan",
+  costLimitBasis: "limits.cost_limit_basis",
   maxCostUsd: "limits.max_cost_usd_per_scan",
 } as const satisfies Partial<Record<keyof ScanSettings, string>>;
 type SettingProvenanceKey =
@@ -239,6 +241,8 @@ export function projectConfigStarter(
     `#   model_reasoning_effort: ${DEFAULT_CODEX_CONFIG["model_reasoning_effort"]}`,
     "# limits:",
     "#   max_cost_usd_per_scan: 10 # Optional limit per scan attempt.",
+    "#   cost_limit_basis: upper # Requires known upper prices. Defaults to baseline.",
+    "#   max_tokens_per_scan: 500000 # Optional input plus output token limit.",
     "# policy:",
     "#   fail_on_severity: high # Omitted by default (report only).",
     "# output:",
@@ -441,6 +445,8 @@ export function resolveScanSettings(
         : resolveInputPath(overrides.postScanPromptFile, directory),
     outputDir: pathSetting("outputDir", file?.output?.directory, outputPath),
     failureSeverity: setting("failureSeverity", file?.policy?.fail_on_severity),
+    maxTokens: setting("maxTokens", file?.limits?.max_tokens_per_scan),
+    costLimitBasis: setting("costLimitBasis", file?.limits?.cost_limit_basis),
     maxCostUsd: setting("maxCostUsd", file?.limits?.max_cost_usd_per_scan),
     ...deep,
   };

@@ -194,7 +194,24 @@ test.each(["model interruption", "lost receipt"] as const)(
     expect(fresh.map((event) => event.outcome).sort()).toEqual(
       lostReceipt ? ["failed"] : ["completed", "failed"],
     );
+    expect(started[0]?.scanConfiguration).toMatchObject({
+      origin: "run",
+      features: { workflow: true, knowledgeBase: true },
+    });
+    expect(started[0]?.scanConfiguration?.runtime).toBeUndefined();
+    expect(
+      fresh.map((e) => e.scanConfiguration?.runtime?.programSource).sort(),
+    ).toEqual(lostReceipt ? ["native_default"] : ["discovery", "saved"]);
+    for (const event of fresh) {
+      expect(
+        event.scanConfiguration?.requested.cyberAccessProgram,
+      ).toBeUndefined();
+      expect(event.scanConfiguration?.runtime?.cyberAccessProgram).toBe(
+        program,
+      );
+    }
     const reused = finished.find((event) => event.reusedResult);
+    expect(reused?.scanConfiguration?.runtime).toBeUndefined();
     expect(reused).toMatchObject({ outcome: "completed", findingCount: 1 });
     expect(reused?.measurement).toBeUndefined();
     expect(summarizeOperationTelemetry(events).reusedAttempts).toBe(1);

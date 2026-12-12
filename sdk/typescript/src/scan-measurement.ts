@@ -8,6 +8,7 @@ import {
   type ScanTokenUsage,
 } from "./cost-model.js";
 import { compareTimestamps } from "./timestamps.js";
+import { isPricingWarning, observedRuntime } from "./observed-runtime.js";
 import { unitsToUsd, usdUnits } from "./usd.js";
 
 export function measurementFromUsage(
@@ -66,8 +67,12 @@ export function combineMeasurements(
   const warnings = [
     ...new Set(values.flatMap((value) => value.warnings ?? [])),
   ].sort();
+  const runtime = observedRuntime(
+    ...values.map((value) => value.observedRuntime),
+  );
   return {
     usage,
+    ...(runtime && { observedRuntime: runtime }),
     cost: unpriced ? null : cost,
     ...(warnings.length ? { warnings } : {}),
     coverage:
@@ -102,9 +107,13 @@ export function combineMeasurements(
 /** Workbench envelope keeps usage even when the selected model has no price. */
 export function measuredScanCost(
   measurement: Readonly<ScanUsageMeasurement> | null,
+  supportsRuntimeLabels = true,
 ) {
   if (measurement?.usage == null) return null;
   const tokens = measurement.usage;
+  const warnings = supportsRuntimeLabels
+    ? measurement.warnings
+    : measurement.warnings?.filter((code) => !isPricingWarning(code));
   return {
     usage: {
       source: "codex_runtime",
@@ -112,10 +121,16 @@ export function measuredScanCost(
       observedAt: measurement.observedAt,
       threadCount: measurement.threadCount,
       missingThreadCount: measurement.missingThreadCount,
+      ...(supportsRuntimeLabels &&
+        measurement.pricedProvider && {
+          pricedProvider: measurement.pricedProvider,
+        }),
+      ...(supportsRuntimeLabels &&
+        measurement.observedRuntime && {
+          observedRuntime: measurement.observedRuntime,
+        }),
       // The workbench accepts up to 32 diagnostic codes across all stages.
-      ...(measurement.warnings?.length
-        ? { warnings: measurement.warnings.slice(0, 32) }
-        : {}),
+      ...(warnings?.length ? { warnings: warnings.slice(0, 32) } : {}),
       ...(measurement.coverageScope === undefined
         ? {}
         : { coverageScope: measurement.coverageScope }),

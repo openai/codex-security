@@ -1727,6 +1727,14 @@ def finish_deep_scan_locked(
             """,
             (args.terminal_reason, manifest_path, timestamp, timestamp, scan_id),
         )
+        stop_reason = args.terminal_reason
+        if stop_reason == "capped":
+            if not discovery_deadline:
+                stop_reason = "run_limit"
+            elif run["discovery_runs_dispatched"] < run["max_discovery_runs"]:
+                stop_reason = "time_limit"
+            # Both limits may have been reached. Keep the less specific reason then.
+        connection.execute("UPDATE scans SET stop_reason = ? WHERE id = ?", (stop_reason, scan_id))
         connection.commit()
     except BaseException:
         connection.rollback()

@@ -17,7 +17,13 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import finalize_scan_contract as finalizer
 from workbench_constants import optional_text as optional_text
-from workbench_scan_usage import TOKEN_FIELDS, valid_account_rate_limit
+from workbench_scan_usage import (
+    COST_WARNINGS,
+    RUNTIME_LABELS,
+    TOKEN_FIELDS,
+    valid_account_rate_limit,
+    valid_observed_runtime,
+)
 from workbench_scan_usage import (
     _reject_nonstandard_json_number as reject_nonstandard_json_number,
 )
@@ -157,6 +163,8 @@ def _valid_measured_scan_usage(usage: object) -> bool:
         "warnings",
         "completion",
         "byRole",
+        "observedRuntime",
+        "pricedProvider",
         "window",
         "observedAt",
         "tokensObservedAt",
@@ -166,6 +174,13 @@ def _valid_measured_scan_usage(usage: object) -> bool:
         *SCAN_USAGE_TOKEN_KEYS,
     }
     if thread_count == 0 or not set(usage).issubset(allowed_keys):
+        return False
+    if "observedRuntime" in usage and not valid_observed_runtime(usage["observedRuntime"]):
+        return False
+    if "pricedProvider" in usage and (
+        not isinstance(usage["pricedProvider"], str)
+        or usage["pricedProvider"] not in RUNTIME_LABELS["providers"] | {"custom"}
+    ):
         return False
     if "coverageScope" in usage:
         scope = usage["coverageScope"]
@@ -185,9 +200,7 @@ def _valid_measured_scan_usage(usage: object) -> bool:
     missing = usage.get("missingThreadCount", 0)
     if type(missing) is not int or missing < 0:
         return False
-    if coverage == "complete" and (
-        any(warning != "cost_estimate_covers_earlier_usage" for warning in warnings) or missing
-    ):
+    if coverage == "complete" and (set(warnings) - COST_WARNINGS or missing):
         return False
     if coverage == "partial" and not (warnings or missing):
         return False

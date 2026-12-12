@@ -1,5 +1,6 @@
 import { isSafeNonNegativeInteger } from "./value.js";
 import type { ScanPricingContext } from "./cost-model.js";
+import type { PricingWarning } from "./observed-runtime.js";
 import { statSync } from "node:fs";
 import { join } from "node:path";
 import type {
@@ -21,6 +22,8 @@ export interface TurnResultMetadata {
   id?: string;
   status?: string;
   model?: string;
+  /** Suppress repricing when the assumptions of a single-model estimate fail. */
+  pricingWarning?: PricingWarning;
   pricingContext?: ScanPricingContext;
   /** Source region recorded for Bedrock scans. */
   bedrockRegion?: string | null;
@@ -110,8 +113,9 @@ export class ScanResult {
     this.ownerSuggestionsPath = options.ownerSuggestionsPath;
     this.ownerSuggestionsError = options.ownerSuggestionsError;
     this.threatModelPath = options.threatModelPath ?? null;
-    this.cost =
-      options.recordedCost !== undefined
+    this.cost = options.turnResult.pricingWarning
+      ? null
+      : options.recordedCost !== undefined
         ? options.recordedCost
         : estimateScanCost(
             options.turnResult.model,

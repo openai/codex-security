@@ -7,6 +7,7 @@ import {
   type ScanOptions,
   type ValidationOptions,
 } from "../src/api.js";
+import { scanConfigurationTelemetry } from "../src/scan-configuration-telemetry.js";
 import { ScanResult } from "../src/result.js";
 import { main, parseCodexOverrides } from "../src/cli.js";
 import {
@@ -492,10 +493,19 @@ test.each([123, "   "])(
   },
 );
 
-test.each(["project", "flag"])(
-  "rejects patching before starting a scan with a %s budget",
-  async (source) => {
-    const input = await fixture({ limits: { max_cost_usd_per_scan: 1 } });
+test.each([
+  ["--patch", "project", "cost"],
+  ["--patch", "flag", "cost"],
+  ["--patch", "project", "token"],
+  ["--validate", "project", "token"],
+] as const)(
+  "rejects %s with a %s %s budget before starting a scan",
+  async (flag, source, kind) => {
+    const limits =
+      kind === "token"
+        ? { max_tokens_per_scan: 100 }
+        : { max_cost_usd_per_scan: 1 };
+    const input = await fixture({ limits });
     const onRun = mock(throwing("unexpected scan"));
     const onCodex = mock(throwing("unexpected patch"));
     const stderr = captureCli(main, "stderr");
@@ -503,12 +513,12 @@ test.each(["project", "flag"])(
       source === "project" ? ["-c", input.config] : ["--max-cost", "1"];
     expect(
       await stderr.run(
-        ["scan", input.repository, "--patch", ...budget, "--json"],
+        ["scan", input.repository, flag, ...budget, "--json"],
         dependencies({ onRun, onCodex }),
       ),
     ).toBe(2);
     expect(stderr.text()).toContain(
-      "--patch cannot be combined with a scan cost limit",
+      `${flag} cannot be combined with a scan ${kind} limit`,
     );
     expect(onRun).not.toHaveBeenCalled();
     expect(onCodex).not.toHaveBeenCalled();
@@ -908,6 +918,18 @@ test("CLI values override matching file values, including native objects and lis
     subagents: 0,
     maxCostUsd: 3,
     failureSeverity: "low",
+  });
+  expect(
+    scanConfigurationTelemetry(selected!, native?.codexOverrides),
+  ).toMatchObject({
+    origin: "scan",
+    outputFormat: "json",
+    target: "paths",
+    pathCount: 1,
+    excludedPathCount: 2,
+    failureSeverity: "low",
+    sources: { model: "cli", mode: "project", workers: "cli" },
+    requested: { model: "gpt-5.6-terra" },
   });
   expect(native?.codexOverrides).toMatchObject({
     model: "gpt-5.6-terra",

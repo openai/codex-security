@@ -1,6 +1,7 @@
 import type { CodexSecuritySurface } from "./api.js";
 import { inlineToml, resolveCodexProfile, type JsonObject } from "./config.js";
 import { isRecord } from "./record.js";
+import { providerFamily } from "./runtime-labels.js";
 import type { ScanMode } from "./scan-modes.js";
 import { VERSION } from "./version.js";
 
@@ -55,23 +56,4 @@ export function codexSecurityRequestContext(
     // The SDK's structured config flattens literal dotted keys into nested tables.
     configOverride: `responses_api_metadata=${inlineToml(metadata)}`,
   });
-}
-
-function providerFamily(provider: unknown): string {
-  if (typeof provider !== "string")
-    return provider === undefined ? "openai" : "custom";
-  switch (provider) {
-    case "amazon-bedrock-runtime":
-      return "amazon-bedrock";
-    case "openai":
-    case "amazon-bedrock":
-    case "gcp":
-    case "openrouter":
-    case "fireworks":
-    case "ollama":
-    case "lmstudio":
-      return provider;
-    default:
-      return "custom";
-  }
 }

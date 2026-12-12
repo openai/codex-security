@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { scanLaunch } from "./scan-configuration-telemetry.js";
 import { isNonEmptyString, notify } from "./value.js";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -233,6 +234,7 @@ export async function runComponentScans(
   if (options.planOnly) return base;
 
   const { maxCostUsd } = budget;
+  const basis = options.scanOptions?.costLimitBasis;
   const receipts: ComponentReceipt[] = plan.components.map(
     (component, index) => ({
       ...component,
@@ -317,19 +319,20 @@ export async function runComponentScans(
               target: receipt.paths.map((path) => resolve(repository, path)),
               outputDir: receipt.outputDir,
               signal: options.signal,
+              [scanLaunch]: { origin: "scan-components" },
               telemetryContext: {
                 operationId: receipt.operationId!,
                 parentAttemptId,
               },
               onMeasurement: (measurement) => {
-                reservation?.record(measurement.cost);
+                reservation?.record(measurement.cost, basis);
                 receipt.measurement = measurement;
                 cost = measurement.cost;
                 notify(() => options.scanOptions?.onMeasurement?.(measurement));
                 emit({ type: "measurement", value: measurement });
               },
             });
-            reservation?.record(result.cost);
+            reservation?.record(result.cost, basis);
             if (result.manifest.scan.status !== "completed")
               throw new Error(`Component scan ${result.manifest.scan.status}.`);
             const deferred = deferredReviewCount(result.review);
@@ -344,7 +347,7 @@ export async function runComponentScans(
               receipt.threatModelPath = result.threatModelPath;
           } catch (error) {
             if (error instanceof ScanCostLimitExceededError) {
-              reservation?.record(error.cost);
+              reservation?.record(error.cost, basis);
               cost = error.costComplete ? error.cost : null;
             }
             if (receipt.status === "pending") receipt.notStarted = true;

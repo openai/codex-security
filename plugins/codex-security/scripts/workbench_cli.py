@@ -227,6 +227,7 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     update_scan_context.add_argument("--claim-token")
 
     list_scans = subparsers.add_parser("list-scans")
+    list_scans.add_argument("--analytics", action="store_true")
     list_scans.add_argument("--query")
     list_scans.add_argument(
         "--sort", choices=("started_desc", "started_asc", "name_desc", "name_asc")
@@ -376,6 +377,7 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     fail_scan.add_argument("--model-thread-id")
     fail_scan.add_argument("--claim-token")
     fail_scan.add_argument("--cost-json")
+    fail_scan.add_argument("--stop-reason", choices=("cost_limit", "token_limit"))
 
     preserve_scan = add_command("preserve-scan-results", "--scan-id")
     preserve_scan.add_argument("--thread-id")
