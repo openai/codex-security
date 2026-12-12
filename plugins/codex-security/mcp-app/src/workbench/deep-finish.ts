@@ -1,0 +1,168 @@
+import { join } from "node:path";
+import * as z from "zod/v4";
+import {
+  cancelActiveWorkers,
+  DeepRequiresPython,
+  requireGeneration,
+} from "./deep-coordinator";
+import { checkedPath, timestamp, upsert } from "./deep-workers";
+import type { DeepState } from "./deep-state";
+import { completionTime } from "./migrations";
+import type { DatabaseSync } from "node:sqlite";
+
+export function requireDeepScanWorkersFinished(
+  db: DatabaseSync,
+  scanId: string,
+  reason: "saturated" | "capped",
+  hasOmittedWorkers = false,
+) {
+  // A failed reduction is superseded only after every input has a
+  // successful replacement. An empty failed reduction is never superseded.
+  const failed = db
+    .prepare(
+      `
+    SELECT 1 FROM deep_scan_workers AS failed
+    WHERE failed.scan_id=? AND failed.status='failed'
+      AND (? != 'saturated' OR failed.kind != 'discovery')
+      AND (failed.kind != 'dedup' OR
+        NOT EXISTS (SELECT 1 FROM deep_scan_dedup_inputs WHERE dedup_worker_id=failed.id)
+        OR EXISTS (
+          SELECT 1 FROM deep_scan_dedup_inputs i WHERE i.dedup_worker_id=failed.id
+            AND NOT EXISTS (
+              SELECT 1 FROM deep_scan_dedup_inputs replacement
+              JOIN deep_scan_workers w ON w.scan_id=replacement.scan_id AND w.id=replacement.dedup_worker_id
+              WHERE replacement.scan_id=failed.scan_id AND replacement.discovery_worker_id=i.discovery_worker_id
+                AND w.kind='dedup' AND w.status='succeeded'
+            )
+        )
+      ) LIMIT 1`,
+    )
+    .get(scanId, reason);
+  if (failed)
+    throw new Error("Deep Scan cannot finish after a worker has failed.");
+  const pending = db
+    .prepare(
+      `
+    SELECT max(status IN ('queued','running')) AS active, max(merge_state='merging') AS merging,
+      max(kind='discovery' AND merge_state='buffered') AS buffered
+    FROM deep_scan_workers WHERE scan_id=?`,
+    )
+    .get(scanId)!;
+  if (pending.active)
+    throw new Error("Deep Scan cannot finish while workers are active.");
+  if (pending.merging)
+    throw new Error(
+      "Deep Scan cannot finish while discovery output is merging.",
+    );
+  if (reason === "capped") {
+    if (hasOmittedWorkers)
+      throw new Error(
+        "Deep Scan capped completion cannot declare omitted buffered workers.",
+      );
+    if (pending.buffered)
+      throw new Error(
+        "Deep Scan cannot finish capped while discovery output remains buffered.",
+      );
+  }
+}
+
+export const finish = z.strictObject({
+  scanId: upsert.shape.scanId,
+  coordinatorGeneration: upsert.shape.coordinatorGeneration,
+  terminalReason: z.enum(["capped", "saturated"]),
+  manifestPath: upsert.shape.promptPath,
+  omittedWorkerId: z.array(upsert.shape.workerId).default([]),
+});
+
+function checkDeadline(state: DeepState) {
+  const start = completionTime(state.createdAt);
+  if (!start || start === "legacy") throw new DeepRequiresPython();
+  const seconds =
+    Date.now() / 1000 -
+    start.second -
+    Number("0." + start.fraction.slice(0, 6));
+  // Crossing the discovery deadline requires preserving and freezing the
+  // parent draft. Let its publisher decide cases at millisecond precision.
+  if (seconds + 0.001 >= state.config.maxTimeHours * 3600)
+    throw new DeepRequiresPython();
+}
+
+export function finishDeepScan(
+  db: DatabaseSync,
+  dir: string,
+  args: z.infer<typeof finish>,
+  state: DeepState,
+  requireRunning: () => void,
+) {
+  const { scanId, manifestPath, terminalReason: reason } = args;
+  const omitted = new Set(args.omittedWorkerId);
+  if (omitted.size !== args.omittedWorkerId.length)
+    throw new Error("Omitted Deep Scan worker IDs must be unique.");
+  requireGeneration(state.coordinatorGeneration, args.coordinatorGeneration);
+  if (manifestPath !== join(dir, "scan-manifest.json"))
+    throw new DeepRequiresPython();
+  checkedPath(dir, manifestPath, "Deep Scan coordinator manifest path");
+  const buffered = db
+    .prepare(
+      "SELECT id FROM deep_scan_workers WHERE scan_id=? AND kind='discovery' AND merge_state='buffered'",
+    )
+    .all(scanId);
+  const matches =
+    buffered.length === omitted.size &&
+    buffered.every((row) => omitted.has(String(row.id)));
+  if (state.status === "succeeded") {
+    if (
+      state.terminalReason !== reason ||
+      (state.manifestPath !== null && state.manifestPath !== manifestPath) ||
+      !matches
+    )
+      throw new Error(
+        "Deep Scan terminal state is immutable; finish must exactly replay its terminal reason, manifest path, and omitted worker IDs.",
+      );
+    if (state.manifestPath === null)
+      db.prepare(
+        "UPDATE deep_scan_runs SET manifest_path=?,updated_at=? WHERE scan_id=?",
+      ).run(manifestPath, timestamp(), scanId);
+    return;
+  }
+  requireRunning();
+  if (state.error !== null) throw new Error(state.error);
+  if (reason === "saturated" && state.noNewStreak < state.config.stopAfterNoNew)
+    throw new Error(
+      "Deep Scan cannot finish saturated before reaching its no-new-findings threshold.",
+    );
+  if (
+    reason === "capped" &&
+    state.dispatchedCount < state.config.maxDiscoveryRuns
+  ) {
+    checkDeadline(state);
+    throw new Error(
+      "Deep Scan cannot finish capped before reaching its configured maximum.",
+    );
+  }
+  checkedPath(
+    dir,
+    join(dir, "findings.json"),
+    "Canonical parent findings.json",
+  );
+  if (reason === "capped") checkDeadline(state);
+  if (
+    !db
+      .prepare(
+        "SELECT 1 FROM deep_scan_workers WHERE scan_id=? AND kind='dedup' AND status='succeeded' LIMIT 1",
+      )
+      .get(scanId)
+  )
+    throw new Error("Deep Scan cannot finish without a saved iteration.");
+  const now = timestamp();
+  if (reason === "saturated") cancelActiveWorkers(db, scanId, now);
+  requireDeepScanWorkersFinished(db, scanId, reason, omitted.size > 0);
+  if (reason === "saturated" && !matches)
+    throw new Error(
+      "Deep Scan saturated completion must exactly identify all buffered discovery workers with --omitted-worker-id.",
+    );
+  db.prepare(
+    `UPDATE deep_scan_runs SET status='succeeded',phase='terminal',terminal_reason=?,
+     manifest_path=?,completed_at=?,updated_at=? WHERE scan_id=?`,
+  ).run(reason, manifestPath, now, now, scanId);
+}

@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, beforeEach } from "node:test";
 import { importSource } from "./import-module.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 import {
+  pluginRoot,
   createWorkerFixture,
   createWorkbenchFixture,
   writePrivateFile,
@@ -15,6 +16,20 @@ const { deepScanCommand } = await importSource("src/workbench/deep-state.ts");
 const { WorkbenchDeepScanStore } = await importSource("src/deep-scan/store.ts");
 const linux = { skip: process.platform !== "linux" };
 const threadId = "owner";
+
+beforeEach((t) => {
+  if (!("after" in t)) return;
+  const previous = process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH;
+  process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH = join(
+    import.meta.dirname,
+    "absent.toml",
+  );
+  t.after(() => {
+    if (previous === undefined)
+      delete process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH;
+    else process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH = previous;
+  });
+});
 
 test(
   "registered Git scans claim the delivered workspace and preserve saved settings",
@@ -59,16 +74,6 @@ test(
       db.prepare("SELECT reasoning_effort FROM scans").get()!.reasoning_effort,
       "custom",
     );
-    const previous = process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH;
-    process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH = join(
-      fixture.state,
-      "absent.toml",
-    );
-    t.after(() => {
-      if (previous === undefined)
-        delete process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH;
-      else process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH = previous;
-    });
     db.exec(
       "DELETE FROM deep_scan_runs; UPDATE workspaces SET deep_scan_config_json=NULL",
     );
@@ -242,5 +247,169 @@ test(
       await deepScanCommand("get-deep-scan", fixture.state, owner),
       repeated,
     );
+  },
+);
+
+for (const reason of ["saturated", "capped"]) {
+  test(
+    `canonical ${reason} completion preserves the Python worker guards and immutable replay`,
+    linux,
+    async (t) => {
+      const fixture = await createWorkbenchFixture(t);
+      const native = (name: string, payload: unknown) =>
+        deepScanCommand(
+          name,
+          fixture.state,
+          JSON.parse(JSON.stringify(payload)),
+        );
+      const store = new WorkbenchDeepScanStore(fixture.runWorkbench, native);
+      const { run } = await fixture.beginAndClaim(store, { threadId });
+      const { scanId, scanDir } = run;
+      const db = fixture.openDatabase();
+      const manifestPath = join(scanDir, "scan-manifest.json");
+      await writePrivateFile(manifestPath, "{}");
+      await writePrivateFile(join(scanDir, "findings.json"), "[]");
+      const args = {
+        scanId,
+        manifestPath,
+        terminalReason: reason,
+        coordinatorGeneration: store.coordinatorGeneration(scanId),
+        omittedWorkerId: [] as string[],
+      };
+      const attempt = () => native("finish-deep-scan", args);
+      const finish = () =>
+        store.finish({
+          scanId,
+          manifestPath,
+          reason,
+          omittedWorkerIds: args.omittedWorkerId,
+        });
+      const discovery = async (label: string) => {
+        const worker = await createWorkerFixture(run, label, "discovery");
+        await store.updateWorker({ ...worker, status: "running" });
+        await writePrivateFile(worker.resultPath, "{}");
+        await store.updateWorker({
+          ...worker,
+          status: "succeeded",
+          resultManifestPath: worker.resultPath,
+        });
+        return worker;
+      };
+      const first = await discovery("first");
+      await store.recordIteration({
+        scanId,
+        id: randomUUID(),
+        workerIds: [first.id],
+        resultPath: first.resultPath,
+        noNewStreak: run.config.stopAfterNoNew,
+        consecutiveErrors: 0,
+      });
+      if (reason === "saturated") {
+        const extra = await discovery("extra");
+        const active = await createWorkerFixture(run, "active", "discovery");
+        await store.updateWorker({ ...active, status: "running" });
+        await assert.rejects(attempt(), /exactly identify/);
+        assert.equal(
+          db
+            .prepare("SELECT status FROM deep_scan_workers WHERE id=?")
+            .get(active.id)!.status,
+          "running",
+        );
+        args.omittedWorkerId.push(extra.id);
+      } else {
+        await assert.rejects(attempt(), /configured maximum/);
+        db.exec(
+          "UPDATE deep_scan_runs SET max_discovery_runs=discovery_runs_dispatched,created_at='2000-01-01T00:00:00Z'",
+        );
+        assert.deepEqual(await attempt(), { requiresPython: true });
+        assert.equal(
+          db.prepare("SELECT status FROM deep_scan_runs").get()!.status,
+          "running",
+        );
+        db.exec("UPDATE deep_scan_runs SET created_at=updated_at");
+      }
+      assert.equal((await finish()).status, "succeeded");
+      assert.deepEqual(
+        JSON.parse(JSON.stringify(await attempt())),
+        await fixture.command("finish-deep-scan", args),
+      );
+      args.omittedWorkerId.push(randomUUID());
+      await assert.rejects(attempt(), /immutable/);
+    },
+  );
+}
+
+test(
+  "fresh Git launch rejoins pending snapshots only with matching context and project",
+  linux,
+  async (t) => {
+    const fixture = await createRepositoryHistory(t);
+    const projectConfigPath = join(fixture.state, "selected.yaml");
+    await writePrivateFile(
+      projectConfigPath,
+      "scan:\n  deep:\n    workers: 2\n",
+    );
+    const userContext = " A résumé 😀 ";
+    const native = (
+      name: string,
+      fields: Record<string, unknown>,
+      _fallback?: unknown,
+      stdin?: string,
+    ) =>
+      deepScanCommand(
+        name,
+        fixture.state,
+        JSON.parse(JSON.stringify({ ...fields, userContext: stdin })),
+        pluginRoot,
+      );
+    const store = new WorkbenchDeepScanStore(fixture.runWorkbench, native);
+    const args = {
+      ...fixture.request,
+      projectConfigPath,
+      userContext,
+      workflowVersion: "deep-scan-mcp/v1",
+    };
+    const run = await store.begin(args);
+    const { scanId } = run;
+    assert.equal(run.config.workers, 2);
+    assert.equal(run.userContext, userContext.trim());
+    const request = { ...args, userContext: undefined, userContextStdin: true };
+    const compare = async (overrides: Record<string, string | boolean>) => {
+      const input = { ...request, ...overrides };
+      const result = await native(
+        "begin-deep-scan",
+        input,
+        undefined,
+        userContext,
+      );
+      assert.deepEqual(
+        result,
+        await fixture.command("begin-deep-scan", input, userContext),
+      );
+      return result;
+    };
+    await rm(projectConfigPath);
+    assert.equal((await compare({ joinOnly: true })).deepScan.scanId, scanId);
+    assert.equal(
+      (await compare({ threadId: "observer" })).confirmationRequired,
+      true,
+    );
+    const db = fixture.openDatabase();
+    db.prepare(
+      "UPDATE deep_scan_runs SET status='succeeded',phase='terminal',terminal_reason='capped',completed_at=updated_at,manifest_path=?",
+    ).run(join(run.scanDir, "scan-manifest.json"));
+    db.exec("UPDATE scans SET status='complete',completed_at=updated_at");
+    const resume = { threadId: "observer", joinOnly: true };
+    assert.equal((await compare(resume)).deepScan.scanId, scanId);
+    assert.equal(
+      (await compare({ ...resume, projectConfigPath: "other.yaml" }))
+        .newScanTarget,
+      fixture.targetPath,
+    );
+    await writePrivateFile(join(fixture.targetPath, "fixture.py"), "changed");
+    assert.equal((await compare(resume)).newScanTarget, fixture.targetPath);
+    fixture.git("restore", "fixture.py");
+    await native("acknowledge-deep-scan-result", { scanId });
+    assert.equal((await compare(resume)).newScanTarget, fixture.targetPath);
   },
 );

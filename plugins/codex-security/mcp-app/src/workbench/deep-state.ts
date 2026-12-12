@@ -19,6 +19,9 @@ import {
   requireContinuation,
   requireGeneration,
 } from "./deep-coordinator";
+import { finish, finishDeepScan } from "./deep-finish";
+import { launch, launchDeepScan } from "./deep-launch";
+import { DeferredRepositoryRepair } from "./migrations";
 import { begin, beginRegistered } from "./deep-begin";
 import {
   iteration,
@@ -31,9 +34,10 @@ import { stripScanText } from "./scan-text";
 import { transaction } from "./transaction";
 
 const requests = {
-  "begin-deep-scan": begin,
+  "begin-deep-scan": z.union([begin, launch]),
   "claim-deep-scan-coordinator": claim,
   "fail-deep-scan": failure,
+  "finish-deep-scan": finish,
   "record-deep-scan-publication-failure": publicationFailure,
   "get-deep-scan": z.strictObject({
     scanId: upsert.shape.scanId,
@@ -112,7 +116,9 @@ function runState(db: DatabaseSync, scanId: string, decode: TextDecoder) {
     status: string;
     phase: string;
     manifestPath: string | null;
-    config: { maxDiscoveryRuns: number };
+    createdAt: string;
+    noNewStreak: number;
+    config: { maxDiscoveryRuns: number; stopAfterNoNew: number };
   };
   const errors = [row.publication, row.original]
     .filter((value) => value !== null)
@@ -121,7 +127,7 @@ function runState(db: DatabaseSync, scanId: string, decode: TextDecoder) {
     canonicalInventory: row.canonical_inventory_path,
     state: {
       ...state,
-      config: { ...state.config, maxTimeHours: row.max_time_hours },
+      config: { ...state.config, maxTimeHours: row.max_time_hours as number },
       cancelRequested: Boolean(row.cancel_requested),
       error: errors.length
         ? errors.join("\nOriginal Deep Scan failure:\n")
@@ -133,17 +139,18 @@ function runState(db: DatabaseSync, scanId: string, decode: TextDecoder) {
   };
 }
 
+export type DeepState = ReturnType<typeof runState>["state"];
+
 export async function deepScanCommand(
   command: keyof typeof requests,
   stateDirectory: string,
   payload: unknown,
+  pluginRoot?: string,
 ) {
   const parsed = requests[command].safeParse(payload);
   if (!parsed.success) return { requiresPython: true };
-  const request = parsed.data as z.infer<
-    (typeof requests)[keyof typeof requests]
-  >;
-  const { scanId } = request;
+  type Request = z.infer<(typeof requests)[keyof typeof requests]>;
+  const request = parsed.data as Request;
   const writing = command !== "get-deep-scan";
   // Windows output paths require the workbench's handle and reparse-point checks.
   if ("workerId" in request && process.platform === "win32")
@@ -151,15 +158,29 @@ export async function deepScanCommand(
   if (command === "begin-deep-scan" && process.platform !== "linux")
     return { requiresPython: true };
   const locked =
-    command === "claim-deep-scan-coordinator" || "message" in request;
+    command === "claim-deep-scan-coordinator" ||
+    command === "finish-deep-scan" ||
+    "message" in request;
   if (locked && (process.platform !== "linux" || !existsSync("/usr/bin/flock")))
     return { requiresPython: true };
   const db = await openWorkbenchDatabase(
     workbenchDatabasePath(stateDirectory),
-    { deferred: !writing },
-  );
+    { deferred: !writing, requireRepository: command === "begin-deep-scan" },
+  ).catch((error) => {
+    if (error instanceof DeferredRepositoryRepair) return;
+    throw error;
+  });
+  if (!db) return { requiresPython: true };
   try {
-    const mutation = () => {
+    const decode = new TextDecoder(databaseEncoding(db), {
+      fatal: true,
+      ignoreBOM: true,
+    });
+    const mutation = (
+      request: Exclude<Request, { targetPath: string }>,
+      extra: Record<string, unknown> = {},
+    ) => {
+      const { scanId } = request;
       if (command === "acknowledge-deep-scan-result") {
         db.prepare(
           `UPDATE deep_scan_runs SET pending_target_project_path = NULL
@@ -168,14 +189,8 @@ export async function deepScanCommand(
         ).run(scanId);
         return {};
       }
-      const decode = new TextDecoder(databaseEncoding(db), {
-        fatal: true,
-        ignoreBOM: true,
-      });
-      const extra: Record<string, unknown> =
-        "workflowVersion" in request
-          ? beginRegistered(db, decode, request)
-          : {};
+      if ("workflowVersion" in request)
+        extra = beginRegistered(db, decode, request);
       const row = db
         .prepare(
           `
@@ -271,7 +286,9 @@ export async function deepScanCommand(
           lease,
           state,
         );
-      } else if ("message" in request)
+      } else if ("terminalReason" in request)
+        finishDeepScan(db, scan.scanDir, request, state, requireRunning);
+      else if ("message" in request)
         failDeepScan(db, scan.scanDir, request, state, () =>
           workers(db, scanId, decode),
         );
@@ -335,8 +352,19 @@ export async function deepScanCommand(
         },
       };
     };
+    if ("targetPath" in request)
+      return await launchDeepScan(
+        db,
+        decode,
+        request,
+        (scanId, extra) => mutation({ scanId }, extra),
+        pluginRoot,
+      );
+    const { scanId } = request;
     const apply = () =>
-      transaction(db, writing ? "BEGIN IMMEDIATE" : "BEGIN", mutation);
+      transaction(db, writing ? "BEGIN IMMEDIATE" : "BEGIN", () =>
+        mutation(request),
+      );
     return locked
       ? await withScanCompletionLock(stateDirectory, scanId, apply)
       : apply();

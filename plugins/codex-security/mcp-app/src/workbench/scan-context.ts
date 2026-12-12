@@ -65,7 +65,10 @@ function updatedAt(database: DatabaseSync, scanId: string, ...times: string[]) {
   return latest;
 }
 
-function otherRunningDeepScans(database: DatabaseSync, scanId: string) {
+export function otherRunningDeepScans(
+  database: DatabaseSync,
+  scanId: string | null,
+) {
   const cutoff = scanStartKey(
     new Date(Date.now() - 96 * 3600000).toISOString(),
   )!;

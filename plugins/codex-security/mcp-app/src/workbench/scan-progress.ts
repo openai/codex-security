@@ -1,5 +1,6 @@
 import { scanOwner, requireModelOwner, requireClaim } from "./scan-owner";
-import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
+import { requireGeneration } from "./deep-coordinator";
+import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
 import { parseJson } from "../helpers/json";
 import snapshot from "../../../shared/workbench-scan-progress.json" with { type: "json" };
@@ -27,7 +28,9 @@ export const phaseProgressUnitSchema = z.enum([
 const count = z.int().nonnegative().optional();
 const update = z.strictObject({
   scanId: z.guid().toLowerCase(),
-  modelUpdate: z.literal(true),
+  modelUpdate: z.literal(true).optional(),
+  coordinatorGeneration: z.int().positive().optional(),
+  deepReviewPass: z.int().positive().optional(),
   modelThreadId: z.string().optional(),
   claimToken: z.string().optional(),
   phase: phaseSchema.optional(),
@@ -75,44 +78,94 @@ export function readProgress(database: DatabaseSync, requested: string) {
   };
 }
 
+const ownershipError = "Scan updates are owned by another continuation.";
+
+function modelProgress(database: DatabaseSync, scanId: string) {
+  const row = database
+    .prepare(
+      "SELECT json_quote(user_context) AS context, completion_warnings_json AS warnings FROM scans WHERE id=?",
+    )
+    .get(scanId)!;
+  const warnings = parseJson(String(row.warnings)) as string[];
+  return {
+    scanId,
+    progress: scanProgressResult(database, scanId).progress,
+    userContext: JSON.parse(String(row.context)),
+    ...(warnings.length ? { warnings } : {}),
+  };
+}
+
 function authorize(
   database: DatabaseSync,
   args: z.infer<typeof update>,
-  status: SQLOutputValue,
+  readOnly = false,
 ) {
   const scan = scanOwner(database, args.scanId);
+  const deep = scan.row.mode === "deep";
+  const preflight =
+    args.modelUpdate &&
+    deep &&
+    scan.row.phase === "preflight" &&
+    !scan.row.canceled;
+  if (readOnly && !preflight) return;
+  // Only the coordinator store consumes the non-model acknowledgement.
+  if (!args.modelUpdate && !deep) return { requiresPython: true };
   requireModelOwner(scan, args.modelThreadId);
-  if (status !== "running")
+  if (scan.row.status !== "running")
     throw new Error("Only a running scan can update progress.");
-  requireClaim(
-    scan,
-    args.claimToken,
-    "Scan updates are owned by another continuation.",
-  );
+  if (preflight) {
+    if (scan.token !== null)
+      requireClaim(scan, args.claimToken, ownershipError);
+    return { scan: modelProgress(database, args.scanId), deepPreflight: true };
+  }
+  if (deep) {
+    const coordinator = database
+      .prepare(
+        "SELECT schema_version,coordinator_generation,status FROM deep_scan_runs WHERE scan_id=?",
+      )
+      .get(args.scanId);
+    if (
+      coordinator &&
+      (coordinator.status === "running" ||
+        args.coordinatorGeneration !== undefined)
+    ) {
+      if (coordinator.schema_version !== 1) return { requiresPython: true };
+      requireGeneration(
+        Number(coordinator.coordinator_generation),
+        args.coordinatorGeneration,
+      );
+    }
+  } else if (args.coordinatorGeneration !== undefined)
+    throw new Error("Coordinator leases apply only to Deep Scan progress.");
+  requireClaim(scan, args.claimToken, ownershipError);
+  if (args.deepReviewPass !== undefined && !deep)
+    throw new Error("Only Deep Scan can record a deep review pass.");
 }
 
 export function updateProgress(database: DatabaseSync, payload: unknown) {
-  const args = update.parse(payload);
+  const parsed = update.safeParse(payload);
+  if (!parsed.success) return { requiresPython: true };
+  const args = parsed.data;
   const { scanId } = args;
   const model = stripScanText(args.model ?? "");
   if (Array.from(model).length > 200)
     throw new Error("Text value must be no longer than 200 characters.");
 
-  // Python can acknowledge Deep preflight without a writer lock.
-  if (
-    database.prepare("SELECT mode FROM scans WHERE id=?").get(scanId)?.mode ===
-    "deep"
-  )
-    return { requiresPython: true };
+  // A model preflight observes the committed state even while the
+  // coordinator holds the writer lock. All updates reread under that lock.
+  if (args.modelUpdate) {
+    const preflight = transaction(database, "BEGIN", () =>
+      authorize(database, args, true),
+    );
+    if (preflight) return preflight;
+  }
   // Match the workbench's five 5s writer waits and 50/100/200/400ms backoff.
   // This connection is private to the command. Never retry a transaction body.
   database.exec("PRAGMA busy_timeout = 25750");
   return transaction(database, "BEGIN IMMEDIATE", () => {
+    const result = authorize(database, args);
+    if (result) return result;
     const row = current(database, scanId);
-    // Deep updates need Python's preflight and coordinator lease checks.
-    if (row.mode === "deep") return { requiresPython: true };
-    authorize(database, args, row.status);
-
     const old = phaseSchema.parse(row.phase);
     const phase = args.phase ?? old;
     const phases = phaseSchema.options;
@@ -145,11 +198,22 @@ export function updateProgress(database: DatabaseSync, payload: unknown) {
     const reviews = args.reviewItemsTotal ?? (row.review_items_total as bigint);
     const closed =
       args.reviewItemsCompleted ?? (row.review_items_completed as bigint);
-    if (reviews < (row.review_items_total as bigint))
+    const currentPass = (row.deep_review_pass ?? 0n) as bigint;
+    const pass = args.deepReviewPass ?? currentPass;
+    if (pass < currentPass)
+      throw new Error(
+        "Deep Scan progress cannot move to an earlier review pass.",
+      );
+    const advancing = pass > currentPass;
+    if (advancing && args.reviewItemsCompleted !== 0)
+      throw new Error(
+        "A new Deep Scan review pass must start with zero completed items.",
+      );
+    if (!advancing && reviews < (row.review_items_total as bigint))
       throw new Error(
         "Review item total cannot decrease within a review pass.",
       );
-    if (closed < (row.review_items_completed as bigint))
+    if (!advancing && closed < (row.review_items_completed as bigint))
       throw new Error(
         "Completed review items cannot decrease within a review pass.",
       );
@@ -164,46 +228,43 @@ export function updateProgress(database: DatabaseSync, payload: unknown) {
         ? 0
         : row.reportable_findings_count);
     const timestamp = new Date().toISOString();
-    const scan = database
+    database
       .prepare(
         `
       UPDATE scans SET phase=?, model=COALESCE(?,model), reasoning_effort=COALESCE(?,reasoning_effort), updated_at=?
-      WHERE id=? RETURNING json_quote(user_context) AS context, completion_warnings_json AS warnings`,
+      WHERE id=?`,
       )
-      .get(
+      .run(
         phase,
         model || null,
         args.reasoningEffort ?? null,
         timestamp,
         scanId,
-      )!;
+      );
     database
       .prepare(
         `
       UPDATE scan_progress SET phase_items_total=?, phase_items_completed=?, phase_progress_unit=?,
         preflight_checks_total=?, preflight_checks_completed=?, review_items_total=?, review_items_completed=?,
-        reportable_findings_count=?, updated_at=? WHERE scan_id=?`,
+        reportable_findings_count=?, deep_review_pass=?, updated_at=? WHERE scan_id=?`,
       )
       .run(
         total,
         completed,
         unit,
-        phase === "preflight" ? total : row.preflight_checks_total,
-        phase === "preflight" ? completed : row.preflight_checks_completed,
+        phase === "preflight" && row.mode !== "deep"
+          ? total
+          : row.preflight_checks_total,
+        phase === "preflight" && row.mode !== "deep"
+          ? completed
+          : row.preflight_checks_completed,
         reviews,
         closed,
         reportable,
+        args.deepReviewPass ?? row.deep_review_pass,
         timestamp,
         scanId,
       );
-    const warnings = parseJson(String(scan.warnings)) as string[];
-    return {
-      scan: {
-        scanId,
-        progress: scanProgressResult(database, scanId).progress,
-        userContext: JSON.parse(String(scan.context)),
-        ...(warnings.length ? { warnings } : {}),
-      },
-    };
+    return args.modelUpdate ? { scan: modelProgress(database, scanId) } : {};
   });
 }

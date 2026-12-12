@@ -143,9 +143,11 @@ function runHelper(): void {
     "list-scans":
       "Usage: list-scans\nReads stateDirectory and scan filters from JSON on stdin. Lists scans or returns requiresPython for unsupported filters, checkout identities or timestamps.",
     "begin-deep-scan":
-      "Usage: begin-deep-scan\nReads stateDirectory and a registered Deep Scan request from JSON on stdin. Unsupported registrations require Python.",
+      "Usage: begin-deep-scan\nReads stateDirectory and a Deep Scan request from JSON on stdin. Unsupported registrations require Python.",
     "claim-deep-scan-coordinator":
       "Usage: claim-deep-scan-coordinator\nReads stateDirectory and a coordinator claim from JSON on stdin. Unsupported requests require Python.",
+    "finish-deep-scan":
+      "Usage: finish-deep-scan\nReads stateDirectory and a Deep Scan completion from JSON on stdin. Unsupported publications require Python.",
     "fail-deep-scan":
       "Usage: fail-deep-scan\nReads stateDirectory and a Deep Scan failure from JSON on stdin. Unsupported requests require Python.",
     "record-deep-scan-publication-failure":
@@ -183,7 +185,7 @@ function runHelper(): void {
     "get-scan-progress":
       "Usage: get-scan-progress\nReads stateDirectory and payload.scanId from JSON on stdin. Returns current progress.",
     "update-progress":
-      "Usage: update-progress\nReads stateDirectory and a modelUpdate payload from JSON on stdin. Deep Scan writes require Python.",
+      "Usage: update-progress\nReads stateDirectory and a progress payload from JSON on stdin. Model updates return the progress snapshot. Deep Scan coordinator writes return an acknowledgement.",
     ...Object.fromEntries(
       scanStartNames.map((command) => [
         command,
