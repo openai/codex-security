@@ -1,4 +1,4 @@
-import { isFindingAction } from "../workbench-arguments";
+import { isFindingAction } from "../workbench-operations";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";

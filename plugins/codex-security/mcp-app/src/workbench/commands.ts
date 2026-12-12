@@ -1,4 +1,4 @@
-import { isFindingAction } from "../workbench-arguments";
+import { isFindingAction } from "../workbench-operations";
 import { assignedRemediation, findingAction } from "./finding-actions";
 import { lstatSync } from "node:fs";
 import { deepScanCommand } from "./deep-state";

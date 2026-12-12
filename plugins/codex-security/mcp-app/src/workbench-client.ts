@@ -1,3 +1,4 @@
+import { type FindingActionName } from "./workbench-operations.js";
 import { existsSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { isBuiltin } from "node:module";
@@ -11,11 +12,7 @@ import {
 } from "./python_command.js";
 import { WORKBENCH_PYTHON } from "./server/workbench-process.js";
 import { resolvedPathText } from "./helpers/helper-files.js";
-import {
-  workbenchArgs,
-  type FindingActionName,
-  type WorkbenchFields,
-} from "./workbench-arguments.js";
+import { workbenchArgs, type WorkbenchFields } from "./workbench-arguments.js";
 import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
 // Use MCP's native environment lookup in both source and packaged builds.
 import { codexSecurityStateDirectory } from "./standalone-validation.js";

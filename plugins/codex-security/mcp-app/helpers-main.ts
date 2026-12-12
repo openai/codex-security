@@ -1,4 +1,4 @@
-import { findingActionNames } from "./src/workbench-arguments";
+import { findingActionNames } from "./src/workbench-operations";
 export { startDependencyToolServer } from "./src/dependency-trace/host-server.js";
 import { closeSync, readFileSync, existsSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";

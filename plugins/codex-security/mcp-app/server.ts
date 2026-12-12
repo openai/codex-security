@@ -1,7 +1,7 @@
+import { isFindingAction } from "./src/workbench-operations.js";
 import {
   workbenchArgs,
   type WorkbenchFields,
-  isFindingAction,
 } from "./src/workbench-arguments.js";
 import { CodexSecurityStdioTransport } from "./src/stdio-transport.js";
 import {
