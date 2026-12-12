@@ -1,4 +1,4 @@
-import { runCli } from "./cli.js";
+import { main } from "./cli.js";
 import { errorMessage } from "./errors.js";
 import { formatSecurityPolicyText as escapeTerminalText } from "./security-policy.js";
 import { gitOutput, withPrivateGitIndex } from "./targets.js";
@@ -105,7 +105,17 @@ function verifyStatus(
 
 try {
   await checkStagedChanges();
-  process.exitCode = await runCli();
+  const args = process.argv.slice(2);
+  // The first commit has no base. Explicitly select the root so project
+  // configuration cannot narrow the hook's review to a subset of files.
+  if (
+    args[2] === "--working-tree" &&
+    !(await gitOutput(process.cwd(), ["rev-parse", "--revs-only", "HEAD"]))
+  ) {
+    await gitOutput(process.cwd(), ["symbolic-ref", "--quiet", "HEAD"]);
+    args.splice(2, 1, "--path", ".");
+  }
+  process.exitCode = await main(args);
 } catch (error) {
   process.stderr.write(
     `codex-security: ${escapeTerminalText(errorMessage(error), true)}\n`,

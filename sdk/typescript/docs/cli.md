@@ -3176,10 +3176,11 @@ or the [Bedrock workflow](https://github.com/openai/codex-security/blob/main/exa
 
 ### Local pre-commit checks
 
-The generated hook runs a `--working-tree` scan and blocks the commit on scan
-failure or findings at or above its threshold (`high` by default). Before the
-scan, the hook checks for unstaged changes to a staged path, including a missing
-file or an untracked replacement for a staged deletion. If Git reports such a
+The generated hook scans the repository root (`--path .`) before the first
+commit and uses `--working-tree` once a base commit exists. It blocks the
+commit on scan failure or findings at or above its threshold (`high` by
+default). The hook checks staged paths for unstaged changes, including missing
+files and untracked replacements for staged deletions. If Git reports such a
 change, stage or stash the remaining edits to that path and retry. Unstaged
 changes to other paths can still be scanned.
 

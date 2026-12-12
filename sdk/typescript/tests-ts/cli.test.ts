@@ -918,11 +918,12 @@ describe("CLI", () => {
       `
 import { CodexSecurity } from ${JSON.stringify(new URL("../src/api.ts", import.meta.url).href)};
 import { fakeResult } from ${JSON.stringify(new URL("./cli-fixtures.ts", import.meta.url).href)};
-import { validatedGitEnvironment } from ${JSON.stringify(new URL("../src/targets.ts", import.meta.url).href)};
+import { normalizeTarget, validatedGitEnvironment } from ${JSON.stringify(new URL("../src/targets.ts", import.meta.url).href)};
 import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 CodexSecurity.prototype.run = async (repository, options) => {
   validatedGitEnvironment();
+  await normalizeTarget(repository, options.target);
   writeFileSync("../scan.json", JSON.stringify({
     launcher: process.argv.slice(0, 2),
     repository: resolve(repository),
@@ -966,9 +967,10 @@ CodexSecurity.prototype.run = async (repository, options) => {
         ],
         { cwd: root, env: { ...env, HOOK_FINDING: severity } },
       );
-    for (const [severity, exit] of [
-      ["low", 0],
-      ["medium", 1],
+    for (const [severity, exit, target] of [
+      ["medium", 1, ["."]],
+      ["low", 0, ["."]],
+      ["medium", 1, DiffTarget.workingTree()],
     ] as const) {
       const commit = await tryCommit(severity);
       expect(await Bun.file(join(root, "hijacked")).exists()).toBe(false);
@@ -982,7 +984,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
           ),
         ],
         repository: root,
-        target: DiffTarget.workingTree(),
+        target,
       });
       await rm(record);
     }
