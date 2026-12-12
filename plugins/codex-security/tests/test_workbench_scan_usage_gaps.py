@@ -313,7 +313,8 @@ def test_missing_response_details_preserve_confirmed_thread_counts(
 @pytest.mark.parametrize("reads", [0, 6, 10])
 @pytest.mark.parametrize("writes, thread_reads", [(0, 0), (0, None), (10, None), (20, None)])
 @pytest.mark.parametrize(
-    "later_report, final_receipt", [(False, False), (False, True), (True, True)]
+    "later_report, final_receipt",
+    [(None, None), (None, "zero"), ("missing", "zero"), ("zero", "missing")],
 )
 def test_later_missing_reads_cannot_validate_a_parent_replay(
     scan_usage, tmp_path, late_position, reads, writes, thread_reads, later_report, final_receipt
@@ -326,10 +327,17 @@ def test_later_missing_reads_cannot_validate_a_parent_replay(
     inputs = 100
     if later_report:
         extra["payload"]["thread_token_usage"] = _tokens(
-            100, 10, cached_input_tokens=None, writes=writes
+            100, 10, cached_input_tokens=0 if later_report == "zero" else None, writes=writes
         )
     if final_receipt:
-        last = _response_event(START, "scan-worker", "last", 10, 1)
+        last = _response_event(
+            START,
+            "scan-worker",
+            "last",
+            10,
+            1,
+            cached_input_tokens=None if final_receipt == "missing" else 0,
+        )
         del last["payload"]["thread_token_usage"]
         last["payload"]["turn_token_usage"] = _tokens(
             40, 4, cached_input_tokens=None, writes=writes

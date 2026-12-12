@@ -174,13 +174,16 @@ class _CacheLimits:
         self.writes = min(self.writes, self.combined - self.known_reads)
         self.combined = min(self.combined, self.reads + self.writes)
 
-        # A pending snapshot keeps its own read limit until another snapshot
-        # replaces it. Later thread totals may include inputs it cannot use.
+        # A later report can narrow a pending snapshot's read limit.
+        # Inputs received after that snapshot cannot increase it.
         if (
-            previous is None
-            or self.read_limit is None
-            or self.read_limit[:2] != (previous["inputTokens"], previous["outputTokens"])
+            previous is not None
+            and self.read_limit is not None
+            and self.read_limit[:2] == (previous["inputTokens"], previous["outputTokens"])
         ):
+            inputs, outputs, limit = self.read_limit
+            self.read_limit = (inputs, outputs, min(limit, self.reads))
+        else:
             self.read_limit = (self.inputs, self.outputs, self.reads)
 
     def fits_earlier_reads(self, previous: dict[str, int]) -> bool:
