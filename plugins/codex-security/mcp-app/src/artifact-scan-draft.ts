@@ -2775,7 +2775,7 @@ function findingIdentityCandidate(finding: JsonObject): string | undefined {
   ].find(isNonEmptyString);
 }
 
-function findingCandidateId(finding: JsonObject): string | undefined {
+export function findingCandidateId(finding: JsonObject): string | undefined {
   const extensions = asRecord(finding.extensions);
   return [
     asRecord(finding.provenance)?.candidateId,
