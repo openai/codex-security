@@ -19,7 +19,7 @@ const changed =
   "Repository HEAD changed. Regenerate the remediation patch against the current checkout.";
 const patchError = "Patch path must identify a scan-local regular file.";
 
-function readScan(database: DatabaseSync, scanId: string) {
+export function readScan(database: DatabaseSync, scanId: string) {
   const query = database.prepare(`
     SELECT target_inode, CAST(json_array(target_path,target_revision,scan_dir,repository_generation)
       AS BLOB) AS data FROM scans WHERE id=?`);
