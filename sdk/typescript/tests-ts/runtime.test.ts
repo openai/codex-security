@@ -103,7 +103,10 @@ import {
 } from "../src/runtime.js";
 import { inspectTrustedExecutable } from "../src/trusted-executable.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { runTestInSubprocess } from "./support/test-subprocess.js";
+import {
+  buildNodeModule,
+  runTestInSubprocess,
+} from "./support/test-subprocess.js";
 import {
   lowerUuid7Turn,
   ownedPythonUsage,
@@ -2211,6 +2214,70 @@ describe("runtime directories and plugin Python boundary", () => {
       );
       expect(workbenchEnvironment(env).CODEX_SECURITY_STATE_DIR).toBe(state);
       expect(await readdir(home.trimEnd())).toEqual([]);
+    },
+  );
+
+  test.skipIf(process.platform !== "linux")(
+    "Node reads bundled feedback and keeps the pinned Python for deferred and external lookups",
+    async () => {
+      const root = await mkdtemp(join(import.meta.dir, "..", ".feedback-"));
+      temporaryDirectories.track(root);
+      const runtime = await buildNodeModule(
+        join(import.meta.dir, "../src/runtime.ts"),
+        root,
+      );
+      const bundled = join(root, "_bundled_plugin");
+      const external = join(root, "external");
+      const state = join(root, "state");
+      await mkdir(join(bundled, ".codex-plugin"), { recursive: true });
+      await writeFile(join(bundled, ".codex-plugin", "plugin.json"), "{}");
+      await mkdir(join(bundled, "mcp"));
+      await writeFile(
+        join(bundled, "mcp", "helpers.mjs"),
+        `
+        import { readFileSync } from "node:fs";
+        const request = JSON.parse(readFileSync(0));
+        console.log(JSON.stringify(request.payload.scanId === "legacy"
+          ? { requiresPython: true }
+          : { args: process.argv.slice(2), ...request }));
+      `,
+      );
+      for (const plugin of [bundled, external]) {
+        await mkdir(join(plugin, "scripts"), { recursive: true });
+        await writeFile(
+          join(plugin, "scripts", "workbench_db.py"),
+          "import json, sys\nprint(json.dumps({'args': sys.argv[1:]}))\n",
+        );
+      }
+      const script = `
+        const [runtime, python, bundled, external, state] = process.argv.slice(1);
+        const { runWorkbench } = await import(runtime);
+        const environment = { CODEX_SECURITY_STATE_DIR: state, PATH: "", PYTHON: "/missing" };
+        const lookup = (pluginRoot, id) => runWorkbench(
+          { pluginRoot, python, environment }, ["get-scan-feedback", "--scan-id", id]);
+        console.log(JSON.stringify([
+          await lookup(bundled, "current"), await lookup(bundled, "legacy"), await lookup(external, "current")
+        ]));
+      `;
+      const { stdout } = await promisify(execFile)(nodeCommand().command, [
+        "--input-type=module",
+        "-e",
+        script,
+        runtime,
+        pythonWithLauncher()!,
+        bundled,
+        external,
+        state,
+      ]);
+      expect(JSON.parse(stdout)).toEqual([
+        {
+          args: ["get-scan-feedback"],
+          stateDirectory: state,
+          payload: { scanId: "current" },
+        },
+        { args: ["get-scan-feedback", "--scan-id", "legacy"] },
+        { args: ["get-scan-feedback", "--scan-id", "current"] },
+      ]);
     },
   );
 

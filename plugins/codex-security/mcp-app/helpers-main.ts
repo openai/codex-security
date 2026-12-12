@@ -115,6 +115,8 @@ function runHelper(): void {
       "Usage: list-scans\nReads stateDirectory and scan filters from JSON on stdin. Lists scans or returns requiresPython for unsupported filters, checkout identities or timestamps.",
     "rename-scan":
       "Usage: rename-scan\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId and name. Changes only the scan's display name.",
+    "get-scan-feedback":
+      "Usage: get-scan-feedback\nReads stateDirectory and payload.scanId from JSON on stdin. Returns reviewed false positives or requiresPython for unsupported history.",
     "get-scan-recipe":
       "Usage: get-scan-recipe\nReads a JSON object from stdin with an absolute stateDirectory and payload.scanId. Returns the saved public launch recipe.",
     "set-scan-thread":

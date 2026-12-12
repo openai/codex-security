@@ -30,6 +30,7 @@ import {
   severityCheckpoint,
   type SeverityCheckpoint,
 } from "./severity";
+import { scanFeedback } from "./scan-feedback";
 import { listScans, type ScanList } from "./scan-list";
 import { readScanRecipe, renameScan } from "./scan-metadata";
 import { bindScanThread } from "./scan-thread";
@@ -59,9 +60,18 @@ export async function workbenchCommand(
     );
   }
   const metadata = payload as { scanId: string; name: string };
-  if (command === "get-scan-recipe" || command === "rename-scan") {
+  if (
+    command === "get-scan-recipe" ||
+    command === "rename-scan" ||
+    command === "get-scan-feedback"
+  ) {
     if (typeof metadata?.scanId !== "string")
       throw new Error(`${command} requires payload.scanId.`);
+    if (command === "get-scan-feedback")
+      return scanFeedback(
+        workbenchDatabasePath(stateDirectory),
+        metadata.scanId,
+      );
     if (command === "rename-scan" && typeof metadata.name !== "string")
       throw new Error("rename-scan requires payload.name.");
   }

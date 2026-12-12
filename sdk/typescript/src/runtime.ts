@@ -1122,6 +1122,13 @@ export async function runWorkbench(
   args: readonly string[],
   input?: string,
 ): Promise<JsonObject> {
+  if (args[0] === "get-scan-feedback" && input === undefined) {
+    // The SDK has already pinned Python for registration. Keep that
+    // interpreter for histories the bundled reader cannot verify.
+    const { python: _python, ...native } = options;
+    const feedback = await tryBundledScanHistory(native, args);
+    if (feedback !== undefined) return feedback;
+  }
   const script = join(options.pluginRoot, "scripts", "workbench_db.py");
   const signal = options.signal;
   // Explicitly selected external plugins retain their own workbench protocol.
@@ -1134,7 +1141,9 @@ export async function runWorkbench(
     registrationHandshake = false,
   ): Promise<string> => {
     const scanHistory =
-      (arguments_[0] === "get-scan-recipe" || arguments_[0] === "list-scans") &&
+      (arguments_[0] === "get-scan-recipe" ||
+        arguments_[0] === "get-scan-feedback" ||
+        arguments_[0] === "list-scans") &&
       arguments_.length === 1 &&
       input !== undefined &&
       options.python === undefined &&
@@ -1357,13 +1366,16 @@ function scanListPayload(args: readonly string[]): JsonObject | undefined {
 }
 
 export async function tryBundledScanHistory(
-  options: Omit<WorkbenchCommandOptions, "python" | "pluginRoot">,
+  options: Omit<WorkbenchCommandOptions, "python" | "pluginRoot"> & {
+    pluginRoot?: string;
+  },
   args: readonly string[],
 ): Promise<JsonObject | undefined> {
   if (process.versions["bun"]) return;
   const [command, flag, value] = args;
   let payload: JsonObject | undefined;
-  if (command === "get-scan-recipe") {
+  if (command === "get-scan-recipe" || command === "get-scan-feedback") {
+    if (command === "get-scan-feedback" && process.platform !== "linux") return;
     const scanId =
       args.length === 3 && flag === "--scan-id" && !value?.startsWith("-")
         ? value
@@ -1376,7 +1388,10 @@ export async function tryBundledScanHistory(
     payload = scanListPayload(args);
     if (payload === undefined) return;
   } else return;
-  const bundled = { ...options, pluginRoot: await bundledPluginRoot() };
+  const bundled = {
+    ...options,
+    pluginRoot: options.pluginRoot ?? (await bundledPluginRoot()),
+  };
   const stateDirectory = await bundledWorkbenchStateDirectory(bundled);
   if (stateDirectory === undefined) return;
   const result = await runWorkbench(
@@ -1384,7 +1399,7 @@ export async function tryBundledScanHistory(
     [command],
     JSON.stringify(payload),
   );
-  if (command === "list-scans" && result["requiresPython"] === true) return;
+  if (result["requiresPython"] === true) return;
   return result;
 }
 

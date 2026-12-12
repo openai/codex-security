@@ -94,6 +94,7 @@ function historyTools(
 
 export type RepositoryScope = {
   path: string;
+  generation?: string;
   clause: string;
   values: string[];
 };
@@ -179,6 +180,7 @@ export function repositoryScope(
     if (stale) return;
     return {
       path,
+      generation: live.generation,
       clause: "scans.repository_generation = ?",
       values: [live.generation],
     };
