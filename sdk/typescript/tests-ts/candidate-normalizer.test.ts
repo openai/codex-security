@@ -358,12 +358,12 @@ require("node:module").syncBuiltinESMExports();
       [Buffer.alloc(0), 0],
     ] as const) {
       write(join(f.repo, "app/routes.py"), contents);
-      if (count > 0)
-        expect(
-          run(f, [[candidate([location("app/routes.py", count)])]]),
-        ).toMatchObject({ status: 0 });
+      const lastAnchor = count === 0 ? 1 : count;
+      expect(
+        run(f, [[candidate([location("app/routes.py", lastAnchor)])]]),
+      ).toMatchObject({ status: 0 });
       const result = run(f, [
-        [candidate([location("app/routes.py", count + 1)])],
+        [candidate([location("app/routes.py", lastAnchor + 1)])],
       ]);
       expect(result).toMatchObject({ status: 2 });
       expect(result.stderr).toContain(`exceeds app/routes.py:${count}`);

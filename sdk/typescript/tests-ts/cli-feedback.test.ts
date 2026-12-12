@@ -262,3 +262,11 @@ test.each([false, true])(
     expect(result.stderr).toBe("");
   },
 );
+
+test("feedback respects an explicit cancellation of log uploads", async () => {
+  for (const cancel of ["--no-include-logs", "--include-logs=false"]) {
+    const result = await run([...reason, "--include-logs", cancel]);
+    expect(result.code, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout).includedLogs).toBe(false);
+  }
+});
