@@ -8,7 +8,14 @@ import {
 
 const primary = "sample://capture/first";
 const next = "sample://capture/second";
-const link = (uri: string) => ({ type: "resource_link", name: "sample", uri });
+const json = "application/json";
+const plain = "text/plain";
+const link = (uri: string, mimeType?: string) => ({
+  type: "resource_link",
+  name: "sample",
+  uri,
+  mimeType,
+});
 const lookup = { content: [link(primary)] };
 const digest = (data: string | Buffer) => hash("sha256", data);
 
@@ -349,3 +356,134 @@ test("repeated delivery shares a read only within the same thread and call", asy
     records.map((r) => r.originThreadId + "/" + r.originCallId).sort(),
   ).toEqual(calls);
 });
+
+test("a late graph pin withholds invalid snapshots and their descendants until a valid retry", async () => {
+  const { follow, records, diagnostics } = capture();
+  const child = "sample://capture/child";
+  const first = receipt({
+    content: [link(primary, json), link(next, json)],
+  });
+  const reads: string[] = [];
+  const load = (snapshot: string, pin = snapshot) =>
+    follow(first, async (_server, uri) => {
+      reads.push(uri);
+      const text =
+        uri === next ? JSON.stringify(descriptor(primary, pin)) : snapshot;
+      return { contents: [{ uri, text }] };
+    });
+  const published = () => records.map((row) => row.arguments);
+  const main = { server: "readings", uri: primary };
+  const page = { server: "readings", uri: next };
+
+  await load(graph + " ", graph);
+  await load(JSON.stringify({ content: [link(child)] }));
+  expect(published()).toEqual([page, page]);
+  await load(graph);
+  await load("already captured");
+  expect(published()).toEqual([page, page, main, page]);
+  expect(reads.filter((uri) => uri === primary)).toHaveLength(3);
+  expect(diagnostics).toEqual([
+    expect.stringContaining("Coverage is incomplete"),
+    expect.stringContaining("Coverage is incomplete"),
+  ]);
+  expect(records[2]!.result).toEqual({
+    contents: [{ uri: primary, text: graph }],
+  });
+});
+
+function expectChain(
+  origin: string,
+  records: LinkedDependencyEvidence[],
+  path: string[],
+) {
+  expect(records.map((r) => r.arguments)).toEqual(
+    path.map((uri) => ({ server: "readings", uri })),
+  );
+  expect(records.map((r) => r.linkedFrom)).toEqual([
+    origin,
+    ...records.slice(0, -1).map((r) => r.sha256),
+  ]);
+}
+
+const leaf = "sample://capture/leaf";
+function page(
+  mimeType: string | undefined,
+  target: ReturnType<typeof link>,
+  metadata = {},
+) {
+  return { mimeType, text: JSON.stringify({ ...metadata, content: [target] }) };
+}
+
+async function capturePages(
+  content: ReturnType<typeof link>[],
+  pages: Record<string, { text: string }[]>,
+) {
+  const { follow, records, diagnostics } = capture();
+  const origin = receipt({ content });
+  const reads: string[] = [];
+  await follow(origin, async (_server, uri) => {
+    reads.push(uri);
+    return { contents: pages[uri]!.map((part) => ({ uri, ...part })) };
+  });
+  return { origin, records, diagnostics, reads };
+}
+
+test.each([
+  [json, plain, undefined, false],
+  [plain, json, undefined, true],
+  [json, plain, json, true],
+  [plain, json, plain, false],
+] as const)(
+  "rebinds a shared page from %s to %s with part MIME %p",
+  async (rejected, surviving, mimeType, publishesLeaf) => {
+    const parent = "sample://capture/parent";
+    const shared = "sample://capture/shared";
+    const { origin, records, diagnostics, reads } = await capturePages(
+      [link(primary), link(next)],
+      {
+        [primary]: [page(json, link(shared, rejected))],
+        [next]: [page(json, link(parent))],
+        [shared]: [page(mimeType, link(leaf))],
+        [parent]: [page(json, link(shared, surviving), descriptor(primary))],
+        [leaf]: [page(json, link(shared))],
+      },
+    );
+    const expectedReads = [primary, next, shared, parent];
+    if (mimeType !== plain) expectedReads.push(leaf);
+    expect(reads).toEqual(expectedReads);
+    expect(diagnostics).toHaveLength(1);
+    const expected = [next, parent, shared];
+    if (publishesLeaf) expected.push(leaf);
+    expectChain(origin.sha256, records, expected);
+  },
+);
+
+test.each([false, true])(
+  "binds an untyped page's descendants through its JSON advertisement (cycle: %p)",
+  async (cycle) => {
+    const sibling = "sample://capture/sibling";
+    const roots = [link(primary, plain)];
+    if (!cycle) roots.push(link(next, json));
+    const { origin, records, diagnostics, reads } = await capturePages(roots, {
+      [primary]: [
+        page(undefined, link(leaf)),
+        page(json, cycle ? link(next, json) : link(sibling)),
+      ],
+      [next]: [page(undefined, link(primary, json))],
+      [leaf]: [{ text: "evidence" }],
+      [sibling]: [{ text: "sibling" }],
+    });
+    expect(reads).toEqual(
+      cycle ? [primary, next, leaf] : [primary, next, sibling, leaf],
+    );
+    expect(diagnostics).toEqual([]);
+    const path = [next, primary, leaf];
+    if (cycle) path.unshift(primary);
+    else
+      expect(records.pop()).toMatchObject({
+        arguments: { uri: sibling },
+        linkedFrom: records[1]!.sha256,
+      });
+    expectChain(origin.sha256, records, path);
+  },
+);
