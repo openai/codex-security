@@ -4,7 +4,6 @@ import {
   addTokens,
   emptyTokens,
   tokenFields,
-  UsageRequiresPython,
   isoformat,
   timestamp,
   parseUsageJson,
@@ -216,8 +215,7 @@ export async function readRolloutUsage(
     let event: unknown;
     try {
       event = parseUsageJson(line);
-    } catch (error) {
-      if (error instanceof UsageRequiresPython) throw error;
+    } catch {
       if (first) throw new Error("The rollout session metadata is unreadable.");
       if (boundary) warnings.add("rollout_record_invalid");
       continue;

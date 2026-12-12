@@ -85,7 +85,10 @@ test(
     const trap = join(targetPath, "git");
     await writeFile(trap, "#!/bin/sh\nexit 99\n", { mode: 0o700 });
     process.env.CODEX_SECURITY_GIT = trap;
-    assert.equal(inspectTarget(subdir), undefined);
+    assert.throws(
+      () => inspectTarget(subdir),
+      /outside the protected repository/,
+    );
   },
 );
 
@@ -128,7 +131,7 @@ test(
 );
 
 test(
-  "workspace setup writes match Python and never rebind unresolved checkout history",
+  "workspace setup writes match the CLI and never rebind unresolved checkout history",
   linux,
   async (t) => {
     const { workspaceCommand, inspectionCommand } = await importSource(
@@ -249,13 +252,13 @@ test(
     );
     const saved = await compare("save-workspace", deep);
     for (const invalid of [{ settings: {} }, { path: "project" }])
-      assert.deepEqual(
-        await workspaceCommand(path, "save-workspace", {
+      await assert.rejects(
+        workspaceCommand(path, "save-workspace", {
           ...deep,
           workspaceId,
           deepScanProjectJson: JSON.stringify(invalid),
         }),
-        { requiresPython: true },
+        /requires a path and settings object/,
       );
     await writeFile(
       config,
@@ -268,12 +271,13 @@ test(
     assert.equal(selected.deepScanConfig.sources.maxTimeHours, "legacy");
     assert.equal(selected.deepScanConfig.legacyConfigPath, config);
     await writeFile(config, "[deep_scan]\nunknown = 1\n");
-    assert.deepEqual(await inspectionCommand("inspect-setup", deep), {
-      requiresPython: true,
-    });
-    assert.deepEqual(
-      await workspaceCommand(path, "save-workspace", { ...deep, workspaceId }),
-      { requiresPython: true },
+    await assert.rejects(
+      inspectionCommand("inspect-setup", deep),
+      /Unknown Codex Security Deep Scan configuration unknown/,
+    );
+    await assert.rejects(
+      workspaceCommand(path, "save-workspace", { ...deep, workspaceId }),
+      /Unknown Codex Security Deep Scan configuration unknown/,
     );
     assert.deepEqual(
       await workspaceCommand(path, "get-workspace", {
@@ -284,10 +288,8 @@ test(
     );
 
     await rename(join(targetPath, ".git"), join(targetPath, "old.git"));
-    assert.deepEqual(
-      await workspaceCommand(path, "save-workspace", { workspaceId, ...basic }),
-      { requiresPython: true },
-    );
+    // An unscanned checkout can be rebound when its Git metadata is removed.
+    await compare("save-workspace", basic);
     assert.deepEqual(rows(db), rows(openDatabase()));
   },
 );
@@ -324,5 +326,73 @@ test(
       }),
       /already has a scan/,
     );
+  },
+);
+
+test(
+  "invalid drafts preserve their scope and can be corrected without binding a rejected path",
+  linux,
+  async (t) => {
+    const { command, targetPath, openDatabase } =
+      await createRepositoryHistory(t);
+    const workspaceId = randomUUID();
+    const missing = join(targetPath, "missing");
+    const invalid = await command("create-workspace", {
+      workspaceId,
+      mode: "standard",
+      targetPath: missing,
+      scope: "src",
+    });
+    assert.equal(invalid.setupValidation.valid, false);
+    assert.match(
+      invalid.setupValidation.error,
+      /not a readable local directory/,
+    );
+    assert.equal(invalid.targetPath, missing);
+    const db = openDatabase();
+    const binding = db.prepare(
+      "SELECT target_id, target_path_unvalidated,rejected_checkout_roots_json FROM workspaces WHERE id=?",
+    );
+    const rejected = binding.get(workspaceId)!;
+    assert.equal(rejected.target_id, null);
+    assert.equal(rejected.target_path_unvalidated, 1);
+    const roots = JSON.parse(String(rejected.rejected_checkout_roots_json));
+    assert.ok(roots.includes(targetPath));
+    assert.ok(roots.includes(missing));
+    assert.deepEqual(await command("get-workspace", { workspaceId }), invalid);
+    const options = { workspaceId, targetPath, scope: ".", mode: "standard" };
+    const project = {
+      validation: {
+        provider: "continuum",
+        continuum: {
+          environment_id: "example",
+          include_local_validation: true,
+        },
+      },
+    };
+    const saved = await command("save-workspace", {
+      ...options,
+      validationProjectJson: JSON.stringify(project),
+    });
+    assert.equal(saved.setupValidation.valid, true);
+    assert.equal(saved.validationProvider, "continuum");
+    assert.match(saved.validationNotice, /example/);
+    assert.equal(binding.get(workspaceId)?.target_path_unvalidated, 0);
+    assert.ok(binding.get(workspaceId)?.target_id);
+    assert.equal(
+      binding.get(workspaceId)?.rejected_checkout_roots_json,
+      rejected.rejected_checkout_roots_json,
+    );
+    const second = await command("create-workspace", {
+      ...options,
+      workspaceId: randomUUID(),
+      scope: "absent",
+    });
+    assert.match(
+      second.setupValidation.error,
+      /scope must reference an existing directory/,
+    );
+    assert.ok(second.targetMetadata.isGit);
+    assert.ok(binding.get(second.id)?.target_id);
   },
 );

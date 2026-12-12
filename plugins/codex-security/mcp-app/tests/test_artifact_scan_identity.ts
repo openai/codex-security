@@ -67,7 +67,7 @@ function sameFindings(
 }
 
 // Publish the same revisions normally and with interrupted writes. A worker's
-// normal result passes through parent publication before Python finalization.
+// normal result passes through parent publication before finalization.
 async function revisions(t: TestContext, layout: "parent" | "worker") {
   const { normal, recovered, recover } = await recoveryPair(
     t,

@@ -10,7 +10,7 @@ import { dirname, isAbsolute, join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { sqliteFilename } from "../windows-path";
 import { setTimeout } from "node:timers/promises";
-import { applyMigrations, DeferredRepositoryRepair } from "./migrations";
+import { applyMigrations } from "./migrations";
 import { transaction } from "./transaction";
 import { decodePosixBytes, encodePosixPath } from "../helpers/posix-path";
 
@@ -71,10 +71,7 @@ function createStateDirectory(path: string): void {
 
 export async function openWorkbenchDatabase(
   databasePath: string,
-  {
-    deferred = false,
-    requireRepository = false,
-  }: { deferred?: boolean; requireRepository?: boolean } = {},
+  { deferred = false }: { deferred?: boolean } = {},
 ): Promise<DatabaseSync> {
   try {
     createStateDirectory(dirname(databasePath));
@@ -82,12 +79,7 @@ export async function openWorkbenchDatabase(
       const database = new DatabaseSync(sqliteFilename(databasePath));
       try {
         database.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
-        applyMigrations(
-          database,
-          undefined,
-          !deferred || attempt > 0,
-          requireRepository,
-        );
+        applyMigrations(database, undefined, !deferred || attempt > 0);
         database.exec("PRAGMA journal_mode = WAL");
         chmodSync(databasePath, 0o600);
         return database;
@@ -156,32 +148,17 @@ export async function databaseInfo(
 
 export async function readHistory<T>(
   path: string,
-  requireRepository: boolean,
   read: (database: DatabaseSync) => T,
-  prepare?: (database: DatabaseSync) => Promise<boolean>,
-) {
-  const database = await openWorkbenchDatabase(path, {
-    deferred: true,
-    requireRepository,
-  }).catch((error: unknown) => {
-    if (error instanceof DeferredRepositoryRepair) return undefined;
-    throw error;
-  });
-  if (!database) return { requiresPython: true };
+  prepare?: (database: DatabaseSync) => Promise<unknown>,
+): Promise<T> {
+  // Migration 16 repairs missing scan and workspace target IDs on every open,
+  // even for databases that already contain the migration receipt.
+  const database = await openWorkbenchDatabase(path, { deferred: true });
   try {
-    if (prepare && !(await prepare(database))) return { requiresPython: true };
-    return transaction(database, "BEGIN", () => {
-      // Unscanned checkouts can defer target backfill to Python. Filtering before
-      // that repair would silently hide older scans in the same history.
-      if (
-        database
-          .prepare("SELECT 1 FROM scans WHERE target_id IS NULL LIMIT 1")
-          .get()
-      )
-        return { requiresPython: true };
-
-      return read(database);
-    });
+    // Some legacy rows can recover extra fields from verified artifacts. Missing
+    // optional artifacts never prevent reading the original indexed records.
+    await prepare?.(database);
+    return transaction(database, "BEGIN", () => read(database));
   } finally {
     database.close();
   }

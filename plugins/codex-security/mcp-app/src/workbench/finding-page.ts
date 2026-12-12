@@ -4,7 +4,7 @@ import { hash } from "node:crypto";
 import { compareCodePoints } from "../helpers/json";
 import type { FindingsDocument } from "../models";
 import { sourceForScan } from "./scan-source";
-import { databaseDecoder, readHistory, usesScanAdmissions } from "./database";
+import { databaseDecoder, readHistory } from "./database";
 import { severityOrder, validPage } from "./finding-index";
 import { findingRelations } from "./finding-relations";
 import {
@@ -50,7 +50,7 @@ const rank = severityOrder
 export const scanFindingLimit = 20;
 
 // New occurrences share one timestamp. Probe the same first page and sites
-// renderFindings will read after indexing, while Python can still take over.
+// renderFindings will read after indexing, before publishing the scan.
 export function canPreviewFindings(
   db: DatabaseSync,
   scanId: string,
@@ -95,23 +95,6 @@ export function canPreviewFindings(
   });
 }
 
-function needsPython(
-  database: DatabaseSync,
-  scanId: string,
-  completed: boolean,
-) {
-  // Mutations cannot initiate backfill inside their writer transaction.
-  return (
-    usesScanAdmissions(database) ||
-    (completed &&
-      database
-        .prepare(
-          "SELECT 1 FROM finding_occurrences WHERE scan_id = ? AND details_json = '{}' LIMIT 1",
-        )
-        .get(scanId))
-  );
-}
-
 function pageRows(
   database: DatabaseSync,
   from: string,
@@ -135,10 +118,8 @@ function pageRows(
 export function scanFindings(
   database: DatabaseSync,
   scanId: string,
-  completed: boolean,
   occurrenceId?: string,
 ) {
-  if (needsPython(database, scanId, completed)) return;
   const rows = pageRows(
     database,
     "FROM finding_occurrences o WHERE o.scan_id=?",
@@ -202,18 +183,17 @@ export function listFindings(path: string, request: FindingPageRequest) {
     (sort !== undefined && !["severity_asc", "severity_desc"].includes(sort)) ||
     (status !== undefined && !["open", "closed"].includes(status))
   )
-    return { requiresPython: true };
-  return readHistory(path, false, read, (db) =>
-    backfillLegacyDetails(db, request.scanId),
-  );
+    throw new Error("Invalid finding page filters or pagination.");
+  return readHistory(path, read, async (db) => {
+    // Return indexed rows even when archived details cannot be restored.
+    await backfillLegacyDetails(db, request.scanId);
+  });
   function read(database: DatabaseSync) {
     const scanId = resolveScanId(database, request.scanId);
     const scan = database
       .prepare("SELECT status FROM scans WHERE id = ?")
       .get(scanId);
     if (!scan) throw new Error("Codex Security scan not found.");
-    if (needsPython(database, scanId, scan.status === "complete"))
-      return { requiresPython: true };
 
     const decoder = databaseDecoder(database);
     const values = [scanId];
@@ -234,13 +214,10 @@ export function listFindings(path: string, request: FindingPageRequest) {
       values.push(status);
     }
     const query = caseFold(stripScanText(request.query ?? ""));
-    if (query === undefined) return { requiresPython: true };
-    let requiresPython = false;
     if (query) {
       database.function("finding_matches", { deterministic: true }, (value) => {
         const folded = caseFold(decoder.decode(value as Uint8Array));
-        if (folded === undefined) requiresPython = true;
-        return Number(folded?.includes(query) ?? false);
+        return Number(folded.includes(query));
       });
       filters.push(`(finding_matches(CAST(o.title AS BLOB)) OR finding_matches(CAST(o.summary AS BLOB))
         OR EXISTS (SELECT 1 FROM finding_locations l WHERE l.occurrence_id = o.id
@@ -252,9 +229,9 @@ export function listFindings(path: string, request: FindingPageRequest) {
       database.prepare("SELECT count(*) AS n " + from).get(...values)!.n,
     );
     const rows = pageRows(database, from, values, limit, offset, sort);
-    if (requiresPython) return { requiresPython: true };
     const findings = renderFindings(database, scanId, rows);
-    if (!findings) return { requiresPython: true };
+    if (!findings)
+      throw new Error("Could not read the indexed findings for this scan.");
     const nextOffset = offset + rows.length;
     return {
       findingsPage: {

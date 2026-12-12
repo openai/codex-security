@@ -13,7 +13,6 @@ import { CodexSecurityError, errorMessage } from "./errors.js";
 import type { SavedScanDependencies } from "./saved-scan.js";
 import {
   codexSecurityStateDirectory,
-  resolveScanPython,
   runWorkbench,
   sameFile,
   workbenchEnvironment,
@@ -116,7 +115,6 @@ export async function savedScanWorkbench(
     [options.currentDirectory, ...targets.map((row) => row.target_path)],
     options.signal,
   );
-  let python: string | undefined;
   const workbench: SavedScanDependencies["runWorkbench"] = async (
     args,
     input,
@@ -135,27 +133,14 @@ export async function savedScanWorkbench(
       throw new CodexSecurityError(
         "Saved scan history changed during lookup. Retry the command.",
       );
-    // Pin one interpreter; ambient discovery also excludes historical candidate paths.
-    python ??= await resolveScanPython(
-      {
-        environment,
-        protectedRoot: protectedRoots,
-        discoveryProtectedRoots,
-        allowPathLookup: checkouts.complete,
-        currentDirectory: options.currentDirectory,
-        signal,
-      },
-      options.pluginRoot,
-    );
-    environment["PYTHON"] = python;
     const execute = (command: readonly string[]) =>
       runWorkbench(
         {
           environment,
           pluginRoot: options.pluginRoot,
-          python,
           signal,
-          protectedRoot: protectedRoots,
+          protectedRoot: [...protectedRoots, ...discoveryProtectedRoots],
+          allowPathLookup: checkouts.complete,
           currentDirectory: options.currentDirectory,
           failureMessage: "Could not read Codex Security scan history",
         },
@@ -267,7 +252,7 @@ async function readTargets(
     signal?.throwIfAborted();
     if (error instanceof CodexSecurityError) throw error;
     throw new CodexSecurityError(
-      `Could not read saved scan targets before Python discovery: ${errorMessage(error)}`,
+      `Could not read saved scan targets before tool discovery: ${errorMessage(error)}`,
       { cause: error },
     );
   }
@@ -579,7 +564,7 @@ async function latestTargets(
     signal?.throwIfAborted();
     const relation = related.get(scan.target_path) ?? "unrelated";
     // The caller-scoped workbench can recognize a saved generation after its
-    // checkout moves. Related paths also constrain the explicitly selected Python.
+    // checkout moves. Related paths also constrain tool discovery.
     if (
       relation === "same-target" ||
       relation === "clone" ||

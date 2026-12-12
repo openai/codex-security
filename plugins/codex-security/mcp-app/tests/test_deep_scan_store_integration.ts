@@ -1,5 +1,4 @@
 import type { CoordinatorOptions } from "../src/deep-scan/coordinator.js";
-import { fixturePython } from "./support/python.ts";
 import { readJson, writeJsonLine } from "./support/json.ts";
 import {
   createWorkbenchRunner,
@@ -91,7 +90,6 @@ async function startCoordinator(
     registry,
     runWorkbench,
     pluginRoot: path.dirname(path.dirname(server)),
-    pythonCommand: fixturePython,
     parentSandbox: { filesystemDenies: [] },
     threadId,
   });

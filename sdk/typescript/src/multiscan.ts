@@ -621,7 +621,6 @@ async function runCampaign(
         else if (retry === 0) attempt = recoveryAttempt;
         let scanDir = join(artifactRoot, `attempt-${attempt}`);
         let checkout: string | undefined;
-        let protectedRoot = join(output, "checkouts", task.id);
         let attemptedResume = false;
         let failure: string | undefined;
         let failureOutcome: "failed" | "canceled" | undefined;
@@ -680,19 +679,6 @@ async function runCampaign(
             const existing = await lstat(scanDir).catch(undefinedIfMissingFile);
             if (existing !== undefined) {
               await ensureOutputDirectory(scanDir);
-              const retainedCheckout = join(
-                output,
-                "recovery-checkouts",
-                task.id,
-                `attempt-${attempt}`,
-              );
-              const retained = await lstat(retainedCheckout).catch(
-                (error: NodeJS.ErrnoException) => {
-                  if (error.code !== "ENOENT") throw error;
-                  return undefined;
-                },
-              );
-              if (retained !== undefined) protectedRoot = retainedCheckout;
               attemptedResume = true;
               if (knowledge?.failure !== undefined) {
                 knowledgeBaseFailure = true;
@@ -755,7 +741,6 @@ async function runCampaign(
               // Recovery looks for attempt directories when no receipt survived.
               await ensureOutputDirectory(scanDir);
             }
-            protectedRoot = checkout;
             // Claim the fresh checkout before Git or the scanner can fail.
             const marker = await checkoutMarker(checkout, scanDir);
             await mkdir(join(checkout, ".git"), { mode: 0o700 });
@@ -868,8 +853,6 @@ async function runCampaign(
         const status = failure !== undefined ? "failed" : "completed";
         if (threatModelPath === undefined)
           threatModelPath = await readThreatModelPath(scanDir, {
-            pythonPath: options.config.pythonPath,
-            protectedRoot,
             signal: options.signal?.aborted ? undefined : options.signal,
           });
         const recoveryCheckout =

@@ -3,6 +3,7 @@
   "version": "0.1.161",
   "type": "module",
   "imports": {
+    "#artifact-export-runtime": "./src/standalone-export.ts",
     "#validation-runtime": "./src/standalone-validation.ts"
   },
   "private": true,

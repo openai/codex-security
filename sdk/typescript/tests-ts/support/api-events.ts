@@ -42,7 +42,6 @@ export function preparedRuntime(
 export function scanRuntimeDependencies(codexHome: string, scanDir: string) {
   return {
     prepareRuntime: async () => preparedRuntime(codexHome),
-    resolvePluginPython: async () => "/managed/python",
     prepareOutputDir: async () => scanDir,
     repositoryRevision: async () => "deadbeef",
   };

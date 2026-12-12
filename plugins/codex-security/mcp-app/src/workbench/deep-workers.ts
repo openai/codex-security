@@ -129,7 +129,7 @@ const checkpointMessage =
   "Deep Scan checkpoints are recorded with record-deep-scan-iteration.";
 const terminal = (status: string) =>
   ["succeeded", "failed", "canceled"].includes(status);
-// Match Python's fractional width when workers are ordered by creation time.
+// Keep the persisted fractional width when ordering workers by creation time.
 export const timestamp = () => new Date().toISOString().replace("Z", "000Z");
 
 export function upsertWorker(

@@ -14,7 +14,7 @@ import { DatabaseSync } from "node:sqlite";
 import { mock } from "node:test";
 import { CodexSecurity } from "../../src/api.ts";
 import { importScan } from "../../src/import-scan.ts";
-import { resolveScanPython, runWorkbench } from "../../src/runtime.ts";
+import { runWorkbench } from "../../src/runtime.ts";
 
 const [root, pluginRoot, cli] = process.argv.slice(2);
 const repository = join(root, "repository");
@@ -22,7 +22,6 @@ const outputDir = join(root, "results");
 const state = process.env.CODEX_SECURITY_STATE_DIR;
 const environment = process.env;
 const options = { environment, protectedRoot: repository };
-const python = await resolveScanPython(options, pluginRoot);
 const client = new CodexSecurity({}, { environment });
 const run = (dir = outputDir, observers = {}) =>
   client.run(repository, {
@@ -71,9 +70,9 @@ try {
   await assert.rejects(run(state), /workbench state or active database/);
   await checkOriginal();
 
-  // A legacy checkout boundary cannot be verified natively.
+  // Never mutate prior output when the stored checkout boundary is unverifiable.
   db.exec("UPDATE workspaces SET rejected_checkout_roots_json='[]'");
-  await assert.rejects(run(), /requires a trusted Python/);
+  await assert.rejects(run(), /checkout|registration|workbench/i);
   db.exec("UPDATE workspaces SET rejected_checkout_roots_json=NULL");
   await checkOriginal();
 
@@ -168,7 +167,7 @@ try {
   await mkdir(restored, { mode: 0o700 });
   await writeFile(join(restored, "active"), "new");
   const restore = () =>
-    runWorkbench({ ...options, pluginRoot, python }, [
+    runWorkbench({ ...options, pluginRoot }, [
       "restore-cli-scan-archive",
       "--scan-dir",
       restored,

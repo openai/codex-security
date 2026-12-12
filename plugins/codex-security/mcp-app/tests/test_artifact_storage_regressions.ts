@@ -6,7 +6,7 @@ import { test } from "node:test";
 
 import { applicationRoot } from "./build-server.ts";
 import { importSource } from "./import-module.ts";
-import { fixturePython } from "./support/python.ts";
+import { workbenchPath } from "./support/commands.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 
 function importStorage(pluginRoot = "") {
@@ -211,30 +211,26 @@ test(
 // Exercise the external workbench's own file operations in the swap tests.
 const externalStorage = await importStorage(applicationRoot);
 const replaceOnOpen = `
-import os, runpy, sys
-from pathlib import Path
-
-replacement, parent, outside, marker = sys.argv[1:5]
-parent, outside = Path(parent), Path(outside)
-sys.argv = sys.argv[5:]
-sys.path.insert(0, str(Path(sys.argv[0]).parent))
-import finalize_scan_contract as finalizer
-
-original_open = finalizer._open_scan_local_directory
-def open_then_replace(root_fd, parts, **options):
-    handle = original_open(root_fd, parts, **options)
-    if parts == ("artifacts", "nested"):
-        if replacement == "file":
-            (parent / "proof.bin").unlink()
-            (parent / "proof.bin").symlink_to(outside / "proof.bin")
-        else:
-            parent.rename(parent.with_name("moved"))
-            parent.symlink_to(outside)
-        Path(marker).touch()
-    return handle
-
-finalizer._open_scan_local_directory = open_then_replace
-runpy.run_path(sys.argv[0], run_name="__main__")
+import fs from "node:fs";
+import path from "node:path";
+import {syncBuiltinESMExports} from "node:module";
+const {parent,outside,marker,replacement}=process.env;
+const open=fs.openSync;
+fs.openSync=(file,...options)=>{
+  const fd=open(file,...options);
+  if(!fs.existsSync(marker)&&String(file).endsWith("/nested")&&fs.realpathSync(file)===parent){
+    if(replacement==="file"){
+      fs.unlinkSync(path.join(parent,"proof.bin"));
+      fs.symlinkSync(path.join(outside,"proof.bin"),path.join(parent,"proof.bin"));
+    }else{
+      fs.renameSync(parent,path.join(path.dirname(parent),"moved"));
+      fs.symlinkSync(outside,parent);
+    }
+    fs.writeFileSync(marker,"");
+  }
+  return fd;
+};
+syncBuiltinESMExports();
 `;
 
 for (const [operation, storage, replacement] of [
@@ -265,25 +261,27 @@ for (const [operation, storage, replacement] of [
       await fs.writeFile(sourcePath, "original");
       await fs.writeFile(path.join(outside, "proof.bin"), "outside");
       function workbench(args: string[], input?: Buffer) {
-        const script = path.join(applicationRoot, "../scripts/workbench_db.py");
         return JSON.parse(
           execFileSync(
-            fixturePython,
+            process.execPath,
             [
-              "-c",
-              replaceOnOpen,
-              replacement,
-              parent,
-              outside,
-              marker,
-              script,
+              "--import",
+              "data:text/javascript," + encodeURIComponent(replaceOnOpen),
+              workbenchPath,
               ...args,
             ],
             {
               encoding: "utf8",
               input,
               stdio: "pipe",
-              env: { ...process.env, CODEX_SECURITY_STATE_DIR: root },
+              env: {
+                ...process.env,
+                CODEX_SECURITY_STATE_DIR: root,
+                replacement,
+                parent,
+                outside,
+                marker,
+              },
             },
           ),
         );
@@ -292,7 +290,7 @@ for (const [operation, storage, replacement] of [
         case "read":
           await assert.rejects(
             read(context, { ...artifact, encoding: "utf8" }, workbench),
-            /expected a (?:regular|file inside)/,
+            /expected a (?:regular|file inside)/i,
           );
           break;
         case "import": {

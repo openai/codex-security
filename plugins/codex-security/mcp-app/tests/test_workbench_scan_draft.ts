@@ -66,7 +66,7 @@ async function fixture(t: TestContext, deep = false) {
 }
 
 test(
-  "bound drafts, checkpoints, model and Standard progress match Python",
+  "bound drafts, checkpoints, model and Standard progress match the CLI",
   linux,
   async (t) => {
     const f = await fixture(t);
@@ -176,13 +176,11 @@ test(
 );
 
 test(
-  "bundled MCP saves and reads evidence and records scoped drafts with Python unavailable",
+  "bundled MCP saves and reads evidence and records scoped drafts with an empty PATH",
   linux,
   async (t) => {
     const { repo, connect, root } = await artifactFixture(t);
-    const client = await connect({
-      CODEX_SECURITY_PYTHON_COMMAND: join(root, "no-python"),
-    });
+    const client = await connect({});
     const { scanId, scanDir, handoffClaimToken } = await client.call<ScanClaim>(
       "start_codex_security_standard_scan",
       { targetPath: repo },

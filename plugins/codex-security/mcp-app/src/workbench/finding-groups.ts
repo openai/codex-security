@@ -2,9 +2,26 @@ import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
 import { scanStartKey } from "./scan-summary";
 
+export type ScanFilter = { clause: string; values: string[] };
+
+// Infer a legacy scan's group only when every saved generation for its
+// target agrees. Filter the original rows first, before inferring aliases.
+export function indexedScans(scope?: ScanFilter) {
+  return `WITH generations AS (
+    SELECT target_id, min(repository_generation) AS generation FROM scans
+    WHERE repository_generation IS NOT NULL GROUP BY target_id
+    HAVING count(DISTINCT repository_generation) = 1
+  ), selected AS (
+    SELECT scans.*, coalesce(scans.repository_generation, generations.generation,
+      'target:' || scans.target_id) AS group_key
+    FROM scans LEFT JOIN generations USING(target_id)
+    WHERE ${scope?.clause ?? "1"}
+  )`;
+}
+
 // A comparison may connect different finding IDs through several scans.
 // Both endpoints must be in the verified repository generation.
-function matchedFindings(database: DatabaseSync, generation?: string) {
+function matchedFindings(database: DatabaseSync, scope?: ScanFilter) {
   const parents = new Map<string, string>();
   function root(id: string): string {
     while (parents.has(id)) {
@@ -17,22 +34,17 @@ function matchedFindings(database: DatabaseSync, generation?: string) {
   }
   const key = (scope: string, id: string) => root(JSON.stringify([scope, id]));
   const matches = database.prepare(`
-    SELECT json_array(sa.repository_generation, a.finding_id, b.finding_id) AS pair
+    ${indexedScans(scope)} SELECT json_array(sa.group_key, a.finding_id, sb.group_key, b.finding_id) AS pair
     FROM scan_comparison_matches m
     JOIN finding_occurrences a ON a.id = m.before_occurrence_id
     JOIN finding_occurrences b ON b.id = m.after_occurrence_id
-    JOIN scans sa ON sa.id = a.scan_id
-    JOIN scans sb ON sb.id = b.scan_id
-    WHERE sa.repository_generation = sb.repository_generation
-    ${generation ? "AND sa.repository_generation = ?" : ""}`);
-  for (const row of matches.iterate(...(generation ? [generation] : []))) {
-    const [scope, a, b] = JSON.parse(String(row.pair)) as [
-      string,
-      string,
-      string,
-    ];
-    const left = key(scope, a),
-      right = key(scope, b);
+    JOIN selected sa ON sa.id = a.scan_id
+    JOIN selected sb ON sb.id = b.scan_id
+    WHERE coalesce(sa.repository_generation = sb.repository_generation,sa.target_id = sb.target_id)`);
+  for (const row of matches.iterate(...(scope?.values ?? []))) {
+    const [before, a, after, b] = JSON.parse(String(row.pair)) as string[];
+    const left = key(before, a),
+      right = key(after, b);
     if (left !== right) parents.set(right, left);
   }
   return key;
@@ -42,6 +54,8 @@ type Occurrence = {
   id: string;
   finding: string;
   generation: string;
+  recorded: string | null;
+  targetId: string;
   scanId: string;
   created: string;
   started: string;
@@ -58,6 +72,7 @@ type Group = {
   count: number;
   findingIds: Set<string>;
   scans: Map<string, string>;
+  generations: Set<string>;
 };
 
 // The index compares datetime values at microsecond precision. Feedback
@@ -67,7 +82,7 @@ export function microsecondKey(key: string) {
   return seconds + fraction.slice(0, 6).padEnd(6, "0");
 }
 
-export function findingGroups(database: DatabaseSync, generation?: string) {
+export function findingGroups(database: DatabaseSync, scope?: ScanFilter) {
   const times = new Map<string, string>();
   const micros = new Map<string, string>();
   const compare = (a: string, b: string) => {
@@ -75,18 +90,28 @@ export function findingGroups(database: DatabaseSync, generation?: string) {
     const right = micros.get(b)!;
     return left === right ? 0 : left < right ? -1 : 1;
   };
-  const root = matchedFindings(database, generation);
+  const root = matchedFindings(database, scope);
   const groups = new Map<string, Group>();
   const rows = database.prepare(`
-    SELECT json_object('id',o.id,'finding',o.finding_id,'generation',s.repository_generation,
+    ${indexedScans(scope)} SELECT json_object('id',o.id,'finding',o.finding_id,'generation',s.group_key,'recorded',s.repository_generation,'targetId',s.target_id,
       'scanId',s.id,'created',o.created_at,'started',s.started_at,'updated',s.updated_at,
       'completed',s.completed_at,'decided',t.updated_at,'reason',t.close_reason,'status',t.status
     ) AS history
-    FROM finding_occurrences o JOIN scans s ON s.id = o.scan_id
-    LEFT JOIN finding_triage t ON t.occurrence_id = o.id
-    ${generation ? "WHERE s.repository_generation = ?" : ""}`);
-  for (const row of rows.iterate(...(generation ? [generation] : []))) {
+    FROM finding_occurrences o JOIN selected s ON s.id = o.scan_id
+    LEFT JOIN finding_triage t ON t.occurrence_id = o.id`);
+  const entries: Occurrence[] = [];
+  const targets = new Map<string, string>();
+  const linked = new Set<string>();
+  for (const row of rows.iterate(...(scope?.values ?? []))) {
     const entry = JSON.parse(String(row.history)) as Occurrence;
+    entries.push(entry);
+    if (scope || entry.recorded === null) continue;
+    const key = root(entry.generation, entry.finding);
+    if (targets.has(key) && targets.get(key) !== entry.targetId)
+      linked.add(key);
+    targets.set(key, entry.targetId);
+  }
+  for (const entry of entries) {
     for (const time of [
       entry.created,
       entry.started,
@@ -96,11 +121,20 @@ export function findingGroups(database: DatabaseSync, generation?: string) {
     ]) {
       if (time === null || times.has(time)) continue;
       const key = scanStartKey(time);
-      if (!key || key === "legacy") return;
+      if (!key) return;
       times.set(time, key);
       micros.set(time, microsecondKey(key));
     }
-    const key = root(entry.generation, entry.finding);
+    // An unbound decision can follow a same-target upgrade. Once a
+    // component spans multiple targets, only recorded generations can
+    // carry decisions between them.
+    const component = root(entry.generation, entry.finding);
+    const key = linked.has(component)
+      ? JSON.stringify([
+          component,
+          entry.recorded ?? "target:" + entry.targetId,
+        ])
+      : component;
     let group = groups.get(key);
     if (!group) {
       group = {
@@ -108,10 +142,12 @@ export function findingGroups(database: DatabaseSync, generation?: string) {
         count: 0,
         findingIds: new Set(),
         scans: new Map(),
+        generations: new Set(),
       };
       groups.set(key, group);
     }
     group.count++;
+    group.generations.add(entry.generation);
     group.findingIds.add(entry.finding);
     group.scans.set(entry.scanId, entry.started);
     const { latest, decision } = group;

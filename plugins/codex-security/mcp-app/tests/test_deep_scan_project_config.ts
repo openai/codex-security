@@ -5,6 +5,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { applicationRoot, buildServer } from "./build-server.ts";
 import { test } from "node:test";
+import { installedPlugin } from "./support/commands.ts";
 import { importSource } from "./import-module.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import type { readDeepScanProjectConfig as Reader } from "../src/deep-scan/project-config.js";
@@ -107,7 +108,7 @@ await test("built MCP setup previews and saves the selected project before scan 
       banner: {
         js: `require("node:diagnostics_channel").subscribe("child_process", ({ process: child }) => {
           child.once("spawn", () => {
-            if (child.spawnargs.some(arg => arg.endsWith("workbench_db.py")))
+            if (child.spawnargs.some(arg => arg.endsWith("helpers.mjs")))
               require("node:fs").appendFileSync(${JSON.stringify(workbenchCalls)}, "call\\n");
           });
         });`,
@@ -122,7 +123,7 @@ await test("built MCP setup previews and saves the selected project before scan 
           HOME: root,
           USERPROFILE: root,
           CODEX_HOME: join(root, "home"),
-          CODEX_SECURITY_PLUGIN_ROOT: join(applicationRoot, ".."),
+          CODEX_SECURITY_PLUGIN_ROOT: installedPlugin,
           CODEX_SECURITY_STATE_DIR: join(root, "state"),
           CODEX_SECURITY_SCAN_ROOT: join(root, "scans"),
           CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: legacyConfigPath,

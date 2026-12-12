@@ -1,10 +1,11 @@
-import { basename, join } from "node:path";
+import { basename, dirname, join, relative, isAbsolute, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
 import { isRecord } from "../record";
 import { rolloutLines, rolloutPath } from "./rollout-files";
 import { resolveScanId, scanThreads, threads } from "./scan-thread";
-import { parseUsageJson, timestamp, UsageRequiresPython } from "./usage-values";
+import { previousSibling } from "./scan-archive";
+import { parseUsageJson, timestamp } from "./usage-values";
 
 export interface UsageScan {
   id: string;
@@ -49,10 +50,6 @@ export function usageScan(
   const warnings = new Set<string>();
   const directories = new Map<string, boolean>();
   if (data.mode === "deep") {
-    // An archived scan can reuse an original cwd. Python resolves these
-    // siblings using session evidence before admitting any peers.
-    if (basename(data.scanDir).includes(".previous-"))
-      throw new UsageRequiresPython();
     if (
       db
         .prepare(
@@ -127,12 +124,66 @@ async function sessionCreatedAt(path: string, id: string) {
   throw new Error("Missing session header.");
 }
 
+// The archive moved, but a rollout's recorded working directory did not.
+// Admit the original sibling only if a bound session or worker identifies it.
+function directorySources(
+  db: DatabaseSync,
+  { directories, roots, scanDir }: UsageScan,
+) {
+  const sources = new Map(
+    [...directories.keys()].map((dir) => [dir, new Set([dir])]),
+  );
+  if (!basename(scanDir).includes(".previous-")) return sources;
+  const bound = new Set(
+    db
+      .prepare(
+        "SELECT DISTINCT cwd FROM threads WHERE cwd IS NOT NULL AND id IN (SELECT value FROM json_each(?))",
+      )
+      .all(JSON.stringify([...roots]))
+      .map((row) => String(row.cwd)),
+  );
+  const inside = (base: string, path: string) => {
+    const suffix = relative(base, path);
+    return (
+      !isAbsolute(suffix) && suffix !== ".." && !suffix.startsWith(".." + sep)
+    );
+  };
+  const candidates = new Set<string>();
+  for (const path of [...bound, ...directories.keys()]) {
+    if (path.split(sep).includes("..") || !inside(dirname(scanDir), path))
+      continue;
+    const name = relative(dirname(scanDir), path).split(sep)[0];
+    const original = join(dirname(scanDir), name);
+    if (previousSibling(original, scanDir)) candidates.add(original);
+  }
+  for (const original of candidates) {
+    const aliases = new Map(
+      [...directories.keys()]
+        .filter((path) => inside(scanDir, path))
+        .map((path) => [join(original, relative(scanDir, path)), path]),
+    );
+    if (
+      !bound.has(original) &&
+      ![...aliases.keys()].some((path) => bound.has(path)) &&
+      ![...directories.keys()].some((path) => inside(original, path))
+    )
+      continue;
+    for (const [alias, path] of aliases) {
+      const owners = sources.get(alias) ?? new Set<string>();
+      owners.add(path);
+      sources.set(alias, owners);
+    }
+  }
+  return sources;
+}
+
 export async function discoverRollouts(
   path: string,
-  { directories, roots, warnings }: UsageScan,
+  scan: UsageScan,
   started: bigint,
   ended: bigint,
 ) {
+  const { directories, roots, warnings } = scan;
   const db = new DatabaseSync(path, { readOnly: true });
   try {
     db.exec("PRAGMA busy_timeout=1000; PRAGMA query_only=ON");
@@ -144,6 +195,7 @@ export async function discoverRollouts(
       Array.from(roots, (id) => [id, undefined]),
     );
     const unmatched = new Set<string>();
+    let sources = new Map<string, Set<string>>();
     if (directories.size) {
       const columns = db
         .prepare("PRAGMA table_info(threads)")
@@ -156,7 +208,8 @@ export async function discoverRollouts(
           SELECT json_quote(id) AS id FROM threads WHERE cwd = ?
             AND created_at >= ? AND created_at <= ? ORDER BY id
         `);
-        for (const cwd of [...directories.keys()].sort(compareCodePoints)) {
+        sources = directorySources(db, scan);
+        for (const cwd of [...sources.keys()].sort(compareCodePoints)) {
           if (directories.get(cwd)) unmatched.add(cwd);
           for (const row of byDirectory.all(
             cwd,
@@ -193,13 +246,13 @@ export async function discoverRollouts(
             (created < millisecond || created > ended)
           )
             continue;
-        } catch (error) {
-          if (error instanceof UsageRequiresPython) throw error;
+        } catch {
           unavailable(id, "rollout_unavailable");
           continue;
         }
       }
-      if (cwd !== undefined) unmatched.delete(cwd);
+      if (cwd !== undefined)
+        for (const source of sources.get(cwd) ?? []) unmatched.delete(source);
       sessions.set(id, { threadId: id, path });
       for (const row of children.iterate(id)) {
         const [parent, child, cycle, file] = JSON.parse(String(row.session));

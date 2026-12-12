@@ -57,7 +57,7 @@ Both hashes are lowercase SHA-256 hex of the exact UTF-8 string bytes, without
 normalizing newlines, whitespace, Unicode, object key order, or JSON numbers.
 Compute `inputSha256` from `findingJson`, not from its parsed/reserialized object.
 For example, Node uses `createHash("sha256").update(text, "utf8").digest("hex")`;
-Python uses `hashlib.sha256(text.encode("utf-8")).hexdigest()`.
+Node.js uses `createHash("sha256").update(text, "utf8").digest("hex")` from `node:crypto`.
 The CLI recomputes supplied hashes before requesting any review. Rubric revisions are
 positive safe integers; record revisions are nonnegative safe integers. Duplicate
 canonical IDs and invalid records reject the entire input before host work.

@@ -18,9 +18,8 @@ import { targetWarnings } from "./completion-target";
 import { stripScanText } from "./scan-text";
 import { transaction } from "./transaction";
 import { costWarning, recordedEstimate } from "./usage-schema";
-import { parseUsageJson, UsageRequiresPython } from "./usage-values";
+import { parseUsageJson } from "./usage-values";
 
-const defer = { requiresPython: true };
 const bindings = {
   repositoryPath: "repository_path",
   scanRequestDigest: "scan_request_digest",
@@ -211,20 +210,22 @@ export function registerWorkflowScan(
 }
 
 async function source(db: DatabaseSync, args: RecordValue) {
-  if (process.platform !== "linux" || typeof args.repository !== "string")
-    return defer;
+  if (typeof args.repository !== "string")
+    throw new Error("A workflow source repository is required.");
   const evidence = args.evidence === true;
-  // An optional evidence snapshot can disappear between validation turns.
-  // Never follow a replacement symlink when deciding whether to reuse it.
-  if (
-    evidence &&
-    args.optional === true &&
-    !lstatSync(args.repository, { throwIfNoEntry: false })?.isDirectory()
-  )
-    return { source: null };
-  const target = resolvedPathText(args.repository);
-  if (!target.isWellFormed() || (evidence && target !== args.repository))
-    return defer;
+  let target: string;
+  try {
+    target = resolvedPathText(args.repository);
+    if (
+      !target.isWellFormed() ||
+      !lstatSync(target).isDirectory() ||
+      (evidence && target !== args.repository)
+    )
+      throw new Error("The validation evidence directory was replaced.");
+  } catch (error) {
+    if (args.optional === true) return { source: null };
+    throw error;
+  }
   const paths = args.privateStatePaths ?? [];
   if (
     !Array.isArray(paths) ||
@@ -246,21 +247,26 @@ async function source(db: DatabaseSync, args: RecordValue) {
   const privateStatePaths = excluded.filter((p) =>
     p.startsWith(target.endsWith(sep) ? target : target + sep),
   );
-  if (privateStatePaths.some((p) => !p.isWellFormed())) return defer;
-  const content = await directoryContentDigest(
-    target,
-    privateStatePaths,
-    evidence ? "evidence" : "source",
-  );
-  if (!content) return defer;
+  let content;
+  try {
+    content = await directoryContentDigest(
+      target,
+      privateStatePaths,
+      evidence ? "evidence" : "source",
+    );
+    if (!content)
+      throw new Error("Could not read the workflow source directory.");
+  } catch (error) {
+    if (args.optional === true) return { source: null };
+    throw error;
+  }
   let revision = "unversioned";
   const refs = createHash("sha256");
-  if (!evidence && !args.gitDisabled) {
-    const tools = setupTools(target, db);
-    if (!tools?.git) return defer;
-    const head = checkoutGit(tools.git, target, ["rev-parse", "HEAD"]);
+  const git = !evidence && !args.gitDisabled && setupTools(target, db)?.git;
+  if (git) {
+    const head = checkoutGit(git, target, ["rev-parse", "HEAD"]);
     if (head.status === 0) revision = head.stdout.toString().trim();
-    const refsResult = checkoutGit(tools.git, target, ["show-ref"]);
+    const refsResult = checkoutGit(git, target, ["show-ref"]);
     if (refsResult.status === 0)
       refs.update(
         refsResult.stdout
@@ -348,28 +354,20 @@ export async function findingWorkflow(db: DatabaseSync, payload: unknown) {
     );
     if (warning) throw new Error(warning + " Use a new workflow ID.");
     try {
-      if (!(await prepareTargetCheck(db, id)?.())) return defer;
+      if (!(await prepareTargetCheck(db, id)?.()))
+        throw new Error("Cannot verify the saved scan.");
     } catch (error) {
-      if (!(error instanceof Error) || "code" in error) return defer;
+      if (!(error instanceof Error)) throw error;
       throw new Error(error.message + " Use a new workflow ID.");
     }
   }
-  if (payload.action === "source") {
-    try {
-      return await source(db, payload);
-    } catch {
-      return defer;
-    }
-  }
-  try {
-    if (payload.action === "get") return { workflow: read(db, id) };
-    return transaction(db, "BEGIN IMMEDIATE", () =>
-      payload.replay === true && version() !== before
-        ? defer
-        : change(db, id, payload, binding),
-    );
-  } catch (error) {
-    if (error instanceof UsageRequiresPython) return defer;
-    throw error;
-  }
+  if (payload.action === "source") return source(db, payload);
+  if (payload.action === "get") return { workflow: read(db, id) };
+  return transaction(db, "BEGIN IMMEDIATE", () => {
+    if (payload.replay === true && version() !== before)
+      throw new Error(
+        "The saved scan changed during verification. Retry this workflow.",
+      );
+    return change(db, id, payload, binding);
+  });
 }

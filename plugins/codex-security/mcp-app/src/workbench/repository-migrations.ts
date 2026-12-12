@@ -1,5 +1,14 @@
 import { hash } from "node:crypto";
-import { parse, sep } from "node:path";
+import { parse, sep, join, resolve, isAbsolute } from "node:path";
+import { lstatSync, statSync, accessSync, constants } from "node:fs";
+import { ancestors } from "../helpers/inventory-paths.ts";
+import { resolvedPathText } from "../helpers/helper-files.ts";
+import {
+  protectedHostPathResolver,
+  toolHeader,
+} from "../helpers/inventory-git.ts";
+import { linuxGitGeneration, filesystemId } from "./git-generation.ts";
+import { historicalTime } from "./completion-time.ts";
 import type { DatabaseSync } from "node:sqlite";
 
 function hasColumn(database: DatabaseSync, table: string, column: string) {
@@ -14,73 +23,237 @@ function validatedWorkspace(database: DatabaseSync): string {
     : "";
 }
 
-/** A Linux v3 digest needs statvfs().f_fsid and both Git directory birth times.
- * Leave v2 -> v3 conversions to the workbench that can verify that evidence.
- */
-export function canUpgradeLinuxGenerations(database: DatabaseSync): boolean {
-  if (process.platform !== "linux") return true;
-  for (const [table, column] of [
-    ["security_targets", "repository_identity"],
-    ["scans", "repository_generation"],
-  ]) {
-    if (
-      hasColumn(database, table, column) &&
-      database
-        .prepare(
-          `SELECT 1 FROM ${table} WHERE ${column} GLOB 'repository_sha256_*' LIMIT 1`,
-        )
-        .get()
+// A missing historical checkout boundary prevents safe PATH discovery.
+// Explicitly selected tools are still verified against live checkout roots.
+function migrationTools(database: DatabaseSync) {
+  if (process.platform !== "linux") return;
+  const configured = process.env.CODEX_SECURITY_GIT;
+  const known = hasColumn(database, "security_targets", "git_checkout_root");
+  if (!configured && !known) return;
+  const targets = database
+    .prepare(
+      `SELECT current_path, ${known ? "git_checkout_root" : "NULL"} AS root FROM security_targets`,
     )
-      return false;
+    .all();
+  const roots = new Set<string>();
+  const paths = new Set<string>([process.cwd()]);
+  for (const target of targets) {
+    if (target.root) roots.add(String(target.root));
+    else if (!configured) return;
+    paths.add(String(target.current_path));
   }
-  return true;
+  if (hasColumn(database, "workspaces", "rejected_checkout_roots_json")) {
+    for (const row of database
+      .prepare(
+        "SELECT DISTINCT value FROM workspaces, json_each(rejected_checkout_roots_json)",
+      )
+      .all()) {
+      if (typeof row.value !== "string") return;
+      roots.add(row.value);
+    }
+  }
+  for (const row of database
+    .prepare(
+      "SELECT target_path FROM workspaces WHERE target_path IS NOT NULL UNION SELECT target_path FROM scans",
+    )
+    .all()) {
+    if (!configured && !paths.has(String(row.target_path))) return;
+    paths.add(String(row.target_path));
+  }
+  try {
+    for (const path of new Set([...paths, ...roots])) {
+      for (const spelling of [resolve(path), resolvedPathText(path, false)]) {
+        roots.add(spelling);
+        for (const parent of ancestors(spelling)) {
+          if (lstatSync(join(parent, ".git"), { throwIfNoEntry: false })) {
+            roots.add(parent);
+            roots.add(resolvedPathText(parent));
+          }
+        }
+      }
+    }
+    const external = protectedHostPathResolver(process.cwd(), [...roots]);
+    const stat = "/usr/bin/stat";
+    if (!external(stat) || toolHeader(stat) !== "native") return;
+    const candidates =
+      configured !== undefined
+        ? [configured]
+        : (process.env.PATH ?? "/bin:/usr/bin")
+            .split(":")
+            .map((directory) => join(directory, "git"));
+    for (const git of candidates) {
+      if (
+        !isAbsolute(git) ||
+        !statSync(git, { throwIfNoEntry: false })?.isFile() ||
+        !external(git) ||
+        toolHeader(git) !== "native"
+      )
+        continue;
+      accessSync(git, constants.X_OK);
+      return { git, stat };
+    }
+  } catch {
+    // No generation can be authenticated without a trusted tool chain.
+  }
 }
 
-/** Decide before adding repository_generation. Its absence tells the Python
- * workbench which pre-release identities still require authentication.
- */
-export function canRepairRepositoryIdentities(
-  database: DatabaseSync,
-  backfill: boolean,
-): boolean {
-  if (
-    !hasColumn(database, "scans", "repository_generation") &&
-    hasColumn(database, "security_targets", "repository_identity") &&
-    database
-      .prepare(
-        "SELECT 1 FROM schema_migrations WHERE version = 67 AND name = 'persist repository identities'",
+type Generation = NonNullable<ReturnType<typeof linuxGitGeneration>>;
+
+export function historyPredates(identity: Generation, timestamps: unknown[]) {
+  return timestamps.every((value) => {
+    const time = historicalTime(value);
+    return (
+      time !== null &&
+      identity.predates(
+        BigInt(time.second) * 1_000_000_000n +
+          BigInt(time.fraction.slice(0, 9).padEnd(9, "0")),
       )
-      .get() &&
-    database
+    );
+  });
+}
+
+function repositoryEvidence(database: DatabaseSync, preview: boolean) {
+  const tools = migrationTools(database);
+  const scans = database.prepare(
+    `SELECT target_device, target_inode, started_at, created_at, target_revision, ${preview ? "NULL" : "repository_generation"} AS generation FROM scans WHERE target_id = ? OR target_path = ?`,
+  );
+  scans.setReadBigInts(true);
+  return (id: string, path: string) => {
+    if (!tools) return;
+    const metadata = statSync(path, { bigint: true, throwIfNoEntry: false });
+    if (!metadata?.isDirectory()) return;
+    const identity = linuxGitGeneration(path, tools.git, tools.stat);
+    if (!identity) return;
+    const rows = scans.all(id, path);
+    const strict = rows.every(
+      (row) =>
+        row.target_device === filesystemId(metadata.dev) &&
+        row.target_inode === filesystemId(metadata.ino),
+    );
+    const generations = new Set(
+      rows.map((row) => row.generation).filter((g) => g !== null),
+    );
+    const timestamps = rows.flatMap((row) => [row.started_at, row.created_at]);
+    return { identity, strict, generations, timestamps, rows };
+  };
+}
+
+/** Early previews recorded a path digest without an object-directory generation.
+ * Authenticate the original binding before adding the generation column. */
+export function normalizePreviewIdentities(database: DatabaseSync) {
+  if (
+    !hasColumn(database, "security_targets", "repository_identity") ||
+    hasColumn(database, "scans", "repository_generation") ||
+    !database
       .prepare(
-        "SELECT 1 FROM security_targets WHERE repository_identity IS NOT NULL LIMIT 1",
+        "SELECT 1 FROM schema_migrations WHERE version=67 AND name='persist repository identities'",
       )
       .get()
   )
-    return false;
-  if (!backfill) return true;
-  // Registration during backfill can also upgrade generations.
-  if (!canUpgradeLinuxGenerations(database)) return false;
-
-  // Python can bind or replace an unscanned target's identity, even when
-  // registering a scan under another spelling of its current_path. Only
-  // history by exact path or target ID prevents that checkout discovery.
-  return !database
+    return;
+  const read = repositoryEvidence(database, true);
+  const targets = database
     .prepare(
-      `
-    WITH candidates(path) AS (
-      SELECT target_path FROM workspaces WHERE target_path IS NOT NULL${validatedWorkspace(database)}
-      UNION ALL
-      SELECT current_path FROM security_targets
+      "SELECT id,current_path,created_at,repository_identity FROM security_targets WHERE repository_identity IS NOT NULL",
     )
-    SELECT 1 FROM candidates
-    LEFT JOIN security_targets AS target ON target.current_path = candidates.path
-    WHERE NOT EXISTS (SELECT 1 FROM scans WHERE target_id = target.id)
-      AND candidates.path NOT IN (SELECT target_path FROM scans)
-    LIMIT 1
-  `,
+    .all();
+  const anchors = new Map<string, Generation>();
+  const states = targets.map((target) => {
+    const stored = String(target.repository_identity);
+    const evidence = read(String(target.id), String(target.current_path));
+    if (evidence?.strict) {
+      const { identity } = evidence;
+      if (
+        [identity.generation, identity.previous, identity.legacy].includes(
+          stored,
+        )
+      )
+        anchors.set(stored, identity);
+    }
+    return { target, stored, evidence };
+  });
+  const update = database.prepare(
+    "UPDATE security_targets SET repository_identity=? WHERE id=? AND repository_identity=?",
+  );
+  for (const { target, stored, evidence } of states) {
+    const anchor = anchors.get(stored);
+    const identity = anchor ?? evidence?.identity;
+    const timestamps =
+      evidence?.timestamps ??
+      database
+        .prepare(
+          "SELECT started_at,created_at FROM scans WHERE target_id=? OR target_path=?",
+        )
+        .all(target.id, target.current_path)
+        .flatMap((row) => [row.started_at, row.created_at]);
+    let replacement: string | null = null;
+    if (
+      identity &&
+      historyPredates(
+        identity,
+        timestamps.length ? timestamps : [target.created_at],
+      )
+    ) {
+      if (anchor) replacement = stored;
+      else if (evidence?.strict && identity.matchesPreview(stored))
+        replacement = identity.legacy;
+    }
+    if (replacement !== stored) update.run(replacement, target.id, stored);
+  }
+}
+
+/** Convert a v2 digest only when the live checkout and its strict scan owners
+ * authenticate the old device and inode evidence. A verified digest also
+ * identifies matching linked worktrees with the same repository scope. */
+export function upgradeLinuxGenerations(database: DatabaseSync) {
+  if (process.platform !== "linux") return;
+  const targets = database
+    .prepare(
+      `SELECT id,current_path,repository_identity FROM security_targets
+    WHERE repository_identity GLOB 'repository_sha256_*' OR EXISTS (
+      SELECT 1 FROM scans WHERE (scans.target_id=security_targets.id OR scans.target_path=security_targets.current_path)
+      AND repository_generation GLOB 'repository_sha256_*')`,
     )
-    .get();
+    .all();
+  if (!targets.length) return;
+  const read = repositoryEvidence(database, false);
+  for (const target of targets) {
+    const evidence = read(String(target.id), String(target.current_path));
+    if (!evidence?.strict) continue;
+    const { identity, generations, rows } = evidence;
+    const known = [identity.previous, identity.generation];
+    if (
+      generations.size > 1 ||
+      [...generations].some((generation) => !known.includes(String(generation)))
+    )
+      continue;
+    if (
+      target.repository_identity !== null &&
+      !known.includes(String(target.repository_identity))
+    )
+      continue;
+    if (
+      target.repository_identity === null &&
+      generations.size === 0 &&
+      !historyPredates(
+        identity,
+        rows
+          .filter((row) => row.target_revision !== "unversioned")
+          .flatMap((row) => [row.started_at, row.created_at]),
+      )
+    )
+      continue;
+    database
+      .prepare(
+        "UPDATE security_targets SET repository_identity=? WHERE repository_identity=?",
+      )
+      .run(identity.generation, identity.previous);
+    database
+      .prepare(
+        "UPDATE scans SET repository_generation=? WHERE repository_generation=?",
+      )
+      .run(identity.generation, identity.previous);
+  }
 }
 
 export function stableTargetId(path: string): string {
@@ -132,6 +305,22 @@ export function backfillTargets(database: DatabaseSync): void {
   const updateScans = database.prepare(
     "UPDATE scans SET target_id = ? WHERE target_path = ? AND target_id IS NULL",
   );
+  const identities = hasColumn(
+    database,
+    "security_targets",
+    "repository_identity",
+  );
+  const bind = identities
+    ? database.prepare(
+        "UPDATE security_targets SET repository_identity=? WHERE id=?",
+      )
+    : undefined;
+  const unscanned = identities
+    ? database.prepare(
+        "SELECT current_path FROM security_targets WHERE id=? AND NOT EXISTS (SELECT 1 FROM scans WHERE target_id=security_targets.id OR target_path=security_targets.current_path)",
+      )
+    : undefined;
+  const touched = new Set<string>();
   for (const row of targets) {
     const path = String(row.target_path);
     let id = lookup.get(path)?.id;
@@ -153,7 +342,25 @@ export function backfillTargets(database: DatabaseSync): void {
           );
       }
     }
+    // Check the historical spelling before assigning a previously unbound scan.
+    if (unscanned?.get(id)) touched.add(String(id));
     updateWorkspaces.run(id, path);
     updateScans.run(id, path);
+  }
+  if (!bind) return;
+  const tools = migrationTools(database);
+  const rows = database
+    .prepare("SELECT id,current_path,repository_identity FROM security_targets")
+    .all();
+  for (const row of rows) {
+    if (
+      !touched.has(String(row.id)) &&
+      (row.repository_identity !== null || !unscanned?.get(row.id))
+    )
+      continue;
+    const generation =
+      tools &&
+      linuxGitGeneration(String(row.current_path), tools.git, tools.stat);
+    bind.run(generation?.generation ?? null, row.id);
   }
 }

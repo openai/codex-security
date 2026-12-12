@@ -1,7 +1,7 @@
 const whitespace = /[\p{White_Space}\u001c-\u001f]+/gu;
 const entityAmp = /&(?=(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);)/u;
 
-/** Match the retained artifact projection's Python whitespace semantics. */
+/** Match the retained artifact projection's whitespace semantics. */
 export function nonblank(value: string): boolean {
   return value.replace(whitespace, "").length > 0;
 }
@@ -14,7 +14,7 @@ export function collapse(value: string): string {
 // with /, ? or #, and bare www links inside Markdown punctuation.
 const urlTokens =
   /(?<![^ <>])(?:[^ <>]*\/\/|[^./ <>]*\.[^ <>]*[/?#])[^ <>]*|(?<![^ *_~(])www\.[^ <>]+/giu;
-// Match Python's ASCII case folding. With /iu, [a-z] also matches ſ and K.
+// Use ASCII case folding. With /iu, [a-z] also matches ſ and K.
 const urlLiteral =
   /(?<![a-z0-9])(?:https?:\/\/[^./?# <>]+\.|www\.)[^ <>]+|(?<=[a-z0-9])_+(?=[a-z0-9])|&/gi;
 // Earlier footers left only intraword underscores literal, or escaped them all.

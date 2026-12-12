@@ -3,17 +3,15 @@ import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { basename, join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { bundledMcpUrl } from "./import-module.ts";
+import { helpersPath as helper } from "./support/commands.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 
-const helper = fileURLToPath(bundledMcpUrl("helpers"));
 const findings = "list-global-findings";
 const repositories = "list-repositories";
 type Filters = Record<string, string | number>;
 
 test(
-  "indexed findings and repository pages match Python across checkouts",
+  "indexed findings and repository pages stay scoped across checkouts",
   { skip: process.platform !== "linux" },
   async (t) => {
     const { state, command, openDatabase, targetPath, linked, git, start } =
@@ -23,6 +21,7 @@ test(
         execFileSync(process.execPath, [helper, name], {
           input: JSON.stringify({ stateDirectory: state, payload }),
           encoding: "utf8",
+          stdio: "pipe",
         }),
       );
     }
@@ -144,15 +143,32 @@ test(
     assert.equal(filtered.repositories[0].duplicateName, true);
     assert.equal(filtered.repositories[0].latestScan.scanId, last);
 
-    for (const name of [findings, repositories])
-      assert.deepEqual(native(name, { query: "\u1c89" }), {
-        requiresPython: true,
-      });
+    assert.deepEqual(
+      (await compare(findings, { query: "\u1c89" })).findings,
+      [],
+    );
+    assert.deepEqual(
+      (await compare(repositories, { query: "\u1c89" })).repositories,
+      [],
+    );
     db.prepare("UPDATE scans SET repository_generation=NULL WHERE id=?").run(
       last,
     );
-    for (const name of [findings, repositories])
-      assert.deepEqual(native(name, { targetId }), { requiresPython: true });
+    // A legacy scan belongs to this target. An unrelated generation fails
+    // validation even when the target path and checkout inode still match.
+    await compare(findings, { targetId });
+    db.prepare(
+      "UPDATE scans SET repository_generation='replaced' WHERE id=?",
+    ).run(last);
+    assert.throws(
+      () => native(findings, { targetId }),
+      /checkout no longer matches/,
+    );
+    const unavailable = await compare(repositories, {
+      targetId,
+      sort: "updated_desc",
+    });
+    assert.equal(unavailable.repositories[0].countsAvailable, false);
     await compare(findings, { repository: clone });
   },
 );

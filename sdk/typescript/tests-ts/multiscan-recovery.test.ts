@@ -21,7 +21,6 @@ import type { JsonObject } from "../src/config.js";
 import { loadContract } from "../src/contract.js";
 import * as contracts from "../src/contract.js";
 import { writeThreatModel } from "../src/artifact-export.js";
-import { PYTHON } from "./support/security-policy.js";
 import { runMultiscan } from "../src/multiscan.js";
 import * as runtime from "../src/runtime.js";
 import { dependencies } from "./cli-fixtures.js";
@@ -376,7 +375,7 @@ describe("multiscan", () => {
     "records the current model of a failed %s scan only when it matches the draft",
     async (kind) => {
       const { paths } = await repositoryFixture("repo");
-      const settings = { config: { pythonPath: PYTHON }, maxAttempts: 1 };
+      const settings = { maxAttempts: 1 };
       const recovery = kind === "recovery";
       if (recovery)
         await runMultiscan(
@@ -400,7 +399,7 @@ describe("multiscan", () => {
           );
         await mkdir(dir, { recursive: true });
         await save("# Model\n");
-        await writeThreatModel(dir, { pythonPath: PYTHON });
+        await writeThreatModel(dir);
         if (recovery) await save("# Updated model\n");
         throw new Error("Stopped after checkpoint");
       });
@@ -411,12 +410,7 @@ describe("multiscan", () => {
           recoverScan: recovery ? async () => undefined : undefined,
         }),
       );
-      expect(python).toHaveBeenCalledWith(
-        expect.objectContaining({
-          configuredPath: PYTHON,
-          protectedRoot: checkout,
-        }),
-      );
+      expect(python).not.toHaveBeenCalled();
       const receipt = (await results(resultsPath)).at(-1)!;
       expect(receipt).toMatchObject({
         status: "failed",
@@ -880,7 +874,6 @@ describe("multiscan", () => {
       const { paths } = await repositoryFixture("retained");
       const configured = options(paths, client(rejecting("Stopped")), {
         maxAttempts: 1,
-        config: { pythonPath: PYTHON },
       });
       const { resultsPath: ledger } = await runMultiscan(configured);
       const original = join(paths.output, "artifacts", "retained", "attempt-1");
@@ -903,12 +896,7 @@ describe("multiscan", () => {
       expect(await runMultiscan({ ...configured, recoverScan })).toMatchObject({
         completed: 1,
       });
-      expect(python).toHaveBeenCalledWith(
-        expect.objectContaining({
-          configuredPath: PYTHON,
-          protectedRoot: checkout,
-        }),
-      );
+      expect(python).not.toHaveBeenCalled();
       expect((await results(ledger)).at(-1)).toMatchObject({
         attempt: 1,
         outputDir: original,
@@ -1441,26 +1429,19 @@ describe("multiscan", () => {
   }
 
   test.each(["complete", "running"])(
-    "uses the selected Python and plugin to recover a %s scan without a receipt",
+    "uses the selected plugin to recover a %s scan without a receipt",
     async (status) => {
       const { paths } = await repositoryFixture("custom");
       const plugin = await customPlugin(paths.root, "zip");
       const run = mock(completeRun);
       const commands: string[] = [];
-      const flags = [
-        "--mode=deep",
-        "--plugin-path",
-        plugin,
-        "--python",
-        PYTHON,
-      ];
+      const flags = ["--mode=deep", "--plugin-path", plugin];
       const bulk = bulkCli(
         paths,
         run,
         flags,
         async (...args): Promise<JsonObject> => {
-          const [[command], , , python, , , root] = args;
-          expect(python).toBe(PYTHON);
+          const [[command], , , , , , root] = args;
           const schema = join(root!, "schemas", "coverage.schema.json");
           expect(await readFile(schema, "utf8")).toContain("custom-test");
           commands.push(command!);

@@ -21,6 +21,7 @@ import { captureParent, completionDocument } from "./completion-parent";
 import { timestamp } from "./deep-workers";
 import {
   frozenParent,
+  publishedSelection,
   retainedTarget,
   unchangedParent,
   publicationWarning,
@@ -29,6 +30,8 @@ import { stripScanText } from "./scan-text";
 import { publishStoppedOutputs } from "./stopped-outputs";
 import { transaction } from "./transaction";
 import { scanContext } from "./scan-context";
+import { captureSavedResults, frozenSelection } from "./retained-coverage";
+import { savedWorkers } from "./worker-observation";
 import { captureWorkers, unchangedWorkers } from "./retained-workers";
 
 export async function stoppedContext(db: DatabaseSync, scanId: string) {
@@ -40,7 +43,7 @@ type Fields = Record<string, unknown>;
 type Parent = Pick<
   NonNullable<ReturnType<typeof captureParent>>,
   "documents" | "publishCheckpoint"
-> & { modelSource?: string };
+> & { modelSource?: string; warnings?: string[] };
 
 // An interrupted publication may already have frozen the source set. Do
 // not let mutable file-authored drafts outrank that selection on retry.
@@ -78,6 +81,42 @@ function frozenDraft(
   };
 }
 
+function retainedEvidence(scan: CompletionScan) {
+  if (scan.retained_source_digests_json === null) return;
+  const state: unknown = JSON.parse(String(scan.retained_source_digests_json));
+  const selected: unknown = JSON.parse(
+    String(scan.retained_checkpoint_heads_json),
+  );
+  if (!isRecord(state) || (selected !== null && !isRecord(selected)))
+    throw new Error("Malformed stopped scan state.");
+  const sources = isRecord(state.sources) ? state.sources : state;
+  if (!Object.values(sources).every((value) => typeof value === "string"))
+    throw new Error("Invalid saved source digest.");
+  if (
+    isRecord(selected?.heads) &&
+    selected.recoveryBaseDigest !== scan.seal_manifest_digest
+  )
+    throw new Error("Stopped scan changed after selection.");
+  const heads = isRecord(selected?.heads) ? selected.heads : (selected ?? {});
+  if (
+    !Object.values(heads).every(
+      (value) => value === null || typeof value === "string",
+    )
+  )
+    throw new Error("Invalid saved checkpoint head.");
+  if (
+    state.threatModelSource !== undefined &&
+    (typeof state.threatModelSource !== "string" ||
+      !Object.hasOwn(sources, state.threatModelSource))
+  )
+    throw new Error("Missing saved threat model source.");
+  return {
+    frozenSourceDigests: sources as Record<string, string>,
+    checkpointHeads: heads as Record<string, string | null>,
+    modelSource: state.threatModelSource,
+  };
+}
+
 function sourceState(body: Fields, workerModel?: string) {
   const sources = body.preservedSources as Fields;
   const threatModelSource =
@@ -110,11 +149,37 @@ export async function prepareRetention(
   const workers = db
     .prepare("SELECT 1 FROM deep_scan_workers WHERE scan_id=?")
     .get(id);
-  const unchanged = () =>
-    workers ? unchangedWorkers(db, scan) : unchangedParent(scan);
+  const retained = retainedEvidence(scan);
+  const unchanged = () => {
+    if (!options.recover && retained) {
+      const published = publishedSelection(scan);
+      if (
+        published &&
+        isDeepStrictEqual(
+          published.preservedSources,
+          retained.frozenSourceDigests,
+        ) &&
+        isDeepStrictEqual(
+          published.preservedCheckpointHeads,
+          retained.checkpointHeads,
+        )
+      ) {
+        frozenSelection(
+          dir,
+          id,
+          retained.frozenSourceDigests,
+          retained.checkpointHeads,
+        );
+        return true;
+      }
+    }
+    return workers ? unchangedWorkers(db, scan) : unchangedParent(scan);
+  };
   const bytes = readCompletionFile(dir, "scan-manifest.json");
-  const manifest = bytes ? completionDocument(bytes) : undefined;
-  if (bytes && !isRecord(manifest?.scan)) return;
+  const savedManifest = bytes ? completionDocument(bytes) : undefined;
+  const missingParent = bytes && !isRecord(savedManifest?.scan);
+  if (missingParent && !workers) return;
+  const manifest = missingParent ? undefined : savedManifest;
   const hasSeal = scan.seal_manifest_digest !== null;
   const { completedAt, recover } = options;
   const outcome =
@@ -166,17 +231,51 @@ export async function prepareRetention(
         manifest.scan.artifacts.length)
     )
       return;
-    if (workers) {
-      if (recover && manifest) return;
+    if (workers && !retained) {
       parent = captureWorkers(db, scan, binding, manifest);
-    } else if (scan.retained_source_digests_json !== null)
-      parent = frozenDraft(scan, binding);
+    } else if (retained && !workers) parent = frozenDraft(scan, binding);
     else if (
       manifest &&
       !recover &&
       scan.retained_checkpoint_heads_json === null
     )
       parent = captureParent(scan, manifest, true);
+    if (
+      !parent &&
+      (retained || scan.retained_checkpoint_heads_json === null) &&
+      scan.launch_kind !== "import"
+    ) {
+      const warnings: string[] = [],
+        selectedModelSource: string[] = [];
+      const result = await captureSavedResults(
+        dir,
+        id,
+        { ...binding, target: retainedTarget(binding) },
+        savedWorkers(db, id),
+        warnings,
+        {
+          reason: "",
+          stopped: false,
+          scanMode: String(scan.mode),
+          selectedModelSource,
+          projectWorkerCoverage: true,
+          ignoreInvalidParent: !!missingParent,
+          ...retained,
+        },
+      );
+      const selected = result.documents[0].scan;
+      if (
+        !isRecord(selected) ||
+        !isRecord(selected.preservedSources) ||
+        Object.keys(selected.preservedSources).length <= 1
+      )
+        return;
+      parent = {
+        ...result,
+        warnings,
+        modelSource: retained?.modelSource ?? selectedModelSource[0],
+      };
+    }
     if (!parent) return;
   }
   if (parent) {
@@ -227,7 +326,11 @@ export async function prepareRetention(
   const warnings = stored.filter(
     (warning) => !warning.startsWith(publicationWarning),
   );
-  warnings.push(...prepared.warnings);
+  if (missingParent)
+    warnings.push(
+      "Saved parent manifest has no scan object. Recovered available worker evidence.",
+    );
+  warnings.push(...(parent?.warnings ?? []), ...prepared.warnings);
 
   return async () => {
     await publishStoppedOutputs(
@@ -236,7 +339,7 @@ export async function prepareRetention(
         if (parent) {
           await parent.publishCheckpoint();
           // Keep the selected inputs even when subsequent projection or
-          // indexing fails. Python can finish a pending recovery after a crash.
+          // indexing fails. A retry must use the same evidence after a crash.
           const selected = recover
             ? JSON.stringify({
                 heads: body.preservedCheckpointHeads,

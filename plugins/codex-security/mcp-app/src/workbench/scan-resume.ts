@@ -1,6 +1,6 @@
 import { hash } from "node:crypto";
-import { statSync } from "node:fs";
-import { relative } from "node:path";
+import { lstatSync, readdirSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { parseJson } from "../helpers/json";
 import { SealedContractError } from "../contract-values";
@@ -17,7 +17,7 @@ import {
 import { completionDocument } from "./completion-parent";
 import { finalizedReview } from "./scan-manifest";
 import { resolveScanId } from "./scan-thread";
-import { checkoutFailure } from "./scan-target";
+import { resolvedPathText } from "../helpers/helper-files";
 import { scanContract } from "./scan-contract";
 import { inspectTarget } from "./setup-inspection";
 import {
@@ -28,7 +28,7 @@ import { filesystemId } from "./running-scan";
 import { validateRecipe } from "./scan-registration";
 import { requireScanDirectory } from "./scan-archive";
 
-const defer = { requiresPython: true } as const;
+const retry = "The saved scan changed during lookup. Retry the command.";
 const replaced =
   "Cannot resume: the original checkout is missing or was replaced.";
 const changed =
@@ -81,10 +81,12 @@ async function resumePublication(scan: CompletionScan) {
   return { sealedProducerVersion: prepared.manifest.scan.producer.version };
 }
 
-// Only translate failures with the same meaning in both validators. Legacy
-// shapes and filesystem errors still need the original reader's diagnostics.
+// Preserve existing sealed-scan diagnostics when returning an unavailable reason.
 function resumeSealProblem(error: unknown) {
-  if (!(error instanceof SealedContractError)) return;
+  if (!(error instanceof SealedContractError))
+    return error instanceof Error
+      ? error.message
+      : "Could not verify the scan manifest.";
   const { message, rejection } = error;
   if (rejection?.reason === "artifact_digest_mismatch")
     return message.replace(/\.$/u, "");
@@ -93,8 +95,57 @@ function resumeSealProblem(error: unknown) {
     return message.replace(/^Coverage/u, "coverage");
   if (message === "manifest.scan.producer: must match the workbench scan")
     return "manifest.scan.producer: must match the workbench producer";
-  if (message === "manifest.scan.id: must match the workbench scan")
-    return message;
+  return message;
+}
+
+// Legacy Windows registrations store native directory IDs as JSON integers.
+// Preserve the decimal spelling so large IDs never pass through a JS number.
+function verifyResumeIdentity(
+  scan: CompletionScan,
+  repository: string,
+  dir: string,
+) {
+  function identity(path: string) {
+    const info = lstatSync(path, { bigint: true });
+    if (!info.isDirectory() || resolvedPathText(path) !== path)
+      throw new Error(replaced);
+    return [info.dev, info.ino].map((id) => BigInt.asUintN(64, id).toString());
+  }
+  function matches(saved: unknown, actual: string[]) {
+    const ids = typeof saved === "string" ? parseJson(saved) : null;
+    return (
+      Array.isArray(ids) &&
+      ids.length === actual.length &&
+      ids.every(
+        (id, index) =>
+          (typeof id === "bigint" || Number.isSafeInteger(id)) &&
+          String(id) === actual[index],
+      )
+    );
+  }
+  if (
+    scan.windows_resume_target_identity != null &&
+    !matches(scan.windows_resume_target_identity, identity(repository))
+  )
+    throw new Error(replaced);
+  const retained = ".codex-security-resume";
+  if (scan.windows_resume_output_identity != null) {
+    if (
+      !matches(scan.windows_resume_output_identity, [
+        ...identity(dir),
+        ...identity(join(dir, retained)),
+      ])
+    )
+      throw new Error(
+        "Cannot resume: the original Windows output directory was replaced.",
+      );
+  } else if (!readdirSync(dir).some((name) => name !== retained)) {
+    throw new Error(
+      "Cannot resume this empty Windows output because its original directory identity was not saved. Start a new scan with 'codex-security scans rerun " +
+        scan.id +
+        "'.",
+    );
+  }
 }
 
 export async function resumeCliScan(
@@ -102,7 +153,6 @@ export async function resumeCliScan(
   requested: string,
   allowUnavailable = false,
 ) {
-  if (process.platform !== "linux") return defer;
   const version = () => db.prepare("PRAGMA data_version").get()!.data_version;
   const before = version();
   const id = resolveScanId(db, requested);
@@ -150,26 +200,35 @@ export async function resumeCliScan(
       !["running", "succeeded"].includes(String(scan.run_status)))
   )
     return unavailable("This Deep Scan has stopped and cannot resume.");
-  if (!scan.snapshot) return defer;
+  if (!scan.snapshot)
+    return unavailable("Scan lifecycle details are unavailable.");
   const path = String(scan.target_path);
-  const alive = () => checkoutFailure(path, scan.target_inode);
-  const checkout = alive();
-  if (checkout === undefined) return defer;
-  if (checkout) return unavailable(replaced);
+  // Recheck both parts of the original directory identity after each asynchronous read.
+  const alive = () => {
+    try {
+      const info = lstatSync(path, { bigint: true });
+      return (
+        info.isDirectory() &&
+        resolve(path) === path &&
+        resolvedPathText(path) === path &&
+        filesystemId(info.ino) === scan.target_inode &&
+        filesystemId(info.dev) === scan.target_device
+      );
+    } catch {
+      return false;
+    }
+  };
+  if (!alive()) return unavailable(replaced);
   const inspected = inspectTarget(path, db);
-  if (!inspected) return defer;
+  if (!inspected) return unavailable(replaced);
   const { targetMetadata: metadata } = inspected.target;
   const revision = (metadata.isGit && metadata.revision) || "unversioned";
-  if (
-    revision !== scan.target_revision ||
-    filesystemId(statSync(path, { bigint: true }).dev) !== scan.target_device
-  )
-    return unavailable(changed);
+  if (revision !== scan.target_revision) return unavailable(changed);
   let digest: string | undefined;
   if (revision === "unversioned") digest = await directoryContentDigest(path);
   else {
     const root = inspected.git("rev-parse", "--show-toplevel");
-    if (!root) return defer;
+    if (!root) return unavailable(changed);
     digest = await worktreeContentDigest(
       inspected.tools.git,
       root,
@@ -177,7 +236,9 @@ export async function resumeCliScan(
       String(scan.target_snapshot_digest),
     );
   }
-  if (!digest || alive() !== null || version() !== before) return defer;
+  if (version() !== before) return unavailable(retry);
+  if (!alive()) return unavailable(replaced);
+  if (!digest) return unavailable(changed);
   const currentRevision = () =>
     inspected.git("rev-parse", "--verify", "HEAD") ?? "unversioned";
   if (digest !== scan.target_snapshot_digest || currentRevision() !== revision)
@@ -190,8 +251,9 @@ export async function resumeCliScan(
   }
   const scanDir = String(scan.scan_dir);
   try {
-    if (!validateRecipe(path, recipe)) return defer;
+    validateRecipe(path, recipe);
     requireScanDirectory(scanDir);
+    if (process.platform === "win32") verifyResumeIdentity(scan, path, scanDir);
   } catch (error) {
     if (!(error instanceof Error) || "code" in error) throw error;
     return unavailable(error.message);
@@ -203,10 +265,15 @@ export async function resumeCliScan(
       publication = await resumePublication(scan);
     } catch (error) {
       const problem = resumeSealProblem(error);
-      if (!problem || version() !== before) return defer;
+      if (version() !== before) return unavailable(retry);
       return unavailable("Cannot resume sealed scan: " + problem);
     }
-    if (!publication || version() !== before || alive() !== null) return defer;
+    if (version() !== before) return unavailable(retry);
+    if (!alive()) return unavailable(replaced);
+    if (!publication)
+      return unavailable(
+        "Cannot resume sealed scan: the original publication or retained checkpoint could not be verified.",
+      );
     if (currentRevision() !== revision) return unavailable(changed);
   }
   return {

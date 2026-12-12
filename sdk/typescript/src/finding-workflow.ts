@@ -11,7 +11,6 @@ import {
   canonicalizeModelSafePath,
   codexSecurityStateDirectory,
   workbenchEnvironment,
-  resolvePluginPython,
   runWorkbench,
   type WorkbenchCommandOptions,
 } from "./runtime.js";
@@ -88,7 +87,6 @@ export class FindingWorkflow {
     readonly id: string,
     private readonly environment: NodeJS.ProcessEnv = process.env,
     private readonly workbench: typeof runWorkbench = runWorkbench,
-    private readonly pythonPath?: string,
     private readonly selection: {
       protectedRoot?: string;
       workbenchOptions?: WorkbenchCommandOptions;
@@ -262,16 +260,7 @@ export class FindingWorkflow {
   ): Promise<JsonObject> {
     this.options ??= (async () => ({
       pluginRoot: await bundledPluginRoot(),
-      skipBundledHistory: !!this.pythonPath,
       protectedRoot: this.selection.protectedRoot,
-      python:
-        this.pythonPath || this.workbench !== runWorkbench
-          ? await resolvePluginPython({
-              environment: this.environment,
-              configuredPath: this.pythonPath,
-              protectedRoot: this.selection.protectedRoot,
-            })
-          : undefined,
       environment: workbenchEnvironment(this.environment),
       failureMessage: "Could not save or resume the findings workflow",
     }))();

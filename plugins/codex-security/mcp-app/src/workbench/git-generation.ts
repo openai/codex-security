@@ -1,8 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
-import { realpathSync } from "node:fs";
-import { isAbsolute, relative } from "node:path";
-import { offlineGitEnvironment } from "../helpers/inventory-git";
+import { realpathSync, lstatSync, statSync } from "node:fs";
+import { isAbsolute, relative, join } from "node:path";
+import { offlineGitEnvironment } from "../helpers/inventory-git.ts";
 
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -20,6 +20,11 @@ function run(executable: string, args: string[], env: NodeJS.ProcessEnv) {
   );
 }
 
+export function filesystemId(value: bigint) {
+  const id = BigInt.asUintN(64, value);
+  return id < 1n << 63n ? id : "stat:" + id.toString(16);
+}
+
 function directoryEvidence(stat: string, paths: string[]) {
   const read = (...args: string[]) =>
     run(stat, [...args, "--", ...paths], { LC_ALL: "C", TZ: "UTC0" }).split(
@@ -29,7 +34,13 @@ function directoryEvidence(stat: string, paths: string[]) {
   // honors precision on %W. A missing birth time prints "-" for %w.
   const metadata = read("--format=%f %i %W %w");
   const filesystems = read("--file-system", "--format=%i");
-  const evidence: string[] = [];
+  const evidence: {
+    path: string;
+    fsid: bigint;
+    dev: bigint | string;
+    ino: bigint | string;
+    birth: bigint;
+  }[] = [];
   for (const [index, path] of paths.entries()) {
     const row = /^([a-f0-9]+) (\d+) (\d+) [^.]+\.(\d{9}) \+0000$/u.exec(
       metadata[index],
@@ -44,22 +55,21 @@ function directoryEvidence(stat: string, paths: string[]) {
     const words = filesystem.padStart(16, "0");
     const fsid = BigInt("0x" + words.slice(8) + words.slice(0, 8));
     const id = BigInt(inode);
-    evidence.push(
+    const info = statSync(path, { bigint: true });
+    if (BigInt.asUintN(64, info.ino) !== id || !info.isDirectory()) return;
+    evidence.push({
       path,
-      String(fsid),
-      id < 1n << 63n ? inode : "stat:" + id.toString(16),
-      String(birth),
-    );
+      fsid,
+      dev: filesystemId(info.dev),
+      ino: filesystemId(id),
+      birth,
+    });
   }
   return evidence;
 }
 
 /** The caller selects trusted Git and stat and verifies the saved digest. */
-export function linuxGitGeneration(
-  path: string,
-  git: string,
-  stat: string,
-): { generation: string; root: string; relative: string } | undefined {
+export function linuxGitGeneration(path: string, git: string, stat: string) {
   if (
     process.platform !== "linux" ||
     !["x64", "arm64"].includes(process.arch) ||
@@ -113,9 +123,48 @@ export function linuxGitGeneration(
     ]);
     if (!evidence) return;
     const scope = component || ".";
-    const material = ["git-generation-v3", ...evidence, scope].join("\0");
+    const [directory, objectsDir] = evidence;
+    const digest = (...parts: (string | bigint)[]) =>
+      "repository_sha256_" + hash("sha256", parts.join("\0"));
+    const fieldsFor = (device: "fsid" | "dev") =>
+      evidence.flatMap((e) => [e.path, e[device], e.ino, e.birth]);
+    const material = ["git-generation-v3", ...fieldsFor("fsid"), scope].join(
+      "\0",
+    );
+    const legacyPrefix = [
+      "git-common-dir",
+      directory.path,
+      directory.dev,
+      directory.ino,
+    ];
     return {
       generation: "repository_v3_sha256_" + hash("sha256", material),
+      previous: digest("git-generation-v2", ...fieldsFor("dev"), scope),
+      legacy: digest(...legacyPrefix, directory.birth, scope),
+      predates: (time: bigint) =>
+        directory.birth <= time && objectsDir.birth <= time,
+      matchesPreview(stored: string) {
+        if (stored === digest(...legacyPrefix, scope)) return true;
+        try {
+          const description = lstatSync(join(directory.path, "description"), {
+            bigint: true,
+          });
+          return (
+            description.isFile() &&
+            stored ===
+              digest(
+                ...legacyPrefix,
+                "git-description",
+                filesystemId(description.dev),
+                filesystemId(description.ino),
+                description.ctimeNs,
+                scope,
+              )
+          );
+        } catch {
+          return false;
+        }
+      },
       root,
       relative: scope,
     };

@@ -1,5 +1,6 @@
-import { existsSync, lstatSync } from "node:fs";
-import { dirname, posix, relative, resolve } from "node:path";
+import { copyFileSync, lstatSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, posix, relative, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { resolvedPathText } from "../helpers/helper-files";
 import { ancestors } from "../helpers/inventory-paths";
@@ -13,7 +14,7 @@ import {
   worktreeContentDigest,
 } from "./checkout-digest";
 import { databaseDecoder } from "./database";
-import { repositoryScope } from "./repository-scope";
+import { repositoryScope, setupTools } from "./repository-scope";
 
 const changed =
   "Repository HEAD changed. Regenerate the remediation patch against the current checkout.";
@@ -40,6 +41,45 @@ export function readScan(database: DatabaseSync, scanId: string) {
   };
 }
 
+// Refresh only a private copy. Git normally trusts the assume-unchanged bit,
+// which would let changed tracked files escape a committed-diff check.
+function verifyAssumedUnchanged(git: string, path: string) {
+  const location = checkoutGit(git, path, [
+    "rev-parse",
+    "--path-format=absolute",
+    "--git-path",
+    "index",
+  ]);
+  if (location.status !== 0)
+    throw new Error("Could not locate the Git index for the scan target.");
+  const directory = mkdtempSync(join(tmpdir(), "codex-security-git-index-"));
+  try {
+    const index = join(directory, "index");
+    copyFileSync(location.stdout.toString().replace(/\n$/u, ""), index);
+    const refreshed = checkoutGit(
+      git,
+      path,
+      [
+        "-c",
+        "core.hooksPath=" + directory,
+        "-c",
+        "core.splitIndex=false",
+        "update-index",
+        "--really-refresh",
+      ],
+      { GIT_INDEX_FILE: index },
+    );
+    if (refreshed.status === 1)
+      throw new Error(
+        "A tracked file marked assume-unchanged changed since the scan. Run a new scan before validating its findings.",
+      );
+    if (refreshed.status !== 0)
+      throw new Error("Could not refresh the scan target's Git index.");
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
 export function prepareCheckoutSnapshot(
   database: DatabaseSync,
   scanId: string,
@@ -47,7 +87,6 @@ export function prepareCheckoutSnapshot(
   expectedDigest?: string | null,
   validation?: { headChanged: string; fullCheckout: boolean },
 ) {
-  if (process.platform !== "linux" || !existsSync("/proc/self/fd")) return;
   const scan = readScan(database, scanId);
   function verified() {
     const reason = checkoutFailure(scan.path, scan.inode);
@@ -59,6 +98,10 @@ export function prepareCheckoutSnapshot(
   }
   if (!verified()) return;
   const revision = expectedRevision || scan.revision;
+  const directoryGit =
+    revision === "unversioned"
+      ? setupTools(scan.path, database)?.git
+      : undefined;
   const scope =
     revision === "unversioned"
       ? undefined
@@ -73,9 +116,27 @@ export function prepareCheckoutSnapshot(
   return async () => {
     if (!verified()) return;
     let digest;
-    if (!scope?.checkout)
-      digest = await directoryContentDigest(scan.path, [scan.directory]);
-    else {
+    if (!scope?.checkout) {
+      const check = () => {
+        if (
+          directoryGit &&
+          checkoutGit(directoryGit, scan.path, [
+            "rev-parse",
+            "--verify",
+            "HEAD",
+          ]).status === 0
+        )
+          throw new Error(validation?.headChanged ?? changed);
+      };
+      check();
+      digest = await directoryContentDigest(
+        scan.path,
+        [scan.directory],
+        "checkout",
+        directoryGit,
+      );
+      check();
+    } else {
       const { git, root } = scope.checkout;
       const checkHead = () => {
         const head = checkoutGit(git, scan.path, ["rev-parse", "HEAD"]);
@@ -100,8 +161,7 @@ export function prepareCheckoutSnapshot(
           throw new Error(
             "Committed-diff scans require a full repository checkout. Sparse checkouts are not supported; materialize skipped tracked files and retry.",
           );
-        // Python verifies assume-unchanged files against a private index.
-        if (/(?:^|\0)h /u.test(entries)) return;
+        if (/(?:^|\0)h /u.test(entries)) verifyAssumedUnchanged(git, scan.path);
       }
     }
     if (!digest || !verified()) return;
@@ -140,11 +200,6 @@ export async function requireMatchingPatchDigest(
     throw new Error(
       "Generated remediation states require a scan-local patch path and digest.",
     );
-  if (
-    process.platform !== "darwin" &&
-    (process.platform !== "linux" || !existsSync("/proc/self/fd"))
-  )
-    return;
   if (relative.startsWith("/") || relative.split("/").includes(".."))
     throw new Error(patchError);
   const { directory } = readScan(database, scanId);
@@ -159,13 +214,14 @@ export async function requireMatchingPatchDigest(
   }
   let actual;
   try {
-    const uid = process.geteuid!();
-    if (reader.verify().uid !== BigInt(uid))
+    const uid = process.geteuid?.();
+    if (uid !== undefined && reader.verify().uid !== BigInt(uid))
       throw new Error("Scan directory must be owned by the current user.");
-    for (const parent of ancestors(dirname(directory))) {
-      const problem = scanParentProblem(lstatSync(parent), uid);
-      if (problem) throw new Error(`Scan output parent ${problem}.`);
-    }
+    if (uid !== undefined)
+      for (const parent of ancestors(dirname(directory))) {
+        const problem = scanParentProblem(lstatSync(parent), uid);
+        if (problem) throw new Error(`Scan output parent ${problem}.`);
+      }
     try {
       const path = trackingPortableRelativePath(
         posix.normalize(relative),

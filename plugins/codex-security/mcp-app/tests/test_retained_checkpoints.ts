@@ -6,9 +6,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { bundledMcpUrl, importSource } from "./import-module.ts";
-import { reference } from "./retention-reference.ts";
+import { assertRetained } from "./retention-reference.ts";
 import { finding, apiSurface } from "./scan-draft-fixture.ts";
-import { fixturePython } from "./support/python.ts";
 import {
   createWorkbenchFixture,
   createWorkerFixture,
@@ -98,34 +97,24 @@ test(
       ),
       status: "failed",
     };
-    function compare() {
-      const workers = db
-        .prepare(
-          "SELECT * FROM deep_scan_workers WHERE scan_id=? ORDER BY created_at,id",
-        )
-        .all(scanId);
-      const expected = JSON.parse(
-        execFileSync(fixturePython, ["-B", "-c", reference], {
-          cwd: join(pluginRoot, "scripts"),
-          encoding: "utf8",
-          input: JSON.stringify({
-            scanDir,
-            scanId,
-            binding,
-            workers,
-            modelSource: true,
-          }),
-        }),
-      );
+    function compare(labels: string[]) {
       const plan = captureWorkers(db, scan, binding);
       assert.ok(plan);
-      assert.deepEqual(plan.documents, expected.documents);
-      assert.equal(plan.modelSource, expected.source[0]);
+      assertRetained(plan.documents, labels);
+      const [manifest, , review] = plan.documents;
+      assert.deepEqual(manifest.scan.threatModel, {
+        ...base.threatModel,
+        origin: "recovered",
+      });
+      assert.ok(plan.modelSource in manifest.scan.preservedSources);
+      assert.equal(review.surfaces.length, 2);
+      assert.equal(review.deferred.length, 1);
+      assert.deepEqual(review.deferred[0].surfaceIds, [review.surfaces[0].id]);
       return plan;
     }
     await write(context, { ...base, complete: false });
     await writePrivateFile(join(worker.artifactDir, shared), "Private shadow");
-    compare();
+    compare(["first"]);
     const partial = await readFile(worker.resultPath);
     await write(context, {
       ...base,
@@ -138,9 +127,9 @@ test(
     const complete = await readFile(worker.resultPath);
     await writeFile(worker.resultPath, partial);
     await utimes(worker.resultPath, 100, 100);
-    compare();
+    compare(["first", "second"]);
     await writeFile(worker.resultPath, complete);
-    const plan = compare();
+    const plan = compare(["first", "second"]);
     await unlink(join(worker.artifactDir, receipt));
     await assert.rejects(plan.publishCheckpoint(), /changed/);
     await writePrivateFile(join(worker.artifactDir, receipt), "API review");

@@ -16,6 +16,9 @@ export {
   scanRestorationIdentity,
 } from "./src/scan-read-root.js";
 export { sarifSourceHashes } from "./src/sarif-source.js";
+export { readRolloutUsage } from "./src/workbench/rollout-usage.js";
+export { rolloutLines } from "./src/workbench/rollout-files.js";
+export { timestamp as usageTimestamp } from "./src/workbench/usage-values.js";
 export {
   isSealedExport,
   digestSealedScanFiles,
@@ -71,9 +74,44 @@ const lazyCommands = new Map<string, (args: string[]) => Promise<number>>();
 const entryPath = import.meta.url.startsWith("file:")
   ? fileURLToPath(import.meta.url)
   : import.meta.url;
+lazyCommands.set("snapshot-sqlite", async (args) => {
+  const { snapshotSqlite } = await import("./src/helpers/snapshot-sqlite");
+  if (args.length !== 2) {
+    console.error("Usage: snapshot-sqlite <source> <destination>");
+    return args.includes("--help") ? 0 : 2;
+  }
+  await snapshotSqlite(args[0], args[1]);
+  return 0;
+});
 lazyCommands.set("build-explorer", async (args) => {
   const { buildExplorerCommand } = await import("./src/helpers/build-explorer");
   return buildExplorerCommand(args, dirname(dirname(entryPath)));
+});
+lazyCommands.set("deep-scan-config", async (args) => {
+  try {
+    const { values } = parseArgs({
+      args,
+      options: {
+        "available-parallelism": { type: "string" },
+        help: { type: "boolean", short: "h" },
+      },
+    });
+    if (values.help) {
+      console.log("Usage: deep-scan-config --available-parallelism N");
+      return 0;
+    }
+    const count = values["available-parallelism"];
+    if (!count || !/^\d+$/u.test(count) || !(Number(count) > 0))
+      throw new Error("--available-parallelism must be a positive integer.");
+    const { deepSetup } = await import("./src/workbench/setup-inspection");
+    console.log(JSON.stringify(deepSetup().settings));
+    return 0;
+  } catch (error) {
+    console.error(
+      escapeControls(error instanceof Error ? error.message : String(error)),
+    );
+    return 2;
+  }
 });
 const invokedPath = process.argv[1];
 lazyCommands.set("collect-checkmarx", async (args) => {
@@ -114,6 +152,7 @@ function runHelper(): void {
   const [command, ...args] = commandLine;
   const lazyCommand = lazyCommands.get(command);
   const workbenchUsage: Record<string, string> = {
+    "workbench-cli": "Usage: workbench-cli < request.json",
     "write-scan-draft":
       "Usage: write-scan-draft (reads stateDirectory and a staged draft payload from stdin)",
     "save-scan-artifact":
@@ -123,7 +162,7 @@ function runHelper(): void {
     ...Object.fromEntries(
       findingActionNames.map((command) => [
         command,
-        `Usage: ${command}\nReads a JSON object on stdin with stateDirectory and payload. Updates the selected finding or returns requiresPython before committing.`,
+        `Usage: ${command}\nReads a JSON object on stdin with stateDirectory and payload. Updates the selected finding.`,
       ]),
     ),
     "database-info":
@@ -157,11 +196,11 @@ function runHelper(): void {
     "export-findings":
       "Usage: export-findings\nReads stateDirectory and payload with scanId, optional artifact, format and validateOnly from JSON on stdin.",
     "list-findings":
-      "Usage: list-findings\nReads stateDirectory, payload.scanId and page filters from JSON on stdin. Lists finding previews or returns requiresPython for unsupported history.",
+      "Usage: list-findings\nReads stateDirectory, payload.scanId and page filters from JSON on stdin. Lists finding previews.",
     "list-global-findings":
-      "Usage: list-global-findings\nReads stateDirectory and finding filters from JSON on stdin. Lists indexed findings or returns requiresPython for unsupported history.",
+      "Usage: list-global-findings\nReads stateDirectory and finding filters from JSON on stdin. Lists indexed findings.",
     "list-repositories":
-      "Usage: list-repositories\nReads stateDirectory and repository filters from JSON on stdin. Lists repositories or returns requiresPython for unsupported history.",
+      "Usage: list-repositories\nReads stateDirectory and repository filters from JSON on stdin. Lists repositories.",
     "list-unmatched-scan-pairs":
       "Usage: list-unmatched-scan-pairs\nReads stateDirectory, payload.repository and optional matching filters from JSON on stdin.",
     "compare-scans":
@@ -169,35 +208,35 @@ function runHelper(): void {
     "save-scan-comparison":
       "Usage: save-scan-comparison\nReads stateDirectory, payload.beforeScanId, afterScanId, matchesJson and optional write guards from JSON on stdin.",
     "list-scans":
-      "Usage: list-scans\nReads stateDirectory and scan filters from JSON on stdin. Lists scans or returns requiresPython for unsupported filters, checkout identities or timestamps.",
+      "Usage: list-scans\nReads stateDirectory and scan filters from JSON on stdin. Lists scans.",
     "begin-deep-scan":
-      "Usage: begin-deep-scan\nReads stateDirectory and a Deep Scan request from JSON on stdin. Unsupported registrations require Python.",
+      "Usage: begin-deep-scan\nReads stateDirectory and a Deep Scan request from JSON on stdin.",
     "claim-deep-scan-coordinator":
-      "Usage: claim-deep-scan-coordinator\nReads stateDirectory and a coordinator claim from JSON on stdin. Unsupported requests require Python.",
+      "Usage: claim-deep-scan-coordinator\nReads stateDirectory and a coordinator claim from JSON on stdin.",
     "finish-deep-scan":
-      "Usage: finish-deep-scan\nReads stateDirectory and a Deep Scan completion from JSON on stdin. Unsupported publications require Python.",
+      "Usage: finish-deep-scan\nReads stateDirectory and a Deep Scan completion from JSON on stdin.",
     "fail-deep-scan":
-      "Usage: fail-deep-scan\nReads stateDirectory and a Deep Scan failure from JSON on stdin. Unsupported requests require Python.",
+      "Usage: fail-deep-scan\nReads stateDirectory and a Deep Scan failure from JSON on stdin.",
     "record-deep-scan-publication-failure":
-      "Usage: record-deep-scan-publication-failure\nReads stateDirectory and a stopped publication error from JSON on stdin. Unsupported requests require Python.",
+      "Usage: record-deep-scan-publication-failure\nReads stateDirectory and a stopped publication error from JSON on stdin.",
     "get-deep-scan":
-      "Usage: get-deep-scan\nReads stateDirectory and payload.scanId and payload.threadId from JSON on stdin. Returns requiresPython for unsupported requests.",
+      "Usage: get-deep-scan\nReads stateDirectory and payload.scanId and payload.threadId from JSON on stdin.",
     "upsert-deep-scan-worker":
-      "Usage: upsert-deep-scan-worker\nReads stateDirectory and a worker mutation payload from JSON on stdin. Returns requiresPython for unsupported requests.",
+      "Usage: upsert-deep-scan-worker\nReads stateDirectory and a worker mutation payload from JSON on stdin.",
     "record-deep-scan-iteration":
-      "Usage: record-deep-scan-iteration\nReads stateDirectory and a checkpoint payload with ordered inputWorkerId entries from JSON on stdin. Returns requiresPython for unsupported requests.",
+      "Usage: record-deep-scan-iteration\nReads stateDirectory and a checkpoint payload with ordered inputWorkerId entries from JSON on stdin.",
     "acknowledge-deep-scan-result":
-      "Usage: acknowledge-deep-scan-result\nReads stateDirectory and payload.scanId from JSON on stdin. Returns requiresPython for unsupported requests.",
+      "Usage: acknowledge-deep-scan-result\nReads stateDirectory and payload.scanId from JSON on stdin.",
     "rename-scan":
       "Usage: rename-scan\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId and name. Changes only the scan's display name.",
     "finding-issues":
       "Usage: finding-issues\nReads stateDirectory and payload from JSON on stdin. Inspects or records issue receipts for a sealed scan. Set requireHistory to bind publication to a completed local scan.",
     "get-scan-feedback":
-      "Usage: get-scan-feedback\nReads stateDirectory and payload.scanId from JSON on stdin. Returns reviewed false positives or requiresPython for unsupported history.",
+      "Usage: get-scan-feedback\nReads stateDirectory and payload.scanId from JSON on stdin. Returns reviewed false positives.",
     "inspect-target":
       "Usage: inspect-target\nReads payload.targetPath from JSON on stdin. Returns directory and Git metadata.",
     "inspect-setup":
-      "Usage: inspect-setup\nReads the selected setup from JSON on stdin. Returns validated setup or requiresPython.",
+      "Usage: inspect-setup\nReads the selected setup from JSON on stdin. Returns validated setup.",
     "create-workspace":
       "Usage: create-workspace\nReads stateDirectory and a workspace setup payload from JSON on stdin.",
     "get-workspace":
@@ -211,7 +250,7 @@ function runHelper(): void {
       ]),
     ),
     "get-scan":
-      "Usage: get-scan\nReads stateDirectory and payload.scanId from JSON on stdin. Plain reads accept occurrenceId and includeCoverageDetails. Remediation assignments require occurrenceId, requestId and actionToken. Unsupported reads return requiresPython.",
+      "Usage: get-scan\nReads stateDirectory and payload.scanId from JSON on stdin. Plain reads accept occurrenceId and includeCoverageDetails. Remediation assignments require occurrenceId, requestId and actionToken.",
     "get-scan-progress":
       "Usage: get-scan-progress\nReads stateDirectory and payload.scanId from JSON on stdin. Returns current progress.",
     "update-progress":
@@ -321,7 +360,10 @@ function runHelper(): void {
         return;
       }
       let result: unknown;
-      if (command === "database-info") {
+      if (command === "workbench-cli") {
+        const { workbenchCli } = await import("./src/workbench/cli");
+        result = await workbenchCli(JSON.parse(decodeUtf8(readFileSync(0))));
+      } else if (command === "database-info") {
         const { databaseInfo } = await import("./src/workbench/database");
         result = await databaseInfo(JSON.parse(decodeUtf8(readFileSync(0))));
       } else {
@@ -334,27 +376,16 @@ function runHelper(): void {
       }
       // Preparation commits before response serialization, as other workbench writes do.
       if (command === "local-dedupe") requireFiniteNumbers(result);
-      console.log(
-        stringifyJson(result, 0).replace(/[\p{Cc}\p{Cf}]/gu, (character) =>
-          character
-            .split("")
-            .map(
-              (unit) =>
-                `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`,
-            )
-            .join(""),
-        ),
-      );
+      if (result !== undefined) printWorkbenchResult(result);
     })().catch((error: unknown) => {
       console.error(
         escapeControls(error instanceof Error ? error.message : String(error)),
       );
       process.exitCode =
-        command === "finding-issues" &&
         error instanceof Error &&
         "exitCode" in error &&
-        error.exitCode === 73
-          ? 73
+        (error.exitCode === 2 || error.exitCode === 73)
+          ? error.exitCode
           : 1;
     });
   } else {
@@ -362,5 +393,33 @@ function runHelper(): void {
       `Usage: launch_codex_security_mcp[.cmd] --helper <generate-in-scope-files | make-repo-scope-input | make-diff-rank-input | resolve-security-md | normalize-candidates | validate-patch-risk-assessment | ${Array.from(lazyCommands.keys()).join(" | ")} | finalize-scan-contract | validate-scan-contract | validate-tracking-source | copy-deep-review-input | bind-repo-scopes | ${Object.keys(workbenchUsage).join(" | ")}> [options]`,
     );
     process.exitCode = 2;
+  }
+}
+
+function printWorkbenchResult(result: unknown) {
+  console.log(
+    stringifyJson(result, 0).replace(/[\p{Cc}\p{Cf}]/gu, (character) =>
+      character
+        .split("")
+        .map((unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`)
+        .join(""),
+    ),
+  );
+}
+export async function runWorkbenchCli(args: string[]) {
+  try {
+    const { runWorkbench } = await import("./src/workbench/cli");
+    const result = await runWorkbench(args);
+    if (result !== undefined) printWorkbenchResult(result);
+  } catch (error) {
+    console.error(
+      escapeControls(error instanceof Error ? error.message : String(error)),
+    );
+    process.exitCode =
+      error instanceof Error &&
+      "exitCode" in error &&
+      (error.exitCode === 2 || error.exitCode === 73)
+        ? error.exitCode
+        : 1;
   }
 }

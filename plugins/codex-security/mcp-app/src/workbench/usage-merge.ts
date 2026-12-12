@@ -2,27 +2,31 @@ import { isDeepStrictEqual } from "node:util";
 import { compareCodePoints } from "../helpers/json";
 import { isRecord } from "../record";
 import { isSafeNonNegativeInteger } from "../token-usage";
-import { scanStartKey } from "./scan-summary";
+
 import { costWarning } from "./usage-schema";
 export { encodeScanCost, parseScanCost } from "./usage-schema";
-import { tokenFields, UsageRequiresPython } from "./usage-values";
+import { historicalTime } from "./completion-time";
+import { tokenFields, UsageError } from "./usage-values";
 
 type Fields = Record<string, unknown>;
 
 function time(value: unknown) {
-  const key = typeof value === "string" ? scanStartKey(value) : null;
-  if (key === "legacy") throw new UsageRequiresPython();
-  return key ?? "";
+  const instant = historicalTime(value);
+  return instant
+    ? String(instant.second + 62135596800).padStart(12, "0") +
+        "." +
+        instant.fraction
+    : "";
 }
 
 function count(value: unknown) {
-  if (!isSafeNonNegativeInteger(value)) throw new UsageRequiresPython();
+  if (!isSafeNonNegativeInteger(value)) throw new UsageError();
   return value;
 }
 
 function strings(value: unknown): string[] {
   if (!Array.isArray(value) || !value.every((item) => typeof item === "string"))
-    throw new UsageRequiresPython();
+    throw new UsageError();
   return value;
 }
 function union(a: string[], b: string[]) {
@@ -192,10 +196,10 @@ export function mergeScanUsageFields(
   const limits = new Map<string, Fields>();
   for (const value of measurements) {
     const snapshots = value.accountRateLimits ?? [];
-    if (!Array.isArray(snapshots)) throw new UsageRequiresPython();
+    if (!Array.isArray(snapshots)) throw new UsageError();
     for (const limit of snapshots) {
       if (!isRecord(limit) || typeof limit.limitId !== "string")
-        throw new UsageRequiresPython();
+        throw new UsageError();
       if (!limit.primary && !limit.secondary) continue;
       const other = limits.get(limit.limitId);
       if (!other || time(limit.observedAt) >= time(other.observedAt))

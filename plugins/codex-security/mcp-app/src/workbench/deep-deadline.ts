@@ -1,4 +1,7 @@
 import { hash } from "node:crypto";
+import { join } from "node:path";
+import type { FindingsDocument, ScanManifest } from "../models";
+import { recoverUnsealedFindings } from "./retained-findings";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { isRecord } from "../record";
@@ -16,6 +19,7 @@ import {
   workbenchCompletionBinding,
 } from "./completion-binding";
 import { completionDocument } from "./completion-parent";
+import { observeWorkers } from "./worker-observation";
 import { captureWorkers } from "./retained-workers";
 import { publishStoppedOutputs } from "./stopped-outputs";
 
@@ -55,12 +59,22 @@ export async function prepareDeepDeadline(
   now: string,
   preserveReduction: boolean,
   pluginRoot?: string,
+  allowEmpty = false,
 ) {
   const scan = completionScan(db, id);
   const dir = String(scan.scan_dir);
   const bytes = readCompletionFile(dir, "scan-manifest.json");
-  const manifest = bytes && completionDocument(bytes);
-  if (!manifest || !isRecord(manifest.scan)) return;
+  const manifest = bytes ? completionDocument(bytes) : undefined;
+  if (manifest ? !isRecord(manifest.scan) : !allowEmpty || bytes) return;
+  if (
+    !manifest &&
+    !readCompletionFile(dir, "findings.json") &&
+    !readCompletionFile(dir, "checkpoint-head.json")
+  ) {
+    const workers = observeWorkers(db, scan);
+    if (workers && workers.drafts.length === 0)
+      return async (commit: () => void) => commit();
+  }
   const binding = workbenchCompletionBinding(scan, now, undefined, pluginRoot);
   const options = {
     completionBinding: binding,
@@ -74,8 +88,59 @@ export async function prepareDeepDeadline(
     preserveReduction,
   });
   if (!plan) return;
-  const [document, , review] = plan.documents;
+  const [document, draft, review] = plan.documents;
   if (!isRecord(document.scan)) return;
+  // The completed reduction has already passed strict validation. Salvage
+  // each unfinished worker finding independently before combining it with
+  // that authoritative parent, keeping all valid siblings.
+  if (
+    Array.isArray(draft.findings) &&
+    draft.findings.length > plan.workerStart
+  ) {
+    const worker: FindingsDocument = {
+      documentType: "codex-security.findings",
+      schemaVersion: "1.0",
+      scanId: id,
+      findings: draft.findings.splice(plan.workerStart),
+    };
+    const owners: (string | undefined)[] = [];
+    const workerId = (value: unknown) => {
+      if (!isRecord(value)) return;
+      const id = isRecord(value.provenance)
+        ? value.provenance.workerId
+        : value.workerId;
+      return typeof id === "string" ? id : undefined;
+    };
+    const discarded = await recoverUnsealedFindings(
+      { id, target: binding.target } as ScanManifest["scan"],
+      worker,
+      dir,
+      plan.warnings,
+      pluginRoot ? join(pluginRoot, "schemas") : undefined,
+      (value) => owners.push(workerId(value)),
+    );
+    draft.findings.push(...worker.findings);
+    if (discarded.length) {
+      const deferred = Array.isArray(review.deferred) ? review.deferred : [];
+      review.deferred = [
+        ...deferred,
+        ...discarded.map((reason, index) => ({
+          id:
+            (owners[index] ? owners[index] + "/" : "") +
+            "discarded-finding-" +
+            (index + 1),
+          ...(owners[index] ? { workerId: owners[index] } : {}),
+          reason,
+        })),
+      ];
+      if (Array.isArray(review.surfaces))
+        for (const row of review.surfaces) {
+          const id = workerId(row);
+          if (id && owners.includes(id) && row.disposition === "reported")
+            row.disposition = "needs_follow_up";
+        }
+    }
+  }
   delete document.scan.complete;
   markDeadline(review, preserveReduction);
   if (!preserveReduction && options.expectedCoverageMode === "scoped_path")
@@ -121,7 +186,7 @@ export async function prepareDeepDeadline(
   const warnings = JSON.parse(
     String(scan.completion_warnings_json),
   ) as string[];
-  warnings.push(...prepared.warnings);
+  warnings.push(...plan.warnings, ...prepared.warnings);
   return async (commit: () => void) => {
     try {
       await publishStoppedOutputs(

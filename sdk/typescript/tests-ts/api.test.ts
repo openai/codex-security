@@ -130,14 +130,11 @@ import { restoreScanKnowledge } from "../src/scan-inputs.js";
 import { VERSION } from "../src/version.js";
 import { createProviderProfile } from "../src/provider-profile.js";
 import { nodeCommand, gitText } from "./support/shell.js";
-import { useTestPython } from "./support/python.js";
 import {
   scanRegistrationArguments,
   workbenchCommand,
 } from "./support/workbench-command.js";
 import { fail, rejecting, throwing } from "./support/errors.js";
-
-const pythonExecutable = useTestPython();
 
 function workbenchWithFileCount(
   scopeFileCount: number | null,
@@ -342,7 +339,6 @@ describe("CodexSecurity orchestration", () => {
           CODEX_SECURITY_STATE_DIR: state,
           CODEX_STATE_DB: database,
         },
-        resolvePluginPython: async () => "/managed/python",
         prepareOutputDir: async () => scanDir,
         runWorkbench: async (options, args, input) => {
           if (args[0] === "register-cli-scan") {
@@ -458,7 +454,7 @@ describe("CodexSecurity orchestration", () => {
     },
   );
 
-  test("rejects a missing repository before discovering Python or announcing a scan", async () => {
+  test("rejects a missing repository before announcing a scan", async () => {
     await using client = new CodexSecurity({
       pythonPath: "/definitely/missing/python",
     });
@@ -730,9 +726,9 @@ describe("CodexSecurity orchestration", () => {
     }
   });
 
-  test("excludes all ambient key spellings from Python and Codex in ChatGPT mode", async () => {
+  test("excludes all ambient key spellings from the workbench and Codex in ChatGPT mode", async () => {
     const f = await scanDirectories();
-    let python;
+    let workbench;
     await using start = captureScanStart(
       f,
       {},
@@ -745,14 +741,14 @@ describe("CodexSecurity orchestration", () => {
             codex_api_key: "inner",
           },
         })),
-        resolvePluginPython: async (options) => {
-          python = options?.environment;
-          return "/managed/python";
+        runWorkbench: async (options, args, input) => {
+          workbench = options.environment;
+          return mockWorkbench(args, input);
         },
       },
     );
     const { codex } = await start.run({ auth: "chatgpt" });
-    for (const environment of [python, codex.env])
+    for (const environment of [workbench, codex.env])
       expect(
         Object.keys(environment!).filter((name) =>
           /^(openai|codex)_api_key$/i.test(name),
@@ -1253,7 +1249,6 @@ describe("CodexSecurity orchestration", () => {
             CODEX_SQLITE_HOME: join(root, "ignored"),
             CODEX_SECURITY_STATE_DIR: state,
           },
-          resolvePluginPython: async () => "/managed/python",
           prepareOutputDir: async () => scanDir,
           repositoryRevision: async () => "deadbeef",
           runWorkbench: async (options, args, input) => {
@@ -1382,7 +1377,6 @@ describe("CodexSecurity orchestration", () => {
     const onScanRegistered = mock();
     await using client = TestClient.withDependencies({
       prepareRuntime: async () => preparedRuntime(codexHome),
-      resolvePluginPython: async () => "/managed/python",
       repositoryRevision: async () => null,
       runWorkbench: async () => {
         throw new Error("Output directory already registered");
@@ -1542,7 +1536,6 @@ describe("CodexSecurity orchestration", () => {
         { pluginPath: PLUGIN_ROOT },
         {
           prepareRuntime: async () => preparedRuntime(codexHome),
-          resolvePluginPython: async () => "/managed/python",
           repositoryRevision: async () => {
             if (failurePoint === "revision")
               throw new Error("fixture revision rejected");
@@ -1589,7 +1582,6 @@ describe("CodexSecurity orchestration", () => {
     async (mode) => {
       const { root, repository, codexHome, scanDir } = await scanDirectories();
       const environment = { CODEX_SECURITY_STATE_DIR: join(root, "state") };
-      const python = pythonExecutable()!;
       const controller = new AbortController();
       let registeredId: string | undefined;
       await using client = new TestClient(
@@ -1599,8 +1591,9 @@ describe("CodexSecurity orchestration", () => {
           prepareRuntime:
             mode === "mock"
               ? rejecting("Mock scan initialized Codex")
-              : async () => preparedRuntime(codexHome),
-          resolvePluginPython: async () => python,
+              : runtimePreparer(codexHome, () => ({
+                  environment: { PATH: process.env["PATH"]! },
+                })),
           repositoryRevision: async () => null,
           runWorkbench: async (options, args, input) => {
             const result = await runWorkbench(options, args, input);
@@ -1622,7 +1615,7 @@ describe("CodexSecurity orchestration", () => {
       ).rejects.toThrow(ScanInterruptedError);
       expect(registeredId).toEqual(expect.any(String));
       const { scan } = await runWorkbench(
-        { environment, python, pluginRoot: PLUGIN_ROOT },
+        { environment, pluginRoot: PLUGIN_ROOT },
         ["get-scan", "--scan-id", registeredId!],
       );
       expect(scan).toMatchObject({
@@ -1646,8 +1639,9 @@ describe("CodexSecurity orchestration", () => {
         {},
         {
           environment: { CODEX_SECURITY_STATE_DIR: join(root, "state") },
-          prepareRuntime: async () => preparedRuntime(codexHome),
-          resolvePluginPython: async () => "/managed/python",
+          prepareRuntime: runtimePreparer(codexHome, () => ({
+            environment: { PATH: process.env["PATH"]! },
+          })),
           repositoryRevision: async () => null,
           resolveScanCyberAccessProgram: async () => "daybreak_blue",
           runWorkbench: async (_options, args, input): Promise<JsonObject> => {
@@ -1660,7 +1654,6 @@ describe("CodexSecurity orchestration", () => {
             const result = await runWorkbench(
               {
                 ..._options,
-                python: pythonExecutable()!,
                 pluginRoot: PLUGIN_ROOT,
               },
               args,
@@ -1734,7 +1727,6 @@ describe("CodexSecurity orchestration", () => {
     "cancels registration at $boundary via $cancel, mode=$mode",
     async ({ boundary, cancel, mode }) => {
       const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const python = pythonExecutable()!;
       const environment = {
         PATH: process.env["PATH"],
         SystemRoot: process.env["SystemRoot"],
@@ -1742,7 +1734,7 @@ describe("CodexSecurity orchestration", () => {
         TMP: process.env["TMP"],
         CODEX_SECURITY_STATE_DIR: join(root, "state"),
       };
-      const workbench = workbenchCommand(python, () => environment);
+      const workbench = workbenchCommand(() => environment);
       const guardCreated =
         boundary === "fresh guard" || boundary === "empty archive guard";
       const deep = guardCreated || boundary === "before fresh guard";
@@ -1784,75 +1776,55 @@ describe("CodexSecurity orchestration", () => {
       ]) {
         await cp(join(PLUGIN_ROOT, file), join(pluginRoot, file));
       }
-      await mkdir(join(pluginRoot, "scripts"), { recursive: true });
+      await mkdir(join(pluginRoot, "mcp"), { recursive: true });
       const afterRename = boundary === "commit" || boundary === "rollback";
-      const hook = guardCreated
-        ? "register_windows_resume_output"
-        : afterRename || fresh
-          ? "insert_running_scan"
-          : "capture_source_scopes";
       const framedArgument = "--fixture-message=出力\0literal\nsecond line";
-      const entrypoint = join(pluginRoot, "scripts", "workbench_db.py");
-      const controlledScript = guardCreated
-        ? join(pluginRoot, "scripts", "registration_fixture.py")
-        : entrypoint;
+      // Gate the real SQLite insertion from a worker so its synchronous
+      // transaction can wait for a cancellation without yielding to the event loop.
+      const gate = `
+        const { workerData } = require("node:worker_threads");
+        const socket = require("node:net").connect(${address.port}, "127.0.0.1", () => socket.write("ready"));
+        socket.on("data", data => {
+          if (data.toString() === "p") return socket.write("alive");
+          Atomics.store(workerData, 0, 1);
+          Atomics.notify(workerData, 0);
+          socket.end();
+        });
+      `;
       await writeFile(
-        controlledScript,
-        `import io, runpy, socket, sys
-from contextlib import contextmanager
-from pathlib import Path
-
-workbench = runpy.run_path(${JSON.stringify(join(PLUGIN_ROOT, "scripts", "workbench_db.py"))})
-namespace = workbench["main"].__globals__
-original = namespace["${hook}"]
-
-def wait_at_boundary():
-    with socket.create_connection(("127.0.0.1", ${address.port})) as connection:
-        connection.sendall(b"ready")
-        if connection.recv(1) == b"p":
-            connection.sendall(b"alive")
-            connection.recv(1)
-
-def paused(*args, **options):
-    if ${JSON.stringify(hook)} == "insert_running_scan":
-        assert args[0].in_transaction
-    wait_at_boundary()
-    if ${JSON.stringify(boundary)} == "rollback":
-        raise RuntimeError("synthetic registration failure after rename")
-    return original(*args, **options)
-
-@contextmanager
-def paused_guard(*args, **options):
-    with original(*args, **options):
-        wait_at_boundary()
-        yield
-
-def main(**kwargs):
-    sys.stdout.reconfigure(newline="\\r\\n")
-    if sys.argv[1:2] == ["register-cli-scan"] and "--help" not in sys.argv:
-        sys.argv.remove(${JSON.stringify(framedArgument)})
-        payload = sys.stdin.buffer.read()
-        Path(${JSON.stringify(join(root, "registration-input.json"))}).write_bytes(payload)
-        sys.stdin = io.TextIOWrapper(io.BytesIO(payload), encoding="utf-8")
-        namespace["${hook}"] = ${guardCreated ? "paused_guard" : "paused"}
-    workbench["main"](**kwargs)
-
-if __name__ == "__main__":
-    main()
+        join(pluginRoot, "mcp", "helpers.mjs"),
+        `import assert from "node:assert/strict";
+import fs from "node:fs";
+import { Worker } from "node:worker_threads";
+import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
+const read = fs.readFileSync;
+const request = JSON.parse(read(0));
+fs.readFileSync = (path, ...args) => path === 0 ? Buffer.from(JSON.stringify(request)) : read(path, ...args);
+function pause() {
+  const workerData = new Int32Array(new SharedArrayBuffer(4));
+  new Worker(${JSON.stringify(gate)}, { eval: true, workerData });
+  assert.notEqual(Atomics.wait(workerData, 0, 0, 15000), "timed-out");
+}
+if (request.args?.[0] === "register-cli-scan") {
+  assert.equal(request.args.pop(), ${JSON.stringify(framedArgument)});
+  fs.writeFileSync(${JSON.stringify(join(root, "registration-input.json"))}, request.input);
+  if (${afterRename || guardCreated || fresh}) {
+    const original = DatabaseSync.prototype.prepare;
+    DatabaseSync.prototype.prepare = function(sql, ...args) {
+      if (/INSERT INTO scans\\b/i.test(sql)) {
+        assert.ok(this.isTransaction);
+        pause();
+        if (${boundary === "rollback"}) throw Error("synthetic registration failure after rename");
+      }
+      return original.call(this, sql, ...args);
+    };
+  } else pause();
+}
+process.argv[1] = ${JSON.stringify(join(PLUGIN_ROOT, "mcp", "helpers.mjs"))};
+await import(pathToFileURL(process.argv[1]));
 `,
       );
-      if (guardCreated) {
-        // Select a wrapper that starts the delegated workbench as a new __main__.
-        await writeFile(
-          entrypoint,
-          `import runpy
-def main(**kwargs):
-    runpy.run_path(${JSON.stringify(controlledScript)}, run_name="__main__")
-if __name__ == "__main__":
-    main()
-`,
-        );
-      }
       let submitted: string | undefined;
       const registration: typeof runWorkbench = async (
         options,
@@ -1878,9 +1850,9 @@ if __name__ == "__main__":
           prepareRuntime: async () => {
             const runtime = preparedRuntime(codexHome);
             runtime.plugin.pluginRoot = pluginRoot;
+            runtime.environment = { PATH: process.env["PATH"]! };
             return runtime;
           },
-          resolvePluginPython: async () => python,
           repositoryRevision: async () => null,
           runWorkbench: registration,
           createCodex: codexFactory(scanDidNotStart),
@@ -1909,7 +1881,6 @@ if __name__ == "__main__":
               },
               {
                 environment,
-                resolvePluginPython: async () => python,
                 runWorkbench: registration,
               },
             )
@@ -2042,7 +2013,6 @@ if __name__ == "__main__":
     await using client = TestClient.withDependencies({
       environment: { OPENAI_API_KEY: "test-key" },
       prepareRuntime: async () => preparedRuntime(codexHome),
-      resolvePluginPython: async () => "/managed/python",
       repositoryRevision: async () => "deadbeef",
       createCodex: (options: CodexOptions) =>
         codexWithStream(async () => {
@@ -2272,7 +2242,6 @@ if __name__ == "__main__":
         process.chdir(elsewhere);
         return preparedRuntime(codexHome);
       },
-      resolvePluginPython: async () => "/managed/python",
       repositoryRevision: async () => null,
       createCodex: () => fail("Codex reached"),
     });
@@ -2379,7 +2348,6 @@ if __name__ == "__main__":
     );
     expect(env).toMatchObject({
       CODEX_HOME: codexHome,
-      PYTHON: "/managed/python",
       CODEX_SECURITY_REPOSITORY: repository,
       CODEX_SECURITY_SCAN_DIR: scanDir,
       CODEX_SECURITY_PLUGIN_ROOT: PLUGIN_ROOT,
@@ -2795,9 +2763,6 @@ if __name__ == "__main__":
         },
       },
     );
-    const python = spyOn(runtime, "resolveScanPython").mockResolvedValue(
-      "/managed/python",
-    );
     try {
       await expect(
         client.run(repository, {
@@ -2811,7 +2776,6 @@ if __name__ == "__main__":
         ["validation", 8],
       ]);
     } finally {
-      python.mockRestore();
       await client.close();
     }
   });
@@ -7119,8 +7083,11 @@ if __name__ == "__main__":
     const warnings: string[] = [];
     await using client = TestClient.withDependencies({
       ...scanRuntimeDependencies(codexHome, scanDir),
-      resolvePluginPython: async () => join(root, "unavailable-python"),
-      prepareScanArtifactRestorer: runtime.prepareScanArtifactRestorer,
+      prepareScanArtifactRestorer: (options) =>
+        runtime.prepareScanArtifactRestorer(
+          options,
+          join(root, "missing-directory"),
+        ),
       createCodex: codexFactory(turn, "thread-1"),
     });
     const result = await client.run(repository, {
@@ -7957,7 +7924,6 @@ if __name__ == "__main__":
     const options = {
       environment,
       pluginRoot: PLUGIN_ROOT,
-      python: pythonExecutable()!,
     };
     // Includes a leading flag, a quoted secret, more than an argv segment,
     // NUL and unpaired UTF-16 surrogates alongside a valid pair.
@@ -7975,7 +7941,6 @@ if __name__ == "__main__":
       environment,
       createCodex,
       prepareRuntime: runtimePreparer(codexHome, () => ({ environment })),
-      resolvePluginPython: async () => options.python,
       runWorkbench: async (...args) => {
         const result = await runWorkbench(...args);
         if (args[1][0] === "fail-scan")
@@ -8009,7 +7974,6 @@ if __name__ == "__main__":
     await using client = TestClient.withDependencies({
       environment: { CODEX_SECURITY_STATE_DIR: stateDirectory },
       prepareRuntime: async () => preparedRuntime(codexHome),
-      resolvePluginPython: async () => "/managed/python",
       repositoryRevision: async () => "deadbeef",
       createCodex: (options: CodexOptions) =>
         codexWithStream(async () => {
@@ -8049,7 +8013,6 @@ if __name__ == "__main__":
       await using client = TestClient.withDependencies({
         environment: { CODEX_SECURITY_STATE_DIR: stateDirectory },
         prepareRuntime: async () => fail("Runtime must not start"),
-        resolvePluginPython: async () => "/managed/python",
         createCodex: codexMustNotStart,
       });
 
@@ -8136,7 +8099,6 @@ if __name__ == "__main__":
             CODEX_SECURITY_STATE_DIR: link,
             OPENAI_API_KEY: "secret-key",
           },
-          resolvePluginPython: async () => "/managed/python",
           prepareOutputDir: async () => scanDir,
           repositoryRevision: async () => "deadbeef",
           probeCodexSandbox: async (command) => {
@@ -8258,8 +8220,7 @@ if __name__ == "__main__":
         : PLUGIN_ROOT;
     if (source === "selected plugin")
       await cp(PLUGIN_ROOT, pluginRoot, { recursive: true });
-    const python = pythonExecutable()!;
-    const workbench = { python, pluginRoot, environment };
+    const workbench = { pluginRoot, environment };
     const dependencies = {
       ...scanRuntimeDependencies(codexHome, scanDir),
       environment,
@@ -8271,7 +8232,6 @@ if __name__ == "__main__":
           installedRoot: pluginRoot,
         },
       })),
-      resolvePluginPython: async () => python,
       runWorkbench,
     };
     // Native shell policy can exclude untracked files unseen by the host SDK.
@@ -8577,7 +8537,6 @@ if __name__ == "__main__":
     const codexHome = join(root, "codex-home");
     const scanDir = join(root, "scan %PATH_LITERAL% !PATH_LITERAL!");
     const captured = join(root, "captured-%PATH_LITERAL%.json");
-    const python = `/managed/python${injected}`;
     const policyDirectory = "$(touch marker)";
     const paths = [
       "src, v2.ts",
@@ -8621,7 +8580,7 @@ if __name__ == "__main__":
           shell_environment_policy: {
             inherit: "none",
             include_only: ["*"],
-            set: { PYTHON: "wrong", CODEX_HOME: "wrong" },
+            set: { CODEX_HOME: "wrong" },
           },
         },
       },
@@ -8631,7 +8590,6 @@ if __name__ == "__main__":
         prepareRuntime: runtimePreparer(codexHome, () => ({
           environment: { PATH: process.env["PATH"] ?? "" },
         })),
-        resolvePluginPython: async () => python,
         runWorkbench: async (_options, args, input) => {
           const result = mockWorkbench(args, input);
           if (args[0] === "register-cli-scan")
@@ -8654,7 +8612,6 @@ if __name__ == "__main__":
     const file = env["CODEX_SECURITY_TARGET_PATHS_FILE"]!;
     expect(env).toMatchObject({
       CODEX_HOME: codexHome,
-      PYTHON: python,
       CODEX_SECURITY_REPOSITORY: repository,
       CODEX_SECURITY_SCAN_DIR: scanDir,
     });
@@ -8737,31 +8694,15 @@ if __name__ == "__main__":
     }
   });
 
-  test("uses an existing Python scope generator from a custom plugin", async () => {
+  test("uses the TypeScript scope helper from a custom plugin", async () => {
     const { root, repository, codexHome, scanDir } = await scanDirectories();
-    const pluginRoot = join(root, "legacy plugin");
-    await mkdir(join(pluginRoot, "skills", "security-scan"), {
-      recursive: true,
-    });
-    await mkdir(join(pluginRoot, "scripts"));
+    const pluginRoot = join(root, "selected plugin");
     await writeFile(join(repository, "source [1].ts"), "export {};\n");
-    await writeFile(
-      join(pluginRoot, "skills", "security-scan", "SKILL.md"),
-      "Review the requested source.\n",
-    );
-    await writeFile(
-      join(pluginRoot, "scripts", "generate_rank_input.py"),
-      [
-        "import argparse, json",
-        "from pathlib import Path",
-        "parser = argparse.ArgumentParser()",
-        "parser.add_argument('command', choices=['make-repo-scope-input'])",
-        "for name in ('repo', 'scopes-file', 'out'): parser.add_argument('--' + name, required=True)",
-        "args = parser.parse_args()",
-        "scopes = json.loads(Path(args.scopes_file).read_text())",
-        "Path(args.out).write_text(''.join(json.dumps({'path': scope}) + '\\n' for scope in scopes))",
-      ].join("\n"),
-    );
+    await cp(PLUGIN_ROOT, pluginRoot, { recursive: true });
+    const manifestPath = join(pluginRoot, ".codex-plugin", "plugin.json");
+    const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+    delete manifest.codexSecurity.standardScanHandoff;
+    await writeFile(manifestPath, JSON.stringify(manifest));
     await using client = new TestClient(
       { pluginPath: pluginRoot },
       {
@@ -8773,16 +8714,17 @@ if __name__ == "__main__":
             installedRoot: pluginRoot,
           },
         })),
-        resolvePluginPython: async () => pythonExecutable()!,
         createCodex: (options: CodexOptions) =>
           codexWithStream(async (prompt: string) => {
             const command =
               /Scan target paths:.* using (.+)\. Before finalization/u.exec(
                 prompt,
               )?.[1];
-            expect(command).toContain("/scripts/generate_rank_input.py");
-            expect(command).not.toContain("--helper make-repo-scope-input");
-            runPromptCommand(command!, options.env!);
+            expect(command).toContain("--helper make-repo-scope-input");
+            runPromptCommand(command!, {
+              ...options.env!,
+              CODEX_MCP_NODE_PATH: nodeCommand().command,
+            });
             expect(
               JSON.parse(
                 await readFile(
@@ -8790,14 +8732,14 @@ if __name__ == "__main__":
                   "utf8",
                 ),
               ),
-            ).toEqual({ path: "source [1].ts" });
-            throw new Error("legacy scope prepared");
+            ).toMatchObject({ path: "source [1].ts" });
+            throw new Error("custom scope prepared");
           }),
       },
     );
     await expect(
       client.run(repository, { target: ["source [1].ts"] }),
-    ).rejects.toThrow("legacy scope prepared");
+    ).rejects.toThrow("custom scope prepared");
   });
 
   test("resolves distinct Unicode refs to their commits and scopes finalization to the budget", async () => {
@@ -9092,7 +9034,13 @@ if __name__ == "__main__":
       OPENAI_API_KEY: "selected",
       Codex_Api_Key: "secondary",
     };
-    const python = mock(async (_options?: unknown) => "/managed/python");
+    const workbench = mock(
+      async (
+        _options: runtime.WorkbenchCommandOptions,
+        args: readonly string[],
+        input?: string,
+      ) => mockWorkbench(args, input),
+    );
     await using start = captureScanStart(
       f,
       {},
@@ -9105,7 +9053,7 @@ if __name__ == "__main__":
           CODEX_API_KEY: "forwarded",
           codex_api_key: "lower",
         })),
-        resolvePluginPython: python,
+        runWorkbench: workbench,
         resolveCodexCommand: throwing("Unexpected native login"),
       },
     );
@@ -9122,10 +9070,13 @@ if __name__ == "__main__":
         /^(openai|codex)_api_key$/i.test(key),
       ),
     ).toEqual([]);
-    expect(python.mock.lastCall?.[0]).toMatchObject({
-      environment,
-      protectedRoot: await realpath(f.repository),
-    });
+    expect(workbench.mock.calls.length).toBeGreaterThan(0);
+    for (const [{ environment }] of workbench.mock.calls)
+      expect(
+        Object.keys(environment).filter((key) =>
+          /^(openai|codex)_api_key$/i.test(key),
+        ),
+      ).toEqual([]);
     expect(existsSync(join(f.codexHome, "auth.json"))).toBe(false);
   });
 
@@ -9287,7 +9238,6 @@ if __name__ == "__main__":
     const createCodex = mock(throwing("turn continued after close"));
     const client = TestClient.withDependencies({
       prepareRuntime: async () => preparedRuntime(codexHome),
-      resolvePluginPython: async () => "/managed/python",
       prepareOutputDir: async () => scanDir,
       repositoryRevision: async () => {
         started.resolve();

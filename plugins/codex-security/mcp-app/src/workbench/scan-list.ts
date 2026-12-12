@@ -29,14 +29,14 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
   const scope = request.repository
     ? repositoryScope(database, request.repository, decoder)
     : undefined;
-  if (request.repository && !scope) return { requiresPython: true };
+  if (request.repository && !scope) return page([], 0, limit, request.offset);
   if (scope) {
     filters.push(scope.clause);
     values.push(...scope.values);
   }
   if (request.scanRoot) {
     const root = resolvedPathText(request.scanRoot, false);
-    if (!root.isWellFormed()) return { requiresPython: true };
+    if (!root.isWellFormed()) return { requiresCompatibility: true };
     const prefix = root.endsWith("/") ? root : root + "/";
     filters.push("(scans.scan_dir = ? OR substr(scans.scan_dir, 1, ?) = ?)");
     values.push(root, Array.from(prefix).length, prefix);
@@ -57,21 +57,12 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
     filters.push("scans.status = ? AND scans.canceled_at IS NULL");
     values.push(request.status);
   }
-  // Some SQLite bindings swallow exceptions in callbacks. Remember
-  // unsupported values even when filtering or LIMIT excludes their row.
-  let requiresPython = false;
-  function fold(value: string) {
-    const folded = caseFold(value);
-    if (folded === undefined) requiresPython = true;
-    return folded ?? "";
-  }
-  const query = fold(stripScanText(request.query ?? ""));
-  if (requiresPython) return { requiresPython: true };
+  const query = caseFold(stripScanText(request.query ?? ""));
   if (query) {
     database.function("scan_matches", { deterministic: true }, (value) =>
       Number(
         value !== null &&
-          fold(decoder.decode(value as Uint8Array)).includes(query),
+          caseFold(decoder.decode(value as Uint8Array)).includes(query),
       ),
     );
     const matches = [
@@ -94,10 +85,7 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
   const completed = scope && request.status === "complete" && !request.sort;
   if (request.sort || completed) {
     database.function("scan_start", { deterministic: true }, (value) => {
-      const key = scanStartKey(decoder.decode(value as Uint8Array));
-      if (key !== "legacy") return key;
-      requiresPython = true;
-      return null;
+      return scanStartKey(decoder.decode(value as Uint8Array));
     });
     const direction = request.sort === "started_asc" ? "ASC" : "DESC";
     // Remediation changes activity dates. Completed repository scans use
@@ -109,7 +97,7 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
 
   if (request.sort === "name_asc" || request.sort === "name_desc") {
     database.function("scan_folder", { deterministic: true }, (value) =>
-      fold(folderName(decoder.decode(value as Uint8Array))),
+      caseFold(folderName(decoder.decode(value as Uint8Array))),
     );
     const direction = request.sort === "name_asc" ? "ASC" : "DESC";
     order = `scan_folder(CAST(scans.target_path AS BLOB)) ${direction}, ${order}`;
@@ -145,15 +133,13 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
   select.setReadBigInts(true);
   const scans = [];
   for (const row of select.iterate(...values)) {
-    if (requiresPython) return { requiresPython: true };
     for (const [column, value] of Object.entries(row)) {
       if (value instanceof Uint8Array) row[column] = decoder.decode(value);
     }
     const summary = scanSummary(row);
-    if (!summary) return { requiresPython: true };
+    if (!summary) return { requiresCompatibility: true };
     scans.push(summary);
   }
-  if (requiresPython) return { requiresPython: true };
   return page(scans, total, limit, offset);
 }
 
@@ -170,9 +156,7 @@ function page(
 
 export async function listScans(path: string, request: ScanList) {
   if (
-    (request.repository !== undefined &&
-      (process.platform !== "linux" ||
-        request.repository !== resolve(request.repository))) ||
+    (request.repository !== undefined && !isAbsolute(request.repository)) ||
     (request.sort &&
       !["started_asc", "started_desc", "name_asc", "name_desc"].includes(
         request.sort,
@@ -180,7 +164,7 @@ export async function listScans(path: string, request: ScanList) {
     (request.scanRoot &&
       (process.platform === "win32" || !isAbsolute(request.scanRoot)))
   )
-    return { requiresPython: true };
+    return { requiresCompatibility: true };
   const { offset = 0, limit = offset ? 20 : undefined } = request;
   if (
     !Number.isSafeInteger(offset) ||
@@ -193,7 +177,5 @@ export async function listScans(path: string, request: ScanList) {
   // Browsing a fresh profile must not initialize persistent history.
   if (!lstatSync(path, { throwIfNoEntry: false }))
     return page([], 0, limit, offset);
-  return readHistory(path, Boolean(request.repository), (database) =>
-    readPage(database, request, limit),
-  );
+  return readHistory(path, (database) => readPage(database, request, limit));
 }

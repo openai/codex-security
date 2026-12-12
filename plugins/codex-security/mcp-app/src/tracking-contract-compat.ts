@@ -73,7 +73,7 @@ export function trackingPortableRelativePath(
   context: string,
 ): string {
   const normalized = safeRelativePath(value, context);
-  // Python's case-insensitive I also matches dotted/dotless I; dot excludes only LF.
+  // Use the legacy case-insensitive dotted and dotless I rule. Dot excludes only LF.
   const reserved =
     /^(?:con|prn|aux|nul|con[i\u0130\u0131]n\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:\.[^\n]*)?$/iu;
   if (
@@ -117,7 +117,7 @@ export function isTrackingRemoteAuthority(authority: string): boolean {
   );
 }
 
-/** Python's timestamp parser carries excess offset minutes into the hour. */
+/** The legacy timestamp parser carries excess offset minutes into the hour. */
 export function isTrackingDateTime(
   value: string,
   validRfc3339DateTime: (value: string) => boolean,

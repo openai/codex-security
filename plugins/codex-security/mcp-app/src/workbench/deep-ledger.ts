@@ -102,14 +102,7 @@ export function ledgerRecovery(
       snapshot.close();
     }
     const source = { path, info: observed };
-    // Directory enumeration order breaks ties in Python. Let it choose the
-    // backup if the two newest entries cannot be ordered by timestamp.
-    if (
-      interrupted &&
-      backups.length > 1 &&
-      backups[0].info.mtimeNs === backups[1].info.mtimeNs
-    )
-      throw new Error("Candidate ledger backups have ambiguous timestamps.");
+    // Stable sorting preserves enumeration order when two timestamps tie.
     // Validate every input before touching files. The completion lock excludes
     // other publishers until this coordinator adoption commits.
     return (root: Root) => {

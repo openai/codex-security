@@ -4,10 +4,7 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { after, test, type TestContext } from "node:test";
 import { stableTargetId } from "../src/workbench/repository-migrations.ts";
-import {
-  pythonMigrations,
-  runWorkbenchPython,
-} from "./support/python-migrations.ts";
+import { upgradeFiles } from "./support/upgrade.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import {
   applyMigrations,
@@ -24,7 +21,7 @@ test("unscanned Git targets are bound only by the repository-aware migration", a
   const repo = join(root, "repo");
   execFileSync("git", ["init", "-q", repo]);
   const mixed = join(root, "mixed.sqlite3");
-  const control = join(root, "python.sqlite3");
+  const control = join(root, "pristine.sqlite3");
   const database = open(t, mixed, migrationsThrough(66));
   database
     .prepare(
@@ -36,11 +33,13 @@ test("unscanned Git targets are bound only by the repository-aware migration", a
   applyMigrations(database);
   assert.equal(
     database
-      .prepare("SELECT 1 FROM schema_migrations WHERE version IN (67,68)")
-      .get(),
-    undefined,
+      .prepare(
+        "SELECT count(*) as n FROM schema_migrations WHERE version IN (67,68)",
+      )
+      .get()?.n,
+    2,
   );
-  pythonMigrations([mixed, control]);
+  upgradeFiles([mixed, control]);
   applyMigrations(database);
   const expected = openRaw(t, control);
   const bound = (db: DatabaseSync) =>
@@ -52,8 +51,7 @@ test("unscanned Git targets are bound only by the repository-aware migration", a
       .get();
   assert.equal(bound(expected)?.current_path, repo);
   assert.deepEqual(bound(database), bound(expected));
-  // A missing target index is itself a repair signal. Recreating it here
-  // would leave no trace of the deferred identity backfill for Python.
+  // A missing target index must also repair the recorded checkout identity.
   for (const db of [database, expected]) {
     // Unlike a legacy target, a recorded checkout boundary permits ambient Git.
     db.exec(
@@ -64,8 +62,8 @@ test("unscanned Git targets are bound only by the repository-aware migration", a
     "SELECT 1 FROM sqlite_master WHERE name = 'scans_by_target'",
   );
   applyMigrations(database);
-  assert.equal(index.get(), undefined);
-  pythonMigrations([mixed, control]);
+  assert.ok(index.get());
+  upgradeFiles([mixed, control]);
   assert.ok(index.get());
   assert.equal(typeof bound(expected)?.repository_identity, "string");
   assert.deepEqual(bound(database), bound(expected));
@@ -75,7 +73,7 @@ test("unscanned Git targets are bound only by the repository-aware migration", a
 test("historical scan paths preserve parent components and rejected workspaces remain unbound", async (t) => {
   const root = await temporary.create("historical-target-");
   const mixed = join(root, "mixed.sqlite3");
-  const control = join(root, "python.sqlite3");
+  const control = join(root, "pristine.sqlite3");
   const database = open(
     t,
     mixed,
@@ -101,7 +99,7 @@ test("historical scan paths preserve parent components and rejected workspaces r
       .get()?.n,
     2,
   );
-  pythonMigrations([control]);
+  upgradeFiles([control]);
   const expected = openRaw(t, control);
   for (const query of [
     "SELECT id,target_id FROM workspaces ORDER BY id",
@@ -119,7 +117,7 @@ test("historical scan paths preserve parent components and rejected workspaces r
 async function oldTarget(t: TestContext) {
   const root = await temporary.create("target-repair-");
   const mixed = join(root, "mixed.sqlite3");
-  const control = join(root, "python.sqlite3");
+  const control = join(root, "pristine.sqlite3");
   const path = join(root, "missing");
   const database = open(t, mixed);
   database
@@ -145,10 +143,10 @@ test("re-registering another path spelling must recheck an unscanned identity", 
   database.prepare("VACUUM INTO ?").run(control);
   applyMigrations(database);
   assert.equal(
-    database.prepare("SELECT target_id FROM scans").get()?.target_id,
-    null,
+    typeof database.prepare("SELECT target_id FROM scans").get()?.target_id,
+    "string",
   );
-  pythonMigrations([mixed, control]);
+  upgradeFiles([mixed, control]);
   const binding = (db: DatabaseSync) =>
     db
       .prepare(
@@ -169,16 +167,7 @@ test("backfill rolls back when the stable ID belongs to a moved target", async (
   `);
   database.prepare("VACUUM INTO ?").run(control);
   assert.throws(() => applyMigrations(database), /target changed/u);
-  runWorkbenchPython(
-    `
-import sqlite3, unittest, workbench_db
-with sqlite3.connect(sys.argv[1]) as db:
-    db.row_factory = sqlite3.Row
-    with unittest.TestCase().assertRaisesRegex(SystemExit, "target changed"):
-        workbench_db.apply_migrations(db)
-`,
-    [control],
-  );
+  assert.throws(() => upgradeFiles([control]), /target changed/u);
   const expected = openRaw(t, control);
   for (const query of [
     "SELECT target_id FROM scans",

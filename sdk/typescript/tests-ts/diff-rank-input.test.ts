@@ -1,5 +1,3 @@
-import { execNodePython } from "./support/python-probe.js";
-import { useTestPython } from "./support/python.js";
 import { nodeCommand } from "./support/shell.js";
 import { windowsHelperFixture } from "./windows-helper-command.js";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
@@ -18,8 +16,6 @@ import {
 import { basename, dirname, join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-
-const pythonExecutable = useTestPython();
 
 const temporaryRoots = createTemporaryDirectoriesSync(true);
 const testPosix = process.platform === "win32" ? test.skip : test;
@@ -102,6 +98,35 @@ test("local diff previews keep Unicode paths, deleted files and links inside the
   ]);
 });
 
+function inspectCommit(repository: string, head: string) {
+  const result = spawnSync(
+    nodeCommand().command,
+    [
+      join(PLUGIN_ROOT, "scripts", "workbench_db.mjs"),
+      "inspect-setup",
+      "--mode",
+      "diff",
+      "--scope",
+      ".",
+      "--target-path",
+      repository,
+      "--diff-target-kind",
+      "commit",
+      "--diff-head-revision",
+      head,
+    ],
+    {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        CODEX_SECURITY_STATE_DIR: join(dirname(repository), "state"),
+      },
+    },
+  );
+  expect(result.status, result.stderr).toBe(0);
+  return JSON.parse(result.stdout);
+}
+
 test("reads legacy-encoded commit metadata in a Unicode Git checkout", () => {
   const root = temporaryRoots.create("diff-legacy-");
   const repository = join(root, "repository-漢字");
@@ -122,31 +147,18 @@ test("reads legacy-encoded commit metadata in a Unicode Git checkout", () => {
     legacyMessage,
   );
   const legacyHead = git(repository, "rev-parse", "HEAD");
-  execNodePython(
-    pythonExecutable()!,
-    [
-      "-c",
-      `
-import pathlib, sys
-sys.path.insert(0, sys.argv[1])
-import workbench_target as target
-import workbench_db as db
-
-repo = pathlib.Path(sys.argv[2])
-assert target.git_worktree_context(repo) == (repo, ".")
-assert target.git_target_metadata(repo)["commitSubject"] == "café"
-diff = db.require_diff_target(repo, "commit", None, sys.argv[4], None)
-assert diff["kind"] == "commit"
-assert diff["baseRevision"] == sys.argv[3]
-assert diff["headRevision"] == sys.argv[4]
-`,
-      join(PLUGIN_ROOT, "scripts"),
-      repository,
-      head,
-      legacyHead,
-    ],
-    process.env,
-  );
+  expect(inspectCommit(repository, legacyHead)).toMatchObject({
+    target: {
+      targetPath: repository,
+      targetMetadata: { isWorktree: true, commitSubject: "café" },
+    },
+    scope: ".",
+    diffTarget: {
+      kind: "commit",
+      baseRevision: head,
+      headRevision: legacyHead,
+    },
+  });
 });
 
 testPosix(
@@ -297,3 +309,35 @@ for (const mode of ["revisions", "local-patch"] as const)
       }
     },
   );
+
+test.each(["sha1", "sha256"])(
+  "a %s root commit message cannot supply a fake diff parent",
+  (algorithm) => {
+    const root = temporaryRoots.create("diff-parent-");
+    const repository = join(root, "repository");
+    mkdirSync(repository);
+    git(repository, "init", "-q", "--object-format=" + algorithm);
+    writeFileSync(join(repository, "README.md"), "Fixture\n");
+    git(repository, "add", ".");
+    git(repository, "commit", "-qm", "initial");
+    const fake = git(repository, "rev-parse", "HEAD");
+    git(
+      repository,
+      "commit",
+      "--amend",
+      "-qm",
+      "Synthetic root\n\nparent " + fake,
+    );
+    const head = git(repository, "rev-parse", "HEAD");
+    const empty = git(repository, "hash-object", "-t", "tree", "--stdin");
+    const inspection = inspectCommit(repository, head);
+    expect(inspection.diffTarget).toMatchObject({
+      kind: "commit",
+      baseRevision: empty,
+      headRevision: head,
+    });
+    expect(git(repository, "diff", "--name-only", empty, head)).toBe(
+      "README.md",
+    );
+  },
+);

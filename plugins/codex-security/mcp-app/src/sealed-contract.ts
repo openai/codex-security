@@ -105,16 +105,17 @@ function policyProvenance(
 
 async function readThreatModelPath(
   root: ScanRoot,
-  scan: ScanManifest["scan"],
+  scan: Record<string, unknown>,
   signal?: AbortSignal,
+  context = scanProvenance(scan, true),
+  sealed = true,
 ): Promise<string | null> {
   const name = "threatmodel.md";
   const matches = (text: string) =>
     root.reader.matches(name, Buffer.from(text), signal);
-  const context = scanProvenance(scan, true);
   // Earlier diff documents omitted the base and preferred revision over headRevision.
   const versions = context.baseRevision
-    ? [context, scanProvenance(scan, true, true)]
+    ? [context, scanProvenance(scan, sealed, true)]
     : [context];
   for (const provenance of versions) {
     const input = { threatModel: scan.threatModel, provenance };
@@ -138,7 +139,7 @@ async function readThreatModelPath(
   return null;
 }
 
-const legacyModelPaths = [
+export const legacyModelPaths = [
   "threatmodel.md",
   "THREAT_MODEL.md",
   "artifacts/01_context/threat_model.md",
@@ -168,6 +169,7 @@ export async function readThreatModelExport(
   signal?: AbortSignal,
   expectedManifestDigest?: string,
   pluginRoot?: string,
+  schemaDirectory?: string,
 ) {
   return withVerifiedScanRoot(scanDirectory, signal, readModel, "tracking");
 
@@ -203,6 +205,7 @@ export async function readThreatModelExport(
         const loaded = await loadSealedContract(root.path, {
           profile: "threat-model-export",
           pluginRoot,
+          schemaDirectory,
           expectedManifestDigest: `sha256:${hash("sha256", document)}`,
           signal,
         });
@@ -229,7 +232,19 @@ export async function readThreatModelExport(
           const contents = Buffer.from(
             renderThreatModel({ threatModel, provenance }),
           );
+          const path = await readThreatModelPath(
+            root,
+            record,
+            signal,
+            provenance,
+            !!seals,
+          ).catch(() => {
+            // An unavailable projection does not invalidate a canonical model.
+            throwIfAborted(signal);
+            return null;
+          });
           return {
+            path,
             scanIdentity,
             contents,
             provenance,
@@ -255,6 +270,7 @@ export async function readThreatModelExport(
       const content = contents.toString("utf8");
       if (nonblank(content))
         return {
+          path: join(root.path, name),
           scanIdentity,
           contents,
           unsealed: !seals,
@@ -276,6 +292,7 @@ export async function loadSealedContract(
   scanDirectory: string,
   options: {
     pluginRoot?: string;
+    schemaDirectory?: string;
     expectedScanId?: string;
     expectedManifestDigest?: string;
     signal?: AbortSignal;
@@ -406,6 +423,7 @@ async function readSealedContract(
     options.pluginRoot ?? defaultPluginRoot(),
     options.signal,
     exporting || operation === "threat-model-export" ? "sdk" : operation,
+    options.schemaDirectory,
   );
   return withVerifiedScanRoot(
     scanDirectory,
@@ -589,7 +607,7 @@ async function readSealedContract(
   }
 }
 
-/** The Python tracking preflight validates this materialized coverage view for current manifests. */
+/** Tracking validates this materialized coverage view for current manifests. */
 export function trackingReviewState(scan: ScanManifest["scan"]) {
   const mode = scan.mode ?? "repository";
   return {
@@ -647,9 +665,13 @@ export async function validatePreparedDocuments(
   findings: FindingsDocument,
   coverage: CoverageDocument,
   pluginRoot?: string,
+  schemaDirectory?: string,
 ) {
   const validators = await loadContractValidators(
     pluginRoot ?? defaultPluginRoot(),
+    undefined,
+    "sdk",
+    schemaDirectory,
   );
   const documents = {
     "scan-manifest.json": manifest,
@@ -707,14 +729,7 @@ function validateCanonicalContract(
     );
   }
 
-  const requireText = (value: string | undefined, context: string) => {
-    if (profile === "sdk" && value === undefined) return;
-    if (!hasRequiredFindingText(value ?? "")) {
-      throw new ContractValidationError(
-        `${context}: expected a non-empty string.`,
-      );
-    }
-  };
+  const requireText = textValidator(profile);
   const scan = manifest.scan;
   for (const [context, value] of [
     ["manifest.scan.id", scan.id],
@@ -860,8 +875,29 @@ function validateCanonicalContract(
       resolvedDeferredIds.add(resolved.id);
     }
   }
+  validateFindingRows(manifest.scan, findings.findings, profile);
+}
+
+function textValidator(profile: AdmissionProfile) {
+  const requireText = (value: string | undefined, context: string) => {
+    if (profile === "sdk" && value === undefined) return;
+    if (!hasRequiredFindingText(value ?? "")) {
+      throw new ContractValidationError(
+        `${context}: expected a non-empty string.`,
+      );
+    }
+  };
+  return requireText;
+}
+
+export function validateFindingRows(
+  scan: ScanManifest["scan"],
+  rows: FindingsDocument["findings"],
+  profile: AdmissionProfile,
+) {
+  const requireText = textValidator(profile);
   const occurrenceIds = new Set<string>();
-  for (const [findingIndex, finding] of findings.findings.entries()) {
+  for (const [findingIndex, finding] of rows.entries()) {
     const context = `findings.findings[${findingIndex}]`;
     if (occurrenceIds.has(finding.occurrenceId)) {
       throw new ContractValidationError(
@@ -923,8 +959,8 @@ function validateCanonicalContract(
     }
 
     const { findingId, occurrenceId, fingerprints } = deriveFindingIdentity(
-      manifest.scan.id,
-      manifest.scan.target.targetId,
+      scan.id,
+      scan.target.targetId,
       finding.ruleId,
       finding.identity,
     );
@@ -1200,7 +1236,6 @@ export async function matchesSavedArtifact(
   relativePath: string,
   contents: Uint8Array,
 ) {
-  if (process.platform !== "linux") return false;
   const name = trackingPortableRelativePath(relativePath, "Saved artifact");
   const root = openScanReadRoot(path, true);
   try {
@@ -1466,7 +1501,7 @@ function parseJson(
         const fields = decimals.get(row);
         if (!fields) continue;
         if (sarifDecimals) {
-          // Python normalizes canonical coordinates, including 41.0 or 41e0.
+          // Normalize canonical coordinates, including 41.0 or 41e0.
           decimals.delete(row);
         } else {
           const line = fields.has("startLine") ? "startLine" : "endLine";
@@ -1480,7 +1515,7 @@ function parseJson(
   return payload;
 }
 
-function validateParsedJson(
+export function validateParsedJson(
   value: unknown,
   context: string,
   validateStrings = true,
@@ -1532,6 +1567,7 @@ async function loadContractValidators(
   pluginRoot: string,
   signal?: AbortSignal,
   profile: ContractProfile = "sdk",
+  schemaDirectory = join(pluginRoot, "schemas"),
 ) {
   // The plugin schemas are the immutable v0 contract. They are valid Draft
   // 2020-12 but intentionally omit redundant local `type` keywords that Ajv's
@@ -1547,7 +1583,7 @@ async function loadContractValidators(
   const validators = [];
   for (const [filename, schemaName] of Object.entries(DOCUMENTS)) {
     const schema = await readJson(
-      join(pluginRoot, "schemas", schemaName),
+      join(schemaDirectory, schemaName),
       signal,
     ).catch((error: unknown) => {
       throwIfAborted(signal);
@@ -1657,7 +1693,7 @@ export function matchesSealedOutput(
   return false;
 }
 
-function defaultPluginRoot() {
+export function defaultPluginRoot() {
   return dirname(
     dirname(
       import.meta.url.startsWith("file:")

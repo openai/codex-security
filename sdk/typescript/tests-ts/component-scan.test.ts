@@ -5,7 +5,6 @@ import { codexWithRun } from "./support/codex.js";
 import { createCliTest } from "./support/cli-run.js";
 import { nodeCommand } from "./support/shell.js";
 import { git } from "./support/multiscan.js";
-import { execNodePython } from "./support/python-probe.js";
 import { resolving } from "./support/promises.js";
 import { execFileSync } from "node:child_process";
 import {
@@ -229,7 +228,6 @@ function fakeCodex(
 }
 
 async function scopedInventory(paths: Fixture, scope: string) {
-  const python = process.env["PYTHON"] ?? Bun.which("python3") ?? "python";
   const scopesFile = join(paths.root, "scopes.json");
   const output = join(paths.root, "scoped-source-input.jsonl");
   await writeFile(scopesFile, JSON.stringify([scope]));
@@ -243,24 +241,8 @@ async function scopedInventory(paths: Fixture, scope: string) {
     "--out",
     output,
   ]);
-  const count = execNodePython(
-    python,
-    [
-      "-c",
-      `
-import sys
-from pathlib import Path
-sys.path.insert(0,sys.argv[1])
-from workbench_target import git_directory_snapshot_paths
-print(len(git_directory_snapshot_paths(Path(sys.argv[2]).resolve())))
-`,
-      join(PLUGIN_ROOT, "scripts"),
-      join(paths.repository, scope),
-    ],
-    process.env,
-  );
   const rows = parseJsonLines<{ path: string }>(await readFile(output, "utf8"));
-  return { paths: rows.map(({ path }) => path), count: Number(count) };
+  return { paths: rows.map(({ path }) => path), count: rows.length };
 }
 
 function matcher(
@@ -394,9 +376,7 @@ test("retains component models and failed usage without a scan event observer", 
       );
     }),
   });
-  expect(python).toHaveBeenCalledWith(
-    expect.objectContaining({ protectedRoot: paths.repository }),
-  );
+  expect(python).not.toHaveBeenCalled();
   const saved = await json(summary.summaryPath!);
   expect(observe).toHaveBeenCalledWith(measurement);
   expect(saved.components[1]).toMatchObject({
@@ -2319,7 +2299,6 @@ test(isolationTest, async () => {
     spyOn(deepScan, "readDeepScanParentConfig").mockImplementation(
       async ({ codexOptions }) => codexOptions.config ?? {},
     ),
-    spyOn(runtime, "resolveScanPython").mockResolvedValue("/managed/python"),
     spyOn(runtime, "prepareScanArtifactRestorer").mockResolvedValue({
       restore: async () => {},
     }),
@@ -2371,7 +2350,6 @@ writeFileSync(${JSON.stringify(receipt)},JSON.stringify({
   key:process.env.CODEX_API_KEY??null,
   auth:existsSync(auth)?JSON.parse(readFileSync(auth,"utf8")):null,
   value:process.env.SYNTHETIC_COMPONENT,
-  python:process.env.PYTHON,
   args:process.argv,
   workerConfig:config?readFileSync(config,"utf8"):null
 }));
@@ -2409,7 +2387,6 @@ process.exit(1);
           key: auth === "api-key" ? environment.OPENAI_API_KEY : null,
           auth: auth === "chatgpt" ? storedAuthentication : null,
           value: mode,
-          python: "/managed/python",
         });
         if (mode === "deep") {
           expect(parseToml(child.workerConfig)).toMatchObject({

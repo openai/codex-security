@@ -24,7 +24,7 @@ import {
   parseUsageJson,
   timestamp,
   uncachedInput,
-  UsageRequiresPython,
+  UsageError,
   type RateLimit,
   type Tokens,
 } from "./usage-values";
@@ -58,27 +58,31 @@ async function workerReceipts(
   if (basename(scan.id) !== scan.id || scan.id === "." || scan.id === "..")
     throw new Error("Invalid scan identifier for worker usage receipts.");
   const directory = join(state, "codex-home", "worker-usage", scan.id);
+  let entries: string[];
   try {
     if (
       !realpathSync
         .native(directory, { encoding: "buffer" })
         .equals(Buffer.from(directory))
     )
-      throw new UsageRequiresPython();
+      throw new Error("Noncanonical worker receipt directory.");
+    entries = readdirSync(directory).sort(compareCodePoints);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return result;
-    throw new UsageRequiresPython();
+    scan.warnings.add("worker_usage_receipt_unavailable");
+    missing.add("worker-receipts");
+    scope.add("worker-receipts");
+    return result;
   }
-  try {
-    for (const file of readdirSync(directory).sort(compareCodePoints)) {
-      if (!file.endsWith(".json")) continue;
-      const attempt = file.slice(0, -5);
+  for (const file of entries) {
+    if (!file.endsWith(".json")) continue;
+    const attempt = file.slice(0, -5);
+    try {
       const path = rolloutPath(join(directory, file));
-      if (!path || !attempt || file.includes("\ufffd"))
-        throw new UsageRequiresPython();
+      if (!path || !attempt || file.includes("\ufffd")) throw new UsageError();
       const bytes = await readReceipt(path);
       if (bytes.subarray(0, 3).equals(Buffer.from("\ufeff")))
-        throw new UsageRequiresPython();
+        throw new UsageError();
       const receipt = parseUsageJson(bytes);
       if (
         !isRecord(receipt) ||
@@ -89,11 +93,11 @@ async function workerReceipts(
         receipt.attemptId !== attempt ||
         !["discovery", "compare", "dedup"].includes(receipt.kind as string)
       )
-        throw new UsageRequiresPython();
+        throw new UsageError();
       const started = timestamp(receipt.startedAt);
       const updated = timestamp(receipt.observedAt);
       if (started === undefined || updated === undefined)
-        throw new UsageRequiresPython();
+        throw new UsageError();
       if (started < begin || started > end) continue;
       scope.add(`worker-attempt:${attempt}`);
       const id = receipt.threadId;
@@ -114,10 +118,13 @@ async function workerReceipts(
           (updated > previous.updated ? 1 : 0)) > 0
       )
         receipts.set(id, { tokens, updated });
+    } catch {
+      // A damaged attempt must not erase measurements from other workers.
+      // Keep diagnostics independent of private rollout text.
+      scan.warnings.add("worker_usage_receipt_unavailable");
+      missing.add("worker-attempt:" + attempt);
+      scope.add("worker-attempt:" + attempt);
     }
-  } catch {
-    // Retain Python's receipt diagnostics. Never quote raw rollout JSON.
-    throw new UsageRequiresPython();
   }
   return result;
 }
@@ -158,7 +165,12 @@ export async function collectScanUsage(
         ? observed
         : (timestamp(scan.completedAt) ?? observed);
   const runtime = await workerReceipts(state, scan, started, ended);
-  const graph = stateDatabase(env);
+  let graph: string | undefined;
+  try {
+    graph = stateDatabase(env);
+  } catch {
+    warnings.add("codex_state_unavailable");
+  }
   let sessions = new Map<string, Session>();
   let missing = new Set(scan.roots);
   if (graph) {
@@ -169,8 +181,7 @@ export async function collectScanUsage(
         started,
         ended,
       ));
-    } catch (error) {
-      if (error instanceof UsageRequiresPython) throw error;
+    } catch {
       warnings.add("codex_state_unavailable");
     }
   } else warnings.add("codex_state_unavailable");
@@ -215,8 +226,7 @@ export async function collectScanUsage(
         !!scan.dedicated &&
         scan.continuation === id,
       isScanOwner: scan.mode === "deep" && scan.owner === id,
-    }).catch((error: unknown) => {
-      if (error instanceof UsageRequiresPython) throw error;
+    }).catch(() => {
       missing.add(id);
       warnings.add("rollout_unavailable");
     });
@@ -336,20 +346,14 @@ export async function readScanUsage(
     throw new Error(
       "read-scan-usage requires a scanId, threadId and optional validationThreadId.",
     );
-  if (process.platform !== "linux") return { requiresPython: true };
-  try {
-    const usage = await collectScanUsage(
-      db,
-      state,
-      payload as Request,
-      process.env,
-      BigInt(Date.now()) * 1000n,
-    );
-    if ("cacheWriteInputTokens" in usage)
-      usage.cacheWriteInputTokensReported ??= true;
-    return usage;
-  } catch (error) {
-    if (error instanceof UsageRequiresPython) return { requiresPython: true };
-    throw error;
-  }
+  const usage = await collectScanUsage(
+    db,
+    state,
+    payload as Request,
+    process.env,
+    BigInt(Date.now()) * 1000n,
+  );
+  if ("cacheWriteInputTokens" in usage)
+    usage.cacheWriteInputTokensReported ??= true;
+  return usage;
 }

@@ -1,12 +1,19 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { hash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { bundledMcpUrl, importSource } from "./import-module.ts";
-import { pluginRoot } from "./workbench-command-fixture.ts";
+import { finding } from "./scan-draft-fixture.ts";
+import {
+  createWorkbenchFixture,
+  createWorkerFixture,
+  pluginRoot,
+  writePrivateFile,
+} from "./workbench-command-fixture.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 
 const linux = {
@@ -123,13 +130,10 @@ for (const kind of ["working_tree", "refs"] as const)
       db.prepare("UPDATE scans SET source_scopes_json='{}' WHERE id=?").run(
         scanId,
       );
-      assert.deepEqual(invoke("fail-scan", { message: "stopped" }), {
-        requiresPython: true,
-      });
-      assert.equal(
-        db.prepare("SELECT status FROM scans WHERE id=?").get(scanId)?.status,
-        "running",
-      );
+      const stopped = invoke("fail-scan", { message: "stopped" });
+      assert.equal(stopped.scan.progress.status, "failed");
+      assert.equal(stopped.scan.sealManifestDigest, null);
+      assert.ok(stopped.scan.warnings.length);
       db.prepare("UPDATE scans SET source_scopes_json=? WHERE id=?").run(
         scopes,
         scanId,
@@ -138,9 +142,9 @@ for (const kind of ["working_tree", "refs"] as const)
       const path = join(scanDir, "findings.json"),
         original = await readFile(path, "utf8");
       await writeFile(path, original.replaceAll("fixture.py", "new.py"));
-      assert.deepEqual(invoke("fail-scan", { message: "stopped" }), {
-        requiresPython: true,
-      });
+      const invalid = invoke("fail-scan", { message: "stopped" });
+      assert.equal(invalid.scan.sealManifestDigest, null);
+      assert.deepEqual(invalid.scan.findings, []);
       await writeFile(path, original);
       const result = invoke("fail-scan", { message: "stopped" });
       assert.equal(result.scan?.findings.length, 1);
@@ -207,7 +211,68 @@ test(
 );
 
 test(
-  "a stopped parent is sealed once and the Python reader verifies its evidence",
+  "canceling during a worker result write retains the last selected checkpoint",
+  linux,
+  async (t) => {
+    const { command, request } = await createWorkbenchFixture(t);
+    const { deepScan } = await command("begin-deep-scan", request);
+    const { scanId, scanDir } = deepScan;
+    const { id, artifactDir, promptPath, resultPath } =
+      await createWorkerFixture(deepScan, "partial", "discovery");
+    await command("upsert-deep-scan-worker", {
+      scanId,
+      workerId: id,
+      artifactDir,
+      promptPath,
+      kind: "discovery",
+      status: "running",
+    });
+    const row = finding("checkpoint", "fixture.py");
+    for (const summary of ["First draft.", "Selected draft."]) {
+      const data = JSON.stringify({
+        scanId,
+        complete: false,
+        findings: [row],
+        threatModel: {
+          summary,
+          scope: { includePaths: ["fixture.py"] },
+          origin: "generated",
+        },
+        reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+      });
+      const checkpoint = hash("sha256", data) + ".json";
+      await writePrivateFile(
+        join(artifactDir, "checkpoints", checkpoint),
+        data,
+      );
+      await writePrivateFile(
+        join(artifactDir, "checkpoint-head.json"),
+        JSON.stringify({ checkpoint }),
+      );
+    }
+    await writeFile(resultPath, "{incomplete");
+    const { results } = await command("cancel-scan", {
+      scanId,
+      threadId: request.threadId,
+    });
+    assert.ok(results.sealManifestDigest, JSON.stringify(results.warnings));
+    assert.equal(results.findings.length, 1);
+    assert.equal(results.findings[0].title, row.title);
+    const { scan } = JSON.parse(
+      await readFile(join(scanDir, "scan-manifest.json"), "utf8"),
+    );
+    assert.equal(scan.threatModel.summary, "Selected draft.");
+    assert.ok(
+      !Object.keys(scan.preservedSources).some((path) =>
+        path.endsWith("/result.json"),
+      ),
+    );
+    assert.equal(await readFile(resultPath, "utf8"), "{incomplete");
+  },
+);
+
+test(
+  "a stopped parent is sealed once and the CLI reader verifies its evidence",
   linux,
   async (t) => {
     const { scanId, scanDir, manifest, invoke, command } = await setup(t);
@@ -228,13 +293,16 @@ test(
     const sealed = await readFile(manifest);
     const { preservedSources } = JSON.parse(sealed.toString()).scan;
     await writeFile(join(scanDir, Object.keys(preservedSources)[0]!), "{}");
-    assert.deepEqual(invoke("recover-scan-results"), { requiresPython: true });
+    assert.throws(
+      () => invoke("recover-scan-results"),
+      /could not be published or verified|changed/,
+    );
     assert.deepEqual(await readFile(manifest), sealed);
   },
 );
 
 test(
-  "refreshing a Python publication preserves triage and refuses recovery after cancellation",
+  "refreshing a CLI publication preserves triage and refuses recovery after cancellation",
   linux,
   async (t) => {
     const { db, scanId, invoke, command } = await setup(t);
@@ -292,5 +360,63 @@ test(
     assert.equal(retry.scan.findings.length, 1);
     assert.equal(retry.scan.resultsRecoveryNeeded, false);
     assert.deepEqual(retry, await command("preserve-scan-results", { scanId }));
+  },
+);
+
+test(
+  "canceled publication retries use the frozen parent even after a late draft",
+  linux,
+  async (t) => {
+    const { db, scanId, scanDir, manifest, invoke } = await setup(t);
+    const original = await readFile(manifest);
+    db.exec(
+      "CREATE TRIGGER interrupt_cancel BEFORE INSERT ON scan_artifacts BEGIN SELECT RAISE(ABORT,'interrupted cancellation'); END",
+    );
+    const result = invoke("cancel-scan");
+    assert.equal(result.results.progress.status, "canceled");
+    assert.equal(result.results.sealManifestDigest, null);
+    assert.ok(
+      result.results.warnings.some((w: string) =>
+        w.includes("interrupted cancellation"),
+      ),
+    );
+    assert.deepEqual(await readFile(manifest), original);
+    db.exec("DROP TRIGGER interrupt_cancel");
+    await writeFile(join(scanDir, "findings.json"), '{"findings":[]}');
+    const retry = invoke("preserve-scan-results");
+    assert.ok(retry.scan.sealManifestDigest);
+    assert.equal(retry.scan.progress.status, "canceled");
+    assert.equal(retry.scan.findings.length, 1);
+    assert.equal(retry.scan.resultsRecoveryNeeded, false);
+    assert.equal(
+      JSON.parse(await readFile(manifest, "utf8")).scan.status,
+      "canceled",
+    );
+    assert.equal(
+      db
+        .prepare(
+          "SELECT count(*) AS count FROM finding_occurrences WHERE scan_id=?",
+        )
+        .get(scanId)?.count,
+      1,
+    );
+    assert.equal(
+      invoke("preserve-scan-results").scan.sealManifestDigest,
+      retry.scan.sealManifestDigest,
+    );
+  },
+);
+
+test(
+  "cancellation still succeeds after a scoped scan directory becomes a symlink loop",
+  linux,
+  async (t) => {
+    const { scanId, scanDir, command } = await setup(t);
+    const { rename, symlink } = await import("node:fs/promises");
+    await rename(scanDir, scanDir + ".moved");
+    await symlink(scanDir, scanDir, "dir");
+    const result = await command("cancel-scan", { scanId });
+    assert.equal(result.canceledScanId, scanId);
+    assert.equal(result.results.progress.status, "canceled");
   },
 );

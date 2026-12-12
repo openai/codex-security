@@ -232,13 +232,9 @@ async function deduplicateResolvedScan(
   const workflow =
     options.workflowId === undefined
       ? undefined
-      : new FindingWorkflow(
-          options.workflowId,
-          environment,
-          workbench,
-          undefined,
-          { protectedRoot: repositoryPath },
-        );
+      : new FindingWorkflow(options.workflowId, environment, workbench, {
+          protectedRoot: repositoryPath,
+        });
   if (workflow) {
     await workflow.protectArtifacts(scanDirectory);
     await workflow.bind({

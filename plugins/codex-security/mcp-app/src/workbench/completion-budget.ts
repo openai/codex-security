@@ -19,6 +19,18 @@ type Row = Record<string, unknown>;
 const deferredReason =
   "Validation was deferred because the scan reached its cost limit";
 
+// Six significant digits with ties rounded to even. toExponential rounds
+// exact ties upward, so handle the cases where the preceding digit is even.
+export function estimatedDollars(price: number) {
+  const tie = /^(\d\.\d{4}[02468])50+(e[+-]\d+)$/u.exec(
+    price.toExponential(100),
+  );
+  const rounded = Number(tie ? tie[1] + tie[2] : price.toExponential(5));
+  return rounded && (rounded < 1e-4 || rounded >= 1e6)
+    ? rounded.toExponential().replace(/e([-+])(\d)$/u, "e$10$2")
+    : String(rounded);
+}
+
 function candidates(dir: string, inputDigests: Map<string, string>) {
   const read = (file: string) => {
     const bytes = readCompletionFile(dir, "artifacts/02_discovery/" + file);
@@ -148,16 +160,9 @@ export function budgetDraft(
     throw new Error(
       "Budget-exhausted scan completion requires successfully completed Deep Scan discovery.",
     );
-  // Avoid rounding disagreements with Python's .6g on rare prices with more than six digits.
-  if (!stripScanText(message ?? "") && price !== Number(price.toPrecision(6)))
-    return;
-  const usd =
-    price && (price < 1e-4 || price >= 1e6)
-      ? price.toExponential().replace(/e([-+])(\d)$/u, "e$10$2")
-      : String(price);
   const warning =
     stripScanText(message ?? "") ||
-    `Deep Scan reached its cost limit after an estimated $${usd}; completed discovery was preserved.`;
+    `Deep Scan reached its cost limit after an estimated $${estimatedDollars(price)}; completed discovery was preserved.`;
   const dir = String(scan.scan_dir),
     mode = expectedCoverageMode(scan);
   const inputDigests = new Map<string, string>();
@@ -173,7 +178,14 @@ export function budgetDraft(
   const findings: Row | undefined = bytes
     ? completionDocument(bytes)
     : { findings: [] };
-  if (!findings || !Array.isArray(findings.findings)) return;
+  if (
+    !findings ||
+    !Array.isArray(findings.findings) ||
+    (manifest && !isRecord(manifest.scan))
+  )
+    throw new Error(
+      "Budget-exhausted scan contains an invalid canonical scan draft.",
+    );
   const { target } = scanContract(scan);
   const body: Row = isRecord(manifest?.scan)
     ? manifest.scan
@@ -205,7 +217,8 @@ export function budgetDraft(
   const coverageBytes = legacy
     ? readCompletionFile(dir, "coverage.json")
     : undefined;
-  if (legacy && !coverageBytes) return;
+  if (legacy && !coverageBytes)
+    throw new Error("Budget-exhausted scan is missing coverage.json.");
   if (bytes) inputDigests.set("findings.json", hash("sha256", bytes));
   if (coverageBytes)
     inputDigests.set("coverage.json", hash("sha256", coverageBytes));
@@ -216,16 +229,16 @@ export function budgetDraft(
         ...body,
         scope,
       } as unknown as ScanManifest["scan"]);
-  if (!coverage) return;
-  const { surfaces, deferred, explicitExclusions } = coverage;
   if (
-    !Array.isArray(surfaces) ||
-    !Array.isArray(deferred) ||
-    !Array.isArray(explicitExclusions)
+    !coverage ||
+    !Array.isArray(coverage.surfaces) ||
+    !Array.isArray(coverage.deferred) ||
+    !Array.isArray(coverage.explicitExclusions)
   )
     throw new Error(
       "Budget-exhausted scan contains invalid canonical coverage.",
     );
+  const { surfaces, deferred } = coverage;
   const published = new Set(
     findings.findings.filter(isRecord).map(findingCandidateId),
   );
@@ -255,7 +268,10 @@ export function budgetDraft(
   }
   const reason = deferredReason + ".";
   const limitations = scope.limitations ?? [];
-  if (!Array.isArray(limitations)) return;
+  if (!Array.isArray(limitations))
+    throw new Error(
+      "Budget-exhausted scan contains invalid scope limitations.",
+    );
   if (!limitations.includes(reason)) limitations.push(reason);
   if (
     !deferred.some(

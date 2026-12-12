@@ -990,25 +990,6 @@ async function testReportOnlyComparison() {
 
 async function testOpenAiCredentialsReachWorker() {
   const noAccount = { account: null, requiresOpenaiAuth: true };
-  let virtualenv: string | undefined;
-  if (process.platform !== "win32") {
-    const root = await temporaryDirectories.create(
-      "codex-security-worker-python-",
-    );
-    virtualenv = path.join(root, "venv");
-    const created = spawnSync(
-      "python3",
-      ["-m", "venv", "--without-pip", virtualenv],
-      {
-        encoding: "utf8",
-        env: {
-          PATH: process.env.PATH,
-          LD_LIBRARY_PATH: process.env.LD_LIBRARY_PATH,
-        },
-      },
-    );
-    assert.equal(created.status, 0, created.stderr);
-  }
   const cases: {
     openai?: string;
     codex?: string;
@@ -1069,10 +1050,7 @@ async function testOpenAiCredentialsReachWorker() {
       temporaryDirectories.track(home);
       codexHome = await realpath(home);
     }
-    const runtimeEnvironment = workerRuntimeEnvironment(
-      fixture.root,
-      entry.nativeProvider === "openai" ? virtualenv : undefined,
-    );
+    const runtimeEnvironment = workerRuntimeEnvironment(fixture.root);
     const previousEnvironment = [
       "OPENAI_API_KEY",
       "CODEX_API_KEY",
@@ -1153,10 +1131,7 @@ env_key = "CODEX_API_KEY"
       }) as typeof childProcess.spawn;
       syncBuiltinESMExports();
       const promptPath = path.join(fixture.root, "prompt.md");
-      await writeFile(
-        promptPath,
-        `CAPTURE_SYNTHETIC_OPENAI_AUTH\n${entry.nativeProvider === "openai" && virtualenv ? "CAPTURE_SYNTHETIC_PYTHON\n" : ""}`,
-      );
+      await writeFile(promptPath, "CAPTURE_SYNTHETIC_OPENAI_AUTH\n");
       const executor = new CodexSdkWorkerExecutor({
         model: "gpt-6.1-sol",
         parentSandbox: trustedParentSandbox,
@@ -1197,13 +1172,6 @@ env_key = "CODEX_API_KEY"
         assert.equal(invocation.codexHome, codexHome);
         assertFlagPair(invocation.argv, "--model", "gpt-6.1-sol");
         assert.deepEqual(invocation.runtimeEnvironment, runtimeEnvironment);
-        if (entry.nativeProvider === "openai" && virtualenv !== undefined) {
-          assert.equal(invocation.pythonPrefix, virtualenv);
-          assert.equal(
-            invocation.pythonLibraryPath,
-            runtimeEnvironment.LD_LIBRARY_PATH,
-          );
-        }
         for (const [name, value] of Object.entries(runtimeEnvironment)) {
           assert.equal(process.env[name], value);
         }
@@ -1306,11 +1274,7 @@ function plainToml(text: string) {
   return JSON.parse(JSON.stringify(parseToml(text)));
 }
 
-async function configureScan(
-  root: string,
-  mode: "inherited" | "snapshot",
-  pin?: { PYTHON: string; CODEX_SECURITY_PYTHON_COMMAND: string },
-) {
+async function configureScan(root: string, mode: "inherited" | "snapshot") {
   const explicit = mode === "snapshot";
   const dir = path.join(root, mode);
   const home = path.join(
@@ -1338,9 +1302,7 @@ async function configureScan(
     mode,
   );
   // The artifact server can intentionally override the parent worker command.
-  const python = explicit
-    ? path.join(dir, "worker python ")
-    : (pin?.CODEX_SECURITY_PYTHON_COMMAND ?? "python3");
+
   const scope = explicit ? ["api", "background jobs"] : undefined;
   const files = explicit ? ["background jobs"] : [];
   const literal = '/repo/key"\\雪\u007f';
@@ -1433,10 +1395,6 @@ async function configureScan(
     LD_LIBRARY_PATH: libs,
     DYLD_LIBRARY_PATH: libs,
     DYLD_FALLBACK_LIBRARY_PATH: libs,
-    PYTHON: pin?.PYTHON ?? "host-python",
-    PYTHONIOENCODING: explicit ? "utf-8-sig" : "utf-16-le",
-    CODEX_SECURITY_PYTHON_COMMAND:
-      pin?.CODEX_SECURITY_PYTHON_COMMAND ?? "stale-ambient-python",
   };
   const parent = {
     model_reasoning_summary: "none",
@@ -1614,7 +1572,6 @@ async function configureScan(
       scanId: mode,
       includePaths: scope,
       filePaths: files,
-      pythonCommand: python,
     },
   });
   const board = { root: path.join(dir, "board"), author: "discovery-" + mode };
@@ -1691,7 +1648,6 @@ async function configureScan(
       "LD_LIBRARY_PATH",
       "DYLD_LIBRARY_PATH",
       "DYLD_FALLBACK_LIBRARY_PATH",
-      "PYTHONIOENCODING",
       "CODEX_SECURITY_STATE_DIR",
       "CODEX_BROWSER_USE_NODE_PATH",
     ] as const)
@@ -1706,8 +1662,6 @@ async function configureScan(
     );
     assert.equal(launch.environment.CODEX_API_KEY, undefined);
     assert.equal(launch.environment.CODEX_SQLITE_HOME, env.CODEX_SQLITE_HOME);
-    assert.equal(worker.python, ambient.PYTHON);
-    assert.equal(worker.pythonCommand, ambient.CODEX_SECURITY_PYTHON_COMMAND);
     assert.deepEqual(worker.knowledgeDocuments, {
       "1-architecture.md.txt": mode,
     });
@@ -1824,7 +1778,6 @@ async function configureScan(
     assert.equal(writer.required, true);
     assert.equal(writer.startup_timeout_sec, 180);
     assert.equal(writer.tool_timeout_sec, 86400);
-    assert.equal(writer.env.CODEX_SECURITY_PYTHON_COMMAND, python);
     assert.equal(writer.env.CODEX_SECURITY_PLUGIN_ROOT, plugin);
     assert.equal(writer.env.CODEX_SECURITY_ARTIFACT_LAYOUT, "worker");
     assert.equal(writer.env.CODEX_SECURITY_DISCOVERY_BOARD_ROOT, board.root);
@@ -1879,59 +1832,14 @@ async function configureScan(
   };
 }
 
-async function workerPythonPins(root: string) {
-  if (process.platform !== "linux") return;
-  const source = new URL(
-    "../../../../sdk/typescript/src/runtime.ts",
-    import.meta.url,
-  );
-  const { bundledPluginRoot, pluginExecutionEnvironment, resolveScanPython } =
-    await importSource(fileURLToPath(source), {
-      define: { "import.meta.url": JSON.stringify(source.href) },
-    });
-  const plugin = await bundledPluginRoot();
-  const shim = path.join(root, "python3");
-  await writeFile(shim, '#!/bin/sh\n: > "$0.called"\nexit 1\n', {
-    mode: 0o700,
-  });
-  const options = {
-    environment: { PATH: root },
-    protectedRoot: root,
-    managedRuntimeRoots: [],
-  };
-  const unavailable = await resolveScanPython(options, plugin);
-  assert.equal(unavailable, "/dev/null/codex-security-python");
-  const trusted = await resolveScanPython({ protectedRoot: root });
-  const selected = await resolveScanPython(
-    {
-      ...options,
-      environment: { ...options.environment, PYTHON: unavailable },
-      configuredPath: trusted,
-    },
-    plugin,
-  );
-  assert.equal(selected, trusted);
-  await assert.rejects(readFile(shim + ".called"), { code: "ENOENT" });
-  function pin(python: string) {
-    const environment = pluginExecutionEnvironment(python, {
-      CODEX_CLI_PATH: process.execPath,
-    });
-    assert.equal(environment.PYTHON, python);
-    assert.equal(environment.CODEX_SECURITY_PYTHON_COMMAND, python);
-    return environment;
-  }
-  return { inherited: pin(unavailable), snapshot: pin(selected) };
-}
-
 async function testWorkerRuntimeSettings() {
   const fixture = await fakeCodexFixture(deniedWorkerPermissionProfile, true, {
     account: null,
     requiresOpenaiAuth: false,
   });
-  const pins = await workerPythonPins(fixture.root);
   const scans = [
-    await configureScan(fixture.root, "inherited", pins?.inherited),
-    await configureScan(fixture.root, "snapshot", pins?.snapshot),
+    await configureScan(fixture.root, "inherited"),
+    await configureScan(fixture.root, "snapshot"),
   ];
   const original = childProcess.spawn;
   const launches = captureWorkerLaunches(

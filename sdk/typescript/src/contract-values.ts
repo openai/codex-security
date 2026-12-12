@@ -25,7 +25,7 @@ export class SealedContractSchemaError extends SealedContractError {}
 export const SEALED_DEFERRED_PATH_RULE = "invalidSealedDeferredPath";
 export const DEFERRED_PATH_LOCATION = /^\/deferred\/(\d+)\/paths\/(\d+)$/u;
 
-/** Match the producer's Python str.strip without changing saved text. */
+/** Match the producer's whitespace rules without changing saved text. */
 export function hasRequiredFindingText(value: unknown): value is string {
   return (
     typeof value === "string" &&

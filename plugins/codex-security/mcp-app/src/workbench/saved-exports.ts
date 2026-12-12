@@ -18,10 +18,16 @@ import {
 import {
   completionScan,
   expectedCoverageMode,
+  publishedManifestDigest,
   readCompletionFile,
   verifyManifestBinding,
 } from "./completion-binding";
-import { readHistory } from "./database";
+import { openWorkbenchDatabase } from "./database";
+import { transaction } from "./transaction";
+import {
+  prepareScanFinalization,
+  writePreparedScanFinalization,
+} from "../scan-finalization";
 import { trustedRoot } from "./finding-artifacts";
 import { scanResult, workspaceState } from "./scan-context";
 import { finalizedReview } from "./scan-manifest";
@@ -40,7 +46,6 @@ const paths = {
   sarif: "exports/results.sarif",
   md: "exports/threatmodel.md",
 };
-const defer = { requiresPython: true };
 
 // Workbench CSV includes live triage and indexed primary locations. Standalone
 // exports use the sealed findings. Only Deep candidate IDs come from the seal.
@@ -139,7 +144,6 @@ export async function savedExport(
   payload: unknown,
   pluginRoot?: string,
 ) {
-  if (process.platform !== "linux") return defer;
   const {
     artifact,
     scanId,
@@ -153,7 +157,8 @@ export async function savedExport(
     throw new Error("Markdown export requires --artifact threat-model.");
   if (!lstatSync(path, { throwIfNoEntry: false }))
     throw new Error("Codex Security scan not found.");
-  const snapshot = await readHistory(path, false, (db) => {
+  const db = await openWorkbenchDatabase(path);
+  try {
     const id = resolveScanId(db, scanId);
     const scan = completionScan(db, id);
     if (
@@ -164,149 +169,191 @@ export async function savedExport(
       throw new Error(
         "Findings can be exported after the scan completes or preserves stopped results.",
       );
-    if (validateOnly) return { id, scan, context: undefined };
-    const owner = db
-      .prepare(
-        "SELECT json_quote(active_scan_id) AS id FROM workspaces WHERE id=?",
+    const dir = String(scan.scan_dir);
+    const bytes = readCompletionFile(dir, "scan-manifest.json");
+    if (!bytes) throw new Error("Missing scan-manifest.json.");
+    let digest = "sha256:" + hash("sha256", bytes);
+    if (
+      scan.seal_manifest_digest !== null &&
+      scan.seal_manifest_digest !== digest
+    )
+      throw new Error("The sealed scan manifest changed after completion.");
+    let manifest = parseContractJson(bytes) as ScanManifest;
+    verifyManifestBinding(scan, manifest);
+    let body = manifest.scan;
+    const deferred =
+      artifact === "findings" &&
+      !("coverageRef" in body) &&
+      body.review?.deferredCount == null
+        ? finalizedReview(scan)?.deferred
+        : undefined;
+    const savedCount = Array.isArray(deferred) ? deferred.length : undefined;
+    if (validateOnly)
+      return {
+        scan: {
+          scanId: id,
+          scanDir: dir,
+          ...(savedCount === undefined
+            ? {}
+            : { savedDeferredCount: savedCount }),
+          ...(includeDigest ? { manifestDigest: digest } : {}),
+        },
+      };
+    // Older databases did not pin a manifest digest. Validate the exact
+    // registered result before recording the first pin. Never regenerate
+    // projections for a scan that already has a seal.
+    if (artifact === "findings" && scan.seal_manifest_digest === null) {
+      const prepared = await prepareScanFinalization(dir, {
+        expectedCoverageMode: expectedCoverageMode(scan),
+        pluginRoot,
+      });
+      if (
+        !prepared ||
+        "sha256:" + prepared.inputDigests.get("scan-manifest.json") !== digest
       )
-      .get(scan.workspace_id);
-    const active = owner && JSON.parse(String(owner.id));
-    const saved = scanResult(db, id, undefined, undefined, pluginRoot);
-    const selected =
-      active === id
-        ? saved
-        : typeof active === "string"
-          ? scanResult(db, active, undefined, undefined, pluginRoot)
-          : undefined;
-    if (!saved || !selected || selected.scan.workspace_id !== scan.workspace_id)
-      return defer;
-    return {
-      id,
-      scan,
-      context: {
+        throw new Error("The saved scan manifest changed during export.");
+      verifyManifestBinding(scan, prepared.manifest);
+      if (!prepared.wasSealed) await writePreparedScanFinalization(prepared);
+      manifest = prepared.manifest;
+      body = manifest.scan;
+      digest = publishedManifestDigest(dir, manifest);
+      transaction(db, "BEGIN IMMEDIATE", () => {
+        const current = completionScan(db, id);
+        if (
+          current.scan_dir !== dir ||
+          current.status !== scan.status ||
+          (current.seal_manifest_digest !== null &&
+            current.seal_manifest_digest !== digest)
+        )
+          throw new Error("The sealed scan manifest changed after completion.");
+        verifyManifestBinding(current, manifest);
+        db.prepare(
+          "UPDATE scans SET seal_manifest_digest=? WHERE id=? AND seal_manifest_digest IS NULL",
+        ).run(digest, id);
+      });
+    } else if (
+      artifact === "findings" &&
+      !bytes.equals(canonicalManifestBytes(manifest))
+    ) {
+      throw new Error(
+        "The sealed scan manifest changed while it was being published.",
+      );
+    }
+    const context = transaction(db, "BEGIN", () => {
+      const owner = db
+        .prepare(
+          "SELECT json_quote(active_scan_id) AS id FROM workspaces WHERE id=?",
+        )
+        .get(scan.workspace_id);
+      const active = owner && JSON.parse(String(owner.id));
+      const saved = scanResult(db, id, undefined, undefined, pluginRoot);
+      const selected =
+        active === id
+          ? saved
+          : typeof active === "string"
+            ? scanResult(db, active, undefined, undefined, pluginRoot)
+            : undefined;
+      if (
+        !saved ||
+        !selected ||
+        selected.scan.workspace_id !== scan.workspace_id
+      )
+        throw new Error("Could not read the saved scan and workspace.");
+      return {
         saved,
         selected,
         workspace: workspaceState(db, String(scan.workspace_id)),
         rows: format === "csv" ? indexedRows(db, id) : [],
-      },
-    };
-  });
-  if ("requiresPython" in snapshot) return defer;
-  const { id, scan, context } = snapshot;
-  const dir = String(scan.scan_dir);
-  const bytes = readCompletionFile(dir, "scan-manifest.json");
-  if (!bytes) throw new Error("Missing scan-manifest.json.");
-  const digest = "sha256:" + hash("sha256", bytes);
-  if (
-    scan.seal_manifest_digest !== null &&
-    scan.seal_manifest_digest !== digest
-  )
-    throw new Error("The sealed scan manifest changed after completion.");
-  const manifest = parseContractJson(bytes) as ScanManifest;
-  verifyManifestBinding(scan, manifest);
-  const body = manifest.scan;
-  const deferred =
-    artifact === "findings" &&
-    !("coverageRef" in body) &&
-    body.review?.deferredCount == null
-      ? finalizedReview(scan)?.deferred
-      : undefined;
-  const savedCount = Array.isArray(deferred) ? deferred.length : undefined;
-  if (validateOnly)
-    return {
-      scan: {
-        scanId: id,
-        scanDir: dir,
-        ...(savedCount === undefined ? {} : { savedDeferredCount: savedCount }),
-        ...(includeDigest ? { manifestDigest: digest } : {}),
-      },
-    };
-  if (!context) return defer;
-  const result = async (
-    snapshot: NonNullable<ReturnType<typeof scanResult>>,
-  ) => {
-    const files = await snapshot.loadFiles();
-    if (!files) return;
-    const { reviewerFeedbackPath, coverage, ...artifacts } = files;
-    return { ...snapshot.result, ...artifacts };
-  };
-  const current = await result(context.saved);
-  const results =
-    context.saved === context.selected
-      ? current
-      : await result(context.selected);
-  if (!current || !results) return defer;
-  const response = {
-    scan: current,
-    workspace: {
-      ...context.workspace,
-      userContext: results.userContext,
-      results,
-    },
-  };
-  requireFiniteNumbers(response);
-  const output = join(dir, paths[format]);
-  if (format === "md") {
-    const model = await readThreatModelExport(
-      dir,
-      undefined,
-      digest,
-      pluginRoot,
-    );
-    publish(dir, format, model.contents, manifest, digest, model.scanIdentity);
-    return { ...response, export: { artifact, format, path: output } };
-  }
-  // Legacy unpinned or unsealed results first need finalization and a DB pin.
-  if (
-    !scan.seal_manifest_digest ||
-    !body.artifacts?.length ||
-    !bytes.equals(canonicalManifestBytes(manifest))
-  )
-    return defer;
-  const { contract, scanIdentity, decimalFields, deferredReasons } =
-    await loadSealedContract(dir, {
-      pluginRoot,
-      expectedScanId: id,
-      expectedManifestDigest: digest,
-      profile: "findings-export",
-      findingsFormat: format,
+      };
     });
-  if (!scanIdentity || contract.mode !== expectedCoverageMode(scan))
-    return defer;
-  const count = body.coverageRef
-    ? contract.review.deferredCount
-    : (body.review?.deferredCount ?? savedCount);
-  if (format === "csv")
-    publish(
-      dir,
-      format,
-      indexedCsv(context.rows, scan.mode === "deep", contract.findings),
-      manifest,
-      digest,
-      scanIdentity,
-    );
-  if (format === "sarif") {
-    const contents = findingsSarif(
-      {
-        ...contract,
-        deferredReasons,
-        decimalFields,
-        deferredCount: body.coverageRef ? 0 : body.review?.deferredCount,
-      },
-      savedCount,
-    );
-    publish(dir, format, contents, manifest, digest, scanIdentity);
-    response.scan.artifacts = {
-      ...response.scan.artifacts,
-      sarifReport: output,
+    const result = async (
+      snapshot: NonNullable<ReturnType<typeof scanResult>>,
+    ) => {
+      const files = await snapshot.loadFiles();
+      const { reviewerFeedbackPath, coverage, ...artifacts } = files;
+      return { ...snapshot.result, ...artifacts };
     };
+    const current = await result(context.saved);
+    const results =
+      context.saved === context.selected
+        ? current
+        : await result(context.selected);
+    const response = {
+      scan: current,
+      workspace: {
+        ...context.workspace,
+        userContext: results.userContext,
+        results,
+      },
+    };
+    requireFiniteNumbers(response);
+    const output = join(dir, paths[format]);
+    if (format === "md") {
+      const model = await readThreatModelExport(
+        dir,
+        undefined,
+        digest,
+        pluginRoot,
+      );
+      publish(
+        dir,
+        format,
+        model.contents,
+        manifest,
+        digest,
+        model.scanIdentity,
+      );
+      return { ...response, export: { artifact, format, path: output } };
+    }
+    const { contract, scanIdentity, decimalFields, deferredReasons } =
+      await loadSealedContract(dir, {
+        pluginRoot,
+        expectedScanId: id,
+        expectedManifestDigest: digest,
+        profile: "findings-export",
+        findingsFormat: format,
+      });
+    if (!scanIdentity || contract.mode !== expectedCoverageMode(scan))
+      throw new Error(
+        "Saved scan coverage does not match the registered mode.",
+      );
+    const count = body.coverageRef
+      ? contract.review.deferredCount
+      : (body.review?.deferredCount ?? savedCount);
+    if (format === "csv")
+      publish(
+        dir,
+        format,
+        indexedCsv(context.rows, scan.mode === "deep", contract.findings),
+        manifest,
+        digest,
+        scanIdentity,
+      );
+    if (format === "sarif") {
+      const contents = findingsSarif(
+        {
+          ...contract,
+          deferredReasons,
+          decimalFields,
+          deferredCount: body.coverageRef ? 0 : body.review?.deferredCount,
+        },
+        savedCount,
+      );
+      publish(dir, format, contents, manifest, digest, scanIdentity);
+      response.scan.artifacts = {
+        ...response.scan.artifacts,
+        sarifReport: output,
+      };
+    }
+    return {
+      ...response,
+      export: {
+        format,
+        path: output,
+        ...(count ? { deferredCount: count } : {}),
+      },
+    };
+  } finally {
+    db.close();
   }
-  return {
-    ...response,
-    export: {
-      format,
-      path: output,
-      ...(count ? { deferredCount: count } : {}),
-    },
-  };
 }

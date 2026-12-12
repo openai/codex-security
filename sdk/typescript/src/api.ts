@@ -21,7 +21,6 @@ import {
   readdir,
   realpath,
   rm,
-  stat,
   writeFile,
 } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
@@ -50,10 +49,7 @@ import {
   type TurnOptions,
 } from "@openai/codex-sdk";
 import { z } from "zod";
-import {
-  readThreatModelPath,
-  type ModelPathOptions,
-} from "./artifact-export.js";
+import { readThreatModelPath } from "./artifact-export.js";
 import { scanSkillConfig } from "./scan-skill-paths.js";
 import { resolveScanCyberAccessProgram } from "./scan-cyber-access.js";
 import { isRecord } from "./record.js";
@@ -87,11 +83,7 @@ import {
   withoutOpenAiApiKeys,
   type AccountStatus,
 } from "./auth.js";
-import {
-  jsonForPrompt,
-  pluginPythonCommand,
-  shellEnvironmentReference,
-} from "./codex-prompt.js";
+import { jsonForPrompt, shellEnvironmentReference } from "./codex-prompt.js";
 import {
   codexAuthConfig,
   DAYBREAK_FEATURES,
@@ -218,7 +210,6 @@ import {
   IncompleteScanError,
   OutputDirectoryError,
   OutputDirectoryNotEmptyError,
-  PluginPythonUnavailableError,
   errorMessage,
   ScanCostLimitExceededError,
   ScanInterruptedError,
@@ -338,8 +329,6 @@ import {
   resolveCodexCommand,
   resolvePluginPath,
   resolvePluginSource,
-  type resolvePluginPython,
-  resolveScanPython,
   resolveScanOutputPath,
   runWorkbench,
   setScanCostLimit,
@@ -425,7 +414,6 @@ interface PreparedSession {
   authentication: ScanAuthentication;
   nativeChatGptLogin?: boolean;
   approvalPolicy: "never" | "on-request";
-  python: string;
 }
 
 const DEEP_SCAN_CONFIG_PATH_ENVIRONMENT =
@@ -826,7 +814,6 @@ interface ClientDependencies {
     config: Readonly<CodexSecurityConfig>,
     signal?: AbortSignal,
   ) => Promise<PreparedRuntime>;
-  resolvePluginPython?: typeof resolvePluginPython;
   prepareOutputDir?: typeof prepareOutputDir;
   preparePolicyOutputDirectory?: typeof preparePolicyOutputDirectory;
   prepareScanArtifactRestorer?: typeof prepareScanArtifactRestorer;
@@ -950,7 +937,6 @@ export class CodexSecurity {
       workflowId,
       this.#dependencies.environment,
       this.#dependencies.runWorkbench,
-      this.config.pythonPath,
     );
     const artifactRoots: string[] = [];
     if (options.outputDir !== undefined) {
@@ -1050,7 +1036,6 @@ export class CodexSecurity {
           ...metadata,
           recordedCost: verified.recordedCost,
           threatModelPath: await readThreatModelPath(state.scanDir, {
-            ...this.#modelPathOptions(local.protectedRoot),
             manifest: contract.manifest,
             signal,
           }),
@@ -1191,7 +1176,7 @@ export class CodexSecurity {
       );
       const workbench = this.#dependencies.runWorkbench ?? runWorkbench;
       const workbenchOptions: WorkbenchCommandOptions = {
-        python: session.python,
+        protectedRoot: session.toolRoots,
         pluginRoot: runtime.plugin.pluginRoot,
         environment: {
           ...environmentWithGit(git.environment, git),
@@ -1291,7 +1276,6 @@ export class CodexSecurity {
           options.workflowId,
           this.#dependencies.environment,
           workbench,
-          session.python,
           { workbenchOptions },
         );
         const sqliteHome = await canonicalConfigPath(
@@ -2266,8 +2250,6 @@ export class CodexSecurity {
         )(target.repository, signal),
         ...model,
         pluginVersion: runtime.plugin.version,
-        pythonPath: session.python,
-        protectedRoot: inputs.protectedRoot,
         signal,
         onWarning: warn,
         onStage: (stage) => notifyObserver(options, "onStage")(stage),
@@ -2333,7 +2315,6 @@ export class CodexSecurity {
     let budgetRecovery: {
       expectation: ScanExpectation;
       pluginRoot: string;
-      modelPathOptions: ModelPathOptions;
       model: string;
       pricingContext?: ScanPricingContext;
       threadId: string | null;
@@ -2469,7 +2450,6 @@ export class CodexSecurity {
         pricingContext,
         authentication,
         approvalPolicy,
-        python,
       } = session;
       let git: InspectedExecutable = {
         executable: null,
@@ -2694,15 +2674,10 @@ export class CodexSecurity {
       const { model, reasoningEffort } =
         scanModelConfiguration(effectiveConfig);
       validateScanCostLimit(options.maxCostUsd, model, pricingContext);
-      const modelPathOptions = this.#modelPathOptions(
-        protectedRoot,
-        session.python,
-      );
       if (mode === "deep" && options.maxCostUsd !== undefined) {
         budgetRecovery = {
           expectation,
           pluginRoot: runtime.plugin.installedRoot,
-          modelPathOptions,
           model,
           pricingContext,
           threadId: null,
@@ -2941,7 +2916,7 @@ export class CodexSecurity {
       if (options.validationPrompt !== undefined)
         recipe["validationMode"] = "custom";
       const workbenchOptions: WorkbenchCommandOptions = {
-        python,
+        protectedRoot: session.toolRoots,
         pluginRoot: runtime.plugin.pluginRoot,
         environment: {
           ...environmentWithGit(git.environment, git),
@@ -3673,7 +3648,6 @@ export class CodexSecurity {
       checkOpen();
       const runtimePaths = {
         ...sqliteEnvironment,
-        PYTHON: python,
         CODEX_SECURITY_STARTED_AT:
           options.resumeScanId !== undefined &&
           typeof registration["startedAt"] === "string"
@@ -3854,7 +3828,6 @@ export class CodexSecurity {
         scanDir,
         scanId,
         pluginRoot: runtime.plugin.installedRoot,
-        modelPathOptions,
         expectation,
         authentication,
         modelProvider,
@@ -4125,7 +4098,6 @@ export class CodexSecurity {
             scanDir,
             scanId,
             pluginRoot: runtime.plugin.installedRoot,
-            modelPathOptions,
             expectation,
             model,
             pricingContext,
@@ -4169,7 +4141,6 @@ export class CodexSecurity {
             expectation,
             signal,
             true,
-            modelPathOptions,
           );
           notifyObserver(
             options,
@@ -4368,7 +4339,6 @@ export class CodexSecurity {
             budgetRecovery.expectation,
             callerSignal,
             true,
-            budgetRecovery.modelPathOptions,
           );
           result.requestedCyberAccessProgram = cyberAccessProgram;
           notifyCompletionWarnings(
@@ -4977,7 +4947,6 @@ export class CodexSecurity {
                   // Persist dispatch before terminal handling, even if the executor rejects immediately.
                   const dispatched = workbench(
                     {
-                      python: session.python,
                       pluginRoot: request.runtime.pluginRoot,
                       protectedRoot: session.toolRoots,
                       environment,
@@ -5035,7 +5004,6 @@ export class CodexSecurity {
     const {
       runtime,
       runtimeHome,
-      python,
       modelProvider,
       providerEnvKey,
       apiKey,
@@ -5046,7 +5014,6 @@ export class CodexSecurity {
       {
         ...environmentWithGit(
           pluginExecutionEnvironment(
-            python,
             withoutCodexHome(
               selectedScanEnvironment(
                 method === "command" || method === "host"
@@ -5226,10 +5193,6 @@ export class CodexSecurity {
         },
       };
       this.#runtime = runtime;
-      const python = await resolveScanPython(
-        { environment, protectedRoot, signal },
-        scanMode !== undefined ? pluginRoot : undefined,
-      );
       return {
         toolRoots: protectedRoots,
         runtime,
@@ -5242,7 +5205,6 @@ export class CodexSecurity {
         scanEnvironment: environment,
         authentication: { method: "host", verified: false },
         approvalPolicy: "never",
-        python,
       };
     }
     let releaseCredentialHome: (() => Promise<void>) | null = null;
@@ -5426,18 +5388,6 @@ export class CodexSecurity {
         scanEnvironment,
         providerEnvKey,
       );
-      const python = await resolveScanPython(
-        {
-          configuredPath: this.config.pythonPath,
-          environment: helperEnvironment,
-          protectedRoot,
-          signal,
-        },
-        scanMode !== undefined && this.config.pluginPath === undefined
-          ? runtime.plugin.pluginRoot
-          : undefined,
-        this.#dependencies.resolvePluginPython,
-      );
       checkOpen();
       return {
         runtime,
@@ -5472,7 +5422,6 @@ export class CodexSecurity {
         authentication,
         nativeChatGptLogin,
         approvalPolicy,
-        python,
       };
     } catch (error) {
       try {
@@ -5589,19 +5538,6 @@ export class CodexSecurity {
     };
   }
 
-  #modelPathOptions(
-    protectedRoot: string,
-    pythonPath = this.config.pythonPath,
-  ): ModelPathOptions {
-    return {
-      pythonPath,
-      protectedRoot,
-      bundled:
-        this.config.pluginPath === undefined &&
-        this.config.pythonPath === undefined,
-    };
-  }
-
   async #runMock(
     repository: string,
     options: ScanOptions,
@@ -5635,16 +5571,6 @@ export class CodexSecurity {
           "The selected plugin version does not match the expected plugin version.",
         );
       }
-      const python = await resolveScanPython(
-        {
-          configuredPath: this.config.pythonPath,
-          environment: this.#dependencies.environment,
-          protectedRoot: local.protectedRoot,
-          signal,
-        },
-        this.config.pluginPath === undefined ? pluginRoot : undefined,
-        this.#dependencies.resolvePluginPython,
-      );
       if (options.knowledgeBasePaths?.length) {
         const knowledgeBase = await prepareKnowledgeBase(
           options.knowledgeBaseSnapshot ?? options.knowledgeBasePaths,
@@ -5680,7 +5606,7 @@ export class CodexSecurity {
         this.#dependencies.environment,
       );
       const workbenchOptions: WorkbenchCommandOptions = {
-        python,
+        protectedRoot: local.protectedRoots,
         pluginRoot,
         environment: {
           ...this.#dependencies.environment,
@@ -5806,25 +5732,12 @@ export class CodexSecurity {
         },
         signal,
         true,
-        this.#modelPathOptions(local.protectedRoot, python),
       );
       // Stable fixture identities are indexed by complete-scan without model matching.
-      try {
-        result.repositoryFindings = (await listRepositoryFindings(
-          (args) => workbench(workbenchOptions, args),
-          targetId,
-        )) as RepositoryFinding[] | undefined;
-      } catch (error) {
-        if (
-          !(error instanceof CodexSecurityError) ||
-          !(error.cause instanceof PluginPythonUnavailableError)
-        )
-          throw error;
-        notifyObserver(
-          options,
-          "onWarning",
-        )(`Could not update repository findings: ${errorMessage(error.cause)}`);
-      }
+      result.repositoryFindings = (await listRepositoryFindings(
+        (args) => workbench(workbenchOptions, args),
+        targetId,
+      )) as RepositoryFinding[] | undefined;
       return result;
     } catch (error) {
       if (activeScan !== undefined) {
@@ -6185,7 +6098,6 @@ interface ScanEventRunOptions extends Pick<ScanOptions, "onReconnect"> {
   signal: AbortSignal;
   scanDir: string;
   pluginRoot: string;
-  modelPathOptions?: ModelPathOptions;
   expectation: ScanExpectation;
   authentication?: ScanAuthentication;
   modelProvider?: unknown;
@@ -6370,7 +6282,6 @@ export async function runScanEvents(
       options.expectation,
       options.signal,
       options.workbenchValidated,
-      options.modelPathOptions,
     );
     if (options.signal.aborted) {
       throw new ScanInterruptedError(
@@ -6565,7 +6476,6 @@ function scanPrompt(
   severityRubric?: SeverityRubricSnapshot,
   standard = false,
 ): string {
-  const python = pluginPythonCommand();
   const sdkCompletes =
     skillName === "security-scan" ||
     requireSdkCompletion ||
@@ -6649,7 +6559,6 @@ function scanPrompt(
             "This exhaustive scan authorizes the delegated-worker phases required by the selected skill; use available subagent tools and continue with parent-agent fallback if capacity changes.",
             "Use update_codex_security_scan_context for requested context replacements and update_codex_security_scan_progress at genuine forward phase transitions. Pass the resulting scan.userContext to that phase and its workers.",
           ]),
-    `Use ${python} as <python_command> for plugin Python helper scripts (.py files); replace any literal python or python3 helper invocation with this exact interpreter.`,
     `Repository root: ${shellEnvironmentReference("CODEX_SECURITY_REPOSITORY")}`,
     `Use this exact scan directory for all scan output: ${shellEnvironmentReference("CODEX_SECURITY_SCAN_DIR")}`,
     `Use exactly ${JSON.stringify(scanId)} as the scan ID in the manifest and findings.`,
@@ -6704,15 +6613,6 @@ async function targetInstruction(
     const scopes = shellEnvironmentReference(
       "CODEX_SECURITY_TARGET_PATHS_FILE",
     );
-    let legacyGenerator = false;
-    try {
-      legacyGenerator = (
-        await stat(join(pluginRoot, "scripts", "generate_rank_input.py"))
-      ).isFile();
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
-    }
     const inventory = shellEnvironmentReference(
       "CODEX_SECURITY_SCAN_DIR",
       "/scoped-source-input.jsonl",
@@ -6726,7 +6626,7 @@ async function targetInstruction(
     const scanTarget =
       "Scan target paths: resolve every requested file and all non-ignored descendants of requested directories";
     const finalize = `Before finalization, preserve every requested scope with:\n${bindScopes}\nDo not print, evaluate, or modify the target-paths file.`;
-    if (hosted && process.platform === "linux" && !legacyGenerator) {
+    if (hosted && process.platform === "linux") {
       const capabilities = await pluginCapabilities(pluginRoot).catch(
         () => undefined,
       );
@@ -6741,9 +6641,8 @@ async function targetInstruction(
         ].join("\n");
       }
     }
-    const makeScope = legacyGenerator
-      ? `${pluginPythonCommand()} ${shellEnvironmentReference("CODEX_SECURITY_PLUGIN_ROOT", "/scripts/generate_rank_input.py")} make-repo-scope-input ${scopeArgs}`
-      : process.platform === "win32"
+    const makeScope =
+      process.platform === "win32"
         ? String.raw`cmd.exe /d /v:off /s /c '""%CODEX_SECURITY_PLUGIN_ROOT%\scripts\launch_codex_security_mcp.cmd" --helper make-repo-scope-input --repo "%CODEX_SECURITY_REPOSITORY%\." --scopes-file "%CODEX_SECURITY_TARGET_PATHS_FILE%" --out "%CODEX_SECURITY_SCAN_DIR%\scoped-source-input.jsonl""'`
         : `${helper} --helper make-repo-scope-input ${scopeArgs}`;
     return `${scanTarget} using ${makeScope}. ${finalize}`;
@@ -6916,7 +6815,6 @@ async function collectResult(
   expectation: ScanExpectation,
   signal: AbortSignal,
   workbenchValidated = false,
-  modelPathOptions?: ModelPathOptions,
 ): Promise<ScanResult> {
   await requireScanArtifacts(
     scanDir,
@@ -6952,7 +6850,6 @@ async function collectResult(
     turnResult,
     sarifPath,
     threatModelPath: await readThreatModelPath(scanDir, {
-      ...modelPathOptions,
       manifest: contract.manifest,
       pluginRoot,
       signal,
@@ -7086,8 +6983,8 @@ function withoutProviderKey(
   environment: ProcessEnvironment,
   key: string | undefined,
 ): ProcessEnvironment {
-  if (key === undefined) return environment;
-  const child = { ...environment };
+  const child = withoutOpenAiApiKeys(environment);
+  if (key === undefined) return child;
   for (const name of Object.keys(child)) {
     if (name.toUpperCase() === key.toUpperCase()) delete child[name];
   }

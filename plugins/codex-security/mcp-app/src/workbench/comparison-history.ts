@@ -1,3 +1,5 @@
+import { relative } from "node:path";
+import { isUtf8 } from "node:buffer";
 import type { DatabaseSync } from "node:sqlite";
 import {
   compareCodePoints,
@@ -6,6 +8,11 @@ import {
 } from "../helpers/json";
 import { isRecord } from "../record";
 import { ComparisonUnsupported } from "./comparison-save";
+import { checkoutGit } from "./checkout-digest";
+import {
+  repositoryScopeReader,
+  type RepositoryScope,
+} from "./repository-scope";
 import { databaseDecoder } from "./database";
 import { microsecondKey } from "./finding-groups";
 import { scanStartKey } from "./scan-summary";
@@ -53,16 +60,92 @@ export function selectedScan(database: DatabaseSync, id: string) {
   return scan;
 }
 
-export function sameRepository(a: Scan, b: Scan) {
-  if (a.generation !== null && a.generation === b.generation) return true;
-  if (a.target && a.target === b.target)
-    return a.generation === null || b.generation === null;
-  // Distinct checkouts may share an origin. Python resolves and verifies each
-  // owner's live identity before allowing this less common comparison.
-  throw new ComparisonUnsupported();
+// Compare repository paths without retaining user names or credentials. Keep
+// project names case-sensitive, including the portion after the host.
+export function repositoryOrigin(remote: string) {
+  let host: string, path: string;
+  if (remote.includes("://")) {
+    const match = /^(https|ssh):\/\/([^/?#]+)(\/[^?#]*)$/iu.exec(remote);
+    if (!match) return;
+    try {
+      const url = new URL(remote);
+      host = url.hostname;
+      if (url.port && url.port !== (url.protocol === "ssh:" ? "22" : "443"))
+        host += ":" + url.port;
+    } catch {
+      return;
+    }
+    path = match[3];
+  } else {
+    const separator = remote.indexOf(":");
+    if (separator < 1) return;
+    host = remote.slice(0, separator).split("@").at(-1)!;
+    path = remote.slice(separator + 1);
+    if (path.includes("#") || path.includes("?")) return;
+  }
+  path = path.replace(/^\/+|\/+$/gu, "").replace(/\.git$/u, "");
+  if (host && path) return JSON.stringify([host.toLowerCase(), path]);
 }
 
-export function requirePair(a: Scan, b: Scan) {
+// Explicit comparisons can span clones. Resolve each owner only once within
+// this database snapshot, and never run Git in a missing or replaced target.
+export function repositoryMatcher(database: DatabaseSync) {
+  let reader: ReturnType<typeof repositoryScopeReader> | undefined;
+  const scopes = new Map<string, RepositoryScope | undefined>();
+  const origins = new Map<string, string | undefined>();
+  function live(scan: Scan) {
+    if (!scopes.has(scan.path)) {
+      reader ??= repositoryScopeReader(database, databaseDecoder(database));
+      scopes.set(scan.path, reader(scan.path));
+    }
+    const scope = scopes.get(scan.path);
+    if (
+      !scope?.checkout ||
+      scope.targetId !== scan.target ||
+      (scan.generation && scope.generation !== scan.generation)
+    )
+      return;
+    return scope;
+  }
+  function origin(scope: RepositoryScope) {
+    if (!origins.has(scope.path)) {
+      const result = checkoutGit(scope.checkout!.git, scope.path, [
+        "remote",
+        "get-url",
+        "origin",
+      ]);
+      origins.set(
+        scope.path,
+        result.status === 0 && isUtf8(result.stdout)
+          ? repositoryOrigin(result.stdout.toString().replace(/\n$/u, ""))
+          : undefined,
+      );
+    }
+    return origins.get(scope.path);
+  }
+  return (a: Scan, b: Scan) => {
+    if (a.generation !== null && a.generation === b.generation) return true;
+    if (a.target && a.target === b.target)
+      return a.generation === null || b.generation === null;
+    const left = live(a),
+      right = live(b);
+    if (!left || !right) return false;
+    if (left.generation === right.generation) return true;
+    if (
+      relative(left.checkout!.root, left.path) !==
+      relative(right.checkout!.root, right.path)
+    )
+      return false;
+    const remote = origin(left);
+    return !!remote && remote === origin(right);
+  };
+}
+
+export function requirePair(
+  a: Scan,
+  b: Scan,
+  sameRepository: ReturnType<typeof repositoryMatcher>,
+) {
   if (a.id === b.id) throw new Error("Select two different scans to compare.");
   if (a.status !== "complete" || b.status !== "complete")
     throw new Error("Only completed scans can be compared.");
@@ -83,25 +166,19 @@ export function scanOrder(a: Scan, b: Scan, byCompletion = false) {
         : compareCodePoints(a.id, b.id);
   }
   const key = (scan: Scan) => {
-    const timestamp = byCompletion
-      ? (scan.completed ?? scan.started)
-      : scan.started;
-    const time = scanStartKey(timestamp);
-    if (!time || time === "legacy") throw new ComparisonUnsupported();
-    return time;
+    // Saved comparison membership follows the original microsecond
+    // timestamps. Completion repair retains every fractional digit.
+    if (byCompletion)
+      return (
+        scanStartKey(scan.completed ?? "") ??
+        scanStartKey(scan.started) ??
+        scanStartKey("1970-01-01T00:00:00Z")!
+      );
+    const time = scanStartKey(scan.started);
+    if (!time) throw new ComparisonUnsupported();
+    return microsecondKey(time);
   };
-  const left = key(a),
-    right = key(b);
-  const tie = compareCodePoints(a.id, b.id);
-  const precise = compareCodePoints(left, right) || tie;
-  if (!byCompletion) {
-    // Older matching readers discard submicroseconds before breaking ties.
-    const legacy =
-      compareCodePoints(microsecondKey(left), microsecondKey(right)) || tie;
-    if (Math.sign(precise) !== Math.sign(legacy))
-      throw new ComparisonUnsupported();
-  }
-  return precise;
+  return compareCodePoints(key(a), key(b)) || compareCodePoints(a.id, b.id);
 }
 
 export type Occurrence = {

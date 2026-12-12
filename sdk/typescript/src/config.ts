@@ -15,6 +15,7 @@ export interface JsonObject {
 export interface CodexSecurityConfig {
   pluginPath?: string;
   codexOverrides?: JsonObject;
+  /** @deprecated Ignored by the Node.js runtime. */
   pythonPath?: string;
 }
 

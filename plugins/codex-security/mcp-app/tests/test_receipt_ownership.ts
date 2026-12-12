@@ -1,7 +1,8 @@
+const { mergeSavedResults, recoverUnsealedCoverage } = await importSource(
+  "src/workbench/retained-coverage.ts",
+);
 import { readJson } from "./support/json.ts";
-import { fixturePython } from "./support/python.ts";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import {
   mkdir,
   readFile,
@@ -92,57 +93,52 @@ async function receipt(root: string, ref: string, contents: string) {
   await writeFile(path.join(root, ref), contents);
 }
 
-function recoverCoverage(
+async function recoverCoverage(
   f: Awaited<ReturnType<typeof fixture>>,
   complete = true,
   attempt = 1,
   includePaths = ["."],
 ) {
-  return JSON.parse(
-    execFileSync(
-      fixturePython,
-      [
-        "-B",
-        "-c",
-        `
-import json, sys
-from pathlib import Path
-plugin, root, active = map(Path, sys.argv[1:4])
-scan_id, complete = sys.argv[4], sys.argv[5] == "true"
-sys.path[:0] = [str(plugin / "scripts"), str(plugin / "tests")]
-from workbench_saved_results import merge_saved_results
-from workbench_test_support import saved_binding, saved_discovery_worker
-from finalize_scan_contract import _recover_unsealed_coverage
-worker = {**saved_discovery_worker(active, "worker-1", int(sys.argv[6])), "status": "succeeded" if complete else "running", "result_manifest_path": str(active / "result.json") if complete else None}
-binding = saved_binding("deep_repository")
-binding["target"].update(targetId="synthetic", displayName="Synthetic repository")
-binding["scope"]["includePaths"] = json.loads(sys.argv[7])
-args = (root, scan_id, binding, [worker], [])
-merged = merge_saved_results(*args, stopped=True, reason="interrupted")
-snapshot = merged[0]["scan"]
-replay = merge_saved_results(*args, stopped=True, reason="interrupted",
-                            frozen_source_digests=snapshot["preservedSources"],
-                            checkpoint_heads=snapshot["preservedCheckpointHeads"])
-assert merged[2] == replay[2]
-refs = merged[2]["surfaces"][0]["receiptRefs"]
-warnings = []
-coverage = merged[2]
-_recover_unsealed_coverage(coverage, plugin / "schemas", root, warnings, [])
-print(json.dumps({"refs": refs, "surfaces": coverage["surfaces"], "warnings": warnings}))
-`,
-        path.resolve(import.meta.dirname, "../.."),
-        f.root,
-        f.workerRoot,
-        scanId,
-        String(complete),
-        String(attempt),
-        JSON.stringify(includePaths),
-      ],
-      {
-        encoding: "utf8",
-      },
-    ),
-  );
+  const worker = {
+    id: "worker-1",
+    kind: "discovery",
+    status: complete ? "succeeded" : "running",
+    merge_state: "buffered",
+    artifact_dir: f.workerRoot,
+    result_manifest_path: complete
+      ? path.join(f.workerRoot, "result.json")
+      : null,
+    attempt,
+  };
+  const binding = {
+    status: "interrupted",
+    allowedTargetKinds: ["git_revision"],
+    target: {
+      kind: "git_revision",
+      repository: "test",
+      revision: "head",
+      targetId: "synthetic",
+      displayName: "Synthetic repository",
+    },
+    scope: { includePaths, excludePaths: [] },
+    coverageMode: "deep_repository",
+  };
+  const merge = (options = {}) =>
+    mergeSavedResults(f.root, scanId, binding, [worker], [], {
+      stopped: true,
+      reason: "interrupted",
+      ...options,
+    });
+  const [{ scan }, , coverage] = await merge();
+  const [, , replay] = await merge({
+    frozenSourceDigests: scan.preservedSources,
+    checkpointHeads: scan.preservedCheckpointHeads,
+  });
+  assert.deepEqual(coverage, replay);
+  const refs = [...coverage.surfaces[0].receiptRefs];
+  const warnings: string[] = [];
+  await recoverUnsealedCoverage(coverage, f.root, warnings, []);
+  return { refs, surfaces: coverage.surfaces, warnings };
 }
 
 test("a forged shared owner cannot override a local receipt at direct admission", async () => {
@@ -220,7 +216,7 @@ test("applying a file scope to inherited findings checkpoints the same trusted e
       await readJson(f.workerRoot, "checkpoints", head.checkpoint),
       published,
     );
-    const recovered = recoverCoverage(f, complete);
+    const recovered = await recoverCoverage(f, complete);
     assert.deepEqual(recovered.refs, [ref]);
     assert.equal(recovered.surfaces[0].disposition, "no_issue_found");
     assert.deepEqual(recovered.warnings, []);
@@ -269,7 +265,7 @@ for (const [scenario, resultIsNewer] of [
     ]);
     const includePaths = scenario === "wrong scope" ? ["other"] : ["src"];
     const coverage = await f.readCoverage(includePaths);
-    const recovered = recoverCoverage(f, true, 1, includePaths);
+    const recovered = await recoverCoverage(f, true, 1, includePaths);
     const expected = scenario === "scoped" ? ref : `${f.prefix}/${ref}`;
     assert.deepEqual(coverage.surfaces[0].receiptRefs, [expected]);
     if (resultIsNewer) {
@@ -467,7 +463,7 @@ test("losing a local receipt cannot silently approve a review using unrelated sh
   await rm(path.join(f.workerRoot, ref));
   const expected = [f.prefix + "/" + ref];
   assert.deepEqual((await f.readCoverage()).surfaces[0].receiptRefs, expected);
-  const recovered = recoverCoverage(f);
+  const recovered = await recoverCoverage(f);
   assert.deepEqual(recovered.refs, expected);
   assert.equal(recovered.surfaces[0].disposition, "needs_follow_up");
   assert.ok(
@@ -521,7 +517,7 @@ test("an edited review inherits archived bytes across two retries unless fresh l
       refs.map((ref: string) => readFile(path.join(f.root, ref), "utf8")),
     );
     assert.deepEqual(bytes, [original, qualified, "New " + attempt]);
-    const recovered = recoverCoverage(f, true, attempt + 1);
+    const recovered = await recoverCoverage(f, true, attempt + 1);
     assert.deepEqual(recovered.refs, refs);
     assert.equal(recovered.surfaces[0].disposition, "no_issue_found");
     assert.deepEqual(recovered.warnings, []);
@@ -589,7 +585,7 @@ for (const spelling of ["original", "returned"] as const) {
     const expected = `${path.relative(f.root, archive).split(path.sep).join("/")}/${ref}`;
     const coverage = await f.readCoverage();
     assert.deepEqual(coverage.surfaces[0].receiptRefs, [expected]);
-    const recovered = recoverCoverage(f, true, 2);
+    const recovered = await recoverCoverage(f, true, 2);
     assert.deepEqual(recovered.refs, [expected]);
     assert.equal(recovered.surfaces[0].disposition, "needs_follow_up");
     assert.ok(
@@ -667,7 +663,7 @@ for (const [disposition, archived] of [
         ),
         "New final local evidence\n",
       );
-      const recovered = recoverCoverage(f, true, archived ? 3 : 1);
+      const recovered = await recoverCoverage(f, true, archived ? 3 : 1);
       assert.deepEqual(recovered.refs, [`${f.prefix}/${ref}`]);
       assert.equal(recovered.surfaces[0].disposition, disposition);
       assert.deepEqual(recovered.warnings, []);

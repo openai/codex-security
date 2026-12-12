@@ -7,13 +7,13 @@ import { execFile as nodeExecFile } from "node:child_process";
 import {
   chmod,
   mkdir,
+  mkdtemp,
   readFile,
   rename,
   symlink,
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { fixturePython } from "./support/python.ts";
 import path from "node:path";
 import { promisify } from "node:util";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
@@ -96,7 +96,6 @@ test(
     const headRevision = f.commit();
     const context = {
       ...diff(f.scan, "range", baseRevision, headRevision),
-      pythonCommand: undefined,
     };
     await prepare(context);
     assert.deepEqual(
@@ -381,22 +380,30 @@ for (const raw of [false, true]) {
       ];
       let result;
       if (raw) {
-        const selectedGit = disk("selected git");
+        // TMPDIR can be inside the protected checkout. The executable must be external.
+        const tools = await mkdtemp("/tmp/inventory-tools-");
+        temporaryDirectories.track(tools);
+        const selectedPath =
+          path.join(tools, "selected git") + (mac ? suffix : "");
+        const selectedGit = mac
+          ? selectedPath
+          : Buffer.concat([Buffer.from(selectedPath), Buffer.from([0xff])]);
         const used = path.join(root, "git-invoked");
         await writeFile(
           selectedGit,
           '#!/bin/sh\n: > "$GIT_PROBE"\nexec git "$@"\n',
           { mode: 0o700 },
         );
-        // A POSIX exec with surrogateescape passes the original bytes through the environment.
-        result = await execFile(fixturePython, [
+        // A shell can export a byte that cannot be expressed in a JS string.
+        result = await execFile("/bin/sh", [
           "-c",
-          "import os, sys, json; os.execve(sys.argv[2], sys.argv[2:], dict(os.environ, **json.loads(sys.argv[1])))",
-          JSON.stringify({
-            ...gitEnv,
-            CODEX_SECURITY_GIT: file("selected git"),
-            GIT_PROBE: used,
-          }),
+          'byte=$(printf "\\377"); suffix=$byte; if [ "$3" = mac ]; then suffix=; fi; export HOME="$1$byte" GIT_CONFIG_GLOBAL="$2$suffix" CODEX_SECURITY_GIT="$4$suffix" GIT_PROBE="$5"; shift 5; exec "$@"',
+          "raw-settings",
+          home.replace(/\udcff$/u, ""),
+          file("global config").replace(/\udcff$/u, ""),
+          mac ? "mac" : "posix",
+          selectedPath,
+          used,
           process.execPath,
           ...args,
         ]);
@@ -571,7 +578,6 @@ async function createFixture(versioned = false) {
         import.meta.dirname,
         "../../../../sdk/typescript/_bundled_plugin",
       ),
-      pythonCommand: path.join(root, "missing-python"),
     },
   };
 }

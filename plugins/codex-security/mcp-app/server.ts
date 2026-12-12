@@ -20,7 +20,6 @@ import { isAbsolute, resolve } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import * as z from "zod/v4";
-import { resolvePythonCommand } from "./src/python_command.js";
 import {
   readSkillRuntimeInstructions,
   skillRuntimeTopics,
@@ -1208,7 +1207,6 @@ export function createCodexSecurityServer(): McpServer {
           ...modelSettings,
           parentSandbox,
           parentTurn: codexParentTurnFromExtra(extra),
-          pythonCommand: await resolvePythonCommand(),
           pluginRoot: PLUGIN_ROOT,
           log: logDeepScanEvent,
           handoffClaimToken,

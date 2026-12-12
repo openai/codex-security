@@ -2,6 +2,7 @@ import { readdirSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
+import { checkManifest } from "./deep-manifest";
 import { ledgerRecovery } from "./deep-ledger";
 import { openScanReadRoot } from "../scan-read-root";
 import { canonicalRoot, timestamp, upsert, type Worker } from "./deep-workers";
@@ -10,7 +11,7 @@ import { scanStartKey } from "./scan-summary";
 import { stripScanText } from "./scan-text";
 import { claimToken } from "./scan-owner";
 
-export class DeepRequiresPython extends Error {}
+export class DeepStateUnavailable extends Error {}
 
 const identity = {
   scanId: upsert.shape.scanId,
@@ -26,6 +27,8 @@ export const publicationFailure = z.strictObject({
   message: z.string(),
 });
 export const failure = publicationFailure.extend({
+  manifestPath: upsert.shape.promptPath.optional(),
+  stagedManifestPath: upsert.shape.promptPath.optional(),
   deepStatus: z.enum(["failed", "interrupted"]).default("failed"),
 });
 
@@ -67,7 +70,7 @@ function inspect<T>(dir: string, action: (root: Reader) => T) {
     }
   } catch {
     // A failed native read must not expire a lease or skip publication.
-    throw new DeepRequiresPython();
+    throw new DeepStateUnavailable();
   }
 }
 
@@ -97,12 +100,11 @@ function heartbeat(dir: string, generation: number): string | undefined {
         new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)),
       );
       if (value?.coordinatorGeneration !== generation) return;
-      if (
-        typeof value.updatedAt !== "string" ||
-        Object.keys(value).length !== 2
-      )
-        throw new DeepRequiresPython();
-      return value.updatedAt;
+      if (typeof value.updatedAt !== "string") return;
+      const key = scanStartKey(value.updatedAt);
+      if (key && key !== "legacy") return value.updatedAt as string;
+    } catch {
+      return;
     } finally {
       file.close();
     }
@@ -111,8 +113,8 @@ function heartbeat(dir: string, generation: number): string | undefined {
 
 function live(value: string, now: string, grace: number) {
   const key = scanStartKey(value);
-  if (!key || key === "legacy") throw new DeepRequiresPython();
-  // Python datetime truncates the fractional seconds to microseconds.
+  if (!key || key === "legacy") throw new DeepStateUnavailable();
+  // Persisted timestamps have microsecond resolution.
   const cutoff = new Date(Date.parse(now) - 1000 * grace).toISOString();
   return microsecondKey(key) > microsecondKey(scanStartKey(cutoff)!);
 }
@@ -180,7 +182,13 @@ export function coordinatorLeaseLive(
     return Boolean(active) && live(state.updatedAt, now, 120);
   }
   if (live(state.updatedAt, now, 30)) return true;
-  const pulse = heartbeat(dir, generation);
+  // A missing, malformed or symlinked heartbeat does not extend a lease.
+  let pulse;
+  try {
+    pulse = heartbeat(dir, generation);
+  } catch (error) {
+    if (!(error instanceof DeepStateUnavailable)) throw error;
+  }
   return pulse !== undefined && live(pulse, now, 30);
 }
 
@@ -253,7 +261,7 @@ export function requireEmptyDrafts(
       )
       .get(scanId)
   )
-    throw new DeepRequiresPython();
+    throw new DeepStateUnavailable();
   inspect(dir, (root) => {
     const sources = new Set([
       "findings.json",
@@ -269,7 +277,7 @@ export function requireEmptyDrafts(
       const names = path === "." ? readdirSync(dir) : entries(root, path);
       root.verify();
       if (names.some((name) => sources.has(name)))
-        throw new DeepRequiresPython();
+        throw new DeepStateUnavailable();
     }
     empty(".");
     for (const worker of workers) {
@@ -280,14 +288,14 @@ export function requireEmptyDrafts(
         path.startsWith("../") ||
         worker.resultManifestPath !== null
       )
-        throw new DeepRequiresPython();
+        throw new DeepStateUnavailable();
       empty(path || ".");
       if (
         basename(path) === "output" &&
         dirname(path) !== "." &&
         entries(root, dirname(path)).includes("attempts")
       )
-        throw new DeepRequiresPython();
+        throw new DeepStateUnavailable();
     }
   });
 }
@@ -330,6 +338,18 @@ export function failDeepScan(
       ).run(message, now, scanId, message);
     return;
   }
+  const manifestPath =
+    request.manifestPath ??
+    (state.manifestPath === join(dir, "scan-manifest.json")
+      ? state.manifestPath
+      : null);
+  if (request.manifestPath)
+    checkManifest(
+      dir,
+      request.manifestPath,
+      request.stagedManifestPath,
+      "Deep Scan failure manifest path",
+    );
   const original = JSON.parse(String(scan.original)) as string | null;
   if (
     state.status === "failed" ||
@@ -341,8 +361,7 @@ export function failDeepScan(
       scan.status === "failed" &&
       original === message &&
       JSON.parse(String(scan.failure)) === message &&
-      (state.manifestPath === null ||
-        state.manifestPath === join(dir, "scan-manifest.json"))
+      state.manifestPath === manifestPath
     )
       return;
     throw new Error(
@@ -355,18 +374,15 @@ export function failDeepScan(
     (state.terminalReason === "capped" || state.terminalReason === "saturated");
   if ((state.status !== "running" && !pending) || scan.status !== "running")
     throw new Error("Only a running Deep Scan can be failed or interrupted.");
-  if (
-    state.manifestPath !== null &&
-    state.manifestPath !== join(dir, "scan-manifest.json")
-  )
-    throw new DeepRequiresPython();
+  if (state.manifestPath !== null && state.manifestPath !== manifestPath)
+    throw new Error("Deep Scan coordinator manifest path is immutable.");
   // Cleanup must not overwrite a terminal cause saved by a worker.
   const cause = state.status === "running" ? (original ?? message) : message;
   const transition = () => {
     db.prepare(
       `UPDATE deep_scan_runs SET status=?, phase='terminal', cancel_requested=1,
-    error_message=?,completed_at=?,updated_at=? WHERE scan_id=?`,
-    ).run(request.deepStatus, cause, now, now, scanId);
+    error_message=?,manifest_path=?,completed_at=?,updated_at=? WHERE scan_id=?`,
+    ).run(request.deepStatus, cause, manifestPath, now, now, scanId);
     cancelActiveWorkers(db, scanId, now);
     if (!markRunningScanFailed(db, scanId, cause, now))
       throw new Error(
@@ -380,7 +396,7 @@ export function failDeepScan(
   try {
     requireEmptyDrafts(db, scanId, dir, workers());
   } catch (error) {
-    if (!(error instanceof DeepRequiresPython)) throw error;
+    if (!(error instanceof DeepStateUnavailable)) throw error;
     return {
       kind: "stopped" as const,
       now,

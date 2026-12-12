@@ -5,7 +5,7 @@ import {
   parseUsageJson,
   timestamp,
   tokenFields,
-  UsageRequiresPython,
+  UsageError,
 } from "./usage-values";
 
 export const costWarning = "cost_estimate_covers_earlier_usage";
@@ -141,14 +141,13 @@ export function parseScanCost(value?: string): {
     if (value.startsWith("\ufeff")) throw new SyntaxError();
     parsed = parseUsageJson(Buffer.from(value), true);
   } catch (error) {
-    if (error instanceof UsageRequiresPython) throw error;
+    if (error instanceof UsageError) throw error;
     throw new Error("Scan cost must be a valid JSON object.");
   }
   if (isRecord(parsed) && "usage" in parsed) {
     if ("costObservedAt" in parsed)
       throw new Error("Scan cost includes invalid measured token usage.");
-    // Some older Python timestamps cannot be represented by this parser.
-    if (!stored.safeParse(parsed).success) throw new UsageRequiresPython();
+    if (!stored.safeParse(parsed).success) throw new UsageError();
     return parsed;
   }
   if (!isRecord(parsed) || !estimate.safeParse(parsed).success)
@@ -161,7 +160,7 @@ export function parseScanCost(value?: string): {
 export function encodeScanCost(
   fields: ReturnType<typeof mergeScanUsageFields>,
 ): string {
-  if (!("usage" in fields)) throw new UsageRequiresPython();
+  if (!("usage" in fields)) return JSON.stringify(estimate.parse(fields));
   if (!stored.safeParse(fields).success)
     throw new Error("Scan cost includes invalid measured token usage.");
   return JSON.stringify(fields, (_key, value: unknown) => {
@@ -169,7 +168,7 @@ export function encodeScanCost(
       typeof value === "bigint" ||
       (typeof value === "number" && !Number.isFinite(value))
     )
-      throw new UsageRequiresPython();
+      throw new UsageError();
     return value;
   });
 }

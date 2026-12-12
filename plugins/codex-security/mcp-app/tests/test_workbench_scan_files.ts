@@ -138,7 +138,7 @@ test(
     owner.run(row.target_inode, scanId);
 
     db.prepare("UPDATE scans SET status='failed' WHERE id=?").run(scanId);
-    assert.equal(await native(), undefined);
+    assert.equal((await compare()).remediationAvailable, false);
     db.prepare(
       "UPDATE deep_scan_runs SET publication_error_message='failed' WHERE scan_id=?",
     ).run(scanId);

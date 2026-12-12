@@ -37,11 +37,9 @@ task selection, and recovery.
 
 ## Quick start
 
-Use Node.js 22.13.0+ within 22.x, or Node.js 24.x or 26.x. Install Python
-3.10+ for full feature and platform support. Python 3.10 also requires `tomli`.
-On Linux, the [bundled plugin](sdk/typescript/README.md#install) can start
-and resume scans, import findings, and archive existing output without Python
-when all requested operations have Node.js support.
+Use Node.js 22.13.0+ within 22.x, or Node.js 24.x or 26.x. The CLI ships
+with the [security plugin](sdk/typescript/README.md#install) and uses Node.js
+for scan storage, recovery, and exports.
 
 Install the CLI globally and sign in:
 

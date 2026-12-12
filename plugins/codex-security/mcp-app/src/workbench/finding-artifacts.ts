@@ -95,7 +95,7 @@ function readPatch(file: File, expectedDigest: string) {
   if ("sha256:" + digest.digest("hex") !== expectedDigest) return noPatch;
   const previewTruncated = size > previewBytes;
   let head = preview.subarray(0, size);
-  // Python's incremental decoder buffers an incomplete surrogate encoding.
+  // Keep incomplete surrogate encodings out of a truncated preview.
   const surrogate =
     previewTruncated && head.at(-2) === 0xed && (head.at(-1)! & 0xe0) === 0xa0;
   if (surrogate) head = head.subarray(0, -2);
@@ -117,7 +117,7 @@ function openFile(root: Root, path: string) {
   try {
     return root.openFile(trackingPortableRelativePath(path, "scan artifact"));
   } catch {
-    // Python omits files it cannot open as portable, scan-local regular files.
+    // Only include portable, scan-local regular files.
     return null;
   }
 }
@@ -196,7 +196,7 @@ export function artifactPaths(
           continue;
         throw error;
       }
-      // UTF-8 byte order agrees with Python's Unicode code-point order.
+      // UTF-8 byte order preserves Unicode code-point order.
       entries.sort((a, b) => a.name.compare(b.name));
       for (const entry of entries) {
         if (entry.isDirectory() && directories.length < 80) {

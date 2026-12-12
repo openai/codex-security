@@ -120,6 +120,7 @@ export async function readSealedFindingsExport(
   signal?: AbortSignal,
   findingsFormat: "json" | "csv" | "servicenow-avit" | "sarif" = "json",
   expectedManifestDigest?: string,
+  schemaDirectory?: string,
 ): Promise<SealedFindingsExport> {
   return translateContractError(signal, async (helper) => {
     const {
@@ -132,6 +133,7 @@ export async function readSealedFindingsExport(
       profile: "findings-export",
       findingsFormat,
       expectedManifestDigest,
+      schemaDirectory,
       signal,
     });
     const { manifest, review } = contract as LoadedContract;
@@ -220,7 +222,9 @@ export async function readThreatModelExport(
   scanDirectory: string,
   signal?: AbortSignal,
   expectedManifestDigest?: string,
+  schemaDirectory?: string,
 ): Promise<{
+  path: string | null;
   scanIdentity: SealedFindingsExport["scanIdentity"];
   contents: Buffer;
   provenance: Record<string, unknown>;
@@ -228,7 +232,13 @@ export async function readThreatModelExport(
   unsealed: boolean;
 }> {
   return translateContractError(signal, (helper) =>
-    helper.readThreatModelExport(scanDirectory, signal, expectedManifestDigest),
+    helper.readThreatModelExport(
+      scanDirectory,
+      signal,
+      expectedManifestDigest,
+      undefined,
+      schemaDirectory,
+    ),
   );
 }
 
@@ -236,12 +246,23 @@ export async function readCompletedThreatModelPath(
   directory: string,
   manifest: ScanManifest,
   signal?: AbortSignal,
+  pluginRoot?: string,
 ): Promise<string | null> {
-  // The saved-model reader applies the Python-compatible admission rules to the SDK's manifest.
+  // Bind the optional document to the manifest the SDK already validated.
   const digest = validatedFileDigests.get(manifest)?.get("scan-manifest.json");
   if (!digest) return null;
   const helper = await contractHelper();
+  if (!manifest.scan.threatModel) {
+    const historical = await helper.readThreatModelExport(
+      directory,
+      signal,
+      "sha256:" + digest,
+      pluginRoot,
+    );
+    return historical.path;
+  }
   const { threatModelPath } = await helper.loadSealedContract(directory, {
+    pluginRoot,
     profile: "threat-model",
     expectedManifestDigest: `sha256:${digest}`,
     signal,

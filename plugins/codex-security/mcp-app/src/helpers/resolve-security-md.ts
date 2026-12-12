@@ -1,4 +1,4 @@
-import { decodeUtf8 } from "./utf8";
+import { decodeUtf8 } from "./utf8.ts";
 import {
   lstatSync,
   mkdirSync,
@@ -17,7 +17,7 @@ import {
   decodePosixBytes,
   encodePosixPath,
   resolvePosixPath,
-} from "./posix-path";
+} from "./posix-path.ts";
 
 const windows = process.platform === "win32";
 const encodePath = (path: string) =>
@@ -399,7 +399,7 @@ export function resolveSecurityMd(
     const resolvedPolicy = resolvedPath(policy);
     inside(resolvedPolicy, root, "SECURITY.md");
     const content = readPolicy(resolvedPolicy, policy);
-    // Match Python's whitespace-only guidance without discarding a UTF-8 BOM.
+    // Skip whitespace-only guidance without discarding a UTF-8 BOM.
     if (/^[\p{White_Space}\u001c-\u001f]*$/u.test(content)) continue;
     const source = decodePath(inside(policy, root, "SECURITY.md"))
       .split(sep)

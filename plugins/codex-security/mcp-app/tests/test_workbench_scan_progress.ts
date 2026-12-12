@@ -28,7 +28,7 @@ function native(
   );
 }
 
-test("Standard model progress enforces the same ownership and counter transitions as Python", async (t) => {
+test("Standard model progress enforces ownership and monotonic counters", async (t) => {
   const { state, request, command, openDatabase } =
     await createWorkbenchFixture(t);
   const {
@@ -205,9 +205,10 @@ test("Deep coordinator updates fence stale writers and reset counters only betwe
     threadId: "owner",
   });
   const fields = { scanId, coordinatorGeneration, phase: "discovery" };
-  assert.deepEqual(native(state, "update-progress", fields), {
-    requiresPython: true,
-  });
+  assert.equal(
+    native(state, "update-progress", fields).scan.progress.phase,
+    "discovery",
+  );
   const update = (values: WorkbenchFields) =>
     native(state, "update-progress", { ...fields, ackOnly: true, ...values });
   const reject = async (values: WorkbenchFields, error: RegExp) => {
@@ -283,3 +284,68 @@ test(
     );
   },
 );
+
+test("full progress updates retain preflight issues and reset reportable counts at validation", async (t) => {
+  const { command, request, openDatabase } = await createWorkbenchFixture(t);
+  const {
+    scan: { scanId },
+  } = await command("start-headless-standard-scan", request);
+  const issues = [
+    {
+      capability: "delegated_workers",
+      reason: "Unavailable",
+      severity: "warn",
+      status: "fail",
+    },
+  ];
+  const db = openDatabase();
+  db.exec(
+    "UPDATE scans SET phase='preflight',handoff_status='delivered',handoff_claim_token=NULL,continuation_thread_id='owner'",
+  );
+  db.prepare(
+    "UPDATE scan_progress SET preflight_issues_json=? WHERE scan_id=?",
+  ).run(JSON.stringify(issues), scanId);
+  async function advance(fields: WorkbenchFields) {
+    const { scan } = await command("update-progress", { scanId, ...fields });
+    return scan.progress;
+  }
+  assert.deepEqual(
+    (await advance({ phase: "threat_model" })).preflightIssues,
+    issues,
+  );
+  const discovery = await advance({
+    phase: "discovery",
+    reportableFindingsCount: 8,
+    phaseItemsTotal: 6,
+    phaseItemsCompleted: 2,
+    phaseProgressUnit: "review_receipts",
+  });
+  assert.deepEqual(discovery.candidates, { reportable: 8 });
+  assert.deepEqual(discovery.phaseProgress, {
+    completed: 2,
+    total: 6,
+    unit: "review_receipts",
+  });
+  await assert.rejects(
+    advance({ phaseItemsCompleted: 1 }),
+    /Completed phase items cannot decrease/,
+  );
+  const validation = await advance({ phase: "validation" });
+  assert.deepEqual(validation.candidates, { reportable: 0 });
+  assert.deepEqual(validation.phaseProgress, {
+    completed: 0,
+    total: 0,
+    unit: null,
+  });
+  const after = await advance({
+    phaseItemsTotal: 3,
+    phaseItemsCompleted: 1,
+    phaseProgressUnit: "candidate_findings",
+  });
+  assert.deepEqual(after.phaseProgress, {
+    completed: 1,
+    total: 3,
+    unit: "candidate_findings",
+  });
+  assert.deepEqual(after.preflightIssues, issues);
+});

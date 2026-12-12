@@ -53,9 +53,7 @@ test.each(["model interruption", "lost receipt"] as const)(
       TMP: process.env["TMP"],
       CODEX_SECURITY_STATE_DIR: join(root, "state"),
     };
-    const config = lostReceipt
-      ? { pythonPath: await runtime.resolvePluginPython({ environment }) }
-      : {};
+    const config = lostReceipt ? { pythonPath: join(root, "unavailable") } : {};
     const workflowId = "durable-scan";
     const scanPrompt = "Review synthetic authentication boundaries.";
     const document = join(root, "guidance.md");
@@ -160,9 +158,7 @@ test.each(["model interruption", "lost receipt"] as const)(
     expect(resolveProgram).toHaveBeenCalledTimes(1);
     expect(result.requestedCyberAccessProgram).toBe(program);
     expect(result.threatModelPath).toBeNull();
-    const lookup = expect.objectContaining({ protectedRoot: repository });
-    if (config.pythonPath) expect(python).toHaveBeenCalledWith(lookup);
-    else expect(python).not.toHaveBeenCalledWith(lookup);
+    expect(python).not.toHaveBeenCalled();
     const scanId = registrations.at(-1)!;
     expect(result.manifest.scan.id).toBe(scanId);
     if (original) expect(result.toJSON()).toEqual(original);
@@ -240,10 +236,7 @@ async function registeredWorkflow(differentDirectory = false) {
     SystemRoot: process.env["SystemRoot"],
     CODEX_SECURITY_STATE_DIR: join(root, "state"),
   };
-  const workbench = workbenchCommand(
-    await runtime.resolvePluginPython({ environment }),
-    () => environment,
-  );
+  const workbench = workbenchCommand(() => environment);
   const registration = await workbench(
     scanRegistrationArguments(repository, localDir),
   );

@@ -3,16 +3,13 @@ import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
 import { join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 import { parseJson } from "../src/helpers/json.ts";
 import { workbenchArgs } from "../src/workbench-arguments.ts";
-import { bundledMcpUrl } from "./import-module.ts";
+import { helpersPath as helper } from "./support/commands.ts";
 import {
   createWorkbenchFixture,
   writePrivateFile,
 } from "./workbench-command-fixture.ts";
-
-const helper = fileURLToPath(bundledMcpUrl("helpers"));
 
 test(
   "per-scan finding pages agree across filtering, paging and review state",
@@ -117,13 +114,12 @@ test(
     ]);
     await compare({ offset: 10 }, []);
     db.exec("CREATE TABLE scan_admissions(scan_id TEXT)");
-    assert.deepEqual(list({ scanId }), { requiresPython: true });
+    await compare({}, ["b", "c", "a"]);
     db.exec(
       "DROP TABLE scan_admissions; UPDATE finding_occurrences SET details_json='{}' WHERE id='a'",
     );
-    // Backfill happens before the filters, even when they exclude the legacy row.
-    assert.deepEqual(list({ scanId, severity: "high" }), {
-      requiresPython: true,
-    });
+    // Missing details on an unrelated row cannot block a filtered page.
+    await compare({ severity: "high" }, ["b", "c"]);
+    await compare({ severity: "low" }, ["a"]);
   },
 );

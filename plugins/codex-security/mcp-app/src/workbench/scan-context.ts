@@ -135,12 +135,7 @@ export function scanResult(
     .get(scanId);
   if (!row) throw new Error("Codex Security scan not found.");
   const scan = parseJson(String(row.data)) as Row;
-  const findings = scanFindings(
-    database,
-    scanId,
-    scan.status === "complete",
-    occurrenceId,
-  );
+  const findings = scanFindings(database, scanId, occurrenceId);
   if (!findings) return;
   const lifecycle = database
     .prepare(
@@ -199,7 +194,6 @@ export function scanResult(
     includeCoverageDetails,
     pluginRoot,
   );
-  if (!loadFiles) return;
   return { scan, result, recipe, loadFiles };
 }
 
@@ -216,7 +210,6 @@ export async function getScan(
   }
   const render = await readHistory(
     path,
-    false,
     (database) => {
       const id = resolveScanId(database, request.scanId);
       authorizeContext(database, id, request);
@@ -229,18 +222,27 @@ export async function getScan(
       );
       if (!request.checkTarget || !load) return load;
       const check = prepareTargetCheck(database, id);
-      if (!check) return;
-      return async () => ((await check()) ? load() : undefined);
+      return async () => {
+        if (!(await check?.()))
+          throw new Error(
+            "Could not verify the saved scan target. Run a new scan before validating its findings.",
+          );
+        return load();
+      };
     },
-    (db) =>
-      backfillLegacyDetails(db, request.scanId, {
+    async (db) => {
+      // Missing optional details must not hide the indexed history. Authorization
+      // errors still propagate before any repair and again on the snapshot.
+      await backfillLegacyDetails(db, request.scanId, {
         authorize: (id) => authorizeContext(db, id, request),
         checkTarget: request.checkTarget,
         pluginRoot,
-      }),
+      });
+    },
   );
-  const result = typeof render === "function" ? await render() : undefined;
-  return result ?? { requiresPython: true };
+  if (typeof render !== "function")
+    throw new Error("Could not load the registered scan and its workspace.");
+  return render();
 }
 
 // Plain get-scan asks for verified coverage and the live investigation policy.
@@ -261,12 +263,10 @@ export function scanContext(
   );
   if (!saved) return;
   const others = otherRunningDeepScans(database, scanId);
-  if (!others) return;
   const workspace = workspaceState(database, String(saved.scan.workspace_id));
   const { scan, result, loadFiles, recipe } = saved;
   return async () => {
     const files = await loadFiles();
-    if (!files) return;
     const { coverage, reviewerFeedbackPath, ...artifacts } = files;
     const full = { ...result, ...artifacts };
     const filesTotal = result.progress.coverage.filesTotal;

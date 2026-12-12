@@ -81,7 +81,6 @@ export interface CodexSdkWorkerArtifactContext {
   includePaths?: readonly string[];
   excludePaths?: readonly string[];
   filePaths?: readonly string[];
-  pythonCommand?: string;
 }
 
 interface BoundCodexExecutable {
@@ -681,9 +680,6 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
           ...(includePathsFile === undefined
             ? {}
             : { CODEX_SECURITY_INCLUDE_PATHS_FILE: includePathsFile }),
-          ...(scan.pythonCommand !== undefined
-            ? { CODEX_SECURITY_PYTHON_COMMAND: scan.pythonCommand }
-            : {}),
         },
         required: true,
         startup_timeout_sec: 180,

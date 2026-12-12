@@ -1,5 +1,5 @@
 import { lstatSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { scanLocalRegularFile } from "./finding-artifacts";
 import { recoveryNeeded, remediationReason } from "./scan-availability";
@@ -16,69 +16,70 @@ export function scanFiles(
   pluginRoot?: string,
 ) {
   const dir = String(scan.scan_dir);
-  if (process.platform === "win32" || resolve(dir) !== dir) return;
+  const canonical = resolve(dir) === dir;
   const artifacts: Record<string, string> = {};
-  const prefix = dir.endsWith("/") ? dir : dir + "/";
+  const prefix = dir.endsWith(sep) ? dir : dir + sep;
+  const reason = remediationReason(database, scan);
+  const remediationUnavailableReason =
+    reason === undefined ? "Could not verify the selected checkout." : reason;
+  let present = false;
+  let resultsRecoveryNeeded = false;
   try {
-    const remediationUnavailableReason = remediationReason(database, scan);
-    const resultsRecoveryNeeded = recoveryNeeded(database, scan);
-    if (
-      remediationUnavailableReason === undefined ||
-      resultsRecoveryNeeded === undefined
-    )
-      return;
-    const present = lstatSync(dir, { throwIfNoEntry: false })?.isDirectory();
-    if (present) {
-      const entries = database
-        .prepare(
-          `
+    present =
+      canonical && !!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory();
+    resultsRecoveryNeeded = recoveryNeeded(database, scan);
+  } catch (error) {
+    if (!(
+      error instanceof Error &&
+      "code" in error &&
+      ["EACCES", "EPERM", "ENOENT", "ENOTDIR"].includes(String(error.code))
+    ))
+      throw error;
+  }
+  if (present) {
+    const entries = database
+      .prepare(
+        `
       SELECT kind, json_quote(path) AS path FROM scan_artifacts
       WHERE scan_id=? AND typeof(path)='text' AND kind IN ('findings','manifest','markdownReport')`,
-        )
-        .all(scan.id)
-        .map((row) => ({
-          kind: String(row.kind),
-          path: JSON.parse(String(row.path)) as string,
-        }));
-      entries.push({
-        kind: "sarifReport",
-        path: join(dir, "exports/results.sarif"),
-      });
-      for (const { kind, path } of entries) {
-        // Never collapse '..' before checking containment and link traversal.
-        if (resolve(path) !== path) return;
-        if (!path.startsWith(prefix)) continue;
-        const present = scanLocalRegularFile(
-          dir,
-          path.slice(prefix.length),
-          true,
-        );
-        if (present === undefined) return;
-        if (present) artifacts[kind] = path;
-      }
+      )
+      .all(scan.id)
+      .map((row) => ({
+        kind: String(row.kind),
+        path: JSON.parse(String(row.path)) as string,
+      }));
+    entries.push({
+      kind: "sarifReport",
+      path: join(dir, "exports/results.sarif"),
+    });
+    for (const { kind, path } of entries) {
+      // Never collapse '..' before checking containment and link traversal.
+      if (resolve(path) !== path) continue;
+      if (!path.startsWith(prefix)) continue;
+      const present = scanLocalRegularFile(
+        dir,
+        path.slice(prefix.length).split(sep).join("/"),
+        true,
+      );
+      if (present) artifacts[kind] = path;
     }
-    const showFeedback =
-      present && scan.status === "running" && scan.mode !== "deep"
-        ? scanLocalRegularFile(dir, feedback)
-        : false;
-    if (showFeedback === undefined) return;
-    return async () => {
-      const fields = await manifestFields(scan, includeDetails, pluginRoot);
-      if (!fields) return;
-      return {
-        artifacts: fields.threatModelPath
-          ? { ...artifacts, threatModel: fields.threatModelPath }
-          : artifacts,
-        ...fields,
-        resultsRecoveryNeeded,
-        remediationAvailable: remediationUnavailableReason === null,
-        remediationUnavailableReason,
-        reportAvailable: Object.hasOwn(artifacts, "markdownReport"),
-        ...(showFeedback ? { reviewerFeedbackPath: join(dir, feedback) } : {}),
-      };
-    };
-  } catch {
-    // Defer unresolved checkout identities, Git probes and artifact paths.
-    return;
   }
+  const showFeedback =
+    present && scan.status === "running" && scan.mode !== "deep"
+      ? scanLocalRegularFile(dir, feedback)
+      : false;
+  return async () => {
+    const fields = await manifestFields(scan, includeDetails, pluginRoot);
+    return {
+      artifacts: fields.threatModelPath
+        ? { ...artifacts, threatModel: fields.threatModelPath }
+        : artifacts,
+      ...fields,
+      resultsRecoveryNeeded,
+      remediationAvailable: remediationUnavailableReason === null,
+      remediationUnavailableReason,
+      reportAvailable: Object.hasOwn(artifacts, "markdownReport"),
+      ...(showFeedback ? { reviewerFeedbackPath: join(dir, feedback) } : {}),
+    };
+  };
 }

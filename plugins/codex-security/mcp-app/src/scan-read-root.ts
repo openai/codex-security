@@ -5,6 +5,7 @@ import {
   constants,
   createReadStream,
   fstatSync,
+  existsSync,
   fchmodSync,
   fsyncSync,
   futimesSync,
@@ -21,11 +22,11 @@ import {
   writeFileSync,
   type BigIntStats,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { portableRelativePath } from "./contract-values.js";
 import { fsPath } from "./helpers/helper-files.js";
 
-const linux = process.platform === "linux";
+const linux = process.platform === "linux" && existsSync("/proc/self/fd");
 const windows = process.platform === "win32";
 // Darwin's O_NOFOLLOW_ANY rejects links in every component of the lookup.
 const noFollow =
@@ -111,6 +112,8 @@ export function openScanReadRoot(path: string, readable = false) {
     if (closed) throw new Error("Scan directory is closed");
     const current = metadata(path);
     verifyIdentity(root, current);
+    if (windows && relative(path, realpathSync.native(path)) !== "")
+      throw new Error("Scan directory must remain canonical");
     if (rootFd !== undefined) {
       verifyIdentity(root, identity(rootFd));
       if (
@@ -145,7 +148,7 @@ export function openScanReadRoot(path: string, readable = false) {
             throw new Error("Scan file parent changed while opening");
         } else parents.push(info);
         current = join(linux ? "/proc/self/fd/" + parent : current, part);
-        if (linux && index < parts.length - 1) {
+        if (index < parts.length - 1) {
           if (
             create &&
             !lstatSync(fsPath(current), { throwIfNoEntry: false })
@@ -156,6 +159,15 @@ export function openScanReadRoot(path: string, readable = false) {
               if ((error as NodeJS.ErrnoException).code !== "EEXIST")
                 throw error;
             }
+          }
+          if (!linux) {
+            // A newly created child changes the parent ctime on Darwin.
+            if (create) {
+              const after = metadata(dirname(current));
+              verifyIdentity(info, after);
+              parents[index] = after;
+            }
+            continue;
           }
           const next = openSync(fsPath(current), directoryFlags);
           if (parent !== rootFd) closeSync(parent!);
@@ -176,10 +188,25 @@ export function openScanReadRoot(path: string, readable = false) {
     },
     // Both methods take validated portable relative paths.
     readDirectory(relativePath: string) {
-      if (!linux)
-        throw new Error("Descriptor-relative enumeration requires Linux");
       const parents = [verify()];
       const parts = relativePath.split("/");
+      if (!linux) {
+        const before = withLeaf(parts, parents, metadata);
+        if (!before.isDirectory())
+          throw new Error("Expected a non-symlink scan directory");
+        const entries = withLeaf(parts, parents, (current) =>
+          readdirSync(fsPath(current), {
+            withFileTypes: true,
+            encoding: "buffer",
+          }),
+        );
+        const after = withLeaf(parts, parents, metadata);
+        verifyIdentity(before, after);
+        if (before.ctimeNs !== after.ctimeNs)
+          throw new Error("Scan directory changed while reading");
+        verify();
+        return entries;
+      }
       const fd = withLeaf(parts, parents, (current) =>
         openSync(fsPath(current), fileFlags | constants.O_DIRECTORY),
       );
@@ -202,7 +229,6 @@ export function openScanReadRoot(path: string, readable = false) {
     // Recovery retains the original file and metadata. Hold both parent
     // descriptors across the rename so a symlink cannot redirect either end.
     renameFile(source: string, target: string) {
-      if (!linux) throw new Error("Scan publication requires Linux.");
       const from = portableRelativePath(source, "scan-local source").split("/");
       const to = portableRelativePath(target, "scan-local output").split("/");
       const origin = [verify()],
@@ -218,6 +244,7 @@ export function openScanReadRoot(path: string, readable = false) {
           verify();
           renameSync(src, dst);
           verifyIdentity(file, metadata(dst));
+          verify();
         }),
       );
     },
@@ -228,17 +255,13 @@ export function openScanReadRoot(path: string, readable = false) {
       contents: Buffer | null,
       ownerReadWrite = false,
       observedAtNs?: bigint,
+      binding: "path" | "parent" = "path",
     ) {
       if (
-        !linux ||
         !path.isWellFormed() ||
-        !realpathSync
-          .native(bytes, { encoding: "buffer" })
-          .equals(Buffer.from(path))
+        relative(realpathSync.native(bytes), path) !== ""
       )
-        throw new Error(
-          "Scan publication requires a canonical Linux directory.",
-        );
+        throw new Error("Scan publication requires a canonical directory.");
       const parts = portableRelativePath(
         relativePath,
         "scan-local output",
@@ -248,23 +271,28 @@ export function openScanReadRoot(path: string, readable = false) {
         parts,
         parents,
         (leaf) => {
+          const checkExisting = (current: string) => {
+            const existing = lstatSync(current, {
+              bigint: true,
+              throwIfNoEntry: false,
+            });
+            if (
+              existing &&
+              !existing.isFile() &&
+              !(contents === null && existing.isSymbolicLink())
+            )
+              throw new Error(
+                `${relativePath}: expected a regular non-symlink file`,
+              );
+            return existing;
+          };
           const check = () => {
             verify();
-            return withLeaf(parts, parents, (current) => {
-              const existing = lstatSync(current, {
-                bigint: true,
-                throwIfNoEntry: false,
-              });
-              if (
-                existing &&
-                !existing.isFile() &&
-                !(contents === null && existing.isSymbolicLink())
-              )
-                throw new Error(
-                  `${relativePath}: expected a regular non-symlink file`,
-                );
-              return existing;
-            });
+            // Supplemental writes stay relative to the already opened parent
+            // if it moves. Canonical scan publications also require the full path.
+            return binding === "parent" && linux
+              ? checkExisting(leaf)
+              : withLeaf(parts, parents, checkExisting);
           };
           if (contents === null) {
             if (check()) unlinkSync(leaf);
@@ -272,8 +300,22 @@ export function openScanReadRoot(path: string, readable = false) {
           }
           const temp = join(dirname(leaf), ".codex-security-" + randomUUID());
           const fd = openSync(temp, "wx", 0o600);
+          const checkFile = (entry: BigIntStats) => {
+            const held = identity(fd);
+            if (
+              !entry.isFile() ||
+              held.ino !== entry.ino ||
+              (!windows && held.dev !== entry.dev)
+            )
+              throw new Error("Scan output changed while publishing");
+          };
           try {
-            if (ownerReadWrite) fchmodSync(fd, 0o600);
+            if (!linux) {
+              const after = metadata(dirname(leaf));
+              verifyIdentity(parents.at(-1)!, after);
+              parents[parents.length - 1] = after;
+            }
+            if (ownerReadWrite && !windows) fchmodSync(fd, 0o600);
             writeFileSync(fd, contents);
             if (observedAtNs !== undefined) {
               const seconds = Number(observedAtNs / 1000n) / 1e6;
@@ -281,9 +323,10 @@ export function openScanReadRoot(path: string, readable = false) {
             }
             fsyncSync(fd);
             check();
-            verifyIdentity(identity(fd), metadata(temp));
+            checkFile(metadata(temp));
             renameSync(temp, leaf);
-            verifyIdentity(identity(fd), metadata(leaf));
+            checkFile(metadata(leaf));
+            verify();
           } finally {
             try {
               const entry = lstatSync(temp, {
@@ -291,7 +334,7 @@ export function openScanReadRoot(path: string, readable = false) {
                 throwIfNoEntry: false,
               });
               if (entry) {
-                verifyIdentity(identity(fd), entry);
+                checkFile(entry);
                 unlinkSync(temp);
               }
             } finally {
@@ -304,7 +347,7 @@ export function openScanReadRoot(path: string, readable = false) {
     },
     // The caller validates the portable relative path before opening it.
     openFile(relativePath: string, binding: "path" | "parent" = "path") {
-      if (binding === "parent" && (!linux || !readable)) return null;
+      if (binding === "parent" && !readable) return null;
       const parents = [verify()];
       const parts = relativePath.split("/");
       let fd: number | undefined;
@@ -320,7 +363,7 @@ export function openScanReadRoot(path: string, readable = false) {
         if (!opened.isFile())
           throw new Error("Expected a regular non-symlink scan file");
         // A supplemental read follows its held parent across a rename.
-        if (binding === "parent") return heldFile(fd!);
+        if (binding === "parent" && linux) return heldFile(fd!);
         // Windows reports different volume serial widths through lstat and fstat.
         // Compare full path identities again below on every platform.
         if (leaf.ino !== opened.ino || (!windows && leaf.dev !== opened.dev))
@@ -354,7 +397,8 @@ export function openScanReadRoot(path: string, readable = false) {
         signal?.throwIfAborted();
         if (!before) return false;
         const after = withLeaf(relativePath.split("/"), [], metadata);
-        verifyIdentity(before, after);
+        if (before.ino !== after.ino || (!windows && before.dev !== after.dev))
+          return false;
         verify();
         return before.ctimeNs === after.ctimeNs;
       } finally {
@@ -369,12 +413,7 @@ export function openScanReadRoot(path: string, readable = false) {
 }
 
 export function scanRestorationIdentity(path: string) {
-  if (
-    (!linux && process.platform !== "darwin") ||
-    !path.isWellFormed() ||
-    resolve(path) !== path
-  )
-    return null;
+  if (!path.isWellFormed() || resolve(path) !== path) return null;
   const root = openScanReadRoot(path, true);
   try {
     return [path, ...root.restorationIds()];

@@ -111,7 +111,7 @@ export function findingRelations(
     if (!starts.has(owner)) {
       const key = scanStartKey(timestamp);
       if (!key || key === "legacy") return;
-      // Python timestamp_key() compares datetime values at microsecond precision.
+      // Compare historical timestamps at microsecond precision.
       starts.set(owner, {
         timestamp,
         key: microsecondKey(key),

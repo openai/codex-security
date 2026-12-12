@@ -1,9 +1,7 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { join } from "node:path";
 import { test } from "node:test";
 import { importSource } from "./import-module.ts";
-import { fixturePython } from "./support/python.ts";
+import { expectedResult } from "./support/expected.ts";
 
 const { readRolloutUsage } = await importSource(
   "src/workbench/rollout-usage.ts",
@@ -65,24 +63,7 @@ const receipt = (
     time,
   );
 
-const reference = `
-import json, sys, tempfile
-from pathlib import Path
-from workbench_scan_usage import RolloutSession, _read_rollout_usage, _timestamp
-thread, start, cases = json.load(sys.stdin)
-with tempfile.TemporaryDirectory() as directory:
-    path = Path(directory) / 'rollout.jsonl'
-    for case in cases:
-        path.write_bytes(''.join(case['lines']).encode())
-        session = RolloutSession(thread, case.get('parentThreadId'), path)
-        result = _read_rollout_usage(
-            session, started_at=_timestamp(start), completed_at=_timestamp(start),
-            is_scan_owner=True, resume_owner=True, completed_turn_id=case.get('completedTurnId'))
-        print(json.dumps([result.tokens, sorted(result.warnings), result.rate_limits,
-                          result.tokens_updated_at and result.tokens_updated_at.isoformat()]))
-`;
-
-test("rollout ownership, response receipts and late legacy classifications agree with Python", async () => {
+test("rollout ownership, response receipts and late legacy classifications match saved usage records", async () => {
   const cases: {
     lines: string[];
     parentThreadId?: string;
@@ -192,14 +173,7 @@ test("rollout ownership, response receipts and late legacy classifications agree
         ],
       });
 
-  const expected = execFileSync(fixturePython, ["-B", "-c", reference], {
-    cwd: join(import.meta.dirname, "../../scripts"),
-    input: JSON.stringify([owner, start, cases]),
-    encoding: "utf8",
-  })
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line));
+  const expected = expectedResult("rollout-usage");
   for (const [index, { lines, ...options }] of cases.entries()) {
     async function* source() {
       for (const line of lines) yield Buffer.from(line);
@@ -321,18 +295,7 @@ test("finalization ranks token corrections, coverage, allowances and stored cost
       },
     ],
   ];
-  const script = `
-import json, sys
-from workbench_scan_usage import merge_scan_usage_fields
-print(json.dumps([merge_scan_usage_fields(*pair) for pair in json.load(sys.stdin)]))
-`;
-  const expected = JSON.parse(
-    execFileSync(fixturePython, ["-B", "-c", script], {
-      cwd: join(import.meta.dirname, "../../scripts"),
-      input: JSON.stringify(cases),
-      encoding: "utf8",
-    }),
-  );
+  const expected = expectedResult("merged-usage");
   assert.deepEqual(
     cases.map(([stored, observed, last]) =>
       last
@@ -343,7 +306,7 @@ print(json.dumps([merge_scan_usage_fields(*pair) for pair in json.load(sys.stdin
   );
 });
 
-test("stored costs validate measured roles, coverage and completion like Python", async () => {
+test("stored costs validate measured roles, coverage and completion", async () => {
   const { encodeScanCost } = await importSource("src/workbench/usage-merge.ts");
   const counts = {
     inputTokens: 10,
@@ -399,25 +362,69 @@ test("stored costs validate measured roles, coverage and completion like Python"
       { coverage: "unavailable" },
     ].map((overrides) => ({ usage: { ...usage, ...overrides } })),
   ];
-  const script = `
-import json, sys
-from workbench_validation import encode_scan_cost
-for receipt in json.load(sys.stdin):
-    try:
-        print(encode_scan_cost(receipt))
-    except SystemExit as error:
-        print(json.dumps(str(error)))
-`;
-  const expected = execFileSync(fixturePython, ["-B", "-c", script], {
-    cwd: join(import.meta.dirname, "../../scripts"),
-    input: JSON.stringify(cases),
-    encoding: "utf8",
-  })
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line));
+  const expected = expectedResult("scan-cost");
   for (const [index, fields] of cases.entries())
     if (typeof expected[index] === "string")
       assert.throws(() => encodeScanCost(fields), { message: expected[index] });
     else assert.deepEqual(JSON.parse(encodeScanCost(fields)), expected[index]);
+});
+
+// Raw JSONL preserves the exact numeric spellings and incomplete final lines.
+// Reused records share a table so each case specifies only the event sequence.
+const sessions = expectedResult("session-events");
+for (const { name, options, records, expected } of sessions.cases) {
+  test("session accounting " + name, async () => {
+    async function* source() {
+      for (const index of records) yield Buffer.from(sessions.records[index]);
+    }
+    const result = await readRolloutUsage(source(), {
+      ...options,
+      startedAt: timestamp(options.startedAt),
+      completedAt: timestamp(options.completedAt),
+    });
+    assert.deepEqual(
+      {
+        tokens: result.tokens,
+        warnings: [...result.warnings].sort(),
+        updated:
+          result.tokensUpdatedAt === undefined
+            ? null
+            : isoformat(result.tokensUpdatedAt),
+        rates: Object.fromEntries(result.rateLimits),
+      },
+      expected,
+    );
+  });
+}
+
+test("usage counters retain their JSON spelling across Unicode encodings", async () => {
+  const { parseUsageJson } = await importSource(
+    "src/workbench/usage-values.ts",
+  );
+  const text =
+    '{"input_tokens":3,"output_tokens":2.0,"total_tokens":5e0,"label":"é"}';
+  const expected = {
+    input_tokens: 3,
+    output_tokens: null,
+    total_tokens: null,
+    label: "é",
+  };
+  const utf32 = Buffer.alloc(4 * (text.length + 1));
+  [...("\ufeff" + text)].forEach((char, i) =>
+    utf32.writeUInt32LE(char.codePointAt(0)!, i * 4),
+  );
+  for (const line of [
+    Buffer.from(text),
+    Buffer.from("\ufeff" + text),
+    Buffer.from(text, "utf16le"),
+    Buffer.from("\ufeff" + text, "utf16le").swap16(),
+    utf32,
+    Buffer.from(utf32).swap32(),
+  ])
+    assert.deepEqual(parseUsageJson(line), expected);
+  assert.throws(
+    () => parseUsageJson(Buffer.from('{"threadCount":1.0}'), true),
+    /invalid measured token usage/,
+  );
+  assert.throws(() => parseUsageJson(utf32.subarray(0, -1)), SyntaxError);
 });

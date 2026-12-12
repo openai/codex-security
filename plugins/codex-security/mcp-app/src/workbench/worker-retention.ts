@@ -3,7 +3,6 @@ import {
   buildFindings,
   findingCandidateId,
   findingsWithinScope,
-  scanFindingIdentity,
 } from "../artifact-scan-draft";
 import { contractJson } from "../contract-json";
 import { isRecord } from "../record";
@@ -23,9 +22,9 @@ function empty(value: unknown) {
 
 // Success binds the current output to an attempt. Unfinished worker
 // checkpoints retain their local IDs, qualified by their owner on the parent.
-function reviewRows(draft: WorkerDraft, coverage: Fields) {
+export function reviewRows(draft: WorkerDraft, coverage: Fields) {
   const { review, workerId, attempt, accepted } = draft;
-  if (!empty(review.resolvedDeferred) || !empty(review.reviews)) return false;
+  if (!empty(review.reviews)) return false;
   const prefix = workerId + "-attempt-" + attempt;
   if (accepted) {
     const reviews = (coverage.reviews ??= []);
@@ -40,6 +39,7 @@ function reviewRows(draft: WorkerDraft, coverage: Fields) {
   for (const key of [
     "surfaces",
     "deferred",
+    "resolvedDeferred",
     "openQuestions",
     "explicitExclusions",
   ]) {
@@ -75,42 +75,59 @@ function reviewRows(draft: WorkerDraft, coverage: Fields) {
           hash("sha256", contractJson(row)).slice(0, 16);
       if ("candidateId" in item) {
         const candidateId = item.candidateId;
+        if (typeof candidateId !== "string" || !candidateId) return false;
         if (
-          typeof candidateId !== "string" ||
-          !candidateId ||
-          key !== "surfaces" ||
-          item.disposition !== "reported" ||
+          key === "surfaces" &&
+          item.disposition === "reported" &&
           !draft.findings.some(
             (value) => findingCandidateId(value) === candidateId,
           )
-        )
-          return false;
+        ) {
+          row.disposition = "needs_follow_up";
+        }
         if (accepted) {
           (row.provenance as Fields).candidateId = candidateId;
           row.candidateId =
             prefix + "-candidate-" + hash("sha256", candidateId);
         }
       }
-      if (key === "surfaces" || key === "deferred") {
-        if (typeof item.id !== "string" || !item.id) return false;
+      if (
+        key === "surfaces" ||
+        key === "deferred" ||
+        key === "resolvedDeferred"
+      ) {
+        const sourceId =
+          typeof item.id === "string" && item.id
+            ? item.id
+            : `saved-${hash("sha256", contractJson(row)).slice(0, 16)}`;
         const projected = accepted
           ? prefix +
             "-" +
             (key === "surfaces" ? "surface" : "deferred") +
             "-" +
             (index + 1)
-          : workerId + "/" + item.id;
-        if (output.some((existing) => existing.id === projected)) return false;
-        row.id = projected;
+          : workerId + "/" + sourceId;
+        let next = projected;
+        for (
+          let suffix = 2;
+          output.some((existing) => existing.id === next);
+          suffix++
+        )
+          next = projected + "-" + suffix;
+        row.id = next;
         if (key === "surfaces") {
-          surfaceIds.set(item.id, projected);
+          if (!surfaceIds.has(sourceId)) surfaceIds.set(sourceId, next);
           row.receiptRefs ??= [];
         } else if (Array.isArray(item.surfaceIds)) {
           if (item.surfaceIds.some((id) => !surfaceIds.has(id))) return false;
           row.surfaceIds = item.surfaceIds.map((id) => surfaceIds.get(id));
         }
       }
-      output.push(row);
+      // Closure rows have a strict two-field schema. Their owner is
+      // already encoded in the projected task identifier.
+      if (key === "resolvedDeferred")
+        output.push({ id: row.id, reason: row.reason });
+      else output.push(row);
     }
   }
   return true;
@@ -128,38 +145,17 @@ export function projectWorkers(
     files = scope.filter(([, file]) => file).map(([path]) => path);
   const findings = documents[1].findings;
   if (!Array.isArray(findings)) return false;
-  const ids = new Set(findings.map(scanFindingIdentity));
-  const candidates = new Set(findings.map(findingCandidateId));
   for (const draft of workers) {
-    if (!reviewRows(draft, documents[2])) return false;
-    if (
-      findingsWithinScope(draft.findings, include, files, excludePaths)
-        .length !== draft.findings.length
-    )
-      return false;
-    for (const value of draft.findings) {
-      const candidate = findingCandidateId(value);
-      if (
-        ("identity" in value &&
-          (!isRecord(value.identity) ||
-            typeof value.identity.anchor !== "string")) ||
-        "candidateId" in value ||
-        "writeup" in value ||
-        (candidate &&
-          (candidates.has(candidate) ||
-            (Array.isArray(draft.review.deferred) &&
-              draft.review.deferred.some((row) => row.id === candidate)))) ||
-        ("provenance" in value &&
-          (!isRecord(value.provenance) ||
-            typeof value.provenance.source !== "string" ||
-            Object.keys(value.provenance).some(
-              (key) => key !== "source" && key !== "candidateId",
-            ))) ||
-        ids.has(scanFindingIdentity(value))
-      )
-        return false;
-      if (candidate) candidates.add(candidate);
-      ids.add(scanFindingIdentity(value));
+    // Filter before assigning identities: out-of-scope siblings must not
+    // force an instance suffix on a retained observation.
+    const scoped = findingsWithinScope(
+      draft.findings,
+      include,
+      files,
+      excludePaths,
+    );
+    if (!reviewRows({ ...draft, findings: scoped }, documents[2])) return false;
+    for (const value of scoped) {
       const finding = { ...value };
       for (const key of ["findingId", "occurrenceId", "fingerprints"])
         delete finding[key];
@@ -171,16 +167,8 @@ export function projectWorkers(
       findings.push(finding);
     }
   }
-  const identified = buildFindings(findings);
-  // Ambiguous sibling histories need full reconciliation. A generated
-  // anchor is safe only when it identifies a single retained report.
-  const anchors = new Set<string>();
-  for (const item of identified) {
-    if (!isRecord(item.identity)) return false;
-    const anchor = contractJson([item.ruleId, item.identity.anchor]);
-    if (anchors.has(anchor)) return false;
-    anchors.add(anchor);
-  }
-  documents[1].findings = identified;
+  // The same semantic anchor can describe different source locations.
+  // Reuse the reducer's collision policy for these independent reviews.
+  documents[1].findings = buildFindings(findings, "deep");
   return true;
 }

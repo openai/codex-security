@@ -58,9 +58,6 @@ export async function createCodexSecurityArtifactWriterServer(
   const pluginRoot = environment.CODEX_SECURITY_PLUGIN_ROOT
     ? environment.CODEX_SECURITY_PLUGIN_ROOT
     : undefined;
-  const pythonCommand = environment.CODEX_SECURITY_PYTHON_COMMAND
-    ? environment.CODEX_SECURITY_PYTHON_COMMAND
-    : undefined;
   const context: ArtifactContext = {
     root: await canonicalDirectory(root, "Codex Security worker artifact root"),
     repoRoot: await canonicalDirectory(
@@ -83,7 +80,6 @@ export async function createCodexSecurityArtifactWriterServer(
     ...defined("filePaths", filePaths as string[] | undefined),
     ...defined("excludePaths", excludePaths as string[] | undefined),
     ...defined("pluginRoot", pluginRoot),
-    ...defined("pythonCommand", pythonCommand),
   };
   const server = new McpServer(
     { name: "codex-security-artifacts", version: MCP_APP_VERSION },

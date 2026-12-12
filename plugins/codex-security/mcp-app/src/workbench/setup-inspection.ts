@@ -14,6 +14,8 @@ import { createInterface } from "node:readline";
 import type { DatabaseSync } from "node:sqlite";
 import defaults from "../../../scripts/deep_scan_defaults.json" with { type: "json" };
 import type { DeepScanProjectConfig } from "../deep-scan/project-config";
+import { expandHome } from "../helpers/resolve-security-md";
+import { homedir } from "node:os";
 import { resolvedPathText } from "../helpers/helper-files";
 import { offlineGitEnvironment } from "../helpers/inventory-git";
 import { sameFile } from "../helpers/inventory-paths";
@@ -94,7 +96,10 @@ function metadata(path: string, git: ReturnType<typeof gitReader>) {
 
 function scopeFor(path: string, requested: string, deep: boolean) {
   const value = stripScanText(requested) ? requested : ".";
-  if (value.includes("\\"))
+  if (
+    value.includes("\\") &&
+    (process.platform !== "win32" || !isAbsolute(value))
+  )
     throw new Error("Scan scope must use repository-relative POSIX paths.");
   const outside = "Scan scope must stay inside the scanned target.";
   if (value.split("/").includes("..")) throw new Error(outside);
@@ -102,9 +107,12 @@ function scopeFor(path: string, requested: string, deep: boolean) {
     isAbsolute(value) ? value : join(path, value),
     false,
   );
-  if (!selected.isWellFormed()) return;
-  const scope = relative(path, selected) || ".";
-  if (scope === ".." || scope.startsWith("../")) throw new Error(outside);
+  if (!selected.isWellFormed()) throw new Error(outside);
+  const scope = (relative(path, selected) || ".")
+    .split(process.platform === "win32" ? "\\" : "/")
+    .join("/");
+  if (isAbsolute(scope) || scope === ".." || scope.startsWith("../"))
+    throw new Error(outside);
   if (deep && scope !== ".")
     throw new Error(
       "Deep Scan is repository-wide and cannot use a scoped path.",
@@ -201,27 +209,62 @@ async function diffTarget(
 }
 
 export function inspectTarget(targetPath: string, database?: DatabaseSync) {
-  if (process.platform !== "linux" || targetPath.startsWith("~")) return;
+  targetPath = expandHome(targetPath, process.env.HOME);
   if (!isAbsolute(targetPath))
     throw new Error("Scan target must be an absolute local directory path.");
   const path = resolvedPathText(targetPath, false);
-  if (!path.isWellFormed() || (database && path !== targetPath)) return;
+  if (!path.isWellFormed())
+    throw new Error("Scan target must be a Unicode directory path.");
   if (!statSync(path, { throwIfNoEntry: false })?.isDirectory())
     throw new Error(`Scan target is not a readable local directory: ${path}`);
   const tools = setupTools(path, database);
-  if (!tools) return;
-  const git = gitReader(path, tools.git);
+  if (!tools && process.env.CODEX_SECURITY_GIT) {
+    if (!isAbsolute(process.env.CODEX_SECURITY_GIT))
+      throw new Error(
+        "CODEX_SECURITY_GIT must name an absolute trusted executable.",
+      );
+    throw new Error(
+      "CODEX_SECURITY_GIT must stay outside the protected repository.",
+    );
+  }
+  const git: ReturnType<typeof gitReader> = tools
+    ? gitReader(path, tools.git)
+    : () => null;
   const target = {
     displayName: basename(path),
     targetPath: path,
     targetMetadata: metadata(path, git),
   };
+  // A missing trusted Git is an unversioned target. Never run a checkout
+  // binary when the host cannot establish a trusted search path.
+  if (!tools) {
+    const row = database
+      ?.prepare(
+        "SELECT id, current_path AS path, repository_identity AS identity, git_checkout_root AS root FROM security_targets WHERE current_path=?",
+      )
+      .get(path);
+    return {
+      target,
+      tools: {
+        git: "",
+        stat: "",
+        target: row as
+          | {
+              id: string;
+              path: string;
+              identity: string | null;
+              root: string | null;
+            }
+          | undefined,
+      },
+      git,
+    };
+  }
   return { target, tools, git };
 }
 
 export async function inspectSetup(args: Setup, database?: DatabaseSync) {
   const inspected = inspectTarget(args.targetPath, database);
-  if (!inspected) return;
   const { target, git, tools } = inspected;
   const { targetMetadata } = target;
   if (targetMetadata.isGit && !targetMetadata.isWorktree)
@@ -233,7 +276,6 @@ export async function inspectSetup(args: Setup, database?: DatabaseSync) {
     args.scope ?? ".",
     args.mode === "deep",
   );
-  if (scope === undefined) return;
   if (args.mode !== "diff") {
     if (
       [
@@ -257,7 +299,10 @@ export async function inspectSetup(args: Setup, database?: DatabaseSync) {
       "Review changes requires the checked-out Git repository root as the target.",
     );
   if (args.diffTargetKind === "working_tree") {
-    if (!targetMetadata.isGit || !targetMetadata.revision) return;
+    if (!targetMetadata.isGit || !targetMetadata.revision)
+      throw new Error(
+        "Review changes requires a non-bare Git worktree with a resolvable HEAD.",
+      );
     const current = targetMetadata.revision;
     const commit = commitResolver(git);
     const base = commit(args.diffBaseRevision || "HEAD", "Working-tree base");
@@ -268,7 +313,8 @@ export async function inspectSetup(args: Setup, database?: DatabaseSync) {
       ".",
       args.diffContentDigest,
     );
-    if (!digest) return;
+    if (!digest)
+      throw new Error("Cannot read the selected working-tree contents.");
     if (
       base !== current ||
       head !== current ||
@@ -313,56 +359,77 @@ export function diffSummary(diff: {
   return diff.baseRevision.slice(0, 7) + "…" + diff.headRevision.slice(0, 7);
 }
 
-// Use the SDK's parser and shared field names. Ambiguous TOML spellings
-// and invalid values keep the workbench's interpreter-specific diagnostics.
+// Project settings take precedence over the user's TOML and bundled defaults.
 export function deepSetup(projectJson?: string) {
   const configured = optionalText(
     process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH,
   );
-  const home =
-    process.env.CODEX_HOME ||
-    (process.env.HOME && process.env.HOME + "/.codex");
-  const path = configured ?? (home && home + "/codex-security/config.toml");
-  if (!path || resolve(path) !== path) return;
+  const home = process.env.CODEX_HOME?.trim()
+    ? process.env.CODEX_HOME
+    : join(homedir(), ".codex");
+  const path = expandHome(
+    configured ?? join(home, "codex-security", "config.toml"),
+    process.env.HOME,
+  );
   const project: DeepScanProjectConfig | undefined =
     projectJson === undefined ? undefined : JSON.parse(projectJson);
   if (
     project != null &&
     (typeof project.path !== "string" || !isRecord(project.settings))
   )
-    return;
+    throw new Error(
+      "Deep Scan project configuration requires a path and settings object.",
+    );
   const overrides = project?.settings ?? {};
-  if (Object.keys(overrides).some((key) => !Object.hasOwn(defaults, key)))
-    return;
+  const unknown = Object.keys(overrides)
+    .filter((key) => !Object.hasOwn(defaults, key))
+    .sort();
+  if (unknown.length)
+    throw new Error(
+      "Unknown Deep Scan project settings: " + unknown.join(", ") + ".",
+    );
   const file = statSync(path, { throwIfNoEntry: false });
   let legacy: Record<string, unknown> = {};
   if (
     file &&
     DEEP_SCAN_SETTINGS.some(([name]) => !Object.hasOwn(overrides, name))
   ) {
-    if (!file.isFile()) return;
+    let data: unknown;
     try {
-      const text = new TextDecoder("utf-8", {
-        fatal: true,
-        ignoreBOM: true,
-      }).decode(readFileSync(path));
-      // TOML 1.1 allows new escapes, inline tables and short times that
-      // installed Python TOML 1.0 readers may reject.
-      if (/[\\{:\uFEFF]/u.test(text)) return;
-      const data = parseToml(text).deep_scan;
-      if (data !== undefined) {
-        if (
-          !isRecord(data) ||
-          data instanceof Date ||
-          Object.keys(data).some(
-            (key) => !DEEP_SCAN_SETTINGS.some(([, field]) => field === key),
-          )
-        )
-          return;
-        legacy = data;
-      }
-    } catch {
-      return;
+      if (!file.isFile()) throw new Error("Expected a regular file.");
+      data = parseToml(
+        new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+          readFileSync(path),
+        ),
+      ).deep_scan;
+    } catch (cause) {
+      throw new Error(
+        "Cannot read Codex Security configuration at " +
+          path +
+          ": " +
+          (cause instanceof Error ? cause.message : cause),
+        { cause },
+      );
+    }
+    if (data !== undefined) {
+      if (!isRecord(data) || data instanceof Date)
+        throw new Error(
+          "Codex Security configuration [deep_scan] at " +
+            path +
+            " must be a TOML table.",
+        );
+      const unknown = Object.keys(data)
+        .filter((key) => !DEEP_SCAN_SETTINGS.some(([, field]) => field === key))
+        .sort();
+      if (unknown.length)
+        throw new Error(
+          "Unknown Codex Security Deep Scan configuration " +
+            unknown.join(", ") +
+            " in " +
+            path +
+            ".",
+        );
+      legacy = data;
     }
   }
   const settings = { ...defaults };
@@ -387,7 +454,16 @@ export function deepSetup(projectJson?: string) {
         : !Number.isSafeInteger(value) ||
           value < (name === "subagents" ? 0 : 1))
     )
-      return;
+      throw new Error(
+        "deep_scan." +
+          key +
+          " must be " +
+          (name === "maxTimeHours"
+            ? "a positive finite number no greater than 96."
+            : name === "subagents"
+              ? "a non-negative integer."
+              : "a positive integer."),
+      );
     settings[name] = value;
     sources[name] = source;
   }

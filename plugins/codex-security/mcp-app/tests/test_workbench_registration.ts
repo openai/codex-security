@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, symlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { importSource } from "./import-module.ts";
@@ -16,7 +16,7 @@ const { registerCliScan } = (await importSource(
 const linux = { skip: process.platform !== "linux" };
 
 test(
-  "fresh Git registrations preserve Python scope, provenance and lifecycle",
+  "fresh Git registrations preserve scope, provenance and lifecycle",
   linux,
   async (t) => {
     const {
@@ -89,7 +89,7 @@ test(
         packageVersion: "22.0",
       };
       const scanDir = join(scanRoot, "node" + index),
-        reference = join(scanRoot, "python" + index);
+        reference = join(scanRoot, "reference" + index);
       await mkdir(scanDir, { recursive: true, mode: 0o700 });
       await mkdir(reference, { mode: 0o700 });
       const scanId = randomUUID();
@@ -222,5 +222,67 @@ test(
     );
     assert.equal(workspaces(), before);
     assert.equal(count(), 1);
+  },
+);
+
+test(
+  "archive restoration protects ownership and leaves nonempty placeholders intact",
+  linux,
+  async (t) => {
+    const {
+      targetPath: repository,
+      scanRoot,
+      command,
+      openDatabase,
+    } = await createWorkbenchFixture(t);
+    const scanDir = join(scanRoot, "result");
+    const archivedScanDir = scanDir + ".previous-client";
+    await mkdir(scanDir, { recursive: true, mode: 0o700 });
+    const recipeJson = JSON.stringify({
+      repository,
+      mode: "standard",
+      config: {},
+      target: { kind: "repository", paths: [] },
+    });
+    const args = { repository, scanDir, recipeJson };
+    const { scanId } = await command("register-cli-scan", args);
+    openDatabase()
+      .prepare("UPDATE scans SET status='failed' WHERE id=?")
+      .run(scanId);
+    await writeFile(join(scanDir, "report.md"), "retained");
+    await rename(scanDir, archivedScanDir);
+    await mkdir(scanDir, { mode: 0o700 });
+    const restore = (previousScanId: string) =>
+      command("restore-cli-scan-archive", {
+        scanDir,
+        archivedScanDir,
+        previousScanId,
+      });
+    assert.equal(
+      (await restore(randomUUID())).disposition,
+      "ownership-changed",
+    );
+    await writeFile(join(scanDir, "placeholder"), "new");
+    await assert.rejects(restore(scanId), /not empty|ENOTEMPTY|EEXIST/);
+    assert.equal(await readFile(join(scanDir, "placeholder"), "utf8"), "new");
+    await rename(join(scanDir, "placeholder"), join(scanRoot, "placeholder"));
+    assert.equal((await restore(scanId)).disposition, "restored");
+    assert.equal(
+      await readFile(join(scanDir, "report.md"), "utf8"),
+      "retained",
+    );
+    await rename(scanDir, archivedScanDir);
+    await mkdir(scanDir, { mode: 0o700 });
+    const current = await command("register-cli-scan", {
+      ...args,
+      archivedScanDir,
+      archiveExisting: true,
+    });
+    assert.equal(current.archivedScanDir, archivedScanDir);
+    assert.equal((await restore(scanId)).disposition, "already-recorded");
+    assert.equal(
+      await readFile(join(archivedScanDir, "report.md"), "utf8"),
+      "retained",
+    );
   },
 );

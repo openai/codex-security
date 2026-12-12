@@ -1,20 +1,15 @@
-import { execFileSync } from "node:child_process";
-import { join, relative } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { resolvedPathText } from "../helpers/helper-files";
-import { offlineGitEnvironment } from "../helpers/inventory-git";
+import { safeSourcePath, sourceReader } from "./source-scopes";
 import { parseJson } from "../helpers/json";
 import { truncateUtf8 } from "../helpers/source-preview";
 import { isRecord } from "../record";
 import { databaseDecoder } from "./database";
 import { repositoryScope } from "./repository-scope";
 import { checkoutFailure } from "./scan-target";
-import { caseFold } from "./scan-text";
 
-// workbench_target.clean_worktree_content_digest(): the v1 empty tracked diff.
+// The v1 empty tracked diff.
 export const cleanWorktreeDigest =
   "codex-security-snapshot/v1:sha256:1d74df0bc5da366ec7aad16a4841552de3d91d1cb5319d4e849096130ccb54eb";
-const objectId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 const maxBytes = 16000;
 
 export type Location = {
@@ -23,16 +18,6 @@ export type Location = {
   startLine: number | bigint;
   endLine: number | bigint;
 };
-
-function parts(path: string) {
-  if (path.startsWith("/") || /[\\\0]/u.test(path)) return;
-  const names = path.split("/").filter((name) => name !== "" && name !== ".");
-  if (!names.includes("..")) return names;
-}
-
-function folded(name: string) {
-  return caseFold(name.normalize("NFD"))?.normalize("NFC");
-}
 
 function linesOf(bytes: Buffer) {
   const source =
@@ -52,7 +37,7 @@ function numbered(lines: string[], location: Location) {
   const start = Math.max(1, startLine - 3);
   const end = Math.min(
     lines.length,
-    Math.max(startLine, Number(location.endLine)) + 3,
+    Math.max(startLine, Number(location.endLine) || startLine) + 3,
     start + 59,
   );
   const width = String(end).length;
@@ -73,148 +58,6 @@ function numbered(lines: string[], location: Location) {
   return truncateUtf8(selected.join("\n"), maxBytes);
 }
 
-type Scope = { prefix: string[]; kind: "file" | "directory"; id: string };
-
-function savedScopes(value: string, revision: string, requested: string[]) {
-  const saved = parseJson(value);
-  if (
-    !isRecord(saved) ||
-    saved.version !== 1 ||
-    saved.revision !== revision ||
-    !Array.isArray(saved.scopes)
-  )
-    return;
-  if (!saved.scopes.length) return [];
-  if (typeof saved.targetTree !== "string" || !objectId.test(saved.targetTree))
-    return;
-  const paths = new Set(
-    requested.map((path) => {
-      const names = parts(path);
-      return names && (names.join("/") || ".");
-    }),
-  );
-  const scopes: Scope[] = [];
-  for (const record of saved.scopes) {
-    if (
-      !isRecord(record) ||
-      typeof record.path !== "string" ||
-      !paths.has(record.path)
-    )
-      continue;
-    // Python can verify filesystem aliases for renamed or ambiguous paths.
-    if (
-      record.canonicalPath !== record.path ||
-      (record.kind !== "directory" && record.kind !== "file") ||
-      typeof record.objectId !== "string" ||
-      !objectId.test(record.objectId)
-    )
-      return;
-    scopes.push({
-      prefix: parts(record.path)!,
-      kind: record.kind,
-      id: record.objectId,
-    });
-  }
-  return scopes.sort((a, b) => a.prefix.length - b.prefix.length);
-}
-
-type Entry = { name: string; mode: string; id: string };
-
-// Resolve only exact, unambiguous names in the captured scope. No user
-// paths or revision expressions are passed to Git, only verified object IDs.
-export function gitTreeReader(git: string, root: string) {
-  const env = { ...offlineGitEnvironment(), GIT_NO_REPLACE_OBJECTS: "1" };
-  function read(...args: string[]) {
-    return execFileSync(
-      git,
-      [
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "i18n.logOutputEncoding=UTF-8",
-        "-C",
-        root,
-        ...args,
-      ],
-      {
-        env,
-        stdio: ["ignore", "pipe", "ignore"],
-        maxBuffer: Infinity,
-      },
-    );
-  }
-  const trees = new Map<string, Map<string, Entry | null>>();
-  function tree(id: string) {
-    const cached = trees.get(id);
-    if (cached) return cached;
-    const entries = new Map<string, Entry | null>();
-    const data = new TextDecoder("utf-8", {
-      fatal: true,
-      ignoreBOM: true,
-    }).decode(read("ls-tree", "-z", id));
-    for (const line of data.split("\0")) {
-      if (!line) continue;
-      const match = /^(\d+ \w+) ([0-9a-f]+)\t(.+)$/su.exec(line);
-      if (!match || !objectId.test(match[2])) return;
-      const [, mode, hash, name] = match;
-      const key = folded(name);
-      if (key === undefined) return;
-      entries.set(key, entries.has(key) ? null : { name, mode, id: hash });
-    }
-    trees.set(id, entries);
-    return entries;
-  }
-  return { read, tree, folded };
-}
-
-function objectReader(git: string, root: string, scopes: Scope[]) {
-  const { read, tree } = gitTreeReader(git, root);
-  function blob(names: string[]): string | null | undefined {
-    scopes: for (const { prefix, kind, id } of scopes) {
-      if (prefix.length > names.length) continue;
-      for (let i = 0; i < prefix.length; i++) {
-        if (names[i] === prefix[i]) continue;
-        const a = folded(prefix[i]),
-          b = folded(names[i]);
-        if (a === undefined || b === undefined || a === b) return;
-        continue scopes;
-      }
-      if (kind === "file") {
-        if (names.length === prefix.length) return id;
-        continue;
-      }
-      let current = id;
-      for (let i = prefix.length; i < names.length; i++) {
-        const key = folded(names[i]),
-          entries = tree(current);
-        if (key === undefined || !entries) return;
-        const entry = entries.get(key);
-        if (entry === undefined) continue scopes;
-        if (!entry || entry.name !== names[i]) return;
-        if (
-          i === names.length - 1 &&
-          (entry.mode === "100644 blob" || entry.mode === "100755 blob")
-        )
-          return entry.id;
-        if (entry.mode !== "040000 tree") continue scopes;
-        current = entry.id;
-      }
-    }
-    return null;
-  }
-  let previous: string | undefined;
-  let lines: string[] = [];
-  return (location: Location) => {
-    const id = blob(parts(location.path)!);
-    if (id == null) return id;
-    if (id !== previous) {
-      lines = linesOf(read("cat-file", "blob", id));
-      previous = id;
-    }
-    return numbered(lines, location);
-  };
-}
-
 type Scan = {
   path: string;
   revision: string;
@@ -228,6 +71,7 @@ type Scan = {
 };
 
 function requestedPaths(scan: Scan) {
+  let legacyFiles: unknown;
   if (scan.recipe !== null) {
     let recipe: unknown;
     try {
@@ -235,20 +79,21 @@ function requestedPaths(scan: Scan) {
     } catch {
       return;
     }
-    if (
-      !isRecord(recipe) ||
-      !isRecord(recipe.target) ||
-      !("kind" in recipe.target)
-    )
+    if (!isRecord(recipe)) return;
+    legacyFiles = recipe._codexSecurityFileScopes;
+    if (!isRecord(recipe.target) || !("kind" in recipe.target)) {
+      if (scan.scopes === null && Array.isArray(legacyFiles))
+        return { paths: [scan.scope], legacyFiles };
       return;
+    }
     if (recipe.target.kind === "paths") {
       const paths = recipe.target.paths;
       return Array.isArray(paths) && paths.every((p) => typeof p === "string")
-        ? paths
+        ? { paths, legacyFiles }
         : undefined;
     }
   }
-  return [scan.scope];
+  return { paths: [scan.scope], legacyFiles };
 }
 
 function priority(role: string | null) {
@@ -259,8 +104,7 @@ function priority(role: string | null) {
       : 2;
 }
 
-/** Source previews never read live file contents. Undefined requests Python's
- * legacy scope reconstruction, filesystem witness, or platform checkout checks. */
+/** Only sealed Git blobs can supply source bytes. */
 export function sourceForScan(database: DatabaseSync, scanId: string) {
   if (process.platform === "win32") return;
   const statement = database.prepare(`
@@ -278,8 +122,6 @@ export function sourceForScan(database: DatabaseSync, scanId: string) {
   } catch {
     return;
   }
-  const requested = requestedPaths(scan);
-  if (!requested) return;
   const unavailable = {
     absolutePath: (_path: string) => undefined,
     excerpt: (_locations: Location[]) => null,
@@ -287,23 +129,31 @@ export function sourceForScan(database: DatabaseSync, scanId: string) {
   const failure = checkoutFailure(scan.path, row.target_inode);
   if (failure === undefined) return;
   if (failure !== null) return unavailable;
-  let uncertain = false;
-  function absolutePath(path: string) {
-    if (!parts(path)) return;
-    try {
-      const resolved = resolvedPathText(join(scan.path, path), false);
-      const value = relative(scan.path, resolved);
-      if (value === ".." || value.startsWith("../")) return;
-      if (resolved.isWellFormed()) return resolved;
-    } catch {
-      // Python's non-strict resolver can follow dangling links.
-    }
-    uncertain = true;
-  }
-  let read: ReturnType<typeof objectReader> | undefined;
-  function excerpt(locations: Location[]) {
-    if (uncertain) return;
+  return scanSource(scan, () => {
+    const scope = repositoryScope(database, scan.path, decoder);
     if (
+      scope?.checkout &&
+      (scan.generation === null || scope.generation === scan.generation)
+    )
+      return scope.checkout;
+  });
+}
+
+export function scanSource(
+  scan: Scan,
+  checkout: () => { git: string; root: string } | undefined,
+) {
+  const requested = requestedPaths(scan);
+  function absolutePath(path: string) {
+    const resolved = safeSourcePath(scan.path, path);
+    if (resolved?.isWellFormed()) return resolved;
+  }
+  let reader: ReturnType<typeof sourceReader>;
+  let previous: string | undefined;
+  let lines: string[] = [];
+  function excerpt(locations: Location[]) {
+    if (
+      !requested ||
       !locations.length ||
       scan.revision === "unversioned" ||
       (scan.snapshot !== null && scan.snapshot !== cleanWorktreeDigest) ||
@@ -312,23 +162,41 @@ export function sourceForScan(database: DatabaseSync, scanId: string) {
     )
       return null;
     const candidates = locations.filter(
-      (location) => absolutePath(location.path) !== undefined,
+      (location) =>
+        typeof location.path === "string" &&
+        Number.isSafeInteger(Number(location.startLine)) &&
+        (typeof location.startLine === "bigint" ||
+          typeof location.startLine === "number") &&
+        absolutePath(location.path) !== undefined,
     );
-    if (uncertain) return;
     if (!candidates.length) return null;
-    if (!read) {
-      if (!scan.scopes || !scan.generation) return;
-      const scopes = savedScopes(scan.scopes, scan.revision, requested!);
-      if (!scopes) return;
-      if (!scopes.length) return null;
-      const scope = repositoryScope(database, scan.path, decoder);
-      if (!scope?.checkout || scope.generation !== scan.generation) return;
-      read = objectReader(scope.checkout.git, scope.checkout.root, scopes);
+    if (!reader) {
+      const selected = checkout();
+      if (!selected) return null;
+      reader = sourceReader(
+        selected,
+        scan.path,
+        scan.revision,
+        requested.paths,
+        scan.scopes,
+        requested.legacyFiles,
+      );
+      if (!reader) return null;
     }
     candidates.sort((a, b) => priority(a.role) - priority(b.role));
     for (const location of candidates) {
-      const result = read(location);
-      if (result !== null) return result;
+      try {
+        const id = reader.blob(location.path);
+        if (!id) continue;
+        if (id !== previous) {
+          lines = linesOf(reader.read(id));
+          previous = id;
+        }
+        const result = numbered(lines, location);
+        if (result !== null) return result;
+      } catch {
+        // A missing local object need not hide another cited location.
+      }
     }
     return null;
   }
@@ -338,7 +206,7 @@ export function sourceForScan(database: DatabaseSync, scanId: string) {
       try {
         return excerpt(locations);
       } catch {
-        return;
+        return null;
       }
     },
   };

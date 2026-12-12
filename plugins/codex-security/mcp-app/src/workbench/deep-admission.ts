@@ -1,8 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
-import { coordinatorLeaseLive, DeepRequiresPython } from "./deep-coordinator";
+import { coordinatorLeaseLive, DeepStateUnavailable } from "./deep-coordinator";
 import { saved } from "./running-scan";
-import { scanStartKey } from "./scan-summary";
+import { historicalTime } from "./completion-time";
 
 export function existingDeepScan(
   db: DatabaseSync,
@@ -26,7 +26,7 @@ export function otherRunningDeepScans(
   scanId: string | null,
 ) {
   const now = Date.now();
-  const cutoff = scanStartKey(new Date(now - 96 * 3600000).toISOString())!;
+  const cutoff = now - 96 * 3600000;
   const rows = database
     .prepare(
       `
@@ -40,9 +40,12 @@ export function otherRunningDeepScans(
   const idle = (scan: Record<string, string>) => {
     if (scan.phase !== "preflight") return false;
     const old = (at: string) => {
-      const updated = scanStartKey(at);
-      if (!updated || updated === "legacy") throw new DeepRequiresPython();
-      return updated < cutoff;
+      // Never suppress consent if a legacy timestamp cannot establish inactivity.
+      const updated = historicalTime(at);
+      return (
+        updated !== null &&
+        updated.second * 1000 + Number("0." + updated.fraction) * 1000 < cutoff
+      );
     };
     if (!old(scan.updatedAt)) return false;
     const run = database
@@ -63,26 +66,25 @@ export function otherRunningDeepScans(
     );
   };
   const scans = [];
-  try {
-    for (const row of rows) {
-      const scan = JSON.parse(String(row.data)) as Record<string, string>;
-      if (!idle(scan)) scans.push(scan);
+  for (const row of rows) {
+    const scan = JSON.parse(String(row.data)) as Record<string, string>;
+    try {
+      if (idle(scan)) continue;
+    } catch (error) {
+      if (!(error instanceof DeepStateUnavailable)) throw error;
     }
-  } catch (error) {
-    if (error instanceof DeepRequiresPython) return;
-    throw error;
+    scans.push(scan);
   }
   return scans;
 }
 
 export function concurrentConfirmation(db: DatabaseSync, confirmed?: string[]) {
   const scans = otherRunningDeepScans(db, null);
-  if (!scans) throw new DeepRequiresPython();
   if (scans.some((scan) => !confirmed?.includes(scan.scanId)))
     return { confirmationRequired: true, otherRunningDeepScans: scans };
 }
 
-// Python hashes the original configuration text, with json.dumps spacing and
+// Hash the original configuration text, preserving historical spacing and
 // ASCII escaping. An existing launch changes updated_at, but keeps the setup.
 export function workspaceVersion(db: DatabaseSync, id: string) {
   const row = db

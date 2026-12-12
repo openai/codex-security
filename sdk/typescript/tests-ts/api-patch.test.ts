@@ -107,7 +107,6 @@ describe("CodexSecurity headless patching", () => {
           ...preparedRuntime(codexHome),
           environment,
         }),
-        resolvePluginPython: async () => "/managed/python",
         runWorkbench: workbench,
         createCodex,
       },

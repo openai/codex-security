@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { rmdirSync } from "node:fs";
-import { basename, resolve } from "node:path";
+import { expandHome } from "../helpers/resolve-security-md";
+import { resolvedPathText } from "../helpers/helper-files";
+import { basename } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { ScanStartName } from "../workbench-operations";
 import {
@@ -8,14 +10,11 @@ import {
   existingDeepScan,
   workspaceVersion,
 } from "./deep-admission";
-import { DeepRequiresPython } from "./deep-coordinator";
 import { openWorkbenchDatabase } from "./database";
-import { DeferredRepositoryRepair } from "./migrations";
 import { captureTarget } from "./registration-target";
 import {
   createScanDirectory,
   insertRunningScan,
-  needsFeedback,
   filesystemId,
   diffValues,
 } from "./running-scan";
@@ -44,20 +43,48 @@ export type ScanStart = Partial<Setup> & {
   joinOnly?: boolean;
 };
 
-const defer = { requiresPython: true } as const;
+export function discardEmptyScanDirectory(path?: string) {
+  if (!path) return;
+  try {
+    rmdirSync(path);
+  } catch {
+    // Keep any files already written, and preserve the original launch error.
+  }
+}
+
+export class RetryStart extends Error {}
+
+// A concurrent start can win while the target is being hashed. In that case
+// repeat the admission and owner checks against the winning transaction.
+export async function retryScanStart<T>(
+  db: DatabaseSync,
+  start: () => Promise<T>,
+) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      db.exec("PRAGMA busy_timeout=5000");
+      return await start();
+    } catch (error) {
+      if (
+        attempt >= 4 ||
+        (!(error instanceof RetryStart) &&
+          (error as { errcode?: number }).errcode !== 5)
+      )
+        throw error;
+    }
+  }
+}
 const changed =
   "The selected scan target changed while the scan was starting. Try again.";
 
 async function inspect(db: DatabaseSync, args: Setup) {
   const inspected = await inspectSetup(args, db);
-  if (!inspected) return;
   const {
     setup: { target, scope, diffTarget },
     tools,
     git,
   } = inspected;
   const binding = targetBinding(db, target, tools);
-  if (!binding) return;
   const diff = diffTarget
     ? {
         kind: diffTarget.kind,
@@ -69,7 +96,8 @@ async function inspect(db: DatabaseSync, args: Setup) {
       }
     : undefined;
   const identity = await captureTarget({ target, tools, git }, [scope], diff);
-  if (!identity) return;
+  if (!identity)
+    throw new Error("Could not snapshot the selected working-tree changes.");
   const summary = diffTarget ? diffSummary(diffTarget) : null;
   return { binding, identity, scope, summary };
 }
@@ -168,7 +196,7 @@ function joinedScan(
     row.target_id !== binding.id ||
     row.repository_generation !== binding.generation
   )
-    return defer;
+    throw new Error(changed);
   requireModelOwner(scanOwner(db, String(row.id)), thread);
   return String(row.id);
 }
@@ -181,7 +209,7 @@ function context(
   pluginRoot?: string,
 ) {
   const load = scanContext(db, id, undefined, pluginRoot, false);
-  if (!load) return;
+  if (!load) throw new Error("Could not load the selected scan.");
   const config = db
     .prepare(
       `SELECT w.deep_scan_config_json AS config FROM workspaces w
@@ -192,7 +220,8 @@ function context(
   return async () => {
     const result = await load();
     if (!result) {
-      if (disposition === "joined") return defer;
+      if (disposition === "joined")
+        throw new Error("Could not load the selected scan.");
       throw new Error("Could not load the newly registered scan.");
     }
     return {
@@ -213,25 +242,18 @@ export async function startScan(
   args: ScanStart,
   pluginRoot?: string,
 ) {
-  if (
-    process.platform !== "linux" ||
-    !args.scanRoot ||
-    resolve(args.scanRoot) !== args.scanRoot ||
-    (command !== "start-scan" && args.confirmedConcurrentScanId?.length)
-  )
-    return defer;
+  if (!args.scanRoot) throw new Error("A scan artifact root is required.");
+  const scanRoot = resolvedPathText(
+    expandHome(args.scanRoot, process.env.HOME),
+    false,
+  );
   const db = await openWorkbenchDatabase(path, {
     deferred: true,
-    requireRepository: true,
-  }).catch((error) => {
-    if (!(error instanceof DeferredRepositoryRepair)) throw error;
   });
-  if (!db) return defer;
   try {
-    const result = await start(db, command, args, pluginRoot).catch((error) => {
-      if (error instanceof DeepRequiresPython) return defer;
-      throw error;
-    });
+    const result = await retryScanStart(db, () =>
+      start(db, command, { ...args, scanRoot }, pluginRoot),
+    );
     return typeof result === "function" ? await result() : result;
   } finally {
     db.close();
@@ -257,8 +279,18 @@ async function start(
     targetPath: args.targetPath!,
     mode: headless ? ("standard" as const) : args.mode,
   };
-  const { targetPath: repository, mode } = setup;
-  if (!repository || !mode || (!saved && mode === "deep")) return defer;
+  const { mode } = setup;
+  if (!setup.targetPath || !mode || (!saved && mode === "deep"))
+    throw new Error("A standard or diff scan target is required.");
+  const repository = resolvedPathText(
+    expandHome(setup.targetPath, process.env.HOME),
+    false,
+  );
+  if (!workspace && args.validationProjectJson != null) {
+    const project = JSON.parse(args.validationProjectJson);
+    if (!project || typeof project !== "object" || Array.isArray(project))
+      throw new Error("Project validation settings must be a JSON object.");
+  }
   const thread = optionalText(setup.threadId, 512);
   if (!saved && !thread) throw new Error("thread-id is required.");
   const active = () =>
@@ -297,16 +329,13 @@ async function start(
         existing.target_id !== binding.id ||
         existing.repository_generation !== binding.generation
       )
-        return defer;
-      return (
-        context(db, String(existing.id), true, "joined", pluginRoot) ?? defer
-      );
+        throw new Error(changed);
+      return context(db, String(existing.id), true, "joined", pluginRoot);
     }
     if (mode === "deep") {
       const pending = consent();
       if (pending) {
         const checked = await inspectSetup(setup, db);
-        if (!checked) return defer;
         if (
           !thread ||
           !existingDeepScan(db, thread, repository, checked.setup.scope)
@@ -322,12 +351,11 @@ async function start(
       )
       .get(repository)
   ) {
-    return inspectTarget(repository, db)
-      ? { newScanTarget: repository }
-      : defer;
+    return {
+      newScanTarget: inspectTarget(setup.targetPath, db).target.targetPath,
+    };
   }
   const selected = await inspect(db, setup);
-  if (!selected) return defer;
   const { binding, scope, identity } = selected;
   if (workspace && workspace.targetId !== binding.id)
     throw new Error(
@@ -343,7 +371,6 @@ async function start(
     // lock while hashing or wait on it after the final snapshot.
     transaction(db, "BEGIN IMMEDIATE", () => {});
     const current = await inspect(db, setup);
-    if (!current) return defer;
     if (!sameTarget(selected, current)) throw new Error(changed);
     db.exec("PRAGMA busy_timeout=0");
   }
@@ -359,7 +386,7 @@ async function start(
           throw new Error(
             "Codex Security setup changed while the scan was starting. Try again.",
           );
-        return defer;
+        throw new RetryStart(changed);
       }
       if (!workspace) {
         const existing = joinedScan(
@@ -372,10 +399,7 @@ async function start(
           targetSummary,
           headless,
         );
-        if (existing)
-          return typeof existing === "string"
-            ? (context(db, existing, false, "joined", pluginRoot) ?? defer)
-            : defer;
+        if (existing) return context(db, existing, false, "joined", pluginRoot);
         if (args.joinOnly) return { newScanTarget: repository };
       }
       if (mode === "deep") {
@@ -386,7 +410,6 @@ async function start(
         const pending = consent();
         if (pending) return pending;
       }
-      if (needsFeedback(db, binding)) return defer;
       const timestamp = new Date().toISOString(),
         scanId = randomUUID();
       binding.register(timestamp);
@@ -448,17 +471,10 @@ async function start(
             "Codex Security headless scan ownership could not be recorded.",
           );
       }
-      const result = context(db, scanId, saved, "created", pluginRoot);
-      if (!result) throw new DeferredRepositoryRepair();
-      return result;
+      return context(db, scanId, saved, "created", pluginRoot);
     });
   } catch (error) {
-    if (scanDir) rmdirSync(scanDir);
-    if (
-      error instanceof DeferredRepositoryRepair ||
-      (error as { errcode?: number }).errcode === 5
-    )
-      return defer;
+    discardEmptyScanDirectory(scanDir);
     throw error;
   }
 }

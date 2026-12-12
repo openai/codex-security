@@ -29,21 +29,21 @@ test(
       await createRepositoryHistory(t);
     const time = "2026-01-01T00:00:00Z";
     const id = await start(targetPath, time);
-    const python = openDatabase();
-    python
+    const cliDb = openDatabase();
+    cliDb
       .prepare(
         `INSERT INTO findings(id,fingerprint,rule_id,identity_anchor,created_at,updated_at)
     VALUES ('test','key','rule','anchor',?,?)`,
       )
       .run(time, time);
-    python
+    cliDb
       .prepare(
         `INSERT INTO finding_occurrences
       (id,finding_id,scan_id,title,summary,severity,confidence,remediation,details_json,created_at)
       VALUES ('test','test',?,'title','summary','high','high','fix','{"rootCause":"cause"}',?)`,
       )
       .run(id, time);
-    const scan = python
+    const scan = cliDb
       .prepare("SELECT scan_dir,target_revision FROM scans WHERE id=?")
       .get(id)!;
     const dir = String(scan.scan_dir),
@@ -58,13 +58,13 @@ test(
     const sealed = JSON.stringify({ scan: { id } });
     writeFileSync(manifest, sealed);
     const seal = "sha256:" + hash("sha256", sealed);
-    python
+    cliDb
       .prepare("UPDATE scans SET seal_manifest_digest=? WHERE id=?")
       .run(seal, id);
     const copy = join(state, "other");
     mkdirSync(copy);
     const path = join(copy, "workbench.sqlite3");
-    python.prepare("VACUUM INTO ?").run(path);
+    cliDb.prepare("VACUUM INTO ?").run(path);
     const native = new DatabaseSync(path);
     try {
       const update = "set-finding-remediation";
@@ -111,7 +111,11 @@ test(
       }
       async function compare(name: string, fields: Fields, bytes?: Buffer) {
         const result = run(name, fields, bytes);
-        assert.equal(result.requiresPython, undefined, JSON.stringify(fields));
+        assert.equal(
+          result.requiresCompatibility,
+          undefined,
+          JSON.stringify(fields),
+        );
         const expected = await command(name, fields, bytes);
         assert.deepEqual(
           JSON.parse(withoutClock(result)),
@@ -127,7 +131,7 @@ test(
           const query = `SELECT ${column} FROM finding_remediation_attempts`;
           assert.deepEqual(
             native.prepare(query).get(),
-            python.prepare(query).get(),
+            cliDb.prepare(query).get(),
           );
         }
       }
@@ -136,7 +140,6 @@ test(
           .prepare("SELECT version FROM finding_remediation_attempts")
           .get()!.version;
       }
-      const fallback = { requiresPython: true };
       assert.throws(
         () => run(update, { ...generate, actionToken: randomUUID() }, patch),
         /different action token/,
@@ -145,7 +148,10 @@ test(
         patch,
         Buffer.from("diff --git a/b b/b\n"),
       ]);
-      assert.deepEqual(run(update, generate, incomplete), fallback);
+      assert.throws(
+        () => run(update, generate, incomplete),
+        /omits file content|Could not parse/,
+      );
       const outside = join(state, "outside");
       mkdirSync(outside);
       const alias = join(dir, "artifacts/remediation");
@@ -158,7 +164,7 @@ test(
       assert.throws(() => run(update, generate, patch), /manifest changed/);
       writeFileSync(manifest, sealed);
       native.exec("UPDATE scans SET seal_manifest_digest=NULL");
-      assert.deepEqual(run(update, generate, patch), fallback);
+      assert.throws(() => run(update, generate, patch), /Could not save/);
       native.prepare("UPDATE scans SET seal_manifest_digest=?").run(seal);
       assert.equal(version(), 1);
       assert.equal(existsSync(patchPath), false);
@@ -177,10 +183,13 @@ test(
       assert.throws(() => run(update, apply), /checkout is unchanged/);
       const file = join(targetPath, "fixture.py");
       writeFileSync(file, "print('different')\n");
-      assert.deepEqual(run(update, apply), fallback);
+      assert.throws(() => run(update, apply), /does not contain the reviewed/);
       writeFileSync(file, "print('fixed')\n");
       writeFileSync(join(targetPath, "extra"), "untracked");
-      assert.deepEqual(run(update, apply), fallback);
+      assert.throws(
+        () => run(update, apply),
+        /changes outside the reviewed patch/,
+      );
       unlinkSync(join(targetPath, "extra"));
       writeFileSync(patchPath, "tampered");
       assert.throws(() => run(update, apply), /Patch digest/);

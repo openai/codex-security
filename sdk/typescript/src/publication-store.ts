@@ -8,9 +8,8 @@ import type { PreparedScanPublication } from "./publication.js";
 import type { PublishedScanIssue } from "./publish.js";
 import {
   codexSecurityStateDirectory,
-  resolveWorkbenchRuntime,
+  bundledPluginRoot,
   runWorkbench,
-  tryBundledScanHistory,
 } from "./runtime.js";
 
 type StoredIssue = PublishedScanIssue & {
@@ -136,16 +135,11 @@ async function findingIssues(
       handoffOnly: handoffKeys?.has(issue.issueIdentifier),
     })),
   });
-  let result = await tryBundledScanHistory(options, args, input);
-  if (result === undefined) {
-    const [python, pluginRoot] = await resolveWorkbenchRuntime(options);
-    signal?.throwIfAborted();
-    result = await runWorkbench(
-      { ...options, python, pluginRoot },
-      args,
-      input,
-    );
-  }
+  const result = await runWorkbench(
+    { ...options, pluginRoot: await bundledPluginRoot() },
+    args,
+    input,
+  );
   const receipts = publicationRecordsSchema.safeParse(result["receipts"]);
   if (
     !matchesPublication(result, publication) ||

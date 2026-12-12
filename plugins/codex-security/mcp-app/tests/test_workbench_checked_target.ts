@@ -47,7 +47,7 @@ test(
     await assert.rejects(committed.reference(), /full repository checkout/);
     git("update-index", "--no-skip-worktree", "fixture.py");
     git("update-index", "--assume-unchanged", "fixture.py");
-    assert.deepEqual(await committed.native(), { requiresPython: true });
+    assert.deepEqual(await committed.native(), { requiresCompatibility: true });
     git("update-index", "--no-assume-unchanged", "fixture.py");
     const untracked = join(repository, "new.txt");
     await writeFile(untracked, "first");

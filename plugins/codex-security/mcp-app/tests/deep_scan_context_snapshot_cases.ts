@@ -8,11 +8,11 @@ import {
   assertWorkerPermissionProfile,
   fakeCodexFixture,
 } from "./deep_scan_executor_fixture.ts";
-import { importModule } from "./import-module.ts";
+import { fileURLToPath } from "node:url";
+import { importModule, bundledMcpServerUrl } from "./import-module.ts";
 import { trustedParentSandbox as parentSandbox } from "./support/fake-codex-fixture.ts";
 import { restoreEnv } from "./support/fake-codex-source.ts";
 import { readJson, writeJson } from "./support/json.ts";
-import { fixturePython } from "./support/python.ts";
 
 // Let the runner retry after a missing result. Capture both actual SDK turns
 // beside their result in the directory chosen by the engine.
@@ -45,6 +45,7 @@ export async function testDeepScanContextSnapshots() {
     DeepScanCoordinatorRegistry,
     startDeepScanEngine,
   } = await importModule({
+    define: { __filename: JSON.stringify(fileURLToPath(bundledMcpServerUrl)) },
     stdin: {
       contents: `export { WorkbenchDeepScanStore } from "./store.ts";
         export { DeepScanCoordinatorRegistry } from "./registry.ts";
@@ -157,7 +158,6 @@ export async function testDeepScanContextSnapshots() {
           registry,
           runWorkbench,
           pluginRoot,
-          pythonCommand: fixturePython,
           parentSandbox,
           threadId: owner,
         });

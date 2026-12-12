@@ -1,6 +1,6 @@
 import type { JsonObject } from "./types.js";
 
-// Match finalize_scan_contract.py's existing retained-JSON and path contract.
+// Preserve the existing retained-JSON and path contract.
 // Repository paths are not subject to portable artifact filename restrictions.
 const windowsUnsafeComponent =
   /[<>:"|?*\x00-\x1f]|[ .]$|^(?:con|prn|aux|nul|con[iİı]n\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:\..*)?$/iu;

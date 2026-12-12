@@ -11,6 +11,7 @@ export function prepareWorkerReview(
   path: string,
   active: string,
   review: Record<string, unknown>,
+  warnings: string[],
 ) {
   const prefix =
     (basename(active) === "output" ? dirname(active) : active) + "/";
@@ -24,6 +25,7 @@ export function prepareWorkerReview(
   for (const key of [
     "surfaces",
     "deferred",
+    "resolvedDeferred",
     "explicitExclusions",
     "openQuestions",
   ]) {
@@ -50,7 +52,10 @@ export function prepareWorkerReview(
         Object.keys(row).some(
           (name) =>
             /candidate|workerId|provenance|finding/iu.test(name) &&
-            !(name === "candidateId" && key === "surfaces") &&
+            !(
+              name === "candidateId" &&
+              ["surfaces", "deferred", "resolvedDeferred"].includes(key)
+            ) &&
             !(name === "provenance" && inherited.length && key === "surfaces"),
         )
       )
@@ -59,31 +64,44 @@ export function prepareWorkerReview(
         if (inherited.length) return;
         continue;
       }
-      if (!Array.isArray(row.receiptRefs) || key !== "surfaces") return;
+      if (key !== "surfaces") return;
+      if (!Array.isArray(row.receiptRefs)) {
+        warnings.push(`Skipped malformed receipt references in ${path}.`);
+        row.disposition = "needs_follow_up";
+        row.receiptRefs = [];
+        continue;
+      }
       const refs: string[] = [];
-      for (const value of row.receiptRefs) {
-        if (
-          typeof value !== "string" ||
-          !value.startsWith("artifacts/") ||
-          trackingPortableRelativePath(value, "coverage receipt") !== value
-        )
-          return;
-        // A retry moves its predecessor's output and receipts together.
-        // Never resolve the earlier scan-relative reference against the
-        // new output, even if that file has since been recreated.
-        const refPath = value.startsWith(active + "/")
-          ? path + value.slice(active.length)
-          : value;
-        const options =
-          refPath.startsWith(prefix) || inherited.includes(refPath)
-            ? [refPath]
-            : [path + "/" + refPath, refPath];
-        const ref = options.find(exists);
-        if (!ref) return;
-        refs.push(ref);
+      for (const [index, value] of row.receiptRefs.entries()) {
+        try {
+          if (
+            typeof value !== "string" ||
+            !value.startsWith("artifacts/") ||
+            trackingPortableRelativePath(value, "coverage receipt") !== value
+          )
+            throw new Error("expected a portable path under artifacts/");
+          // A retry moves its predecessor's output and receipts together.
+          // Never resolve the earlier scan-relative reference against the
+          // new output, even if that file has since been recreated.
+          const refPath = value.startsWith(active + "/")
+            ? path + value.slice(active.length)
+            : value;
+          const options =
+            refPath.startsWith(prefix) || inherited.includes(refPath)
+              ? [refPath]
+              : [path + "/" + refPath, refPath];
+          const ref = options.find(exists);
+          if (!ref) throw new Error("missing artifact");
+          refs.push(ref);
+        } catch (error) {
+          warnings.push(
+            `Skipped malformed coverage receipt ${index + 1} for ${path}/${String(row.id)}: ${(error as Error).message}`,
+          );
+          row.disposition = "needs_follow_up";
+        }
       }
       row.receiptRefs = refs;
-      if (inherited.length) row.provenance = {};
+      if (inherited.length) delete row.provenance;
     }
   }
   return result;

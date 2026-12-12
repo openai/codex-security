@@ -390,17 +390,13 @@ import {
   logoutCredentialHome,
   executablePathForSpawn,
   environmentWithGit,
-  isPythonPathCandidate,
   expandHome,
   resolveInputPath,
   resolveParentTraversal,
   prepareCodexSecurityCredentialHome,
   resolveCodexCommand,
-  resolvePluginPython,
   pluginMetadata,
   runWorkbench,
-  tryBundledScanHistory,
-  isScanComparison,
   workbenchEnvironment,
   setCodexSecurityCredentialLogout,
   type CodexCommand,
@@ -586,7 +582,7 @@ function runtimeOptions(value: typeof optionValue) {
       ),
     python: value("--python")
       .optional()
-      .describe("Python interpreter (default: PYTHON or automatic discovery)."),
+      .describe("Deprecated. Accepted for compatibility and ignored."),
     codex: z
       .array(value("--codex"))
       .default([])
@@ -1775,7 +1771,7 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
     args,
     input,
     signal,
-    pythonPath,
+    _pythonPath,
     protectedRoot,
     gitProtectedRoots = [],
     pluginPath,
@@ -1820,48 +1816,16 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
           : git.environment;
     }
     const failureMessage = "Could not read Codex Security scan history";
-    if (
-      (isScanComparison(args[0]) ||
-        args[0] === "finding-workflow" ||
-        args[0] === "get-deep-scan" ||
-        args[0] === "set-finding-triage" ||
-        args[0] === "get-scan" ||
-        args[0] === "get-scan-recipe" ||
-        args[0] === "get-cli-scan-resume" ||
-        args[0] === "list-scans" ||
-        args[0] === "export-findings" ||
-        args[0] === "list-findings" ||
-        args[0] === "list-global-findings") &&
-      pythonPath === undefined &&
-      pluginPath === undefined
-    ) {
-      const saved = await tryBundledScanHistory(
-        { environment, signal, failureMessage },
-        args,
-        input,
-      );
-      if (saved !== undefined) return saved;
-    }
-    const configuredPython =
-      pythonPath ?? environmentEntry(environment, "PYTHON");
-    const boundaries =
-      configuredPython && isPythonPathCandidate(configuredPython)
-        ? undefined
-        : await savedCheckoutBoundaries(environment);
-    const python = await resolvePluginPython({
-      configuredPath: pythonPath,
-      environment,
-      signal,
-      protectedRoot: protectedRoot === undefined ? undefined : protectedRoots,
-      discoveryProtectedRoots: boundaries
-        ? await savedDiscoveryRoots(
-            boundaries,
-            [...boundaries.byTarget.keys()],
-            signal,
-          )
-        : undefined,
-      allowPathLookup: boundaries?.complete,
-    });
+    const boundaries = process.versions["bun"]
+      ? await savedCheckoutBoundaries(environment)
+      : undefined;
+    const discoveryRoots = boundaries
+      ? await savedDiscoveryRoots(
+          boundaries,
+          [...boundaries.byTarget.keys()],
+          signal,
+        )
+      : [];
     const workspace =
       pluginPath === undefined
         ? undefined
@@ -1875,9 +1839,12 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
     try {
       return await runWorkbench(
         {
-          python,
-          // Native history was tried above unless the caller pinned a runtime.
-          skipBundledHistory: true,
+          allowPathLookup: boundaries?.complete,
+          protectedRoot: [
+            ...protectedRoots,
+            ...gitProtectedRoots,
+            ...discoveryRoots,
+          ],
           pluginRoot:
             workspace === undefined
               ? await bundledPluginRoot()
@@ -7299,7 +7266,7 @@ export async function main(
             "Repository checkout used for SARIF source-line fingerprints.",
           ),
           python: optionalValue("--python").describe(
-            "Python interpreter for the bundled plugin exporter.",
+            "Deprecated. Accepted for compatibility and ignored.",
           ),
         })
         .refine(

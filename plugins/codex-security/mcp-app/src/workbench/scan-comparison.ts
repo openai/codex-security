@@ -12,6 +12,7 @@ import {
   matchingInput,
   occurrences,
   requirePair,
+  repositoryMatcher,
   scanOrder,
   scans,
   selectedScan,
@@ -37,7 +38,6 @@ import {
   usesScanAdmissions,
 } from "./database";
 import { backfillLegacyDetails } from "./legacy-findings";
-import { DeferredRepositoryRepair } from "./migrations";
 import { repositoryScope } from "./repository-scope";
 import { transaction } from "./transaction";
 
@@ -56,7 +56,7 @@ export type SaveRequest = {
   matchesJson: string;
 };
 
-const defer = { requiresPython: true };
+const defer = { requiresCompatibility: true };
 async function withHistory<T>(
   path: string,
   action: (db: DatabaseSync) => Promise<T>,
@@ -66,23 +66,12 @@ async function withHistory<T>(
   try {
     database = await openWorkbenchDatabase(path, {
       deferred: true,
-      requireRepository: true,
     });
     // Admission histories have different reopening and comparison rules.
-    if (
-      usesScanAdmissions(database) ||
-      database
-        .prepare("SELECT 1 FROM scans WHERE target_id IS NULL LIMIT 1")
-        .get()
-    )
-      return defer;
+    if (usesScanAdmissions(database)) return defer;
     return await action(database);
   } catch (error) {
-    if (
-      error instanceof DeferredRepositoryRepair ||
-      error instanceof ComparisonUnsupported
-    )
-      return defer;
+    if (error instanceof ComparisonUnsupported) return defer;
     throw error;
   } finally {
     database?.close();
@@ -124,11 +113,6 @@ async function coverage(
   }
 }
 
-function supportsScope(scope: Scope) {
-  if (scope.patterns.some((pattern) => pattern.includes("[")))
-    throw new ComparisonUnsupported();
-}
-
 function comparisonState(
   db: DatabaseSync,
   request: CompareRequest,
@@ -166,7 +150,7 @@ export async function compareScans(
   return withHistory(path, async (db) => {
     const before = selectedScan(db, request.beforeScanId);
     const after = selectedScan(db, request.afterScanId);
-    requirePair(before, after);
+    requirePair(before, after, repositoryMatcher(db));
     const mode = request.includeMatchingInputs;
     const cached =
       request.requireMatches || mode === "if-missing"
@@ -184,7 +168,6 @@ export async function compareScans(
       }
     }
     const scope = await coverage(after, comparisonReader(pluginRoot));
-    supportsScope(scope);
     return transaction(db, "BEGIN", () => {
       if (
         !isDeepStrictEqual(after, selectedScan(db, request.afterScanId)) ||
@@ -245,18 +228,18 @@ export async function saveScanComparison(
     if (after.status !== "complete")
       throw new Error("Only completed scans can be compared.");
     const scope = await coverage(after, comparisonReader(pluginRoot));
-    if (!batch) supportsScope(scope);
     return transaction(db, "BEGIN IMMEDIATE", () => {
       if (!isDeepStrictEqual(after, selectedScan(db, request.afterScanId)))
         return defer;
       const current = occurrences(db, after.id),
         afterIds = new Set(current.keys());
       const selected = [];
+      const sameRepository = repositoryMatcher(db);
       for (const [id, payload] of comparisons) {
         const before = selectedScan(db, id);
         if (batch && before.id !== id)
           throw new Error("Use full scan IDs for batched comparisons.");
-        requirePair(before, after);
+        requirePair(before, after, sameRepository);
         const previous = occurrences(db, before.id);
         const matches = validateComparison(
           payload,
@@ -306,8 +289,11 @@ export async function listUnmatchedScanPairs(
       const scope = repositoryScope(db, request.repository, decoder);
       // Matching uses the selected component directly. History browsing may
       // instead return its enclosing checkout when the component has no rows.
-      if (!scope || scope.path !== request.repository)
-        throw new ComparisonUnsupported();
+      if (!scope)
+        throw new Error(
+          "The saved scan no longer matches the selected repository checkout.",
+        );
+      if (scope.path !== request.repository) return [];
       return scans(
         db,
         "status='complete' AND (" + scope.clause + ")",
@@ -332,9 +318,19 @@ export async function listUnmatchedScanPairs(
         if (!(error instanceof UnavailableScan)) throw error;
       }
     }
-    return transaction(db, "BEGIN", () => {
-      if (!isDeepStrictEqual(selected, select())) return defer;
-      return matchingPlan(db, request, repository, selected, available);
-    });
+    const plan = () =>
+      transaction(db, "BEGIN", () => {
+        if (!isDeepStrictEqual(selected, select())) return defer;
+        return matchingPlan(db, request, repository, selected, available);
+      });
+    const result = plan();
+    if (!("requiresDetails" in result) || !result.requiresDetails)
+      return result;
+    // Only uncached pairs may repair historical details. Read the requested
+    // seals outside the snapshot and verify the selected scans again.
+    for (const id of result.requiresDetails)
+      if (!(await backfillLegacyDetails(db, id, { pluginRoot }))) return defer;
+    const repaired = plan();
+    return "requiresDetails" in repaired ? defer : repaired;
   });
 }

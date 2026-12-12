@@ -6,14 +6,14 @@ import {
   readSync,
   writeFileSync,
 } from "node:fs";
-import { decodePosixBytes, encodePosixPath } from "./posix-path";
-import { escapeControls } from "./json";
+import { decodePosixBytes, encodePosixPath } from "./posix-path.ts";
+import { escapeControls } from "./json.ts";
 import {
   parsedPath,
   resolvedPath,
   windowsPathForFs,
-} from "./resolve-security-md";
-import { decodeUtf8 } from "./utf8";
+} from "./resolve-security-md.ts";
+import { decodeUtf8 } from "./utf8.ts";
 
 export function filesystemErrorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);

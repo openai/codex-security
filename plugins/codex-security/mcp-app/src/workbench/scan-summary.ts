@@ -5,7 +5,7 @@ import {
   requireFiniteNumbers,
 } from "../helpers/json.ts";
 import { isRecord } from "../record.ts";
-import { completionTime } from "./migrations.ts";
+import { historicalTime } from "./completion-time.ts";
 
 // Node 22 truncates SQLite text at embedded NULs, including in saved names.
 const textColumns = [
@@ -48,8 +48,8 @@ export const scanSummaryColumns = `${textColumns},
 const firstSecond = Date.parse("0000-01-01T00:00:00Z") / 1000;
 
 export function scanStartKey(timestamp: string): string | null {
-  const time = completionTime(timestamp);
-  if (time === "legacy" || time === null) return time;
+  const time = historicalTime(timestamp);
+  if (time === null) return null;
   return (
     String(time.second - firstSecond).padStart(12, "0") + "." + time.fraction
   );
@@ -62,7 +62,6 @@ export function latestActivity(
   if (scan === progress) return scan;
   const a = scanStartKey(scan) ?? "";
   const b = scanStartKey(progress) ?? "";
-  if (a === "legacy" || b === "legacy") return;
   if (a === b) return compareCodePoints(scan, progress) >= 0 ? scan : progress;
   return a > b ? scan : progress;
 }

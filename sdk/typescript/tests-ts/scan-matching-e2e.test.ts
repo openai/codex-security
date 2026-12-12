@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { expect, test } from "bun:test";
 import { main } from "../src/cli.js";
 import type { FindingsDocument, JsonObject } from "../src/index.js";
-import { resolvePluginPython } from "../src/runtime.js";
 import {
   matchScanFindings,
   resolveMatchingBatch,
@@ -56,7 +55,6 @@ test("matches sealed scan history end to end without merging related findings", 
     "codex-security-matching-",
   );
   const root = directory.path;
-  const python = await resolvePluginPython();
   const repository = join(root, "repository");
   const state = join(root, "state");
   await mkdir(join(repository, "src"), { recursive: true });
@@ -68,12 +66,11 @@ test("matches sealed scan history end to end without merging related findings", 
     PATH: process.env["PATH"],
     CODEX_SECURITY_STATE_DIR: state,
   };
-  const workbench = workbenchCommand(python, () => environment);
+  const workbench = workbenchCommand(() => environment);
   const artifacts: string[] = [];
 
   const controls = [["a"], ["b"], ["c", "d"], ["e"]];
   const scans = await registerFixtureScans(
-    python,
     environment,
     controls.map(([name]) => ({
       target: repository,
@@ -108,7 +105,7 @@ test("matches sealed scan history end to end without merging related findings", 
       ),
     );
   }
-  await completeFixtureScans(python, environment, scans);
+  await completeFixtureScans(environment, scans);
   const scan = (index: number) =>
     readJson<FindingsDocument>(join(scans[index]!.scanDir, "findings.json"));
   const [first, second, third, fourth] = await Promise.all([

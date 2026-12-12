@@ -50,7 +50,7 @@ function label(text: string) {
     .replace(/^./u, (first) => first.toUpperCase());
 }
 
-// Python sorts Unicode code points. Comparing UTF-8 preserves this order
+// Comparing UTF-8 preserves Unicode code point order
 // even when non-BMP characters occur in category or remediation text.
 function sortedUnique(values: Iterable<string>) {
   return [...new Set(values)].sort((left, right) =>
@@ -59,7 +59,7 @@ function sortedUnique(values: Iterable<string>) {
 }
 
 function ruleScore(findings: Finding[], decimalFields: DecimalFields) {
-  // GitHub scores each shared rule. Python's max retains the first tied
+  // GitHub scores each shared rule. Keep the first tied
   // score, including its integer/float distinction (8 versus 8.0).
   let max = 0;
   let decimal = false;
@@ -210,7 +210,7 @@ function locations(finding: Finding, decimalFields: DecimalFields) {
   for (const evidence of evidenceRows(finding)) {
     const nested = asRecord(evidence["location"]) ?? evidence;
     // Historical rows with an empty nested path use the outer coordinates.
-    // Python treats empty arrays and objects as absent as well.
+    // Treat empty arrays and objects as absent.
     const path = nested["path"];
     const row =
       path && (typeof path !== "object" || Object.keys(path).length)

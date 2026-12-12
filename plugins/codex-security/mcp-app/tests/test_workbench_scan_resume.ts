@@ -29,7 +29,7 @@ const { restoreArchive } = await importSource("src/workbench/scan-archive.ts");
 const linux = { skip: process.platform !== "linux" };
 
 test(
-  "resume checks the session, Git contents, and original checkout like Python",
+  "resume checks the session, Git contents, and original checkout",
   linux,
   async (t) => {
     const {
@@ -142,9 +142,10 @@ for (const inline of [false, true])
         `UPDATE deep_scan_runs SET status='succeeded',terminal_reason='saturated',
          manifest_path=? WHERE scan_id=?`,
       ).run(manifest, scanId);
-      assert.deepEqual(await resumeCliScan(db, scanId, true), {
-        requiresPython: true,
-      });
+      assert.match(
+        (await resumeCliScan(db, scanId, true)).unavailable,
+        /Cannot resume sealed scan/,
+      );
       await unlink(manifest);
       assert.ok(!("sealedProducerVersion" in (await compare())));
       const receipt = "artifacts/review.md";
@@ -188,9 +189,10 @@ for (const inline of [false, true])
       await writeFile(manifest, JSON.stringify(saved));
       if (inline) {
         // The saved review still describes the exact prepared manifest.
-        assert.deepEqual(await resumeCliScan(db, scanId, true), {
-          requiresPython: true,
-        });
+        assert.match(
+          (await resumeCliScan(db, scanId, true)).unavailable,
+          /Cannot resume sealed scan/,
+        );
         return;
       }
       assert.equal((await compare()).sealedProducerVersion, "0.0.8");
@@ -199,13 +201,15 @@ for (const inline of [false, true])
         `UPDATE scans SET seal_manifest_digest=?, retained_source_digests_json=? WHERE id=?`,
       );
       freeze.run("sha256:" + "0".repeat(64), null, scanId);
-      assert.deepEqual(await resumeCliScan(db, scanId, true), {
-        requiresPython: true,
-      });
+      assert.match(
+        (await resumeCliScan(db, scanId, true)).unavailable,
+        /Cannot resume sealed scan/,
+      );
       freeze.run(null, "{}", scanId);
-      assert.deepEqual(await resumeCliScan(db, scanId, true), {
-        requiresPython: true,
-      });
+      assert.match(
+        (await resumeCliScan(db, scanId, true)).unavailable,
+        /Cannot resume sealed scan/,
+      );
       freeze.run(null, null, scanId);
       await writeFile(
         manifest,
@@ -385,7 +389,7 @@ test(
 );
 
 test(
-  "native and Python restore agree on the full digest of a long output name",
+  "direct and CLI restore agree on the full digest of a long output name",
   linux,
   async (t) => {
     const {

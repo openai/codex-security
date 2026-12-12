@@ -26,13 +26,10 @@ import { ScanResult } from "../src/result.js";
 import { runWorkbench } from "../src/runtime.js";
 import { VERSION } from "../src/version.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { useTestPython } from "./support/python.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { rejecting } from "./support/errors.js";
 import { TestClient } from "./support/api-client.js";
-
-const pythonExecutable = useTestPython();
 
 const { temporaryDirectories: roots, cleanup } = createApiTestFixtures();
 afterEach(cleanup);
@@ -76,8 +73,6 @@ function csvSource(paths = ["src/extract.ts", "src/extract.ts"]): string {
 
 async function fixture(format: "csv" | "json" = "csv") {
   const root = await roots.create("import-scan-test-");
-  const python = pythonExecutable();
-  expect(python).not.toBeNull();
   const stateDirectory = join(root, "state");
   const environment = {
     PATH: process.env["PATH"],
@@ -105,16 +100,14 @@ async function fixture(format: "csv" | "json" = "csv") {
   const options: ImportScanOptions = {
     sourcePath,
     format,
-    config: { pluginPath: PLUGIN_ROOT, pythonPath: python! },
+    config: { pluginPath: PLUGIN_ROOT },
   };
   const workbenchOptions = {
-    python: python!,
     pluginRoot: PLUGIN_ROOT,
     environment,
   };
   const dependencies = {
     environment,
-    resolvePluginPython: async () => python!,
   };
   const run = (
     patch: Partial<ImportScanOptions> = {},
@@ -174,9 +167,7 @@ const missing = (path: string) =>
 const linkDirectory = (path: string, alias: string) =>
   symlink(path, alias, process.platform === "win32" ? "junction" : "dir");
 const isolated = (name: string) =>
-  runTestInSubprocess(import.meta.path, name, {
-    PYTHON: pythonExecutable() ?? undefined,
-  });
+  runTestInSubprocess(import.meta.path, name, {});
 
 test.each(["completed", "failed", "interrupted", "preview"] as const)(
   "scratch cleanup failure preserves the %s import outcome",
@@ -433,15 +424,12 @@ test("an empty import claims no analyzed surface and requires its unchanged seal
   );
 });
 
-test("preview validates the actual UTF-8 source before any workbench or Python access", async () => {
+test("preview validates the actual UTF-8 source before any workbench access", async () => {
   const { run, source, sourcePath, stateDirectory } = await fixture();
   const bytes = Buffer.from("\uFEFF" + source);
   const unexpected = rejecting("Unexpected persistence");
   const check = (dryRun = true) =>
-    run(
-      { dryRun },
-      { resolvePluginPython: unexpected, runWorkbench: unexpected },
-    );
+    run({ dryRun }, { runWorkbench: unexpected });
   await writeFile(sourcePath, bytes);
   expect(await check()).toEqual({
     dryRun: true,
@@ -566,7 +554,7 @@ test.each([
     await expect(
       run(
         { outputDir, dryRun: label === "legacy root cause" },
-        { resolvePluginPython: unexpected, runWorkbench: unexpected },
+        { runWorkbench: unexpected },
       ),
     ).rejects.toThrow("current scan-draft finding");
     await missing(stateDirectory);

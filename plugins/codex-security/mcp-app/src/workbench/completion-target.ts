@@ -3,7 +3,6 @@ import type { DatabaseSync } from "node:sqlite";
 import {
   checkoutGit,
   directoryContentDigest,
-  UnreadableLocalFile,
   worktreeContentDigest,
 } from "./checkout-digest";
 import type { CompletionScan } from "./completion-binding";
@@ -36,28 +35,28 @@ export async function targetWarning(db: DatabaseSync, scan: CompletionScan) {
   if (!working && !scan.target_snapshot_digest) return null;
   const path = String(scan.target_path);
   const problem = checkoutFailure(path, scan.target_inode);
-  if (problem === undefined) return;
+  if (problem === undefined)
+    return unverifiable("Could not inspect the selected checkout.");
   if (problem) return unverifiable(problem);
   if (scan.target_revision === "unversioned") {
     let digest;
     try {
       digest = await directoryContentDigest(path, [String(scan.scan_dir)]);
     } catch (error) {
-      if (error instanceof UnreadableLocalFile)
-        return unverifiable(error.message);
-      // Directory traversal errors need the platform-specific reference walk.
-      if (typeof (error as NodeJS.ErrnoException)?.errno === "number") return;
-      throw error;
+      return unverifiable(
+        error instanceof Error ? error.message : String(error),
+      );
     }
-    if (!digest || checkoutFailure(path, scan.target_inode) !== null) return;
+    if (!digest || checkoutFailure(path, scan.target_inode) !== null)
+      return unverifiable("The selected checkout changed during verification.");
     return digest === scan.target_snapshot_digest ? null : drift.directory;
   }
   const scope = repositoryScope(db, path, databaseDecoder(db));
   if (!scope?.checkout || scope.generation !== scan.repository_generation)
-    return;
+    return drift.missing;
   const { git, root } = scope.checkout;
   const head = checkoutGit(git, root, ["rev-parse", "--verify", "HEAD"]);
-  if (head.status !== 0) return;
+  if (head.status !== 0) return drift.missing;
   if (
     head.stdout.toString().trim() !==
     (working ? scan.diff_head_revision : scan.target_revision)
@@ -66,12 +65,18 @@ export async function targetWarning(db: DatabaseSync, scan: CompletionScan) {
   const expected = String(
     working ? scan.diff_content_digest : scan.target_snapshot_digest,
   );
-  const actual = await worktreeContentDigest(
-    git,
-    root,
-    relative(root, path) || ".",
-    expected,
-  );
-  if (!actual || checkoutFailure(path, scan.target_inode) !== null) return;
+  let actual;
+  try {
+    actual = await worktreeContentDigest(
+      git,
+      root,
+      relative(root, path) || ".",
+      expected,
+    );
+  } catch (error) {
+    return unverifiable(error instanceof Error ? error.message : String(error));
+  }
+  if (!actual || checkoutFailure(path, scan.target_inode) !== null)
+    return unverifiable("The selected checkout changed during verification.");
   return actual === expected ? null : drift.worktree;
 }

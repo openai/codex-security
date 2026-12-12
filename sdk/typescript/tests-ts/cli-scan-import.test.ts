@@ -1,6 +1,5 @@
 import { copyFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { resolvePluginPython } from "../src/runtime.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { workbenchCommand } from "./support/workbench-command.js";
 import { describe, expect, test, mock } from "bun:test";
@@ -205,10 +204,7 @@ describe("scan import", () => {
       CODEX_HOME: join(temp.path, "codex-home"),
       CODEX_SECURITY_STATE_DIR: join(temp.path, "state"),
     };
-    const workbench = workbenchCommand(
-      await resolvePluginPython(),
-      () => environment,
-    );
+    const workbench = workbenchCommand(() => environment);
     const deps = dependencies({
       currentDirectory: temp.path,
       environment,

@@ -56,7 +56,7 @@ title category.
 
 ## Dependency updates
 
-Dependabot checks npm packages, Python test dependencies, and GitHub Actions
+Dependabot checks npm packages and GitHub Actions
 daily, including weekends. OpenAI dependencies have no release cooldown; other
 releases must be at least seven days old. Security updates do not wait for the
 version-update cooldown.

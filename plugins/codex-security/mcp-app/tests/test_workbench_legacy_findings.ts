@@ -5,8 +5,7 @@ import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { bundledMcpUrl } from "./import-module.ts";
+import { helpersPath as helper } from "./support/commands.ts";
 import {
   pluginRoot,
   createWorkbenchFixture,
@@ -14,15 +13,11 @@ import {
 
 function native(stateDirectory: string, command: string, payload: object) {
   return JSON.parse(
-    execFileSync(
-      process.execPath,
-      [fileURLToPath(bundledMcpUrl("helpers")), command],
-      {
-        input: JSON.stringify({ stateDirectory, payload }),
-        encoding: "utf8",
-        stdio: "pipe",
-      },
-    ),
+    execFileSync(process.execPath, [helper, command], {
+      input: JSON.stringify({ stateDirectory, payload }),
+      encoding: "utf8",
+      stdio: "pipe",
+    }),
   );
 }
 
@@ -37,7 +32,7 @@ test("progress delegates older schemas without creating migration receipts", asy
   db.close();
   const bytes = await readFile(path);
   assert.deepEqual(native(state, "get-scan-progress", { scanId }), {
-    requiresPython: true,
+    requiresCompatibility: true,
   });
   assert.deepEqual(await readFile(path), bytes);
 });
@@ -144,13 +139,13 @@ test(
     assert.equal(digest(), null);
     assert.equal(await readFile(report, "utf8"), "do not refresh");
     await t.test(
-      "read-only history delegates without pinning or updating findings",
+      "read-only history returns indexed details without pinning or updating findings",
       { skip: process.geteuid?.() === 0 },
       async () => {
         await chmod(scanDir, 0o500);
         try {
-          assert.deepEqual(page(), { requiresPython: true });
-          assert.deepEqual(get(), { requiresPython: true });
+          assert.deepEqual(page().findingsPage.findings, []);
+          assert.equal(get().scan.findings[0].title, original.title);
           assert.deepEqual(details(), {});
           assert.equal(digest(), null);
           assert.equal(await readFile(report, "utf8"), "do not refresh");
@@ -171,13 +166,13 @@ test(
     clear();
     const bytes = await readFile(manifest);
     await writeFile(manifest, Buffer.concat([bytes, Buffer.from(" ")]));
-    assert.deepEqual(page(), { requiresPython: true });
+    assert.deepEqual(page().findingsPage.findings, []);
     await writeFile(manifest, bytes);
     const title = db.prepare(
       "UPDATE finding_occurrences SET title=? WHERE id=?",
     );
     title.run("stale", occurrenceId);
-    assert.deepEqual(page(), { requiresPython: true });
+    assert.deepEqual(page().findingsPage.findings, []);
     assert.deepEqual(details(), {});
     assert.equal(digest(), pin);
     title.run(original.title, occurrenceId);

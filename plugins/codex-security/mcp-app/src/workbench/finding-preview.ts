@@ -8,7 +8,7 @@ const previewBytes = 16000;
 const summaryBytes = 2000;
 const reservedRows = 4;
 
-// Budgets count Python's compact, ASCII-escaped JSON, including punctuation.
+// Budgets count compact, ASCII-escaped JSON, including punctuation.
 function width(character: string) {
   if ('"\\\b\f\n\r\t'.includes(character)) return 2;
   const code = character.charCodeAt(0);
@@ -44,7 +44,7 @@ function size(value: unknown): number {
     return Math.max(2, n);
   }
   if (typeof value === "number") {
-    // Integer tokens are bigints. Python floats retain a decimal point or
+    // Integer tokens are bigints. Float tokens retain a decimal point or
     // use scientific notation with at least two exponent digits.
     if (Object.is(value, -0)) return 4;
     const abs = Math.abs(value);

@@ -57,10 +57,7 @@ export function importSource(entryPoint: string, options: BuildOptions = {}) {
 }
 
 export function bundledMcpUrl(entry: "helpers" | "server") {
-  return new URL(
-    `../../../../sdk/typescript/_bundled_plugin/mcp/${entry}.mjs`,
-    import.meta.url,
-  );
+  return new URL(entry + ".mjs", bundledMcpServerUrl);
 }
 
 export function bundledMcpDefine(entry: "helpers" | "server") {

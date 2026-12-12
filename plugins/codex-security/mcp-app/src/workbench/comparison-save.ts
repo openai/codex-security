@@ -27,16 +27,15 @@ export type Comparison = {
 export function parseComparisons(beforeScanId: string, matchesJson: string) {
   let payload: unknown;
   try {
+    // Preserve the distinction between 1 and 1.0 in extension fields.
     payload = parseJsonNumbers(matchesJson, (number, token) => {
-      // Extensions to a high-confidence match can contain floats or large
-      // integers. Let Python preserve their exact serialization in the hash.
-      if (!/^-?\d+$/u.test(token) || !Number.isSafeInteger(number))
-        throw new ComparisonUnsupported();
+      if (/^-?\d+$/u.test(token)) return BigInt(token);
+      if (typeof number !== "number" || !Number.isFinite(number))
+        throw new SyntaxError();
       return number;
     });
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
-    if (/NaN|Infinity/u.test(matchesJson)) throw new ComparisonUnsupported();
     throw new Error("Scan comparison matches must be a valid JSON object.");
   }
   if (
@@ -137,9 +136,16 @@ export function validateComparison(
   return payload as Comparison;
 }
 
-// Reverse guards hash these bytes. Python json.dumps(sort_keys=True)
-// keeps spaces, sorts by Unicode code point and escapes UTF-16 code units.
+// Reverse guards hash these exact bytes. Keep historical spaces, Unicode
+// code point order, decimal spellings and escaped UTF-16 units.
 function sortedJson(value: unknown): string {
+  if (typeof value === "bigint") return String(value);
+  if (typeof value === "number") {
+    if (Object.is(value, -0)) return "-0.0";
+    if (value && (Math.abs(value) < 1e-4 || Math.abs(value) >= 1e16))
+      return value.toExponential().replace(/e-(\d)$/u, "e-0$1");
+    return Number.isInteger(value) ? String(value) + ".0" : String(value);
+  }
   if (Array.isArray(value)) return "[" + value.map(sortedJson).join(", ") + "]";
   if (isRecord(value))
     return (

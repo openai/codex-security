@@ -55,7 +55,7 @@ const draftRequest = z.strictObject({
 });
 const manifestName = "scan-manifest.json";
 const documents = [manifestName, "findings.json", "coverage.json"];
-const defer = { requiresPython: true };
+const defer = { requiresCompatibility: true };
 const checkpointName = (bytes: Buffer) => hash("sha256", bytes) + ".json";
 const encode = (data: unknown) => Buffer.from(contractJson(data));
 
@@ -406,7 +406,13 @@ function saveFile(
         "Use the typed scan tools for canonical artifacts and checkpoints.",
       );
   }
-  root.publishFile(relative, Buffer.from(content, "base64"));
+  root.publishFile(
+    relative,
+    Buffer.from(content, "base64"),
+    false,
+    undefined,
+    "parent",
+  );
   return { ...(scanId ? { scanId } : {}), path: join(dir, relative) };
 }
 
@@ -416,7 +422,10 @@ export async function scanWriteCommand(
   payload: unknown,
   pluginRoot?: string,
 ) {
-  if (process.platform !== "linux" || !existsSync("/proc/self/fd"))
+  if (
+    process.platform !== "darwin" &&
+    (process.platform !== "linux" || !existsSync("/proc/self/fd"))
+  )
     return defer;
   if (command === "save-artifact") {
     const { artifactRoot, artifactPath, content } = z
@@ -431,7 +440,6 @@ export async function scanWriteCommand(
       root.close();
     }
   }
-  if (!existsSync("/usr/bin/flock")) return defer;
   const req =
     command === "write-scan-draft"
       ? draftRequest.parse(payload)

@@ -1,8 +1,8 @@
 import {
   createWorkbenchRunner,
-  isolatedScript,
   pluginRoot,
 } from "./workbench-command-fixture.ts";
+import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
@@ -11,7 +11,13 @@ import type { TestContext } from "node:test";
 
 import type { JsonObject } from "../src/types.js";
 import type { CodexWorkerRequest } from "../src/deep-scan/types.js";
-import { bundledMcpServerUrl, importModule } from "./import-module.ts";
+import { readJson } from "./support/json.ts";
+import { withDatabase } from "./support/workbench-database.ts";
+import {
+  bundledMcpServerUrl,
+  importModule,
+  importSource,
+} from "./import-module.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
 type FixtureRuntime = typeof import("../src/deep-scan/artifacts.js") &
@@ -70,18 +76,72 @@ export async function readFixtureCoverage(
   scanDir: string,
   stateDir = path.resolve(scanDir, "../../../state"),
 ): Promise<PublishedCoverage> {
-  const { stdout } = await isolatedScript(
-    "-c",
-    `import json,sys
-from pathlib import Path
-sys.path.insert(0,sys.argv[1])
-from workbench_test_support import read_review_state
-print(json.dumps(read_review_state(Path(sys.argv[2]),Path(sys.argv[3]))))`,
-    path.join(pluginRoot, "tests"),
-    stateDir,
-    scanDir,
+  const manifest = await readJson(scanDir, "scan-manifest.json");
+  const summary = manifest.scan;
+  if (summary.coverageRef) return readJson(scanDir, "coverage.json");
+  if (summary.reviewState) return summary.reviewState;
+  if (
+    !summary.preservedSources ||
+    (summary.status === "completed" && summary.mode === "deep_repository")
+  ) {
+    const { checkpoint } = await readJson(scanDir, "checkpoint-head.json");
+    return (await readJson(scanDir, "checkpoints", checkpoint)).reviewState;
+  }
+  const { workbenchCompletionBinding, completionScan, requestedFindingScope } =
+    await importSource("src/workbench/completion-binding.ts");
+  const { mergeSavedResults } = await importSource(
+    "src/workbench/retained-coverage.ts",
   );
-  return JSON.parse(stdout);
+  const { prepareScanFinalization } = await importSource(
+    "src/scan-finalization.ts",
+  );
+  const { scan, workers } = withDatabase(stateDir, (db) => ({
+    scan: completionScan(db, summary.id),
+    workers: db
+      .prepare(
+        "SELECT * FROM deep_scan_workers WHERE scan_id=? ORDER BY created_at,id",
+      )
+      .all(summary.id),
+  }));
+  const binding = workbenchCompletionBinding(
+    scan,
+    summary.completedAt,
+    manifest,
+    pluginRoot,
+  );
+  const findingScope = requestedFindingScope(scan);
+  const documents = await mergeSavedResults(
+    scanDir,
+    summary.id,
+    { ...binding, status: "inspect-retained-review" },
+    workers,
+    [],
+    {
+      stopped: summary.status !== "completed",
+      reason: (
+        "Scan " +
+        summary.status +
+        "; saved findings and pending review were preserved. " +
+        (scan.failure_message ?? "")
+      ).trim(),
+      frozenSourceDigests: summary.preservedSources,
+      checkpointHeads: { ...summary.preservedCheckpointHeads },
+      scanMode: scan.mode,
+      projectWorkerCoverage: scan.mode === "deep",
+      findingScope,
+    },
+  );
+  const prepared = await prepareScanFinalization(scanDir, {
+    pluginRoot,
+    completionBinding: { ...binding, status: summary.status },
+    expectedCoverageMode: binding.coverageMode,
+    draftDocuments: documents,
+    recoverUnsealed: true,
+    allowMissingWriteups: summary.status === "completed",
+    findingScope,
+  });
+  assert.ok(prepared);
+  return prepared.coverage;
 }
 
 const {
@@ -103,7 +163,10 @@ const {
     ].join("\n"),
     resolveDir: path.join(pluginRoot, "mcp-app"),
   },
-  define: { "import.meta.url": JSON.stringify(bundledMcpServerUrl) },
+  define: {
+    "import.meta.url": JSON.stringify(bundledMcpServerUrl),
+    __filename: JSON.stringify(fileURLToPath(bundledMcpServerUrl)),
+  },
 })) as FixtureRuntime;
 export async function writeReceipt(
   root: string,

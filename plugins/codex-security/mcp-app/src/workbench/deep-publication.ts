@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import { DeepRequiresPython, type failDeepScan } from "./deep-coordinator";
+import { DeepStateUnavailable, type failDeepScan } from "./deep-coordinator";
 import { prepareDeepDeadline } from "./deep-deadline";
 import type { finishDeepScan } from "./deep-finish";
 import { prepareRetention, publishAfterStop } from "./scan-retention";
@@ -21,23 +21,29 @@ export function deferPublication<T>(
   const version = () => db.prepare("PRAGMA data_version").get()!.data_version;
   const before = version();
   const verify = () => {
-    if (version() !== before) throw new DeepRequiresPython();
+    if (version() !== before) throw new DeepStateUnavailable();
   };
   return async () => {
     if (plan.kind === "stopped") {
-      const publish = await prepareRetention(db, scanId, {
-        outcome: plan.outcome,
-        message: plan.cause,
-        completedAt: plan.now,
-        pluginRoot,
-      }).catch(() => undefined);
-      if (!publish) throw new DeepRequiresPython();
+      // The worker can fail while writing a result. Record that cause first
+      // so even unreadable evidence cannot leave the run appearing active.
       transaction(db, "BEGIN IMMEDIATE", () => {
         verify();
         plan.transition();
       });
-      // A failed projection must not undo the terminal failure.
-      await publishAfterStop(db, scanId, publish);
+      await publishAfterStop(db, scanId, async () => {
+        const publish = await prepareRetention(db, scanId, {
+          outcome: plan.outcome,
+          message: plan.cause,
+          completedAt: plan.now,
+          pluginRoot,
+        });
+        if (!publish)
+          throw new Error(
+            "Saved scan results could not be published or verified.",
+          );
+        await publish();
+      });
     } else {
       const publish = await prepareDeepDeadline(
         db,
@@ -45,8 +51,9 @@ export function deferPublication<T>(
         plan.now,
         plan.preserveReduction,
         pluginRoot,
+        plan.allowEmpty,
       ).catch(() => undefined);
-      if (!publish) throw new DeepRequiresPython();
+      if (!publish) throw new DeepStateUnavailable();
       db.exec("BEGIN IMMEDIATE");
       try {
         verify();

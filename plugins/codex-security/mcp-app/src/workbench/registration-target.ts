@@ -1,14 +1,16 @@
 import { lstatSync } from "node:fs";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { compareCodePoints } from "../helpers/json";
 import { resolvedPathText } from "../helpers/helper-files";
 import {
   checkoutGit,
+  gitSelection,
   directoryContentDigest,
   worktreeContentDigest,
   untrackedNames,
 } from "./checkout-digest";
-import { cleanWorktreeDigest, gitTreeReader } from "./scan-source";
+import { cleanWorktreeDigest } from "./scan-source";
+import { captureSourceScopes, type SourceScopes } from "./source-scopes";
 import { inspectTarget, commitResolver } from "./setup-inspection";
 
 type Inspection = NonNullable<ReturnType<typeof inspectTarget>>;
@@ -17,19 +19,6 @@ type Diff = {
   base: string;
   head: string;
   digest?: string;
-};
-type SourceScope = {
-  path: string;
-  canonicalPath: string;
-  kind: string;
-  objectId: string;
-};
-type Scopes = {
-  version: number;
-  revision: string;
-  scopes: SourceScope[];
-  targetTree?: string;
-  diffPaths?: string[];
 };
 const objectId = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -85,7 +74,7 @@ function changes(git: string, root: string, args: string[]) {
   return entries;
 }
 
-function diffPaths(git: string, root: string, diff: Diff) {
+export function diffPaths(git: string, root: string, diff: Diff) {
   if (diff.kind !== "working_tree")
     return changes(git, root, [diff.base + ".." + diff.head])?.map(
       ([name]) => name,
@@ -100,70 +89,33 @@ function diffPaths(git: string, root: string, diff: Diff) {
   ]);
   const untracked = untrackedNames(git, root);
   if (!untracked) return;
-  for (const name of untracked) files.set(name, "A");
+  for (const name of untracked) files.set(name.replace(/\/$/u, ""), "A");
   const selected: string[] = [];
   for (const [name, status] of files) {
     if (name.split("/").some((part) => part === ".git" || part === ".svn"))
       continue;
     if (status !== "D") {
       const file = join(root, name);
-      if (resolvedPathText(file, false) !== file) return;
-      if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) continue;
+      const parent = dirname(file);
+      if (resolvedPathText(parent, false) !== parent) return;
+      const entry = lstatSync(file, { throwIfNoEntry: false });
+      if (!entry || entry.isSymbolicLink()) continue;
+      // Git reports an untracked repository as a single directory. Expand it
+      // using its own index and exclusions, including any nested repositories.
+      if (entry.isDirectory() && status === "A") {
+        for (const child of gitSelection(git, file).names)
+          files.set(name + "/" + child, "A");
+        continue;
+      }
+      if (!entry.isFile()) continue;
     }
     selected.push(name);
   }
-  // Python sorts pathlib components, so a directory sorts before a sibling
+  // Sort path components individually so a directory precedes a sibling
   // with the same prefix even if the next character sorts before '/'.
   return selected.sort((a, b) =>
     compareCodePoints(a.replaceAll("/", "\0"), b.replaceAll("/", "\0")),
   );
-}
-
-// Bind only exact, ordinary filesystem paths and unambiguous Git entries.
-// Python handles filesystem aliases, case-fold collisions and raw byte names.
-function captureTree(
-  git: string,
-  root: string,
-  prefix: string,
-  paths: string[],
-  scopes: Scopes,
-) {
-  const { read, folded, tree: entries } = gitTreeReader(git, root);
-  if (read("replace", "--list").length) return true;
-  const tree = read("rev-parse", "--verify", scopes.revision + "^{tree}")
-    .toString("utf8")
-    .trim();
-  if (!objectId.test(tree)) return false;
-  function select(id: string, base: string, path: string) {
-    const parts = path.split("/").filter((p) => p && p !== ".");
-    const canonicalPath = parts.join("/") || ".";
-    let kind = "directory";
-    for (const name of parts) {
-      if (kind !== "directory") return;
-      const key = folded(name);
-      if (key === undefined) return;
-      const entry = entries(id)?.get(key);
-      if (!entry || entry.name !== name) return;
-      base = join(base, name);
-      const info = lstatSync(base);
-      if (entry.mode === "040000 tree" && info.isDirectory())
-        kind = "directory";
-      else if (/^(100644|100755) blob$/u.test(entry.mode) && info.isFile())
-        kind = "file";
-      else return;
-      id = entry.id;
-    }
-    return { path: canonicalPath, canonicalPath, kind, objectId: id };
-  }
-  const selected = select(tree, root, prefix);
-  if (selected?.kind !== "directory") return false;
-  scopes.targetTree = selected.objectId;
-  for (const path of paths.length ? paths : ["."]) {
-    const entry = select(selected.objectId, join(root, prefix), path);
-    if (!entry) return false;
-    scopes.scopes.push(entry);
-  }
-  return true;
 }
 
 export async function registrationTarget(
@@ -184,10 +136,15 @@ export async function captureTarget(
     diff?.head ??
     (metadata.isGit ? metadata.revision : undefined) ??
     "unversioned";
-  const scopes: Scopes = { version: 1, revision, scopes: [] };
+  const scopes: SourceScopes = { version: 1, revision, scopes: [] };
   let snapshot: string | null = null;
   if (revision === "unversioned") {
-    const digest = await directoryContentDigest(path);
+    const digest = await directoryContentDigest(
+      path,
+      [],
+      "checkout",
+      inspected.tools.git,
+    );
     if (!digest) return;
     snapshot = digest;
   } else {
@@ -209,13 +166,19 @@ export async function captureTarget(
         scopes.diffPaths = diffPaths(git, root, diff);
         if (!scopes.diffPaths) return;
       }
-      if (
-        (!live || snapshot === cleanWorktreeDigest) &&
-        !captureTree(git, root, prefix, paths, scopes)
-      )
-        return;
+      if (!live || snapshot === cleanWorktreeDigest) {
+        Object.assign(
+          scopes,
+          captureSourceScopes(
+            git,
+            root,
+            path,
+            revision,
+            paths.length ? paths : ["."],
+          ),
+        );
+      }
     } catch {
-      // Let the original reader resolve partial clones and ambiguous names.
       return;
     }
     if (

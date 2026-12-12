@@ -95,7 +95,6 @@ function refreshScopeFileCount(
   scanId: string,
   token?: string,
 ) {
-  if (process.platform !== "linux") return { requiresPython: true };
   const empty = { scopeFileCount: null };
   const directory = () => {
     const scan = scanOwner(db, scanId);
@@ -165,8 +164,6 @@ function authorize(
     scan.row.phase === "preflight" &&
     !scan.row.canceled;
   if (readOnly && !preflight) return;
-  // Only the coordinator store consumes the non-model acknowledgement.
-  if (!args.modelUpdate && !deep) return { requiresPython: true };
   requireModelOwner(scan, args.modelThreadId);
   if (scan.row.status !== "running")
     throw new Error("Only a running scan can update progress.");
@@ -178,7 +175,7 @@ function authorize(
   if (deep) {
     const coordinator = database
       .prepare(
-        "SELECT schema_version,coordinator_generation,status FROM deep_scan_runs WHERE scan_id=?",
+        "SELECT coordinator_generation,status FROM deep_scan_runs WHERE scan_id=?",
       )
       .get(args.scanId);
     if (
@@ -186,7 +183,6 @@ function authorize(
       (coordinator.status === "running" ||
         args.coordinatorGeneration !== undefined)
     ) {
-      if (coordinator.schema_version !== 1) return { requiresPython: true };
       requireGeneration(
         Number(coordinator.coordinator_generation),
         args.coordinatorGeneration,
@@ -200,15 +196,11 @@ function authorize(
 }
 
 export function updateProgress(database: DatabaseSync, payload: unknown) {
-  const parsed = update.safeParse(payload);
-  if (!parsed.success) return { requiresPython: true };
-  const args = parsed.data;
+  const args = update.parse(payload);
   args.scanId = requireUuid(args.scanId, "scan-id");
   const { scanId } = args;
   if (args.refreshScopeFileCount)
     return refreshScopeFileCount(database, scanId, args.claimToken);
-  // Non-model callers expect a full context unless they explicitly opt out.
-  if (!args.modelUpdate && !args.ackOnly) return { requiresPython: true };
   const model = stripScanText(args.model ?? "");
   if (Array.from(model).length > 200)
     throw new Error("Text value must be no longer than 200 characters.");
@@ -327,6 +319,7 @@ export function updateProgress(database: DatabaseSync, payload: unknown) {
         timestamp,
         scanId,
       );
-    return args.modelUpdate ? { scan: modelProgress(database, scanId) } : {};
+    if (args.modelUpdate) return { scan: modelProgress(database, scanId) };
+    return args.ackOnly ? {} : { readContext: scanId };
   });
 }

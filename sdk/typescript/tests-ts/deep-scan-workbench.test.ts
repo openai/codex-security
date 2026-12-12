@@ -7,7 +7,6 @@ import { readReviewState } from "./support/review-state.js";
 import { afterEach, expect, test } from "bun:test";
 import { workbenchCommand as workbench } from "./support/workbench-command.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { runPython } from "./support/python-probe.js";
 import { createTemporaryDirectories } from "./support/temporary-directories.js";
 
 const { renderDiscoveryPrompt } = await import(
@@ -18,7 +17,6 @@ const { renderDiscoveryPrompt } = await import(
 );
 const temporaryDirectories = createTemporaryDirectories(true);
 afterEach(temporaryDirectories.cleanup);
-const python = Bun.which("python3") ?? Bun.which("python") ?? "python3";
 const thread = ["--thread-id", "synthetic-thread"];
 
 async function workspace() {
@@ -30,7 +28,7 @@ async function workspace() {
   await mkdir(configDir, { recursive: true });
   await mkdir(repository);
   await mkdir(scanDir, { mode: 0o700 });
-  const command = workbench(python, () => ({
+  const command = workbench(() => ({
     ...process.env,
     CODEX_HOME: dirname(configDir),
     CODEX_SECURITY_STATE_DIR: stateDir,
@@ -182,14 +180,17 @@ test("the bundled config command reads an isolated config and reports invalid de
     "[deep_scan]\nworkers = 7\nmax_time_hours = 0.5\n",
   );
   const readConfig = () =>
-    runPython(
-      python,
+    Bun.spawnSync(
       [
-        join(PLUGIN_ROOT, "scripts", "deep_scan_config.py"),
+        Bun.which("node")!,
+        join(PLUGIN_ROOT, "mcp", "helpers.mjs"),
+        "deep-scan-config",
         "--available-parallelism",
         "8",
       ],
       {
+        stdout: "pipe",
+        stderr: "pipe",
         env: {
           ...process.env,
           CODEX_HOME: codexHome,

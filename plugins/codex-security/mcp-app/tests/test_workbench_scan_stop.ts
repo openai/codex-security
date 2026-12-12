@@ -16,7 +16,7 @@ import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 
 const helper = fileURLToPath(bundledMcpUrl("helpers"));
 test(
-  "failure between import draft writes records Python's warning without publishing",
+  "failure between import draft writes records the expected warning without publishing",
   { skip: process.platform !== "linux" || !existsSync("/usr/bin/flock") },
   async (t) => {
     const { stopScan } = await importSource("src/workbench/scan-stop.ts");
@@ -55,27 +55,35 @@ test(
       return { scanId, scanDir, path, manifest };
     }
     const { scanId, scanDir, path, manifest } = await draft("native");
-    const reference = await draft("python");
+    const reference = await draft("cli");
     const expected = await command("fail-scan", {
       scanId: reference.scanId,
       message,
     });
     const db = openDatabase();
     const fail = () => stopScan(db, state, "fail-scan", { scanId, message });
-    const checkpoint = join(scanDir, "checkpoint-head.json");
-    writeFileSync(checkpoint, "{}");
-    assert.deepEqual(await fail(), { requiresPython: true });
-    unlinkSync(checkpoint);
-    writeFileSync(path, JSON.stringify({ scan: { artifacts: [{}] } }));
-    assert.deepEqual(await fail(), { requiresPython: true });
-    writeFileSync(path, manifest);
-    db.prepare("UPDATE scans SET seal_manifest_digest='pinned' WHERE id=?").run(
-      scanId,
-    );
-    assert.deepEqual(await fail(), { requiresPython: true });
-    db.prepare("UPDATE scans SET seal_manifest_digest=NULL WHERE id=?").run(
-      scanId,
-    );
+    for (const defect of ["checkpoint", "artifacts", "digest"]) {
+      const damaged = await draft(defect);
+      if (defect === "checkpoint")
+        writeFileSync(join(damaged.scanDir, "checkpoint-head.json"), "{}");
+      if (defect === "artifacts")
+        writeFileSync(
+          damaged.path,
+          JSON.stringify({ scan: { artifacts: [{}] } }),
+        );
+      if (defect === "digest")
+        db.prepare(
+          "UPDATE scans SET seal_manifest_digest='pinned' WHERE id=?",
+        ).run(damaged.scanId);
+      const before = readFileSync(damaged.path);
+      const stopped = await stopScan(db, state, "fail-scan", {
+        scanId: damaged.scanId,
+        message,
+      });
+      assert.equal(stopped.scan.progress.status, "failed");
+      assert.ok(stopped.scan.warnings.length);
+      assert.deepEqual(readFileSync(damaged.path), before);
+    }
     await assert.rejects(
       stopScan(db, state, "fail-scan", {
         scanId,
@@ -99,7 +107,7 @@ test(
 );
 
 test(
-  "stopping scans checks ownership, defers evidence before writes and keeps the first outcome",
+  "stopping scans checks ownership and keeps the first outcome even with malformed evidence",
   { skip: process.platform !== "linux" || !existsSync("/usr/bin/flock") },
   async (t) => {
     const { command, request, openDatabase, state } =
@@ -145,12 +153,10 @@ test(
     );
     const path = join(deepScan.scanDir, "checkpoint-head.json");
     writeFileSync(path, "{}");
-    assert.deepEqual(invoke("cancel-scan", { threadId: "owner" }), {
-      requiresPython: true,
-    });
     assert.deepEqual(stateOfScan(), before);
-    unlinkSync(path);
     const result = invoke("cancel-scan", { threadId: "owner" });
+    assert.ok(result.results.warnings.length);
+    unlinkSync(path);
     assert.equal(result.canceledScanId, scanId);
     assert.ok(result.results.canceledAt);
     assert.equal(
@@ -169,3 +175,22 @@ test(
     );
   },
 );
+
+test("canceling during parent publication cancels a succeeded coordinator without erasing its manifest", async (t) => {
+  const { request, command, openDatabase } = await createWorkbenchFixture(t);
+  const {
+    deepScan: { scanId, scanDir },
+  } = await command("begin-deep-scan", request);
+  const db = openDatabase();
+  const manifest = join(scanDir, "coordinator-manifest.json");
+  writeFileSync(manifest, "{}\n");
+  db.prepare(
+    "UPDATE deep_scan_runs SET status='succeeded',phase='terminal',terminal_reason='saturated',completed_at=updated_at,manifest_path=? WHERE scan_id=?",
+  ).run(manifest, scanId);
+  const fields = { scanId, threadId: request.threadId };
+  await command("cancel-scan", fields);
+  const { deepScan } = await command("get-deep-scan", fields);
+  assert.equal(deepScan.status, "canceled");
+  assert.equal(deepScan.cancelRequested, true);
+  assert.equal(deepScan.manifestPath, manifest);
+});

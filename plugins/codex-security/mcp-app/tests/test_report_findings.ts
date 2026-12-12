@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { importSource } from "./import-module.ts";
-import { runWorkbenchPython } from "./support/python-migrations.ts";
+import { expectedResult } from "./support/expected.ts";
 
 const {
   findingSection,
@@ -25,7 +25,7 @@ const base = {
   extensions: { reportId: "R", candidateId: "candidate" },
 };
 
-test("inline, linked and grouped report findings match Python", () => {
+test("inline, linked and grouped report findings match the report fixtures", () => {
   const provenance = {
     sourceFindings: [
       {
@@ -109,27 +109,13 @@ test("inline, linked and grouped report findings match Python", () => {
     findingSection(i + 1, f, writeupReportPath(f)),
   );
   assert.equal(rows.length, 3);
-  runWorkbenchPython(
-    `
-import json, report_projection as report
-findings, rows, sections, modes = json.load(sys.stdin)
-groups = {}
-for index, finding in enumerate(findings, 1):
-    path = report._writeup_report_path(finding)
-    groups.setdefault(report._deep_candidate_key(finding), []).append((index, finding, path))
-    lines = report._linked_finding_section(index, finding, path) if path else report._finding_section(index, finding)
-    assert sections[index-1] == lines, (sections[index-1], lines)
-assert rows == [report._deep_group_row(group) for group in groups.values()]
-for mode, expected in modes:
-    assert report.uses_deep_presentation({"mode": mode}, findings) == expected
-`,
-    [],
-    JSON.stringify([
-      findings,
+  assert.deepEqual(
+    [
       rows,
       sections,
       modes.map((mode) => [mode, usesDeepPresentation(mode, findings)]),
-    ]),
+    ],
+    expectedResult("report-findings"),
   );
 });
 

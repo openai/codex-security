@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
@@ -13,9 +12,8 @@ import {
 import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { importSource } from "./import-module.ts";
-import { reference } from "./retention-reference.ts";
+import { assertRetained } from "./retention-reference.ts";
 import { apiSurface, finding, workerDraft } from "./scan-draft-fixture.ts";
-import { fixturePython } from "./support/python.ts";
 import {
   createWorkbenchFixture,
   createWorkerFixture,
@@ -170,17 +168,12 @@ for (const retry of [true, false]) {
       const capture = () => captureWorkers(db, scan(), binding, manifest);
       const plan = capture();
       assert.ok(plan);
-      const workers = db
-        .prepare("SELECT * FROM deep_scan_workers WHERE scan_id=?")
-        .all(scanId);
-      const expected = JSON.parse(
-        execFileSync(fixturePython, ["-B", "-c", reference], {
-          cwd: join(pluginRoot, "scripts"),
-          encoding: "utf8",
-          input: JSON.stringify({ scanId, scanDir, binding, workers }),
-        }),
+      assertRetained(
+        plan.documents,
+        retry ? ["parent", "retry", "archived"] : ["parent"],
       );
-      assert.deepEqual(plan.documents, expected);
+      assert.equal(plan.documents[2].surfaces.length, retry ? 1 : 0);
+      assert.equal(plan.documents[2].deferred.length, retry ? 1 : 0);
       if (archive) {
         const alias = join(dirname(archive), "attempt-03");
         await symlink(archive, alias);
@@ -210,7 +203,7 @@ for (const retry of [true, false]) {
       };
       const fail = () =>
         deepScanCommand("fail-deep-scan", f.state, args, pluginRoot);
-      assert.deepEqual(await fail(), { requiresPython: true });
+      assert.equal(capture(), undefined);
       assert.equal(scan().status, "running");
       await unlink(orphanPath);
       const stopped = await fail();

@@ -2,9 +2,8 @@ import { normalizedScanRelativePath } from "./contract-values.js";
 import type { FindingLocation, ScanManifest } from "./models.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import { isUtf8 } from "node:buffer";
-import { spawn } from "node:child_process";
 import { realpath as callbackRealpath } from "node:fs";
-import { access, constants, lstat, readFile, realpath } from "node:fs/promises";
+import { lstat, readFile, realpath } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { finished as watchFinished, Writable } from "node:stream";
 import { finished, pipeline } from "node:stream/promises";
@@ -31,18 +30,14 @@ import {
   pathAncestors,
   relativePathIsOutside as isOutsidePath,
 } from "./targets.js";
-import { campaignCommandEnvironment, isWithin } from "./trusted-executable.js";
+import { isWithin } from "./trusted-executable.js";
 import {
-  type PluginPythonOptions,
   bundledPluginRoot,
   codexSecurityStateDirectory,
   expandHome,
   resolveInputPath,
   resolveParentTraversal,
-  pythonUtf8Environment,
-  resolvePluginPython,
   runWorkbench,
-  tryBundledScanHistory,
 } from "./runtime.js";
 
 // Bun's promise-based realpath can return drive-relative Windows roots.
@@ -64,11 +59,14 @@ export interface ArtifactExportArguments {
   scanDir: string;
   savedDeferredCount?: number;
   expectedManifestDigest?: string;
+  /** @internal Plugin schema override for finalize-scan-contract. */
+  schemaDirectory?: string;
   artifact?: ExportArtifactKind;
   format: ExportFormat;
   output: string;
   sourceRoot?: string;
   avitTemplate?: string;
+  /** @deprecated Ignored by the Node.js exporter. */
   pythonPath?: string;
   signal?: AbortSignal;
   includeMetadata?: boolean;
@@ -80,6 +78,7 @@ export type ExportArtifactOptions = {
     | { directory: string; scanId?: never }
     | { scanId: string; directory?: never };
   output: string;
+  /** @deprecated Ignored by the Node.js exporter. */
   pythonPath?: string;
   signal?: AbortSignal;
 } & (
@@ -109,12 +108,10 @@ export interface ArtifactExportResult {
 }
 
 interface HelperOptions {
+  /** @deprecated Ignored by the Node.js exporter. */
   pythonPath?: string;
-  protectedRoot?: PluginPythonOptions["protectedRoot"];
   pluginRoot?: string;
   signal?: AbortSignal;
-  output?: ArtifactOutput;
-  failureMessage?: string;
 }
 
 export async function artifactSourceProtectionRoots(
@@ -144,7 +141,14 @@ export function resolveArtifactFormat(
   avitTemplate?: string,
 ): ExportFormat {
   const selected = format ?? (artifact === "threat-model" ? "md" : "sarif");
-  if ((artifact === "threat-model") !== (selected === "md")) {
+  if (artifact !== "threat-model" && artifact !== "findings")
+    throw new CodexSecurityError(
+      "--export-artifact must be findings or threat-model.",
+    );
+  if (
+    !Object.hasOwn(ARTIFACT_EXPORT_FILENAMES, selected) ||
+    (artifact === "threat-model") !== (selected === "md")
+  ) {
     throw new CodexSecurityError(
       artifact === "threat-model"
         ? "Threat-model exports only support --export-format md."
@@ -164,99 +168,64 @@ export function resolveArtifactFormat(
   return selected;
 }
 
-export async function runArtifactHelper(
-  args: readonly string[],
-  options: HelperOptions = {},
-): Promise<{ stdout: string; stderr: string }> {
-  const environment = exportEnvironment();
-  const python = await resolvePluginPython({
-    configuredPath: options.pythonPath,
-    environment,
-    protectedRoot: options.protectedRoot,
-    signal: options.signal,
-  });
-  const plugin = options.pluginRoot ?? (await bundledPluginRoot());
-  const invocation = spawn(
-    python,
-    [
-      "-I",
-      "-X",
-      "utf8",
-      "-B",
-      join(plugin, "scripts", "finalize_scan_contract.py"),
-      ...args,
-    ],
-    {
-      env: (await campaignCommandEnvironment(environment)) ?? environment,
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-      signal: options.signal,
-    },
-  );
-  let stderr = "";
-  let stdout = "";
-  invocation.stderr.setEncoding("utf8");
-  invocation.stderr.on("data", (chunk: string) => {
-    stderr = `${stderr}${chunk}`.slice(-64 * 1024);
-  });
-  const forwarded =
-    options.output === undefined
-      ? (async () => {
-          invocation.stdout.setEncoding("utf8");
-          for await (const chunk of invocation.stdout) stdout += chunk;
-        })()
-      : writeArtifactOutput(options.output, invocation.stdout);
-  let status: number;
-  try {
-    [status] = await Promise.all([
-      new Promise<number>((resolve, reject) => {
-        invocation.once("error", reject);
-        invocation.once("close", (code, signal) =>
-          resolve(signal === null ? (code ?? 1) : 1),
-        );
-      }),
-      forwarded,
-    ]);
-  } catch (error) {
-    invocation.stdout.destroy();
-    invocation.kill();
-    throw error;
-  }
-  if (status !== 0) {
-    const detail = stderr.trim().split("\n").at(-1);
-    throw new CodexSecurityError(
-      detail?.replace(/^finalize_scan_contract\.py: error: /, "") ||
-        options.failureMessage ||
-        "Could not export Codex Security artifacts.",
-    );
-  }
-  return { stdout, stderr };
-}
-
 export async function writeThreatModel(
   directory: string,
   options: HelperOptions = {},
 ): Promise<string> {
-  const result = await runArtifactHelper(
-    ["--scan-dir", directory, "--write-threat-model"],
-    options,
-  );
-  return result.stderr.trim().replace(/^codex-security: warning: /u, "");
-}
-
-export interface ModelPathOptions extends HelperOptions {
-  bundled?: boolean;
+  const { signal } = options;
+  try {
+    signal?.throwIfAborted();
+    const helper = await contractHelper();
+    const model = await readThreatModelExport(directory, signal);
+    const name = "threatmodel.md";
+    const existing = await lstat(join(directory, name), { bigint: true }).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+        return undefined;
+      },
+    );
+    if (
+      await helper.isSealedExport(
+        directory,
+        name,
+        existing,
+        signal,
+        model.unsealed,
+      )
+    )
+      return "";
+    const { dev, ino } = model.scanIdentity;
+    signal?.throwIfAborted();
+    await helper.restoreScanArtifact(
+      [
+        resolve(directory),
+        String(BigInt.asUintN(64, dev)),
+        String(BigInt.asUintN(64, ino)),
+      ],
+      name,
+      model.contents,
+    );
+    return "";
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (
+      error instanceof Error &&
+      error.message === "No saved threat model is available for this result."
+    )
+      return "";
+    return `Automatic threat model save failed: ${error instanceof Error ? error.message : String(error)}. Saved canonical content can be exported with \`codex-security export <result-dir> --artifact threat-model\`.`;
+  }
 }
 
 /** Read the current document path without making an optional projection required. */
 export async function readThreatModelPath(
   directory: string,
-  options: ModelPathOptions & { manifest?: ScanManifest } = {},
+  options: HelperOptions & { manifest?: ScanManifest; bundled?: boolean } = {},
 ): Promise<string | null> {
   try {
     options.signal?.throwIfAborted();
-    const { manifest, bundled, signal } = options;
-    if (bundled && manifest?.scan.status === "completed") {
+    const { manifest, signal, pluginRoot } = options;
+    if (manifest?.scan.status === "completed") {
       if (!manifest.scan.threatModel) {
         // Only indexed Markdown can provide a historical model in a sealed scan.
         const historical = manifest.scan.artifacts.some(({ path }) =>
@@ -265,38 +234,18 @@ export async function readThreatModelPath(
           ),
         );
         if (!historical) return null;
-      } else if (
-        process.platform === "linux" ||
-        process.platform === "darwin"
-      ) {
-        // Keep the Windows reader's reparse-point and sharing checks.
-        return await readCompletedThreatModelPath(directory, manifest, signal);
       }
+      return await readCompletedThreatModelPath(
+        directory,
+        manifest,
+        signal,
+        pluginRoot,
+      );
     }
-    const result = await runArtifactHelper(
-      ["--scan-dir", directory, "--describe-threat-model"],
-      options,
-    );
-    return (JSON.parse(result.stdout) as ArtifactExportResult).path;
+    return (await readThreatModelExport(directory, signal)).path;
   } catch {
     options.signal?.throwIfAborted();
     return null;
-  }
-}
-
-async function supportsSealedFileLookup(
-  format: ExportFormat,
-): Promise<boolean> {
-  // Preserve the existing JSON route. New projections on Windows still
-  // rely on the Python reader's reparse-point and sharing checks.
-  if (process.platform !== "linux")
-    return process.platform === "darwin" || format === "json";
-  // On Linux the Node reader walks children through held parent descriptors.
-  try {
-    await access("/proc/self/fd", constants.X_OK);
-    return true;
-  } catch {
-    return false;
   }
 }
 
@@ -340,6 +289,7 @@ async function projectFindings(
     signal,
     format,
     options.expectedManifestDigest,
+    options.schemaDirectory,
   );
   return {
     scanIdentity: scan.scanIdentity,
@@ -400,120 +350,73 @@ export async function runArtifactExport(
   const { format, signal } = arguments_;
   resolveArtifactFormat(artifact, format, arguments_.avitTemplate);
   if (
-    (artifact === "findings" || artifact === "threat-model") &&
-    Object.hasOwn(ARTIFACT_EXPORT_FILENAMES, format) &&
-    (!arguments_.includeMetadata ||
-      (format === "md" && arguments_.output !== "-")) &&
-    arguments_.pythonPath === undefined &&
-    (arguments_.output === "-" || process.platform === "linux") &&
-    (await supportsSealedFileLookup(format))
-  ) {
-    if (arguments_.sourceRoot !== undefined && format !== "sarif") {
-      throw new CodexSecurityError(
-        "source-root is only supported for SARIF exports",
-      );
-    }
-    if (arguments_.avitTemplate && arguments_.output !== "-")
-      await checkTemplateOutput(
-        arguments_.avitTemplate,
-        arguments_.output,
-      ).catch(exportFailure);
-    const projection =
-      format === "md"
-        ? readThreatModelExport(
-            arguments_.scanDir,
-            signal,
-            arguments_.expectedManifestDigest,
-          )
-        : projectFindings(format, arguments_);
-    const result = await projection.catch((error: Error) => {
-      signal?.throwIfAborted();
-      const missing = error.cause as NodeJS.ErrnoException | undefined;
-      const path = resolve(arguments_.scanDir);
-      if (missing?.code === "ENOENT" && missing.path?.toString() === path)
-        exportFailure(
-          new CodexSecurityError(
-            `scan directory ${path}: expected an existing non-symlink directory: [Errno 2] No such file or directory: '${path}'`,
-            { cause: error },
-          ),
-        );
-      exportFailure(error);
-    });
-    const { contents: bytes, scanIdentity } = result;
-    const stderr = "stderr" in result ? result.stderr : "";
+    arguments_.includeMetadata &&
+    (format !== "md" || arguments_.output === "-")
+  )
+    throw new CodexSecurityError(
+      "--export-metadata requires a threat-model export with --export-output",
+    );
+  if (arguments_.sourceRoot !== undefined && format !== "sarif") {
+    throw new CodexSecurityError(
+      "source-root is only supported for SARIF exports",
+    );
+  }
+  if (arguments_.avitTemplate && arguments_.output !== "-")
+    await checkTemplateOutput(arguments_.avitTemplate, arguments_.output).catch(
+      exportFailure,
+    );
+  const projection =
+    format === "md"
+      ? readThreatModelExport(
+          arguments_.scanDir,
+          signal,
+          arguments_.expectedManifestDigest,
+          arguments_.schemaDirectory,
+        )
+      : projectFindings(format, arguments_);
+  const result = await projection.catch((error: Error) => {
     signal?.throwIfAborted();
-    if (arguments_.output === "-") {
-      if (stderr) writeOptionalDiagnostic(diagnostics, stderr);
-      if (output === undefined) return bytes.toString("utf8");
-      // Let the writer handle its pending callback and any late stream error.
-      await abortable(
-        () => writeArtifactOutput(output, artifactChunks(bytes, signal)),
-        signal,
+    const missing = error.cause as NodeJS.ErrnoException | undefined;
+    const path = resolve(arguments_.scanDir);
+    if (missing?.code === "ENOENT" && missing.path?.toString() === path)
+      exportFailure(
+        new CodexSecurityError(
+          `scan directory ${path}: expected an existing non-symlink directory: [Errno 2] No such file or directory: '${path}'`,
+          { cause: error },
+        ),
       );
-      return;
-    }
-    if (
-      await writeExportFile(
-        arguments_,
-        ARTIFACT_EXPORT_FILENAMES[format],
-        bytes,
-        scanIdentity,
-        "unsealed" in result && result.unsealed,
-      ).catch(exportFailure)
-    ) {
-      if (stderr) writeOptionalDiagnostic(diagnostics, stderr);
-      if (arguments_.includeMetadata && "threatModel" in result)
-        return JSON.stringify({
-          path: resolve(arguments_.output),
-          provenance: result.provenance,
-          threatModel: result.threatModel,
-        });
-      return;
-    }
+    exportFailure(error);
+  });
+  const { contents: bytes, scanIdentity } = result;
+  const stderr = "stderr" in result ? result.stderr : "";
+  signal?.throwIfAborted();
+  if (arguments_.output === "-") {
+    if (stderr) writeOptionalDiagnostic(diagnostics, stderr);
+    if (output === undefined) return bytes.toString("utf8");
+    // Let the writer handle its pending callback and any late stream error.
+    await abortable(
+      () => writeArtifactOutput(output, artifactChunks(bytes, signal)),
+      signal,
+    );
+    return;
   }
-  const source = await resolveArtifactSource(arguments_.sourceRoot);
-  const result = await runArtifactHelper(
-    [
-      "--scan-dir",
-      arguments_.scanDir,
-      ...(artifact === "findings" ? [] : ["--export-artifact", artifact]),
-      "--export-format",
-      arguments_.format,
-      ...(arguments_.savedDeferredCount
-        ? ["--saved-deferred-count", String(arguments_.savedDeferredCount)]
-        : []),
-      ...(arguments_.avitTemplate === undefined
-        ? []
-        : ["--avit-template", arguments_.avitTemplate]),
-      ...(arguments_.output === "-"
-        ? []
-        : ["--export-output", arguments_.output]),
-      ...(source === undefined ? [] : ["--source-root", source.path]),
-      ...(arguments_.includeMetadata ? ["--export-metadata"] : []),
-      ...(arguments_.noClobber ? ["--no-clobber"] : []),
-    ],
-    {
-      pythonPath: arguments_.pythonPath,
-      protectedRoot: source?.protectedRoots,
-      signal: arguments_.signal,
-      failureMessage:
-        artifact === "findings"
-          ? `Could not export Codex Security findings as ${arguments_.format.toUpperCase()}.`
-          : "Could not export the saved threat model as Markdown.",
-      ...(arguments_.output === "-" && output !== undefined ? { output } : {}),
-    },
-  );
-  if (artifact === "findings" && result.stderr) {
-    writeOptionalDiagnostic(diagnostics, result.stderr);
-  }
-  return (arguments_.output === "-" && output === undefined) ||
-    arguments_.includeMetadata
-    ? result.stdout
-    : undefined;
+  await writeExportFile(
+    arguments_,
+    ARTIFACT_EXPORT_FILENAMES[format],
+    bytes,
+    scanIdentity,
+    "unsealed" in result && result.unsealed,
+  ).catch(exportFailure);
+  if (stderr) writeOptionalDiagnostic(diagnostics, stderr);
+  if (arguments_.includeMetadata && "threatModel" in result)
+    return JSON.stringify({
+      path: resolve(arguments_.output),
+      provenance: result.provenance,
+      threatModel: result.threatModel,
+    });
 }
 
-// The returned path goes to Node, Python argv or both. Neither accepts a
-// lossy replacement-character spelling of an undecodable POSIX pathname.
+// Reject lossy replacement-character spellings of undecodable POSIX paths.
 async function exportRealpath(path: string, allowMissing = false) {
   const bytes = await realpath(path, { encoding: "buffer" }).catch((error) => {
     if (allowMissing) return undefined;
@@ -677,27 +580,13 @@ export async function exportArtifact(
       pluginRoot: await bundledPluginRoot(),
       environment,
       signal: options.signal,
+      protectedRoot: await artifactSourceProtectionRoots(sourceRoot),
       failureMessage: "Could not export Codex Security scan artifacts",
     };
     source = await resolveSavedArtifact(
       options.source.scanId,
       artifact,
-      async (args) => {
-        if (options.pythonPath === undefined) {
-          const saved = await tryBundledScanHistory(workbench, args);
-          if (saved !== undefined) return saved;
-        }
-        const python = await resolvePluginPython({
-          configuredPath: options.pythonPath,
-          environment,
-          protectedRoot: await artifactSourceProtectionRoots(sourceRoot),
-          signal: options.signal,
-        });
-        return runWorkbench(
-          { ...workbench, python, skipBundledHistory: true },
-          args,
-        );
-      },
+      (args) => runWorkbench(workbench, args),
     );
   }
   const arguments_ = await resolveArtifactExportOutput(
@@ -707,7 +596,6 @@ export async function exportArtifact(
       format,
       output:
         options.output === "-" ? "-" : resolve(expandHome(options.output)),
-      pythonPath: options.pythonPath,
       signal: options.signal,
       includeMetadata: artifact === "threat-model" && options.output !== "-",
       avitTemplate: options.avitTemplate,
@@ -817,26 +705,23 @@ export async function writeArtifactOutput(
 export function exportEnvironment(
   environment: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
-  return pythonUtf8Environment(
-    Object.fromEntries(
-      [
-        "PATH",
-        "Path",
-        "PATHEXT",
-        "SystemRoot",
-        "SYSTEMROOT",
-        "WINDIR",
-        "TMP",
-        "TEMP",
-        "TMPDIR",
-        "PYTHON",
-        "XDG_CACHE_HOME",
-        "LANG",
-        "LC_ALL",
-        "LC_CTYPE",
-      ]
-        .filter((key) => environment[key] !== undefined)
-        .map((key) => [key, environment[key]]),
-    ),
+  return Object.fromEntries(
+    [
+      "PATH",
+      "Path",
+      "PATHEXT",
+      "SystemRoot",
+      "SYSTEMROOT",
+      "WINDIR",
+      "TMP",
+      "TEMP",
+      "TMPDIR",
+      "XDG_CACHE_HOME",
+      "LANG",
+      "LC_ALL",
+      "LC_CTYPE",
+    ]
+      .filter((key) => environment[key] !== undefined)
+      .map((key) => [key, environment[key]]),
   );
 }

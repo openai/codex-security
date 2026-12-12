@@ -19,9 +19,6 @@ import {
   scanInputIdentity,
 } from "../src/scan-inputs.js";
 import { workbenchCommand } from "./support/workbench-command.js";
-import { useTestPython } from "./support/python.js";
-
-const pythonExecutable = useTestPython(false);
 
 const { cleanup, temporaryDirectory } = createApiTestFixtures();
 afterEach(cleanup);
@@ -31,13 +28,11 @@ async function register(repository: string, options: ScanOptions) {
   const state = join(home, "state");
   const scanDir = join(home, "scan");
   await mkdir(scanDir, { mode: 0o700 });
-  const python = pythonExecutable()!;
-  const command = workbenchCommand(python, state);
+  const command = workbenchCommand(state);
   let scanId: string | undefined;
   await using client = TestClient.withDependencies({
     environment: { CODEX_SECURITY_STATE_DIR: state },
     prepareRuntime: async () => preparedRuntime(home),
-    resolvePluginPython: async () => python,
     prepareOutputDir: async () => scanDir,
     createCodex: rejecting("Stop after registration"),
     async runWorkbench(_options, args, input) {

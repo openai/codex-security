@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
@@ -12,7 +12,7 @@ import { withScanCompletionLock } from "./completion-lock";
 import {
   claim,
   claimCoordinator,
-  DeepRequiresPython,
+  DeepStateUnavailable,
   failDeepScan,
   failure,
   publicationFailure,
@@ -20,9 +20,13 @@ import {
   requireGeneration,
 } from "./deep-coordinator";
 import { deferPublication, type DeepPublication } from "./deep-publication";
-import { finish, finishDeepScan } from "./deep-finish";
+import {
+  archivedPath,
+  discoveryArtifacts,
+  promoteManifest,
+} from "./deep-manifest";
+import { deadlineReached, finish, finishDeepScan } from "./deep-finish";
 import { launch, launchDeepScan } from "./deep-launch";
-import { DeferredRepositoryRepair } from "./migrations";
 import { begin, beginRegistered } from "./deep-begin";
 import {
   iteration,
@@ -149,31 +153,24 @@ export async function deepScanCommand(
   pluginRoot?: string,
 ) {
   const parsed = requests[command].safeParse(payload);
-  if (!parsed.success) return { requiresPython: true };
+  if (!parsed.success) return { requiresCompatibility: true };
   type Request = z.infer<(typeof requests)[keyof typeof requests]>;
   const request = parsed.data as Request;
   const writing = command !== "get-deep-scan";
   // Windows output paths require the workbench's handle and reparse-point checks.
   if ("workerId" in request && process.platform === "win32")
-    return { requiresPython: true };
-  if (command === "begin-deep-scan" && process.platform !== "linux")
-    return { requiresPython: true };
+    return { requiresCompatibility: true };
   const locked =
     command === "claim-deep-scan-coordinator" ||
     command === "finish-deep-scan" ||
     "message" in request;
-  if (locked && (process.platform !== "linux" || !existsSync("/usr/bin/flock")))
-    return { requiresPython: true };
   const db = await openWorkbenchDatabase(
     workbenchDatabasePath(stateDirectory),
-    { deferred: !writing, requireRepository: command === "begin-deep-scan" },
-  ).catch((error) => {
-    if (error instanceof DeferredRepositoryRepair) return;
-    throw error;
-  });
-  if (!db) return { requiresPython: true };
+    { deferred: !writing },
+  );
   try {
     const decode = databaseDecoder(db);
+    let promotion: ReturnType<typeof promoteManifest> | undefined;
     const mutation = (
       request: Exclude<Request, { targetPath: string }>,
       extra: Record<string, unknown> = {},
@@ -189,6 +186,7 @@ export async function deepScanCommand(
       }
       if ("workflowVersion" in request)
         extra = beginRegistered(db, decode, request);
+      if ("newScanTarget" in extra) return extra;
       const row = db
         .prepare(
           `
@@ -200,7 +198,7 @@ export async function deepScanCommand(
         FROM scans s LEFT JOIN workspaces w ON w.id = s.workspace_id WHERE s.id = ?`,
         )
         .get(scanId);
-      if (!row) throw new DeepRequiresPython();
+      if (!row) throw new DeepStateUnavailable();
       if ("threadId" in request) {
         if (!row.workspace)
           throw new Error(
@@ -224,17 +222,8 @@ export async function deepScanCommand(
       };
       const run = runState(db, scanId, decode);
       let { state } = run;
-      // Archived paths and legacy successful manifests require the workbench's
-      // relocation and canonical artifact validation before returning saved paths.
-      if (
-        state.schemaVersion !== 1 ||
-        basename(scan.scanDir).includes(".previous-") ||
-        (state.status === "succeeded" &&
-          run.canonicalInventory === null &&
-          state.manifestPath !== null &&
-          state.manifestPath !== join(scan.scanDir, "scan-manifest.json"))
-      )
-        throw new DeepRequiresPython();
+      if (state.schemaVersion !== 1) throw new DeepStateUnavailable();
+      state.manifestPath = archivedPath(scan.scanDir, state.manifestPath);
       const recipe =
         row.recipe === null
           ? undefined
@@ -250,7 +239,7 @@ export async function deepScanCommand(
           (recipe.target.kind === "paths" &&
             !Array.isArray(recipe.target.paths)))
       )
-        throw new DeepRequiresPython();
+        throw new DeepStateUnavailable();
       const requireRunning = () => {
         if (state.status !== "running" || state.cancelRequested)
           throw new Error(
@@ -269,7 +258,7 @@ export async function deepScanCommand(
             state.workflowVersion,
           ))
       )
-        throw new DeepRequiresPython();
+        throw new DeepStateUnavailable();
       let plan: DeepPublication | undefined;
       if (command === "claim-deep-scan-coordinator" && "threadId" in request) {
         const lease = request as z.infer<typeof claim>;
@@ -298,7 +287,7 @@ export async function deepScanCommand(
           !Number.isSafeInteger(state.completionSequence + 1) ||
           (current && !Number.isSafeInteger(current.attempt))
         )
-          throw new DeepRequiresPython();
+          throw new DeepStateUnavailable();
         if ("inputWorkerId" in request) requireRunning();
         requireGeneration(
           state.coordinatorGeneration,
@@ -315,8 +304,50 @@ export async function deepScanCommand(
           );
         else recordIteration(db, scan.scanDir, request, current);
       }
+      if (
+        "stagedManifestPath" in request &&
+        request.stagedManifestPath &&
+        request.manifestPath &&
+        (state.status === "running" ||
+          ("deepStatus" in request && state.status === "succeeded"))
+      ) {
+        promotion = promoteManifest(
+          scan.scanDir,
+          request.manifestPath,
+          request.stagedManifestPath,
+        );
+      }
       const response = () => {
         if (writing) state = runState(db, scanId, decode).state;
+        state.manifestPath = archivedPath(scan.scanDir, state.manifestPath);
+        const canonicalArtifacts =
+          run.canonicalInventory === null &&
+          state.status === "succeeded" &&
+          state.manifestPath !== null &&
+          state.manifestPath !== join(scan.scanDir, "scan-manifest.json")
+            ? discoveryArtifacts(scan.scanDir, false)
+            : null;
+        if (
+          canonicalArtifacts &&
+          state.terminalReason === "capped" &&
+          state.completionSequence === 0 &&
+          deadlineReached(state) &&
+          lstatSync(canonicalArtifacts.candidateLedgerPath).size !== 0
+        )
+          throw new Error(
+            "A capped Deep Scan without completed discoveries requires an empty candidate ledger.",
+          );
+        const saved = workers(db, scanId, decode);
+        if (basename(scan.scanDir).includes(".previous-")) {
+          for (const worker of saved) {
+            worker.promptPath = archivedPath(scan.scanDir, worker.promptPath);
+            worker.artifactDir = archivedPath(scan.scanDir, worker.artifactDir);
+            worker.resultManifestPath = archivedPath(
+              scan.scanDir,
+              worker.resultManifestPath,
+            );
+          }
+        }
         return {
           ...extra,
           deepScan: {
@@ -341,8 +372,8 @@ export async function deepScanCommand(
             discoveryStarted:
               !["preflight", "threat_model"].includes(String(row.phase)) ||
               ["discovery", "reducing"].includes(state.phase),
-            canonicalArtifacts: null,
-            workers: workers(db, scanId, decode),
+            canonicalArtifacts,
+            workers: saved,
             dedupInputs: db
               .prepare(
                 `SELECT dedup_worker_id AS dedupWorkerId, discovery_worker_id AS discoveryWorkerId,
@@ -365,19 +396,39 @@ export async function deepScanCommand(
         pluginRoot,
       );
     const { scanId } = request;
-    const apply = () => {
-      const result = transaction(
-        db,
-        writing ? "BEGIN IMMEDIATE" : "BEGIN",
-        () => mutation(request),
-      );
-      return typeof result === "function" ? result() : result;
+    const apply = async () => {
+      try {
+        const result = transaction(
+          db,
+          writing ? "BEGIN IMMEDIATE" : "BEGIN",
+          () => mutation(request),
+        );
+        return typeof result === "function" ? await result() : result;
+      } finally {
+        // Publication may fail after committing the terminal row. The lock
+        // keeps that row authoritative for both success and failure.
+        if (promotion) {
+          const status =
+            "deepStatus" in request ? request.deepStatus : "succeeded";
+          const committed = db
+            .prepare(
+              "SELECT 1 FROM deep_scan_runs WHERE scan_id=? AND status=? AND manifest_path=?",
+            )
+            .get(
+              scanId,
+              status,
+              "manifestPath" in request ? (request.manifestPath ?? null) : null,
+            );
+          promotion(Boolean(committed));
+        }
+      }
     };
     return locked
       ? await withScanCompletionLock(stateDirectory, scanId, apply)
-      : apply();
+      : await apply();
   } catch (error) {
-    if (error instanceof DeepRequiresPython) return { requiresPython: true };
+    if (error instanceof DeepStateUnavailable)
+      return { requiresCompatibility: true };
     throw error;
   } finally {
     db.close();

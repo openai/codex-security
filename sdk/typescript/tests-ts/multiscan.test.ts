@@ -1382,7 +1382,6 @@ second,${source.path},${source.revision}
           );
           return new TestClient(config, {
             prepareRuntime: async () => preparedRuntime(home),
-            resolvePluginPython: async () => "/managed/python",
             repositoryRevision: async () => paths.source.revision,
             runWorkbench: async (_, args, input) => {
               if (args[0] === "register-cli-scan")

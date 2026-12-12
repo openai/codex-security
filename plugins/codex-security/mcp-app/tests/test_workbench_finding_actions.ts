@@ -20,22 +20,22 @@ const { findingAction } = await importSource(
 );
 
 test(
-  "finding decisions and remediation ownership agree with Python",
+  "finding decisions and remediation ownership agree between the CLI and direct writes",
   { skip: process.platform !== "linux" },
   async (t) => {
     const { start, targetPath, command, state, openDatabase } =
       await createRepositoryHistory(t);
     const time = "2026-01-01T00:00:00Z";
     const scanId = await start(targetPath, time);
-    const python = openDatabase();
-    python
+    const cliDb = openDatabase();
+    cliDb
       .prepare(
         `INSERT INTO findings(id,fingerprint,rule_id,identity_anchor,created_at,updated_at)
     VALUES('test','key','rule','anchor',?,?)`,
       )
       .run(time, time);
     const occurrenceId = "finding";
-    python
+    cliDb
       .prepare(
         `INSERT INTO finding_occurrences
     (id,finding_id,scan_id,title,summary,severity,confidence,remediation,details_json,created_at)
@@ -43,13 +43,13 @@ test(
       )
       .run(occurrenceId, scanId, time);
     const scanDir = String(
-      python.prepare("SELECT scan_dir FROM scans WHERE id=?").get(scanId)!
+      cliDb.prepare("SELECT scan_dir FROM scans WHERE id=?").get(scanId)!
         .scan_dir,
     );
     const path = join(state, "other.sqlite3");
-    python.prepare("VACUUM INTO ?").run(path);
+    cliDb.prepare("VACUUM INTO ?").run(path);
     const native = new DatabaseSync(path);
-    const both = [python, native];
+    const both = [cliDb, native];
     type Fields = Record<string, string | number>;
     function withoutClock(value: unknown) {
       return JSON.parse(stringifyJson(value), (key, v) =>
@@ -66,7 +66,7 @@ test(
         await assert.rejects(command(name, args), error);
       } else {
         const actual = await result;
-        assert.equal(actual.requiresPython, undefined, name);
+        assert.equal(actual.requiresCompatibility, undefined, name);
         assert.deepEqual(
           withoutClock(actual),
           withoutClock(await command(name, args)),
@@ -79,7 +79,7 @@ test(
       ])
         assert.deepEqual(
           native.prepare(sql).all(),
-          python.prepare(sql).all(),
+          cliDb.prepare(sql).all(),
           name,
         );
     }
@@ -129,6 +129,17 @@ test(
       await compare(generate, request, /Reopen this finding/);
       await compare(triage, { status: "open" });
       await compare(generate, request);
+      await compare(cancel, retry, /different action token/);
+      await compare(cancel, request);
+      await compare(cancel, request);
+      for (const db of both)
+        assert.equal(
+          db
+            .prepare("SELECT count(*) n FROM finding_remediation_attempts")
+            .get()!.n,
+          0,
+        );
+      await compare(generate, request);
       await compare(generate, request);
       const context = assigned();
       assert.deepEqual(context, await command("get-scan", grant));
@@ -145,9 +156,9 @@ test(
         () => assigned({ ...grant, scanId: randomUUID() }),
         /no longer owned/,
       );
-      assert.deepEqual(
-        assigned({ scanId, occurrenceId, requestId: request.requestId }),
-        { requiresPython: true },
+      assert.throws(
+        () => assigned({ scanId, occurrenceId, requestId: request.requestId }),
+        /no longer owned/,
       );
       await compare(triage, closed, /pending remediation operation/);
       await compare(claim, retry, /owned by another panel/);
@@ -215,21 +226,28 @@ test(
       for (const db of both)
         db.exec(`UPDATE finding_remediation_attempts
       SET state='failed',pending_action='apply',pending_action_claim_token='expired',
-          pending_action_claimed_at='2000-01-01T00:00:00Z'`);
+          pending_action_claimed_at='2000-01-01T02:30:00+02:30'`);
       await compare(triage, closed);
       await compare(triage, { status: "open" });
       await compare(claim, retry);
       await compare(cancel, retry);
 
-      // Legacy evidence prevents native rendering. No decision survives fallback.
-      native.exec("UPDATE finding_occurrences SET details_json='{}'");
+      // Missing optional details must not hide an indexed finding.
+      for (const db of both)
+        db.exec("UPDATE finding_occurrences SET details_json='{}'");
+      await compare(triage, closed);
+      await compare(triage, { status: "open" });
+      // A failure after the decision insert must roll back both writes.
+      native.exec(
+        "CREATE TRIGGER abort_triage AFTER UPDATE ON finding_triage BEGIN SELECT RAISE(ABORT,'triage unavailable'); END",
+      );
       const decisions = native.prepare(
         "SELECT COUNT(*) AS n FROM finding_decisions",
       );
       const before = decisions.get();
-      assert.deepEqual(
-        await findingAction(path, triage, { occurrenceId, ...closed }),
-        { requiresPython: true },
+      await assert.rejects(
+        findingAction(path, triage, { occurrenceId, ...closed }),
+        /triage unavailable/,
       );
       assert.deepEqual(decisions.get(), before);
       assert.equal(

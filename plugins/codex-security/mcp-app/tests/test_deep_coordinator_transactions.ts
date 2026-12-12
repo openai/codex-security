@@ -83,12 +83,12 @@ test(
         .deep_scan_config_json,
     );
     db.exec("UPDATE scans SET repository_generation='replaced'");
-    assert.deepEqual(await begin(claimToken), { requiresPython: true });
+    await assert.rejects(begin(claimToken), /no longer matches/);
   },
 );
 
 test(
-  "claim, adoption and failure coordinate with the Python workbench",
+  "claim, adoption and failure coordinate with the workbench CLI",
   linux,
   async (t) => {
     const fixture = await createWorkbenchFixture(t);
@@ -100,14 +100,14 @@ test(
     const db = fixture.openDatabase();
     const owner = { scanId, threadId };
     const claim = () => native("claim-deep-scan-coordinator", owner);
-    const pythonClaim = () =>
+    const cliClaim = () =>
       fixture.command("claim-deep-scan-coordinator", owner);
-    const [ts, py] = await Promise.all([claim(), pythonClaim()]);
+    const [direct, cli] = await Promise.all([claim(), cliClaim()]);
     assert.deepEqual(
-      [ts.coordinatorDisposition, py.coordinatorDisposition].sort(),
+      [direct.coordinatorDisposition, cli.coordinatorDisposition].sort(),
       ["claimed", "observing"],
     );
-    assert.deepEqual(ts.deepScan, py.deepScan);
+    assert.deepEqual(direct.deepScan, cli.deepScan);
     const worker = await createWorkerFixture(run, "old", "discovery");
     await fixture.command("upsert-deep-scan-worker", {
       scanId,
@@ -132,7 +132,7 @@ test(
         updatedAt: new Date().toISOString(),
       }),
     );
-    assert.deepEqual(await claim(), await pythonClaim());
+    assert.deepEqual(await claim(), await cliClaim());
     await rm(heartbeat);
     const backup = join(
       scanDir,
@@ -144,7 +144,7 @@ test(
     );
     await writePrivateFile(ledger, "new ledger");
     await symlink(ledger, backup);
-    assert.deepEqual(await claim(), { requiresPython: true });
+    assert.deepEqual(await claim(), { requiresCompatibility: true });
     assert.equal(
       db.prepare("SELECT status FROM deep_scan_workers").get()!.status,
       "running",
@@ -187,13 +187,14 @@ test(
       /newer generation/,
     );
     await writePrivateFile(current.resultPath, "{}");
-    assert.deepEqual(await native("fail-deep-scan", request), {
-      requiresPython: true,
-    });
-    assert.equal(
-      db.prepare("SELECT status FROM scans").get()!.status,
-      "running",
-    );
+    const failed = await native("fail-deep-scan", request);
+    assert.equal(failed.deepScan.status, "interrupted");
+    assert.equal(failed.deepScan.error, request.message);
+    const parent = db
+      .prepare("SELECT status,failure_message FROM scans")
+      .get()!;
+    assert.equal(parent.status, "failed");
+    assert.equal(parent.failure_message, request.message);
     await rm(current.resultPath);
     const stopped = await store.fail(scanId, request.message, "interrupted");
     assert.equal(stopped.status, "interrupted");
@@ -276,7 +277,7 @@ test(
 
 for (const reason of ["saturated", "capped"]) {
   test(
-    `canonical ${reason} completion preserves the Python worker guards and immutable replay`,
+    `canonical ${reason} completion preserves the worker guards and immutable replay`,
     linux,
     async (t) => {
       const fixture = await createWorkbenchFixture(t);
@@ -345,7 +346,7 @@ for (const reason of ["saturated", "capped"]) {
         db.exec(
           "UPDATE deep_scan_runs SET completion_sequence=0,created_at='2000-01-01T00:00:00Z'",
         );
-        assert.deepEqual(await attempt(), { requiresPython: true });
+        assert.deepEqual(await attempt(), { requiresCompatibility: true });
         assert.equal(
           db.prepare("SELECT status FROM deep_scan_runs").get()!.status,
           "running",

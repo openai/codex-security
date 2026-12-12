@@ -6,8 +6,8 @@ import {
   statSync,
 } from "node:fs";
 import { dirname, isAbsolute, parse, relative, sep } from "node:path";
-import { decodePosixBytes } from "./posix-path";
-import { fsPath, isMissingPathError } from "./helper-files";
+import { decodePosixBytes } from "./posix-path.ts";
+import { fsPath, isMissingPathError } from "./helper-files.ts";
 
 export const windows = process.platform === "win32";
 export { fsPath };

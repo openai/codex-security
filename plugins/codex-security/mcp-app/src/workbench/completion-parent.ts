@@ -2,8 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { hash } from "node:crypto";
 import { importTargetName } from "../contract-values";
 import { basename } from "node:path";
-import { contractJson } from "../contract-json";
-import { parseJsonNumbers } from "../helpers/json";
+import { contractJson, parseContractJson } from "../contract-json";
 import type { ScanManifest } from "../models";
 import { asRecord, isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
@@ -20,23 +19,10 @@ import type { Observations } from "./worker-observation";
 
 type Document = Record<string, unknown>;
 
-// A checkpoint commits to the exact Python JSON number representation.
+// Preserve decimal tokens in checkpoint digests, including integral floats.
 export function completionDocument(bytes: Buffer): Document | undefined {
-  let supported = true;
-  const document = parseJsonNumbers(
-    new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-    (value, token) => {
-      if (
-        typeof value !== "number" ||
-        !Number.isFinite(value) ||
-        (Number.isInteger(value) &&
-          (!Number.isSafeInteger(value) || !/^-?\d+$/u.test(token)))
-      )
-        supported = false;
-      return value;
-    },
-  );
-  return supported && isRecord(document) ? document : undefined;
+  const value = parseContractJson(bytes);
+  return isRecord(value) ? value : undefined;
 }
 
 // An accepted head takes precedence over a partially published canonical set.
@@ -73,7 +59,10 @@ function observation(dir: string, input: string, allowHead: boolean) {
             return;
           const path = "checkpoints/" + name,
             time = mtime(path);
-          if (time === undefined || time > head) return;
+          if (time === undefined || time > head)
+            throw new Error(
+              "Saved checkpoint changed after the accepted head.",
+            );
           checkpoints.set(path, time);
         }
       } catch (error) {
@@ -102,6 +91,7 @@ export function captureParent(
   manifest: Document,
   allowHead = false,
   workers?: Observations,
+  validatedReduction = false,
 ) {
   const dir = String(scan.scan_dir),
     body = manifest.scan;
@@ -164,7 +154,9 @@ export function captureParent(
       throw new Error("The retained import source has changed.");
     inputs.set(importSource, retained);
   }
-  if (!simpleParent(findings, coverage, importSource)) return;
+  // A deadline can retain a reducer that has already passed the full contract checks.
+  if (!validatedReduction && !simpleParent(findings, coverage, importSource))
+    return;
   const scanId = String(scan.id),
     observedAtNs = String(modified);
   const saved = new Map<string, Buffer>();
@@ -322,7 +314,8 @@ export function simpleParent(
     if (
       !isRecord(finding) ||
       "candidateId" in finding ||
-      (isRecord(finding.extensions) &&
+      (!importSource &&
+        isRecord(finding.extensions) &&
         ["candidateId", "reportId", "ledgerRowId"].some((key) =>
           Object.hasOwn(finding.extensions as Document, key),
         )) ||

@@ -190,7 +190,6 @@ const distModules = [
   "owner-evidence",
   "patch-publication",
   "patch-tui",
-  "plugin-python-probe",
   "plugin-validation",
   "publication",
   "publication-events",

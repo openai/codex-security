@@ -10,7 +10,16 @@ import {
   rmdirSync,
   writeSync,
 } from "node:fs";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { expandHome } from "../helpers/resolve-security-md";
+import {
+  basename,
+  dirname,
+  join,
+  relative,
+  resolve,
+  isAbsolute,
+  sep,
+} from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { resolvedPathText } from "../helpers/helper-files";
 import { ancestors } from "../helpers/inventory-paths";
@@ -19,7 +28,7 @@ import { transaction } from "./transaction";
 
 export function contains(parent: string, child: string) {
   const path = relative(parent, child);
-  return path !== ".." && !path.startsWith("../");
+  return !isAbsolute(path) && path !== ".." && !path.startsWith(".." + sep);
 }
 
 export function requireScanDirectory(dir: string) {
@@ -28,7 +37,8 @@ export function requireScanDirectory(dir: string) {
     throw new Error(
       "Scan directory must be an existing canonical non-symlink directory.",
     );
-  const uid = process.geteuid!();
+  const uid = process.geteuid?.();
+  if (uid === undefined) return;
   if (info.uid !== uid)
     throw new Error("Scan directory must be owned by the current user.");
   for (const parent of ancestors(dirname(dir))) {
@@ -56,7 +66,7 @@ function shortPrefix(path: string) {
   return `.previous-${hash("sha256", basename(path))}-`;
 }
 
-function previousSibling(dir: string, sibling: string) {
+export function previousSibling(dir: string, sibling: string) {
   return (
     dirname(sibling) === dirname(dir) &&
     (sibling.startsWith(dir + ".previous-") ||
@@ -173,7 +183,7 @@ function acknowledge() {
 }
 
 function reserve(dir: string) {
-  // Python reserves eight random bytes in the filename, Node uses six.
+  // Reserve eight suffix bytes to keep legacy archive names compatible.
   const short = Buffer.byteLength(basename(dir) + ".previous-") + 8 > 255;
   return mkdtempSync(
     short ? join(dirname(dir), shortPrefix(dir)) : dir + ".previous-",
@@ -269,12 +279,16 @@ export function archiveTransaction<T>(
 }
 
 export function restoreArchive(db: DatabaseSync, args: RestoreArchive) {
+  args = {
+    ...args,
+    scanDir: expandHome(args.scanDir, process.env.HOME),
+    archivedScanDir: expandHome(args.archivedScanDir, process.env.HOME),
+  };
   if (
-    process.platform !== "linux" ||
     resolve(args.scanDir) !== args.scanDir ||
     resolve(args.archivedScanDir) !== args.archivedScanDir
   )
-    return { requiresPython: true };
+    throw new Error(invalid);
   return transaction(db, "BEGIN IMMEDIATE", () => {
     const scanDir = resolvedPathText(args.scanDir, false);
     const archivedScanDir = resolvedPathText(args.archivedScanDir, false);

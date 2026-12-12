@@ -4,12 +4,7 @@ import { mkdir, writeFile, readFile, lstat, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { CodexSecurity } from "../../src/api.ts";
 import { importScan } from "../../src/import-scan.ts";
-import {
-  resolvePluginPython,
-  resolveScanPython,
-  runWorkbench,
-  setScanThread,
-} from "../../src/runtime.ts";
+import { runWorkbench, setScanThread } from "../../src/runtime.ts";
 
 const [root, pluginRoot] = process.argv.slice(2);
 const home = join(root, "home");
@@ -51,27 +46,10 @@ await writeFile(
   { mode: 0o700 },
 );
 environment.PATH = repository + ":" + environment.PATH;
-const options = { environment, protectedRoot: repository };
-await assert.rejects(resolvePluginPython(options), /no usable interpreter/);
 await assert.rejects(
-  resolveScanPython({ ...options, configuredPath: "python3" }, pluginRoot),
+  runWorkbench({ pluginRoot, environment }, ["unsupported"]),
+  /workbench/i,
 );
-await assert.rejects(
-  resolveScanPython(
-    { ...options, environment: { ...environment, PYTHON: "python3" } },
-    pluginRoot,
-  ),
-);
-await assert.rejects(
-  resolveScanPython(options, repository),
-  /no usable interpreter/,
-);
-const python = await resolveScanPython(options, pluginRoot);
-await assert.rejects(
-  runWorkbench({ python, pluginRoot, environment }, ["unsupported"]),
-  /requires a trusted Python/,
-);
-
 const metadata = JSON.parse(
   await readFile(join(pluginRoot, ".codex-plugin/plugin.json"), "utf8"),
 );
@@ -121,8 +99,8 @@ async function runScan(outputDir, options = {}, config = {}) {
       probeCodexSandbox: async () => {},
       createOperationTelemetry: () => null,
       createCodex: ({ env }) => {
-        assert.equal(env.PYTHON, python);
-        assert.equal(env.CODEX_SECURITY_PYTHON_COMMAND, python);
+        assert.equal(env.PYTHON, environment.PYTHON);
+        assert.equal(env.CODEX_SECURITY_PYTHON_COMMAND, undefined);
         const open = (id) => {
           launched = true;
           return {
@@ -182,7 +160,7 @@ assert.equal(
 const scanId = randomUUID();
 const outputDir = join(root, "interrupted");
 await mkdir(outputDir, { mode: 0o700 });
-const workbench = { python, pluginRoot, environment };
+const workbench = { pluginRoot, environment };
 await runWorkbench(
   workbench,
   [
@@ -222,10 +200,6 @@ await writeFile(
   }) + "\n",
 );
 await assert.rejects(
-  runScan(outputDir, resume, { pythonPath: join(repository, "python3") }),
-  /configured plugin Python interpreter is unavailable or unusable/,
-);
-await assert.rejects(
   runScan(outputDir, { ...resume, mode: "deep" }),
   /mismatched scan resume context/,
 );
@@ -236,7 +210,10 @@ await assert.rejects(
   /original checkout revision or contents changed/,
 );
 await rm(changed);
-assert.equal(await runScan(outputDir, resume), scanId);
+assert.equal(
+  await runScan(outputDir, resume, { pythonPath: join(repository, "python3") }),
+  scanId,
+);
 await assert.rejects(lstat(join(repository, "python3.called")), {
   code: "ENOENT",
 });

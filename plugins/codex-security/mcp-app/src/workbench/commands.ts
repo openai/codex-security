@@ -92,7 +92,20 @@ export async function workbenchCommand(
     stateDirectory: string;
     payload: unknown;
   };
-  const { stateDirectory, payload } = request;
+  return dispatchWorkbench(
+    command,
+    request.stateDirectory,
+    request.payload,
+    scanId,
+  );
+}
+
+export async function dispatchWorkbench(
+  command: string,
+  stateDirectory: string,
+  payload: unknown,
+  scanId?: string,
+): Promise<unknown> {
   if (
     command === "write-scan-draft" ||
     command === "save-scan-artifact" ||
@@ -229,7 +242,7 @@ export async function workbenchCommand(
           "requestId" in metadata ||
           "actionToken" in metadata)
       )
-        return { requiresPython: true };
+        return { requiresCompatibility: true };
       if ("requestId" in metadata || "actionToken" in metadata)
         return assignedRemediation(
           workbenchDatabasePath(stateDirectory),
@@ -249,7 +262,7 @@ export async function workbenchCommand(
             ].includes(key),
         )
       )
-        return { requiresPython: true };
+        return { requiresCompatibility: true };
       return getScan(
         workbenchDatabasePath(stateDirectory),
         payload as ScanContextRequest,
@@ -276,7 +289,7 @@ export async function workbenchCommand(
             error.errcode === 1 &&
             /^no such (table|column): /u.test(error.message)
           )
-            return { requiresPython: true };
+            return { requiresCompatibility: true };
           throw error;
         }
       });
@@ -419,7 +432,14 @@ export async function workbenchCommand(
       );
     if (command === "get-scan-recipe")
       return readScanRecipe(database, metadata.scanId);
-    if (command === "update-progress") return updateProgress(database, payload);
+    if (command === "update-progress") {
+      const result = updateProgress(database, payload);
+      if ("readContext" in result && result.readContext)
+        return await getScan(workbenchDatabasePath(stateDirectory), {
+          scanId: result.readContext,
+        });
+      return result;
+    }
     if (command === "rename-scan")
       return renameScan(database, metadata.scanId, metadata.name);
     if (command === "set-scan-thread") return bindScanThread(database, payload);
@@ -450,6 +470,8 @@ export async function workbenchCommand(
         selection.scope!.repositoryId,
         selection.cacheKeys,
       );
+    if (command !== "list-stored-findings")
+      throw new Error(`Unknown workbench command: ${command}`);
     return listStoredFindings(database, page);
   } finally {
     database.close();

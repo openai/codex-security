@@ -1,8 +1,10 @@
+import { openScanReadRoot } from "../scan-read-root";
 import { hash } from "node:crypto";
 import { posix } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
 import {
+  readScan,
   remediationCheckoutSnapshot,
   requireMatchingPatchDigest,
 } from "./remediation-checkout";
@@ -13,7 +15,7 @@ import {
   type Attempt,
 } from "./remediation-requests";
 import { appliedDigest, validateNewPatch } from "./reviewed-patch";
-import { saveReviewedPatch } from "./save-reviewed-patch";
+import { prepareReviewedPatch } from "./save-reviewed-patch";
 import { stripScanText } from "./scan-text";
 
 export const workerUpdate = z.strictObject({
@@ -99,7 +101,6 @@ function metadata(
       )
         throw new Error("Patch path must identify a scan-local regular file.");
       path = posix.normalize(path);
-      if (request.state === "failed") return;
     }
     if (digest !== undefined) {
       digest = optional(digest, 71) ?? "";
@@ -161,6 +162,18 @@ export async function prepareWorker(
   if (bytes && bytes.toString("base64") !== request.patchBase64) return;
   const patch = metadata(current, request, bytes);
   if (!patch) return;
+  if (state === "failed" && request.patchPath !== undefined && patch.path) {
+    // A failure can retain an existing artifact even before it has a digest.
+    const root = openScanReadRoot(readScan(database, scanId).directory, true);
+    try {
+      const file = root.openFile(patch.path);
+      if (!file)
+        throw new Error("Patch path must identify a scan-local regular file.");
+      file.close();
+    } finally {
+      root.close();
+    }
+  }
   const base = optional(request.baseRevision, 512);
   if (
     action &&
@@ -195,7 +208,7 @@ export async function prepareWorker(
     )
       return;
   }
-  if (bytes && !validateNewPatch(database, scanId, bytes)) return;
+  if (bytes) validateNewPatch(database, scanId, bytes);
   if (state === "verified" && !verification)
     throw new Error("Verified remediation requires a verification summary.");
   const applied =
@@ -237,15 +250,14 @@ export async function prepareWorker(
         });
       if (result.changes !== 1) throw new Error(changed);
     },
-    publish: bytes
-      ? () =>
-          saveReviewedPatch(
-            database,
-            scanId,
-            patch.path!,
-            bytes,
-            current.patch_path !== null,
-          )
+    publication: bytes
+      ? await prepareReviewedPatch(
+          database,
+          scanId,
+          patch.path!,
+          bytes,
+          current.patch_path !== null,
+        )
       : undefined,
   };
 }

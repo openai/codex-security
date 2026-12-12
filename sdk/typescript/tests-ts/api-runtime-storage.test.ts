@@ -343,7 +343,6 @@ test.each(["ready", "denied", "canceled"])(
       },
       {
         environment: { CODEX_SECURITY_STATE_DIR: join(root, "state") },
-        resolvePluginPython: async () => "/managed/python",
         prepareOutputDir: async () => scan,
         repositoryRevision: async () => "deadbeef",
         createCodex: (options) =>
@@ -539,7 +538,6 @@ test.each(["directory", "zip"])(
             TEMP: temporary,
             TMP: temporary,
           },
-          resolvePluginPython: async () => "/managed/python",
           repositoryRevision: async () => "deadbeef",
           createCodex: (options) => {
             const environment = options.env!;

@@ -1,14 +1,8 @@
-import { accessSync, constants } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
 import { isRecord } from "../record";
 import { withScanCompletionLock } from "./completion-lock";
-import {
-  cancelActiveWorkers,
-  DeepRequiresPython,
-  markRunningScanFailed,
-  requireEmptyDrafts,
-} from "./deep-coordinator";
+import { cancelActiveWorkers, markRunningScanFailed } from "./deep-coordinator";
 import { timestamp } from "./deep-workers";
 import {
   requireClaim,
@@ -24,15 +18,12 @@ import {
   mergeScanUsageFields,
   parseScanCost,
 } from "./usage-merge";
-import { parseUsageJson, UsageRequiresPython } from "./usage-values";
+import { parseUsageJson } from "./usage-values";
 import { scopeCount } from "./scope-count";
 import { missingParentFindings } from "./scan-availability";
-import { savedWorkers } from "./worker-observation";
-import {
-  prepareRetention,
-  publishAfterStop,
-  stoppedContext,
-} from "./scan-retention";
+import { prepareStoppedResults } from "./scan-recovery";
+import { workspaceState } from "./scan-context";
+import { publishAfterStop, stoppedContext } from "./scan-retention";
 
 const common = { scanId: z.string(), costJson: z.string().optional() };
 const fail = z.strictObject({
@@ -43,7 +34,6 @@ const fail = z.strictObject({
 });
 const cancel = z.strictObject({ ...common, threadId: z.string().optional() });
 type Stop = z.infer<typeof fail> | z.infer<typeof cancel>;
-const defer = { requiresPython: true };
 
 function authorize(db: DatabaseSync, request: Stop) {
   const scan = scanOwner(db, request.scanId);
@@ -143,71 +133,38 @@ async function stopLocked(db: DatabaseSync, state: string, request: Stop) {
     if ([...request.threadId].length > 512)
       throw new Error("Text value must be no longer than 512 characters.");
   }
-  const version = () => db.prepare("PRAGMA data_version").get()!.data_version;
-  const before = version();
-  const receipt = failure ? parseScanCost(request.costJson) : undefined;
+
+  const receipt = parseScanCost(request.costJson);
   const owner = authorize(db, request);
-  const supplied = receipt ?? parseScanCost(request.costJson);
-  if (!failure && !request.threadId && owner.active !== scanId) return defer;
-  const row = db
-    .prepare(
-      "SELECT completed_at,json_quote(scan_dir) AS dir FROM scans WHERE id=?",
-    )
+  const { dir } = db
+    .prepare("SELECT json_quote(scan_dir) AS dir FROM scans WHERE id=?")
     .get(scanId)!;
-  const dir = JSON.parse(String(row.dir)) as string;
-  const workers = savedWorkers(db, scanId);
-  const now = timestamp();
-  let publish: (() => Promise<void>) | undefined;
-  let missingFindings = false;
-  if (owner.row.status === "running") {
-    try {
-      requireEmptyDrafts(db, scanId, dir, workers);
-    } catch (error) {
-      if (!(error instanceof DeepRequiresPython)) throw error;
-      publish = await prepareRetention(db, scanId, {
-        outcome: failure ? "failed" : "canceled",
-        completedAt: now,
-        message: failure ? stripScanText(request.message) : undefined,
-      }).catch(() => undefined);
-      if (!publish) {
-        if (!missingParentFindings(db, scanId, dir)) return defer;
-        missingFindings = true;
-      }
-    }
-  }
-  if (!(await stoppedContext(db, scanId))) return defer;
-  const completedAt =
-    owner.row.status === "running" ? now : String(row.completed_at);
-  const cost = await stoppedCost(
-    db,
-    state,
-    scanId,
-    completedAt,
-    supplied,
-  ).catch(() => undefined);
-  if (cost === undefined) return defer;
+  const directory = JSON.parse(String(dir)) as string;
   const count =
-    owner.row.status === "running" ? scopeCount(db, scanId, dir) : null;
-  const ready = transaction(db, "BEGIN IMMEDIATE", () => {
-    if (version() !== before) return false;
+    owner.row.status === "running" ? scopeCount(db, scanId, directory) : null;
+
+  // Stop first so neither a damaged draft nor unavailable accounting can
+  // leave a canceled scan running. Replaying a stop keeps the first outcome.
+  const { completedAt, canceled } = transaction(db, "BEGIN IMMEDIATE", () => {
     const current = authorize(db, request);
+    const row = db
+      .prepare(
+        "SELECT completed_at, json_quote(scan_dir) AS dir FROM scans WHERE id=?",
+      )
+      .get(scanId)!;
     if (current.row.status === "running") {
-      if (missingFindings) {
-        if (!missingParentFindings(db, scanId, dir)) return false;
-        const warning =
-          "Could not read the saved parent draft: Saved parent findings: expected a file inside the scan directory";
-        db.prepare(
-          `UPDATE scans SET completion_warnings_json=json_insert(completion_warnings_json,'$[#]',?)
-            WHERE id=? AND NOT EXISTS (SELECT 1 FROM json_each(completion_warnings_json) WHERE value=?)`,
-        ).run(warning, scanId, warning);
-      } else if (!publish) requireEmptyDrafts(db, scanId, dir, workers);
-      transition(db, request, now, count);
+      const now = timestamp();
+      transition(db, request, now, row.dir === dir ? count : null);
+      return { completedAt: now, canceled: !failure };
     }
-    return true;
+    return {
+      completedAt: String(row.completed_at),
+      canceled: Boolean(current.row.canceled),
+    };
   });
-  if (!ready) return defer;
-  // An optional accounting failure must never roll back a stop or replay it.
+
   try {
+    const cost = await stoppedCost(db, state, scanId, completedAt, receipt);
     db.prepare(
       "UPDATE scans SET cost_json=? WHERE id=? AND status='failed'",
     ).run(cost, scanId);
@@ -217,19 +174,43 @@ async function stopLocked(db: DatabaseSync, state: string, request: Stop) {
       (error as Error).message,
     );
   }
-  if (publish) await publishAfterStop(db, scanId, publish);
+
+  if (!canceled || owner.row.status === "running") {
+    await publishAfterStop(db, scanId, async () => {
+      if (missingParentFindings(db, scanId, directory)) {
+        const warning =
+          "Could not read the saved parent draft: Saved parent findings: expected a file inside the scan directory";
+        db.prepare(
+          `UPDATE scans SET completion_warnings_json=json_insert(completion_warnings_json,'$[#]',?)
+          WHERE id=? AND NOT EXISTS (SELECT 1 FROM json_each(completion_warnings_json) WHERE value=?)`,
+        ).run(warning, scanId, warning);
+        return;
+      }
+      const publish = await prepareStoppedResults(db, scanId, canceled);
+      if (publish) await publish();
+    });
+  }
+
+  // App requests return the currently selected workspace scan. An owning
+  // conversation may only receive the scan it canceled.
+  if (!failure && !request.threadId) {
+    const active = scanOwner(db, scanId).active;
+    if (!active)
+      return {
+        ...workspaceState(db, String(owner.row.workspace_id)),
+        canceledScanId: scanId,
+      };
+    if (active !== scanId) {
+      if (scanOwner(db, active).row.workspace_id !== owner.row.workspace_id)
+        throw new Error("Codex Security scan not found.");
+      const selected = await stoppedContext(db, active);
+      if (!selected) throw new Error("Could not read the active scan.");
+      return { ...selected.workspace, canceledScanId: scanId };
+    }
+  }
   const context = await stoppedContext(db, scanId);
   if (!context) throw new Error("Could not read the stopped scan.");
   return failure ? context : { ...context.workspace, canceledScanId: scanId };
-}
-
-function unsupported(error: unknown) {
-  if (
-    error instanceof UsageRequiresPython ||
-    error instanceof DeepRequiresPython
-  )
-    return defer;
-  throw error;
 }
 
 export function failScanLocked(
@@ -240,7 +221,7 @@ export function failScanLocked(
   return stopLocked(db, state, {
     ...request,
     message: request.message ?? "",
-  }).catch(unsupported);
+  });
 }
 
 export async function stopScan(
@@ -249,17 +230,9 @@ export async function stopScan(
   command: "cancel-scan" | "fail-scan",
   payload: unknown,
 ) {
-  if (process.platform !== "linux") return defer;
-  try {
-    accessSync("/usr/bin/flock", constants.X_OK);
-  } catch {
-    return defer;
-  }
-  const parsed = (command === "cancel-scan" ? cancel : fail).safeParse(payload);
-  if (!parsed.success) return defer;
-  const request = parsed.data;
+  const request = (command === "cancel-scan" ? cancel : fail).parse(payload);
   request.scanId = requireUuid(request.scanId, "scan-id");
   return withScanCompletionLock(state, request.scanId, () =>
     stopLocked(db, state, request),
-  ).catch(unsupported);
+  );
 }

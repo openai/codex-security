@@ -12,7 +12,7 @@ import {
 } from "./workbench-command-fixture.ts";
 import type { WorkbenchFields } from "../src/workbench-arguments.ts";
 
-test("bundled Deep Scan transactions replay, fence, and roll back against Python history", async (t) => {
+test("bundled Deep Scan transactions replay, fence, and roll back against existing history", async (t) => {
   const fixture = await createWorkbenchFixture(t);
   const directory = dirname(fileURLToPath(bundledMcpServerUrl));
   for (const [key, value] of Object.entries({
@@ -39,7 +39,7 @@ test("bundled Deep Scan transactions replay, fence, and roll back against Python
         command === "begin-deep-scan") &&
       process.platform !== "linux"
         ? fixture.runWorkbench(args)
-        : assert.fail(`unexpected Python fallback: ${command}`),
+        : assert.fail(`unexpected workbench fallback: ${command}`),
     );
   const store = new WorkbenchDeepScanStore(fixture.runWorkbench, native);
   const threadId = "owner";

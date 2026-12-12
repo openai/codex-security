@@ -41,7 +41,7 @@ try {
       cwd: applicationRoot,
       env: {
         ...process.env,
-        ...(native && { PYTHON: path.join(root, "missing-python"), PATH: "" }),
+        ...(native && { PATH: "" }),
         CODEX_SECURITY_PLUGIN_ROOT: runtimePluginRoot,
         CODEX_SECURITY_STATE_DIR: stateDirectory,
       } as Record<string, string>,

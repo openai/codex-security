@@ -1,6 +1,8 @@
-import { afterEach, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { expect, test } from "bun:test";
+import { hash } from "node:crypto";
+import { EOL } from "node:os";
+import Papa from "papaparse";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -8,15 +10,10 @@ import {
   renderServiceNowAvit,
 } from "../src/findings-csv.js";
 import type { Finding, FindingsDocument } from "../src/models.js";
-import { useTestPython } from "./support/python.js";
-import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
 
 const plugin = fileURLToPath(
   new URL("../../../plugins/codex-security/", import.meta.url),
 );
-const python = useTestPython();
-const roots = createTemporaryDirectoriesSync();
-afterEach(roots.cleanup);
 
 function finding(): Finding {
   const path = join(plugin, "examples/legacy-completed-scan/findings.json");
@@ -24,41 +21,9 @@ function finding(): Finding {
     .findings[0]!;
 }
 
-function reference(findings: Finding[], mode: string, template = "") {
-  const program = `
-import json, sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-import finalize_scan_contract as f
-rows = json.load(sys.stdin.buffer)
-if sys.argv[3]:
-    data = f.servicenow_avit.render(Path(sys.argv[3]), map(f._avit_fields, rows))
-else:
-    data = f.build_csv_projection({"findings": rows}, {"mode": sys.argv[2]})
-sys.stdout.buffer.write(data)
-`;
-  const result = spawnSync(
-    python()!,
-    [
-      "-I",
-      "-X",
-      "utf8",
-      "-B",
-      "-c",
-      program,
-      join(plugin, "scripts"),
-      mode,
-      template,
-    ],
-    { input: JSON.stringify(findings) },
-  );
-  if (result.error) throw result.error;
-  expect(result.status, result.stderr.toString()).toBe(0);
-  return { contents: result.stdout, stderr: result.stderr.toString() };
-}
-
+// Lock the original export bytes, including record endings and spreadsheet escaping.
 test.each(["repository", "deep_repository", "scoped_path"])(
-  "CSV bytes match Python in %s mode",
+  "CSV preserves export bytes in %s mode",
   (mode) => {
     const base = finding();
     base.locations.push({
@@ -80,8 +45,11 @@ test.each(["repository", "deep_repository", "scoped_path"])(
       provenance: { ...base.provenance, candidateId: i ? "\uFEFF" : "first" },
       extensions: { candidateId, reportId: i === 3 ? "" : "report" },
     }));
-    expect(renderFindingsCsv(rows, mode)).toEqual(
-      reference(rows, mode).contents,
+    const contents = renderFindingsCsv(rows, mode);
+    expect(hash("sha256", contents)).toBe(
+      mode === "repository"
+        ? "39f30345806dda36ec5aaaaf30cb85581ddc7b6655902305d476e790a48b6a67"
+        : "f1fddbada4e3466f59e8029c594fb9dd9a9a8103f37740f3a2697784df3fb54b",
     );
   },
 );
@@ -109,8 +77,8 @@ const [header, defaults] = example.trimEnd().split(/\r?\n/u) as [
   string,
 ];
 
-test("AVIT preserves template columns, embedded newlines, code points and Python warnings", () => {
-  const path = join(roots.create("csv-export-"), "app.csv");
+test("AVIT preserves template columns, embedded newlines, code points and missing-step warnings", () => {
+  const path = "app.csv";
   const template = Buffer.from(
     "\uFEFF\r\n" +
       header.replace("Assigned to", " AßIGNED TO ") +
@@ -120,7 +88,6 @@ test("AVIT preserves template columns, embedded newlines, code points and Python
         .replace("test,,,", "test,stale steps,,") +
       ',"hello,\r\n""world""",3" x 5",',
   );
-  writeFileSync(path, template);
   const first = finding(),
     second = finding();
   first.taxonomy.cwe = ["=bad", "CWE-" + "9".repeat(252), "cwe-7"];
@@ -140,12 +107,75 @@ test("AVIT preserves template columns, embedded newlines, code points and Python
   } as unknown as Finding;
   const rows = [second, legacy, first];
 
-  expect(renderServiceNowAvit(rows, template, path)).toEqual(
-    reference(rows, "", path),
+  const full = renderServiceNowAvit(rows, template, path);
+  expect(hash("sha256", full.contents)).toBe(
+    "23503edda651630a2fd91ea06826f25f62363ad21cc97b9292a1f68c1186cc9a",
   );
-  expect(renderServiceNowAvit([], template, path)).toEqual(
-    reference([], "", path),
+  expect(full.stderr).toBe(
+    "Review Steps to reproduce before uploading. Populated steps describe the recorded attack path. Rows with no recorded steps: 1." +
+      EOL,
   );
+  const empty = renderServiceNowAvit([], template, path);
+  expect(hash("sha256", empty.contents)).toBe(
+    "e6892ed62efe3e37045ce8f6b15f292c03669aabcadbdc6d4adb2ec2aba2d732",
+  );
+  expect(empty.stderr).toBe("");
+});
+
+test("AVIT maps each finding independently while preserving the application row", () => {
+  const columns =
+    header.replace(
+      /Risk rating|CWE category|Vulnerability ID|Steps to reproduce|Technical details/g,
+      (field) => field.toUpperCase(),
+    ) + ",Release";
+  const application = defaults
+    .replace("Invoice Desk", "Billing")
+    .replace("Requester,,,", "Requester,stale,,");
+  const template = Buffer.from(
+    "\uFEFF" + columns + "\r\n\r\n" + application + ',"v1, beta"\r\n  \r\n',
+  );
+  const first = finding(),
+    second = finding();
+  first.locations = [
+    { role: "root_control", path: "src/report.ts", startLine: 7, endLine: 13 },
+  ];
+  first.taxonomy.cwe = ["=bad", "CWE-" + "9".repeat(252), "cwe-22"];
+  second.locations = [
+    { role: "root_control", path: "src/queue.ts", startLine: 8 },
+  ];
+  second.findingId += "-second";
+  second.taxonomy.cwe = [];
+  second.severity.level = "informational";
+  second.summary = "x".repeat(1200);
+  second.attackPath = { steps: ["=Read the cell", "Inspect the result."] };
+  const result = renderServiceNowAvit([first, second], template, "app.csv");
+  const { data, meta, errors } = Papa.parse<Record<string, string>>(
+    result.contents.toString(),
+    { header: true, skipEmptyLines: true },
+  );
+  expect(errors).toEqual([]);
+  expect(meta.fields).toEqual(columns.split(","));
+  expect(data).toHaveLength(2);
+  for (const row of data)
+    expect(row).toMatchObject({ Application: "Billing", Release: "v1, beta" });
+  expect(data[0]).toMatchObject({
+    "CWE CATEGORY": "CWE-22",
+    "VULNERABILITY ID": "",
+    "STEPS TO REPRODUCE": "",
+  });
+  expect(data[1]).toMatchObject({
+    "CWE CATEGORY": "",
+    "VULNERABILITY ID": second.findingId,
+    "RISK RATING": "None",
+    "STEPS TO REPRODUCE": "\u0027=Read the cell\nInspect the result.",
+  });
+  expect(data[0]!["TECHNICAL DETAILS"]!.split("\n")[0]).toBe(
+    first.findingId + " | src/report.ts:7-13",
+  );
+  expect(data[1]!["TECHNICAL DETAILS"]!.split("\n")[0]).toBe(
+    second.findingId + " | src/queue.ts:8",
+  );
+  expect(data[1]!["TECHNICAL DETAILS"]).toHaveLength(1000);
 });
 
 test.each([

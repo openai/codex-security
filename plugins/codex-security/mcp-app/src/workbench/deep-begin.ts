@@ -2,13 +2,13 @@ import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
 import { parseJson } from "../helpers/json";
 import { isRecord } from "../record";
-import { DeepRequiresPython, requireContinuation } from "./deep-coordinator";
+import { requireContinuation } from "./deep-coordinator";
 import { timestamp, upsert } from "./deep-workers";
 import { repositoryScope } from "./repository-scope";
 import { saved } from "./running-scan";
 import { targetBinding } from "./workspace-setup";
-import { inspectTarget, deepSetup } from "./setup-inspection";
-import { stripScanText } from "./scan-text";
+import { inspectTarget, deepSetup, optionalText } from "./setup-inspection";
+import { requireModelOwner, scanOwner } from "./scan-owner";
 
 const text = z.string().optional();
 export const begin = z.strictObject({
@@ -24,9 +24,10 @@ export const begin = z.strictObject({
   deepScanProjectJson: text,
   scanRoot: text,
   joinOnly: z.boolean().optional(),
-  userContextStdin: z.literal(false).optional(),
-  scope: z.literal(".").optional(),
-  confirmedConcurrentScanId: z.array(z.string()).max(0).optional(),
+  userContextStdin: z.boolean().optional(),
+  userContext: text,
+  scope: text,
+  confirmedConcurrentScanId: z.array(z.string()).optional(),
 });
 const positive = z.int().positive();
 const settings = z.strictObject({
@@ -38,83 +39,68 @@ const settings = z.strictObject({
   maxTimeHours: z.number().positive().max(96),
 });
 
-// Use the registration snapshot first. The shared setup resolver handles
-// bundled defaults and defers user TOML configuration to Python.
+// Use the stored registration snapshot for the lifetime of a run. In particular,
+// a rejoin must not depend on the current home or project configuration.
 export function beginRegistered(
   db: DatabaseSync,
   decode: TextDecoder,
   request: z.infer<typeof begin>,
 ) {
   const { scanId, modelThreadId } = request;
-  const row = db
+  if (
+    request.userContext !== undefined ||
+    request.userContextStdin ||
+    (request.scope ?? ".") !== "." ||
+    request.confirmedConcurrentScanId?.length
+  )
+    throw new Error("scan-id cannot be combined with target setup fields.");
+  const caller = optionalText(request.threadId, 512);
+  if (!caller) throw new Error("thread-id is required.");
+  const scan = scanOwner(db, scanId);
+  const { row, token: claim, continuation: thread } = scan;
+  const stored = db
     .prepare(
-      `SELECT s.workspace_id, s.handoff_status, w.active_scan_id,
-    CAST(w.deep_scan_config_json AS BLOB) AS config,
-    CAST(json_object('path',s.target_path,'generation',s.repository_generation,
-      'userContext',s.user_context,'claim',s.handoff_claim_token,'thread',s.continuation_thread_id,
-      'owner',s.deep_scan_owner_thread_id,'workspace',w.thread_id) AS BLOB) AS registration,
-    r.status AS existing
+      `
+    SELECT CAST(w.deep_scan_config_json AS BLOB) AS config,
+      CAST(json_object('path',s.target_path,'generation',s.repository_generation,
+        'userContext',s.user_context,'owner',s.deep_scan_owner_thread_id,'workspace',w.thread_id) AS BLOB) AS registration,
+      r.status AS existing
     FROM scans s JOIN workspaces w ON w.id=s.workspace_id
     JOIN security_targets t ON t.id=s.target_id AND t.current_path=s.target_path
     LEFT JOIN deep_scan_runs r ON r.scan_id=s.id
-    WHERE s.id=? AND s.mode='deep' AND s.status='running' AND (s.recipe_json IS NOT NULL OR s.deep_scan_owner_thread_id IS NOT NULL)`,
+    WHERE s.id=?`,
     )
     .get(scanId);
-  if (
-    !row ||
-    (row.config === null && (request.joinOnly || row.existing !== null))
-  )
-    throw new DeepRequiresPython();
-  const config =
-    row.config === null
-      ? deepSetup(request.deepScanProjectJson)
-      : parseJson(decode.decode(row.config as Uint8Array));
+  const mismatch =
+    "The saved scan no longer matches the selected repository checkout.";
+  if (!stored) throw new Error(mismatch);
   const registration = JSON.parse(
-    decode.decode(row.registration as Uint8Array),
+    decode.decode(stored.registration as Uint8Array),
   ) as {
     path: string;
     userContext: string | null;
     generation: string | null;
-    claim: string | null;
-    thread: string | null;
     owner: string | null;
     workspace: string | null;
   };
-  const { path, generation, claim, thread, owner, workspace } = registration;
-  if (!isRecord(config)) throw new DeepRequiresPython();
-  const parsed = settings.safeParse(config.settings);
-  if (!parsed.success) throw new DeepRequiresPython();
+  const { path, generation, owner, workspace } = registration;
   if (generation) {
     const live = repositoryScope(db, path, decode);
     if (live?.path !== path || live.generation !== generation)
-      throw new DeepRequiresPython();
+      throw new Error(mismatch);
   } else {
     const inspected = inspectTarget(path, db);
     if (
-      !inspected ||
-      targetBinding(db, inspected.target, inspected.tools)?.generation !== null
+      targetBinding(db, inspected.target, inspected.tools).generation !== null
     )
-      throw new DeepRequiresPython();
+      throw new Error(mismatch);
   }
-  const caller = stripScanText(request.threadId);
-  const model =
-    request.model === undefined ? null : stripScanText(request.model) || null;
-  if (
-    !caller ||
-    Array.from(caller).length > 512 ||
-    (model && Array.from(model).length > 200)
-  )
-    throw new DeepRequiresPython();
-  if (
-    modelThreadId !== undefined &&
-    claim === null &&
-    (row.handoff_status === "pending" ||
-      modelThreadId !== (thread || owner || workspace))
-  )
-    throw new DeepRequiresPython();
-
+  requireModelOwner(scan, modelThreadId);
   const now = timestamp();
   if (
+    row.mode === "deep" &&
+    row.status === "running" &&
+    (row.cli || thread === caller) &&
     owner === null &&
     workspace === null &&
     row.handoff_status === "delivered"
@@ -128,11 +114,11 @@ export function beginRegistered(
       throw new Error(
         "A scan can only be orchestrated from its owning Codex thread.",
       );
-    db.prepare("UPDATE workspaces SET thread_id=?,updated_at=? WHERE id=?").run(
-      caller,
-      now,
-      row.workspace_id,
-    );
+    // Only a registered scan may claim a workspace shared by historical scans.
+    if (row.cli)
+      db.prepare(
+        "UPDATE workspaces SET thread_id=?,updated_at=? WHERE id=?",
+      ).run(caller, now, row.workspace_id);
     db.prepare(
       "UPDATE scans SET deep_scan_owner_thread_id=?,updated_at=? WHERE id=?",
     ).run(caller, now, scanId);
@@ -143,12 +129,30 @@ export function beginRegistered(
       );
     requireContinuation(row.handoff_status, claim, request.claimToken);
   }
+  if (row.mode !== "deep")
+    throw new Error("Deep Scan orchestration requires a scan in deep mode.");
+  if (request.joinOnly && stored.existing === null && stored.config === null)
+    return { newScanTarget: path };
+  const model = optionalText(request.model, 200);
   if (model || request.reasoningEffort !== undefined)
     db.prepare(
       "UPDATE scans SET model=COALESCE(?,model),reasoning_effort=COALESCE(?,reasoning_effort) WHERE id=?",
     ).run(model, request.reasoningEffort ?? null, scanId);
-  if (row.existing === null) {
-    if (row.config === null)
+  const config =
+    stored.config === null
+      ? stored.existing === null
+        ? deepSetup(request.deepScanProjectJson)
+        : {}
+      : parseJson(decode.decode(stored.config as Uint8Array));
+  if (!isRecord(config))
+    throw new Error("The saved Deep Scan configuration is invalid.");
+  if (stored.existing === null) {
+    if (row.status !== "running")
+      throw new Error("Only a running Deep Scan can start orchestration.");
+    const parsed = settings.safeParse(config.settings);
+    if (!parsed.success)
+      throw new Error("The saved Deep Scan settings are invalid.");
+    if (stored.config === null)
       db.prepare(
         "UPDATE workspaces SET deep_scan_config_json=? WHERE id=?",
       ).run(JSON.stringify(config), row.workspace_id);
@@ -163,8 +167,8 @@ export function beginRegistered(
     );
   }
   return {
-    startDisposition: row.existing === null ? "created" : "joined",
-    ...(row.active_scan_id === scanId && "validation" in config
+    startDisposition: stored.existing === null ? "created" : "joined",
+    ...(scan.active === scanId && "validation" in config
       ? { validationProviderConfiguration: config.validation }
       : {}),
   };

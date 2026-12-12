@@ -57,8 +57,76 @@ function exists(output: string) {
   );
 }
 
-// Run only on Linux with procfs. All directory mutations use held descriptors.
-// Return false when Python can safely handle an unsupported destination.
+// Linux pins lookup to a held directory. Other platforms repeat the
+// canonical-path and directory-identity checks before publishing.
+async function bindDirectory(
+  path: string,
+  canonical: string,
+  expected: BigIntStats,
+  context: string,
+) {
+  const dir =
+    process.platform === "win32" ? undefined : await open(path, directoryFlags);
+  const descriptor =
+    process.platform === "linux" && dir ? descriptorPath(dir) : undefined;
+  async function verify() {
+    const current = await lstat(canonical, metadata);
+    if (
+      !current.isDirectory() ||
+      !same(expected, current) ||
+      (dir && !same(expected, await dir.stat(metadata))) ||
+      !(await realpath(canonical, { encoding: "buffer" })).equals(
+        Buffer.from(canonical),
+      ) ||
+      (descriptor &&
+        !(await readlink(descriptor, { encoding: "buffer" })).equals(
+          Buffer.from(canonical),
+        ))
+    )
+      throw new CodexSecurityError(
+        `${context}: changed while it was being opened`,
+      );
+  }
+  try {
+    await verify();
+    return { path: descriptor ?? canonical, verify, close: () => dir?.close() };
+  } catch (error) {
+    await dir?.close();
+    throw error;
+  }
+}
+
+// A filesystem without hard links still provides exclusive file creation.
+// Publish the admitted bytes directly without reopening the staged path.
+async function writeExclusive(
+  path: string,
+  output: string,
+  bytes: Buffer,
+  signal?: AbortSignal,
+) {
+  const file = await open(path, "wx", 0o600).catch(
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === "EEXIST") throw exists(output);
+      throw error;
+    },
+  );
+  try {
+    await file.writeFile(bytes, { signal });
+    await file.sync();
+  } catch (error) {
+    if (
+      same(
+        await file.stat(metadata),
+        await lstat(path, metadata).catch(missing),
+      )
+    )
+      await unlink(path);
+    throw error;
+  } finally {
+    await file.close();
+  }
+}
+
 export async function writeExportFile(
   {
     scanDir,
@@ -73,7 +141,7 @@ export async function writeExportFile(
   bytes: Buffer,
   scanIdentity: Identity,
   unsealedModel = false,
-): Promise<boolean> {
+): Promise<void> {
   const scan = resolve(scanDir);
   const path = resolve(output);
   const local = relative(scan, path);
@@ -105,11 +173,12 @@ export async function writeExportFile(
   const scanInfo = await verifyScan();
   if (!inside) {
     // Case-folded paths and bind mounts can alias the scan without sharing
-    // its spelling. Let Python classify these before creating anything.
+    // its spelling. Reject ambiguous locations before creating anything.
     for (const ancestor of pathAncestors(base))
       if (same(scanInfo, await stat(ancestor, metadata).catch(missing))) {
-        await verifyScan();
-        return false;
+        throw new CodexSecurityError(
+          "The export output path cannot overwrite a scan artifact.",
+        );
       }
   }
   const expected = inside ? scanInfo : await lstat(base, metadata);
@@ -125,20 +194,11 @@ export async function writeExportFile(
     throw new CodexSecurityError(
       `${context}: expected a canonical non-symlink directory`,
     );
-  const root = await open(base, directoryFlags);
+  const root = await bindDirectory(base, base, expected, context);
   let parent = root;
   try {
-    if (
-      !same(expected, await root.stat(metadata)) ||
-      !(await readlink(descriptorPath(root), { encoding: "buffer" })).equals(
-        Buffer.from(base),
-      )
-    )
-      throw new CodexSecurityError(
-        `${context}: changed while it was being opened`,
-      );
     if (inside) {
-      const exports = join(descriptorPath(root), "exports");
+      const exports = join(root.path, "exports");
       try {
         const created = await mkdir(exports, { mode: 0o700 }).then(
           () => true,
@@ -157,7 +217,12 @@ export async function writeExportFile(
             "exports: process umask prevents owner access to the new directory",
           );
         }
-        parent = await open(exports, directoryFlags);
+        parent = await bindDirectory(
+          exports,
+          dirname(path),
+          await lstat(exports, metadata),
+          label,
+        );
       } catch (cause) {
         if (cause instanceof CodexSecurityError) throw cause;
         throw new CodexSecurityError(
@@ -166,7 +231,7 @@ export async function writeExportFile(
         );
       }
     }
-    const destination = join(descriptorPath(parent), name);
+    const destination = join(parent.path, name);
     const existing = await lstat(destination, metadata).catch(missing);
     if (inside) {
       const helper = await contractHelper();
@@ -190,10 +255,7 @@ export async function writeExportFile(
       );
     signal?.throwIfAborted();
 
-    const stage = join(
-      descriptorPath(parent),
-      `.${randomBytes(16).toString("hex")}.tmp`,
-    );
+    const stage = join(parent.path, `.${randomBytes(16).toString("hex")}.tmp`);
     const file = await open(stage, "wx", 0o600);
     try {
       if (format === "md") await file.chmod(0o600);
@@ -201,14 +263,7 @@ export async function writeExportFile(
       await file.sync();
       if (avitTemplate) await checkTemplateOutput(avitTemplate, destination);
       await verifyScan();
-      if (
-        !(
-          await readlink(descriptorPath(parent), { encoding: "buffer" })
-        ).equals(Buffer.from(dirname(path)))
-      )
-        throw new CodexSecurityError(
-          `${label}: parent changed before publication`,
-        );
+      await parent.verify();
       if (!noClobber) {
         const current = await lstat(destination, metadata).catch(missing);
         if (current && !same(current, existing))
@@ -231,13 +286,14 @@ export async function writeExportFile(
           if (code === "EEXIST") throw exists(output);
           if (code && needsExclusiveRename.has(code)) {
             await verifyScan();
-            // The Python exporter would reopen the scan without its saved digest.
+            // Never retry a saved export after an exclusive publication failure.
             if (expectedManifestDigest !== undefined)
               throw new CodexSecurityError(
                 `Exclusive write failed on this filesystem (${code}). Retrying could export a different version of the saved scan. Choose another output directory.`,
                 { cause: error },
               );
-            return false;
+            await parent.verify();
+            return await writeExclusive(destination, output, bytes, signal);
           }
           throw error;
         }
@@ -250,7 +306,6 @@ export async function writeExportFile(
             `${label}: staged contents changed during publication`,
           );
       } else await rename(stage, destination);
-      return true;
     } finally {
       try {
         if (

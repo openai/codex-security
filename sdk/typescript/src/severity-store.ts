@@ -24,7 +24,7 @@ import {
 /** @internal */
 export class SeverityStore {
   private readonly reviewId = randomUUID();
-  private options?: Promise<Omit<WorkbenchCommandOptions, "python">>;
+  private options?: Promise<WorkbenchCommandOptions>;
 
   constructor(
     private readonly environment: NodeJS.ProcessEnv,
@@ -158,9 +158,7 @@ export class SeverityStore {
     );
   }
 
-  private async resolveOptions(): Promise<
-    Omit<WorkbenchCommandOptions, "python">
-  > {
+  private async resolveOptions(): Promise<WorkbenchCommandOptions> {
     const environment = workbenchEnvironment(this.environment);
     requireOutputOutsideRepository(
       this.scanDirectory,

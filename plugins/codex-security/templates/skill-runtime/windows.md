@@ -91,11 +91,11 @@ Supply the scope relative to the repository or as an absolute path. The helper a
 
 ## recover-scan-results
 
-Recover retained checkpoints for the selected stopped scan. Use `CODEX_SECURITY_PYTHON_COMMAND` when set, then `PYTHON`, then `python`.
+Recover retained checkpoints for the selected stopped scan. Use `CODEX_MCP_NODE_PATH` when set, then `node`.
 
 ```powershell
-$recoveryPython = if ($env:CODEX_SECURITY_PYTHON_COMMAND) { $env:CODEX_SECURITY_PYTHON_COMMAND } elseif ($env:PYTHON) { $env:PYTHON } else { 'python' }
-& $recoveryPython '<plugin_dir>\scripts\workbench_db.py' recover-scan-results --scan-id '<scan_id>'
+$recoveryNode = if ($env:CODEX_MCP_NODE_PATH) { $env:CODEX_MCP_NODE_PATH } else { 'node' }
+& $recoveryNode '<plugin_dir>\scripts\workbench_db.mjs' recover-scan-results --scan-id '<scan_id>'
 ```
 
 ## scope-binding

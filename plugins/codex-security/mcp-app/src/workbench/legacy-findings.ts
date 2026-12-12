@@ -22,7 +22,7 @@ type Access = {
   pluginRoot?: string;
 };
 
-// Python restores the whole scan even when the requested page is empty.
+// Restore every matching legacy row, even when the requested page is empty.
 // An assigned worker only initiates a repair for its own missing details.
 export async function backfillLegacyDetails(
   db: DatabaseSync,
@@ -53,7 +53,6 @@ export async function backfillLegacyDetails(
     return true;
   access.authorize?.(id);
   if (
-    process.platform !== "linux" ||
     access.checkTarget ||
     db.prepare("SELECT 1 FROM scans WHERE target_id IS NULL LIMIT 1").get() ||
     usesScanAdmissions(db)
@@ -109,10 +108,11 @@ export async function backfillLegacyDetails(
       f.confidence.level !== confidence ||
       f.remediation !== remediation
     )
-      return false;
+      continue;
     updates.push({ occurrence, details: contractJson(f) });
   }
 
+  if (!updates.length) return false;
   db.exec("BEGIN IMMEDIATE");
   try {
     // Do not refresh reports or pin history against changed authorization,
@@ -122,7 +122,7 @@ export async function backfillLegacyDetails(
     try {
       await writePreparedScanFinalization(prepared);
     } catch (error) {
-      // A read-only archive can still be served by the legacy reader.
+      // Read-only archives retain their indexed occurrence summaries.
       const cause = error instanceof Error ? error.cause : undefined;
       if (
         typeof (error as NodeJS.ErrnoException)?.errno === "number" ||

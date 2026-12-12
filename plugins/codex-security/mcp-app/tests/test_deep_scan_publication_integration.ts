@@ -1,4 +1,4 @@
-import { fixturePython as python } from "./support/python.ts";
+import { workbenchPath } from "./support/commands.ts";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import {
@@ -41,7 +41,6 @@ type PublicationFixture = Awaited<ReturnType<typeof createFixture>>;
 const execFileAsync = promisify(execFile);
 const testsRoot = import.meta.dirname;
 const { pluginRoot, serverPath } = await buildTemporaryServer();
-const workbenchPath = path.join(pluginRoot, "scripts", "workbench_db.py");
 const owner = "publication-test-owner";
 const reviewState: ScanDraftInput["reviewState"] = {
   surfaces: [],
@@ -553,8 +552,13 @@ async function createFixture(t: TestContext, { cap = 1, streak = 1 } = {}) {
   let now = instant;
   const runWorkbench: RunArtifactWorkbench = async (args, input) => {
     const child = execFileAsync(
-      python,
-      [path.join(testsRoot, "clock_workbench.py"), workbenchPath, ...args],
+      process.execPath,
+      [
+        "--import",
+        new URL("./support/workbench-hooks.mjs", import.meta.url).href,
+        workbenchPath,
+        ...args,
+      ],
       {
         cwd: pluginRoot,
         env: { ...environment, TEST_WORKBENCH_NOW: now },

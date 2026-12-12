@@ -184,7 +184,8 @@ export function captureWorkers(
   }: { preserveReduction?: boolean; recovering?: boolean } = {},
 ) {
   const dir = String(scan.scan_dir);
-  const observed = observeWorkers(db, scan, preserveReduction);
+  const deadline = !("status" in binding);
+  const observed = observeWorkers(db, scan, preserveReduction, deadline);
   if (
     !observed ||
     (!observed.drafts.length && !manifest) ||
@@ -193,7 +194,8 @@ export function captureWorkers(
     return;
   const { observations } = observed;
   const captured =
-    manifest && captureParent(scan, manifest, true, observations);
+    manifest &&
+    captureParent(scan, manifest, true, observations, preserveReduction);
   if (manifest && !captured) return;
   if (captured && observed.drafts.length && !preserveReduction) {
     const [parent, result] = captured.documents;
@@ -238,11 +240,14 @@ export function captureWorkers(
     if (existing && !existing.equals(data)) return;
     if (!existing) files.set(name, data);
   }
+  const workerStart = Array.isArray(documents[1].findings)
+    ? documents[1].findings.length
+    : 0;
   if (
     !projectWorkers(
       scan,
       documents,
-      observed.drafts,
+      structuredClone(observed.drafts),
       binding.scope.excludePaths as string[],
     )
   )
@@ -305,13 +310,15 @@ export function captureWorkers(
   return {
     documents,
     modelSource: model?.source,
+    workerStart,
+    warnings: [...observed.warnings],
     async publishCheckpoint() {
       const root = checkedRoot();
       try {
         if (
           !isDeepStrictEqual(
             observed,
-            observeWorkers(db, scan, preserveReduction),
+            observeWorkers(db, scan, preserveReduction, deadline),
           ) ||
           (!captured && !workerOnly()) ||
           (recovering && !verifyWorkerSelection(scan, observations, model))

@@ -43,8 +43,6 @@ import {
   requirePrivateOutputDirectory,
   requireSecureOutputAncestry,
   resolvePluginPath,
-  resolvePluginPython,
-  resolveScanPython,
   runWorkbench,
   validateOutputDir,
   writeScanDraft,
@@ -74,7 +72,6 @@ export interface ImportScanPreview {
 export interface ImportScanDependencies {
   environment?: ProcessEnvironment;
   runWorkbench?: typeof runWorkbench;
-  resolvePluginPython?: typeof resolvePluginPython;
   onWarning?: (warning: string) => void;
 }
 
@@ -204,16 +201,6 @@ export async function importScan(
         throw new CodexSecurityError("The retained import source has changed.");
       }
     }
-    const python = await resolveScanPython(
-      {
-        configuredPath: options.config?.pythonPath,
-        environment,
-        protectedRoot: repository,
-        signal,
-      },
-      options.config?.pluginPath === undefined ? pluginRoot : undefined,
-      dependencies.resolvePluginPython,
-    );
     const outputRoot =
       options.outputDir === undefined
         ? await preparePersistentOutputRoot(stateDirectory, "scans", "imports")
@@ -226,7 +213,7 @@ export async function importScan(
       options.archiveExisting,
     );
     const workbenchOptions: WorkbenchCommandOptions = {
-      python,
+      protectedRoot: repository,
       pluginRoot,
       environment: { ...environment, CODEX_SECURITY_STATE_DIR: stateDirectory },
       signal,

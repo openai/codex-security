@@ -51,7 +51,6 @@ test("Deep engine preserves stopped results for an option-shaped thread ID", asy
     store,
     registry,
     pluginRoot: fixture.pluginRoot,
-    pythonCommand: "fixture-python",
     parentSandbox: { filesystemDenies: [] },
     threadId: "--fixture-owner",
     handoffClaimToken,
@@ -120,7 +119,6 @@ test("Deep engine publishes an accepted historical scan without another model tu
     store,
     registry,
     pluginRoot: fixture.pluginRoot,
-    pythonCommand: "fixture-python",
     parentSandbox: { filesystemDenies: [] },
     threadId: "fixture-owner",
     savedScanCommand: async (command: string, fields: { scanId: string }) => {

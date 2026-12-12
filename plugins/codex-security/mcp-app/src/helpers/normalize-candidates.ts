@@ -241,6 +241,17 @@ function positiveLine(value: unknown, field: string): number {
   return value;
 }
 
+export function sourceLineCount(data: Buffer): number {
+  let lines = 0;
+  for (let index = 0; index < data.length; index++) {
+    if (data[index] === 13 || data[index] === 10) lines++;
+    if (data[index] === 13 && data[index + 1] === 10) index++;
+  }
+  return (
+    lines + Number(data.length > 0 && data.at(-1) !== 13 && data.at(-1) !== 10)
+  );
+}
+
 function normalizeLocations(
   row: Row,
   root: string,
@@ -273,12 +284,7 @@ function normalizeLocations(
       throw new Error("end_line: must be greater than or equal to start_line");
     const key = pathKey(source);
     if (selectedLineCount === undefined && !lineCounts.has(key)) {
-      const bytes = readFile(source);
-      const contents = bytes.toString("latin1");
-      const lines =
-        contents.split(/\r\n|[\r\n]/u).length -
-        (contents === "" || /[\r\n]$/u.test(contents) ? 1 : 0);
-      lineCounts.set(key, lines);
+      lineCounts.set(key, sourceLineCount(readFile(source)));
     }
     const count = selectedLineCount ?? lineCounts.get(key)!;
     // Empty files have a single file-level anchor at line 1.

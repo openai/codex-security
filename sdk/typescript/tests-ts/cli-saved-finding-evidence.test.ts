@@ -8,7 +8,6 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { ContinuumValidationProvider } from "../src/continuum-validation-provider.js";
 import { exportEnvironment, main, runRepositoryCommand } from "../src/cli.js";
 import type { Finding, FindingsDocument, ScanManifest } from "../src/models.js";
-import { resolvePluginPython } from "../src/runtime.js";
 import { dependencies, completePatch } from "./cli-fixtures.js";
 import { copyRegisteredDraft } from "./support/workbench-fixtures.js";
 import { readJson, writeJson } from "./support/json.js";
@@ -44,10 +43,7 @@ async function savedEvidence(git = false) {
     ...exportEnvironment(),
     CODEX_SECURITY_STATE_DIR: join(root, "state"),
   };
-  const workbench = workbenchCommand(
-    await resolvePluginPython(),
-    () => environment,
-  );
+  const workbench = workbenchCommand(() => environment);
   await mkdir(join(repository, "src"), { recursive: true });
   const revision = git
     ? createRepository(repository, "example/repo")

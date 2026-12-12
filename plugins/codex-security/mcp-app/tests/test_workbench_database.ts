@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
-import { fileURLToPath } from "node:url";
+import { execFileSync } from "node:child_process";
+import { workbenchPath } from "./support/commands.ts";
+import { backfillTargets } from "../src/workbench/repository-migrations.ts";
+const { linuxGitGeneration } = await importSource(
+  "src/workbench/git-generation.ts",
+);
 import { createHash } from "node:crypto";
 import { chmod, mkdir, readFile, stat, symlink } from "node:fs/promises";
 import { join, normalize } from "node:path";
@@ -12,10 +17,7 @@ import {
   migrationsThrough,
   openRaw,
 } from "./workbench-database-fixture.ts";
-import {
-  pythonMigrations,
-  runWorkbenchPython,
-} from "./support/python-migrations.ts";
+import { upgradeFiles } from "./support/upgrade.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import workbenchMigrations from "../../shared/workbench-migrations.json" with { type: "json" };
 import type * as Database from "../src/workbench/database.ts";
@@ -1300,7 +1302,7 @@ test("repairs completion sequences without losing recorded order or fractional p
   assert.equal(next.get()!.completion_sequence, 9007199254741000n);
 });
 
-test("partial target schemas stay repairable when repository discovery is deferred", (t) => {
+test("partial target schemas are repaired even when a checkout is missing", (t) => {
   const database = memory(t, 72);
   database.exec(`
     INSERT INTO security_targets (id, current_path, display_name, created_at, updated_at)
@@ -1310,23 +1312,18 @@ test("partial target schemas stay repairable when repository discovery is deferr
     DELETE FROM schema_migrations WHERE version=16;
   `);
   applyMigrations(database);
-  assert.equal(
-    database.prepare("SELECT 1 FROM schema_migrations WHERE version=16").get(),
-    undefined,
-  );
-  assert.equal(
+  assertMigrationNames(database, 16, 67);
+  assert.ok(
     database
       .prepare("SELECT 1 FROM sqlite_master WHERE name='scans_by_target'")
       .get(),
-    undefined,
   );
-  assert.equal(
+  assert.ok(
     database
       .prepare(
         "SELECT 1 FROM pragma_table_info('workspaces') WHERE name='target_id'",
       )
       .get(),
-    undefined,
   );
   database.exec("DELETE FROM security_targets");
   applyMigrations(database);
@@ -1375,7 +1372,7 @@ test("Node installs additive evidence columns without overwriting partially reco
   );
 });
 
-test("Node and Python upgrade repository previews without losing receipts or history", async (t) => {
+test("Repeated upgrades migrate repository previews without losing receipts or history", async (t) => {
   const checks: { path: string; check: () => void }[] = [];
   // Published schema version, followed by the historical identity migration range if installed.
   const fixtures: [string, number, number?, number?][] = [
@@ -1494,16 +1491,17 @@ test("Node and Python upgrade repository previews without losing receipts or his
       identity,
       currentVersion !== undefined
         ? "synthetic-generation"
-        : fixture.startsWith("main")
-          ? null
-          : "unestablished-legacy-identity",
+        : fixture === "partial43"
+          ? "unestablished-legacy-identity"
+          : null,
+      fixture,
     );
     assert.equal(
       initialized
         .prepare("PRAGMA table_info(scans)")
         .all()
         .some((row) => row.name === "repository_generation"),
-      !fixture.startsWith("legacy"),
+      true,
     );
     initialized.close();
     checks.push({
@@ -1550,7 +1548,7 @@ test("Node and Python upgrade repository previews without losing receipts or his
       },
     });
   }
-  pythonMigrations(checks.map((c) => c.path));
+  upgradeFiles(checks.map((c) => c.path));
   for (const { check } of checks) check();
 });
 
@@ -1601,7 +1599,13 @@ test("Node repository migration-label collisions roll back without changing stor
     });
 });
 
-test("Node database-info preserves a linked repository's stored43 history for Python", async () => {
+test("database-info upgrades a linked repository's stored43 history without losing scan visibility", async (t) => {
+  const prior = process.env.CODEX_SECURITY_GIT;
+  process.env.CODEX_SECURITY_GIT = "/usr/bin/git";
+  t.after(() => {
+    if (prior === undefined) delete process.env.CODEX_SECURITY_GIT;
+    else process.env.CODEX_SECURITY_GIT = prior;
+  });
   const directory = await temporary.create("workbench-linked-upgrade-");
   const databasePath = join(directory, "workbench.sqlite3");
   const repository = join(directory, "repository");
@@ -1612,48 +1616,64 @@ test("Node database-info preserves a linked repository's stored43 history for Py
   database.exec(
     "INSERT INTO scan_progress (scan_id,updated_at) VALUES ('scan','updated')",
   );
-  database.close();
-  runWorkbenchPython(
-    `
-import json, pathlib, sqlite3, subprocess, sys
-from datetime import datetime, timezone
-import workbench_db as workbench, workbench_schema as schema, workbench_target_state as state
-repository, linked = map(pathlib.Path, sys.argv[2:4])
-subprocess.run(['git', 'init', '-q', str(repository)], check=True)
-subprocess.run(['git', '-C', str(repository), '-c', 'user.name=Fixture', '-c',
-    'user.email=fixture@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'fixture'], check=True)
-subprocess.run(['git', '-C', str(repository), 'worktree', 'add', '-q', '--detach', str(linked)], check=True)
-with sqlite3.connect(sys.argv[1]) as connection:
-    connection.row_factory = sqlite3.Row
-    timestamp = datetime.now(timezone.utc).isoformat()
-    connection.execute('UPDATE scans SET started_at=?, created_at=?, updated_at=?', (timestamp, timestamp, timestamp))
-    connection.execute('UPDATE scan_progress SET updated_at=?', (timestamp,))
-    metadata = repository.stat()
-    connection.execute('UPDATE scans SET target_device=?, target_inode=?', (str(metadata.st_dev), str(metadata.st_ino)))
-    migration = json.loads(pathlib.Path(sys.argv[4]).read_text())[0]
-    assert migration['version'] == 43 and migration['name'] == 'persist repository identities'
-    for statement in migration['statements']:
-        connection.execute(statement)
-    connection.execute('INSERT INTO schema_migrations VALUES (?, ?, ?)',
-        (migration['version'], migration['name'], 'original'))
-    workbench.backfill_security_targets(connection)
-    identity = state._repository_identity_details(repository)
-    generation = identity.previous_value or identity.value
-    connection.execute('UPDATE security_targets SET repository_identity=?', (generation,))
-    connection.execute('UPDATE scans SET repository_generation=?', (generation,))
-`,
-    [
-      databasePath,
-      repository,
-      linked,
-      fileURLToPath(
-        new URL(
-          "./fixtures/pre-severity-repository-migrations.json",
-          import.meta.url,
-        ),
-      ),
-    ],
+  execFileSync("git", ["init", "-q", repository]);
+  execFileSync("git", [
+    "-C",
+    repository,
+    "-c",
+    "user.name=Fixture",
+    "-c",
+    "user.email=fixture@example.invalid",
+    "commit",
+    "-q",
+    "--allow-empty",
+    "-m",
+    "fixture",
+  ]);
+  execFileSync("git", [
+    "-C",
+    repository,
+    "worktree",
+    "add",
+    "-q",
+    "--detach",
+    linked,
+  ]);
+  const timestamp = new Date().toISOString();
+  const metadata = await stat(repository, { bigint: true });
+  database
+    .prepare(
+      "UPDATE scans SET started_at=?,created_at=?,updated_at=?,target_device=?,target_inode=?",
+    )
+    .run(
+      timestamp,
+      timestamp,
+      timestamp,
+      String(metadata.dev),
+      String(metadata.ino),
+    );
+  database.prepare("UPDATE scan_progress SET updated_at=?").run(timestamp);
+  const migration = historicalRepositoryMigrations[0];
+  assert.equal(migration.version, 43);
+  assert.equal(migration.name, "persist repository identities");
+  database.exec(migration.statements.join("\n"));
+  database
+    .prepare("INSERT INTO schema_migrations VALUES (?,?,?)")
+    .run(migration.version, migration.name, "original");
+  backfillTargets(database);
+  const details = linuxGitGeneration(
+    repository,
+    "/usr/bin/git",
+    "/usr/bin/stat",
   );
+  assert.ok(details);
+  database
+    .prepare("UPDATE security_targets SET repository_identity=?")
+    .run(details.previous);
+  database
+    .prepare("UPDATE scans SET repository_generation=?")
+    .run(details.previous);
+  database.close();
   const before = new DatabaseSync(databasePath);
   const generation = storedValue(before, "scans", "repository_generation");
   assert.equal(typeof generation, "string");
@@ -1662,11 +1682,11 @@ with sqlite3.connect(sys.argv[1]) as connection:
   const initialized = new DatabaseSync(databasePath);
   assert.equal(
     storedValue(initialized, "scans", "repository_generation"),
-    generation,
+    details.generation,
   );
   assert.equal(
     storedValue(initialized, "security_targets", "repository_identity"),
-    generation,
+    details.generation,
   );
   assertMigrationNames(initialized, 53);
   assert.equal(
@@ -1679,29 +1699,26 @@ with sqlite3.connect(sys.argv[1]) as connection:
     initialized
       .prepare("SELECT name FROM schema_migrations WHERE version=68")
       .get()?.name,
-    process.platform === "linux"
-      ? undefined
-      : "stabilize Linux repository generations",
+    "stabilize Linux repository generations",
   );
   initialized.close();
-  runWorkbenchPython(
-    `
-import argparse, sqlite3, sys
-import workbench_db as workbench, workbench_scan_history as history
-with sqlite3.connect(sys.argv[1]) as connection:
-    connection.row_factory = sqlite3.Row
-    workbench.apply_migrations(connection)
-    for repository in sys.argv[2:4]:
-        args = argparse.Namespace(repository=repository, scan_root=None, target_id=None,
-            mode=None, status=None, query=None, limit=None, offset=0)
-        scans = history.list_scans(connection, args)['scans']
-        assert [scan['scanId'] for scan in scans] == ['scan'], (repository, scans)
-    assert connection.execute('SELECT MAX(version) FROM schema_migrations').fetchone()[0] == workbench.MIGRATIONS[-1][0]
-`,
-    [databasePath, repository, linked],
-  );
-  // Once Python has authenticated the checkout and finished the upgrade,
-  // neither reader should relabel the identity or change any receipts.
+  for (const checkout of [repository, linked]) {
+    const result = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [workbenchPath, "list-scans", "--repository", checkout],
+        {
+          encoding: "utf8",
+          env: { ...process.env, CODEX_SECURITY_STATE_DIR: directory },
+        },
+      ),
+    );
+    assert.deepEqual(
+      result.scans.map((row: { scanId: string }) => row.scanId),
+      ["scan"],
+    );
+  }
+  // Reopening a fully migrated checkout must preserve its identity and receipts.
   const upgraded = new DatabaseSync(databasePath);
   try {
     const binding = () =>
@@ -1714,7 +1731,7 @@ with sqlite3.connect(sys.argv[1]) as connection:
     assert.equal(typeof identified.repository_identity, "string");
     const receipts = migrationHistory(upgraded);
     applyMigrations(upgraded);
-    pythonMigrations([databasePath]);
+    upgradeFiles([databasePath]);
     assert.deepEqual(binding(), identified);
     assert.deepEqual(migrationHistory(upgraded), receipts);
   } finally {

@@ -127,7 +127,6 @@ test("native patch overrides disable repository MCP while preserving host MCP", 
     {},
     {
       prepareRuntime: async () => preparedRuntime(home),
-      resolvePluginPython: async () => "/managed/python",
       createCodex: async (options) => {
         // Exercise CLI parsing: parsing these arguments as a TOML document
         // incorrectly treats quoted path components as literal keys.
@@ -361,7 +360,6 @@ test.each([
             [key]: fileProfile ? selectedKey : ` ${selectedKey} `,
             SYNTHETIC_UNUSED_KEY: "synthetic-unused-key",
           },
-          resolvePluginPython: async () => "/managed/python",
           prepareOutputDir: async () => scan,
           repositoryRevision: async () => "deadbeef",
           createCodex: (options) =>
@@ -604,7 +602,6 @@ for (const [mode, providerId, key, scenario, header] of providerCases)
           CODEX_SECURITY_STATE_DIR: join(root, "state"),
           ...environment,
         },
-        resolvePluginPython: async () => "/managed/python",
         repositoryRevision: async () => "deadbeef",
         runWorkbench: async (options, args, input) => {
           if (args[0] === "register-cli-scan")
@@ -957,7 +954,6 @@ test("standard scans do not require Deep Scan plugin capabilities", async () => 
       deepScanConfigPath: undefined,
       plugin: { ...runtime.plugin, pluginRoot: plugin, installedRoot: plugin },
     }),
-    resolvePluginPython: async () => "/managed/python",
     createCodex: codexFactory(async () => {
       throw new Error("standard scan started");
     }),
@@ -1058,7 +1054,6 @@ test("fresh and resumed discovery use native provider headers without OpenAI acc
         OPENAI_API_KEY: "synthetic-openai",
         CODEX_API_KEY: "synthetic-codex",
       },
-      resolvePluginPython: async () => "/managed/python",
       repositoryRevision: async () => "deadbeef",
       createCodex: async (options) => {
         expect(options.apiKey).toBeUndefined();
@@ -1307,7 +1302,6 @@ test.each([
               };
             return reply;
           },
-          resolvePluginPython: async () => "/managed/python",
           repositoryRevision: async () => "deadbeef",
           createCodex: async (options) => {
             const worker = await workerRuntimeSettings(options.env!);

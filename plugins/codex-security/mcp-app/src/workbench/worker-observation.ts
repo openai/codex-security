@@ -1,6 +1,8 @@
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
+import { portableRelativePath } from "../contract-values";
+import { archivedPath } from "./deep-manifest";
 import { isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
 import type { CompletionScan } from "./completion-binding";
@@ -51,9 +53,10 @@ export function observeWorkers(
   db: DatabaseSync,
   scan: CompletionScan,
   preserveReduction = false,
+  deadline = false,
 ) {
   const dir = String(scan.scan_dir);
-  if (scan.mode !== "deep" || basename(dir).includes(".previous-")) return;
+  if (scan.mode !== "deep") return;
   const rows = savedWorkers(db, String(scan.id));
   const workers = preserveReduction
     ? rows.filter(
@@ -62,6 +65,7 @@ export function observeWorkers(
     : rows;
   if (!workers.length && preserveReduction) return;
   const drafts: WorkerDraft[] = [];
+  const warnings: string[] = [];
   const observations: Observations = { sources: {}, heads: {} };
   const saved = new Map<string, Buffer>();
   const root = openScanReadRoot(dir, true);
@@ -70,6 +74,8 @@ export function observeWorkers(
     const roots: string[] = [];
     for (const row of workers) {
       if (row.kind !== "discovery" && row.kind !== "setup") return;
+      row.artifactDir = archivedPath(dir, row.artifactDir);
+      row.resultManifestPath = archivedPath(dir, row.resultManifestPath);
       const outputs = getWorkerOutputs(dir, row, (path) =>
         root.readDirectory(path),
       );
@@ -102,6 +108,7 @@ export function observeWorkers(
           path,
           observations,
           saved,
+          deadline ? warnings : undefined,
         );
         if (!evidence) return;
         const { payload, hasResult, model } = evidence;
@@ -134,8 +141,47 @@ export function observeWorkers(
           path,
           outputs[0]!.path,
           review,
+          warnings,
         );
         if (!prepared) return;
+        // A local writeup must never be rebound to the parent's same-named file.
+        const findings = structuredClone(payload.findings).filter(
+          (item, index) => {
+            const valid =
+              typeof item.title === "string" &&
+              Array.isArray(item.locations) &&
+              item.locations.every(
+                (entry) => isRecord(entry) && typeof entry.path === "string",
+              ) &&
+              (item.identity === undefined || isRecord(item.identity));
+            if (!valid)
+              warnings.push(
+                `Skipped malformed finding ${index + 1} in ${path}: invalid title, locations or identity.`,
+              );
+            return valid;
+          },
+        );
+        for (const item of findings) {
+          if (!("writeup" in item)) continue;
+          const raw = isRecord(item.writeup)
+            ? item.writeup.reportPath
+            : undefined;
+          delete item.writeup;
+          try {
+            if (typeof raw !== "string")
+              throw new Error("expected a report path");
+            const name =
+              path + "/" + portableRelativePath(raw, "worker writeup");
+            const file = root.openFile(name);
+            if (!file) throw new Error("file not found");
+            file.close();
+            warnings.push(`Retained worker writeup at ${name}.`);
+          } catch (error) {
+            warnings.push(
+              `Skipped malformed writeup in ${path}: ${(error as Error).message}.`,
+            );
+          }
+        }
         if (!archived) currentHeadOnly = !hasResult;
         const previous = attempts[0];
         // Unfinished retries can preserve distinct reports, but never infer
@@ -159,12 +205,12 @@ export function observeWorkers(
           workerId: row.id,
           attempt,
           model,
-          findings: payload.findings,
+          findings,
           review: prepared,
           accepted:
             !archived &&
             !!hasResult &&
-            payload.complete !== false &&
+            (payload.complete === true || payload.complete === undefined) &&
             row.status === "succeeded" &&
             row.resultManifestPath !== null,
         });
@@ -176,7 +222,7 @@ export function observeWorkers(
       for (const attempt of attempts) drafts.push(attempt);
     }
     root.verify();
-    return { drafts, observations, saved };
+    return { drafts, observations, saved, warnings };
   } finally {
     root.close();
   }

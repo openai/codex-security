@@ -5,7 +5,7 @@ import {
   FindingAliases,
   matchingInput,
   occurrences,
-  sameRepository,
+  repositoryMatcher,
   scanOrder,
   scans,
   type Scan,
@@ -68,6 +68,8 @@ function crossMode(
   cache = new Map<string, ReturnType<typeof sites>>(),
 ) {
   if (
+    (before.target !== after.target &&
+      (before.generation === null || before.generation !== after.generation)) ||
     before.mode === after.mode ||
     ![before, after].every((scan) =>
       ["deep", "standard"].includes(scan.mode),
@@ -139,6 +141,7 @@ export function matchingInputs(
   previous: Input[],
   current: Input[],
 ) {
+  const sameRepository = repositoryMatcher(database);
   const history = scans(
     database,
     `status='complete' AND (
@@ -179,6 +182,7 @@ export function matchingPlan(
   const compact =
     request.compact ??
     process.env.CODEX_SECURITY_MATCHING_PLAN_FORMAT === "compact";
+  const sameRepository = repositoryMatcher(database);
   const force = request.force === true;
   const saved = new Set<string>();
   const pair = (a: string, b: string) => JSON.stringify([a, b].sort());
@@ -193,6 +197,7 @@ export function matchingPlan(
       saved.add(pair(String(row.before_scan_id), String(row.after_scan_id)));
   }
   const inputs = new Map<string, Input[]>();
+  const requiresDetails = new Set<string>();
   const cache = new Map<string, ReturnType<typeof sites>>();
   const batches = [];
   let skippedPairs = 0;
@@ -213,12 +218,13 @@ export function matchingPlan(
     if (!previous.length) continue;
     if (!force) known ??= matchingHistory(database, selected);
     for (const scan of [...previous, after]) {
-      if (!inputs.has(scan.id))
-        inputs.set(
-          scan.id,
-          [...occurrences(database, scan.id, true).values()].map(matchingInput),
-        );
+      if (inputs.has(scan.id) || requiresDetails.has(scan.id)) continue;
+      const rows = [...occurrences(database, scan.id, true).values()];
+      if (rows.some((row) => row.details === "{}"))
+        requiresDetails.add(scan.id);
+      else inputs.set(scan.id, rows.map(matchingInput));
     }
+    if (requiresDetails.size) continue;
     const current = inputs.get(after.id)!;
     batches.push({
       afterScanId: after.id,
@@ -236,6 +242,7 @@ export function matchingPlan(
       }),
     });
   }
+  if (requiresDetails.size) return { requiresDetails };
   return {
     ...(compact ? { findingsByScanId: Object.fromEntries(inputs) } : {}),
     batches,

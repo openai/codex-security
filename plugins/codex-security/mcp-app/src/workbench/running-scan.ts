@@ -5,7 +5,9 @@ import { fileURLToPath } from "node:url";
 import { resolvedPathText } from "../helpers/helper-files";
 import { ancestors } from "../helpers/inventory-paths";
 import { canonicalJson } from "../record";
-import { scanParentProblem } from "../scan-read-root";
+import { reviewedFeedback } from "./scan-feedback";
+import { stringifyJson } from "../helpers/json";
+import { openScanReadRoot, scanParentProblem } from "../scan-read-root";
 import type { registrationTarget } from "./registration-target";
 import type { targetBinding } from "./workspace-setup";
 
@@ -44,9 +46,7 @@ export function createScanDirectory(
   return mkdtempSync(join(parent, segment(revision) + "_" + date + "_"));
 }
 
-// Python publishes historical dismissals in the new scan directory.
-// Keep that write with the original registrar until it moves as a unit.
-export function needsFeedback(db: DatabaseSync, binding: Binding) {
+function needsFeedback(db: DatabaseSync, binding: Binding) {
   return !!db
     .prepare(
       `
@@ -192,4 +192,24 @@ export function insertRunningScan(db: DatabaseSync, args: RunningScan) {
   db.prepare(
     "UPDATE workspaces SET active_scan_id=?, updated_at=? WHERE id=?",
   ).run(scanId, now, workspace);
+  if (!cli && needsFeedback(db, binding)) {
+    const { falsePositives } = reviewedFeedback(
+      db,
+      binding.generation ?? null,
+      scanId,
+      binding.id,
+    );
+    if (falsePositives.length) {
+      const root = openScanReadRoot(scanDir, true);
+      try {
+        root.publishFile(
+          "artifacts/01_context/false_positive_feedback.json",
+          Buffer.from(stringifyJson(falsePositives, 0) + "\n"),
+          true,
+        );
+      } finally {
+        root.close();
+      }
+    }
+  }
 }

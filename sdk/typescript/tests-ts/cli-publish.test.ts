@@ -998,7 +998,7 @@ describe("publish scan", () => {
             item: {
               id: "cmd",
               type: "command_execution",
-              command: "python -c 'write(PRIVATE_SOURCE)'",
+              command: "node -e 'write(PRIVATE_SOURCE)'",
             },
           },
           {

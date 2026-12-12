@@ -3,7 +3,7 @@ import { canonicalRoot } from "./deep-workers";
 import { openScanReadRoot } from "../scan-read-root";
 
 // Bound this optional receipt by the largest JSON the inventory writer
-// could produce, including Python's ASCII escapes, spaces and newline.
+// could produce, including ASCII escapes, spaces and newline.
 function maximumLength(scanId: string, repository: string) {
   return (
     JSON.stringify({

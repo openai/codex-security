@@ -2,16 +2,13 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 import { parseJson } from "../src/helpers/json.ts";
 import { workbenchArgs } from "../src/workbench-arguments.ts";
-import { bundledMcpUrl } from "./import-module.ts";
+import { helpersPath as helper } from "./support/commands.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 
-const helper = fileURLToPath(bundledMcpUrl("helpers"));
-
 test(
-  "local scan context agrees with Python for running and saved scans",
+  "local scan context agrees with the CLI for running and saved scans",
   { skip: process.platform !== "linux" },
   async (t) => {
     const { command, openDatabase, request, state, runWorkbench } =
@@ -108,6 +105,12 @@ test(
     await compare();
     db.prepare("UPDATE scans SET status='failed' WHERE id=?").run(other.scanId);
     db.exec("UPDATE finding_occurrences SET details_json='{}' WHERE id='20'");
-    assert.deepEqual(get({}), { requiresPython: true });
+    const legacy = get({ occurrenceId: "20" }) as {
+      scan: { findings: { occurrenceId: string; title: string }[] };
+    };
+    assert.equal(
+      legacy.scan.findings.find((row) => row.occurrenceId === "20")?.title,
+      "title",
+    );
   },
 );

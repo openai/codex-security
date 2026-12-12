@@ -40,6 +40,31 @@ const commands = {
   "prepare-scan-draft": base.extend({ modelThreadId: z.string().optional() }),
 } satisfies Record<HandoffCommand, z.ZodType>;
 
+// The stored policy uses UTC timestamps with microsecond precision. Keep
+// whole minutes separate so a long allowance does not lose the remainder.
+function investigationDeadline(start: Date, minutes: number) {
+  const fraction = (minutes % 1) * 60_000_000;
+  const lower = Math.floor(fraction);
+  const micros =
+    fraction - lower === 0.5 && lower % 2 === 0 ? lower : Math.round(fraction);
+  const deadline = new Date(
+    start.getTime() + Math.trunc(minutes) * 60000 + Math.floor(micros / 1000),
+  );
+  if (!(deadline.getUTCFullYear() <= 9999))
+    throw new Error(
+      "The requested investigation deadline is outside the supported date range.",
+    );
+  return deadline
+    .toISOString()
+    .replace("Z", String(micros % 1000).padStart(3, "0") + "Z");
+}
+
+function budgetMinutes(minutes: number) {
+  if (minutes < 0.0001)
+    return minutes.toExponential().replace(/e-(\d)$/u, "e-0$1");
+  return Number.isInteger(minutes) ? minutes.toFixed(1) : String(minutes);
+}
+
 function updateContext(
   database: DatabaseSync,
   id: string,
@@ -84,15 +109,8 @@ function updateContext(
       throw new Error(
         "max-time-minutes must be a finite positive number of minutes.",
       );
-    const ms = maxTimeMinutes * 60000;
-    const deadline = new Date(now.getTime() + ms);
-    if (!(deadline.getUTCFullYear() <= 9999))
-      throw new Error(
-        "The requested investigation deadline is outside the supported date range.",
-      );
+    const deadline = investigationDeadline(now, maxTimeMinutes);
     if (!row.timed) {
-      // Python renders small floats and submillisecond deadlines differently.
-      if (maxTimeMinutes < 0.0001 || !Number.isSafeInteger(ms)) return;
       const template = readFileSync(
         join(
           pluginRoot ?? join(__dirname, ".."),
@@ -101,17 +119,9 @@ function updateContext(
         "utf8",
       );
       const policy = template
-        .replaceAll(
-          "{{budgetMinutes}}",
-          Number.isInteger(maxTimeMinutes)
-            ? maxTimeMinutes.toFixed(1)
-            : String(maxTimeMinutes),
-        )
+        .replaceAll("{{budgetMinutes}}", budgetMinutes(maxTimeMinutes))
         .replaceAll("{{startedAt}}", now.toISOString().replace("Z", "000Z"))
-        .replaceAll(
-          "{{deadlineAt}}",
-          deadline.toISOString().replace("Z", "000Z"),
-        );
+        .replaceAll("{{deadlineAt}}", deadline);
       database
         .prepare("UPDATE scans SET investigation_policy=? WHERE id=?")
         .run(policy, id);
@@ -263,15 +273,6 @@ async function transition(
     }
     if (args.returnContext) {
       const occurrenceId = args.occurrenceId;
-      // Python records delivery before checking an occurrence. Defer that
-      // error path without persisting a partial transition here.
-      if (
-        occurrenceId !== undefined &&
-        !database
-          .prepare("SELECT 1 FROM finding_occurrences WHERE scan_id=? AND id=?")
-          .get(id, occurrenceId)
-      )
-        return;
       const begin =
         thread &&
         occurrenceId === undefined &&
@@ -291,25 +292,43 @@ async function transition(
           )
           .run(now, id);
       }
-      const context = await scanContext(
-        database,
-        id,
-        occurrenceId,
-        pluginRoot,
-        false,
-      )?.();
-      return begin && context
-        ? { ...context, beganStandardReview: true }
-        : context;
+      // Delivery is durable even if the requested occurrence was removed.
+      // Recheck the claim before returning the selected context.
+      return async () => {
+        authorizeContext(database, id, {
+          occurrenceId,
+          modelThreadId: thread ?? "",
+          contextClaimToken: token,
+        });
+        const context = await scanContext(
+          database,
+          id,
+          occurrenceId,
+          pluginRoot,
+          false,
+        )?.();
+        return begin && context
+          ? { ...context, beganStandardReview: true }
+          : context;
+      };
     }
   }
-  if (scan.active !== id) return;
-  const saved = scanResult(database, id, undefined, undefined, pluginRoot);
-  const files = await saved?.loadFiles();
-  if (!saved || !files) return;
+  const workspace = workspaceState(database, String(row.workspace_id));
+  if (!scan.active) return workspace;
+  const saved = scanResult(
+    database,
+    scan.active,
+    undefined,
+    undefined,
+    pluginRoot,
+  );
+  if (!saved || saved.scan.workspace_id !== row.workspace_id)
+    throw new Error("Codex Security scan not found.");
+  const files = await saved.loadFiles();
+  if (!files) return;
   const { reviewerFeedbackPath, coverage, ...artifacts } = files;
   return {
-    ...workspaceState(database, String(row.workspace_id)),
+    ...workspace,
     userContext: saved.result.userContext,
     results: { ...saved.result, ...artifacts },
   };
@@ -321,17 +340,20 @@ export async function handoffCommand(
   payload: unknown,
   pluginRoot?: string,
 ) {
-  if (process.platform !== "linux") return { requiresPython: true };
   const database = await openWorkbenchDatabase(path, { deferred: true });
   try {
     database.exec("BEGIN IMMEDIATE");
-    const result = await transition(database, command, payload, pluginRoot);
-    if (!result) return { requiresPython: true };
+    const action = await transition(database, command, payload, pluginRoot);
+    if (typeof action === "function") {
+      database.exec("COMMIT");
+      database.exec("BEGIN");
+    }
+    const result = typeof action === "function" ? await action() : action;
+    if (!result) throw new Error("The saved scan context could not be loaded.");
     requireFiniteNumbers(result);
     database.exec("COMMIT");
     return result;
   } finally {
-    // Closing an uncommitted transaction rolls it back before delegation.
     database.close();
   }
 }

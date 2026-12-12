@@ -11,15 +11,14 @@ import {
   archiveTransaction,
   type ArchiveOptions,
 } from "./scan-archive";
-import { parseJsonNumbers } from "../helpers/json";
+import { parseJson, requireFiniteNumbers } from "../helpers/json";
 import { isRecord } from "../record";
 import { openWorkbenchDatabase } from "./database";
-import { DeferredRepositoryRepair } from "./migrations";
+import { expandHome } from "../helpers/resolve-security-md";
 import { registerWorkflowScan } from "./finding-workflow";
 import { registrationTarget } from "./registration-target";
 import { scanContract } from "./scan-contract";
 import { inspectTarget } from "./setup-inspection";
-import { hasUnversionedFeedback } from "./scan-feedback";
 import { requireUuid } from "./scan-owner";
 import { targetBinding } from "./workspace-setup";
 
@@ -29,7 +28,6 @@ export type Registration = ArchiveOptions & {
   scanDir: string;
   registration: string;
 };
-const defer = { requiresPython: true } as const;
 
 function requireOutput(repository: string, dir: string, overwrite = false) {
   requireScanDirectory(dir);
@@ -46,27 +44,22 @@ function requireOutput(repository: string, dir: string, overwrite = false) {
 function launchRecipe(args: Registration) {
   const repository = args.repository;
   let data: unknown;
-  let unsupported = false;
   try {
-    data = parseJsonNumbers(args.registration, (value) => {
-      if (typeof value !== "number" || !Number.isFinite(value))
-        unsupported = true;
-      return value;
-    });
+    data = parseJson(args.registration);
+    requireFiniteNumbers(data);
   } catch {
     throw new Error("Scan launch recipe must be a valid JSON object.");
   }
-  if (unsupported) return;
-  if (!isRecord(data)) return;
+  if (!isRecord(data))
+    throw new Error("Scan registration must be a JSON object.");
   const registration = data;
   if (
     registration.workflowId != null &&
     typeof registration.workflowId !== "string"
   )
-    return;
+    throw new Error("Scan registration workflowId must be a string.");
   const recipe = registration.recipe;
   const checked = validateRecipe(repository, recipe);
-  if (!checked) return;
   delete checked.recipe._codexSecurityFileScopes;
   delete checked.recipe._codexSecurityHostedScanId;
   delete checked.recipe.scopeFilePaths;
@@ -81,10 +74,10 @@ export function validateRecipe(repository: string, recipe: unknown) {
     throw new Error(
       "Scan launch recipe repository must match the scanned repository.",
     );
-  if (recipe.repository.startsWith("~")) return;
-  if (!isAbsolute(recipe.repository))
+  const selectedRepository = expandHome(recipe.repository, process.env.HOME);
+  if (!isAbsolute(selectedRepository))
     throw new Error("Scan target must be an absolute local directory path.");
-  const requested = resolvedPathText(recipe.repository, false);
+  const requested = resolvedPathText(selectedRepository, false);
   if (!statSync(requested, { throwIfNoEntry: false })?.isDirectory())
     throw new Error(
       `Scan target is not a readable local directory: ${requested}`,
@@ -131,7 +124,7 @@ export function validateRecipe(repository: string, recipe: unknown) {
       /[\\\0]/u.test(path)
     )
       throw new Error(invalid);
-    if (!path.isWellFormed()) return;
+    if (!path.isWellFormed()) throw new Error(invalid);
     const selected = resolve(repository, path);
     const info = statSync(selected, { throwIfNoEntry: false });
     if (!info || !contains(repository, resolvedPathText(selected)))
@@ -177,8 +170,6 @@ export async function registerCliScan(
   pluginRoot?: string,
 ) {
   if (
-    process.platform !== "linux" ||
-    resolve(args.scanDir) !== args.scanDir ||
     Object.keys(args).some(
       (k) =>
         ![
@@ -194,16 +185,21 @@ export async function registerCliScan(
     ) ||
     typeof args.registration !== "string"
   )
-    return defer;
+    throw new Error("Invalid CLI scan registration arguments.");
   const db = await openWorkbenchDatabase(path, {
     deferred: true,
-    requireRepository: true,
-  }).catch((error: unknown) => {
-    if (!(error instanceof DeferredRepositoryRepair)) throw error;
   });
-  if (!db) return defer;
   try {
-    return await register(db, args, pluginRoot);
+    const scanDir = expandHome(args.scanDir, process.env.HOME);
+    const archivedScanDir =
+      args.archivedScanDir === undefined
+        ? undefined
+        : expandHome(args.archivedScanDir, process.env.HOME);
+    return await register(
+      db,
+      { ...args, scanDir, archivedScanDir },
+      pluginRoot,
+    );
   } finally {
     db.close();
   }
@@ -217,9 +213,9 @@ async function register(
   const dataVersion = () =>
     db.prepare("PRAGMA data_version").get()!.data_version;
   const before = dataVersion();
-  const { repository, scanDir } = args;
-  const inspected = inspectTarget(repository, db);
-  if (!inspected) return defer;
+  const { scanDir } = args;
+  const inspected = inspectTarget(args.repository, db);
+  const repository = inspected.target.targetPath;
   const { target, tools } = inspected;
   if (target.targetMetadata.isGit && !target.targetMetadata.isWorktree)
     throw new Error(
@@ -227,13 +223,12 @@ async function register(
     );
   if (!args.archiveExisting || args.archivedScanDir)
     requireOutput(repository, scanDir);
-  const launch = launchRecipe(args);
-  if (!launch) return defer;
+  const launch = launchRecipe({ ...args, repository });
   const { registration, recipe, paths } = launch;
   const binding = targetBinding(db, target, tools);
-  if (!binding) return defer;
   const identity = await registrationTarget(inspected, launch.target, paths);
-  if (!identity) return defer;
+  if (!identity)
+    throw new Error("Could not snapshot the selected working-tree changes.");
   const { diff, revision } = identity;
   const mode = diff ? "diff" : launch.mode;
   const kind = isRecord(recipe.import)
@@ -255,7 +250,7 @@ async function register(
       ? registration.surface
       : null;
   if (registration.scanId != null && typeof registration.scanId !== "string")
-    return defer;
+    throw new Error("scan-id must be a UUID.");
   const scanId =
     registration.scanId == null
       ? randomUUID()
@@ -264,7 +259,7 @@ async function register(
     registration.userContext != null &&
     typeof registration.userContext !== "string"
   )
-    return defer;
+    throw new Error("Scan registration userContext must be a string.");
   const packageVersion = text(registration.packageVersion) || null;
   const userContext = text(registration.userContext);
   if (
@@ -272,7 +267,7 @@ async function register(
       (value) => value !== null && !value.isWellFormed(),
     )
   )
-    return defer;
+    throw new Error("Scan registration requires well-formed Unicode text.");
   const workspace = randomUUID();
   const now = new Date().toISOString();
   const scope = paths.length === 1 ? paths[0] : ".";
@@ -284,32 +279,29 @@ async function register(
       ? null
       : requireUuid(args.parentScanId, "parent-scan-id");
   return archiveTransaction(db, args, now, (archive) => {
-    if (dataVersion() !== before) return defer;
+    if (dataVersion() !== before)
+      throw new Error(
+        "The selected scan target changed while the scan was starting. Try again.",
+      );
     if (parent) {
       const previous = db
         .prepare("SELECT target_id,repository_generation FROM scans WHERE id=?")
         .get(parent);
       if (!previous) throw new Error("Codex Security scan not found.");
       if (
-        previous.target_id !== binding.id ||
-        previous.repository_generation !== binding.generation
+        previous.repository_generation === null
+          ? previous.target_id !== binding.id
+          : previous.repository_generation !== binding.generation
       )
-        return defer;
+        throw new Error(
+          "A rerun must belong to the same repository as its parent scan.",
+        );
     }
     requireOutput(
       repository,
       scanDir,
       !!args.archiveExisting && !args.archivedScanDir,
     );
-    // A real scan loads feedback after registration. Defer before moving
-    // existing output if interpreting its prior decisions needs Python.
-    if (
-      args.archiveExisting &&
-      kind === "scan" &&
-      binding.generation === null &&
-      hasUnversionedFeedback(db, binding.id, scanId)
-    )
-      return defer;
     const archivedScanDir = archive();
     binding.register(now);
     db.prepare(

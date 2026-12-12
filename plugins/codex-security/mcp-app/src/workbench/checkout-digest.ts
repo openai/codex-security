@@ -6,14 +6,18 @@ import {
   closeSync,
   constants,
   lstatSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
   openSync,
   readdirSync,
   readlinkSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { tmpdir, devNull } from "node:os";
+import { join, resolve, relative } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { offlineGitEnvironment } from "../helpers/inventory-git";
-import { ancestors } from "../helpers/inventory-paths";
+import { sameFile } from "../helpers/inventory-paths";
 import { openScanReadRoot } from "../scan-read-root";
 
 const format = "codex-security-snapshot/v1";
@@ -56,49 +60,79 @@ export async function fileHash(
   }
 }
 
-// A directory in an unborn worktree needs Git's index and ignore rules.
-// Bare Git repositories can also supply a revision without a .git entry.
-function plainDirectory(target: string): boolean {
-  for (const path of ancestors(target)) {
-    const exists = (name: string) =>
-      lstatSync(join(path, name), { throwIfNoEntry: false });
-    const git = exists(".git");
-    if (exists("HEAD") || (git && (!git.isDirectory() || exists(".git/HEAD"))))
-      return false;
+// A Git directory without a revision still has index entries and ignore rules.
+// Store the listed leaves separately so traversing a path does not add unlisted
+// parent directories to the snapshot.
+export function gitSelection(git: string, target: string) {
+  const listing = checkoutGit(git, target, [
+    "ls-files",
+    "--cached",
+    "--others",
+    "--exclude-standard",
+    "-z",
+    "--",
+    ".",
+  ]);
+  if (listing.status !== 0 || !isUtf8(listing.stdout))
+    throw new Error(
+      "Could not inspect files in the selected Git working tree.",
+    );
+  const names = new Set<string>();
+  const directories = new Set<string>();
+  for (const raw of listing.stdout.toString().split("\0")) {
+    if (!raw) continue;
+    const name = raw.replace(/\/$/u, "");
+    const parts = name.split("/");
+    if (parts.some((part) => !part || part === ".." || part === "."))
+      throw new Error("Invalid file path in Git index.");
+    names.add(name);
+    for (let n = 1; n < parts.length; n++)
+      directories.add(parts.slice(0, n).join("/"));
   }
-  return true;
+  return { names, directories };
 }
 
 export async function directoryContentDigest(
   target: string,
   excluded: readonly string[] = [],
   mode: "checkout" | "source" | "evidence" = "checkout",
+  git?: string,
 ): Promise<string | undefined> {
-  if (
-    process.platform !== "linux" ||
-    resolve(target) !== target ||
-    (mode === "checkout" && !plainDirectory(target))
-  )
-    return;
+  if (resolve(target) !== target) return;
+  const scope =
+    mode === "checkout" &&
+    git &&
+    checkoutGit(git, target, ["rev-parse", "--show-toplevel"]).status === 0
+      ? gitSelection(git, target)
+      : undefined;
   const hash = createHash("sha256");
   field(hash, "format", "codex-security-directory/v1");
   const reader = openScanReadRoot(target, true);
   try {
-    if (!excluded.includes(target) && !(await visit(target, ""))) return;
+    if (!excluded.includes(target) && !(await visit(target, "", scope))) return;
     reader.verify();
     return format + ":sha256:" + hash.digest("hex");
   } finally {
     reader.close();
   }
 
-  async function visit(path: string, prefix: string): Promise<boolean> {
-    const fd = openSync(
-      path,
-      constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
-    );
+  async function visit(
+    path: string,
+    prefix: string,
+    selection?: ReturnType<typeof gitSelection>,
+    base = "",
+  ): Promise<boolean> {
+    const fd =
+      process.platform === "win32"
+        ? undefined
+        : openSync(
+            path,
+            constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+          );
     try {
-      const parent = "/proc/self/fd/" + fd;
-      // Python sorts Path objects component by component. UTF-8 byte
+      const parent =
+        process.platform === "linux" ? "/proc/self/fd/" + fd : path;
+      // Compare path names component by component. UTF-8 byte
       // order gives the same code-point order for well-formed names.
       const names = readdirSync(parent, { encoding: "buffer" }).sort(
         Buffer.compare,
@@ -106,7 +140,14 @@ export async function directoryContentDigest(
       for (const bytes of names) {
         if (!isUtf8(bytes)) return false;
         const name = bytes.toString();
-        const relative = join(prefix, name);
+        const relative = prefix ? prefix + "/" + name : name;
+        const local = relative.slice(base.length);
+        if (
+          selection &&
+          !selection.names.has(local) &&
+          !selection.directories.has(local)
+        )
+          continue;
         if (
           (mode !== "evidence" && (name === ".git" || name === ".svn")) ||
           excluded.includes(join(target, relative))
@@ -125,6 +166,10 @@ export async function directoryContentDigest(
         } catch (error) {
           unreadable(error);
         }
+        if (selection && !selection.names.has(local) && info.isDirectory()) {
+          if (!(await visit(child, relative, selection, base))) return false;
+          continue;
+        }
         field(hash, "path", relative);
         field(hash, "mode", String(info.mode & 0o7777));
         if (info.isSymbolicLink()) {
@@ -132,7 +177,15 @@ export async function directoryContentDigest(
           field(hash, "content", readlinkSync(child, { encoding: "buffer" }));
         } else if (info.isDirectory()) {
           field(hash, "kind", "directory");
-          if (!(await visit(child, relative))) return false;
+          const nested = join(target, relative);
+          const selected =
+            selection &&
+            git &&
+            lstatSync(join(child, ".git"), { throwIfNoEntry: false })
+              ? gitSelection(git, nested)
+              : undefined;
+          if (!(await visit(child, relative, selected, relative + "/")))
+            return false;
         } else if (info.isFile()) {
           const { size, digest } = await fileHash(reader, relative).catch(
             unreadable,
@@ -140,11 +193,11 @@ export async function directoryContentDigest(
           field(hash, "kind", "file");
           field(hash, "size", String(size));
           field(hash, "content-sha256", digest);
-        } else return false;
+        } else throw new Error("Unsupported local file type: " + relative);
       }
       return true;
     } finally {
-      closeSync(fd);
+      if (fd !== undefined) closeSync(fd);
     }
   }
 }
@@ -207,36 +260,70 @@ export function untrackedNames(
   git: string,
   root: string,
   paths: string[] = [],
+  replay?: NodeJS.ProcessEnv,
 ) {
-  const result = checkoutGit(git, root, [
-    "--no-literal-pathspecs",
-    "ls-files",
-    "--others",
-    "--exclude-standard",
-    "-z",
-    "--",
-    ...paths,
-  ]);
+  const result = checkoutGit(
+    git,
+    root,
+    [
+      "--no-literal-pathspecs",
+      "ls-files",
+      "--others",
+      "--exclude-standard",
+      "-z",
+      "--",
+      ...paths,
+    ],
+    replay,
+  );
   if (result.status !== 0 || !isUtf8(result.stdout)) return;
   const names = result.stdout.toString().split("\0").filter(Boolean);
   // Nested repositories require their own inventory and ignore rules.
   if (
     names.some((name) =>
-      name.split("/").some((part) => !part || part === ".." || part === "."),
+      name
+        .replace(/\/$/u, "")
+        .split("/")
+        .some((part) => !part || part === ".." || part === "."),
     )
   )
     return;
   return names.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
 }
 
-async function appendUntracked(hash: Hash, root: string, names: string[]) {
+async function appendUntracked(
+  hash: Hash,
+  root: string,
+  names: string[],
+  git: string,
+) {
   if (!names.length) return true;
   const reader = openScanReadRoot(root, true);
   try {
     for (const name of names) {
-      const path = join(root, name);
+      const path = join(root, name.replace(/\/$/u, ""));
       const info = lstatSync(path, { bigint: true, throwIfNoEntry: false });
-      if (!info?.isFile()) return false;
+      if (!info) throw new Error("Could not read untracked file: " + name);
+      field(hash, "untracked-path", name);
+      field(hash, "untracked-mode", String(info.mode & 0o7777n));
+      if (info.isSymbolicLink()) {
+        field(hash, "untracked-kind", "symlink");
+        field(
+          hash,
+          "untracked-content",
+          readlinkSync(path, { encoding: "buffer" }),
+        );
+        continue;
+      }
+      if (info.isDirectory()) {
+        const digest = await directoryContentDigest(path, [], "checkout", git);
+        if (!digest) return false;
+        field(hash, "untracked-kind", "directory");
+        field(hash, "untracked-content", digest);
+        continue;
+      }
+      if (!info.isFile())
+        throw new Error("Unsupported untracked file type: " + name);
       const { size, digest } = await fileHash(reader, name);
       const current = lstatSync(path, { bigint: true, throwIfNoEntry: false });
       if (
@@ -246,8 +333,6 @@ async function appendUntracked(hash: Hash, root: string, names: string[]) {
         current.ctimeNs !== info.ctimeNs
       )
         return false;
-      field(hash, "untracked-path", name);
-      field(hash, "untracked-mode", String(info.mode & 0o7777n));
       field(hash, "untracked-kind", "file");
       field(hash, "untracked-size", String(size));
       field(hash, "untracked-content-sha256", digest);
@@ -259,27 +344,93 @@ async function appendUntracked(hash: Hash, root: string, names: string[]) {
   }
 }
 
+export function checkSubmodules(git: string, root: string, pathspec: string) {
+  const staged = checkoutGit(git, root, [
+    "ls-files",
+    "--stage",
+    "-z",
+    "--",
+    pathspec,
+  ]);
+  if (staged.status !== 0)
+    throw new Error(
+      "Could not inspect Git submodules in the selected working tree.",
+    );
+  for (const record of staged.stdout.toString().split("\0")) {
+    if (!record.startsWith("160000 ")) continue;
+    const tab = record.indexOf("\t");
+    const id = record.split(" ")[1];
+    const parts = record.slice(tab + 1).split("/");
+    if (tab < 0 || parts.some((part) => !part || part === "." || part === ".."))
+      throw new Error(
+        "Could not inspect Git submodules in the selected working tree.",
+      );
+    let child = root;
+    if (
+      !parts.every((part) => {
+        child = join(child, part);
+        return lstatSync(child, { throwIfNoEntry: false })?.isDirectory();
+      }) ||
+      !readdirSync(child).length
+    )
+      continue;
+    const name = relative(join(root, pathspec), child);
+    const gitInfo = (field: string) => {
+      const result = checkoutGit(git, child, ["rev-parse", field]);
+      return result.status === 0
+        ? result.stdout.toString().replace(/\r?\n$/u, "")
+        : null;
+    };
+    const top = gitInfo("--show-toplevel");
+    if (!top || !sameFile(top, child))
+      throw new Error(
+        "Could not inspect initialized Git submodule contents: " + name,
+      );
+    if (gitInfo("HEAD") !== id)
+      throw new Error(
+        "Initialized Git submodules must be checked out at the revision recorded by the parent repository: " +
+          name,
+      );
+    const status = checkoutGit(git, child, [
+      "status",
+      "--porcelain=v1",
+      "-z",
+      "--untracked-files=all",
+      "--ignore-submodules=dirty",
+    ]);
+    if (status.status !== 0)
+      throw new Error("Could not inspect Git submodule contents: " + name);
+    if (status.stdout.length)
+      throw new Error(
+        "Dirty Git submodules are not supported for remediation integrity checks: " +
+          name,
+      );
+    checkSubmodules(git, child, ".");
+  }
+}
+
 /** Git must already have been selected outside every protected checkout. */
 export async function worktreeContentDigest(
   git: string,
   root: string,
   pathspec: string,
   expected?: string | null,
+  replay?: NodeJS.ProcessEnv,
 ) {
   const run = (args: string[], env?: NodeJS.ProcessEnv) =>
-    checkoutGit(git, root, args, env);
-  // Python recursively verifies gitlinks and normalizes custom binary drivers.
-  const staged = run(["ls-files", "--stage", "-z", "--", pathspec]);
-  if (
-    staged.status !== 0 ||
-    /(?:^|\0)160000 /u.test(staged.stdout.toString("latin1"))
-  )
-    return;
+    checkoutGit(git, root, args, { ...replay, ...env });
+  // A replay contains only files already checked in the original worktree.
+  if (!replay) checkSubmodules(git, root, pathspec);
   const drivers = run(
     ["config", "--name-only", "--null", "--get-regexp", "^diff\\..+\\.binary$"],
     { LC_ALL: "C" },
   );
-  if (drivers.status !== 1) return;
+  if (drivers.status !== 1 && drivers.status !== 0)
+    throw new Error("Could not inspect Git diff-driver configuration.");
+  const driverNames = drivers.stdout
+    .toString("latin1")
+    .split("\0")
+    .filter(Boolean);
   const paths = [
     ":(literal)" + pathspec,
     ":(top,glob,exclude)**/.svn",
@@ -309,31 +460,52 @@ export async function worktreeContentDigest(
           "-l1000",
           "--submodule=short",
           "-O",
-          "/dev/null",
+          devNull,
         ]
       : [];
-    const diff = run(
-      [
-        ...config,
-        "--no-literal-pathspecs",
-        "diff",
-        ...display,
-        "--binary",
-        "--full-index",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--ignore-submodules=none",
-        "HEAD",
-        "--",
-        ...paths,
-      ],
-      stable ? { GIT_DIFF_OPTS: "" } : undefined,
-    );
-    if (diff.status !== 0) return;
-    const hash = trackedHash(diff.stdout, stable);
-    const names = untrackedNames(git, root, paths);
-    if (!names || !(await appendUntracked(hash, root, names))) return;
-    return format + ":sha256:" + hash.digest("hex");
+    // A private include avoids argv size limits and preserves driver-name bytes.
+    let temporary;
+    try {
+      if (stable && driverNames.length) {
+        temporary = mkdtempSync(join(tmpdir(), "codex-security-diff-"));
+        const file = join(temporary, "drivers");
+        const text = driverNames
+          .map((key) => {
+            const driver = key.slice(5, -7).replace(/["\\]/gu, (c) => "\\" + c);
+            return '[diff "' + driver + '"]\n\tbinary = auto\n';
+          })
+          .join("");
+        writeFileSync(file, Buffer.from(text, "latin1"), {
+          mode: 0o600,
+          flag: "wx",
+        });
+        config.push("-c", "include.path=" + file);
+      }
+      const diff = run(
+        [
+          ...config,
+          "--no-literal-pathspecs",
+          "diff",
+          ...display,
+          "--binary",
+          "--full-index",
+          "--no-ext-diff",
+          "--no-textconv",
+          "--ignore-submodules=dirty",
+          "HEAD",
+          "--",
+          ...paths,
+        ],
+        stable ? { GIT_DIFF_OPTS: "" } : undefined,
+      );
+      if (diff.status !== 0) return;
+      const hash = trackedHash(diff.stdout, stable);
+      const names = untrackedNames(git, root, paths, replay);
+      if (!names || !(await appendUntracked(hash, root, names, git))) return;
+      return format + ":sha256:" + hash.digest("hex");
+    } finally {
+      if (temporary) rmSync(temporary, { recursive: true, force: true });
+    }
   }
   const current = await calculate(true);
   if (current && expected != null && current !== expected) {

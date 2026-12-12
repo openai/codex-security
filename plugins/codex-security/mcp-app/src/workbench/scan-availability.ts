@@ -1,77 +1,31 @@
-import { execFileSync } from "node:child_process";
 import { lstatSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { resolvedPathText } from "../helpers/helper-files";
-import {
-  offlineGitEnvironment,
-  protectedHostPathResolver,
-} from "../helpers/inventory-git";
-import { ancestors } from "../helpers/inventory-paths";
-import { databaseDecoder } from "./database";
+import { checkoutGit } from "./checkout-digest";
 import { isRecord } from "../record";
+import type { ScanManifest } from "../models";
+import { trackingReviewState } from "../sealed-contract";
 import { manifestIsSealed } from "../scan-finalization";
 import { readCompletionFile } from "./completion-binding";
 import { completionDocument } from "./completion-parent";
 import { requireEmptyDrafts } from "./deep-coordinator";
 import { unchangedWorkers } from "./retained-workers";
-import { savedWorkers } from "./worker-observation";
+import { observeWorkers, savedWorkers } from "./worker-observation";
 import { unchangedParent, publicationWarning } from "./frozen-parent";
-import { repositoryScope } from "./repository-scope";
+import { setupTools } from "./repository-scope";
 import { checkoutFailure } from "./scan-target";
 
 type Row = Record<string, SQLOutputValue>;
 
+// Saved findings remain readable after the checkout moves, loses its Git
+// metadata, or changes revision. Fail closed for remediation in each case.
 function currentRevision(database: DatabaseSync, scan: Row) {
   const path = String(scan.target_path);
-  if (scan.target_revision === "unversioned") {
-    // Include bare repositories. A newly created Git checkout can invalidate
-    // remediation even when the directory's inode has not changed.
-    let protectedRoot = path;
-    for (const parent of ancestors(path)) {
-      const marker = join(parent, ".git");
-      const probe = (path: string) =>
-        lstatSync(path, { throwIfNoEntry: false });
-      const gitDir = probe(marker);
-      if (gitDir) protectedRoot = parent;
-      if (
-        probe(join(parent, "HEAD")) ||
-        (gitDir && (!gitDir.isDirectory() || probe(join(marker, "HEAD"))))
-      )
-        return;
-    }
-    const git = process.env.CODEX_SECURITY_GIT;
-    if (
-      git &&
-      (resolve(git) !== git ||
-        !protectedHostPathResolver(path, [protectedRoot])(git))
-    )
-      return;
-    return "unversioned";
-  }
-
-  const scope = repositoryScope(database, path, databaseDecoder(database));
-  if (!scope?.checkout || scope.generation !== scan.repository_generation)
-    return;
-  const head = execFileSync(
-    scope.checkout.git,
-    [
-      "-c",
-      "core.fsmonitor=false",
-      "-c",
-      "i18n.logOutputEncoding=UTF-8",
-      "-C",
-      path,
-      "rev-parse",
-      "HEAD",
-    ],
-    {
-      encoding: "utf8",
-      env: offlineGitEnvironment(),
-      stdio: ["ignore", "pipe", "ignore"],
-    },
-  );
-  return head.replace(/\n$/u, "");
+  const git = setupTools(path, database)?.git;
+  if (!git) return "unversioned";
+  const head = checkoutGit(git, path, ["rev-parse", "--verify", "HEAD"]);
+  return head.status === 0 ? head.stdout.toString().trimEnd() : "unversioned";
 }
 
 export function remediationReason(database: DatabaseSync, scan: Row) {
@@ -81,7 +35,6 @@ export function remediationReason(database: DatabaseSync, scan: Row) {
   const failure = checkoutFailure(path, scan.target_inode);
   if (failure !== null) return failure;
   const revision = currentRevision(database, scan);
-  if (revision === undefined) return;
   return revision === scan.target_revision
     ? null
     : "Remediation is unavailable because the selected checkout is not at the revision that was scanned. Check out the scanned revision or start a new scan.";
@@ -109,6 +62,33 @@ export function missingParentFindings(
       !manifestIsSealed(scan) &&
       !("preservedSources" in scan) &&
       !("preservedCheckpointHeads" in scan)
+    );
+  } catch {
+    return false;
+  }
+}
+
+// A failed import can leave a complete, unpublished parent draft. Read the
+// retained documents without writing checkpoints or re-running finalization.
+function recoverableParent(dir: string, id: string) {
+  const read = (name: string) => {
+    const bytes = readCompletionFile(dir, name);
+    return bytes ? completionDocument(bytes) : undefined;
+  };
+  try {
+    const scan = read("scan-manifest.json")?.scan;
+    const findings = read("findings.json");
+    if (!isRecord(scan) || !Array.isArray(findings?.findings)) return false;
+    const coverage =
+      "coverageRef" in scan || (!("review" in scan) && !("reviewState" in scan))
+        ? read("coverage.json")
+        : trackingReviewState(scan as unknown as ScanManifest["scan"]);
+    if (!coverage) return false;
+    return (
+      !manifestIsSealed(scan) ||
+      [scan.id, findings?.scanId, coverage.scanId].every(
+        (value) => value === undefined || value === id,
+      )
     );
   } catch {
     return false;
@@ -144,23 +124,20 @@ export function recoveryNeeded(database: DatabaseSync, scan: Row) {
   )
     return false;
   const workers = savedWorkers(database, String(scan.id));
-  if (workers.length) {
-    if (scan.retained_source_digests_json !== null)
-      return unchangedWorkers(database, scan) ? false : undefined;
-    requireEmptyDrafts(database, String(scan.id), dir, workers);
-    return false;
+  if (
+    scan.seal_manifest_digest === null &&
+    recoverableParent(dir, String(scan.id))
+  )
+    return true;
+  if (scan.retained_source_digests_json !== null) {
+    return workers.length
+      ? !unchangedWorkers(database, scan)
+      : !unchangedParent(scan);
   }
-  if (scan.retained_source_digests_json !== null)
-    return unchangedParent(scan) ? false : undefined;
-  if (lstatSync(join(dir, "scan-manifest.json"), { throwIfNoEntry: false }))
-    return missingParentFindings(database, String(scan.id), dir)
-      ? false
-      : undefined;
-  for (const name of [
-    "checkpoint-head.json",
-    "checkpoint-heads",
-    "checkpoints",
-  ])
-    if (lstatSync(join(dir, name), { throwIfNoEntry: false })) return;
-  return false;
+  if (workers.length && observeWorkers(database, scan)?.drafts.length)
+    return true;
+  // A live checkpoint head may survive an interrupted publication.
+  return ["checkpoint-head.json", "checkpoint-heads", "checkpoints"].some(
+    (name) => lstatSync(join(dir, name), { throwIfNoEntry: false }),
+  );
 }

@@ -1,13 +1,15 @@
+import { hash } from "node:crypto";
+import assert from "node:assert/strict";
 import { test } from "node:test";
 import { stringifyJson } from "../src/helpers/json.ts";
 import { importSource } from "./import-module.ts";
-import { runWorkbenchPython } from "./support/python-migrations.ts";
+import { expectedResult } from "./support/expected.ts";
 
 const { boundedFindingDetails } = await importSource(
   "src/workbench/finding-preview.ts",
 );
 
-test("workbench previews share Python's byte budgets, alias priorities and code evidence selection", () => {
+test("workbench previews preserve byte budgets, alias priorities and code evidence selection", () => {
   const long = '"\\\n\0𐀀☃\x7f'.repeat(3000);
   const snippets = Array.from({ length: 5 }, (_, i) => ({
     id: String(i),
@@ -99,19 +101,14 @@ test("workbench previews share Python's byte budgets, alias priorities and code 
       remediationTests: null,
     }),
   ];
-  runWorkbenchPython(
-    `
-import json
-from finding_preview import bounded_finding_details
-from workbench_db import read_finding_details
-for i, (source, actual) in enumerate(json.load(sys.stdin)):
-    expected = bounded_finding_details(read_finding_details(source))
-    assert expected == actual, f"case {i} differs"
-`,
-    [],
-    stringifyJson(
-      cases.map((source) => [source, boundedFindingDetails(source)]),
-      0,
-    ),
-  );
+  // Include the exact truncation boundary and integer precision in each digest.
+  const expected = expectedResult("finding-preview-sha256");
+  assert.equal(expected.length, cases.length);
+  for (const [index, source] of cases.entries()) {
+    assert.equal(
+      hash("sha256", stringifyJson(boundedFindingDetails(source), 0)),
+      expected[index],
+      "preview " + index,
+    );
+  }
 });

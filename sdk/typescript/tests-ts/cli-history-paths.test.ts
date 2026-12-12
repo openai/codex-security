@@ -16,7 +16,6 @@ import { main } from "../src/cli.js";
 import { dependencies } from "./cli-fixtures.js";
 import { initGitFixture } from "./git-fixture.js";
 import { captureCli } from "./support/cli-run.js";
-import { useTestPython } from "./support/python.js";
 import { nodeCommand, runCommand } from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
@@ -27,8 +26,6 @@ import {
   copyRegisteredDraft,
   registerFixtureScans,
 } from "./support/workbench-fixtures.js";
-
-const python = useTestPython();
 
 async function bundledHistory(cwd: string, state: string, path = "") {
   const bundle = await mkdtemp(join(import.meta.dir, "..", ".scan-list-"));
@@ -68,7 +65,7 @@ test.skipIf(process.platform === "win32")(
     const alias = join(root, "alias");
     await mkdir(repository);
     await symlink(repository, alias);
-    const command = seedAliasFindings(python()!, state, repository, alias);
+    const command = seedAliasFindings(state, repository, alias);
     await symlink(state, join(root, "outputs"));
     const saved = await list("--scan-root", "outputs/alias");
     expect(saved.status, saved.stderr).toBe(0);
@@ -81,8 +78,10 @@ test.skipIf(process.platform === "win32")(
     expect(JSON.parse(saved.stdout)).toEqual(expected);
 
     const scoped = await list(repository, "--scan-root", state);
-    expect(scoped.status).toBe(2);
-    expect(scoped.stderr).toContain("missing-python");
+    expect(scoped.status, scoped.stderr).toBe(0);
+    expect(JSON.parse(scoped.stdout).scans).toMatchObject([
+      { scanId: "canonical" },
+    ]);
   },
 );
 
@@ -97,7 +96,6 @@ test.skipIf(process.platform !== "linux")(
     for (const target of [repository, other])
       initGitFixture(target, { "source.py": "value = 1\n" });
     const [local] = await registerFixtureScans(
-      python()!,
       { CODEX_SECURITY_STATE_DIR: state, PATH: "/usr/bin" },
       [
         { target: repository, scanDir: join(root, "local-results") },
@@ -182,7 +180,6 @@ test.skipIf(process.platform !== "linux")(
     initGitFixture(target, { "source.py": "value=1\n" });
     const environment = { CODEX_SECURITY_STATE_DIR: state, PATH: "/usr/bin" };
     const scans = await registerFixtureScans(
-      python()!,
       environment,
       [1, 2, 3].map((n) => ({ target, scanDir: join(root, "results-" + n) })),
     );
@@ -190,7 +187,7 @@ test.skipIf(process.platform !== "linux")(
       await copyRegisteredDraft(scanDir, scanId, { kind: "git_revision" });
       await writeJson(join(scanDir, "findings.json"), { findings: [] });
     }
-    await completeFixtureScans(python()!, environment, scans);
+    await completeFixtureScans(environment, scans);
     const history = await bundledHistory(target, state, "/usr/bin");
     const match = await history("scans", "match", "--all");
     expect(match.status, match.stderr).toBe(0);
@@ -232,12 +229,12 @@ test.skipIf(process.platform !== "linux")(
       target = join(root, "target");
     await mkdir(target);
     const environment = { CODEX_SECURITY_STATE_DIR: state };
-    const scans = await registerFixtureScans(python()!, environment, [
+    const scans = await registerFixtureScans(environment, [
       { target, scanDir: join(root, "results") },
     ]);
     const { scanId, scanDir } = scans[0]!;
     await copyRegisteredDraft(scanDir, scanId);
-    await completeFixtureScans(python()!, environment, scans);
+    await completeFixtureScans(environment, scans);
     const history = await bundledHistory(target, state);
     const run = (destination: string) =>
       history(

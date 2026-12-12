@@ -43,7 +43,6 @@ import {
   readOperationTelemetry,
 } from "../src/operation-telemetry.js";
 import { dependencies } from "./cli-fixtures.js";
-import { useTestPython } from "./support/python.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { TestClient } from "./support/api-client.js";
 import {
@@ -55,10 +54,6 @@ import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { fail } from "./support/errors.js";
 
 const { temporaryDirectory, cleanup } = createApiTestFixtures();
-const pythonOnPath =
-  process.platform === "win32"
-    ? useTestPython(false)
-    : () => Bun.which("python3") ?? Bun.which("python");
 afterEach(cleanup);
 
 type ResumeOptions = {
@@ -99,8 +94,6 @@ async function workspace(bulk = false) {
   await mkdir(join(codexHome, "sessions"), { recursive: true });
   await writeFile(join(repository, "source.py"), "# synthetic source\n");
   const input = join(root, "repositories.csv");
-  const python = pythonOnPath();
-  if (python === null) throw new Error("Python is required for this test.");
   const environment: NodeJS.ProcessEnv & {
     CODEX_SECURITY_STATE_DIR: string;
     CODEX_HOME: string;
@@ -112,7 +105,7 @@ async function workspace(bulk = false) {
     CODEX_HOME: codexHome,
     CODEX_SECURITY_STATE_DIR: join(root, "state"),
   };
-  const command = workbenchCommand(python, () => environment);
+  const command = workbenchCommand(() => environment);
   const threadId = randomUUID();
   const sessionPath = join(codexHome, "sessions", `rollout-${threadId}.jsonl`);
 
@@ -123,7 +116,6 @@ async function workspace(bulk = false) {
     scanDir,
     codexHome,
     environment,
-    python,
     command,
     threadId,
     sessionPath,
@@ -146,7 +138,6 @@ async function interruptedScan({
     repository,
     scanDir,
     environment,
-    python,
     command,
     threadId,
     sessionPath,
@@ -279,7 +270,7 @@ async function interruptedScan({
       ]);
     }
   }
-  await runWorkbenchFixtureCommands(python, environment, setupCommands);
+  await runWorkbenchFixtureCommands(environment, setupCommands);
 
   const args = bulk
     ? ["bulk-scan", input, "--output-dir", root, "--recover", "--json"]
@@ -350,7 +341,6 @@ function resumeDependencies(
           ).version;
           return runtime;
         },
-        resolvePluginPython: async () => f.python,
         runWorkbench,
         createCodex,
         ...overrides,
@@ -1324,10 +1314,11 @@ test("an upgraded plugin validates historical sealed artifacts before either res
   const plugin = JSON.parse(await readFile(pluginManifest, "utf8"));
   plugin.version = f.recipe.pluginVersion;
   await writeFile(pluginManifest, JSON.stringify(plugin));
-  await runWorkbench(
-    { python: f.python, pluginRoot: oldPlugin, environment: f.environment },
-    ["prepare-scan-completion", "--scan-id", f.scanId],
-  );
+  await runWorkbench({ pluginRoot: oldPlugin, environment: f.environment }, [
+    "prepare-scan-completion",
+    "--scan-id",
+    f.scanId,
+  ]);
   const manifestPath = join(f.scanDir, "scan-manifest.json");
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
   expect(manifest.scan.producer.version).toBe(f.recipe.pluginVersion);
