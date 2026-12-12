@@ -6,11 +6,7 @@ import type {
   ExternalFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
-import {
-  repositoryUrlKey,
-  validateExternalEvidence,
-} from "./external-import-contract.js";
-import { isWithin } from "./trusted-executable.js";
+import { validateExternalEvidence } from "./external-import-contract.js";
 import {
   array,
   normalizeRecords,
@@ -24,9 +20,11 @@ import {
 } from "./scanner-import.js";
 import {
   declaredScannerRepositoryUrl,
-  hostedSourceRepository,
+  scannerRepositoryBinding,
   validScannerRepositoryUrl,
 } from "./scanner-repository-url.js";
+import { isWithin } from "./trusted-executable.js";
+import { abortable } from "./targets.js";
 
 export const crowdstrikeReportFormat = "crowdstrike-fcs-iac/v1";
 
@@ -165,6 +163,7 @@ export async function crowdstrikeCheckout(
   declared: string | undefined,
   references: readonly ExternalSourceRepository[],
   repository: string,
+  signal?: AbortSignal,
   cloudPrefix?: string,
 ): Promise<ExternalSourceRepository | undefined> {
   if (input.report?.["format"] !== crowdstrikeReportFormat)
@@ -176,7 +175,7 @@ export async function crowdstrikeCheckout(
   const declarations: unknown[] = [
     declared,
     input.report["repositoryUrl"],
-    ...references.map(({ url }) => url),
+    references[0]?.url,
   ];
   const claims = new Set(declarations);
   const checkedScans = new Set<string>();
@@ -231,48 +230,43 @@ export async function crowdstrikeCheckout(
       (files.get(file) ?? new Set()).add(detection["file_sha256"]),
     );
   }
-  const urls = [...claims]
-    .filter((claim) => claim != null)
-    .map((claim) =>
-      declaredScannerRepositoryUrl(claim, "CrowdStrike", "local"),
-    );
-  if (new Set(urls.map((url) => repositoryUrlKey(url))).size > 1)
-    throw new CodexSecurityError(
-      "CrowdStrike findings name a different repository than --source-repository-url.",
-    );
+  const [first, ...rest] = [...claims].filter((claim) => claim != null);
+  const binding =
+    first != null
+      ? scannerRepositoryBinding(first, "CrowdStrike", "local", references)
+      : undefined;
+  if (binding) {
+    for (const claim of rest) binding.check(claim);
+  }
   // Paths are relative to where FCS ran, so a missing file means a different root or checkout.
-  // FCS follows file symlinks and records each file's SHA-256; another version gives stale lines.
+  // FCS follows symlinks. Only verify targets inside the selected checkout.
   for (const [file, hashes] of files) {
-    const path = join(repository, ...file.split("/"));
-    const target =
-      cloudPrefix === undefined ? path : await realpath(path).catch(() => null);
-    if (
-      target !== null &&
-      cloudPrefix !== undefined &&
-      !isWithin(repository, target)
-    )
+    const path = await abortable(
+      () => realpath(join(repository, file)).catch(() => null),
+      signal,
+    );
+    if (path !== null && !isWithin(repository, path))
       throw new CodexSecurityError(
-        `${JSON.stringify(file)} resolves outside the scanned checkout.`,
+        `${JSON.stringify(file)} resolves outside the checkout.`,
       );
-    if (target === null || !(await stat(target).catch(() => null))?.isFile())
+    if (
+      path === null ||
+      !(await abortable(() => stat(path).catch(() => null), signal))?.isFile()
+    )
       throw new CodexSecurityError(
         `${JSON.stringify(file)} is not in ${JSON.stringify(repository)}. Select the checkout that FCS scanned, and run the FCS CLI from its root.`,
       );
     const hash = createHash("sha256")
-      .update(await readFile(target))
+      .update(await abortable(() => readFile(path, { signal }), signal))
       .digest("hex");
     if ([...hashes].some((expected) => expected !== hash))
       throw new CodexSecurityError(
         `${JSON.stringify(file)} changed after the FCS scan. Select a checkout of the scanned commit, or scan again.`,
       );
   }
-  const url = urls[0];
-  if (
-    url === undefined ||
-    (!boundGitScan && declarations.every((claim) => claim == null))
-  )
-    return undefined;
-  return hostedSourceRepository(url);
+  return !boundGitScan && declarations.every((claim) => claim == null)
+    ? undefined
+    : binding?.source;
 }
 
 /** Read a saved FCS CLI 4.x IaC JSON report. */

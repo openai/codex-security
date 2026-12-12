@@ -14,6 +14,20 @@ import type {
   SourceReport,
 } from "./external-import-models.js";
 
+export function addSourceFindingId(
+  ids: Set<string>,
+  provider: string,
+  id: string,
+) {
+  // Older Tenzai previews preserve the original UUID spelling.
+  const key = provider === "tenzai" ? id.toLowerCase() : id;
+  if (ids.has(key))
+    throw new CodexSecurityError(
+      `Duplicate source finding id ${JSON.stringify(id)}.`,
+    );
+  ids.add(key);
+}
+
 export const SCANNER_IMPORT_MEDIA_TYPE =
   "application/vnd.openai.codex-security.scanner-imports.v1+json";
 
@@ -469,6 +483,8 @@ export function validateExternalEvidenceFields(
     }
     if (
       !authority ||
+      // HTTP parsers can treat a backslash as a slash and select another authority.
+      authority.includes("\\") ||
       authority.includes("@") ||
       /[/?#@:]/u.test(normalizedAuthority) ||
       !validHost

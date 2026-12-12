@@ -1,4 +1,7 @@
-import { prepareCrowdStrikeCloudReport } from "./external-findings-local.js";
+import {
+  checkNativeProvider,
+  prepareCrowdStrikeCloudReport,
+} from "./external-findings-local.js";
 import { readScannerJson } from "./scanner-import.js";
 import { hash, randomUUID } from "node:crypto";
 import {
@@ -25,17 +28,10 @@ import {
 } from "./private-finding-import.js";
 import { readCloudCredentials } from "./cloud-publish.js";
 import type { LocalExternalImportOptions } from "./external-findings-import.js";
-import { armorCodeRepositoryUrl } from "./armorcode-findings.js";
+import { armorCodeRepositoryUrls } from "./armorcode-findings.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
-import {
-  tenableReportFormat,
-  tenableSourceRepository,
-} from "./tenable-findings.js";
-import { crowdstrikeReportFormat } from "./crowdstrike-findings.js";
-import {
-  tenzaiReportFormat,
-  tenzaiSourceRepository,
-} from "./tenzai-findings.js";
+import { tenableSourceRepository } from "./tenable-findings.js";
+import { tenzaiSourceRepository } from "./tenzai-findings.js";
 import {
   guardianFindingId,
   guardianFindingRepository,
@@ -125,6 +121,7 @@ import {
 } from "./external-findings.js";
 import {
   canonicalNumber,
+  addSourceFindingId,
   cloudRepositoryUrlKey,
   validateImportRequest,
   SCANNER_IMPORT_MEDIA_TYPE,
@@ -586,22 +583,12 @@ function hostedSourceReferences(
     : sources;
 }
 
-const retainedReportProviders = new Map<unknown, string>([
-  [tenableReportFormat, "Tenable"],
-  [crowdstrikeReportFormat, "CrowdStrike"],
-  [tenzaiReportFormat, "Tenzai"],
-]);
-
 function checkFindingProvider(
   input: ExternalFindings,
   provider: Provider,
 ): void {
   function checkFormat(format: unknown) {
-    const name = retainedReportProviders.get(format);
-    if (name && provider !== name.toLowerCase())
-      throw new CodexSecurityError(
-        `Retained ${name} evidence requires the ${name.toLowerCase()} provider.`,
-      );
+    checkNativeProvider(format, provider);
     if (format === guardianSelectionFormat && provider !== "semgrep")
       throw new CodexSecurityError(
         "Use the semgrep provider for Guardian findings.",
@@ -892,7 +879,10 @@ function publicationIdentity(
   return { findings: parsed.findings, report: reportForJson(parsed.report) };
 }
 
-function validatePublicationFindings(parsed: ExternalFindings) {
+function validatePublicationFindings(
+  parsed: ExternalFindings,
+  provider: Provider,
+) {
   validateExternalReport(parsed.report);
   const ids = new Set<string>();
   for (const finding of parsed.findings) {
@@ -901,11 +891,7 @@ function validatePublicationFindings(parsed: ExternalFindings) {
       throw new CodexSecurityError(
         "Source finding id must contain 1–512 UTF-8 bytes and no NUL characters.",
       );
-    if (ids.has(id))
-      throw new CodexSecurityError(
-        `Duplicate source finding id ${JSON.stringify(id)}.`,
-      );
-    ids.add(id);
+    addSourceFindingId(ids, provider, id);
     finding.evidence = validateExternalEvidence(finding.evidence);
   }
 }
@@ -938,7 +924,7 @@ function normalizedPublicationInput(
     );
   if (markedSemgrep || "semgrepPlatformScope" in current)
     semgrepPlatformReportScope(current, provider);
-  validatePublicationFindings(current);
+  validatePublicationFindings(current, provider);
   checkFindingProvider(current, provider);
   return {
     current,
@@ -1127,7 +1113,8 @@ async function preparePublicationInput(
           stored?.localSourceIds,
         )
       : undefined;
-  if (crowdstrike) validatePublicationFindings(crowdstrike.report);
+  if (crowdstrike)
+    validatePublicationFindings(crowdstrike.report, "crowdstrike");
   let verifiedSource = crowdstrike?.source;
   if (typeof supplied !== "function") {
     const args = [
@@ -1700,7 +1687,7 @@ async function preparePublicationInput(
         evidence.details?.repository?.url,
       ];
       if (provider === "armorcode") {
-        urls.push(armorCodeRepositoryUrl(evidence.source_data, "cloud"));
+        urls.push(...armorCodeRepositoryUrls(evidence.source_data, "cloud"));
       } else if (provider === "wiz") {
         const native =
           hasProjection ||

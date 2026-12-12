@@ -191,6 +191,18 @@ describe("patch outcomes", () => {
     expect(await readFile(f.path("local.txt"), "utf8")).toBe("untracked");
   });
 
+  test("local patch snapshots leave untracked contents out of the Git object store", async () => {
+    await using f = await repositoryFixture();
+    await mkdir(f.path("nested"));
+    await f.write("local.txt", "untracked local work");
+    const local = f.git("hash-object", "local.txt");
+    await f.expectChanges([], async () => {}, f.path("nested"));
+    expect(() => f.git("cat-file", "-e", local)).toThrow();
+    await f.expectChanges(["app.ts"], () => f.write("app.ts"));
+    const updated = f.git("hash-object", "app.ts");
+    expect(() => f.git("cat-file", "-e", updated)).toThrow();
+  });
+
   test("reports actual changed files in full output", async () => {
     await using f = await repositoryFixture();
     const result = await f.patch(["issue", "--full-output"], {
@@ -368,29 +380,77 @@ describe("patch outcomes", () => {
     expect(started).toBe(false);
   });
 
-  test.each([
-    [[], "0 files changed."],
-    [["app.ts"], "1 file changed."],
-    [["app.ts", "other.ts"], "2 files changed."],
-  ] as const)("reports saved patch failures for %j", async (paths, message) => {
+  test.each(["committed", "directory"] as const)(
+    "saved patch excludes pre-existing edits in a %s checkout",
+    async (kind) => {
+      await using fixture = await repositoryFixture(kind);
+      const result = resultWithFindings(["high"]);
+      await fixture.write("app.ts", "local edit");
+      const outcome = await fixture.patch(["--scan", "scan-1"], {
+        result,
+        onWorkbench: () => savedScan(result, "scan-1", fixture.directory),
+        onCodex: async (_args, output) => {
+          await fixture.write("other.ts");
+          completePatch(output, { files: ["app.ts"] });
+          return 0;
+        },
+      });
+      expect(outcome.status, outcome.stderr).toBe(2);
+      expect(outcome.result).toMatchObject({
+        files: ["other.ts"],
+        patches: [{ status: "failed" }],
+        error: { code: "PATCH_FAILED" },
+      });
+      expect(await readFile(fixture.path("app.ts"), "utf8")).toBe("local edit");
+    },
+  );
+
+  test("a saved patch can report both sides of a rename", async () => {
     await using fixture = await repositoryFixture();
     const result = resultWithFindings(["high"]);
-    result.findings.findings[0]!.locations[0]!.path = "app.ts";
     const outcome = await fixture.patch(["--scan", "scan-1"], {
       result,
       onWorkbench: () => savedScan(result, "scan-1", fixture.directory),
       onCodex: async (_args, output) => {
-        if (paths.length) {
-          for (const path of paths) await fixture.write(path);
-          return 1;
-        }
-        completePatch(output);
+        fixture.git("mv", "app.ts", "renamed.ts");
+        completePatch(output, { files: ["app.ts", "renamed.ts"] });
         return 0;
       },
     });
+    expect(outcome.status, outcome.stderr).toBe(0);
+    expect(outcome.result.patches[0].status).toBe("verified");
+  });
+
+  test.each([
+    ["verified", [], "0 files changed."],
+    ["failed", ["app.ts"], "1 file changed."],
+    ["failed", ["app.ts", "other.ts"], "2 files changed."],
+    ["verified", ["app.ts"], "1 file changed."],
+    ["no_change", ["app.ts"], "1 file changed."],
+  ] as const)("saved patch %s with %j", async (status, paths, message) => {
+    await using fixture = await repositoryFixture();
+    const result = resultWithFindings(["high"]);
+    result.findings.findings[0]!.locations[0]!.path = "app.ts";
+    let turns = 0;
+    const args = ["--scan", "scan-1", "--assess-patch-risk"];
+    const outcome = await fixture.patch(args, {
+      result,
+      onWorkbench: () => savedScan(result, "scan-1", fixture.directory),
+      onCodex: async (_args, output) => {
+        turns++;
+        for (const path of paths) await fixture.write(path);
+        if (status === "failed") return 1;
+        completePatch(output, paths.length ? { status, files: [] } : {});
+        return 0;
+      },
+    });
+    expect(turns).toBe(1);
+    expect(outcome.stderr).not.toContain("Patch applied.");
     expect(outcome.status).toBe(2);
     expect(outcome.result).toMatchObject({
       ok: false,
+      applied: paths.length > 0,
+      patches: [{ status: "failed" }],
       files: [...paths],
       filesChanged: paths.length,
       error: {
