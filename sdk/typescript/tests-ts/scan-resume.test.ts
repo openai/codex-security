@@ -895,6 +895,21 @@ test("a new default Standard scan remains resumable after a network failure", as
   });
 });
 
+test.each([
+  "getaddrinfo EAI_AGAIN api.example.test",
+  "connect ENETUNREACH 2001:db8::1:443",
+  "read ECONNABORTED",
+])("a Standard scan remains resumable after %s", async (message) => {
+  const f = await interruptedScan({ mode: "standard" });
+  const initial = await f.scanCommand("get-cli-scan-resume");
+  const { code, error } = await f.resume(
+    resumeTurn(f, async () => ({ events: failedEvents(message) })),
+  );
+  expect(code).toBe(2);
+  expect(await f.scanCommand("get-cli-scan-resume")).toEqual(initial);
+  expect(error).toContain(`codex-security scans resume ${f.scanId}`);
+});
+
 test.each(["access", "local"])(
   "a Standard resume %s failure stops the scan",
   async (kind) => {

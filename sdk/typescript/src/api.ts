@@ -7397,7 +7397,7 @@ export function classifyConnectionFailure(
     return "forbidden";
   }
   if (
-    /\b(?:ENOTFOUND|ECONNRESET|ECONNREFUSED|EHOSTUNREACH|ETIMEDOUT)\b|\b(?:network|connection|TLS|DNS)\b|\berror sending request\b|\bstream closed before response\.completed\b/iu.test(
+    /\b(?:ENOTFOUND|EAI_AGAIN|ECONNRESET|ECONNREFUSED|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|ETIMEDOUT)\b|\b(?:network|connection|TLS|DNS)\b|\berror sending request\b|\bstream closed before response\.completed\b/iu.test(
       message,
     )
   ) {
