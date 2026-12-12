@@ -178,7 +178,7 @@ test.each(["local", "cloud"] as const)(
   (target) => {
     const link = "https://armorcode.example/1";
     const scoped = "https://[fe80::1%25eth0]/finding/1";
-    const future = "https://[vF.example]:service/finding/2";
+    const future = "https://[vF.example]:8443/finding/2";
     const { findings, excluded } = normalizeArmorCodeFindings(
       [
         { id: 1, title: "Primary", findingUrl: link },

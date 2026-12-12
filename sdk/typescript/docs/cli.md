@@ -1146,7 +1146,11 @@ Input rows may share a finding ID. Each occurrence ID (`occurrence_id` in CSV,
 Import creates a completed scan in local history and retains the file under
 `artifacts/import/`. Each saved row gets its own finding and occurrence IDs.
 The original IDs remain in `extensions.import`. Referenced writeup paths are
-metadata only.
+metadata only. JSON imports keep the source rule ID. For CSV, which has no
+rule ID, the source finding ID determines the rule. This keeps unrelated
+findings separate in SARIF rule metadata. JSON members must be unique within
+each object. Use well-formed Unicode and encode numbers as strings if they
+exceed the safe integer range or would lose precision.
 
 Import runs no security analysis and needs no model calls or authentication.
 `--dry-run` validates without saving. `--output-dir` and `--archive-existing`
@@ -2121,6 +2125,11 @@ and branch in the source key.
 codex-security publish findings /private/path/endor-findings.json --provider endor \
   --to local --repository . --source-key NAMESPACE/PROJECT/main --dry-run --format json
 ```
+
+JSON reports must have unique member names in each object. Each SARIF run
+must include a `results` array, even when the scanner found no issues.
+Linked evidence requires a valid HTTP(S) host and port without credentials.
+These link checks do not change raw vendor evidence.
 
 After reviewing the findings and exclusions, rerun the command without
 `--dry-run` and confirm. [Save or publish and verify](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md#save-or-publish-and-verify).

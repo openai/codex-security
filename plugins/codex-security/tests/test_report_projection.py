@@ -240,6 +240,13 @@ def test_projection_uses_top_level_attack_path_summary_as_reachability_fallback(
     assert section(markdown, "Reachability").strip() == r"Reachable via parse\_file."
 
 
+def test_missing_validation_does_not_repeat_confidence_rationale():
+    rationale = "Trace deferred pending access"
+    markdown = report_with_finding(confidence={"level": "low", "rationale": rationale})
+    assert rationale in markdown
+    assert rationale not in section(markdown, "Validation")
+
+
 def test_typed_outcomes_and_assessments_reach_their_sections():
     markdown = report_with_finding(
         validation={"status": "validated", "disposition": "reported", "result": "Write confirmed"},

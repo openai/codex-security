@@ -1,4 +1,8 @@
-import { requireJsonNumber } from "./external-import-contract.js";
+import { assertUniqueJsonKeys } from "./json-keys.js";
+import {
+  canonicalNumber,
+  requireJsonNumber,
+} from "./external-import-contract.js";
 import { isRecord } from "./record.js";
 import {
   deriveFindingIdentity,
@@ -127,14 +131,29 @@ export async function parseImportedFindings(
   try {
     // Exported findings files often start with a UTF-8 byte order mark, which
     // the CSV parser already skips.
+    const json = source.replace(/^\uFEFF/u, "");
     payload = JSON.parse(
-      source.replace(/^\uFEFF/u, ""),
-      (_key, value: unknown) => {
-        if (typeof value === "number")
+      json,
+      (key: string, value: unknown, context?: { source: string }) => {
+        if (
+          !key.isWellFormed() ||
+          (typeof value === "string" && !value.isWellFormed())
+        )
+          throw new Error("Findings JSON must contain well-formed Unicode.");
+        if (typeof value === "number") {
           requireJsonNumber(value, "Findings JSON");
+          if (
+            context!.source !== String(value) &&
+            canonicalNumber(context!.source) !== String(value)
+          )
+            throw new Error(
+              "Findings JSON number loses precision. Export the value as a string to preserve it exactly.",
+            );
+        }
         return value;
       },
     );
+    assertUniqueJsonKeys(json);
   } catch (error) {
     throw new CodexSecurityError(
       `Findings JSON could not be parsed. ${errorMessage(error)}`,
@@ -193,7 +212,7 @@ export function bindImportedFindings(
     const { writeup, ...content } = finding;
     return {
       ...content,
-      ...deriveFindingIdentity(scanId, targetId, `import.${format}`, {
+      ...deriveFindingIdentity(scanId, targetId, finding.ruleId, {
         anchor: finding.occurrenceId,
       }),
       provenance: { source: `${format}_import` },
@@ -289,7 +308,8 @@ function decodeExportedCsvCell(value: string): string {
 }
 
 export function csvRowFinding(row: CsvFindingRow): Finding {
-  const ruleId = "import.csv";
+  // CSV has no source rule. Keep unrelated findings separate in rule-level exports.
+  const ruleId = `import.csv.${row.finding_id}`;
   const anchor = row.occurrence_id;
   const fingerprint = `codex-security/v1:sha256:${sha256(
     ["codex-security/v1", CSV_TARGET_ID, ruleId, anchor, ""].join("\0"),

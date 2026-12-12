@@ -271,7 +271,7 @@ test("binds separate occurrences from the service and treats the original report
   expect(bound[0]!.findingId).not.toEqual(bound[1]!.findingId);
   expect(bound[0]!.occurrenceId).not.toEqual(bound[1]!.occurrenceId);
   expect(bound[0]).toMatchObject({
-    ruleId: "import.json",
+    ruleId: finding.ruleId,
     identity: { anchor: finding.occurrenceId },
     title: finding.title,
     summary: finding.summary,
@@ -340,4 +340,60 @@ test("import rejects numbers that the seal cannot represent, including nested ex
         PLUGIN_ROOT,
       ),
     ).rejects.toThrow(/safe integer|finite JSON numbers/u);
+});
+
+test("distinct imported rules stay separate on JSON replay and CSV conversion", async () => {
+  const original = (await sourceDocument()).findings[0]!;
+  const findings = [
+    original,
+    {
+      ...original,
+      ruleId: "second.rule",
+      occurrenceId: occurrenceId(2),
+      findingId: "csf_000000000000000000000002",
+      severity: { level: "low" as const },
+    },
+  ];
+  for (const format of ["json", "csv"] as const) {
+    const imported =
+      format === "csv" ? await parseCsv(exportCsv(findings)) : findings;
+    const bound = bindImportedFindings(imported, format, "first", "dataset");
+    const rules = bound.map((row) => row.ruleId);
+    expect(new Set(rules).size).toBe(2);
+    const replay = await parseJson(JSON.stringify({ findings: bound }));
+    expect(
+      bindImportedFindings(replay, "json", "second", "dataset").map(
+        (row) => row.ruleId,
+      ),
+    ).toEqual(rules);
+  }
+});
+
+test("preview rejects ambiguous and lossy JSON, including nested extension values", async () => {
+  const finding = (await sourceDocument()).findings[0]!;
+  const document = JSON.stringify({
+    findings: [{ ...finding, extensions: { value: "TOKEN" } }],
+  });
+  const extension = (token: string) =>
+    parseJson(document.replace('"TOKEN"', token));
+  for (const token of [
+    '"\\ud800"',
+    '{"\\udfff":1}',
+    "1e-999",
+    "1.0000000000000001",
+    '{"level":"high","l\\u0065vel":"low"}',
+  ])
+    await expect(extension(token)).rejects.toThrow("Findings JSON");
+  await expect(
+    parseJson(document.slice(0, -1) + ',"findings":[]}'),
+  ).rejects.toThrow("Duplicate JSON key");
+  const accepted = await extension(
+    '["\\ud83d\\ude00",9007199254740991,1e-80,0.4200]',
+  );
+  expect(accepted[0]!.extensions!["value"]).toEqual([
+    "😀",
+    Number.MAX_SAFE_INTEGER,
+    1e-80,
+    0.42,
+  ]);
 });

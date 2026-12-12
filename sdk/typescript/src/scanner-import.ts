@@ -1,3 +1,4 @@
+import { assertUniqueJsonKeys } from "./json-keys.js";
 import { hash } from "node:crypto";
 import { readFile, type FileHandle } from "node:fs/promises";
 import { posix } from "node:path";
@@ -306,8 +307,9 @@ export async function readScannerText(path: string): Promise<string> {
 }
 
 export function parseJsonOrJsonl(contents: string): unknown {
+  let document: unknown;
   try {
-    return JSON.parse(contents);
+    document = JSON.parse(contents);
   } catch (documentError) {
     const records: unknown[] = [];
     // Stop at a CSV header without splitting the entire Wiz export.
@@ -323,6 +325,7 @@ export function parseJsonOrJsonl(contents: string): unknown {
       if (!line.trim()) continue;
       try {
         records.push(JSON.parse(line));
+        assertUniqueJsonKeys(line);
       } catch (cause) {
         if (records.length === 0) throw documentError;
         const message = `JSONL line ${lineNumber}: ${errorMessage(cause)}`;
@@ -331,6 +334,13 @@ export function parseJsonOrJsonl(contents: string): unknown {
     }
     return records;
   }
+  try {
+    assertUniqueJsonKeys(contents);
+  } catch (cause) {
+    // A syntactically valid JSON document must not fall back to Wiz CSV.
+    throw new CodexSecurityError(errorMessage(cause), { cause });
+  }
+  return document;
 }
 
 /** Bind a normalized JSON report reader to the SDK's file entrypoint. */
@@ -356,7 +366,10 @@ export async function readScannerJson(
     );
   }
   try {
-    return parse(decoded.replace(/^\uFEFF/u, ""));
+    const json = decoded.replace(/^\uFEFF/u, "");
+    const report = parse(json);
+    assertUniqueJsonKeys(json);
+    return report;
   } catch (error) {
     throw new CodexSecurityError(
       `Scanner JSON could not be parsed. ${errorMessage(error)}`,
@@ -545,7 +558,7 @@ export function readSarifResults(
       selectRun: sarifRunContextSelector(runContext),
     };
     const label = snyk ? "SARIF" : producer;
-    return optionalArray(run["results"], `${label} results`).map((result) => ({
+    return array(run["results"], `${label} results`).map((result) => ({
       result,
       context,
     }));

@@ -10,7 +10,7 @@ import { createApiTestFixtures } from "./support/temporary-directories.js";
 const { cleanup, temporaryDirectory } = createApiTestFixtures("scan-owners-");
 afterEach(cleanup);
 
-async function fixture() {
+async function fixture(workingTree = false) {
   const root = await temporaryDirectory();
   const repository = join(root, "service");
   await mkdir(repository);
@@ -24,6 +24,7 @@ async function fixture() {
   const revision = git(root, "rev-parse", "HEAD");
   const result = new ScanResult({
     ...fakeResult(["high"]),
+    ...(workingTree ? { mode: "working_tree" as const } : {}),
     scanDir: await temporaryDirectory(),
   });
   const target = result.manifest.scan.target;
@@ -32,7 +33,7 @@ async function fixture() {
   Object.assign(result.findings.findings[0]!, {
     findingId: "first",
     occurrenceId: "first-occurrence",
-    locations: [{ path: "handler.ts", startLine: 1 }],
+    locations: [{ path: "./handler.ts", startLine: 1 }],
     title: "Handler",
     summary: "Handler issue.",
   });
@@ -106,5 +107,15 @@ test("uncommitted targets and a moved checkout permit neither inference nor writ
   git(root, "commit", "--allow-empty", "-qm", "Moved checkout");
   await expect(write()).rejects.toThrow("checkout does not match");
   expect(codex.startThread).not.toHaveBeenCalled();
+  expect(writer.restore).not.toHaveBeenCalled();
+});
+
+test("working-tree diffs cannot use the committed owners even at the same head", async () => {
+  const { target, revision, writer, write } = await fixture(true);
+  target.kind = "git_diff";
+  delete target.revision;
+  target.headRevision = revision;
+  target.baseRevision = revision;
+  await expect(write()).rejects.toThrow("committed Git content");
   expect(writer.restore).not.toHaveBeenCalled();
 });

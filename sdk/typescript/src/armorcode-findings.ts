@@ -112,14 +112,6 @@ export function normalizeArmorCodeFindings(
         );
       const { url, findingUrl } = finding;
       const primary = text(url ?? findingUrl);
-      // The shared evidence validator handles bracketed hosts, including
-      // scoped IPv6 and IPvFuture addresses that URL.canParse rejects.
-      if (
-        primary &&
-        !URL.canParse(primary) &&
-        !/^https?:\/\/\[/iu.test(primary.trimStart())
-      )
-        throw new Error("Invalid ArmorCode finding URL.");
       const evidence = {
         title: requiredText(
           finding["title"] ?? finding["name"] ?? finding["findingName"],
@@ -191,9 +183,7 @@ export function normalizeArmorCodeFindings(
       return validateEnrichedExternalEvidence(
         evidence,
         target,
-        fallback && !/\p{Cc}/u.test(fallback) && URL.canParse(fallback)
-          ? { url: fallback }
-          : undefined,
+        fallback ? { url: fallback } : undefined,
       );
     },
     (finding) =>

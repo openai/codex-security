@@ -713,7 +713,7 @@ def _finding_section(number: int, finding: dict[str, Any]) -> list[str]:
         validation.get("summary"),
         "Validation outcomes are recorded below."
         if validation_outcomes
-        else f"{finding['confidence']['rationale']} Validation details were not recorded separately.",
+        else "Validation details were not recorded separately.",
     )
     root_cause_summary = _text(
         raw_root_cause if isinstance(raw_root_cause, str) else root_cause.get("summary"),

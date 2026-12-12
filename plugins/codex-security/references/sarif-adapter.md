@@ -10,6 +10,7 @@ The adapter:
 - uses stable `ruleId` values
 - derives stable, readable rule names from `ruleId`
 - includes categories, CWE tags, and canonical remediation in rule help and result messages
+- presents remediation as literal text in the Markdown help, including Markdown or HTML in the finding
 - emits repository-relative POSIX paths
 - keeps the root-control location first for GitHub annotation when available and emits every distinct affected or code-evidence location in `locations`, so vulnerable sinks remain matchable
 - preserves the semantic fingerprint under `codexSecurity/v1`

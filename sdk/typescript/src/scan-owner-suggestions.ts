@@ -26,6 +26,7 @@ export async function writeScanOwnerSuggestions(
   const revision = target.revision ?? target.headRevision;
   if (
     result.manifest.scan.status !== "completed" ||
+    result.mode === "working_tree" ||
     !revision ||
     !["git_revision", "git_diff"].includes(target.kind)
   )

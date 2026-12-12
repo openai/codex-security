@@ -334,25 +334,28 @@ export function validateExternalEvidenceFields(
   ];
   for (const value of urls) {
     if (value === null || value === undefined) continue;
-    const url = value
-      .replace(/[\t\r\n]/gu, "")
-      .replace(/^[\u0000-\u0020]+/u, "");
-    const authority = /^https?:\/\/([^/?#]+)/iu.exec(url)?.[1];
+    const authority = /^https?:\/\/([^/?#]+)/iu.exec(value.trimStart())?.[1];
     const normalizedAuthority = (authority ?? "")
       .replace(/[@:#?]/gu, "")
       .normalize("NFKC");
-    let validHost = true;
+    let validHost = URL.canParse(value);
     if (authority?.includes("[") || authority?.includes("]")) {
-      const hostname = /^\[([^\]]+)\](?::[\s\S]*)?$/u.exec(authority)?.[1];
-      const [address, scope, extraScope] = (hostname ?? "").split("%");
-      // Cloud accepts scoped IPv6 and IPvFuture hosts in brackets.
+      const host = /^\[([^\]]+)\](?::(\d+))?$/u.exec(authority);
+      const [address, scope, extraScope] = (host?.[1] ?? "").split("%");
+      // Cloud accepts scoped IPv6 and IPvFuture hosts that URL cannot parse.
       validHost =
-        hostname !== undefined &&
-        (/^v[a-fA-F0-9]+\.[\s\S]+$/u.test(hostname) ||
-          (isIP(address!) === 6 && scope !== "" && extraScope === undefined));
+        host !== null &&
+        Number(host[2] ?? 0) <= 65535 &&
+        (/^v[a-fA-F0-9]+\.[a-zA-Z0-9._~!$&'()*+,;=:-]+$/u.test(host[1]!) ||
+          (isIP(address!) === 6 &&
+            (scope === undefined ||
+              /^[a-zA-Z0-9._~!$&'()*+,;=-]+$/u.test(scope)) &&
+            extraScope === undefined));
     }
     if (
       !authority ||
+      /\p{Cc}/u.test(value) ||
+      /\s/u.test(authority) ||
       // HTTP parsers can treat a backslash as a slash and select another authority.
       authority.includes("\\") ||
       authority.includes("@") ||

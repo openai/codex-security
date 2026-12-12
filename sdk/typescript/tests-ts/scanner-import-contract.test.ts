@@ -151,7 +151,8 @@ test.each(sarifCases)(
   async (provider, fixture) => {
     const report = fixture();
     const first = report.runs[0]!;
-    const { results: _results, ...empty } = first;
+    const { results: _results, ...missing } = first;
+    const empty = { ...missing, results: [] };
     await using root = await scopedTemporaryDirectory(
       "scanner-import-contract-",
     );
@@ -166,6 +167,8 @@ test.each(sarifCases)(
     };
     expect((await read([])).findings).toMatchObject(emptySelection);
     expect((await read([empty])).findings).toMatchObject(emptySelection);
+    for (const runs of [[missing], [first, missing]])
+      await expect(read(runs)).rejects.toThrow("results must be an array");
     await expect(read(null)).rejects.toThrow("must be an array");
     await expect(read([{ ...empty, results: null }])).rejects.toThrow(
       "must be an array",
@@ -205,3 +208,21 @@ test.each(sarifCases)(
     }
   },
 );
+
+test("scanner readers reject duplicate JSON members even in compressed reports and record streams", async () => {
+  await using root = await scopedTemporaryDirectory("scanner-import-contract-");
+  const path = join(root.path, "report.json.gz");
+  const record = '{"results":[{}],"r\\u0065sults":[]}';
+  for (const provider of ["endor", "checkmarx", "github", "wiz"] as const) {
+    await writeFile(
+      path,
+      gzipSync(provider === "wiz" ? "{}\n" + record : record),
+    );
+    await expect(
+      readExternalFindings(path, {
+        provider,
+        sourceRepositoryUrl: repositoryUrl,
+      }),
+    ).rejects.toThrow("Duplicate JSON key");
+  }
+});

@@ -27,6 +27,17 @@ class SarifProjectionTest(TestCase):
         self.finding = self.findings["findings"][0]
 
     @pytest.mark.cross_platform
+    def test_sarif_help_keeps_source_markup_literal(self) -> None:
+        remediation = "![image](https://example.test/i)\n```\n<a href='link'>link</a>"
+        self.finding["remediation"] = remediation
+        self.finding["taxonomy"]["cwe"] = ["[link](https://example.test)"]
+        run = FINALIZER.build_sarif(self.manifest, self.findings)["runs"][0]
+        help_text = run["tool"]["driver"]["rules"][0]["help"]
+        self.assertIn(remediation, help_text["text"])
+        self.assertIn(f"````\n{remediation}\n````", help_text["markdown"])
+        self.assertIn(r"\[link\]", help_text["markdown"])
+
+    @pytest.mark.cross_platform
     def test_sarif_preserves_alert_identity_when_finding_details_change(self) -> None:
         finding = self.finding
         finding["extensions"] = {"candidateId": "candidate-example", "reportId": "conflicting"}
