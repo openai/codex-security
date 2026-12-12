@@ -536,6 +536,27 @@ def test_sdk_clock_marker_is_private_to_saved_usage(deep, workbench_api):
         workbench_api["parse_scan_cost"](
             json.dumps({**usage_only, "rolloutWriteCounters": counters})
         )
+    # Rows can total less than the displayed count only while a dated
+    # minimum covers the difference.
+    smaller = {"thread:worker": [{**rows[0], "cacheWriteInputTokens": 3}, rows[1]]}
+    raised = {**equal, "rolloutWriteCounters": smaller, "rolloutWriteTimes": {"thread:worker": at}}
+    encoded = workbench_api["encode_scan_cost"](raised)
+    assert "rolloutWriteCounters" not in scan_usage.stored_scan_cost_fields(encoded)
+    restored = scan_usage.stored_scan_cost_fields(encoded, for_merge=True)
+    assert merge(restored)["rolloutWriteCounters"] == smaller
+    assert merge(restored)["rolloutWriteFloors"] == raised["rolloutWriteFloors"]
+    for invalid in (
+        {**promoted, "rolloutWriteCounters": smaller},
+        {**complete, "rolloutWriteCounters": smaller},
+        {**raised, "rolloutWriteCounters": counters},
+        {
+            **raised,
+            "rolloutWriteFloors": {"thread:worker": {"writes": 12, "at": deep.at(0).isoformat()}},
+        },
+    ):
+        with pytest.raises(SystemExit, match="invalid measured"):
+            workbench_api["encode_scan_cost"](invalid)
+
     for change in (
         {"at": deep.at(3).isoformat()},
         {"inputTokens": 49},
@@ -2282,6 +2303,38 @@ def test_worker_minimum_survives_a_correction_to_a_reset_total(
     # Replaying the reset cannot block the next update from the sibling.
     update("sibling", _partial_writes(deep, 12, 15))
     assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == expected + 1
+
+
+@pytest.mark.parametrize("first", [0, 10])
+@pytest.mark.parametrize("at, gap", [(7, 1), (8, 1), (8, 0)])
+@pytest.mark.parametrize("save", [False, True])
+def test_worker_minimum_keeps_reset_rows_for_the_next_retry(deep, first, at, gap, save):
+    deep.write_parent_rollout([_token_event(deep.at(2), 100, writes=0)])
+    deep.write_rollout("worker", _reset_turns(deep, (2, 3), (6, 9)), parent="scan-parent")
+    deep.write_rollout("sibling", [_token_event(deep.at(4), 150, writes=9)], parent="scan-parent")
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 21
+
+    def update(name, events):
+        _rollout(deep.target.parent, name, events, parent_thread_id="scan-parent")
+
+    update("worker", _partial_writes(deep, 8, 7, gap=gap))
+    update("sibling", _partial_writes(deep, 8, 13))
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 25
+    if save:
+        # The minimum of seven hides the separate counts of three and one.
+        update("worker", _reset_turns(deep, (1, first), (at, 1)))
+        update("sibling", _partial_writes(deep, 10, 14))
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 21
+
+    # The newer second row supersedes the minimum. The first row is still stale.
+    update("worker", _reset_turns(deep, (1, first), (10, 1)))
+    update("sibling", _partial_writes(deep, 12, 15))
+    for _ in range(2):
+        usage = deep.fail()["scan"]["usage"]
+        assert usage["totalTokens"] == 400
+        assert usage["cacheWriteInputTokens"] == 19
+        assert usage["byRole"]["workers"]["cacheWriteInputTokens"] == 19
+        assert usage["cacheWriteInputTokensReported"] is False
 
 
 @pytest.mark.parametrize("inputs, expected", [(0, 13), (1, 9)])

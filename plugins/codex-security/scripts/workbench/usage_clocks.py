@@ -22,12 +22,22 @@ WriteCounters = list[dict[str, Any]]
 
 
 def _counter_totals_match(
-    counters: WriteCounters, tokens: Mapping[str, int], *, allow_missing: bool = False
+    counters: WriteCounters,
+    tokens: Mapping[str, int],
+    *,
+    allow_missing: bool = False,
+    minimum: int = 0,
 ) -> bool:
     if tokens.get("cacheWriteInputTokensReported") is False:
         if not allow_missing or all("at" in row for row in counters):
             return False
-    return all(sum(row[key] for row in counters) == tokens[key] for key in _CACHE_FIELDS)
+    for key in _CACHE_FIELDS:
+        total = sum(row[key] for row in counters)
+        if key == "cacheWriteInputTokens":
+            total = max(total, minimum)
+        if total != tokens[key]:
+            return False
+    return True
 
 
 @dataclass
@@ -542,9 +552,9 @@ def _merge_rollout_clocks(
     """Keep timing evidence for the winning counts, independently of coverage."""
     merged["rolloutTimes"] = source["rolloutTimes"]
     if source.get("rolloutWriteTimes"):
-        merged["rolloutWriteTimes"] = source["rolloutWriteTimes"]
+        merged["rolloutWriteTimes"] = source["rolloutWriteTimes"].copy()
     if source.get("rolloutWriteCounters"):
-        merged["rolloutWriteCounters"] = source["rolloutWriteCounters"]
+        merged["rolloutWriteCounters"] = source["rolloutWriteCounters"].copy()
     counts = source.get("rolloutCounts")
     if not counts:
         return
@@ -678,10 +688,25 @@ def _merge_write_floors(
     """Keep the rollout subtotal when a larger count has no later confirmation."""
     bounds = {**merged["rolloutTimes"], **merged.get("sdkConfirmations", {})}
     floors = {}
-    for key, at in merged.get("rolloutWriteTimes", {}).items():
+    counters = merged.get("rolloutWriteCounters", {})
+    # A minimum can coincide with the last reset row, even at the read time.
+    # Keep both timestamps so a later correction can retire just the minimum.
+    write_times = merged.get("rolloutWriteTimes", {})
+    for key in dict.fromkeys((*write_times, *counters)):
         if key not in bounds:
             continue
         current = merged["rolloutCounts"][key]
+        parts = counters.get(key)
+        above_sum = (
+            parts
+            and sum(part["cacheWriteInputTokens"] for part in parts)
+            < current["cacheWriteInputTokens"]
+        )
+        if key not in write_times and not above_sum:
+            continue
+        at = write_times.get(key, bounds[key])
+        confirmed = _timestamp_ns(at) if at is not None else None
+        upper = _timestamp_ns(bounds[key])
         rows = []
         for prior in observations:
             previous = prior.get("rolloutCounts", {}).get(key)
@@ -697,15 +722,28 @@ def _merge_write_floors(
                     continue
                 if at is None and row["writes"] == current["cacheWriteInputTokens"]:
                     continue
-                if at is not None and _timestamp_ns(at) >= _timestamp_ns(row["at"]):
+                observed = _timestamp_ns(row["at"])
+                if confirmed is not None and (
+                    observed < confirmed or (observed == confirmed and not above_sum)
+                ):
                     continue
                 # A rejected retry cannot move the clock past the winning read.
-                if _timestamp_ns(row["at"]) <= _timestamp_ns(bounds[key]):
+                if observed <= upper:
                     rows.append(row)
-        if minimum := _dated_minima(rows):
+        minimum = _dated_minima(rows)
+        if above_sum:
+            # An unsplit correction can retire the minimum without confirming the rows.
+            if minimum and minimum["writes"] == current["cacheWriteInputTokens"]:
+                write_times[key] = at
+            else:
+                del counters[key]
+        if minimum and key in write_times:
             floors[key] = minimum
     if floors:
         merged["rolloutWriteFloors"] = floors
+        merged["rolloutWriteTimes"] = write_times
+    if not counters:
+        merged.pop("rolloutWriteCounters", None)
 
 
 def _rollout_fields(rollout_events: RolloutEvents) -> dict[str, Any]:
@@ -889,7 +927,11 @@ def _merge_write_counters(
             usage["cacheWriteInputTokens"] += extra
             usage["byRole"]["workers"]["cacheWriteInputTokens"] += extra
             events[key] = RolloutEvent(
-                max(times[key], event.at, key=_timestamp_ns), previous, complete, write_floor=floor
+                max(times[key], event.at, key=_timestamp_ns),
+                previous,
+                complete,
+                counters=counters.get(key),
+                write_floor=floor,
             )
             matched.add(key)
             restored = True
@@ -917,7 +959,11 @@ def _merge_write_counters(
             usage["cacheWriteInputTokens"] += change
             usage["byRole"]["workers"]["cacheWriteInputTokens"] += change
             counts = {**event.counts, "cacheWriteInputTokens": floor["writes"]}
-            events[key] = RolloutEvent(at, counts, written)
+            # The minimum changes the displayed count only. The next retry
+            # still needs the dated rows on either side of a reset.
+            events[key] = RolloutEvent(
+                at, counts, written, counters=event.counters if key in matched else None
+            )
             restored = True
         else:
             events[key] = replace(event, at=at, writes_at=written)

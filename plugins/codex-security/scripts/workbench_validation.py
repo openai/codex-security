@@ -213,7 +213,7 @@ def _valid_measured_scan_usage(usage: object) -> bool:
     return True
 
 
-def _valid_write_counters(rows: Any, counts: dict[str, int], at: str) -> bool:
+def _valid_write_counters(rows: Any, counts: dict[str, int], at: str, minimum: int = 0) -> bool:
     return (
         isinstance(rows, list)
         and len(rows) > 1
@@ -227,7 +227,7 @@ def _valid_write_counters(rows: Any, counts: dict[str, int], at: str) -> bool:
             and usage_timestamp(row["at"]) <= usage_timestamp(at)
             for row in rows
         )
-        and _counter_totals_match(rows, counts)
+        and _counter_totals_match(rows, counts, minimum=minimum)
     )
 
 
@@ -348,16 +348,27 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
                         ):
                             allowed.add("sdkWriteObservedAt")
                     counters = cost.get("rolloutWriteCounters")
-                    if (
-                        isinstance(counters, dict)
-                        and counters
-                        and counters.keys() <= times.keys()
-                        and all(
-                            _valid_write_counters(rows, counts[key], times[key])
-                            for key, rows in counters.items()
-                        )
-                    ):
-                        allowed.add("rolloutWriteCounters")
+                    floors = cost.get("rolloutWriteFloors")
+                    above_sum = set()
+                    if isinstance(counters, dict) and counters and counters.keys() <= times.keys():
+                        for key, rows in counters.items():
+                            if _valid_write_counters(rows, counts[key], times[key]):
+                                continue
+                            # A saved minimum may exceed the reset sum only until a
+                            # newer row supersedes it. Validate the floor itself below.
+                            floor = floors.get(key) if isinstance(floors, dict) else None
+                            if (
+                                not isinstance(floor, dict)
+                                or floor.get("writes") != counts[key]["cacheWriteInputTokens"]
+                                or usage_timestamp(floor.get("at")) is None
+                                or not _valid_write_counters(
+                                    rows, counts[key], floor["at"], floor["writes"]
+                                )
+                            ):
+                                break
+                            above_sum.add(key)
+                        else:
+                            allowed.add("rolloutWriteCounters")
                     write_bounds = times
                     confirmations = cost.get("sdkConfirmations")
                     if (
@@ -388,7 +399,10 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
                             )
                             or (
                                 usage_timestamp(at) is not None
-                                and usage_timestamp(at) < usage_timestamp(write_bounds[key])
+                                and (
+                                    usage_timestamp(at) < usage_timestamp(write_bounds[key])
+                                    or (key in above_sum and at == write_bounds[key])
+                                )
                                 and (
                                     counts[key].get("cacheWriteInputTokensReported") is not False
                                     or counts[key]["cacheWriteInputTokens"] > 0
@@ -420,12 +434,16 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
                                 ):
                                     return False
                                 at = usage_timestamp(item["at"])
-                                if at is None or (lower is not None and at <= lower) or at > upper:
+                                if at is None or at > upper or (lower is not None and at < lower):
+                                    return False
+                                # Only the first minimum can coincide with a reset.
+                                if at == lower and (
+                                    key not in above_sum or item["writes"] != row["writes"]
+                                ):
                                     return False
                                 limit, lower = item["writes"], at
                             return True
 
-                        floors = cost.get("rolloutWriteFloors")
                         if (
                             isinstance(floors, dict)
                             and floors
