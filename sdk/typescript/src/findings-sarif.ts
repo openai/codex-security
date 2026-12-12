@@ -4,7 +4,7 @@ import {
   normalizedScanRelativePath,
 } from "./contract-values.js";
 import { explicitCandidateId, primaryLocation } from "./findings-csv.js";
-import type { Finding, SeverityLevel } from "./models.js";
+import type { Finding, FindingLocation, SeverityLevel } from "./models.js";
 import { asRecord, isRecord, sortedJsonMembers } from "./record.js";
 
 type DecimalFields = SealedFindingsExport["decimalFields"];
@@ -214,6 +214,7 @@ function result(
   finding: Finding,
   ruleIndex: number,
   decimalFields: DecimalFields,
+  primaryLocationLineHash?: string,
 ) {
   return {
     ruleId: finding.ruleId,
@@ -221,7 +222,10 @@ function result(
     level: severityDefaults[finding.severity.level].level,
     message: message(finding),
     locations: locations(finding, decimalFields),
-    partialFingerprints: { "codexSecurity/v1": finding.fingerprints.primary },
+    partialFingerprints: {
+      "codexSecurity/v1": finding.fingerprints.primary,
+      primaryLocationLineHash,
+    },
     properties: {
       category: finding.taxonomy.category,
       confidence: finding.confidence.level,
@@ -244,6 +248,7 @@ export function findingsSarif(
     deferredCount,
   }: SealedFindingsExport,
   savedDeferredCount?: number,
+  lineHashes?: ReadonlyMap<FindingLocation, string>,
 ): Buffer {
   const { scan } = manifest;
   const { target } = scan;
@@ -281,7 +286,12 @@ export function findingsSarif(
       },
     },
     results: ordered.map((f) =>
-      result(f, indexes.get(f.ruleId)!, decimalFields),
+      result(
+        f,
+        indexes.get(f.ruleId)!,
+        decimalFields,
+        lineHashes?.get(primaryLocation(f)),
+      ),
     ),
     properties: {
       codexSecuritySchemaVersion: manifest.schemaVersion,

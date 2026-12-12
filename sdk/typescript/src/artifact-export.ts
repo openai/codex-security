@@ -1,6 +1,7 @@
 import { normalizedScanRelativePath } from "./contract-values.js";
-import type { ScanManifest } from "./models.js";
+import type { FindingLocation, ScanManifest } from "./models.js";
 import { workbenchArgs } from "./workbench-arguments.js";
+import { isUtf8 } from "node:buffer";
 import { spawn } from "node:child_process";
 import { realpath as callbackRealpath } from "node:fs";
 import { access, constants, lstat, readFile, realpath } from "node:fs/promises";
@@ -13,8 +14,15 @@ import { resolveConfigPath } from "./config-path.js";
 import {
   readCompletedThreatModelPath,
   readSealedFindingsExport,
+  type SealedFindingsExport,
 } from "./contract.js";
-import { renderFindingsCsv, renderServiceNowAvit } from "./findings-csv.js";
+import { checkTemplateOutput, writeFindingsOutput } from "./findings-output.js";
+import { contractHelper } from "./bundled-plugin.js";
+import {
+  primaryLocation,
+  renderFindingsCsv,
+  renderServiceNowAvit,
+} from "./findings-csv.js";
 import { findingsSarif } from "./findings-sarif.js";
 import { CodexSecurityError } from "./errors.js";
 import {
@@ -289,19 +297,83 @@ async function supportsSealedFileLookup(
   }
 }
 
+// The artifact helper escapes non-printable characters in errors, including
+// user-supplied paths. Preserve that boundary for in-process exports.
+function exportFailure(cause: unknown): never {
+  if (!(cause instanceof Error)) throw cause;
+  const message = cause.message.replace(/[\p{C}\p{Z}]/gu, (char) => {
+    if (char === " ") return char;
+    if (char === "\n") return "\\n";
+    if (char === "\t") return "\\t";
+    if (char === "\r") return "\\r";
+    const code = char.codePointAt(0)!;
+    const hex = code.toString(16);
+    if (code <= 255) return "\\x" + hex.padStart(2, "0");
+    if (code <= 65535) return "\\u" + hex.padStart(4, "0");
+    return "\\U" + hex.padStart(8, "0");
+  });
+  if (message === cause.message) throw cause;
+  throw new CodexSecurityError(message, { cause });
+}
+
 async function projectFindings(
   format: Exclude<ExportFormat, "md">,
-  {
-    scanDir,
-    signal,
-    savedDeferredCount,
-    avitTemplate,
-  }: ArtifactExportArguments,
+  options: ArtifactExportArguments,
 ) {
-  const scan = await readSealedFindingsExport(scanDir, signal, format);
+  const { scanDir, sourceRoot, signal } = options;
+  const source = await resolveArtifactSource(sourceRoot);
+  let root;
+  if (source) {
+    root = await realpath(source.path, { encoding: "buffer" }).catch(
+      () => undefined,
+    );
+    if (!root || !(await lstat(root).catch(() => undefined))?.isDirectory())
+      throw new CodexSecurityError(
+        "source root: expected an existing directory",
+      );
+  }
+  const scan = await readSealedFindingsExport(scanDir, signal, format).catch(
+    (error: Error) => {
+      signal?.throwIfAborted();
+      const missing = error.cause as NodeJS.ErrnoException | undefined;
+      const path = resolve(scanDir);
+      if (missing?.code === "ENOENT" && missing.path?.toString() === path) {
+        throw new CodexSecurityError(
+          `scan directory ${path}: expected an existing non-symlink directory: [Errno 2] No such file or directory: '${path}'`,
+          { cause: error },
+        );
+      }
+      throw error;
+    },
+  );
+  return {
+    scanIdentity: scan.scanIdentity,
+    ...(await renderFindings(scan, format, options, root)),
+  };
+}
+
+async function renderFindings(
+  scan: SealedFindingsExport,
+  format: Exclude<ExportFormat, "md">,
+  { savedDeferredCount, avitTemplate, signal }: ArtifactExportArguments,
+  root?: Buffer,
+) {
   // SARIF carries review notifications inside the report.
-  if (format === "sarif")
-    return { contents: findingsSarif(scan, savedDeferredCount), stderr: "" };
+  if (format === "sarif") {
+    const hashes: Map<FindingLocation, string> | undefined = root
+      ? await (
+          await contractHelper()
+        ).sarifSourceHashes(
+          root,
+          scan.findings.findings.map(primaryLocation),
+          signal,
+        )
+      : undefined;
+    return {
+      contents: findingsSarif(scan, savedDeferredCount, hashes),
+      stderr: "",
+    };
+  }
 
   const count = scan.deferredCount ?? savedDeferredCount;
   const stderr = count
@@ -334,32 +406,52 @@ export async function runArtifactExport(
   resolveArtifactFormat(artifact, format, arguments_.avitTemplate);
   if (
     artifact === "findings" &&
-    arguments_.output === "-" &&
-    arguments_.pythonPath === undefined &&
     (format === "json" ||
       format === "csv" ||
       format === "servicenow-avit" ||
-      (format === "sarif" && arguments_.sourceRoot === undefined)) &&
+      format === "sarif") &&
+    !arguments_.includeMetadata &&
+    arguments_.pythonPath === undefined &&
+    (arguments_.output === "-" || process.platform === "linux") &&
     (await supportsSealedFileLookup(format))
   ) {
-    if (arguments_.sourceRoot !== undefined) {
+    if (arguments_.sourceRoot !== undefined && format !== "sarif") {
       throw new CodexSecurityError(
         "source-root is only supported for SARIF exports",
       );
     }
-    const { contents: bytes, stderr } = await projectFindings(
-      format,
-      arguments_,
-    );
+    if (arguments_.avitTemplate && arguments_.output !== "-")
+      await checkTemplateOutput(
+        arguments_.avitTemplate,
+        arguments_.output,
+      ).catch(exportFailure);
+    const {
+      contents: bytes,
+      stderr,
+      scanIdentity,
+    } = await projectFindings(format, arguments_).catch(exportFailure);
     signal?.throwIfAborted();
-    if (stderr) writeOptionalDiagnostic(diagnostics, stderr);
-    if (output === undefined) return bytes.toString("utf8");
-    // Let the writer handle its pending callback and any late stream error.
-    await abortable(
-      () => writeArtifactOutput(output, findingsChunks(bytes, signal)),
-      signal,
-    );
-    return;
+    if (arguments_.output === "-") {
+      if (stderr) writeOptionalDiagnostic(diagnostics, stderr);
+      if (output === undefined) return bytes.toString("utf8");
+      // Let the writer handle its pending callback and any late stream error.
+      await abortable(
+        () => writeArtifactOutput(output, findingsChunks(bytes, signal)),
+        signal,
+      );
+      return;
+    }
+    if (
+      await writeFindingsOutput(
+        arguments_,
+        ARTIFACT_EXPORT_FILENAMES[format],
+        bytes,
+        scanIdentity,
+      ).catch(exportFailure)
+    ) {
+      if (stderr) writeOptionalDiagnostic(diagnostics, stderr);
+      return;
+    }
   }
   const source = await resolveArtifactSource(arguments_.sourceRoot);
   const result = await runArtifactHelper(
@@ -402,14 +494,28 @@ export async function runArtifactExport(
     : undefined;
 }
 
+// The returned path goes to Node, Python argv or both. Neither accepts a
+// lossy replacement-character spelling of an undecodable POSIX pathname.
+async function exportRealpath(path: string, allowMissing = false) {
+  const bytes = await realpath(path, { encoding: "buffer" }).catch((error) => {
+    if (allowMissing) return undefined;
+    throw error;
+  });
+  if (!path.isWellFormed() || (bytes && !isUtf8(bytes)))
+    throw new CodexSecurityError("Export path cannot be represented as UTF-8.");
+  return bytes?.toString("utf8") ?? path;
+}
+
 export async function resolveArtifactExportOutput(
   arguments_: ArtifactExportArguments,
   currentDirectory: string,
 ): Promise<ArtifactExportArguments> {
+  if (!arguments_.output.isWellFormed())
+    throw new CodexSecurityError("Export path cannot be represented as UTF-8.");
   const scanDir = await resolveParentTraversal(arguments_.scanDir, {
     allowMissing: true,
   });
-  const canonicalScan = await realpath(scanDir).catch(() => scanDir);
+  const canonicalScan = await exportRealpath(scanDir, true);
   const scanRelativeOutput = relative(scanDir, arguments_.output);
   const scanLocalOutput = join(
     "exports",
@@ -430,7 +536,7 @@ export async function resolveArtifactExportOutput(
       : !isOutsidePath(scanRelativeOutput)
         ? join(canonicalScan, scanRelativeOutput)
         : join(
-            await realpath(dirname(arguments_.output)).catch(
+            await exportRealpath(dirname(arguments_.output)).catch(
               (error: NodeJS.ErrnoException) => {
                 if (error.code === "ENOENT")
                   throw new CodexSecurityError(
@@ -442,9 +548,7 @@ export async function resolveArtifactExportOutput(
             basename(arguments_.output),
           );
   if (arguments_.output !== "-") {
-    const canonicalCurrent = await realpath(currentDirectory).catch(
-      () => currentDirectory,
-    );
+    const canonicalCurrent = await exportRealpath(currentDirectory, true);
     let traversedSymlink = false;
     let expectedOutput: string | undefined;
     for (const directory of pathAncestors(dirname(arguments_.output))) {
@@ -459,7 +563,9 @@ export async function resolveArtifactExportOutput(
           ? canonicalCurrent
           : metadata === undefined
             ? undefined
-            : await nativeRealpath(directory);
+            : process.platform === "win32"
+              ? await nativeRealpath(directory)
+              : await exportRealpath(directory);
       if (canonicalDirectory !== undefined) {
         expectedOutput ??= resolve(
           canonicalDirectory,
