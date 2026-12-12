@@ -1,4 +1,4 @@
-import type { HandoffCommand } from "../workbench-operations";
+import type { HandoffCommand } from "./cli-options";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";

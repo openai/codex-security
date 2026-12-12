@@ -104,6 +104,55 @@ test("blank workspace paths use defaults before length checks, while literal spa
   assert.equal(literal.scope, scope);
 });
 
+test("a standalone recipe cannot append scan registration fields", async (t) => {
+  const {
+    state,
+    targetPath: repository,
+    scanRoot: scanDir,
+  } = await createWorkbenchFixture(t);
+  const recipe =
+    JSON.stringify({
+      repository,
+      config: {},
+      mode: "standard",
+      target: { kind: "paths", paths: ["fixture.py"] },
+    }) + ',"surface":"sdk"';
+  for (const stdin of [true, false]) {
+    await assert.rejects(
+      workbenchCli({
+        stateDirectory: state,
+        args: workbenchArgs("register-cli-scan", {
+          repository,
+          scanDir,
+          ...(stdin ? { recipeJsonStdin: true } : { recipeJson: recipe }),
+        }),
+        input: stdin ? recipe : undefined,
+      }),
+      /recipe must be a valid JSON object/,
+    );
+  }
+});
+
+test("invalid or ambiguous binary framing is rejected before writing an artifact", async (t) => {
+  const { state, targetPath: artifactRoot } = await createWorkbenchFixture(t);
+  const args = workbenchArgs("save-artifact", {
+    artifactRoot,
+    artifactPath: "extra.bin",
+  });
+  for (const fields of [
+    { inputBase64: "!invalid!" },
+    { inputBase64: "dGVzdA==", input: "text" },
+  ]) {
+    await assert.rejects(
+      workbenchCli({ args, stateDirectory: state, ...fields }),
+      /base64|only one of input/i,
+    );
+  }
+  await assert.rejects(readFile(join(artifactRoot, "extra.bin")), {
+    code: "ENOENT",
+  });
+});
+
 test("long context survives workspace transitions and is mutable only by the running owner", async (t) => {
   const { command, targetPath, scanRoot, openDatabase } =
     await createWorkbenchFixture(t);

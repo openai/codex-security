@@ -1,13 +1,13 @@
 import { readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import * as z from "zod/v4";
 import { portableRelativePath } from "../contract-values";
 import { resolvedPathText } from "../helpers/helper-files";
 import { parseJson } from "../helpers/json";
 import { expandHome } from "../helpers/resolve-security-md";
 import { decodeUtf8 } from "../helpers/utf8";
 import { openArtifactRoot } from "../scan-read-root";
-import { isScanStart } from "../workbench-operations";
-import { commands } from "./cli-options";
+import { isScanStart, commands, payloadKey } from "./cli-options";
 import { statePath } from "./state-path";
 import { dispatchWorkbench } from "./commands";
 import { databaseInfo, readHistory, workbenchDatabasePath } from "./database";
@@ -66,7 +66,7 @@ function fields(command: string, args: string[]) {
   if (!Object.hasOwn(commands, command))
     throw new UsageError(`Unknown command: ${command}`);
   const spec = commands[command];
-  const names = spec.options.split(" ").filter(Boolean);
+  const names = spec.options;
   const seen = new Set<string>();
   const result: Record<string, unknown> = {};
   for (let i = 0; i < args.length; i++) {
@@ -79,9 +79,7 @@ function fields(command: string, args: string[]) {
       throw new UsageError(`unrecognized arguments: --${pair[1]}`);
     const [name] = matches;
     seen.add(name);
-    const key = name.replace(/-([a-z])/gu, (_, letter: string) =>
-      letter.toUpperCase(),
-    );
+    const key = payloadKey(name);
     if (flags.has(name)) {
       if (pair[2] !== undefined)
         throw new UsageError(`--${name} does not take a value.`);
@@ -104,7 +102,7 @@ function fields(command: string, args: string[]) {
     if (repeat.has(name)) ((result[key] ??= []) as string[]).push(value);
     else result[key] = parseValue(name, value);
   }
-  for (const name of spec.required?.split(" ") ?? [])
+  for (const name of spec.required)
     if (!seen.has(name)) throw new UsageError(`${command} requires --${name}.`);
   for (const [names, required] of spec.exclusive ?? []) {
     const options = names.split(" ");
@@ -156,18 +154,23 @@ async function readArtifact(dir: string, path: string) {
   }
 }
 
-export type WorkbenchInvocation = {
-  args: string[];
-  stateDirectory: string;
-  input?: string;
-  confirmOutput?: boolean;
-  configuredState?: string;
-};
+const invocation = z
+  .strictObject({
+    args: z.array(z.string()),
+    stateDirectory: z.string(),
+    input: z.string().optional(),
+    inputBase64: z.base64().optional(),
+    confirmOutput: z.boolean().optional(),
+    configuredState: z.string().optional(),
+  })
+  .refine(
+    ({ input, inputBase64 }) =>
+      input === undefined || inputBase64 === undefined,
+    "Specify only one of input or inputBase64.",
+  );
 
-export async function workbenchCli(
-  request: WorkbenchInvocation,
-  stdin?: () => Buffer,
-) {
+export async function workbenchCli(value: unknown, stdin?: () => Buffer) {
+  const request = invocation.parse(value);
   const {
     args: [command, ...args],
     stateDirectory,
@@ -177,21 +180,21 @@ export async function workbenchCli(
       ? commands[command]
       : undefined;
     const names = spec
-      ? [
-          command,
-          ...spec.options
-            .split(" ")
-            .filter(Boolean)
-            .map((name) => "--" + name),
-        ]
+      ? [command, ...spec.options.map((name) => "--" + name)]
       : Object.keys(commands);
     console.log(`usage: workbench_db.mjs ${names.join(" ")}`);
     if (spec?.description) console.log(spec.description);
     return;
   }
   const payload = fields(command, args);
-  const bytes = () => (stdin ? stdin() : Buffer.from(request.input ?? ""));
-  const input = () => (stdin ? decodeUtf8(bytes()) : (request.input ?? ""));
+  const base64 = () =>
+    request.inputBase64 ??
+    (stdin ? stdin() : Buffer.from(request.input ?? "")).toString("base64");
+  const input = () =>
+    request.input ??
+    decodeUtf8(
+      stdin ? stdin() : Buffer.from(request.inputBase64 ?? "", "base64"),
+    );
   if (command === "database-info") return databaseInfo(stateDirectory);
   if (command === "finding-workflow" || command === "finding-issues") {
     const data = parseJson(input());
@@ -212,8 +215,8 @@ export async function workbenchCli(
       payload.artifactPath as string,
     );
   if (command === "save-artifact" || command === "save-scan-artifact")
-    payload.content = bytes().toString("base64");
-  if (payload.patchStdin) payload.patchBase64 = bytes().toString("base64");
+    payload.content = base64();
+  if (payload.patchStdin) payload.patchBase64 = base64();
   if (payload.userContextStdin) {
     payload.userContext = input();
     delete payload.userContextStdin;
@@ -223,9 +226,18 @@ export async function workbenchCli(
     delete payload.matchesJsonStdin;
   }
   if (command === "register-cli-scan") {
-    payload.registration = payload.registrationJsonStdin
-      ? input()
-      : `{"recipe":${payload.recipeJson ?? input()}}`;
+    if (payload.registrationJsonStdin) payload.registration = input();
+    else {
+      const recipe = (payload.recipeJson as string | undefined) ?? input();
+      // Validate one document before embedding the original numeric tokens.
+      // A recipe cannot append registration fields such as workflowId.
+      try {
+        JSON.parse(recipe);
+      } catch {
+        throw new Error("Scan launch recipe must be a valid JSON object.");
+      }
+      payload.registration = `{"recipe":${recipe}}`;
+    }
     delete payload.registrationJsonStdin;
     delete payload.recipeJsonStdin;
     delete payload.recipeJson;

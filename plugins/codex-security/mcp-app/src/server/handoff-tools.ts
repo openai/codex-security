@@ -1,4 +1,5 @@
 import type { WorkbenchFields } from "../workbench-arguments.js";
+import type { HandoffCommand } from "../workbench/cli-options.js";
 import { writingAnnotations } from "./tool-annotations.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
@@ -15,7 +16,10 @@ export interface HandoffWorkspaceState extends JsonObject {
 
 interface ScanHandoffToolDependencies {
   appMeta: Record<string, unknown>;
-  workbench: (command: string, fields: WorkbenchFields) => Promise<JsonObject>;
+  workbench: (
+    command: HandoffCommand,
+    fields: WorkbenchFields,
+  ) => Promise<JsonObject>;
   workspaceResult: (workspace: HandoffWorkspaceState) => CallToolResult;
 }
 

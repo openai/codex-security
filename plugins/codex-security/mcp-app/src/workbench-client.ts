@@ -1,8 +1,4 @@
-import type {
-  ScanStartName,
-  HandoffCommand,
-  FindingActionName,
-} from "./workbench-operations.js";
+import type { PayloadCommand } from "./workbench/cli-options.js";
 import { existsSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { isBuiltin } from "node:module";
@@ -11,11 +7,7 @@ import { promisify } from "node:util";
 import type { JsonObject } from "./types.js";
 import { isRecord } from "./record.js";
 import { resolvedPathText } from "./helpers/helper-files.js";
-import {
-  scanWritePayload,
-  workbenchArgs,
-  type WorkbenchFields,
-} from "./workbench-arguments.js";
+import { workbenchArgs, type WorkbenchFields } from "./workbench-arguments.js";
 import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
 import { statePath } from "./workbench/state-path.js";
 
@@ -87,37 +79,7 @@ function bundledWorkbenchStateDirectory() {
 }
 
 export async function savedScanCommand(
-  command:
-    | "complete-scan"
-    | HandoffCommand
-    | FindingActionName
-    | ScanStartName
-    | "get-scan"
-    | "inspect-target"
-    | "inspect-setup"
-    | "create-workspace"
-    | "save-workspace"
-    | "get-workspace"
-    | "rename-scan"
-    | "update-progress"
-    | "list-scans"
-    | "export-findings"
-    | "list-findings"
-    | "begin-deep-scan"
-    | "claim-deep-scan-coordinator"
-    | "finish-deep-scan"
-    | "fail-deep-scan"
-    | "record-deep-scan-publication-failure"
-    | "cancel-scan"
-    | "preserve-scan-results"
-    | "recover-scan-results"
-    | "fail-scan"
-    | "get-deep-scan"
-    | "upsert-deep-scan-worker"
-    | "record-deep-scan-iteration"
-    | "acknowledge-deep-scan-result"
-    | "list-global-findings"
-    | "list-repositories",
+  command: PayloadCommand,
   fields: WorkbenchFields,
   fallback?: (args: string[]) => Promise<JsonObject>,
   stdin?: string | Buffer,
@@ -159,31 +121,15 @@ export async function runWorkbench(
   options: WorkbenchOptions = {},
 ): Promise<JsonObject> {
   const { stateDirectory, configuredState } = statePath(PLUGIN_ROOT);
-  const payload = scanWritePayload(args);
-  if (
-    payload ||
-    (args.length === 1 && args[0] === "finding-issues" && input !== undefined)
-  ) {
-    if (payload && args[0] !== "write-scan-draft")
-      payload.content = Buffer.from(input ?? "").toString("base64");
-    const result = await executeWorkbench(
-      [args[0]!],
-      JSON.stringify({
-        stateDirectory,
-        payload: payload ?? JSON.parse(input!.toString()),
-      }),
-      options,
-    );
-    if (result.requiresCompatibility !== true) return result;
-    options.signal?.throwIfAborted();
-  }
   return executeWorkbench(
     args,
     JSON.stringify({
       stateDirectory,
       configuredState,
       args: args.map((argument) => argument.toWellFormed()),
-      input: input?.toString(),
+      ...(Buffer.isBuffer(input)
+        ? { inputBase64: input.toString("base64") }
+        : { input }),
     }),
     options,
     "workbench-cli",

@@ -1,7 +1,7 @@
 import { backfillLegacyDetails } from "./legacy-findings";
 import { prepareWorker, workerUpdate } from "./remediation-update";
 import { patchPreview } from "./finding-artifacts";
-import { isFindingAction } from "../workbench-operations";
+import { isFindingAction } from "./cli-options";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";

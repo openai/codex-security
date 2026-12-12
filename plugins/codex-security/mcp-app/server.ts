@@ -1,12 +1,8 @@
-import {
-  isScanStart,
-  isHandoffCommand,
-  isFindingAction,
-} from "./src/workbench-operations.js";
-import {
-  workbenchArgs,
-  type WorkbenchFields,
-} from "./src/workbench-arguments.js";
+import type { WorkbenchFields } from "./src/workbench-arguments.js";
+import type {
+  PayloadCommand,
+  ScanStartName,
+} from "./src/workbench/cli-options.js";
 import { CodexSecurityStdioTransport } from "./src/stdio-transport.js";
 import {
   readingAnnotations,
@@ -1853,7 +1849,7 @@ export function createCodexSecurityServer(): McpServer {
       message:
         "Marked the local Codex Security finding remediation request as delivered.",
     },
-  ]) {
+  ] as const) {
     server.registerTool(
       name,
       {
@@ -1979,7 +1975,7 @@ async function startConversationScan(
 }
 
 async function startWithValidation(
-  command: string,
+  command: ScanStartName,
   args: WorkbenchFields,
   projectConfigPath?: string,
   userContext?: string,
@@ -2418,39 +2414,14 @@ function logDeepScanEvent(event: DeepScanLogEvent): void {
 }
 
 function workbench(
-  command: string,
+  command: PayloadCommand,
   fields: WorkbenchFields,
   input?: string | Buffer,
 ) {
-  if (
-    isFindingAction(command) ||
-    (process.platform === "linux" && isScanStart(command)) ||
-    command === "list-scans" ||
-    command === "rename-scan" ||
-    (process.platform === "linux" &&
-      (command === "inspect-target" ||
-        command === "inspect-setup" ||
-        command === "get-workspace" ||
-        command === "create-workspace" ||
-        command === "save-workspace")) ||
-    command === "get-scan" ||
-    (command === "complete-scan" && process.platform === "linux") ||
-    isHandoffCommand(command) ||
-    command === "cancel-scan" ||
-    command === "recover-scan-results" ||
-    command === "fail-scan" ||
-    (command === "export-findings" && process.platform === "linux") ||
-    command === "list-findings" ||
-    command === "acknowledge-deep-scan-result" ||
-    command === "list-global-findings" ||
-    command === "list-repositories" ||
-    (command === "update-progress" && fields.modelUpdate)
-  )
-    return savedScanCommand(command, fields, undefined, input);
-  return runWorkbench(workbenchArgs(command, fields), input);
+  return savedScanCommand(command, fields, undefined, input);
 }
 
-function workbenchAction(command: string, summary: string) {
+function workbenchAction(command: PayloadCommand, summary: string) {
   return async (input: WorkbenchFields) =>
     scanActionResult(await workbench(command, input), summary);
 }

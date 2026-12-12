@@ -4,7 +4,7 @@ import { expandHome } from "../helpers/resolve-security-md";
 import { resolvedPathText } from "../helpers/helper-files";
 import { basename } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import type { ScanStartName } from "../workbench-operations";
+import type { ScanStartName } from "./cli-options";
 import {
   concurrentConfirmation,
   existingDeepScan,
@@ -119,7 +119,7 @@ async function inspect(
   return { binding, identity, scope, summary };
 }
 
-type Selection = NonNullable<Awaited<ReturnType<typeof inspect>>>;
+type Selection = Awaited<ReturnType<typeof inspect>>;
 
 function sameTarget(first: Selection, second: Selection) {
   return (
@@ -351,10 +351,8 @@ async function start(
     }
     if (existing) {
       const inspected = inspectTarget(repository, db);
-      const binding =
-        inspected && targetBinding(db, inspected.target, inspected.tools);
+      const binding = targetBinding(db, inspected.target, inspected.tools);
       if (
-        !binding ||
         existing.target_id !== binding.id ||
         existing.repository_generation !== binding.generation
       )
