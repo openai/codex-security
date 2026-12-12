@@ -70,6 +70,8 @@ import {
   type OperationTelemetryEvent,
 } from "../src/operation-telemetry.js";
 import { resolveCodexProfile, type JsonObject } from "../src/config.js";
+import { createScanProgressReporter } from "../src/scan-progress.js";
+import { scanProgressUpdatesFromEvent } from "../src/worker-progress.js";
 import { ScanCostTracker, type ScanCost } from "../src/cost.js";
 import { resolveCodexCommand, runWorkbench } from "../src/runtime.js";
 import * as runtime from "../src/runtime.js";
@@ -160,32 +162,68 @@ function eightFileClient(
   });
 }
 
-function holdSessionClose(
-  session: { path: string; pauseClose: boolean },
-  entered: PromiseWithResolvers<void>,
-  released: PromiseWithResolvers<void>,
-  skipCloses = 0,
-) {
-  const originalOpen = fsPromises.open;
-  return spyOn(fsPromises, "open").mockImplementation((async (
-    ...args: Parameters<typeof originalOpen>
+function preferRollout(file: string) {
+  const original = fsPromises.readdir;
+  return spyOn(fsPromises, "readdir").mockImplementation((async (
+    ...args: Parameters<typeof original>
   ) => {
-    const handle = await originalOpen(...args);
-    if (String(args[0]) !== session.path || !session.pauseClose) return handle;
-    // The read itself remains real. Delay only close after the snapshot EOF,
-    // so a later native completion can be durable before SDK delivery while
-    // still absent from this poll's already-read snapshot.
-    const close = handle.close.bind(handle);
-    handle.close = async () => {
-      if (session.pauseClose && skipCloses-- <= 0) {
-        session.pauseClose = false;
-        entered.resolve();
-        await released.promise;
+    const entries = await original(...args);
+    if (String(args[0]) !== dirname(file)) return entries;
+    const first = basename(file);
+    return entries.toSorted(
+      (left, right) =>
+        Number(String(right.name) === first) -
+        Number(String(left.name) === first),
+    );
+  }) as typeof original);
+}
+
+function beforeNextClose(
+  path: string,
+  callback: () => void | Promise<void>,
+  skipReads = 0,
+) {
+  const original = fsPromises.open;
+  let reads = 0;
+  return spyOn(fsPromises, "open").mockImplementation(
+    async (...args: Parameters<typeof original>) => {
+      const handle = await original(...args);
+      if (String(args[0]) === path && reads++ === skipReads) {
+        const close = handle.close.bind(handle);
+        handle.close = async () => {
+          try {
+            await callback();
+          } finally {
+            await close();
+          }
+        };
       }
-      await close();
-    };
-    return handle;
-  }) as typeof originalOpen);
+      return handle;
+    },
+  );
+}
+
+// Suspend this read after it has consumed its snapshot. The caller can
+// append rows and deliver live completions before the snapshot is reported.
+async function pauseRead(tracker: ScanCostTracker, path: string) {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  using _close = beforeNextClose(path, () => {
+    entered.resolve();
+    return release.promise;
+  });
+  const read = tracker.refresh();
+  const paused = await Promise.race([
+    entered.promise.then(() => true),
+    read.then(() => false),
+  ]);
+  if (!paused) throw new Error("Expected the poll to read the staged rollout");
+  return {
+    async [Symbol.asyncDispose]() {
+      release.resolve();
+      await read;
+    },
+  };
 }
 
 function writeWorkerSession(codexHome: string, id = "worker-thread") {
@@ -3484,7 +3522,10 @@ if __name__ == "__main__":
       });
 
       const result = await client.run(repository, {
-        onProgress: (progress) => updates.push(progress),
+        onProgress(progress) {
+          updates.push(structuredClone(progress));
+          if (progress.reviewItems) progress.reviewItems.completed = 99;
+        },
         onWorkerEvent: (event) => workers.push(event),
         onSessionEvent: (event) => {
           sessionEvents.push(event);
@@ -3549,10 +3590,12 @@ if __name__ == "__main__":
       const entered = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
       const currentRead = Promise.withResolvers<void>();
-      const close = holdSessionClose(
-        { path: parent, pauseClose: true },
-        entered,
-        release,
+      using _gate = beforeNextClose(
+        parent,
+        () => {
+          entered.resolve();
+          return release.promise;
+        },
         skipCloses,
       );
       async function* changes(): AsyncGenerator<ThreadEvent> {
@@ -3599,20 +3642,15 @@ if __name__ == "__main__":
             if (payload?.item?.id === "current") currentRead.resolve();
           },
         });
-        expect(updates.at(-1)).toEqual(scanProgress("reporting", 1, 5));
         const first = updates.findIndex((update) => update.filesTotal === 5);
-        expect(
-          updates
-            .slice(first)
-            .every(
-              (update) => update.filesTotal === 5 && update.filesCompleted <= 5,
-            ),
-        ).toBe(true);
+        expect(updates.slice(first)).toEqual([
+          scanProgress("discovery", 0, 5),
+          scanProgress("reporting", 1, 5),
+        ]);
         expect(ids).toEqual(["old", "current", "review"]);
       } finally {
         clearInterval(keepAlive);
         release.resolve();
-        close.mockRestore();
       }
     },
   );
@@ -3697,6 +3735,47 @@ if __name__ == "__main__":
   }
 
   describe("partial parent source ordering", () => {
+    replays(
+      "retires already displayed message copies across a resumed turn",
+      worker(4, 8),
+      [
+        liveMessage(progress("discovery", 4, 8)),
+        liveMessage(review(4, 8)),
+        parent(
+          legacyMessage("Earlier phase\n" + progressMarker("discovery", 4, 8)),
+        ),
+        saveResponse(progress("discovery", 4, 8)),
+        "poll",
+        "begin",
+        check(review(4, 8)),
+        receipt(worker(4, 8)),
+      ],
+    );
+
+    replays(
+      "a truncated report in a smaller scope supersedes an oversized worker after its anchor arrives",
+      report(2, 3),
+      [
+        save("initial", inventory(5)),
+        "poll",
+        fromWorker(worker(4, 5)),
+        save("scope", inventory(3)),
+        "poll",
+        save("review", review(1, 3)),
+        "poll",
+        live("displayed initial", inventory(5)),
+        save("report", persistedCommandOutput),
+        save("anchor", "done"),
+        live("displayed scope", inventory(3)),
+        live("displayed review", review(1, 3)),
+        live("displayed report", commandOutput(progressText(report(2, 3)))),
+        "poll",
+        live("anchor", "done"),
+        check(report(2, 3)),
+        fromWorker(worker(4, 5)),
+      ],
+    );
+
     const phase = progress("threat_model", 0, 5);
     replays(
       "retains an earlier exact match before pending repeated inventory",
@@ -4077,52 +4156,6 @@ if __name__ == "__main__":
     );
   });
 
-  function observeProgressRollouts(workerFirst: boolean) {
-    let tracker: ScanCostTracker | undefined;
-    const originalStart = ScanCostTracker.prototype.start;
-    const starting = spyOn(
-      ScanCostTracker.prototype,
-      "start",
-    ).mockImplementation(function (this: ScanCostTracker, threadId: string) {
-      originalStart.call(this, threadId);
-      if (threadId === "thread-1") tracker = this;
-    });
-    let parentPath = "";
-    let workerPath = "";
-    const originalReaddir = fsPromises.readdir;
-    const listing = spyOn(fsPromises, "readdir").mockImplementation((async (
-      ...args: Parameters<typeof originalReaddir>
-    ) => {
-      const entries = await originalReaddir(...args);
-      if (String(args[0]) !== dirname(parentPath)) return entries;
-      const first = basename(workerFirst ? workerPath : parentPath);
-      return entries.toSorted(
-        (left, right) =>
-          Number(String(right.name) === first) -
-          Number(String(left.name) === first),
-      );
-    }) as typeof originalReaddir);
-    return {
-      get tracker() {
-        return tracker;
-      },
-      async writeSessions(codexHome: string, cwd?: string) {
-        parentPath = await writeUsageSession(
-          codexHome,
-          "thread-1",
-          {},
-          { cwd },
-        );
-        workerPath = await writeWorkerSession(codexHome);
-        return { parentPath, workerPath };
-      },
-      [Symbol.dispose]() {
-        starting.mockRestore();
-        listing.mockRestore();
-      },
-    };
-  }
-
   async function runProgressScenario({
     steps,
     expected,
@@ -4136,78 +4169,67 @@ if __name__ == "__main__":
     workerFirst?: boolean;
     observeSessionEvents?: boolean;
   }): Promise<ScanProgress[]> {
-    const { root, repository, codexHome, scanDir } = await scanDirectories();
+    const codexHome = await temporaryDirectory();
+    const parentPath = await writeUsageSession(codexHome, "thread-1", {});
+    const workerPath = await writeWorkerSession(codexHome);
+    using _listing = preferRollout(workerFirst ? workerPath : parentPath);
     const updates: ScanProgress[] = [];
-    const checkpoints: {
-      actual: ScanProgress | undefined;
-      expected: Partial<ScanProgress>;
-    }[] = [];
-    using rollouts = observeProgressRollouts(workerFirst);
-    await using client = TestClient.withDependencies({
-      ...scanRuntimeDependencies(codexHome, scanDir),
-      runWorkbench: workbenchWithFileCount(initialScope),
-      createCodex: codexFactory(async () => {
-        await copyCompletedScan(root);
-        const { parentPath, workerPath } =
-          await rollouts.writeSessions(codexHome);
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          const tracker = rollouts.tracker!;
-          expect(tracker).toBeDefined();
-          await tracker.stop();
-          const session = { path: parentPath, pauseClose: false };
-          const entered = Promise.withResolvers<void>();
-          const released = Promise.withResolvers<void>();
-          const close = steps.includes("pause-close")
-            ? holdSessionClose(session, entered, released)
-            : undefined;
-          let pending: Promise<unknown> | undefined;
-          try {
-            for (const step of steps) {
-              if (step === "begin") tracker.beginParentTurn(true);
-              else if (step === "poll") await tracker.refresh();
-              else if (step === "pause-close") {
-                session.pauseClose = true;
-                pending = tracker.refresh();
-                await entered.promise;
-              } else if (step === "release-close") {
-                released.resolve();
-                await pending;
-              } else if ("raw" in step) await appendFile(parentPath, step.raw);
-              else if ("log" in step) {
-                const path =
-                  step.log === "parent"
-                    ? parentPath
-                    : step.log === "worker"
-                      ? workerPath
-                      : await writeWorkerSession(codexHome, "second-worker");
-                await appendRecords(path, step.rows);
-              } else if ("expected" in step) {
-                if (step.poll) await tracker.refresh();
-                checkpoints.push({
-                  actual: updates.at(-1),
-                  expected: step.expected,
-                });
-              } else yield step;
-            }
-          } finally {
-            close?.mockRestore();
-            released.resolve();
-            await pending;
-          }
-        }
-        return { events: completedEvents("thread-1", events()) };
-      }),
-    });
-    await client.run(repository, {
+    const tracker = new ScanCostTracker({
+      codexHome,
+      model: "gpt-5.6-sol",
       onSessionEvent: observeSessionEvents ? () => {} : undefined,
+      onProgress: (progress, source) =>
+        reporter.onSessionProgress(progress, source),
+    });
+    const reporter = createScanProgressReporter(tracker, {
+      mode: "standard",
       onProgress: (update) => updates.push(update),
     });
+    reporter.register({ scopeFileCount: initialScope });
+    tracker.beginParentTurn();
+    // Drain the first read and turn off periodic refresh before replaying explicit polls.
+    tracker.start("thread-1");
+    await tracker.stop();
+
+    let paused: AsyncDisposable | undefined;
+    try {
+      for (const step of steps) {
+        if (step === "begin") tracker.beginParentTurn(true);
+        else if (step === "poll") await tracker.refresh();
+        else if (step === "pause-close")
+          paused = await pauseRead(tracker, parentPath);
+        else if (step === "release-close") {
+          await paused![Symbol.asyncDispose]();
+          paused = undefined;
+        } else if ("raw" in step) await appendFile(parentPath, step.raw);
+        else if ("log" in step) {
+          const path =
+            step.log === "parent"
+              ? parentPath
+              : step.log === "worker"
+                ? workerPath
+                : await writeWorkerSession(codexHome, "second-worker");
+          await appendRecords(path, step.rows);
+        } else if ("expected" in step) {
+          if (step.poll) await tracker.refresh();
+          if (step.expected.phase === undefined)
+            expect(updates.at(-1)).toMatchObject(step.expected);
+          else expect(updates.at(-1)).toEqual(step.expected as ScanProgress);
+        } else {
+          tracker.recordParentItem(step);
+          for (const update of scanProgressUpdatesFromEvent(step))
+            reporter.reportProgress(update, { event: step });
+        }
+      }
+    } finally {
+      await paused?.[Symbol.asyncDispose]();
+    }
+
+    await tracker.refresh();
     expect(updates.at(-1)).toEqual(expected);
-    for (const checkpoint of checkpoints)
-      if (checkpoint.expected.phase === undefined)
-        expect(checkpoint.actual).toMatchObject(checkpoint.expected);
-      else
-        expect(checkpoint.actual).toEqual(checkpoint.expected as ScanProgress);
+    const settled = [...updates];
+    await tracker.refresh();
+    expect(updates).toEqual(settled);
     return updates;
   }
 
@@ -6355,6 +6377,40 @@ if __name__ == "__main__":
     });
   });
 
+  test("uses a quiet command to order the next saved inventory for the scan observer", async () => {
+    const { root, repository, codexHome, scanDir } = await scanDirectories();
+    const parent = await writeUsageSession(codexHome, "thread-1", {});
+    const worker = await writeWorkerSession(codexHome);
+    const initial = progressText(inventory(9));
+    const anchor = "Batch finished.";
+    await appendRecords(parent, [
+      nativeCommand("initial", initial, "initial"),
+      nativeCommand("anchor", anchor, "anchor"),
+    ]);
+    async function* events() {
+      yield completedCommand("initial displayed", initial, "live-initial");
+      yield completedCommand("anchor", anchor, "live-anchor");
+      await appendRecord(
+        parent,
+        nativeCommand("final", progressText(inventory(8)), "final"),
+      );
+      await appendRecord(
+        worker,
+        customToolOutput(progressMarker("attack_path", 5, 9)),
+      );
+    }
+    await using client = eightFileClient(codexHome, scanDir, async () => {
+      await copyCompletedScan(root);
+      return { events: completedEvents("thread-1", events()) };
+    });
+    const updates: ScanProgress[] = [];
+    await client.run(repository, {
+      onProgress: (update) => updates.push(update),
+    });
+    expect(updates).toContainEqual(inventory(9));
+    expect(updates.at(-1)).toEqual(inventory(8));
+  });
+
   describe("resumed scan progress", () => {
     const stop = new Error("Stopped after resumed progress");
     async function resume(
@@ -6363,11 +6419,14 @@ if __name__ == "__main__":
       changes: (rollout: string) => AsyncGenerator<ThreadEvent>,
     ) {
       const { root, repository, codexHome, scanDir } = await scanDirectories();
-      using rollouts = observeProgressRollouts(true);
-      const { parentPath, workerPath } = await rollouts.writeSessions(
+      const parentPath = await writeUsageSession(
         codexHome,
-        scanDir,
+        "thread-1",
+        {},
+        { cwd: scanDir },
       );
+      const workerPath = await writeWorkerSession(codexHome);
+      using _listing = preferRollout(workerPath);
       await appendRecords(parentPath, history);
       if (worker.length) await appendRecords(workerPath, worker);
       const recipe = {
@@ -6429,19 +6488,16 @@ if __name__ == "__main__":
             await appendRecord(parent, receipt(5));
           },
         );
-        expect(updates.at(-1)).toEqual(scanProgress("discovery", 5, total));
-        const reviewed = updates.findIndex(
-          (update) => update.filesCompleted > 0,
-        );
-        expect(
-          updates
-            .slice(reviewed)
-            .every(
-              (update) =>
-                update.filesCompleted > 0 &&
-                update.filesCompleted <= update.filesTotal,
-            ),
-        ).toBe(true);
+        expect(updates.slice(-2)).toEqual([
+          scanProgress("discovery", 4, total),
+          scanProgress("discovery", 5, total),
+        ]);
+        let completed = 0;
+        for (const update of updates) {
+          expect(update.filesCompleted).toBeGreaterThanOrEqual(completed);
+          expect(update.filesCompleted).toBeLessThanOrEqual(update.filesTotal);
+          completed = update.filesCompleted;
+        }
       },
     );
 

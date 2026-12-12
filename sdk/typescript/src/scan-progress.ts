@@ -1,7 +1,14 @@
 import type { ComponentScanResult } from "./component-scan.js";
-import { isRecord } from "./record.js";
+import type { ScanCostTracker, ParentProgressSource } from "./cost.js";
+import type { ScanMode } from "./scan-modes.js";
+import { asRecord } from "./record.js";
+import { isSafeNonNegativeInteger } from "./value.js";
 import { z } from "zod";
-import { scanPhaseSchema, type ScanProgress } from "./worker-progress.js";
+import {
+  scanPhaseSchema,
+  type ScanProgress,
+  type ScanWorkerStatus,
+} from "./worker-progress.js";
 
 const deepProgressSchema = z
   .object({
@@ -58,15 +65,30 @@ interface ScanProgressTrackerOptions {
 
 const PROGRESS_POLL_INTERVAL_MS = 5_000;
 
+function reportChanges<T>(report: (update: T) => void) {
+  let previous: string | undefined;
+  return (update: T | null) => {
+    if (update === null) return;
+    const snapshot = JSON.stringify(update);
+    if (snapshot === previous) return;
+    previous = snapshot;
+    report(update);
+  };
+}
+
 export class ScanProgressTracker {
   readonly #options: ScanProgressTrackerOptions;
   #timer: NodeJS.Timeout | null = null;
   #pending: Promise<void> | null = null;
   readonly #abortController = new AbortController();
-  readonly #lastProgress = { scan: "", deep: "" };
+  readonly #reportScan;
+  readonly #reportDeep;
 
   public constructor(options: ScanProgressTrackerOptions) {
     this.#options = options;
+    this.#reportScan = options.onProgress && reportChanges(options.onProgress);
+    this.#reportDeep =
+      options.onDeepProgress && reportChanges(options.onDeepProgress);
   }
 
   public start(): void {
@@ -93,26 +115,13 @@ export class ScanProgressTracker {
     return this.#pending;
   }
 
-  #changed<T>(kind: "scan" | "deep", progress: T | null): progress is T {
-    if (progress === null) return false;
-    const key = JSON.stringify(progress);
-    if (key === this.#lastProgress[kind]) return false;
-    this.#lastProgress[kind] = key;
-    return true;
-  }
-
   async #publishProgress(signal: AbortSignal) {
-    const options = this.#options;
     try {
-      const result = await options.read(signal);
-      if (!signal.aborted && options.onProgress) {
-        const progress = scanProgressFromWorkbench(result);
-        if (this.#changed("scan", progress)) options.onProgress(progress);
-      }
-      if (!signal.aborted && options.onDeepProgress) {
-        const progress = deepScanProgressFromWorkbench(result);
-        if (this.#changed("deep", progress)) options.onDeepProgress(progress);
-      }
+      const result = await this.#options.read(signal);
+      if (signal.aborted) return;
+      this.#reportScan?.(scanProgressFromWorkbench(result));
+      if (!signal.aborted)
+        this.#reportDeep?.(deepScanProgressFromWorkbench(result));
     } catch (error) {
       if (!signal.aborted) throw error;
     }
@@ -143,12 +152,16 @@ export interface SavedScanProgress {
   reviewItems: NonNullable<ScanProgress["reviewItems"]>;
 }
 
+function workbenchProgress(result: unknown) {
+  const scan = asRecord(asRecord(result)?.["scan"]);
+  return asRecord(scan?.["progress"]);
+}
+
 export function scanProgressFromWorkbench(
   result: unknown,
 ): SavedScanProgress | null {
-  if (!isRecord(result) || !isRecord(result["scan"])) return null;
-  const progress = result["scan"]["progress"];
-  if (!isRecord(progress) || progress["coverage"] === undefined) return null;
+  const progress = workbenchProgress(result);
+  if (progress?.["coverage"] === undefined) return null;
   const parsed = savedProgressSchema.safeParse(progress);
   if (!parsed.success) {
     throw new Error("Codex Security workbench returned invalid scan progress.");
@@ -166,14 +179,136 @@ export function scanProgressFromWorkbench(
 export function deepScanProgressFromWorkbench(
   result: unknown,
 ): DeepScanProgress | null {
-  if (!isRecord(result) || !isRecord(result["scan"])) return null;
-  const progress = result["scan"]["progress"];
-  if (!isRecord(progress)) return null;
-  const independentReviews = progress["independentReviews"];
+  const independentReviews = workbenchProgress(result)?.["independentReviews"];
   if (independentReviews === undefined) return null;
   const parsed = deepProgressSchema.safeParse(independentReviews);
   if (parsed.success) return parsed.data;
   throw new Error(
     "Codex Security workbench returned invalid Deep Scan progress.",
   );
+}
+
+// Combine live markers, saved session progress and workbench totals for
+// the SDK observer. Only an inventory can revise the accepted file scope.
+export function createScanProgressReporter(
+  tracker: ScanCostTracker,
+  options: {
+    mode: ScanMode;
+    onProgress: (update: ScanProgress) => void;
+    onWorkerStatus?: (status: ScanWorkerStatus) => void;
+    isValidating?: () => boolean;
+  },
+) {
+  let scopeFileCount: number | null = null;
+  let reviewedFileCount = 0;
+  let latestPhase: ScanProgress["phase"] = "preflight";
+  let reviewItems: ScanProgress["reviewItems"];
+  const report = reportChanges(options.onProgress);
+  function setScope(count: number | null) {
+    scopeFileCount = count;
+    if (count !== null) tracker.setExpectedFilesTotal(count);
+  }
+
+  function reportCount(phase: ScanProgress["phase"]) {
+    if (scopeFileCount !== null)
+      reportProgress({
+        phase,
+        filesCompleted: reviewedFileCount,
+        filesTotal: scopeFileCount,
+      });
+  }
+
+  function advancePhase(phase: ScanProgress["phase"]) {
+    const phases = scanPhaseSchema.options;
+    if (phases.indexOf(phase) < phases.indexOf(latestPhase)) return false;
+    latestPhase = phase;
+    return true;
+  }
+
+  const reportProgress = (
+    progress: ScanProgress,
+    source?: ParentProgressSource,
+  ): void => {
+    const liveEvent = source?.reconciled === true ? undefined : source?.event;
+    if (
+      liveEvent !== undefined &&
+      !tracker.recordParentProgress(progress, liveEvent)
+    )
+      return;
+    const inventory =
+      source?.inventory === true ||
+      (progress.phase === "discovery" &&
+        reviewedFileCount === 0 &&
+        progress.filesCompleted === 0);
+    const filesTotal = inventory ? progress.filesTotal : scopeFileCount;
+    if (
+      filesTotal === null ||
+      progress.filesTotal > filesTotal ||
+      (!inventory && progress.filesCompleted < reviewedFileCount)
+    ) {
+      if (liveEvent !== undefined) tracker.deferParentInventory(liveEvent);
+      return;
+    }
+    if (inventory) setScope(filesTotal);
+    reviewedFileCount = progress.filesCompleted;
+    if (liveEvent !== undefined)
+      tracker.acceptParentProgress(progress, liveEvent);
+    if (source !== undefined || options.mode === "deep")
+      latestPhase = progress.phase;
+    else advancePhase(progress.phase);
+    const items = reviewItems ?? progress.reviewItems;
+    report({
+      phase: options.isValidating?.() ? "validation" : latestPhase,
+      filesCompleted: reviewedFileCount,
+      filesTotal,
+      ...(items && {
+        reviewItems: { completed: items.completed, total: items.total },
+      }),
+    });
+  };
+  const reportWorkerStatus = (status: ScanWorkerStatus): void => {
+    if (options.mode !== "deep") {
+      const phase =
+        status.phase === "ranking" || status.phase === "file_review"
+          ? "discovery"
+          : status.phase;
+      if (!advancePhase(phase)) return;
+    }
+    options.onWorkerStatus?.(status);
+  };
+
+  return {
+    get scopeFileCount() {
+      return scopeFileCount;
+    },
+    register(registration: Record<string, unknown>) {
+      latestPhase =
+        scanPhaseSchema.safeParse(registration["phase"]).data ?? latestPhase;
+      const count = registration["scopeFileCount"];
+      setScope(isSafeNonNegativeInteger(count) ? count : null);
+      reportCount(latestPhase);
+    },
+    onSessionProgress(progress: ScanProgress, source?: ParentProgressSource) {
+      // Only worker counts use the last accepted parent phase.
+      const worker =
+        source === undefined || (source.reconciled === true && source.worker);
+      reportProgress(
+        worker && options.mode !== "deep"
+          ? { ...progress, phase: latestPhase }
+          : progress,
+        source,
+      );
+    },
+    onWorkbenchProgress(progress: SavedScanProgress) {
+      reviewItems = progress.reviewItems;
+      if (scopeFileCount === null) setScope(progress.filesTotal);
+      reportCount(progress.phase);
+    },
+    startValidation() {
+      latestPhase = "validation";
+      reportCount(latestPhase);
+    },
+    reportProgress,
+    reportWorkerStatus,
+  };
 }

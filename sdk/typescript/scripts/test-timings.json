@@ -126,7 +126,6 @@
   "dedupe-records.test.ts": { "linux": 0.8, "darwin": 0.9, "win32": 0.9 },
   "deduplication-retry.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "deep-config.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
-  "deep-progress.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "deep-review-input.test.ts": { "linux": 3.9, "darwin": 5, "win32": 8.6 },
   "deep-scan-workbench.test.ts": { "linux": 2.8, "darwin": 6.2, "win32": 9 },
   "deep-scan-worker-recovery.test.ts": { "linux": 0.2, "darwin": 0.3, "win32": 0.3 },
