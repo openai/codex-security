@@ -2170,20 +2170,23 @@ def _partial_writes(deep, delay, count, *, gap=1):
 
 @pytest.mark.parametrize("save_first", [True, False])
 @pytest.mark.parametrize(
-    "correction, writes, gap, expected",
+    "start, corrections, gap, expected",
     [
-        (5, 0, 1, 25),
-        (5, 12, 1, 25),
-        (5, 14, 1, 27),
-        (6, 14, 1, 27),
-        (7, 14, 1, 27),
-        (7, 14, 3, 27),
-        (7, 0, 3, 13),
-        (8, 0, 1, 13),
+        (5, (0,), 1, 25),
+        (5, (12,), 1, 25),
+        (5, (14,), 1, 27),
+        (6, (14,), 1, 27),
+        (7, (14,), 1, 27),
+        (7, (14,), 3, 27),
+        (7, (0,), 3, 13),
+        (8, (0,), 1, 13),
+        (7, (14, 0), 3, 13),
+        (7, (0, 14), 3, 27),
+        (7, (14, 0, 11), 4, 24),
     ],
 )
 def test_worker_minimum_with_a_sibling_write_correction(
-    deep, save_first, correction, writes, gap, expected
+    deep, save_first, start, corrections, gap, expected
 ):
     deep.write_parent_rollout([_token_event(deep.at(2), 100, writes=0)])
     deep.write_rollout("worker", [_token_event(deep.at(4), 150, writes=9)], parent="scan-parent")
@@ -2195,9 +2198,11 @@ def test_worker_minimum_with_a_sibling_write_correction(
 
     update("sibling", [_token_event(deep.at(3), 150, writes=13)])
     assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 22
-    update("sibling", [_token_event(deep.at(correction), 150, writes=writes)])
-    if save_first:
-        deep.fail()
+    # Save each correction except the last, which can arrive with the worker update.
+    for offset, writes in enumerate(corrections):
+        update("sibling", [_token_event(deep.at(start + offset), 150, writes=writes)])
+        if save_first or offset + 1 < len(corrections):
+            deep.fail()
     update("worker", _partial_writes(deep, 8, 13))
     for _ in range(2):
         usage = deep.fail()["scan"]["usage"]

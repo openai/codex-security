@@ -795,7 +795,8 @@ def _merge_write_counters(
             restored = True
             matched.add(key)
             continue
-        if not floor and not prior_at:
+        # The write time can still precede the read after the last minimum expires.
+        if not (floor or prior_at or complete):
             continue
         reported = event.writes_at or event.at
         if (
