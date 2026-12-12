@@ -19,7 +19,9 @@ const validate = ajv.compile(
 );
 
 export function parseCaseOutcome(output: unknown, expectedInputId: string) {
-  const result = extractTriageResult(output);
+  const result = extractTriageResult(output, undefined, {
+    requireSingle: true,
+  });
   if (!Array.isArray(result.findings) || result.findings.length !== 1) {
     throw new Error("SastBench triage output must contain exactly one finding");
   }

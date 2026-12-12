@@ -67,32 +67,41 @@ export function hasTriageJson(text: string) {
       // Ignore quoted prose that is not a JSON field.
     }
   }
-  let depth = 0;
-  let start = 0;
-  for (const match of text.matchAll(
-    /\\["'\\]|"(?:\\.|[^"\\])*"|(?<!\w)'(?:\\.|[^'\\])*'|[{}]/g,
-  )) {
-    if (match[0] === "{") {
-      if (depth++ === 0) start = match.index;
-    } else if (match[0] === "}" && depth > 0 && --depth === 0) {
-      try {
-        const result = JSON.parse(text.slice(start, match.index + 1));
-        if (
-          !("schema_version" in result) &&
-          Array.isArray(result.findings) &&
-          (result.findings.length === 0 ||
-            result.findings.some(
-              (finding: { message?: unknown } | null) =>
-                typeof finding?.message !== "string",
-            ))
-        )
-          return true;
-      } catch {
-        // Keep prose and incomplete JSON out of the findings-envelope check.
-      }
+  for (const { start, end } of objectSpans(text)) {
+    try {
+      const result = JSON.parse(text.slice(start, end));
+      if (
+        !("schema_version" in result) &&
+        Array.isArray(result.findings) &&
+        (result.findings.length === 0 ||
+          result.findings.some(
+            (finding: { message?: unknown } | null) =>
+              typeof finding?.message !== "string",
+          ))
+      )
+        return true;
+    } catch {
+      // Keep prose and incomplete JSON out of the findings-envelope check.
     }
   }
   return false;
+}
+
+function* objectSpans(text: string, standalone = false) {
+  const starts: number[] = [];
+  // Unmatched braces or quotes in prose must not hide a later verdict.
+  const tokens = standalone
+    ? /\\["'\\]|"(?:\\.|[^"\\\r\n])*"|(?<!\w)'(?:\\.|[^'\\\r\n])*'|[{}]/g
+    : /\\["'\\]|"(?:\\.|[^"\\])*"|(?<!\w)'(?:\\.|[^'\\])*'|[{}]/g;
+  for (const match of text.matchAll(tokens)) {
+    if (match[0] === "{") {
+      starts.push(match.index);
+    } else if (match[0] === "}") {
+      const start = starts.pop();
+      if (start !== undefined && (standalone || !starts.length))
+        yield { start, end: match.index + 1 };
+    }
+  }
 }
 
 export function parseExpected(
@@ -115,22 +124,71 @@ function parseTriageJson(candidate: string) {
   }
 }
 
+function atLineBoundary(text: string, index: number, step: -1 | 1) {
+  // Stop at the next non-space instead of rescanning a compact JSON line.
+  while (index >= 0 && index < text.length && text[index] !== "\n") {
+    if (/\S/.test(text[index])) return false;
+    index += step;
+  }
+  return true;
+}
+
+function hasStandaloneResult(text: string) {
+  for (const { start, end } of objectSpans(text, true)) {
+    if (
+      atLineBoundary(text, start - 1, -1) &&
+      atLineBoundary(text, end, 1) &&
+      parseTriageJson(text.slice(start, end))
+    )
+      return true;
+  }
+  return false;
+}
+
 export function extractTriageResult(
   output: unknown,
   failureMessage = "Could not find a parseable triage-finding/v0 JSON result",
+  { requireSingle = false } = {},
 ) {
   const text = outputText(output);
   const plain = parseTriageJson(text);
   if (plain) return plain;
+  let selected: TriageResult | undefined;
   let fenceStart = -1;
-  for (const match of text.matchAll(/^[\t ]*```([^\r\n]*)\r?$/gm)) {
+  let fenceLength = 0;
+  let outsideStart = 0;
+  let extraResult = false;
+  for (const match of text.matchAll(/^[\t ]*(`{3,})([^\r\n]*)\r?$/gm)) {
     if (fenceStart < 0) {
+      if (
+        requireSingle &&
+        hasStandaloneResult(text.slice(outsideStart, match.index))
+      ) {
+        extraResult = true;
+      }
+      fenceLength = match[1].length;
       fenceStart = match.index + match[0].length;
-    } else if (/^[\t ]*$/.test(match[1])) {
+    } else if (match[1].length >= fenceLength && /^[\t ]*$/.test(match[2])) {
       const parsed = parseTriageJson(text.slice(fenceStart, match.index));
-      if (parsed) return parsed;
+      if (parsed) {
+        if (!requireSingle) return parsed;
+        if (selected) {
+          throw new Error("Invalid triage result: multiple result blocks");
+        }
+        selected = parsed;
+      }
       fenceStart = -1;
+      outsideStart = match.index + match[0].length;
     }
+  }
+  if (selected) {
+    if (
+      extraResult ||
+      (fenceStart < 0 && hasStandaloneResult(text.slice(outsideStart)))
+    ) {
+      throw new Error("Invalid triage result: multiple result blocks");
+    }
+    return selected;
   }
   throw new Error(failureMessage);
 }
