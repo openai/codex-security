@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { join } from "node:path";
-import { writeFile } from "node:fs/promises";
+import { rm, writeFile } from "node:fs/promises";
 import { importSource } from "./import-module.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 
@@ -36,6 +36,13 @@ test(
       action: "bind",
       binding: { repositoryPath: repository, scanDir, scanId },
     });
+    const replay = { action: "get", replay: true, binding: { scanId } };
+    assert.deepEqual(await js(replay), await py(replay));
+    const extra = join(repository, "extra");
+    await writeFile(extra, "edit");
+    await assert.rejects(js(replay), /contents changed.*Use a new workflow ID/);
+    await assert.rejects(py(replay), /contents changed.*Use a new workflow ID/);
+    await rm(extra);
     const stage = "dedupe";
     for (const action of [
       { action: "get" },

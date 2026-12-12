@@ -66,7 +66,10 @@ test(
     );
     await assert.rejects(snapshot(db, scanId, "bad-revision"), /HEAD changed/);
     await writeFile(join(targetPath, "untracked"), "new");
-    assert.equal(await snapshot(db, scanId), undefined);
+    assert.deepEqual(
+      await snapshot(db, scanId),
+      await reference(state, scanId),
+    );
     await rm(join(targetPath, "untracked"));
     git(
       "update-index",

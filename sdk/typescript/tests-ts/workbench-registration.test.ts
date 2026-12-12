@@ -54,6 +54,8 @@ await writeFile(join(scanDir,"scan-manifest.json"), JSON.stringify({scan:{
 const prepared = await runWorkbench(options,["prepare-scan-completion","--scan-id",scanId]);
 const cost = {model:"test",inputTokens:1,cachedInputTokens:0,cacheWriteInputTokens:0,outputTokens:1,estimatedUsd:0.05};
 const completed = await runWorkbench(options,["complete-scan","--scan-id",scanId,"--cost-json",JSON.stringify(cost)]);
+const checked=await runWorkbench(options,["get-scan","--scan-id",scanId,"--check-target"]);
+if (checked.scan.scanId!==scanId)throw new Error("checked another target");
 writeFileSync(join(scanDir,"output"),"retained");
 const archiveArgs=[...args,"--archive-existing","--parent-scan-id",scanId];
 const nextInput=JSON.stringify({...JSON.parse(input),workflowId:undefined,scanId:randomUUID()});
@@ -82,7 +84,7 @@ db.close();
           scanId,
           join(root, "state"),
         ],
-        { timeout: 60000 },
+        { timeout: 90000 },
       );
       expect(result.status, result.stderr).toBe(0);
       const {
@@ -119,5 +121,5 @@ db.close();
       await rm(bundle, { recursive: true, force: true });
     }
   },
-  70000,
+  100000,
 );

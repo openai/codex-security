@@ -269,11 +269,13 @@ async function completedScanValidation(
           const { findings } = contract.findings;
           // Receipt-backed polls do not require a fresh upload or an unchanged checkout.
           const checkSubmissionTarget = async (signal?: AbortSignal) => {
-            const { runWorkbench } = await import("./workbench-client.js");
-            const { scan: current } = await runWorkbench(
-              ["get-scan", "--scan-id", scanId, "--check-target"],
+            const { savedScanCommand } = await import("./workbench-client.js");
+            const { scan: current } = await savedScanCommand(
+              "get-scan",
+              { scanId, checkTarget: true },
               undefined,
-              { signal },
+              undefined,
+              signal,
             );
             if (sharingBlocked(configurationPath(scanId)))
               throw new Error(sharingConflict);

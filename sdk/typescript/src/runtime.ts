@@ -1758,6 +1758,8 @@ export async function tryBundledScanHistory(
       payload = { scanId };
     } else if (command === "get-scan" && process.platform === "linux") {
       if (args.length === 3) payload = { scanId };
+      else if (args.length === 4 && args[3] === "--check-target")
+        payload = { scanId, checkTarget: true };
       else if (args.length === 4 && args[3] === "--include-coverage-details")
         payload = { scanId, includeCoverageDetails: true };
       else if (
