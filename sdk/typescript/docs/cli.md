@@ -2890,6 +2890,9 @@ The scan must still be `running`, with its original checkout, output directory,
 and Codex session in the same state directory. Checkout identity, revision, and
 contents must match. Completed, failed, and canceled scans need a rerun instead.
 
+If a temporary DNS failure or a dropped connection interrupts a Standard scan,
+use the resume command the CLI prints when the session is recoverable.
+
 On Windows, keep the protected `.codex-security-resume` directory in the scan
 output. It lets the workbench verify the original output even before the first
 checkpoint. If an older scan stopped with an empty output, start a new scan with
