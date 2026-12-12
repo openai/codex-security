@@ -790,6 +790,23 @@ async function requireScanRoot(
   }
 }
 
+export async function matchesSavedArtifact(
+  [path, dev, ino]: [string, string, string],
+  relativePath: string,
+  contents: Uint8Array,
+) {
+  if (process.platform !== "linux") return false;
+  const name = trackingPortableRelativePath(relativePath, "Saved artifact");
+  const root = openScanReadRoot(path, true);
+  try {
+    const [currentDev, currentIno] = root.restorationIds();
+    if (currentDev !== dev || currentIno !== ino) return false;
+    return await root.matches(name, contents);
+  } finally {
+    root.close();
+  }
+}
+
 async function scanDirectoryIdentity(path: string) {
   const metadata = await lstat(fsPath(path), { bigint: true });
   if (!metadata.isDirectory()) throw new Error("not a directory");
