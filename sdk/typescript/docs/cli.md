@@ -3813,6 +3813,13 @@ files before dispatch. If they change, inspect them before retrying.
 `--resume-pr` selects the current operator settings for that invocation.
 With `--external-sandbox`, the operator supplies the filesystem isolation.
 
+On Unix, transport scripts can name an absolute interpreter without
+arguments in the shebang (for example, `#!/bin/sh`). Publication checks
+each interpreter in the chain. For the selected SSH command or credential
+helper, a first line like `#!/usr/bin/env python3` also works. Publication
+resolves the single program name and runs that interpreter directly. Use a
+direct path for nested interpreters and avoid `env -S` or additional operands.
+
 Publication binds the OpenSSH configuration selected by `-F`. With the default
 search it checks the account's `.ssh/config` and system files under `/etc/ssh`,
 standard installation prefixes or `%ProgramData%\ssh` on Windows. On Unix it

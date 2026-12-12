@@ -171,6 +171,13 @@ test("password suffixes leave working directory variables intact", () => {
     expect(patchCredentialKind(name)).toBeUndefined();
 });
 
+test("connection string files are protected without hiding endpoint settings", () => {
+  expect(
+    patchCredentialKind("azure_servicebus_connection_string_v2_file"),
+  ).toBe("file");
+  expect(patchCredentialKind("AZURE_SERVICEBUS_NAMESPACE")).toBeUndefined();
+});
+
 test("snapshot Git keeps credentials out of checkout-filtered blobs and preserves ordinary settings", async () => {
   const cwd = await fixtures.create("patch-snapshot-credentials-");
   const credentials = {
@@ -203,6 +210,13 @@ test("snapshot Git keeps credentials out of checkout-filtered blobs and preserve
     CX_APIKEY: "synthetic-api-key",
     AZURE_STORAGE_KEY: "synthetic-storage-key",
     AZURE_STORAGE_CONNECTION_STRING: "AccountKey=synthetic",
+    AZURE_SERVICEBUS_CONNECTION_STRING:
+      "Endpoint=sb://example.test;SharedAccessKey=synthetic",
+    EVENTHUB_CONNECTION_STRING: "synthetic",
+    ConnectionStrings__Queue: "synthetic",
+    SERVICEBUSCONNSTR_Queue: "synthetic",
+    AzureWebJobsStorage: "AccountName=fixture;AccountKey=synthetic",
+    WORKER_QUEUE: "Endpoint=sb://example.test;SharedAccessSignature=synthetic",
     IDENTITY_ENDPOINT: "http://example.test/identity",
     IDENTITY_HEADER: "synthetic-identity-secret",
     AZURE_DEVOPS_EXT_PAT: "synthetic-personal-access-token",
