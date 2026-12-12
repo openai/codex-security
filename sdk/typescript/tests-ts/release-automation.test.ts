@@ -1400,7 +1400,6 @@ ${script}`,
     );
     expect(publisher[publishIndex - 1]).toMatchObject({
       name: "Revalidate protected release tag",
-      if: "needs.verify.outputs.mode == 'publish'",
       uses: "$/.github/actions/revalidate-release-tag",
     });
   });
@@ -1463,19 +1462,30 @@ ${script}`,
     },
   );
 
-  test("uses separate recovery and publication steps for immutable npm versions", () => {
-    const { verify, publish } = protectedReleaseWorkflow.jobs;
-    const recover = verify!.steps!.find(
+  test("verifies recovered npm versions in a protected read-only job", () => {
+    const { verify, publish, recover } = protectedReleaseWorkflow.jobs;
+    const archive = verify!.steps!.find(
       (s) => s.name === "Recover the published npm release archive",
     );
-    const audit = publish!.steps!.find(
+    const audit = recover!.steps!.find(
       (s) => s.name === "Verify recovered npm release provenance",
     );
-    const upload = publish!.steps!.find((s) => s.run?.includes("npm publish"));
-    expect(recover?.if).toBe("needs.eligibility.outputs.mode == 'recover'");
-    expect(audit?.if).toBe("needs.verify.outputs.mode == 'recover'");
+    expect(archive?.if).toBe("needs.eligibility.outputs.mode == 'recover'");
+    expect(recover).toMatchObject({
+      needs: ["verify", "test"],
+      name: recoveryPublisher,
+      environment: "npm",
+    });
+    expect(recover?.permissions).toEqual({ contents: "read" });
+    expect(audit?.if).toBeUndefined();
     expect(audit?.run).toContain("verify-recovered-provenance");
-    expect(upload?.if).toBe("needs.verify.outputs.mode == 'publish'");
+    for (const mode of ["publish", "recover", ""]) {
+      const context = {
+        needs: { verify: { outputs: { mode, "artifact-id": "1" } } },
+      };
+      expect(expression(publish!.if!, context)).toBe(mode === "publish");
+      expect(expression(recover!.if!, context)).toBe(mode === "recover");
+    }
   });
 
   test("queues each protected publication and GitHub backfill", () => {
@@ -1505,27 +1515,22 @@ ${script}`,
       "test",
       "macos-review-items",
     ]);
-    expect(
-      jobs["macos-review-items"]?.steps?.find(
-        (step) => step.name === "Download verified package",
-      )?.with?.["artifact-ids"],
-    ).toBe("${{ needs.verify.outputs.artifact-id }}");
-    expect(jobs["publish"]?.name).toBe(
-      `\${{ needs.verify.outputs.mode == 'recover' && '${recoveryPublisher}' || '${combinedPublisher}' }}`,
-    );
+    expect(jobs["publish"]?.name).toBe(combinedPublisher);
     expect(jobs["publish"]?.environment).toBe("npm");
     expect(jobs["publish"]?.permissions).toEqual({
       contents: "read",
       "id-token": "write",
     });
-    expect(
-      jobs["publish"]?.steps?.find(
-        (step) => step.name === "Download verified package",
-      )?.with,
-    ).toMatchObject({
-      "artifact-ids": "${{ needs.verify.outputs.artifact-id }}",
-      "digest-mismatch": "error",
-    });
+    for (const id of ["macos-review-items", "publish", "recover"]) {
+      expect(
+        jobs[id]?.steps?.find(
+          (step) => step.name === "Download verified package",
+        )?.with,
+      ).toMatchObject({
+        "artifact-ids": "${{ needs.verify.outputs.artifact-id }}",
+        "digest-mismatch": "error",
+      });
+    }
     expect(
       jobs["test"]?.steps?.find((step) => step.name === "Test TypeScript shard")
         ?.run,
@@ -1536,13 +1541,28 @@ ${script}`,
   });
 
   test("dispatches GitHub releases from a dedicated job only after successful publication", () => {
-    expect(
-      protectedReleaseWorkflow.jobs["dispatch-github-release"],
-    ).toMatchObject({
-      needs: "publish",
-      if: "${{ !cancelled() && needs.publish.result == 'success' }}",
+    const dispatch = protectedReleaseWorkflow.jobs["dispatch-github-release"]!;
+    expect(dispatch).toMatchObject({
+      needs: ["publish", "recover"],
       permissions: { actions: "write" },
     });
+    const results = ["success", "failure", "skipped", "cancelled"];
+    for (const publish of results) {
+      for (const recover of results) {
+        const needs = {
+          publish: { result: publish },
+          recover: { result: recover },
+        };
+        const allowed =
+          [publish, recover].sort().join(",") === "skipped,success";
+        expect(
+          expression(dispatch.if!, { needs, cancelled: () => false }),
+        ).toBe(allowed);
+        expect(expression(dispatch.if!, { needs, cancelled: () => true })).toBe(
+          false,
+        );
+      }
+    }
     expect(Object.keys(githubReleaseWorkflow.on)).toEqual([
       "workflow_dispatch",
     ]);
@@ -2071,10 +2091,11 @@ ${verify}`,
     },
   );
 
-  test("both release jobs require the npm installed through the Socket Firewall", async () => {
+  test("release jobs unpack the verified npm archive from the Socket Firewall without running an installer", async () => {
     const action = "./.github/actions/setup-release-npm";
     for (const [workflow, job] of [
       [protectedReleaseWorkflow, "publish"],
+      [protectedReleaseWorkflow, "recover"],
       [githubReleaseWorkflow, "release"],
     ] as const) {
       const { jobs } = workflow;
@@ -2091,32 +2112,47 @@ ${verify}`,
       "registry-url": "https://registry.npmjs.org",
       "package-manager-cache": false,
     });
+    const root = directories.create("release npm ");
+    const script = ".github/scripts/release-npm.sh";
+    writeSource(
+      root,
+      script,
+      readFileSync(new URL(`../../../${script}`, import.meta.url), "utf8"),
+    );
     const result = await runShell(
-      `RUNNER_TEMP="$(cd "$RUNNER_TEMP" && pwd)"
-GITHUB_PATH="$RUNNER_TEMP/path"
-npm() {
-  printf '<%s>' "$1" "$2" "\${3#"$RUNNER_TEMP/"}" "\${@:4}"
-  mkdir -p "$3/node_modules/.bin"
-  printf '#!/bin/sh\\necho "\${TEST_NPM_VERSION:-11.12.1}"\\n' > "$3/node_modules/.bin/npm"
-  chmod +x "$3/node_modules/.bin/npm"
+      `set -euo pipefail
+RUNNER_TEMP="$PWD"
+GITHUB_PATH="$PWD/path"
+source ${script}
+mkdir -p package/bin
+echo "#!/usr/bin/env node" > package/bin/npm-cli.js
+echo "console.log(process.env.TEST_NPM_VERSION ?? '$release_npm_version')" >> package/bin/npm-cli.js
+chmod +x package/bin/npm-cli.js
+tar -czf download.tgz package
+curl() {
+  [[ "\${!#}" == "https://openai.firewall.socket.dev/npm/npm/-/npm-$release_npm_version.tgz" ]] || return 1
+  cat download.tgz
 }
+npm() { echo "Unexpected package manager invocation" >&2; return 1; }
+if install_release_npm || [[ -e "$release_npm_bin/package" ]]; then exit 1; fi
+rm -r "$release_npm_bin"
+digest=$(openssl dgst -sha512 -binary download.tgz | openssl base64 -A)
+echo "release_npm_sha512=$digest" >> ${script}
 ${install!.run}
+unset -f npm
 export PATH="$(cat "$GITHUB_PATH"):$PATH"
-verify() { "$BASH" <<'VERIFY'
+verify() {
 ${verifyPath!.run}
-VERIFY
 }
-verify && echo selected
-TEST_NPM_VERSION=11.10.1 verify && exit 2
-cp "$release_npm_bin/npm" "$RUNNER_TEMP/npm"
-PATH="$RUNNER_TEMP:$PATH" verify`,
-      { RUNNER_TEMP: directories.create("release npm ") },
-      { cwd: fileURLToPath(new URL("../../../", import.meta.url)) },
+verify
+cp "$release_npm_bin/npm" "$PWD/npm"
+chmod +x "$PWD/npm"
+if TEST_NPM_VERSION=0.0.0 verify || PATH="$PWD:$PATH" verify; then exit 1; fi`,
+      {},
+      { cwd: root, timeout: releaseWorkflowTimeout },
     );
-    expect(result.stdout).toBe(
-      "<install><--prefix><codex-security-provenance-npm><--ignore-scripts><--no-audit><--no-fund><--registry=https://openai.firewall.socket.dev/npm/><npm@11.12.1>selected\n",
-    );
-    expect(result.status, result.stderr).toBe(1);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr).toContain("Unexpected release npm archive digest");
   });
 
   test("queues reconciliation per head after the PR title check", () => {
