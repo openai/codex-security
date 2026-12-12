@@ -1122,12 +1122,16 @@ export async function runWorkbench(
   args: readonly string[],
   input?: string,
 ): Promise<JsonObject> {
-  if (args[0] === "get-scan-feedback" && input === undefined) {
+  if (
+    input === undefined &&
+    (args[0] === "get-scan-feedback" ||
+      (args[0] === "list-global-findings" && args[1] === "--target-id"))
+  ) {
     // The SDK has already pinned Python for registration. Keep that
     // interpreter for histories the bundled reader cannot verify.
     const { python: _python, ...native } = options;
-    const feedback = await tryBundledScanHistory(native, args);
-    if (feedback !== undefined) return feedback;
+    const history = await tryBundledScanHistory(native, args);
+    if (history !== undefined) return history;
   }
   const script = join(options.pluginRoot, "scripts", "workbench_db.py");
   const signal = options.signal;
@@ -1143,6 +1147,7 @@ export async function runWorkbench(
     const scanHistory =
       (arguments_[0] === "get-scan-recipe" ||
         arguments_[0] === "get-scan-feedback" ||
+        arguments_[0] === "list-global-findings" ||
         arguments_[0] === "list-scans") &&
       arguments_.length === 1 &&
       input !== undefined &&
@@ -1365,6 +1370,39 @@ function scanListPayload(args: readonly string[]): JsonObject | undefined {
     return payload;
 }
 
+// The CLI and SDK page global findings by repository or saved target.
+function globalFindingsPayload(
+  args: readonly string[],
+): JsonObject | undefined {
+  const payload: JsonObject = {};
+  for (let i = 1; i < args.length; i += 2) {
+    const flag = args[i],
+      value = args[i + 1];
+    if (value === undefined || value.startsWith("-")) return;
+    if (flag === "--repository" || flag === "--target-id") {
+      if (
+        process.platform !== "linux" ||
+        "repository" in payload ||
+        "targetId" in payload
+      )
+        return;
+      if (flag === "--repository" && value !== resolve(value)) return;
+      payload[flag === "--repository" ? "repository" : "targetId"] =
+        value.toWellFormed();
+    } else if (flag === "--status" && value === "open") {
+      payload["status"] = value;
+    } else if (
+      (flag === "--offset" || flag === "--limit") &&
+      /^\d+$/u.test(value)
+    ) {
+      const n = Number(value);
+      if (!Number.isSafeInteger(n) || (flag === "--limit" && !n)) return;
+      payload[flag.slice(2)] = n;
+    } else return;
+  }
+  return payload;
+}
+
 export async function tryBundledScanHistory(
   options: Omit<WorkbenchCommandOptions, "python" | "pluginRoot"> & {
     pluginRoot?: string;
@@ -1384,8 +1422,11 @@ export async function tryBundledScanHistory(
           : undefined;
     if (scanId === undefined) return;
     payload = { scanId: scanId.toWellFormed() };
-  } else if (command === "list-scans") {
-    payload = scanListPayload(args);
+  } else if (command === "list-scans" || command === "list-global-findings") {
+    payload =
+      command === "list-scans"
+        ? scanListPayload(args)
+        : globalFindingsPayload(args);
     if (payload === undefined) return;
   } else return;
   const bundled = {

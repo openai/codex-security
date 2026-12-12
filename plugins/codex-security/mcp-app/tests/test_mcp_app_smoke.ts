@@ -841,6 +841,8 @@ test("the bundled app lists and renames a saved scan without Python", async (t) 
   await mkdir(stateDir);
   const server = await connect({ env });
   assert.deepEqual(await server.read(listScans), { scans: [] });
+  assert.deepEqual((await server.read(listRepositories)).repositories, []);
+  assert.deepEqual((await server.read(listGlobalFindings)).findings, []);
   await server.reject(
     command,
     { scanId, name: "" },

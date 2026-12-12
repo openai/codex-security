@@ -17,7 +17,7 @@ import { registerFixtureScans } from "./support/workbench-fixtures.js";
 
 const python = useTestPython();
 
-async function bundledScans(cwd: string, state: string, path = "") {
+async function bundledHistory(cwd: string, state: string, path = "") {
   const bundle = await mkdtemp(join(import.meta.dir, "..", ".scan-list-"));
   onTestFinished(() => rm(bundle, { recursive: true, force: true }));
   const cli = await buildNodeModule(
@@ -26,7 +26,7 @@ async function bundledScans(cwd: string, state: string, path = "") {
   );
   const node = nodeCommand().command;
   return (...args: string[]) =>
-    runCommand(node, [cli, "scans", ...args, "--json"], {
+    runCommand(node, [cli, ...args, "--json"], {
       cwd,
       timeout: 30_000,
       env: {
@@ -43,8 +43,8 @@ test.skipIf(process.platform === "win32")(
     await using dir = await scopedTemporaryDirectory("scan-list-");
     const root = await realpath(dir.path);
     const state = join(root, "state");
-    const scans = await bundledScans(root, state);
-    const list = (...args: string[]) => scans("list", ...args);
+    const history = await bundledHistory(root, state);
+    const list = (...args: string[]) => history("scans", "list", ...args);
 
     const empty = await list("--scan-root", ".");
     expect(empty.status, empty.stderr).toBe(0);
@@ -101,14 +101,21 @@ test.skipIf(process.platform !== "linux")(
       db.close();
     }
 
-    const scans = await bundledScans(repository, state, "/usr/bin");
-    const listed = await scans("list");
+    const history = await bundledHistory(repository, state, "/usr/bin");
+    const listed = await history("scans", "list");
     expect(listed.status, listed.stderr).toBe(0);
     expect(JSON.parse(listed.stdout).scans).toMatchObject([
       { scanId: local!.scanId, targetPath: repository, recipeAvailable: false },
     ]);
 
-    const rerun = await scans("rerun");
+    const findings = await history("findings", "list");
+    expect(findings.status, findings.stderr).toBe(0);
+    expect(JSON.parse(findings.stdout)).toMatchObject({
+      repository,
+      findings: [],
+    });
+
+    const rerun = await history("scans", "rerun");
     expect(rerun.status, rerun.stderr).toBe(2);
     expect(rerun.stderr).toContain("does not have a saved launch recipe");
   },

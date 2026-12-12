@@ -1792,7 +1792,9 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
         : workbenchEnvironment(process.env);
     const failureMessage = "Could not read Codex Security scan history";
     if (
-      (args[0] === "get-scan-recipe" || args[0] === "list-scans") &&
+      (args[0] === "get-scan-recipe" ||
+        args[0] === "list-scans" ||
+        args[0] === "list-global-findings") &&
       input === undefined &&
       pythonPath === undefined &&
       pluginPath === undefined
