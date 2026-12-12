@@ -13,6 +13,41 @@ function project(input: unknown) {
   return findings[0]!;
 }
 
+test.each(["local", "cloud"] as const)(
+  "Endor SARIF validates primary links in %s imports",
+  (target) => {
+    const cases = [
+      ["https://example.invalid/findings/finding-example-1", true],
+      ["https://bad host/1", false],
+      ["https://host:bad/1", false],
+      ["https://[2001:db8::1]:8443/finding", true],
+      ["https://[fe80::1%25eth0]:8443/finding", true],
+      ["https://[vF.example]:service/finding", true],
+      ["https://[2001:db8::1]:bad/finding", false],
+      ["https://[2001:db8::1]:65536/finding", false],
+      ["https://[fe80::1%25eth0]:bad/finding", false],
+      ["https://[fe80::1%25eth0]:65536/finding", false],
+    ] as const;
+    for (const [url, valid] of cases) {
+      const sarif = endorSarif();
+      sarif.runs[0]!.results[0]!.properties["finding-url"] = url;
+      const output = normalizeEndorSarif(sarif, target);
+      if (valid) {
+        expect(output.findings[0]!.evidence.url).toBe(url);
+        expect(output.excluded).toEqual([]);
+      } else {
+        expect(output.findings).toEqual([]);
+        expect(output.excluded).toMatchObject([
+          {
+            position: 1,
+            reason: "Invalid Endor finding URL.",
+          },
+        ]);
+      }
+    }
+  },
+);
+
 test("Endor JSON preserves the complete source, UUID, severity, aliases and repository manifests", () => {
   const input = endorFinding();
   input.meta.update_time = "2026-01-01T00:00:00.123456789Z";

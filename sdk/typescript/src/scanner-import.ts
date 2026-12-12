@@ -141,6 +141,26 @@ export function validateSarifRun(
   }
 }
 
+// Callers still validate the original link with the shared evidence contract.
+export function canParseScannerPrimaryUrl(url: string): boolean {
+  if (URL.canParse(url)) return true;
+
+  const trimmed = url.trimStart();
+  const bracketed = /^(https?:\/\/)\[([^\]]+)\]/iu.exec(trimmed);
+  if (!bracketed) return false;
+
+  const [, prefix, host] = bracketed;
+  // Keep the existing IPvFuture compatibility, including service-name ports.
+  if (/^v[a-f0-9]+\./iu.test(host!)) return true;
+
+  // A scoped IPv6 host needs a stand-in to parse the remainder of the URL.
+  // Ordinary IPv6 links must pass the original URL.canParse check.
+  return (
+    host!.includes("%") &&
+    URL.canParse(`${prefix}[::1]${trimmed.slice(bracketed[0].length)}`)
+  );
+}
+
 export function text(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value : null;
 }

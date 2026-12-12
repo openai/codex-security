@@ -10,6 +10,7 @@ import {
 import { isRecord } from "./record.js";
 import {
   array,
+  canParseScannerPrimaryUrl,
   normalizeRecords,
   readScannerJson,
   record,
@@ -455,6 +456,9 @@ export function normalizeTrivyFindings(
         row;
       const identifier = vulnerability["PkgIdentifier"];
       const purl = isRecord(identifier) ? text(identifier["PURL"]) : null;
+      const primaryUrl = text(vulnerability["PrimaryURL"]);
+      if (primaryUrl && !canParseScannerPrimaryUrl(primaryUrl))
+        throw new Error("Invalid Trivy finding URL.");
       const ecosystem =
         purl?.match(/^pkg:([a-z][a-z\d.+-]*)\//iu)?.[1]?.toLowerCase() ??
         result.Type;
@@ -497,7 +501,7 @@ export function normalizeTrivyFindings(
           title: text(vulnerability["Title"]) ?? `${advisory} in ${name}`,
           severity: reportableScannerSeverity(vulnerability["Severity"]),
           description: text(vulnerability["Description"]),
-          url: text(vulnerability["PrimaryURL"]),
+          url: primaryUrl,
           advisory_ids: [
             ...new Set([advisory, ...strings(vulnerability["VendorIDs"])]),
           ],
