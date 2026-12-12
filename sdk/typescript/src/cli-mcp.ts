@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+import { stringify } from "smol-toml";
 import type { AgentType, McpServerConfig } from "add-mcp";
 import { existsSync } from "node:fs";
 import {
@@ -12,7 +14,9 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { splitCommand } from "./command-words.js";
+import { isConfigTable, parseCodexSettings } from "./config.js";
 import { isRecord } from "./record.js";
+import { nullIfMissingFile } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
 
 // These CLI aliases are accepted by add-mcp in addition to its exported agent IDs.
@@ -122,6 +126,50 @@ async function checkProjectConfig(root: string, file: string) {
   }
 }
 
+// Keep server preferences independent of the selected transport.
+async function registerCodexServer(
+  path: string,
+  name: string,
+  launcher: unknown,
+) {
+  const text = await readFile(path, "utf8").catch(nullIfMissingFile);
+  const settings = parseCodexSettings(text ?? "");
+  const servers = settings["mcp_servers"] ?? {};
+  if (!isConfigTable(servers))
+    throw new Error(`Invalid Codex MCP settings in ${path}.`);
+  const previous = servers[name] ?? {};
+  if (!isConfigTable(previous) || !isRecord(launcher))
+    throw new Error(`Invalid Codex MCP server in ${path}.`);
+  // Codex infers the transport and allows an empty argument list to be omitted.
+  const transport = (server: Record<string, unknown>) => ({
+    type: server["type"] ?? (server["url"] ? "http" : "stdio"),
+    url: server["url"],
+    command: server["command"],
+    args: server["args"] ?? [],
+  });
+  if (isDeepStrictEqual(transport(previous), transport(launcher))) return;
+  const retained: Record<string, unknown> = {};
+  for (const key of [
+    "enabled",
+    "required",
+    "enabled_tools",
+    "disabled_tools",
+    "tools",
+    "default_tools_approval_mode",
+    "startup_timeout_sec",
+    "startup_timeout_ms",
+    "tool_timeout_sec",
+  ]) {
+    if (Object.hasOwn(previous, key)) retained[key] = previous[key];
+  }
+  const updated = {
+    ...settings,
+    mcp_servers: { ...servers, [name]: { ...retained, ...launcher } },
+  };
+  if (text === null) await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, stringify(updated), { mode: 0o600 });
+}
+
 export async function registerMcp(
   cliName: string,
   options: Launcher & {
@@ -214,10 +262,19 @@ export async function registerMcp(
     : undefined;
   const installed = [];
   for (const type of targets) {
-    const result = upsertServer(type, cliName, config, { local, cwd });
-    if (!result.success)
-      throw new Error(`${agents[type].displayName}: ${result.error}`);
-    installed.push(agents[type].displayName);
+    const agent = agents[type];
+    if (type === "codex") {
+      await registerCodexServer(
+        local ? join(cwd, agent.localConfigPath!) : agent.configPath,
+        cliName,
+        agent.transformConfig(cliName, config),
+      );
+    } else {
+      const result = upsertServer(type, cliName, config, { local, cwd });
+      if (!result.success)
+        throw new Error(`${agent.displayName}: ${result.error}`);
+    }
+    installed.push(agent.displayName);
   }
   if (settings !== undefined) {
     await mkdir(ampDir, { recursive: true });
