@@ -1,0 +1,88 @@
+import type { SQLOutputValue } from "node:sqlite";
+import {
+  compareCodePoints,
+  parseJson,
+  requireFiniteNumbers,
+} from "../helpers/json.ts";
+import { isRecord } from "../record.ts";
+import { completionTime } from "./migrations.ts";
+
+// Shift UTC seconds into a nonnegative range for every supported year and
+// offset. The fractional digits are already normalized without rounding.
+const firstSecond = Date.parse("0000-01-01T00:00:00Z") / 1000;
+
+export function scanStartKey(timestamp: string): string | null {
+  const time = completionTime(timestamp);
+  if (time === "legacy" || time === null) return time;
+  return (
+    String(time.second - firstSecond).padStart(12, "0") + "." + time.fraction
+  );
+}
+
+function latestActivity(scan: string, progress: string): string | undefined {
+  if (scan === progress) return scan;
+  const a = scanStartKey(scan) ?? "";
+  const b = scanStartKey(progress) ?? "";
+  if (a === "legacy" || b === "legacy") return;
+  if (a === b) return compareCodePoints(scan, progress) >= 0 ? scan : progress;
+  return a > b ? scan : progress;
+}
+
+function storedCost(value: SQLOutputValue) {
+  if (value === null) return {};
+  const stored = parseJson(String(value));
+  if (!isRecord(stored)) return {};
+  if (!("usage" in stored)) return { cost: stored };
+  return {
+    usage: stored.usage,
+    ...(isRecord(stored.cost) ? { cost: stored.cost } : {}),
+  };
+}
+
+export function scanSummary(row: Record<string, SQLOutputValue>) {
+  const updatedAt = latestActivity(
+    String(row.updated_at),
+    String(row.progress_updated_at),
+  );
+  if (updatedAt === undefined) return;
+  const summary = {
+    completedAt: row.completed_at,
+    logCompletedAt: row.log_completed_at,
+    continuationThreadId: row.continuation_thread_id,
+    ...storedCost(row.cost_json),
+    lifecycle: parseJson(String(row.lifecycle_json)),
+    ...(row.completion_warnings_json === "[]"
+      ? {}
+      : { warnings: parseJson(String(row.completion_warnings_json)) }),
+    findingCount: row.finding_count,
+    handoffStatus: row.handoff_status,
+    mode: row.mode,
+    model: row.model,
+    name: row.name,
+    parentScanId: row.parent_scan_id,
+    progress: {
+      candidates: { reportable: row.reportable_findings_count },
+      coverage: {
+        closedRows: row.review_items_completed,
+        filesTotal: row.scope_file_count,
+        worklistRows: row.review_items_total,
+      },
+      phase: row.phase,
+      status: row.canceled_at ? "canceled" : row.status,
+      updatedAt: row.progress_updated_at,
+    },
+    recipeAvailable: Boolean(row.recipe_available),
+    reasoningEffort: row.reasoning_effort,
+    scanDir: row.scan_dir,
+    scanId: row.id,
+    scope: row.scope,
+    startedAt: row.started_at,
+    targetId: row.target_id,
+    targetPath: row.target_path,
+    targetRevision: row.target_revision,
+    targetSummary: row.target_summary,
+    updatedAt,
+  };
+  requireFiniteNumbers(summary);
+  return summary;
+}

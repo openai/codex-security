@@ -10,7 +10,7 @@ import {
 } from "./python_command.js";
 import { WORKBENCH_PYTHON } from "./server/workbench-process.js";
 import { resolvedPathText } from "./helpers/helper-files.js";
-import { workbenchArgs } from "./workbench-arguments.js";
+import { workbenchArgs, type WorkbenchFields } from "./workbench-arguments.js";
 import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
 // Use MCP's native environment lookup in both source and packaged builds.
 import { codexSecurityStateDirectory } from "./standalone-validation.js";
@@ -72,25 +72,31 @@ async function resolveScanRoot(): Promise<string> {
   return result.scanRoot;
 }
 
-export async function renameSavedScan(input: {
-  scanId: string;
-  name: string;
-}): Promise<JsonObject> {
-  const command = "rename-scan";
+export async function savedScanCommand(
+  command: "rename-scan" | "list-scans",
+  fields: WorkbenchFields,
+): Promise<JsonObject> {
+  // Python handles Unicode case folding in searches and folder-name sorting.
   const stateDirectory = bundledDirectory(process.env.CODEX_SECURITY_STATE_DIR);
-  if (!stateDirectory?.isWellFormed() || !isBuiltin("node:sqlite"))
-    return runWorkbench(workbenchArgs(command, input));
-
-  // Keep SQLite writer waits off the MCP event loop. The stdin payload
-  // preserves NUL and matches the Python adapter's Unicode conversion.
-  const payload = {
-    scanId: input.scanId.toWellFormed(),
-    name: input.name.toWellFormed(),
-  };
-  return executeWorkbench(
-    [command],
-    JSON.stringify({ stateDirectory, payload }),
-  );
+  if (
+    stateDirectory?.isWellFormed() &&
+    isBuiltin("node:sqlite") &&
+    !fields.query &&
+    fields.sort !== "name_asc" &&
+    fields.sort !== "name_desc"
+  ) {
+    // Keep SQLite waits off the MCP event loop. Stdin preserves NUL and
+    // matches the Python adapter's Unicode conversion.
+    const input = JSON.stringify(
+      { stateDirectory, payload: fields },
+      (_key, value) =>
+        typeof value === "string" ? value.toWellFormed() : value,
+    );
+    const result = await executeWorkbench([command], input);
+    if (command !== "list-scans" || result.requiresPython !== true)
+      return result;
+  }
+  return runWorkbench(workbenchArgs(command, fields));
 }
 
 interface WorkbenchOptions {

@@ -1078,16 +1078,13 @@ export async function preparePersistentOutputRoot(
 
 async function bundledWorkbenchStateDirectory(
   options: Omit<WorkbenchCommandOptions, "python">,
-  mode: "existing" | "create",
 ): Promise<string | undefined> {
   if (!(await sameFile(options.pluginRoot, await bundledPluginRoot()))) return;
   const state =
     options.stateDirectory ?? codexSecurityStateDirectory(options.environment);
-  const lookup = realpath(state, { encoding: "buffer" });
-  const path =
-    mode === "existing"
-      ? await lookup
-      : await lookup.catch(nullIfMissingFileError);
+  const path = await realpath(state, { encoding: "buffer" }).catch(
+    nullIfMissingFileError,
+  );
   // Python can open state directories whose resolved POSIX names contain raw bytes.
   if (path && !isUtf8(path)) return;
   return path?.toString() ?? state;
@@ -1136,7 +1133,15 @@ export async function runWorkbench(
     input?: string,
     registrationHandshake = false,
   ): Promise<string> => {
+    const scanHistory =
+      (arguments_[0] === "get-scan-recipe" || arguments_[0] === "list-scans") &&
+      arguments_.length === 1 &&
+      input !== undefined &&
+      options.python === undefined &&
+      !process.versions["bun"] &&
+      (await sameFile(options.pluginRoot, await bundledPluginRoot()));
     const native =
+      scanHistory ||
       nativeLocalDedupe ||
       [
         "database-info",
@@ -1155,9 +1160,7 @@ export async function runWorkbench(
         "severity-classification",
         "read-severity-classification",
       ].includes(arguments_[0] ?? "") ||
-      ((arguments_[0] === "set-scan-thread" ||
-        (arguments_[0] === "get-scan-recipe" &&
-          options.python === undefined)) &&
+      (arguments_[0] === "set-scan-thread" &&
         arguments_.length === 1 &&
         input !== undefined);
     const node =
@@ -1189,9 +1192,7 @@ export async function runWorkbench(
       { command },
       native
         ? [
-            ...(arguments_[0] === "get-scan-recipe"
-              ? ["--disable-warning=ExperimentalWarning"]
-              : []),
+            ...(scanHistory ? ["--disable-warning=ExperimentalWarning"] : []),
             join(options.pluginRoot, "mcp", "helpers.mjs"),
             ...arguments_,
           ]
@@ -1265,10 +1266,7 @@ export async function runWorkbench(
       input !== undefined &&
       ["get-review", "save-review"].includes(JSON.parse(input)?.action)
     ) {
-      const stateDirectory = await bundledWorkbenchStateDirectory(
-        options,
-        "create",
-      );
+      const stateDirectory = await bundledWorkbenchStateDirectory(options);
       if (stateDirectory !== undefined) {
         options = { ...options, stateDirectory };
         args = ["finding-workflow-review"];
@@ -1322,28 +1320,44 @@ export async function runWorkbench(
   return result as JsonObject;
 }
 
-export async function tryBundledScanRecipe(
-  options: Omit<WorkbenchCommandOptions, "python">,
+export async function tryBundledScanHistory(
+  options: Omit<WorkbenchCommandOptions, "python" | "pluginRoot">,
   args: readonly string[],
 ): Promise<JsonObject | undefined> {
-  if (process.versions["bun"] || args[0] !== "get-scan-recipe") return;
-  const scanId =
-    args.length === 3 && args[1] === "--scan-id" && !args[2]?.startsWith("-")
-      ? args[2]
-      : args.length === 2 && args[1]?.startsWith("--scan-id=")
-        ? args[1].slice("--scan-id=".length)
-        : undefined;
-  if (scanId === undefined) return;
-  const stateDirectory = await bundledWorkbenchStateDirectory(
-    options,
-    "create",
-  );
+  if (process.versions["bun"]) return;
+  const [command, flag, value] = args;
+  let payload: JsonObject;
+  if (command === "get-scan-recipe") {
+    const scanId =
+      args.length === 3 && flag === "--scan-id" && !value?.startsWith("-")
+        ? value
+        : args.length === 2 && flag?.startsWith("--scan-id=")
+          ? flag.slice("--scan-id=".length)
+          : undefined;
+    if (scanId === undefined) return;
+    payload = { scanId: scanId.toWellFormed() };
+  } else if (command === "list-scans" && args.length === 3) {
+    if (flag === "--status" && value === "complete") {
+      payload = { status: value };
+    } else if (
+      flag === "--scan-root" &&
+      process.platform !== "win32" &&
+      value !== undefined &&
+      value === resolve(value)
+    ) {
+      payload = { scanRoot: value.toWellFormed() };
+    } else return;
+  } else return;
+  const bundled = { ...options, pluginRoot: await bundledPluginRoot() };
+  const stateDirectory = await bundledWorkbenchStateDirectory(bundled);
   if (stateDirectory === undefined) return;
-  return runWorkbench(
-    { ...options, stateDirectory },
-    ["get-scan-recipe"],
-    JSON.stringify({ scanId: scanId.toWellFormed() }),
+  const result = await runWorkbench(
+    { ...bundled, stateDirectory },
+    [command],
+    JSON.stringify(payload),
   );
+  if (command === "list-scans" && result["requiresPython"] === true) return;
+  return result;
 }
 
 export async function setScanThread(
@@ -1358,7 +1372,7 @@ export async function setScanThread(
   const command = "set-scan-thread";
   const stateDirectory = process.versions["bun"]
     ? undefined
-    : await bundledWorkbenchStateDirectory(options, "create");
+    : await bundledWorkbenchStateDirectory(options);
   return stateDirectory === undefined
     ? workbench(options, workbenchArgs(command, binding))
     : workbench(

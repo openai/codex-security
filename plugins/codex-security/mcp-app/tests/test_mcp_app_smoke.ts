@@ -831,7 +831,7 @@ test("the packaged launcher starts without a system runtime and finds Python ins
   );
 });
 
-test("the bundled app renames a saved scan without Python", async (t) => {
+test("the bundled app lists and renames a saved scan without Python", async (t) => {
   const { root, stateDir, connect } = await fixture(t);
   const command = "rename_codex_security_scan";
   const scanId = randomUUID();
@@ -840,6 +840,7 @@ test("the bundled app renames a saved scan without Python", async (t) => {
   };
   await mkdir(stateDir);
   const server = await connect({ env });
+  assert.deepEqual(await server.read(listScans), { scans: [] });
   await server.reject(
     command,
     { scanId, name: "" },
@@ -857,6 +858,9 @@ test("the bundled app renames a saved scan without Python", async (t) => {
               'reporting', 'started', 'created', 'updated')
     `,
     ).run(scanId);
+    db.prepare(
+      "INSERT INTO scan_progress(scan_id,updated_at) VALUES (?, 'updated')",
+    ).run(scanId);
   });
   const renamed = await server.call(command, {
     scanId,
@@ -865,6 +869,9 @@ test("the bundled app renames a saved scan without Python", async (t) => {
   const name = "--audit=λ\0\ufffd";
   assert.equal(renamed.content[0].text, "Renamed Codex Security scan.");
   assert.deepEqual(renamed.structuredContent, { scanId, name });
+  const page = await server.read(listScans, { sort: "started_desc", limit: 1 });
+  assert.equal(page.total, 1);
+  assert.equal(page.scans[0].name, name);
   await server.reject(
     command,
     { scanId, name: "\u001c " },
@@ -874,6 +881,7 @@ test("the bundled app renames a saved scan without Python", async (t) => {
     env: { ...env, CODEX_SECURITY_PLUGIN_ROOT: root },
   });
   await alternate.reject(command, { scanId, name: "other" }, /absent-python/);
+  await alternate.reject(listScans, {}, /absent-python/);
   withDatabase(stateDir, (db) => {
     const row = db
       .prepare("SELECT hex(name) AS bytes FROM scans WHERE id = ?")
