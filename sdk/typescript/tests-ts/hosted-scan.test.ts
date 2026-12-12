@@ -5,6 +5,7 @@ import { hash } from "node:crypto";
 import { PassThrough, Writable } from "node:stream";
 import {
   appendFile,
+  mkdtemp,
   readFile,
   realpath,
   stat,
@@ -12,6 +13,8 @@ import {
   unlink,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
+import { buildNodeModule } from "./support/test-subprocess.js";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import hostedContract from "../schemas/hosted-scan-v2.fixture.json" with { type: "json" };
@@ -57,7 +60,7 @@ import {
 } from "./support/temporary-directories.js";
 import { parseJsonLines, readJson, writeJson } from "./support/json.js";
 import { rejecting } from "./support/errors.js";
-import { nodeCommand, writeSource } from "./support/shell.js";
+import { nodeCommand, runCommand, writeSource } from "./support/shell.js";
 import { startMcpClient } from "../../../plugins/codex-security/mcp-app/tests/support/mcp-client.js";
 
 const pythonExecutable = useTestPython();
@@ -196,6 +199,71 @@ function draftExecutor(
     }),
   };
 }
+
+test.skipIf(process.platform !== "linux")(
+  "the bundled Node host can seal and reopen a fresh scan without Python",
+  async () => {
+    const input = await fixture();
+    const home = await temporaryDirectory();
+    const bundle = await mkdtemp(join(import.meta.dir, "..", ".hosted-"));
+    try {
+      await symlink("/usr/bin/git", join(home, "git"));
+      const entry = await buildNodeModule(
+        join(import.meta.dir, "../src/hosted-scan-protocol.ts"),
+        bundle,
+      );
+      const program = `import { runHostedScanProtocol } from ${JSON.stringify(pathToFileURL(entry).href)};
+process.exitCode = await runHostedScanProtocol(process.stdin, process.stdout);`;
+      const env = { HOME: home, PATH: home, TMPDIR: process.env["TMPDIR"] };
+      const node = nodeCommand().command;
+      const { messages, code, stderr } = await runHostCli(
+        node,
+        ["--input-type=module", "--eval", program],
+        { id: "run", method: "run", params: input },
+        async (message, send) => {
+          if (message.method !== "execution.run") return;
+          expect(message.params.runtime.environment.PYTHON).toBe(
+            "/dev/null/codex-security-python",
+          );
+          await writeDraft(message.params);
+          send({ id: message.id, result: receipt(message.params) });
+        },
+        { env },
+      );
+      expect(code, stderr || JSON.stringify(messages.at(-1))).toBe(0);
+      const { status, scanId } = messages.at(-1).result;
+      expect(status).toBe("completed");
+      const lookup = await buildNodeModule(
+        join(import.meta.dir, "../src/saved-scan-bootstrap.ts"),
+        bundle,
+      );
+      const reopen = `import { savedScanWorkbench } from ${JSON.stringify(pathToFileURL(lookup).href)};
+const [pluginRoot, currentDirectory, scanId] = process.argv.slice(1);
+const run = await savedScanWorkbench(scanId, { environment: process.env, pluginRoot, currentDirectory });
+console.log((await run(["get-scan", "--scan-id", scanId])).scan.scanId);`;
+      const saved = await runCommand(
+        node,
+        [
+          "--input-type=module",
+          "--eval",
+          reopen,
+          PLUGIN_ROOT,
+          input.repository,
+          scanId,
+        ],
+        {
+          env: { ...env, CODEX_SECURITY_STATE_DIR: input.stateDirectory },
+          timeout: 30000,
+        },
+      );
+      expect(saved.status, saved.stderr).toBe(0);
+      expect(saved.stdout.trim()).toBe(scanId);
+    } finally {
+      await removeTemporaryDirectory(bundle);
+    }
+  },
+  90000,
+);
 
 function noExecution() {
   return { run: mock(rejecting("must not execute")) };

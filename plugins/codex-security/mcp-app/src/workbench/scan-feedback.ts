@@ -144,6 +144,13 @@ export function scanFeedback(path: string, requested: string) {
       string,
       string | null,
     ];
+    // With no saved decisions, no target or linked worktree can contribute
+    // an example. This also covers the first scan of a non-Git directory.
+    if (
+      row.current &&
+      !database.prepare("SELECT 1 FROM finding_triage LIMIT 1").get()
+    )
+      return { scanId, targetId, falsePositives: [] };
     if (!row.current || !generation) return { requiresPython: true };
     const decoder = new TextDecoder(databaseEncoding(database), {
       fatal: true,

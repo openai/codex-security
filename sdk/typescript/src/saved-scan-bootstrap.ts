@@ -13,7 +13,7 @@ import { CodexSecurityError, errorMessage } from "./errors.js";
 import type { SavedScanDependencies } from "./saved-scan.js";
 import {
   codexSecurityStateDirectory,
-  resolvePluginPython,
+  resolveScanPython,
   runWorkbench,
   sameFile,
   workbenchEnvironment,
@@ -136,14 +136,17 @@ export async function savedScanWorkbench(
         "Saved scan history changed during lookup. Retry the command.",
       );
     // Pin one interpreter; ambient discovery also excludes historical candidate paths.
-    python ??= await resolvePluginPython({
-      environment,
-      protectedRoot: protectedRoots,
-      discoveryProtectedRoots,
-      allowPathLookup: checkouts.complete,
-      currentDirectory: options.currentDirectory,
-      signal,
-    });
+    python ??= await resolveScanPython(
+      {
+        environment,
+        protectedRoot: protectedRoots,
+        discoveryProtectedRoots,
+        allowPathLookup: checkouts.complete,
+        currentDirectory: options.currentDirectory,
+        signal,
+      },
+      options.pluginRoot,
+    );
     environment["PYTHON"] = python;
     const execute = (command: readonly string[]) =>
       runWorkbench(

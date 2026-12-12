@@ -2319,7 +2319,7 @@ test(isolationTest, async () => {
     spyOn(deepScan, "readDeepScanParentConfig").mockImplementation(
       async ({ codexOptions }) => codexOptions.config ?? {},
     ),
-    spyOn(runtime, "resolvePluginPython").mockResolvedValue("/managed/python"),
+    spyOn(runtime, "resolveScanPython").mockResolvedValue("/managed/python"),
     spyOn(runtime, "prepareScanArtifactRestorer").mockResolvedValue({
       restore: async () => {},
     }),
