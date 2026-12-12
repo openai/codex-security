@@ -130,10 +130,11 @@ export function finishDeepScan(
     throw new Error(
       "Deep Scan cannot finish saturated before reaching its no-new-findings threshold.",
     );
+  const deadline = reason === "capped" && deadlineReached(state);
   if (
     reason === "capped" &&
     state.dispatchedCount < state.config.maxDiscoveryRuns &&
-    !deadlineReached(state)
+    !deadline
   ) {
     throw new Error(
       "Deep Scan cannot finish capped before reaching its configured maximum.",
@@ -144,21 +145,9 @@ export function finishDeepScan(
     join(dir, "findings.json"),
     "Canonical parent findings.json",
   );
-  // Python freezes unfinished discoveries into the parent draft. When a
-  // reduction is already saved and no reviews were canceled it leaves the
-  // canonical parent unchanged, even after the discovery deadline.
+  const zero = deadline && state.completionSequence === 0;
   if (
-    reason === "capped" &&
-    deadlineReached(state) &&
-    (state.completionSequence === 0 ||
-      db
-        .prepare(
-          "SELECT 1 FROM deep_scan_workers WHERE scan_id=? AND kind='discovery' AND status='canceled' LIMIT 1",
-        )
-        .get(scanId))
-  )
-    throw new DeepRequiresPython();
-  if (
+    !zero &&
     !db
       .prepare(
         "SELECT 1 FROM deep_scan_workers WHERE scan_id=? AND kind='dedup' AND status='succeeded' LIMIT 1",
@@ -173,8 +162,28 @@ export function finishDeepScan(
     throw new Error(
       "Deep Scan saturated completion must exactly identify all buffered discovery workers with --omitted-worker-id.",
     );
-  db.prepare(
-    `UPDATE deep_scan_runs SET status='succeeded',phase='terminal',terminal_reason=?,
+  const transition = () => {
+    const completedAt = timestamp();
+    db.prepare(
+      `UPDATE deep_scan_runs SET status='succeeded',phase='terminal',terminal_reason=?,
      manifest_path=?,completed_at=?,updated_at=? WHERE scan_id=?`,
-  ).run(reason, manifestPath, now, now, scanId);
+    ).run(reason, manifestPath, completedAt, completedAt, scanId);
+  };
+  // A saved reduction only needs extra evidence from unfinished reviews.
+  if (
+    deadline &&
+    (zero ||
+      db
+        .prepare(
+          "SELECT 1 FROM deep_scan_workers WHERE scan_id=? AND kind='discovery' AND status='canceled' LIMIT 1",
+        )
+        .get(scanId))
+  )
+    return {
+      kind: "deadline" as const,
+      now,
+      preserveReduction: !zero,
+      transition,
+    };
+  transition();
 }

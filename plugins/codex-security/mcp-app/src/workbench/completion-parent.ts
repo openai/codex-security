@@ -9,6 +9,7 @@ import { trackingReviewState } from "../sealed-contract";
 import { readCompletionFile, type CompletionScan } from "./completion-binding";
 import { trustedRoot } from "./finding-artifacts";
 import { scanContract } from "./scan-contract";
+import type { Observations } from "./worker-observation";
 
 type Document = Record<string, unknown>;
 
@@ -94,6 +95,7 @@ export function captureParent(
   scan: CompletionScan,
   manifest: Document,
   allowHead = false,
+  workers?: Observations,
 ) {
   const dir = String(scan.scan_dir),
     body = manifest.scan;
@@ -222,25 +224,33 @@ export function captureParent(
       canonicalObservedAtNs: observedAtNs,
       head: head === undefined ? undefined : reference,
     },
-    sources: Object.fromEntries(
-      Object.entries(preservedSources).map(([name, digest]) => [
-        name,
-        {
-          digest,
-          observedAtNs: String(
-            checkpoints.get(name) ??
-              (name === reference ? head : undefined) ??
-              modified,
-          ),
-        },
-      ]),
-    ),
+    sources: {
+      ...workers?.sources,
+      ...Object.fromEntries(
+        Object.entries(preservedSources).map(([name, digest]) => [
+          name,
+          {
+            digest,
+            observedAtNs: String(
+              checkpoints.get(name) ??
+                (name === reference ? head : undefined) ??
+                modified,
+            ),
+          },
+        ]),
+      ),
+    },
   });
+  for (const [key, value] of Object.entries(workers?.sources ?? {}))
+    preservedSources[key] = value.digest;
   const registered = scanContract(scan).scope;
   const merged: Document = {
     ...body,
     preservedSources,
-    preservedCheckpointHeads: head === undefined ? {} : { ".": reference },
+    preservedCheckpointHeads: {
+      ...workers?.heads,
+      ...(head === undefined ? {} : { ".": reference }),
+    },
   };
   if (isRecord(body.scope))
     merged.scope = {
@@ -262,16 +272,20 @@ export function captureParent(
     { findings },
     review,
   ];
+  function verify() {
+    if (
+      !isDeepStrictEqual(observation(dir, input, allowHead), snapshot) ||
+      [...inputs].some(
+        ([name, bytes]) => !readCompletionFile(dir, name)?.equals(bytes),
+      )
+    )
+      throw new Error("Saved parent draft changed during preparation.");
+  }
   return {
     documents,
+    verify,
     async publishCheckpoint() {
-      if (
-        !isDeepStrictEqual(observation(dir, input, allowHead), snapshot) ||
-        [...inputs].some(
-          ([name, bytes]) => !readCompletionFile(dir, name)?.equals(bytes),
-        )
-      )
-        throw new Error("Saved parent draft changed during preparation.");
+      verify();
       const root = openScanReadRoot(dir, true);
       try {
         if (!trustedRoot(dir, root))

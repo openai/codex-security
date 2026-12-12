@@ -156,6 +156,14 @@ export function readCompletionFile(
   name: string,
   maximum = Infinity,
 ) {
+  return readCompletionArtifact(dir, name, maximum)?.data ?? null;
+}
+
+export function readCompletionArtifact(
+  dir: string,
+  name: string,
+  maximum = Infinity,
+) {
   if (process.platform !== "linux" || resolve(dir) !== dir)
     throw new Error("Expected a canonical Linux scan directory.");
   const root = openScanReadRoot(dir, true);
@@ -179,7 +187,7 @@ export function readCompletionFile(
       }
       if (before.ctimeNs !== file.stat().ctimeNs || !trustedRoot(dir, root))
         throw new Error("Scan artifact changed during completion.");
-      return data;
+      return { data, modified: before.mtimeNs };
     } finally {
       file.close();
     }
