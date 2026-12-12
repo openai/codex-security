@@ -43,11 +43,6 @@ jobs:
         with:
           node-version: "24.21.0"
 
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.14.7"
-
       # The direct CLI needs working Bubblewrap before AWS authentication.
       # Runner setup: https://github.com/openai/codex-security/blob/main/docs/bedrock.md#check-the-sandbox-on-an-ubuntu-ci-runner
       # Install outside the checkout, before any repository content is present.

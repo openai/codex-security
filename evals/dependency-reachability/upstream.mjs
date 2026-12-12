@@ -19,7 +19,7 @@ import { gradeSnapshot, validateSnapshot } from "./upstream/grade.mjs";
 const usage = `Usage: node upstream.mjs --cache DIR [--suite mailparser|pillow|backstage] [--case ID]
        (--prepare-only | --cli PATH [--hosted] | --skill-baseline | --grade-existing RESULTS_DIR [--hosted]) [--jobs N] [--model MODEL] [--out NEW_DIR]
        For --skill-baseline, append -- COMMAND [ARG...] to evaluate a local adapter.
-Fetch verified public inputs using: python3 upstream/assets.py fetch CACHE`;
+Fetch verified public inputs using: node upstream/assets.mts fetch CACHE`;
 const separator = process.argv.indexOf("--", 2);
 const adapter = separator < 0 ? [] : process.argv.slice(separator + 1);
 const { values } = parseArgs({
@@ -92,9 +92,10 @@ async function runCase(scenario, runSkill) {
   };
   try {
     const repo = execFileSync(
-      "python3",
+      process.execPath,
       [
-        join(import.meta.dirname, "upstream/assets.py"),
+        "--experimental-strip-types",
+        join(import.meta.dirname, "upstream/assets.mts"),
         "materialize",
         cache,
         join(scratch, "tree"),

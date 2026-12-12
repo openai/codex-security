@@ -54,9 +54,6 @@ jobs:
       - task: UseNode@1
         inputs:
           version: "24.21.0"
-      - task: UsePythonVersion@0
-        inputs:
-          versionSpec: "3.14.7"
 
       # Check Bubblewrap on this Ubuntu agent before assuming the AWS role.
       # Runner setup: https://github.com/openai/codex-security/blob/main/docs/bedrock.md#check-the-sandbox-on-an-ubuntu-ci-runner

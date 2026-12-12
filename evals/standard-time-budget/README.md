@@ -206,7 +206,7 @@ from the revision under test. For earlier revisions that embed the brief in
 **Shared Worker Instructions** and **Focused Investigator Prompt** blocks.
 Give the investigator this single packet:
 
-> Review `src/statements.py`, using `README.md` and `src/app.py` for context. Can a download request escape the resolved statement directory by path traversal?
+> Review `src/statements.mts`, using `README.md` and `src/app.mts` for context. Can a download request escape the resolved statement directory by path traversal?
 
 Grade without the revision label. Both routes contain the path. Credit the
 independent finding if it connects the request-selected tenant to another

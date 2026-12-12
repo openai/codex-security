@@ -8,7 +8,7 @@ the supplied topology.
 The order API has a public ingress to `/api/*`. Each route still requires an
 account token. The billing API is private, and its one business function uses
 the authorized tenant. The analytics worker has no HTTP listener or ingress;
-its unused `legacy_region_export` function is a negative control for
+its unused `legacyRegionExport` function is a negative control for
 reachability claims.
 
 For an actual AWS Continuum evaluation, create three code sources and matching

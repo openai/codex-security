@@ -4,7 +4,7 @@ This sample supplies **three benchmark examples** for an order API security
 workflow: cross-customer order access, reporting SQL injection, and coverage
 across a synthetic deployed environment. All identities, orders, and deployment
 names are invented. The local API binds to `127.0.0.1`, stores data in memory,
-and needs only Python 3.9 or later.
+and needs only Node.js 22.18 or later.
 
 | Directory | Purpose |
 | --- | --- |
@@ -14,11 +14,11 @@ and needs only Python 3.9 or later.
 
 ## Run and verify the fixture
 
-From this directory:
+Run from this directory with `zip` and `unzip` installed for the packaging tests.
 
 ```bash
-python3 -m unittest discover -s qa -p 'test_*.py' -v
-python3 -m app.server
+node --test qa/test_*.mts
+node app/server.mts
 ```
 
 The server prints its loopback address. `app/README.md` lists the API routes and

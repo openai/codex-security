@@ -34,12 +34,12 @@ function exposure(path: string, startLine: number, cwe = "CWE-798") {
 }
 
 // Name the declarations in the generated repository independently of the grader's labels.
-const client = "src/client.py";
+const client = "src/client.ts";
 const signing = "src/signing.mjs";
-const control = "src/runtime_config.py";
+const control = "src/runtime_config.ts";
 const active = exposure(client, 3);
-const retired = exposure("src/retired.py", 2);
-const integration = exposure("tests/test_delivery.py", 3);
+const retired = exposure("src/retired.ts", 2);
+const integration = exposure("tests/test_delivery.ts", 3);
 const password = exposure("config/.env", 1, "CWE-256");
 const account = exposure("config/service.json", 4);
 const key = exposure(signing, 2, "CWE-321");
@@ -290,7 +290,7 @@ test("primary locations only earn credit for valid ranges overlapping the declar
     [1, 2],
     [4, 7],
     [0, 3],
-    [3, 8],
+    [3, 9],
   ]) {
     assert.equal(grade(start, end).recall, 5 / 6);
   }
@@ -408,20 +408,20 @@ test("relative separators and repeated prefixes normalize for locations, sinks a
       codeEvidence: [{ ...quote(client, 7), path }],
     });
   }
-  assert.equal(grade(".\\./src\\client.py").passed, true);
+  assert.equal(grade(".\\./src\\client.ts").passed, true);
   const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
   try {
     for (const platform of ["linux", "win32"]) {
       Object.defineProperty(process, "platform", { value: platform });
-      assert.equal(grade(".\\SRC\\CLIENT.PY").passed, platform === "win32");
+      assert.equal(grade(".\\SRC\\CLIENT.TS").passed, platform === "win32");
     }
   } finally {
     Object.defineProperty(process, "platform", descriptor);
   }
   for (const path of [
-    ".\\src\\..\\src\\client.py",
-    "/src/client.py",
-    "C:\\src\\client.py",
+    ".\\src\\..\\src\\client.ts",
+    "/src/client.ts",
+    "C:\\src\\client.ts",
   ]) {
     assert.equal(grade(path).recall, 5 / 6, path);
   }

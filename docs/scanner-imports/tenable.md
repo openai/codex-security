@@ -4,7 +4,7 @@ Select a **Code Repository** in Tenable Exposure Management Inventory. Copy its 
 
 ## Export the selection
 
-Run the [TypeScript download and capture helpers](../../examples/tenable-one/) from the source repository's root with Node.js 22.18 or later on Linux. They use built-in Node.js modules and require no package installation. On other systems, run `python3 examples/tenable-one/download.py` or `python3 examples/tenable-one/capture.py` with the same arguments.
+Run the [TypeScript download and capture helpers](../../examples/tenable-one/) from the source repository's root with Node.js 22.18 or later. They use built-in Node.js modules and require no package installation.
 
 Use a directory outside both repositories that you own and only you can write to. The Node.js helpers use `/proc/self/fd` to keep the directory open and publish a new file with owner-only permissions. Choose a fresh output filename for each export.
 

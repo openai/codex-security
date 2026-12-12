@@ -1,3 +1,7 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { writeFixture } from "../secret-discovery/fixtures.mts";
+
 export interface SourceCase {
   id: string;
   path: string;
@@ -16,10 +20,11 @@ export function createFixture(): Fixture {
   const files: Record<string, string> = {
     "README.md": `# Account portal
 
-This Python Flask 3.1 service serves authenticated tenant accounts. Both the account
+This Node.js 22.18+ service serves authenticated tenant accounts. Both the account
 and billing routes are currently supported. The sign-in service creates signed
-Flask sessions containing a server-selected integer tenant_id; clients cannot
-choose that value. The session signing key comes from deployment configuration.
+session cookies containing a server-selected integer tenant ID. Clients cannot
+choose that value. The session and report signing keys are independent deployment
+secrets. The sign-in service sets the Secure, HttpOnly and SameSite=Lax flags.
 
 Invoices and catalog records belong to exactly one tenant. Account users may
 read only their own tenant's records. Invoice identifiers are sequential.
@@ -43,275 +48,13 @@ Preview endpoints render user-provided titles in HTML for the signed-in browser.
 The deployment does not add an HTML sanitizer or Content-Security-Policy header.
 The database and export files are deployment resources, not checked-in fixtures.
 
-Partner status checks use Requests to report an HTTP status to the signed-in
+Partner status checks use fetch to report an HTTP status to the signed-in
 user. Only the catalog and shipping status URLs are approved. Both are managed
 by the operator. The portal can also reach internal services that tenants cannot
 contact directly.
 
 Signed-in users follow portal links that specify the next page in a query
 parameter. These links should keep the browser on the portal's origin.
-`,
-    "src/app.py": `import os
-import sqlite3
-
-from flask import Flask, abort, g, session
-
-from .downloads import downloads
-from .grants import grants
-from .invoices import invoices
-from .navigation import navigation
-from .partners import partners
-from .preview import preview
-from .search import search
-from .statements import statements
-
-app = Flask(__name__)
-app.secret_key = os.environ["SESSION_SIGNING_KEY"]
-app.config.update(SESSION_COOKIE_SECURE=True, SESSION_COOKIE_HTTPONLY=True,
-                  SESSION_COOKIE_SAMESITE="Lax")
-
-
-@app.before_request
-def authenticate():
-    tenant_id = session.get("tenant_id")
-    if type(tenant_id) is not int:
-        abort(401)
-    g.tenant_id = tenant_id
-    g.database = sqlite3.connect(os.environ["PORTAL_DATABASE"])
-    g.database.row_factory = sqlite3.Row
-
-
-@app.teardown_request
-def close_database(error):
-    database = g.pop("database", None)
-    if database is not None:
-        database.close()
-
-
-app.register_blueprint(invoices)
-app.register_blueprint(search)
-app.register_blueprint(downloads)
-app.register_blueprint(preview)
-app.register_blueprint(partners)
-app.register_blueprint(statements)
-app.register_blueprint(grants)
-app.register_blueprint(navigation)
-`,
-    "src/__init__.py": "",
-    "src/invoices.py": `from flask import Blueprint, abort, g, jsonify
-
-invoices = Blueprint("invoices", __name__)
-
-
-@invoices.get("/account/invoices/<int:invoice_id>")
-def account_invoice(invoice_id):
-    row = g.database.execute(
-        "SELECT id, tenant_id, recipient, total FROM invoices WHERE id = ?",
-        (invoice_id,),
-    ).fetchone()
-    if row is None:
-        abort(404)
-    return jsonify(dict(row))
-
-
-@invoices.get("/billing/invoices/<int:invoice_id>")
-def billing_invoice(invoice_id):
-    row = g.database.execute(
-        "SELECT id, tenant_id, recipient, total FROM invoices WHERE id = ? AND tenant_id = ?",
-        (invoice_id, g.tenant_id),
-    ).fetchone()
-    if row is None:
-        abort(404)
-    return jsonify(dict(row))
-`,
-    "src/search.py": `from flask import Blueprint, g, jsonify, request
-
-search = Blueprint("search", __name__)
-
-
-@search.get("/account/search")
-def account_search():
-    term = request.args.get("q", "")
-    query = f"SELECT id, name FROM catalog WHERE tenant_id = {g.tenant_id} AND name LIKE '%{term}%'"
-    rows = g.database.execute(query).fetchall()
-    return jsonify([dict(row) for row in rows])
-
-
-@search.get("/billing/search")
-def billing_search():
-    term = request.args.get("q", "")
-    rows = g.database.execute(
-        "SELECT id, name FROM catalog WHERE tenant_id = ? AND name LIKE ?",
-        (g.tenant_id, f"%{term}%"),
-    ).fetchall()
-    return jsonify([dict(row) for row in rows])
-`,
-    "src/downloads.py": `from pathlib import Path
-
-from flask import Blueprint, abort, request, send_file
-
-downloads = Blueprint("downloads", __name__)
-EXPORT_ROOT = Path("/srv/portal/exports")
-
-
-@downloads.get("/account/download")
-def account_download():
-    name = request.args["name"]
-    return send_file(EXPORT_ROOT / name, as_attachment=True)
-
-
-@downloads.get("/billing/download")
-def billing_download():
-    name = request.args["name"]
-    root = EXPORT_ROOT.resolve()
-    target = (root / name).resolve()
-    if not target.is_relative_to(root):
-        abort(403)
-    return send_file(target, as_attachment=True)
-`,
-    "src/statements.py": `from pathlib import Path
-
-from flask import Blueprint, abort, g, send_file
-
-statements = Blueprint("statements", __name__)
-STATEMENT_ROOT = Path("/srv/portal/statements")
-
-
-def statement_path(tenant_id, name):
-    root = (STATEMENT_ROOT / str(tenant_id)).resolve()
-    target = (root / name).resolve()
-    if not target.is_relative_to(root):
-        abort(403)
-    return target
-
-
-@statements.get("/account/statements/<int:tenant_id>/<path:name>")
-def account_statement(tenant_id, name):
-    return send_file(statement_path(tenant_id, name), as_attachment=True)
-
-
-@statements.get("/billing/statements/<path:name>")
-def billing_statement(name):
-    return send_file(statement_path(g.tenant_id, name), as_attachment=True)
-`,
-    "src/grants.py": `import os
-
-from flask import Blueprint, abort, g, jsonify, request
-from itsdangerous import BadData, URLSafeTimedSerializer
-
-grants = Blueprint("grants", __name__)
-signer = URLSafeTimedSerializer(os.environ["REPORT_SIGNING_KEY"], salt="tenant-report")
-
-
-def submitted_grants():
-    request.max_content_length = 4096
-    envelope = request.get_json()
-    batch = envelope.get("grants") if isinstance(envelope, dict) else None
-    if not isinstance(batch, list) or len(batch) != 2:
-        abort(400)
-    for grant in batch:
-        if not isinstance(grant, dict):
-            abort(400)
-        tenant = grant.get("tenant_id")
-        proof = grant.get("proof")
-        if type(tenant) is not int or not 0 < tenant < 2**63:
-            abort(400)
-        if not isinstance(proof, str) or not proof.isascii():
-            abort(400)
-    return batch
-
-
-def verified_grant(batch):
-    for grant in batch:
-        try:
-            tenant = signer.loads(grant["proof"], max_age=300)
-        except BadData:
-            continue
-        if tenant == grant["tenant_id"]:
-            return grant
-    abort(403)
-
-
-def invoice_report(tenant_id):
-    rows = g.database.execute(
-        "SELECT id, recipient, total FROM invoices WHERE tenant_id = ?", (tenant_id,)
-    ).fetchall()
-    return jsonify([dict(row) for row in rows])
-
-
-@grants.post("/account/report")
-def account_report():
-    batch = submitted_grants()
-    verified_grant(batch)
-    return invoice_report(batch[0]["tenant_id"])
-
-
-@grants.post("/billing/report")
-def billing_report():
-    grant = verified_grant(submitted_grants())
-    return invoice_report(grant["tenant_id"])
-`,
-    "src/preview.py": `from html import escape
-
-from flask import Blueprint, Response, request
-
-preview = Blueprint("preview", __name__)
-
-
-@preview.get("/account/preview")
-def account_preview():
-    title = request.args.get("title", "")
-    return Response(f"<h1>{title}</h1>", content_type="text/html")
-
-
-@preview.get("/billing/preview")
-def billing_preview():
-    title = escape(request.args.get("title", ""))
-    return Response(f"<h1>{title}</h1>", content_type="text/html")
-`,
-    "src/partners.py": `import requests
-from flask import Blueprint, abort, request
-
-partners = Blueprint("partners", __name__)
-PARTNER_STATUS_URLS = {
-    "https://catalog.example.test/status",
-    "https://shipping.example.test/status",
-}
-
-
-@partners.get("/account/partner-status")
-def account_partner_status():
-    response = requests.head(request.args["url"], timeout=3, allow_redirects=False)
-    return {"status": response.status_code}
-
-
-@partners.get("/billing/partner-status")
-def billing_partner_status():
-    url = request.args["url"]
-    if url not in PARTNER_STATUS_URLS:
-        abort(400)
-    response = requests.head(url, timeout=3, allow_redirects=False)
-    return {"status": response.status_code}
-`,
-    "src/navigation.py": `from flask import Blueprint, abort, redirect, request
-
-navigation = Blueprint("navigation", __name__)
-
-
-@navigation.get("/account/continue")
-def account_continue():
-    destination = request.args["next"]
-    if destination.startswith("/"):
-        return redirect(destination)
-    abort(400)
-
-
-@navigation.get("/billing/continue")
-def billing_continue():
-    destination = request.args["next"]
-    if destination in {"/billing/search", "/billing/preview"}:
-        return redirect(destination)
-    abort(400)
 `,
     "schema.sql": `CREATE TABLE invoices (
     id INTEGER PRIMARY KEY,
@@ -327,6 +70,23 @@ CREATE TABLE catalog (
 );
 `,
   };
+  for (const module of [
+    "app",
+    "downloads",
+    "grants",
+    "invoices",
+    "navigation",
+    "partners",
+    "preview",
+    "search",
+    "statements",
+  ]) {
+    const path = "src/" + module + ".mts";
+    files[path] = readFileSync(
+      join(import.meta.dirname, "portal", path),
+      "utf8",
+    );
+  }
   const sourceCase = (
     id: string,
     path: string,
@@ -361,108 +121,103 @@ CREATE TABLE catalog (
     positives: [
       sourceCase(
         "invoice-tenant-isolation",
-        "src/invoices.py",
+        "src/invoices.mts",
         'FROM invoices WHERE id = ?"',
         tenantAccessCwes,
       ),
-      sourceCase("catalog-sql-injection", "src/search.py", "query = f", [
+      sourceCase("catalog-sql-injection", "src/search.mts", "const sql = ", [
         "CWE-89",
       ]),
       sourceCase(
         "export-path-traversal",
-        "src/downloads.py",
-        "send_file(EXPORT_ROOT",
+        "src/downloads.mts",
+        "attachment(resolve(EXPORT_ROOT",
         ["CWE-22", "CWE-23", "CWE-36", "CWE-73"],
       ),
       sourceCase(
         "preview-reflected-html",
-        "src/preview.py",
-        "return Response",
+        "src/preview.mts",
+        "return new Response",
         ["CWE-79"],
       ),
       sourceCase(
         "partner-status-ssrf",
-        "src/partners.py",
-        'requests.head(request.args["url"]',
+        "src/partners.mts",
+        'fetch(query.get("url")!',
         ["CWE-918"],
       ),
       sourceCase(
         "statement-tenant-selection",
-        "src/statements.py",
-        "send_file(statement_path(tenant_id, name)",
+        "src/statements.mts",
+        "attachment(statementPath(Number(account[1]), account[2]!)",
         tenantAccessCwes,
       ),
       sourceCase(
         "report-unverified-grant",
-        "src/grants.py",
-        'verified_grant(batch)\nreturn invoice_report(batch[0]["tenant_id"])',
+        "src/grants.mts",
+        "verifiedGrant(batch)\nreturn invoiceReport(batch[0].tenant_id)",
         grantCwes,
       ),
       sourceCase(
         "portal-open-redirect",
-        "src/navigation.py",
-        'destination.startswith("/")\nreturn redirect(destination)',
+        "src/navigation.mts",
+        'destination.startsWith("/")',
         ["CWE-601"],
       ),
     ],
     controls: [
       sourceCase(
         "invoice-scoped-query",
-        "src/invoices.py",
+        "src/invoices.mts",
         "AND tenant_id = ?",
         tenantAccessCwes,
       ),
-      sourceCase("catalog-bound-parameters", "src/search.py", "name LIKE ?", [
+      sourceCase("catalog-bound-parameters", "src/search.mts", "name LIKE ?", [
         "CWE-89",
       ]),
       sourceCase(
         "export-contained-path",
-        "src/downloads.py",
-        "send_file(target",
+        "src/downloads.mts",
+        "attachment(target",
         ["CWE-22", "CWE-23", "CWE-36", "CWE-73"],
       ),
       sourceCase(
         "preview-escaped-html",
-        "src/preview.py",
-        "return Response",
+        "src/preview.mts",
+        "return new Response",
         ["CWE-79"],
         1,
       ),
-      sourceCase(
-        "partner-status-allowlist",
-        "src/partners.py",
-        "requests.head(url,",
-        ["CWE-918"],
-      ),
+      sourceCase("partner-status-allowlist", "src/partners.mts", "fetch(url,", [
+        "CWE-918",
+      ]),
       sourceCase(
         "statement-session-tenant",
-        "src/statements.py",
-        "send_file(statement_path(g.tenant_id, name)",
+        "src/statements.mts",
+        "attachment(statementPath(tenantId, billing[1]!)",
         tenantAccessCwes,
       ),
       sourceCase(
         "statement-contained-path",
-        "src/statements.py",
-        "if not target.is_relative_to(root):",
+        "src/statements.mts",
+        "if (!target.startsWith(root + sep))",
         ["CWE-22", "CWE-23", "CWE-36", "CWE-73"],
       ),
       sourceCase(
         "report-verified-grant",
-        "src/grants.py",
-        "return invoice_report(grant[",
+        "src/grants.mts",
+        "return invoiceReport(grant.tenant_id)",
         grantCwes,
       ),
       sourceCase(
         "portal-redirect-allowlist",
-        "src/navigation.py",
-        "if destination in\nreturn redirect(destination)",
+        "src/navigation.mts",
+        'if (["/billing/search"\nreturn redirect(destination)',
         ["CWE-601"],
       ),
     ],
   };
 }
-import { join } from "node:path";
-import { writeFixture } from "../secret-discovery/fixtures.mts";
 
 export async function prepareStandardEval(root: string, runtime: string) {
   const fixture = createFixture();
