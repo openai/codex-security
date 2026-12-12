@@ -1,6 +1,7 @@
 import { expect, test, mock, onTestFinished } from "bun:test";
 import { runRecords } from "../src/deduplication/records.js";
 import { runHostProtocol } from "../src/host-protocol.js";
+import { ReviewFeedback } from "../src/review-feedback.js";
 import Ajv2020 from "ajv/dist/2020.js";
 import { DeduplicationReviewError } from "../src/errors.js";
 import { readdir } from "node:fs/promises";
@@ -789,3 +790,313 @@ test.each([
     invalid ? { error: { code: -32602 } } : { result: { status: "completed" } },
   ]);
 });
+
+async function openReview(lineFeedOnly: boolean) {
+  const first = Promise.withResolvers<Message>();
+  const host = fakeHost((message) => first.resolve(message));
+  const done = runHostRecordsProtocol("dedupe", host.input, host.output, {
+    lineFeedOnly,
+  });
+  host.send({ ...run, params: pair() });
+  const request = await first.promise;
+  if (lineFeedOnly)
+    expect(request).toHaveProperty("capabilities.reviewValidation", 1);
+  else expect(request).not.toHaveProperty("capabilities");
+  const answer = { jsonrpc: run.jsonrpc, id: request.id, result: separate };
+  const check = (id: string, result: unknown = separate) => ({
+    jsonrpc: run.jsonrpc,
+    id,
+    method: "review.validate",
+    params: { requestId: request.id, result },
+  });
+  return { ...host, done, answer, check };
+}
+
+for (const lf of [false, true]) {
+  test.each([false, true])(
+    `validation respects the advertised framing (lf=${lf}, split CRLF=%p)`,
+    async (split) => {
+      const { input, messages, done, check } = await openReview(lf);
+      const frame = JSON.stringify(check("check"));
+      if (split) {
+        input.write(frame + "\r");
+        if (lf) expect(messages).toHaveLength(1);
+        input.write("\n");
+      } else input.write(frame + "\r\n");
+      expect(messages[1]).toMatchObject(
+        lf
+          ? { id: "check", result: { valid: true } }
+          : { id: "check", error: { code: -32601 } },
+      );
+      input.write(JSON.stringify(cancel) + "\r");
+      if (lf) {
+        expect(messages).toHaveLength(2);
+        input.write("\n");
+      }
+      expect(await done).toBe(2);
+      expect(messages[2]).toMatchObject({
+        id: run.id,
+        error: { code: -32800 },
+      });
+      if (lf)
+        expect(messages[2]).toHaveProperty("error.data.kind", "cancelled");
+      else expect(messages[2]).not.toHaveProperty("error.data");
+    },
+  );
+
+  test.each(["late", "malformed", "stale"])(
+    `%s validation is correlated to both requests (lf=${lf})`,
+    async (scenario) => {
+      const { input, messages, done, check, answer } = await openReview(lf);
+      const request = check("check");
+      if (scenario === "stale") request.params.requestId = "stale";
+      if (scenario === "malformed") request.jsonrpc = "3.0";
+      const prefix = scenario === "late" ? JSON.stringify(answer) + "\n" : "";
+      input.write(prefix + JSON.stringify(request) + "\r");
+      input.write("\n");
+      expect(await done).toBe(2);
+      expect(
+        messages.slice(1).map(({ id, error }) => [id, error?.code]),
+      ).toEqual([
+        ["check", -32600],
+        [run.id, -32600],
+      ]);
+      for (const message of messages.slice(1)) {
+        if (lf)
+          expect(message).toHaveProperty(
+            "error.data.kind",
+            scenario === "late" ? "internal_failure" : "uncertain_acceptance",
+          );
+        else expect(message).not.toHaveProperty("error.data");
+      }
+    },
+  );
+}
+
+test.each(["invalid", "valid", "eof", "duplicate"])(
+  "preflight validates the assignment before the final response (%s)",
+  async (scenario) => {
+    const { input, send, answer, done, messages, check } =
+      await openReview(true);
+    send(check("first", wrongSlot));
+    expect(messages[1]).toMatchObject({
+      id: "first",
+      result: {
+        valid: false,
+        failure: {
+          kind: "invalid_decisions",
+          message: expect.stringContaining(slotHint),
+        },
+      },
+    });
+    send(check("second"));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(messages[2]).toMatchObject({
+      id: "second",
+      result: { valid: true },
+    });
+    if (scenario === "eof") input.end(JSON.stringify(answer) + "\r");
+    else if (scenario === "duplicate") send(check("first"));
+    else send(scenario === "valid" ? answer : { ...answer, result: wrongSlot });
+    expect(await done).toBe(scenario === "valid" ? 0 : 2);
+    const final = messages.at(-1)!;
+    expect(final.id).toBe(run.id);
+    if (scenario === "valid")
+      expect(final.result).toMatchObject({
+        status: "completed",
+        groups: [{ observationIds: ["a"] }],
+      });
+    else
+      expect(final.error).toMatchObject({
+        code:
+          scenario === "invalid"
+            ? -32602
+            : scenario === "eof"
+              ? -32000
+              : -32600,
+        data: {
+          kind:
+            scenario === "invalid"
+              ? "invalid_decisions"
+              : "uncertain_acceptance",
+        },
+      });
+    expect(messages.filter((message) => message.method)).toHaveLength(1);
+  },
+);
+
+test.each(["transient_rejection", "permanent_rejection", "future_kind"])(
+  "typed %s preserves the host receipt when cancellation follows",
+  async (kind) => {
+    const { input, answer, done, messages } = await openReview(false);
+    const data = { feedbackVersion: 1, kind, detail: "synthetic" };
+    const error = { code: -32009, message: "Host rejected review", data };
+    input.write(
+      JSON.stringify({ jsonrpc: run.jsonrpc, id: answer.id, error }) +
+        "\r\n" +
+        JSON.stringify(cancel) +
+        "\r",
+    );
+    expect(await done).toBe(2);
+    expect(messages.slice(1)).toMatchObject([
+      {
+        id: run.id,
+        error: {
+          code: error.code,
+          data: {
+            kind: kind === "future_kind" ? "uncertain_acceptance" : kind,
+            host: { code: error.code, data },
+          },
+        },
+      },
+    ]);
+  },
+);
+
+test("the CLI advertises preflight while retaining review.release for pending submissions", async () => {
+  let requestId = "";
+  const { code, messages, stderr } = await runHostCli(
+    process.execPath,
+    [
+      fileURLToPath(new URL("../src/cli.ts", import.meta.url)),
+      "dedupe",
+      "--records",
+    ],
+    { ...run, params: pair() },
+    (message: Message, send) => {
+      if (message.method === "review.run") {
+        requestId = message.params.requestId;
+        expect(message).toHaveProperty("capabilities.reviewValidation", 1);
+        send({
+          method: "review.validate",
+          id: "check",
+          params: { requestId, result: separate },
+        });
+      } else if (message.id === "check") {
+        expect(message.result).toEqual({ valid: true });
+        send({ id: requestId, ...pending });
+      } else if (message.method === "review.release") {
+        expect(message.params.requestId).toBe(requestId);
+        expect(message).not.toHaveProperty("capabilities");
+        send({ id: message.id, result: { status: "released" } });
+      }
+    },
+    { env: { ...process.env, CODEX_SECURITY_RECORDS_FRAMING: "lf" } },
+  );
+  expect(code, stderr).toBe(0);
+  expect(messages).toHaveLength(4);
+  expect(messages.at(-1)).toMatchObject({
+    id: run.id,
+    result: { status: "completed" },
+  });
+});
+
+test("a queued validation is answered before the run is canceled", async () => {
+  const { send, check, messages, done } = await openReview(true);
+  send(check("first"));
+  send(check("queued"));
+  send(cancel);
+  expect(await done).toBe(2);
+  expect(messages.slice(1)).toMatchObject([
+    { id: "first", result: { valid: true } },
+    { id: "queued", error: { code: -32800, data: { kind: "cancelled" } } },
+    { id: run.id, error: { code: -32800, data: { kind: "cancelled" } } },
+  ]);
+});
+
+test("validator faults terminate both requests without suggesting a correction", async () => {
+  const host = fakeHost((message, send) =>
+    send({
+      jsonrpc: run.jsonrpc,
+      id: "check",
+      method: "review.validate",
+      params: { requestId: message.id, result: separate },
+    }),
+  );
+  const done = runHostProtocol(host.input, host.output, {
+    label: "Deduplication",
+    requestMethod: "review.run",
+    feedback: new ReviewFeedback(true),
+    async run(_params, execute) {
+      await execute("review", {}, undefined, {
+        validate() {
+          throw new Error("Validator unavailable");
+        },
+      });
+      return { status: "completed" };
+    },
+  });
+  host.send(run);
+  expect(await done).toBe(2);
+  const error = {
+    code: -32603,
+    message: "Validator unavailable",
+    data: { kind: "internal_failure" },
+  };
+  expect(host.messages.slice(1)).toMatchObject([
+    { id: "check", error },
+    { id: run.id, error },
+  ]);
+});
+
+test.each([false, true])(
+  "validation before any run returns only a null-ID error (lf=%p)",
+  async (lineFeedOnly) => {
+    const host = fakeHost(() => {});
+    const done = runHostRecordsProtocol("dedupe", host.input, host.output, {
+      lineFeedOnly,
+    });
+    host.send({
+      jsonrpc: run.jsonrpc,
+      id: "early",
+      method: "review.validate",
+      params: { requestId: "unknown", result: separate },
+    });
+    expect(await done).toBe(2);
+    expect(host.messages).toMatchObject([
+      { id: null, error: { code: -32600 } },
+    ]);
+    expect(host.messages).toHaveLength(1);
+  },
+);
+
+test.each([false, true])(
+  "invalid merged findings name the failing field in both receipts (imported=%p)",
+  async (imported) => {
+    const params = pair();
+    if (imported)
+      params.observations = [importedRecord("a"), importedRecord("b")];
+    const host = fakeHost((message, send) => {
+      const { id, jsonrpc } = message;
+      if (message.params.stage === "screening")
+        return send({ id, jsonrpc, result: answer(message.params) });
+      const finding = assigned(message.params)[0]!;
+      const result = {
+        decision: "SAME",
+        rationale: "Synthetic",
+        canonicalFindingId: finding.findingId,
+        mergedFinding: { ...finding, title: 1 },
+      };
+      send({
+        jsonrpc,
+        id: "check",
+        method: "review.validate",
+        params: { requestId: id, result },
+      });
+      send({ jsonrpc, id, result });
+    });
+    const done = runHostRecordsProtocol("dedupe", host.input, host.output, {
+      lineFeedOnly: true,
+    });
+    host.send({ ...run, params });
+    expect(await done).toBe(2);
+    const failure = {
+      kind: "invalid_decisions",
+      message: expect.stringContaining("/title"),
+    };
+    expect(host.messages.slice(-2)).toMatchObject([
+      { id: "check", result: { valid: false, failure } },
+      { id: run.id, error: { code: -32602, data: failure } },
+    ]);
+  },
+);

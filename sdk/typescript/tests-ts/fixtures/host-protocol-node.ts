@@ -1,10 +1,25 @@
-import { Writable } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import { main } from "../../src/cli.js";
 import { runHostProtocol } from "../../src/host-protocol.js";
 
 const scenario = process.argv[2];
 if (scenario === "cli") {
   await main(process.argv.slice(3));
+} else if (scenario === "silent-idle") {
+  const input = new PassThrough({ emitClose: false });
+  const done = runHostProtocol(input, process.stdout, {
+    label: "Records",
+    requestMethod: "review.run",
+    async run() {
+      throw new Error("Unexpected run");
+    },
+  });
+  input.destroy();
+  const code = await done;
+  process.stderr.write(
+    JSON.stringify({ code, listeners: input.listenerCount("data") }) + "\n",
+  );
+  process.exitCode = code;
 } else {
   const output =
     scenario === "failed-terminal"

@@ -9027,6 +9027,9 @@ export async function main(
       const code =
         recordsCommand !== undefined
           ? await runHostRecordsProtocol(recordsCommand, input, output, {
+              lineFeedOnly:
+                dependencies.environment["CODEX_SECURITY_RECORDS_FRAMING"] ===
+                "lf",
               signal: controller.signal,
               classificationRuns,
               diagnostics:

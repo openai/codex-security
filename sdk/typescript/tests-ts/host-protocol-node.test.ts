@@ -125,3 +125,12 @@ test("Node CLI exits with a transport failure when its reader closes before a su
   host.send({ ...run, params });
   expect(await host.exited).toEqual([2, null]);
 });
+
+test("Node notices a silent disconnect before the first request", async () => {
+  await using host = launch("silent-idle");
+  expect(await host.lines.next()).toEqual({
+    value: '{"code":2,"listeners":0}',
+    done: false,
+  });
+  expect(await host.exited).toEqual([2, null]);
+});

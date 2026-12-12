@@ -137,6 +137,7 @@ export async function runRecords(
     validate: (value: unknown) => void,
   ) => Promise<unknown>,
   signal?: AbortSignal,
+  feedback?: { readonly enabled: boolean },
 ): Promise<DeduplicateRecordsResult> {
   signal?.throwIfAborted();
   // Snapshot before yielding: a host cannot mutate evidence during the review.
@@ -259,6 +260,7 @@ export async function runRecords(
     groups = decisions.duplicateGroups;
   } catch (error) {
     signal?.throwIfAborted();
+    if (feedback?.enabled) throw error;
     result.status = "unresolved";
     result.unresolved = [...relationships.keys()].map((id) => ({
       observationId: id,

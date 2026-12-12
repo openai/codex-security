@@ -11,7 +11,11 @@ import {
   runRecords,
   type DeduplicateRecordsInput,
 } from "./deduplication/records.js";
-import type { DeduplicationReviewRequest } from "./deduplication/review.js";
+import { ReviewFeedback } from "./review-feedback.js";
+import {
+  InvalidSubmission,
+  type DeduplicationReviewRequest,
+} from "./deduplication/review.js";
 import {
   PendingReviewSubmission,
   runHostProtocol,
@@ -32,25 +36,30 @@ async function runDeduplicationReview(
   validateSubmission: (value: unknown) => void,
   execute: HostExecute,
 ) {
-  const first = await execute(request.requestId, {
-    ...request,
-    supportsContinuation: true,
-    supportsSubmissionValidation: true,
-  });
+  const first = await execute(
+    request.requestId,
+    {
+      ...request,
+      supportsContinuation: true,
+      supportsSubmissionValidation: true,
+    },
+    undefined,
+    { validate: validateSubmission },
+  );
   let rejection: string | undefined;
   if (first instanceof PendingReviewSubmission) {
     try {
       validateSubmission(first.submission);
     } catch (error) {
-      rejection =
-        error instanceof Error ? error.message : "Invalid submission.";
+      if (!(error instanceof InvalidSubmission)) throw error;
+      rejection = error.message;
     }
     if (rejection === undefined) {
       const receipt = await execute(
         randomUUID(),
         { requestId: request.requestId },
         undefined,
-        "review.release",
+        { method: "review.release" },
       );
       released.parse(receipt);
       return first.submission;
@@ -63,7 +72,7 @@ async function runDeduplicationReview(
       prompt: missingSubmissionPrompt(rejection),
     },
     undefined,
-    "review.continue",
+    { method: "review.continue" },
   );
   if (missingSubmission.safeParse(result).success)
     throw new Error(
@@ -85,15 +94,21 @@ export function runHostRecordsProtocol(
   output: Parameters<typeof runHostProtocol>[1],
   options: {
     signal?: AbortSignal;
+    lineFeedOnly?: boolean;
     classificationRuns?: number;
     diagnostics?: ReturnType<typeof createSeverityDiagnostics>;
   } = {},
 ): Promise<number> {
+  const feedback =
+    command === "dedupe"
+      ? new ReviewFeedback(options.lineFeedOnly ?? false)
+      : undefined;
   return runHostProtocol(
     input,
     output,
     {
       label: labels[command],
+      feedback,
       requestMethod: "review.run",
       takeDiagnostics: options.diagnostics?.take,
       run: async (params, execute, signal) => {
@@ -103,6 +118,7 @@ export function runHostRecordsProtocol(
             (request, validate) =>
               runDeduplicationReview(request, validate, execute),
             signal,
+            feedback,
           );
         const reviewRunner = {
           run: (review: { requestId: string }) =>

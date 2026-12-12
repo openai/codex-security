@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { InvalidSubmission } from "./review.js";
 import {
   requireFinding,
   requireImportedFinding,
@@ -61,19 +62,21 @@ export function validateReview(
   findings: readonly (Finding | ImportedFinding)[],
   importedIds?: ReadonlySet<string>,
 ): DuplicateDecision {
-  const result = reviewSchema.parse(value);
+  const parsed = reviewSchema.safeParse(value);
+  if (!parsed.success) throw new InvalidSubmission(parsed.error.message);
+  const result = parsed.data;
   if (result.decision !== "SAME") return result;
   const finding = importedIds?.has(result.canonicalFindingId)
     ? requireImportedFinding(result.mergedFinding)
     : requireFinding(result.mergedFinding);
   if (finding.findingId !== result.canonicalFindingId)
-    throw new Error(
+    throw new InvalidSubmission(
       "Every SAME decision requires the canonical finding's identity.",
     );
   if (
     !findings.some((finding) => finding.findingId === result.canonicalFindingId)
   ) {
-    throw new Error(
+    throw new InvalidSubmission(
       "The canonical finding must belong to the assigned findings.",
     );
   }
@@ -84,7 +87,9 @@ export function validateScreening(
   value: unknown,
   findings: readonly unknown[],
 ): ScreeningResult {
-  const result = screeningSchema.parse(value);
+  const parsed = screeningSchema.safeParse(value);
+  if (!parsed.success) throw new InvalidSubmission(parsed.error.message);
+  const result = parsed.data;
   const required = findings
     .slice(1)
     .map((_finding, index) => screeningPairSlot(index));
@@ -93,7 +98,7 @@ export function validateScreening(
     submitted.length !== required.length ||
     required.some((slot) => !Object.hasOwn(result.decisions, slot))
   ) {
-    throw new Error(
+    throw new InvalidSubmission(
       `Submit exactly the assigned screening pair slots: ${required.join(", ")}.`,
     );
   }

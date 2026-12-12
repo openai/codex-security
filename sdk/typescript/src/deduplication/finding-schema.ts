@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import Ajv2020, { type ValidateFunction } from "ajv/dist/2020.js";
+import { InvalidSubmission } from "./review.js";
 import type { Finding } from "../models.js";
 
 type FindingSchema = {
@@ -53,13 +54,24 @@ export function findingSchema(): FindingSchema {
   });
 }
 
+// Snapshot the current errors before the cached validator checks another finding.
+function validationDetail(check: ValidateFunction) {
+  return check.errors
+    ?.map(
+      ({ instancePath, message }) =>
+        `${instancePath || "/"}: ${message ?? "invalid value"}`,
+    )
+    .join("; ");
+}
+
 export function requireFinding(value: unknown): Finding {
   validator ??= new Ajv2020({ strict: false }).compile<Finding>(
     findingSchema(),
   );
   if (!validator(value))
-    throw new Error(
+    throw new InvalidSubmission(
       "Record must satisfy the Finding schema, including provenance.",
+      validationDetail(validator),
     );
   return value;
 }
@@ -84,8 +96,9 @@ export function requireImportedFinding(value: unknown): ImportedFinding {
     importedFindingSchema(),
   );
   if (!importedValidator(value))
-    throw new Error(
+    throw new InvalidSubmission(
       "Record must satisfy the imported finding schema, including source provenance.",
+      validationDetail(importedValidator),
     );
   return value;
 }

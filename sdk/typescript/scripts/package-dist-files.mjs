@@ -4,6 +4,8 @@ const distModules = [
   "batch-cost",
   "scan-executor",
   "host-protocol",
+  "host-streams",
+  "review-feedback",
   "hosted-remediation",
   "hosted-remediation-protocol",
   "hosted-scan",

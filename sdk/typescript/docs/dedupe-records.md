@@ -201,7 +201,7 @@ For failure or an inconclusive review, send an explicit error:
 }
 ```
 
-A host error ends the review without another submission. Invalid final model
+A host error ends the review without another submission. By default, invalid final model
 answers, missing final decisions, and host errors make the whole batch unresolved;
 previous successful reviews in that run do not become persistence decisions.
 The CLI treats a validated `DISTINCT` as a nonmatch, when
@@ -236,6 +236,55 @@ decision. The CLI validates this final answer and allows no further correction.
 Either follow-up uses a fresh JSON-RPC ID. A host that has already closed the
 session returns its ordinary final answer as before.
 
+### Optional validation receipts
+
+Set `CODEX_SECURITY_RECORDS_FRAMING=lf` before starting the CLI and wait for
+`capabilities.reviewValidation: 1` on the `review.run` envelope. This setting
+requires LF or CRLF after every frame. A bare CR is JSON whitespace. An
+unterminated reply leaves an outstanding review uncertain. The default
+framing also accepts bare CR as a delimiter. Framing stays fixed for the run.
+
+To check a candidate while its tool call is still open, send the following
+request with the active review ID and a fresh ID for each validation.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "check-1",
+  "method": "review.validate",
+  "params": {
+    "requestId": "<review UUID>",
+    "result": {
+      "decisions": {
+        "pair-1": { "decision": "DISTINCT", "rationale": "Independent fixes." }
+      }
+    }
+  }
+}
+```
+
+Wait for each receipt. The CLI can queue one check while flushing the previous
+receipt. On `result.valid: true`, submit the final answer on the original review
+ID. The CLI validates that answer again. On `result.valid: false`, return
+`result.failure.message` to the same open tool call only if the original policy
+allows correction. Otherwise reject the review and clean up. Preflight neither
+starts another turn nor releases a session. Hosts can still use the pending
+submission and continuation flow above.
+
+An unadvertised check on an active review returns `-32601` on the check ID
+and leaves the review open. Stale, late, malformed or repeated checks end the
+run. Fatal validation errors answer both the check and run IDs when distinct.
+
+A check on an advertised session or a host error with
+`error.data.feedbackVersion: 1` and a string `kind` enables typed failures for
+the run. The CLI reports `cancelled`, `permanent_rejection`, `transient_rejection`,
+`invalid_decisions`, `internal_failure` or `uncertain_acceptance` in
+`error.data.kind`. Unknown kinds and disconnects with an outstanding review
+are uncertain. Validator faults are internal failures. Host rejections preserve
+`error.data.host.code` and serializable `error.data.host.data`. Send
+precision-sensitive numbers as strings. Retry only after confirmed
+nonacceptance or with idempotency.
+
 ## Final response and persistence
 
 ```json
@@ -262,7 +311,7 @@ anchor; they are not assigned singleton dispositions. Groups can join observatio
 from different scans and include a severity-selected representative from any
 member. All returned IDs identify original observations, never canonical records.
 
-A failed or inconclusive review returns no groups and marks every anchor unresolved
+Without typed failures, a failed or inconclusive review returns no groups and marks every anchor unresolved
 with reason `review_failed`, an `observationId`, and a diagnostic `message`.
 Any unresolved entry makes `status` equal `unresolved`.
 
@@ -311,7 +360,10 @@ If a terminal response is already being written, cancellation closes the output
 instead of sending a second response; the host must discard an incomplete reply.
 The host must also cancel/reconcile its remote turn; terminating this CLI cannot
 cancel host-owned execution. SIGINT/SIGTERM also stop the run. EOF, pipe errors,
-or closed pipes stop scheduling; an error is returned when stdout remains usable.
+or closed pipes stop scheduling. The CLI reports an error when stdout remains usable.
+EOF preserves a selected reply while it drains. Cancellation waits for validation
+receipts already being written. Closing stdout or signaling the process
+interrupts a blocked write.
 
 Malformed JSON yields `-32700`; malformed envelopes, duplicate/unknown/mismatched
 review responses, multiple runs, and mismatched cancellation yield `-32600`.
@@ -320,7 +372,7 @@ use the active run ID, or `null` if no run was accepted, and provide no decision
 Envelopes must contain exactly one of `result` or `error` for a response.
 
 Exit codes: `0` completed; `1` unresolved decisions; `2` input/protocol failure,
-disconnect, or protocol cancellation; `130` SIGINT; `143` SIGTERM. The host
+disconnect, negotiated review failure, or protocol cancellation; `130` SIGINT; `143` SIGTERM. The host
 controls timeouts by sending cancellation or terminating the process. It must
 keep reading both stdout and stderr and must not share one execution session or
 workspace concurrently on the assumption that reviews are independent.
