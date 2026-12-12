@@ -214,7 +214,19 @@ test.each(["model interruption", "lost receipt"] as const)(
     expect(reused?.scanConfiguration?.runtime).toBeUndefined();
     expect(reused).toMatchObject({ outcome: "completed", findingCount: 1 });
     expect(reused?.measurement).toBeUndefined();
-    expect(summarizeOperationTelemetry(events).reusedAttempts).toBe(1);
+    expect(new Set(started.map((event) => event.operationId)).size).toBe(1);
+    const attempts = lostReceipt ? 2 : 3;
+    expect(summarizeOperationTelemetry(events)).toMatchObject({
+      operations: 1,
+      // A cached reload cannot turn the failed receipt write into a fresh success.
+      successfulOperations: lostReceipt ? 0 : 1,
+      attempts,
+      reusedAttempts: 1,
+    });
+    // A workflow retry starts fresh work. Only native resume is cumulative.
+    expect(new Set(started.map((event) => event.usageScopeId)).size).toBe(
+      attempts,
+    );
 
     if (!lostReceipt) {
       await expect(run("reload", { mode: "deep" })).rejects.toThrow(
