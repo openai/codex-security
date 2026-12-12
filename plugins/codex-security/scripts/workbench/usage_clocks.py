@@ -28,13 +28,16 @@ def _counter_totals_match(
     allow_missing: bool = False,
     minimum: int = 0,
 ) -> bool:
-    if tokens.get("cacheWriteInputTokensReported") is False:
+    # A later partial report can raise the minimum above a complete set of rows.
+    if tokens.get("cacheWriteInputTokensReported") is False and not minimum:
         if not allow_missing or all("at" in row for row in counters):
             return False
     for key in _CACHE_FIELDS:
         total = sum(row[key] for row in counters)
-        if key == "cacheWriteInputTokens":
-            total = max(total, minimum)
+        if key == "cacheWriteInputTokens" and minimum:
+            if total >= minimum:
+                return False
+            total = minimum
         if total != tokens[key]:
             return False
     return True
@@ -641,7 +644,6 @@ def _newer_worker_minimum(previous: Mapping[str, Any], events: RolloutEvents | N
             and event.counts.get("cacheWriteInputTokensReported") is False
             and _breakdown(event.counts) == _breakdown(prior)
             and event.counts["cacheWriteInputTokens"] > prior["cacheWriteInputTokens"]
-            and key not in previous.get("rolloutWriteCounters", {})
             and (confirmed := write_times.get(key, times[key]))
             and event.write_floor
             and _timestamp_ns(event.write_floor["at"]) > _timestamp_ns(confirmed)
@@ -852,7 +854,6 @@ def _merge_write_counters(
         partial = (
             event.at is not None
             and not event.sdk_writes
-            and key not in counters
             and event.counts.get("cacheWriteInputTokensReported") is False
             and _breakdown(event.counts) == _breakdown(previous)
         )
@@ -894,6 +895,7 @@ def _merge_write_counters(
                     event,
                     at=max(times[key], event.at, key=_timestamp_ns),
                     writes_at=complete,
+                    counters=counters.get(key, event.counters),
                     write_floor=_write_floor(event.counts, reported),
                 )
                 matched.add(key)
@@ -905,6 +907,7 @@ def _merge_write_counters(
                 at,
                 previous,
                 complete if _timestamp_ns(complete) < _timestamp_ns(at) else None,
+                counters=counters.get(key),
                 write_floor=_write_floor(event.counts, reported) if newer else None,
             )
             restored = True

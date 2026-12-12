@@ -545,7 +545,11 @@ def test_sdk_clock_marker_is_private_to_saved_usage(deep, workbench_api):
     restored = scan_usage.stored_scan_cost_fields(encoded, for_merge=True)
     assert merge(restored)["rolloutWriteCounters"] == smaller
     assert merge(restored)["rolloutWriteFloors"] == raised["rolloutWriteFloors"]
+    partial = {**counts["thread:worker"], "cacheWriteInputTokensReported": False}
+    raised_partial = {**raised, "rolloutCounts": {**counts, "thread:worker": partial}}
+    assert json.loads(workbench_api["encode_scan_cost"](raised_partial)) == raised_partial
     for invalid in (
+        {**raised_partial, "rolloutWriteCounters": counters},
         {**promoted, "rolloutWriteCounters": smaller},
         {**complete, "rolloutWriteCounters": smaller},
         {**raised, "rolloutWriteCounters": counters},
@@ -2305,10 +2309,7 @@ def test_worker_minimum_survives_a_correction_to_a_reset_total(
     assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == expected + 1
 
 
-@pytest.mark.parametrize("first", [0, 10])
-@pytest.mark.parametrize("at, gap", [(7, 1), (8, 1), (8, 0)])
-@pytest.mark.parametrize("save", [False, True])
-def test_worker_minimum_keeps_reset_rows_for_the_next_retry(deep, first, at, gap, save):
+def _save_worker_minimum_after_reset(deep, gap=1):
     deep.write_parent_rollout([_token_event(deep.at(2), 100, writes=0)])
     deep.write_rollout("worker", _reset_turns(deep, (2, 3), (6, 9)), parent="scan-parent")
     deep.write_rollout("sibling", [_token_event(deep.at(4), 150, writes=9)], parent="scan-parent")
@@ -2320,6 +2321,14 @@ def test_worker_minimum_keeps_reset_rows_for_the_next_retry(deep, first, at, gap
     update("worker", _partial_writes(deep, 8, 7, gap=gap))
     update("sibling", _partial_writes(deep, 8, 13))
     assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 25
+    return update
+
+
+@pytest.mark.parametrize("first", [0, 10])
+@pytest.mark.parametrize("at, gap", [(7, 1), (8, 1), (8, 0)])
+@pytest.mark.parametrize("save", [False, True])
+def test_worker_minimum_keeps_reset_rows_for_the_next_retry(deep, first, at, gap, save):
+    update = _save_worker_minimum_after_reset(deep, gap)
     if save:
         # The minimum of seven hides the separate counts of three and one.
         update("worker", _reset_turns(deep, (1, first), (at, 1)))
@@ -2335,6 +2344,44 @@ def test_worker_minimum_keeps_reset_rows_for_the_next_retry(deep, first, at, gap
         assert usage["cacheWriteInputTokens"] == 19
         assert usage["byRole"]["workers"]["cacheWriteInputTokens"] == 19
         assert usage["cacheWriteInputTokensReported"] is False
+
+
+@pytest.mark.parametrize("at, complete", [(7, True), (8, False)])
+@pytest.mark.parametrize("minimum", [7, 8])
+@pytest.mark.parametrize("split", [False, True])
+def test_worker_minimum_after_saving_reset_rows(deep, at, complete, minimum, split):
+    update = _save_worker_minimum_after_reset(deep)
+    update("worker", _reset_turns(deep, (1, 0), (at, 1)))
+    update(
+        "sibling",
+        [_token_event(deep.at(10), 150, writes=14)] if complete else _partial_writes(deep, 10, 14),
+    )
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 21
+
+    update("worker", _partial_writes(deep, 11 if complete else 10, minimum))
+    if not complete:
+        update("sibling", _partial_writes(deep, 12, 15))
+    for _ in range(2):
+        usage = deep.fail()["scan"]["usage"]
+        assert usage["totalTokens"] == 400
+        assert usage["cacheWriteInputTokens"] == minimum + (14 if complete else 15)
+        if minimum > 7 or not complete:
+            assert usage["cacheWriteInputTokensReported"] is False
+
+    if split:
+        # Three before the reset plus one after it. The older zero is stale.
+        update("worker", _reset_turns(deep, (1, 0), (13, 1)))
+        expected = 20
+    else:
+        # The +9 correction is newer than the reset. The later partial
+        # report confirms only a minimum, so all 11 writes still count.
+        update("worker", [_token_event(deep.at(9), 150, writes=11)])
+        expected = 27
+    update("sibling", _partial_writes(deep, 14, 16))
+    for _ in range(2):
+        usage = deep.fail()["scan"]["usage"]
+        assert usage["totalTokens"] == 400
+        assert usage["cacheWriteInputTokens"] == expected
 
 
 @pytest.mark.parametrize("inputs, expected", [(0, 13), (1, 9)])
