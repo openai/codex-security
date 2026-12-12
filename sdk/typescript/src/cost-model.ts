@@ -2,6 +2,7 @@ import { vertexModelPricing } from "./vertex-pricing.js";
 import { bedrockModelPricing } from "./bedrock-pricing.js";
 import { isRecord } from "./record.js";
 import { normalizeTokenUsage, type ScanTokenUsage } from "./token-usage.js";
+import { unitsToUsd, usdUnits } from "./usd.js";
 export type { ScanTokenUsage } from "./token-usage.js";
 
 export type ScanPricingContext =
@@ -129,6 +130,30 @@ function usdPerMillionTokens(pricing: ModelPricing, unitsPerUsd: number) {
 
 export function tokenUsage(value: unknown): ScanTokenUsage | null {
   return isRecord(value) ? normalizeTokenUsage(value) : null;
+}
+
+export function subtractTokenUsage(
+  usage: ScanTokenUsage,
+  inherited: ScanTokenUsage,
+  // Only writes above the previous upper bound are known to be new.
+  parentWrites = inherited.cache_write_input_tokens_reported === false
+    ? inherited.input_tokens - inherited.cached_input_tokens
+    : inherited.cache_write_input_tokens,
+): ScanTokenUsage | null {
+  const unknownWrites =
+    usage.cache_write_input_tokens_reported === false ||
+    inherited.cache_write_input_tokens_reported === false;
+  const writes = usage.cache_write_input_tokens - parentWrites;
+  return tokenUsage({
+    input_tokens: usage.input_tokens - inherited.input_tokens,
+    cached_input_tokens:
+      usage.cached_input_tokens - inherited.cached_input_tokens,
+    cache_write_input_tokens: unknownWrites ? Math.max(0, writes) : writes,
+    ...(unknownWrites ? { cache_write_input_tokens_reported: false } : {}),
+    output_tokens: usage.output_tokens - inherited.output_tokens,
+    reasoning_output_tokens:
+      usage.reasoning_output_tokens - inherited.reasoning_output_tokens,
+  });
 }
 
 export function providerModelPricing(
@@ -262,14 +287,18 @@ export function formatScanCost(cost: Readonly<ScanCost>): string {
 }
 
 export function sumScanCostRanges(costs: readonly Readonly<ScanCost>[]) {
-  let min = 0;
-  let max: number | null = 0;
+  let min = 0n;
+  let max: bigint | null = 0n;
   for (const cost of costs) {
     const range = cost.estimatedUsdRange;
-    min += range?.min ?? cost.estimatedUsd;
-    max = max === null || range?.max == null ? null : max + range.max;
+    min += usdUnits(range?.min ?? cost.estimatedUsd);
+    max = max === null || range?.max == null ? null : max + usdUnits(range.max);
   }
-  return { context: "unknown" as const, min, max };
+  return {
+    context: "unknown" as const,
+    min: unitsToUsd(min),
+    max: max === null ? null : unitsToUsd(max),
+  };
 }
 
 export function formatScanCosts(costs: readonly Readonly<ScanCost>[]): string {

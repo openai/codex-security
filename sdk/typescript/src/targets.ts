@@ -1,12 +1,15 @@
+import { normalizedScanRelativePath } from "./contract-values.js";
 import { isNonEmptyString } from "./value.js";
 import { isUtf8 } from "node:buffer";
 import { execFile as execFileCallback } from "node:child_process";
-import { realpathSync, type Stats } from "node:fs";
+import { constants, realpathSync, type Stats } from "node:fs";
 import {
   copyFile,
   lstat,
   mkdtemp,
+  readdir,
   readFile,
+  readlink,
   realpath,
   rm,
   stat,
@@ -256,12 +259,16 @@ type ReadWorktreeGit = (
 export async function enclosingGitWorktreeRoot(
   repository: string,
   signal?: AbortSignal,
-  options: { requireIfPresent?: boolean; readGit?: ReadWorktreeGit } = {},
+  options: {
+    requireIfPresent?: boolean;
+    readGit?: ReadWorktreeGit;
+    ancestor?: boolean;
+  } = {},
 ): Promise<string | null> {
   const strict = options.requireIfPresent === true;
   const readGit = options.readGit ?? gitOutput;
   const markerRoot = strict
-    ? await gitMarkerRoot(repository, signal, "nearest")
+    ? await gitMarkerRoot(repository, signal, "nearest", options.ancestor)
     : null;
   let canonicalRoot: string;
   try {
@@ -321,6 +328,7 @@ export async function enclosingGitWorktreeRoots(
   for (;;) {
     const root = await enclosingGitWorktreeRoot(directory, signal, {
       requireIfPresent: true,
+      ancestor: roots.length > 0,
     });
     if (root === null) return roots;
     roots.push(root);
@@ -340,6 +348,45 @@ export function* pathAncestors(path: string) {
   }
 }
 
+function requireDirectGitEntry(path: string, entry: Stats) {
+  if (entry.isSymbolicLink())
+    throw new InvalidTargetError(
+      `Unexpected symbolic link in Git metadata: ${path}`,
+    );
+}
+
+function requireGitPointer(path: string, entry: Stats) {
+  requireDirectGitEntry(path, entry);
+  if (!entry.isFile())
+    throw new InvalidTargetError(`Git pointer must be a regular file: ${path}`);
+}
+
+/** @internal Git pointers may name relocated storage, but must be regular files. */
+export async function readGitPointer(
+  path: string,
+  signal?: AbortSignal,
+  encoding: "utf8" | "latin1" = "utf8",
+) {
+  requireGitPointer(path, await lstat(path));
+  return readFile(path, {
+    encoding,
+    flag: constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
+    signal,
+  });
+}
+
+/** @internal Git checks HEAD before consulting a common directory pointer. */
+export async function isGitHead(
+  directory: string,
+  head: Stats,
+  signal?: AbortSignal,
+) {
+  const path = join(directory, "HEAD");
+  if (head.isSymbolicLink()) return (await readlink(path)).startsWith("refs/");
+  const contents = await readGitPointer(path, signal);
+  return /^(?:ref:\s*refs\/|[a-fA-F0-9]{40})/u.test(contents);
+}
+
 export async function isGitMetadataDirectory(
   repository: string,
   signal?: AbortSignal,
@@ -352,12 +399,22 @@ export async function isGitMetadataDirectory(
   if (head === null) {
     // A common directory can outlive its main worktree's HEAD. Require both
     // Git storage directories and its format declaration, not names alone.
-    if (!(await metadata("config", true))?.isFile()) return false;
+    const config = await metadata("config");
+    if (!config?.isFile() && !config?.isSymbolicLink()) return false;
     const [objects, refs] = await Promise.all([
       metadata("objects", true),
       metadata("refs", true),
     ]);
     if (!objects?.isDirectory() || !refs?.isDirectory()) return false;
+    // A linked config cannot establish the Git format. Look for storage
+    // initialized by Git before rejecting the link, without opening it.
+    if (
+      config.isSymbolicLink() &&
+      !(await metadata("refs/heads")) &&
+      !(await metadata("objects/pack"))?.isDirectory()
+    )
+      return false;
+    requireDirectGitEntry(join(repository, "config"), config);
     try {
       const version = await gitOutput(
         repository,
@@ -389,6 +446,11 @@ export async function isGitMetadataDirectory(
     }
   }
   if (!head.isFile() && !head.isSymbolicLink()) return false;
+  const common = await metadata("commondir");
+  if (common && !common.isFile()) {
+    if (!(await isGitHead(repository, head, signal))) return false;
+    requireGitPointer(join(repository, "commondir"), common);
+  }
   try {
     // Resolve from outside the candidate so Git does not load its configuration.
     const directory = await gitOutput(
@@ -428,8 +490,8 @@ export async function gitMetadataDirectories(
   return [...roots, ...(await gitObjectDirectories(roots, signal, options))];
 }
 
-function gitAlternatePaths(contents: Buffer): string[] {
-  const text = contents.toString("latin1").split("\0", 1)[0]!;
+function gitAlternatePaths(contents: string): string[] {
+  const text = contents.split("\0", 1)[0]!;
   const paths: string[] = [];
   const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   for (let offset = 0; offset < text.length;) {
@@ -508,9 +570,15 @@ export async function gitObjectDirectories(
     if (directory === null || visited.has(directory)) continue;
     if (!(await stat(directory)).isDirectory()) continue;
     visited.add(directory);
-    const contents = await readFile(join(directory, "info", "alternates"), {
+    const info = join(directory, "info");
+    const entry = await lstat(info).catch(nullIfMissingPath);
+    if (!entry) continue;
+    requireDirectGitEntry(info, entry);
+    const contents = await readGitPointer(
+      join(info, "alternates"),
       signal,
-    }).catch(nullIfMissingPath);
+      "latin1",
+    ).catch(nullIfMissingPath);
     if (contents === null) continue;
     for (const path of gitAlternatePaths(contents)) {
       throwIfAborted(signal);
@@ -558,7 +626,7 @@ async function requireGitWorktreeBinding(
       );
       if (relative(worktreesDirectory, dirname(directory)) === "") {
         const contents = await abortable(
-          () => readFile(join(directory, "gitdir"), "utf8"),
+          () => readGitPointer(join(directory, "gitdir"), signal),
           signal,
         );
         const backlink = resolve(directory, contents.trimEnd());
@@ -603,6 +671,22 @@ export function validatedGitEnvironment(
 }
 
 export async function normalizeTarget(
+  repository: string,
+  target: ScanTarget,
+  signal?: AbortSignal,
+): Promise<NormalizedTarget> {
+  const resolved = await normalizeSourceTarget(repository, target, signal);
+  for (const normalized of resolved.paths) {
+    if (normalizedScanRelativePath(normalized, true) === undefined)
+      throw new InvalidTargetError(
+        `Path target cannot be stored in a scan manifest: ${JSON.stringify(normalized)}`,
+      );
+  }
+  return resolved;
+}
+
+// Policy drafts share checkout safeguards but do not store scan path targets.
+export async function normalizeSourceTarget(
   repository: string,
   target: ScanTarget,
   signal?: AbortSignal,
@@ -1063,6 +1147,7 @@ export async function gitMarkerRoot(
   repository: string,
   signal: AbortSignal | undefined,
   search: "nearest" | "outermost",
+  skipEmptyAncestor = false,
 ): Promise<string | null> {
   let candidate = resolveTargetPath(repository);
   let current: string;
@@ -1083,7 +1168,7 @@ export async function gitMarkerRoot(
       candidate = parent;
     }
   }
-  return await walkGitMarkers(current, signal, search);
+  return await walkGitMarkers(current, signal, search, skipEmptyAncestor);
 }
 
 /** Protect both the stored path's checkout and its resolved destination. */
@@ -1102,11 +1187,21 @@ async function walkGitMarkers(
   path: string,
   signal: AbortSignal | undefined,
   search: "nearest" | "outermost",
+  skipEmptyAncestor = false,
 ): Promise<string | null> {
   let root: string | null = null;
   for (const current of pathAncestors(path)) {
     try {
-      await abortable(() => lstat(join(current, ".git")), signal);
+      const marker = join(current, ".git");
+      const entry = await abortable(() => lstat(marker), signal);
+      // Git ignores empty directories. After verifying the selected
+      // checkout, keep looking past placeholders for real enclosing roots.
+      if (
+        skipEmptyAncestor &&
+        entry.isDirectory() &&
+        (await abortable(() => readdir(marker), signal)).length === 0
+      )
+        continue;
       if (search === "nearest") return current;
       root = current;
     } catch (error) {

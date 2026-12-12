@@ -23,7 +23,14 @@ import { promisify } from "node:util";
 import Papa from "papaparse";
 import type { CodexSecurity, ScanOptions } from "./api.js";
 import type { CodexSecurityConfig, JsonObject } from "./config.js";
-import { ContractSchemaError, loadContract, readScanFile } from "./contract.js";
+import {
+  ContractSchemaError,
+  expectedCoverageMode,
+  type LoadedContract,
+  loadContract,
+  readScanFile,
+} from "./contract.js";
+import { normalizedScanRelativePath } from "./contract-values.js";
 import type { ScanCost, ScanUsageMeasurement } from "./cost.js";
 import {
   BATCH_COST_EXHAUSTED,
@@ -52,6 +59,7 @@ import {
   DiffTarget,
   gitOutput,
   gitProtectionRoots,
+  normalizeExcludedPaths,
   nullIfMissingPath,
   UNSUPPORTED_GIT_ENVIRONMENT,
   resolveTargetPath,
@@ -64,6 +72,7 @@ import {
 } from "./scan-settings.js";
 import { workflowDigest } from "./finding-workflow.js";
 import type { ScanResult } from "./result.js";
+import { explicitlyCanceled } from "./scan-executor.js";
 import {
   resolveTrustedExecutable,
   withProtectedExecutableRoots,
@@ -85,6 +94,8 @@ interface MultiscanReceipt extends MultiscanTask {
   status: "completed" | "failed";
   attempt: number;
   operationId?: string;
+  scanId?: string;
+  resolvedPaths?: readonly string[];
   outputDir: string;
   threatModelPath?: string;
   cost?: ScanCost;
@@ -134,6 +145,7 @@ export interface MultiscanOptions extends ScanPromptSettings {
       Pick<ScanOptions, "onMeasurement" | "onTelemetry" | "onWarning"> & {
         maxTotalCostShareUsd?: number;
         onResume(maxCostUsd: number | undefined): void;
+        pluginRoot?: string;
         knowledgeBaseSnapshot?: KnowledgeBaseSnapshot;
         /** @internal Preserve correlation when the resumed SDK has no saved binding. */
         telemetryContext?: { operationId: string; parentAttemptId?: string };
@@ -246,6 +258,8 @@ export async function runMultiscan(
           ),
         }),
   };
+  // Reject incompatible shared settings before creating a resumable manifest.
+  batchScanBudget(options.maxTotalCostUsd, resolvedOptions);
   if (
     resolvedOptions.validationPrompt !== undefined &&
     tasks.some((task) => task.mode === "deep")
@@ -443,13 +457,26 @@ async function runCampaign(
     const artifactsPresent =
       selectedOutputMatches && (await hasArtifacts(artifactOutput));
     let deferredCount: unknown = receipt.deferredCount;
+    let saved: LoadedContract | undefined;
     if (completedReceipt && selectedOutputMatches) {
-      const review = await completedReview(
+      saved = await completedContract(
         artifactOutput,
         await resumePluginRoot(),
-        options.signal,
+        task,
+        receipt,
+        options,
       );
-      if (!review || !artifactsPresent) {
+      const review = saved?.review;
+      if (
+        !review ||
+        !artifactsPresent ||
+        receipt.repository !== task.repository ||
+        receipt.revision !== task.revision ||
+        receipt.mode !== task.mode ||
+        receipt.scope !== task.scope ||
+        receipt.prompt !== task.prompt ||
+        saved?.manifest.scan.target.revision !== task.revision
+      ) {
         rejectedCompleted.add(artifactOutput);
         pending.push(task);
         continue;
@@ -491,7 +518,12 @@ async function runCampaign(
           });
         }
       }
-      if (completedReceipt) {
+      if (saved) {
+        policyFailed ||=
+          failsSeverityPolicy(
+            saved.findings,
+            options.scanOptionsByMode?.[task.mode]?.failureSeverity,
+          ) === true;
         if (isSafeNonNegativeInteger(deferredCount) && deferredCount > 0) {
           notifyProgress(options, {
             repository: task.id,
@@ -500,7 +532,6 @@ async function runCampaign(
             deferredCount,
           });
         }
-        policyFailed ||= receipt.policyFailed === true;
         completed += 1;
         continue;
       }
@@ -593,12 +624,15 @@ async function runCampaign(
         let protectedRoot = join(output, "checkouts", task.id);
         let attemptedResume = false;
         let failure: string | undefined;
+        let failureOutcome: "failed" | "canceled" | undefined;
         let cleanupFailure: string | undefined;
         const runWarnings: string[] = [];
         let attemptPolicyFailed: boolean | undefined;
         let cost: Readonly<ScanCost> | null = null;
         let measurement: Readonly<ScanUsageMeasurement> | null = null;
         let savedUsage: JsonObject | undefined;
+        let scanId: string | undefined;
+        let resolvedPaths: readonly string[] | undefined;
         let deferredCount: number | undefined;
         const observers: Pick<ScanOptions, "onMeasurement" | "onTelemetry"> = {
           onMeasurement: (value) => {
@@ -608,6 +642,8 @@ async function runCampaign(
           },
           onTelemetry: (event) => {
             operationId = event.operationId;
+            if (event.outcome === "failed" || event.outcome === "canceled")
+              failureOutcome = event.outcome;
           },
         };
         const onWarning = (warning: string) => {
@@ -665,6 +701,10 @@ async function runCampaign(
               result = await options.recoverScan(scanDir, {
                 ...options,
                 onResume: notifyStarted,
+                pluginRoot:
+                  options.config.pluginPath === undefined
+                    ? undefined
+                    : await resumePluginRoot(),
                 ...(options.maxTotalCostUsd === undefined
                   ? {}
                   : { maxTotalCostShareUsd: maxCostUsd }),
@@ -785,19 +825,25 @@ async function runCampaign(
             result.review?.deferredCount ??
             result.manifest.scan.review?.deferredCount;
           if (isSafeNonNegativeInteger(count)) deferredCount = count;
-          const failureSeverity = scanSettings?.failureSeverity;
-          if (failureSeverity !== undefined) {
-            attemptPolicyFailed = result.findings.findings.some((finding) =>
-              meetsSeverity(finding, failureSeverity),
-            );
-          }
+          attemptPolicyFailed = failsSeverityPolicy(
+            result.findings,
+            scanSettings?.failureSeverity,
+          );
           if (result.manifest.scan.status !== "completed")
             throw new Error(`Multiscan scan ${result.manifest.scan.status}.`);
+          scanId = result.manifest.scan.id;
+          // The SDK validated these paths against the checkout, which is
+          // removed after completion and cannot resolve aliases on replay.
+          if (task.scope !== undefined || Array.isArray(scanSettings?.target))
+            resolvedPaths = result.manifest.scan.scope.includePaths;
         } catch (error) {
           if (error instanceof AttemptNumberExhaustedError) throw error;
           // Recovery retains its resumable attempt and checkout; SDK telemetry records cancellation.
           if (options.signal?.aborted && options.recoverScan !== undefined)
             options.signal.throwIfAborted();
+          failureOutcome ??= explicitlyCanceled(options.signal)
+            ? "canceled"
+            : "failed";
           if (error instanceof ScanCostLimitExceededError) {
             // The last measurement may cover every session but price less usage
             // than the estimate that stopped the scan.
@@ -834,13 +880,15 @@ async function runCampaign(
           ...task,
           status,
           attempt,
+          scanId,
+          resolvedPaths,
           ...(operationId === undefined ? {} : { operationId }),
           outputDir: scanDir,
           ...(threatModelPath === null ? {} : { threatModelPath }),
           ...(measurement === null ? {} : { measurement }),
           ...(savedUsage === undefined ? {} : { usage: savedUsage }),
           deferredCount,
-          outcome: options.signal?.aborted ? "canceled" : status,
+          outcome: failureOutcome ?? status,
           ...(reportedError === undefined ? {} : { error: reportedError }),
           ...(recoveryCheckout !== undefined
             ? { cleanupPending: "recovery-checkout" }
@@ -1316,6 +1364,25 @@ async function ensureManifest(
   }
 }
 
+// Older versions wrote failed receipts when the budget denied dispatch.
+function budgetDenied(receipt: MultiscanReceipt, previous?: MultiscanHistory) {
+  return (
+    receipt.status === "failed" &&
+    receipt.error === BATCH_COST_EXHAUSTED &&
+    receipt.operationId === previous?.scan?.operationId &&
+    !receipt.cost &&
+    !receipt.measurement
+  );
+}
+
+function failsSeverityPolicy(
+  findings: ScanResult["findings"],
+  threshold: ScanSettings["failureSeverity"],
+) {
+  if (threshold === undefined) return undefined;
+  return findings.findings.some((finding) => meetsSeverity(finding, threshold));
+}
+
 async function readReceipts(
   path: string,
   selected: BigIntStats,
@@ -1340,6 +1407,12 @@ async function readReceipts(
         throw new Error("Expected a receipt with a string id");
       if (!campaignIds.has(saved.id.toLowerCase()))
         throw new Error("Receipt task id is absent from the campaign manifest");
+      // Old budget denials after a pre-scan failure used zero because no scan ran.
+      if (saved.attempt === 0) {
+        const previous = receipts.get(saved.id.toLowerCase());
+        if (previous && !previous.scan && budgetDenied(saved, previous))
+          continue;
+      }
       if (!Number.isSafeInteger(saved.attempt) || saved.attempt < 1)
         throw new Error("Expected a positive integer receipt attempt");
     } catch (cause) {
@@ -1360,13 +1433,7 @@ async function readReceipts(
     const receipt = saved as MultiscanReceipt;
     const id = receipt.id.toLowerCase();
     const previous = receipts.get(id);
-    // Older versions wrote failed receipts when the budget denied dispatch.
-    const denied =
-      receipt.status === "failed" &&
-      receipt.error === BATCH_COST_EXHAUSTED &&
-      receipt.operationId === previous?.scan?.operationId &&
-      !receipt.cost &&
-      !receipt.measurement;
+    const denied = budgetDenied(receipt, previous);
     receipts.set(id, {
       maxAttempt: Math.max(previous?.maxAttempt ?? 0, receipt.attempt),
       onlyBudgetDenials: denied && (!previous || previous.onlyBudgetDenials),
@@ -1407,17 +1474,46 @@ async function hasArtifacts(path: string): Promise<boolean> {
   }
 }
 
-async function completedReview(
+async function completedContract(
   path: string,
   pluginRoot: string,
-  signal?: AbortSignal,
+  task: MultiscanTask,
+  receipt: MultiscanReceipt,
+  options: MultiscanOptions,
 ) {
+  const { signal } = options;
   try {
     signal?.throwIfAborted();
-    const contract = await loadContract(path, { pluginRoot, signal });
-    return contract.manifest.scan.status === "completed"
-      ? contract.review
-      : undefined;
+    const contract = await loadContract(path, {
+      pluginRoot,
+      signal,
+      expectedScanId: receipt.scanId,
+    });
+    const { scan } = contract.manifest;
+    const settings = options.scanOptionsByMode?.[task.mode];
+    const target = task.scope === undefined ? settings?.target : [task.scope];
+    const scoped = Array.isArray(target);
+    const paths = scoped ? (receipt.resolvedPaths ?? target) : ["."];
+    const expected = new Set(
+      paths.map((p) => normalizedScanRelativePath(p, true)),
+    );
+    const { includePaths, excludePaths } = scan.scope;
+    if (
+      scan.status !== "completed" ||
+      (scan.target.kind !== "git_revision" &&
+        scan.target.kind !== "git_worktree") ||
+      contract.mode !==
+        expectedCoverageMode(
+          { kind: scoped ? "paths" : "repository", paths },
+          task.mode,
+        ) ||
+      includePaths.length !== expected.size ||
+      !expected.isSubsetOf(new Set(includePaths)) ||
+      JSON.stringify(excludePaths) !==
+        JSON.stringify(normalizeExcludedPaths(settings?.excludePaths))
+    )
+      return;
+    return contract;
   } catch (error) {
     signal?.throwIfAborted();
     if (error instanceof ContractSchemaError) throw error;

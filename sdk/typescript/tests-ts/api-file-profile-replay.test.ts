@@ -315,7 +315,7 @@ test.each([
     const runtime = preparedRuntime(runtimeHome);
     runtime.plugin.installedRoot = join(alias, "plugin");
     async function start(overrides: JsonObject, output: string) {
-      let recipe: JsonObject | undefined;
+      let registration: { recipe: JsonObject } | undefined;
       await using client = new TestClient(
         { pluginPath: PLUGIN_ROOT, codexOverrides: overrides },
         {
@@ -324,7 +324,7 @@ test.each([
           prepareRuntime: async () => runtime,
           runWorkbench: async (_runtime, args, input) => {
             if (args[0] === "register-cli-scan")
-              recipe = JSON.parse(input!).recipe;
+              registration = JSON.parse(input!);
             return mockWorkbench(args, input);
           },
           createCodex: codexFactory(rejecting(stopped)),
@@ -333,11 +333,12 @@ test.each([
       await expect(client.run(repository, { mode: "deep" })).rejects.toThrow(
         stopped,
       );
-      expect(recipe).toBeDefined();
-      return recipe!;
+      expect(registration?.recipe).toBeDefined();
+      return registration!;
     }
 
-    const recipe = await start(explicit, scanDir);
+    const first = await start(explicit, scanDir);
+    const { recipe } = first;
     await writeFile(profilePath, stringify(fileProfile("reloaded")));
     const overrides = await replayOverrides(
       command,
@@ -351,7 +352,11 @@ test.each([
     );
     const secondDir = join(root, "second-scan");
     await mkdir(secondDir, { mode: 0o700 });
-    await start(overrides, secondDir);
+    const second = await start(overrides, secondDir);
+    expect([first, second]).toMatchObject([
+      { model: "initial-model", reasoningEffort: "low" },
+      { model: "updated-model", reasoningEffort: "high" },
+    ]);
     const restored = parse(await readFile(runtime.deepScanConfigPath!, "utf8"))[
       "worker_runtime"
     ] as JsonObject;

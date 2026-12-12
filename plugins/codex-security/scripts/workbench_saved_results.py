@@ -137,7 +137,7 @@ def refresh_completed_scan(
                 "UPDATE scans SET completion_warnings_json = ? WHERE id = ?",
                 (json.dumps(warnings), scan["id"]),
             )
-    return db.scan_context(connection, scan["id"])
+    return db.completion_context(connection, scan["id"])
 
 
 def _saved_results_changed(db: Any, connection: Any, scan: Any) -> bool:
@@ -742,7 +742,7 @@ def preserve_scan_results_locked(
             completion_binding=binding,
             recover_unsealed=True,
             draft_documents=documents,
-            finding_scope=db.requested_finding_scope(scan) if scan["mode"] == "deep" else None,
+            finding_scope=db.requested_finding_scope(scan),
         )
 
     def selection_values(encoded_sources: str, heads: dict[str, Any]) -> tuple[str, str, str]:
@@ -769,7 +769,7 @@ def preserve_scan_results_locked(
             warnings,
             stopped=True,
             scan_mode=scan["mode"],
-            finding_scope=db.requested_finding_scope(scan) if scan["mode"] == "deep" else None,
+            finding_scope=db.requested_finding_scope(scan),
             reason=(
                 f"Scan {outcome}; saved findings and pending review were preserved. "
                 f"{scan['failure_message'] or ''}"
@@ -1374,12 +1374,12 @@ def record_stopped_scan_usage(
     try:
         scan = db.require_scan(connection, scan_id)
         fields = db.scan_usage.merge_scan_usage_fields(
-            db.scan_usage.stored_scan_cost_fields(scan["cost_json"]),
+            db.scan_usage.stored_scan_cost_fields(scan["cost_json"], for_merge=True),
             db.scan_usage.stored_scan_cost_fields(cost_json),
             {"usage": db.scan_usage.collect_scan_usage_safely(connection, scan)},
         )
         if fields:
-            encoded = db.parse_scan_cost(json.dumps(fields))
+            encoded = db.encode_scan_cost(fields)
             with connection:
                 connection.execute(
                     "UPDATE scans SET cost_json = ? WHERE id = ? AND status = 'failed'",
@@ -1504,7 +1504,7 @@ def complete_budget_exhausted_scan(
             db.handoff.require_current_continuation(
                 scan, None, error_message="Scan completion is owned by another continuation."
             )
-            return db.scan_context(connection, scan_id)
+            return db.completion_context(connection, scan_id)
         if scan["status"] != "running" or scan["mode"] != "deep" or scan["recipe_json"] is None:
             raise SystemExit("Only a running CLI Deep Scan can complete after its cost limit.")
         recipe = json.loads(scan["recipe_json"], parse_constant=db.reject_non_finite_json)

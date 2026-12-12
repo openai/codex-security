@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { configuredCodexHome, readCodexHomeConfig } from "./auth.js";
+import { definedEnvironment } from "./codex-sdk-environment.js";
+import { isConfigTable } from "./config.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   codexSecurityCredentialHome,
@@ -36,8 +38,15 @@ export async function sendFeedback(
   options.signal?.throwIfAborted();
   const codexHome = codexSecurityCredentialHome(environment);
   const config = await readCodexHomeConfig(environment);
-  const feedback = config["feedback"] as { enabled?: boolean } | undefined;
-  if (feedback?.enabled === false) {
+  const feedback = config["feedback"];
+  if (feedback !== undefined && !isConfigTable(feedback))
+    throw new CodexSecurityError(
+      "Codex feedback must be a table. Use feedback.enabled = false to disable feedback.",
+    );
+  const enabled = feedback?.["enabled"];
+  if (enabled !== undefined && typeof enabled !== "boolean")
+    throw new CodexSecurityError("Codex feedback.enabled must be a boolean.");
+  if (enabled === false) {
     throw new CodexSecurityError(
       "Sending feedback is disabled by configuration.",
     );
@@ -82,7 +91,7 @@ export async function sendFeedback(
       ["app-server", "--stdio"],
       {
         cwd: options.workingDirectory,
-        env: { ...environment, CODEX_HOME: codexHome },
+        env: definedEnvironment({ ...environment, CODEX_HOME: codexHome }),
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
         signal: options.signal,

@@ -12,6 +12,7 @@ from itertools import chain
 from typing import Any
 
 from review_state import deferred_review_count
+from scan_schema_values import ECMASCRIPT_WHITESPACE
 
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "informational": 4}
 CONFIDENCE_ORDER = {"high": 0, "medium": 1, "low": 2}
@@ -39,8 +40,14 @@ URL_TOKEN_RE = re.compile(
     r"(?<![^\s<>])(?:[^\s<>]*//|[^./\s<>]*\.[^\s<>]*[/?#])[^\s<>]*"
     r"|(?<![^\s*_~(])(?i:www)\.[^\s<>]+"
 )
-# Backslashes alter GFM link destinations. Intraword runs cannot delimit emphasis.
-URL_LITERAL_RE = re.compile(r"(?<=[^\W_])_+(?=[^\W_])|&")
+# GFM keeps backslashes in bare web links. For ambiguous tokens such as
+# relative file paths, use ASCII word boundaries so escaping does not depend
+# on the Unicode versions shipped by Python and Node.
+URL_LITERAL_RE = re.compile(
+    r"(?<![a-z0-9])(?:https?://[^./?#\s<>]+\.|www\.)[^\s<>]+"
+    r"|(?<=[a-z0-9])_+(?=[a-z0-9])|&",
+    re.ASCII | re.IGNORECASE,
+)
 MARKDOWN_ESCAPE_RE = re.compile(rf"[\\`*_\[\]<>]|{ENTITY_AMP_RE}")
 MARKDOWN_SPAN_RE = re.compile(f"{INLINE_CODE_RE}|{MARKDOWN_ESCAPE_RE.pattern}")
 
@@ -50,52 +57,50 @@ class ReportProjectionError(ValueError):
 
 
 def _has_identity_text(value: Any) -> bool:
-    # Match JavaScript String.trim when selecting optional identity metadata.
-    return isinstance(value, str) and bool(
-        value.strip(
-            "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680"
-            "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
-            "\u2028\u2029\u202f\u205f\u3000\ufeff"
-        )
-    )
+    return isinstance(value, str) and bool(value.strip(ECMASCRIPT_WHITESPACE))
 
 
 def markdown_threat_model_content(model: dict[str, Any]) -> str | None:
     """Return nonblank authored content for a Markdown model, otherwise None."""
     content = model.get("content")
-    if model.get("format") == "markdown" and isinstance(content, str) and content.strip():
+    if (
+        model.get("format") == "markdown"
+        and isinstance(content, str)
+        and content.strip(ECMASCRIPT_WHITESPACE)
+    ):
         return content
     return None
 
 
-def _escape_markdown(value: str) -> str:
+def _escape_markdown(value: str, *, url_pattern: re.Pattern[str] = URL_LITERAL_RE) -> str:
     if MARKDOWN_ESCAPE_RE.search(value) is None:
         return value
     literal = bytearray(len(value))
     for url in URL_TOKEN_RE.finditer(value):
-        for match in URL_LITERAL_RE.finditer(value, *url.span()):
+        for match in url_pattern.finditer(value, *url.span()):
             literal[match.start() : match.end()] = b"\x01" * len(match[0])
 
     def escape(match: re.Match[str]) -> str:
-        if len(match[0]) > 1 or literal[match.start()]:
+        if len(match[0]) > 1 or (match[0] in "_&" and literal[match.start()]):
             return match[0]
         return "\\" + match[0]
 
     return MARKDOWN_SPAN_RE.sub(escape, value)
 
 
-def _text(value: Any, fallback: str) -> str:
+def _text(value: Any, fallback: str, *, url_pattern: re.Pattern[str] = URL_LITERAL_RE) -> str:
     candidate = value if isinstance(value, str) and value.strip() else fallback
     normalized = " ".join(candidate.split())
     if re.match(r"^(?:#{1,6}\s|[-*+]\s|>\s|```|~~~|\d+[.)]\s|\|)", normalized):
         normalized = f"Text: {normalized}"
-    return _escape_markdown(normalized)
+    return _escape_markdown(normalized, url_pattern=url_pattern)
 
 
 def _escape_block_marker(text: str) -> str:
-    if re.fullmatch(r"#{1,6}|\+|-(?: ?-)*", text):
-        return "\\" + text
-    return re.sub(r"^([0-9]{1,9})([.)])$", r"\1\\\2", text)
+    marker = r"#{1,6}|\+|>|-(?: ?-)*|\*(?: ?\*)*|_(?: ?_){2,}|~{3,}|`{3,}|[0-9]{1,9}[.)]"
+    if re.fullmatch(marker, text.strip(" \t\r\n")):
+        return re.sub(r"[^0-9 \t\r\n]", r"\\\g<0>", text, count=1)
+    return text
 
 
 def _block_text(value: Any, fallback: str) -> str:
