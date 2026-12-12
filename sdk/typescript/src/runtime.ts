@@ -1125,13 +1125,15 @@ export async function runWorkbench(
   if (
     input === undefined &&
     (args[0] === "get-scan-feedback" ||
-      (args[0] === "list-global-findings" && args[1] === "--target-id"))
+      (args[0] === "list-global-findings" && args[1] === "--target-id") ||
+      (args[0] === "get-scan" && args.includes("--progress-only")) ||
+      (args[0] === "update-progress" && args.includes("--model-update")))
   ) {
     // The SDK has already pinned Python for registration. Keep that
-    // interpreter for histories the bundled reader cannot verify.
+    // interpreter for operations the bundled helper cannot handle.
     const { python: _python, ...native } = options;
-    const history = await tryBundledScanHistory(native, args);
-    if (history !== undefined) return history;
+    const result = await tryBundledScanHistory(native, args);
+    if (result !== undefined) return result;
   }
   const script = join(options.pluginRoot, "scripts", "workbench_db.py");
   const signal = options.signal;
@@ -1149,6 +1151,8 @@ export async function runWorkbench(
         arguments_[0] === "get-scan-feedback" ||
         arguments_[0] === "list-findings" ||
         arguments_[0] === "list-global-findings" ||
+        arguments_[0] === "get-scan-progress" ||
+        arguments_[0] === "update-progress" ||
         arguments_[0] === "list-scans") &&
       arguments_.length === 1 &&
       input !== undefined &&
@@ -1413,7 +1417,7 @@ export async function tryBundledScanHistory(
   args: readonly string[],
 ): Promise<JsonObject | undefined> {
   if (process.versions["bun"]) return;
-  const [command, flag, value] = args;
+  let [command, flag, value] = args;
   let payload: JsonObject | undefined;
   if (command === "get-scan-recipe" || command === "get-scan-feedback") {
     if (command === "get-scan-feedback" && process.platform !== "linux") return;
@@ -1433,6 +1437,24 @@ export async function tryBundledScanHistory(
     payload =
       command === "list-scans" ? scanListPayload(args) : findingsPayload(args);
     if (payload === undefined) return;
+  } else if (flag === "--scan-id" && value && !value.startsWith("-")) {
+    const scanId = value.toWellFormed();
+    if (
+      command === "get-scan" &&
+      args.length === 4 &&
+      args[3] === "--progress-only"
+    ) {
+      command = "get-scan-progress";
+      payload = { scanId };
+    } else if (
+      command === "update-progress" &&
+      args.length === 6 &&
+      args[3] === "--phase" &&
+      args[4] === "threat_model" &&
+      args[5] === "--model-update"
+    )
+      payload = { scanId, modelUpdate: true, phase: args[4] };
+    else return;
   } else return;
   const bundled = {
     ...options,

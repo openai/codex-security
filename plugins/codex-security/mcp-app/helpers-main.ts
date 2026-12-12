@@ -123,6 +123,10 @@ function runHelper(): void {
       "Usage: rename-scan\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId and name. Changes only the scan's display name.",
     "get-scan-feedback":
       "Usage: get-scan-feedback\nReads stateDirectory and payload.scanId from JSON on stdin. Returns reviewed false positives or requiresPython for unsupported history.",
+    "get-scan-progress":
+      "Usage: get-scan-progress\nReads stateDirectory and payload.scanId from JSON on stdin. Returns current progress.",
+    "update-progress":
+      "Usage: update-progress\nReads stateDirectory and a modelUpdate payload from JSON on stdin. Deep Scan writes require Python.",
     "get-scan-recipe":
       "Usage: get-scan-recipe\nReads a JSON object from stdin with an absolute stateDirectory and payload.scanId. Returns the saved public launch recipe.",
     "set-scan-thread":

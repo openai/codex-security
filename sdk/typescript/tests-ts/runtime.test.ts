@@ -2386,6 +2386,55 @@ print(json.dumps({"args": sys.argv[1:], "payload": payload, "details": "x" * 500
     }
   });
 
+  test("Node dispatches and polls a bundled Standard scan without Python", async () => {
+    const root = await temporaryDirectory();
+    const repository = join(root, "repo");
+    const scanDir = join(root, "scan");
+    const state = join(root, "state");
+    await mkdir(repository);
+    await mkdir(scanDir, { mode: 0o700 });
+    const saved = await runWorkbench(
+      {
+        python: pythonWithLauncher()!,
+        pluginRoot: PLUGIN_ROOT,
+        environment: {
+          PATH: process.env["PATH"],
+          CODEX_SECURITY_STATE_DIR: state,
+        },
+      },
+      scanRegistrationArguments(repository, scanDir),
+    );
+    const bundle = await mkdtemp(join(import.meta.dir, "..", ".progress-"));
+    temporaryDirectories.track(bundle);
+    const runtime = await buildNodeModule(
+      join(import.meta.dir, "../src/runtime.ts"),
+      bundle,
+    );
+    const script = `
+      import { pathToFileURL } from "node:url";
+      const [runtime,pluginRoot,state,scanId,python] = process.argv.slice(1);
+      const {runWorkbench} = await import(pathToFileURL(runtime).href);
+      const options = {pluginRoot, python, environment:{CODEX_SECURITY_STATE_DIR: state}};
+      const id = ["--scan-id",scanId];
+      const updated = await runWorkbench(options, ["update-progress", ...id, "--phase", "threat_model", "--model-update"]);
+      const observed = await runWorkbench(options, ["get-scan", ...id, "--progress-only"]);
+      console.log(JSON.stringify([updated.scan.progress,observed.scan.progress]));
+    `;
+    const { stdout } = await promisify(execFile)(nodeCommand().command, [
+      "--input-type=module",
+      "-e",
+      script,
+      runtime,
+      PLUGIN_ROOT,
+      state,
+      String(saved["scanId"]),
+      join(root, "absent-python"),
+    ]);
+    const [updated, observed] = JSON.parse(stdout);
+    expect(updated.phase).toBe("threat_model");
+    expect(observed).toEqual(updated);
+  });
+
   test("failed completion reports missing artifacts and keeps the draft open for retry", async () => {
     const root = await temporaryDirectory();
     const repository = join(root, "repo");

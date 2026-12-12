@@ -106,6 +106,21 @@ export function workbenchDatabasePath(state: string): string {
   return `${state}${sep}workbench.sqlite3`;
 }
 
+export function withReadOnlyDatabase<T>(
+  databasePath: string,
+  read: (database: DatabaseSync) => T,
+): T {
+  const database = new DatabaseSync(sqliteFilename(databasePath), {
+    readOnly: true,
+  });
+  try {
+    database.exec("PRAGMA busy_timeout = 5000");
+    return read(database);
+  } finally {
+    database.close();
+  }
+}
+
 export async function databaseInfo(
   state: string,
 ): Promise<{ databasePath: string }> {

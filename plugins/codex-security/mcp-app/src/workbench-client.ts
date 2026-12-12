@@ -76,6 +76,7 @@ async function resolveScanRoot(): Promise<string> {
 export async function savedScanCommand(
   command:
     | "rename-scan"
+    | "update-progress"
     | "list-scans"
     | "list-findings"
     | "list-global-findings"
