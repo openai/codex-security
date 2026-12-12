@@ -1,0 +1,216 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { hash, randomUUID } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { bundledMcpUrl } from "./import-module.ts";
+import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
+
+const helper = fileURLToPath(bundledMcpUrl("helpers"));
+type Fields = Record<string, string | number | boolean>;
+
+test(
+  "worker updates verify ownership, sealed patch bytes and the exact Git edit",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { start, targetPath, command, state, openDatabase } =
+      await createRepositoryHistory(t);
+    const time = "2026-01-01T00:00:00Z";
+    const id = await start(targetPath, time);
+    const python = openDatabase();
+    python
+      .prepare(
+        `INSERT INTO findings(id,fingerprint,rule_id,identity_anchor,created_at,updated_at)
+    VALUES ('test','key','rule','anchor',?,?)`,
+      )
+      .run(time, time);
+    python
+      .prepare(
+        `INSERT INTO finding_occurrences
+      (id,finding_id,scan_id,title,summary,severity,confidence,remediation,details_json,created_at)
+      VALUES ('test','test',?,'title','summary','high','high','fix','{"rootCause":"cause"}',?)`,
+      )
+      .run(id, time);
+    const scan = python
+      .prepare("SELECT scan_dir,target_revision FROM scans WHERE id=?")
+      .get(id)!;
+    const dir = String(scan.scan_dir),
+      baseRevision = String(scan.target_revision);
+    const grant = {
+      occurrenceId: "test",
+      requestId: randomUUID(),
+      actionToken: randomUUID(),
+    };
+    await command("request-finding-remediation", grant);
+    const manifest = join(dir, "scan-manifest.json");
+    const sealed = JSON.stringify({ scan: { id } });
+    writeFileSync(manifest, sealed);
+    const seal = "sha256:" + hash("sha256", sealed);
+    python
+      .prepare("UPDATE scans SET seal_manifest_digest=? WHERE id=?")
+      .run(seal, id);
+    const copy = join(state, "other");
+    mkdirSync(copy);
+    const path = join(copy, "workbench.sqlite3");
+    python.prepare("VACUUM INTO ?").run(path);
+    const native = new DatabaseSync(path);
+    try {
+      const update = "set-finding-remediation";
+      const action = "request-finding-remediation-action";
+      const patch = Buffer.from(
+        "diff --git a/fixture.py b/fixture.py\n--- a/fixture.py\n+++ b/fixture.py\n@@ -1 +1 @@\n-print('fixture')\n+print('fixed')\n",
+      );
+      const generate = {
+        ...grant,
+        expectedVersion: 1,
+        state: "generated",
+        assignedFinding: true,
+        patchStdin: true,
+      };
+      const patchPath = join(
+        dir,
+        "artifacts/remediation/test",
+        grant.requestId,
+        grant.actionToken + ".patch",
+      );
+      function run(name: string, fields: Fields, bytes?: Buffer) {
+        const payload = bytes
+          ? { ...fields, patchBase64: bytes.toString("base64") }
+          : fields;
+        return JSON.parse(
+          execFileSync(process.execPath, [helper, name], {
+            input: JSON.stringify({ stateDirectory: copy, payload }),
+            encoding: "utf8",
+            stdio: "pipe",
+          }),
+        );
+      }
+      function withoutClock(value: unknown) {
+        return JSON.stringify(value, (key, v) =>
+          v && ["updatedAt", "actionClaimedAt"].includes(key) ? "clock" : v,
+        );
+      }
+      async function compare(name: string, fields: Fields, bytes?: Buffer) {
+        const result = run(name, fields, bytes);
+        assert.equal(result.requiresPython, undefined, JSON.stringify(fields));
+        const expected = await command(name, fields, bytes);
+        assert.deepEqual(
+          JSON.parse(withoutClock(result)),
+          JSON.parse(withoutClock(expected)),
+        );
+        for (const column of [
+          "state",
+          "version",
+          "patch_digest",
+          "applied_content_digest",
+          "pending_action_claim_token",
+        ]) {
+          const query = `SELECT ${column} FROM finding_remediation_attempts`;
+          assert.deepEqual(
+            native.prepare(query).get(),
+            python.prepare(query).get(),
+          );
+        }
+      }
+      function version() {
+        return native
+          .prepare("SELECT version FROM finding_remediation_attempts")
+          .get()!.version;
+      }
+      const fallback = { requiresPython: true };
+      assert.throws(
+        () => run(update, { ...generate, actionToken: randomUUID() }, patch),
+        /different action token/,
+      );
+      const incomplete = Buffer.concat([
+        patch,
+        Buffer.from("diff --git a/b b/b\n"),
+      ]);
+      assert.deepEqual(run(update, generate, incomplete), fallback);
+      const outside = join(state, "outside");
+      mkdirSync(outside);
+      const alias = join(dir, "artifacts/remediation");
+      mkdirSync(dirname(alias), { recursive: true });
+      symlinkSync(outside, alias);
+      assert.throws(() => run(update, generate, patch), /Could not save/);
+      assert.deepEqual(readdirSync(outside), []);
+      unlinkSync(alias);
+      writeFileSync(manifest, sealed + " ");
+      assert.throws(() => run(update, generate, patch), /manifest changed/);
+      writeFileSync(manifest, sealed);
+      native.exec("UPDATE scans SET seal_manifest_digest=NULL");
+      assert.deepEqual(run(update, generate, patch), fallback);
+      native.prepare("UPDATE scans SET seal_manifest_digest=?").run(seal);
+      assert.equal(version(), 1);
+      assert.equal(existsSync(patchPath), false);
+
+      await compare(update, generate, patch);
+      assert.deepEqual(readFileSync(patchPath), patch);
+      assert.equal(statSync(patchPath).mode & 0o777, 0o600);
+      await compare(action, { ...grant, action: "apply", expectedVersion: 2 });
+      const apply = {
+        ...grant,
+        assignedFinding: true,
+        state: "applied",
+        expectedVersion: 3,
+        baseRevision,
+      };
+      assert.throws(() => run(update, apply), /checkout is unchanged/);
+      const file = join(targetPath, "fixture.py");
+      writeFileSync(file, "print('different')\n");
+      assert.deepEqual(run(update, apply), fallback);
+      writeFileSync(file, "print('fixed')\n");
+      writeFileSync(join(targetPath, "extra"), "untracked");
+      assert.deepEqual(run(update, apply), fallback);
+      unlinkSync(join(targetPath, "extra"));
+      writeFileSync(patchPath, "tampered");
+      assert.throws(() => run(update, apply), /Patch digest/);
+      writeFileSync(patchPath, patch);
+      assert.equal(version(), 3);
+      await compare(update, apply);
+      await compare(action, { ...grant, action: "verify", expectedVersion: 4 });
+      await compare(update, {
+        ...apply,
+        state: "verifying",
+        expectedVersion: 5,
+      });
+      assert.throws(
+        () => run(update, { ...apply, state: "verified", expectedVersion: 6 }),
+        /verification summary/,
+      );
+      await compare(update, {
+        ...apply,
+        state: "failed",
+        summary: "Failure",
+        expectedVersion: 6,
+      });
+      await compare("claim-finding-remediation-resend", grant);
+      await compare(update, {
+        ...apply,
+        state: "verified",
+        verificationSummary: "Checked",
+        expectedVersion: 7,
+      });
+      assert.equal(
+        native
+          .prepare("SELECT summary FROM finding_remediation_attempts")
+          .get()!.summary,
+        null,
+      );
+    } finally {
+      native.close();
+    }
+  },
+);

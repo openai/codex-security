@@ -121,9 +121,14 @@ export async function savedScanCommand(
     const input = JSON.stringify(
       {
         stateDirectory,
-        payload: fields.userContextStdin
-          ? { ...fields, userContext: stdin?.toString() }
-          : fields,
+        payload:
+          command === "set-finding-remediation" &&
+          fields.patchStdin &&
+          stdin !== undefined
+            ? { ...fields, patchBase64: Buffer.from(stdin).toString("base64") }
+            : fields.userContextStdin
+              ? { ...fields, userContext: stdin?.toString() }
+              : fields,
       },
       (_key, value) =>
         typeof value === "string" ? value.toWellFormed() : value,

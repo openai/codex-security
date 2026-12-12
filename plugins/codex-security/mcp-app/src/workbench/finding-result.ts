@@ -19,7 +19,7 @@ export function renderFindings(
   database: DatabaseSync,
   scanId: string,
   rows: FindingOccurrence[],
-  assignedAction?: string,
+  assignedAction?: string | null,
 ) {
   if (!rows.length) return [];
   const scan = database
@@ -31,15 +31,16 @@ export function renderFindings(
     string,
     string,
   ];
-  const related = assignedAction
-    ? undefined
-    : findingRelations(
-        database,
-        scanId,
-        startedAt,
-        rows.map((row) => row.id),
-      );
-  if (!related && !assignedAction) return;
+  const related =
+    assignedAction !== undefined
+      ? undefined
+      : findingRelations(
+          database,
+          scanId,
+          startedAt,
+          rows.map((row) => row.id),
+        );
+  if (!related && assignedAction === undefined) return;
   const source = sourceForScan(database, scanId);
   if (!source) return;
 
