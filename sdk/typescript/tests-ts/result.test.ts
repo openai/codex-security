@@ -2,13 +2,36 @@ import { describe, expect, test } from "bun:test";
 import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { ScanResult, type SeverityLevel } from "../src/index.js";
+import { deferredReviewCount } from "../src/result.js";
 import { fakeResult } from "./cli-fixtures.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const { manifest, findings, review, mode, threadId, turnResult } = fakeResult();
 const options = { manifest, findings, review, mode, threadId, turnResult };
 
+test.each([-1, 1.5, Number.MAX_SAFE_INTEGER + 1, true, "3", null])(
+  "ignores invalid deferred counts in older review metadata (%p)",
+  (count) => {
+    const legacy = { ...review };
+    Object.assign(legacy, { deferredCount: count });
+    expect(deferredReviewCount(legacy)).toBeUndefined();
+  },
+);
+
 describe("ScanResult", () => {
+  test("distinguishes an empty legacy deferred list from an unreported count", () => {
+    expect(fakeResult().toJSON()["review"]).toEqual({
+      excludedPaths: [],
+      deferredCount: 0,
+    });
+    const inline = new ScanResult({
+      ...options,
+      review: { excludedPaths: [] },
+      scanDir: "/tmp/scan",
+    });
+    expect(inline.toJSON()["review"]).toEqual({ excludedPaths: [] });
+  });
+
   test("validates the threshold even when there are no findings", () => {
     expect(() =>
       fakeResult().hasFindingsAtOrAbove("hihg" as SeverityLevel),

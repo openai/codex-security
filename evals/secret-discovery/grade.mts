@@ -90,7 +90,7 @@ function matches(finding: Finding, expected: Expected) {
     !negatedSecretCategory.test(category) &&
     secretCategory.test(category) &&
     finding.taxonomy?.cwe?.some((value) => {
-      const cwe = value.trim().replace(/^cwe-0*(\d+)$/i, "CWE-$1");
+      const cwe = value.trim().replace(/^cwe-0*([1-9]\d*|0)$/i, "CWE-$1");
       return (
         expected.cwes.includes(cwe) ||
         (["CWE-200", "CWE-540"].includes(cwe) &&
