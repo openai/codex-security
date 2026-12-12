@@ -1,7 +1,7 @@
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createScanArtifactContext } from "../artifact-context.js";
 import { recordCodexSecurityScanDraftViaWorkbench } from "../artifact-scan-draft.js";
-import { runPythonWithInput } from "../python_command.js";
+import { runHelperWithInput, runPythonWithInput } from "../python_command.js";
 import { workbenchArgs } from "../workbench-arguments.js";
 import { CodexSdkWorkerExecutor } from "./executor.js";
 import type { DeepWorkerParentSandbox } from "./parent-sandbox.js";
@@ -106,7 +106,34 @@ export async function checkFreshTarget(
   pluginRoot: string,
 ): Promise<void> {
   if (signal.aborted) return;
+  const input = JSON.stringify({
+    targetPath: run.targetPath,
+    includePaths: run.includePaths ?? [run.scope],
+    filePaths: run.filePaths ?? [],
+  });
+  const label = "Deep Scan target check";
+  let diagnostic = false;
   try {
+    // Re-enter the running bundle in a killable child. Alternate plugins
+    // retain their own Python entry point, including older releases.
+    if (
+      process.platform === "linux" &&
+      typeof __filename === "string" &&
+      pluginRoot === dirname(dirname(__filename))
+    ) {
+      const result = await runHelperWithInput(
+        process.execPath,
+        [__filename, "--check-deep-scan-target"],
+        input,
+        label,
+        signal,
+        {},
+      );
+      if (result === "ok" || signal.aborted) return;
+      diagnostic = result === "diagnostic";
+      if (!diagnostic && result !== "python")
+        throw new Error("Missing Deep Scan target check result.");
+    }
     await runPythonWithInput(
       pythonCommand,
       [
@@ -115,14 +142,14 @@ export async function checkFreshTarget(
         "utf8",
         join(pluginRoot, "scripts", "check_deep_scan_target.py"),
       ],
-      JSON.stringify({
-        targetPath: run.targetPath,
-        includePaths: run.includePaths ?? [run.scope],
-        filePaths: run.filePaths ?? [],
-      }),
-      "Deep Scan target check",
+      input,
+      label,
       signal,
     );
+    // A failed lookup needs Python's original errno and path diagnostic.
+    // A replacement appearing before that retry cannot pass admission.
+    if (diagnostic)
+      throw new Error("Deep Scan target changed during validation.");
   } catch (error) {
     // Cancellation and elapsed discovery budgets are finalized by the coordinator.
     if (!signal.aborted) throw error;

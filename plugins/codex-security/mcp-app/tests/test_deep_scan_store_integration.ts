@@ -19,7 +19,8 @@ import { test, type TestContext } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { importModule } from "./import-module.ts";
+import { fileURLToPath } from "node:url";
+import { bundledMcpServerUrl, importModule } from "./import-module.ts";
 import {
   DeepScanCoordinator,
   DeepScanCoordinatorRegistry,
@@ -28,6 +29,7 @@ import {
 
 const mcpAppRoot = path.resolve(import.meta.dirname, "..");
 const pluginRoot = path.resolve(mcpAppRoot, "..");
+const server = fileURLToPath(bundledMcpServerUrl);
 const {
   WorkbenchDeepScanStore,
   startDeepScanEngine,
@@ -35,6 +37,7 @@ const {
   recordCodexSecurityScanDraftViaWorkbench,
   saveScanDraftCheckpoint,
 } = await importModule({
+  define: { __filename: JSON.stringify(server) },
   stdin: {
     contents: `export { WorkbenchDeepScanStore } from "./src/deep-scan/store.ts";
 export { startDeepScanEngine } from "./src/deep-scan/engine.ts";
@@ -87,7 +90,7 @@ async function startCoordinator(
     store,
     registry,
     runWorkbench,
-    pluginRoot,
+    pluginRoot: path.dirname(path.dirname(server)),
     pythonCommand: fixturePython,
     parentSandbox: { filesystemDenies: [] },
     threadId,
