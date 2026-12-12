@@ -42,9 +42,8 @@ function matchesRef(actual: unknown, expected: unknown) {
 
 function structuredAnswer(text: string) {
   try {
-    return JSON.parse(
-      text.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, "$1"),
-    );
+    const body = text.trim().replace(/^```(?:json)?(.*)```$/is, "$1");
+    return JSON.parse(body.trim());
   } catch {
     return null;
   }

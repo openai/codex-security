@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import { jsonLineInputSource } from "./support/json-line-input-source.ts";
-import { readJson, readJsonLines } from "./support/json.ts";
+import { jsonLines, readJson, readJsonLines } from "./support/json.ts";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 interface PreflightFixture {
   codexPath: string;
@@ -18,11 +18,13 @@ import { temporaryDirectory } from "./support/temporary-directories.ts";
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import {
+  appendFile,
   chmod,
   copyFile,
   mkdir,
   readFile,
   realpath,
+  rename,
   rm,
   stat,
   writeFile,
@@ -37,7 +39,7 @@ const {
   deepScanPermissionProfileFallbackError,
   preflightDeepScanWorkerPermissionProfile,
   readDeepScanRuntimeConfig,
-  readDeepScanParentCyberAccessProgram,
+  readDeepScanParentTurn,
   prepareCliDeepScanSession,
 } = await importSource("src/deep-scan/permission-profile-preflight.ts");
 
@@ -531,30 +533,64 @@ test(async function testStdioFailuresRemainRetryable() {
   }
 });
 
-test(async function testUnknownJsonRpcFailuresPreserveNativeDiagnostics() {
-  for (const code of [-32602, undefined]) {
+test("native config type mismatches and duplicate keys stop retries and preserve the RPC diagnostic", async () => {
+  const mismatch =
+    "invalid configuration: invalid type: integer `1`, expected a string\nin `model`\n";
+  const duplicate =
+    "failed to read configuration layers: /example home/config.toml:12:2: duplicate key";
+  for (const [method, code, message, terminal, context] of [
+    ["config/read", -32603, duplicate, true],
+    ["config/read", -32603, duplicate, true, "parent"],
+    ["config/read", -32602, duplicate, false],
+    ["initialize", -32603, duplicate, false],
+    ["config/read", -32603, "transport error: " + duplicate, false],
+    [
+      "config/read",
+      -32603,
+      "failed to read configuration layers: duplicate key",
+      false,
+    ],
+    ["config/read", -32603, mismatch, true],
+    ["config/read", -32603, mismatch, true, "parent"],
+    ["config/read", -32602, mismatch, false],
+    ["config/read", undefined, mismatch, false],
+    ["config/read", -32603, "transport error: " + mismatch, false],
+    [
+      "config/read",
+      -32603,
+      "invalid configuration: remote lookup failed",
+      false,
+    ],
+    ["initialize", -32603, mismatch, false],
+  ] as const) {
+    const failure = code === undefined ? { message } : { code, message };
     await withFakeCodex(
-      {
-        methodErrors: {
-          "config/read": {
-            ...(code === undefined ? {} : { code }),
-            message: "SECRET_REPOSITORY_PATH=/repo/private",
-          },
-        },
-      },
+      { methodErrors: { [method]: failure } },
       async ({ codexPath, cwd, terminatedPath, children }) => {
-        await assert.rejects(
-          preflight(codexPath, cwd),
-          (error: NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException }) =>
-            error?.name === "Error" &&
-            error.message.includes(JSON.stringify(codexPath)) &&
-            error.message.includes("config/read") &&
-            (code === undefined
-              ? !error.message.includes("JSON-RPC code")
-              : error.message.includes(`JSON-RPC code ${code}`)) &&
-            error.message.includes("SECRET_REPOSITORY_PATH") &&
-            !error.message.includes("does not support"),
-        );
+        const running =
+          context !== "parent"
+            ? preflight(codexPath, cwd)
+            : readDeepScanRuntimeConfig({
+                codexPath,
+                cwd,
+                configOverrides: rawOverrides,
+                context: "parent-config",
+                signal: new AbortController().signal,
+              });
+        await assert.rejects(running, (error: Error) => {
+          assert.equal(
+            error.name,
+            terminal ? "DeepScanNonRetryableError" : "Error",
+          );
+          assert.ok(error.message.includes(JSON.stringify(codexPath)));
+          assert.ok(error.message.includes(method));
+          assert.ok(error.message.includes(message.trimEnd()));
+          assert.deepEqual(error.cause, failure);
+          if (code === undefined)
+            assert.doesNotMatch(error.message, /JSON-RPC code/);
+          else assert.ok(error.message.includes(`JSON-RPC code ${code}`));
+          return true;
+        });
         await assertPreflightStopped(children, terminatedPath);
       },
     );
@@ -792,14 +828,67 @@ test(async function testParentTurnCyberAccessProgram() {
       ...(program === undefined ? {} : { cyber_access_program: program }),
     },
   });
-  const read = (fixture: PreflightFixture) =>
-    readDeepScanParentCyberAccessProgram({
+  const load = (fixture: PreflightFixture, watchRefusal = false) =>
+    readDeepScanParentTurn({
       codexPath: fixture.codexPath,
       cwd: fixture.cwd,
       configOverrides: rawOverrides,
       parentTurn,
+      watchRefusal,
       signal: new AbortController().signal,
     });
+  const read = async (fixture: PreflightFixture) => {
+    const parent = await load(fixture);
+    assert.equal(parent?.readRefusal, undefined);
+    return parent?.cyberAccessProgram;
+  };
+  const refusal = {
+    type: "event_msg",
+    payload: {
+      type: "task_complete",
+      turn_id: parentTurn.turnId,
+      error: { codex_error_info: "cyber_policy", message: "Refused" },
+    },
+  };
+  await withFakeCodex(
+    {
+      parentRollout: [
+        refusal,
+        context(parentTurn.turnId, "future_program"),
+        { type: "session_meta", payload: { id: "other" } },
+        refusal,
+        { type: "session_meta", payload: { id: parentTurn.threadId } },
+      ],
+    },
+    async (fixture) => {
+      const parent = await load(fixture, true);
+      assert.equal(parent?.cyberAccessProgram, "future_program");
+      const check = parent!.readRefusal!;
+      assert.equal(await check(), undefined);
+      const file = fixture.callsPath + ".parent.jsonl";
+      await rename(file, file + ".old");
+      await copyFile(file + ".old", file);
+      await appendFile(file, JSON.stringify(refusal) + "\n");
+      assert.equal(await check(), undefined);
+    },
+  );
+  await withFakeCodex({}, async (fixture) => {
+    const file = fixture.callsPath + ".parent.jsonl";
+    await writeFile(
+      file,
+      jsonLines([context("older", "other_program")]) + "{broken\n",
+    );
+    // Without the current turn the initial read must still report damaged input.
+    await assert.rejects(load(fixture, true), SyntaxError);
+    await appendFile(
+      file,
+      jsonLines([context(parentTurn.turnId, "future_program"), refusal]),
+    );
+    const parent = await load(fixture, true);
+    assert.equal(parent?.cyberAccessProgram, "future_program");
+    assert.equal(await parent?.readRefusal?.(), "Refused");
+    assert.equal(await read(fixture), "future_program");
+  });
   for (const program of ["future_program", null]) {
     await withFakeCodex(
       {

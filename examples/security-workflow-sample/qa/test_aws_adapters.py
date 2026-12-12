@@ -1,6 +1,7 @@
 """Checks for the entry points used by the AWS Lambda deployment."""
 
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -57,13 +58,33 @@ class LambdaEntryPoints(unittest.TestCase):
         self.assertEqual(balance, {"tenant_id": "acme", "balance_cents": 500})
         self.assertEqual(analytics_handler({}, None), {"acme_order_count": 2})
 
-    def test_archives_exclude_qa_answer_key(self):
-        with tempfile.TemporaryDirectory() as directory:
+    def test_packaged_handlers_run_without_the_checkout_or_qa_files(self):
+        handlers = {
+            "order": ("app.lambda_handler", "statusCode", 401),
+            "billing": ("service", "balance_cents", 500),
+            "analytics": ("worker", "acme_order_count", 2),
+        }
+        invoke = """
+import json, sys
+from importlib import import_module
+sys.path.insert(0, sys.argv[1])
+handler = import_module(sys.argv[2]).handler
+print(json.dumps(handler({"rawPath": "/api/orders"}, None)))
+"""
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict("os.environ", {"AUTHORIZED_TENANT_ID": "acme"}),
+        ):
             package(Path(directory))
-            with ZipFile(Path(directory) / "order.zip") as archive:
-                names = set(archive.namelist())
-            self.assertIn("app/lambda_handler.py", names)
-            self.assertNotIn("qa/expected-findings.json", names)
+            for name, (module, key, expected) in handlers.items():
+                archive = Path(directory) / f"{name}.zip"
+                with self.subTest(archive=name), ZipFile(archive) as bundle:
+                    self.assertFalse(any(path.startswith("qa/") for path in bundle.namelist()))
+                    output = subprocess.check_output(
+                        [sys.executable, "-I", "-S", "-c", invoke, str(archive), module],
+                        cwd=directory,
+                    )
+                    self.assertEqual(json.loads(output)[key], expected)
 
 
 if __name__ == "__main__":

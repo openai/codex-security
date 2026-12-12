@@ -1,4 +1,4 @@
-import { pathToFileURL } from "node:url";
+import { isMain } from "../../sdk/typescript/scripts/is-main.mjs";
 
 export function failedChecks(needs) {
   if (needs["classify-changes"]?.result !== "success")
@@ -29,10 +29,7 @@ export function failedChecks(needs) {
   return failures;
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
-) {
+if (isMain(import.meta.url)) {
   const needs = JSON.parse(process.env.CI_RESULTS);
   const failures = failedChecks(needs);
   if (failures.length) {

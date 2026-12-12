@@ -1,7 +1,10 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Writable } from "node:stream";
+import { stripVTControlCharacters } from "node:util";
 import { describe, expect, test } from "bun:test";
+import { parse as parseYaml } from "yaml";
+import { estimateTokenCount, sliceByTokens } from "tokenx";
 import { main } from "../src/cli.js";
 import { ScanResult } from "../src/result.js";
 import type { JsonObject } from "../src/config.js";
@@ -12,6 +15,7 @@ import {
   mustNotInitializeCodex,
 } from "./cli-fixtures.js";
 import { createCliTest, failingOutput } from "./support/cli-run.js";
+import { throwing } from "./support/errors.js";
 import { writeJsonLines } from "./support/json.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
@@ -64,9 +68,12 @@ async function history(root: string, status = "failed") {
         );
         if (!args.includes("--prefer-worktree"))
           return { scans: [{ scanId: "newer-sibling-scan" }] };
-        return {
-          scans: args.includes("complete") ? [completed] : [latest, completed],
-        };
+        if (args.includes("complete")) {
+          expect(args).not.toContain("--sort");
+          return { scans: [completed] };
+        }
+        expect(args[args.indexOf("--sort") + 1]).toBe("started_desc");
+        return { scans: [latest] };
       }
       if (args[0] === "get-scan") {
         const scan = [completed, latest].find(({ scanId }) =>
@@ -82,21 +89,36 @@ async function history(root: string, status = "failed") {
 }
 
 describe("scan navigation", () => {
-  test("a synchronous navigation failure still returns the requested result", async () => {
-    const stderr = failingOutput("sync");
-    const stdout = capture();
-    const deps = dependencies({ onWorkbench: () => ({ scan: completed }) });
-    expect(
-      await main(
-        ["scans", "show", completedId],
-        stdout.stream,
-        stderr.stream,
-        deps,
-      ),
-    ).toBe(0);
-    await stderr.check();
-    expect(stdout.text()).toContain(completedId);
-  });
+  test.each(["sync", "async"] as const)(
+    "returns the saved result or history error after a %s stderr failure",
+    async (kind) => {
+      const show = async (
+        onWorkbench: () => JsonObject,
+        ...flags: string[]
+      ) => {
+        const stderr = failingOutput(kind);
+        const stdout = capture();
+        const status = await main(
+          ["scans", "show", completedId, ...flags],
+          stdout.stream,
+          stderr.stream,
+          dependencies({ onWorkbench }),
+        );
+        await stderr.check();
+        return { status, text: stdout.text() };
+      };
+      const saved = await show(() => ({ scan: completed }));
+      expect(saved.status).toBe(0);
+      expect(saved.text).toContain(completedId);
+      const message = "Saved scan no longer exists.";
+      const failed = await show(throwing(message), "--json", "--full-output");
+      expect(failed.status).toBe(2);
+      expect(JSON.parse(failed.text)).toMatchObject({
+        ok: false,
+        error: { message },
+      });
+    },
+  );
 
   test.each(["EPIPE", "ENOSPC"])(
     "still returns saved activity when the navigation stream emits %s",
@@ -176,6 +198,118 @@ describe("scan navigation", () => {
     expect(json.stderr.text()).toBe("");
   });
 
+  test("uses the lifecycle start in navigation and interactive saved details", async () => {
+    const startedAt = "2026-01-01T10:00:00Z";
+    const scan = { ...completed, lifecycle: { startedAt } };
+    const deps = dependencies({ onWorkbench: () => ({ scan }) });
+    const cli = createCliTest(main, { stdout: true });
+    expect(await cli.runCli(["scans", "show", completedId], deps)).toBe(0);
+    expect(cli.stderr.text()).toContain(`started ${startedAt}`);
+    expect(stripVTControlCharacters(cli.stdout.text())).toContain(
+      `STARTED  ${startedAt}`,
+    );
+
+    const json = createCliTest(main);
+    expect(
+      await json.runCli(["scans", "show", completedId, "--json"], deps),
+    ).toBe(0);
+    expect(JSON.parse(json.stdout.text())).toEqual(scan);
+  });
+
+  test.each(["json", "jsonl", "yaml", "toon", "md"])(
+    "escapes terminal controls in saved %s output",
+    async (format) => {
+      const title = "before\u009d0;test\u009cafter";
+      const summary = '"quoted", \u001b]0;test\u0007 and \u009d0;test\u009c';
+      const scan = { ...completed, findings: [{ title, summary }] };
+      const deps = dependencies({ onWorkbench: () => ({ scan }) });
+      const cli = createCliTest(main, { stdout: true });
+      expect(
+        await cli.runCli(
+          ["scans", "show", completedId, "--format", format],
+          deps,
+        ),
+      ).toBe(0);
+      const text = cli.stdout.text();
+      expect(text).not.toMatch(/[\u001b\u0007\u007f-\u009f]/u);
+      if (format === "yaml") expect(parseYaml(text)).toEqual(scan);
+      else if (format === "json" || format === "jsonl")
+        expect(JSON.parse(text)).toEqual(scan);
+      else if (format === "toon")
+        expect(text).toContain('"before\\u009d0;test\\u009cafter"');
+      else expect(text).toContain("\\u009d");
+    },
+  );
+
+  test.each(["json", "jsonl", "yaml", "toon", "md"])(
+    "pages escaped fields of a full %s result",
+    async (format) => {
+      const scan = {
+        ...completed,
+        title: "Status",
+        label: "\u007f".repeat(6),
+        note: "final field",
+      };
+      const deps = dependencies({ onWorkbench: () => ({ scan }) });
+      const run = async (...flags: string[]) => {
+        const cli = createCliTest(main);
+        expect(
+          await cli.runCli(
+            [
+              "scans",
+              "show",
+              completedId,
+              "--format",
+              format,
+              "--filter-output",
+              "title,label,note",
+              ...flags,
+            ],
+            deps,
+          ),
+        ).toBe(0);
+        return cli.stdout.text().trimEnd();
+      };
+      const text = await run();
+      const total = estimateTokenCount(text);
+      expect(await run("--full-output", "--token-count")).toBe(String(total));
+      const page = await run("--full-output", "--token-limit", "3");
+      expect(page).toContain("nextOffset");
+      expect(page).toContain(`0–3 of ${total}`);
+      expect(page).not.toContain("final field");
+      if (format === "json" || format === "jsonl" || format === "yaml") {
+        const envelope = parseYaml(page);
+        expect(envelope.data).toStartWith(sliceByTokens(text, 0, 3));
+        expect(envelope.meta.nextOffset).toBe(3);
+      }
+    },
+  );
+
+  test("quotes a filtered TOON field without changing its value", async () => {
+    const label = 'Sample: "\\",\u0008\u000c\u001b\u009f\n';
+    const deps = dependencies({
+      onWorkbench: () => ({ scan: { ...completed, label } }),
+    });
+    const cli = createCliTest(main, { stdout: true });
+    expect(
+      await cli.runCli(
+        [
+          "scans",
+          "show",
+          completedId,
+          "--format",
+          "toon",
+          "--filter-output",
+          "label",
+        ],
+        deps,
+      ),
+    ).toBe(0);
+    expect(cli.stdout.text()).toBe(
+      '"Sample: \\"\\\\\\",\\u0008\\u000c\\u001b\\u009f\\u000a"\n',
+    );
+  });
+
   test("points to saved history when there are no completed scans", async () => {
     const cli = createCliTest(main);
     expect(await cli.runCli(["scans", "show"], dependencies())).toBe(2);
@@ -204,13 +338,17 @@ describe("scan navigation", () => {
   test("mock scan completion points to its saved result without offering session logs", async () => {
     const result = new ScanResult({ ...fakeResult(), threadId: "" });
     result.manifest.scan.scope.runtimeStatus = "mock";
-    const cli = createCliTest(main);
+    const cli = createCliTest(main, { stderr: true });
     expect(await cli.runCli(["scan", "--mock"], dependencies({ result }))).toBe(
       0,
     );
     expect(cli.stderr.text()).toContain(
       `scans show ${result.manifest.scan.id}`,
     );
+    expect(cli.stderr.text()).toContain("MOCK FINDINGS");
+    const warning = cli.stderr.text().indexOf("Mock scan");
+    expect(warning).toBeGreaterThanOrEqual(0);
+    expect(cli.stderr.text().indexOf("\u001B[?1049h")).toBeGreaterThan(warning);
     expect(cli.stderr.text()).not.toContain("scans logs");
   });
 
@@ -269,7 +407,9 @@ describe("scan navigation", () => {
     expect(cli.stderr.text()).toContain(`Scan ${latestId}`);
     expect(cli.stderr.text()).toContain(startedAt);
     expect(cli.stderr.text()).toContain("Last observed phase: reviewing files");
-    expect(cli.stderr.text()).toContain(`Output directory: ${scanDir}`);
+    expect(
+      cli.stderr.text().split(`Output directory: ${scanDir}`),
+    ).toHaveLength(2);
     expect(cli.stderr.text()).not.toContain("partial_output=");
     expect(cli.stderr.text()).not.toContain("Partial output was kept");
     expect(cli.stderr.text()).not.toContain("Retained results:");
@@ -303,5 +443,36 @@ describe("scan navigation", () => {
     expect(cli.stderr.text()).not.toContain("scans show");
     expect(cli.stderr.text()).not.toContain(completedId);
     expect(lookups).toBe(0);
+  });
+});
+
+test("full scan output retrieves dismissed occurrences beyond the preview", async () => {
+  const scan = { ...completed, findingsTruncated: true, findingCount: 2 };
+  const dismissed = {
+    occurrenceId: "outside-preview",
+    triage: { note: "Already mitigated" },
+  };
+  const deps = dependencies({
+    onWorkbench: (args): JsonObject => {
+      if (args[0] !== "list-findings") return { scan };
+      expect(args[args.indexOf("--limit") + 1]).toBe("2");
+      expect(args[args.indexOf("--scan-id") + 1]).toBe(completedId);
+      return {
+        findingsPage: args.includes("--offset")
+          ? { findings: [dismissed] }
+          : { findings: [{}], nextOffset: 1 },
+      };
+    },
+  });
+  const cli = createCliTest(main);
+  expect(
+    await cli.runCli(
+      ["scans", "show", completedId.slice(0, 8), "--json", "--full-output"],
+      deps,
+    ),
+  ).toBe(0);
+  expect(JSON.parse(cli.stdout.text()).data).toMatchObject({
+    findingsTruncated: false,
+    findings: [{}, dismissed],
   });
 });

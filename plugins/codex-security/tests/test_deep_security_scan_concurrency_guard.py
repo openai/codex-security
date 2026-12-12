@@ -19,6 +19,9 @@ def test_scan_context_reports_only_other_running_deep_scans(
     workbench_api, workbench_db, publication_scan
 ):
     scan = publication_scan()
+    old = "2000-01-01T00:00:00Z"
+    insert_historical_row(workbench_db, "workspaces", old, id="legacy-workspace")
+    insert_legacy_scan(workbench_db, old, mode="deep", phase="preflight")
     for name, mode, status in [
         ("other", "deep", "running"),
         ("standard", "standard", "running"),

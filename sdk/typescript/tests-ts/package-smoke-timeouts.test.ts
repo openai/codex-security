@@ -1,24 +1,26 @@
 import { expect, test } from "bun:test";
 import { packageSmokeTimeouts } from "../scripts/package-smoke-timeouts.mjs";
 
-test("slow Windows installs have their own ten-minute budget", () => {
-  expect(packageSmokeTimeouts("win32")).toMatchObject({
-    installTimeoutMs: 600_000,
-    commandTimeoutMs: 180_000,
-  });
-  expect(packageSmokeTimeouts("linux").commandTimeoutMs).toBe(120_000);
-});
+test.each([
+  ["darwin", 120_000, 120_000],
+  ["linux", 120_000, 120_000],
+  ["win32", 180_000, 600_000],
+] as const)(
+  "allows installation, ordinary checks, a jittered Deep Scan retry and cleanup on %s",
+  (platform, command, install) => {
+    const timeouts = packageSmokeTimeouts(platform);
+    expect(timeouts.commandTimeoutMs).toBe(command);
+    expect(timeouts.installTimeoutMs).toBe(install);
+    // The first retry takes up to 78 seconds (60 seconds plus 30% jitter).
+    expect(timeouts.deepScanTimeoutMs).toBeGreaterThanOrEqual(command + 78_000);
+    expect(timeouts.processTimeoutMs).toBeGreaterThan(
+      install + command + timeouts.deepScanTimeoutMs,
+    );
+  },
+);
 
-test("the package check can finish installation, verification and a delayed Deep Scan retry", () => {
-  const {
-    installTimeoutMs,
-    commandTimeoutMs,
-    deepScanTimeoutMs,
-    processTimeoutMs,
-  } = packageSmokeTimeouts();
-  // The deliberate retry waits a minute with up to 30% jitter.
-  expect(deepScanTimeoutMs).toBeGreaterThanOrEqual(commandTimeoutMs + 78_000);
-  expect(processTimeoutMs).toBeGreaterThan(
-    installTimeoutMs + commandTimeoutMs + deepScanTimeoutMs,
+test("the installed smoke uses its host's install budget", () => {
+  expect(packageSmokeTimeouts().installTimeoutMs).toBe(
+    process.platform === "win32" ? 600_000 : 120_000,
   );
 });

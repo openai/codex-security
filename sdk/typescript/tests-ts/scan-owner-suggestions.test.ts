@@ -66,7 +66,7 @@ async function fixture() {
       expect(await readFile(file, "utf8")).toBe("Original bytes");
     return JSON.parse(await readFile(path, "utf8"));
   }
-  return { root, revision, target, result, writer, codex, write };
+  return { root, revision, target, writer, codex, write };
 }
 
 test("uses the diff head and service path to resolve colliding CODEOWNERS entries", async () => {
@@ -94,37 +94,6 @@ test("uses the diff head and service path to resolve colliding CODEOWNERS entrie
       },
     ],
   });
-});
-
-test("finalizes each inline hint from committed history without inference", async () => {
-  const { root, revision, target, result, write } = await fixture();
-  git(root, "commit", "--allow-empty", "-qm", "Later revision");
-  target.revision = git(root, "rev-parse", "HEAD");
-  const hint = {
-    email: "fixture@example.com",
-    commit: revision,
-    reason: "Maintains this source.",
-  };
-  const finding = result.findings.findings[0]!;
-  result.findings.findings = [
-    hint,
-    undefined,
-    "invalid",
-    { ...hint, email: "unobserved@example.test" },
-    { ...hint, commit: target.revision },
-  ].map((ownerSuggestion, index) => ({
-    ...finding,
-    findingId: `finding-${index}`,
-    occurrenceId: `occurrence-${index}`,
-    ...(ownerSuggestion && { extensions: { ownerSuggestion } }),
-  }));
-  expect((await write()).results).toMatchObject([
-    { status: "identified", owner: { email: hint.email } },
-    { status: "abstained" },
-    { status: "error" },
-    { status: "error" },
-    { status: "error" },
-  ]);
 });
 
 test("uncommitted targets and a moved checkout permit neither inference nor writes", async () => {

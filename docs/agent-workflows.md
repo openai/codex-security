@@ -26,6 +26,22 @@ The terminal package includes the plugin used by its own scans. You can follow
 [the CLI quick start](../README.md#quick-start) without setting up an interactive
 Codex plugin session.
 
+### Check the marketplace plugin version
+
+Manage updates in **Plugins** in the desktop app or `/plugins` in Codex CLI.
+After updating, start a new chat to load the updated skills and tools. See the
+[version and update guide](https://learn.chatgpt.com/docs/security/plugin#check-versions-and-updates).
+
+In `codex plugin list --json --available`, find `codex-security` under
+`installed` and read its `version` and `marketplaceName`. The `available`
+array lists plugins you have yet to install. Each installed entry shows a single
+version, even when its marketplace has a newer release.
+
+If reinstalling returns the same version, report the marketplace name, the
+returned plugin version, and the affected desktop app version or the output of
+`codex --version`. The source manifest identifies the version in its checkout.
+An npm upgrade updates the copy bundled with the standalone CLI.
+
 ## Choose a task
 
 | Task                                                    | In Codex                                                                                                                                                                                                                                   | From the terminal                                                                                                     |
@@ -35,6 +51,7 @@ Codex plugin session.
 | Run repeated audits of the same target                  | Ask for [`$deep-security-scan`](../plugins/codex-security/skills/deep-security-scan/SKILL.md). Later audits use findings from earlier ones.                                                                                                | `cs scan . --mode deep`                                                                                               |
 | Assess supplied findings against the source             | [`$triage-finding`](../plugins/codex-security/skills/triage-finding/SKILL.md) returns a verdict and any missing evidence for each claim.                                                                                                   | `cs validate findings.json` returns a [validation report](../sdk/typescript/docs/cli.md#validate-and-patch-findings). |
 | Validate scan findings with a configured provider       | Select the trusted project file explicitly when requesting a scan; the [provider runs after sealing](validation-providers.md).                                                                                                             | `cs scan . --validate -c codex-security.yaml`                                                                         |
+| Shrink a container image                                | Ask [`$codex-security:optimize-container`](../plugins/codex-security/skills/optimize-container/SKILL.md) to preserve monthly exports and test an upgrade.                                                                                  | `cs optimize-container --experimental --skill`                                                                        |
 | Investigate a dependency alert                          | Give [`$resolve-dependency-alert`](../plugins/codex-security/skills/resolve-dependency-alert/SKILL.md) the alert and the checkout or image. It traces the dependency and proposes an upgrade or dismissal where the evidence supports one. | To retrieve a saved alert for that review, see below.                                                                 |
 | Prepare a fix                                           | Ask [`$fix-finding`](../plugins/codex-security/skills/fix-finding/SKILL.md) to patch a specific finding in the affected repository.                                                                                                        | [`cs patch --scan SCAN_ID`](../sdk/typescript/docs/cli.md#patch-existing-findings)                                    |
 | Check an existing fix                                   | Give [`$verify-fix`](../plugins/codex-security/skills/verify-fix/SKILL.md) the finding and current checkout.                                                                                                                               | [`cs verify-fix --scan SCAN_ID`](../sdk/typescript/docs/cli.md#verify-fixes)                                          |
@@ -89,6 +106,11 @@ For new plugin-managed output, set `CODEX_SECURITY_SCAN_ROOT` to override the
 scan directory root. The default is `scans/` under `CODEX_SECURITY_STATE_DIR`,
 which defaults to `$CODEX_HOME/state/plugins/codex-security`. Relative overrides
 resolve from the plugin directory. Existing scans keep their saved paths.
+
+For consistent storage across processes, use a stable absolute path outside
+the scan target. On Linux, avoid `/proc/self/cwd` and symlinks through it.
+The MCP server and workbench can have different working directories, so the
+same setting can point to different locations.
 
 A report with zero findings can still list exclusions or unresolved questions.
 Static triage reports what the source supports. An inconclusive fix verification
@@ -155,6 +177,7 @@ for command discovery and output formats.
 | `cs` is missing or opens another program                 | Check that npm’s executable directory is on `PATH`, or use `codex-security` or `npx @openai/codex-security`. See [CLI setup](../README.md#quick-start). |
 | Codex shows CLI guidance but no security workflow skills | Install and enable the full plugin in your host, then start a new chat.                                                                                 |
 | A skill is visible but its scan tools are unavailable    | Check the plugin server’s setup error and resolve it before starting a scan.                                                                            |
+| A macOS helper reports `different Team IDs`              | Update the affected CLI or plugin. For a pinned version, select a compatible [helper Node runtime](../sdk/typescript/docs/cli.md#helper-node-runtime).  |
 | Authentication fails on a headless machine               | Use [device or SSH login](../sdk/typescript/docs/cli.md#authentication), or configured API credentials for CI.                                          |
 
 ## Recover an interrupted task
@@ -172,7 +195,7 @@ cs scans logs SCAN_ID
 ```
 
 Without an ID, `scans show` selects the latest completed scan, while `scans logs`
-selects the latest scan of any status. An interrupted Standard or Deep Scan still marked
+selects the most recently started scan of any status. An interrupted Standard or Deep Scan still marked
 `running` can use `cs scans resume SCAN_ID` with its original checkout, output,
 session, and state directory. Completed, failed, and canceled scans need a new
 attempt with `cs scans rerun SCAN_ID`. A rerun uses the current checkout and may
