@@ -7,13 +7,13 @@ import type { ExternalFindings } from "./external-findings.js";
 import { asRecord } from "./record.js";
 import {
   array,
-  canParseScannerPrimaryUrl,
   normalizeRecords,
   readScannerJson,
   record,
   relativePath,
   reportableScannerSeverity,
   requiredText,
+  scannerPrimaryUrl,
   sarifRunRepositories,
   strings,
   directSarifLocation,
@@ -321,13 +321,10 @@ export function normalizeEndorSarif(
           },
         ];
       });
-      const primaryUrl = text(properties["finding-url"]);
-      if (primaryUrl && !canParseScannerPrimaryUrl(primaryUrl))
-        throw new Error("Invalid Endor finding URL.");
       return validateExternalEvidence(
         {
           title: text(short["text"]) ?? text(rule?.["name"]) ?? ruleId,
-          url: primaryUrl,
+          url: scannerPrimaryUrl(properties["finding-url"], "Endor"),
           description: [
             text(message["markdown"]) ?? text(message["text"]),
             text(full["text"]),
