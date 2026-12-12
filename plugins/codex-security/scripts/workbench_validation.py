@@ -417,8 +417,11 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
                                     )
                                     or (
                                         write_times[key] is not None
-                                        and counts[key].get("cacheWriteInputTokensReported")
-                                        is not False
+                                        and (
+                                            counts[key].get("cacheWriteInputTokensReported")
+                                            is not False
+                                            or row["writes"] < counts[key]["cacheWriteInputTokens"]
+                                        )
                                         and usage_timestamp(write_times[key])
                                         < usage_timestamp(row["at"])
                                     )

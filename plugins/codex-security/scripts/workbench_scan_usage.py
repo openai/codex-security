@@ -33,6 +33,7 @@ from workbench.usage_clocks import (
     _corrects_count,
     _merge_rollout_clocks,
     _merge_write_counters,
+    _newer_worker_minimum,
     _prefer_usage,
     _preserves_sdk_count,
     _retain_reported_writes,
@@ -230,7 +231,11 @@ def merge_scan_usage_fields(
                 reading["byRole"] = observation["tokenRoles"]
         # A rejected retry still reports coverage and rate limits. It cannot
         # win on observation time or return later as an untimed alternative.
-        if not (coverage_only and usage is collected):
+        eligible = not (coverage_only and usage is collected)
+        if collected is not None and not coverage_only and usage is not collected:
+            if reading.get("totalTokens") == collected.get("totalTokens"):
+                eligible = not _newer_worker_minimum(observation, rollout_events)
+        if eligible:
             readings.append(reading)
             sources.append((reading, observation))
         if "coverageRoles" in observation:

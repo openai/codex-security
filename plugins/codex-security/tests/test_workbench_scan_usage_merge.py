@@ -7,6 +7,7 @@ import sqlite3
 import uuid
 from contextlib import closing
 from datetime import datetime, timedelta
+from itertools import permutations
 
 import pytest
 from test_workbench_scan_usage import (
@@ -2088,18 +2089,47 @@ def test_an_omission_cannot_confirm_a_workers_zero_writes(deep, reject_retry):
         assert usage["cacheWriteInputTokens"] == 12
 
 
-@pytest.mark.parametrize("complete", [None, 12, 13])
+@pytest.mark.parametrize("order", list(permutations(range(3))))
+@pytest.mark.parametrize("parent_writes", [None, 0])
+@pytest.mark.parametrize("at, writes, expected", [(3, 15, 13), (8, 12, 13), (8, 14, 14)])
+def test_worker_write_count_is_independent_of_save_order(
+    deep, order, parent_writes, at, writes, expected
+):
+    deep.write_parent_rollout([_token_event(deep.at(2), 100, writes=parent_writes)])
+
+    def partial(delay, count):
+        return [
+            _token_event(deep.at(delay), 100, writes=count),
+            _token_event(deep.at(delay + 1), 150, writes=None),
+        ]
+
+    reports = [
+        partial(6, 12),
+        [_token_event(deep.at(4), 150, writes=13)],
+        partial(at, writes),
+    ]
+    deep.write_rollout("worker", reports[order[0]], parent="scan-parent")
+    deep.fail()
+    for index in order[1:]:
+        _rollout(deep.target.parent, "worker", reports[index], parent_thread_id="scan-parent")
+        usage = deep.fail()["scan"]["usage"]
+        assert usage["totalTokens"] == 250
+    assert usage["cacheWriteInputTokens"] == expected
+    assert usage["byRole"]["workers"]["cacheWriteInputTokens"] == expected
+
+
+@pytest.mark.parametrize("complete, replay", [(None, False), (12, False), (13, False), (13, True)])
 @pytest.mark.parametrize("correction", [5, 6, 8])
 @pytest.mark.parametrize("parent_writes", [None, 0])
 def test_older_complete_report_cannot_backdate_known_writes(
-    deep, complete, correction, parent_writes
+    deep, complete, replay, correction, parent_writes
 ):
     deep.write_parent_rollout([_token_event(deep.at(2), 100, writes=parent_writes)])
-    deep.write_rollout(
-        "worker",
-        [_token_event(deep.at(6), 100, writes=12), _token_event(deep.at(7), 150, writes=None)],
-        parent="scan-parent",
-    )
+    original = [
+        _token_event(deep.at(6), 100, writes=12),
+        _token_event(deep.at(7), 150, writes=None),
+    ]
+    deep.write_rollout("worker", original, parent="scan-parent")
     assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
     if complete is not None:
         _rollout(
@@ -2108,6 +2138,10 @@ def test_older_complete_report_cannot_backdate_known_writes(
             [_token_event(deep.at(4), 150, writes=complete)],
             parent_thread_id="scan-parent",
         )
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == complete
+
+    if replay:
+        _rollout(deep.target.parent, "worker", original, parent_thread_id="scan-parent")
         assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == complete
 
     _rollout(
@@ -2120,6 +2154,88 @@ def test_older_complete_report_cannot_backdate_known_writes(
         assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == (
             12 if correction <= 6 else 0
         )
+
+
+@pytest.mark.parametrize("parent_writes", [None, 0])
+@pytest.mark.parametrize("older_first", [True, False])
+@pytest.mark.parametrize("sdk", [True, False])
+def test_older_complete_report_cannot_override_an_intervening_zero(
+    deep, parent_writes, older_first, sdk
+):
+    deep.write_parent_rollout([_token_event(deep.at(2), 100, writes=parent_writes)])
+    deep.write_rollout(
+        "worker",
+        [_token_event(deep.at(6), 100, writes=12), _token_event(deep.at(7), 150, writes=None)],
+        parent="scan-parent",
+    )
+    if sdk:
+        partial = {**_tokens(150, writes=15), "cache_write_input_tokens_reported": False}
+        receipt = deep.receipt("worker", partial, delay=8)
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == (15 if sdk else 12)
+    if sdk:
+        receipt.unlink()
+
+    def report(at, count):
+        _rollout(
+            deep.target.parent,
+            "worker",
+            [_token_event(deep.at(at), 150, writes=count)],
+            parent_thread_id="scan-parent",
+        )
+        usage = deep.fail()["scan"]["usage"]
+        assert usage["totalTokens"] == 250
+        return usage["cacheWriteInputTokens"]
+
+    if older_first:
+        assert report(3, 13) == 13
+    assert report(4, 0) == 12
+    if not older_first:
+        assert report(3, 13) == 12
+    assert report(5, 14) == 14
+    assert report(8, 0) == 0
+
+
+@pytest.mark.parametrize(
+    "save_zero, written, expected", [(True, 8, 13), (False, 8, 13), (True, 3, 9)]
+)
+@pytest.mark.parametrize("parent_writes", [None, 0])
+def test_newer_native_minimum_survives_an_earlier_correction(
+    deep, save_zero, written, expected, parent_writes
+):
+    deep.write_parent_rollout([_token_event(deep.at(2), 100, writes=parent_writes)])
+    deep.write_rollout(
+        "worker",
+        [_token_event(deep.at(6), 100, writes=9), _token_event(deep.at(7), 150, writes=None)],
+        parent="scan-parent",
+    )
+    partial = {**_tokens(150, writes=12), "cache_write_input_tokens_reported": False}
+    receipt = deep.receipt("worker", partial, delay=8)
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
+    receipt.unlink()
+    if save_zero:
+        _rollout(
+            deep.target.parent,
+            "worker",
+            [_token_event(deep.at(4), 150, writes=0)],
+            parent_thread_id="scan-parent",
+        )
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 9
+    _rollout(
+        deep.target.parent,
+        "worker",
+        [
+            _token_event(deep.at(written), 100, writes=13),
+            _token_event(deep.at(9), 150, writes=None),
+        ],
+        parent_thread_id="scan-parent",
+    )
+    for _ in range(2):
+        usage = deep.fail()["scan"]["usage"]
+        assert usage["totalTokens"] == 250
+        assert usage["cacheWriteInputTokens"] == expected
+        assert usage["byRole"]["workers"]["cacheWriteInputTokens"] == expected
+        if expected == 13:
+            assert usage["cacheWriteInputTokensReported"] is False
 
 
 @pytest.mark.parametrize("save_first", [False, True])

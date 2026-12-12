@@ -580,6 +580,35 @@ def _merge_rollout_clocks(
     _merge_write_floors(merged, observations)
 
 
+def _newer_worker_minimum(previous: Mapping[str, Any], events: RolloutEvents | None) -> bool:
+    """A newer native minimum can disprove an older complete write count."""
+    times = previous.get("rolloutTimes", {})
+    write_times = previous.get("rolloutWriteTimes", {})
+    saved = previous.get("rolloutCounts")
+    if not times or not events or not saved or events.keys() != saved.keys():
+        return False
+    increased = False
+    for key, event in events.items():
+        prior = saved[key]
+        if event.counts == prior:
+            continue
+        at = event.writes_at or event.at
+        if (
+            not at
+            or not (confirmed := write_times.get(key, times.get(key)))
+            or prior.get("cacheWriteInputTokensReported") is False
+            or key in previous.get("rolloutWriteCounters", {})
+            or event.sdk_writes
+            or event.counts.get("cacheWriteInputTokensReported") is not False
+            or event.counts["cacheWriteInputTokens"] <= prior["cacheWriteInputTokens"]
+            or _breakdown(event.counts) != _breakdown(prior)
+            or _timestamp_ns(at) <= _timestamp_ns(confirmed)
+        ):
+            return False
+        increased = True
+    return increased
+
+
 def _merge_write_floors(
     merged: dict[str, Any], observations: tuple[Mapping[str, Any], ...]
 ) -> None:
@@ -590,8 +619,6 @@ def _merge_write_floors(
         if key not in bounds:
             continue
         current = merged["rolloutCounts"][key]
-        if at is not None and current.get("cacheWriteInputTokensReported") is False:
-            continue
         for prior in observations:
             previous = prior.get("rolloutCounts", {}).get(key)
             if previous is None or _breakdown(previous) != _breakdown(current):
@@ -602,7 +629,9 @@ def _merge_write_floors(
                 floor = _write_floor(previous, prior.get("rolloutWriteTimes", {}).get(key, read))
             if not floor or floor["writes"] > current["cacheWriteInputTokens"]:
                 continue
-            if at is None and floor["writes"] == current["cacheWriteInputTokens"]:
+            if floor["writes"] == current["cacheWriteInputTokens"] and (
+                at is None or current.get("cacheWriteInputTokensReported") is False
+            ):
                 continue
             # An earlier complete report can establish extra writes without
             # changing when the worker confirmed the smaller subtotal.
@@ -635,7 +664,7 @@ def _rollout_fields(rollout_events: RolloutEvents) -> dict[str, Any]:
     source["rolloutWriteFloors"] = {
         key: event.write_floor
         for key, event in rollout_events.items()
-        if event.sdk_writes and event.write_floor
+        if event.write_floor and (event.sdk_writes or event.writes_at)
     }
     source["rolloutWriteTimes"] = {
         key: event.writes_at
@@ -669,10 +698,67 @@ def _merge_write_counters(
     floors = stored.get("rolloutWriteFloors", {})
     matched = set()
     restored = False
-    for key in (events.keys() & floors.keys() & times.keys()) - parents:
+    for key in (events.keys() & saved.keys() & times.keys()) - parents:
         event = events[key]
-        floor = floors[key]
+        previous = saved[key]
+        floor = floors.get(key)
         complete = write_times.get(key)
+        partial = (
+            event.at is not None
+            and not event.sdk_writes
+            and key not in counters
+            and event.counts.get("cacheWriteInputTokensReported") is False
+            and _breakdown(event.counts) == _breakdown(previous)
+        )
+        if previous.get("cacheWriteInputTokensReported") is False:
+            prior_at = write_times.get(key, times[key])
+            if partial and prior_at and event.at:
+                # Keep the larger count with its own timestamp. A later
+                # partial report confirms only the writes it contains.
+                prior = _write_floor(previous, prior_at)
+                now = _write_floor(event.counts, event.writes_at or event.at)
+                if prior and now and prior["writes"] != now["writes"]:
+                    lower, higher = sorted((prior, now), key=lambda row: row["writes"])
+                    if _timestamp_ns(lower["at"]) > _timestamp_ns(higher["at"]):
+                        extra = higher["writes"] - now["writes"]
+                        usage["cacheWriteInputTokens"] += extra
+                        usage["byRole"]["workers"]["cacheWriteInputTokens"] += extra
+                        events[key] = RolloutEvent(
+                            max(times[key], event.at, key=_timestamp_ns),
+                            previous if extra else event.counts,
+                            higher["at"],
+                            write_floor=lower,
+                        )
+                        matched.add(key)
+                        continue
+            if floor is None:
+                # Before the first correction, the rollout itself is the minimum.
+                floor = _write_floor(previous, prior_at)
+                complete = None
+        elif partial and event.at:
+            # A partial report can disprove an earlier total only if the
+            # worker has since confirmed more writes. Otherwise preserve
+            # the complete count and date the partial subtotal separately.
+            complete = complete or times[key]
+            reported = event.writes_at or event.at
+            newer = _timestamp_ns(reported) > _timestamp_ns(complete)
+            extra = previous["cacheWriteInputTokens"] - event.counts["cacheWriteInputTokens"]
+            if newer and extra < 0:
+                continue
+            usage["cacheWriteInputTokens"] += extra
+            usage["byRole"]["workers"]["cacheWriteInputTokens"] += extra
+            at = max(times[key], event.at, key=_timestamp_ns)
+            events[key] = RolloutEvent(
+                at,
+                previous,
+                complete if _timestamp_ns(complete) < _timestamp_ns(at) else None,
+                write_floor=_write_floor(event.counts, reported) if newer else None,
+            )
+            restored = True
+            matched.add(key)
+            continue
+        if not floor:
+            continue
         if not event.supplies_writes(saved[key], complete, sdk_only=complete is None):
             continue
         reported = event.writes_at or event.at
