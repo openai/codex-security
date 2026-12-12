@@ -1,3 +1,4 @@
+import { scanScopeMatcher } from "../path-containment";
 import {
   environmentValue,
   isMissingPathError,
@@ -74,13 +75,6 @@ export interface InventoryOptions {
 
 function isSourceMetadata(path: string): boolean {
   return path.split("/").some((part) => sourceMetadata.has(part));
-}
-
-function excluded(path: string, exclusions: readonly string[]): boolean {
-  const name = path.replace(/^\.\//u, "").replace(/\/$/u, "");
-  return exclusions.some(
-    (scope) => scope === "." || name === scope || name.startsWith(`${scope}/`),
-  );
 }
 
 function scanExclusions(): string[] {
@@ -297,7 +291,12 @@ export async function generateInventory(
   const outputPath = expandHome(options.out, home),
     inventory = command === "generate-in-scope-files";
   const output = inventory ? inventoryOutput(outputPath) : outputPath;
-  const exclusions = options.excludePaths ?? scanExclusions();
+  const excludePaths = options.excludePaths ?? scanExclusions();
+  const matchesExclusion = excludePaths.length
+    ? scanScopeMatcher(excludePaths)
+    : undefined;
+  const excluded = (path: string) =>
+    matchesExclusion?.(path.replace(/^\.\//u, "").replace(/\/$/u, "")) ?? false;
   const rankRows = new Map<
     string,
     { path: string; area?: string; preview?: string }
@@ -333,7 +332,7 @@ export async function generateInventory(
         : resolve(repo, expanded);
     const roots = [absolute];
     if (
-      exclusions.length &&
+      matchesExclusion &&
       alias !== absolute &&
       isWithin(repo, alias) &&
       sameFile(alias, absolute)
@@ -371,15 +370,11 @@ export async function generateInventory(
     const direct = roots.length === 1 && requested === resolvedScope;
     function record(path: string, root: string) {
       if (isSourceMetadata(path)) return;
-      if (exclusions.length && !direct) {
+      if (matchesExclusion && !direct) {
         const suffix = relative(root, resolve(repo, path));
-        if (
-          roots.some((dir) =>
-            excluded(inside(repo, resolve(dir, suffix)), exclusions),
-          )
-        )
+        if (roots.some((dir) => excluded(inside(repo, resolve(dir, suffix)))))
           return;
-      } else if (excluded(path, exclusions)) return;
+      } else if (excluded(path)) return;
       if (/[\r\n]/u.test(path))
         throw new Error(
           "Repository contains a path that cannot fit in the file inventory",
@@ -427,9 +422,7 @@ export async function generateInventory(
         throw error;
       },
     );
-    const selectedChanges = changes.filter(
-      ({ path }) => !excluded(path, exclusions),
-    );
+    const selectedChanges = changes.filter(({ path }) => !excluded(path));
     const refs = selectedChanges.filter(
       ({ status }) => mode === "revisions" || status === "D",
     );
@@ -497,7 +490,7 @@ export async function generateInventory(
           continue;
         }
         if (isSourceMetadata(name)) continue;
-        if (excluded(name, exclusions)) continue;
+        if (excluded(name)) continue;
         rankRows.set(name, { path: name });
       }
     }

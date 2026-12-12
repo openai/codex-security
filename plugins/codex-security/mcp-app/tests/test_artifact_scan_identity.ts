@@ -495,18 +495,34 @@ test("a growing candidate group matches its two historical locations one to one"
   );
 });
 
-test("repeated publication of siblings sharing a ledger keeps both IDs through a revision", async (t) => {
+test("repeated publication of siblings sharing a ledger reserves a later suffix through a revision", async (t) => {
   const { write, finish } = await revisions(t, "parent");
   const first = {
     ...candidate("First"),
     extensions: { ledgerRowId: "ledger-1" },
   };
   const second = { ...first, title: "Second" };
-  await write([first, second], "published");
-  await write([first, second], "published");
-  await write([{ ...first, summary: "Revised" }, second], "checkpoint");
-  const reports = sameFindings(await finish(), 2);
-  assert.equal(new Set(reports.map((r) => r.findingId)).size, 2);
+  const reserved = {
+    ...first,
+    title: "Reserved",
+    extensions: { ledgerRowId: "ledger-1-2" },
+  };
+  await write([first, second, reserved], "published");
+  await write([first, second, reserved], "published");
+  await write(
+    [{ ...first, summary: "Revised" }, second, reserved],
+    "checkpoint",
+  );
+  const reports = sameFindings(await finish(), 3);
+  assert.deepEqual(
+    reports.map((row) => [row.identity.instance, row.summary]),
+    [
+      ["ledger-1", "Revised"],
+      ["ledger-1-3", second.summary],
+      ["ledger-1-2", reserved.summary],
+    ],
+  );
+  assert.equal(new Set(reports.map((r) => r.findingId)).size, 3);
 });
 
 test("an exact raw match gets priority over a candidate-enriched copy in the same batch", async (t) => {

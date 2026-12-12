@@ -1,4 +1,5 @@
 import { canonicalDirectory } from "./artifact-context.js";
+import { isRecord } from "./record.js";
 import type { ZodType, ZodError } from "zod/v4";
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -124,10 +125,10 @@ export async function readArtifactJsonObject(
   } catch {
     throw new Error(label + ": stored JSON is malformed.");
   }
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+  if (!isRecord(value)) {
     throw new Error(label + ": stored JSON must contain an object.");
   }
-  return value as Record<string, unknown>;
+  return value;
 }
 
 export async function readArtifactJsonl<Row>(
@@ -147,7 +148,7 @@ export async function readArtifactJsonl<Row>(
     } catch {
       throw new Error(label + ": row " + (index + 1) + " is not valid JSON.");
     }
-    if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    if (!isRecord(value)) {
       throw new Error(
         label + ": row " + (index + 1) + " must be a JSON object.",
       );
@@ -257,6 +258,24 @@ async function publishArtifact(
       await sleep(delay);
     }
   }
+}
+
+/** Serialize writes to each root, including retries after a rejected write. */
+export function createArtifactWriteQueue() {
+  const pending = new Map<string, Promise<unknown>>();
+  return async function enqueue<T>(
+    root: string,
+    write: () => Promise<T>,
+  ): Promise<T> {
+    const previous = pending.get(root) ?? Promise.resolve();
+    const current = previous.then(write, write);
+    pending.set(root, current);
+    try {
+      return await current;
+    } finally {
+      if (pending.get(root) === current) pending.delete(root);
+    }
+  };
 }
 
 export async function replaceArtifactText(
