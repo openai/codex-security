@@ -16,9 +16,10 @@ import {
 } from "../runtime.js";
 import {
   OpenAiFindingEmbedder,
-  EMBEDDING_MODEL,
-  EMBEDDING_DIMENSIONS,
+  DEFAULT_EMBEDDING,
   EMBEDDINGS_URL,
+  usesOpenAiTokens,
+  type EmbeddingEndpoint,
   type FindingEmbedder,
   type EmbeddingUsageObserver,
 } from "../server/embeddings.js";
@@ -34,6 +35,43 @@ export interface FindingEmbeddingBinding {
   readonly dimensions: number;
   /** Identifies the provider/vector space and preprocessing version; exclude credentials. */
   readonly cacheNamespace: string;
+}
+
+function customEmbeddingEndpoint(env: NodeJS.ProcessEnv, url?: string) {
+  const model = environmentEntry(
+    env,
+    "CODEX_SECURITY_EMBEDDINGS_MODEL",
+  )?.trim();
+  const size = environmentEntry(
+    env,
+    "CODEX_SECURITY_EMBEDDINGS_DIMENSIONS",
+  )?.trim();
+  if (model === undefined && size === undefined) return;
+  const dimensions = Number(size);
+  if (!model || !Number.isSafeInteger(dimensions) || dimensions <= 0)
+    throw new CodexSecurityError(
+      "Set CODEX_SECURITY_EMBEDDINGS_MODEL with CODEX_SECURITY_EMBEDDINGS_DIMENSIONS, a positive vector length.",
+    );
+  const endpoint = { model, dimensions, url: url ?? EMBEDDINGS_URL };
+  if (
+    !endpoint.url.trim() ||
+    (url === undefined && !usesOpenAiTokens(endpoint))
+  )
+    throw new CodexSecurityError(
+      "Set CODEX_SECURITY_EMBEDDINGS_URL to the full embeddings URL for this model.",
+    );
+  return endpoint;
+}
+
+function embeddingApiKey(env: NodeJS.ProcessEnv, custom?: EmbeddingEndpoint) {
+  const key = environmentEntry(env, "CODEX_SECURITY_EMBEDDINGS_API_KEY");
+  if (key !== undefined) return key.trim();
+  // Preserve URL-only OpenAI proxies. Custom providers must opt in to bearer auth.
+  if (custom && custom.url !== EMBEDDINGS_URL) return null;
+  return [
+    environmentEntry(env, "OPENAI_API_KEY"),
+    environmentEntry(env, "CODEX_API_KEY"),
+  ].find((value) => value?.trim());
 }
 
 /** Direct workbench adapter. Importing it starts no HTTP or MCP server. */
@@ -53,20 +91,18 @@ export class LocalDeduplication {
     onEmbeddingUsage?: EmbeddingUsageObserver,
     private readonly nodeDiscovery?: SavedToolDiscovery,
   ) {
-    const endpoint =
-      environmentEntry(environment, "CODEX_SECURITY_EMBEDDINGS_URL") ||
-      EMBEDDINGS_URL;
+    const url = environmentEntry(environment, "CODEX_SECURITY_EMBEDDINGS_URL");
+    const custom = embedding
+      ? undefined
+      : customEmbeddingEndpoint(environment, url);
+    const endpoint = url || EMBEDDINGS_URL;
     this.embedding = embedding ?? {
-      model: EMBEDDING_MODEL,
-      dimensions: EMBEDDING_DIMENSIONS,
+      ...(custom ?? DEFAULT_EMBEDDING),
       cacheNamespace: endpoint,
       embedder: new OpenAiFindingEmbedder(
-        [
-          environmentEntry(environment, "OPENAI_API_KEY"),
-          environmentEntry(environment, "CODEX_API_KEY"),
-        ].find((value) => value?.trim()),
+        embeddingApiKey(environment, custom),
         embeddingRequest,
-        endpoint,
+        custom ?? endpoint,
         signal,
         onEmbeddingUsage,
       ),
@@ -77,6 +113,7 @@ export class LocalDeduplication {
       model: this.embedding.model,
       dimensions: this.embedding.dimensions,
       namespace: this.embedding.cacheNamespace,
+      ...(custom && !usesOpenAiTokens(custom) && { input: "text" }),
     });
   }
 

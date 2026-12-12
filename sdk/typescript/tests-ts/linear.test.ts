@@ -34,7 +34,7 @@ function issue(
 }
 
 describe("Linear issue intake", () => {
-  test("shares API-key precedence and redirect-safe client setup", () => {
+  test("shares API-key precedence and redirect-safe client setup", async () => {
     const environment = { CODEX_SECURITY_LINEAR_API_KEY: " environment-key " };
     expect(resolveLinearApiKey(environment, " explicit-key ")).toBe(
       "explicit-key",
@@ -48,7 +48,7 @@ describe("Linear issue intake", () => {
     ).toBeUndefined();
     const signal = new AbortController().signal;
     let passed: unknown;
-    createLinearClient(
+    await createLinearClient(
       { apiKey: "synthetic-key", redirect: "follow", signal },
       (options) => {
         passed = options;
