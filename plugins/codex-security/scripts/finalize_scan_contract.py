@@ -40,7 +40,8 @@ from posix_scan_local_files import (
     descriptor_relative_writes_available as _descriptor_relative_writes_available,
 )
 from posix_scan_local_files import managed_fd, stage_write
-from report_projection import _has_identity_text
+from report_projection import _csv_candidate_id, _has_identity_text, csv_cell, finding_csv_columns
+from report_projection import finding_candidate_id as finding_candidate_id
 from review_state import checkpoint_review_state, review_state, review_summary
 from scan_schema_values import (
     matches_sealed_path_exclusion,
@@ -1589,7 +1590,8 @@ def _validate_derived_finding_identities(
             raise ContractError(f"{context}.findingId: does not match derived fingerprint identity")
         if finding.get("occurrenceId") != occurrence_id:
             raise ContractError(f"{context}.occurrenceId: does not match scan occurrence identity")
-        if finding.get("fingerprints") != fingerprints:
+        actual_fingerprints = _require_dict(finding, "fingerprints", context)
+        if any(actual_fingerprints.get(key) != value for key, value in fingerprints.items()):
             raise ContractError(f"{context}.fingerprints: does not match derived fingerprint")
 
 
@@ -2796,6 +2798,23 @@ def _read_sealed_scan(
     return manifest, findings, coverage, findings_bytes
 
 
+def write_report_projection(scan_dir: Path, schema_dir: Path | None = None) -> None:
+    """Refresh only an unsealed report, preserving authenticated historical reports."""
+    scan_dir = _require_scan_directory(scan_dir)
+    manifest, findings, coverage, _ = _read_sealed_scan(scan_dir, schema_dir, "report projection")
+    artifact_paths = _sealed_artifact_paths(manifest["scan"])
+    try:
+        if report_projection.is_sealed_report(
+            scan_dir, artifact_paths, open_scan_local_file_descriptor, _require_scan_directory
+        ):
+            return
+    except report_projection.ReportProjectionError as exc:
+        raise ContractError(str(exc)) from exc
+    write_scan_local_bytes(
+        scan_dir, "report.md", _generate_report_projection(manifest, findings, coverage)
+    )
+
+
 def build_sarif_projection(
     scan_dir: Path,
     source_root: Path | None = None,
@@ -2845,59 +2864,6 @@ def write_sarif_projection(
     relative_path = EXPORT_PATHS["sarif"]
     write_export_output(
         scan_dir, scan_dir / relative_path, "sarif", _contract_json_bytes(relative_path, sarif)
-    )
-
-
-def csv_cell(value: Any) -> Any:
-    if isinstance(value, str) and (
-        value.startswith(("'", "\t", "\r", "\n"))
-        or value.lstrip().startswith(("=", "+", "-", "@", "＝", "＋", "－", "＠"))
-    ):
-        return f"'{value}"
-    return value
-
-
-def _candidate_id_values(finding: dict[str, Any]) -> Iterator[Any]:
-    yield from report_projection.explicit_candidate_id_values(finding)
-    if isinstance(extensions := finding.get("extensions"), dict):
-        yield extensions.get("reportId")
-        yield extensions.get("ledgerRowId")
-
-
-def finding_candidate_id(finding: dict[str, Any]) -> str | None:
-    return next(
-        (value for value in _candidate_id_values(finding) if _has_identity_text(value)), None
-    )
-
-
-def _csv_candidate_id(finding: dict[str, Any]) -> str | None:
-    # Preserve literal CSV metadata, such as FEFF, that is not a canonical identity.
-    return finding_candidate_id(finding) or next(
-        (
-            value
-            for value in _candidate_id_values(finding)
-            if isinstance(value, str) and value.strip()
-        ),
-        None,
-    )
-
-
-def finding_csv_columns(deep_scan: bool) -> tuple[str, ...]:
-    return (
-        "occurrence_id",
-        "finding_id",
-        *(("candidate_id",) if deep_scan else ()),
-        "title",
-        "summary",
-        "severity",
-        "confidence",
-        "status",
-        "close_reason",
-        "note",
-        "remediation",
-        "path",
-        "start_line",
-        "end_line",
     )
 
 
@@ -3405,6 +3371,7 @@ def main() -> int:
     parser.add_argument("--schema-dir", type=Path)
     parser.add_argument("--source-root", type=Path)
     parser.add_argument("--sarif-only", action="store_true")
+    parser.add_argument("--report-only", action="store_true")
     parser.add_argument("--sarif-output", type=Path)
     parser.add_argument(
         "--export-artifact", choices=("findings", "threat-model"), default="findings"
@@ -3420,6 +3387,15 @@ def main() -> int:
     args = parser.parse_args()
     try:
         args.scan_dir = args.scan_dir.resolve()
+        if args.report_only and (
+            args.sarif_only
+            or args.export_format is not None
+            or args.source_root is not None
+            or args.export_artifact == "threat-model"
+            or args.describe_threat_model
+            or args.write_threat_model
+        ):
+            parser.error("--report-only cannot be combined with another action or --source-root")
         if args.avit_template is not None:
             if args.export_format != "servicenow-avit":
                 parser.error(
@@ -3452,6 +3428,9 @@ def main() -> int:
             parser.error("--export-output requires --export-format")
         if args.sarif_output is not None and not args.sarif_only:
             parser.error("--sarif-output requires --sarif-only")
+        if args.report_only:
+            write_report_projection(args.scan_dir, args.schema_dir)
+            return 0
         if args.sarif_only:
             args.export_format, args.export_output = "sarif", args.sarif_output
         if args.export_format is not None:
