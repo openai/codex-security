@@ -417,6 +417,7 @@ describe("CLI skill commands", () => {
           "lin_api_SYNTHETIC_EXPLICIT",
         ],
         dependencies({
+          currentDirectory: await skillState.temporaryDirectory(),
           environment: {
             CODEX_SECURITY_LINEAR_API_KEY: "lin_api_SYNTHETIC_SECRET",
             LINEAR_API_KEY: "lin_api_SYNTHETIC_FALLBACK",
@@ -534,6 +535,7 @@ describe("CLI skill commands", () => {
           '{"labels":{"name":{"eq":"security"}}}',
         ],
         dependencies({
+          currentDirectory: await skillState.temporaryDirectory(),
           environment: { LINEAR_ACCESS_TOKEN: "SYNTHETIC_OAUTH_TOKEN" },
           linearClient: ({ accessToken }) => {
             expect(accessToken).toBe("SYNTHETIC_OAUTH_TOKEN");
@@ -968,6 +970,7 @@ describe("CLI skill commands", () => {
             ]),
           ],
           dependencies({
+            currentDirectory: await skillState.temporaryDirectory(),
             onCodex,
             environment: { SYNTHETIC_GATEWAY_KEY: "key" },
           }),
