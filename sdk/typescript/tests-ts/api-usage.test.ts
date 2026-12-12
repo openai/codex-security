@@ -11,6 +11,7 @@ import {
 import {
   codexFactory,
   completedCodex,
+  completedTurn,
   scanRuntimeDependencies,
 } from "./support/api-events.js";
 import {
@@ -31,6 +32,54 @@ import {
 
 const { temporaryDirectory, cleanup } = createApiTestFixtures();
 afterEach(cleanup);
+
+test.each([
+  { saved: false, preassigned: false },
+  { saved: true, preassigned: false },
+  { saved: false, preassigned: true },
+  { saved: true, preassigned: true },
+  { saved: true, preassigned: false, nullUsage: true },
+  { saved: true, preassigned: true, nullUsage: true },
+])(
+  "keeps scan usage when the stream fails after completion %p",
+  async ({ saved, preassigned, nullUsage }) => {
+    const root = await temporaryDirectory();
+    const repository = join(root, "repository");
+    const codexHome = join(root, "home");
+    const scanDir = join(root, "scan");
+    await mkdir(codexHome);
+    await mkdir(repository);
+    await mkdir(scanDir, { mode: 0o700 });
+    const usage = basicUsage(100, 5);
+    if (saved) await writeSession(codexHome, "scan-thread", usage);
+    const observed: Readonly<ScanUsageMeasurement>[] = [];
+    await using client = TestClient.withDependencies({
+      ...scanRuntimeDependencies(codexHome, scanDir),
+      createCodex: codexFactory(
+        async () => ({
+          events: (async function* (): AsyncGenerator<ThreadEvent> {
+            if (!preassigned)
+              yield { type: "thread.started", thread_id: "scan-thread" };
+            const completed = completedTurn(usage);
+            if (nullUsage) Reflect.set(completed, "usage", null);
+            yield completed;
+            throw new Error("Synthetic late stream failure");
+          })(),
+        }),
+        preassigned ? "scan-thread" : null,
+      ),
+    });
+    await expect(
+      client.run(repository, {
+        onMeasurement: (value) => observed.push(value),
+      }),
+    ).rejects.toThrow("Synthetic late stream failure");
+    expect(observed.at(-1)).toMatchObject({
+      coverage: "complete",
+      usage: { input_tokens: 100, output_tokens: 5 },
+    });
+  },
+);
 
 test.each([false, true])(
   "enforces measured spending with a missing worker after raising the limit: %p",
@@ -320,6 +369,27 @@ const patchResult = {
   verificationReport: "Already safe.",
   reason: null,
 };
+
+test.each([100, 0])(
+  "SDK cache-write uncertainty with %i input tokens",
+  async (input) => {
+    const fixture = await completedUsageFixture(
+      await temporaryDirectory(),
+      "patch",
+      "valid result",
+      JSON.stringify(patchResult),
+      basicUsage(input, 0),
+    );
+    await using client = fixture.client;
+    const { cost } = await client.patch(fixture.request);
+    const { measurement } = await fixture.readTerminalEvent();
+    expect(measurement?.usage?.total_tokens).toBe(input);
+    expect(
+      measurement?.usage?.cache_write_input_tokens_reported === false,
+    ).toBe(input > 0);
+    expect(cost?.estimatedUsdRange?.max).toBe(input ? 0.0005 : 0);
+  },
+);
 
 for (const operation of ["patch", "validation"] as const) {
   test.each([

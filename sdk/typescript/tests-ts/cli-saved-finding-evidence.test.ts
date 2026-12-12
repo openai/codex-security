@@ -272,7 +272,7 @@ test("saved patch and verification tasks receive complete sealed evidence and li
             join(fixture.repository, "src", "extract.py"),
             "fixed",
           );
-          received.push(completePatch(output));
+          received.push(completePatch(output, { files: ["src/extract.py"] }));
         } else {
           received.push(
             ...JSON.parse(output!.appServer!.prompt.split("\n").at(-1)!),
@@ -370,7 +370,7 @@ test("patch rechecks files against the workbench's identity and digest before st
     onRepositoryCommand: runRepositoryCommand,
     onCodex: async (_args, output) => {
       await writeFile(source, "fixed");
-      completePatch(output);
+      completePatch(output, { files: ["src/extract.py"] });
       return 0;
     },
   });

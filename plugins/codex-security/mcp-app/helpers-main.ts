@@ -5,7 +5,9 @@ export {
   parseCanonicalScanDraft,
   parseCurrentFindings,
 } from "./src/artifact-scan-draft.js";
+export { scanRestorationIdentity } from "./src/scan-read-root.js";
 export {
+  digestSealedScanFiles,
   loadSealedContract,
   readSealedScanFile,
   requireSealedScanFile,
@@ -16,6 +18,11 @@ export {
   protectedHostPathResolver,
 } from "./src/helpers/inventory-git.js";
 export { validateTrackingSource } from "./src/helpers/validate-tracking-source.js";
+export async function validatePatchRiskAssessment(value: unknown) {
+  const validator =
+    await import("./src/helpers/validate-patch-risk-assessment.js");
+  return validator.validatePatchRiskAssessment(value);
+}
 export async function createDependencyGraphSession(
   ...args: Parameters<
     typeof import("./src/dependency-trace/session.js").createDependencyGraphSession
@@ -86,6 +93,8 @@ function runHelper(): void {
       "Usage: store-findings\nReads a JSON object from stdin with an absolute stateDirectory and payload.entries containing finding and embedding records; payload.repositoryId is optional.",
     "list-stored-findings":
       "Usage: list-stored-findings\nReads a JSON object from stdin with an absolute stateDirectory, positive payload.limit and non-negative payload.offset.",
+    "finding-workflow-review":
+      "Usage: finding-workflow-review\nReads a JSON object from stdin with an absolute stateDirectory and a get-review or save-review payload.",
     "store-external-findings":
       "Usage: store-external-findings\nReads a JSON object from stdin with an absolute stateDirectory and payload containing repository, provider, sourceKey and findings with source_finding_id and evidence.",
     "read-external-findings":
@@ -102,8 +111,10 @@ function runHelper(): void {
       "Usage: store-dedupe-groups\nReads a JSON object from stdin with an absolute stateDirectory and payload.groups containing arrays of finding IDs.",
     "list-dedupe-groups":
       "Usage: list-dedupe-groups\nReads a JSON object from stdin with an absolute stateDirectory and payload.findingId.",
+    "set-scan-thread":
+      "Usage: set-scan-thread\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId, threadId and optional timeBudgetStartedAt. Use the full scanId exactly as returned by scan registration, including case.",
     "severity-classification":
-      "Usage: severity-classification\nReads a JSON object from stdin with an absolute stateDirectory and payload describing the begin or save action.",
+      "Usage: severity-classification\nReads a JSON object from stdin with an absolute stateDirectory and payload describing the begin, save, or finish action.",
     "read-severity-classification":
       "Usage: read-severity-classification --scan-id <id>\nReads a JSON object from stdin with an absolute stateDirectory. Reads saved assessments without updating the database.",
   };
