@@ -343,3 +343,34 @@ describe("scan navigation", () => {
     expect(lookups).toBe(0);
   });
 });
+
+test("full scan output retrieves dismissed occurrences beyond the preview", async () => {
+  const scan = { ...completed, findingsTruncated: true, findingCount: 2 };
+  const dismissed = {
+    occurrenceId: "outside-preview",
+    triage: { note: "Already mitigated" },
+  };
+  const deps = dependencies({
+    onWorkbench: (args): JsonObject => {
+      if (args[0] !== "list-findings") return { scan };
+      expect(args[args.indexOf("--limit") + 1]).toBe("2");
+      expect(args[args.indexOf("--scan-id") + 1]).toBe(completedId);
+      return {
+        findingsPage: args.includes("--offset")
+          ? { findings: [dismissed] }
+          : { findings: [{}], nextOffset: 1 },
+      };
+    },
+  });
+  const cli = createCliTest(main);
+  expect(
+    await cli.runCli(
+      ["scans", "show", completedId.slice(0, 8), "--json", "--full-output"],
+      deps,
+    ),
+  ).toBe(0);
+  expect(JSON.parse(cli.stdout.text()).data).toMatchObject({
+    findingsTruncated: false,
+    findings: [{}, dismissed],
+  });
+});

@@ -2128,6 +2128,10 @@ For Tenzai Test findings, export all pages with `tenzai --output json finding li
 
 For CrowdStrike FCS CLI 4.x IaC reports, use `--provider crowdstrike --to local` and select the directory where FCS ran with `--repository`. It does not need to be a Git checkout, but each scanned file must be unchanged since the scan. Add `--source-repository-url` to record the repository; it must match a fetch remote when the directory is a Git checkout. A `git::https://` report names its repository, and a different `--source-repository-url` stops the import. [CrowdStrike import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/crowdstrike.md)
 
+For Endor and Snyk file imports, an explicit `--source-repository-url` must
+agree with the selected Cloud repository or the checkout’s comparable Git
+remotes even when the file omits its own repository URL.
+
 Local readback uses `findings imported [PATH]`. The path defaults to the current
 directory. Each imported record starts as `not_assessed`. Unknown revisions and
 locations stay unknown. Repository-scoped sources are checked against comparable
@@ -2766,7 +2770,9 @@ in the workbench, without changing sealed report timestamps.
 In the terminal, `findings list` shows the occurrence ID for each open finding.
 Copy that ID into `findings false-positive` with your reason. Subsequent scans can
 use the explanation while it applies. In `scans show SCAN_ID --json`, each
-displayed occurrence has its saved rationale in `triage.note` after dismissal. The list identifies
+displayed occurrence has its saved rationale in `triage.note` after dismissal.
+For scans larger than the preview, use `scans show SCAN_ID --json --full-output`
+to retrieve all occurrences in `data.findings`. The list identifies
 a repository with no saved scan history separately from one with zero open findings.
 From an unregistered Git subdirectory with no scan history of its own, it uses the worktree root.
 
