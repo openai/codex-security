@@ -91,6 +91,7 @@ test('inspector keyboard navigation preserves the selected route and detection b
     await rm(work, {recursive: true, force: true});
   });
   const input = fixture();
+  input.model.nodes[0].description = 'Trace \x1b 🧪';
   input.model.scenarios[0].title += ' ' + 'com.example.gateway.'.repeat(4);
   const htmlPath = buildExplorer(work, input, process.env.BROWSER_SMOKE_SKILL_DIR || undefined);
   const downloadPath = join(work, 'downloads');
@@ -168,14 +169,16 @@ test('inspector keyboard navigation preserves the selected route and detection b
     assert.equal(await evaluate('document.activeElement.ariaPressed'), 'true');
     await click('[data-panel="path"]');
   }
-  await send('Emulation.clearDeviceMetricsOverride');
   await node('#route-select');
   await evaluate(`(() => {
     const select = document.querySelector('#route-select');
+    select.focus();
     select.value = 'alternate-route';
     select.dispatchEvent(new Event('change', {bubbles: true}));
   })()`);
   assert.equal(await evaluate('document.querySelector("#route-select").value'), 'alternate-route');
+  assert.equal(await visibleFocus(), 'route-select');
+  await send('Emulation.clearDeviceMetricsOverride');
   async function press(key, modifiers = 0) {
     for (const type of ['keyDown', 'keyUp'])
       await send('Input.dispatchKeyEvent', {type, key, code: key === ' ' ? 'Space' : key, modifiers, windowsVirtualKeyCode: {Tab: 9, ' ': 32}[key]});
@@ -216,6 +219,7 @@ test('inspector keyboard navigation preserves the selected route and detection b
   const [download] = await Promise.all([downloaded, click('#svg-download')]);
   const svgPath = join(downloadPath, 'threat-model-map.svg');
   const svg = await readFile(svgPath, 'utf8');
+  assert.ok(svg.includes('Trace \\u001b 🧪'));
   if (process.env.BROWSER_SMOKE_ARTIFACTS) {
     const artifacts = resolve(process.env.BROWSER_SMOKE_ARTIFACTS);
     await mkdir(artifacts, {recursive: true});

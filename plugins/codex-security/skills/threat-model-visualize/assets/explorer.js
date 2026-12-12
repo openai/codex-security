@@ -82,9 +82,9 @@ function focusTarget(el) {
 function restoreFocus(selector) {
   if (!selector) return;
   const target = document.querySelector(selector);
-  if (target && !target.disabled) return target.focus({preventScroll:true});
+  if (target && !target.disabled) return target.focus({preventScroll: target.tagName !== 'SELECT'});
   if (target?.disabled) {
-    const step = document.querySelector('[data-step="' + state.step + '"]')
+    const step = document.querySelector('[data-step="' + state.step + '"]:enabled')
       || document.querySelector('#trace-navigation button:enabled');
     if (step) return step.focus();
   }
@@ -401,7 +401,10 @@ function exportMapSvg() {
   const height = lines.length * 22 + 30;
   clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg'); clone.setAttribute('viewBox', `0 0 ${M.canvas.width} ${M.canvas.height + height}`); clone.setAttribute('width', M.canvas.width); clone.setAttribute('height', M.canvas.height + height); clone.setAttribute('style', `font-family:${typeof getComputedStyle === 'function' ? getComputedStyle($('map')).fontFamily : 'Arial,sans-serif'};background:#fbfcfb`);
   clone.insertAdjacentHTML('beforeend', `<rect x="0" y="${esc(M.canvas.height)}" width="${esc(M.canvas.width)}" height="${height}" fill="#fbfcfb"/>${lines.map((line, i) => `<text x="20" y="${esc(M.canvas.height + 25 + i * 22)}" font-size="14" fill="#49616b">${esc(line)}</text>`).join('')}`);
-  return new XMLSerializer().serializeToString(clone);
+  // HTML may contain characters that XML 1.0 forbids even in character references.
+  return new XMLSerializer().serializeToString(clone)
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ud800-\udfff\ufffe\uffff]/gu,
+      ch => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'));
 }
 $('svg-download').onclick = () => download(exportMapSvg(), 'image/svg+xml', 'threat-model-map.svg');
 $('html-download').onclick = () => { const clone = document.documentElement.cloneNode(true); clone.querySelector('dialog').removeAttribute('open'); download('<!doctype html>\n' + clone.outerHTML, 'text/html', 'threat-model-explorer.html'); };
