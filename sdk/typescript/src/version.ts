@@ -90,7 +90,10 @@ function resolveUpdate(
   if (modules >= 0) {
     try {
       manifest = JSON.parse(
-        readFileSync(join(directory, "package.json"), "utf8"),
+        readFileSync(join(directory, "package.json"), "utf8").replace(
+          /^\uFEFF/u,
+          "",
+        ),
       );
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;

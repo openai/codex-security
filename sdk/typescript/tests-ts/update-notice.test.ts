@@ -170,6 +170,30 @@ test("project updates preserve dependency type, manager and pnpm workspace scope
   expect(existsSync(marker)).toBe(false);
 });
 
+test("project updates read a UTF-8 BOM before the package manifest", async () => {
+  await using dir = await scopedTemporaryDirectory("project-update-");
+  const entrypoint = join(dir.path, "node_modules", name, "dist/version.js");
+  const manifest = join(dir.path, "package.json");
+  writeFileSync(
+    manifest,
+    "\uFEFF" + JSON.stringify({ devDependencies: { [name]: currentVersion } }),
+  );
+  const command = "npm install --save-dev " + latest;
+  await expect(installUpdate({}, entrypoint)).rejects.toThrow(
+    "Run " + command + " from " + JSON.stringify(dir.path),
+  );
+  expect(
+    await checkForUpdate({
+      environment: {},
+      entrypoint,
+      currentVersion,
+      fetch: async () => Response.json({ version: notice.latestVersion }),
+    }),
+  ).toEqual({ ...notice, command });
+  writeFileSync(manifest, "\uFEFF{");
+  expect(() => updateCommand({}, entrypoint)).toThrow(SyntaxError);
+});
+
 test("global npm updates support nvm checkouts and isolate npm from the invoking project", async () => {
   await using dir = await scopedTemporaryDirectory("global-update-");
   const root = dir.path;
