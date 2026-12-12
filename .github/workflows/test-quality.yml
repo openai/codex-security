@@ -114,6 +114,9 @@ jobs:
       - &build-plugin
         name: Build bundled plugin
         run: pnpm --dir sdk/typescript run build:plugin
+      - name: Set up the Ubuntu sandbox
+        if: runner.os == 'Linux'
+        run: bash github-action/scripts/setup-ubuntu-sandbox.sh
       - name: Install ripgrep
         if: runner.os == 'Linux'
         run: .github/scripts/install-ripgrep.sh

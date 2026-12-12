@@ -114,6 +114,7 @@ async function sandboxPatch(flags: string[], response?: unknown) {
     new URL("./fixtures/skill-provider-auth.mjs", import.meta.url),
   );
   const outcome = await fixture.patch(["issue", ...flags], {
+    manualCodexPreparation: true,
     onCodex: (args, output, environment) =>
       runCodexSkillCommand(
         [proxy, ...args],
@@ -137,6 +138,33 @@ async function sandboxPatch(flags: string[], response?: unknown) {
 }
 
 describe("patch outcomes", () => {
+  test("ignores staged SVN metadata changes during an external-sandbox patch", async () => {
+    await using fixture = await repositoryFixture();
+    const metadata = join(fixture.directory, ".svn", "wc.db");
+    await mkdir(join(fixture.directory, ".svn"));
+    await writeFile(metadata, "original metadata\n");
+    fixture.git("add", ".svn/wc.db");
+    fixture.git("commit", "-m", "Synthetic metadata");
+    const outcome = await fixture.patch(
+      ["Synthetic issue", "--external-sandbox"],
+      {
+        onCodex: async () => {
+          await writeFile(metadata, "updated metadata\n");
+          fixture.git("add", ".svn/wc.db");
+          return 0;
+        },
+      },
+    );
+    expect(outcome.status, outcome.stderr).toBe(2);
+    expect(outcome.result).toMatchObject({
+      applied: false,
+      filesChanged: 0,
+      files: [],
+      error: { code: "NO_PATCH_APPLIED" },
+    });
+    expect(fixture.git("diff", "--cached", "--name-only")).toBe(".svn/wc.db");
+  });
+
   test("explicit external sandbox applies to the preflight and model turn and prints a warning", async () => {
     const result = await sandboxPatch(["--external-sandbox"]);
     expect(result.status, result.stderr).toBe(0);
@@ -201,6 +229,23 @@ describe("patch outcomes", () => {
     await f.expectChanges(["app.ts"], () => f.write("app.ts"));
     const updated = f.git("hash-object", "app.ts");
     expect(() => f.git("cat-file", "-e", updated)).toThrow();
+  });
+
+  test("local snapshots leave edits out of both Git object stores for a nested checkout", async () => {
+    await using f = await repositoryFixture();
+    const child = (...args: string[]) => f.git("-C", "child", ...args);
+    f.git("init", "--initial-branch=main", "child");
+    await f.write("child/app.ts", "original child\n");
+    child("add", ".");
+    child("commit", "-qm", "Child fixture");
+    f.git("add", "--no-warn-embedded-repo", "child");
+    f.git("commit", "-qm", "Add child checkout");
+    await f.expectChanges(["child/app.ts"], () =>
+      f.write("child/app.ts", "updated child\n"),
+    );
+    const edited = child("hash-object", "app.ts");
+    for (const git of [f.git, child])
+      expect(() => git("cat-file", "-e", edited)).toThrow();
   });
 
   test("reports actual changed files in full output", async () => {

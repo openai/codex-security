@@ -21,6 +21,10 @@ const distModules = [
   "cli-mcp",
   "cli-pre-commit",
   "cli-scan-logs-json",
+  "patch-byte-path",
+  "patch-git-controls",
+  "patch-publication-hooks",
+  "patch-ssh-config",
   "cli-signals",
   "cli-token-view",
   "classify-severity",
@@ -260,6 +264,7 @@ const distModules = [
   "usd",
   "value",
   "version",
+  "windows-git-config",
   "windows-path",
   "worker-progress",
 ];

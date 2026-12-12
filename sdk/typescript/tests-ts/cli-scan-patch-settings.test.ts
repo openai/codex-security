@@ -1,3 +1,4 @@
+import { runGitRepositoryCommand } from "./cli-patch-fixtures.js";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
@@ -93,7 +94,6 @@ async function patchSettings(
     ],
     dependencies({
       onValidate: options.onValidate,
-      onRepositoryCommand: options.standalone ? undefined : () => "",
       currentDirectory: repository,
       environment,
       result,
@@ -105,6 +105,8 @@ async function patchSettings(
             : (options.model ?? "gpt-test"),
         reasoningEffort: "low",
       },
+      manualCodexPreparation: true,
+      onRepositoryCommand: runGitRepositoryCommand,
       onCodex: async (args, output, env) => {
         await options.beforeChild?.();
         const status = await runCodexSkillCommand(
@@ -121,7 +123,16 @@ async function patchSettings(
       },
     }),
   );
-  expect(status, stderr.text() + stdout.text()).toBe(0);
+  expect(status, stderr.text() + stdout.text()).toBe(
+    options.standalone ? 2 : 0,
+  );
+  if (options.standalone)
+    expect(JSON.parse(stdout.text())).toMatchObject({
+      applied: false,
+      filesChanged: 0,
+      files: [],
+      error: { code: "NO_PATCH_APPLIED" },
+    });
   expect(await readFile(configPath, "utf8")).toBe(homeBefore);
   const child = JSON.parse(receipt.text());
   return { ...child, daybreakEnabled: child.thread.daybreakEnabled ?? null };

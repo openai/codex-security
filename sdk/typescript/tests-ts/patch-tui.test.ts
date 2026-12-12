@@ -385,6 +385,12 @@ test("returns only saved instructions for selected occurrences", async () => {
   ]);
 });
 
+test("cancels with Ctrl-C while editing instructions", async () => {
+  const { app, selected } = renderSelection(findings(["high"]));
+  await press(app, "i", "Unfinished instructions", "\u0003");
+  expect(selected).toEqual([null]);
+});
+
 test("Escape discards edits and saving empty instructions clears existing guidance", async () => {
   const { app, selected } = renderSelection(findings(["high"]));
   await press(app, "i", "x", enter, "i", "discard", "\u001B[27u");

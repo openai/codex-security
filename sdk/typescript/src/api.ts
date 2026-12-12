@@ -97,6 +97,7 @@ import {
   DAYBREAK_FEATURES,
   EXTERNAL_CODEX_PROVIDERS,
   inlineToml,
+  untrustedProjectConfig,
   isBedrockProvider,
   isExternalModelProvider,
   validateScanCyberAccessProgram,
@@ -1640,13 +1641,6 @@ export class CodexSecurity {
         signal,
         temporaryRoot,
       );
-      // Pin an untrusted root before --cd can trust it and load repository MCP
-      // servers. An inline table keeps the path out of CLI dotted-key parsing.
-      // Codex prefers an exact ASCII-lowercase trust key on Windows.
-      const projectTrustKey =
-        process.platform === "win32"
-          ? repository.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
-          : repository;
       const configured = scanModelConfiguration(session.effectiveConfig);
       const { pricingContext } = session;
       const model = options.model ?? configured.model;
@@ -1669,8 +1663,9 @@ export class CodexSecurity {
         undefined,
         [
           `permissions.${SCAN_PERMISSION_PROFILE}.network.enabled=false`,
-          "project_root_markers=[]",
-          `projects=${inlineToml({ [projectTrustKey]: { trust_level: "untrusted" } })}`,
+          ...Object.entries(untrustedProjectConfig(repository)).map(
+            ([key, value]) => `${key}=${inlineToml(value)}`,
+          ),
         ],
       );
       tracker = new ScanCostTracker({

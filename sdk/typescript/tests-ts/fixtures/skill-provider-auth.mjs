@@ -83,9 +83,12 @@ if (process.env.SYNTHETIC_SKILL_COMMAND === "validate") {
     } else if (request.method === "account/login/start") {
       send({ id: request.id, result: { type: "apiKey" } });
     } else if (request.method === "config/read") {
+      const config = process.env.SYNTHETIC_PREFLIGHT_RESPONSE
+        ? { permissions: { codex_security_patch: { extends: ":workspace" } } }
+        : {};
       const result = process.env.SYNTHETIC_CONFIG_RESPONSE
         ? JSON.parse(process.env.SYNTHETIC_CONFIG_RESPONSE)
-        : { config: {}, layers: [] };
+        : { config, layers: [] };
       send({ id: request.id, result });
     } else if (request.method === "experimentalFeature/list") {
       send({
@@ -108,6 +111,14 @@ if (process.env.SYNTHETIC_SKILL_COMMAND === "validate") {
               request.params.sandbox === "read-only"
                 ? "readOnly"
                 : "workspaceWrite",
+            ...(process.env.SYNTHETIC_PREFLIGHT_RESPONSE
+              ? {
+                  writableRoots: [],
+                  networkAccess: false,
+                  excludeTmpdirEnvVar: false,
+                  excludeSlashTmp: false,
+                }
+              : {}),
           },
         },
       });
