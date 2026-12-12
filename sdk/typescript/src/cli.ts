@@ -8212,8 +8212,8 @@ export async function main(
               dependencies,
               patchRisk,
               identifier === undefined
-                ? "Applies a security fix generated from supplied issue data."
-                : `Applies a security fix generated for ${identifier}.`,
+                ? "Applies the repository changes generated from the supplied issue."
+                : `Applies the repository changes generated for ${identifier}.`,
             );
           }
           if (structuredOutput)
@@ -10299,8 +10299,9 @@ function patchExitCode(patches: readonly FindingPatch[]): number {
   return patches.some(({ status }) => status === "blocked") ? 1 : 0;
 }
 
-const PATCH_PR_TITLE = "fix: patch verified security findings";
-const PATCH_PR_BODY = "Applies verified security fixes from a completed scan.";
+const PATCH_PR_TITLE = "fix: apply security patch";
+const PATCH_PR_BODY =
+  "Applies verified code changes for findings from a completed scan.";
 const PATCH_RISK_SUMMARY_START =
   "<!-- codex-security:patch-risk-summary:start -->";
 const PATCH_RISK_SUMMARY_END = "<!-- codex-security:patch-risk-summary:end -->";
@@ -10631,7 +10632,7 @@ async function createPatchPullRequest(
   const run = (args: string[]) =>
     dependencies.runRepositoryCommand("git", args, repository);
   stderr.write(
-    "Creating a draft pull request or merge request for verified patches...\n",
+    "Creating a draft pull request or merge request for the patch...\n",
   );
   const commit = await selection.commit(branch, stderr);
   await run(["config", "--local", patchCommitKey(branch), commit]);

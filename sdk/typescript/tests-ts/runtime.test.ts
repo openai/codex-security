@@ -380,6 +380,7 @@ describe("plugin runtime preparation", () => {
       const scanVars = [
         "CODEX_SECURITY_PLUGIN_ROOT",
         "CODEX_SECURITY_REPOSITORY",
+        "CODEX_SECURITY_POLICY_BASE",
       ];
       const declaresNodeSearchPath = interpreter === "shell";
       const nodeSearchPath = join(root, "fallback node");
@@ -432,6 +433,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     version: ${version},
     pluginRoot,
     repository: process.env.CODEX_SECURITY_REPOSITORY,
+    policyBase: process.env.CODEX_SECURITY_POLICY_BASE,
     ambient: process.env.SYNTHETIC_UNDECLARED_VALUE,
     args: process.argv.slice(2),
     cwd: process.cwd(),
@@ -490,12 +492,14 @@ for await (const line of createInterface({ input: process.stdin })) {
       ).toEqual(mcp);
       const checkLaunch = async (version: number, pluginRoot?: string) => {
         const repository = join(root, "source " + version);
+        const policyBase = String(version).repeat(40);
         const result = await nativeRequest(
           {
             ...environment,
             CODEX_HOME: home,
             CODEX_SQLITE_HOME: await mkdtemp(join(root, "sqlite-")),
             CODEX_SECURITY_REPOSITORY: repository,
+            CODEX_SECURITY_POLICY_BASE: policyBase,
             SYNTHETIC_UNDECLARED_VALUE: "ambient",
             ...(pluginRoot ? { CODEX_SECURITY_PLUGIN_ROOT: pluginRoot } : {}),
           },
@@ -513,6 +517,7 @@ for await (const line of createInterface({ input: process.stdin })) {
           version,
           pluginRoot: expectedRoot,
           repository,
+          policyBase,
           args: argumentsAfterEntry,
           cwd:
             process.platform === "win32"
