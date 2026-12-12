@@ -31,6 +31,7 @@ import {
   git,
   repository,
   completedScan,
+  pinManifest,
   customPlugin,
   completeRun,
   client,
@@ -829,7 +830,9 @@ second,${source.path},${source.revision}
       await readFile(join(outputDir, "coverage.json"), "utf8"),
     ).mode;
     manifest.scan.review = { excludedPaths: [], deferredCount };
-    await writeFile(path, JSON.stringify(manifest));
+    const contents = JSON.stringify(manifest);
+    await writeFile(path, contents);
+    pinManifest(result, contents);
     result.review["deferredCount"] = receiptCount;
     return result;
   }

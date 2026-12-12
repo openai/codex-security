@@ -238,7 +238,13 @@ export async function runMultiscan(
     tasks.map((task) => task.repository).filter(isAbsolute),
   );
   const physicalSources = await Promise.all(
-    [...sources].map((source) => realpath(source).catch(nullIfMissingPath)),
+    [...sources].map((source) =>
+      realpath(source).catch((error: NodeJS.ErrnoException) => {
+        // Invalid CSV paths are per-repository failures at checkout.
+        if (error.code === "ELOOP") return null;
+        return nullIfMissingPath(error);
+      }),
+    ),
   );
   for (const source of physicalSources) if (source) sources.add(source);
   const localSources = [...sources];

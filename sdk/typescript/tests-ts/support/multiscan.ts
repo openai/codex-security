@@ -133,19 +133,19 @@ export async function completedScan(
   await writeJson(coveragePath, coverage);
   await reseal(outputDir, manifest);
   result.manifest.scan = manifest.scan;
-  validatedFileDigests.set(
-    result.manifest,
-    new Map([
-      [
-        "scan-manifest.json",
-        sha256Text(
-          await readFile(join(outputDir, "scan-manifest.json"), "utf8"),
-        ),
-      ],
-    ]),
+  pinManifest(
+    result,
+    await readFile(join(outputDir, "scan-manifest.json"), "utf8"),
   );
   Object.assign(result.findings, findings);
   return result;
+}
+
+export function pinManifest(result: ScanResult, contents: string) {
+  validatedFileDigests.set(
+    result.manifest,
+    new Map([["scan-manifest.json", sha256Text(contents)]]),
+  );
 }
 
 export async function customPlugin(
