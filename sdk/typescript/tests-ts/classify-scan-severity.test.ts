@@ -468,7 +468,16 @@ test("checkpoints each finding, resumes missing work, and reprocesses only the s
   control.failOn = findings[0]!.findingId;
   control.failOnRun = 2;
   await expect(classify(selected)).rejects.toThrow("Interrupted model call");
-  expect(assessmentRows()).toEqual(revisedRows);
+  // A failed forced vote retains the previous decision for inspection but
+  // invalidates its scan-local run count for retry.
+  expect(assessmentRows()).toEqual(
+    revisedRows.map((row) =>
+      row["finding_id"] === findings[0]!.findingId
+        ? { ...row, classification_runs: null }
+        : row,
+    ),
+  );
+  await expect(preparePublication()).rejects.toThrow("incomplete");
 });
 
 test("concurrent assessments of recurring findings stay associated with their own scans", async () => {
@@ -874,4 +883,102 @@ test("saved assessments bind their run count and invalidate changed or unrecorde
     classificationRuns: 1,
   });
   expect(calls).toEqual([findings[1]!.findingId]);
+});
+
+test("a late review cannot replace a saved assessment of changed evidence", async () => {
+  const { scanDirectory, findings, classify, preparePublication } =
+    await fixture();
+  const finding = findings[0]!;
+  const path = join(scanDirectory, "findings.json");
+  const options = { classificationRuns: 1, codex: recordingClassifier().codex };
+  const late = codexWithRun(async () => {
+    const document = await readJson<FindingsDocument>(path);
+    document.findings[0]!.summary = "Updated evidence for the same finding.";
+    await writeJson(path, document);
+    await reseal(scanDirectory);
+    await classify(options);
+    return { finalResponse: JSON.stringify(assessment(finding, true)) };
+  });
+
+  await expect(
+    classify({ ...options, findingIds: [finding.findingId], codex: late }),
+  ).rejects.toThrow("Severity evidence changed");
+  await preparePublication();
+  const retry = recordingClassifier();
+  await classify({ ...options, codex: retry.codex });
+  expect(retry.calls).toEqual([]);
+});
+
+test.each([0, 1])(
+  "a late refresh cannot replace a newer review selecting finding %i",
+  async (selection) => {
+    const { findings, classify, scanDirectory, preparePublication } =
+      await fixture();
+    const first = findings[0]!;
+    const selected = findings[selection]!;
+    const options = { classificationRuns: 1, reprocess: true };
+    const late = codexWithRun(async () => {
+      await classify({
+        ...options,
+        findingIds: [selected.findingId],
+        codex: classifier(selected),
+      });
+      return { finalResponse: JSON.stringify(assessment(first, true)) };
+    });
+    await expect(
+      classify({ ...options, findingIds: [first.findingId], codex: late }),
+    ).rejects.toThrow("superseded");
+    const saved = await readJson(
+      join(scanDirectory, "severity-classification.json"),
+    );
+    expect(saved).toMatchObject({
+      assessments: [{ findingId: selected.findingId, decision: "assessed" }],
+    });
+    expect((await preparePublication()).issues).toMatchObject([
+      { findingId: selected.findingId, priority: 3 },
+    ]);
+  },
+);
+
+test("retrying an interrupted reprocess keeps only refreshed assessments", async () => {
+  const { classify, readClassification, scanId, findings } = await fixture();
+  const { codex, control, calls } = recordingClassifier();
+  const options = { codex, classificationRuns: 1 };
+  await classify(options);
+  calls.length = 0;
+  control.excluded = true;
+  control.failOn = findings[1]!.findingId;
+  await expect(classify({ ...options, reprocess: true })).rejects.toThrow(
+    "Interrupted model call",
+  );
+  await expect(readClassification(scanId)).rejects.toThrow("incomplete");
+  calls.length = 0;
+  control.failOn = "";
+  const { assessments } = await classify(options);
+  expect(calls).toEqual([findings[1]!.findingId]);
+  expect(assessments.map(({ decision }) => decision)).toEqual([
+    "excluded",
+    "excluded",
+  ]);
+  expect((await readClassification(scanId))!.assessments).toEqual(assessments);
+});
+
+test("retrying a failed result write needs no new model calls", async () => {
+  const { classify, readClassification, scanId, scanDirectory } =
+    await fixture();
+  const { codex, calls } = recordingClassifier();
+  const options = { codex, classificationRuns: 1 };
+  const path = join(scanDirectory, "severity-classification.json");
+  await mkdir(path);
+  await expect(classify(options)).rejects.toThrow();
+  expect(calls).toHaveLength(2);
+  await expect(readClassification(scanId)).rejects.toThrow("incomplete");
+  calls.length = 0;
+  await rm(path, { recursive: true });
+  const result = await classify(options);
+  expect(calls).toHaveLength(0);
+  expect(await readJson(path)).toEqual(result);
+  expect((await readClassification(scanId))!.assessments).toEqual(
+    result.assessments,
+  );
 });

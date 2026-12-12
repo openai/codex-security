@@ -359,6 +359,12 @@ export class DeepScanCoordinator {
 
       this.setupComplete = true;
       const loopResult = await this.runIterations();
+      // Recovery can reach publication without dispatching a worker.
+      await this.options.executor.prepareParentTurn?.(
+        this.state.scanDir,
+        this.abortController.signal,
+      );
+      await this.checkParentRefusal();
       if (this.canceled || this.externallyFailed) return;
       this.abortController.signal.throwIfAborted();
       const draft = loopResult.result
@@ -394,6 +400,8 @@ export class DeepScanCoordinator {
         },
       );
       if (this.canceled || this.externallyFailed) return;
+      await this.checkParentRefusal();
+      this.abortController.signal.throwIfAborted();
       const completed = await this.options.store.finish({
         scanId: this.state.scanId,
         reason: loopResult.reason,
@@ -592,6 +600,15 @@ export class DeepScanCoordinator {
     this.heartbeatTimeout.unref?.();
   }
 
+  private async checkParentRefusal(): Promise<void> {
+    if (this.abortController.signal.aborted || this.terminal) return;
+    const refusal = await this.options.executor.readParentRefusal?.();
+    if (!refusal || this.terminal || this.abortController.signal.aborted)
+      return;
+    this.abortController.abort(new DeepScanNonRetryableError(refusal));
+    this.publicationAbortController.abort(refusal);
+  }
+
   private async renewHeartbeat(): Promise<void> {
     const threadId = this.options.threadId;
     if (this.terminal || !threadId) return;
@@ -613,7 +630,7 @@ export class DeepScanCoordinator {
     const ownershipCheck = this.stopAfterOwnershipChange(threadId);
     this.ownershipCheck = ownershipCheck;
     try {
-      await ownershipCheck;
+      if (!(await ownershipCheck)) await this.checkParentRefusal();
     } finally {
       if (this.ownershipCheck === ownershipCheck)
         this.ownershipCheck = undefined;
@@ -878,10 +895,10 @@ export class DeepScanCoordinator {
       result,
       batch,
       this.artifacts.scanDir,
-      async (prompt, schema) => {
+      async (prompt, schema, read) => {
         if (stop) throw stop;
         try {
-          return await this.compareReports(prompt, schema);
+          return await this.compareReports(prompt, schema, read);
         } catch (error) {
           // Finish checkpointing accepted workers before stopping discovery.
           if (error instanceof DeepScanNonRetryableError) stop = error;
@@ -900,10 +917,11 @@ export class DeepScanCoordinator {
     return { counts, stop };
   }
 
-  private async compareReports(
+  private async compareReports<T>(
     prompt: string,
     schema: Record<string, unknown>,
-  ): Promise<string> {
+    read: (response: string) => T,
+  ): Promise<T> {
     const { executor } = this.options;
     if (!executor.compareFindings)
       throw new Error("No Deep Scan finding comparison executor");
@@ -962,8 +980,9 @@ export class DeepScanCoordinator {
           },
         },
       );
+      const result = read(report);
       receipt.outcome = "succeeded";
-      return report;
+      return result;
     } catch (error) {
       receipt.outcome = signal.aborted ? "canceled" : "failed";
       throw error;
