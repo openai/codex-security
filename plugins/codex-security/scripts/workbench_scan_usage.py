@@ -27,6 +27,7 @@ from workbench.usage_clocks import (
     RolloutUsage,
     _breakdown,
     _confirmed_write_times,
+    _prefer_usage,
     _preserves_sdk_count,
     _retain_reported_writes,
     _same_sdk_count,
@@ -34,6 +35,7 @@ from workbench.usage_clocks import (
     _sdk_confirmations,
     _sdk_cutoffs,
     _stale_replay,
+    _token_quality,
 )
 from workbench_target_state import _timestamp_ns
 
@@ -555,10 +557,6 @@ def _cost_quality(
     return complete and matches, cost["inputTokens"] + cost["outputTokens"], matches
 
 
-def _token_quality(usage: Mapping[str, Any]) -> tuple[int, bool]:
-    return usage.get("totalTokens", -1), usage.get("cacheWriteInputTokensReported") is not False
-
-
 def _best_usage(
     readings: list[dict[str, Any]],
     saved: list[dict[str, Any]],
@@ -646,18 +644,6 @@ def _best_usage(
     if writes:
         retained["partialWrites"] = [writes[key] for key in sorted(writes)]
     return best, retained, latest_reading
-
-
-def _prefer_usage(candidate: Mapping[str, Any], previous: Mapping[str, Any]) -> bool:
-    current = _token_quality(candidate)
-    prior = _token_quality(previous)
-    if current != prior:
-        return current > prior
-    # Partial write counts are comparable only for the same token breakdown.
-    if not current[1] and _breakdown(candidate) == _breakdown(previous):
-        if candidate["cacheWriteInputTokens"] != previous["cacheWriteInputTokens"]:
-            return candidate["cacheWriteInputTokens"] > previous["cacheWriteInputTokens"]
-    return False
 
 
 def collect_scan_usage_safely(
@@ -779,6 +765,16 @@ def collect_retry_usage(
             "sdkConfirmations": confirmations,
         }
 
+    def replace_worker(key: str, best: dict[str, int], at: str | None) -> None:
+        reading = events[key].counts
+        for field in TOKEN_FIELDS.values():
+            delta = best[field] - reading[field]
+            current[field] += delta
+            current["byRole"]["workers"][field] += delta
+        events[key] = RolloutEvent(at, best)
+        if best != reading:
+            current["source"] = "codex_runtime"
+
     # A fresh correction for one worker cannot authorize another worker's
     # stale rollout. Keep that worker's SDK counts in both totals.
     newer: set[str] = set()
@@ -810,7 +806,10 @@ def collect_retry_usage(
         if reading == counts[key]:
             # An exact SDK fallback can reuse the worker's confirmation once
             # every later contributor has been replaced.
-            events[key] = events[key].confirmed(confirmed_at, write_times.get(key, times.get(key)))
+            confirmed = events[key].confirmed(
+                confirmations.get(key), write_times.get(key, times.get(key))
+            )
+            events[key] = RolloutEvent(confirmed_at, reading, confirmed.writes_at)
             continue
         if at is None:
             continue
@@ -822,15 +821,7 @@ def collect_retry_usage(
             # Matching partial counts can still supply known writes.
             # Retain the larger subtotal without dating it with an old event.
             best = reading if _prefer_usage(reading, counts[key]) else counts[key]
-            for field in TOKEN_FIELDS.values():
-                delta = best[field] - reading[field]
-                current[field] += delta
-                current["byRole"]["workers"][field] += delta
-            # A compatible write increase keeps the breakdown's original
-            # confirmation. The supplement cannot advance that time.
-            events[key] = RolloutEvent(confirmed_at, best)
-            if best != reading:
-                current["source"] = "codex_runtime"
+            replace_worker(key, best, confirmed_at)
 
     # Check every worker even when another one is stale. A more complete
     # reading can still win on quality and needs the verified clocks.
@@ -860,13 +851,28 @@ def collect_retry_usage(
                     lost_writes = True
                 stale = True
                 continue
-            events[key] = RolloutEvent(at, reading, writes_at)
+            events[key] = (
+                events[key].confirmed(at, writes_at or at)
+                if reading == saved
+                else RolloutEvent(at, reading, writes_at)
+            )
             if observed is not None or reading != saved:
                 replayed = True
         elif _timestamp_ns(observed) > _timestamp_ns(at) and (
             key not in counts or _corrects_count(reading, counts[key])
         ):
             newer.add(key)
+    if replayed and newer:
+        # Keep an untimed SDK fallback from undoing a sibling's count
+        # when a separate worker supplies a dated correction.
+        for key in cutoffs.keys() & events.keys() - newer - parents:
+            event = events[key]
+            if (
+                event.at is None
+                and _token_quality(event.counts) == _token_quality(counts[key])
+                and not _preserves_sdk_count(event.counts, counts[key])
+            ):
+                replace_worker(key, counts[key], None)
     if replayed and _stale_replay(
         events, counts, times.keys() - surviving.keys(), newer, corrected_writes, stale_writes
     ):
@@ -893,7 +899,7 @@ def collect_retry_usage(
             times = {**times, **confirmed}
             previous = {**previous, "tokensUpdatedAt": max(times.values(), key=_timestamp_ns)}
             stored = {**stored, "usage": previous, "rolloutTimes": times}
-        updated = _confirmed_write_times(write_times, times, events, counts)
+        updated = _confirmed_write_times(write_times, {**confirmations, **times}, events, counts)
         if updated != write_times:
             stored = {**stored, "rolloutWriteTimes": updated}
         return stored, current, True
@@ -911,7 +917,9 @@ def collect_retry_usage(
         stored = {**stored, "usage": previous, "rolloutTimes": surviving}
         if write_times:
             stored["rolloutWriteTimes"] = {
-                key: at for key, at in write_times.items() if key in surviving
+                key: at
+                for key, at in write_times.items()
+                if key in surviving or key in confirmations
             }
         if surviving:
             previous["tokensUpdatedAt"] = max(surviving.values(), key=_timestamp_ns)

@@ -39,11 +39,14 @@ class RolloutUsage:
                 snapshot.get(flag) is False
                 or legacy["cacheWriteInputTokens"]
                 or self.tokens["cacheWriteInputTokens"]
-                or snapshot["inputTokens"]
-                != self.tokens["inputTokens"] + legacy["inputTokens"] + delta["inputTokens"]
             ):
                 return
-            self.zero_inputs = snapshot["inputTokens"]
+            turn_inputs = legacy["inputTokens"] + delta["inputTokens"]
+            if snapshot["inputTokens"] == self.tokens["inputTokens"] + turn_inputs:
+                self.zero_inputs = snapshot["inputTokens"]
+            elif snapshot["inputTokens"] != turn_inputs:
+                return
+            # A reset dates this turn's zero without filling earlier gaps.
             legacy.pop(flag, None)
             delta.pop(flag, None)
         self.snapshot_writes_at = max(self.snapshot_writes_at or timestamp, timestamp)
@@ -153,14 +156,15 @@ def _stale_replay(
 ) -> bool:
     """Check a replacement only after dating each worker’s own corrections."""
     if stale_writes and retired:
-        # Changing a reporting flag alone cannot retire a cutoff on a retry.
-        if not any(
+        # Keep the cutoff on a flag-only retry, but allow an independent
+        # correction to take effect when the replacement preserves the count.
+        if not newer and not any(
             key in saved
             and events[key].counts["cacheWriteInputTokens"] > saved[key]["cacheWriteInputTokens"]
             for key in retired
         ):
             return True
-    elif newer or any(key not in saved or events[key].counts != saved[key] for key in retired):
+    elif any(key not in saved or events[key].counts != saved[key] for key in retired):
         return False
     # An independently dated correction may change that worker's breakdown.
     # Every other worker must keep its counts. Idle workers can add coverage.
@@ -251,7 +255,7 @@ def _retain_reported_writes(
             continue
         difference = previous["cacheWriteInputTokens"] - event.counts["cacheWriteInputTokens"]
         if difference:
-            if difference < 0 or key not in times or event.at is None:
+            if difference < 0 or at is None or event.at is None:
                 continue
             # A partial zero omits writes. Only a later explicit report
             # can lower the saved count for the same input and output.
@@ -300,3 +304,19 @@ def _confirmed_write_times(
         elif event.at == times[key]:
             updated.pop(key, None)
     return updated
+
+
+def _token_quality(usage: Mapping[str, Any]) -> tuple[int, bool]:
+    return usage.get("totalTokens", -1), usage.get("cacheWriteInputTokensReported") is not False
+
+
+def _prefer_usage(candidate: Mapping[str, Any], previous: Mapping[str, Any]) -> bool:
+    current = _token_quality(candidate)
+    prior = _token_quality(previous)
+    if current != prior:
+        return current > prior
+    # Partial write counts are comparable only for the same token breakdown.
+    if not current[1] and _breakdown(candidate) == _breakdown(previous):
+        if candidate["cacheWriteInputTokens"] != previous["cacheWriteInputTokens"]:
+            return candidate["cacheWriteInputTokens"] > previous["cacheWriteInputTokens"]
+    return False

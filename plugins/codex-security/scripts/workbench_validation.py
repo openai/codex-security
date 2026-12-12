@@ -306,22 +306,7 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
                     and all(_valid_rollout_counts(row) for row in counts.values())
                 ):
                     allowed.add("rolloutCounts")
-                    write_times = cost.get("rolloutWriteTimes")
-                    if (
-                        isinstance(write_times, dict)
-                        and write_times
-                        and write_times.keys() <= times.keys()
-                        and all(
-                            usage_timestamp(at) is not None
-                            and usage_timestamp(at) < usage_timestamp(times[key])
-                            and (
-                                counts[key].get("cacheWriteInputTokensReported") is not False
-                                or counts[key]["cacheWriteInputTokens"] > 0
-                            )
-                            for key, at in write_times.items()
-                        )
-                    ):
-                        allowed.add("rolloutWriteTimes")
+                    write_bounds = times
                     confirmations = cost.get("sdkConfirmations")
                     if (
                         isinstance(confirmations, dict)
@@ -333,6 +318,25 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
                         )
                     ):
                         allowed.add("sdkConfirmations")
+                        # A matching rollout can date a worker's writes even
+                        # while a later parent time prevents read promotion.
+                        write_bounds = {**times, **confirmations}
+                    write_times = cost.get("rolloutWriteTimes")
+                    if (
+                        isinstance(write_times, dict)
+                        and write_times
+                        and write_times.keys() <= write_bounds.keys()
+                        and all(
+                            usage_timestamp(at) is not None
+                            and usage_timestamp(at) < usage_timestamp(write_bounds[key])
+                            and (
+                                counts[key].get("cacheWriteInputTokensReported") is not False
+                                or counts[key]["cacheWriteInputTokens"] > 0
+                            )
+                            for key, at in write_times.items()
+                        )
+                    ):
+                        allowed.add("rolloutWriteTimes")
                     cutoffs = cost.get("sdkCutoffs")
                     if (
                         isinstance(cutoffs, dict)
