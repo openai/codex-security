@@ -1,11 +1,11 @@
-import { addTokenUsage, type ScanUsageMeasurement } from "./cost.js";
+import type { ScanUsageMeasurement } from "./cost.js";
 import {
   estimateScanCost,
-  sumScanCostRanges,
-  tokenUsage,
+  parseTokenUsage,
   type ScanPricingContext,
+  TokenUsageSum,
+  sumScanCostRanges,
   type ScanCost,
-  type ScanTokenUsage,
 } from "./cost-model.js";
 import { compareTimestamps } from "./timestamps.js";
 import { unitsToUsd, usdUnits } from "./usd.js";
@@ -15,9 +15,11 @@ export function measurementFromUsage(
   model: string,
   pricingContext?: ScanPricingContext,
 ): ScanUsageMeasurement {
-  const usage = tokenUsage(value);
+  const parsed = parseTokenUsage(value);
+  const usage = parsed === "overflow" ? null : parsed;
   return {
     usage,
+    ...(parsed === "overflow" && { warnings: ["token_usage_overflow"] }),
     cost: estimateScanCost(model, usage, pricingContext),
     coverage: usage === null ? "unavailable" : "complete",
     observedAt: new Date().toISOString(),
@@ -29,15 +31,18 @@ export function measurementFromUsage(
 export function addScanCosts(
   previous: Readonly<ScanCost> | null,
   current: Readonly<ScanCost>,
-): ScanCost {
+): ScanCost | null {
   if (previous === null) return { ...current };
+  const inputTokens = previous.inputTokens + current.inputTokens;
+  const outputTokens = previous.outputTokens + current.outputTokens;
+  if (!Number.isSafeInteger(inputTokens + outputTokens)) return null;
   return {
     ...current,
-    inputTokens: previous.inputTokens + current.inputTokens,
+    inputTokens,
     cachedInputTokens: previous.cachedInputTokens + current.cachedInputTokens,
     cacheWriteInputTokens:
       previous.cacheWriteInputTokens + current.cacheWriteInputTokens,
-    outputTokens: previous.outputTokens + current.outputTokens,
+    outputTokens,
     estimatedUsd: unitsToUsd(
       usdUnits(previous.estimatedUsd) + usdUnits(current.estimatedUsd),
     ),
@@ -52,24 +57,23 @@ export function addScanCosts(
 export function combineMeasurements(
   values: readonly Readonly<ScanUsageMeasurement>[],
 ): ScanUsageMeasurement {
-  let usage: ScanTokenUsage | null = null;
+  const total = new TokenUsageSum();
   let cost: ScanCost | null = null;
   let unpriced = false;
   for (const stage of values) {
     if (stage.usage === null) continue;
-    usage = addTokenUsage(usage, stage.usage);
-    // Repricing the combined tokens would treat known inputs in every stage
-    // as possible cache writes if just one stage lacked write counts.
+    total.add(stage.usage);
+    // Keep each stage's price range when only some stages report cache writes.
     if (stage.cost === null) unpriced = true;
     else cost = addScanCosts(cost, stage.cost);
   }
-  const warnings = [
-    ...new Set(values.flatMap((value) => value.warnings ?? [])),
-  ].sort();
+  const usage = total.usage;
+  const warnings = new Set(values.flatMap((value) => value.warnings ?? []));
+  if (total.overflowed) warnings.add("token_usage_overflow");
   return {
     usage,
-    cost: unpriced ? null : cost,
-    ...(warnings.length ? { warnings } : {}),
+    cost: usage === null || unpriced ? null : cost,
+    ...(warnings.size ? { warnings: [...warnings].sort() } : {}),
     coverage:
       usage === null
         ? "unavailable"
@@ -103,8 +107,22 @@ export function combineMeasurements(
 export function measuredScanCost(
   measurement: Readonly<ScanUsageMeasurement> | null,
 ) {
-  if (measurement?.usage == null) return null;
+  if (measurement === null) return null;
   const tokens = measurement.usage;
+  // The workbench accepts up to 32 diagnostic codes across all stages.
+  const warnings = measurement.warnings?.slice(0, 32);
+  if (tokens === null) {
+    if (!warnings?.includes("token_usage_overflow")) return null;
+    // An unavailable receipt prevents a stale rollout from restoring a finite total.
+    return {
+      usage: {
+        source: "codex_runtime",
+        coverage: "unavailable",
+        threadCount: 0,
+        warnings,
+      },
+    };
+  }
   return {
     usage: {
       source: "codex_runtime",
@@ -112,10 +130,7 @@ export function measuredScanCost(
       observedAt: measurement.observedAt,
       threadCount: measurement.threadCount,
       missingThreadCount: measurement.missingThreadCount,
-      // The workbench accepts up to 32 diagnostic codes across all stages.
-      ...(measurement.warnings?.length
-        ? { warnings: measurement.warnings.slice(0, 32) }
-        : {}),
+      ...(warnings?.length ? { warnings } : {}),
       ...(measurement.coverageScope === undefined
         ? {}
         : { coverageScope: measurement.coverageScope }),

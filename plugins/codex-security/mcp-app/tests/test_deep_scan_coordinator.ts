@@ -663,7 +663,7 @@ async function testCancellationDropsUnvalidatedDiscoveryResult() {
   const originalRun = executor.run.bind(executor);
   executor.run = async (request) => {
     const result = await originalRun(request);
-    await request.onUsage!(workerUsage(1), "synthetic-turn");
+    await request.onUsage!({ usage: workerUsage(1) }, "synthetic-turn");
     const checkpointDir = path.join(request.workingDirectory, "checkpoints");
     await mkdir(checkpointDir, { recursive: true });
     await writeJson(path.join(checkpointDir, "saved.json"), saved);

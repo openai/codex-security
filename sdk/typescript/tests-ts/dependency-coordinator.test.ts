@@ -1,8 +1,7 @@
+import { TokenUsageSum, type ScanTokenUsage } from "../src/cost-model.js";
 import { expect, test } from "bun:test";
 import { PassThrough, Writable } from "node:stream";
-import { addTokenUsage } from "../src/cost.js";
 import { dependencyTokenUsageSchema } from "../src/exploitability/reachability.js";
-import type { ScanTokenUsage } from "../src/cost-model.js";
 import {
   createDependencyCoordinatorSession,
   type DependencyCoordinatorRecovery,
@@ -36,7 +35,7 @@ test("the coordinator collects commands and linked evidence only from its own th
   const records: DependencyEvidenceRecord[] = [];
   const commandOutputs: unknown[] = [];
   const errors: string[] = [];
-  const usage: unknown[] = [];
+  const usage = new TokenUsageSum();
   const original = "frame\n".repeat(12_000) + "last witness";
   const link = {
     type: "resource_link",
@@ -165,9 +164,7 @@ test("the coordinator collects commands and linked evidence only from its own th
         else records.push(origin);
         await linked(origin, read, invocation);
       },
-      usage(v) {
-        usage.push(v);
-      },
+      usage,
     },
   });
   expect(result).toMatchObject({ completed: true, message: "Report ready." });
@@ -201,7 +198,7 @@ test("the coordinator collects commands and linked evidence only from its own th
     }).text,
   ).toContain("last witness");
   expect(errors).toEqual([]);
-  expect(usage).toMatchObject([{ input_tokens: 7, output_tokens: 4 }]);
+  expect(usage.usage).toMatchObject({ input_tokens: 7, output_tokens: 4 });
 });
 
 test("evidence pages require exact, own JSON paths", () => {
@@ -246,6 +243,12 @@ test("native permission table merging cannot silently widen linked evidence sess
 
 function replayUsage() {
   const deltas: ScanTokenUsage[] = [];
+  const usage = new (class extends TokenUsageSum {
+    override add(value: ScanTokenUsage) {
+      deltas.push(value);
+      return super.add(value);
+    }
+  })();
   const recovery: DependencyCoordinatorRecovery = {
     sent: true,
     terminalError: false,
@@ -255,7 +258,7 @@ function replayUsage() {
   };
   function connect() {
     const session = createDependencyCoordinatorSession(
-      { async item() {}, usage: (value) => deltas.push(value) },
+      { async item() {}, usage },
       () => {},
       recovery,
     );
@@ -289,7 +292,7 @@ function replayUsage() {
     session.close();
     session = connect();
   }
-  return { deltas, update, reconnect, close: () => session.close() };
+  return { usage, deltas, update, reconnect, close: () => session.close() };
 }
 
 test.each([0, 8])(
@@ -315,7 +318,7 @@ test.each([
 ])(
   "coordinator bounds missing writes across reconnects %o",
   ({ reads, stale, writes }) => {
-    const { deltas, update, reconnect, close } = replayUsage();
+    const { usage, deltas, update, reconnect, close } = replayUsage();
     update(10, 2, 5);
     update(12, 3, undefined, reads);
     reconnect();
@@ -336,8 +339,7 @@ test.each([
     expect(deltas.map((delta) => delta.cache_write_input_tokens)).toEqual(
       stale ? [5, 0, 0, 0, 0] : [5, 0, writes, 0],
     );
-    const total = deltas.reduce<ScanTokenUsage | null>(addTokenUsage, null);
-    expect(dependencyTokenUsageSchema.parse(total)).toMatchObject({
+    expect(dependencyTokenUsageSchema.parse(usage.usage)).toMatchObject({
       input_tokens: 16,
       output_tokens: 5,
       cached_input_tokens: reads,

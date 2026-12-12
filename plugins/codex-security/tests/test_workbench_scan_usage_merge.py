@@ -19,6 +19,24 @@ def scoped_usage(source, threads, seconds, input_tokens, output_tokens=0):
     }
 
 
+def test_scoped_receipt_resolves_a_missing_record_and_preserves_overflow(workbench_api):
+    merge = workbench_api["_WORKBENCH_DB_CONTEXT"].scan_usage.merge_scan_usage_fields
+    threads = ["child", "parent"]
+    partial = {
+        **scoped_usage("codex_runtime", threads, 1, 40, 3),
+        "coverage": "partial",
+        "missingThreadCount": 1,
+    }
+    newer = {"usage": scoped_usage("codex_runtime", threads, 2, 60, 4)}
+    gap = {"usage": {**partial, "warnings": ["token_record_incomplete"]}}
+    assert merge(gap, newer) == newer
+
+    # A failed refresh after receipt overflow retains the previous thread count and scope.
+    overflow = {"usage": {**partial, "warnings": ["token_usage_overflow"]}}
+    replay = {"usage": scoped_usage("codex_runtime", threads, 2, 40, 3)}
+    assert merge(overflow, replay) == overflow
+
+
 @pytest.mark.parametrize(
     ("previous_input", "previous_output", "latest_roles"),
     [(21, 8, True), (37, 8, True), (20, 9, True), (21, 8, False)],

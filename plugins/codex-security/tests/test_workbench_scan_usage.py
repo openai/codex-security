@@ -2390,6 +2390,31 @@ def test_native_receipt_supersedes_equal_cumulative_sdk_measurement(deep):
     )
 
 
+@pytest.mark.parametrize("has_parent", [True, False])
+def test_overflowed_worker_receipt_invalidates_stale_rollout_and_attempt(deep, has_parent):
+    at = deep.started_at
+    parent = deep.write_parent_rollout([_token_event(at, 10)])
+    deep.write_rollout("worker", [_token_event(at, 150)], parent="scan-parent")
+    deep.receipt("worker", _tokens(150), attempt=2)
+    cost = scan_cost("fixture-model", input_tokens=160, output_tokens=0, usd=0.01)
+    saved = deep.fail("--cost-json", json.dumps(cost))["scan"]
+    assert saved["usage"]["totalTokens"] == 160
+    assert saved["cost"] == cost
+    if not has_parent:
+        parent.unlink()
+    path = deep.receipt("worker", None)
+    receipt = json.loads(path.read_text(encoding="utf-8"))
+    receipt["usageOverflow"] = True
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+    current = deep.read_usage()
+    refreshed = deep.fail()["scan"]
+    assert "cost" not in refreshed
+    for usage in (current, refreshed["usage"]):
+        assert usage["coverage"] == ("partial" if has_parent else "unavailable")
+        assert usage.get("totalTokens") == (10 if has_parent else None)
+        assert "token_usage_overflow" in usage["warnings"]
+
+
 @pytest.mark.parametrize("native_workers", [True, False])
 def test_worker_receipts_preserve_cumulative_totals_and_known_cache_writes(deep, native_workers):
     # Attempt order differs from observation order. The best receipt is in the middle.

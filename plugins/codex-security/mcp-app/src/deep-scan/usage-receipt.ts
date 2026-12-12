@@ -1,17 +1,19 @@
 import { promises as fs } from "node:fs";
 import { dirname, join } from "node:path";
 import { requireArtifactRoot } from "../artifact-io.js";
-import { isRecord } from "../record.js";
-import { normalizeTokenUsage, type ScanTokenUsage } from "../token-usage.js";
+import { parseTokenCounters, type ScanTokenUsage } from "../token-usage.js";
 import { writeJsonAtomic } from "./artifacts.js";
 import type { DeepScanWorkerKind } from "./types.js";
 
-export interface WorkerTokenUsage extends ScanTokenUsage {
-  cache_write_input_tokens_reported?: false;
+export interface WorkerUsageFields {
+  usage: ScanTokenUsage | null;
+  // Keep usage nullable for older readers. Overflow rules out a stale
+  // rollout total that could otherwise cover an absent worker receipt.
+  usageOverflow?: true;
 }
 
 /** One host invocation records the SDK's cumulative thread usage. */
-export interface WorkerUsageReceipt {
+export interface WorkerUsageReceipt extends WorkerUsageFields {
   schemaVersion: 1;
   source: "codex_sdk";
   usageScope: "thread_cumulative";
@@ -26,7 +28,6 @@ export interface WorkerUsageReceipt {
   startedAt: string;
   observedAt: string;
   outcome: "running" | "succeeded" | "failed" | "canceled";
-  usage: WorkerTokenUsage | null;
 }
 
 export function createWorkerUsageReceipt(
@@ -52,13 +53,20 @@ export function createWorkerUsageReceipt(
 }
 
 /** Retain numeric usage only; model and diagnostic text are not receipt fields. */
-export function workerTokenUsage(
+export function workerUsageFields(
   value: unknown,
   cacheWritesMayBeDefaulted = false,
-): WorkerTokenUsage | null {
-  return isRecord(value)
-    ? normalizeTokenUsage(value, cacheWritesMayBeDefaulted)
-    : null;
+): WorkerUsageFields {
+  const parsed = parseTokenCounters(value, cacheWritesMayBeDefaulted);
+  if (parsed === "overflow") return { usage: null, usageOverflow: true };
+  if (parsed === null) return { usage: null };
+  // Keep individually exact counters for reconciliation by the readers.
+  return {
+    usage: {
+      ...parsed,
+      total_tokens: parsed.input_tokens + parsed.output_tokens,
+    },
+  };
 }
 
 export async function writeWorkerUsageReceipt(

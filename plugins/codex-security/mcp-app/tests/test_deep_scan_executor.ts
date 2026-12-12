@@ -926,7 +926,7 @@ async function testReportOnlyComparison() {
       onThreadStarted.mock.calls[0]?.arguments[0],
       "fixture-thread-id",
     );
-    assert.equal(onUsage.mock.calls[0]?.arguments[0]?.total_tokens, 2);
+    assert.equal(onUsage.mock.calls[0]?.arguments[0]?.usage?.total_tokens, 2);
     assert.deepEqual(JSON.parse(response), { reviews: [] });
     const invocation = await readJson(fixture.markerPath);
     assert.equal(invocation.stdin, input);

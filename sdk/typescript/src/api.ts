@@ -135,7 +135,7 @@ import {
   type ScanPricingContext,
   type ScanTokenUsage,
 } from "./cost-model.js";
-import { normalizeTokenUsage } from "./token-usage.js";
+import { parseTokenCounters } from "./token-usage.js";
 import {
   addScanCosts,
   measuredScanCost,
@@ -1771,10 +1771,7 @@ export class CodexSecurity {
       tracker = null;
       const snapshot = await activeTracker.stop(turn.usage).catch((error) => {
         reportTrackingError(error);
-        return {
-          usage: turn.usage,
-          cost: estimateScanCost(model, turn.usage, pricingContext),
-        };
+        return activeTracker.fallbackSnapshot(turn.usage);
       });
       return {
         ...outcome,
@@ -2128,6 +2125,15 @@ export class CodexSecurity {
         complete = true,
       ): void => {
         const total = addScanCosts(accumulatedCost, current);
+        if (total === null) {
+          if (options.maxCostUsd !== undefined)
+            budgetController.abort(
+              new CodexSecurityError(
+                "Could not verify the requested policy-generation cost limit.",
+              ),
+            );
+          return;
+        }
         if (completeCost && complete && options.onCost !== undefined)
           notifyObserver(options, "onCost")(structuredClone(total));
         if (
@@ -2217,14 +2223,18 @@ export class CodexSecurity {
             return { cost: null };
           });
           stopped = true;
-          if (snapshot.cost === null) {
+          const combined =
+            snapshot.cost === null
+              ? null
+              : addScanCosts(accumulatedCost, snapshot.cost);
+          if (combined === null) {
             completeCost = false;
             if (options.maxCostUsd !== undefined)
               throw new CodexSecurityError(
                 "Could not verify the requested policy-generation cost limit.",
               );
           } else {
-            accumulatedCost = addScanCosts(accumulatedCost, snapshot.cost);
+            accumulatedCost = combined;
           }
           signal.throwIfAborted();
           try {
@@ -6415,13 +6425,14 @@ async function readCodexTurn(options: {
       let message: string | undefined;
       if (event.type === "turn.completed") {
         const usage = event["usage"];
-        if (
-          options.thread instanceof Thread &&
-          isRecord(usage) &&
-          normalizeTokenUsage(usage, true)
-            ?.cache_write_input_tokens_reported === false
-        )
-          usage["cache_write_input_tokens_reported"] = false;
+        if (options.thread instanceof Thread && isRecord(usage)) {
+          const counters = parseTokenCounters(usage, true);
+          if (
+            counters !== "overflow" &&
+            counters?.cache_write_input_tokens_reported === false
+          )
+            usage["cache_write_input_tokens_reported"] = false;
+        }
         // Stream cleanup or cancellation can still fail after this receipt.
         options.onTurnUsage?.(usage ?? null);
         options.onTurnStatus?.("completed");

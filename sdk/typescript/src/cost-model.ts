@@ -1,8 +1,14 @@
 import { vertexModelPricing } from "./vertex-pricing.js";
 import { bedrockModelPricing } from "./bedrock-pricing.js";
-import { isRecord } from "./record.js";
-import { normalizeTokenUsage, type ScanTokenUsage } from "./token-usage.js";
 import { unitsToUsd, usdUnits } from "./usd.js";
+import {
+  checkedTotal,
+  parseTokenCounters,
+  parseTokenUsage,
+  type ScanTokenUsage,
+  type TokenCounters,
+} from "./token-usage.js";
+export { parseTokenCounters, parseTokenUsage } from "./token-usage.js";
 export type { ScanTokenUsage } from "./token-usage.js";
 
 export type ScanPricingContext =
@@ -128,32 +134,88 @@ function usdPerMillionTokens(pricing: ModelPricing, unitsPerUsd: number) {
   };
 }
 
-export function tokenUsage(value: unknown): ScanTokenUsage | null {
-  return isRecord(value) ? normalizeTokenUsage(value) : null;
+export function nativeTokenCounters(counts: Record<string, unknown>) {
+  return {
+    input_tokens: counts["inputTokens"],
+    cached_input_tokens: counts["cachedInputTokens"],
+    cache_write_input_tokens: counts["cacheWriteInputTokens"],
+    output_tokens: counts["outputTokens"],
+    reasoning_output_tokens: counts["reasoningOutputTokens"],
+  };
 }
 
-export function subtractTokenUsage(
-  usage: ScanTokenUsage,
-  inherited: ScanTokenUsage,
-  // Only writes above the previous upper bound are known to be new.
-  parentWrites = inherited.cache_write_input_tokens_reported === false
-    ? inherited.input_tokens - inherited.cached_input_tokens
-    : inherited.cache_write_input_tokens,
-): ScanTokenUsage | null {
-  const unknownWrites =
-    usage.cache_write_input_tokens_reported === false ||
-    inherited.cache_write_input_tokens_reported === false;
-  const writes = usage.cache_write_input_tokens - parentWrites;
-  return tokenUsage({
-    input_tokens: usage.input_tokens - inherited.input_tokens,
-    cached_input_tokens:
-      usage.cached_input_tokens - inherited.cached_input_tokens,
-    cache_write_input_tokens: unknownWrites ? Math.max(0, writes) : writes,
-    ...(unknownWrites ? { cache_write_input_tokens_reported: false } : {}),
-    output_tokens: usage.output_tokens - inherited.output_tokens,
-    reasoning_output_tokens:
-      usage.reasoning_output_tokens - inherited.reasoning_output_tokens,
-  });
+export function tokenUsage(value: unknown): ScanTokenUsage | null {
+  const usage = parseTokenUsage(value);
+  return usage === "overflow" ? null : usage;
+}
+
+function combineTokenCounters(
+  left: TokenCounters,
+  right: TokenCounters,
+  combine: (a: number, b: number) => number,
+) {
+  const result = { ...left };
+  for (const key of [
+    "input_tokens",
+    "cached_input_tokens",
+    "cache_write_input_tokens",
+    "output_tokens",
+    "reasoning_output_tokens",
+  ] as const) {
+    result[key] = combine(left[key], right[key]);
+  }
+  if (right.cache_write_input_tokens_reported === false)
+    result.cache_write_input_tokens_reported = false;
+  return result;
+}
+
+/** A sum of disjoint receipts cannot become exact again after overflow. */
+export class TokenUsageSum {
+  #total: ScanTokenUsage | "overflow" | null = null;
+
+  get usage() {
+    return this.#total === "overflow" ? null : this.#total;
+  }
+  get overflowed() {
+    return this.#total === "overflow";
+  }
+
+  read(value: unknown) {
+    const usage = parseTokenUsage(value);
+    if (usage !== "overflow") return usage;
+    this.#total = usage;
+    return null;
+  }
+
+  readDifference(
+    usage: TokenCounters,
+    baseline: TokenCounters,
+    // Only writes above the previous upper bound are known to be new.
+    parentWrites = baseline.cache_write_input_tokens_reported === false
+      ? baseline.input_tokens - baseline.cached_input_tokens
+      : baseline.cache_write_input_tokens,
+  ) {
+    const delta = combineTokenCounters(usage, baseline, (a, b) => a - b);
+    if (delta.cache_write_input_tokens_reported === false) {
+      delta.cache_write_input_tokens = Math.max(
+        0,
+        usage.cache_write_input_tokens - parentWrites,
+      );
+    }
+    return this.read(delta);
+  }
+
+  add(value: unknown) {
+    if (this.#total === "overflow") return null;
+    const next = parseTokenCounters(value);
+    if (next === null) return null;
+    this.#total = checkedTotal(
+      this.#total === null || next === "overflow"
+        ? next
+        : combineTokenCounters(this.#total, next, (a, b) => a + b),
+    );
+    return this.usage;
+  }
 }
 
 export function providerModelPricing(

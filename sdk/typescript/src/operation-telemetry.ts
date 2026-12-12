@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { appendFile, mkdir, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
+import { tokenUsage } from "./cost-model.js";
 import type { ScanUsageMeasurement } from "./cost.js";
 import { writeAtomicJson } from "./publication-state.js";
 import {
@@ -9,10 +10,7 @@ import {
   requireSecureOutputAncestry,
 } from "./runtime.js";
 import { gitProtectionRoots } from "./targets.js";
-import {
-  isSafeNonNegativeInteger,
-  normalizeTokenUsage,
-} from "./token-usage.js";
+import { isSafeNonNegativeInteger } from "./token-usage.js";
 import { isNonEmptyString } from "./value.js";
 import { VERSION } from "./version.js";
 
@@ -441,7 +439,7 @@ export function summarizeOperationTelemetry(
     if (
       usage &&
       isSafeNonNegativeInteger(usage.total_tokens) &&
-      normalizeTokenUsage({ ...usage })?.total_tokens === usage.total_tokens
+      tokenUsage(usage)?.total_tokens === usage.total_tokens
     ) {
       tokensByScope.set(
         event.usageScopeId,

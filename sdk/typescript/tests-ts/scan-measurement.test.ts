@@ -18,7 +18,9 @@ test("combined usage retains its newest observation through delayed reconciliati
     [newer, older],
   ]) {
     const combined = combineMeasurements(stages);
-    expect(measuredScanCost(combined)?.usage.observedAt).toBe(newer.observedAt);
+    expect(measuredScanCost(combined)?.usage).toMatchObject({
+      observedAt: newer.observedAt,
+    });
   }
 });
 
@@ -55,6 +57,28 @@ test("disjoint stage measurements retain the union of known coverage scopes", ()
       measurementFromUsage(usage, "synthetic-unpriced-model"),
     ]),
   ).not.toHaveProperty("coverageScope");
+});
+
+test("reports overflow in individual stage receipts and their sum", () => {
+  const model = "gpt-5.6-sol";
+  const unsafe = { input_tokens: Number.MAX_SAFE_INTEGER, output_tokens: 2 };
+  expect(measurementFromUsage(unsafe, model).warnings).toEqual([
+    "token_usage_overflow",
+  ]);
+  const stages = [
+    { input_tokens: Number.MAX_SAFE_INTEGER, output_tokens: 0 },
+    { input_tokens: 0, output_tokens: 2 },
+    { input_tokens: 0, output_tokens: 1 },
+  ].map((value) => measurementFromUsage(value, model));
+  const combined = combineMeasurements(stages);
+  expect(combined).toMatchObject({
+    usage: null,
+    cost: null,
+    coverage: "unavailable",
+    threadCount: 3,
+    missingThreadCount: 0,
+    warnings: ["token_usage_overflow"],
+  });
 });
 
 test("a stage with unknown cache writes only widens its own cost bound", () => {

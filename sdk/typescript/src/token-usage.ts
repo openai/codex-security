@@ -1,4 +1,6 @@
 /* Generated from plugin token-usage.ts. Run `pnpm generate:models`. */
+import { isRecord } from "./record.ts";
+
 export interface ScanTokenUsage {
   input_tokens: number;
   cached_input_tokens: number;
@@ -14,10 +16,13 @@ export function isSafeNonNegativeInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-export function normalizeTokenUsage(
-  value: Record<string, unknown>,
+export type TokenCounters = Omit<ScanTokenUsage, "total_tokens">;
+
+export function parseTokenCounters(
+  value: unknown,
   cacheWritesMayBeDefaulted = false,
-) {
+): TokenCounters | "overflow" | null {
+  if (!isRecord(value)) return null;
   const input = value["input_tokens"];
   const cached = value["cached_input_tokens"] ?? 0;
   const canonicalCacheWrite = value["cache_write_input_tokens"];
@@ -30,10 +35,22 @@ export function normalizeTokenUsage(
     !isSafeNonNegativeInteger(cached) ||
     !isSafeNonNegativeInteger(cacheWrite) ||
     !isSafeNonNegativeInteger(output) ||
-    !isSafeNonNegativeInteger(reasoning) ||
-    cached + cacheWrite > input ||
-    reasoning > output
+    !isSafeNonNegativeInteger(reasoning)
   ) {
+    if (
+      [input, cached, cacheWrite, output, reasoning].some(
+        (n) => typeof n === "number" && n > Number.MAX_SAFE_INTEGER,
+      )
+    )
+      return "overflow";
+    return null;
+  }
+  if (cached + cacheWrite > input || reasoning > output) {
+    if (
+      !Number.isSafeInteger(cached + cacheWrite) ||
+      !Number.isSafeInteger(input + output)
+    )
+      return "overflow";
     return null;
   }
   // Some legacy rollouts store zero as a placeholder alongside the write count.
@@ -58,6 +75,18 @@ export function normalizeTokenUsage(
       : {}),
     output_tokens: output,
     reasoning_output_tokens: reasoning,
-    total_tokens: input + output,
   };
+}
+
+export function parseTokenUsage(
+  value: unknown,
+): ScanTokenUsage | "overflow" | null {
+  return checkedTotal(parseTokenCounters(value));
+}
+
+export function checkedTotal(counters: ReturnType<typeof parseTokenCounters>) {
+  if (counters === null || counters === "overflow") return counters;
+  const total = counters.input_tokens + counters.output_tokens;
+  if (!Number.isSafeInteger(total)) return "overflow";
+  return { ...counters, total_tokens: total };
 }

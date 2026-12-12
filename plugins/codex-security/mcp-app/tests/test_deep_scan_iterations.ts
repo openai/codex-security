@@ -253,7 +253,7 @@ test("only dispatched comparisons create receipts and rejected reports retain us
       async compareFindings(prompt, _cwd, _signal, _schema, telemetry) {
         const rows: Report[] = JSON.parse(prompt.split("\n").at(-1)!);
         pairs.push(rows.map(({ title }) => title).sort());
-        await telemetry?.onUsage?.(workerUsage(1));
+        await telemetry?.onUsage?.({ usage: workerUsage(1) });
         if (pairs.length === 3)
           return JSON.stringify({ uncertain: [77], defects: [] });
         return JSON.stringify(uncertain(rows));

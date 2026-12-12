@@ -172,29 +172,38 @@ function uuid7TaskStarted(turnId: string): Record<string, unknown> {
   };
 }
 
-function uuid7TokenSnapshot(
+export function uuid7TokenSnapshot(
   inputTokens: number,
   outputTokens: number,
 ): Record<string, unknown> {
   return {
+    ...legacyUsageRecord({
+      ...ownedSdkUsage,
+      input_tokens: inputTokens,
+      output_tokens: outputTokens,
+      total_tokens: inputTokens + outputTokens,
+    }),
+    timestamp: uuid7EventTimestamp,
+  };
+}
+
+export function uuid7TaskComplete() {
+  return {
     type: "event_msg",
     timestamp: uuid7EventTimestamp,
-    payload: {
-      type: "token_count",
-      info: {
-        total_token_usage: {
-          ...ownedSdkUsage,
-          input_tokens: inputTokens,
-          output_tokens: outputTokens,
-          total_tokens: inputTokens + outputTokens,
-        },
-      },
-    },
+    payload: { type: "task_complete" },
   };
 }
 
 export function ownershipRollout(
   replayedTurnIds: readonly string[],
+  parentEvents: readonly Record<string, unknown>[] = [
+    uuid7TokenSnapshot(1_000, 100),
+  ],
+  childEvents: readonly Record<string, unknown>[] = [
+    uuid7TokenSnapshot(1_100, 110),
+    uuid7TaskComplete(),
+  ],
 ): Record<string, unknown>[] {
   return [
     {
@@ -216,14 +225,9 @@ export function ownershipRollout(
       },
     },
     ...replayedTurnIds.map(uuid7TaskStarted),
-    uuid7TokenSnapshot(1_000, 100),
+    ...parentEvents,
     uuid7TaskStarted(higherUuid7Turn),
-    uuid7TokenSnapshot(1_100, 110),
-    {
-      type: "event_msg",
-      timestamp: uuid7EventTimestamp,
-      payload: { type: "task_complete" },
-    },
+    ...childEvents,
   ];
 }
 

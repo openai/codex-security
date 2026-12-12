@@ -347,8 +347,8 @@ export class DeepScanWorkerRunner {
             attribution = value;
             logStarted();
           },
-          onUsage: async (usage, turnId) => {
-            receipt.usage = usage;
+          onUsage: async (fields, turnId) => {
+            Object.assign(receipt, fields);
             receipt.turnId = turnId;
             await persistUsage();
           },
@@ -375,6 +375,7 @@ export class DeepScanWorkerRunner {
         receipt.threadId = activeThreadId;
         receipt.turnId = result.turnId ?? receipt.turnId;
         if (result.usage !== undefined) receipt.usage = result.usage;
+        if (result.usageOverflow) receipt.usageOverflow = true;
         if (terminalFailure) return terminalFailure;
         if (signal.aborted) return await cancel(activeThreadId);
         await persistUsage();

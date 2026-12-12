@@ -295,7 +295,6 @@ import {
   formatScanCost,
   formatScanCostTokens,
   formatTokenUsage,
-  tokenUsage,
   type ScanTokenUsage,
 } from "./cost-model.js";
 import { readRegularInputFile, resolveScanPrompts } from "./prompt-files.js";
@@ -11447,7 +11446,7 @@ async function executeDependencyAgent(
             request.onEvidence?.(origin);
             await linked?.(origin, read, invocation);
           },
-          usage: request.onUsage,
+          usage: request.usage,
           startup(name, status, error) {
             if (!Object.hasOwn(servers, name)) return;
             const settings = servers[name];
@@ -11588,12 +11587,10 @@ async function executeDependencyAgent(
       ...(request.stackTarget && { stackTarget: request.stackTarget }),
       ...(request.readOnly && { readOnly: true }),
       ...(!linkedEvidence &&
-        request.onUsage && {
+        request.usage && {
           onExecEvent(event) {
-            if (event["type"] === "turn.completed") {
-              const usage = tokenUsage(event["usage"]);
-              if (usage) request.onUsage?.(usage);
-            }
+            if (event["type"] === "turn.completed")
+              request.usage?.add(event["usage"]);
           },
         }),
       stdout: {

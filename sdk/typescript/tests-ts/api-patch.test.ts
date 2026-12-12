@@ -1,5 +1,6 @@
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import {
+  basicUsage,
   completedMessage,
   appendRecord,
   responseMessage,
@@ -129,6 +130,17 @@ describe("CodexSecurity headless patching", () => {
       projectTrustKey,
     };
   }
+
+  test("a collection error preserves overflow in a patch receipt", async () => {
+    const { client, options, codexHome } = await patchClient();
+    await using security = client;
+    const unsafe = basicUsage(Number.MAX_SAFE_INTEGER + 1, 0);
+    await writeSession(codexHome, "patch-thread", unsafe);
+    await writeFile(join(codexHome, "archived_sessions"), "invalid");
+    const result = await security.patch({ ...options, model: "gpt-5.6-sol" });
+    expect(result.status).toBe("verified");
+    expect(result.cost).toBeNull();
+  });
 
   test("patches and verifies oversized evidence through a temporary file", async () => {
     const finding = {

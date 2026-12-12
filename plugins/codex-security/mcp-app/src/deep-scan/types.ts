@@ -1,7 +1,7 @@
 import type { DiscoveryBoardContext } from "../artifact-io.js";
 import type { WorkbenchDeepScanStore } from "./store.js";
 import type { z } from "zod";
-import type { WorkerTokenUsage } from "./usage-receipt.js";
+import type { WorkerUsageFields } from "./usage-receipt.js";
 import type {
   configSchema,
   dedupInputSchema,
@@ -85,7 +85,7 @@ export interface WorkerTelemetryOptions {
   onThreadStarted?: (threadId: string) => Promise<void> | void;
   onAttribution?: (attribution: WorkerAttribution) => void;
   onUsage?: (
-    usage: WorkerTokenUsage | null,
+    fields: WorkerUsageFields,
     turnId?: string,
   ) => Promise<void> | void;
 }
@@ -96,10 +96,9 @@ export interface WorkerAttribution {
   parentAttemptId?: string;
 }
 
-export interface CodexWorkerResult {
+export interface CodexWorkerResult extends Partial<WorkerUsageFields> {
   threadId?: string;
   turnId?: string;
-  usage?: WorkerTokenUsage | null;
   diagnostics?: CodexWorkerDiagnostic[];
 }
 
