@@ -54,7 +54,7 @@ export async function launchDeepScan<T>(
   if (!threadId) throw new Error("thread-id is required.");
   const version = () => db.prepare("PRAGMA data_version").get()!.data_version;
   const before = version();
-  const inspected = inspectSetup({ ...args, mode: "deep" }, db);
+  const inspected = await inspectSetup({ ...args, mode: "deep" }, db);
   if (!inspected) throw new DeepRequiresPython();
   const {
     setup: { target, scope },

@@ -25,7 +25,7 @@ import {
   inspectSetup,
   inspectTarget,
   optionalText,
-  commitResolver,
+  diffSummary,
   type Setup,
 } from "./setup-inspection";
 import { transaction } from "./transaction";
@@ -49,40 +49,7 @@ const changed =
   "The selected scan target changed while the scan was starting. Try again.";
 
 async function inspect(db: DatabaseSync, args: Setup) {
-  if (args.diffTargetKind === "working_tree") {
-    if (args.mode !== "diff" || args.scope !== ".") return;
-    const inspected = inspectTarget(args.targetPath, db);
-    if (
-      !inspected?.target.targetMetadata.isGit ||
-      !inspected.target.targetMetadata.reviewChangesSupported
-    )
-      return;
-    const commit = commitResolver(inspected.git);
-    const head = inspected.target.targetMetadata.revision;
-    if (
-      !head ||
-      commit(args.diffBaseRevision || "HEAD", "Working-tree base") !== head ||
-      commit(args.diffHeadRevision || head, "Working-tree HEAD") !== head
-    )
-      throw new Error(
-        "Repository HEAD changed after these working-tree changes were selected. Select Uncommitted changes again.",
-      );
-    const binding = targetBinding(db, inspected.target, inspected.tools);
-    if (!binding) return;
-    const identity = await captureTarget(inspected, ["."], {
-      kind: "working_tree",
-      base: head,
-      head,
-    });
-    if (
-      !identity ||
-      (args.diffContentDigest &&
-        args.diffContentDigest !== identity.diff?.digest)
-    )
-      return;
-    return { binding, identity, scope: ".", summary: "Uncommitted changes" };
-  }
-  const inspected = inspectSetup(args, db);
+  const inspected = await inspectSetup(args, db);
   if (!inspected) return;
   const {
     setup: { target, scope, diffTarget },
@@ -96,15 +63,14 @@ async function inspect(db: DatabaseSync, args: Setup) {
         kind: diffTarget.kind,
         base: diffTarget.baseRevision,
         head: diffTarget.headRevision,
+        ...(diffTarget.kind === "working_tree"
+          ? { digest: diffTarget.contentDigest }
+          : {}),
       }
     : undefined;
   const identity = await captureTarget({ target, tools, git }, [scope], diff);
   if (!identity) return;
-  const summary = diff
-    ? diff.kind === "commit"
-      ? "Commit " + diff.head.slice(0, 7)
-      : diff.base.slice(0, 7) + "…" + diff.head.slice(0, 7)
-    : null;
+  const summary = diffTarget ? diffSummary(diffTarget) : null;
   return { binding, identity, scope, summary };
 }
 
