@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import functools
 import hashlib
 import os
 import platform
@@ -642,6 +643,38 @@ class RepositoryIdentityCache:
         self.targets_by_path = {row["target_path"]: row for row in self.targets.values()}
         self._states: dict[tuple[str, str, str | None], RepositoryTargetState] = {}
         self._origins: dict[str, tuple[str, str] | None] = {}
+
+    def generation_sql(self, alias: str) -> str:
+        return f"{alias}.repository_generation" if self.supports_generation else "NULL"
+
+    def scope_sql(
+        self, scope: RepositoryScanScope | None, alias: str
+    ) -> tuple[str, tuple[str, ...]]:
+        if scope is None:
+            return "1", ()
+        return scope.sql(alias, supports_generation=self.supports_generation)
+
+    @functools.cached_property
+    def legacy_generations(self) -> dict[str, str]:
+        """Targets whose legacy scans can inherit a single recorded generation."""
+        if not self.supports_generation:
+            return {}
+        return dict(
+            self.connection.execute(
+                "SELECT target_id, MIN(repository_generation) FROM scans "
+                "WHERE repository_generation IS NOT NULL GROUP BY target_id "
+                "HAVING COUNT(DISTINCT repository_generation) = 1"
+            )
+        )
+
+    def repository_group(
+        self, row: sqlite3.Row, prefix: str = "", *, infer_legacy: bool = True
+    ) -> tuple[str, str]:
+        target_id = row[prefix + "target_id"]
+        generation = row[prefix + "repository_generation"]
+        if generation is None and infer_legacy:
+            generation = self.legacy_generations.get(target_id)
+        return ("repository", generation) if generation is not None else ("target", target_id)
 
     def for_row(self, row: sqlite3.Row | dict) -> RepositoryTargetState:
         target = self.targets.get(row["target_id"])

@@ -8,7 +8,6 @@ import sqlite3
 import sys
 from argparse import Namespace
 from contextlib import closing, contextmanager
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -24,7 +23,7 @@ def wal_history(source, tmp_path):
     path = tmp_path / "history.sqlite"
     with closing(sqlite3.connect(path)) as reader, closing(sqlite3.connect(path)) as writer:
         source.backup(reader)
-        reader.row_factory = sqlite3.Row
+        reader.row_factory = writer.row_factory = sqlite3.Row
         reader.execute("PRAGMA journal_mode = WAL")
         yield reader, writer
 
@@ -46,6 +45,11 @@ def query_args(**values):
     )
 
 
+def index_scan(db, scan, target):
+    add_scan(db, scan, target, target_id=stable_target_id(target), completed_at=NOW)
+    db.execute("INSERT INTO scan_progress (scan_id,updated_at) VALUES (?,?)", (scan, NOW))
+
+
 @pytest.fixture
 def indexed_collections(workbench_db, tmp_path):
     db = workbench_db
@@ -55,9 +59,8 @@ def indexed_collections(workbench_db, tmp_path):
     with db:
         for i, (scan, target) in enumerate(zip(SCAN_IDS, targets)):
             target.mkdir()
-            add_scan(db, scan, target, target_id=stable_target_id(target), completed_at=NOW)
+            index_scan(db, scan, target)
             add_occurrence(db, scan, f"occurrence-{i}", finding_id=f"finding-{i}")
-            db.execute("INSERT INTO scan_progress (scan_id,updated_at) VALUES (?,?)", (scan, NOW))
     return db, targets
 
 
@@ -95,33 +98,44 @@ def test_history_summaries_only_fetch_recipe_availability(workbench_api, indexed
 
 @pytest.mark.cross_platform
 def test_global_finding_filters_apply_before_pagination(workbench_api, indexed_collections):
-    connection, targets = indexed_collections
+    db, targets = indexed_collections
     query = workbench_api["native_indexes"].list_global_findings
-    connection.execute(
-        "UPDATE finding_occurrences SET severity = 'critical', created_at = '2025-01-01T00:00:00Z' "
-        "WHERE id = 'occurrence-2'"
+    scan = SCAN_IDS[0]
+    target = stable_target_id(targets[0])
+    add_occurrence(db, scan, "by-path", path="src/straße.py")
+    add_occurrence(db, scan, "low", severity="low")
+    add_occurrence(db, scan, "closed")
+    db.execute("UPDATE finding_occurrences SET summary='Straße' WHERE id='occurrence-0'")
+    db.execute(
+        "UPDATE finding_occurrences SET title='Straße' WHERE id IN ('low','closed','occurrence-1')"
     )
-    filters = {"query": "NeEdLe", "status": "open"}
-    first = query(connection, query_args(**filters, limit=1))
-    second = query(connection, query_args(**filters, limit=1, offset=1))
-    assert first["nextOffset"] == 1
-    assert second["nextOffset"] is None
-    assert {first["findings"][0]["scanId"], second["findings"][0]["scanId"]} == {
-        SCAN_IDS[0],
-        SCAN_IDS[1],
-    }
-
-    targeted = query(connection, query_args(**filters, target_id=stable_target_id(targets[0])))
-    assert [finding["scanId"] for finding in targeted["findings"]] == [SCAN_IDS[0]]
-    assert query(connection, query_args(query="needle", severity="low"))["findings"] == []
-    unfiltered = query(connection, query_args())
-    assert set(unfiltered) == {"findings", "limit", "nextOffset", "offset", "projectionAvailable"}
-    assert unfiltered["projectionAvailable"] is True
-    assert [row["scanId"] for row in unfiltered["findings"]] == [
-        SCAN_IDS[2],
-        SCAN_IDS[0],
-        SCAN_IDS[1],
+    db.execute("UPDATE finding_occurrences SET severity='critical' WHERE id='occurrence-2'")
+    db.execute(
+        "INSERT INTO finding_triage(occurrence_id, status, close_reason, note, updated_at) "
+        "VALUES ('closed', 'closed', 'false_positive', 'Guarded', ?)",
+        (NOW,),
+    )
+    all_findings = query(db, query_args())
+    assert set(all_findings) == {"findings", "limit", "nextOffset", "offset", "projectionAvailable"}
+    assert all_findings["projectionAvailable"] is True
+    assert [row["occurrenceId"] for row in all_findings["findings"]] == [
+        "occurrence-2",
+        "by-path",
+        "occurrence-0",
+        "occurrence-1",
+        "low",
+        "closed",
     ]
+    args = query_args(target_id=target, query="  STRASSE ", status="open", severity="high", limit=1)
+    first = query(db, args)
+    assert first["nextOffset"] == 1
+    args.offset = first["nextOffset"]
+    second = query(db, args)
+    assert second["nextOffset"] is None
+    assert [r["occurrenceId"] for r in first["findings"]] == ["by-path"]
+    assert [r["occurrenceId"] for r in second["findings"]] == ["occurrence-0"]
+    path_hits = query(db, query_args(query="NeEdLe"))
+    assert {row["scanId"] for row in path_hits["findings"]} == set(SCAN_IDS[:2])
 
 
 @pytest.mark.cross_platform
@@ -145,37 +159,6 @@ def test_history_orders_each_completed_scan_once(
         {SCAN_IDS[1]} if scoped else set(SCAN_IDS[1:])
     )
     assert order.call_count == (2 if scoped else 3)
-
-
-@pytest.mark.parametrize("matched", [False, True])
-def test_latest_scan_confirmation_uses_group_membership(
-    workbench_api, indexed_collections, matched
-):
-    connection, targets = indexed_collections
-    connection.execute(
-        "UPDATE scans SET target_id = ?, started_at = ? WHERE id = ?",
-        (stable_target_id(targets[0]), "2026-08-01T00:10:00Z", SCAN_IDS[1]),
-    )
-    for index, completed_at in [(0, "2026-08-01T00:30:00Z"), (1, "2026-08-01T00:20:00Z")]:
-        connection.execute(
-            "UPDATE finding_occurrences SET created_at = ? WHERE id = ?",
-            (completed_at, f"occurrence-{index}"),
-        )
-    if matched:
-        link(connection, "occurrence-0", "occurrence-1")
-    else:
-        connection.execute(
-            "UPDATE finding_occurrences SET finding_id = 'finding-0' WHERE id = 'occurrence-1'"
-        )
-    query = workbench_api["native_indexes"].list_global_findings
-    args = query_args(target_id=stable_target_id(targets[0]))
-    (finding,) = query(connection, args)["findings"]
-    assert finding["scanId"] == SCAN_IDS[0]
-    assert finding["knownScanIds"] == SCAN_IDS[:2]
-    assert finding["confirmedInLatestScan"] is True
-    connection.execute("DELETE FROM finding_occurrences WHERE id = 'occurrence-1'")
-    (finding,) = query(connection, args)["findings"]
-    assert finding["confirmedInLatestScan"] is False
 
 
 @pytest.mark.parametrize("same_target_match", [(0, 2), (2, 0)], ids=["legacy-root", "current-root"])
@@ -204,47 +187,39 @@ def test_global_findings_split_linked_group(workbench_api, indexed_collections, 
     }
 
 
-@pytest.mark.parametrize(
-    ("completion", "status", "updated"),
-    [
-        ("2026-10-08T03:00:00+02:00", "closed", "2026-10-08T01:00:01.000001Z"),
-        ("2026-10-07T23:00:02-02:00", "open", "2026-10-07T23:00:02-02:00"),
-        ("2026-10-08T03:00:01.000001+02:00", "closed", "2026-10-08T03:00:01.000001+02:00"),
-    ],
-)
-def test_global_findings_compare_decisions_and_return_original_update_text(
-    workbench_api, indexed_collections, completion, status, updated
+def test_fixed_decision_reopens_only_for_a_strictly_newer_observation(
+    workbench_api, indexed_collections
 ):
-    connection, targets = indexed_collections
-    connection.execute(
-        "UPDATE scans SET target_id = ? WHERE id = ?", (stable_target_id(targets[0]), SCAN_IDS[1])
+    db, targets = indexed_collections
+    args = query_args(target_id=stable_target_id(targets[0]))
+    db.execute("UPDATE scans SET target_id=? WHERE id=?", (args.target_id, SCAN_IDS[1]))
+    db.execute("UPDATE finding_occurrences SET finding_id='finding-0' WHERE id='occurrence-1'")
+    fixed = "2026-10-08T01:00:01.000001Z"
+    db.executemany(
+        "INSERT INTO finding_triage (occurrence_id,status,close_reason,note,updated_at) VALUES (?, 'closed', ?, 'Reviewed', ?)",
+        [
+            ("occurrence-0", "false_positive", "2026-10-08T01:00:01Z"),
+            ("occurrence-1", "already_fixed", fixed),
+        ],
     )
-    connection.execute(
-        "UPDATE finding_occurrences SET finding_id = 'finding-0' WHERE id = 'occurrence-1'"
-    )
-    connection.execute(
-        "UPDATE finding_occurrences SET created_at = ? WHERE id = 'occurrence-0'", (completion,)
-    )
-    connection.execute("UPDATE scans SET updated_at = ? WHERE id = ?", (completion, SCAN_IDS[0]))
-    for index, timestamp, reason in [
-        (0, "2026-10-08T01:00:01Z", "false_positive"),
-        (1, "2026-10-08T01:00:01.000001Z", "already_fixed"),
+    earlier = "2026-10-08T03:00:01+02:00"
+    equal = "2026-10-08T03:00:01.000001+02:00"
+    later = "2026-10-07T23:00:01.000002-02:00"
+    for observed, status, stamp in [
+        (earlier, "closed", fixed),
+        (equal, "closed", equal),
+        (later, "open", later),
     ]:
-        connection.execute(
-            "INSERT INTO finding_triage (occurrence_id, status, close_reason, note, updated_at) VALUES (?, 'closed', ?, 'Synthetic decision', ?)",
-            (f"occurrence-{index}", reason, timestamp),
+        db.execute(
+            "UPDATE finding_occurrences SET created_at=? WHERE id='occurrence-0'", (observed,)
         )
-    before = connection.execute("SELECT id, updated_at FROM scans ORDER BY id").fetchall()
-    (finding,) = workbench_api["native_indexes"].list_global_findings(
-        connection, query_args(target_id=stable_target_id(targets[0]))
-    )["findings"]
-    assert finding["status"] == status
-    assert finding["updatedAt"] == updated
-    (repository,) = workbench_api["native_indexes"].list_repositories(
-        connection, query_args(target_id=stable_target_id(targets[0]))
-    )["repositories"]
-    assert repository["openFindingsCount"] == int(status == "open")
-    assert connection.execute("SELECT id, updated_at FROM scans ORDER BY id").fetchall() == before
+        db.execute("UPDATE scans SET updated_at=? WHERE id=?", (observed, SCAN_IDS[0]))
+        writes = db.total_changes
+        (item,) = workbench_api["native_indexes"].list_global_findings(db, args)["findings"]
+        assert (item["status"], item["updatedAt"]) == (status, stamp)
+        (repository,) = workbench_api["native_indexes"].list_repositories(db, args)["repositories"]
+        assert repository["openFindingsCount"] == int(status == "open")
+        assert db.total_changes == writes
 
 
 @pytest.mark.cross_platform
@@ -382,41 +357,40 @@ def test_scan_findings_support_search_severity_and_triage_filters(
     assert (page["limit"], page["total"], page["nextOffset"]) == (50, 1, None)
 
 
-@pytest.mark.parametrize(
-    ("command", "collection", "status"),
-    [("list-scans", "scans", "complete"), ("list-repositories", "repositories", "scanned")],
-)
-def test_collection_filters_apply_before_pagination(
-    workbench_api, indexed_collections, command, collection, status
+def test_scan_and_repository_pages_count_only_matching_rows(
+    workbench_api, indexed_collections, tmp_path
 ):
-    connection, targets = indexed_collections
-    query = (
-        workbench_api["scan_history"].list_scans
-        if command == "list-scans"
-        else workbench_api["native_indexes"].list_repositories
-    )
-    filters = {"query": "NeEdLe", "status": status}
-    if command == "list-scans":
-        filters["mode"] = "standard"
-    first = query(connection, query_args(**filters, limit=1))
-    second = query(connection, query_args(**filters, limit=1, offset=1))
-    assert first["nextOffset"] == 1
-    assert second["nextOffset"] is None
-    assert {first[collection][0]["targetId"], second[collection][0]["targetId"]} == {
-        stable_target_id(targets[0]),
-        stable_target_id(targets[1]),
-    }
-    targeted = query(
-        connection, query_args(**filters, target_id=stable_target_id(targets[0]), limit=50)
-    )
-    assert targeted["limit"] == 50
-    assert [item["targetId"] for item in targeted[collection]] == [stable_target_id(targets[0])]
-    unfiltered = query(connection, query_args(limit=None))
-    assert set(unfiltered) == {collection}
-    assert len(unfiltered[collection]) == 3
-    if command == "list-repositories":
-        assert query(connection, query_args(status="not_scanned"))[collection] == []
-        assert query(connection, query_args(status="open_findings"))[collection]
+    db, targets = indexed_collections
+    scans = workbench_api["scan_history"].list_scans
+    repos = workbench_api["native_indexes"].list_repositories
+    index_scan(db, "failed", targets[0])
+    db.execute("UPDATE scans SET status='failed' WHERE id='failed'")
+    index_scan(db, "deep", targets[0])
+    db.execute("UPDATE scans SET mode='deep' WHERE id='deep'")
+    empty = workbench_api["ensure_security_target"](db, str(tmp_path / "needle-empty"))
+    first_id, second_id, other_id = map(stable_target_id, targets)
+    for select, collection, filters, size in [
+        (scans, "scans", {"mode": "standard", "status": "complete"}, 5),
+        (repos, "repositories", {"status": "scanned"}, 4),
+    ]:
+        args = query_args(query="NeEdLe", limit=1, **filters)
+        first = select(db, args)
+        assert first["nextOffset"] == 1
+        args.offset = first["nextOffset"]
+        second = select(db, args)
+        assert second["nextOffset"] is None
+        assert {p[collection][0]["targetId"] for p in (first, second)} == {first_id, second_id}
+        page = select(db, query_args(target_id=first_id, limit=None, **filters))
+        assert [r["targetId"] for r in page[collection]] == [first_id]
+        full = select(db, query_args(limit=None))
+        assert set(full) == {collection}
+        assert len(full[collection]) == size
+    assert [r["targetId"] for r in repos(db, query_args(status="not_scanned"))["repositories"]] == [
+        empty
+    ]
+    assert {
+        r["targetId"] for r in repos(db, query_args(status="open_findings"))["repositories"]
+    } == {first_id, second_id, other_id}
 
 
 def test_scan_list_returns_lightweight_running_first_summaries(workbench_api, indexed_collections):
@@ -537,90 +511,62 @@ def test_scan_list_probes_requested_repository_once(
     assert probe.call_args.args[0] == targets[0]
 
 
-@pytest.mark.parametrize(
-    ("exact_saved", "stale_exact", "device_changed"),
-    [(False, False, False), (True, False, False), (True, True, False), (False, False, True)],
-)
-def test_repository_findings_match_directory_aliases_after_exact_paths(
-    workbench_api,
-    indexed_collections,
-    tmp_path,
-    monkeypatch,
-    exact_saved,
-    stale_exact,
-    device_changed,
+def test_exact_repository_spelling_precedes_directory_identity(
+    workbench_api, indexed_collections, tmp_path
 ):
-    connection, targets = indexed_collections
-    alias = tmp_path / "alias"
-    alias.symlink_to(targets[0], target_is_directory=True)
-    resolve = Path.resolve
-
-    def preserve_alias(self, *args, **kwargs):
-        return self if self == alias else resolve(self, *args, **kwargs)
-
-    # Exercise preserved case-alias spelling with an actual directory link.
-    monkeypatch.setattr(Path, "resolve", preserve_alias)
-    if exact_saved:
-        connection.execute(
-            "UPDATE security_targets SET current_path = ? WHERE id = ?",
-            (str(alias), stable_target_id(targets[1])),
-        )
-    selected = 1 if exact_saved else 0
-    if stale_exact or device_changed:
-        metadata = targets[0].stat()
-        connection.execute(
-            "UPDATE scans SET target_device = ?, target_inode = ? WHERE id = ?",
-            (
-                str(metadata.st_dev + 1 if device_changed else metadata.st_dev),
-                str(metadata.st_ino + 1 if stale_exact else metadata.st_ino),
-                SCAN_IDS[selected],
-            ),
-        )
-    result = workbench_api["native_indexes"].list_global_findings(
-        connection, query_args(repository=str(alias))
-    )
-    available = not stale_exact and (not device_changed or sys.platform == "linux")
-    assert result["projectionAvailable"] is available
-    assert [item["scanId"] for item in result["findings"]] == (
-        [SCAN_IDS[selected]] if available else []
-    )
-
-
-@pytest.mark.parametrize("operation", ["list", "matching"])
-@pytest.mark.parametrize("requested_kind", ["saved_alias", "canonical", "unsaved_alias"])
-def test_requested_alias_keeps_its_own_legacy_scan_history(
-    workbench_api, indexed_collections, tmp_path, operation, requested_kind
-):
-    connection, targets = indexed_collections
+    db, targets = indexed_collections
+    canonical = targets[0]
     alias = tmp_path / "saved-alias"
-    alias.symlink_to(targets[0], target_is_directory=True)
-    unsaved_alias = tmp_path / "unsaved-alias"
-    unsaved_alias.symlink_to(targets[0], target_is_directory=True)
-    connection.execute(
-        "UPDATE security_targets SET current_path = ? WHERE id = ?",
-        (str(alias), stable_target_id(targets[1])),
-    )
-    connection.execute("UPDATE scans SET target_path = ? WHERE id = ?", (str(alias), SCAN_IDS[1]))
-    selected, requested = {
-        "saved_alias": (SCAN_IDS[1], alias),
-        "canonical": (SCAN_IDS[0], targets[0]),
-        "unsaved_alias": (SCAN_IDS[0], unsaved_alias),
-    }[requested_kind]
+    alias.symlink_to(canonical, target_is_directory=True)
+    unsaved = tmp_path / "unsaved-alias"
+    unsaved.symlink_to(canonical, target_is_directory=True)
     history = workbench_api["scan_history"]
-    args = query_args(repository=str(requested), limit=None, force=False, after_scan_id=selected)
-    if operation == "list":
-        assert [scan["scanId"] for scan in history.list_scans(connection, args)["scans"]] == [
-            selected
-        ]
-    else:
-        result = history.list_unmatched_scan_pairs(
-            connection,
-            args,
-            backfill_finding_details=lambda *args: None,
-            read_coverage=lambda *args: {},
+    findings = workbench_api["native_indexes"].list_global_findings
+
+    def set_path(index, path):
+        db.execute(
+            "UPDATE security_targets SET current_path=? WHERE id=?",
+            (str(path), stable_target_id(targets[index])),
         )
-        assert result["scanCount"] == 1
-        assert result["repository"] == str(targets[0])
+        db.execute("UPDATE scans SET target_path=? WHERE id=?", (str(path), SCAN_IDS[index]))
+
+    def check_binding(selected):
+        metadata = canonical.stat()
+        for dev, ino, available in [
+            (metadata.st_dev + 1, metadata.st_ino, sys.platform == "linux"),
+            (metadata.st_dev, metadata.st_ino + 1, False),
+            (metadata.st_dev, metadata.st_ino, True),
+        ]:
+            db.execute(
+                "UPDATE scans SET target_device=?, target_inode=? WHERE id=?",
+                (str(dev), str(ino), selected),
+            )
+            result = findings(db, query_args(repository=str(canonical)))
+            assert result["projectionAvailable"] is available
+            assert [f["scanId"] for f in result["findings"]] == ([selected] if available else [])
+
+    # Only the alias has saved history. Resolving the requested canonical path
+    # cannot find that spelling, so membership requires the same directory.
+    set_path(0, alias)
+    check_binding(SCAN_IDS[0])
+    set_path(1, canonical)
+    check_binding(SCAN_IDS[1])
+    for requested, selected in (
+        (alias, SCAN_IDS[0]),
+        (canonical, SCAN_IDS[1]),
+        (unsaved, SCAN_IDS[1]),
+    ):
+        args = query_args(repository=str(requested), force=False, after_scan_id=selected)
+        assert [r["scanId"] for r in history.list_scans(db, args)["scans"]] == [selected]
+        assert [r["scanId"] for r in findings(db, args)["findings"]] == [selected]
+        plan = history.list_unmatched_scan_pairs(
+            db,
+            args,
+            backfill_finding_details=workbench_api["backfill_legacy_finding_details"],
+            read_coverage=lambda scan: {},
+        )
+        assert plan["scanCount"] == 1
+        assert plan["repository"] == str(canonical)
 
 
 @pytest.mark.parametrize("caller_transaction", [False, True])
@@ -628,13 +574,9 @@ def test_repository_filter_uses_one_snapshot_during_triage(
     workbench_api, indexed_collections, tmp_path, monkeypatch, caller_transaction
 ):
     source, _ = indexed_collections
-    path = tmp_path / "history.sqlite"
     indexes = workbench_api["native_indexes"]
-    read_findings = indexes._indexed_findings
-    with closing(sqlite3.connect(path)) as reader, closing(sqlite3.connect(path)) as writer:
-        source.backup(reader)
-        reader.row_factory = sqlite3.Row
-        reader.execute("PRAGMA journal_mode = WAL")
+    read_findings = indexes.finding_states
+    with wal_history(source, tmp_path) as (reader, writer):
 
         def close_after_first_repository(*args, **kwargs):
             yield from read_findings(*args, **kwargs)
@@ -650,7 +592,7 @@ def test_repository_filter_uses_one_snapshot_during_triage(
         if caller_transaction:
             reader.execute("BEGIN")
         with monkeypatch.context() as patch:
-            patch.setattr(indexes, "_indexed_findings", close_after_first_repository)
+            patch.setattr(indexes, "finding_states", close_after_first_repository)
             page = indexes.list_repositories(reader, args)
         assert page["total"] == 3
         assert page["nextOffset"] == 2
@@ -755,134 +697,129 @@ def test_scan_pages_compare_updates_and_preserve_ties(
     assert connection.total_changes == before
 
 
-@pytest.mark.parametrize(
-    ("older", "newer", "equal"),
-    [
-        ("2026-10-08T03:00:00+02:00", "2026-10-08T01:00:00.100000Z", False),
-        ("2026-10-08T03:00:00.1+02:00", "2026-10-08t01:00:00.100000z", True),
-        ("2026-10-08T01:00:00.1Z", "2026-10-08T01:00:00.12Z", False),
-        (
-            "2026-10-08T01:00:00." + "123456789" * 8 + "Z",
-            "2026-10-08T01:00:00." + "234567891" * 8 + "Z",
-            False,
-        ),
-    ],
-)
-def test_scan_start_chronology_keeps_latest_and_first_seen_queries_consistent(
-    workbench_api, indexed_collections, older, newer, equal
+def test_legacy_start_order_drives_known_history_and_latest_confirmation(
+    workbench_api, indexed_collections
 ):
-    connection, targets = indexed_collections
-    target_id = stable_target_id(targets[0])
-    for scan_id, timestamp in zip(SCAN_IDS[:2], (older, newer)):
-        connection.execute(
-            "UPDATE scans SET target_id = ?, started_at = ?, updated_at = ? WHERE id = ?",
-            (target_id, timestamp, "2026-10-08T04:00:00Z", scan_id),
-        )
-        connection.execute(
-            "UPDATE scan_progress SET updated_at = ? WHERE scan_id = ?",
-            ("2026-10-08T04:00:00Z", scan_id),
-        )
-    connection.execute(
-        "UPDATE finding_occurrences SET finding_id = 'finding-0' WHERE id = 'occurrence-1'"
+    db, targets = indexed_collections
+    target = stable_target_id(targets[0])
+    early = "2026-10-08t03:00:00.1+02:00"
+    equal = "2026-10-08T01:00:00.100000z"
+    latest = "2026-10-07T23:00:00." + "123456789" * 8 + "-02:00"
+    db.executemany(
+        "UPDATE scans SET target_id=?, started_at=?, completed_at=NULL, completion_sequence=NULL WHERE id=?",
+        [(target, start, scan) for start, scan in zip([early, latest, equal], SCAN_IDS)],
     )
-    add_occurrence(connection, SCAN_IDS[1], "latest-only", finding_id="finding-1")
-    before = connection.total_changes
+    db.execute("UPDATE finding_occurrences SET finding_id='finding-0' WHERE id='occurrence-1'")
+    link(db, "occurrence-0", "occurrence-2")
     indexes = workbench_api["native_indexes"]
-    findings = {
-        row["findingId"]: row
-        for row in indexes.list_global_findings(connection, query_args())["findings"]
-    }
-    assert findings["finding-1"]["confirmedInLatestScan"] is True
-    assert findings["finding-0"]["knownSince"] == older
-    assert findings["finding-0"]["knownScanIds"] == SCAN_IDS[:2]
-    repository = indexes.list_repositories(connection, query_args(target_id=target_id))[
-        "repositories"
-    ][0]
+    args = query_args(target_id=target)
+    writes = db.total_changes
+    history = workbench_api["scan_history"].list_scans(db, args)["scans"]
+    assert [r["scanId"] for r in history] == [SCAN_IDS[1], SCAN_IDS[0], SCAN_IDS[2]]
+    (repository,) = indexes.list_repositories(db, args)["repositories"]
     assert repository["latestScan"]["scanId"] == SCAN_IDS[1]
-    history = workbench_api["scan_history"].list_scans(connection, query_args(target_id=target_id))[
-        "scans"
-    ]
-    assert [scan["scanId"] for scan in history] == (SCAN_IDS[:2] if equal else SCAN_IDS[1::-1])
-    assert connection.total_changes == before
+    (finding,) = indexes.list_global_findings(db, args)["findings"]
+    assert finding["scanId"] == SCAN_IDS[2]
+    assert finding["knownSince"] == early
+    assert finding["knownScanIds"] == [SCAN_IDS[0], SCAN_IDS[2], SCAN_IDS[1]]
+    assert finding["confirmedInLatestScan"] is True
+    assert db.total_changes == writes
+    db.execute("DELETE FROM finding_occurrences WHERE id='occurrence-1'")
+    (finding,) = indexes.list_global_findings(db, args)["findings"]
+    assert finding["confirmedInLatestScan"] is False
 
 
-@pytest.mark.parametrize("newer_status", ["complete", "running", "failed"])
-def test_repository_latest_scan_uses_completion_order_without_hiding_active_scans(
-    workbench_api, indexed_collections, newer_status
+def test_newer_attempt_leads_repository_until_both_scans_complete(
+    workbench_api, indexed_collections
 ):
-    connection, targets = indexed_collections
-    target_id = stable_target_id(targets[0])
-    connection.execute("UPDATE scans SET completion_sequence = completion_sequence + 100")
-    for index, sequence in [(0, 2), (1, 1)]:
-        connection.execute(
-            "UPDATE scans SET target_id = ?, started_at = ?, completion_sequence = ?, status = ? WHERE id = ?",
-            (
-                target_id,
-                f"2026-08-01T00:{index * 10:02d}:00Z",
-                sequence if index == 0 or newer_status == "complete" else None,
-                "complete" if index == 0 else newer_status,
-                SCAN_IDS[index],
-            ),
+    db, targets = indexed_collections
+    target = stable_target_id(targets[0])
+    db.execute("UPDATE scans SET completion_sequence=NULL")
+    db.execute("UPDATE scans SET completion_sequence=2 WHERE id=?", (SCAN_IDS[0],))
+    db.execute(
+        "UPDATE scans SET target_id=?, started_at='2026-08-01T00:10:00Z' WHERE id=?",
+        (target, SCAN_IDS[1]),
+    )
+    for status, sequence, expected in [
+        ("running", None, SCAN_IDS[1]),
+        ("failed", None, SCAN_IDS[1]),
+        ("complete", 1, SCAN_IDS[0]),
+    ]:
+        db.execute(
+            "UPDATE scans SET status=?, completion_sequence=? WHERE id=?",
+            (status, sequence, SCAN_IDS[1]),
         )
-    repository = workbench_api["native_indexes"].list_repositories(
-        connection, query_args(target_id=target_id)
-    )["repositories"][0]
-    assert repository["latestScan"]["scanId"] == SCAN_IDS[0 if newer_status == "complete" else 1]
+        (repository,) = workbench_api["native_indexes"].list_repositories(
+            db, query_args(target_id=target)
+        )["repositories"]
+        assert repository["latestScan"]["scanId"] == expected
 
 
 @pytest.mark.parametrize("in_transaction", [False, True])
-def test_repository_index_keeps_one_scan_cohort(
-    workbench_api, indexed_collections, tmp_path, in_transaction
+@pytest.mark.parametrize("view", ["repositories", "findings", "feedback"])
+def test_history_reads_keep_one_scan_cohort(
+    workbench_api, indexed_collections, tmp_path, in_transaction, view
 ):
     source, targets = indexed_collections
-    new_scan = "00000000-0000-4000-8000-999999999999"
-    target = stable_target_id(targets[0])
-    query = workbench_api["native_indexes"].list_repositories
+    indexes = workbench_api["native_indexes"]
+    target = {
+        "id": "current",
+        "target_id": stable_target_id(targets[0]),
+        "target_path": str(targets[0]),
+    }
+
+    def read(db):
+        if view == "repositories":
+            return indexes.list_repositories(db)["repositories"]
+        if view == "findings":
+            return indexes.list_global_findings(db, query_args())["findings"]
+        return workbench_api["get_scan_feedback"](db, target)["falsePositives"]
+
+    def dismiss(db, scan):
+        add_occurrence(db, scan, scan, finding_id="reviewed", path="src/control.py")
+        db.execute(
+            "INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at) "
+            "VALUES (?, 'closed', 'false_positive', 'Checked', ?)",
+            (scan, NOW),
+        )
+
+    fresh = tmp_path / "fresh"
     with source:
-        source.execute("DELETE FROM scans WHERE id = ?", (SCAN_IDS[1],))
+        workbench_api["ensure_security_target"](source, str(fresh))
+        dismiss(source, SCAN_IDS[0])
     with wal_history(source, tmp_path) as (reader, writer):
-        before = query(reader)
+        before = read(reader)
         if in_transaction:
             reader.execute("BEGIN")
 
-        def concurrent_commit(cursor, values):
-            # Commit as soon as the first repository row is readable.
-            if reader.row_factory is concurrent_commit:
-                reader.row_factory = sqlite3.Row
+        # Publish a new scan with a new finding and an existing dismissal mid-read.
+        def publish(cursor, row):
+            if SCAN_IDS[0] in row and not writer.total_changes:
                 with writer:
                     writer.execute(
-                        "UPDATE security_targets SET display_name='renamed' WHERE id=?", (target,)
+                        "UPDATE security_targets SET display_name='renamed' WHERE current_path=?",
+                        (str(targets[0]),),
                     )
-                    add_scan(
-                        writer,
-                        new_scan,
-                        targets[0],
-                        target_id=target,
-                        started_at="2030-01-01T00:00:00Z",
-                    )
-                    writer.execute("DELETE FROM workspaces WHERE id=?", (SCAN_IDS[1],))
-                    add_scan(
-                        writer, SCAN_IDS[1], targets[1], target_id=stable_target_id(targets[1])
-                    )
-                    add_occurrence(writer, SCAN_IDS[1], "new-finding")
-                    writer.executemany(
-                        "INSERT INTO scan_progress (scan_id,updated_at) VALUES (?,?)",
-                        [(new_scan, NOW), (SCAN_IDS[1], NOW)],
-                    )
-            return sqlite3.Row(cursor, values)
+                    index_scan(writer, "latest", targets[0])
+                    dismiss(writer, "latest")
+                    add_occurrence(writer, "latest", "new-finding")
+                    index_scan(writer, "first", fresh)
+                    add_occurrence(writer, "first", "first-finding")
+            return sqlite3.Row(cursor, row)
 
-        reader.row_factory = concurrent_commit
-        assert query(reader) == before
+        reader.row_factory = publish
+        assert read(reader) == before
+        assert writer.total_changes
         assert reader.in_transaction is in_transaction
         reader.commit()
-        after = query(reader)["repositories"]
-        assert (
-            after[0]["displayName"],
-            after[0]["scanCount"],
-            after[0]["latestScan"]["scanId"],
-        ) == ("renamed", 2, new_scan)
-        first = next(row for row in after if row["latestScan"]["scanId"] == SCAN_IDS[1])
-        assert (first["scanCount"], first["openFindingsCount"]) == (1, 1)
+        after = read(reader)
+        assert after == read(writer) != before
+        if view == "repositories":
+            by_name = {r["displayName"]: r for r in after}
+            assert by_name["renamed"]["latestScan"]["scanId"] == "latest"
+            assert by_name["renamed"]["scanCount"] == 2
+            assert by_name["fresh"]["latestScan"]["scanId"] == "first"
+            assert by_name["fresh"]["scanCount"] == by_name["fresh"]["openFindingsCount"] == 1
 
 
 def test_repository_summary_skips_projection_of_older_scans(
