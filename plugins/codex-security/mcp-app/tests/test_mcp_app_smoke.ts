@@ -831,7 +831,7 @@ test("the packaged launcher starts without a system runtime and finds Python ins
   );
 });
 
-test("the bundled app lists and renames a saved scan without Python", async (t) => {
+test("the bundled app lists, renames and updates a saved scan without Python", async (t) => {
   const { root, stateDir, connect } = await fixture(t);
   const command = "rename_codex_security_scan";
   const scanId = randomUUID();
@@ -894,6 +894,18 @@ test("the bundled app lists and renames a saved scan without Python", async (t) 
   });
   await alternate.reject(command, { scanId, name: "other" }, /absent-python/);
   await alternate.reject(listScans, {}, /absent-python/);
+  const handoffClaimToken = randomUUID();
+  withDatabase(stateDir, (db) => {
+    db.prepare(
+      "UPDATE scans SET status='running', phase='preflight', handoff_claim_token=? WHERE id=?",
+    ).run(handoffClaimToken, scanId);
+  });
+  const progress = { scanId, handoffClaimToken, phase: "discovery" };
+  await alternate.reject(updateProgress, progress, /absent-python/);
+  assert.equal(
+    (await server.read(updateProgress, progress)).scan.progress.phase,
+    "discovery",
+  );
   withDatabase(stateDir, (db) => {
     const row = db
       .prepare("SELECT hex(name) AS bytes FROM scans WHERE id = ?")

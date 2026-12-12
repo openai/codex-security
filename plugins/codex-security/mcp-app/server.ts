@@ -70,6 +70,11 @@ import {
   type ValidationProviderConfiguration,
 } from "#validation-runtime";
 
+import {
+  phaseSchema,
+  phaseProgressUnitSchema,
+} from "./src/workbench/scan-progress.js";
+
 const USER_INPUT_WAIT_TIMEOUT_MS = 14 * 60 * 1000;
 const trimmedText = z.string().trim();
 const requiredText = trimmedText.min(1);
@@ -378,29 +383,13 @@ const appScanContextUpdateSchema = {
   ...scanSchema,
   userContext: trimmedText,
 };
-const phaseProgressUnitSchema = z.enum([
-  "checks",
-  "threat_surfaces",
-  "review_receipts",
-  "candidate_findings",
-  "validated_findings",
-  "report_artifacts",
-]);
 const progressSchema = {
   deepReviewPass: positiveInteger
     .optional()
     .describe(
       "Current Deep Scan discovery pass. Send it when starting each pass together with that pass's total and zero completed items.",
     ),
-  phase: z
-    .enum([
-      "preflight",
-      "threat_model",
-      "discovery",
-      "validation",
-      "attack_path",
-      "reporting",
-    ])
+  phase: phaseSchema
     .optional()
     .describe(
       "Current workflow phase. Send it immediately when the scan enters a new phase so persisted progress advances.",
@@ -2430,7 +2419,11 @@ function workbench(
     command === "rename-scan" ||
     command === "list-findings" ||
     command === "list-global-findings" ||
-    command === "list-repositories"
+    command === "list-repositories" ||
+    (command === "update-progress" &&
+      fields.modelUpdate &&
+      fields.coordinatorGeneration === undefined &&
+      fields.deepReviewPass === undefined)
   )
     return savedScanCommand(command, fields);
   return runWorkbench(workbenchArgs(command, fields), input);
