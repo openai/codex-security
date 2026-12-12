@@ -269,19 +269,6 @@ def archive_scan(
                 "UPDATE scans SET scan_dir = ?, updated_at = ? WHERE id = ?",
                 (str(archived_scan_dir), timestamp, previous_scan["id"]),
             )
-            connection.execute(
-                """UPDATE finding_workflows SET scan_dir = ?,
-                    results_json = CASE WHEN json_extract(results_json, '$.scan.sarifPath') = ?
-                        THEN json_set(results_json, '$.scan.sarifPath', ?) ELSE results_json END
-                    WHERE scan_id = ? AND scan_dir = ?""",
-                (
-                    str(archived_scan_dir),
-                    str(scan_dir / "exports" / "results.sarif"),
-                    str(archived_scan_dir / "exports" / "results.sarif"),
-                    previous_scan["id"],
-                    str(scan_dir),
-                ),
-            )
 
             def archive_path(value: str | None) -> str | None:
                 if value is None or not Path(value).is_relative_to(scan_dir):
@@ -290,6 +277,16 @@ def archive_scan(
 
             connection.create_function("archive_path", 1, archive_path)
             try:
+                connection.execute(
+                    """UPDATE finding_workflows SET scan_dir = ?,
+                        results_json = json_replace(results_json,
+                            '$.scan.sarifPath',
+                            archive_path(json_extract(results_json, '$.scan.sarifPath')),
+                            '$.scan.ownerSuggestionsPath',
+                            archive_path(json_extract(results_json, '$.scan.ownerSuggestionsPath')))
+                        WHERE scan_id = ? AND scan_dir = ?""",
+                    (str(archived_scan_dir), previous_scan["id"], str(scan_dir)),
+                )
                 for table, columns in (
                     ("scan_artifacts", ("path",)),
                     ("deep_scan_workers", ("prompt_path", "artifact_dir", "result_manifest_path")),

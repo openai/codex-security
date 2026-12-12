@@ -319,17 +319,6 @@ function repositoryId(fullName: string): string {
 }
 
 async function validateWizardOutput(outputDir: string): Promise<void> {
-  let metadata;
-  try {
-    metadata = await lstat(outputDir);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-    throw error;
-  }
-  if (!metadata.isDirectory()) {
-    throw new Error("The scan output must be a real directory.");
-  }
-
   for (const name of ["repositories.csv", "manifest.json", "results.jsonl"]) {
     try {
       await lstat(join(outputDir, name));

@@ -2842,6 +2842,8 @@ export async function main(
   if (!mixedAction && actionFlags[0] === "--mcp" && inspection)
     argv = actionOptions;
   const positionals: string[] = [];
+  const writeProgress = (message: string) =>
+    writeOptionalDiagnostic(errorOutput, message);
   let exitCode = 0;
   let frameworkExit: number | undefined;
   const frameworkCapture = captureOutput();
@@ -2927,10 +2929,7 @@ export async function main(
       runScanImport(options, errorOutput, dependencies),
     );
   function writeCommandError(error: unknown, hint = "") {
-    writeOptionalDiagnostic(
-      errorOutput,
-      `codex-security: ${diagnosticLines(error)}\n${hint}`,
-    );
+    writeProgress(`codex-security: ${diagnosticLines(error)}\n${hint}`);
   }
   function failCommand(error: unknown, status = 2, hint = ""): never {
     exitCode = status;
@@ -3395,8 +3394,7 @@ export async function main(
           scanId = await resolveHistoryId(requestedId, "complete");
         } catch (error) {
           if (useDefaultOutput(format)) {
-            writeOptionalDiagnostic(
-              errorOutput,
+            writeProgress(
               "Use codex-security scans list to find failed or active scans, then pass a scan ID to scans show and scans logs.\n",
             );
           }
@@ -6754,16 +6752,11 @@ export async function main(
             onWarning: (warning) => {
               const message = diagnosticValue(warning);
               if (dashboard !== null) dashboard.note(`Warning: ${message}`);
-              else
-                writeOptionalDiagnostic(
-                  errorOutput,
-                  `codex-security: warning: ${message}\n`,
-                );
+              else writeProgress(`codex-security: warning: ${message}\n`);
             },
             onPlan: (components) => {
               if (dashboard === null && options.maxTotalCost !== undefined)
-                writeOptionalDiagnostic(
-                  errorOutput,
+                writeProgress(
                   `codex-security: ${formatUsd(options.maxTotalCost)} total limit for this invocation. Model-based finding matching and owner suggestions are skipped.\n`,
                 );
               for (const component of components)
@@ -6793,8 +6786,7 @@ export async function main(
                         options.maxTotalCost !== undefined,
                       settings.auth,
                     );
-                    if (line !== null)
-                      writeOptionalDiagnostic(errorOutput, line);
+                    if (line !== null) writeProgress(line);
                   }
                 : (event) =>
                     dashboard?.recordComponentEvent(event, settings.auth),
@@ -6802,8 +6794,7 @@ export async function main(
               if (dashboard !== null)
                 dashboard.showComponents("Combining duplicate findings");
               else
-                writeOptionalDiagnostic(
-                  errorOutput,
+                writeProgress(
                   "codex-security: Matching component findings by root cause...\n",
                 );
             },
@@ -6817,8 +6808,7 @@ export async function main(
                   component.maxCostUsd !== undefined
                     ? ` (${formatUsd(component.maxCostUsd)} per component)`
                     : "";
-                writeOptionalDiagnostic(
-                  errorOutput,
+                writeProgress(
                   `codex-security: ${diagnosticValue(component.name)} ${component.notStarted ? "not started" : component.status}${budget}${component.error === undefined ? "" : `: ${diagnosticValue(component.error)}`}\n`,
                 );
               }
@@ -6826,14 +6816,12 @@ export async function main(
             onComplete: (result) => {
               dashboard?.finishComponents(result);
               stopDashboard();
-              writeOptionalDiagnostic(
-                errorOutput,
+              writeProgress(
                 `Component scans: ${result.completed} complete, ${formatComponentFailures(result.failed, result.notStarted)}.\n${formatComponentSummary(result)}.\nReport: ${errorMessage(result.reportPath)}\n`,
               );
               if (result.retryPlanPath !== undefined) {
                 const path = quoteCliPath(result.retryPlanPath);
-                writeOptionalDiagnostic(
-                  errorOutput,
+                writeProgress(
                   path === diagnosticValue(path)
                     ? `Retry${cliShellLabel(path)} with --components-file ${path} and a new --output-dir.\n`
                     : "Use the retry plan from the output directory with --components-file and a new --output-dir.\n",
@@ -6878,14 +6866,12 @@ export async function main(
               codex.length > 0
                 ? "Reapply your --codex overrides when running this command."
                 : undefined;
-            writeOptionalDiagnostic(
-              errorOutput,
+            writeProgress(
               nextCommand === diagnosticValue(nextCommand)
                 ? `Run this plan: ${nextCommand}\n`
                 : "An argument contains non-printing characters. Use the saved plan with --components-file, a fresh --output-dir and your original options. JSON output includes the exact nextCommand.\n",
             );
-            if (nextCommandNote)
-              writeOptionalDiagnostic(errorOutput, `${nextCommandNote}\n`);
+            if (nextCommandNote) writeProgress(`${nextCommandNote}\n`);
             return {
               ...result,
               nextCommand,
@@ -7142,8 +7128,7 @@ export async function main(
                       }),
                     );
                     if (typeof saved["unavailable"] === "string") {
-                      writeOptionalDiagnostic(
-                        errorOutput,
+                      writeProgress(
                         `codex-security: ${scan.scanId}: ${saved["unavailable"]} Preserving this attempt and starting a new one.\n`,
                       );
                       return undefined;
@@ -7158,8 +7143,7 @@ export async function main(
                           )
                         : null;
                     if (session?.workingDirectory !== scanDir) {
-                      writeOptionalDiagnostic(
-                        errorOutput,
+                      writeProgress(
                         `codex-security: ${scan.scanId}: Original session logs are unavailable. Preserving this attempt and starting a new one.\n`,
                       );
                       return undefined;
@@ -7210,8 +7194,7 @@ export async function main(
             signal: controller.signal,
             onBudget: ({ repositories, attempts, shareUsd }) => {
               if (options.maxTotalCost === undefined) return;
-              writeOptionalDiagnostic(
-                errorOutput,
+              writeProgress(
                 `codex-security: ${formatUsd(options.maxTotalCost)} total limit for this invocation. Pending repositories: ${repositories}. Budget per attempt: ${formatUsd(shareUsd)} across ${formatItemCount(attempts, "slot")} before per-scan limits and overruns.\n`,
               );
             },
@@ -7226,8 +7209,7 @@ export async function main(
             }) => {
               if (matchingNoticePending && status === "started") {
                 matchingNoticePending = false;
-                writeOptionalDiagnostic(
-                  errorOutput,
+                writeProgress(
                   "Model-based finding matching and owner suggestions are skipped for new and resumed scans. Independent bulk checkouts cannot be matched later by scan ID.\n",
                 );
               }
@@ -7239,20 +7221,17 @@ export async function main(
                 maxCostUsd === undefined
                   ? ""
                   : `, ${formatUsd(maxCostUsd)} per repository attempt`;
-              writeOptionalDiagnostic(
-                errorOutput,
+              writeProgress(
                 `codex-security: ${repository} ${status} (attempt ${attempt}${budget}${deferred})${detail === undefined ? "" : `: ${diagnosticValue(detail)}`}\n`,
               );
             },
           });
           if (result.deferred)
-            writeOptionalDiagnostic(
-              errorOutput,
+            writeProgress(
               `codex-security: The budget ran out before ${result.deferred} pending ${result.deferred === 1 ? "row" : "rows"} could start in this invocation. Use --recover to retry failed or interrupted scans. Run without --recover to include unstarted rows.\n`,
             );
           if (result.unstarted)
-            writeOptionalDiagnostic(
-              errorOutput,
+            writeProgress(
               `codex-security: Repositories skipped because they never started: ${result.unstarted}. Run again without --recover to include them.\n`,
             );
           exitCode =
@@ -7435,8 +7414,7 @@ export async function main(
               await writeCliOutput(output, Buffer.from(contents));
             }
           } else {
-            writeOptionalDiagnostic(
-              errorOutput,
+            writeProgress(
               `${format.toUpperCase()}: ${escapeTerminalText(outputPath)}\n`,
             );
           }
@@ -8481,7 +8459,7 @@ export async function main(
           if (useDefaultOutput(format)) {
             if (output.isTTY)
               renderedOutput = `Created ${escapeTerminalText(path)}\n${preview}`;
-            else writeOptionalDiagnostic(errorOutput, preview);
+            else writeProgress(preview);
           }
           return { path };
         } catch (error) {
@@ -9217,7 +9195,7 @@ export async function main(
     frameworkOutput = escapeTerminalText(frameworkOutput, true);
   const writeUpdateNotice = () => {
     if (notice !== undefined && !batchedVerification)
-      writeOptionalDiagnostic(errorOutput, formatUpdateNotice(notice));
+      writeProgress(formatUpdateNotice(notice));
   };
   if (deferredVerificationDiagnostic === undefined) writeUpdateNotice();
   if (frameworkExit !== undefined) {
@@ -9402,7 +9380,7 @@ export async function main(
           () => {},
         );
       } else {
-        writeOptionalDiagnostic(errorOutput, deferredVerificationDiagnostic);
+        writeProgress(deferredVerificationDiagnostic);
       }
       writeUpdateNotice();
     }

@@ -213,6 +213,10 @@ test.each(["model interruption", "lost receipt"] as const)(
       });
       const archived = await run("reload");
       expect(archived.scanDir).not.toBe(scanDir);
+      const state = await new FindingWorkflow(workflowId, environment).get();
+      expect(state?.stages.scan.result).toMatchObject({
+        ownerSuggestionsPath: archived.ownerSuggestionsPath,
+      });
       expect(await readFile(archived.ownerSuggestionsPath!, "utf8")).toBe(
         "synthetic owner report",
       );

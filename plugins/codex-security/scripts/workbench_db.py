@@ -2339,8 +2339,9 @@ def require_reviewed_patch_applied(
             checkout = checkout_root
             junctions = copy_directory_excluding(target, checkout, excluded)
         else:
+            scope_files = tuple(requested_scan_file_paths(scan))
             _, junctions = copy_git_worktree_files(
-                target, checkout_root, excluded, deinitialize_gitlinks=True
+                target, checkout_root, excluded, deinitialize_gitlinks=True, scope_files=scope_files
             )
         short, replay_root = remediation_state.reverse_reviewed_patch(
             target,
@@ -2363,7 +2364,7 @@ def require_reviewed_patch_applied(
             else worktree_content_digest_for_context(
                 checkout_root,
                 pathspec or ".",
-                scope_files=tuple(requested_scan_file_paths(scan)),
+                scope_files=scope_files,
                 git_dir=short or metadata,
                 work_tree=checkout_root,
                 expected_digest=remediation["base_content_digest"],

@@ -703,10 +703,7 @@ async function runCampaign(
                 `attempt-${attempt}`,
               );
               const retained = await lstat(retainedCheckout).catch(
-                (error: NodeJS.ErrnoException) => {
-                  if (error.code !== "ENOENT") throw error;
-                  return undefined;
-                },
+                undefinedIfMissingFile,
               );
               if (retained !== undefined) protectedRoot = retainedCheckout;
               else if (
@@ -1203,13 +1200,10 @@ async function acquireLock(output: string): Promise<() => Promise<void>> {
       throw new Error("A multiscan supervisor is already running.");
     }
     const stale = await recoverLock(output, path, existing.owner);
-    try {
-      return await acquireLock(output);
-    } finally {
-      await rm(join(stale, ".recovering"));
-      if (existing.owner !== undefined) await rm(join(stale, "owner.json"));
-      await rmdir(stale);
-    }
+    await rm(join(stale, ".recovering"));
+    if (existing.owner !== undefined) await rm(join(stale, "owner.json"));
+    await rmdir(stale);
+    return acquireLock(output);
   }
   // Windows file IDs can exceed JavaScript's safe integer range.
   const createdLock = await lstat(path, { bigint: true });
