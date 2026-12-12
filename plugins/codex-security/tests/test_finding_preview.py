@@ -188,9 +188,34 @@ def test_keeps_all_short_cited_snippets_across_legacy_catalogs():
     guidance = {"remediationTests": ["Reject traversal"], "preventiveControls": ["Contain paths"]}
     extra = {"id": "context", "code": "x" * 2_000}
     guidance["rootCause"] = {"evidenceRefs": [item["id"] for item in valid]}
-    legacy = [duplicate, None, {"id": "blank", "code": ""}, *valid[2:4], extra, valid[4], oversized]
-    result = bounded({**guidance, "codeEvidence": valid[:2], "code_evidence": legacy})
+    primary = [
+        {"id": "0", "code": " "},
+        {"id": " ", "code": "unidentified()"},
+        valid[0],
+        duplicate,
+        valid[1],
+    ]
+    legacy = [
+        duplicate,
+        None,
+        {},
+        {"id": "blank", "code": ""},
+        *valid[2:4],
+        extra,
+        valid[4],
+        oversized,
+    ]
+    result = bounded({**guidance, "codeEvidence": primary, "code_evidence": legacy})
     assert result == {**guidance, "codeEvidence": valid}
+
+
+def test_legacy_rows_fill_a_malformed_preferred_catalog():
+    rows = [{"id": str(i), "code": "call()"} for i in range(5)]
+    mixed = {"codeEvidence": None, "code_evidence": rows}
+    assert bounded({**mixed, "validation": mixed}) == {
+        "codeEvidence": rows,
+        "validation": {"codeEvidence": rows[:4]},
+    }
 
 
 @pytest.mark.parametrize("position", [0, 4, 5])

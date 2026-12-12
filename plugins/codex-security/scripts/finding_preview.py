@@ -12,7 +12,13 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from report_projection import code_evidence_rows, merged_root_cause
+from report_projection import (
+    CODE_EVIDENCE_KEYS,
+    code_evidence_catalogs,
+    code_evidence_rows,
+    is_line_number,
+    merged_root_cause,
+)
 from workbench_constants import (
     FINDING_ATTACK_PATH_PREVIEW_BYTES,
     FINDING_CODE_EVIDENCE_RESERVED_ROWS,
@@ -130,7 +136,7 @@ def bounded_finding_details(value: Any) -> dict[str, Any]:
                     section[assessment] = {assessment_key: assessment_value}
         core[key] = bounded_finding_section(section, maximum_bytes, priority_keys, reserved_fields)
 
-    for key in ("codeEvidence", "code_evidence", "provenance", "evidence", "evidenceExcerpt"):
+    for key in (*CODE_EVIDENCE_KEYS, "provenance", "evidence", "evidenceExcerpt"):
         if key in value:
             core[key] = value[key]
     evidence_key, more = reserve_code_evidence(core)
@@ -239,18 +245,20 @@ def bounded_finding_section(
 
 def reserve_code_evidence(fields: dict[str, Any]) -> tuple[str, Iterator[dict[str, Any]]]:
     """Store the first four merged snippets and return their field name and remaining rows."""
-    key = "codeEvidence" if "codeEvidence" in fields else "code_evidence"
-    primary = fields.get(key)
-    alias = fields.pop("code_evidence", None) if key == "codeEvidence" else None
-    rows = _preview_evidence_rows(primary, alias)
-    if isinstance(primary, list) or isinstance(alias, list):
+    preferred, legacy = CODE_EVIDENCE_KEYS
+    key = preferred if preferred in fields else legacy
+    catalogs = code_evidence_catalogs(fields)
+    if key == preferred:
+        fields.pop(legacy, None)
+    rows = _preview_evidence_rows(*catalogs)
+    if catalogs:
         fields[key] = list(islice(rows, FINDING_CODE_EVIDENCE_RESERVED_ROWS))
     return key, rows
 
 
-def _preview_evidence_rows(primary: Any, alias: Any) -> Iterator[dict[str, Any]]:
+def _preview_evidence_rows(*catalogs: list[Any]) -> Iterator[dict[str, Any]]:
     seen = set()
-    for item in code_evidence_rows(primary, alias):
+    for item in code_evidence_rows(*catalogs):
         key = item.get("id")
         if not isinstance(key, str) or not key.strip() or key in seen:
             continue
@@ -267,7 +275,7 @@ def _preview_evidence_rows(primary: Any, alias: Any) -> Iterator[dict[str, Any]]
             line = evidence.get(field)
             if field == "endLine" and line is None:
                 continue
-            if not isinstance(line, int) or isinstance(line, bool) or line < 1:
+            if not is_line_number(line):
                 evidence.pop(field, None)
         yield evidence
 

@@ -33,7 +33,8 @@ DISPOSITION_LABELS = {
 }
 WRITEUP_REPORT_PATH_RE = re.compile(r"^findings/([a-z0-9][a-z0-9._-]*)/\1\.md$")
 INLINE_CODE_RE = r"(?<!`)`[^`\n]+`(?!`)"
-ENTITY_AMP_RE = r"&(?=(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);)"
+ENTITY_AMP_RE = re.compile(r"&(?=(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);)")
+MARKDOWN_PUNCTUATION = r"[\\`*_\[\]<>]"
 # Whole tokens with // or a dotted host and /, ? or #. A bare www link can also
 # start just inside Markdown punctuation.
 URL_TOKEN_RE = re.compile(
@@ -48,12 +49,17 @@ URL_LITERAL_RE = re.compile(
     r"|(?<=[a-z0-9])_+(?=[a-z0-9])|&",
     re.ASCII | re.IGNORECASE,
 )
-MARKDOWN_ESCAPE_RE = re.compile(rf"[\\`*_\[\]<>]|{ENTITY_AMP_RE}")
+MARKDOWN_ESCAPE_RE = re.compile(f"{MARKDOWN_PUNCTUATION}|{ENTITY_AMP_RE.pattern}")
 MARKDOWN_SPAN_RE = re.compile(f"{INLINE_CODE_RE}|{MARKDOWN_ESCAPE_RE.pattern}")
 
 
 class ReportProjectionError(ValueError):
     """Raised when a canonical scan cannot be projected into a valid report."""
+
+
+def _string_field(record: Any, key: str, *, whitespace: str | None = None) -> str | None:
+    value = record.get(key) if isinstance(record, dict) else None
+    return value if isinstance(value, str) and value.strip(whitespace) else None
 
 
 def _has_identity_text(value: Any) -> bool:
@@ -62,26 +68,29 @@ def _has_identity_text(value: Any) -> bool:
 
 def markdown_threat_model_content(model: dict[str, Any]) -> str | None:
     """Return nonblank authored content for a Markdown model, otherwise None."""
-    content = model.get("content")
-    if (
-        model.get("format") == "markdown"
-        and isinstance(content, str)
-        and content.strip(ECMASCRIPT_WHITESPACE)
-    ):
-        return content
-    return None
+    if model.get("format") != "markdown":
+        return None
+    return _string_field(model, "content", whitespace=ECMASCRIPT_WHITESPACE)
 
 
 def _escape_markdown(value: str, *, url_pattern: re.Pattern[str] = URL_LITERAL_RE) -> str:
     if MARKDOWN_ESCAPE_RE.search(value) is None:
         return value
-    literal = bytearray(len(value))
-    for url in URL_TOKEN_RE.finditer(value):
-        for match in url_pattern.finditer(value, *url.span()):
-            literal[match.start() : match.end()] = b"\x01" * len(match[0])
+    # Both scans run left to right, so only the next literal span is needed.
+    literals = (
+        match
+        for url in URL_TOKEN_RE.finditer(value)
+        for match in url_pattern.finditer(value, *url.span())
+    )
+    literal = next(literals, None)
 
     def escape(match: re.Match[str]) -> str:
-        if len(match[0]) > 1 or (match[0] in "_&" and literal[match.start()]):
+        nonlocal literal
+        while literal is not None and literal.end() <= match.start():
+            literal = next(literals, None)
+        if len(match[0]) > 1 or (
+            match[0] in "_&" and literal is not None and literal.start() <= match.start()
+        ):
             return match[0]
         return "\\" + match[0]
 
@@ -131,15 +140,13 @@ def _path_label(value: str, *, ensure_ascii: bool = False) -> str:
 
 def _path_text(value: str, *, ensure_ascii: bool = False) -> str:
     label = _path_label(value, ensure_ascii=ensure_ascii)
-    if label != value or re.search(ENTITY_AMP_RE, value):
-        marker = _code_fence(label, minimum=1)
-        padding = " " if label.startswith("`") or label.endswith("`") else ""
-        return f"{marker}{padding}{label}{padding}{marker}"
-    return re.sub(r"([\\`*_\[\]<>])", r"\\\1", value)
+    if label != value or ENTITY_AMP_RE.search(value):
+        return _inline_code(label)
+    return re.sub(MARKDOWN_PUNCTUATION, r"\\\g<0>", value)
 
 
 def _cell(value: Any) -> str:
-    return _text(value, "none").replace("|", "\\|").replace("\n", "<br>")
+    return _text(value, "none").replace("|", "\\|")
 
 
 def explicit_candidate_id_values(finding: dict[str, Any]) -> Iterator[Any]:
@@ -150,23 +157,12 @@ def explicit_candidate_id_values(finding: dict[str, Any]) -> Iterator[Any]:
 
 def _deep_report_id(finding: dict[str, Any]) -> str:
     extensions = finding.get("extensions")
-    if isinstance(extensions, dict):
-        report_id = extensions.get("reportId")
-        if isinstance(report_id, str) and report_id.strip():
-            return report_id
-        ledger_row_id = extensions.get("ledgerRowId")
-        if isinstance(ledger_row_id, str) and ledger_row_id.strip():
-            return ledger_row_id
-    identity = finding.get("identity")
-    if isinstance(identity, dict):
-        instance = identity.get("instance")
-        if isinstance(instance, str) and instance.strip():
-            return instance
-    occurrence_id = finding.get("occurrenceId")
     return (
-        occurrence_id
-        if isinstance(occurrence_id, str) and occurrence_id.strip()
-        else "Unidentified report"
+        _string_field(extensions, "reportId")
+        or _string_field(extensions, "ledgerRowId")
+        or _string_field(finding.get("identity"), "instance")
+        or _string_field(finding, "occurrenceId")
+        or "Unidentified report"
     )
 
 
@@ -188,16 +184,6 @@ def _deep_candidate_key(finding: dict[str, Any]) -> str | tuple[str | None, str]
     return owner if _has_identity_text(owner) else None, candidate
 
 
-def _has_deep_child_metadata(finding: dict[str, Any]) -> bool:
-    extensions = finding.get("extensions")
-    if not isinstance(extensions, dict):
-        return False
-    return any(
-        isinstance(extensions.get(field), str) and extensions[field].strip()
-        for field in ("candidateId", "reportId")
-    )
-
-
 def uses_deep_presentation(coverage: dict[str, Any], findings: list[dict[str, Any]]) -> bool:
     """Select deep-report formatting for repository scans in deep mode and scoped scans with deep-child metadata."""
     if coverage.get("mode") == "deep_repository":
@@ -206,7 +192,11 @@ def uses_deep_presentation(coverage: dict[str, Any], findings: list[dict[str, An
         return False
     # Scoped deep scans can arrive as scoped_path artifacts. The child ids are
     # the stable deep-scan signal; ordinary scoped scans do not emit them.
-    return any(_has_deep_child_metadata(finding) for finding in findings)
+    return any(
+        _string_field(finding.get("extensions"), key)
+        for finding in findings
+        for key in ("candidateId", "reportId")
+    )
 
 
 def _deep_title_parts(finding: dict[str, Any], report_id: str) -> tuple[str, str | None]:
@@ -218,15 +208,11 @@ def _deep_title_parts(finding: dict[str, Any], report_id: str) -> tuple[str, str
     if match is None:
         return normalized, None
     annotation = match.group(2)
-    extensions = finding.get("extensions")
-    recognized_ids = [report_id]
-    if isinstance(extensions, dict):
-        ledger_row_id = extensions.get("ledgerRowId")
-        if isinstance(ledger_row_id, str) and ledger_row_id.strip():
-            recognized_ids.append(ledger_row_id)
+    ledger = _string_field(finding.get("extensions"), "ledgerRowId")
     if any(
-        annotation == report_id or annotation.startswith(f"{report_id};")
-        for report_id in recognized_ids
+        annotation == key or annotation.startswith(f"{key};")
+        for key in (report_id, ledger)
+        if key is not None
     ):
         return match.group(1), annotation
     return normalized, None
@@ -297,17 +283,24 @@ def _bullet_section(heading: str, items: list[str]) -> list[str]:
     return ["", heading, *(f"- {_escape_block_marker(item)}" for item in items)] if items else []
 
 
+CODE_EVIDENCE_KEYS = ("codeEvidence", "code_evidence")
+_EVIDENCE_REF_KEYS = ("evidenceRefs", "evidence_refs")
+
+
+def _evidence_refs(section: dict[str, Any]) -> Iterator[str]:
+    for key in _EVIDENCE_REF_KEYS:
+        yield from _string_values(section.get(key))
+
+
+def code_evidence_catalogs(section: dict[str, Any]) -> list[list[Any]]:
+    return [section[key] for key in CODE_EVIDENCE_KEYS if isinstance(section.get(key), list)]
+
+
 def code_evidence_rows(*catalogs: Any) -> Iterator[dict[str, Any]]:
     """Yield evidence objects with nonblank code in their original order."""
     for items in catalogs:
         if isinstance(items, list):
-            yield from (
-                item
-                for item in items
-                if isinstance(item, dict)
-                and isinstance(item.get("code"), str)
-                and item["code"].strip()
-            )
+            yield from (item for item in items if _string_field(item, "code"))
 
 
 def code_evidence_coordinates(item: dict[str, Any]) -> dict[str, Any]:
@@ -318,7 +311,7 @@ def code_evidence_coordinates(item: dict[str, Any]) -> dict[str, Any]:
 
 def embedded_code_evidence(section: dict[str, Any]) -> Iterator[dict[str, Any]]:
     """Collect code evidence from both supported field spellings."""
-    return code_evidence_rows(section.get("codeEvidence"), section.get("code_evidence"))
+    return code_evidence_rows(*code_evidence_catalogs(section))
 
 
 def _code_evidence_catalog(finding: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -334,15 +327,16 @@ def _section_code_evidence(
 ) -> list[dict[str, Any]]:
     unique: dict[tuple[str, str], dict[str, Any]] = {}
     for section in sections:
-        referenced = (
-            catalog[ref]
-            for key in ("evidenceRefs", "evidence_refs")
-            for ref in _string_values(section.get(key))
-            if ref in catalog
-        )
+        referenced = (catalog[ref] for ref in _evidence_refs(section) if ref in catalog)
         for item in chain(referenced, embedded_code_evidence(section)):
             unique.setdefault((str(item.get("id", "")), item["code"]), item)
     return list(unique.values())
+
+
+def _summary_record(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    return {"summary": value} if isinstance(value, str) else {}
 
 
 def merged_root_cause(value: dict[str, Any]) -> tuple[str | None, Any]:
@@ -353,13 +347,7 @@ def merged_root_cause(value: dict[str, Any]) -> tuple[str | None, Any]:
     if len(keys) == 1:
         detail = value[keys[0]]
         return keys[0], detail if isinstance(detail, (str, dict)) else None
-    details: list[dict[str, Any]] = []
-    for key in keys:
-        detail = value[key]
-        if isinstance(detail, str):
-            details.append({"summary": detail})
-        elif isinstance(detail, dict):
-            details.append(detail)
+    details = [_summary_record(value[key]) for key in keys if isinstance(value[key], (str, dict))]
     if not details:
         return keys[0], None
 
@@ -376,60 +364,32 @@ def merged_root_cause(value: dict[str, Any]) -> tuple[str | None, Any]:
     }
     for detail in details:
         for field, item in detail.items():
-            if field in (
-                "evidenceRefs",
-                "evidence_refs",
-                "codeEvidence",
-                "code_evidence",
-                "language",
-            ):
+            if field in CODE_EVIDENCE_KEYS or field in _EVIDENCE_REF_KEYS or field == "language":
                 continue
             if field in text_fields and (not isinstance(item, str) or not item.strip()):
                 continue
             current = merged.get(field)
-            if (
-                field not in merged
-                or current in (None, "", [], {})
-                or (isinstance(current, str) and not current.strip())
-            ):
+            if current in (None, "", [], {}) or (isinstance(current, str) and not current.strip()):
                 merged[field] = item
 
-    evidence_values = [
-        detail[field]
-        for detail in details
-        for field in ("evidenceRefs", "evidence_refs")
-        if field in detail
-    ]
-    if evidence_values:
+    if any(key in detail for detail in details for key in _EVIDENCE_REF_KEYS):
         merged["evidenceRefs"] = list(
-            dict.fromkeys(item for evidence in evidence_values for item in _string_values(evidence))
+            dict.fromkeys(ref for detail in details for ref in _evidence_refs(detail))
         )
 
     embedded_evidence = [
-        item
-        for detail in details
-        for field in ("codeEvidence", "code_evidence")
-        for item in (detail.get(field, []) if isinstance(detail.get(field), list) else [])
+        item for detail in details for catalog in code_evidence_catalogs(detail) for item in catalog
     ]
     if embedded_evidence:
         merged["codeEvidence"] = embedded_evidence
 
     code = merged.get("code")
-    matching_details = (
-        details
-        if not isinstance(code, str) or not code.strip()
-        else [detail for detail in details if detail.get("code") == code]
-    )
-    language = next(
-        (
-            detail["language"]
-            for detail in matching_details
-            if isinstance(detail.get("language"), str) and detail["language"].strip()
-        ),
-        None,
-    )
-    if language is not None:
-        merged["language"] = language
+    for detail in details:
+        if code is not None and detail.get("code") != code:
+            continue
+        if language := _string_field(detail, "language"):
+            merged["language"] = language
+            break
     return keys[0], merged
 
 
@@ -437,10 +397,8 @@ def _root_cause_code_evidence(
     finding: dict[str, Any], root_cause: dict[str, Any], catalog: dict[str, dict[str, Any]]
 ) -> list[dict[str, Any]]:
     evidence = _section_code_evidence(catalog, root_cause)
-    legacy_code = root_cause.get("code")
-    if not isinstance(legacy_code, str) or not legacy_code.strip():
-        return evidence
-    if any(item["code"] == legacy_code for item in evidence):
+    legacy_code = _string_field(root_cause, "code")
+    if legacy_code is None or any(item["code"] == legacy_code for item in evidence):
         return evidence
     root_location = next(
         (
@@ -461,6 +419,10 @@ def _root_cause_code_evidence(
     ]
 
 
+def is_line_number(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
 def _code_evidence_location(item: dict[str, Any]) -> str:
     if isinstance(location := item.get("location"), str):
         return " ".join(location.split())
@@ -471,9 +433,9 @@ def _code_evidence_location(item: dict[str, Any]) -> str:
     if not isinstance(path, str) or not path:
         return ""
     path = _path_label(path)
-    if not isinstance(start, int) or isinstance(start, bool) or start < 1:
+    if not is_line_number(start):
         return path
-    if not isinstance(end, int) or isinstance(end, bool) or end <= start:
+    if not is_line_number(end) or end <= start:
         return f"{path}:{start}"
     return f"{path}:{start}-{end}"
 
@@ -481,6 +443,12 @@ def _code_evidence_location(item: dict[str, Any]) -> str:
 def _code_fence(code: str, minimum: int = 3) -> str:
     longest_run = max((len(match.group(0)) for match in re.finditer(r"`+", code)), default=0)
     return "`" * max(minimum, longest_run + 1)
+
+
+def _inline_code(text: str) -> str:
+    marker = _code_fence(text, minimum=1)
+    padding = " " if text.startswith("`") or text.endswith("`") else ""
+    return f"{marker}{padding}{text}{padding}{marker}"
 
 
 def _code_evidence_lines(evidence: list[dict[str, Any]]) -> list[str]:
@@ -495,9 +463,7 @@ def _code_evidence_lines(evidence: list[dict[str, Any]]) -> list[str]:
         fence = _code_fence(code)
         heading = f"**{label}**"
         if location:
-            marker = _code_fence(location, minimum=1)
-            padding = " " if location.startswith("`") or location.endswith("`") else ""
-            heading += f" — {marker}{padding}{location}{padding}{marker}"
+            heading += f" — {_inline_code(location)}"
         lines.extend(["", heading])
         if explanation:
             lines.extend(["", _escape_block_marker(explanation)])
@@ -624,21 +590,27 @@ def _finding_header(number: int, finding: dict[str, Any]) -> list[str]:
     ]
 
 
+def _assessment_rows(assessment: dict[str, Any], *keys: str) -> list[str]:
+    return [
+        f"- **{key.capitalize()}:** {value}"
+        for key in keys
+        if (value := _text(assessment.get(key), ""))
+    ]
+
+
 def _finding_section(number: int, finding: dict[str, Any]) -> list[str]:
     validation = finding.get("validation") if isinstance(finding.get("validation"), dict) else {}
-    _, raw_root_cause = merged_root_cause(finding)
-    root_cause = raw_root_cause if isinstance(raw_root_cause, dict) else {}
+    root_cause = _summary_record(merged_root_cause(finding)[1])
     attack_path = finding.get("attackPath") if isinstance(finding.get("attackPath"), dict) else {}
     dataflow_sections = [
-        {"summary": value} if isinstance(value, str) else value
+        _summary_record(attack_path[key])
         for key in ("dataFlow", "dataflow", "data_flow")
-        if isinstance((value := attack_path.get(key)), (str, dict))
+        if key in attack_path
     ]
-    dataflow: dict[str, Any] = {}
+    dataflow: dict[str, str] = {}
     for section in dataflow_sections:
         for key in ("summary", "source", "sink", "outcome"):
-            value = section.get(key)
-            if isinstance(value, str) and value.strip():
+            if value := _string_field(section, key):
                 dataflow.setdefault(key, value)
     transformations = dict.fromkeys(
         value
@@ -646,34 +618,16 @@ def _finding_section(number: int, finding: dict[str, Any]) -> list[str]:
         for value in _string_values(section.get("transformations"))
         if value.strip()
     )
-    raw_reachability = attack_path.get("reachability")
-    reachability = (
-        {"summary": raw_reachability}
-        if isinstance(raw_reachability, str)
-        else raw_reachability
-        if isinstance(raw_reachability, dict)
-        else {}
-    )
+    reachability = _summary_record(attack_path.get("reachability"))
     severity = finding["severity"]
-    validation_outcomes = [
-        (label, text)
-        for label, key in (
-            ("Status", "status"),
-            ("Disposition", "disposition"),
-            ("Result", "result"),
-        )
-        if (text := _text(validation.get(key), ""))
-    ]
+    validation_outcomes = _assessment_rows(validation, "status", "disposition", "result")
     validation_summary = _text(
         validation.get("summary"),
         "Validation outcomes are recorded below."
         if validation_outcomes
         else f"{finding['confidence']['rationale']} Validation details were not recorded separately.",
     )
-    root_cause_summary = _text(
-        raw_root_cause if isinstance(raw_root_cause, str) else root_cause.get("summary"),
-        "",
-    )
+    root_cause_summary = _text(root_cause.get("summary"), "")
     catalog = _code_evidence_catalog(finding)
     root_cause_code_evidence = _root_cause_code_evidence(finding, root_cause, catalog)
     validation_code_evidence = _section_code_evidence(catalog, validation)
@@ -711,7 +665,7 @@ def _finding_section(number: int, finding: dict[str, Any]) -> list[str]:
     if validation.get("method"):
         lines.extend(["", f"Validation method: {_text(validation['method'], 'not recorded')}"])
     if validation_outcomes:
-        lines.extend(["", *(f"- **{label}:** {value}" for label, value in validation_outcomes)])
+        lines.extend(["", *validation_outcomes])
     lines.extend(_code_evidence_lines(validation_code_evidence))
     for label, key in (
         ("Assertions", "assertions"),
@@ -722,9 +676,8 @@ def _finding_section(number: int, finding: dict[str, Any]) -> list[str]:
         lines.extend(_bullet_section(f"{label}:", _strings(validation.get(key))))
     lines.extend(["", "#### Dataflow", "", _escape_block_marker(dataflow_summary)])
     lines.extend(_bullet_section("Attack steps:", _strings(attack_path.get("steps"))))
-    for label, key in (("Source", "source"), ("Sink", "sink"), ("Outcome", "outcome")):
-        if dataflow.get(key):
-            lines.extend(["", f"- **{label}:** {_text(dataflow[key], 'not recorded')}"])
+    for row in _assessment_rows(dataflow, "source", "sink", "outcome"):
+        lines.extend(["", row])
     lines.extend(
         _bullet_section("Transformations:", [_text(value, "") for value in transformations])
     )
@@ -772,19 +725,9 @@ def _finding_section(number: int, finding: dict[str, Any]) -> list[str]:
             continue
         if not isinstance(assessment, dict):
             continue
-        details = [
-            (detail_label, text)
-            for detail_label, detail_key in (
-                ("Level", "level"),
-                ("Rationale", "rationale"),
-                ("Why", "why"),
-            )
-            if (text := _text(assessment.get(detail_key), ""))
-        ]
+        details = _assessment_rows(assessment, "level", "rationale", "why")
         if details:
-            lines.extend(
-                ["", f"{label} assessment:", *(f"- **{name}:** {value}" for name, value in details)]
-            )
+            lines.extend(["", f"{label} assessment:", *details])
     lines.extend(_remediation_section(finding))
     return lines
 
