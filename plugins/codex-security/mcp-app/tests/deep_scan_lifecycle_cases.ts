@@ -632,7 +632,7 @@ export async function testDeepScanLifecycle(context: TestContext) {
     await executor.discoveryStarted.promise;
     store.run.coordinatorGeneration = 2;
     const heartbeat = coordinator.renewHeartbeat();
-    await new Promise(setImmediate);
+    await nextTurn();
     registry.shutdown("fixture transport closed");
     const terminal = await coordinator.wait(undefined, 5_000);
     // Release the old implementation's detached observer even on failure.
