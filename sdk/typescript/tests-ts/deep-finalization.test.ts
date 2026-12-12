@@ -160,6 +160,7 @@ const outcomes = [
   "completed-after-mcp-rejoin",
   "restart",
   "restart-changed-target",
+  "restart-removed-path",
   "restart-selection-unavailable",
   "restart-historical",
   "restart-historical-edited",
@@ -282,7 +283,14 @@ for (const {
   const resumedStop = outcome.includes("-resumed-");
   const restart = outcome.startsWith("restart") || resumedStop;
   const historical = outcome.startsWith("restart-historical");
+  const target =
+    outcome === "restart-removed-path" ? ["extract.py"] : undefined;
+  const postScanPrompt =
+    outcome === "published-before-cancellation" || target
+      ? undefined
+      : followUp;
   const drift =
+    target !== undefined ||
     outcome === "restart-changed-target" ||
     outcome === "restart-selection-unavailable";
   const localRecovery =
@@ -827,8 +835,9 @@ for (const {
         await expect(
           client.run(repository, {
             mode: "deep",
+            target,
             postScanPrompt:
-              resumedStop || compressionRuntime ? undefined : followUp,
+              resumedStop || compressionRuntime ? undefined : postScanPrompt,
             ...(budgeted ? { maxCostUsd: 0.004 } : {}),
           }),
         ).rejects.toThrow("Synthetic publication write failure");
@@ -846,10 +855,23 @@ for (const {
         expect(commands).not.toContain("fail-scan");
         await client.close();
         if (drift) {
-          await writeFile(join(repository, "extract.py"), "# New checkout\n");
+          if (target) git(repository, "mv", "extract.py", "renamed.py");
+          else
+            await writeFile(join(repository, "extract.py"), "# New checkout\n");
           git(repository, "commit", "-qam", "changed");
         }
         client = makeClient();
+        if (target) {
+          await expect(
+            client.run(repository, {
+              mode: "deep",
+              target: ["renamed.py"],
+              resumeScanId: scanId,
+              outputDir: scanDir,
+            }),
+          ).rejects.toThrow("mismatched scan resume context");
+          expect(openedResumeSessions).toBe(0);
+        }
         if (archivedWorkerUsage) {
           const archive = join(workerHome, "archived_sessions");
           await mkdir(archive, { recursive: true });
@@ -1399,10 +1421,10 @@ for (const {
       }
       const result = await client.run(repository, {
         mode: "deep",
+        target,
         signal: cancellation.signal,
         onWarning: (message) => reportedWarnings.push(message),
-        postScanPrompt:
-          outcome === "published-before-cancellation" ? undefined : followUp,
+        postScanPrompt,
         ...(restart ? { resumeScanId: scanId, outputDir: scanDir } : {}),
       });
       expect(result.threadId).toBe(threadId);
@@ -1433,6 +1455,11 @@ for (const {
         "Validate the resolved destination before writing.",
       );
       if (drift) {
+        if (target) {
+          expect(result.manifest.scan.scope.includePaths).toEqual(target);
+          expect(openedResumeSessions).toBe(0);
+        }
+        expect(await readFile(selectedPath)).toEqual(selectedBytes!);
         expect(result.manifest.scan.target.revision).toBe(revision);
         expect(
           reportedWarnings.some((warning) => /changed|revision/.test(warning)),
@@ -1469,13 +1496,7 @@ for (const {
       }
       expect(modelInputs.filter((input) => input !== followUp).length).toBe(1);
       expect(modelInputs.filter((input) => input === followUp).length).toBe(
-        outcome === "published-before-cancellation"
-          ? 0
-          : localRecovery
-            ? 1
-            : restart
-              ? 2
-              : 1,
+        !postScanPrompt ? 0 : restart && !localRecovery ? 2 : 1,
       );
       const completed = await runWorkbench(
         { ...workbenchOptions!, signal: undefined },

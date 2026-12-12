@@ -2419,11 +2419,21 @@ export class CodexSecurity {
         throwIfAborted(signal, scanDir);
       };
 
-      // Workflows reuse the prepared prompts and deep settings, but validate the
-      // output only when starting new work; a completed workflow may already own it.
+      // The workbench decides whether a Deep resume still needs live source files.
+      const resumePaths =
+        options.resumeScanId !== undefined &&
+        options.mode === "deep" &&
+        Array.isArray(options.target)
+          ? [...options.target]
+          : undefined;
+      // Workflows reuse prepared prompts and validate output only for new work.
       const inputs =
         preparedInputs === undefined
-          ? await this.#prepareLocalInputs(repository, options, signal)
+          ? await this.#prepareLocalInputs(
+              repository,
+              resumePaths ? { ...options, target: "repository" } : options,
+              signal,
+            )
           : {
               ...preparedInputs,
               outputDir: await prepareScanOutputDir(
@@ -2433,7 +2443,6 @@ export class CodexSecurity {
             };
       const {
         repository: repo,
-        target: normalized,
         mode,
         outputDir: requestedOutput,
         protectedRoot,
@@ -2550,7 +2559,7 @@ export class CodexSecurity {
       if (
         !hosted &&
         mode === "standard" &&
-        (normalized.kind === "repository" || normalized.kind === "paths")
+        (inputs.target.kind === "repository" || inputs.target.kind === "paths")
       ) {
         releaseStandardScan = await acquireScanExecutionLock(
           stateDirectory,
@@ -2696,6 +2705,30 @@ export class CodexSecurity {
         stagedPluginRoot = staged?.root;
       }
       const shellPluginRoot = stagedPluginRoot ?? runtime.plugin.pluginRoot;
+      const workbenchOptions: WorkbenchCommandOptions = {
+        python,
+        pluginRoot: runtime.plugin.pluginRoot,
+        environment: {
+          ...environmentWithGit(git.environment, git),
+          CODEX_HOME: runtime.codexHome,
+          ...sqliteEnvironment,
+          CODEX_SECURITY_STATE_DIR: stateDirectory,
+        },
+        signal,
+        failureMessage: "Could not save the Codex Security scan",
+      };
+      checkOpen();
+      const resumeRegistration =
+        options.resumeScanId !== undefined
+          ? await workbench(workbenchOptions, [
+              "get-cli-scan-resume",
+              "--scan-id",
+              options.resumeScanId,
+            ])
+          : undefined;
+      const normalized = resumePaths
+        ? await resumePathTarget(repo, resumePaths, resumeRegistration, signal)
+        : inputs.target;
       const skillName = skillNameFor(normalized, mode);
       // Native no-turn resume retains saved permissions; exec refreshes them.
       // Keep the parent for its ChatGPT advisory and configured Node launcher.
@@ -3005,27 +3038,6 @@ export class CodexSecurity {
         recipe["postScanPrompt"] = options.postScanPrompt;
       if (options.validationPrompt !== undefined)
         recipe["validationMode"] = "custom";
-      const workbenchOptions: WorkbenchCommandOptions = {
-        python,
-        pluginRoot: runtime.plugin.pluginRoot,
-        environment: {
-          ...environmentWithGit(git.environment, git),
-          CODEX_HOME: runtime.codexHome,
-          ...sqliteEnvironment,
-          CODEX_SECURITY_STATE_DIR: stateDirectory,
-        },
-        signal,
-        failureMessage: "Could not save the Codex Security scan",
-      };
-      checkOpen();
-      const resumeRegistration =
-        options.resumeScanId !== undefined
-          ? await workbench(workbenchOptions, [
-              "get-cli-scan-resume",
-              "--scan-id",
-              options.resumeScanId,
-            ])
-          : undefined;
       const discover = this.#dependencies.resolveScanCyberAccessProgram;
       if (resumeRegistration || inputs.retryRecipe) {
         const savedProgram = savedCyberAccessProgram(
@@ -7049,6 +7061,42 @@ function savedCyberAccessProgram(recipe: unknown) {
     return ScanSettingsSchema.shape.cyberAccessProgram.parse(
       recipe["cyberAccessProgram"] ?? recipe["requestedCyberAccessProgram"],
     );
+}
+
+async function resumePathTarget(
+  repository: string,
+  requested: readonly string[],
+  registration: JsonObject | undefined,
+  signal: AbortSignal,
+): Promise<NormalizedTarget> {
+  const recipe = registration?.["recipe"];
+  const target = isRecord(recipe) ? recipe["target"] : undefined;
+  // Frozen scope names may have disappeared. Aliases and parent traversals
+  // still need filesystem resolution before comparing them with the recipe.
+  if (
+    registration?.["finalizationSelected"] === true &&
+    isRecord(target) &&
+    target["kind"] === "paths" &&
+    requested.length &&
+    requested.every(
+      (path) =>
+        typeof path === "string" && path && !path.split(/[/\\]/).includes(".."),
+    )
+  ) {
+    const paths = [
+      ...new Set(
+        requested.map(
+          (path) =>
+            relative(repository, resolveRepositoryPath(path, repository))
+              .split(sep)
+              .join("/") || ".",
+        ),
+      ),
+    ];
+    if (isDeepStrictEqual(target["paths"], paths))
+      return { kind: "paths", paths };
+  }
+  return normalizeTarget(repository, requested, signal);
 }
 
 function scanRecipe({

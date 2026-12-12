@@ -63,6 +63,7 @@ afterEach(cleanup);
 
 type ResumeOptions = {
   mode?: "deep" | "standard";
+  paths?: string[];
   bulk?: boolean;
   settings?: Pick<
     ScanOptions,
@@ -133,6 +134,7 @@ async function workspace(bulk = false) {
 const context = "Keep the original scan instructions.";
 async function interruptedScan({
   mode = "deep",
+  paths = [],
   bulk = false,
   settings = {},
   resolvedDeep = false,
@@ -191,7 +193,7 @@ async function interruptedScan({
   const knowledgeSnapshot = bulk ? undefined : knowledge;
   const recipe = {
     repository,
-    target: { kind: "repository", paths: [] },
+    target: { kind: paths.length ? "paths" : "repository", paths },
     mode,
     config: {
       model: "gpt-5.6-sol",
@@ -1792,6 +1794,34 @@ test("bulk recovery keeps the selected attempt when session logs are missing", a
   expect(attempts).toMatchObject([
     { resumeScanId: f.scanId, outputDir: f.scanDir },
   ]);
+});
+
+test("CLI publishes the selected Deep Scan after a scoped file is deleted", async () => {
+  const f = await interruptedScan({ paths: ["source.py"] });
+  await finishDiscovery(f);
+  await rm(join(f.repository, "source.py"));
+  await expect(f.scanCommand("get-cli-scan-resume")).rejects.toThrow(
+    "revision or contents changed",
+  );
+  saveBudgetSelection(f);
+  const { code, output, error } = await f.resume(
+    resumeDependencies(f, () => ({
+      startThread: () => fail("Unexpected new session"),
+      resumeThread: () => fail("Unexpected resumed session"),
+    })),
+  );
+  // The CLI signals checkout drift even when the saved report was published.
+  expect(code, error).toBe(2);
+  expect(error).toContain("Scan target changed during execution");
+  const result = JSON.parse(output);
+  expect(result.warnings).toContainEqual(
+    expect.stringContaining("original snapshot"),
+  );
+  expect(result.manifest.scan).toMatchObject({
+    id: f.scanId,
+    status: "completed",
+    scope: { includePaths: ["source.py"] },
+  });
 });
 
 test("reader resumes a saved budget selection without model work", async () => {
