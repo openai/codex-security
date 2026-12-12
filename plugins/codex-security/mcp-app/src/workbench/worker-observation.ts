@@ -1,17 +1,13 @@
-import { hash } from "node:crypto";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
-import { contractJson } from "../contract-json";
 import { isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
-import {
-  readCompletionFile,
-  readCompletionArtifact,
-  type CompletionScan,
-} from "./completion-binding";
-import { completionDocument, simpleParent } from "./completion-parent";
+import type { CompletionScan } from "./completion-binding";
 import { trustedRoot } from "./finding-artifacts";
+import { getWorkerOutputs } from "./worker-archives";
+import { selectWorkerCheckpoint } from "./worker-checkpoint";
+import { prepareWorkerReview } from "./worker-review";
 
 type Fields = Record<string, unknown>;
 export type Observations = {
@@ -22,6 +18,7 @@ export type WorkerDraft = {
   workerId: string;
   attempt: number;
   accepted: boolean;
+  model?: { source: string; value: Fields };
   findings: Fields[];
   review: Fields;
 };
@@ -48,8 +45,8 @@ export function savedWorkers(db: DatabaseSync, scanId: string) {
     );
 }
 
-// Only current, independent discovery results can be joined without
-// reconciling archived attempts, reducer decisions or candidate ancestry.
+// Only independent discovery results can be joined without reconciling
+// reducer decisions or candidate ancestry.
 export function observeWorkers(
   db: DatabaseSync,
   scan: CompletionScan,
@@ -70,138 +67,106 @@ export function observeWorkers(
   const root = openScanReadRoot(dir, true);
   try {
     if (!trustedRoot(dir, root)) return;
-    function names(path: string) {
-      try {
-        return root.readDirectory(path).map((item) => item.name.toString());
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-        throw error;
-      }
-    }
-    function read(path: string) {
-      const file = readCompletionArtifact(dir, path);
-      if (!file) return;
-      const value = completionDocument(file.data);
-      if (!value) throw new Error("Unsupported worker evidence.");
-      return {
-        value,
-        observedAtNs: String(file.modified),
-        digest: hash("sha256", contractJson(value)),
-      };
-    }
     const roots: string[] = [];
     for (const row of workers) {
-      const path = relative(dir, row.artifactDir);
       if (
         row.kind !== "discovery" ||
-        !Number.isSafeInteger(row.attempt) ||
-        row.attempt < 0 ||
-        resolve(row.artifactDir) !== row.artifactDir ||
-        !path.startsWith("artifacts/") ||
-        path.includes("\\") ||
         (row.resultManifestPath !== null &&
-          row.resultManifestPath !== join(row.artifactDir, "result.json")) ||
-        roots.some(
-          (previous) =>
-            previous === path ||
-            path.startsWith(previous + "/") ||
-            previous.startsWith(path + "/"),
-        )
+          row.resultManifestPath !== join(row.artifactDir, "result.json"))
       )
         return;
-      roots.push(path);
-      const attempts = basename(path) === "output" ? dirname(path) : path;
-      if (names(attempts + "/attempts").length) return;
-      const resultName = path + "/result.json";
-      const result = read(resultName);
-      const head = read(path + "/checkpoint-head.json");
-      const files = names(path + "/checkpoints");
-      const snapshots = names(path + "/checkpoint-heads");
-      if (
-        files.length > 1 ||
-        snapshots.length > 1 ||
-        (!head && snapshots.length) ||
-        (head &&
-          (Object.keys(head.value).length !== 1 ||
-            typeof head.value.checkpoint !== "string" ||
-            head.value.checkpoint !== files[0]))
-      )
-        return;
-      let payload = result?.value;
-      if (result)
-        observations.sources[resultName] = {
-          digest: result.digest,
-          observedAtNs: result.observedAtNs,
-        };
-      if (files.length) {
-        const name = files[0]!;
-        if (!/^[0-9a-f]{64}\.json$/u.test(name)) return;
-        const key = path + "/checkpoints/" + name;
-        const checkpoint = read(key);
+      const outputs = getWorkerOutputs(dir, row, (path) =>
+        root.readDirectory(path),
+      );
+      if (!outputs) return;
+      const attempts: WorkerDraft[] = [];
+      let currentHeadOnly = false;
+      let partial = true;
+      let reviewed = false;
+      for (const { path, attempt, archived } of outputs) {
         if (
-          !checkpoint ||
-          (payload && !isDeepStrictEqual(checkpoint.value, payload))
+          roots.some(
+            (previous) =>
+              previous === path ||
+              path.startsWith(previous + "/") ||
+              previous.startsWith(path + "/"),
+          )
         )
           return;
-        observations.sources[key] = {
-          digest: checkpoint.digest,
-          observedAtNs: checkpoint.observedAtNs,
-        };
-        payload = checkpoint.value;
-      }
-      if (head) {
-        const bytes = Buffer.from(
-          contractJson({
-            checkpoint: head.value.checkpoint,
-            observedAtNs: head.observedAtNs,
-          }),
+        roots.push(path);
+        const evidence = selectWorkerCheckpoint(
+          dir,
+          root,
+          path,
+          observations,
+          saved,
         );
-        const digest = hash("sha256", bytes),
-          key = path + "/checkpoint-heads/" + digest + ".json";
+        if (!evidence) return;
+        const { payload, hasResult, model } = evidence;
+        if (!payload) continue;
+        // A published reducer or a partial result with revision history
+        // cannot be treated as this worker's independent observation.
         if (
-          snapshots.length &&
-          (snapshots[0] !== basename(key) ||
-            !readCompletionFile(dir, key)?.equals(bytes))
+          payload.scanId !== scan.id ||
+          Object.keys(payload).some(
+            (key) =>
+              ![
+                "scanId",
+                "findings",
+                "reviewState",
+                "coverage",
+                "complete",
+                "scope",
+                "threatModel",
+              ].includes(key),
+          ) ||
+          !Array.isArray(payload.findings) ||
+          !payload.findings.every(isRecord)
         )
           return;
-        if (!snapshots.length) saved.set(key, bytes);
-        observations.heads[path] = key;
-        observations.sources[key] = { digest, observedAtNs: head.observedAtNs };
+        const review =
+          "reviewState" in payload ? payload.reviewState : payload.coverage;
+        if (!isRecord(review)) return;
+        const prepared = prepareWorkerReview(root, path, review);
+        if (!prepared) return;
+        if (!archived) currentHeadOnly = !hasResult;
+        const previous = attempts[0];
+        // Unfinished retries can preserve distinct reports, but never infer
+        // review ownership or rank competing models across attempts.
+        partial &&= payload.complete === false && !model;
+        if (previous) {
+          if (!partial || attempts.some((item) => item.attempt === attempt))
+            return;
+          if (
+            isDeepStrictEqual(previous.findings, payload.findings) &&
+            isDeepStrictEqual(previous.review, prepared)
+          )
+            continue;
+        }
+        const hasReview = Object.values(prepared).some(
+          (value) => Array.isArray(value) && value.length,
+        );
+        if (reviewed && hasReview) return;
+        reviewed ||= hasReview;
+        attempts.push({
+          workerId: row.id,
+          attempt,
+          model,
+          findings: payload.findings,
+          review: prepared,
+          accepted:
+            !archived &&
+            !!hasResult &&
+            payload.complete !== false &&
+            row.status === "succeeded" &&
+            row.resultManifestPath !== null,
+        });
       }
-      if (!payload) continue;
-      // A published reducer or a partial result with revision history
-      // cannot be treated as this worker's independent observation.
-      if (
-        payload.scanId !== scan.id ||
-        Object.keys(payload).some(
-          (key) =>
-            ![
-              "scanId",
-              "findings",
-              "reviewState",
-              "coverage",
-              "complete",
-              "scope",
-            ].includes(key),
-        ) ||
-        !Array.isArray(payload.findings) ||
-        !payload.findings.every(isRecord)
-      )
-        return;
-      const review =
-        "reviewState" in payload ? payload.reviewState : payload.coverage;
-      if (!isRecord(review) || !simpleParent(payload.findings, review)) return;
-      drafts.push({
-        workerId: row.id,
-        attempt: row.attempt,
-        findings: payload.findings,
-        review,
-        accepted:
-          !!result &&
-          payload.complete !== false &&
-          row.status === "succeeded" &&
-          row.resultManifestPath !== null,
-      });
+      // A loose current result precedes the archives. Current checkpoint
+      // files alone follow the archives in the workbench's source order.
+      if (currentHeadOnly && attempts.length > 1)
+        attempts.push(attempts.shift()!);
+      for (const attempt of attempts) drafts.push(attempt);
     }
     root.verify();
     return { drafts, observations, saved };

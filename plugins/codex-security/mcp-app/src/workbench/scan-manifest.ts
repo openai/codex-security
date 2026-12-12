@@ -5,7 +5,11 @@ import { isDeepStrictEqual } from "node:util";
 import { parseJson } from "../helpers/json";
 import { isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
-import { loadSealedContract, trackingReviewState } from "../sealed-contract";
+import {
+  loadSealedContract,
+  scanProvenance,
+  trackingReviewState,
+} from "../sealed-contract";
 import {
   renderThreatModel,
   type ThreatModelRenderInput,
@@ -227,28 +231,9 @@ async function modelFields(
     }
     return unavailable;
   }
-  const target = saved.target as ObjectValue;
-  const status =
-    saved.status === "completed" && !sealed ? "draft" : (saved.status ?? null);
-  const base = target.kind === "git_diff" && target.baseRevision;
-  const provenance = {
-    source: "scan",
-    scanId: saved.id,
-    target: target.displayName,
-    ...(base ? { baseRevision: base } : {}),
-    revision:
-      (base
-        ? target.headRevision || target.revision
-        : target.revision || target.headRevision) ?? null,
-    snapshotDigest: target.snapshotDigest ?? null,
-    scanScope: saved.scope,
-    status,
-    provisional: status !== "completed",
-  };
+  const provenance = scanProvenance(saved, sealed);
   let path: string | null = null;
   if (sealed) {
-    // The sealed export matcher renders a completed, non-provisional model.
-    if (provenance.provisional) return;
     // The saved-model reader verifies every sealed artifact and matches only
     // recognized Markdown projections. Bind its second read to these bytes.
     const verified = await loadSealedContract(String(scan.scan_dir), {

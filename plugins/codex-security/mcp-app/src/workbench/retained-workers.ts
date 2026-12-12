@@ -12,7 +12,11 @@ import {
 import { captureParent, completionDocument } from "./completion-parent";
 import { trustedRoot } from "./finding-artifacts";
 import { frozenParent } from "./frozen-parent";
-import { observeWorkers, type Observations } from "./worker-observation";
+import {
+  observeWorkers,
+  type Observations,
+  type WorkerDraft,
+} from "./worker-observation";
 import { projectWorkers, type Draft } from "./worker-retention";
 
 type Fields = Record<string, unknown>;
@@ -76,11 +80,16 @@ function publishedSelection(scan: CompletionScan) {
 
 // Each recovery can add a new immutable ordering record. Every earlier
 // observation, including its clock, must still belong to the selection.
-function verifyWorkerSelection(scan: CompletionScan, current: Observations) {
+function verifyWorkerSelection(
+  scan: CompletionScan,
+  current: Observations,
+  model?: WorkerDraft["model"],
+) {
   const dir = String(scan.scan_dir);
   const body = publishedSelection(scan);
   if (!body || !noParent(dir)) return;
-  const selected = JSON.parse(String(scan.retained_source_digests_json));
+  const state = JSON.parse(String(scan.retained_source_digests_json));
+  const selected = isRecord(state?.sources) ? state.sources : state;
   const heads = JSON.parse(String(scan.retained_checkpoint_heads_json));
   if (
     !isRecord(selected) ||
@@ -89,6 +98,16 @@ function verifyWorkerSelection(scan: CompletionScan, current: Observations) {
     !isDeepStrictEqual(body.preservedCheckpointHeads, heads)
   )
     return;
+  if (model && Object.hasOwn(selected, model.source)) {
+    if (
+      !isDeepStrictEqual(state, {
+        sources: selected,
+        threatModelSource: model.source,
+      }) ||
+      !isDeepStrictEqual(body.threatModel, model.value)
+    )
+      return;
+  } else if ("threatModel" in body || state !== selected) return;
   const known = Object.fromEntries(
     Object.entries(current.sources).filter(([name]) =>
       Object.hasOwn(selected, name),
@@ -138,13 +157,14 @@ export function unchangedWorkers(db: DatabaseSync, scan: CompletionScan) {
   if (!body || !isRecord(body.preservedSources)) return false;
   const observed = observeWorkers(db, scan);
   if (!observed || observed.saved.size) return false;
+  const model = observed.drafts.find((draft) => draft.model)?.model;
   if (
     Object.keys(body.preservedSources).some((name) =>
       name.startsWith("checkpoints/"),
     )
   )
-    return !!frozenParent(scan, body, observed.observations);
-  const previous = verifyWorkerSelection(scan, observed.observations);
+    return !!frozenParent(scan, body, observed.observations, model);
+  const previous = verifyWorkerSelection(scan, observed.observations, model);
   return isDeepStrictEqual(previous?.known, observed.observations.sources);
 }
 
@@ -214,6 +234,11 @@ export function captureWorkers(
       ]
     : freshDraft(binding);
   const body = documents[0].scan as Fields;
+  const model =
+    body.threatModel === undefined
+      ? observed.drafts.find((draft) => draft.model)?.model
+      : undefined;
+  if (model) body.threatModel = model.value;
   const files = new Map(observed.saved);
   if (preserveReduction && !observed.drafts.length) {
     Object.assign(body, { preservedSources: {}, preservedCheckpointHeads: {} });
@@ -235,7 +260,7 @@ export function captureWorkers(
     return;
   const selected = body.preservedSources as Record<string, string>;
   if (recovering) {
-    const previous = verifyWorkerSelection(scan, observations);
+    const previous = verifyWorkerSelection(scan, observations, model);
     if (!previous || captured) return;
     const owner = (name: string) =>
       name.replace(
@@ -257,7 +282,9 @@ export function captureWorkers(
     (captured ||
       files.size ||
       !isDeepStrictEqual(
-        selected,
+        model
+          ? { sources: selected, threatModelSource: model.source }
+          : selected,
         JSON.parse(String(scan.retained_source_digests_json)),
       ) ||
       !isDeepStrictEqual(
@@ -288,6 +315,7 @@ export function captureWorkers(
   const created = new Map<string, string>();
   return {
     documents,
+    modelSource: model?.source,
     async publishCheckpoint() {
       const root = checkedRoot();
       try {
@@ -297,7 +325,7 @@ export function captureWorkers(
             observeWorkers(db, scan, preserveReduction),
           ) ||
           (!captured && !workerOnly()) ||
-          (recovering && !verifyWorkerSelection(scan, observations))
+          (recovering && !verifyWorkerSelection(scan, observations, model))
         )
           throw new Error("Saved worker evidence changed during preparation.");
         if (captured && preserveReduction) captured.verify();
