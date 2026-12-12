@@ -783,9 +783,15 @@ describe("CLI", () => {
     if (process.platform !== "win32") await chmod(hook, 0o600);
     expect(await install("medium")).toBe(managed);
 
-    const previous = managed.replace("cli-pre-commit.ts'", "cli.ts'");
+    const previousHook = managed.replace(
+      "GIT_WORK_TREE ",
+      "GIT_WORK_TREE GIT_INDEX_FILE ",
+    );
+    const previous = previousHook.replace("cli-pre-commit.ts'", "cli.ts'");
     for (const legacy of [
       "#!/bin/sh\nset -eu\nexec npx --no-install codex-security scan . --working-tree --fail-on-severity medium\n",
+      previousHook,
+      managed.replace("cli-pre-commit.ts'", "cli.ts'"),
       previous,
       previous.replace(/^unset .*\n/m, ""),
       previous.replace(
@@ -818,6 +824,52 @@ describe("CLI", () => {
       expect(await readFile(other, "utf8")).toBe(managed);
       expect(await readFile(hook, "utf8")).toBe(managed);
     }
+  });
+
+  test("refuses repository links in Git's configured hooks path", async () => {
+    await using dir = await scopedTemporaryDirectory("hook-path-");
+    const repo = join(dir.path, "source");
+    const hooks = join(dir.path, "hooks");
+    await mkdir(repo);
+    await mkdir(hooks);
+    git(repo, "init", "-q");
+    await symlink(hooks, join(repo, ".hooks"), "junction");
+    const deps = dependencies({
+      currentDirectory: repo,
+      environment: process.env,
+    });
+    const install = () =>
+      createCliTest(main).runCli(["install-hook", "."], deps);
+    for (const path of [".hooks", "missing/../.hooks"]) {
+      git(repo, "config", "core.hooksPath", path);
+      expect(await install()).toBe(2);
+      expect(await Bun.file(join(hooks, "pre-commit")).exists()).toBe(false);
+    }
+    git(repo, "config", "core.hooksPath", hooks);
+    expect(await install()).toBe(0);
+    expect(await Bun.file(join(hooks, "pre-commit")).exists()).toBe(true);
+
+    git(repo, "config", "--unset", "core.hooksPath");
+    git(
+      repo,
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.test",
+      "commit",
+      "--allow-empty",
+      "--no-gpg-sign",
+      "-qm",
+      "snapshot",
+    );
+    const linked = join(dir.path, "linked checkout");
+    git(repo, "worktree", "add", "--detach", linked);
+    expect(
+      await createCliTest(main).runCli(["install-hook", linked], deps),
+    ).toBe(0);
+    expect(
+      await Bun.file(join(repo, ".git", "hooks", "pre-commit")).exists(),
+    ).toBe(true);
   });
 
   test("Git invokes the installed CLI with clean overrides and blocks findings at the selected threshold", async () => {
@@ -956,6 +1008,8 @@ CodexSecurity.prototype.run = async (repository, options) => {
     expect(git(root, "show", "HEAD:tracked.ts")).toBe("original");
     git(root, "add", "tracked.ts");
     await writeFile(tracked, "all edits\n");
+    const partial = await tryCommit("low", "--only", "new file.ts");
+    expect(partial.status, partial.stderr).toBe(0);
     const all = await tryCommit("low", "-a");
     expect(all.status, all.stderr).toBe(0);
     expect(git(root, "show", "HEAD:tracked.ts")).toBe("all edits");
@@ -972,6 +1026,27 @@ CodexSecurity.prototype.run = async (repository, options) => {
     const alternateCommit = await tryCommit("low");
     expect(alternateCommit.status, alternateCommit.stderr).toBe(0);
     expect(git(root, "show", "HEAD:tracked.ts")).toBe("ready");
+
+    await rm(record);
+    for (const flag of ["skip-worktree", "assume-unchanged"]) {
+      await writeFile(tracked, "hidden\n");
+      git(root, "add", "tracked.ts");
+      git(root, "update-index", "--" + flag, "tracked.ts");
+      // Retain the hidden entry only in the index selected for this commit.
+      env.GIT_INDEX_FILE = "../alternate index";
+      await writeFile(
+        join(dir.path, "alternate index"),
+        await readFile(join(gitDir, "index")),
+      );
+      git(root, "update-index", "--no-" + flag, "tracked.ts");
+      git(root, "restore", "--staged", "tracked.ts");
+      await writeFile(tracked, "ready\n");
+      await blockedBeforeScan();
+    }
+    await writeFile(tracked, "hidden\n");
+    const consistent = await tryCommit("low");
+    expect(consistent.status, consistent.stderr).toBe(0);
+    expect(git(root, "show", "HEAD:tracked.ts")).toBe("hidden");
   });
 
   testInTemporaryHome(

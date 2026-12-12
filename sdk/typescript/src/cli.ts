@@ -394,6 +394,8 @@ import {
   expandHome,
   resolveInputPath,
   resolveParentTraversal,
+  rejectCheckoutOutputLink,
+  validateDirectoryLinks,
   prepareCodexSecurityCredentialHome,
   resolveCodexCommand,
   resolvePluginPython,
@@ -470,6 +472,7 @@ import {
   abortable,
   DiffTarget,
   resolveRepositoryPath,
+  resolveTargetPath,
   enclosingGitWorktreeRoots,
   gitMarkerRoot,
   normalizeRepository,
@@ -6154,19 +6157,18 @@ export async function main(
               { cwd, requestedPaths: [resolve(requested)] },
             ),
           );
-          const hooksDirectory = execFileSync(
+          // Git's absolute form follows directory links and loses their owner.
+          const selectedHook = execFileSync(
             git.executable,
-            [
-              "-C",
-              repository,
-              "rev-parse",
-              "--path-format=absolute",
-              "--git-path",
-              "hooks",
-            ],
+            ["-C", repository, "rev-parse", "--git-path", "hooks/pre-commit"],
             { encoding: "utf8", env: git.environment },
           ).replace(/\r?\n$/u, "");
-          const hook = join(hooksDirectory, "pre-commit");
+          const requestedHook = resolveTargetPath(
+            selectedHook,
+            await realpath(repository),
+          );
+          const hook = await resolveParentTraversal(requestedHook);
+          await validateDirectoryLinks(requestedHook, rejectCheckoutOutputLink);
           const cli = realpathSync(fileURLToPath(import.meta.url));
           const command = (entry: string) =>
             [realpathSync(process.execPath), entry]
@@ -6179,7 +6181,7 @@ export async function main(
             options.failOnSeverity,
           );
           return {
-            hook,
+            hook: await realpath(hook),
             failOnSeverity: options.failOnSeverity,
           };
         } catch (error) {

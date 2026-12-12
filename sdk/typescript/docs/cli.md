@@ -3180,8 +3180,11 @@ file or an untracked replacement for a staged deletion. If Git reports such a
 change, stage or stash the remaining edits to that path and retry. Unstaged
 changes to other paths can still be scanned.
 
-The hook uses the checkout's normal index, so it can include changes outside
-a partial commit and miss content staged only in a separate index.
+The hook checks the index Git prepared for the commit, including `-a`,
+`--only` and alternate indexes. It verifies staged files marked
+`assume-unchanged` or `skip-worktree` using a private index copy. The scan
+then uses the normal working tree and may include edits outside a partial
+commit. Rerun `install-hook` to update earlier generated hooks.
 Use required CI for enforcement because local hooks are optional.
 
 Install the CLI outside the target repository and run that copy directly. `npx`
@@ -3208,7 +3211,7 @@ absolute Node and CLI paths. It refuses to replace a hand-edited hook.
 On POSIX, reinstalling a recognized hook restores its owner execute bit if Git
 could not execute it. The installer checks that the resulting hook is executable.
 The installer uses host Git for the selected repository and respects
-`core.hooksPath`.
+`core.hooksPath`. It refuses hooks paths through repository directory links.
 
 ## Validate and patch findings
 
