@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 
 from workbench_target_state import _timestamp_ns
 
@@ -614,25 +614,19 @@ def _newer_worker_minimum(previous: Mapping[str, Any], events: RolloutEvents | N
     return increased
 
 
-def _write_minima(row: dict[str, Any] | None) -> list[dict[str, Any]]:
-    if not row:
-        return []
-    return [{"at": row["at"], "writes": row["writes"]}, *row.get("later", [])]
-
-
-def _saved_write_floor(
+def _write_minima(
     counts: Mapping[str, int], at: str | None, floor: dict[str, Any] | None
-) -> dict[str, Any] | None:
-    """Include the primary partial count before any smaller, later minimums."""
-    if not floor:
-        return _write_floor(counts, at)
-    if (
-        at
-        and counts.get("cacheWriteInputTokensReported") is False
+) -> Iterator[dict[str, Any]]:
+    """Read the primary count before smaller, later minimums without copying the history."""
+    if not floor or (
+        counts.get("cacheWriteInputTokensReported") is False
         and floor["writes"] < counts["cacheWriteInputTokens"]
     ):
-        return {"writes": counts["cacheWriteInputTokens"], "at": at, "later": _write_minima(floor)}
-    return floor
+        if primary := _write_floor(counts, at):
+            yield primary
+    if floor:
+        yield {"at": floor["at"], "writes": floor["writes"]}
+        yield from floor.get("later", ())
 
 
 def _dated_minima(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -662,12 +656,11 @@ def _merge_write_floors(
             if previous is None or _breakdown(previous) != _breakdown(current):
                 continue
             read = prior.get("rolloutTimes", {}).get(key)
-            floor = _saved_write_floor(
+            for row in _write_minima(
                 previous,
                 prior.get("rolloutWriteTimes", {}).get(key, read),
                 prior.get("rolloutWriteFloors", {}).get(key),
-            )
-            for row in _write_minima(floor):
+            ):
                 if row["writes"] > current["cacheWriteInputTokens"]:
                     continue
                 if at is None and row["writes"] == current["cacheWriteInputTokens"]:
@@ -739,6 +732,7 @@ def _merge_write_counters(
         event = events[key]
         previous = saved[key]
         floor = floors.get(key)
+        prior_at = None
         complete = write_times.get(key)
         partial = (
             event.at is not None
@@ -771,7 +765,6 @@ def _merge_write_counters(
                         )
                         matched.add(key)
                         continue
-            floor = _saved_write_floor(previous, prior_at, floor)
             complete = None
         elif partial and event.at:
             # A partial report can disprove an earlier total only if the
@@ -802,7 +795,7 @@ def _merge_write_counters(
             restored = True
             matched.add(key)
             continue
-        if not floor:
+        if not floor and not prior_at:
             continue
         reported = event.writes_at or event.at
         if (
@@ -827,21 +820,19 @@ def _merge_write_counters(
         floor = next(
             (
                 row
-                for row in _write_minima(floor)
+                for row in _write_minima(previous, prior_at, floor)
                 if _timestamp_ns(reported) <= _timestamp_ns(row["at"])
             ),
             None,
         )
-        if floor is None:
+        # A correction can exceed the minimum or arrive after it expires.
+        # Keep the later read time in both cases when saving sibling updates.
+        if floor is None and _timestamp_ns(event.at) >= _timestamp_ns(times[key]):
             continue
-        change = floor["writes"] - event.counts["cacheWriteInputTokens"]
-        if change < 0:
-            continue
+        change = floor["writes"] - event.counts["cacheWriteInputTokens"] if floor else 0
         at = max(times[key], event.at, key=_timestamp_ns)
-        # Keep the correction's own time even when the later subtotal
-        # accounts for every write. A report between them may add writes.
         written = reported if _timestamp_ns(reported) < _timestamp_ns(at) else None
-        if change:
+        if change > 0:
             usage["cacheWriteInputTokens"] += change
             usage["byRole"]["workers"]["cacheWriteInputTokens"] += change
             counts = {**event.counts, "cacheWriteInputTokens": floor["writes"]}

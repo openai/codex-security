@@ -2161,19 +2161,33 @@ def test_worker_minimum_preserves_independent_sibling_updates(
         assert usage["cachedInputTokens"] == 0
 
 
-def _partial_writes(deep, delay, count):
+def _partial_writes(deep, delay, count, *, gap=1):
     return [
         _token_event(deep.at(delay), 100, writes=count),
-        _token_event(deep.at(delay + 1), 150, writes=None),
+        _token_event(deep.at(delay + gap), 150, writes=None),
     ]
 
 
 @pytest.mark.parametrize("save_first", [True, False])
-@pytest.mark.parametrize("correction, expected", [(5, 25), (8, 13)])
-def test_worker_minimum_with_a_sibling_write_correction(deep, save_first, correction, expected):
+@pytest.mark.parametrize(
+    "correction, writes, gap, expected",
+    [
+        (5, 0, 1, 25),
+        (5, 12, 1, 25),
+        (5, 14, 1, 27),
+        (6, 14, 1, 27),
+        (7, 14, 1, 27),
+        (7, 14, 3, 27),
+        (7, 0, 3, 13),
+        (8, 0, 1, 13),
+    ],
+)
+def test_worker_minimum_with_a_sibling_write_correction(
+    deep, save_first, correction, writes, gap, expected
+):
     deep.write_parent_rollout([_token_event(deep.at(2), 100, writes=0)])
     deep.write_rollout("worker", [_token_event(deep.at(4), 150, writes=9)], parent="scan-parent")
-    deep.write_rollout("sibling", _partial_writes(deep, 6, 12), parent="scan-parent")
+    deep.write_rollout("sibling", _partial_writes(deep, 6, 12, gap=gap), parent="scan-parent")
     assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 21
 
     def update(name, events):
@@ -2181,7 +2195,7 @@ def test_worker_minimum_with_a_sibling_write_correction(deep, save_first, correc
 
     update("sibling", [_token_event(deep.at(3), 150, writes=13)])
     assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 22
-    update("sibling", [_token_event(deep.at(correction), 150, writes=0)])
+    update("sibling", [_token_event(deep.at(correction), 150, writes=writes)])
     if save_first:
         deep.fail()
     update("worker", _partial_writes(deep, 8, 13))
@@ -2189,6 +2203,7 @@ def test_worker_minimum_with_a_sibling_write_correction(deep, save_first, correc
         usage = deep.fail()["scan"]["usage"]
         assert usage["totalTokens"] == 400
         assert usage["cacheWriteInputTokens"] == expected
+        assert usage["byRole"]["workers"]["cacheWriteInputTokens"] == expected
 
 
 @pytest.mark.parametrize("parent_writes", [None, 0])
