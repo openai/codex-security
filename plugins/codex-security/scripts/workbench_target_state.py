@@ -235,8 +235,7 @@ def _identity_digest(material: str, prefix: str = "repository_sha256_") -> str:
 
 def _repository_worktree_location(target: Path) -> tuple[Path, str] | None:
     common_directory = _git_path(target, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    worktree = _repository_worktree(target)
-    if common_directory is None or worktree is None:
+    if common_directory is None or (worktree := _repository_worktree(target)) is None:
         return None
     worktree_root, relative = worktree
     if not _registered_worktree(target, worktree_root, common_directory):
@@ -841,21 +840,13 @@ def _timestamp_ns(value: str) -> int | Fraction | None:
     try:
         # Python 3.10 requires three or six fractional digits; stored timestamps
         # can come from newer runtimes that accept any RFC 3339 precision.
-        fraction = re.search(r"\.(\d+)(?:[Zz]|[+-]\d{2}:\d{2})$", value)
-        normalized = value
-        if (
-            fraction is not None
-            and fraction[1].isascii()
-            and re.search(r"[0-9]{2}:[0-9]{2}:[0-9]{2}$", value[: fraction.start()]) is not None
-        ):
-            normalized = (
-                value[: fraction.start(1)]
-                + fraction[1][:6].ljust(6, "0")
-                + value[fraction.end(1) :]
-            )
-        if normalized.endswith(("Z", "z")):
-            normalized = normalized[:-1] + "+00:00"
-        timestamp = datetime.fromisoformat(normalized)
+        fraction = re.search(r"\d{2}:\d{2}:\d{2}\.(\d+)(?:[Zz]|[+-]\d{2}:\d{2})\Z", value, re.ASCII)
+        if fraction:
+            start, end = fraction.span(1)
+            value = value[:start] + fraction[1][:6].ljust(6, "0") + value[end:]
+        if value.endswith(("Z", "z")):
+            value = value[:-1] + "+00:00"
+        timestamp = datetime.fromisoformat(value)
     except (TypeError, ValueError):
         return None
     if timestamp.tzinfo is None:

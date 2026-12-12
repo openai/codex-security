@@ -44,7 +44,7 @@ import {
   missingSubmissionPrompt,
   sourceReviewInstructions,
 } from "./deduplication-prompts.js";
-import { retryDelay, waitForRetry } from "./retry.js";
+import { isRetryableHttpStatus, retryDelay, waitForRetry } from "./retry.js";
 import type { DeduplicationReviewRequest } from "./review.js";
 import { isReviewRefusal } from "./refusal.js";
 import {
@@ -106,6 +106,7 @@ function transientCodexError(info: unknown): boolean {
     info === "usageLimitExceeded" ||
     info === "rateLimitExceeded" ||
     info === "serverOverloaded" ||
+    info === "policyCapacityUnavailable" ||
     info === "internalServerError"
   )
     return true;
@@ -121,8 +122,7 @@ function transientCodexError(info: unknown): boolean {
     const status = (detail as { httpStatusCode?: unknown }).httpStatusCode;
     return (
       status === null ||
-      (typeof status === "number" &&
-        [408, 429, 500, 502, 503, 504].includes(status))
+      (typeof status === "number" && isRetryableHttpStatus(status))
     );
   }
   return false;

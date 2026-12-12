@@ -7,8 +7,10 @@ import { Tiktoken } from "js-tiktoken/lite";
 import cl100kBase from "js-tiktoken/ranks/cl100k_base";
 import type { Finding, FindingsDocument } from "../src/models.js";
 import {
+  DEFAULT_EMBEDDING,
   EMBEDDING_DIMENSIONS,
   EMBEDDING_MODEL,
+  EMBEDDINGS_URL,
   OpenAiFindingEmbedder,
   type EmbeddingUsageObservation,
 } from "../src/server/embeddings.js";
@@ -36,18 +38,20 @@ function provider(options: {
   request?: Args[1];
   signal?: Args[3];
   observer?: Args[4];
+  endpoint?: Args[2];
 }) {
   const observations: EmbeddingUsageObservation[] = [];
   const embedder = new OpenAiFindingEmbedder(
     options.key ?? "synthetic-key",
     options.request ?? success,
-    undefined,
+    options.endpoint,
     options.signal,
     options.observer ?? ((usage) => observations.push(usage)),
   );
   return {
     observations,
-    embed: (findings = [example]) => embedder.embed(findings),
+    embed: (findings: readonly Finding[] = [example]) =>
+      embedder.embed(findings),
   };
 }
 
@@ -168,9 +172,10 @@ test("uses the configured embedding model and preserves response indexes", async
   ]);
 });
 
+// 14,336 tokens including JSON punctuation. The two chunks weigh 8,192 and 6,144 (4:3).
+const longFinding = { title: " evidence".repeat(14_332) } as Finding;
+
 test("a long finding crossing the request budget keeps its bytes and pools vectors by chunk size", async () => {
-  // 14,336 tokens including JSON punctuation. The two chunks weigh 8,192 and 6,144 (4:3).
-  const finding = { title: " evidence".repeat(14_332) } as Finding;
   const sizes: number[] = [];
   const authorizations: string[] = [];
   const chunks: number[][] = [];
@@ -195,7 +200,7 @@ test("a long finding crossing the request budget keeps its bytes and pools vecto
       });
     },
   });
-  const result = await embed(Array(21).fill(finding));
+  const result = await embed(Array(21).fill(longFinding));
   expect(authorizations).toEqual(["Bearer key-1", "Bearer key-2"]);
   expect(observations).toEqual([
     batch("completed", 17, sizes[0]),
@@ -207,8 +212,113 @@ test("a long finding crossing the request budget keeps its bytes and pools vecto
     expect(result[i]!.vector.slice(0, 2)).toEqual([0.8, 0.6]);
     const pair = chunks.slice(i * 2, i * 2 + 2);
     expect(pair.map((chunk) => chunk.length)).toEqual([8192, 6144]);
-    expect(encoding.decode(pair.flat())).toBe(JSON.stringify(finding));
+    expect(encoding.decode(pair.flat())).toBe(JSON.stringify(longFinding));
   }
+});
+
+test("direct OpenAI v3 models support shorter vectors and chunk long findings", async () => {
+  const model = "text-embedding-3-small";
+  const { embed } = provider({
+    endpoint: { url: EMBEDDINGS_URL, model, dimensions: 2 },
+    request: async (url, init) => {
+      expect(url).toBe(EMBEDDINGS_URL);
+      const body = JSON.parse(String(init.body));
+      expect(body).toMatchObject({ model, dimensions: 2 });
+      expect(encoding.decode(body.input.flat())).toBe(
+        JSON.stringify(longFinding),
+      );
+      return Response.json({
+        model,
+        data: [
+          { index: 1, embedding: [0, 1] },
+          { index: 0, embedding: [1, 0] },
+        ],
+      });
+    },
+  });
+  expect(await embed([longFinding])).toEqual([{ model, vector: [0.8, 0.6] }]);
+});
+
+test.each([307, 308])(
+  "reports HTTP %i at the configured embedding endpoint",
+  async (status) => {
+    const local = { hostname: "127.0.0.1", port: 0 };
+    const redirected = mock(success);
+    using target = Bun.serve({ ...local, fetch: redirected });
+    using server = Bun.serve({
+      ...local,
+      fetch: () => Response.redirect(target.url, status),
+    });
+    const { embed } = provider({
+      endpoint: { url: server.url.href, ...DEFAULT_EMBEDDING },
+      request: fetch,
+    });
+    await expect(embed()).rejects.toThrow(`HTTP ${status}`);
+    expect(redirected).not.toHaveBeenCalled();
+  },
+);
+
+test("custom models receive complete text in batches bounded by UTF-8 size", async () => {
+  const finding = { ...example, title: "🦋a".repeat(1130) };
+  const text = JSON.stringify(finding);
+  const { embed } = provider({
+    endpoint: {
+      url: "https://embeddings.example.com",
+      model: "local",
+      dimensions: 1,
+    },
+    request: async (_, init) => {
+      const input: string[] = JSON.parse(String(init.body)).input;
+      expect(input.every((value) => value === text)).toBe(true);
+      expect(input.length * Buffer.byteLength(text)).toBeLessThanOrEqual(
+        300_000,
+      );
+      return Response.json({
+        model: "local",
+        data: input.map((_, index) => ({ index, embedding: [1] })),
+      });
+    },
+  });
+  expect(await embed(Array(64).fill(finding))).toHaveLength(64);
+});
+
+test("custom vectors can exceed the argument count of a single call", async () => {
+  const dimensions = 1_048_576;
+  const embedding = Array<number>(dimensions).fill(0);
+  embedding[0] = 3e200;
+  embedding[dimensions - 1] = 4e200;
+  const model = "custom";
+  const { embed } = provider({
+    endpoint: { url: "https://embeddings.example.com", model, dimensions },
+    request: async () =>
+      Response.json({ model, data: [{ index: 0, embedding }] }),
+  });
+  const [result] = await embed();
+  expect(result!.vector).toHaveLength(dimensions);
+  expect(result!.vector[0]).toBeCloseTo(0.6, 12);
+  expect(result!.vector.at(-1)).toBeCloseTo(0.8, 12);
+});
+
+test("splits bulk requests at the provider input count limit", async () => {
+  const { embed, observations } = provider({
+    request: async (_, init) => {
+      const input: number[][] = JSON.parse(String(init.body)).input;
+      const embedding = vector(input[0]!.length === 6144 ? 1 : 0);
+      const response = new Response();
+      response.json = async () => ({
+        model: EMBEDDING_MODEL,
+        data: input.map((_, index) => ({ index, embedding })),
+      });
+      return response;
+    },
+  });
+  // 2,048 findings produce 2,049 inputs. The final finding spans both requests.
+  const findings = Array<Finding>(2047).fill({ findingId: "a" } as Finding);
+  const results = await embed([...findings, longFinding]);
+  expect(results).toHaveLength(2048);
+  expect(results[2046]!.vector).toEqual(vector(0));
+  expect(results[2047]!.vector.slice(0, 2)).toEqual([0.8, 0.6]);
+  expect(observations.map(({ inputCount }) => inputCount)).toEqual([2048, 1]);
 });
 
 test("omitted and invalid provider usage stay unknown", async () => {
@@ -241,19 +351,41 @@ test.each(["throw", "reject", "pending"])(
   },
 );
 
-test("an invalid provider response reports its measured usage; a transport error preserves its diagnostic", async () => {
-  const invalid = provider({
-    request: async () =>
-      Response.json({
-        model: "wrong-model",
-        data,
-        usage: { prompt_tokens: 23 },
-      }),
+test.each([
+  [{ usage: { prompt_tokens: 23 } }, 23],
+  [{ model: "text-embedding-3-small" }, null],
+] as const)("rejects invalid model metadata %j", async (metadata, tokens) => {
+  const { embed, observations } = provider({
+    request: async () => Response.json({ data, ...metadata }),
   });
-  await expect(invalid.embed()).rejects.toMatchObject({
-    code: "embedding_failed",
-  });
-  expect(invalid.observations).toEqual([batch("failed", 23)]);
+  await expect(embed()).rejects.toMatchObject({ code: "embedding_failed" });
+  expect(observations).toEqual([batch("failed", tokens)]);
+});
+
+test.each([
+  ['model "local:latest". Expected "local"', "local:latest", [1, 0]],
+  ['no model name. Expected "local"', undefined, [1, 0]],
+  ["a vector of length 3. Expected 2", "local", [1, 0, 0]],
+] as const)(
+  "reports that the custom provider returned %s",
+  async (detail, model, embedding) => {
+    const { embed } = provider({
+      endpoint: {
+        url: "https://embeddings.example.com",
+        model: "local",
+        dimensions: 2,
+      },
+      request: async () =>
+        Response.json({ model, data: [{ index: 0, embedding }] }),
+    });
+    await expect(embed()).rejects.toMatchObject({
+      code: "embedding_failed",
+      message: `Embedding provider returned ${detail}.`,
+    });
+  },
+);
+
+test("a transport error preserves its diagnostic", async () => {
   const failed = provider({ request: rejecting("ECONNREFUSED") });
   await expect(failed.embed()).rejects.toMatchObject({
     code: "embedding_failed",
@@ -306,22 +438,24 @@ test.each(["no body", "rejected cleanup", "pending cleanup"])(
   },
 );
 
-test("invalid dimensions, positions and zero vectors cannot be assigned to findings", async () => {
+test.each([
+  { input: "separate findings", findings: [example, example] },
+  { input: "a chunked finding", findings: [longFinding] },
+])("rejects invalid vectors for $input", async ({ findings }) => {
   const item = (index: number, embedding = vector()) => ({ index, embedding });
-  const cases = [
+  for (const data of [
     [item(0), item(1), item(0)],
     [item(0, [1]), item(1)],
     [item(0), item(0)],
     [item(0), item(2)],
-    [item(0), item(1, vector().fill(0))],
-  ];
-  let payload: unknown;
-  const { embed } = provider({
-    request: async () =>
-      Response.json({ model: EMBEDDING_MODEL, data: payload }),
-  });
-  for (payload of cases)
-    await expect(embed([example, example])).rejects.toMatchObject({
+    [item(1), item(0, vector().fill(0))],
+  ]) {
+    const { embed, observations } = provider({
+      request: async () => Response.json({ model: EMBEDDING_MODEL, data }),
+    });
+    await expect(embed(findings)).rejects.toMatchObject({
       code: "embedding_failed",
     });
+    expect(observations).toEqual([batch("failed", null, 2)]);
+  }
 });

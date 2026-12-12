@@ -18,6 +18,7 @@ import {
   severityDecisionSchema as decisionSchema,
   severityReviewInstructions,
   parseSeverityDecision,
+  matchesDisposition,
   reviewSeverity,
   classificationRunsSchema,
   reviewRunsOption,
@@ -248,13 +249,7 @@ export function validateSeverityClassification(
       assessment.occurrenceId !== (finding.occurrenceId ?? null) ||
       assessment.inputSha256 !== workflowDigest(finding) ||
       (assessment.source === "rubric") !== (result.rubricSha256 !== null) ||
-      (assessment.decision === "assessed"
-        ? assessment.level === null
-        : assessment.level !== null) ||
-      (assessment.source === "rubric" &&
-        (assessment.decision === "assessed"
-          ? assessment.rubricLabel === null
-          : assessment.rubricLabel !== null)) ||
+      !matchesDisposition(assessment, assessment.source) ||
       (assessment.source === "existing-severity" &&
         (assessment.decision !== "assessed" ||
           assessment.level !== finding.severity?.level))

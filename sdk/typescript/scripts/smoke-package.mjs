@@ -1,4 +1,5 @@
 import {
+  withInstalledConsumer,
   verifyInstalledCli,
   runSmokeCommand as run,
   installedMcpServer,
@@ -12,25 +13,20 @@ import {
   chmod,
   cp,
   mkdir,
-  mkdtemp,
   readFile,
   readdir,
   realpath,
-  rm,
   stat,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { packageSmokeTimeouts } from "./package-smoke-timeouts.mjs";
-import { resolveNpm } from "./package-smoke-npm.mjs";
 import { smokeStackRun } from "./smoke-stack-run.mjs";
 import { bundledPluginFiles, pluginContractFiles } from "./plugin-contract.mjs";
 
 const {
   commandTimeoutMs: PACKAGE_SMOKE_TIMEOUT_MS,
-  installTimeoutMs: PACKAGE_SMOKE_INSTALL_TIMEOUT_MS,
   deepScanTimeoutMs: PACKAGE_SMOKE_DEEP_SCAN_TIMEOUT_MS,
 } = packageSmokeTimeouts();
 const packageRoot = fileURLToPath(new URL("../", import.meta.url));
@@ -205,37 +201,15 @@ assert.equal(
 
 const expectedPluginFiles = pluginContractFiles(pluginContract).sort();
 
-const consumer = await mkdtemp(join(tmpdir(), "codex-security-package-"));
-try {
-  await writeFile(
-    join(consumer, "package.json"),
-    `${JSON.stringify({
-      name: "codex-security-package-smoke",
-      private: true,
-      type: "module",
-    })}\n`,
-  );
-
-  const npm = await resolveNpm();
-  run(
-    npm.command,
-    [
-      ...npm.args,
-      "install",
-      "--engine-strict",
-      "--prefer-online",
-      "--include=optional",
-      "--ignore-scripts",
-      "--package-lock=false",
-      "--no-audit",
-      "--no-fund",
-      archive,
-      `typescript@${packageManifest.devDependencies.typescript}`,
-      `@types/node@${packageManifest.devDependencies["@types/node"]}`,
-    ],
-    { cwd: consumer, timeout: PACKAGE_SMOKE_INSTALL_TIMEOUT_MS },
-  );
-
+const installArgs = [
+  "--engine-strict",
+  "--prefer-online",
+  "--ignore-scripts",
+  archive,
+  `typescript@${packageManifest.devDependencies.typescript}`,
+  `@types/node@${packageManifest.devDependencies["@types/node"]}`,
+];
+await withInstalledConsumer(installArgs, async (consumer, npm) => {
   const installedRoot = join(
     consumer,
     "node_modules",
@@ -380,12 +354,10 @@ try {
     "Installed package must contain its declared CLI launcher.",
   );
 
-  const shim = join(
-    consumer,
-    "node_modules",
-    ".bin",
-    process.platform === "win32" ? "codex-security.cmd" : "codex-security",
-  );
+  const installedEntry =
+    process.platform === "win32"
+      ? launcher
+      : join(consumer, "node_modules", ".bin", "codex-security");
   const launchEnvironment = {
     ...process.env,
     NODE_OPTIONS: "--preserve-symlinks-main --no-experimental-detect-module",
@@ -435,12 +407,7 @@ try {
   );
   const failed = spawnSync(
     process.execPath,
-    [
-      "--import",
-      pathToFileURL(preload).href,
-      process.platform === "win32" ? launcher : shim,
-      "scan",
-    ],
+    ["--import", pathToFileURL(preload).href, installedEntry, "scan"],
     {
       cwd: consumer,
       env: launchEnvironment,
@@ -460,6 +427,41 @@ try {
       capture: true,
       env,
     });
+  }
+
+  // Exercise both installed actions with only an untrusted checkout shim.
+  const checkout = join(consumer, "docker-fixture");
+  const subdir = join(checkout, "app");
+  await mkdir(join(checkout, ".git"), { recursive: true });
+  await mkdir(subdir);
+  const dockerShim = join(
+    checkout,
+    process.platform === "win32" ? "docker.exe" : "docker",
+  );
+  await writeFile(dockerShim, "#!/bin/sh\necho unexpected > executed\n", {
+    mode: 0o755,
+  });
+  await writeFile(
+    join(subdir, "plan.json"),
+    JSON.stringify({
+      source: "sha256:" + "0".repeat(64),
+      checks: ["ok"],
+      candidates: [{}],
+    }),
+  );
+  for (const action of [["--demo"], ["--plan", "plan.json"]]) {
+    const denied = spawnSync(
+      process.execPath,
+      [installedEntry, "optimize-container", "--experimental", ...action],
+      {
+        cwd: subdir,
+        env: { ...launchEnvironment, PATH: checkout },
+        encoding: "utf8",
+      },
+    );
+    assert.equal(denied.status, 2);
+    assert.match(denied.stderr, /Docker is unavailable on a trusted PATH/);
+    await assert.rejects(stat(join(subdir, "executed")), { code: "ENOENT" });
   }
 
   const policyHelp = runLauncher(["policy", "--help"]);
@@ -665,16 +667,4 @@ try {
   console.log(
     `Validated installed ${packageManifest.name}@${packageManifest.version}: public import, NodeNext types, CLI, SDK lifecycle, credential locking, hosted scans, ${expectedPluginFiles.length} bundled plugin files, MCP initialization, bundled Codex version, and a nested worker without global codex.`,
   );
-} catch (error) {
-  // A timed-out child can leave Windows handles open. Report the smoke failure
-  // before cleanup so an EBUSY error cannot hide its cause.
-  console.error(error);
-  throw error;
-} finally {
-  await rm(consumer, {
-    recursive: true,
-    force: true,
-    maxRetries: 10,
-    retryDelay: 100,
-  });
-}
+});

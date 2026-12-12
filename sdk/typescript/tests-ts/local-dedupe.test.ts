@@ -4,7 +4,8 @@ import { getEventListeners } from "node:events";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { writeFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { onTestFinished, expect, mock, test } from "bun:test";
+import * as timers from "node:timers/promises";
+import { onTestFinished, expect, mock, spyOn, test } from "bun:test";
 import {
   LocalDeduplication,
   type FindingEmbeddingBinding,
@@ -206,19 +207,123 @@ test("the primary key and custom endpoint survive a copied Windows environment",
   });
 });
 
-test("directory dedupe reports usage for the first embedding and reuses it on retry", async () => {
+test.each(["qwen3-embedding:0.6b", "text-embedding-3-private"])(
+  "rejects %s without an explicit endpoint before embedding",
+  (model) => {
+    expect(
+      () =>
+        new LocalDeduplication(
+          {
+            CODEX_SECURITY_EMBEDDINGS_MODEL: model,
+            CODEX_SECURITY_EMBEDDINGS_DIMENSIONS: "1024",
+            CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-embedding-key",
+          },
+          { repositoryId: "synthetic" },
+          ".",
+        ),
+    ).toThrow("CODEX_SECURITY_EMBEDDINGS_URL");
+  },
+);
+
+test("custom endpoints isolate review credentials and reuse text embeddings until the model changes", async () => {
   const f = await fixture();
-  const request = mockEmbeddingApi();
-  const onEmbeddingUsage = mock();
-  const run = () =>
+  const requests: object[] = [];
+  using server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const body = (await request.json()) as { model: string; input: string[] };
+      requests.push({
+        ...body,
+        authorization: request.headers.get("authorization"),
+        input: body.input.map((text) => JSON.parse(text)),
+      });
+      return Response.json({
+        model: body.model,
+        data: [{ index: 0, embedding: [3, 4, 0] }],
+      });
+    },
+  });
+  const run = (
+    model: string,
+    dimensions = "3",
+    key?: string,
+    url = String(server.url),
+  ) =>
     f.dedupe(
-      { embedding: undefined, onEmbeddingUsage },
+      { embedding: undefined },
       {
-        environment: { ...f.environment, OPENAI_API_KEY: "synthetic-key" },
+        environment: {
+          ...f.environment,
+          OPENAI_API_KEY: "synthetic-review-key",
+          CODEX_SECURITY_EMBEDDINGS_API_KEY: key,
+          CODEX_SECURITY_EMBEDDINGS_URL: url,
+          CODEX_SECURITY_EMBEDDINGS_MODEL: model,
+          CODEX_SECURITY_EMBEDDINGS_DIMENSIONS: dimensions,
+        },
         reviewer: emptyNeighborhoodReviewer(),
       },
     );
-  expect((await run()).deduplicationStatus).toBe("completed");
+  await run("first", "3", "synthetic-embedding-key");
+  await run("first", "3", "rotated-embedding-key");
+  await run("text-embedding-3-small");
+  const error = "CODEX_SECURITY_EMBEDDINGS_MODEL";
+  await expect(run("third", "3", "", "")).rejects.toThrow(
+    "CODEX_SECURITY_EMBEDDINGS_URL",
+  );
+  await expect(run("", "")).rejects.toThrow(error);
+  await expect(run("")).rejects.toThrow(error);
+  await expect(run("first", "")).rejects.toThrow(error);
+  await expect(run("first", "0")).rejects.toThrow(error);
+  await expect(run("third", "3", "")).rejects.toThrow(
+    "CODEX_SECURITY_EMBEDDINGS_API_KEY",
+  );
+  expect(requests).toEqual(
+    ["first", "text-embedding-3-small"].map((model) => ({
+      model,
+      authorization:
+        model === "first" ? "Bearer synthetic-embedding-key" : null,
+      encoding_format: "float",
+      input: [f.anchor],
+    })),
+  );
+});
+
+test("directory dedupe recovers from throttling and a lost connection, then reuses the measured embedding", async () => {
+  const f = await fixture();
+  const cancel = mock(() => new Promise<void>(() => {}));
+  const request = mockEmbeddingApi()
+    .mockResolvedValueOnce(
+      new Response(new ReadableStream({ cancel }), {
+        status: 429,
+        headers: { "Retry-After": "5" },
+      }),
+    )
+    .mockRejectedValueOnce(new TypeError("connection lost"));
+  const onEmbeddingUsage = mock();
+  const run = (settings: NodeJS.ProcessEnv = {}) =>
+    f.dedupe(
+      { embedding: undefined, onEmbeddingUsage },
+      {
+        environment: {
+          ...f.environment,
+          OPENAI_API_KEY: "synthetic-key",
+          ...settings,
+        },
+        reviewer: emptyNeighborhoodReviewer(),
+      },
+    );
+  {
+    using timer = spyOn(timers, "setTimeout").mockResolvedValue(undefined);
+    expect((await run()).deduplicationStatus).toBe("completed");
+    const waits = timer.mock.calls.map(([ms]) => ms);
+    expect(waits).toHaveLength(2);
+    expect(waits[0]).toBe(5_000);
+    expect(waits[1]).toBeGreaterThanOrEqual(2_000);
+    expect(waits[1]).toBeLessThanOrEqual(4_000);
+  }
+  expect(cancel).toHaveBeenCalledTimes(1);
+  expect(request).toHaveBeenCalledTimes(3);
   expect(onEmbeddingUsage).toHaveBeenCalledWith({
     model: EMBEDDING_MODEL,
     inputCount: 1,
@@ -226,8 +331,12 @@ test("directory dedupe reports usage for the first embedding and reuses it on re
     outcome: "completed",
     durationMs: expect.any(Number),
   });
-  expect((await run()).deduplicationStatus).toBe("completed");
-  expect(request).toHaveBeenCalledTimes(1);
+  const explicitDefault = await run({
+    CODEX_SECURITY_EMBEDDINGS_MODEL: EMBEDDING_MODEL,
+    CODEX_SECURITY_EMBEDDINGS_DIMENSIONS: String(EMBEDDING_DIMENSIONS),
+  });
+  expect(explicitDefault.deduplicationStatus).toBe("completed");
+  expect(request).toHaveBeenCalledTimes(3);
   expect(onEmbeddingUsage).toHaveBeenCalledTimes(1);
 });
 

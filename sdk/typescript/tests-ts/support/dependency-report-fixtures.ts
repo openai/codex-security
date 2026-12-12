@@ -18,6 +18,23 @@ type Coverage = NonNullable<ExploitabilityAnalysis["coverage"]>;
 type DependencyCoverageDisposition = Coverage["dispositions"][number];
 type SourceRef = Extract<DependencyReviewReference, { kind: "source" }>;
 
+export function partialSearch(
+  overrides: Partial<Coverage["searches"][number]>,
+): Coverage["searches"][number] {
+  return {
+    source: "repository",
+    tool: "dependency_discovery",
+    scope: [],
+    startedAt: null,
+    finishedAt: "2099-02-01T01:00:00Z",
+    result: "unknown",
+    completeness: "partial",
+    details: [],
+    evidenceReferences: [],
+    ...overrides,
+  };
+}
+
 export const sourceRef = (path = "src/handler.ts", line = 5): SourceRef => ({
   kind: "source",
   path,

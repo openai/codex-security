@@ -39,12 +39,26 @@ CASE_ALIAS = pytest.param("case", marks=pytest.mark.native_macos)
 
 
 @pytest.mark.cross_platform
+def test_local_diff_expands_untracked_repositories(tmp_path: Path) -> None:
+    target = tmp_path / "repository"
+    initialize_git_repository(target)
+    nested = target / "nested"
+    initialize_git_repository(nested)
+    (nested / ".git" / "info" / "exclude").write_text("*.md\n")
+    (nested / "ignored.md").write_text("ignored")
+    (nested / "new.py").write_text("pass\n")
+    expected = [(nested / "README.md", "A"), (nested / "new.py", "A")]
+    changed = workbench_target.git_changed_paths(target, "HEAD", "HEAD", "local-patch")
+    assert changed == sorted(expected)
+
+
+@pytest.mark.cross_platform
 @pytest.mark.parametrize(
     ("destination", "missing", "selected"),
     [
-        ("new.py", False, ("new.py", "R")),
-        ("new.py", True, ("old.py", "D")),
-        (".svn/new.py", False, ("old.py", "D")),
+        ("new.py", False, [("new.py", "R"), ("old.py", "D")]),
+        ("new.py", True, [("old.py", "D")]),
+        (".svn/new.py", False, [("old.py", "D")]),
     ],
 )
 def test_local_diff_selects_renamed_source(tmp_path, destination, missing, selected):
@@ -61,7 +75,7 @@ def test_local_diff_selects_renamed_source(tmp_path, destination, missing, selec
         (target / destination).unlink()
 
     assert workbench_target.git_changed_paths(target, "HEAD", "HEAD", "local-patch") == [
-        (target / selected[0], selected[1])
+        (target / name, status) for name, status in selected
     ]
 
 
@@ -509,10 +523,13 @@ def test_reviewed_patch_does_not_copy_through_indexed_directory_links(
     (link / "file.txt").write_text("indexed child\n")
     (source / "app.txt").write_text("before\n")
     git_in(repository, "add", "component")
+    add_submodule_gitlink(repository, revision, link.relative_to(repository).as_posix())
     shutil.rmtree(link)
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "file.txt").write_text("original outside contents\n")
+    (outside / "submodule").mkdir()
+    (outside / "submodule" / "file.txt").touch()
     if link_kind == "junction":
         subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)], check=True)
     else:
@@ -2314,8 +2331,76 @@ def test_copy_skips_index_paths_under_a_directory_replaced_by_a_file(tmp_path: P
     assert (destination / "config").read_text() == "replacement file\n"
 
 
-def test_git_context_rejects_an_unrelated_configured_worktree(tmp_path: Path) -> None:
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("replacement", ["file-to-directory", "gitlink-to-file"])
+def test_reviewed_patch_keeps_replaced_index_paths(tmp_path: Path, replacement: str) -> None:
     target = tmp_path / "target"
+    revision = initialize_git_repository(target)
+    if replacement == "gitlink-to-file":
+        add_submodule_gitlink(target, revision, ".")
+        git_in(target, "commit", "-qm", "record gitlink")
+        revision = workbench_target.git_revision(target)
+        child = target / "submodule"
+    else:
+        tracked = target / "README.md"
+        tracked.unlink()
+        tracked.mkdir()
+        child = tracked / "settings.py"
+    child.write_text("replacement = True\n")
+    verify = prepare_reviewed_change(target, tmp_path, revision=revision)
+    assert verify() == workbench_target.worktree_content_digest(target)
+    child.write_text("replacement = False\n")
+    with pytest.raises(SystemExit, match="changes outside the reviewed patch"):
+        verify()
+
+
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("initialized", [False, True])
+def test_reviewed_patch_replays_an_unchanged_gitlink(tmp_path: Path, initialized: bool) -> None:
+    target = tmp_path / "target"
+    revision = initialize_git_repository(target)
+    child = target / "submodule"
+    if initialized:
+        revision = initialize_git_repository(child)
+    else:
+        child.mkdir()
+    add_submodule_gitlink(target, revision, ".")
+    git_in(target, "commit", "-qm", "record gitlink")
+    verify = prepare_reviewed_change(
+        target, tmp_path, revision=workbench_target.git_revision(target)
+    )
+    assert verify() == workbench_target.worktree_content_digest(target)
+    child.rename(tmp_path / "removed")
+    with pytest.raises(SystemExit, match="changes outside the reviewed patch"):
+        verify()
+
+
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("kind", ["gitlink", "bare"])
+def test_reviewed_patch_rejects_an_uninspectable_nested_checkout(tmp_path: Path, kind: str) -> None:
+    target = tmp_path / "target"
+    revision = initialize_git_repository(target)
+    verify = prepare_reviewed_change(target, tmp_path, revision=revision)
+    hidden = target / "hidden"
+    if kind == "gitlink":
+        git_in(target, "update-index", "--add", "--cacheinfo", f"160000,{revision},hidden")
+        hidden.mkdir()
+    else:
+        hidden.touch()
+        git_in(target, "add", "hidden")
+        hidden.unlink()
+        git_in(target, "init", "--bare", "hidden")
+    (hidden / "extra.py").write_text("unreviewed = True\n")
+    with pytest.raises(SystemExit, match="Could not inspect .*: hidden"):
+        verify()
+
+
+@pytest.mark.cross_platform
+def test_git_context_rejects_an_unrelated_configured_worktree(tmp_path: Path) -> None:
+    outer = tmp_path / "outer"
+    revision = initialize_git_repository(outer)
+    verify = prepare_reviewed_change(outer, tmp_path, revision=revision)
+    target = outer / "target"
     unrelated = tmp_path / "unrelated"
     initialize_git_repository(target)
     unrelated.mkdir()
@@ -2328,6 +2413,12 @@ def test_git_context_rejects_an_unrelated_configured_worktree(tmp_path: Path) ->
     with pytest.raises(SystemExit, match="inside its Git working tree"):
         workbench_target.copy_git_worktree_files(target, destination, ())
     assert not destination.exists()
+    with pytest.raises(SystemExit, match="nested Git working tree"):
+        workbench_target.copy_git_worktree_files(outer, destination, ())
+    # The target lies within this configured root, so only replay catches the redirect.
+    git_in(target, "config", "core.worktree", outer.as_posix())
+    with pytest.raises(SystemExit, match="nested Git working tree"):
+        verify()
 
 
 @pytest.mark.cross_platform
@@ -2424,3 +2515,48 @@ def test_candidate_aliases_use_selected_tree_and_preserve_ambiguity(
         )
     for name in ("LINK.TS", "FOLDER"):
         assert sources[name] == {"error": "not_file" if case_insensitive else "missing"}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink fixture")
+def test_local_diff_uses_worktree_after_staged_type_change(tmp_path: Path) -> None:
+    target = tmp_path / "repository"
+    initialize_git_repository(target)
+    path = target / "rule.conf"
+    path.write_text("original\n")
+    git_in(target, "add", "rule.conf")
+    git_in(target, "commit", "-qm", "add rule")
+    path.unlink()
+    path.symlink_to("replacement")
+    git_in(target, "add", "rule.conf")
+    assert workbench_target.git_changed_paths(target, "HEAD", "HEAD", "local-patch") == [
+        (path, "D")
+    ]
+    path.unlink()
+    path.write_text("original\n")
+    assert workbench_target.git_changed_paths(target, "HEAD", "HEAD", "local-patch") == []
+    # Restored files should resolve on disk without a baseline blob override.
+    diff = {"kind": "working_tree", "baseRevision": "HEAD", "headRevision": "HEAD"}
+    assert workbench_target.candidate_source_lines(target, diff, [path.name], [path.name]) == {}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink fixture")
+def test_diff_removals_read_only_the_original_regular_blobs(tmp_path: Path) -> None:
+    target = tmp_path / "repository"
+    initialize_git_repository(target)
+    (target / "strict.conf").write_text("deny\n")
+    (target / "entry.py").write_text("safe()\n")
+    git_in(target, "add", ".")
+    git_in(target, "commit", "-qm", "initial policy")
+    git_in(target, "mv", "strict.conf", "retired.conf")
+    (target / "entry.py").unlink()
+    (target / "entry.py").symlink_to(tmp_path / "missing")
+    git_in(target, "add", ".")
+    git_in(target, "commit", "-qm", "remove original controls")
+    diff = {"kind": "range", "baseRevision": "HEAD~1", "headRevision": "HEAD"}
+    for detection in ("true", "false"):
+        git_in(target, "config", "diff.renames", detection)
+        changes = dict(workbench_target.git_changed_paths(target, "HEAD~1", "HEAD", "revisions"))
+        assert changes[target / "strict.conf"] == changes[target / "entry.py"] == "D"
+        for path in ("strict.conf", "entry.py"):
+            source = workbench_target.candidate_source_lines(target, diff, [path], [path])
+            assert source[path] == {"path": path, "lineCount": 1}

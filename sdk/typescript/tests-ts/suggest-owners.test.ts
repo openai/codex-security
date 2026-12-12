@@ -1,3 +1,6 @@
+import { ScanResult } from "../src/result.js";
+import { writeScanOwnerSuggestions } from "../src/scan-owner-suggestions.js";
+import { fakeResult } from "./cli-fixtures.js";
 import { recordingCodex } from "./support/codex.js";
 import { git as runGit } from "./git-fixture.js";
 import { writeSource } from "./support/shell.js";
@@ -14,11 +17,7 @@ import { delimiter, join, relative } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { InvalidTargetError } from "../src/errors.js";
 import type { OwnerContext } from "../src/owner-evidence.js";
-import {
-  suggestOwners,
-  suggestOwnersFromScan,
-  type OwnerFinding,
-} from "../src/suggest-owners.js";
+import { suggestOwners, type OwnerFinding } from "../src/suggest-owners.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
 const { temporaryDirectory, cleanup } =
@@ -382,26 +381,54 @@ test("renamed-file hints require the cited author and original blame commit but 
   const changed = repo.head();
   repo.git("mv", "handler.ts", path);
   repo.commitAll("Rename", blair);
+  const renameCommit = repo.head();
   repo.write("record 1.ts", "unrelated");
   repo.commitAll("Add decoy");
   const revision = repo.head();
   const { codex, calls } = ownerModel();
-  const inputs = [commentCommit, originalCommit, changed, revision].map(
-    (commit) => ({
-      ...at(path),
-      findingId: commit,
-      sourceRevision: revision,
-      locations: [{ path, startLine: 1, endLine: 3 }],
-      extensions: {
-        ownerSuggestion: {
-          email: alex.email,
-          commit,
-          reason: "Authored this change",
-        },
-      },
-    }),
-  );
-  const report = await suggestOwnersFromScan(repo.path, inputs, { codex });
+  const hint = (commit: string, email = alex.email) => ({
+    email,
+    commit,
+    reason: "Authored this change",
+  });
+  const result = new ScanResult({
+    ...fakeResult(["high"]),
+    scanDir: await temporaryDirectory(),
+  });
+  Object.assign(result.manifest.scan.target, {
+    kind: "git_revision",
+    revision,
+  });
+  const original = result.findings.findings[0]!;
+  result.findings.findings = [
+    hint(commentCommit),
+    hint(originalCommit),
+    hint(changed),
+    hint(renameCommit, blair.email),
+    hint(revision),
+    hint(originalCommit, "unobserved@example.test"),
+    "invalid",
+    undefined,
+  ].map((ownerSuggestion, index) => ({
+    ...original,
+    title: finding.title,
+    summary: finding.summary,
+    findingId: "finding-" + index,
+    occurrenceId: "occurrence-" + index,
+    locations: [
+      { path, startLine: 1 },
+      { path, startLine: 2, endLine: 3 },
+    ],
+    ...(ownerSuggestion && { extensions: { ownerSuggestion } }),
+  }));
+  const writer = {
+    restore: (name: string, bytes: Uint8Array) =>
+      writeFile(join(result.scanDir, name), bytes),
+  };
+  const output = await writeScanOwnerSuggestions(repo.path, result, writer, {
+    codex,
+  });
+  const report = JSON.parse(await readFile(output, "utf8"));
   const blame = (line: number) => ({
     kind: "blame",
     path,
@@ -413,7 +440,15 @@ test("renamed-file hints require the cited author and original blame commit but 
     { status: "identified", owner: alex, evidence: [blame(1)] },
     { status: "identified", owner: alex, evidence: [blame(2)] },
     { status: "identified", owner: { ...alex, email }, evidence: [blame(3)] },
+    {
+      status: "identified",
+      owner: blair,
+      evidence: [{ kind: "history", path, commit: renameCommit }],
+    },
     { status: "error", owner: null },
+    { status: "error", owner: null },
+    { status: "error", owner: null },
+    { status: "abstained", owner: null },
   ]);
   expect(calls).toHaveLength(0);
 });

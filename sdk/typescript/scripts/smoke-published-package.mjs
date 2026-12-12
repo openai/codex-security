@@ -175,13 +175,15 @@ export async function verifyInstalledPlugin(
   assert.equal(response.result.serverInfo.name, "codex-security");
 }
 
-async function smokePublishedPackage(version = "latest") {
-  const consumer = await mkdtemp(join(tmpdir(), "codex-security-published-"));
+export async function withInstalledConsumer(installArgs, check) {
+  const consumer = await mkdtemp(join(tmpdir(), "codex-security-package-"));
+  const cleanup = () =>
+    rm(consumer, { recursive: true, force: true, maxRetries: 10 });
   try {
     await writeFile(
       join(consumer, "package.json"),
       JSON.stringify({
-        name: "published-install-smoke",
+        name: "codex-security-package-smoke",
         private: true,
         type: "module",
       }),
@@ -196,16 +198,25 @@ async function smokePublishedPackage(version = "latest") {
         "--package-lock=false",
         "--no-audit",
         "--no-fund",
-        "--registry=https://registry.npmjs.org",
-        `${packageName}@${version}`,
+        ...installArgs,
       ],
-      {
-        cwd: consumer,
-        timeout: installTimeoutMs,
-        stdio: "inherit",
-      },
+      { cwd: consumer, timeout: installTimeoutMs },
     );
+    await check(consumer, npm);
+  } catch (error) {
+    await cleanup().catch(console.error);
+    throw error;
+  }
+  await cleanup();
+}
 
+if (isMain(import.meta.url)) {
+  const version = process.argv[2] ?? "latest";
+  const args = [
+    "--registry=https://registry.npmjs.org",
+    packageName + "@" + version,
+  ];
+  await withInstalledConsumer(args, async (consumer) => {
     const smokeHome = join(consumer, "home");
     await mkdir(smokeHome);
     await verifyInstalledPackage(
@@ -224,16 +235,5 @@ async function smokePublishedPackage(version = "latest") {
       },
       version,
     );
-  } finally {
-    await rm(consumer, {
-      recursive: true,
-      force: true,
-      maxRetries: 10,
-      retryDelay: 100,
-    });
-  }
-}
-
-if (isMain(import.meta.url)) {
-  await smokePublishedPackage(process.argv[2]);
+  });
 }

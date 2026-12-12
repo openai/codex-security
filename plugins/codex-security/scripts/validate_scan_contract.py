@@ -18,7 +18,10 @@ _PUBLIC_LOCATIONS = {
     "findings.json",
     "report.md",
     "scan-manifest.json",
+    "scan-manifest.schema.scan.mode",
+    "scan-manifest.schema.scan.review",
     "manifest.scan.completedAt",
+    "manifest.scan.status",
 }
 
 
@@ -53,7 +56,7 @@ def validate_contract(scan_dir: Path) -> dict[str, Any]:
         "scanDir": str(scan_dir),
         "manifest": manifest,
         "findings": findings,
-        "review": FINALIZER.review_summary(coverage),
+        "review": (FINALIZER.review_summary(coverage) if "coverageRef" in scan else scan["review"]),
     }
 
 
