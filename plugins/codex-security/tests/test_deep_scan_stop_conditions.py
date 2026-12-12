@@ -19,6 +19,7 @@ from publication_fixtures import (
 from workbench_test_support import (
     pending_review,
     review_surface,
+    saved_draft,
     select_checkpoint,
 )
 
@@ -366,3 +367,49 @@ def test_rejected_reduced_deadline_publication_restores_the_parent(deadline_scan
     assert scan.run_row()["status"] == "running"
     scan.finish_deadline()
     assert pending["reason"] in {row["reason"] for row in scan.review()["deferred"]}
+
+
+@pytest.mark.parametrize("scope", ["subdir/extract.py", "./subdir/extract.py", "subdir"])
+def test_deadline_scope_filters_replays_before_identity_reconciliation(
+    workbench_db, publication_scan, scope
+):
+    scan = publication_scan(paths=[scope])
+    result_path = scan.add_worker(status="canceled")
+    accepted = copy.deepcopy(scan.findings[0])
+    for key in ("findingId", "occurrenceId", "fingerprints"):
+        accepted.pop(key, None)
+    accepted.update(
+        identity={"anchor": "accepted-exact-file"},
+        summary="Accepted exact-file observation",
+        provenance={"source": "local_plugin", "workerId": result_path.parent.name},
+    )
+    accepted["severity"]["level"] = "low"
+    stronger = copy.deepcopy(accepted)
+    stronger.update(
+        summary="Stronger descendant observation",
+        locations=[{"path": "subdir/extract.py/generated", "startLine": 1}],
+    )
+    stronger["severity"]["level"] = "critical"
+    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": [accepted]}))
+    for name in ("scan-manifest.json", "findings.json", "coverage.json"):
+        os.utime(scan.scan_dir / name, ns=(1_000_000_000, 1_000_000_000))
+    result_path.write_text(json.dumps(saved_draft(scan.scan_id, findings=[stronger])))
+    os.utime(result_path, ns=(2_000_000_000, 2_000_000_000))
+    worker_bytes = result_path.read_bytes()
+    with workbench_db:
+        workbench_db.execute(
+            "UPDATE deep_scan_runs SET status = 'running', phase = 'discovery', "
+            "created_at = '2000-01-01T00:00:00+00:00', manifest_path = NULL, "
+            "terminal_reason = NULL, completed_at = NULL WHERE scan_id = ?",
+            (scan.scan_id,),
+        )
+    assert scan.finish(terminal_reason="capped")["status"] == "succeeded"
+    assert scan.complete()["findingCount"] == 1
+    findings = json.loads((scan.scan_dir / "findings.json").read_text())["findings"]
+    assert len(findings) == 1
+    assert findings[0]["summary"] == accepted["summary"]
+    assert findings[0]["locations"] == accepted["locations"]
+    assert findings[0]["identity"] == accepted["identity"]
+    history = findings[0]["provenance"].get("previousFindings", [])
+    assert any(row["summary"] == stronger["summary"] for row in history) == (scope == "subdir")
+    assert result_path.read_bytes() == worker_bytes

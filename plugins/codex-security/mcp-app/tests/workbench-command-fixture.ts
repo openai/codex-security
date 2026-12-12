@@ -45,7 +45,10 @@ export function createWorkbenchRunner(
     format: "json" | "text" = "json",
   ) => {
     const command = [workbenchPath, ...args];
-    if (interruptFinalization && args[0] === "fail-scan")
+    if (
+      interruptFinalization &&
+      (args[0] === "fail-scan" || args[0] === "fail-deep-scan")
+    )
       command.unshift("-c", interruptPublication);
     const execution = exec(fixturePython, command, {
       signal,
@@ -61,7 +64,10 @@ export function createWorkbenchRunner(
   };
 }
 
-export async function createWorkbenchFixture(t: TestContext) {
+export async function createWorkbenchFixture(
+  t: TestContext,
+  interruptFinalization = false,
+) {
   const root = await temporaryDirectory("deep-store-", true);
   let database: DatabaseSync | undefined;
   t.after(async () => {
@@ -72,7 +78,7 @@ export async function createWorkbenchFixture(t: TestContext) {
   await writePrivateFile(join(targetPath, "fixture.py"), "print('fixture')\n");
   const scanRoot = join(root, "scans");
   const config = join(root, "codex-home/codex-security/config.toml");
-  const runWorkbench = createWorkbenchRunner(root);
+  const runWorkbench = createWorkbenchRunner(root, interruptFinalization);
   const state = join(root, "state");
   return {
     state,
