@@ -91,6 +91,14 @@ export async function workbenchCommand(
     payload: unknown;
   };
   const { stateDirectory, payload } = request;
+  if (
+    command === "write-scan-draft" ||
+    command === "save-scan-artifact" ||
+    command === "save-artifact"
+  ) {
+    const { scanWriteCommand } = await import("./scan-draft");
+    return scanWriteCommand(stateDirectory, command, payload);
+  }
   if (isScanStart(command))
     return startScan(
       workbenchDatabasePath(stateDirectory),

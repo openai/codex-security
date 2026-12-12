@@ -1,0 +1,220 @@
+import assert from "node:assert/strict";
+import { hash } from "node:crypto";
+import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { artifactFixture, type ScanClaim } from "./artifact-server-fixture.ts";
+import { importSource } from "./import-module.ts";
+import { finding, workerDraft } from "./scan-draft-fixture.ts";
+import {
+  createWorkbenchFixture,
+  pluginRoot,
+} from "./workbench-command-fixture.ts";
+
+const { scanWriteCommand } = await importSource("src/workbench/scan-draft.ts");
+const linux = { skip: process.platform !== "linux" };
+const writeCommand = "write-scan-draft";
+
+async function fixture(t: TestContext, deep = false) {
+  const f = await createWorkbenchFixture(t);
+  const start = deep ? "begin-deep-scan" : "start-headless-standard-scan";
+  const started = await f.command(start, f.request);
+  const { scanId, scanDir } = started.scan ?? started.deepScan;
+  const db = f.openDatabase();
+  db.prepare(
+    `UPDATE scans SET handoff_status='delivered', handoff_claim_token=NULL,
+    continuation_thread_id='owner',phase='preflight' WHERE id=?`,
+  ).run(scanId);
+  const stage = join(scanDir, "drafts");
+  await mkdir(stage, { recursive: true });
+  const req = {
+    scanId,
+    modelThreadId: "owner",
+    draftPath: join(stage, "abc.json"),
+    checkpointPath: join(stage, "def.checkpoint.json"),
+  };
+  const input = {
+    ...workerDraft([finding("test", "src/app.py")]),
+    scanId,
+    threatModel: { summary: "Privileged café" },
+    complete: true,
+  };
+  const draft = {
+    manifest: {
+      scan: {
+        scope: { summary: "Check paths" },
+        target: { kind: "directory_snapshot" },
+        threatModel: input.threatModel,
+      },
+    },
+    findings: { findings: input.findings },
+    reviewState: input.reviewState,
+    ...(deep
+      ? { deepScanPublication: { resultPath: null, coordinatorGeneration: 2 } }
+      : {}),
+  };
+  if (deep)
+    db.prepare(
+      "UPDATE deep_scan_runs SET coordinator_generation=2 WHERE scan_id=?",
+    ).run(scanId);
+  await writeFile(req.checkpointPath, JSON.stringify(input));
+  await writeFile(req.draftPath, JSON.stringify(draft));
+  const native = (command: string, payload: unknown) =>
+    scanWriteCommand(f.state, command, payload, pluginRoot);
+  const read = (name: string) => readFile(join(scanDir, name), "utf8");
+  return { ...f, native, scanId, scanDir, req, input, draft, db, read };
+}
+
+test(
+  "bound drafts, checkpoints, model and Standard progress match Python",
+  linux,
+  async (t) => {
+    const f = await fixture(t);
+    const { scanId, req, read, db } = f;
+    const progress = () =>
+      db.prepare("SELECT phase FROM scans WHERE id=?").get(scanId)!.phase;
+    const result = await f.native(writeCommand, req);
+    assert.equal(progress(), "reporting");
+    async function outputs() {
+      const head = JSON.parse(await read("checkpoint-head.json"));
+      const projected = await read("checkpoints/" + head.checkpoint);
+      assert.equal(head.checkpoint, hash("sha256", projected) + ".json");
+      const text = await read("scan-manifest.json");
+      const manifest = JSON.parse(text);
+      return [
+        text.replace(manifest.scan.completedAt, "NOW"),
+        projected,
+        await read("findings.json"),
+        await read("threatmodel.md"),
+      ];
+    }
+    const current = await outputs();
+    db.prepare("UPDATE scans SET phase='preflight' WHERE id=?").run(scanId);
+    assert.deepEqual(await f.command(writeCommand, req), result);
+    assert.equal(progress(), "reporting");
+    assert.deepEqual(await outputs(), current);
+    const stale = { ...req, expectedDraftDigest: "old" };
+    await assert.rejects(f.native(writeCommand, stale), /scan_draft_conflict/);
+    await assert.rejects(f.command(writeCommand, stale), /scan_draft_conflict/);
+    await writeFile(req.checkpointPath, '{"value":9007199254740993}');
+    await assert.rejects(f.native(writeCommand, req), /Unsafe integer/);
+    assert.deepEqual(await outputs(), current);
+  },
+);
+
+test(
+  "Deep receipts replay across interpreters and reject changed results or lease",
+  linux,
+  async (t) => {
+    const f = await fixture(t, true);
+    const { req, db, scanId, scanDir, read } = f;
+    const receipt = "drafts/abc.accepted.json";
+    const native = await f.native(writeCommand, req);
+    const issued = JSON.parse(await read(receipt));
+    assert.deepEqual(issued.input, { ...f.draft, checkpoint: f.input });
+    const stale = { ...req, expectedDraftDigest: "old" };
+    assert.deepEqual(await f.command(writeCommand, stale), native);
+    await rm(join(scanDir, receipt));
+    assert.deepEqual(await f.command(writeCommand, req), native);
+    assert.deepEqual(await f.native(writeCommand, stale), native);
+    const manifest = await read("scan-manifest.json");
+    await writeFile(join(scanDir, "findings.json"), "{}");
+    await assert.rejects(
+      f.native(writeCommand, req),
+      /changed after publication/,
+    );
+    db.prepare(
+      "UPDATE deep_scan_runs SET coordinator_generation=3 WHERE scan_id=?",
+    ).run(scanId);
+    await assert.rejects(f.native(writeCommand, req), /newer generation/);
+    assert.equal(await read("scan-manifest.json"), manifest);
+  },
+);
+
+test(
+  "supplemental writes reject other owners, reserved paths, links and a claimed seal",
+  linux,
+  async (t) => {
+    const f = await fixture(t);
+    const { scanDir, scanId, read } = f;
+    const command = "save-scan-artifact";
+    const req = {
+      scanId,
+      modelThreadId: "owner",
+      artifactPath: "artifacts/note",
+    };
+    const content = Buffer.from([255, 0, 9]);
+    const payload = { ...req, content: content.toString("base64") };
+    assert.deepEqual(
+      await f.native(command, payload),
+      await f.command(command, req, content),
+    );
+    assert.deepEqual(await readFile(join(scanDir, req.artifactPath)), content);
+    await assert.rejects(
+      f.native(command, { ...payload, modelThreadId: "foreign" }),
+      /owning Codex thread/,
+    );
+    await assert.rejects(
+      f.native(command, {
+        ...payload,
+        artifactPath: "artifacts/./deep_discovery/file",
+      }),
+    );
+    await symlink("note", join(scanDir, "artifacts/link"));
+    await assert.rejects(
+      f.native(command, { ...payload, artifactPath: "artifacts/link" }),
+      /non-symlink/,
+    );
+    const seal = JSON.stringify({
+      scan: { artifacts: [{ path: "findings.json" }] },
+    });
+    await writeFile(join(scanDir, "scan-manifest.json"), seal);
+    await assert.rejects(f.native(command, payload), /sealed/);
+    await assert.rejects(f.native(writeCommand, f.req), /sealed/);
+    assert.equal(await read("scan-manifest.json"), seal);
+  },
+);
+
+test(
+  "bundled MCP saves and reads evidence and records scoped drafts with Python unavailable",
+  linux,
+  async (t) => {
+    const { repo, connect, root } = await artifactFixture(t);
+    const client = await connect({
+      CODEX_SECURITY_PYTHON_COMMAND: join(root, "no-python"),
+    });
+    const { scanId, scanDir, handoffClaimToken } = await client.call<ScanClaim>(
+      "start_codex_security_standard_scan",
+      { targetPath: repo },
+    );
+    const claim = { scanId, handoffClaimToken };
+    const path = "artifacts/receipt",
+      content = "Evidence\0 café";
+    for (const auth of [{ targetPath: repo }, claim]) {
+      const args = { ...auth, path, storage: "persistent" };
+      await client.call("save_codex_security_artifact", { ...args, content });
+      assert.equal(
+        (await client.call("read_codex_security_artifact", args)).content,
+        content,
+      );
+    }
+    await client.call("record_codex_security_scan_draft", {
+      ...workerDraft([finding("test", "src/fixture.py")]),
+      ...claim,
+      complete: true,
+      threatModel: { summary: "Scan-specific controls" },
+    });
+    const head = JSON.parse(
+      await readFile(join(scanDir, "checkpoint-head.json"), "utf8"),
+    );
+    const snapshot = JSON.parse(
+      await readFile(join(scanDir, "checkpoints", head.checkpoint), "utf8"),
+    );
+    assert.equal(snapshot.scanId, scanId);
+    assert.equal(snapshot.findings.length, 1);
+    assert.match(
+      await readFile(join(scanDir, "threatmodel.md"), "utf8"),
+      /Scan-specific controls/,
+    );
+  },
+);

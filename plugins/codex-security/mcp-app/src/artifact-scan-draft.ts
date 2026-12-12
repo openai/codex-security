@@ -2458,8 +2458,8 @@ function parseJsonObject(contents: string, label: string): JsonObject {
   return requireObject(parsed, `${label}: stored JSON`);
 }
 
-function draftDigest(
-  documents: ReadonlyArray<readonly [string, string | undefined]>,
+export function draftDigest(
+  documents: ReadonlyArray<readonly [string, string | Buffer | undefined]>,
 ): string {
   const digest = createHash("sha256");
   for (const [name, contents] of documents) {
