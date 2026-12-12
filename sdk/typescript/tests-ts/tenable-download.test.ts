@@ -211,6 +211,30 @@ linux(
   },
 );
 
+linux("names the timed-out export and stops after 60 polls", async () => {
+  const output = join(temporary.create("tenable-"), "selection.json");
+  let polls = 0;
+  const pending = Buffer.from(
+    JSON.stringify({ export_id: id, status: "QUEUED" }),
+  );
+  const result = download(
+    id,
+    [finding],
+    repositoryUrl,
+    output,
+    async (method) => {
+      if (method === "GET") polls++;
+      return pending;
+    },
+    skipWait,
+  );
+  await expect(result).rejects.toThrow(
+    `Tenable export ${id} did not finish within 60 polls`,
+  );
+  expect(polls).toBe(60);
+  expect(existsSync(output)).toBe(false);
+});
+
 test("validates API keys and never follows redirects", async () => {
   for (const bad of ["private\r\nheader", "private\u00e9"])
     expect(() => tenableRequest("access", bad)).toThrow(

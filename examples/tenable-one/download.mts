@@ -61,30 +61,24 @@ export function tenableRequest(
         redirect: "manual",
         signal: AbortSignal.timeout(30000),
       });
-      const reader = response.body?.getReader();
-      try {
-        if (response.status === 200) {
-          const chunks: Uint8Array[] = [];
-          let size = 0;
-          while (reader) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            size += value.byteLength;
-            if (size > maxBytes)
-              throw new Error(
-                "Tenable response exceeds the requested chunk size",
-              );
-            chunks.push(value);
-          }
-          return Buffer.concat(chunks, size);
+      if (response.status === 200) {
+        const chunks: Uint8Array[] = [];
+        let size = 0;
+        for await (const chunk of response.body ?? []) {
+          size += chunk.byteLength;
+          if (size > maxBytes)
+            throw new Error(
+              "Tenable response exceeds the requested chunk size",
+            );
+          chunks.push(chunk);
         }
-        if (response.status !== 204 || attempt >= retries)
-          throw new Error(
-            `Tenable returned HTTP ${response.status} for ${method} ${path}`,
-          );
-      } finally {
-        await reader?.cancel().catch(() => {});
+        return Buffer.concat(chunks, size);
       }
+      await response.body?.cancel().catch(() => {});
+      if (response.status !== 204 || attempt >= retries)
+        throw new Error(
+          `Tenable returned HTTP ${response.status} for ${method} ${path}`,
+        );
       await sleep();
     }
   };
@@ -131,7 +125,8 @@ async function* exportChunks(
   const exportId = job["export_id"];
   if (!exportId || typeof exportId !== "string")
     throw new Error("Tenable did not return an export ID");
-  const jobPath = endpoint + "/" + uuid(exportId);
+  const jobId = uuid(exportId);
+  const jobPath = endpoint + "/" + jobId;
   for (let poll = 0; poll < 60; poll++) {
     const status = json(await request("GET", jobPath + "/status"));
     if (status["export_id"] !== exportId)
@@ -153,11 +148,11 @@ async function* exportChunks(
     }
     if (status["status"] !== "QUEUED" && status["status"] !== "PROCESSING")
       throw new Error(
-        `Tenable export ${uuid(exportId)} ended with status ${status["status"]}`,
+        `Tenable export ${jobId} ended with status ${status["status"]}`,
       );
     await sleep();
   }
-  throw new Error("Tenable export did not finish within 60 polls");
+  throw new Error(`Tenable export ${jobId} did not finish within 60 polls`);
 }
 
 export async function download(
