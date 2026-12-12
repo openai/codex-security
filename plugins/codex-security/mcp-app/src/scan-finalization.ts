@@ -42,8 +42,6 @@ import {
   trackingReviewState,
   validatePreparedDocuments,
 } from "./sealed-contract";
-import { recoverUnsealedCoverage } from "./workbench/retained-coverage";
-import { recoverUnsealedFindings } from "./workbench/retained-findings";
 import { stripScanText } from "./workbench/scan-text";
 import { renderThreatModel } from "./threat-model-render";
 export { contractJson, canonicalManifestBytes } from "./contract-json";
@@ -443,6 +441,10 @@ export async function prepareScanFinalization(
         coverage.inventoryStrategy = "repository";
       let discarded: string[] = [];
       if (options.recoverUnsealed && scan.status !== "completed") {
+        // Recovery uses the workbench database. Standalone helpers also run
+        // on Node installations without node:sqlite.
+        const { recoverUnsealedFindings } =
+          await import("./workbench/retained-findings");
         discarded = await recoverUnsealedFindings(
           scan,
           findings,
@@ -452,8 +454,11 @@ export async function prepareScanFinalization(
             join(options.pluginRoot ?? defaultPluginRoot(), "schemas"),
         );
       } else populateFindingIdentities(scan, findings);
-      if (options.recoverUnsealed)
+      if (options.recoverUnsealed) {
+        const { recoverUnsealedCoverage } =
+          await import("./workbench/retained-coverage");
         await recoverUnsealedCoverage(coverage, scanDir, warnings, discarded);
+      }
       populateReview(scan, coverage);
       if (options.recoverUnsealed || !("hardening" in scan)) {
         const explicit = "hardening" in scan;
