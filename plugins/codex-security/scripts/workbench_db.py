@@ -152,11 +152,13 @@ from workbench_target import (
     worktree_content_digest_for_context,
 )
 from workbench_target_state import (
+    SCAN_VOLUME_MATCH,
     RepositoryScanScope,
     backfill_security_targets,
     ensure_security_target,
     register_security_target,
     require_scan_checkout_owner,
+    scan_volume_keys,
 )
 from workbench_validation import (
     bounded_output_text,
@@ -949,7 +951,7 @@ def _start_prompt_driven_scan(
             finally:
                 connection.execute(f"PRAGMA busy_timeout = {busy_timeout}")
             existing = connection.execute(
-                """
+                f"""
                 SELECT scans.* FROM scans
                 JOIN workspaces ON workspaces.active_scan_id = scans.id
                 WHERE COALESCE(scans.continuation_thread_id, workspaces.thread_id) = ?
@@ -959,7 +961,8 @@ def _start_prompt_driven_scan(
                     AND workspaces.diff_target_kind IS ? AND workspaces.diff_base_revision IS ?
                     AND workspaces.diff_head_revision IS ? AND workspaces.diff_content_digest IS ?
                     AND workspaces.submitted = 1 AND scans.target_revision = ?
-                    AND scans.target_snapshot_digest IS ? AND scans.target_device = ?
+                    AND scans.target_snapshot_digest IS ?
+                    AND {SCAN_VOLUME_MATCH}
                     AND scans.target_inode = ? AND scans.status = 'running'
                     AND scans.handoff_status = 'delivered'
                     AND (
@@ -979,7 +982,9 @@ def _start_prompt_driven_scan(
                     user_context,
                     target_summary,
                     *diff_identity,
-                    *target_identity,
+                    *target_identity[:2],
+                    *scan_volume_keys(connection, target, target_identity[2]),
+                    target_identity[3],
                     int(headless_standard),
                     int(headless_standard),
                 ),

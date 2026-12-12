@@ -26,7 +26,7 @@ from workbench.storage import (
 )
 from workbench_constants import PHASES
 from workbench_source_scopes import capture_source_scopes
-from workbench_target_state import require_scan_checkout_owner
+from workbench_target_state import SCAN_VOLUME_MATCH, require_scan_checkout_owner, scan_volume_keys
 from workbench_validation import (
     optional_text,
     reject_non_finite_json,
@@ -638,7 +638,7 @@ def terminal_deep_scan_for_target_snapshot(
 ) -> sqlite3.Row | None:
     """Recover a matching terminal headless result, including after the parent was sealed."""
     return connection.execute(
-        """
+        f"""
         SELECT scans.*
         FROM scans
         JOIN deep_scan_runs ON deep_scan_runs.scan_id = scans.id
@@ -659,7 +659,7 @@ def terminal_deep_scan_for_target_snapshot(
             AND scans.recipe_json IS NULL
             AND scans.target_revision = ?
             AND scans.target_snapshot_digest = ?
-            AND scans.target_device = ?
+            AND {SCAN_VOLUME_MATCH}
             AND scans.target_inode = ?
             AND scans.handoff_status = 'delivered'
             AND scans.handoff_claim_token IS NULL
@@ -683,7 +683,7 @@ def terminal_deep_scan_for_target_snapshot(
             project_path,
             revision,
             snapshot_digest,
-            target_device,
+            *scan_volume_keys(connection, Path(target_path), target_device),
             target_inode,
             thread_id,
         ),

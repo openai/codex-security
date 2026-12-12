@@ -20,7 +20,7 @@ from typing import Any
 
 # Some plugin hosts launch Python with safe-path isolation enabled.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from filesystem_identity import serialize_filesystem_identity
+import filesystem_identity
 from finalize_scan_contract import write_scan_local_bytes
 from workbench.storage import (
     archive_source_directory,
@@ -108,8 +108,8 @@ def scan_target_identity(
     return (
         revision,
         snapshot_digest,
-        serialize_filesystem_identity(metadata.st_dev),
-        serialize_filesystem_identity(metadata.st_ino),
+        filesystem_identity.serialize_filesystem_identity(metadata.st_dev),
+        filesystem_identity.serialize_filesystem_identity(metadata.st_ino),
     )
 
 
@@ -457,12 +457,12 @@ def insert_running_scan(
         INSERT INTO scans (
             id, workspace_id, target_id, repository_generation, target_path,
             target_revision, target_snapshot_digest,
-            target_device, target_inode, source_scopes_json, scope, mode, user_context,
+            target_device, target_inode, target_volume_uuid, source_scopes_json, scope, mode, user_context,
             deep_scan_owner_thread_id, diff_target_kind, diff_base_revision,
             diff_head_revision, diff_content_digest, target_summary, scan_dir, model,
             reasoning_effort, status, phase, handoff_status, started_at, created_at, updated_at,
             launch_surface, launch_package_version, launch_plugin_version, launch_kind
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
             'running', ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
@@ -472,6 +472,7 @@ def insert_running_scan(
             repository_generation,
             str(target),
             *target_identity,
+            filesystem_identity.volume_uuid(target) if repository_generation is not None else None,
             json.dumps(source_scopes, allow_nan=False, separators=(",", ":"), sort_keys=True),
             scope,
             workspace["default_mode"],

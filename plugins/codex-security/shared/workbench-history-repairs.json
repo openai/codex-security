@@ -3,6 +3,8 @@
     "WITH input AS (SELECT :history AS history),",
     "previews AS (",
     "    SELECT version, CASE",
+    "        WHEN version = 83 AND name = 'stabilize macOS repository generations'",
+    "            THEN 'UPDATE schema_migrations SET version = 91'",
     "        -- Retire the superseded scan Git preview receipts. Keep their saved columns.",
     "        WHEN name IN ('save scan target Git positions', 'save scan Git repository identities')",
     "            THEN 'DELETE FROM schema_migrations'",

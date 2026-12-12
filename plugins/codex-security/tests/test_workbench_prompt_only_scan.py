@@ -35,8 +35,9 @@ def start_prompt_only_scan(
     thread_id: str = "thread-prompt-only-scan",
     mode: str = "standard",
     extra_args: tuple[str, ...] = (),
+    run=run_workbench,
 ) -> dict[str, object]:
-    return run_workbench(
+    return run(
         state_dir,
         "start-prompt-only-scan",
         "--thread-id",

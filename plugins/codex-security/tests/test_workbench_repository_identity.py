@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 from test_workbench_native_index_queries import query_args
+from test_workbench_scan_history import change_repository_metadata, simulate_legacy_macos
 from test_workbench_scan_history_queries import add_occurrence, link
 from workbench_test_support import (
     add_detached_worktree,
@@ -339,9 +340,9 @@ def test_persisted_reviews_remain_visible_to_a_fresh_worktree_after_replacement(
     probes = []
     identity = state._repository_identity_details
 
-    def probe(path):
+    def probe(path, *args):
         probes.append(Path(path))
-        return identity(path)
+        return identity(path, *args)
 
     monkeypatch.setattr(state, "_repository_identity_details", probe)
     assert listed(db, repository) == sorted([local, current, peer])
@@ -476,9 +477,9 @@ def test_late_workspace_binding_only_probes_the_selected_unscanned_target(
     inspect = state._repository_identity_details
     probes = []
 
-    def probe(target):
+    def probe(target, *args):
         probes.append(Path(target))
-        return inspect(target)
+        return inspect(target, *args)
 
     monkeypatch.setattr(state, "_repository_identity_details", probe)
     workbench_api["apply_migrations"](db)
@@ -746,3 +747,68 @@ def test_concurrent_workspace_change_rejects_scan_registration(
             start(reader, args)
         assert not reader.in_transaction
         assert reader.execute("SELECT count(*) FROM scans").fetchone()[0] == 2
+
+
+@pytest.mark.native_macos
+@pytest.mark.parametrize(
+    ("earliest", "history"),
+    [
+        ("2030-01-01T00:00:00Z", "original"),
+        ("2030-01-01T01:00:00+01:00", "renumbered"),
+        ("0-invalid", "original"),
+        ("2030-01-01T00:00:00Z", "missing-device"),
+        ("2030-01-01T00:00:00Z", "unbound"),
+    ],
+)
+def test_apfs_restore_cannot_inherit_a_generation_older_than_the_volume(
+    earliest,
+    history,
+    tmp_path,
+    workbench_db,
+    register,
+    repository,
+    linked,
+    monkeypatch,
+):
+    set_volume = simulate_legacy_macos(monkeypatch)
+    first, second = register(linked), register(repository)
+    later = "2030-01-01T00:00:00.000000001Z"
+    workbench_db.execute("UPDATE scans SET created_at=?", (later,))
+    if history == "unbound":
+        workbench_db.execute("UPDATE scans SET repository_generation=NULL")
+    if history == "missing-device":
+        workbench_db.execute("UPDATE scans SET target_device=NULL WHERE id=?", (first,))
+    if history in ("renumbered", "missing-device"):
+        change_repository_metadata(monkeypatch, tmp_path, "device")
+    volume = ("ab" * 16, 1_893_456_000_000_000_001)
+    set_volume(lambda _: volume)
+    assert second in listed(workbench_db, repository)
+
+    workbench_db.execute("UPDATE scans SET created_at=? WHERE id=?", (earliest, first))
+    workbench_db.commit()
+    assert listed(workbench_db, repository) == []
+    with pytest.raises(SystemExit, match=FOREIGN):
+        register(repository)
+
+
+@pytest.mark.native_macos
+@pytest.mark.parametrize("target_bound", ["first", "peer", "both"])
+def test_legacy_volume_upgrade_includes_target_bound_peers(
+    target_bound, tmp_path, workbench_db, register, repository, linked, monkeypatch
+):
+    set_volume = simulate_legacy_macos(monkeypatch)
+    first, peer = register(repository), register(linked)
+    for name, scan in [("first", first), ("peer", peer)]:
+        if target_bound in (name, "both"):
+            workbench_db.execute("UPDATE scans SET repository_generation=NULL WHERE id=?", (scan,))
+    workbench_db.commit()
+
+    change_repository_metadata(monkeypatch, tmp_path, "device")
+    set_volume(lambda _: ("ab" * 16, 1))
+    offline = linked.rename(tmp_path / "offline")
+    assert first in listed(workbench_db, repository)
+    register(repository)
+    offline.rename(linked)
+    change_repository_metadata(monkeypatch, tmp_path, "device")
+    assert peer in listed(workbench_db, linked)
+    register(linked)
