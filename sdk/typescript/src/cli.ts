@@ -283,6 +283,7 @@ import {
   loadCodexConfig,
   readCodexAuthConfig,
   readCodexFileProfile,
+  scanApprovalPolicy,
   scanPricingContext,
   scanModel,
   scanModelConfiguration,
@@ -8622,6 +8623,12 @@ export async function main(
           "info",
         );
         const codex = await mergedCodexConfig(resolved.config, home);
+        scanApprovalPolicy(codex, (warning) =>
+          writeOptionalDiagnostic(
+            errorOutput,
+            `codex-security: warning: ${diagnosticValue(warning)}\n`,
+          ),
+        );
         const deep =
           resolved.options.mode === "deep"
             ? await resolveDeepScanConfig(
