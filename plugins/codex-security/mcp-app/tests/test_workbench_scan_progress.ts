@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
@@ -186,8 +186,11 @@ test("Deep coordinator updates fence stale writers and reset counters only betwe
     threadId: "owner",
   });
   const fields = { scanId, coordinatorGeneration, phase: "discovery" };
+  assert.deepEqual(native(state, "update-progress", fields), {
+    requiresPython: true,
+  });
   const update = (values: WorkbenchFields) =>
-    native(state, "update-progress", { ...fields, ...values });
+    native(state, "update-progress", { ...fields, ackOnly: true, ...values });
   const reject = async (values: WorkbenchFields, error: RegExp) => {
     const before = native(state, "get-scan-progress", { scanId });
     assert.throws(() => update(values), error);
@@ -221,3 +224,43 @@ test("Deep coordinator updates fence stale writers and reset counters only betwe
   assert.deepEqual(result, expected);
   await reject({ deepReviewPass: 1 }, /earlier review pass/);
 });
+
+test(
+  "SDK inventory refresh keeps the previous count on invalid receipts or writer contention",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { state, request, command, openDatabase } =
+      await createWorkbenchFixture(t);
+    const {
+      scan: { scanId, scanDir },
+    } = await command("start-headless-standard-scan", request);
+    const db = openDatabase();
+    db.exec(
+      `UPDATE scans SET recipe_json='{"target":{"kind":"paths"}}',handoff_claim_token=NULL`,
+    );
+    const receipt = join(scanDir, "scoped-source-input.receipt.json");
+    const args = { scanId, refreshScopeFileCount: true };
+    const refresh = () => native(state, "update-progress", args);
+    const report = JSON.stringify({
+      scanId,
+      repository: request.targetPath,
+      count: 2,
+    });
+    await writeFile(receipt, report);
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      assert.deepEqual(refresh(), { scopeFileCount: null, retry: true });
+    } finally {
+      db.exec("ROLLBACK");
+    }
+    assert.deepEqual(refresh(), { scopeFileCount: 2 });
+    assert.deepEqual(refresh(), await command("update-progress", args));
+    await writeFile(receipt, report.replace('"count":2', '"count":3.0'));
+    assert.deepEqual(refresh(), { scopeFileCount: null });
+    assert.equal(
+      db.prepare("SELECT scope_file_count FROM scan_progress").get()!
+        .scope_file_count,
+      2,
+    );
+  },
+);

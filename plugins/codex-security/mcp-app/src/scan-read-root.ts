@@ -194,6 +194,28 @@ export function openScanReadRoot(path: string, readable = false) {
         closeSync(fd);
       }
     },
+    // Recovery retains the original file and metadata. Hold both parent
+    // descriptors across the rename so a symlink cannot redirect either end.
+    renameFile(source: string, target: string) {
+      if (!linux) throw new Error("Scan publication requires Linux.");
+      const from = portableRelativePath(source, "scan-local source").split("/");
+      const to = portableRelativePath(target, "scan-local output").split("/");
+      const origin = [verify()],
+        destination = [verify()];
+      withLeaf(from, origin, (src) =>
+        withLeaf(to, destination, (dst) => {
+          const file = withLeaf(from, origin, metadata);
+          const output = withLeaf(to, destination, (path) =>
+            lstatSync(path, { throwIfNoEntry: false }),
+          );
+          if (!file.isFile() || (output && !output.isFile()))
+            throw new Error("Expected a regular non-symlink scan file");
+          verify();
+          renameSync(src, dst);
+          verifyIdentity(file, metadata(dst));
+        }),
+      );
+    },
     // Never follow a symlink in an output path. Stage, sync, then rename
     // through the same held parent after verifying the directory chain.
     publishFile(

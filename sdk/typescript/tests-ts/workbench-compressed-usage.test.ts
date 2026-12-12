@@ -231,6 +231,14 @@ test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/flock"))(
       model: "test",
       estimatedUsd: 0.25,
     };
+    expect(
+      await bundled("bundled", [
+        "update-progress",
+        "--scan-id",
+        scanId,
+        "--refresh-scope-file-count",
+      ]),
+    ).toEqual({ scopeFileCount: 3 });
     const failed = await bundled("bundled", [
       "fail-scan",
       "--scan-id",

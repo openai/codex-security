@@ -1203,7 +1203,7 @@ export async function runWorkbench(
       args[0] === "cancel-scan" ||
       args[0] === "fail-scan" ||
       args[0] === "finalize-scan-usage" ||
-      (args[0] === "update-progress" && args.includes("--model-update")))
+      args[0] === "update-progress")
   ) {
     // The SDK has already pinned Python for registration. Keep that
     // interpreter for operations the bundled helper cannot handle.
@@ -1796,6 +1796,13 @@ export async function tryBundledScanHistory(
       args[5] === "--model-update"
     )
       payload = { scanId, modelUpdate: true, phase: args[4] };
+    else if (
+      command === "update-progress" &&
+      args.length === 4 &&
+      args[3] === "--refresh-scope-file-count" &&
+      process.platform === "linux"
+    )
+      payload = { scanId, refreshScopeFileCount: true };
     else return;
   } else return;
   const bundled = {

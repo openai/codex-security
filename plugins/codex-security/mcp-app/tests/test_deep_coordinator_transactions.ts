@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { rm } from "node:fs/promises";
+import { rm, symlink, readFile, utimes } from "node:fs/promises";
 import { join } from "node:path";
 import { test, beforeEach } from "node:test";
 import { importSource } from "./import-module.ts";
@@ -138,15 +138,39 @@ test(
       scanDir,
       "artifacts/02_discovery/.candidate_ledger.jsonl.test.backup",
     );
-    await writePrivateFile(backup, "");
+    const ledger = join(
+      scanDir,
+      "artifacts/02_discovery/candidate_ledger.jsonl",
+    );
+    await writePrivateFile(ledger, "new ledger");
+    await symlink(ledger, backup);
     assert.deepEqual(await claim(), { requiresPython: true });
     assert.equal(
       db.prepare("SELECT status FROM deep_scan_workers").get()!.status,
       "running",
     );
     await rm(backup);
+    const stale = backup.replace(".test.backup", ".stale.backup");
+    await writePrivateFile(stale, "stale ledger");
+    await utimes(stale, 1, 1);
+    await writePrivateFile(backup, "saved ledger");
+    const reducer = await createWorkerFixture(run, "reducer", "dedup");
+    await writePrivateFile(
+      join(reducer.artifactDir, "canonical/candidate_ledger.jsonl"),
+      "new ledger",
+    );
+    db.prepare(
+      `INSERT INTO deep_scan_workers(id,scan_id,kind,status,prompt_path,artifact_dir,created_at,updated_at)
+      SELECT ?,scan_id,'dedup','running',?,?,updated_at,updated_at FROM deep_scan_runs WHERE scan_id=?`,
+    ).run(reducer.id, reducer.promptPath, reducer.artifactDir, scanId);
     const adopted = await store.claimCoordinator(owner);
     assert.equal(adopted.acquired, true);
+    assert.equal(await readFile(ledger, "utf8"), "saved ledger");
+    for (const path of [stale, backup])
+      await assert.rejects(readFile(path), { code: "ENOENT" });
+    // Draft preservation is tested separately from adoption.
+    await rm(ledger);
+    await rm(join(reducer.artifactDir, "canonical"), { recursive: true });
     assert.equal(adopted.run.coordinatorGeneration, 3);
     assert.equal(adopted.run.dispatchedCount, 0);
     assert.equal(adopted.run.persistedWorkers[0].status, "canceled");
@@ -319,14 +343,14 @@ for (const reason of ["saturated", "capped"]) {
       } else {
         await assert.rejects(attempt(), /configured maximum/);
         db.exec(
-          "UPDATE deep_scan_runs SET max_discovery_runs=discovery_runs_dispatched,created_at='2000-01-01T00:00:00Z'",
+          "UPDATE deep_scan_runs SET completion_sequence=0,created_at='2000-01-01T00:00:00Z'",
         );
         assert.deepEqual(await attempt(), { requiresPython: true });
         assert.equal(
           db.prepare("SELECT status FROM deep_scan_runs").get()!.status,
           "running",
         );
-        db.exec("UPDATE deep_scan_runs SET created_at=updated_at");
+        db.exec("UPDATE deep_scan_runs SET completion_sequence=1");
       }
       assert.equal((await finish()).status, "succeeded");
       assert.deepEqual(
