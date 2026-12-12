@@ -1692,9 +1692,9 @@ def _recover_unsealed_hardening(
     warnings: list[str],
 ) -> None:
     scan = _require_dict(manifest, "scan", "manifest")
-    if "hardening" not in scan:
-        return
-
+    # A portfolio can arrive after the draft. Apply the same file checks.
+    explicit = "hardening" in scan
+    scan.setdefault("hardening", {"portfolioPath": "hardening/hardening.md"})
     try:
         hardening = _require_dict(scan, "hardening", "manifest.scan")
         portfolio_path = _require_str(hardening, "portfolioPath", "manifest.scan.hardening")
@@ -1705,7 +1705,8 @@ def _recover_unsealed_hardening(
         _require_hardening_portfolio_file(scan_dir, scan)
     except ContractError as exc:
         scan.pop("hardening")
-        warnings.append(f"Skipped malformed hardening portfolio: {exc}.")
+        if explicit:
+            warnings.append(f"Skipped malformed hardening portfolio: {exc}.")
 
 
 def _validate_derived_finding_identities(
@@ -3189,6 +3190,7 @@ def _prepare_scan_finalization(
         _populate_unsealed_finding_identities(manifest, findings)
     if not was_sealed and recover_unsealed:
         _recover_unsealed_coverage(coverage, schema_dir, scan_dir, warnings, discarded_findings)
+    if not was_sealed and (recover_unsealed or "hardening" not in scan):
         _recover_unsealed_hardening(manifest, scan_dir, warnings)
     if not was_sealed:
         # Standalone finalization shares exclusion proof recovery with the workbench;
