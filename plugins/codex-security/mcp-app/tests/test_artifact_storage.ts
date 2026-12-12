@@ -221,6 +221,57 @@ test("supplemental writes respect reserved files and a sealed scan awaiting acce
   );
   assert.equal((await tools.call(read, proof)).content, content);
 });
+test(
+  "scan and temporary roots must resolve to UTF-8 paths",
+  { skip: windows },
+  async (t) => {
+    const { root, repo, connect } = await artifactFixture(t, sourceServer);
+    const directory = Buffer.concat([
+      Buffer.from(root + "/scans-"),
+      Buffer.from([0xff]),
+    ]);
+    try {
+      await mkdir(directory);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EILSEQ")
+        return t.skip("Filesystem rejects non-UTF-8 directory names");
+      throw error;
+    }
+    const alias = path.join(root, "alias");
+    await symlink(directory, alias);
+    const tools = await connect({ CODEX_SECURITY_SCAN_ROOT: alias });
+    const error = /scan artifact root.*UTF-8/i;
+    await tools.reject(start, { targetPath: repo }, error);
+    assert.deepEqual(await readdir(directory), []);
+    const sibling = directory.toString();
+    await assert.rejects(stat(sibling), { code: "ENOENT" });
+
+    await mkdir(sibling);
+    const temp = await connect({ TMPDIR: alias });
+    await temp.reject(save, { targetPath: repo, ...temporary }, /utf-8/i);
+    assert.deepEqual(await readdir(sibling), []);
+  },
+);
+
+test("temporary storage cannot change the target through an alias", async (t) => {
+  const { root, repo, connect } = await artifactFixture(t, sourceServer);
+  const alias = path.join(root, "alias");
+  await symlink(repo, alias, linkType);
+  const tools = await connect({ TMPDIR: alias, TMP: alias, TEMP: alias });
+  const before = await readdir(repo);
+  const { scanId, handoffClaimToken } = await tools.call<ScanClaim>(start, {
+    targetPath: repo,
+  });
+  for (const owner of [{ targetPath: repo }, { scanId, handoffClaimToken }]) {
+    await tools.reject(
+      save,
+      { ...owner, ...temporary, path: "proof.txt", content },
+      unsafe,
+    );
+  }
+  assert.deepEqual(await readdir(repo), before);
+});
+
 test("standalone models and legacy files share a canonical collection across state aliases", async (t) => {
   const { repo, connect, root, state } = await artifactFixture(t, sourceServer);
   const tools = await connect();

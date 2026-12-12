@@ -184,3 +184,12 @@ test.each([
     expect(signals.listeners.get("SIGTERM")?.size).toBe(0);
   },
 );
+
+test("rejects malformed successful advisory lists", async () => {
+  for (const body of ["bad data", [null], [{}], [{ ghsa_id: "invalid" }]])
+    await expect(
+      collect(() =>
+        typeof body === "string" ? new Response(body) : Response.json(body),
+      ),
+    ).rejects.toThrow("invalid advisory");
+});
