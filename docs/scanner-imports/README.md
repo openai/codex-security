@@ -19,6 +19,13 @@ the local workbench in a later session using their stored IDs and versions.
 
 ## Choose your scanner
 
+Start with `cs findings import FILE --dry-run` for an offline preview or
+`cs findings upload FILE --dry-run` to preview the Cloud destination.
+The CLI checks the contents and requests any missing source information.
+Use `--source-key KEY --remember-source` on a confirmed import to reuse
+the key for later exports to the same path in this checkout. Specify
+`--repository` for unattended uploads. [How defaults work](../../sdk/typescript/docs/cli.md#let-the-cli-identify-a-report)
+
 The `--provider` value selects the reader for a saved report. To see which
 readers your installed CLI supports, run `codex-security findings import --help`.
 The guides cover local and Cloud imports unless a row limits its scope.

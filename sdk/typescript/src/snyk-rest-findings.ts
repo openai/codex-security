@@ -612,6 +612,24 @@ function selectedIssue(issue: Resource, selected: Scope) {
   };
 }
 
+function sourceIdentity({
+  apiOrigin,
+  organizationId,
+  projectId,
+  product,
+}: Scope) {
+  return [apiOrigin, organizationId, projectId, product];
+}
+
+/** Infer the namespace before the destination verifies repository aliases. */
+export function snykRestSourceKey(input: unknown) {
+  if (!isRecord(input) || !isSnykRestFormat(input["format"])) return;
+  return stableId(
+    "snyk-rest",
+    sourceIdentity(scope(input, input["apiOrigin"])),
+  );
+}
+
 function snykIssueId(
   attributes: Resource,
   source: Scope,
@@ -622,13 +640,7 @@ function snykIssueId(
     throw new Error(
       "The retained Snyk issue key does not match the original issue.",
     );
-  return stableId("snyk-rest", [
-    source.apiOrigin,
-    source.organizationId,
-    source.projectId,
-    source.product,
-    key,
-  ]);
+  return stableId("snyk-rest", [...sourceIdentity(source), key]);
 }
 
 function issuePage(

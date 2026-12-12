@@ -108,6 +108,7 @@ import {
   canonicalizeModelSafePath,
   resolveInputPath,
   resolveParentTraversal,
+  validateDirectoryLinks,
   requireOutputOutsideRepositories,
   runWorkbench,
   workbenchEnvironment,
@@ -749,10 +750,10 @@ export async function requireMatchingRepository(
   return allSourcesMatched;
 }
 
-/** @internal Resolve and protect the local checkout and workbench state directory. */
-async function localContext(
+/** @internal Resolve the selected checkout and its lexical and physical Git roots. */
+export async function resolveLocalImportCheckout(
   selectedRepository: string,
-  dependencies: LocalExternalImportDependencies,
+  dependencies: LocalExternalImportDependencies & { cwd?: string },
   mode: "import" | "read" = "import",
 ) {
   dependencies.signal?.throwIfAborted();
@@ -761,7 +762,7 @@ async function localContext(
   );
   const requested = resolveInputPath(
     selectedRepository,
-    process.cwd(),
+    dependencies.cwd,
     environment,
   );
   const path = await abortable(
@@ -780,6 +781,17 @@ async function localContext(
           () => canonicalConfigPath(lexicalPath),
           dependencies.signal,
         );
+  const requestedPaths = [lexicalPath, lexicalRepository];
+  if (mode === "import" && requested !== repository) {
+    // Each directory link can belong to a different checkout from its destination.
+    await abortable(
+      () =>
+        validateDirectoryLinks(`${requested}${sep}.`, (link) =>
+          requestedPaths.push(link),
+        ),
+      dependencies.signal,
+    );
+  }
   const protectedRoot = [
     ...new Set([
       repository,
@@ -787,12 +799,23 @@ async function localContext(
       ...(await abortable(
         () =>
           commandGitProtectionRoots(path, environment, dependencies.signal, {
-            requestedPaths: [lexicalPath, lexicalRepository],
+            cwd: dependencies.cwd,
+            requestedPaths,
           }),
         dependencies.signal,
       )),
     ]),
   ];
+  return { repository, path, environment, protectedRoot };
+}
+
+async function localContext(
+  selectedRepository: string,
+  dependencies: LocalExternalImportDependencies,
+  mode: "import" | "read" = "import",
+) {
+  const { repository, path, environment, protectedRoot } =
+    await resolveLocalImportCheckout(selectedRepository, dependencies, mode);
   requireOutputOutsideRepositories(
     protectedRoot,
     await abortable(

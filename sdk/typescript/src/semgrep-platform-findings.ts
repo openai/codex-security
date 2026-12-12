@@ -62,6 +62,35 @@ function selectedProjectUrl(value: unknown, label: string) {
   return declaredScannerRepositoryUrl(value, label, "local");
 }
 
+function collectionIdentity(
+  scope: Record<string, unknown>,
+  projectId: unknown,
+  complete: boolean,
+) {
+  return {
+    deployment: requiredText(scope["deployment"], "Semgrep deployment"),
+    projectId: savedPlatformId(requiredText(projectId, "Semgrep project ID")),
+    ref: requiredText(scope["ref"], "Semgrep ref"),
+    product: scopeProduct(scope["product"], complete),
+  };
+}
+
+/** The source key is independent of the authenticated references used to validate rows. */
+export function semgrepPlatformSourceKey(input: Record<string, unknown>) {
+  const project = responseRecord(input["project"], "Semgrep project");
+  const scope = collectionIdentity(
+    input,
+    project["id"],
+    input["format"] === semgrepPlatformFormat,
+  );
+  return stableId("semgrep-platform", [
+    scope.deployment,
+    scope.projectId,
+    scope.ref,
+    scope.product,
+  ]);
+}
+
 /** Recover the native collection scope, including when every row was excluded. */
 export function semgrepPlatformReportScope(
   input: ExternalFindings,
@@ -105,12 +134,11 @@ export function semgrepPlatformReportScope(
 
   return {
     format,
-    deployment: requiredText(scope["deployment"], "Semgrep deployment"),
-    projectId: savedPlatformId(
-      requiredText(scope["projectId"], "Semgrep project ID"),
+    ...collectionIdentity(
+      scope,
+      scope["projectId"],
+      format !== semgrepSelectionFormat,
     ),
-    ref: requiredText(scope["ref"], "Semgrep ref"),
-    product: scopeProduct(scope["product"], format !== semgrepSelectionFormat),
     url,
   };
 }
