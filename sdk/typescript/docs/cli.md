@@ -76,8 +76,9 @@ release, download and extract the latest release.
 
 Interactive update notices use the same installation detection. Set
 `CODEX_SECURITY_NO_UPDATE_NOTICE=1` to disable these notices. The CLI also
-honors npm’s `npm_config_update_notifier=false` regardless of the variable name’s
-case. Explicit updates are available with notifications disabled.
+honors `npm_config_update_notifier=false` regardless of the variable name’s
+case. If several spellings are set, any `false` disables notices. You can
+still run an explicit update.
 
 ## Authentication
 

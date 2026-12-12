@@ -33,7 +33,11 @@ const info = ["info", "--json"];
 
 test("interactive update checks read the latest tag from the selected registry and keep JSON clean", async () => {
   for (const registry of [undefined, "https://registry.example.test/npm"]) {
-    const environment = { npm_command: "exec", npm_config_registry: registry };
+    const environment = {
+      npm_command: "exec",
+      npm_config_registry: registry,
+      NPM_CONFIG_UPDATE_NOTIFIER: "true",
+    };
     const fetch = mock(async (_url: unknown) =>
       Response.json({ version: "0.2.0" }),
     );
@@ -327,25 +331,15 @@ test("disabled notices, noninteractive output and metadata skip registry calls",
     { CODEX_SECURITY_NO_UPDATE_NOTICE: "1" },
     { NO_UPDATE_NOTIFIER: "1" },
     { npm_config_update_notifier: "false" },
+    { NPM_CONFIG_UPDATE_NOTIFIER: "false" },
+    { Npm_Config_Update_Notifier: "false" },
+    { npm_config_update_notifier: "true", NPM_CONFIG_UPDATE_NOTIFIER: "false" },
     { CI: "true" },
   ]) {
     await cli.runCli(info, dependencies({ onUpdateCheck: check, environment }));
   }
   expect(check).not.toHaveBeenCalled();
 });
-
-test.each(["NPM_CONFIG_UPDATE_NOTIFIER", "Npm_Config_Update_Notifier"])(
-  "honors %s before contacting the update registry",
-  async (key) => {
-    const fetch = mock(async () => Response.json({ version: "0.2.0" }));
-    const check = (value: string) =>
-      checkForUpdate({ environment: { [key]: value }, currentVersion, fetch });
-    expect(await check("false")).toBeUndefined();
-    expect(fetch).not.toHaveBeenCalled();
-    expect((await check("true"))?.latestVersion).toBe("0.2.0");
-    expect(fetch).toHaveBeenCalledTimes(1);
-  },
-);
 
 test("a failed registry lookup or banner write preserves command results and cancellation", async () => {
   const cli = createCliTest(main, { stderr: true });
