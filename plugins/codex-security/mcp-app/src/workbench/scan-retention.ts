@@ -39,7 +39,7 @@ type Fields = Record<string, unknown>;
 type Parent = Pick<
   NonNullable<ReturnType<typeof captureParent>>,
   "documents" | "publishCheckpoint"
->;
+> & { modelSource?: string };
 
 // An interrupted publication may already have frozen the source set. Do
 // not let mutable file-authored drafts outrank that selection on retry.
@@ -84,11 +84,11 @@ function frozenDraft(
   };
 }
 
-function sourceState(body: Fields) {
+function sourceState(body: Fields, workerModel?: string) {
   const sources = body.preservedSources as Fields;
-  const threatModelSource = Object.keys(sources).find((path) =>
-    path.startsWith("checkpoints/"),
-  );
+  const threatModelSource =
+    workerModel ??
+    Object.keys(sources).find((path) => path.startsWith("checkpoints/"));
   return JSON.stringify(
     isRecord(body.threatModel) ? { sources, threatModelSource } : sources,
   );
@@ -213,8 +213,9 @@ export async function prepareRetention(
     return;
   const sources =
     hasSeal && parent
-      ? sourceState(body)
-      : (scan.retained_source_digests_json ?? sourceState(body));
+      ? sourceState(body, parent.modelSource)
+      : (scan.retained_source_digests_json ??
+        sourceState(body, parent?.modelSource));
   const heads = JSON.stringify(body.preservedCheckpointHeads);
   const stored = JSON.parse(String(scan.completion_warnings_json)) as string[];
   const warnings = stored.filter(

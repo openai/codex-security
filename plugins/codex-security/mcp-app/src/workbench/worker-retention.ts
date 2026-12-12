@@ -1,4 +1,10 @@
-import { findingsWithinScope } from "../artifact-scan-draft";
+import { hash } from "node:crypto";
+import {
+  buildFindings,
+  findingCandidateId,
+  findingsWithinScope,
+  scanFindingIdentity,
+} from "../artifact-scan-draft";
 import { contractJson } from "../contract-json";
 import { isRecord } from "../record";
 import {
@@ -19,12 +25,7 @@ function empty(value: unknown) {
 // checkpoints retain their local IDs, qualified by their owner on the parent.
 function reviewRows(draft: WorkerDraft, coverage: Fields) {
   const { review, workerId, attempt, accepted } = draft;
-  if (
-    !empty(review.resolvedDeferred) ||
-    !empty(review.reviews) ||
-    !empty(review.explicitExclusions)
-  )
-    return false;
+  if (!empty(review.resolvedDeferred) || !empty(review.reviews)) return false;
   const prefix = workerId + "-attempt-" + attempt;
   if (accepted) {
     const reviews = (coverage.reviews ??= []);
@@ -36,7 +37,12 @@ function reviewRows(draft: WorkerDraft, coverage: Fields) {
     });
   }
   const surfaceIds = new Map<string, string>();
-  for (const key of ["surfaces", "deferred", "openQuestions"]) {
+  for (const key of [
+    "surfaces",
+    "deferred",
+    "openQuestions",
+    "explicitExclusions",
+  ]) {
     const items = review[key] ?? [],
       output = (coverage[key] ??= []);
     if (!Array.isArray(items) || !Array.isArray(output)) return false;
@@ -47,12 +53,10 @@ function reviewRows(draft: WorkerDraft, coverage: Fields) {
           : value;
       if (
         !isRecord(item) ||
-        "provenance" in item ||
         "workerId" in item ||
         "candidate" in item ||
-        "candidateId" in item ||
-        (key === "openQuestions" && "id" in item) ||
-        !empty(item.receiptRefs) ||
+        ((key === "openQuestions" || key === "explicitExclusions") &&
+          "id" in item) ||
         "finding" in item
       )
         return false;
@@ -64,7 +68,30 @@ function reviewRows(draft: WorkerDraft, coverage: Fields) {
           ...(typeof item.id === "string" ? { sourceId: item.id } : {}),
         };
       else row.workerId = workerId;
-      if (key !== "openQuestions") {
+      if (key === "explicitExclusions")
+        row.id =
+          (accepted ? "" : workerId + "/") +
+          "saved-" +
+          hash("sha256", contractJson(row)).slice(0, 16);
+      if ("candidateId" in item) {
+        const candidateId = item.candidateId;
+        if (
+          typeof candidateId !== "string" ||
+          !candidateId ||
+          key !== "surfaces" ||
+          item.disposition !== "reported" ||
+          !draft.findings.some(
+            (value) => findingCandidateId(value) === candidateId,
+          )
+        )
+          return false;
+        if (accepted) {
+          (row.provenance as Fields).candidateId = candidateId;
+          row.candidateId =
+            prefix + "-candidate-" + hash("sha256", candidateId);
+        }
+      }
+      if (key === "surfaces" || key === "deferred") {
         if (typeof item.id !== "string" || !item.id) return false;
         const projected = accepted
           ? prefix +
@@ -77,7 +104,7 @@ function reviewRows(draft: WorkerDraft, coverage: Fields) {
         row.id = projected;
         if (key === "surfaces") {
           surfaceIds.set(item.id, projected);
-          row.receiptRefs = [];
+          row.receiptRefs ??= [];
         } else if (Array.isArray(item.surfaceIds)) {
           if (item.surfaceIds.some((id) => !surfaceIds.has(id))) return false;
           row.surfaceIds = item.surfaceIds.map((id) => surfaceIds.get(id));
@@ -101,15 +128,8 @@ export function projectWorkers(
     files = scope.filter(([, file]) => file).map(([path]) => path);
   const findings = documents[1].findings;
   if (!Array.isArray(findings)) return false;
-  const identity = (item: Fields) => {
-    const fields = isRecord(item.identity) ? item.identity : {};
-    return contractJson([
-      item.ruleId,
-      fields.anchor ?? null,
-      fields.instance ?? null,
-    ]);
-  };
-  const ids = new Set(findings.map(identity));
+  const ids = new Set(findings.map(scanFindingIdentity));
+  const candidates = new Set(findings.map(findingCandidateId));
   for (const draft of workers) {
     if (!reviewRows(draft, documents[2])) return false;
     if (
@@ -118,16 +138,28 @@ export function projectWorkers(
     )
       return false;
     for (const value of draft.findings) {
+      const candidate = findingCandidateId(value);
       if (
-        !isRecord(value.identity) ||
-        typeof value.identity.anchor !== "string" ||
+        ("identity" in value &&
+          (!isRecord(value.identity) ||
+            typeof value.identity.anchor !== "string")) ||
+        "candidateId" in value ||
+        "writeup" in value ||
+        (candidate &&
+          (candidates.has(candidate) ||
+            (Array.isArray(draft.review.deferred) &&
+              draft.review.deferred.some((row) => row.id === candidate)))) ||
         ("provenance" in value &&
           (!isRecord(value.provenance) ||
-            typeof value.provenance.source !== "string")) ||
-        ids.has(identity(value))
+            typeof value.provenance.source !== "string" ||
+            Object.keys(value.provenance).some(
+              (key) => key !== "source" && key !== "candidateId",
+            ))) ||
+        ids.has(scanFindingIdentity(value))
       )
         return false;
-      ids.add(identity(value));
+      if (candidate) candidates.add(candidate);
+      ids.add(scanFindingIdentity(value));
       const finding = { ...value };
       for (const key of ["findingId", "occurrenceId", "fingerprints"])
         delete finding[key];
@@ -139,5 +171,16 @@ export function projectWorkers(
       findings.push(finding);
     }
   }
+  const identified = buildFindings(findings);
+  // Ambiguous sibling histories need full reconciliation. A generated
+  // anchor is safe only when it identifies a single retained report.
+  const anchors = new Set<string>();
+  for (const item of identified) {
+    if (!isRecord(item.identity)) return false;
+    const anchor = contractJson([item.ruleId, item.identity.anchor]);
+    if (anchors.has(anchor)) return false;
+    anchors.add(anchor);
+  }
+  documents[1].findings = identified;
   return true;
 }

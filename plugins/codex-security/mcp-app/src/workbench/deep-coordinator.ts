@@ -353,7 +353,11 @@ export function failDeepScan(
     (state.terminalReason === "capped" || state.terminalReason === "saturated");
   if ((state.status !== "running" && !pending) || scan.status !== "running")
     throw new Error("Only a running Deep Scan can be failed or interrupted.");
-  if (state.manifestPath !== null) throw new DeepRequiresPython();
+  if (
+    state.manifestPath !== null &&
+    state.manifestPath !== join(dir, "scan-manifest.json")
+  )
+    throw new DeepRequiresPython();
   // Cleanup must not overwrite a terminal cause saved by a worker.
   const cause = state.status === "running" ? (original ?? message) : message;
   const transition = () => {

@@ -14,6 +14,7 @@ import {
   type CompletionScan,
 } from "./completion-binding";
 import { trustedRoot } from "./finding-artifacts";
+import { matchesParentCheckpoints } from "./parent-checkpoints";
 import { scanContract } from "./scan-contract";
 import type { Observations } from "./worker-observation";
 
@@ -39,7 +40,7 @@ export function completionDocument(bytes: Buffer): Document | undefined {
 }
 
 // An accepted head takes precedence over a partially published canonical set.
-// Only admit one, complete publication; any competing checkpoints need replay.
+// Require canonical files written after the accepted head.
 function observation(dir: string, input: string, allowHead: boolean) {
   const root = openScanReadRoot(dir, true);
   try {
@@ -67,7 +68,6 @@ function observation(dir: string, input: string, allowHead: boolean) {
           if (
             directory !== "checkpoints" ||
             head === undefined ||
-            checkpoints.size === 2 ||
             !/^[a-f0-9]{64}\.json$/u.test(name)
           )
             return;
@@ -177,73 +177,52 @@ export function captureParent(
     preservedSources[name] = digest;
     return name;
   }
-  const canonical = record("checkpoints", {
+  const current = {
     scanId,
     findings,
     reviewState: coverage,
     scope: body.scope,
     complete: body.complete,
     threatModel: body.threatModel,
-  });
+  };
+  const canonical = record("checkpoints", current);
   let checkpoint = preservedSources[canonical] + ".json";
+  let inputCheckpoint: string | undefined;
   if (head !== undefined) {
     const accepted = read("checkpoint-head.json");
     if (
       !accepted ||
       typeof accepted.checkpoint !== "string" ||
-      Object.keys(accepted).length !== 1 ||
-      !checkpoints.has("checkpoints/" + accepted.checkpoint)
+      Object.keys(accepted).some(
+        (key) => key !== "checkpoint" && key !== "inputCheckpoint",
+      ) ||
+      ("inputCheckpoint" in accepted &&
+        (scan.mode !== "deep" ||
+          typeof accepted.inputCheckpoint !== "string")) ||
+      (!("inputCheckpoint" in accepted) && checkpoints.size > 2)
     )
       return;
     checkpoint = accepted.checkpoint;
+    inputCheckpoint = accepted.inputCheckpoint as string | undefined;
+    const entries = new Map<string, Document>();
     for (const path of checkpoints.keys()) {
       const payload = read(path);
-      if (
-        !payload ||
-        path !== "checkpoints/" + hash("sha256", inputs.get(path)!) + ".json"
-      )
+      const name = path.slice("checkpoints/".length);
+      if (!payload || name !== hash("sha256", inputs.get(path)!) + ".json")
         return;
-      // The projected checkpoint can retain an inventory strategy dropped
-      // from inline metadata. The optional raw input predates projection.
-      const selected = path === "checkpoints/" + checkpoint;
-      if (
-        !isRecord(payload.reviewState) ||
-        payload.scanId !== scanId ||
-        Object.keys(payload).some(
-          (k) =>
-            ![
-              "scanId",
-              "findings",
-              "reviewState",
-              "scope",
-              "complete",
-              "threatModel",
-            ].includes(k),
-        ) ||
-        (selected
-          ? payload.complete !== body.complete
-          : payload.complete !== (body.complete !== false)) ||
-        !isDeepStrictEqual(payload.findings, findings) ||
-        !isDeepStrictEqual(payload.threatModel, body.threatModel) ||
-        ((selected || payload.scope !== undefined) &&
-          !isDeepStrictEqual(payload.scope, body.scope))
-      )
-        return;
-      const expected = selected
-        ? {
-            ...coverage,
-            inventoryStrategy: payload.reviewState.inventoryStrategy,
-          }
-        : body.reviewState;
-      if (!isDeepStrictEqual(payload.reviewState, expected)) return;
       const digest = hash("sha256", contractJson(payload));
-      if (selected && checkpoint !== digest + ".json") return;
+      if ((inputCheckpoint || name === checkpoint) && name !== digest + ".json")
+        return;
+      entries.set(name, payload);
       preservedSources[path] = digest;
       saved.delete(path);
     }
+    if (!matchesParentCheckpoints(entries, accepted, current, body.reviewState))
+      return;
   }
   const reference = record("checkpoint-heads", {
     checkpoint,
+    inputCheckpoint,
     observedAtNs: String(head ?? modified),
   });
   record("source-order", {
