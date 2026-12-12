@@ -258,6 +258,7 @@ const distModules = [
   "timestamps",
   "token-usage",
   "trusted-executable",
+  "usd",
   "value",
   "version",
   "windows-path",

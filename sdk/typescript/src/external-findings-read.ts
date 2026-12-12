@@ -7,6 +7,7 @@ import type {
   ExternalFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
+import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
 import { readScannerJson, sarifRunRepositories } from "./scanner-import.js";
 import type { Provider } from "./external-import-models.js";
 import { CodexSecurityError } from "./errors.js";
@@ -64,7 +65,11 @@ export const LOCAL_ONLY_PROVIDERS = {
   tenable: {
     name: "Tenable",
     format: tenableReportFormat,
-    read: (path: string, url = "") => readTenableFindings(path, url),
+    read: (
+      path: string,
+      url = "",
+      references?: readonly ExternalSourceRepository[],
+    ) => readTenableFindings(path, url, references),
     checkout: tenableSourceRepository,
   },
   crowdstrike: {
@@ -148,6 +153,19 @@ export interface ExternalFindingsReaderOptions {
 export interface ReadExternalFindings {
   findings: ExternalFindings;
   sourceRepositories?: ExternalSourceRepository[];
+}
+
+/** These readers leave the caller's whole-selection mapping to the importer. */
+export function fileSourceDeclaration(
+  provider: LocalFindingProvider,
+  url: string | undefined,
+  target: ExternalImportTarget,
+): string | undefined {
+  if (
+    url !== undefined &&
+    (provider === "endor" || provider === "github" || provider === "wiz")
+  )
+    return declaredScannerRepositoryUrl(url, provider, target);
 }
 
 /** Repository references retained by a provider's individual finding. */
@@ -244,7 +262,9 @@ export async function readExternalFindings(
   if (isLocalOnly(provider)) {
     if (target === "cloud") requireCloudReader(options);
     const { read } = LOCAL_ONLY_PROVIDERS[provider];
-    return { findings: await read(path, options.sourceRepositoryUrl) };
+    return {
+      findings: await read(path, options.sourceRepositoryUrl, references),
+    };
   }
   const url = options.sourceRepositoryUrl ?? "";
   if (provider === "sonar") {

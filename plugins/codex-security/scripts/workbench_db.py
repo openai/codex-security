@@ -45,6 +45,7 @@ import workbench_scan_usage as scan_usage
 from finalize_scan_contract import (
     PRODUCER_NAME,
     ContractError,
+    FindingScope,
     RecoverableContractError,
     _prepare_scan_finalization,
     _require_scan_directory,
@@ -144,6 +145,7 @@ from workbench_target import (
     require_scan_target_identity,
     require_scan_target_unchanged,
     restore_directory_junctions,
+    saved_target_warnings,
     scan_target_warning,
     scoped_git_discovery,
     worktree_content_digest,
@@ -158,6 +160,7 @@ from workbench_target_state import (
 )
 from workbench_validation import (
     bounded_output_text,
+    encode_scan_cost,
     optional_text,
     parse_scan_cost,
     path_within_scope,
@@ -351,8 +354,20 @@ def requested_scan_file_paths(scan: sqlite3.Row) -> list[str]:
     return recipe.get("scopeFilePaths", [])
 
 
-def requested_finding_scope(scan: sqlite3.Row) -> list[tuple[str, bool]]:
-    """Return requested paths paired with whether the stored recipe identified each one as a file."""
+def requested_finding_scope(scan: sqlite3.Row) -> FindingScope:
+    """Use the frozen diff inventory when available, or the scan’s original path selection."""
+    if scan["recipe_json"] and json.loads(scan["recipe_json"]).get("mock") is True:
+        # Only a registered mock launch writes fictional mock/*.ts locations.
+        return [("mock", False)]
+    if scan["mode"] == "diff" and scan["source_scopes_json"]:
+        saved = json.loads(scan["source_scopes_json"])
+        if "diffPaths" in saved:
+            if saved["diffPaths"] is None:
+                raise SystemExit(
+                    "Diff inventory was unavailable at registration. "
+                    "Start a new scan with the required Git objects available locally."
+                )
+            return frozenset(saved["diffPaths"])
     files = {PurePosixPath(path) for path in requested_scan_file_paths(scan)}
     return [(path, PurePosixPath(path) in files) for path in requested_scan_paths(scan)]
 
@@ -787,7 +802,7 @@ def start_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict
             target,
             target_identity,
             [scope],
-            diff_target_kind=diff_target["kind"] if diff_target is not None else None,
+            diff_target=diff_target,
         )
         target_root = scan_target_root(args.scan_root, target)
         require_working_tree_unchanged(target, diff_target)
@@ -898,7 +913,7 @@ def _start_prompt_driven_scan(
         target,
         target_identity,
         [scope],
-        diff_target_kind=diff_target["kind"] if diff_target is not None else None,
+        diff_target=diff_target,
     )
     target_root = scan_target_root(args.scan_root, target)
 
@@ -1147,7 +1162,7 @@ def finalize_scan_usage(connection: sqlite3.Connection, args: argparse.Namespace
     scan_id = require_uuid(args.scan_id, "scan-id")
     with scan_completion_lock(scan_id):
         scan = require_scan(connection, scan_id)
-        stored = json.loads(scan["cost_json"]) if scan["cost_json"] is not None else {}
+        stored = scan_usage.stored_scan_cost_fields(scan["cost_json"], for_merge=True)
         usage = stored.get("usage", {})
         completion = usage.get("completion")
         if scan["status"] != "complete" or not completion:
@@ -1176,7 +1191,7 @@ def finalize_scan_usage(connection: sqlite3.Connection, args: argparse.Namespace
                 usage["completion"] = {**completion, "finalized": True}
             fields = scan_usage.merge_scan_usage_fields(stored, {"usage": usage})
             fields["usage"]["completion"] = usage["completion"]
-            cost_json = parse_scan_cost(json.dumps(fields))
+            cost_json = encode_scan_cost(fields)
             with connection:
                 connection.execute(
                     "UPDATE scans SET cost_json = ? WHERE id = ?", (cost_json, scan_id)
@@ -1252,6 +1267,12 @@ def budget_exhausted_draft(
     saved_results.budget_exhausted_draft(sys.modules[__name__], scan, scan_dir, candidates, warning)
 
 
+def completion_context(connection: sqlite3.Connection, scan_id: str) -> dict[str, Any]:
+    context = scan_context(connection, scan_id)
+    context["targetWarnings"] = saved_target_warnings(context["scan"]["warnings"])
+    return context
+
+
 def complete_scan_locked(
     connection: sqlite3.Connection,
     scan_id: str,
@@ -1278,13 +1299,10 @@ def complete_scan_locked(
         )
     deep_scan.require_deep_scan_ready_for_parent_completion(connection, scan)
     warnings = json.loads(scan["completion_warnings_json"])
-    target_warnings: list[str] = []
 
     def add_warning() -> None:
-        if (warning := scan_target_warning(scan)) is not None:
-            for items in (target_warnings, warnings):
-                if warning not in items:
-                    items.append(warning)
+        if (warning := scan_target_warning(scan)) is not None and warning not in warnings:
+            warnings.append(warning)
 
     add_warning()
     scan_dir = require_canonical_scan_directory(Path(scan["scan_dir"]))
@@ -1352,7 +1370,7 @@ def complete_scan_locked(
                 recover_unsealed=scan["mode"] != "deep",
                 allow_missing_writeups=True,
                 draft_documents=draft_documents,
-                finding_scope=requested_finding_scope(scan) if scan["mode"] == "deep" else None,
+                finding_scope=requested_finding_scope(scan),
             )
         warnings.extend(warning for warning in prepared.warnings if warning not in warnings)
         add_warning()
@@ -1434,9 +1452,7 @@ def complete_scan_locked(
                         scan["handoff_claim_token"],
                     ),
                 )
-        context = scan_context(connection, scan["id"])
-        context["targetWarnings"] = target_warnings
-        return context
+        return completion_context(connection, scan["id"])
 
     measured_usage = scan_usage.collect_scan_usage_safely(
         connection,
@@ -1459,7 +1475,7 @@ def complete_scan_locked(
         measured_usage["warnings"] = sorted(
             {*measured_usage.get("warnings", []), "turn_in_progress"}
         )
-    cost_json = parse_scan_cost(json.dumps(cost_fields))
+    cost_json = encode_scan_cost(cost_fields)
     connection.execute("BEGIN IMMEDIATE")
     with connection:
         timestamp = manifest["scan"]["completedAt"]
@@ -1529,9 +1545,7 @@ def complete_scan_locked(
         )
         if updated.rowcount != 1:
             raise SystemExit("Only a running scan can be completed.")
-    context = scan_context(connection, scan["id"])
-    context["targetWarnings"] = target_warnings
-    return context
+    return completion_context(connection, scan["id"])
 
 
 def require_cli_scan_directory(repository: Path, args: argparse.Namespace) -> Path:
@@ -1631,7 +1645,7 @@ def register_cli_scan(
         repository,
         target_identity,
         paths or ["."],
-        diff_target_kind=diff_target["kind"] if diff_target is not None else None,
+        diff_target=diff_target,
     )
     require_working_tree_unchanged(repository, diff_target)
     parent_scan_id = (
@@ -1906,7 +1920,7 @@ def set_finding_triage(connection: sqlite3.Connection, args: argparse.Namespace)
             """,
             (occurrence["id"], args.status, close_reason, note, timestamp),
         )
-    return scan_context(connection, occurrence["scan_id"])
+    return scan_context(connection, occurrence["scan_id"], occurrence["id"])
 
 
 def require_finding_open(connection: sqlite3.Connection, occurrence_id: str) -> None:
@@ -2746,14 +2760,8 @@ def scan_result(
     backfill_legacy_finding_details(connection, scan)
     # Recovery can replace findings and warnings together. Read them from one
     # snapshot after legacy backfill, preserving any transaction the caller owns.
-    owns_snapshot = not connection.in_transaction
-    if owns_snapshot:
-        connection.execute("BEGIN")
-    try:
+    with scan_history.read_snapshot(connection):
         return _scan_result(connection, scan["id"], occurrence_id, model_thread_id)
-    finally:
-        if owns_snapshot:
-            connection.rollback()
 
 
 def _scan_result(

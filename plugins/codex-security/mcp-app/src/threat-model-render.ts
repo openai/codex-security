@@ -12,7 +12,7 @@ const sections = [
 ] as const;
 const shapes = threatModelSchemas(
   z.array(z.string().min(1)),
-  z.string().refine(nonblank),
+  z.string().regex(/\S/u),
 );
 
 const fields = [
@@ -37,14 +37,21 @@ export interface ThreatModelRenderInput {
 }
 
 function markdownContent(model: Record<string, unknown>): string | undefined {
-  return model.format === "markdown" &&
-    typeof model.content === "string" &&
-    nonblank(model.content)
-    ? model.content
+  return model.format === "markdown"
+    ? shapes.markdown.shape.content.safeParse(model.content).data
     : undefined;
 }
 
-function body(model: Record<string, unknown>): string {
+// Match report_projection._escape_block_marker, including padded legacy fields.
+const blockMarker =
+  /^[ \t\r\n]*(?:#{1,6}|\+|>|-(?: ?-)*|\*(?: ?\*)*|_(?: ?_){2,}|~{3,}|`{3,}|[0-9]{1,9}[.)])[ \t\r\n]*$/u;
+function escapeMarker(value: string): string {
+  return blockMarker.test(value)
+    ? value.replace(/[^0-9 \t\r\n]/u, "\\$&")
+    : value;
+}
+
+function body(model: Record<string, unknown>, legacyMarkers: boolean): string {
   const markdown = markdownContent(model);
   const structured = shapes.schema.options[0].safeParse(model);
   if (markdown !== undefined) {
@@ -66,10 +73,12 @@ function body(model: Record<string, unknown>): string {
         : `threatModel.${String(key)}[${String(index)}]: expected a non-empty string`,
     );
   }
+  const field = (value: string) =>
+    legacyMarkers ? value : escapeMarker(value);
   const { summary } = structured.data;
   const result = [
     nonblank(summary)
-      ? summary
+      ? field(summary)
       : "No explicit canonical threat-model summary was recorded.",
   ];
   for (const [heading, key] of sections) {
@@ -77,7 +86,9 @@ function body(model: Record<string, unknown>): string {
     if (values?.length)
       result.push(
         `## ${heading}`,
-        values.map((value) => "- " + value.replaceAll("\n", "\n  ")).join("\n"),
+        values
+          .map((value) => "- " + field(value).replaceAll("\n", "\n  "))
+          .join("\n"),
       );
   }
   return "# Threat Model\n\n" + result.join("\n\n");
@@ -128,14 +139,14 @@ function scopeLines(
 
 export function renderThreatModel(
   input: ThreatModelRenderInput,
-  { legacyUrlUnderscores = false } = {},
+  urlPattern?: RegExp,
+  legacyMarkers = false,
 ): string {
-  const field = (value: unknown) =>
-    text(value, "not recorded", legacyUrlUnderscores);
+  const field = (value: unknown) => text(value, "not recorded", urlPattern);
   const model = input.threatModel;
   if (!isRecord(model)) throw new Error("threatModel: expected an object");
   const provenance = input.provenance ?? {};
-  const rendered = body(model);
+  const rendered = body(model, legacyMarkers);
   const footer = ["---", "", "## Saved Model Context", ""];
   for (const [key, label] of fields) {
     const value = provenance[key];

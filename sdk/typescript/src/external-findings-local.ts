@@ -50,6 +50,7 @@ import type {
 import {
   EXTERNAL_FINDINGS_PROVIDERS,
   EXTERNAL_FINDINGS_READERS,
+  fileSourceDeclaration,
   localFindingRepositories,
   semgrepSarifRepositories,
   LOCAL_ONLY_PROVIDERS,
@@ -242,11 +243,14 @@ function validateLocalFindings(current: ExternalFindings, selected: string) {
   const identities = new Set<string>();
   for (const finding of current.findings) {
     requireIdentity(finding.source_finding_id, "Source finding id");
-    if (identities.has(finding.source_finding_id))
+    // Older Tenzai previews preserve the original UUID spelling.
+    const id = finding.source_finding_id;
+    const key = selected === "tenzai" ? id.toLowerCase() : id;
+    if (identities.has(key))
       throw new CodexSecurityError(
-        `Duplicate source finding id ${JSON.stringify(finding.source_finding_id)}.`,
+        `Duplicate source finding id ${JSON.stringify(id)}.`,
       );
-    identities.add(finding.source_finding_id);
+    identities.add(key);
     if (!isRecord(finding.evidence))
       throw new CodexSecurityError("Imported evidence must be an object.");
     if (
@@ -1003,22 +1007,19 @@ export async function prepareLocalImport(
 ): Promise<PreparedLocalExternalImport> {
   requireIdentity(options.sourceKey, "Source key");
   const parsedSources = distinctSourceRepositories(parsedInput ?? []);
-  const { provider } = options;
+  const { provider, sourceRepositoryUrl } = options;
   if (provider === "promptfoo")
     return prepareUnboundLocalImport(input, options, dependencies, [
       ...readerSources,
       ...parsedSources,
     ]);
-  // File readers interpret their source option while parsing. For normalized
-  // input the caller declares one repository for the whole selection.
+  // Snyk REST binds declarations with its own SCM rules below.
   const normalizedSource =
-    parsedInput === undefined && options.sourceRepositoryUrl !== undefined
-      ? declaredScannerRepositoryUrl(
-          options.sourceRepositoryUrl,
-          options.provider,
-          "local",
-        )
-      : undefined;
+    sourceRepositoryUrl !== undefined &&
+    (parsedInput === undefined ||
+      (provider === "snyk" && !input.snykRestContext))
+      ? declaredScannerRepositoryUrl(sourceRepositoryUrl, provider, "local")
+      : fileSourceDeclaration(provider, sourceRepositoryUrl, "local");
   const current = snapshotNormalizedFindings(
     input,
     checkStoredNumber,
