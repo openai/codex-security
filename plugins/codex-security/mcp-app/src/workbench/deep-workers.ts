@@ -58,7 +58,7 @@ export interface Worker {
   startedAt: string | null;
 }
 
-function canonicalRoot(root: string) {
+export function canonicalRoot(root: string) {
   const invalid =
     "Scan directory must be an existing canonical non-symlink directory.";
   let metadata;
@@ -130,7 +130,7 @@ const checkpointMessage =
 const terminal = (status: string) =>
   ["succeeded", "failed", "canceled"].includes(status);
 // Match Python's fractional width when workers are ordered by creation time.
-const timestamp = () => new Date().toISOString().replace("Z", "000Z");
+export const timestamp = () => new Date().toISOString().replace("Z", "000Z");
 
 export function upsertWorker(
   db: DatabaseSync,

@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
@@ -7,6 +8,18 @@ import {
   openWorkbenchDatabase,
   workbenchDatabasePath,
 } from "./database";
+import { withScanCompletionLock } from "./completion-lock";
+import {
+  claim,
+  claimCoordinator,
+  DeepRequiresPython,
+  failDeepScan,
+  failure,
+  publicationFailure,
+  requireContinuation,
+  requireGeneration,
+} from "./deep-coordinator";
+import { begin, beginRegistered } from "./deep-begin";
 import {
   iteration,
   recordIteration,
@@ -18,6 +31,10 @@ import { stripScanText } from "./scan-text";
 import { transaction } from "./transaction";
 
 const requests = {
+  "begin-deep-scan": begin,
+  "claim-deep-scan-coordinator": claim,
+  "fail-deep-scan": failure,
+  "record-deep-scan-publication-failure": publicationFailure,
   "get-deep-scan": z.strictObject({
     scanId: upsert.shape.scanId,
     threadId: z.string(),
@@ -86,6 +103,9 @@ function runState(db: DatabaseSync, scanId: string, decode: TextDecoder) {
     throw new Error("Codex Security Deep Scan orchestration state not found.");
   const state = parseJson(decode.decode(row.state as Uint8Array)) as {
     schemaVersion: number;
+    workflowVersion: string;
+    updatedAt: string;
+    terminalReason: string | null;
     coordinatorGeneration: number;
     dispatchedCount: number;
     completionSequence: number;
@@ -128,12 +148,18 @@ export async function deepScanCommand(
   // Windows output paths require the workbench's handle and reparse-point checks.
   if ("workerId" in request && process.platform === "win32")
     return { requiresPython: true };
+  if (command === "begin-deep-scan" && process.platform !== "linux")
+    return { requiresPython: true };
+  const locked =
+    command === "claim-deep-scan-coordinator" || "message" in request;
+  if (locked && (process.platform !== "linux" || !existsSync("/usr/bin/flock")))
+    return { requiresPython: true };
   const db = await openWorkbenchDatabase(
     workbenchDatabasePath(stateDirectory),
     { deferred: !writing },
   );
   try {
-    return transaction(db, writing ? "BEGIN IMMEDIATE" : "BEGIN", () => {
+    const mutation = () => {
       if (command === "acknowledge-deep-scan-result") {
         db.prepare(
           `UPDATE deep_scan_runs SET pending_target_project_path = NULL
@@ -146,17 +172,22 @@ export async function deepScanCommand(
         fatal: true,
         ignoreBOM: true,
       });
+      const extra: Record<string, unknown> =
+        "workflowVersion" in request
+          ? beginRegistered(db, decode, request)
+          : {};
       const row = db
         .prepare(
           `
         SELECT CAST(json_object('scanDir', s.scan_dir, 'scope', s.scope, 'targetPath', s.target_path,
           'userContext', s.user_context) AS BLOB) AS scan, s.status = 'running' AS running, s.canceled_at, s.phase,
           CAST(s.recipe_json AS BLOB) AS recipe,
+          s.handoff_status, CAST(s.handoff_claim_token AS BLOB) AS token,
           CAST(coalesce(nullif(s.deep_scan_owner_thread_id,''), w.thread_id) AS BLOB) AS owner, w.id AS workspace
         FROM scans s LEFT JOIN workspaces w ON w.id = s.workspace_id WHERE s.id = ?`,
         )
         .get(scanId);
-      if (!row) return { requiresPython: true };
+      if (!row) throw new DeepRequiresPython();
       if ("threadId" in request) {
         if (!row.workspace)
           throw new Error(
@@ -190,7 +221,7 @@ export async function deepScanCommand(
           state.manifestPath !== null &&
           state.manifestPath !== join(scan.scanDir, "scan-manifest.json"))
       )
-        return { requiresPython: true };
+        throw new DeepRequiresPython();
       const recipe =
         row.recipe === null
           ? undefined
@@ -206,41 +237,57 @@ export async function deepScanCommand(
           (recipe.target.kind === "paths" &&
             !Array.isArray(recipe.target.paths)))
       )
-        return { requiresPython: true };
-      if ("workerId" in request) {
+        throw new DeepRequiresPython();
+      const requireRunning = () => {
+        if (state.status !== "running" || state.cancelRequested)
+          throw new Error(
+            "Only a running Deep Scan can update orchestration state.",
+          );
+        if (!row.running || row.canceled_at !== null)
+          throw new Error(
+            "Only a running scan can update Deep Scan orchestration state.",
+          );
+      };
+      if (
+        (locked || command === "begin-deep-scan") &&
+        (!Number.isSafeInteger(state.coordinatorGeneration) ||
+          state.coordinatorGeneration >= Number.MAX_SAFE_INTEGER ||
+          !["deep-security-scan/v1", "deep-scan-mcp/v1"].includes(
+            state.workflowVersion,
+          ))
+      )
+        throw new DeepRequiresPython();
+      if (command === "claim-deep-scan-coordinator" && "threadId" in request) {
+        const lease = request as z.infer<typeof claim>;
+        requireContinuation(
+          row.handoff_status,
+          row.token === null ? null : decode.decode(row.token as Uint8Array),
+          lease.claimToken,
+        );
+        requireRunning();
+        extra.coordinatorDisposition = claimCoordinator(
+          db,
+          scan.scanDir,
+          lease,
+          state,
+        );
+      } else if ("message" in request)
+        failDeepScan(db, scan.scanDir, request, state, () =>
+          workers(db, scanId, decode),
+        );
+      else if ("workerId" in request) {
         const current = workers(db, request.workerId, decode, true)[0];
         if (
           !Number.isSafeInteger(state.completionSequence) ||
           !Number.isSafeInteger(state.completionSequence + 1) ||
           (current && !Number.isSafeInteger(current.attempt))
         )
-          return { requiresPython: true };
-        const requireRunning = () => {
-          if (state.status !== "running" || state.cancelRequested)
-            throw new Error(
-              "Only a running Deep Scan can update orchestration state.",
-            );
-          if (!row.running || row.canceled_at !== null)
-            throw new Error(
-              "Only a running scan can update Deep Scan orchestration state.",
-            );
-        };
+          throw new DeepRequiresPython();
         if ("inputWorkerId" in request) requireRunning();
-        if (state.coordinatorGeneration === 1) {
-          if (request.coordinatorGeneration !== undefined)
-            throw new Error(
-              "Deep Scan coordinator lease has not been claimed.",
-            );
-        } else {
-          if (request.coordinatorGeneration === undefined)
-            throw new Error(
-              "Deep Scan mutation requires the current coordinator lease.",
-            );
-          if (state.coordinatorGeneration !== request.coordinatorGeneration)
-            throw new Error(
-              "Deep Scan coordinator lease belongs to a newer generation.",
-            );
-        }
+        requireGeneration(
+          state.coordinatorGeneration,
+          request.coordinatorGeneration,
+        );
         if ("kind" in request)
           upsertWorker(
             db,
@@ -251,9 +298,10 @@ export async function deepScanCommand(
             requireRunning,
           );
         else recordIteration(db, scan.scanDir, request, current);
-        state = runState(db, scanId, decode).state;
       }
+      if (writing) state = runState(db, scanId, decode).state;
       return {
+        ...extra,
         deepScan: {
           ...scan,
           ...state,
@@ -286,7 +334,15 @@ export async function deepScanCommand(
             .all(scanId),
         },
       };
-    });
+    };
+    const apply = () =>
+      transaction(db, writing ? "BEGIN IMMEDIATE" : "BEGIN", mutation);
+    return locked
+      ? await withScanCompletionLock(stateDirectory, scanId, apply)
+      : apply();
+  } catch (error) {
+    if (error instanceof DeepRequiresPython) return { requiresPython: true };
+    throw error;
   } finally {
     db.close();
   }

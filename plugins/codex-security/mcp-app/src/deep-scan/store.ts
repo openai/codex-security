@@ -143,16 +143,23 @@ export class WorkbenchDeepScanStore {
 
   private saved(
     command:
+      | "begin-deep-scan"
+      | "claim-deep-scan-coordinator"
+      | "fail-deep-scan"
+      | "record-deep-scan-publication-failure"
       | "get-deep-scan"
       | "record-deep-scan-iteration"
       | "upsert-deep-scan-worker",
     fields: WorkbenchFields,
   ) {
-    const args = workbenchArgs(command, fields);
+    const { message, ...other } = fields;
+    const args = workbenchArgs(command, other);
+    if (message !== undefined) args.push(`--message=${message}`);
+    const fallback = () => this.runWorkbench(args);
     const run = () =>
-      this.savedCommand
-        ? this.savedCommand(command, fields, this.runWorkbench)
-        : this.runWorkbench(args);
+      this.savedCommand && !(fields.manifestPath || fields.stagedManifestPath)
+        ? this.savedCommand(command, fields, fallback)
+        : fallback();
     return command === "get-deep-scan"
       ? run()
       : this.enqueueWrite(args, undefined, run);
@@ -190,13 +197,17 @@ export class WorkbenchDeepScanStore {
       scanRoot: input.scanRoot,
       workflowVersion: WORKFLOW_VERSION,
     };
-    let result = await this.enqueueWrite(
-      workbenchArgs("begin-deep-scan", {
-        ...args,
-        joinOnly: input.projectConfigPath !== undefined,
-      }),
-      userContext,
-    );
+    const initial = {
+      ...args,
+      joinOnly: input.projectConfigPath !== undefined,
+    };
+    let result =
+      input.scanId && !userContext
+        ? await this.saved("begin-deep-scan", initial)
+        : await this.enqueueWrite(
+            workbenchArgs("begin-deep-scan", initial),
+            userContext,
+          );
     if (
       input.projectConfigPath !== undefined &&
       typeof result.newScanTarget === "string"
@@ -266,14 +277,12 @@ export class WorkbenchDeepScanStore {
   async claimCoordinator(
     input: DeepScanCoordinatorLeaseInput,
   ): Promise<DeepScanCoordinatorClaim> {
-    const result = await this.enqueueWrite(
-      workbenchArgs("claim-deep-scan-coordinator", {
-        scanId: input.scanId,
-        threadId: input.threadId,
-        coordinatorGeneration: this.coordinatorGeneration(input.scanId),
-        claimToken: input.handoffClaimToken || undefined,
-      }),
-    );
+    const result = await this.saved("claim-deep-scan-coordinator", {
+      scanId: input.scanId,
+      threadId: input.threadId,
+      coordinatorGeneration: this.coordinatorGeneration(input.scanId),
+      claimToken: input.handoffClaimToken || undefined,
+    });
     const run = parseDeepScan(result);
     const disposition = result.coordinatorDisposition;
     if (
@@ -398,18 +407,14 @@ export class WorkbenchDeepScanStore {
     stagedManifestPath?: string,
   ): Promise<DeepScanRunState> {
     return parseDeepScan(
-      await this.enqueueWrite([
-        ...workbenchArgs("fail-deep-scan", {
-          scanId,
-          coordinatorGeneration: this.coordinatorGeneration(scanId),
-        }),
-        `--message=${message}`,
-        ...(manifestPath ? ["--manifest-path", manifestPath] : []),
-        ...(stagedManifestPath
-          ? ["--staged-manifest-path", stagedManifestPath]
-          : []),
-        ...(status === "interrupted" ? ["--deep-status", "interrupted"] : []),
-      ]),
+      await this.saved("fail-deep-scan", {
+        scanId,
+        coordinatorGeneration: this.coordinatorGeneration(scanId),
+        message,
+        manifestPath: manifestPath || undefined,
+        stagedManifestPath: stagedManifestPath || undefined,
+        deepStatus: status === "interrupted" ? status : undefined,
+      }),
     );
   }
 
@@ -419,16 +424,12 @@ export class WorkbenchDeepScanStore {
     coordinatorGeneration?: number,
   ): Promise<DeepScanRunState> {
     return parseDeepScan(
-      await this.enqueueWrite([
-        ...workbenchArgs("record-deep-scan-publication-failure", {
-          scanId,
-          coordinatorGeneration:
-            coordinatorGeneration === undefined
-              ? this.coordinatorGeneration(scanId)
-              : coordinatorGeneration,
-        }),
-        `--message=${message}`,
-      ]),
+      await this.saved("record-deep-scan-publication-failure", {
+        scanId,
+        coordinatorGeneration:
+          coordinatorGeneration ?? this.coordinatorGeneration(scanId),
+        message,
+      }),
     );
   }
 

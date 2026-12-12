@@ -161,6 +161,10 @@ export async function workbenchCommand(
     );
   }
   if (
+    command === "begin-deep-scan" ||
+    command === "claim-deep-scan-coordinator" ||
+    command === "fail-deep-scan" ||
+    command === "record-deep-scan-publication-failure" ||
     command === "get-deep-scan" ||
     command === "upsert-deep-scan-worker" ||
     command === "record-deep-scan-iteration" ||
