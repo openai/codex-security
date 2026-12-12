@@ -118,23 +118,35 @@ class _CacheLimits:
         # Reads and writes can draw on the same missing input only once.
         self.combined += usage["inputTokens"] - (0 if reads_missing or writes_missing else free)
 
-    def include_late(self, turn: _CacheLimits, delta: _CacheLimits) -> None:
-        """Replace an unknown prefix with the bounds from confirmed receipts."""
+    def include_late(
+        self, turn: _CacheLimits, delta: _CacheLimits, prior: _CacheLimits | None
+    ) -> None:
+        """Only reuse the previous thread's bounds if both remaining totals match."""
         inputs = self.inputs - turn.inputs - delta.inputs
         outputs = self.outputs - turn.outputs - delta.outputs
-        if inputs >= 0 and outputs >= 0:
-            self.known_reads = max(self.known_reads, turn.known_reads + delta.known_reads)
-            self.known_writes = max(self.known_writes, turn.known_writes + delta.known_writes)
-            self.known_reasoning = max(
-                self.known_reasoning, turn.known_reasoning + delta.known_reasoning
+        if inputs < 0 or outputs < 0:
+            return
+        if prior is None or (inputs, outputs) != (prior.inputs, prior.outputs):
+            prior = _CacheLimits(
+                reads=inputs, writes=inputs, combined=inputs, unclassified_outputs=outputs
             )
-            self.reads = min(self.reads, inputs + turn.reads + delta.reads)
-            self.writes = min(self.writes, inputs + turn.writes + delta.writes)
-            self.combined = min(self.combined, inputs + turn.combined + delta.combined)
-            self.unclassified_outputs = min(
-                self.unclassified_outputs,
-                outputs + turn.unclassified_outputs + delta.unclassified_outputs,
-            )
+        self.known_reads = max(
+            self.known_reads, prior.known_reads + turn.known_reads + delta.known_reads
+        )
+        self.known_writes = max(
+            self.known_writes, prior.known_writes + turn.known_writes + delta.known_writes
+        )
+        self.known_reasoning = max(
+            self.known_reasoning,
+            prior.known_reasoning + turn.known_reasoning + delta.known_reasoning,
+        )
+        self.reads = min(self.reads, prior.reads + turn.reads + delta.reads)
+        self.writes = min(self.writes, prior.writes + turn.writes + delta.writes)
+        self.combined = min(self.combined, prior.combined + turn.combined + delta.combined)
+        self.unclassified_outputs = min(
+            self.unclassified_outputs,
+            prior.unclassified_outputs + turn.unclassified_outputs + delta.unclassified_outputs,
+        )
 
     def confirm(self, thread: dict[str, int]) -> None:
         # A complete subtotal closes earlier gaps. Only later responses
@@ -269,10 +281,19 @@ def _reported_thread(
     return reported
 
 
+def _missing_thread_fields(report: dict[str, int]) -> set[str]:
+    missing = {"cachedInputTokens", "reasoningOutputTokens"} - report.keys()
+    if report.get("cacheWriteInputTokensReported") is False:
+        missing.add("cacheWriteInputTokens")
+    return missing
+
+
 class _LateResponses:
     """Keep a completed turn's responses separate until the current turn confirms them."""
 
-    def __init__(self) -> None:
+    def __init__(self, prior: _CacheLimits | None = None) -> None:
+        self.prior = replace(prior) if prior else None
+        self.gap: tuple[int, int] | None = None
         self.pending = _CacheLimits()
         self.report: dict[str, int] | None = None
         self.partial = False
@@ -291,11 +312,10 @@ class _LateResponses:
         turn: _CacheLimits,
     ) -> dict[str, int]:
         report, delta = self.report, self.pending
-        if not report or not (delta.inputs or delta.outputs):
-            return baseline
         if (
-            baseline["inputTokens"] + delta.inputs != report["inputTokens"]
-            or baseline["outputTokens"] + delta.outputs != report["outputTokens"]
+            report is None
+            or not (delta.inputs or delta.outputs)
+            or self.gap != (delta.inputs, delta.outputs)
         ):
             return baseline
 
@@ -303,43 +323,56 @@ class _LateResponses:
         # latest breakdown, including any corrections made while waiting.
         counts = {
             **baseline,
-            "inputTokens": report["inputTokens"],
-            "outputTokens": report["outputTokens"],
-            "totalTokens": report["totalTokens"],
+            "inputTokens": baseline["inputTokens"] + delta.inputs,
+            "outputTokens": baseline["outputTokens"] + delta.outputs,
+            "totalTokens": baseline["totalTokens"] + delta.inputs + delta.outputs,
             "cachedInputTokens": baseline["cachedInputTokens"] + delta.known_reads,
             "cacheWriteInputTokens": baseline["cacheWriteInputTokens"] + delta.known_writes,
             "reasoningOutputTokens": baseline["reasoningOutputTokens"] + delta.known_reasoning,
         }
         if self.partial:
             counts["cacheWriteInputTokensReported"] = False
-        missing = {"cachedInputTokens", "reasoningOutputTokens"} - report.keys()
-        if report.get("cacheWriteInputTokensReported") is False:
-            missing.add("cacheWriteInputTokens")
-        thread = {"cachedInputTokens": 0, "reasoningOutputTokens": 0, **report}
-        filled, _ = _with_receipt_details(thread, missing, counts)
-
         # Only thread limits span turns. Keep the active turn's bounds intact.
         if limits is not None:
-            limits.include_late(turn, delta)
+            limits.include_late(turn, delta, self.prior)
         self.pending = _CacheLimits()
         self.partial = False
+        self.gap = None
+        thread = {"cachedInputTokens": 0, "reasoningOutputTokens": 0, **report}
+        filled, _ = _with_receipt_details(thread, _missing_thread_fields(report), counts)
         return filled or thread
 
     def advance(
         self,
         baseline: dict[str, int],
         report: dict[str, int] | None,
+        receipt: dict[str, int],
         limits: _CacheLimits | None,
         turn: _CacheLimits,
         fill_gaps: bool,
         reads_missing: bool,
     ) -> dict[str, int]:
-        self.report = report
         if report is None:
+            # An omitted total doesn't close the gap. Include newer receipts
+            # in the counters that the earlier report actually supplied.
+            if self.report is not None and self.gap is not None:
+                flag = "cacheWriteInputTokensReported"
+                carried = {
+                    key: value + receipt[key] for key, value in self.report.items() if key != flag
+                }
+                if self.report.get(flag) is False or receipt.get(flag) is False:
+                    carried[flag] = False
+                self.report = carried
             return baseline
+        self.report = report
+        self.gap = (
+            report["inputTokens"] - baseline["inputTokens"],
+            report["outputTokens"] - baseline["outputTokens"],
+        )
         baseline = self.reconcile(baseline, limits, turn)
         if not _same_token_totals(baseline, report):
             return baseline
+        self.gap = None
         if self.pending.inputs or self.pending.outputs:
             self.pending = _CacheLimits()
             self.partial = False

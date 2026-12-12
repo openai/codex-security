@@ -185,20 +185,55 @@ def test_late_response_needs_confirmation_to_advance_a_thread(
     assert tokens["totalTokens"] == expected
 
 
+@pytest.mark.parametrize("late_position", [0, 1, 2])
+@pytest.mark.parametrize(
+    "report, confirmed, expected",
+    [((80, 8), 0, 110), ((80, 8), 6, 110), ((79, 9), 0, 121), (None, 0, 121)],
+)
+@pytest.mark.parametrize("extra_writes", [0, 4])
+def test_late_response_after_a_missing_thread_report(
+    scan_usage, tmp_path, late_position, report, confirmed, expected, extra_writes
+):
+    first, late, current, extra = _worker_cache_receipts(
+        [(60, 0, 0, 0), (10, 0, None, None), (10, 0, None, None), (10, 0, extra_writes, None)]
+    )
+    first["payload"]["turn_id"] = late["payload"]["turn_id"] = "first"
+    del late["payload"]["turn_token_usage"], extra["payload"]["thread_token_usage"]
+    current["payload"]["turn_token_usage"] = _tokens(10, 1, writes=None)
+    extra["payload"]["turn_token_usage"] = _tokens(20, 2, writes=extra_writes)
+    if report is None:
+        del current["payload"]["thread_token_usage"]
+    else:
+        current["payload"]["thread_token_usage"] = _tokens(*report, writes=confirmed)
+    responses = [current, extra]
+    responses.insert(late_position, late)
+    following = _token_event(START, 100, 10, writes=confirmed + extra_writes)
+    tokens = _next_turn(scan_usage, tmp_path, first, responses, 20, 0, following)
+    assert tokens["totalTokens"] == expected
+    assert tokens["cacheWriteInputTokens"] == extra_writes
+
+
 @pytest.mark.parametrize("late_first", [True, False])
-def test_parent_replay_cannot_erase_a_confirmed_late_write(scan_usage, tmp_path, late_first):
+@pytest.mark.parametrize("prior, delayed", [(0, 10), (6, 0), (6, 4)])
+@pytest.mark.parametrize("repeat", [False, True])
+def test_parent_replay_cannot_erase_a_confirmed_late_write(
+    scan_usage, tmp_path, late_first, prior, delayed, repeat
+):
+    writes = prior + delayed
     first, late, current = _worker_cache_receipts(
-        [(60, 0, 0, 0), (10, 0, 10, 10), (10, 0, 0, None)]
+        [(60, 0, prior, prior), (10, 0, delayed, writes), (10, 0, 0, None)]
     )
     first["payload"]["turn_id"] = late["payload"]["turn_id"] = "first"
     del late["payload"]["turn_token_usage"]
     current["payload"]["turn_token_usage"] = _tokens(10, 1)
     responses = [late, current] if late_first else [current, late]
+    if repeat:
+        responses.append(_token_event(START, 80, 8, writes=writes))
     responses.append(_token_event(START, 80, 8))
-    following = _token_event(START, 90, 9, writes=10)
-    tokens = _next_turn(scan_usage, tmp_path, first, responses, 80, 0, following)
+    following = _token_event(START, 90, 9, writes=writes)
+    tokens = _next_turn(scan_usage, tmp_path, first, responses, 80, prior, following)
     assert tokens["totalTokens"] == 99
-    assert tokens["cacheWriteInputTokens"] == 10
+    assert tokens["cacheWriteInputTokens"] == writes
 
 
 @pytest.mark.parametrize("late_first", [True, False])

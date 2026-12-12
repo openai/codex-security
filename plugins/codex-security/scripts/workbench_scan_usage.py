@@ -28,6 +28,7 @@ from workbench.receipt_snapshots import (
     _match_thread_snapshot,
     _missing_cache_fields,
     _missing_snapshot_fields,
+    _missing_thread_fields,
     _record_reset_snapshot,
     _refines_classification,
     _repeat_worker_snapshot,
@@ -1464,7 +1465,7 @@ def _read_rollout_usage(
                 ambiguous_legacy_cache = False
                 legacy_usage = _empty_token_usage()
                 if new_turn:
-                    delayed = _LateResponses()
+                    delayed = _LateResponses(cache_limits)
                     turn_limits = _CacheLimits()
                     if period_receipts["totalTokens"]:
                         pre_scan_baseline = False
@@ -1659,14 +1660,7 @@ def _read_rollout_usage(
                     # counters. An explicit zero is authoritative.
                     if covers_thread or delayed_reset is not None:
                         reset_usage = delayed_reset or usage
-                        counters = payload["thread_token_usage"]
-                        missing = set()
-                        if "cached_input_tokens" not in counters:
-                            missing.add("cachedInputTokens")
-                        if thread_usage.get("cacheWriteInputTokensReported") is False:
-                            missing.add("cacheWriteInputTokens")
-                        if "reasoning_output_tokens" not in counters:
-                            missing.add("reasoningOutputTokens")
+                        missing = _missing_thread_fields(reported_thread)
                         if delayed_reset is None:
                             thread_usage, _ = _with_receipt_details(thread_usage, missing, usage)
                         else:
@@ -1875,6 +1869,7 @@ def _read_rollout_usage(
                         native_baseline = delayed.advance(
                             native_baseline,
                             reported_thread,
+                            comparison,
                             cache_limits,
                             turn_limits,
                             restore or bool(pending_conflicts),
