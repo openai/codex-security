@@ -54,6 +54,7 @@ import {
 import {
   collectPublicationEvents,
   directPublicationClaims,
+  isCanonicalUuid,
   publicationClaimFields,
   MISSING_PUBLICATION_IDENTIFIER_ERROR,
   publicationClaimAliases,
@@ -188,7 +189,7 @@ export interface PublicationCodexResult {
 export interface PublishScanDependencies {
   surface?: CodexSecuritySurface;
   environment?: NodeJS.ProcessEnv;
-  linearClient?: LinearClientFactory<"users" | "createIssue">;
+  linearClient?: LinearClientFactory<"users" | "createIssue" | "issue">;
   prepare?: typeof prepareScanPublication;
   resolveCodex?: (environment: NodeJS.ProcessEnv) => CodexCommand;
   runCodex?: (
@@ -343,6 +344,13 @@ async function publishScanAttempt(
     environment,
   );
   options.signal?.throwIfAborted();
+  // Only the direct API can resume a create that returned an ID but no
+  // verified issue key. Keep that evidence outside the connector workspace.
+  const pending = await linearAcknowledgments(prepared, environment);
+  if (linearApiKey === undefined && [...pending.values()].some(({ id }) => id))
+    throw new CodexSecurityError(
+      "Linear already acknowledged an issue for this destination. Retry with the Linear API key to verify it before using the connected app.",
+    );
   const usesAbortableLinearClient =
     linearApiKey !== undefined &&
     options.signal !== undefined &&
@@ -399,6 +407,7 @@ async function publishScanAttempt(
     if (linearClient !== undefined) {
       await publishLinearApiIssues(
         handoff,
+        pending,
         linearClient,
         assigneeId,
         progressObserver,
@@ -518,7 +527,10 @@ async function publishScanAttempt(
   result.failed = handoffResults.failed;
   result.counts.failed = result.failed.length;
   telemetry.counts.created = handoffResults.created.length;
-  telemetry.counts.acknowledged = handoffResults.created.length;
+  const unresolved = result.failed.filter(
+    ({ findingId }) => pending.get(findingId)?.id,
+  ).length;
+  telemetry.counts.acknowledged = handoffResults.created.length + unresolved;
   telemetry.counts.failed = handoffResults.indeterminate
     ? null
     : handoffResults.failed.length;
@@ -544,7 +556,11 @@ async function publishScanAttempt(
       });
     }
   }
-  const recoveryMessage = `The publication handoff remains at ${handoff.file}; recover it before retrying to avoid creating duplicate issues.`;
+  const recoveryMessage =
+    `The publication handoff remains at ${handoff.file}; recover it before retrying to avoid creating duplicate issues.` +
+    (unresolved
+      ? " With the same destination and API key, --skip-existing resumes verification for saved issue IDs."
+      : "");
   if (handoffResults.indeterminate) {
     result.indeterminate = true;
     result.warnings = [
@@ -585,6 +601,17 @@ async function publishScanAttempt(
         .filter(Boolean)
         .join(". ");
       persistenceFailure = { cause, detail };
+    }
+  }
+  for (const { findingId } of result.created) {
+    const acknowledgment = pending.get(findingId);
+    if (!acknowledgment?.id) continue;
+    try {
+      await rm(acknowledgment.file, { force: true });
+    } catch (cause) {
+      (result.warnings ??= []).push(
+        `Linear issue ${acknowledgment.id} is recorded. Could not remove its pending acknowledgment: ${errorMessage(cause)}.`,
+      );
     }
   }
   result.counts.created = result.created.length;
@@ -823,9 +850,43 @@ async function resolvePublicationAssignee(
   return users.nodes[0]!.id;
 }
 
+type LinearAcknowledgment = { file: string; id: string | null };
+
+async function linearAcknowledgments(
+  {
+    scanId,
+    destination: { teamId, projectId },
+    issues,
+  }: PreparedScanPublication,
+  environment: NodeJS.ProcessEnv,
+) {
+  const directory = join(
+    codexSecurityStateDirectory(environment),
+    "publications",
+    "linear",
+  );
+  const pending = new Map<string, LinearAcknowledgment>();
+  for (const { findingId, occurrenceId } of issues) {
+    const key = createHash("sha256")
+      .update(
+        JSON.stringify([scanId, findingId, occurrenceId, teamId, projectId]),
+      )
+      .digest("hex");
+    const file = join(directory, `${key}.pending`);
+    const id = await readRegularInputFile(file, []).catch(nullIfMissingFile);
+    if (id !== null && !isCanonicalUuid(id))
+      throw new CodexSecurityError(
+        `Linear acknowledged finding ${findingId} without a usable issue ID. Reconcile ${file} with Linear before retrying.`,
+      );
+    pending.set(findingId, { file, id });
+  }
+  return pending;
+}
+
 async function publishLinearApiIssues(
   { file: handoffFile, batches, scanId, issues }: PublicationHandoff,
-  client: Pick<LinearClient, "createIssue">,
+  pending: Map<string, LinearAcknowledgment>,
+  client: Pick<LinearClient, "createIssue" | "issue">,
   assigneeId: string | undefined,
   observer: PublishScanOptions["onProgress"],
   signal?: AbortSignal,
@@ -858,19 +919,49 @@ async function publishLinearApiIssues(
         let outcome:
           | { issueIdentifier: string; url: string }
           | { error: string; possibleMutation?: true };
-        let mutationSucceeded = false;
+        const acknowledgment = pending.get(issue.findingId)!;
+        let mutationSucceeded = acknowledgment.id !== null;
         try {
-          const response = await client.createIssue({
-            teamId: team,
-            ...(project === undefined ? {} : { projectId: project }),
-            ...content,
-            ...(assigneeId === undefined ? {} : { assigneeId }),
-          });
-          mutationSucceeded = response.success;
-          const result = await response.issue;
-          if (!response.success || result === undefined) {
+          let result;
+          if (acknowledgment.id !== null) {
+            result = await client.issue(acknowledgment.id);
+          } else {
+            const response = await client.createIssue({
+              teamId: team,
+              ...(project === undefined ? {} : { projectId: project }),
+              ...content,
+              ...(assigneeId === undefined ? {} : { assigneeId }),
+            });
+            mutationSucceeded = response.success;
+            if (!mutationSucceeded)
+              throw new CodexSecurityError("Linear did not create an issue.");
+            // Accessing response.issue starts a separate network request.
+            if (response.issueId !== undefined) {
+              acknowledgment.id = response.issueId;
+              await writePrivateFile(
+                acknowledgment.file,
+                acknowledgment.id,
+                "create",
+              );
+              if (!isCanonicalUuid(acknowledgment.id))
+                throw new CodexSecurityError(
+                  "Linear returned an invalid issue ID.",
+                );
+            }
+            result = await response.issue;
+          }
+          if (!result) {
+            if (acknowledgment.id === null)
+              await writePrivateFile(acknowledgment.file, "", "create");
             throw new CodexSecurityError("Linear did not create an issue.");
           }
+          if (
+            acknowledgment.id !== null &&
+            result.id?.toLowerCase() !== acknowledgment.id.toLowerCase()
+          )
+            throw new CodexSecurityError(
+              "Linear readback did not match the acknowledged issue ID.",
+            );
           outcome = { issueIdentifier: result.identifier, url: result.url };
         } catch (error) {
           outcome = {
@@ -889,6 +980,10 @@ async function publishLinearApiIssues(
           scanId,
           findingId: issue.findingId,
           occurrenceId: issue.occurrenceId,
+          ...(acknowledgment.id &&
+            ("error" in outcome
+              ? { acknowledgedIssueId: acknowledgment.id }
+              : { id: acknowledgment.id })),
           ...outcome,
           arguments: issue.arguments,
         });

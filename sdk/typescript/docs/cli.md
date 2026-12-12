@@ -2482,7 +2482,13 @@ Each finding becomes an issue with severity, source, evidence, and remediation.
 Choose a destination authorized to receive that content. Local history records
 successful issue IDs separately from sealed artifacts. The CLI and the plugin's
 finding-tracking workflow share these records when using the same Codex Security
-state directory. Accepted writes remain recorded even if a later issue read fails.
+state directory. For direct API publication the CLI saves the acknowledged
+issue ID before fetching the issue key and URL. If that lookup fails, retry
+with the API key and `--skip-existing` in the same state directory. For that
+scan, occurrence, team and project, the CLI resumes the lookup. The issue
+remains pending until the returned identity is verified and saved in history.
+If Linear confirmed a create without a usable ID, reconcile the finding in
+Linear before removing the pending record named in the diagnostic.
 
 When the connected app provides an issue key only through the publication
 handoff, the CLI warns you to verify the key in Linear. The publisher keeps

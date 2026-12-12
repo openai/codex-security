@@ -727,9 +727,11 @@ function publicationDestination(
     );
   }
   const teamId =
-    options.linearTeam?.trim() ||
+    options.linearTeam?.trim() ??
     environment["CODEX_SECURITY_LINEAR_TEAM"]?.trim();
   if (!teamId) {
+    if (options.linearTeam !== undefined)
+      throw new CodexSecurityError("--linear-team must not be empty.");
     throw new CodexSecurityError(
       "--linear-team or CODEX_SECURITY_LINEAR_TEAM is required.",
     );

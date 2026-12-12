@@ -694,6 +694,82 @@ describe("skip-recorded publication", () => {
   });
 });
 describe("direct Linear API publication", () => {
+  test("retries verify an acknowledged issue without creating it again", async () => {
+    const publication = preparedPublication();
+    const id = randomUUID();
+    const issue = {
+      id,
+      identifier: "SEC-1",
+      url: "https://linear.app/example/issue/SEC-1",
+    };
+    const createIssue = mock(async () => ({
+      success: true,
+      issueId: id,
+      get issue() {
+        throw new Error("Synthetic readback denied");
+      },
+    }));
+    let readback = { ...issue, id: randomUUID() };
+    const lookup = mock(async (_id: string) => readback);
+    const receipts: PublishScanResult[] = [];
+    const injected = dependencies(publication, {
+      inspectPublicationStore: async () => [],
+      writeReceipt: recordReceipts(receipts),
+      linearClient: () =>
+        ({ createIssue, issue: lookup }) as unknown as LinearClient,
+    });
+    const run = () =>
+      publishScanInternal(
+        "scan",
+        {
+          ...OPTIONS,
+          skipExisting: true,
+          linearApiKey: "synthetic-key",
+        },
+        injected,
+      );
+
+    await expect(run()).rejects.toThrow("could not verify");
+    expect(receipts.at(-1)?.telemetry?.counts).toMatchObject({
+      created: 0,
+      acknowledged: 1,
+    });
+    await expect(
+      publishScanInternal("scan", OPTIONS, injected),
+    ).rejects.toThrow("already acknowledged");
+    await expect(run()).rejects.toThrow("could not verify");
+    readback = { ...issue, url: "https://unrelated.example/issue/SEC-1" };
+    await expect(run()).rejects.toThrow("could not verify");
+    readback = issue;
+    expect((await run()).created).toMatchObject([{ issueIdentifier: "SEC-1" }]);
+    expect(lookup.mock.calls).toEqual([[id], [id], [id]]);
+    expect(createIssue).toHaveBeenCalledTimes(1);
+    // A later deliberate publication is free to create another issue.
+    await expect(
+      publishScanInternal(
+        "scan",
+        { ...OPTIONS, linearApiKey: "synthetic-key" },
+        injected,
+      ),
+    ).rejects.toThrow("could not verify");
+    expect(createIssue).toHaveBeenCalledTimes(2);
+  });
+
+  test("a create accepted without an issue ID requires manual reconciliation", async () => {
+    const createIssue = mock(async () => ({ success: true }));
+    const injected = dependencies(preparedPublication(), {
+      linearClient: () => ({ createIssue }) as unknown as LinearClient,
+    });
+    const options = { ...OPTIONS, linearApiKey: "synthetic-key" };
+    await expect(
+      publishScanInternal("scan", options, injected),
+    ).rejects.toThrow("could not verify");
+    await expect(
+      publishScanInternal("scan", options, injected),
+    ).rejects.toThrow("without a usable issue ID");
+    expect(createIssue).toHaveBeenCalledTimes(1);
+  });
+
   test("leaves issues unassigned unless an email or user ID is selected", async () => {
     for (const scenario of [
       { requested: undefined, assigned: undefined, teamOnly: false },

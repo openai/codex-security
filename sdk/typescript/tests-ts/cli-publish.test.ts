@@ -1276,3 +1276,26 @@ for (const [selection, expectedCommand, signalName, expectedCode] of [
     expect(signals.listeners.get("SIGTERM")?.size).toBe(0);
   });
 }
+
+test("an explicit blank team cannot route publication to the default team", async () => {
+  const deps = dependencies();
+  deps.environment!["CODEX_SECURITY_LINEAR_TEAM"] = "default-team";
+  const publish = mock(rejecting("Unexpected publication"));
+  deps.publishScan = publish;
+  const { runCli } = createCliTest(main);
+  expect(
+    await runCli(
+      [
+        "publish",
+        "scan",
+        "completed-scan",
+        "--to",
+        "linear",
+        "--linear-team",
+        " \t\u00a0",
+      ],
+      deps,
+    ),
+  ).toBe(2);
+  expect(publish).not.toHaveBeenCalled();
+});
