@@ -227,7 +227,7 @@ def _event(timestamp: datetime, event_type: str, payload: dict[str, Any]) -> dic
     }
 
 
-def _tokens(input_tokens, output_tokens=0, *, cached_input_tokens=0, writes=0):
+def _tokens(input_tokens, output_tokens=0, *, cached_input_tokens=0, writes=0, reasoning=None):
     tokens = {
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
@@ -237,6 +237,8 @@ def _tokens(input_tokens, output_tokens=0, *, cached_input_tokens=0, writes=0):
         tokens["cached_input_tokens"] = cached_input_tokens
     if writes is not None:
         tokens["cache_write_input_tokens"] = writes
+    if reasoning is not None:
+        tokens["reasoning_output_tokens"] = reasoning
     return tokens
 
 
