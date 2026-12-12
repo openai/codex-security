@@ -21,7 +21,6 @@ from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from functools import cache
 from itertools import chain
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple, TextIO
@@ -43,6 +42,12 @@ from posix_scan_local_files import (
 from posix_scan_local_files import managed_fd, stage_write
 from report_projection import _has_identity_text
 from review_state import checkpoint_review_state, review_state, review_summary
+from scan_schema_values import (
+    matches_sealed_path_exclusion,
+    normalize_finding_lines,
+    normalize_integers,
+    schema_pattern,
+)
 
 SCHEMA_VERSION = "1.0"
 PRODUCER_NAME = "codex-security-plugin"
@@ -259,13 +264,20 @@ def _read_saved_threat_model(
                     saved = handle.read()
 
                 def matches_projection(context: dict[str, Any], current: bytes) -> bool:
-                    # Compare full documents. Only generated metadata changed its URL escaping.
-                    return saved == current or (
-                        b"\\_" in saved
-                        and saved
-                        == threat_model_projection.render_threat_model(
-                            model, context, legacy_url_underscores=True
-                        )
+                    if saved == current:
+                        return True
+                    # Earlier structured bodies left block markers unescaped.
+                    # Only accept an exact rendering with the same metadata.
+                    render = threat_model_projection.render_threat_model
+                    markers = b"\\" in current
+                    if markers and saved == render(model, context, legacy_markers=True):
+                        return True
+                    if b"_" not in current:
+                        return False
+                    return any(
+                        saved == render(model, context, url_pattern=pattern, legacy_markers=legacy)
+                        for pattern in threat_model_projection.EARLIER_URL_LITERALS
+                        for legacy in ([False, True] if markers else [False])
                     )
 
                 matches = matches_projection(provenance, contents)
@@ -1546,9 +1558,9 @@ def _recover_unsealed_hardening(
     warnings: list[str],
 ) -> None:
     scan = _require_dict(manifest, "scan", "manifest")
-    if "hardening" not in scan:
-        return
-
+    # A portfolio can arrive after the draft. Apply the same file checks.
+    explicit = "hardening" in scan
+    scan.setdefault("hardening", {"portfolioPath": "hardening/hardening.md"})
     try:
         hardening = _require_dict(scan, "hardening", "manifest.scan")
         portfolio_path = _require_str(hardening, "portfolioPath", "manifest.scan.hardening")
@@ -1559,7 +1571,8 @@ def _recover_unsealed_hardening(
         _require_hardening_portfolio_file(scan_dir, scan)
     except ContractError as exc:
         scan.pop("hardening")
-        warnings.append(f"Skipped malformed hardening portfolio: {exc}.")
+        if explicit:
+            warnings.append(f"Skipped malformed hardening portfolio: {exc}.")
 
 
 def _validate_derived_finding_identities(
@@ -1781,9 +1794,13 @@ def path_within_scope(path: str, scope: str) -> bool:
     return candidate.is_relative_to(requested)
 
 
+# Diff inventories contain only exact file paths and may be large.
+FindingScope = Sequence[tuple[str, bool]] | frozenset[str]
+
+
 def finding_within_scope(
     finding: dict[str, Any],
-    scope: Sequence[tuple[str, bool]] | None,
+    scope: FindingScope | None,
     exclusions: Sequence[str] = (),
 ) -> bool:
     locations = finding.get("locations")
@@ -1794,7 +1811,10 @@ def finding_within_scope(
             continue
         if any(path_within_scope(name, path) for path in exclusions):
             continue
-        if scope is None or any(
+        if isinstance(scope, frozenset):
+            if PurePosixPath(name).as_posix() in scope:
+                return True
+        elif scope is None or any(
             PurePosixPath(name) == PurePosixPath(path) if is_file else path_within_scope(name, path)
             for path, is_file in scope
         ):
@@ -2009,6 +2029,7 @@ def _validate_manifest(manifest: dict[str, Any]) -> None:
             _require_safe_relative_path(
                 value, f"manifest.scan.scope.{field}[{index}]", allow_dot=True
             )
+    normalize_integers(scan.get("review"), "deferredCount")
     _validate_contract_refs(scan)
     artifacts = _require_list(scan, "artifacts", "manifest.scan")
     if not artifacts:
@@ -2113,29 +2134,6 @@ def _resolve_schema_reference(
     return target
 
 
-@cache
-def _schema_pattern(pattern: str) -> re.Pattern[str]:
-    # Match ECMAScript line terminators and end anchors outside escapes and character classes.
-    tokens = r"\\.|\[(?:\\.|[^\]\\])*\]|[.$]"
-    replacements = {".": r"[^\r\n\u2028\u2029]", "$": r"\Z"}
-    return re.compile(re.sub(tokens, lambda match: replacements.get(match[0], match[0]), pattern))
-
-
-def _matches_sealed_path_exclusion(value: str, one_of: Any) -> bool:
-    # The empty alternative always matches, so a path must not match the second one.
-    if not isinstance(one_of, list) or len(one_of) != 2 or one_of[0] != {}:
-        return False
-    excluded = one_of[1]
-    return (
-        isinstance(excluded, dict)
-        and excluded.keys() == {"$comment", "type", "pattern"}
-        and excluded["$comment"] == "invalidSealedDeferredPath"
-        and excluded["type"] == "string"
-        and isinstance(excluded["pattern"], str)
-        and _schema_pattern(excluded["pattern"]).search(value) is not None
-    )
-
-
 def _validate_schema_node(
     value: Any,
     schema: dict[str, Any],
@@ -2183,9 +2181,9 @@ def _validate_schema_node(
             raise ContractError(f"{context}: string is too short")
         if "maxLength" in schema and len(value) > schema["maxLength"]:
             raise ContractError(f"{context}: string is too long")
-        if "pattern" in schema and not _schema_pattern(schema["pattern"]).search(value):
+        if "pattern" in schema and not schema_pattern(schema["pattern"]).search(value):
             raise ContractError(f"{context}: string does not match schema pattern")
-        if _matches_sealed_path_exclusion(value, schema.get("oneOf")):
+        if matches_sealed_path_exclusion(value, schema.get("oneOf")):
             raise ContractError(f"{context}: string matches excluded schema pattern")
         if schema.get("format") == "date-time":
             _validate_date_time(value, context)
@@ -2755,6 +2753,7 @@ def _read_scan_artifacts(
     findings, findings_bytes = _read_scan_local_json_bytes(
         scan_dir, scan["findingsRef"], scan["findingsRef"]
     )
+    normalize_finding_lines(findings)
     contents = {scan["findingsRef"]: findings_bytes}
     if "coverageRef" in scan:
         coverage, coverage_bytes = _read_scan_local_json_bytes(
@@ -3120,7 +3119,7 @@ def _prepare_scan_finalization(
     recover_unsealed: bool = False,
     allow_missing_writeups: bool = False,
     draft_documents: tuple[dict[str, Any], dict[str, Any], dict[str, Any]] | None = None,
-    finding_scope: list[tuple[str, bool]] | None = None,
+    finding_scope: FindingScope | None = None,
 ) -> PreparedScanFinalization:
     """Prepare validated documents and warnings without writing any output files."""
 
@@ -3154,6 +3153,7 @@ def _prepare_scan_finalization(
     else:
         findings, coverage = copy.deepcopy(draft_documents[1:])
         contents = {scan["findingsRef"]: _json_bytes(findings)}
+        normalize_finding_lines(findings)
         if "coverageRef" in scan:
             contents[scan["coverageRef"]] = _json_bytes(coverage)
     if "coverageRef" not in scan:
@@ -3205,6 +3205,7 @@ def _prepare_scan_finalization(
         _populate_unsealed_finding_identities(manifest, findings)
     if not was_sealed and recover_unsealed:
         _recover_unsealed_coverage(coverage, schema_dir, scan_dir, warnings, discarded_findings)
+    if not was_sealed and (recover_unsealed or "hardening" not in scan):
         _recover_unsealed_hardening(manifest, scan_dir, warnings)
     if was_sealed or scan["status"] != "completed":
         _validate_findings(manifest, findings_for_validation)
@@ -3242,9 +3243,8 @@ def _prepare_scan_finalization(
             in_scope = finding_within_scope(finding, finding_scope, requested_exclusions)
             (scoped_findings if in_scope else excluded_findings).append(finding)
         if was_sealed and len(scoped_findings) != len(findings["findings"]):
-            label = "Deep scan" if finding_scope is not None else "scan"
             raise ContractError(
-                f"The sealed {label} contains findings outside its requested scope; "
+                "The sealed scan contains findings outside its requested scope; "
                 "start a new scan to produce scoped results."
             )
         if not was_sealed:

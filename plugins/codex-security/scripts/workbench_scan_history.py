@@ -8,6 +8,7 @@ import os
 import sqlite3
 import sys
 from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from fractions import Fraction
 from functools import cache
 from itertools import chain
@@ -43,6 +44,19 @@ from workbench_target_state import (
     scan_volume_keys,
 )
 from workbench_validation import timestamp_key
+
+
+@contextmanager
+def read_snapshot(connection: sqlite3.Connection) -> Iterator[None]:
+    """Keep related reads consistent without ending the caller's transaction."""
+    owns_snapshot = not connection.in_transaction
+    if owns_snapshot:
+        connection.execute("BEGIN")
+    try:
+        yield
+    finally:
+        if owns_snapshot:
+            connection.rollback()
 
 
 def reads_missing_history(args: argparse.Namespace, path: Path) -> bool:
@@ -538,7 +552,9 @@ def list_scans(
         connection.create_function("codex_security_path_key", 1, _windows_path_key)
     clauses: list[str] = []
     values: list[Any] = []
+    sort = getattr(args, "sort", None)
     worktree_order = ""
+    completion_order = ""
     if args is not None and args.repository:
         repository = Path(args.repository).expanduser().absolute()
         identities = RepositoryIdentityCache(connection)
@@ -559,6 +575,11 @@ def list_scans(
 
             connection.create_function("in_worktree", 1, in_worktree)
             worktree_order = "in_worktree(scans.target_path) DESC,"
+        # Remediation activity must not change the latest completed scan.
+        if args.status == "complete" and not sort:
+            completion_order = "COALESCE(scans.completed_at, scans.started_at) COLLATE scan_start"
+            if "completion_sequence" in identities.scan_columns:
+                completion_order = f"scans.completion_sequence DESC, {completion_order}"
     if args is not None and args.scan_root:
         scan_root = str(Path(args.scan_root).expanduser().resolve())
         prefix = scan_root.rstrip(os.sep) + os.sep
@@ -603,17 +624,18 @@ def list_scans(
     paginated = args is not None and (args.limit is not None or args.offset != 0)
     limit = (args.limit or FINDINGS_PAGE_MAX) if paginated else None
     pagination = "LIMIT ? OFFSET ?" if paginated else ""
-    sort = getattr(args, "sort", None)
     order = """
         CASE WHEN scans.status = 'running' AND scans.canceled_at IS NULL THEN 0 ELSE 1 END,
         MAX(julianday(upper(scans.updated_at)), julianday(upper(progress.updated_at))) DESC,
         julianday(upper(scans.started_at)) DESC
     """
-    if sort:
+    if sort or completion_order:
         # SQLite's julianday rounds to milliseconds and rejects some RFC 3339 offsets.
         compare_starts = scan_start_order(ascending=sort == "started_asc")
         connection.create_collation("scan_start", compare_starts)
-        if sort.startswith("name_"):
+        if completion_order:
+            order = f"{completion_order} NULLS LAST"
+        elif sort.startswith("name_"):
             direction = "ASC" if sort.endswith("_asc") else "DESC"
             connection.create_function("basename", 1, os.path.basename, deterministic=True)
             order = (
@@ -636,7 +658,7 @@ def list_scans(
             f"""
             {SCAN_SUMMARY_QUERY}
             {where}
-            ORDER BY {worktree_order} {order}, scans.id
+            ORDER BY {worktree_order} {order}, scans.id {"DESC" if completion_order else "ASC"}
             {pagination}
             """,
             values,

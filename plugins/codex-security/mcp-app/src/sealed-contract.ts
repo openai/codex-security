@@ -7,6 +7,7 @@ import { setImmediate } from "node:timers/promises";
 import Ajv2020, { type ErrorObject } from "ajv/dist/2020.js";
 import { regexes } from "zod";
 import { normalizePersistedFindingDetails } from "./finding-normalization.js";
+import { earlierUrlLiterals } from "./threat-model-format.js";
 import { renderThreatModel } from "./threat-model-render.js";
 import { isRecord } from "./record.js";
 import {
@@ -87,10 +88,20 @@ async function readThreatModelPath(
     };
     const current = renderThreatModel(input);
     if (await matches(current)) return join(root.path, name);
-    if (!current.includes("_")) continue;
-    const legacy = renderThreatModel(input, { legacyUrlUnderscores: true });
-    if (legacy !== current && (await matches(legacy)))
-      return join(root.path, name);
+    // Compare complete documents. Older structured bodies left block markers
+    // unescaped, independently of the URL spelling in the generated footer.
+    const patterns = current.includes("_")
+      ? [undefined, ...earlierUrlLiterals]
+      : [undefined];
+    for (const pattern of patterns) {
+      const rendered = pattern ? renderThreatModel(input, pattern) : current;
+      if (pattern && rendered === current) continue;
+      if (pattern && (await matches(rendered))) return join(root.path, name);
+      if (!rendered.includes("\\")) continue;
+      const earlier = renderThreatModel(input, pattern, true);
+      if (earlier !== rendered && (await matches(earlier)))
+        return join(root.path, name);
+    }
   }
   return null;
 }
@@ -112,7 +123,8 @@ export async function loadSealedContract(
   fileDigests: ReadonlyMap<string, string>;
 }> {
   const operation = options.profile ?? "sdk";
-  // Tracking and projections share the historical Python validation rules.
+  // Saved models share tracking's file checks, but follow the current
+  // projection rules for Markdown content and integral line numbers.
   const profile = operation === "sdk" ? "sdk" : "tracking";
   const validators = await loadContractValidators(
     options.pluginRoot ??
@@ -124,7 +136,7 @@ export async function loadSealedContract(
         ),
       ),
     options.signal,
-    profile,
+    operation,
   );
   return withVerifiedScanRoot(
     scanDirectory,
@@ -137,12 +149,19 @@ export async function loadSealedContract(
     const fileDigests = new Map<string, string>();
     const payloads: Record<string, unknown> = {};
     const manifestFile = "scan-manifest.json";
-    const rawManifest = await readScanJson(
-      scanRoot,
-      manifestFile,
-      fileDigests,
-      options.signal,
-    );
+    async function readScanJson(filename: keyof typeof DOCUMENTS) {
+      const bytes = await readHeldFile(
+        scanRoot,
+        filename,
+        filename,
+        options.signal,
+      );
+      fileDigests.set(filename, hash("sha256", bytes));
+      const path =
+        profile === "tracking" ? filename : join(scanRoot.path, filename);
+      return parseJson(path, bytes, operation);
+    }
+    const rawManifest = await readScanJson(manifestFile);
     if (
       options.expectedManifestDigest !== undefined &&
       options.expectedManifestDigest !==
@@ -158,12 +177,7 @@ export async function loadSealedContract(
       rawManifest["scan"]["coverageRef"] !== undefined;
     for (const filename of ["findings.json", "coverage.json"] as const) {
       if (filename === "coverage.json" && !hasCoverage) continue;
-      payloads[filename] = await readScanJson(
-        scanRoot,
-        filename,
-        fileDigests,
-        options.signal,
-      );
+      payloads[filename] = await readScanJson(filename);
     }
     throwIfAborted(options.signal);
 
@@ -905,21 +919,6 @@ async function readHeldFile(
   return Buffer.concat(chunks);
 }
 
-async function readScanJson(
-  root: ScanRoot,
-  relativePath: keyof typeof DOCUMENTS,
-  fileDigests: Map<string, string>,
-  signal?: AbortSignal,
-): Promise<Record<string, unknown>> {
-  const bytes = await readHeldFile(root, relativePath, relativePath, signal);
-  fileDigests.set(relativePath, hash("sha256", bytes));
-  return parseJson(
-    root.profile === "tracking" ? relativePath : join(root.path, relativePath),
-    bytes,
-    root.profile,
-  );
-}
-
 async function sha256ScanFile(
   root: ScanRoot,
   relativePath: string,
@@ -980,7 +979,7 @@ async function readJson(
 function parseJson(
   path: string,
   bytes: Uint8Array,
-  profile: AdmissionProfile = "sdk",
+  profile: ContractProfile = "sdk",
 ): Record<string, unknown> {
   let text: string;
   try {
@@ -1018,7 +1017,7 @@ function parseJson(
   } catch (error) {
     const message = `${path}: invalid JSON: ${String(error)}`;
     throw new ContractValidationError(
-      profile === "tracking" && error instanceof SyntaxError
+      profile !== "sdk" && error instanceof SyntaxError
         ? escapeControls(message)
         : message,
       { cause: error },
@@ -1028,8 +1027,7 @@ function parseJson(
     throw new ContractValidationError(`${path}: expected a JSON object.`);
   }
   const trackingFindings =
-    profile === "tracking" &&
-    payload["documentType"] === "codex-security.findings";
+    profile !== "sdk" && payload["documentType"] === "codex-security.findings";
   validateParsedJson(payload, path, !trackingFindings);
   const findings = payload["findings"];
   if (!trackingFindings || !decimalFields.size || !Array.isArray(findings))
@@ -1103,7 +1101,7 @@ function validateParsedJson(
 async function loadContractValidators(
   pluginRoot: string,
   signal?: AbortSignal,
-  profile: AdmissionProfile = "sdk",
+  profile: ContractProfile = "sdk",
 ) {
   // The plugin schemas are the immutable v0 contract. They are valid Draft
   // 2020-12 but intentionally omit redundant local `type` keywords that Ajv's
@@ -1112,7 +1110,7 @@ async function loadContractValidators(
   ajv.addFormat("date-time", {
     type: "string",
     validate:
-      profile === "tracking"
+      profile !== "sdk"
         ? (value: string) => isTrackingDateTime(value, validRfc3339DateTime)
         : validRfc3339DateTime,
   });
@@ -1125,7 +1123,7 @@ async function loadContractValidators(
       throwIfAborted(signal);
       const message = error instanceof Error ? error.message : String(error);
       throw new ContractSchemaError(
-        profile === "tracking" &&
+        profile !== "sdk" &&
           error instanceof ContractValidationError &&
           (error.cause instanceof SyntaxError ||
             (error.cause instanceof Error &&
@@ -1135,7 +1133,7 @@ async function loadContractValidators(
         { cause: error },
       );
     });
-    if (profile === "tracking") adaptTrackingSchema(filename, schema);
+    if (profile !== "sdk") adaptTrackingSchema(filename, schema, profile);
     try {
       const validate = ajv.compile(schema);
       if ("$async" in validate && validate.$async === true) {
