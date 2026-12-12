@@ -42,6 +42,7 @@ import {
   createCliTest,
   runCapturedCli,
   captureCli,
+  failingOutput,
 } from "./support/cli-run.js";
 
 const { temporaryDirectory, cleanup } = createApiTestFixtures(
@@ -470,6 +471,80 @@ describe("CLI", () => {
     } finally {
       stdout.destroy();
     }
+  });
+
+  test("reports deferred work in exports of older saved scans", async () => {
+    const scanDir = join(PLUGIN_ROOT, "examples", "completed-scan");
+    const args = ["export", "--scan", "scan_example_001", "--output", "-"];
+    const deps = dependencies();
+    deps.exportFindings = runArtifactExport;
+    deps.runWorkbench = async () => ({
+      scan: { scanDir, savedDeferredCount: 2 },
+    });
+    const note = "Deferred review items: 2";
+    for (const format of ["json", "csv", "sarif"]) {
+      const { runCli, stdout, stderr } = createCliTest(main);
+      expect(
+        await runCli([...args, "--export-format", format], deps),
+        stderr.text(),
+      ).toBe(0);
+      if (format === "sarif") {
+        const [run] = JSON.parse(stdout.text()).runs;
+        expect(
+          run.invocations[0].toolExecutionNotifications[0].message.text,
+        ).toBe(note);
+        expect(stderr.text()).toBe("");
+      } else {
+        expect(stderr.text().trim()).toBe("codex-security: warning: " + note);
+        expect(stdout.text()).not.toContain(note);
+      }
+    }
+  });
+
+  test("warns about deferred review without changing raw findings exports", async () => {
+    const scan = await copyCompletedScan(await temporaryDirectory());
+    const path = join(scan, "coverage.json");
+    const coverage = await readJson<CoverageDocument>(path);
+    coverage["completeness"] = "partial";
+    coverage.deferred = [{ id: "validation", reason: "Review pending." }];
+    await writeJson(path, coverage);
+    await reseal(scan);
+
+    for (const format of ["json", "csv"]) {
+      const cli = createCliTest(main);
+      expect(
+        await cli.runCli(
+          ["export", scan, "--export-format", format, "--output", "-"],
+          undefined,
+        ),
+        cli.stderr.text(),
+      ).toBe(0);
+      expect(cli.stderr.text().trim()).toBe(
+        "codex-security: warning: Deferred review items: 1",
+      );
+      if (format === "json") {
+        expect(cli.stdout.text()).toBe(
+          await readFile(join(scan, "findings.json"), "utf8"),
+        );
+      } else {
+        expect(cli.stdout.text()).toStartWith("occurrence_id,finding_id,");
+        expect(cli.stdout.text()).not.toContain("Deferred review items");
+      }
+    }
+
+    const diagnostics = failingOutput("async");
+    const output = capture();
+    expect(
+      await main(
+        ["export", scan, "--export-format", "json", "--output", "-"],
+        output.stream,
+        diagnostics.stream,
+      ),
+    ).toBe(0);
+    await diagnostics.check();
+    expect(output.text()).toBe(
+      await readFile(join(scan, "findings.json"), "utf8"),
+    );
   });
 
   test("streams a large JSON export to a slow caller without ending stdout", async () => {

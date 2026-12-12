@@ -136,7 +136,7 @@ def refresh_completed_scan(
                 "UPDATE scans SET completion_warnings_json = ? WHERE id = ?",
                 (json.dumps(warnings), scan["id"]),
             )
-    return db.scan_context(connection, scan["id"])
+    return db.completion_context(connection, scan["id"])
 
 
 def _saved_results_changed(db: Any, connection: Any, scan: Any) -> bool:
@@ -1345,15 +1345,12 @@ def record_stopped_scan_usage(
     try:
         scan = db.require_scan(connection, scan_id)
         fields = db.scan_usage.merge_scan_usage_fields(
-            db.scan_usage.stored_scan_cost_fields(scan["cost_json"]),
+            db.scan_usage.stored_scan_cost_fields(scan["cost_json"], for_merge=True),
             db.scan_usage.stored_scan_cost_fields(cost_json),
-        )
-        fields = db.scan_usage.merge_scan_usage_fields(
-            fields,
             {"usage": db.scan_usage.collect_scan_usage_safely(connection, scan)},
         )
         if fields:
-            encoded = db.parse_scan_cost(json.dumps(fields))
+            encoded = db.encode_scan_cost(fields)
             with connection:
                 connection.execute(
                     "UPDATE scans SET cost_json = ? WHERE id = ? AND status = 'failed'",

@@ -17,6 +17,7 @@ test.each([
   [undefined, "openai"],
   ["openai", "openai"],
   ["amazon-bedrock", "amazon-bedrock"],
+  ["gcp", "gcp"],
   ["openrouter", "openrouter"],
   ["fireworks", "fireworks"],
   ["ollama", "ollama"],

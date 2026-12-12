@@ -10,6 +10,7 @@ from typing import Any
 
 from finalize_scan_contract import (
     ContractError,
+    FindingScope,
     MissingScanLocalFileError,
     NonRegularScanLocalFileError,
     _require_portable_relative_path,
@@ -59,7 +60,7 @@ def retain_recorded_receipt_ownership(
     sources: list[tuple[str, dict[str, Any], str | None]],
     digest: Callable[[Any], str],
     include_paths: Sequence[str],
-    finding_scope: Sequence[tuple[str, bool]],
+    finding_scope: FindingScope,
 ) -> None:
     # Checkpoints are written by the host tool; direct result files can be authored
     # without it. Compare the entire payload within the same worker attempt.
