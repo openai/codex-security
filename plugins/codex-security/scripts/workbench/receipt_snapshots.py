@@ -55,16 +55,23 @@ class _CacheLimits:
         # Reads and writes can draw on the same missing input only once.
         self.combined += usage["inputTokens"] - (0 if reads_missing or writes_missing else free)
 
-    def fits_reasoning(self, count: int) -> bool:
+    def fits_reasoning(self, count: int, thread: dict[str, int] | None) -> bool:
+        if thread is not None and count < thread["reasoningOutputTokens"]:
+            return False
         return self.known_reasoning <= count <= self.known_reasoning + self.unclassified_outputs
 
-    def fits_cache(self, report: dict[str, int]) -> bool:
-        # Omitted counts must leave room for everything the receipts reported.
-        reads = report.get("cachedInputTokens", self.known_reads)
-        writes = report.get("cacheWriteInputTokens", self.known_writes)
+    def fits_cache(self, report: dict[str, int], thread: dict[str, int] | None) -> bool:
+        # A sparse report must leave room for both the individual receipts
+        # and any counts confirmed by the thread at this exact total.
+        min_reads, min_writes = self.known_reads, self.known_writes
+        if thread is not None:
+            min_reads = max(min_reads, thread["cachedInputTokens"])
+            min_writes = max(min_writes, thread["cacheWriteInputTokens"])
+        reads = report.get("cachedInputTokens", min_reads)
+        writes = report.get("cacheWriteInputTokens", min_writes)
         return (
-            self.known_reads <= reads <= self.reads
-            and self.known_writes <= writes <= self.writes
+            min_reads <= reads <= self.reads
+            and min_writes <= writes <= self.writes
             and reads + writes <= self.combined
         )
 
@@ -129,17 +136,10 @@ def _match_thread_snapshot(
         return _with_receipt_details(snapshot, missing, baseline)
     # A parent can have the same totals. Check reasoning separately so a
     # conflicting cache count cannot discard a valid output count, or vice versa.
-    if not limits.fits_reasoning(snapshot["reasoningOutputTokens"]):
+    if not limits.fits_reasoning(snapshot["reasoningOutputTokens"], thread):
         missing = missing | {"reasoningOutputTokens"}
     filled, remaining = _with_receipt_details(snapshot, missing, baseline)
-    # Even when a receipt omitted a count, a replay cannot take back
-    # reads or writes that the thread confirmed at this total.
-    if (
-        filled is None
-        or not limits.fits_cache(filled)
-        or filled["cachedInputTokens"] < thread["cachedInputTokens"]
-        or filled["cacheWriteInputTokens"] < thread["cacheWriteInputTokens"]
-    ):
+    if filled is None or not limits.fits_cache(filled, thread):
         missing = missing | {"cachedInputTokens", "cacheWriteInputTokens"}
         snapshot = {**snapshot, "cachedInputTokens": 0, "cacheWriteInputTokens": 0}
         return _with_receipt_details(snapshot, missing, baseline)
@@ -267,27 +267,16 @@ def _match_reset_snapshot(
     matched: dict[str, int] = {}
     # Apply reports in order, just as when the receipt arrives first. A
     # replay that exceeds the limits must not erase an earlier valid report.
+    if thread is not None and not _same_token_totals(thread, receipts):
+        thread = None
     for details in reset_snapshots.pop(pair, []):
         # Only now do we know how many responses omitted reasoning.
         # A valid output count is independent of the cache breakdown.
         if "reasoningOutputTokens" in details:
             reasoning = details.pop("reasoningOutputTokens")
-            if limits.fits_reasoning(reasoning):
+            if limits.fits_reasoning(reasoning, thread):
                 matched["reasoningOutputTokens"] = receipts["reasoningOutputTokens"] = reasoning
-        if not limits.fits_cache(details):
-            continue
-        # A pending count must fit alongside the other count confirmed
-        # by the thread, even if a receipt omitted it.
-        if (
-            thread is not None
-            and _same_token_totals(thread, receipts)
-            and (
-                limits.exceeded({**details, "cachedInputTokens": thread["cachedInputTokens"]})
-                or limits.exceeded(
-                    {**details, "cacheWriteInputTokens": thread["cacheWriteInputTokens"]}
-                )
-            )
-        ):
+        if not limits.fits_cache(details, thread):
             continue
         matched.update(details)
         if limits.exceeded({**receipts, **details}):

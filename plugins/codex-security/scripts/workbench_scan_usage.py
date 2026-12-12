@@ -1240,34 +1240,32 @@ def _read_rollout_usage(
         nonlocal requires_reset, previous, previous_missing
         while pending_conflicts:
             snapshot, missing = pending_conflicts[0]
-            # The continuing counter can pass a report that is still ahead
-            # of the receipts since a possible reset.
-            if counter is not None and (
-                counter["totalTokens"] < snapshot["totalTokens"]
-                or reset_receipts is not None
-                and not _same_token_totals(counter, snapshot)
-                and snapshot["inputTokens"] >= reset_receipts["inputTokens"]
-                and snapshot["outputTokens"] >= reset_receipts["outputTokens"]
-            ):
-                return
-            pending_conflicts.popleft()
             if reset is not None and _same_token_totals(snapshot, reset):
                 # The reset matcher checks these fields against the thread.
+                pending_conflicts.popleft()
                 continue
-            if counter is not None and _same_token_totals(snapshot, counter):
-                matched, remaining = _with_receipt_details(snapshot, missing, counter)
-                if matched is not None:
-                    # Later snapshots must fit the counts established here.
-                    # This counter is separate from the billed receipts.
-                    counter.clear()
-                    counter.update(matched)
-                    if snapshot is previous:
-                        previous, previous_missing = matched, remaining
-                    requires_reset = True
-                    drop_inherited_prefix()
-                    # A later thread total must still fit this worker snapshot.
-                    remember_report(matched, missing)
-                    continue
+            if counter is not None:
+                if _same_token_totals(snapshot, counter):
+                    matched, remaining = _with_receipt_details(snapshot, missing, counter)
+                    if matched is not None:
+                        pending_conflicts.popleft()
+                        counter.clear()
+                        counter.update(matched)
+                        if snapshot is previous:
+                            previous, previous_missing = matched, remaining
+                        requires_reset = True
+                        drop_inherited_prefix()
+                        remember_report(matched, missing)
+                        continue
+                # Equal totals can still fail the cache check. Wait if the
+                # receipts since a possible reset can still reach this report.
+                if counter["totalTokens"] < snapshot["totalTokens"] or (
+                    reset_receipts is not None
+                    and snapshot["inputTokens"] >= reset_receipts["inputTokens"]
+                    and snapshot["outputTokens"] >= reset_receipts["outputTokens"]
+                ):
+                    return
+            pending_conflicts.popleft()
             warnings.add("token_breakdown_unavailable")
 
     def reconcile_resumed_snapshot(
