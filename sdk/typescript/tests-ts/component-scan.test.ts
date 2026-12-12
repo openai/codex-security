@@ -668,12 +668,14 @@ test("rejects unmetered planning and post-scan prompts under a total limit", asy
   expect(result.code).toBe(2);
   expect(result.stderr).toContain("--component or --components-file");
   expect(planComponents).not.toHaveBeenCalled();
-  await expect(
-    scan(paths, {
-      maxTotalCostUsd: 2,
-      scanOptions: { postScanPrompt: "Extra turn" },
-    }),
-  ).rejects.toThrow("post-scan prompt");
+  for (const planOnly of [true, false])
+    await expect(
+      scan(paths, {
+        planOnly,
+        maxTotalCostUsd: 2,
+        scanOptions: { postScanPrompt: "Extra turn" },
+      }),
+    ).rejects.toThrow("post-scan prompt");
 });
 
 test.each([

@@ -176,7 +176,7 @@ export async function runComponentScans(
       "--max-total-cost requires --component or --components-file because automatic planning calls an unmetered model.",
     );
   const pool =
-    options.planOnly || options.maxTotalCostUsd === undefined
+    options.maxTotalCostUsd === undefined
       ? undefined
       : new BatchCostPool(
           options.maxTotalCostUsd,
