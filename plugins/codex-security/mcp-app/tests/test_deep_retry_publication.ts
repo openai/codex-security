@@ -10,7 +10,7 @@ import {
   symlink,
   utimes,
 } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { importSource } from "./import-module.ts";
 import { reference } from "./retention-reference.ts";
@@ -116,7 +116,15 @@ for (const retry of [true, false]) {
           findings: [finding("archived", "fixture.py")],
           complete: false,
           reviewState: {
-            surfaces: [apiSurface("needs_follow_up", ["artifacts/review.txt"])],
+            surfaces: [
+              apiSurface("needs_follow_up", [
+                "artifacts/review.txt",
+                relative(
+                  scanDir,
+                  join(worker.artifactDir, "artifacts/qualified.txt"),
+                ),
+              ]),
+            ],
             deferred: [{ id: "todo", reason: "later", surfaceIds: ["api"] }],
           },
         });
@@ -125,6 +133,10 @@ for (const retry of [true, false]) {
         await writeFile(
           join(worker.artifactDir, "artifacts/review.txt"),
           "review",
+        );
+        await writeFile(
+          join(worker.artifactDir, "artifacts/qualified.txt"),
+          "first attempt",
         );
         await mkdir(join(worker.artifactDir, "checkpoints"));
         await writeFile(
@@ -137,6 +149,11 @@ for (const retry of [true, false]) {
         );
         archive = join(dirname(worker.artifactDir), "attempts", "attempt-01");
         await archiveDirectory(worker.artifactDir, archive);
+        await mkdir(join(worker.artifactDir, "artifacts"), { recursive: true });
+        await writeFile(
+          join(worker.artifactDir, "artifacts/qualified.txt"),
+          "retry",
+        );
         await writeFile(
           worker.resultPath,
           JSON.stringify({

@@ -21,6 +21,7 @@ import { captureParent, completionDocument } from "./completion-parent";
 import { timestamp } from "./deep-workers";
 import {
   frozenParent,
+  retainedTarget,
   unchangedParent,
   publicationWarning,
 } from "./frozen-parent";
@@ -53,15 +54,8 @@ function frozenDraft(
   const { findings, reviewState, scope, threatModel, complete } =
     canonical.value;
   if (!Array.isArray(findings) || !isRecord(reviewState)) return;
-  const target = binding.target;
-  const kind =
-    binding.allowedTargetKinds[0] === "git_worktree" &&
-    !("snapshotDigest" in target) &&
-    binding.allowedTargetKinds.includes("git_revision")
-      ? "git_revision"
-      : binding.allowedTargetKinds[0];
   const body: Fields = {
-    target: { kind, ...target },
+    target: retainedTarget(binding),
     scope: { ...(isRecord(scope) ? scope : {}), ...binding.scope },
     preservedSources: sources,
     preservedCheckpointHeads: heads,
