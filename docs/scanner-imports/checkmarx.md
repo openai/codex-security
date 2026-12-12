@@ -27,8 +27,15 @@ and retries. [Save or publish and verify](README.md#save-or-publish-and-verify).
 
 ## Collect an existing scan with Codex
 
-Ask **publish-findings** for the full scan from a trusted session. Supply a native
-Python 3.10+ interpreter and vendor tools installed outside the scanned source tree.
+In a trusted Codex session with the Codex Security plugin enabled, ask
+`$publish-findings` to collect the full scan. The collector needs a native
+Node.js 22.13+ runtime and vendor tools installed outside the scanned source tree.
+On POSIX the collector launcher requires the verified absolute Node.js path
+in `CODEX_MCP_NODE_PATH`.
+
+Existing automation can still invoke the installed plugin's
+`skills/publish-findings/scripts/collect_checkmarx.py` with a trusted
+Python 3.10+ interpreter and its `-I -S` options.
 
 > Preview the full Checkmarx One scan `SCAN_ID` for `example-project` on `main`.
 > Its repository is `https://github.com/example/project`.

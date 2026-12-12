@@ -211,6 +211,57 @@ test(
 );
 
 test(
+  "native and Python restore agree on the full digest of a long output name",
+  linux,
+  async (t) => {
+    const {
+      state,
+      openDatabase,
+      scanRoot,
+      targetPath: repository,
+      runWorkbench,
+    } = await createWorkbenchFixture(t);
+    const scanDir = join(scanRoot, "é".repeat(125));
+    await mkdir(scanDir, { recursive: true, mode: 0o700 });
+    await writeFile(join(scanDir, "marker"), "saved");
+    const registration = JSON.stringify({
+      recipe: {
+        repository,
+        mode: "standard",
+        config: {},
+        target: { kind: "repository", paths: [] },
+      },
+    });
+    const { scanId, archivedScanDir } = await registerCliScan(
+      join(state, "workbench.sqlite3"),
+      { repository, scanDir, registration, archiveExisting: true },
+      pluginRoot,
+    );
+    const expected = await runWorkbench([
+      "restore-cli-scan-archive",
+      "--scan-dir",
+      scanDir,
+      "--archived-scan-dir",
+      archivedScanDir,
+      "--previous-scan-id",
+      scanId,
+    ]);
+    assert.equal(expected.disposition, "restored");
+    await rename(scanDir, archivedScanDir);
+    const db = openDatabase();
+    assert.throws(
+      () => restoreArchive(db, { scanDir: scanDir + "x", archivedScanDir }),
+      /previous sibling/,
+    );
+    assert.deepEqual(
+      restoreArchive(db, { scanDir, archivedScanDir, previousScanId: scanId }),
+      expected,
+    );
+    assert.equal(await readFile(join(scanDir, "marker"), "utf8"), "saved");
+  },
+);
+
+test(
   "restore only touches a matching unrecorded previous sibling",
   linux,
   async (t) => {

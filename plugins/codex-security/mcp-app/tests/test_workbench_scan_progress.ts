@@ -35,7 +35,8 @@ test("Standard model progress enforces the same ownership and counter transition
     scan: { scanId },
   } = await command("start-headless-standard-scan", request);
   const db = openDatabase();
-  const token = "recovery_" + randomUUID();
+  const claimId = randomUUID();
+  const token = "recovery_" + claimId;
   db.prepare(
     `UPDATE scans SET phase='preflight', handoff_status='delivered', handoff_claim_token=NULL,
     continuation_thread_id='owner', user_context=?, completion_warnings_json='["warning"]' WHERE id=?`,
@@ -100,7 +101,25 @@ test("Standard model progress enforces the same ownership and counter transition
   db.prepare(claim).run(token, scanId);
   change(claim, token, scanId);
   await reject({}, /owned by another continuation/);
-  const validated = await compare({ phase: "validation", claimToken: token });
+  await reject(
+    { scanId: scanId.slice(0, 8), claimToken: token },
+    /scan-id must be a UUID/,
+  );
+  await compare({
+    scanId: scanId.replaceAll("-", ""),
+    claimToken: "recovery_" + claimId.replaceAll("-", ""),
+    phase: "discovery",
+  });
+  await compare({
+    scanId: "{" + scanId.toUpperCase() + "}",
+    claimToken: "recovery_{" + claimId.toUpperCase() + "}",
+    phase: "discovery",
+  });
+  const validated = await compare({
+    scanId: "urn:uuid:" + scanId,
+    phase: "validation",
+    claimToken: "recovery_urn:uuid:" + claimId,
+  });
   assert.equal(validated.candidates.reportable, 0);
   assert.deepEqual(validated.preflightProgress, checks.preflightProgress);
   // Failure in the second write must roll back the first.

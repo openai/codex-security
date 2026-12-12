@@ -124,7 +124,7 @@ function isRepositoryPath(root: string, path: string): boolean {
 
 // The kernel can dispatch a shebang or the POSIX shell can interpret an
 // executable text file after ENOEXEC. Only skip inspection for native images.
-const nativeImageMagic = new Set(
+export const nativeImageMagic = new Set(
   process.platform === "darwin"
     ? [
         0xfeedface,
@@ -255,9 +255,10 @@ function canonicalComponent(path: string): string {
 // A campaign can replace files in its checkouts after preparing the workers.
 // Check every component owned by the campaign, including intermediate links
 // whose current destination is an external executable.
-function campaignPathResolver(
+export function campaignPathResolver(
   isProtected: (path: string) => boolean,
   cwd: string,
+  protectTraversal = false,
 ) {
   const resolved = new Map<string, string | null>();
   function expand(directory: string, target: string): string | null {
@@ -271,6 +272,7 @@ function campaignPathResolver(
     for (const part of path.slice(root.length).split(sep)) {
       if (!part || part === ".") continue;
       if (part === "..") {
+        if (protectTraversal && isProtected(parent)) return null;
         parent = dirname(parent);
         continue;
       }
@@ -673,10 +675,10 @@ function spawnInventoryTool(
   }
 }
 
-function spawnTool(
+export function spawnTool(
   command: string,
   args: string[],
-  options: ToolOptions,
+  options: SpawnOptions & { stdio: ToolOptions["stdio"] | ["ignore", 2, 2] },
   inheritedEnvironment: Record<string, string>,
   inputFd: 0 | 3 = 0,
 ) {

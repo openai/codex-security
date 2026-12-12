@@ -26,7 +26,8 @@ Before version `1.0.0`, minor releases may change the public API.
 Supported runtimes:
 
 - Node.js 22.13.0+ within 22.x, or Node.js 24.x or 26.x, on macOS, Linux, or Windows.
-- Python 3.10+ for scans, policy generation, scan history, and saved findings.
+- Python 3.10+ for full workflow support. Some [fresh scans and imports](../README.md#install)
+  can run without it on Linux.
   See [exports and CI](#exports-and-ci) for exports that run without Python.
   Python 3.10 also needs `tomli`.
 
@@ -690,8 +691,9 @@ SARIF accepts `sourceRoot` on both systems. To export a saved model as
 Markdown, set `artifact: "threat-model"` and omit `format`. This also works
 for policy drafts and historical Markdown. On Linux, Node.js can write
 findings and models to files and uses Python if a path aliases the scan
-directory. Other platforms use Python for file output. Selecting a scan by
-ID still requires Python. Setting `pythonPath` uses that interpreter.
+directory. Other platforms use Python for file output. On Linux, the bundled
+plugin can also export by scan ID when it can verify the saved artifacts.
+Setting `pythonPath` uses that interpreter.
 
 See [exports and CI](cli.md#exports-and-ci) for source fingerprints, other
 formats, threat models, and the `exportArtifact()` SDK method. For repository or

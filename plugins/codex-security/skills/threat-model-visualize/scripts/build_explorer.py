@@ -539,6 +539,30 @@ def check_file(path: Path, *, output=False) -> os.stat_result | None:
     return info
 
 
+def write_explorer(path: Path, contents: bytes, sources):
+    """Check the opened file before truncating it, even if a path changed during the build."""
+    expected = check_file(path, output=True)
+    flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    if expected is None:
+        flags |= os.O_CREAT | os.O_EXCL
+    with os.fdopen(os.open(path, flags | getattr(os, "O_BINARY", 0), 0o666), "wb") as stream:
+        current = [check_file(source) for source in sources]
+        named = check_file(path)
+        opened = os.fstat(stream.fileno())
+        require(
+            os.path.samestat(opened, named)
+            and (expected is None or os.path.samestat(opened, expected)),
+            "output changed during the build",
+        )
+        require(
+            not any(os.path.samestat(opened, source) for source in (*sources.values(), *current)),
+            "output must not overwrite the model or assessment input",
+        )
+        require(opened.st_nlink == 1, f"Output must not have hard links: {path}")
+        stream.truncate(0)
+        stream.write(contents)
+
+
 def main():
     """Validate the assessment and model, write a self-contained HTML file, and print layout warnings."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -547,39 +571,25 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     try:
-        inputs = (check_file(args.model), check_file(args.assessment))
+        sources = {path: check_file(path) for path in (args.model, args.assessment)}
         model = json.loads(args.model.read_text(encoding="utf-8-sig"))
         assessment_bytes = args.assessment.read_bytes()
         assessment = assessment_bytes.decode("utf-8")
         validate(model, assessment_bytes)
-        output = check_file(args.output, output=True)
-        if output is not None:
-            require(
-                not any(os.path.samestat(output, source) for source in inputs),
-                "output must not overwrite the model or assessment input",
-            )
         assets = Path(__file__).resolve().parents[1] / "assets"
         template = (assets / "explorer.html").read_text(encoding="utf-8")
-        replacements = {
-            "__MODEL_JSON__": embedded(model),
-            "__ASSESSMENT_JSON__": embedded(assessment),
-        }
-        for placeholder, filename in (
-            ("__CONTROL_EFFECTS_JS__", "control-effects.js"),
-            ("__ROUTE_PATHS_JS__", "route-paths.js"),
-            ("__SOURCE_ROLES_JS__", "source-roles.js"),
-            ("__EXPLORER_CSS__", "explorer.css"),
-            ("__SVG_LAYOUT_JS__", "svg-layout.js"),
-            ("__EXPLORER_JS__", "explorer.js"),
-        ):
-            replacements[placeholder] = (assets / filename).read_text(encoding="utf-8")
+        inputs = {"model.json": embedded(model), "assessment.json": embedded(assessment)}
+
+        def replace(match):
+            filename = match.group(1)
+            if filename in inputs:
+                return inputs[filename]
+            return (assets / filename).read_text(encoding="utf-8")
+
         # Replace only template tokens, never token-like text in inserted source data.
-        result = re.sub(
-            "|".join(map(re.escape, replacements)),
-            lambda match: replacements[match.group()],
-            template,
-        )
-        args.output.write_bytes(result.encode("utf-8"))
+        result = re.sub(r"/\* embed ([a-z0-9-]+\.[a-z]+) \*/", replace, template)
+        contents = result.encode("utf-8")
+        write_explorer(args.output, contents, sources)
         print(
             f"Built {args.output} ({len(model['nodes'])} nodes, {len(model['scenarios'])} scenarios)"
         )

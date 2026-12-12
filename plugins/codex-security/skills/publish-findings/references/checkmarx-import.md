@@ -6,8 +6,16 @@ Use a supplied One CLI JSON or CxSAST XML report directly. For collection, confi
 
 - Use a trusted session and a private working and temporary directory outside the source tree, for both local and Cloud imports. Set the working directory **before** starting a process. Use a noninteractive, non-login system shell such as `/bin/sh` with `login: false`.
 - If an IDE or build supplies checkout-controlled startup settings, use a known-clean session or a saved export. A trusted host can exclude `LD_*`, `DYLD_*`, `BASH_ENV` and `ENV` before launching a shell or interpreter. Keep existing exclusions and account for restored shell snapshots. Never start a suspect shell to unset variables or source project files. [Codex shell environment policy](https://developers.openai.com/codex/config-advanced/)
-- Resolve the installed [collector](../scripts/collect_checkmarx.py) and vendor tools to trusted absolute paths outside the source tree. For `python_path`, use trusted system tools to inspect the executable and resolve symlinks without running it. Use the native Python 3.10+ interpreter with `-I -S`. Ask for native installation paths if given a shim or shell launcher.
+- Resolve the installed plugin, native Node.js 22.13+ executable and vendor tools to trusted absolute paths outside the source tree. Use trusted system tools to inspect executables and resolve symlinks without running them. Ask for native installation paths if given a shim or shell launcher.
+- On POSIX use the commands below with the verified Node executable. The launcher clears Node preload, cache and debugging settings and OpenSSL configuration overrides before startup. Node 22.13–22.14 and non-UTF-8 arguments need `/bin/bash` for native vendor dispatch.
 - Pass the absolute checkout or unpacked source as `--source-root` before the product. Omit it only when there is no local source tree.
+
+On Windows, run these commands in the private PowerShell session before invoking `& $node_path "$plugin_dir/mcp/helpers.mjs" collect-checkmarx` with the same arguments.
+
+```powershell
+Remove-Item Env:NODE_OPTIONS, Env:NODE_PATH, Env:NODE_COMPILE_CACHE, Env:NODE_V8_COVERAGE, Env:NODE_DEBUG -ErrorAction SilentlyContinue
+Remove-Item Env:OPENSSL_CONF, Env:OPENSSL_CONF_INCLUDE, Env:OPENSSL_MODULES, Env:OPENSSL_ENGINES -ErrorAction SilentlyContinue
+```
 
 ## Checkmarx One
 
@@ -16,7 +24,8 @@ Use native `cx` 2.3.23+. An explicit `CX_CONFIG_FILE_PATH` selects that trusted 
 `cx results show` retrieves every engine in a mixed scan and can generate and download an SCA package report. [Checkmarx One results](https://docs.checkmarx.com/en/34965-68640-results.html)
 
 ```sh
-"$python_path" -I -S "$collector" --source-root "$source_root" one "$scan_id" --cx "$cx_path"
+CODEX_MCP_NODE_PATH="$node_path" "$plugin_dir/scripts/launch_codex_security_mcp" --helper collect-checkmarx \
+  --source-root "$source_root" one "$scan_id" --cx "$cx_path"
 ```
 
 ## Self-managed CxSAST
@@ -26,7 +35,8 @@ Use native `cx` 2.3.23+. An explicit `CX_CONFIG_FILE_PATH` selects that trusted 
 Use native Java, a released CxFlow JAR (1.6.37+), and a trusted SAST-only profile with `CxXml` enabled. Keep the profile and everything it loads outside the checkout. Take the server, authentication and any custom `checkmarx.client-id` from that profile. Only append `--use-env-credentials` when the operator confirms the session's `CHECKMARX_USERNAME`, `CHECKMARX_PASSWORD` or `CHECKMARX_CLIENT_SECRET` belong to that server. For custom JVM settings or project names the installed CxFlow cannot resolve, ask for an XML export. [CxFlow credentials](https://github.com/checkmarx-ltd/cx-flow/blob/v1.7.14/docs/Tutorials.md#L382-L390) · [CxXml writer](https://github.com/checkmarx-ltd/cx-flow/blob/v1.7.14/docs/Bug-Trackers-and-Feedback-Channels.md#cxxml)
 
 ```sh
-"$python_path" -I -S "$collector" --source-root "$source_root" cxsast "$scan_id" \
+CODEX_MCP_NODE_PATH="$node_path" "$plugin_dir/scripts/launch_codex_security_mcp" --helper collect-checkmarx \
+  --source-root "$source_root" cxsast "$scan_id" \
   --java "$java_path" --jar "$jar_path" --config "$config_path" --team "$cx_team" --project "$cx_project"
 ```
 

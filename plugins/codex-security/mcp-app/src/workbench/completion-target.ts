@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import {
   checkoutGit,
   directoryContentDigest,
+  UnreadableLocalFile,
   worktreeContentDigest,
 } from "./checkout-digest";
 import type { CompletionScan } from "./completion-binding";
@@ -20,6 +21,10 @@ const drift = {
     "Working-tree contents changed while the scan was running; results were saved for the original snapshot.",
 };
 const prefix = "Could not verify the scan target after scanning: ";
+const unverifiable = (problem: string) =>
+  prefix +
+  problem +
+  "; results were saved for the original revision or snapshot.";
 export function targetWarnings(warnings: string[]) {
   return warnings.filter(
     (w) => Object.values(drift).includes(w) || w.startsWith(prefix),
@@ -32,14 +37,18 @@ export async function targetWarning(db: DatabaseSync, scan: CompletionScan) {
   const path = String(scan.target_path);
   const problem = checkoutFailure(path, scan.target_inode);
   if (problem === undefined) return;
-  if (problem)
-    return (
-      prefix +
-      problem +
-      "; results were saved for the original revision or snapshot."
-    );
+  if (problem) return unverifiable(problem);
   if (scan.target_revision === "unversioned") {
-    const digest = await directoryContentDigest(path, [String(scan.scan_dir)]);
+    let digest;
+    try {
+      digest = await directoryContentDigest(path, [String(scan.scan_dir)]);
+    } catch (error) {
+      if (error instanceof UnreadableLocalFile)
+        return unverifiable(error.message);
+      // Directory traversal errors need the platform-specific reference walk.
+      if (typeof (error as NodeJS.ErrnoException)?.errno === "number") return;
+      throw error;
+    }
     if (!digest || checkoutFailure(path, scan.target_inode) !== null) return;
     return digest === scan.target_snapshot_digest ? null : drift.directory;
   }

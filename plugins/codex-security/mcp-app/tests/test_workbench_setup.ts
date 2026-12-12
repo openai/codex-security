@@ -90,6 +90,44 @@ test(
 );
 
 test(
+  "commit review reads the raw first parent even for a large shallow commit",
+  linux,
+  async (t) => {
+    const { inspectSetup, inspectTarget } = await importSource(
+      "src/workbench/setup-inspection.ts",
+    );
+    const { targetPath, git, command } = await createRepositoryHistory(t);
+    const revision = () =>
+      inspectTarget(targetPath).target.targetMetadata.revision;
+    const parent = revision();
+    const message = join(targetPath, "message");
+    await writeFile(message, "next\n\n" + "x".repeat(16 * 1024 * 1024));
+    git(
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      "commit",
+      "--no-gpg-sign",
+      "--allow-empty",
+      "-qF",
+      message,
+    );
+    await writeFile(join(targetPath, ".git", "shallow"), revision() + "\n");
+    const args = {
+      targetPath,
+      scope: ".",
+      mode: "diff",
+      diffTargetKind: "commit",
+      diffHeadRevision: "HEAD",
+    };
+    const { setup } = await inspectSetup(args);
+    assert.equal(setup.diffTarget.baseRevision, parent);
+    assert.deepEqual(setup, await command("inspect-setup", args));
+  },
+);
+
+test(
   "workspace setup writes match Python and never rebind unresolved checkout history",
   linux,
   async (t) => {
