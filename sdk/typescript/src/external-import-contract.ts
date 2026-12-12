@@ -1,3 +1,4 @@
+import { CodexSecurityError } from "./errors.js";
 import { isIP } from "node:net";
 import { isNumberObject } from "node:util/types";
 import Ajv2020, { type ValidateFunction } from "ajv/dist/2020.js";
@@ -6,10 +7,38 @@ import type {
   ExternalFindingEvidence,
   FindingImportRequest,
   FindingImportReceipt,
+  Provider,
   ImportRepositoryPage,
   SourceReportPage,
   SourceReport,
 } from "./external-import-models.js";
+
+const SCANNER_IMPORT_MEDIA_TYPE =
+  "application/vnd.openai.codex-security.scanner-imports.v1+json";
+
+function importResponseMediaType(response: Response): string | undefined {
+  return response.headers
+    .get("Content-Type")
+    ?.split(";", 1)[0]
+    ?.trim()
+    .toLowerCase();
+}
+
+export function scannerImportMediaType(provider: Provider) {
+  return provider === "armorcode" || provider === "crowdstrike"
+    ? SCANNER_IMPORT_MEDIA_TYPE
+    : "application/json";
+}
+
+export function checkScannerImportMedia(response: Response, expected: string) {
+  if (
+    expected === SCANNER_IMPORT_MEDIA_TYPE &&
+    importResponseMediaType(response) !== expected
+  )
+    throw new CodexSecurityError(
+      "Cloud returned an unexpected scanner import representation.",
+    );
+}
 
 const ajv = new Ajv2020({
   strict: false,

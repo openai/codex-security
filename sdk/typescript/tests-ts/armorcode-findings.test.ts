@@ -97,7 +97,15 @@ test("ArmorCode checks every repository field against the checkout", async () =>
   }
 });
 
-const cloud = createPublicationFixture();
+const publication = createPublicationFixture();
+async function cloud(report: unknown) {
+  const fixture = await publication(report, repositoryUrl);
+  fixture.state.mediaType =
+    "application/vnd.openai.codex-security.scanner-imports.v1+json";
+  fixture.state.catalogHeaders["Codex-Security-Import-Scope"] = "personal";
+  return fixture;
+}
+
 const selection = {
   ...options,
   provider: "armorcode" as const,
@@ -106,7 +114,7 @@ const selection = {
 
 test("ArmorCode accepts equivalent repository fields in Cloud", async () => {
   const report = [equivalent];
-  const f = await cloud(report, repositoryUrl);
+  const f = await cloud(report);
   const file = await f.prepareFile(selection);
   const replay = await f.prepareNormalized(
     normalizeArmorCodeFindings(report),
@@ -121,7 +129,7 @@ test("ArmorCode rejects conflicting Cloud repositories with or without a matchin
   const mismatch = "does not match the selected Cloud repository";
   for (const row of [{ ...sca, repositoryUrl: other }, ...conflicts]) {
     const report = { data: { findings: [sast, row] } };
-    const f = await cloud(report, repositoryUrl);
+    const f = await cloud(report);
     await expect(f.prepareFile(selection)).rejects.toThrow(mismatch);
     await expect(
       f.prepareNormalized(normalizeArmorCodeFindings(report), selection),

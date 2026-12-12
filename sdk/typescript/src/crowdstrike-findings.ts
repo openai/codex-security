@@ -52,15 +52,31 @@ function gitScan(path: unknown): string | undefined {
   return value?.startsWith("git::") ? value.split("?", 1)[0] : undefined;
 }
 
-// The repository of an HTTPS git:: scan, without its //subdirectory. Checkouts
-// fetch over HTTPS or SSH, which do not match an http:// URL.
-function gitScanRepository(scan: string): string | undefined {
+// Checkouts fetch over HTTPS or SSH, which do not match an http:// URL.
+function gitScanSource(scan: string) {
   const source = scan.slice("git::".length);
   const scheme = /^https:\/\//iu.exec(source)?.[0];
   if (!scheme) return undefined;
-  const subdirectory = source.indexOf("//", scheme.length);
-  const url = subdirectory === -1 ? source : source.slice(0, subdirectory);
-  return validScannerRepositoryUrl(url, "local") ? url : undefined;
+  const separator = source.indexOf("//", scheme.length);
+  const url = separator === -1 ? source : source.slice(0, separator);
+  if (!validScannerRepositoryUrl(url, "local")) return undefined;
+  return {
+    url,
+    directory: separator === -1 ? "" : source.slice(separator + 2),
+  };
+}
+
+function gitScanDirectory(encoded: string) {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(encoded);
+  } catch {
+    return null;
+  }
+  let end = decoded.length;
+  while (end && decoded[end - 1] === "/") end--;
+  const path = decoded.slice(0, end);
+  return path === "" || path === "." ? "" : repositoryFilePath(path);
 }
 
 // FCS writes paths relative to its working directory. A git:: scan writes them
@@ -79,6 +95,41 @@ function detectionPath(detection: NativeRecord, scan: string | undefined) {
       "CrowdStrike detection file must be checkout-relative. Run the FCS CLI from the checkout root.",
     );
   return path;
+}
+
+function detectionId(
+  rule: NativeRecord,
+  detection: NativeRecord,
+  file: string,
+) {
+  return stableId("crowdstrike", [
+    requiredText(rule["rule_uuid"], "CrowdStrike rule_uuid"),
+    file,
+    positive(detection["line"]),
+    detection["resource_type"] ?? null,
+    detection["resource_name"] ?? null,
+    detection["reason"] ?? null,
+    detection["module_path"] ?? null,
+  ]);
+}
+
+/** Project the single location checked by crowdstrikeCheckout into the Cloud namespace. */
+export function projectCrowdStrikeFinding(
+  { evidence, ...finding }: ExternalFindings["findings"][number],
+  prefix: string,
+) {
+  const data = evidence.source_data!;
+  const location = evidence.locations![0]!;
+  const path = prefix ? `${prefix}/${location.path}` : location.path;
+  return {
+    ...finding,
+    source_finding_id: detectionId(
+      record(data["rule"], "CrowdStrike rule"),
+      record(data["detection"], "CrowdStrike detection"),
+      path,
+    ),
+    evidence: { ...evidence, locations: [{ ...location, path }] },
+  };
 }
 
 // A detection in a registry or Git module names the calling file, but its line
@@ -113,20 +164,42 @@ export async function crowdstrikeCheckout(
   references: readonly ExternalSourceRepository[],
   repository: string,
   signal?: AbortSignal,
+  cloudPrefix?: string,
 ): Promise<ExternalSourceRepository | undefined> {
   if (input.report?.["format"] !== crowdstrikeReportFormat)
     throw new CodexSecurityError(
       "CrowdStrike imports require a report from the crowdstrike reader.",
     );
-  // Only a declared URL binds the checkout to its fetch remotes. A git:: report's
-  // own repository is recorded and must agree with it.
+  // Local imports bind to fetch remotes when the caller declares a repository.
+  // Cloud also accepts an HTTPS git:: scan whose repository and directory match.
   const declarations: unknown[] = [
     declared,
     input.report["repositoryUrl"],
     references[0]?.url,
   ];
-  const reportScan = gitScan(input.report["git_scan"]);
-  const claims = [...declarations, reportScan && gitScanRepository(reportScan)];
+  const claims = new Set(declarations);
+  const checkedScans = new Set<string>();
+  let boundGitScan = false;
+  function checkScan(scan: string | undefined) {
+    if (!scan || checkedScans.has(scan)) return;
+    checkedScans.add(scan);
+    const source = gitScanSource(scan);
+    if (!source) {
+      if (cloudPrefix !== undefined)
+        throw new CodexSecurityError(
+          "CrowdStrike Cloud imports require a verified HTTPS Git scan URL.",
+        );
+      return;
+    }
+    claims.add(source.url);
+    if (cloudPrefix === undefined) return;
+    if (gitScanDirectory(source.directory) !== cloudPrefix)
+      throw new CodexSecurityError(
+        "Select the scanned Git directory named by the CrowdStrike report.",
+      );
+    boundGitScan = true;
+  }
+  checkScan(gitScan(input.report["git_scan"]));
   const files = new Map<string, Set<unknown>>();
   for (const { evidence } of input.findings) {
     validateExternalEvidence(evidence, "local");
@@ -136,11 +209,9 @@ export async function crowdstrikeCheckout(
         "CrowdStrike findings must retain their native detection.",
       );
     const scan = gitScan(data["git_scan"]);
-    claims.push(
-      data["repository_url"],
-      evidence.details?.repository?.url,
-      scan && gitScanRepository(scan),
-    );
+    checkScan(scan);
+    claims.add(data["repository_url"]);
+    claims.add(evidence.details?.repository?.url);
     // Check the retained detection's file, and that the shown location is the same.
     const detection = record(data["detection"], "CrowdStrike detection");
     const file = detectionPath(detection, scan);
@@ -159,7 +230,7 @@ export async function crowdstrikeCheckout(
       (files.get(file) ?? new Set()).add(detection["file_sha256"]),
     );
   }
-  const [first, ...rest] = claims.filter((claim) => claim != null);
+  const [first, ...rest] = [...claims].filter((claim) => claim != null);
   const binding =
     first != null
       ? localScannerRepository(first, references, "CrowdStrike")
@@ -193,7 +264,7 @@ export async function crowdstrikeCheckout(
         `${JSON.stringify(file)} changed after the FCS scan. Select a checkout of the scanned commit, or scan again.`,
       );
   }
-  return declarations.every((claim) => claim == null)
+  return !boundGitScan && declarations.every((claim) => claim == null)
     ? undefined
     : binding?.source;
 }
@@ -219,7 +290,8 @@ export async function readCrowdStrikeFindings(
           "local",
         );
   // A git:: report names the repository that FCS cloned.
-  const repositoryUrl = declared ?? (scan && gitScanRepository(scan));
+  const repositoryUrl =
+    declared ?? (scan ? gitScanSource(scan)?.url : undefined);
   const entries: Entry[] = array(
     document["rule_detections"],
     "CrowdStrike rule_detections",
@@ -285,15 +357,7 @@ export async function readCrowdStrikeFindings(
       );
     },
     ({ rule, detection }) =>
-      stableId("crowdstrike", [
-        requiredText(rule["rule_uuid"], "CrowdStrike rule_uuid"),
-        detectionPath(detection, scan),
-        positive(detection["line"]),
-        detection["resource_type"] ?? null,
-        detection["resource_name"] ?? null,
-        detection["reason"] ?? null,
-        detection["module_path"] ?? null,
-      ]),
+      detectionId(rule, detection, detectionPath(detection, scan)),
     "local",
     {
       report: {
