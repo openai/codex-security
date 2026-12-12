@@ -4,7 +4,7 @@ import type { ScanManifest } from "./models.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import { spawn } from "node:child_process";
 import { realpath as callbackRealpath } from "node:fs";
-import { lstat, realpath } from "node:fs/promises";
+import { realpath } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { finished as watchFinished, Writable } from "node:stream";
 import { finished, pipeline } from "node:stream/promises";
@@ -12,10 +12,7 @@ import { promisify } from "node:util";
 import type { JsonObject } from "./config.js";
 import { resolveConfigPath } from "./config-path.js";
 import { CodexSecurityError } from "./errors.js";
-import {
-  pathAncestors,
-  relativePathIsOutside as isOutsidePath,
-} from "./targets.js";
+import { relativePathIsOutside as isOutsidePath } from "./targets.js";
 import { campaignCommandEnvironment, isWithin } from "./trusted-executable.js";
 import {
   type PluginPythonOptions,
@@ -23,6 +20,8 @@ import {
   codexSecurityStateDirectory,
   expandHome,
   resolveInputPath,
+  rejectCheckoutOutputLink,
+  validateDirectoryLinks,
   resolveParentTraversal,
   pythonUtf8Environment,
   resolvePluginPython,
@@ -46,6 +45,8 @@ export type ExportArtifactKind = "findings" | "threat-model";
 
 export interface ArtifactExportArguments {
   scanDir: string;
+  savedScanId?: string;
+  savedManifestDigest?: string;
   savedDeferredCount?: number;
   artifact?: ExportArtifactKind;
   format: ExportFormat;
@@ -282,6 +283,12 @@ export async function runArtifactExport(
       ...(artifact === "findings" ? [] : ["--export-artifact", artifact]),
       "--export-format",
       arguments_.format,
+      ...(arguments_.savedScanId
+        ? ["--saved-scan-id", arguments_.savedScanId]
+        : []),
+      ...(arguments_.savedManifestDigest
+        ? ["--saved-manifest-digest", arguments_.savedManifestDigest]
+        : []),
       ...(arguments_.savedDeferredCount
         ? ["--saved-deferred-count", String(arguments_.savedDeferredCount)]
         : []),
@@ -323,7 +330,10 @@ export async function resolveArtifactExportOutput(
     allowMissing: true,
   });
   const canonicalScan = await realpath(scanDir).catch(() => scanDir);
-  const scanRelativeOutput = relative(scanDir, arguments_.output);
+  const requested = await resolveParentTraversal(arguments_.output, {
+    allowMissing: true,
+  });
+  const scanRelativeOutput = relative(scanDir, requested);
   const scanLocalOutput = join(
     "exports",
     ARTIFACT_EXPORT_FILENAMES[arguments_.format],
@@ -343,7 +353,7 @@ export async function resolveArtifactExportOutput(
       : !isOutsidePath(scanRelativeOutput)
         ? join(canonicalScan, scanRelativeOutput)
         : join(
-            await realpath(dirname(arguments_.output)).catch(
+            await realpath(dirname(requested)).catch(
               (error: NodeJS.ErrnoException) => {
                 if (error.code === "ENOENT")
                   throw new CodexSecurityError(
@@ -352,47 +362,31 @@ export async function resolveArtifactExportOutput(
                 throw error;
               },
             ),
-            basename(arguments_.output),
+            basename(requested),
           );
   if (arguments_.output !== "-") {
-    const canonicalCurrent = await realpath(currentDirectory).catch(
+    const current = await nativeRealpath(currentDirectory).catch(
       () => currentDirectory,
     );
-    let traversedSymlink = false;
-    let expectedOutput: string | undefined;
-    for (const directory of pathAncestors(dirname(arguments_.output))) {
-      const metadata = await lstat(directory).catch(
-        (error: NodeJS.ErrnoException) => {
-          if (error.code === "ENOENT") return undefined;
-          throw error;
-        },
-      );
-      const canonicalDirectory =
-        relative(currentDirectory, directory) === ""
-          ? canonicalCurrent
-          : metadata === undefined
-            ? undefined
-            : await nativeRealpath(directory);
-      if (canonicalDirectory !== undefined) {
-        expectedOutput ??= resolve(
-          canonicalDirectory,
-          relative(directory, arguments_.output),
+    const linked =
+      "The export output path cannot traverse a repository symlink.";
+    await validateDirectoryLinks(arguments_.output, async (location) => {
+      if (isWithin(canonicalScan, location)) {
+        throw new CodexSecurityError(
+          "The export output path cannot overwrite a scan artifact.",
         );
-        if (
-          isWithin(canonicalCurrent, canonicalDirectory) &&
-          (traversedSymlink ||
-            !isWithin(canonicalCurrent, outputPath) ||
-            relative(expectedOutput, outputPath) !== "")
-        ) {
-          throw new CodexSecurityError(
-            "The export output path cannot traverse a repository symlink.",
-          );
-        }
       }
-      // An external alias may select the repository, but links below it are
-      // repository-owned. Check ancestors before counting the current link.
-      traversedSymlink ||= metadata?.isSymbolicLink() ?? false;
-      if (relative(currentDirectory, directory) === "") break;
+      if (isWithin(current, location)) throw new CodexSecurityError(linked);
+      await rejectCheckoutOutputLink(location);
+    });
+    // A link replaced by a real directory during resolution would escape the
+    // inspection above. Bind the checked parent to the selected destination.
+    if (isOutsidePath(scanRelativeOutput)) {
+      const checked = await resolveParentTraversal(arguments_.output, {
+        allowMissing: true,
+      });
+      if (relative(await nativeRealpath(dirname(checked)), dirname(outputPath)))
+        throw new CodexSecurityError(linked);
     }
   }
   return {
@@ -410,7 +404,12 @@ export async function resolveSavedArtifact(
   scanId: string,
   artifact: ExportArtifactKind,
   workbench: (args: readonly string[]) => Promise<JsonObject>,
-): Promise<{ scanDir: string; savedDeferredCount?: number }> {
+): Promise<
+  Pick<
+    ArtifactExportArguments,
+    "scanDir" | "savedScanId" | "savedManifestDigest" | "savedDeferredCount"
+  >
+> {
   // Reuse the workbench's recorded digest and scan binding checks without
   // requiring a writable saved-scan directory for stdout or external exports.
   const context = await workbench(
@@ -428,6 +427,10 @@ export async function resolveSavedArtifact(
   const savedDeferredCount = scan["savedDeferredCount"];
   return {
     scanDir: resolve(expandHome(scan["scanDir"])),
+    savedScanId: typeof scan["scanId"] === "string" ? scan["scanId"] : scanId,
+    ...(typeof scan["manifestDigest"] === "string"
+      ? { savedManifestDigest: scan["manifestDigest"] }
+      : {}),
     ...(typeof savedDeferredCount === "number" ? { savedDeferredCount } : {}),
   };
 }
@@ -482,8 +485,7 @@ export async function exportArtifact(
       ...source,
       artifact,
       format,
-      output:
-        options.output === "-" ? "-" : resolve(expandHome(options.output)),
+      output: options.output === "-" ? "-" : resolveInputPath(options.output),
       pythonPath: options.pythonPath,
       signal: options.signal,
       includeMetadata: artifact === "threat-model" && options.output !== "-",

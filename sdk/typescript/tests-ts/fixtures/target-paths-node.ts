@@ -235,8 +235,8 @@ async function checkOutputs() {
   await directory(saved);
   await writeFile(join(saved, "prior-marker"), "existing output");
   await symlink(child, join(repository, "build"));
-  await symlink(join(repository, "build"), join(owner, "linked-build"));
-  await symlink(selected, join(owner, "selected"));
+  await symlink(join(repository, "build"), join(entry, "linked-build"));
+  await symlink(selected, join(entry, "selected"));
   const outside = {
     name: "OutputInsideProtectedRootError",
     protectedRoot: repository,
@@ -253,7 +253,7 @@ async function checkOutputs() {
   for (const build of [
     repository + "/build",
     owner + "/alias/build",
-    owner + "/linked-build",
+    entry + "/linked-build",
   ]) {
     await assert.rejects(
       writer.run(selected, {
@@ -264,6 +264,16 @@ async function checkOutputs() {
       outside,
     );
   }
+  // Even a link in a different checkout cannot redirect an archive operation.
+  await symlink(child, join(owner, "build"));
+  await assert.rejects(
+    writer.run(selected, {
+      mock: true,
+      outputDir: owner + "/build/../saved-output",
+      archiveExisting: true,
+    }),
+    /repository symlink/,
+  );
   assert.deepEqual(await readdir(saved), ["prior-marker"]);
   assert.equal(
     await readFile(join(saved, "prior-marker"), "utf8"),
@@ -272,7 +282,7 @@ async function checkOutputs() {
   const workflow = (outputDir: string) =>
     writer.run(selected, { mock: true, workflowId: "guard", outputDir });
   await assert.rejects(
-    workflow(join(owner, "selected", "scan-output")),
+    workflow(join(entry, "selected", "scan-output")),
     outside,
   );
   await assert.rejects(
@@ -288,7 +298,7 @@ async function checkOutputs() {
       components: [{ name: "Source", paths: ["."] }],
       planOnly: true,
     });
-  await assert.rejects(plan(owner + "/selected/../build/new-plan"), outside);
+  await assert.rejects(plan(entry + "/selected/../build/new-plan"), outside);
   const direct = await plan(repository + "/../plain-plan");
   assert.equal(
     direct.planPath,

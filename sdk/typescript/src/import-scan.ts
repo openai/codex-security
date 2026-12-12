@@ -11,7 +11,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { CodexSecurityConfig } from "./config.js";
 import { loadContract, sameCheckedFileDevice } from "./contract.js";
@@ -34,7 +34,7 @@ import {
   bundledPluginRoot,
   cleanupSdkDirectory,
   codexSecurityStateDirectory,
-  expandHome,
+  resolveInputPath,
   pluginMetadata,
   prepareScanRegistrationOutput,
   preparePersistentOutputRoot,
@@ -130,7 +130,11 @@ export async function importScan(
 ): Promise<ScanResult | ImportScanPreview> {
   const { signal } = options;
   const environment = dependencies.environment ?? process.env;
-  const inputPath = resolve(expandHome(options.sourcePath, environment));
+  const inputPath = resolveInputPath(
+    options.sourcePath,
+    process.cwd(),
+    environment,
+  );
   const source = await readImportSource(inputPath, signal);
   const workspace = await mkdtemp(
     join(await realpath(tmpdir()), "codex-security-import-"),

@@ -630,15 +630,13 @@ testPosix(
     await symlink(join(outside, "child"), join(repository, "context"));
     await writeFile(join(outside, "guide.md"), "External data");
     const requested = `${repository}/context/../guide.md`;
-    await expect(prepareKnowledgeBase([requested])).rejects.toMatchObject({
-      cause: { code: "ENOENT" },
-    });
+    const readSelected = () =>
+      prepareKnowledgeBase([requested], undefined, undefined, repository);
+    await expect(readSelected()).rejects.toThrow("repository directory links");
     await writeFile(join(repository, "guide.md"), "Repository guide");
-    const prepared = await prepareKnowledgeBase([requested]);
-    temporaryDirectories.track(prepared.path);
-    expect(await extractedDocuments(prepared.path)).toEqual([
-      "Repository guide",
-    ]);
+    await expect(readSelected()).rejects.toThrow("repository directory links");
+    // An explicitly selected external path keeps its physical meaning.
+    expect(await documents(requested)).toEqual(["External data"]);
   },
 );
 

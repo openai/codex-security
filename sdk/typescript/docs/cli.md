@@ -814,7 +814,8 @@ private to you by default.
 suffix, such as `results.previous-ab12cd34` for an output directory named
 `results`. If adding the suffix exceeds the filesystem's filename limit on POSIX,
 the archive uses a short sibling name starting with `.previous-` and a hash of the
-original filename. Both the configured output directory and `--output-dir` support this option. Use `--dry-run` to preview the move. The summary shows the saved directory. Use `scans` to list saved runs and `findings` to list their findings.
+original filename. Archiving cannot move a running scan or overlap another
+registered scan directory. Both the configured output directory and `--output-dir` support this option. Use `--dry-run` to preview the move. The summary shows the saved directory. Use `scans` to list saved runs and `findings` to list their findings.
 
 Scans also attempt to write SARIF to `<scan-dir>/exports/results.sarif`. If that
 optional export fails, the scan can still complete. Use the
@@ -3001,7 +3002,8 @@ codex-security export /path/to/scan-results --output results.sarif
 
 Replace `/path/to/scan-results` with the results directory printed by `scan`.
 The command writes `results.sarif` in the current directory. The output directory
-must already exist.
+must already exist. Export and scan destinations cannot traverse directory links
+owned by a checkout. Export cannot overwrite another scan's files.
 
 SARIF is the default format, and `./results.sarif` is the default output path.
 Use `--export-format json` or `--export-format csv` to choose another format.
@@ -3270,6 +3272,9 @@ By default, `validate` prints a readable assessment without JSON-schema checking
 native structured output. The CLI also checks the completed JSON before writing
 stdout; it does not convert a prose assessment into JSON afterward. Invalid JSON
 or a schema mismatch fails with exit code 2 and no assessment on stdout.
+
+Links inside the checkout cannot select outside documents, even when running
+from a subdirectory. Select external inputs directly.
 
 Save the output schema as UTF-8 without a byte-order mark so both the CLI and
 Codex can read it.

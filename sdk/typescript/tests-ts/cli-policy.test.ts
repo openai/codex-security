@@ -1,4 +1,4 @@
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, test, mock } from "bun:test";
 import { main } from "../src/cli.js";
@@ -473,3 +473,35 @@ test("Ctrl-C at an owner question cancels policy generation without a process si
   expect(f.client()!.prompts).toHaveLength(1);
   expect(await readdir(f.repository)).toEqual([]);
 });
+
+test.skipIf(process.platform === "win32")(
+  "policy dry-run follows an external directory link before parent traversal",
+  async () => {
+    const f = await policy();
+    const physical = join(f.root, "physical");
+    const child = join(physical, "child");
+    const alias = join(f.root, "alias");
+    await mkdir(child, { recursive: true });
+    await symlink(child, alias);
+    await writeFile(join(physical, "guide.md"), "Selected context");
+    const cli = createCliTest(main);
+    expect(
+      await cli.runCli(
+        [
+          "policy",
+          "--knowledge-base",
+          alias + "/../guide.md",
+          "--output-dir",
+          alias + "/../draft",
+          "--dry-run",
+          "--json",
+        ],
+        f.deps,
+      ),
+      cli.stderr.text(),
+    ).toBe(0);
+    expect(JSON.parse(cli.stdout.text()).outputDir).toBe(
+      join(physical, "draft"),
+    );
+  },
+);

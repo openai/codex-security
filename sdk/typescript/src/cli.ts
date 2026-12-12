@@ -5694,12 +5694,12 @@ export async function main(
                   auth: options.auth,
                   path: options.path,
                   knowledgeBasePaths: options.knowledgeBase.map((path) =>
-                    resolveCliPath(directory, path),
+                    resolveInputPath(path, directory),
                   ),
                   outputDir:
                     options.outputDir === undefined
                       ? undefined
-                      : resolveCliPath(directory, options.outputDir),
+                      : resolveInputPath(options.outputDir, directory),
                   maxCostUsd: options.maxCost,
                 },
                 headless: options.headless || explicitOutput,
@@ -6081,12 +6081,12 @@ export async function main(
           });
         }
         const outcome = await runImport({
-          sourcePath: resolveCliPath(directory, args.file),
+          sourcePath: resolveInputPath(args.file, directory),
           format: inputFormat,
           outputDir:
             options.outputDir === undefined
               ? undefined
-              : resolveCliPath(directory, options.outputDir),
+              : resolveInputPath(options.outputDir, directory),
           archiveExisting: options.archiveExisting,
           dryRun: options.dryRun,
         });
@@ -6320,7 +6320,7 @@ export async function main(
                 ? undefined
                 : resolveCliPath(currentDirectory, options.rubric),
             knowledgeBasePaths: options.knowledgeBase.map((path) =>
-              resolveCliPath(currentDirectory, path),
+              resolveInputPath(path, currentDirectory),
             ),
             findingIds:
               options.findingId.length === 0 ? undefined : options.findingId,
@@ -6693,7 +6693,7 @@ export async function main(
                   JSON.parse(
                     (
                       await readRegularInputFile(
-                        resolveCliPath(directory, options.componentsFile),
+                        resolveInputPath(options.componentsFile, directory),
                         repository,
                       )
                     ).replace(/^\uFEFF/u, ""),
@@ -7363,7 +7363,7 @@ export async function main(
           const outputPath =
             destination === "-"
               ? "-"
-              : resolveCliPath(currentDirectory, destination);
+              : resolveInputPath(destination, currentDirectory);
           const prepared = await resolveArtifactExportOutput(
             {
               ...source,
@@ -7389,7 +7389,7 @@ export async function main(
           } else {
             writeOptionalDiagnostic(
               errorOutput,
-              `${format.toUpperCase()}: ${outputPath}\n`,
+              `${format.toUpperCase()}: ${escapeTerminalText(outputPath)}\n`,
             );
           }
           exitCode = 0;
@@ -7588,7 +7588,7 @@ export async function main(
               "nearest",
             );
             const paths = options.knowledgeBase.map((path) =>
-              resolveCliPath(directory, path),
+              resolveInputPath(path, directory),
             );
             const snapshot = await readKnowledgeBaseSnapshot(
               paths,
@@ -9967,7 +9967,7 @@ async function readFindingFile(
     throw new CodexSecurityError(
       "Finding file URLs must refer to local files.",
     );
-  const path = resolveCliPath(directory, file ? fileURLToPath(file) : input);
+  const path = resolveInputPath(file ? fileURLToPath(file) : input, directory);
   const unreadable = "Could not read the finding or issue input.";
   const metadata = await lstat(path, { bigint: true }).catch(
     (error: NodeJS.ErrnoException) => {
@@ -11680,7 +11680,7 @@ async function runSkill(
     options.contextFile === undefined
       ? undefined
       : await readRegularInputFile(
-          resolveCliPath(directory, options.contextFile),
+          resolveInputPath(options.contextFile, directory),
           directory,
         );
   const context = [options.context, contextFile]
@@ -11689,7 +11689,7 @@ async function runSkill(
   const schemaPath =
     options.outputSchema === undefined
       ? undefined
-      : resolveCliPath(directory, options.outputSchema);
+      : resolveInputPath(options.outputSchema, directory);
   const responseSchema =
     schemaPath === undefined
       ? undefined

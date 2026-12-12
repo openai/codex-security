@@ -924,3 +924,79 @@ sys.stdout.buffer.write(b"B")
     expect(stderr.text()).toBe(`codex-security: ${diagnostic}\n`);
   });
 });
+
+test("export escapes the acknowledgment while keeping the output path literal", async () => {
+  const root = await temporaryDirectory();
+  const deps = dependencies({ currentDirectory: root });
+  const path = "findings\u2028copy.sarif";
+  deps.exportFindings = async ({ output }) => {
+    expect(output).toBe(join(root, path));
+    return undefined;
+  };
+  const cli = captureCli(main, "stderr");
+  expect(
+    await cli.run(["export", "saved", "--output", path], deps),
+    cli.text(),
+  ).toBe(0);
+  expect(cli.text()).not.toContain(path);
+  expect(cli.text()).toContain("u2028copy.sarif");
+});
+
+test("nested and indirect checkout links cannot redirect an export", async () => {
+  const root = await temporaryDirectory();
+  const repository = join(root, "repo");
+  const cwd = join(repository, "nested");
+  const outside = join(root, "outside");
+  const link = join(repository, "reports");
+  const alias = join(root, "alias");
+  await mkdir(cwd, { recursive: true });
+  await mkdir(join(repository, ".git"));
+  await mkdir(outside);
+  await symlink(outside, link, "junction");
+  await symlink(link, alias, "junction");
+  const scan = await copyCompletedScan(root);
+  const deps = dependencies({ currentDirectory: cwd });
+  for (const output of ["../reports/file.json", join(alias, "file.json")]) {
+    const cli = createCliTest(main);
+    expect(await cli.runCli(["export", scan, "--output", output], deps)).toBe(
+      2,
+    );
+    expect(cli.stderr.text()).toContain("repository symlink");
+  }
+});
+
+test("export checks the saved identity while reading the selected manifest", async () => {
+  const scanDir = await copyCompletedScan(await temporaryDirectory());
+  const manifest = await readJson<{ scan: { id: string } }>(
+    join(scanDir, "scan-manifest.json"),
+  );
+  for (const [artifact, format] of [
+    ["findings", "json"],
+    ["findings", "sarif"],
+    ["threat-model", "md"],
+  ] as const) {
+    const args = { scanDir, artifact, format, output: "-" };
+    await expect(
+      runArtifactExport({ ...args, savedScanId: "replacement" }),
+    ).rejects.toThrow("ID changed");
+    await expect(
+      runArtifactExport({
+        ...args,
+        savedScanId: manifest.scan.id,
+        savedManifestDigest: "sha256:" + "0".repeat(64),
+      }),
+    ).rejects.toThrow("manifest changed");
+  }
+});
+
+test("export refuses another scan's sealed files and generated projections", async () => {
+  const scanDir = await copyCompletedScan(await temporaryDirectory());
+  const other = await copyCompletedScan(await temporaryDirectory());
+  await mkdir(join(other, "exports"), { recursive: true });
+  for (const name of ["findings.json", "exports/results.sarif"]) {
+    const output = join(other, name);
+    await expect(
+      runArtifactExport({ scanDir, format: "json", output }),
+    ).rejects.toThrow("another scan");
+  }
+});

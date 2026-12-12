@@ -12,6 +12,7 @@ import {
 import { sameCheckedFileDevice } from "./contract.js";
 import { CodexSecurityError } from "./errors.js";
 import { resolveInputPath, resolveParentTraversal } from "./runtime.js";
+import { documentSourceRoot } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
 import type { ScanPromptSettings } from "./scan-settings.js";
 
@@ -132,7 +133,12 @@ export async function readRegularInputFileBytes(
     await realpath(await resolveParentTraversal(dirname(path))),
     basename(path),
   );
-  const roots = typeof repository === "string" ? [repository] : repository;
+  let roots: DocumentRootSource;
+  if (typeof repository === "string") {
+    // A canonical prompt path still requires the selected checkout to exist.
+    const source = await realpath(await resolveParentTraversal(repository));
+    roots = async () => [await documentSourceRoot(source)];
+  } else roots = repository;
   await checkDocumentPath(
     path,
     canonical,

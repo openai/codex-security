@@ -75,13 +75,12 @@ test("rerun compares current instructions and knowledge with the SDK registratio
     const link = join(root, "context");
     await symlink(join(physical, "child"), link);
     context = `${link}/..`;
-    await writeFile(`${context}/architecture.md`, "Outside architecture.");
+    await writeFile(join(root, "architecture.md"), "Other architecture.");
     await writeFile(join(root, "instructions.md"), "Other instructions.");
   }
   const document = `${context}/architecture.md`;
   const prompt = `${context}/instructions.md`;
-  const selectedDocument = join(root, "architecture.md");
-  await writeFile(selectedDocument, "Original architecture.");
+  await writeFile(document, "Original architecture.");
   await writeFile(prompt, "Original instructions.");
   const { scanId, args, deps, onTurn } = await register(repository, {
     scanPrompt: "Original instructions.",
@@ -99,7 +98,7 @@ test("rerun compares current instructions and knowledge with the SDK registratio
   expect(same.text()).not.toContain("Changed inputs:");
   expect(onTurn).toHaveBeenCalledTimes(1);
 
-  await writeFile(selectedDocument, "Current architecture.");
+  await writeFile(document, "Current architecture.");
   await writeFile(prompt, "Current instructions.");
   const changed = captureCli(main, "stderr");
   expect(
