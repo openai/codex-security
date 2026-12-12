@@ -114,7 +114,7 @@ describe("CLI skill commands", () => {
     async (_name, response, status) => {
       const directory = await skillState.temporaryDirectory();
       const context =
-        "Deployment: internal service.\nReviewer feedback: check the tenant guard.\n";
+        "Deployment: café \uFFFD.\nReviewer feedback: check the tenant guard.\n";
       const schemaPath = join(directory, "result schema.json");
       await writeFile(join(directory, "context.md"), context);
       await writeJson(schemaPath, {
@@ -176,6 +176,27 @@ describe("CLI skill commands", () => {
         expect(stdout.text()).toBe("");
         expect(stderr.text()).not.toBe("");
       }
+    },
+  );
+
+  test.each(["--context-file", "--output-schema"])(
+    "rejects malformed UTF-8 in %s before starting Codex",
+    async (flag) => {
+      const directory = await skillState.temporaryDirectory();
+      await writeFile(
+        join(directory, "input.json"),
+        Buffer.from('{"description":"café"}', "latin1"),
+      );
+      const onCodex = mock(() => 0);
+      const { stderr, runCli } = createCliTest(main);
+      expect(
+        await runCli(
+          ["validate", "Candidate", flag, "input.json"],
+          dependencies({ currentDirectory: directory, onCodex }),
+        ),
+      ).toBe(2);
+      expect(onCodex).not.toHaveBeenCalled();
+      expect(stderr.text()).toContain("UTF-8");
     },
   );
 

@@ -299,7 +299,12 @@ import {
   tokenUsage,
   type ScanTokenUsage,
 } from "./cost-model.js";
-import { readRegularInputFile, resolveScanPrompts } from "./prompt-files.js";
+import { isUtf8 } from "node:buffer";
+import {
+  readRegularInputFile,
+  readRegularInputFileBytes,
+  resolveScanPrompts,
+} from "./prompt-files.js";
 import { prepareFindingPrompt } from "./finding-prompt.js";
 import { standaloneValidationPrompt } from "./standalone-validation-prompt.js";
 import {
@@ -11683,12 +11688,19 @@ async function runSkill(
     scanCodexHome(options.environment ?? dependencies.environment),
   );
   const directory = options.directory ?? dependencies.currentDirectory();
+  const readValidationFile = async (path: string) => {
+    const bytes = await readRegularInputFileBytes(path, directory);
+    if (!isUtf8(bytes))
+      throw new CodexSecurityError(
+        `Validation input must be valid UTF-8: ${path}`,
+      );
+    return bytes.toString("utf8");
+  };
   const contextFile =
     options.contextFile === undefined
       ? undefined
-      : await readRegularInputFile(
+      : await readValidationFile(
           resolveCliPath(directory, options.contextFile),
-          directory,
         );
   const context = [options.context, contextFile]
     .filter(isNonEmptyString)
@@ -11701,7 +11713,7 @@ async function runSkill(
     schemaPath === undefined
       ? undefined
       : new Ajv2020({ strict: false }).compile(
-          JSON.parse(await readRegularInputFile(schemaPath, directory)),
+          JSON.parse(await readValidationFile(schemaPath)),
         );
   const verify = skill === "verify-fix";
   const assess = skill === "assess-patch-risk";

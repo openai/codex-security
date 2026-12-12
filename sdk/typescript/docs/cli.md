@@ -3275,7 +3275,8 @@ stdout; it does not convert a prose assessment into JSON afterward. Invalid JSON
 or a schema mismatch fails with exit code 2 and no assessment on stdout.
 
 Save the output schema as UTF-8 without a byte-order mark so both the CLI and
-Codex can read it.
+Codex can read it. Invalid UTF-8 in the context file or output schema stops
+validation with exit code 2 before Codex starts.
 
 Use a self-contained schema in the subset supported by the selected Codex model
 and provider. The local checker uses JSON Schema 2020-12, but accepting a schema
