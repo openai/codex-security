@@ -226,6 +226,8 @@ import { runHostRecordsProtocol } from "./host-records-protocol.js";
 import { runHostedScanProtocol } from "./hosted-scan-protocol.js";
 import { runHostedRemediationProtocol } from "./hosted-remediation-protocol.js";
 import {
+  parseFindingPatch,
+  parseFindingPatches,
   parseFindingVerifications,
   remediationPrompt,
   standaloneRemediationText,
@@ -628,7 +630,7 @@ const SHOW_COST_OPTION = optInFlag(
   "Show estimated USD cost; always shown when a cost limit is set.",
 );
 const CREATE_PR_OPTION = optInFlag(
-  "Create a draft GitHub pull request or GitLab merge request after verified patches.",
+  "Create a draft GitHub pull request or GitLab merge request after verified patches. Use --create-pr=false to disable.",
 );
 const ASSESS_PATCH_RISK_OPTION = optInFlag(
   "Assess the completed patch and return the risk report.",
@@ -1576,7 +1578,6 @@ interface PatchRiskRequest {
   repository: string;
   base: string;
   head: string;
-  files?: readonly string[];
   observedFiles?: readonly string[];
   configuration: SkillConfiguration;
 }
@@ -5877,7 +5878,7 @@ export async function main(
             "Exit 1 for unresolved findings at or above LEVEL after patching.",
           ),
           patch: optInFlag(
-            `Patch and verify findings after a scan without a cost limit. Unless a model is set, prefer ${PREFERRED_PATCH_MODEL} when compatible.`,
+            `Patch and verify findings after a scan without a cost limit. Use --patch=false to disable. Unless a model is set, prefer ${PREFERRED_PATCH_MODEL} when compatible.`,
           ),
           validate: optInFlag(
             "Validate after sealing the scan. Uses the configured provider, or the existing Codex validator. --validate=NAME overrides the provider.",
@@ -5889,7 +5890,7 @@ export async function main(
               "Patch threshold (default: low); requires --patch. Interactive runs can select findings.",
             ),
           createPr: CREATE_PR_OPTION.describe(
-            "Create a draft pull request or merge request after verified patches; requires --patch.",
+            "Create a draft pull request or merge request after verified patches. Requires --patch. Use --create-pr=false to disable.",
           ),
           maxCost: ScanSettingsSchema.shape.maxCostUsd.describe(
             "Estimated scan budget in USD; may overshoot. Run patching or validation separately.",
@@ -7729,12 +7730,7 @@ export async function main(
             : [];
           const identifiers =
             selected === undefined
-              ? [
-                  ...positionals.map(
-                    (_finding, index) => `finding-${index + 1}`,
-                  ),
-                  ...imports.map(({ id }) => id),
-                ]
+              ? suppliedIssueIds(positionals, imports)
               : selected.findings.map(({ occurrenceId }) => occurrenceId);
           if (new Set(identifiers).size !== identifiers.length) {
             throw new CodexSecurityError(
@@ -8003,18 +7999,18 @@ export async function main(
               selected.repository,
               dependencies.currentDirectory(),
             );
-            const publication =
-              options.createPr && selected.findings.length > 0
-                ? await prepareSavedPatchPublication(
+            const selection =
+              (options.createPr || options.assessPatchRisk) &&
+              selected.findings.length > 0
+                ? await preparePatchSelection(
                     selected.repository,
                     dependencies,
+                    options.createPr ? "publish" : "assess",
                   )
                 : undefined;
             const patchBase =
-              publication?.worktree ??
-              (options.assessPatchRisk
-                ? await snapshotPatchTree(selected.repository, dependencies)
-                : await snapshotPatchState(selected.repository, dependencies));
+              selection?.worktree ??
+              (await snapshotPatchState(selected.repository, dependencies));
             const patches = await runFindingPatches(
               selected,
               patchConfiguration,
@@ -8025,15 +8021,14 @@ export async function main(
                 externalSandbox: options.externalSandbox,
                 validationPrompt,
                 verificationMode: options.verificationMode,
-                publication,
+                selection,
               },
             );
             exitCode = patchExitCode(patches);
-            const { files, git } = await capturePatchChanges(
+            const files = await changedPatchFiles(
               selected.repository,
               patchBase,
               dependencies,
-              publication ? ["--ignore-submodules=none"] : [],
             );
             patchResult = {
               scanId: selected.scanId,
@@ -8052,38 +8047,33 @@ export async function main(
             errorOutput.write(
               `Patch applied. Files changed: ${files.length}.\n`,
             );
-            let patchRisk: PatchRiskAssessment | undefined;
-            if (options.assessPatchRisk && git) {
-              const verified = publication
-                ? undefined
-                : verifiedPatchFiles(selected, patches);
-              if (publication ? publication.hasChanges : verified?.length) {
-                patchRisk = await runPatchRiskAssessment(
-                  {
-                    repository: selected.repository,
-                    environment: snapshots.assessmentEnvironment(),
-                    base: publication?.parent ?? git.base,
-                    head: publication?.tree ?? git.head,
-                    files: verified,
-                    observedFiles: files,
-                    configuration: patchConfiguration,
-                    auth: options.auth,
-                  },
-                  errorOutput,
-                  dependencies,
-                );
-              }
-            }
-            const pullRequest = publication
-              ? await createPatchPullRequest(
-                  selected.repository,
-                  selected.scanId,
-                  publication,
-                  errorOutput,
-                  dependencies,
-                  patchRisk,
-                )
-              : undefined;
+            const patchRisk =
+              options.assessPatchRisk && selection?.hasChanges
+                ? await runPatchRiskAssessment(
+                    {
+                      repository: selected.repository,
+                      environment: snapshots.assessmentEnvironment(),
+                      base: selection.parent,
+                      head: selection.tree,
+                      observedFiles: files,
+                      configuration: patchConfiguration,
+                      auth: options.auth,
+                    },
+                    errorOutput,
+                    dependencies,
+                  )
+                : undefined;
+            const pullRequest =
+              options.createPr && selection
+                ? await createPatchPullRequest(
+                    selected.repository,
+                    selected.scanId,
+                    selection,
+                    errorOutput,
+                    dependencies,
+                    patchRisk,
+                  )
+                : undefined;
             if (structuredOutput) {
               return {
                 ...patchResult,
@@ -8122,18 +8112,20 @@ export async function main(
             imports.length === 0
               ? undefined
               : withoutLinearCredentials(dependencies.environment);
-          const publication = options.createPr
-            ? await prepareSavedPatchPublication(repository, dependencies)
-            : undefined;
-          if (publication && !publication.isClean)
-            throw new CodexSecurityError(
-              "Pull request creation for supplied issues requires a clean working tree and index.",
-            );
+          const selection =
+            options.createPr || options.assessPatchRisk
+              ? await preparePatchSelection(
+                  repository,
+                  dependencies,
+                  options.createPr ? "publish-clean" : "assess",
+                )
+              : undefined;
           const patchBase =
-            publication?.worktree ??
-            (options.assessPatchRisk
-              ? await snapshotPatchTree(repository, dependencies)
-              : await snapshotPatchState(repository, dependencies));
+            selection?.worktree ??
+            (await snapshotPatchState(repository, dependencies));
+          const identifiers = options.createPr
+            ? suppliedIssueIds(positionals, imports)
+            : undefined;
           const report = captureOutput();
           exitCode = await runSkill(
             "fix-finding",
@@ -8148,6 +8140,7 @@ export async function main(
               externalSandbox: options.externalSandbox,
               validationPrompt,
               verificationMode: options.verificationMode,
+              verificationIds: identifiers,
             },
           );
           if (!structuredOutput)
@@ -8155,11 +8148,14 @@ export async function main(
               output,
               escapeTerminalText(report.text(), true),
             );
-          const { files, git } = await capturePatchChanges(
+          const patchHead = selection
+            ? await snapshotPatchTree(repository, dependencies)
+            : undefined;
+          const files = await changedPatchFiles(
             repository,
             patchBase,
             dependencies,
-            publication ? ["--relative", "--ignore-submodules=none"] : [],
+            patchHead,
           );
           patchResult = {
             repository,
@@ -8173,6 +8169,45 @@ export async function main(
               `Patch command exited with status ${exitCode}.`,
             );
           }
+          let verified = selection
+            ? files.map((path) => path.slice(selection.prefix.length))
+            : files;
+          if (identifiers) {
+            const patches = parseFindingPatches(report.text(), identifiers);
+            patchResult["patches"] = patches;
+            exitCode = patchExitCode(patches);
+            if (exitCode !== 0)
+              throw new PatchCommandError(
+                "PATCH_FAILED",
+                patches
+                  .filter(
+                    (p) => p.status === "failed" || p.status === "blocked",
+                  )
+                  .map((p) => p.reason)
+                  .join("\n"),
+              );
+            if (
+              patches.some((p) =>
+                p.status === "verified" ? !p.files.length : p.files.length > 0,
+              )
+            )
+              throw new CodexSecurityError(
+                "Verified results must identify changed files and no-change results must list none.",
+              );
+            verified = verifiedPatchFiles(repository, patches);
+            if (verified.length !== files.length)
+              throw new CodexSecurityError(
+                "The verified results do not cover all changed files.",
+              );
+          }
+          if (selection && patchHead && files.length) {
+            const reason = await selection.record(
+              verified,
+              selection.worktree,
+              patchHead,
+            );
+            if (reason) throw new CodexSecurityError(reason);
+          }
           if (files.length === 0) {
             throw new PatchCommandError(
               "NO_PATCH_APPLIED",
@@ -8180,21 +8215,14 @@ export async function main(
             );
           }
           errorOutput.write(`Patch applied. Files changed: ${files.length}.\n`);
-          if (publication && git) {
-            // Supplied issues select the changes under the current directory,
-            // including both sides of a rename, from the completed snapshot.
-            const reason = await publication.record(["."], git.base, git.head);
-            if (reason) throw new CodexSecurityError(reason);
-          }
           const patchRisk =
-            options.assessPatchRisk && git
+            options.assessPatchRisk && selection
               ? await runPatchRiskAssessment(
                   {
                     repository,
                     environment: snapshots.assessmentEnvironment(environment),
-                    base: publication?.parent ?? git.base,
-                    head: publication?.tree ?? git.head,
-                    files: publication ? undefined : files,
+                    base: selection.parent,
+                    head: selection.tree,
                     configuration: patchConfiguration,
                     auth: options.auth,
                   },
@@ -8203,12 +8231,12 @@ export async function main(
                 )
               : undefined;
           let pullRequest: { branch: string; url: string } | undefined;
-          if (publication) {
+          if (options.createPr && selection) {
             const identifier = directPatchIdentifier(positionals, imports);
             pullRequest = await createPatchPullRequest(
               repository,
               identifier ?? directPatchDigest(positionals, imports),
-              publication,
+              selection,
               errorOutput,
               dependencies,
               patchRisk,
@@ -8221,6 +8249,9 @@ export async function main(
             return {
               ...patchResult,
               report: report.text(),
+              ...(patchRisk === undefined
+                ? {}
+                : { patchRisk: { report: patchRisk.report } }),
               ...(pullRequest === undefined ? {} : { pullRequest }),
             };
         } catch (error) {
@@ -8867,6 +8898,15 @@ export async function main(
         /[A-Z]/g,
         (letter) => `-${letter.toLowerCase()}`,
       );
+      if (
+        equals < 0 &&
+        argv[index + 1] === "false" &&
+        ((command === "scan" && canonicalOption === "--patch") ||
+          ((command === "scan" || command === "patch") &&
+            canonicalOption === "--create-pr"))
+      ) {
+        return `Use ${option}=false to disable the action, or ${option} -- false for an input named false.`;
+      }
       if (equals >= 0 && !["true", "false"].includes(value.slice(equals + 1))) {
         const positiveOption = canonicalOption.replace(/^--no-/, "--");
         if (
@@ -10032,9 +10072,12 @@ function resolveRemediationInputs(
       "--linear-api-key requires --linear-issue or --linear-project.",
     );
   }
-  const savedFindings =
-    scan !== undefined ||
-    (positionals.length > 0 && positionals.every(isFindingIdentifier));
+  const hasId = positionals.some(isFindingIdentifier);
+  const savedFindings = scan !== undefined || hasId;
+  if (hasId && !positionals.every(isFindingIdentifier))
+    throw new CodexSecurityError(
+      "Saved finding identifiers cannot be combined with supplied issues. Use text: or an explicit file path for literal inputs.",
+    );
   if (savedFindings && linear) {
     throw new CodexSecurityError(
       "Saved findings cannot be combined with Linear issues or projects.",
@@ -10314,6 +10357,21 @@ function patchPullRequestBodyKey(branch: string): string {
   return `branch.${branch}.codexSecurityPatchPullRequestBody`;
 }
 
+function suppliedIssueIds(
+  positionals: readonly string[],
+  imports: readonly ImportedIssue[],
+) {
+  const identifiers = [
+    ...positionals.map((_, i) => `finding-${i + 1}`),
+    ...imports.map(({ id }) => id),
+  ];
+  if (new Set(identifiers).size !== identifiers.length)
+    throw new CodexSecurityError(
+      "Verification inputs must have unique finding or issue identifiers.",
+    );
+  return identifiers;
+}
+
 function directPatchIdentifier(
   positionals: readonly string[],
   imports: readonly ImportedIssue[],
@@ -10429,41 +10487,56 @@ async function resumePatchPullRequest(
 }
 
 function verifiedPatchFiles(
-  selected: SelectedFindings,
+  repository: string,
   patches: readonly FindingPatch[],
 ): string[] {
+  const files = patches.flatMap(({ status, files }) =>
+    status === "verified" ? files : [],
+  );
   return [
     ...new Set(
-      patches.flatMap(({ status, files }) =>
-        status === "verified" ? files : [],
-      ),
+      files.map((file) => {
+        const path = relative(repository, resolve(repository, file));
+        if (path === "" || isOutsidePath(path))
+          throw new CodexSecurityError(
+            "Patch files must remain inside the scanned repository.",
+          );
+        return path.split(sep).join("/");
+      }),
     ),
-  ].map((file) => {
-    const path = relative(
-      selected.repository,
-      resolve(selected.repository, file),
-    );
-    if (path === "" || isOutsidePath(path)) {
-      throw new CodexSecurityError(
-        "Patch files must remain inside the scanned repository.",
-      );
-    }
-    return path;
-  });
+  ];
 }
 
-type PatchPublication = Awaited<
-  ReturnType<typeof prepareSavedPatchPublication>
->;
+// Match Git's core.quotePath=true output without conflating arbitrary filename
+// bytes with UTF-8 replacement characters or letting a directory select children.
+function gitQuotedPath(path: string): string {
+  const quoted = Buffer.from(path)
+    .toString("latin1")
+    .replace(/[\x00-\x1f\x7f-\xff"\\]/gu, (char) => {
+      const code = char.charCodeAt(0);
+      if (char === '"' || char === "\\") return "\\" + char;
+      return "\\" + ("abtnvfr"[code - 7] ?? code.toString(8).padStart(3, "0"));
+    });
+  return quoted === path ? path : '"' + quoted + '"';
+}
 
-async function prepareSavedPatchPublication(
+type PreparedPatchSelection = Awaited<ReturnType<typeof preparePatchSelection>>;
+
+async function preparePatchSelection(
   repository: string,
   dependencies: CliDependencies,
+  mode: "publish" | "publish-clean" | "assess" = "publish",
 ) {
   const git = (args: string[], options?: { trim?: boolean; input?: string }) =>
     dependencies.runRepositoryCommand("git", args, repository, options);
-  const parent = await git(["rev-parse", "HEAD"]);
-  const parentTree = await git(["rev-parse", parent + "^{tree}"]);
+  const prefix = (
+    await git(["rev-parse", "--show-prefix"], { trim: false })
+  ).replace(/\r?\n$/u, "");
+  const worktree = await snapshotPatchTree(repository, dependencies);
+  const parent =
+    mode === "assess" ? worktree : await git(["rev-parse", "HEAD"]);
+  const parentTree =
+    mode === "assess" ? worktree : await git(["rev-parse", parent + "^{tree}"]);
   let tree = parentTree;
 
   // Git quotes arbitrary path bytes the same way in a raw diff and --index-info.
@@ -10502,11 +10575,18 @@ async function prepareSavedPatchPublication(
         }),
     );
   };
-  const worktree = await snapshotPatchTree(repository, dependencies);
-  const dirty = new Set([
-    ...(await diff(parent, worktree)).keys(),
-    ...(await diff(parent)).keys(),
-  ]);
+  const dirty = new Set(
+    mode === "assess"
+      ? []
+      : [
+          ...(await diff(parent, worktree)).keys(),
+          ...(await diff(parent)).keys(),
+        ],
+  );
+  if (mode === "publish-clean" && dirty.size)
+    throw new CodexSecurityError(
+      "Pull request creation for supplied issues requires a clean working tree and index.",
+    );
   const ignoredOutput = await git(
     [
       "-c",
@@ -10525,8 +10605,8 @@ async function prepareSavedPatchPublication(
 
   return {
     parent,
+    prefix,
     worktree,
-    isClean: dirty.size === 0,
     get tree() {
       return tree;
     },
@@ -10540,6 +10620,36 @@ async function prepareSavedPatchPublication(
       const changed = [...changes.keys()];
       if (!changed.length)
         return "The reported patch files contain no changes from this finding.";
+      const requested = new Set(
+        paths.map((path) => gitQuotedPath(prefix + path)),
+      );
+      if (
+        requested.size !== paths.length ||
+        paths.length !== changed.length ||
+        changed.some((path) => !requested.has(path))
+      )
+        return "The patch must identify exact changed files, including replaced paths.";
+      const renames = await git(
+        [
+          "-c",
+          "core.quotePath=true",
+          "diff",
+          "--no-relative",
+          "--find-renames",
+          "--diff-filter=R",
+          "--name-status",
+          before,
+          after,
+          "--",
+          ".",
+        ],
+        { trim: false },
+      );
+      for (const line of renames.split("\n").filter(Boolean)) {
+        const [, from, to] = line.split("\t");
+        if (requested.has(from!) !== requested.has(to!))
+          return "The patch must identify both paths of a rename.";
+      }
       if (changed.some((path) => ignored.has(path)))
         return "A selected file was ignored and untracked before patching. Local edits were kept for review.";
       if (changed.some((path) => dirty.has(path)))
@@ -10613,7 +10723,7 @@ async function prepareSavedPatchPublication(
 async function createPatchPullRequest(
   repository: string,
   patchId: string,
-  selection: PatchPublication,
+  selection: PreparedPatchSelection,
   stderr: Writable,
   dependencies: CliDependencies,
   patchRisk?: PatchRiskAssessment,
@@ -10647,35 +10757,39 @@ async function createPatchPullRequest(
   );
 }
 
-async function capturePatchChanges(
+async function changedPatchFiles(
   repository: string,
   base: string | Map<string, string>,
   dependencies: CliDependencies,
-  diffOptions: readonly string[] = [],
-): Promise<{ files: string[]; git?: { base: string; head: string } }> {
+  after?: string,
+  relativeToTurn = false,
+): Promise<string[]> {
   if (base instanceof Map) {
     const head = await snapshotPatchDirectory(repository);
-    const files = [...new Set([...base.keys(), ...head.keys()])]
+    return [...new Set([...base.keys(), ...head.keys()])]
       .filter((path) => base.get(path) !== head.get(path))
       .sort();
-    return { files };
   }
-  const head = await snapshotPatchTree(repository, dependencies);
+  const head = after ?? (await snapshotPatchTree(repository, dependencies));
   const output = await dependencies.runRepositoryCommand(
     "git",
     [
       "--literal-pathspecs",
       "diff",
-      ...diffOptions,
+      relativeToTurn ? "--relative" : "--no-relative",
+      "--no-renames",
+      "--ignore-submodules=none",
       "--name-only",
       "-z",
       base,
       head,
+      "--",
+      ".",
     ],
     repository,
     { trim: false },
   );
-  return { files: output.split("\0").filter(Boolean), git: { base, head } };
+  return output.split("\0").filter(Boolean);
 }
 
 async function snapshotPatchState(
@@ -10811,10 +10925,6 @@ async function runPatchRiskAssessment(
     options?: { trim?: boolean; environment?: NodeJS.ProcessEnv },
   ) =>
     dependencies.runRepositoryCommand("git", args, request.repository, options);
-  const pathspec =
-    request.files === undefined
-      ? []
-      : ["--", ...request.files.map((file) => file)];
   const root = await mkdtemp(
     join(await realpath(tmpdir()), "codex-security-patch-risk-"),
   );
@@ -10830,6 +10940,7 @@ async function runPatchRiskAssessment(
       "--no-textconv",
       "--no-color",
       "--no-relative",
+      "--no-renames",
       "--src-prefix=a/",
       "--dst-prefix=b/",
       "--ignore-submodules=none",
@@ -10843,9 +10954,8 @@ async function runPatchRiskAssessment(
         `--output=${patchPath}`,
         request.base,
         head,
-        ...pathspec,
       ]),
-      run([...diff, "--name-only", "-z", request.base, head, ...pathspec], {
+      run([...diff, "--name-only", "-z", request.base, head], {
         trim: false,
       }),
     ]);
@@ -11006,6 +11116,36 @@ async function snapshotPatchTree(
     }
     if (hasHead) {
       await run(["read-tree", "HEAD"]);
+      const added = await dependencies.runRepositoryCommand(
+        "git",
+        [
+          "-c",
+          "core.quotePath=true",
+          "diff",
+          "--cached",
+          "--ita-visible-in-index",
+          "--no-relative",
+          "--no-renames",
+          "--diff-filter=A",
+          "--raw",
+          "--no-abbrev",
+          "--ignore-submodules=none",
+          "HEAD",
+          ...sourcePathspecs,
+        ],
+        repository,
+        { trim: false, environment: { GIT_LITERAL_PATHSPECS: "0" } },
+      );
+      if (added) {
+        const entries = added.replace(
+          /^:\d+ (\d+) [a-f0-9]+ ([a-f0-9]+) A\t/gmu,
+          "$1 $2\t",
+        );
+        await run(
+          ["-c", "core.ignorestat=false", "update-index", "--index-info"],
+          entries,
+        );
+      }
     } else {
       // Preserve tracked paths, including ignored and intent-to-add files, without
       // copying cached stat data or flags that can hide working-tree changes.
@@ -11060,10 +11200,10 @@ async function runFindingPatches(
   stderr: Writable,
   dependencies: CliDependencies,
   {
-    publication,
+    selection,
     ...options
   }: Omit<SkillRunOptions, "directory" | "findings"> & {
-    publication?: PatchPublication;
+    selection?: PreparedPatchSelection;
   } = {},
   interactive = true,
 ): Promise<FindingPatch[]> {
@@ -11095,7 +11235,8 @@ async function runFindingPatches(
       },
     });
     let status: number;
-    let changes: Set<string> | { before: string; after: string };
+    let changes: Set<string>;
+    let trees: { before: string; after: string } | undefined;
     try {
       const base = await snapshotPatchState(repository, dependencies);
       status = await runSkill(
@@ -11119,29 +11260,25 @@ async function runFindingPatches(
       if (status === 130 || status === 143) {
         throw new CodexSecurityError("Patch operation was interrupted.");
       }
-      if (publication && typeof base === "string") {
-        changes = {
+      if (selection && typeof base === "string") {
+        trees = {
           before: base,
           after: await snapshotPatchTree(repository, dependencies),
         };
-      } else {
-        // Compare against this turn only, including both sides of a rename.
-        const { files } = await capturePatchChanges(
+      }
+      changes = new Set(
+        await changedPatchFiles(
           repository,
           base,
           dependencies,
-          ["--relative", "--no-renames"],
-        );
-        changes = new Set(files.map((file) => resolve(repository, file)));
-      }
+          trees?.after,
+          true,
+        ),
+      );
     } finally {
       progress.stop();
     }
 
-    const changed =
-      changes instanceof Set
-        ? changes.size > 0
-        : changes.before !== changes.after;
     const failed = (reason: string, files: string[] = []): FindingPatch => ({
       occurrenceId: finding.occurrenceId,
       status: "failed",
@@ -11153,67 +11290,60 @@ async function runFindingPatches(
       patch = failed(`Patch command exited with status ${status}.`);
     } else {
       try {
-        const reported = JSON.parse(response.text()) as { patches?: unknown };
-        const entries = Array.isArray(reported?.patches)
-          ? reported.patches
-          : [];
-        const matches = entries.filter(
-          (entry) =>
-            isJsonObject(entry) &&
-            "occurrenceId" in entry &&
-            entry["occurrenceId"] === finding.occurrenceId,
-        );
-        const parsed = FindingPatchSchema.safeParse(matches[0]);
-        if (matches.length !== 1 || !parsed.success) {
-          patch = failed(
-            "No complete patch result was returned for this finding.",
-          );
-        } else if (
-          (parsed.data.status === "verified" ||
-            parsed.data.status === "no_change") &&
-          !parsed.data.verification?.trim()
-        ) {
-          patch = failed(
-            "Patch verification was not reported.",
-            parsed.data.files,
-          );
-        } else if (parsed.data.status === "verified" && !changed) {
+        patch = parseFindingPatch(response.text(), finding.occurrenceId);
+        if (patch.status === "verified" && !changes.size)
           patch = failed("No patch was applied; 0 files changed.");
-        } else if (parsed.data.status === "no_change" && changed) {
+        else if (
+          patch.status === "no_change" &&
+          (changes.size || patch.files.length)
+        )
           patch = failed("The patch reported no change, but files changed.");
-        } else if (
-          parsed.data.status === "verified" &&
-          parsed.data.files.length === 0
-        ) {
+        else if (patch.status === "verified" && !patch.files.length)
           patch = failed(
             "The verified patch did not identify any changed files.",
           );
-        } else {
-          patch = parsed.data;
-        }
-      } catch {
-        stderr.write("codex-security: Patch results were not valid JSON.\n");
-        patch = failed("Patch results were not valid JSON.");
+      } catch (error) {
+        patch = failed(errorMessage(error));
       }
     }
-
+    const reported = verifiedPatchFiles(repository, [patch]);
     if (patch.status === "verified") {
-      if (changes instanceof Set) {
+      if (reported.some((path) => !changes.has(path)))
+        patch = failed(
+          "The patch reported files that did not change for this finding.",
+          patch.files,
+        );
+      else if (selection && trees) {
+        const reason = await selection.record(
+          reported,
+          trees.before,
+          trees.after,
+        );
+        if (reason) patch = failed(reason, patch.files);
+      }
+    }
+    // A later finding may intentionally edit the same file, but only its
+    // verified file list can account for a replacement or reversion.
+    if (patch.status === "verified")
+      for (const path of reported) changes.delete(path);
+    if (changes.size) {
+      for (const earlier of patches) {
         if (
-          patch.files.some((file) => !changes.has(resolve(repository, file)))
+          verifiedPatchFiles(repository, [earlier]).some((path) =>
+            changes.has(path),
+          )
         ) {
-          patch = failed(
-            "The patch reported files that did not change for this finding.",
-            patch.files,
+          earlier.status = "failed";
+          earlier.reason =
+            "A later patch changed a verified file without reporting a verified replacement.";
+          stderr.write(
+            "  FAILED  " +
+              safePatchText(earlier.occurrenceId) +
+              ": " +
+              earlier.reason +
+              "\n",
           );
         }
-      } else if (publication) {
-        const reason = await publication.record(
-          verifiedPatchFiles(selected, [patch]),
-          changes.before,
-          changes.after,
-        );
-        if (reason) patch = failed(reason);
       }
     }
     const title = safePatchText(finding.title);
@@ -11775,7 +11905,9 @@ async function runSkill(
                 operation: verify ? "verify" : "patch",
                 pluginRoot: plugin,
                 contents,
-                structuredPatch: options.findings !== undefined,
+                structuredPatch:
+                  options.findings !== undefined ||
+                  options.verificationIds !== undefined,
                 verificationIds: options.verificationIds,
                 findingInstructions: options.findingInstructions,
                 validationInstructions: options.validationPrompt,
@@ -13988,10 +14120,7 @@ async function executeScan(
     try {
       const publication =
         createPr && selected.findings.length > 0
-          ? await prepareSavedPatchPublication(
-              selected.repository,
-              dependencies,
-            )
+          ? await preparePatchSelection(selected.repository, dependencies)
           : undefined;
       const cyberAccessProgram =
         arguments_.cyberAccessProgram ?? result.requestedCyberAccessProgram;
@@ -14036,7 +14165,7 @@ async function executeScan(
           safetyIdentifier: arguments_.safetyIdentifier,
           auth,
           findingInstructions: patchSelection?.instructions,
-          publication,
+          selection: publication,
         },
         progress?.interactive === true,
       );

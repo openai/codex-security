@@ -67,6 +67,7 @@ function existingReview(raw: string, commit: string, gitlab: boolean): string {
   const reviews: unknown = JSON.parse(raw);
   if (!Array.isArray(reviews))
     throw new Error("Expected a list of reviews with commit metadata.");
+  let branchInUse = false;
   for (const review of reviews) {
     if (!isRecord(review)) continue;
     const sameProject = gitlab
@@ -76,7 +77,14 @@ function existingReview(raw: string, commit: string, gitlab: boolean): string {
     const head = review[gitlab ? "sha" : "headRefOid"];
     const url = review[gitlab ? "web_url" : "url"];
     if (sameProject && head === commit && typeof url === "string") return url;
+    // A push would update an open review even if creating a new draft fails.
+    if (sameProject && review["state"] === (gitlab ? "opened" : "OPEN"))
+      branchInUse = true;
   }
+  if (branchInUse)
+    throw new Error(
+      "An open review uses this branch with a different commit. Review it before publishing.",
+    );
   return "";
 }
 
@@ -95,7 +103,7 @@ export function createGitHubPatchPublisher(
           "--state",
           "all",
           "--json",
-          "url,headRefOid,isCrossRepository",
+          "url,headRefOid,isCrossRepository,state",
         ]),
         commit,
         false,

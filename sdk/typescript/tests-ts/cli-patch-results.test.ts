@@ -283,24 +283,27 @@ describe("patch outcomes", () => {
     },
   );
 
-  test("force-staged ignored paths remain visible in the unborn tree", async () => {
-    await using f = await repositoryFixture("unborn");
-    await f.write(".gitignore", "ignored*\n");
-    const names = [
-      "ignored staged",
-      "ignored intent",
-      "ignored assume-unchanged",
-      "ignored skip-worktree",
-    ];
-    for (const name of names) await f.write(name, "original");
-    f.git("add", "--force", names[0]!);
-    f.git("add", "--force", "--intent-to-add", ...names.slice(1));
-    f.git("update-index", "--assume-unchanged", "ignored assume-unchanged");
-    f.git("update-index", "--skip-worktree", "ignored skip-worktree");
-    await f.expectChanges(names.sort(), async () => {
-      for (const name of names) await f.write(name);
-    });
-  });
+  test.each(["unborn", "committed"] as const)(
+    "force-staged ignored paths remain visible in a %s tree",
+    async (kind) => {
+      await using f = await repositoryFixture(kind);
+      await f.write(".gitignore", "ignored*\n");
+      const names = [
+        "ignored staged",
+        "ignored intent",
+        "ignored assume-unchanged",
+        "ignored skip-worktree",
+      ];
+      for (const name of names) await f.write(name, "original");
+      f.git("add", "--force", names[0]!);
+      f.git("add", "--force", "--intent-to-add", ...names.slice(1));
+      f.git("update-index", "--assume-unchanged", "ignored assume-unchanged");
+      f.git("update-index", "--skip-worktree", "ignored skip-worktree");
+      await f.expectChanges(names.sort(), async () => {
+        for (const name of names) await f.write(name);
+      });
+    },
+  );
 
   test.skipIf(process.platform === "win32")(
     "tracks ignored filenames with raw bytes and Git quoting characters",

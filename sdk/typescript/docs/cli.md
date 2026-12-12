@@ -3369,7 +3369,10 @@ candidates.
 completed scan across linked worktrees. `scans show latest` prefers the current
 worktree. To patch the scan you inspected, pass its ID with `--scan SCAN_ID`.
 
-Patching supports JSON for saved findings, literal text, and files. Each finding
+Patching supports structured output for saved findings, literal text, and files.
+Use saved finding IDs separately from supplied issues with `patch` or `verify-fix`.
+To supply an ID as text, prefix it with `text:`. To read a file named like an
+ID, use an explicit path such as `./occ_example`. Each finding
 gets a saved Codex desktop task. See [Choose a patch model](#choose-a-patch-model)
 for defaults and overrides.
 Saved-scan patching and fix verification use the complete sealed finding evidence
@@ -3398,22 +3401,25 @@ codex-security verify-fix finding.md --verification-mode static
 ```
 
 `--assess-patch-risk` runs an advisory assessment after patching. Human-readable
-output prints its report and saved-finding JSON includes `patchRisk.report`.
+output prints its report and structured results include `patchRisk.report`.
 For saved findings the assessment covers verified patch files. The report
 notes how many other changed files need separate review.
 With `--create-pr`, the draft description includes the concise Markdown summary.
 The CLI checks the returned JSON against the plugin's assessment schema and
 recommendation rules. It compares the repository, source type, base, head,
 changed files and diff digest with the patch before displaying the report or
-creating a draft. A strong regression-protection rating requires passing
+creating a draft. The assessment uses stored Git content with text conversion
+disabled. If a selected file was ignored and untracked before patching,
+assessment and publication stop. A strong regression-protection rating requires passing
 validation at the assessed head. If the assessment is missing or invalid,
 the command exits with code 2 and leaves local edits available for review.
 The assessment does not change the patch or merge state.
 If a saved finding reports no change after editing files, or reports a verified
 patch without naming any files, the command exits with code 2 before assessment
-or publication. For local patches, every file listed in a verified result must
-have changed during that finding's patch turn. A mismatch also exits with code 2
-and leaves the finding unresolved. Inspect the local edits before retrying.
+or publication. Every file listed in a verified result must have changed during
+that finding's patch turn. A later edit to a verified file must itself be
+reported and verified. A mismatch exits with code 2 and leaves the affected
+finding unresolved. Inspect the local edits before retrying.
 
 Patching first checks that its sandbox can start. Failure reports
 `SANDBOX_UNAVAILABLE`; no file changes from the task reports `NO_PATCH_APPLIED`.
@@ -3505,15 +3511,21 @@ their existing model settings.
 
 ### Create or resume a draft pull request
 
+In interactive scan review, `--create-pr` checks the draft box initially.
+Press `r` to change it. Enter applies the displayed selection, including the
+final draft choice. Ctrl+C cancels review and keeps the saved scan.
+To disable an action explicitly, use `--patch=false` or `--create-pr=false`.
+A separate `false` immediately after either flag is ambiguous and rejected.
+Use `-- false` to pass a literal input named `false`.
+
 `--create-pr` commits generated patch files and opens a draft GitHub PR with `gh`
 or a GitLab merge request with `glab`. Authenticate the appropriate CLI first.
 The `origin` push URL selects GitLab.com, including SSH and subgroup projects.
 For self-hosted GitLab, set `GITLAB_HOST` to that host and authenticate with
 `glab auth login --hostname HOST`. `GITLAB_URI` and `GL_HOST` are fallback aliases.
-GitLab merge requests stay within the origin project; a fork merge request with
-the same branch name is not reused. GitLab descriptions display the report in a
-blockquote so report text cannot execute quick actions. The report contents,
-including code, HTML, and math, retain their original text.
+GitLab merge requests stay within the origin project. GitLab descriptions
+display the report in a blockquote so report text cannot execute quick actions.
+The report contents, including code, HTML, and math, retain their original text.
 
 ```bash
 GITLAB_HOST=gitlab.example.com codex-security patch --scan SCAN_ID --create-pr
@@ -3527,11 +3539,15 @@ use the same Git tree. If a selected file changes during assessment, the CLI
 stops publication and keeps the edits for review. If staging changed
 during the run and Git cannot update the index, the CLI reports it and keeps
 the existing staging.
-Existing reviews are reused only for the same commit in the same project.
-For supplied issues, `--create-pr` requires a clean working tree and index.
-If publication fails, run the printed
+The CLI refuses to push to an open review for a different commit.
+Drafts for supplied issues require a clean working tree and index, a result with
+verification evidence for each issue, and verified file lists covering all
+changes. Drafts for either input type require exact changed paths, including
+both sides of renames. If publication fails, run the printed
 `patch --resume-pr BRANCH` command in the same repository. It reuses the saved
-commit and refuses changed branches. Retain the GitLab host setting on resume.
+commit and refuses changed branches. Both providers reuse an existing review
+only for the same project and verified commit. Retain the GitLab host setting
+on resume.
 
 ### Patch Linear issues
 

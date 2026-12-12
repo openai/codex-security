@@ -158,9 +158,14 @@ test.each([{}, { GITLAB_HOST: "other.example.test" }])(
   },
 );
 
-test.each(["github", "gitlab"] as const)(
-  "does not reuse a %s review of another commit or a fork",
-  async (provider) => {
+test.each([
+  ["github", "CLOSED", false],
+  ["github", "OPEN", true],
+  ["gitlab", "closed", false],
+  ["gitlab", "opened", true],
+] as const)(
+  "does not reuse a %s %s review of another commit or a fork",
+  async (provider, state, open) => {
     const pushBranch = mock(async (_branch: string) => {});
     const url = "https://forge.example.test/new-review";
     const publisher = resolvePatchReviewPublisher(
@@ -168,16 +173,22 @@ test.each(["github", "gitlab"] as const)(
       {},
       async (_command, args) => {
         if (args[1] === "create") return url;
+        if (provider === "github")
+          expect(args[args.indexOf("--json") + 1]!.split(",")).toContain(
+            "state",
+          );
         return JSON.stringify(
           provider === "github"
             ? [
                 {
                   url: "stale",
+                  state,
                   headRefOid: "b".repeat(40),
                   isCrossRepository: false,
                 },
                 {
                   url: "fork",
+                  state: "OPEN",
                   headRefOid: request.commit,
                   isCrossRepository: true,
                 },
@@ -185,12 +196,14 @@ test.each(["github", "gitlab"] as const)(
             : [
                 {
                   web_url: "stale",
+                  state,
                   sha: "b".repeat(40),
                   source_project_id: 1,
                   target_project_id: 1,
                 },
                 {
                   web_url: "fork",
+                  state: "opened",
                   sha: request.commit,
                   source_project_id: 2,
                   target_project_id: 1,
@@ -199,9 +212,17 @@ test.each(["github", "gitlab"] as const)(
         );
       },
     );
-    expect(
-      await publishPatchReview({ ...request, publisher, pushBranch }),
-    ).toBe(url);
-    expect(pushBranch).toHaveBeenCalledWith(request.branch);
+    const publication = publishPatchReview({
+      ...request,
+      publisher,
+      pushBranch,
+    });
+    if (open) {
+      await expect(publication).rejects.toThrow("different commit");
+      expect(pushBranch).not.toHaveBeenCalled();
+    } else {
+      expect(await publication).toBe(url);
+      expect(pushBranch).toHaveBeenCalledWith(request.branch);
+    }
   },
 );

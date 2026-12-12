@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { characterCount, MAX_CODEX_INPUT_CHARACTERS } from "./codex-prompt.js";
 import { CodexSecurityError } from "./errors.js";
+import { assertUniqueJsonKeys } from "./json-keys.js";
 import type { Finding } from "./models.js";
 
 export const FindingPatchSchema = z.object({
@@ -146,9 +147,13 @@ export async function remediationPrompt(
       `Use the bundled $codex-security:fix-finding skill at ${JSON.stringify(join(input.pluginRoot, "skills", "fix-finding", "SKILL.md"))}.`,
     );
     if (input.structuredPatch) {
+      if (input.verificationIds)
+        prompt.push(
+          `Use these occurrenceId values for the supplied issues in order (JSON array): ${JSON.stringify(input.verificationIds)}`,
+        );
       prompt.push(
         'Return exactly one JSON object with a "patches" array. Include one object for every supplied finding: {"occurrenceId":"...","status":"verified|no_change|blocked|failed","files":["relative/path"],"verification":"required for verified and no_change outcomes: proof that the original issue is fixed or that the current code is already safe, and that legitimate behavior still works","reason":"required for blocked or failed outcomes"}. ' +
-          'Use "verified" only when the supplied verification method establishes that the original attack path is closed and legitimate behavior is preserved. List only files changed for this finding in "files". Preserve unrelated local changes.',
+          'Use "verified" only when the supplied verification method establishes that the original attack path is closed and legitimate behavior is preserved. List every exact file changed for this finding in "files", including both paths of a rename. For "no_change", return an empty file list. Preserve unrelated local changes.',
         'For a blocked result, use "reason" to say whether this attempt changed any files, what stopped the fix, and what needs to happen next. ' +
           "If a required change is outside the writable repository or path, explain what that component does and why it matters to the fix. Assume the reader knows only the current repository. " +
           "Identify the required change and where it belongs when known. If additional access or an owner action is needed, state it before suggesting another attempt.",
@@ -196,6 +201,7 @@ export function parseFindingVerifications(
 ): FindingVerification[] {
   let reported: unknown;
   try {
+    assertUniqueJsonKeys(response);
     reported = JSON.parse(response);
   } catch {
     throw new CodexSecurityError("Verification results were not valid JSON.");
@@ -219,8 +225,16 @@ export function parseFindingPatch(
   response: string,
   occurrenceId: string,
 ): FindingPatch {
+  return parseFindingPatches(response, [occurrenceId])[0]!;
+}
+
+export function parseFindingPatches(
+  response: string,
+  identifiers: readonly string[],
+): FindingPatch[] {
   let reported: unknown;
   try {
+    assertUniqueJsonKeys(response);
     reported = JSON.parse(response);
   } catch {
     throw new CodexSecurityError("Patch results were not valid JSON.");
@@ -230,27 +244,30 @@ export function parseFindingPatch(
     .safeParse(reported);
   if (
     !parsed.success ||
-    parsed.data.patches.length !== 1 ||
-    parsed.data.patches[0]!.occurrenceId !== occurrenceId
+    parsed.data.patches.length !== identifiers.length ||
+    parsed.data.patches.some(
+      (patch, index) => patch.occurrenceId !== identifiers[index],
+    )
   ) {
     throw new CodexSecurityError(
       "No complete patch result was returned for this finding.",
     );
   }
-  const patch = parsed.data.patches[0]!;
-  if (
-    (patch.status === "verified" || patch.status === "no_change") &&
-    !patch.verification?.trim()
-  ) {
-    throw new CodexSecurityError("Patch verification was not reported.");
+  for (const patch of parsed.data.patches) {
+    if (
+      (patch.status === "verified" || patch.status === "no_change") &&
+      !patch.verification?.trim()
+    ) {
+      throw new CodexSecurityError("Patch verification was not reported.");
+    }
+    if (
+      (patch.status === "blocked" || patch.status === "failed") &&
+      !patch.reason?.trim()
+    ) {
+      throw new CodexSecurityError(
+        "The patch failure or blocker was not explained.",
+      );
+    }
   }
-  if (
-    (patch.status === "blocked" || patch.status === "failed") &&
-    !patch.reason?.trim()
-  ) {
-    throw new CodexSecurityError(
-      "The patch failure or blocker was not explained.",
-    );
-  }
-  return patch;
+  return parsed.data.patches;
 }
