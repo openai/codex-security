@@ -40,7 +40,7 @@ from posix_scan_local_files import (
     descriptor_relative_writes_available as _descriptor_relative_writes_available,
 )
 from posix_scan_local_files import managed_fd, stage_write
-from report_projection import _csv_candidate_id, _has_identity_text
+from report_projection import _csv_candidate_id, _has_identity_text, csv_cell, finding_csv_columns
 from report_projection import finding_candidate_id as finding_candidate_id
 from review_state import checkpoint_review_state, review_state, review_summary
 from scan_schema_values import (
@@ -2864,34 +2864,6 @@ def write_sarif_projection(
     relative_path = EXPORT_PATHS["sarif"]
     write_export_output(
         scan_dir, scan_dir / relative_path, "sarif", _contract_json_bytes(relative_path, sarif)
-    )
-
-
-def csv_cell(value: Any) -> Any:
-    if isinstance(value, str) and (
-        value.startswith(("'", "\t", "\r", "\n"))
-        or value.lstrip().startswith(("=", "+", "-", "@", "＝", "＋", "－", "＠"))
-    ):
-        return f"'{value}"
-    return value
-
-
-def finding_csv_columns(deep_scan: bool) -> tuple[str, ...]:
-    return (
-        "occurrence_id",
-        "finding_id",
-        *(("candidate_id",) if deep_scan else ()),
-        "title",
-        "summary",
-        "severity",
-        "confidence",
-        "status",
-        "close_reason",
-        "note",
-        "remediation",
-        "path",
-        "start_line",
-        "end_line",
     )
 
 

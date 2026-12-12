@@ -219,6 +219,34 @@ def finding_candidate_id(finding: dict[str, Any]) -> str | None:
     )
 
 
+def csv_cell(value: Any) -> Any:
+    if isinstance(value, str) and (
+        value.startswith(("'", "\t", "\r", "\n"))
+        or value.lstrip().startswith(("=", "+", "-", "@", "＝", "＋", "－", "＠"))
+    ):
+        return f"'{value}"
+    return value
+
+
+def finding_csv_columns(deep_scan: bool) -> tuple[str, ...]:
+    return (
+        "occurrence_id",
+        "finding_id",
+        *(("candidate_id",) if deep_scan else ()),
+        "title",
+        "summary",
+        "severity",
+        "confidence",
+        "status",
+        "close_reason",
+        "note",
+        "remediation",
+        "path",
+        "start_line",
+        "end_line",
+    )
+
+
 def _csv_candidate_id(finding: dict[str, Any]) -> str | None:
     # Preserve literal CSV metadata, such as FEFF, that is not a canonical identity.
     return finding_candidate_id(finding) or next(
