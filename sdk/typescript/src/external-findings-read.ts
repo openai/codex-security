@@ -3,6 +3,7 @@ import type {
   ExternalFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
+import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
 import { readScannerJson, sarifRunRepositories } from "./scanner-import.js";
 import type { Provider } from "./external-import-models.js";
 import { CodexSecurityError } from "./errors.js";
@@ -132,6 +133,19 @@ export interface ExternalFindingsReaderOptions {
 export interface ReadExternalFindings {
   findings: ExternalFindings;
   sourceRepositories?: ExternalSourceRepository[];
+}
+
+/** These readers leave the caller's whole-selection mapping to the importer. */
+export function fileSourceDeclaration(
+  provider: LocalFindingProvider,
+  url: string | undefined,
+  target: ExternalImportTarget,
+): string | undefined {
+  if (
+    url !== undefined &&
+    (provider === "endor" || provider === "github" || provider === "wiz")
+  )
+    return declaredScannerRepositoryUrl(url, provider, target);
 }
 
 /** Repository references retained by a provider's individual finding. */
