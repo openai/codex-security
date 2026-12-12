@@ -1,7 +1,9 @@
 import { temporaryDirectory } from "../tests/support/temporary-directories.ts";
 import { readJson } from "../tests/support/json.ts";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { buffer } from "node:stream/consumers";
 import { copyFile, mkdir, readdir, readFile, rm } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import test from "node:test";
@@ -76,7 +78,8 @@ test("builds and loads the standalone plugin from source", async (t) => {
     CODEX_SECURITY_TEST_PLUGIN_ROOT: output,
   };
   const example = join(output, "examples", "completed-scan");
-  const exported = runNode(
+  const child = spawn(
+    process.execPath,
     [
       join(mcp, "helpers.mjs"),
       "finalize-scan-contract",
@@ -86,9 +89,18 @@ test("builds and loads the standalone plugin from source", async (t) => {
       join(output, "schemas"),
       "--export-format",
       "json",
+      "--saved-deferred-count",
+      "1",
     ],
-    { cwd: output, env, stdio: ["ignore", "pipe", "inherit"] },
+    { cwd: output, env },
   );
+  // The caller only consumes the artifact, even when a warning is emitted.
+  child.stderr.destroy();
+  const [exported, [status]] = await Promise.all([
+    buffer(child.stdout),
+    once(child, "close"),
+  ]);
+  assert.equal(status, 0);
   assert.deepEqual(exported, await readFile(join(example, "findings.json")));
   runNode(
     [

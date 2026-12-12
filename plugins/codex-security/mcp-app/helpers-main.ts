@@ -236,6 +236,8 @@ async function runHelper(): Promise<void> {
     process.exitCode = validatePatchRiskAssessmentCommand(args);
   } else if (command === "finalize-scan-contract") {
     const { finalizeScanCommand } = await import("./src/scan-finalization");
+    // A closed diagnostic pipe must not invalidate a completed export.
+    process.stderr.on("error", () => {});
     process.stdout.on("error", reportError);
     await finalizeScanCommand(args);
   } else if (command === "validate-scan-contract") {

@@ -944,7 +944,7 @@ export async function finalizeScanCommand(args: string[]) {
       noClobber: values["no-clobber"],
       includeMetadata: values["export-metadata"],
     });
-    if (stderr) console.error(stderr.trimEnd());
+    if (stderr) process.stderr.write(stderr);
     if (contents) process.stdout.write(contents);
     if (metadata)
       process.stdout.write(canonicalManifestBytes(JSON.parse(metadata)));
