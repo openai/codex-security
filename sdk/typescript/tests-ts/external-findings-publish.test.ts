@@ -1497,7 +1497,7 @@ test("an undefined optional Snyk context permits generic SDK evidence", async ()
   ).rejects.toThrow("Expected a versioned Snyk REST report context");
 });
 
-test("a Guardian supply-chain file binds its occurrence to the selected repository and ref", async () => {
+test("a Guardian supply-chain file stays bound to the approved repository and ref across a rename", async () => {
   const capture = await guardianCapture();
   const id = "09007199254740993";
   const report = {
@@ -1540,8 +1540,10 @@ test("a Guardian supply-chain file binds its occurrence to the selected reposito
     ),
   ).rejects.toThrow(/original Guardian finding/);
   expect(f.posts).toHaveLength(0);
-  const published = await (await f.prepareFile()).publish();
-  expect(published.verified).toBe(1);
+  await f.loseResponse(await f.prepareFile());
+  f.state.repositoryUrl = "https://github.com/example/renamed";
+  await f.verifyReplay(await f.prepareFile());
+  await expect(f.prepareFile()).rejects.toThrow(/repository/iu);
 });
 
 test("a saved selection with Guardian evidence cannot resume under another provider", async () => {
