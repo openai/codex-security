@@ -21,6 +21,7 @@
 - validate login options and honor account preferences ([#3632](https://github.com/openai/codex-security/pull/3632))
 - keep pending ratings out of completed scan reviews ([#3633](https://github.com/openai/codex-security/pull/3633))
 - refresh the Wolfi scanner and builder package locks ([#3384](https://github.com/openai/codex-security/pull/3384))
+- skip Python recovery for byte-identical files on Linux ([#3058](https://github.com/openai/codex-security/pull/3058))
 
 </details>
 
