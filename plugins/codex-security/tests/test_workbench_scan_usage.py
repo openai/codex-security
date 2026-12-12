@@ -3132,8 +3132,11 @@ def test_stored_partial_writes_are_private_and_expire_with_the_token_total(
         workbench_api["encode_scan_cost"](fields)
 
 
-def test_saved_worker_writes_require_the_same_thread_breakdown(deep):
+@pytest.mark.parametrize("short_rollout", [False, True])
+def test_saved_worker_writes_require_the_same_thread_breakdown(deep, short_rollout):
     deep.write_parent_rollout([_token_event(deep.started_at, 0)])
+    if short_rollout:
+        deep.write_rollout("worker-a", [_token_event(deep.started_at, 100)], parent="scan-parent")
 
     def receipt(attempt, thread, reads, writes):
         tokens = _tokens(150, cached_input_tokens=reads, writes=writes)

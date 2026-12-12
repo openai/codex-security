@@ -1637,6 +1637,38 @@ def test_rejected_retry_can_confirm_one_side_of_a_reset(deep, rejected_rows, nex
     assert saved["cacheWriteInputTokens"] == expected
 
 
+@pytest.mark.parametrize("partial", [None, 7, 11])
+@pytest.mark.parametrize("correction, expected", [(8, 12), (10, 3)])
+def test_rejected_retry_dates_the_saved_write_total(deep, partial, correction, expected):
+    deep.write_parent_rollout([_token_event(deep.at(1), 100)])
+    deep.write_rollout("worker", _reset_turns(deep, (2, 12), (6, 0)), parent="scan-parent")
+    deep.write_rollout(
+        "sibling", [_token_event(deep.at(3), 150, cached_input_tokens=140)], parent="scan-parent"
+    )
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
+
+    def save(events, sibling=None):
+        _rollout(deep.target.parent, "worker", events, parent_thread_id="scan-parent")
+        if sibling is not None:
+            _rollout(
+                deep.target.parent,
+                "sibling",
+                [_token_event(deep.at(sibling), 150)],
+                parent_thread_id="scan-parent",
+            )
+        return deep.fail()["scan"]["usage"]
+
+    if partial is not None:
+        saved = save(_reset_turns(deep, (2, 12), (partial, None)))
+        assert saved["cacheWriteInputTokens"] == 12
+    rejected = save(_reset_turns(deep, (4, 4), (9, 0)), sibling=1)
+    assert rejected["cachedInputTokens"] == 140
+    assert rejected["cacheWriteInputTokens"] == 12
+    saved = save([_token_event(deep.at(correction), 150, writes=3)], sibling=10)
+    assert saved["cachedInputTokens"] == 0
+    assert saved["cacheWriteInputTokens"] == expected
+
+
 @pytest.mark.parametrize(
     "source, expected",
     [

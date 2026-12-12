@@ -395,10 +395,19 @@ def _confirmed_write_times(
     times: Mapping[str, str],
     events: RolloutEvents,
     counts: Mapping[str, dict[str, int]],
+    counter_times: Mapping[str, str],
 ) -> dict[str, str | None]:
     """A rejected retry can confirm reads and writes at different times."""
     updated = dict(write_times)
     for key, event in events.items():
+        if key in counter_times:
+            # The retry can change the total and still confirm a saved row.
+            # Store a separate write time only when it predates the reads.
+            if _timestamp_ns(counter_times[key]) < _timestamp_ns(times[key]):
+                updated[key] = counter_times[key]
+            else:
+                updated.pop(key, None)
+            continue
         if key not in times or event.counts != counts.get(key):
             continue
         if event.writes_at is not None or event.sdk_writes:
@@ -601,9 +610,10 @@ def _confirmed_counters(
     matched: set[str],
     times: Mapping[str, str],
     confirmed: dict[str, str],
-) -> dict[str, WriteCounters]:
+) -> tuple[dict[str, WriteCounters], dict[str, str]]:
     """A rejected retry can confirm one counter without confirming its siblings."""
     updated = dict(counters)
+    counter_times = {}
     for key in matched:
         rows = events[key].counters
         if rows and key in times:
@@ -614,9 +624,10 @@ def _confirmed_counters(
             # The worker clock bounds its saved rows. Only matching counters
             # can move that bound on a rejected retry.
             last = max((row["at"] for row in updated[key]), key=_timestamp_ns)
+            counter_times[key] = last
             if _timestamp_ns(last) > _timestamp_ns(confirmed.get(key, times[key])):
                 confirmed[key] = last
-    return updated
+    return updated, counter_times
 
 
 def _write_observation(readings: list[dict[str, Any]], best: dict[str, Any]) -> str:

@@ -853,14 +853,17 @@ def collect_retry_usage(
                 or _timestamp_ns(event.at) > _timestamp_ns(times.get(key) or cutoffs[key])
             )
         }
+        counter_times = {}
         if matched:
-            rows = _confirmed_counters(counters, events, matched, times, confirmed)
+            rows, counter_times = _confirmed_counters(counters, events, matched, times, confirmed)
             stored = {**stored, "rolloutWriteCounters": rows}
         if confirmed:
             times = {**times, **confirmed}
             previous = {**previous, "tokensUpdatedAt": max(times.values(), key=_timestamp_ns)}
             stored = {**stored, "usage": previous, "rolloutTimes": times}
-        updated = _confirmed_write_times(write_times, {**confirmations, **times}, events, counts)
+        updated = _confirmed_write_times(
+            write_times, {**confirmations, **times}, events, counts, counter_times
+        )
         if updated != write_times:
             stored = {**stored, "rolloutWriteTimes": updated}
         return stored, current, True
@@ -1085,11 +1088,8 @@ def collect_scan_usage(
                 continue
         best, _, selected = _best_usage(candidates, [], [])
         observed = _timestamp(best["observedAt"])
-        if best is not selected:
-            best = {**best, "observedAt": _write_observation(candidates, best)}
         extends_native = native is None or best["totalTokens"] > native["totalTokens"]
         if native is None or _prefer_usage(best, native):
-            measured_threads[receipt_thread_id] = best
             write_times.pop(receipt_thread_id, None)
             counters.pop(receipt_thread_id, None)
             accepted_thread_ids.add(receipt_thread_id)
@@ -1100,6 +1100,11 @@ def collect_scan_usage(
                 replaced_at = rollout_times.pop(receipt_thread_id, None)
                 if replaced_at is not None and replaced_rollouts is not None:
                     replaced_rollouts[f"thread:{receipt_thread_id}"] = replaced_at.isoformat()
+            # A rollout dates its own reads. Only then does the SDK time
+            # describe just the writes. Otherwise keep the latest SDK read.
+            if best is not selected and receipt_thread_id in rollout_times:
+                best = {**best, "observedAt": _write_observation(candidates, best)}
+            measured_threads[receipt_thread_id] = best
             if extends_native:
                 complete_native_thread_ids.discard(receipt_thread_id)
                 # Numeric SDK subtotals cannot establish that descendants and
