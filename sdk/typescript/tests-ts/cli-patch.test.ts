@@ -1805,6 +1805,31 @@ describe("scan and patch workflow", () => {
       expect(onCodex).not.toHaveBeenCalled();
     },
   );
+  test("unchecking the interactive PR control overrides --create-pr", async () => {
+    const outcome = await runWorkflow(
+      ["scan", "--patch", "--create-pr"],
+      {
+        result: resultWithFindings(["high"]),
+        onCodex: (_args, output) => {
+          completePatch(output);
+          return 0;
+        },
+      },
+      {
+        interactive: true,
+        configure: (deps) => {
+          deps.patchEditor = async (_target, _findings, createPullRequest) => {
+            expect(createPullRequest).toBe(true);
+            return { severity: "high", occurrenceIds: ["occ_1"] };
+          };
+        },
+      },
+    );
+    expect(outcome.exitCode, outcome.stderr).toBe(0);
+    expect(outcome.stderr).toContain("VERIFIED");
+    expect(outcome.stderr).not.toContain("Pull request:");
+  });
+
   test("passes separate instructions only for interactively selected findings", async () => {
     const prompts: string[] = [];
     const patched: Finding[] = [];

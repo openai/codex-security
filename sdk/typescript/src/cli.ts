@@ -426,7 +426,7 @@ import {
   type HistoryCommand,
 } from "./scan-history-renderer.js";
 import { ScanDashboard } from "./scan-dashboard.js";
-import { fitCell, graphemes } from "./terminal-columns.js";
+import { fitCell, fitLine, graphemes } from "./terminal-columns.js";
 import {
   TerminalErrorListener,
   type TerminalStream,
@@ -1611,6 +1611,7 @@ interface CliDependencies {
   patchEditor?: (
     repository: string,
     findings: readonly Finding[],
+    createPullRequest?: boolean,
   ) => Promise<PatchSelection | null>;
   currentDirectory(): string;
   now(): number;
@@ -4173,27 +4174,52 @@ export async function main(
                 stringWidth(heading),
                 ...rows.map((row) => stringWidth(row[field])),
               );
-            const repositoryWidth = columnWidth("REPOSITORY", "repository");
+            // Reserve room for the selector (and Cloud checkbox) before
+            // sizing the repository column. Clip plain text before styling it.
+            const width = Math.max(
+              1,
+              (errorOutput.columns ?? 80) - (options.to === "cloud" ? 5 : 3),
+            );
+            const idWidth = Math.max(
+              ...rows.map((row) => stringWidth(row.scanId)),
+              "SCAN ID".length,
+            );
             const findingsWidth = columnWidth("FINDINGS", "findings");
             const ageWidth = columnWidth("AGE", "age");
-            const header = [
-              fitCell("REPOSITORY", repositoryWidth),
-              fitCell("FINDINGS", findingsWidth),
-              fitCell("AGE", ageWidth),
-              "SCAN ID",
-            ].join("  ");
+            const remaining = width - findingsWidth - ageWidth - idWidth - 6;
+            const stacked = remaining < "REPOSITORY".length;
+            const repositoryWidth = Math.min(
+              columnWidth("REPOSITORY", "repository"),
+              stacked ? Math.max(1, width - idWidth - 2) : remaining,
+            );
+            const header = stacked
+              ? fitCell("REPOSITORY", repositoryWidth) + "  SCAN ID"
+              : [
+                  fitCell("REPOSITORY", repositoryWidth),
+                  fitCell("FINDINGS", findingsWidth),
+                  fitCell("AGE", ageWidth),
+                  "SCAN ID",
+                ].join("  ");
             const choices = rows.map((row) => {
+              const fitted = fitLine(row.repository, repositoryWidth);
               const repository = emphasizeRepository
-                ? `\u001B[1m${row.repository}\u001B[22m`
-                : row.repository;
+                ? `\u001B[1m${fitted}\u001B[22m`
+                : fitted;
 
               return {
-                label: [
-                  fitCell(repository, repositoryWidth),
-                  fitCell(row.findings, findingsWidth),
-                  fitCell(row.age, ageWidth),
-                  row.scanId,
-                ].join("  "),
+                searchText: row.repository,
+                label: stacked
+                  ? fitCell(repository, repositoryWidth) +
+                    "  " +
+                    row.scanId +
+                    "\n  " +
+                    fitLine(row.findings + " · " + row.age, width)
+                  : [
+                      fitCell(repository, repositoryWidth),
+                      fitCell(row.findings, findingsWidth),
+                      fitCell(row.age, ageWidth),
+                      row.scanId,
+                    ].join("  "),
                 short: `${repository} · ${row.scanId}`,
                 value: row.value,
               };
@@ -4208,7 +4234,7 @@ export async function main(
               const selected = await prompt.checkbox(
                 "Which completed scans would you like to publish?",
                 choices,
-                { header, required: true },
+                { header: "  " + header, required: true },
                 controller.signal,
               );
               controller.signal.throwIfAborted();
@@ -4389,6 +4415,14 @@ export async function main(
           }
           return { ...result };
         } catch (error) {
+          if (
+            !controller.signal.aborted &&
+            error instanceof Error &&
+            error.name === "ExitPromptError"
+          ) {
+            cancel("SIGINT");
+            error = controller.signal.reason;
+          }
           // A retry of "latest" could resolve to a different scan.
           if (singleCloudScanId !== undefined && cloudRequestStarted) {
             notify(() =>
@@ -12928,6 +12962,11 @@ async function executeScan(
       if (restartTimer) progress?.startTimer(runningMessage());
     };
     const totalsUpdateCount = () => usageUpdateCount + costUpdateCount;
+    if (arguments_.mock) {
+      errorOutput.write(
+        "codex-security: Mock scan. Synthetic findings only. No analysis or LLM calls.\n",
+      );
+    }
     if (dashboard === null) {
       progress.startTimer(
         arguments_.dryRun ? "Validating scan inputs" : "Preparing scan",
@@ -12947,11 +12986,6 @@ async function executeScan(
         ? (fields) => diagnostic("deep_scan.coordinator", fields)
         : undefined,
     );
-    if (arguments_.mock) {
-      errorOutput.write(
-        "codex-security: Mock scan: generating synthetic findings; no security analysis or LLM calls.\n",
-      );
-    }
     const options: ScanOptions = {
       ...pickScanSettings(arguments_),
       ...(arguments_.rubricPath === undefined
@@ -13833,16 +13867,25 @@ async function executeScan(
       if (confirmed) {
         const selectPatches =
           dependencies.patchEditor ??
-          (async (target: string, candidates: readonly Finding[]) => {
+          (async (
+            target: string,
+            candidates: readonly Finding[],
+            createPullRequest?: boolean,
+          ) => {
             const { runPatchTui } = await import("./patch-tui.js");
             return runPatchTui(target, candidates, {
+              createPullRequest,
               stdout: errorOutput as NodeJS.WriteStream,
               color:
                 dependencies.environment["NO_COLOR"] === undefined &&
                 dependencies.environment["TERM"] !== "dumb",
             });
           });
-        patchSelection = await selectPatches(repository, actionableFindings);
+        patchSelection = await selectPatches(
+          repository,
+          actionableFindings,
+          arguments_.createPr,
+        );
         patchThreshold = patchSelection?.severity;
       }
     }
@@ -13886,14 +13929,14 @@ async function executeScan(
             patchSelection.occurrenceIds.includes(finding.occurrenceId)),
       ),
     };
-    const snapshots = patchSnapshots(
-      dependencies,
-      arguments_.createPr || patchSelection?.createPullRequest,
-    );
+    const createPr =
+      patchSelection === null
+        ? arguments_.createPr
+        : patchSelection.createPullRequest;
+    const snapshots = patchSnapshots(dependencies, createPr);
     try {
       const publication =
-        (arguments_.createPr || patchSelection?.createPullRequest) &&
-        selected.findings.length > 0
+        createPr && selected.findings.length > 0
           ? await prepareSavedPatchPublication(
               selected.repository,
               dependencies,
@@ -14405,7 +14448,7 @@ function printScanSummary(
       (threatModelPath === null
         ? ""
         : `  ${paint("THREAT MODEL", "1;36")}  ${paint(errorMessage(threatModelPath), 4)}\n`) +
-      `\n  ${paint("FINDINGS", 1)}  ${paint(`${findingCount}${findingSummary === "" ? "" : ` (${findingSummary})`}`, findingColor)}\n` +
+      `\n  ${paint(result.manifest.scan.scope.runtimeStatus === "mock" ? "MOCK FINDINGS" : "FINDINGS", 1)}  ${paint(`${findingCount}${findingSummary === "" ? "" : ` (${findingSummary})`}`, findingColor)}\n` +
       `  ${paint("SCOPE", 1)}     ${formatCoverageScope({ mode: result.mode, ...result.manifest.scan.scope, explicitExclusions: result.review.excludedPaths.map((pattern) => ({ pattern, reason: "Excluded from review" })) })}\n` +
       (deferred !== undefined
         ? `  ${paint("DEFERRED", 1)}  ${formatItemCount(deferred, "review item")}\n`
