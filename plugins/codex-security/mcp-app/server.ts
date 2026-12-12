@@ -2429,7 +2429,6 @@ function workbench(
     command === "list-scans" ||
     command === "rename-scan" ||
     (process.platform === "linux" &&
-      fields.diffTargetKind !== "working_tree" &&
       (command === "inspect-target" ||
         command === "inspect-setup" ||
         command === "get-workspace" ||
