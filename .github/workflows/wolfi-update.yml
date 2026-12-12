@@ -98,11 +98,13 @@ jobs:
           # Keep the existing head and its CI approvals when only unrelated files changed.
           old=$(git ls-remote --heads origin "$ref" | cut -f1)
           if [[ -n "$old" ]]; then
-            git fetch --no-tags --depth=1 origin "$old"
+            git fetch --no-tags --depth=2 origin "$old"
             [[ $(git show -s --format='%ce %s' "$old") == "$email $title" ]] ||
               { echo "Refusing to replace manual edits on $branch." >&2; exit 1; }
           fi
-          if [[ -z "$old" ]] || ! git diff --cached --quiet "$old" -- "${files[@]}"; then
+          # A manual pin change on main can conflict even when the proposal is unchanged.
+          if [[ -z "$old" ]] || ! git diff --quiet "$old^" HEAD -- "${files[@]}" ||
+            ! git diff --cached --quiet "$old" -- "${files[@]}"; then
             git -c user.name='github-actions[bot]' -c user.email="$email" commit -m "$title"
             git push --force-with-lease="$ref:$old" origin "HEAD:$ref"
           fi

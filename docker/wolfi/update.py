@@ -20,9 +20,14 @@ from lock_identity import KEY, check_key, identity, public_packages, verify
 PIN = re.compile(r"^    - ([\w.+-]+)=([\w.+-]+-r\d+)$", re.MULTILINE | re.ASCII)
 
 
-def pins(text):
+def pins(text, *, with_scanner=False):
     block = text.split("  packages:\n", 1)[1].split("\narchs:", 1)[0]
-    entries = [line for line in block.splitlines() if line != '    - "@LOCAL_PACKAGE@"']
+    entries = block.splitlines()
+    scanner = '    - "@LOCAL_PACKAGE@"'
+    if entries.count(scanner) != int(with_scanner):
+        raise ValueError("Expected one local scanner in the runtime and none in the builder")
+    if with_scanner:
+        entries.remove(scanner)
     result = dict(PIN.findall(block))
     if not result or len(result) != len(entries) or PIN.findall(text) != list(result.items()):
         raise ValueError("Expected unique, exact package pins")
@@ -102,9 +107,9 @@ def package_updates(root, work, cutoff, fixes):
     inputs = json.loads((root / "build-inputs.json").read_text())
     check_key(inputs, root)
     shutil.copy(root / KEY, work)
-    recipes = {"runtime": "apko.yaml", "builder": "builder.yaml"}
-    files = {path: (root / path).read_text() for path in recipes.values()}
-    runtime, builder = pins(files["apko.yaml"]), pins(files["builder.yaml"])
+    files = {path: (root / path).read_text() for path in ("apko.yaml", "builder.yaml")}
+    runtime = pins(files["apko.yaml"], with_scanner=True)
+    builder = pins(files["builder.yaml"])
     if not builder.items() <= runtime.items():
         raise ValueError("Builder pins must be a subset of runtime pins")
     baseline = resolve(work, inputs, runtime)
@@ -123,18 +128,24 @@ def package_updates(root, work, cutoff, fixes):
     if not changes:
         return {}
 
-    for kind, path in recipes.items():
-        text = PIN.sub(lambda m: f"    - {m[1]}={changes.get(m[1], m[2])}", files[path])
-        if text == files[path]:
-            continue
-        rows = resolve(work, inputs, pins(text))
-        for name, row in rows.items():
-            if row["checksum"] != records[name][row["version"]]["C"] or (
-                name not in changes and row != baseline[name]
-            ):
-                raise ValueError(f"Unexpected change to {name} during resolution")
-        inputs["snapshots"][kind]["lock_identity_sha256"] = identity(rows)
-        files[path] = text
+    for path, text in files.items():
+        files[path] = PIN.sub(lambda m: f"    - {m[1]}={changes.get(m[1], m[2])}", text)
+
+    updated = resolve(work, inputs, pins(files["apko.yaml"], with_scanner=True))
+    for name, row in updated.items():
+        if row["checksum"] != records[name][row["version"]]["C"] or (
+            name not in changes and row != baseline[name]
+        ):
+            raise ValueError(f"Unexpected change to {name} during resolution")
+
+    # The next run verifies both identities from a single runtime lock.
+    if builder.keys() & changes.keys():
+        shared = resolve(work, inputs, pins(files["builder.yaml"]))
+        if shared != {name: updated[name] for name in builder}:
+            raise ValueError("Builder package identities differ from the runtime")
+        inputs["snapshots"]["builder"]["lock_identity_sha256"] = identity(shared)
+
+    inputs["snapshots"]["runtime"]["lock_identity_sha256"] = identity(updated)
     inputs["image_revision"] += 1
     files["build-inputs.json"] = json.dumps(inputs, indent=2) + "\n"
     return files

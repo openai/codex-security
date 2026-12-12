@@ -30,6 +30,16 @@ class PackageUpdateTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exact"):
             update.pins("  packages:\n    - a=1-r0\n    - b\narchs:\n")
 
+    def test_only_runtime_pins_include_exactly_one_local_scanner(self):
+        recipe = "  packages:\n    - p=1-r0\n"
+        scanner = '    - "@LOCAL_PACKAGE@"\n'
+        for count, runtime in ((0, True), (2, True), (1, False)):
+            with (
+                self.subTest(count=count, runtime=runtime),
+                self.assertRaisesRegex(ValueError, "local scanner"),
+            ):
+                update.pins(recipe + count * scanner, with_scanner=runtime)
+
     def test_lock_requires_declared_sources_and_scanner(self):
         inputs = {"repository": "repo", "local_package": "scanner=1-r0"}
         keys = [{"name": name, "content": "key"} for name in (update.KEY, "melange.rsa.pub")]
@@ -68,7 +78,8 @@ class PackageUpdateTest(unittest.TestCase):
             recipe = "  packages:\n    - p=1-r0\n"
             (root / "builder.yaml").write_text(recipe)
             (root / "apko.yaml").write_text(recipe + '    - "@LOCAL_PACKAGE@"\n')
-            digest = update.identity(resolve(work, {}, {"p": "1-r0"}))
+            baseline = resolve(work, {}, {"p": "1-r0"})
+            digest = update.identity(baseline)
             inputs = {
                 "repository": "repo",
                 "wolfi_key_sha256": hashlib.sha256(b"key").hexdigest(),
@@ -86,6 +97,14 @@ class PackageUpdateTest(unittest.TestCase):
             with (
                 patch.dict(versions["p"]["1-r1"], C="changed"),
                 self.assertRaisesRegex(ValueError, "Unexpected change"),
+            ):
+                propose()
+            # A candidate must also work as the baseline for the next update.
+            rows = resolve(work, inputs, {"p": "1-r1"})
+            other = {"p": dict(rows["p"], data={"checksum": "different"})}
+            with (
+                patch.object(update, "resolve", side_effect=[baseline, rows, other]),
+                self.assertRaisesRegex(ValueError, "Builder"),
             ):
                 propose()
             files = propose()
