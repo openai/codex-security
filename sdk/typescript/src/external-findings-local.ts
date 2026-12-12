@@ -246,11 +246,14 @@ function validateLocalFindings(current: ExternalFindings, selected: string) {
   const identities = new Set<string>();
   for (const finding of current.findings) {
     requireIdentity(finding.source_finding_id, "Source finding id");
-    if (identities.has(finding.source_finding_id))
+    // Older Tenzai previews preserve the original UUID spelling.
+    const id = finding.source_finding_id;
+    const key = selected === "tenzai" ? id.toLowerCase() : id;
+    if (identities.has(key))
       throw new CodexSecurityError(
-        `Duplicate source finding id ${JSON.stringify(finding.source_finding_id)}.`,
+        `Duplicate source finding id ${JSON.stringify(id)}.`,
       );
-    identities.add(finding.source_finding_id);
+    identities.add(key);
     if (!isRecord(finding.evidence))
       throw new CodexSecurityError("Imported evidence must be an object.");
     if (
