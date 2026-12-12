@@ -25,12 +25,18 @@ export async function hasPluginManifest(root: string): Promise<boolean> {
   );
 }
 
-export async function bundledPluginRoot(): Promise<string> {
+export async function findBundledPluginRoot(): Promise<string | undefined> {
   for (const candidate of bundledPluginCandidates(import.meta.url)) {
     if (await hasPluginManifest(candidate)) {
       return await realpath(candidate);
     }
   }
+  return undefined;
+}
+
+export async function bundledPluginRoot(): Promise<string> {
+  const root = await findBundledPluginRoot();
+  if (root !== undefined) return root;
   throw new PluginBootstrapError(
     "The bundled Codex Security plugin is missing.",
   );

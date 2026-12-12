@@ -6076,6 +6076,7 @@ export async function listRepositoryFindings(
   do {
     const page = await workbench([
       "list-global-findings",
+      ...(offset === undefined ? ["--all-pages"] : []),
       ...selector,
       ...(status === "open" ? ["--status", "open"] : []),
       ...(offset === undefined ? [] : ["--offset", String(offset)]),
@@ -6085,6 +6086,9 @@ export async function listRepositoryFindings(
       !Array.isArray(page["findings"])
     ) {
       return undefined;
+    }
+    if (offset === undefined && typeof page["nextOffset"] !== "number") {
+      return page["findings"] as JsonObject[];
     }
     findings.push(...(page["findings"] as JsonObject[]));
     offset =

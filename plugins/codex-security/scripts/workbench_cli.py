@@ -300,6 +300,8 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     matches.add_argument("--matches-json-stdin", action="store_true")
 
     list_global_findings = subparsers.add_parser("list-global-findings")
+    # Internal page stream requested by the bundled SDK.
+    list_global_findings.add_argument("--all-pages", action="store_true", help=argparse.SUPPRESS)
     list_global_findings.add_argument("--query")
     list_global_findings.add_argument("--severity", choices=FINDING_SEVERITIES)
     list_global_findings.add_argument("--status", choices=FINDING_STATUSES)
