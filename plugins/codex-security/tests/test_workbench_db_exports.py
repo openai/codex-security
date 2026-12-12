@@ -49,6 +49,7 @@ from workbench_test_support import (
 
 sys.path.insert(0, str(SCRIPT.parent))
 import workbench_saved_results as results
+from finalize_scan_contract import write_sarif_projection
 
 
 def call_scan(state, scan_id, command, *args):
@@ -75,6 +76,29 @@ def export_csv(state_dir, scan_id):
     exported = scan_command(state_dir, "export-findings", scan_id, "--format", "csv")["export"]
     with Path(exported["path"]).open(encoding="utf-8", newline="") as stream:
         return list(csv.DictReader(stream))
+
+
+def test_export_counts_deferred_items_from_separate_coverage(tmp_path: Path, workbench_api) -> None:
+    state, target, scan_id, directory = empty_target_scan(tmp_path)
+    documents = write_completed_contract(directory, scan_id, target)
+    coverage = documents["coverage"]
+    coverage["deferred"] = [
+        {"id": "first", "reason": "Review the queue."},
+        {"id": "second", "reason": "Review the worker."},
+    ]
+    (directory / "coverage.json").write_text(json.dumps(coverage))
+    with workbench_transaction(state) as connection:
+        connection.row_factory = sqlite3.Row
+        scan = workbench_api["require_scan"](connection, scan_id)
+        binding = workbench_api["workbench_completion_binding"](scan, workbench_api["now"]())
+    workbench_api["finalize_scan"](directory, completion_binding=binding)
+    scan_command(state, "complete-scan", scan_id)
+    sealed = (directory / "scan-manifest.json").read_bytes()
+    assert "coverageRef" in json.loads(sealed)["scan"]
+
+    result = scan_command(state, "export-findings", scan_id, "--format", "json")
+    assert result["export"]["deferredCount"] == 2
+    assert (directory / "scan-manifest.json").read_bytes() == sealed
 
 
 @pytest.mark.parametrize("termination", ["fail-scan", "cancel-scan"])
@@ -577,6 +601,10 @@ def test_completed_findings_export_inside_scan_directory(tmp_path: Path) -> None
     assert sarif_exported["export"] == {"format": "sarif", "path": str(sarif_path)}
     assert sarif_path.read_bytes() == sealed_sarif
 
+    write_sarif_projection(scan_dir, source_root=target)
+    source_sarif = sarif_path.read_bytes()
+    assert b'"primaryLocationLineHash"' in source_sarif
+
     exported = scan_command(state_dir, "export-findings", scan_id, "--format", "csv")
     csv_path = scan_dir / "exports" / "findings.csv"
     assert exported["export"] == {"format": "csv", "path": str(csv_path)}
@@ -587,6 +615,8 @@ def test_completed_findings_export_inside_scan_directory(tmp_path: Path) -> None
         "format": "json",
         "path": str(scan_dir / "findings.json"),
     }
+
+    assert sarif_path.read_bytes() == source_sarif
 
     def reject_export(error):
         rejected = scan_command(
@@ -599,7 +629,7 @@ def test_completed_findings_export_inside_scan_directory(tmp_path: Path) -> None
         assert not retained["threatModelAvailable"]
         assert "threatModel" not in retained
         assert "threatModel" not in retained["artifacts"]
-        assert sarif_path.read_bytes() == sealed_sarif
+        assert sarif_path.read_bytes() == source_sarif
 
     sealed_manifest_bytes = manifest_path.read_bytes()
     mutated_manifest = json.loads(sealed_manifest_bytes)
@@ -608,7 +638,7 @@ def test_completed_findings_export_inside_scan_directory(tmp_path: Path) -> None
     manifest_path.write_text(json.dumps(mutated_manifest))
     repeated_completion = scan_command(state_dir, "complete-scan", scan_id, check=False)
     assert "sealed scan manifest changed after completion" in str(repeated_completion["stderr"])
-    assert sarif_path.read_bytes() == sealed_sarif
+    assert sarif_path.read_bytes() == source_sarif
     reject_export("sealed scan manifest changed after completion")
     manifest_path.write_bytes(sealed_manifest_bytes)
     findings_path = scan_dir / "findings.json"
@@ -802,6 +832,12 @@ def test_completed_findings_are_returned_in_bounded_pages(tmp_path: Path) -> Non
     digest = hashlib.sha256(patch_path.read_bytes()).hexdigest()
     assert remediation["patchDigest"] == f"sha256:{digest}"
     assert generated["workspace"]["results"]["findings"] == completed["findings"]
+
+    occurrence_id = last["findings"][-1]["occurrenceId"]
+    dismissed = close_finding(state_dir, occurrence_id, "false_positive", "Already mitigated")
+    triage = {row["occurrenceId"]: row["triage"] for row in dismissed["scan"]["findings"]}
+    assert triage[occurrence_id]["note"] == "Already mitigated"
+    assert dismissed["workspace"]["results"]["findings"] == completed["findings"]
 
 
 def test_embedded_and_paged_findings_bound_large_stored_fields(tmp_path: Path) -> None:
