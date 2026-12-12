@@ -254,36 +254,72 @@ export async function readScanLogs(options: ScanLogOptions) {
     sessionStartedAt(options.logCompletedAt) !== null
       ? options.startedAt
       : undefined;
-  // A scan can begin and finish inside a turn. Keep both boundary turns.
+  // Keep the preamble and both boundary turns, even if a scan starts or
+  // finishes mid-turn. Another start ends an interrupted turn.
   for (const session of sessions) {
-    let firstTurn: number | undefined;
+    let pendingTurn:
+      { index: number; start: number; beforeScan: boolean } | undefined;
     let replaying = false;
+    let inTurn = false;
     for await (const event of sessionEvents(session.path)) {
       const payload = asRecord(event["payload"]);
       if (event["type"] === "session_meta" && payload)
         replaying = payload["id"] !== session.threadId;
       const message = event["type"] === "event_msg" ? payload : undefined;
       const taskStarted = message?.["type"] === "task_started";
+      const timestamp = event["timestamp"];
       if (taskStarted) {
         if (replaying && !sessionOwnsTurn(session, message)) continue;
-        if (startsAfterCompletion(event["timestamp"])) break;
+        if (startsAfterCompletion(timestamp)) break;
         replaying = false;
-        firstTurn ??= events.length;
+        // Another start ends an interrupted turn. Keep the preamble.
+        if (pendingTurn?.beforeScan) events.length = pendingTurn.index;
+        pendingTurn = {
+          index: pendingTurn?.index ?? events.length,
+          start: events.length,
+          beforeScan: false,
+        };
       }
-      if (replaying) continue;
-      // A later start also ends an interrupted turn. Retain the session preamble.
-      const timestamp = event["timestamp"];
+      // Bound orphaned messages by their own time.
+      inTurn ||= taskStarted;
       if (
-        logStart !== undefined &&
+        !inTurn &&
+        (message || event["type"] === "response_item") &&
         typeof timestamp === "string" &&
-        firstTurn !== undefined &&
-        (taskStarted ||
-          message?.["type"] === "task_complete" ||
-          message?.["type"] === "turn_aborted") &&
-        compareTimestamps(timestamp, logStart) < 0
+        (startsAfterCompletion(timestamp) ||
+          (logStart !== undefined &&
+            compareTimestamps(timestamp, logStart) < 0))
+      )
+        continue;
+      if (
+        message?.["type"] === "task_complete" ||
+        message?.["type"] === "turn_aborted"
+      )
+        inTurn = false;
+      if (replaying) continue;
+      if (
+        pendingTurn &&
+        logStart !== undefined &&
+        typeof timestamp === "string"
       ) {
-        events.length = firstTurn;
-        if (!taskStarted) continue;
+        // A later event can place a turn even when its start has no timestamp.
+        const order = compareTimestamps(timestamp, logStart);
+        if (order >= 0) pendingTurn = undefined;
+        else if (order < 0) {
+          if (
+            message?.["type"] === "task_complete" ||
+            message?.["type"] === "turn_aborted"
+          ) {
+            events.length = pendingTurn.index;
+            pendingTurn = undefined;
+            continue;
+          }
+          // Earlier undated turns ended before the scan. The current turn
+          // may still cross the boundary, so keep it from its start.
+          const { index, start, beforeScan } = pendingTurn;
+          if (!beforeScan && index < start) events.splice(index, start - index);
+          pendingTurn.beforeScan = true;
+        }
       }
       events.push({ threadId: session.threadId, event });
     }

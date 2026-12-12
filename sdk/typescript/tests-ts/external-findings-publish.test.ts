@@ -28,7 +28,6 @@ import {
 } from "./support/semgrep-import-fixtures.js";
 import { endorFinding, endorSarif } from "./support/endor-import-fixtures.js";
 import { normalizeEndorFindings } from "../src/endor-findings.js";
-import { normalizeArmorCodeFindings } from "../src/armorcode-findings.js";
 import { execFile } from "node:child_process";
 import { hash } from "node:crypto";
 import { runInNewContext } from "node:vm";
@@ -305,41 +304,6 @@ test("Wiz's gzip JSON report retains finding identity, evidence and repository l
   expect(result.verified).toBe(2);
 
   expect([...f.reports.keys()]).toEqual([report.id, rows[1]!.id]);
-});
-
-test("ArmorCode rejects generic rows from a different Cloud repository before publishing", async () => {
-  const sourceRepositoryUrl = "https://github.com/example/project";
-  const report = {
-    data: {
-      findings: [
-        {
-          id: 1,
-          title: "Unchecked index",
-          scanType: ["SAST"],
-          repositoryUrl: sourceRepositoryUrl,
-        },
-        {
-          id: 2,
-          title: "Vulnerable package",
-          scanType: ["SCA"],
-          repositoryUrl: "https://github.com/example/other",
-        },
-      ],
-    },
-  };
-  const f = await fixture(report, sourceRepositoryUrl);
-  const selection = {
-    ...options,
-    provider: "armorcode" as const,
-    sourceRepositoryUrl,
-  };
-  await expect(f.prepareFile(selection)).rejects.toThrow(
-    "does not match the selected Cloud repository",
-  );
-  await expect(
-    f.prepareNormalized(normalizeArmorCodeFindings(report), selection),
-  ).rejects.toThrow("does not match the selected Cloud repository");
-  expect(f.posts).toHaveLength(0);
 });
 
 test("Wiz raw events explain the expected report before Cloud authentication", async () => {
@@ -5370,6 +5334,26 @@ for (const [provider, report, normalize] of [
   ["snyk", snykSarif, normalizeSnykSarif],
   ["endor", endorSarif, normalizeEndorFindings],
 ] as const) {
+  test(`${provider} checks an explicit repository for unbound SARIF`, async () => {
+    const f = await fixture(report());
+    const selected = { ...options, provider };
+    expect(
+      (
+        await f.prepareFile({
+          ...selected,
+          sourceRepositoryUrl: exampleRepository,
+        })
+      ).preview.findings,
+    ).toHaveLength(1);
+    await expect(
+      f.prepareFile({ ...selected, sourceRepositoryUrl: otherRepository }),
+    ).rejects.toThrow(/match/u);
+    for (const sourceRepositoryUrl of ["", `${exampleRepository}#main`])
+      await expect(
+        f.prepareFile({ ...selected, sourceRepositoryUrl }),
+      ).rejects.toThrow(/repository/iu);
+    expect(f.posts).toHaveLength(0);
+  });
   test(`${provider} checks empty SARIF runs before a fresh submission`, async () => {
     const source = report();
     const run = {
