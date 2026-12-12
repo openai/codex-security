@@ -35,26 +35,49 @@ export function environmentEntry(
   )?.[1];
 }
 
+/** Standard API key variables in lookup order. */
+export const OPENAI_KEY_VARIABLES: readonly string[] = [
+  "OPENAI_API_KEY",
+  "CODEX_API_KEY",
+];
+
 /** @internal */
 export function withoutOpenAiApiKeys<Value>(
   environment: Record<string, Value>,
 ): Record<string, Value> {
   return Object.fromEntries(
     Object.entries(environment).filter(
-      ([name]) =>
-        !["OPENAI_API_KEY", "CODEX_API_KEY"].includes(name.toUpperCase()),
+      ([name]) => !OPENAI_KEY_VARIABLES.includes(name.toUpperCase()),
     ),
   );
 }
 
+/** Match scan settings and preserve the actual variable name for diagnostics. */
+export function configuredEnvironmentEntry(
+  environment: ProcessEnvironment,
+  requested: string,
+): { source: string; value: string } | undefined {
+  // Windows process.env lookups can succeed even when the spelling differs.
+  const names = Object.keys(environment);
+  const exact = names.includes(requested) ? environment[requested] : undefined;
+  if (exact?.trim()) return { source: requested, value: exact };
+  const upper = requested.toUpperCase();
+  for (const source of names) {
+    if (source.toUpperCase() !== upper) continue;
+    const value = environment[source];
+    if (value?.trim()) return { source, value };
+  }
+  return undefined;
+}
+
 /** @internal */
 export function configuredCodexHome(environment: ProcessEnvironment): string {
-  const configured = environmentEntry(environment, "CODEX_HOME");
+  const configured = configuredEnvironmentEntry(
+    environment,
+    "CODEX_HOME",
+  )?.value;
   return resolve(
-    expandHome(
-      configured?.trim() ? configured : join(homedir(), ".codex"),
-      environment,
-    ),
+    expandHome(configured ?? join(homedir(), ".codex"), environment),
   );
 }
 
@@ -261,20 +284,28 @@ export class CodexLoginHandle {
   }
 }
 
+/** Normalize and validate the text accepted by API key sign-in. */
+export function parseApiKey(input: string): string {
+  const key = input.trim();
+  if (!key) throw new PluginBootstrapError("The API key must be non-empty.");
+  if (!/^[\x21-\x7e]+$/.test(key))
+    throw new PluginBootstrapError(
+      "The API key must contain only visible ASCII characters. Check the pasted value.",
+    );
+  return key;
+}
+
 export async function loginApiKey(
   command: CodexCommand,
   environment: ProcessEnvironment,
   apiKey: string,
   signal?: AbortSignal,
 ): Promise<LoginResult> {
-  if (apiKey.trim().length === 0) {
-    throw new PluginBootstrapError("The API key must be non-empty.");
-  }
   return await runCodexCommand(
     command,
     ["login", "--with-api-key"],
     environment,
-    `${apiKey}\n`,
+    `${parseApiKey(apiKey)}\n`,
     signal,
   );
 }
@@ -294,11 +325,13 @@ export async function accountStatus(
   const details = [result.stdout.trim(), result.stderr.trim()]
     .filter(Boolean)
     .join("\n");
-  return {
-    authenticated:
-      result.exitCode === 0 && !/not logged in|unauthenticated/i.test(details),
-    details,
-  };
+  return { authenticated: result.success, details };
+}
+
+export function isChatGPTLogin(status: AccountStatus): boolean {
+  return (
+    status.authenticated && /^Logged in using ChatGPT$/im.test(status.details)
+  );
 }
 
 export function nativeLogoutArgs(store?: string): string[] {

@@ -46,12 +46,27 @@ example of the accepted JSON.
 
 ## Identity and evidence
 
-Each record uses the native finding `id` UUID within the source key. Display IDs
-such as `FIND-1` are retained as evidence, not used as occurrence IDs. Reuse the
-same application/Test source key for later exports of that Test. A repeat import
-updates matching evidence; omitted findings remain stored. A report containing
-multiple Tests or conflicting application IDs is rejected. Duplicate finding
-IDs are excluded rather than choosing one row.
+New native imports use the lowercase form of the finding `id` UUID within the
+source key. The original spelling stays in the evidence. Missing or malformed
+UUIDs are excluded. If a UUID appears more than once, including with different
+letter cases, the reader excludes every occurrence. Display IDs such as
+`FIND-1` remain in the evidence.
+
+Reuse the same application/Test source key for later exports of that Test.
+A repeat import updates matching evidence. Omitted findings remain stored.
+The reader rejects reports with multiple Tests or conflicting application IDs.
+
+If you previously used `tenzai` for a custom SDK parser, choose a distinct
+provider name for that parser before importing again. The built-in reader
+reserves `tenzai` for native reports. Avoid reusing an old custom source key
+for a native report because a matching ID updates the existing record.
+Previously stored custom records and uppercase IDs are not renamed automatically.
+
+Replaying an earlier normalized preview can create a record with its original
+UUID spelling. Both native and normalized imports reuse a matching stored key
+regardless of case. If multiple stored keys match the same UUID in this source,
+the import stops without writing. The SDK also rejects duplicate UUIDs in one
+preview even when they differ only by case.
 
 The reader maps `name`, reported severity, description, impact, code-fix
 remediation, CVE and Test ID. Informational findings stay informational; missing
@@ -64,3 +79,6 @@ source prefixes. They remain in the native evidence; the reader does not strip
 prefixes or claim checkout-relative locations or a single code revision.
 It also does not label runtime findings as SAST. Tenzai status and evidence do
 not set a Codex verdict: new local assessments start as `not_assessed`.
+
+When replaying normalized evidence through the SDK, keep the `tenzai` provider.
+If set, `evidence.source_scan_id` must match the native finding’s `testId`.

@@ -98,8 +98,19 @@ async function regularFile(path: string): Promise<string> {
 }
 
 /** Anchor PATH lookup before installer, scanner, or worker cwd changes. */
-export function captureRunnerPath(value = process.env.PATH ?? '/usr/bin:/bin', cwd = process.cwd()): string {
-  return value.split(delimiter).map(entry => resolve(cwd, entry)).join(delimiter);
+export function captureRunnerPath(value = process.env.PATH ?? '/usr/bin:/bin', cwd = process.cwd(), repository?: string): string {
+  const directories = value.split(delimiter).map(entry => resolve(cwd, entry));
+  if (!repository) return directories.join(delimiter);
+  // Keep runner launcher spellings (including virtualenv symlinks) across all children.
+  const prefix = join(repository, sep);
+  const inCheckout = (path: string) => path === repository || path.startsWith(prefix);
+  const runner = directories.filter(directory => {
+    if (inCheckout(directory)) return false;
+    return ![directory, join(directory, 'npm'), join(directory, 'python3')].some(path =>
+      fs.existsSync(path) && inCheckout(fs.realpathSync.native(path)));
+  });
+  if (!runner.length) throw new Error('Runner PATH must include tools outside the repository.');
+  return runner.join(delimiter);
 }
 
 /** Discover the same launcher that the captured child PATH will select. */
@@ -213,7 +224,7 @@ export async function setupRuntime(options: RuntimeOptions): Promise<Runtime> {
   if (process.platform !== 'linux' || process.arch !== 'x64') throw new Error('Codex Security Action currently supports Linux x64 runners only.');
   if (Number(process.versions.node.split('.')[0]) !== 24) throw new Error('Codex Security Action requires the Node 24 GitHub Actions runtime.');
   if (!isAbsolute(options.actionRoot) || !isAbsolute(options.tempRoot)) throw new Error('Action and temporary roots must be absolute.');
-  const runnerPath = captureRunnerPath();
+  const runnerPath = captureRunnerPath(process.env.PATH, process.cwd(), options.repository);
   const runnerTrackingId = process.env.RUNNER_TRACKING_ID;
   const runnerLibraryPath = process.env.LD_LIBRARY_PATH;
   const tempRoot = await realpath(options.tempRoot);
