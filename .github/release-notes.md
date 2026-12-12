@@ -9,6 +9,17 @@
 
 - add explicit container optimization skill ([#3586](https://github.com/openai/codex-security/pull/3586))
 - bump undici from 7.30.2 to 7.30.5 in /sdk/typescript ([#3398](https://github.com/openai/codex-security/pull/3398))
+- validate batch budgets before planning and saving a manifest ([#3624](https://github.com/openai/codex-security/pull/3624))
+- preserve diff coverage and verify targets on replay ([#3621](https://github.com/openai/codex-security/pull/3621))
+- validate imported records and retain dismissal history ([#3622](https://github.com/openai/codex-security/pull/3622))
+- honor interactive patch choices and fit terminal controls ([#3623](https://github.com/openai/codex-security/pull/3623))
+- improve explorer navigation and retain review details ([#3625](https://github.com/openai/codex-security/pull/3625))
+- correct shell completions, command guidance and inspection output ([#3626](https://github.com/openai/codex-security/pull/3626))
+- preserve report text and respect output controls ([#3627](https://github.com/openai/codex-security/pull/3627))
+- respect Git staging and Codex MCP settings ([#3628](https://github.com/openai/codex-security/pull/3628))
+- match draft reviews and respect patch output controls ([#3630](https://github.com/openai/codex-security/pull/3630))
+- validate login options and honor account preferences ([#3632](https://github.com/openai/codex-security/pull/3632))
+- keep pending ratings out of completed scan reviews ([#3633](https://github.com/openai/codex-security/pull/3633))
 
 </details>
 
