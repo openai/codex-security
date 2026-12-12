@@ -1,5 +1,5 @@
 import type { Octokit } from "@octokit/core";
-import { CANONICAL_GHSA_ID } from "./github-identifiers.js";
+import { CANONICAL_GHSA_ID, GHSA_ID } from "./github-identifiers.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   connectGitHubImport,
@@ -102,7 +102,20 @@ export async function importGitHubAdvisories(
             after,
           },
         );
-        advisories.push(...response.data);
+        if (!Array.isArray(response.data))
+          throw new CodexSecurityError(
+            "GitHub returned an invalid advisory list.",
+          );
+        for (const advisory of response.data) {
+          if (
+            typeof advisory?.ghsa_id !== "string" ||
+            !GHSA_ID.test(advisory.ghsa_id)
+          )
+            throw new CodexSecurityError(
+              "GitHub returned an invalid advisory ID.",
+            );
+          advisories.push(advisory);
+        }
         const next = response.headers.link
           ?.split(",")
           .find((link) => /;\s*rel="next"/u.test(link));
@@ -154,5 +167,10 @@ async function fetchAdvisory(
           "GET /repos/{owner}/{repo}/security-advisories/{ghsa_id}",
           { ...params, ghsa_id: ghsaId },
         );
+  if (
+    typeof response.data?.ghsa_id !== "string" ||
+    response.data.ghsa_id.toLowerCase() !== ghsaId.toLowerCase()
+  )
+    throw new CodexSecurityError("GitHub returned a different advisory ID.");
   return response.data;
 }
