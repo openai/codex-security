@@ -1,13 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { lstatSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { lstatSync, readdirSync, statSync } from "node:fs";
+import { dirname, isAbsolute, relative, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { fileURLToPath } from "node:url";
+import { diffValues, insertRunningScan, saved } from "./running-scan";
 import { normalizedScanRelativePath } from "../contract-values";
 import { resolvedPathText } from "../helpers/helper-files";
 import { ancestors } from "../helpers/inventory-paths";
 import { parseJsonNumbers } from "../helpers/json";
-import { canonicalJson, isRecord } from "../record";
+import { isRecord } from "../record";
 import { scanParentProblem } from "../scan-read-root";
 import { openWorkbenchDatabase } from "./database";
 import { DeferredRepositoryRepair } from "./migrations";
@@ -166,41 +166,8 @@ function launchRecipe(args: Registration) {
   };
 }
 
-function version(pluginRoot?: string) {
-  const file = import.meta.url.startsWith("file:")
-    ? fileURLToPath(import.meta.url)
-    : import.meta.url;
-  try {
-    const { version } = JSON.parse(
-      readFileSync(
-        join(
-          pluginRoot ?? dirname(dirname(file)),
-          ".codex-plugin",
-          "plugin.json",
-        ),
-        "utf8",
-      ),
-    );
-    return typeof version === "string" && version ? version : null;
-  } catch {
-    return null;
-  }
-}
-
 function text(value: unknown) {
   return typeof value === "string" ? value : null;
-}
-
-function saved(value: unknown) {
-  return canonicalJson(value).replace(
-    /[\u007f-\uffff]/g,
-    (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"),
-  );
-}
-
-function filesystemId(value: bigint) {
-  const id = BigInt.asUintN(64, value);
-  return id < 1n << 63n ? id : "stat:" + id.toString(16);
 }
 
 export async function registerCliScan(
@@ -255,7 +222,7 @@ async function register(
   if (!binding) return defer;
   const identity = await registrationTarget(inspected, launch.target, paths);
   if (!identity) return defer;
-  const { diff, snapshot, revision, scopes } = identity;
+  const { diff, revision } = identity;
   const mode = diff ? "diff" : launch.mode;
   const kind = isRecord(recipe.import)
     ? "import"
@@ -298,17 +265,9 @@ async function register(
   const workspace = randomUUID();
   const now = new Date().toISOString();
   const scope = paths.length === 1 ? paths[0] : ".";
-  const diffValues = [
-    diff?.kind ?? null,
-    diff?.base ?? null,
-    diff?.head ?? null,
-    diff?.digest ?? null,
-  ];
   const standard = kind === "scan" && mode === "standard";
   const hosted = registration.hosted === true;
-  const phase = standard && !hosted ? "threat_model" : "preflight";
   if (standard && hosted) recipe._codexSecurityHostedScanId = scanId;
-  const pluginVersion = version(pluginRoot);
   return transaction(db, "BEGIN IMMEDIATE", () => {
     if (dataVersion() !== before) return defer;
     requireOutput(repository, scanDir);
@@ -329,50 +288,26 @@ async function register(
       target.displayName,
       scope,
       mode,
-      ...diffValues,
+      ...diffValues(identity),
       now,
       now,
     );
-    db.prepare(
-      `
-      INSERT INTO scans(id,workspace_id,target_id,repository_generation,target_path,target_revision,
-        target_snapshot_digest,target_device,target_inode,source_scopes_json,scope,mode,
-        diff_target_kind,diff_base_revision,diff_head_revision,diff_content_digest,scan_dir,model,reasoning_effort,
-        status,phase,handoff_status,started_at,created_at,updated_at,
-        launch_surface,launch_package_version,launch_plugin_version,launch_kind)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'running',?,'delivered',?,?,?,?,?,?,?)`,
-    ).run(
+    insertRunningScan(db, {
       scanId,
-      workspace,
-      binding.id,
-      binding.generation,
+      workspaceId: workspace,
       repository,
-      revision,
-      snapshot,
-      filesystemId(binding.original.dev),
-      filesystemId(binding.original.ino),
-      saved(scopes),
-      scope,
       mode,
-      ...diffValues,
+      scope,
+      binding,
+      identity,
       scanDir,
+      timestamp: now,
+      handoffStatus: "delivered",
       model,
-      effort,
-      phase,
-      now,
-      now,
-      now,
-      surface,
-      packageVersion,
-      pluginVersion,
-      kind,
-    );
-    db.prepare(
-      "INSERT INTO scan_progress(scan_id,review_items_total,review_items_completed,reportable_findings_count,updated_at) VALUES (?,0,0,0,?)",
-    ).run(scanId, now);
-    db.prepare(
-      "UPDATE workspaces SET active_scan_id=?, updated_at=? WHERE id=?",
-    ).run(scanId, now, workspace);
+      reasoningEffort: effort,
+      pluginRoot,
+      cli: { kind, surface, packageVersion, hosted },
+    });
     db.prepare("UPDATE scans SET recipe_json=?,user_context=? WHERE id=?").run(
       saved(recipe),
       userContext,

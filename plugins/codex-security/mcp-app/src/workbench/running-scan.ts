@@ -1,0 +1,195 @@
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { basename, dirname, join, relative, resolve } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+import { resolvedPathText } from "../helpers/helper-files";
+import { ancestors } from "../helpers/inventory-paths";
+import { canonicalJson } from "../record";
+import { scanParentProblem } from "../scan-read-root";
+import type { registrationTarget } from "./registration-target";
+import type { targetBinding } from "./workspace-setup";
+
+type Binding = NonNullable<ReturnType<typeof targetBinding>>;
+type Identity = NonNullable<Awaited<ReturnType<typeof registrationTarget>>>;
+
+function segment(name: string) {
+  let value = name.replace(/[^\p{L}\p{N}_.-]/gu, "-");
+  if (value !== name) value = value.replace(/^-+|-+$/gu, "");
+  return value && value !== "." && value !== ".." ? value : "scan";
+}
+
+export function createScanDirectory(
+  root: string,
+  repository: string,
+  revision: string,
+  timestamp: string,
+) {
+  const parent = join(root, segment(basename(repository)));
+  if (resolve(root) !== root || resolvedPathText(parent, false) !== parent)
+    throw new Error(
+      "The scan artifact directory must stay within the scan root.",
+    );
+  const suffix = relative(repository, parent);
+  if (suffix !== ".." && !suffix.startsWith("../"))
+    throw new Error(
+      "The scan artifact directory must be outside the selected target.",
+    );
+  for (const path of [...ancestors(parent)].reverse()) {
+    if (!lstatSync(path, { throwIfNoEntry: false }))
+      mkdirSync(path, { mode: 0o700 });
+    const problem = scanParentProblem(lstatSync(path), process.geteuid!());
+    if (problem) throw new Error(`Scan output parent ${problem}.`);
+  }
+  const date = timestamp.replace(/[-:]|\.\d+/gu, "");
+  return mkdtempSync(join(parent, segment(revision) + "_" + date + "_"));
+}
+
+// Python publishes historical dismissals in the new scan directory.
+// Keep that write with the original registrar until it moves as a unit.
+export function needsFeedback(db: DatabaseSync, binding: Binding) {
+  return !!db
+    .prepare(
+      `
+    SELECT 1 FROM finding_triage t
+    JOIN finding_occurrences o ON o.id=t.occurrence_id
+    JOIN scans s ON s.id=o.scan_id
+    WHERE t.close_reason='false_positive'
+      AND (s.target_id=? OR s.repository_generation=? OR s.repository_generation IS NULL) LIMIT 1
+  `,
+    )
+    .get(binding.id, binding.generation);
+}
+
+export function diffValues({ diff }: Identity) {
+  return [
+    diff?.kind ?? null,
+    diff?.base ?? null,
+    diff?.head ?? null,
+    diff?.digest ?? null,
+  ];
+}
+
+type RunningScan = {
+  scanId: string;
+  workspaceId: string;
+  repository: string;
+  mode: string;
+  scope: string;
+  binding: Binding;
+  identity: Identity;
+  scanDir: string;
+  timestamp: string;
+  handoffStatus: "pending" | "delivered";
+  model?: string | null;
+  reasoningEffort?: string | null;
+  userContext?: string | null;
+  threadId?: string | null;
+  targetSummary?: string | null;
+  pluginRoot?: string;
+  cli?: {
+    kind: string;
+    surface: string | null;
+    packageVersion: string | null;
+    hosted: boolean;
+  };
+};
+function version(pluginRoot?: string) {
+  const file = import.meta.url.startsWith("file:")
+    ? fileURLToPath(import.meta.url)
+    : import.meta.url;
+  try {
+    const { version } = JSON.parse(
+      readFileSync(
+        join(
+          pluginRoot ?? dirname(dirname(file)),
+          ".codex-plugin",
+          "plugin.json",
+        ),
+        "utf8",
+      ),
+    );
+    return typeof version === "string" && version ? version : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saved(value: unknown) {
+  return canonicalJson(value).replace(
+    /[\u007f-\uffff]/g,
+    (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"),
+  );
+}
+
+export function filesystemId(value: bigint) {
+  const id = BigInt.asUintN(64, value);
+  return id < 1n << 63n ? id : "stat:" + id.toString(16);
+}
+
+export function insertRunningScan(db: DatabaseSync, args: RunningScan) {
+  const {
+    scanId,
+    workspaceId: workspace,
+    repository,
+    mode,
+    scope,
+    binding,
+    identity,
+    scanDir,
+    timestamp: now,
+    cli,
+  } = args;
+  const { revision, snapshot, scopes } = identity;
+  const kind = cli?.kind ?? "scan";
+  const phase =
+    mode === "standard" &&
+    !cli?.hosted &&
+    kind === "scan" &&
+    args.handoffStatus === "delivered"
+      ? "threat_model"
+      : "preflight";
+  db.prepare(
+    `
+      INSERT INTO scans(id,workspace_id,target_id,repository_generation,target_path,target_revision,
+        target_snapshot_digest,target_device,target_inode,source_scopes_json,scope,mode,
+        diff_target_kind,diff_base_revision,diff_head_revision,diff_content_digest,scan_dir,model,reasoning_effort,
+        target_summary,user_context,deep_scan_owner_thread_id,status,phase,handoff_status,started_at,created_at,updated_at,
+        launch_surface,launch_package_version,launch_plugin_version,launch_kind)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'running',?,?,?,?,?,?,?,?,?)`,
+  ).run(
+    scanId,
+    workspace,
+    binding.id,
+    binding.generation,
+    repository,
+    revision,
+    snapshot,
+    filesystemId(binding.original.dev),
+    filesystemId(binding.original.ino),
+    saved(scopes),
+    scope,
+    mode,
+    ...diffValues(identity),
+    scanDir,
+    args.model ?? null,
+    args.reasoningEffort ?? null,
+    args.targetSummary ?? null,
+    args.userContext ?? null,
+    mode === "deep" ? (args.threadId ?? null) : null,
+    phase,
+    args.handoffStatus,
+    now,
+    now,
+    now,
+    cli ? cli.surface : "plugin",
+    cli?.packageVersion ?? null,
+    version(args.pluginRoot),
+    kind,
+  );
+  db.prepare(
+    "INSERT INTO scan_progress(scan_id,review_items_total,review_items_completed,reportable_findings_count,updated_at) VALUES (?,0,0,0,?)",
+  ).run(scanId, now);
+  db.prepare(
+    "UPDATE workspaces SET active_scan_id=?, updated_at=? WHERE id=?",
+  ).run(scanId, now, workspace);
+}

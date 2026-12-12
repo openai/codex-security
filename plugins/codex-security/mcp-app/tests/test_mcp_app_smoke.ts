@@ -1005,6 +1005,19 @@ test(
       (await server.read(openWorkspace, session, owner)).workspace,
       saved.workspace,
     );
+    const pending = await server.read(
+      "start_codex_security_scan",
+      session,
+      owner,
+    );
+    assert.equal(pending.workspace.results.handoffStatus, "pending");
+    const args = { targetPath, userContext };
+    const started = await server.read(startStandard, args, other);
+    assert.equal(started.startDisposition, "created");
+    const joined = await server.read(startStandard, args, other);
+    assert.equal(joined.startDisposition, "joined");
+    assert.equal(joined.scanId, started.scanId);
+    assert.equal(joined.handoffClaimToken, started.handoffClaimToken);
   },
 );
 

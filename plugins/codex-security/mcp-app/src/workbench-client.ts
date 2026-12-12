@@ -1,4 +1,5 @@
 import type {
+  ScanStartName,
   HandoffCommand,
   FindingActionName,
 } from "./workbench-operations.js";
@@ -81,6 +82,7 @@ export async function savedScanCommand(
   command:
     | HandoffCommand
     | FindingActionName
+    | ScanStartName
     | "get-scan"
     | "inspect-target"
     | "inspect-setup"
