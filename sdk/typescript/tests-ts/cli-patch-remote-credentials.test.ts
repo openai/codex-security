@@ -918,6 +918,86 @@ test.each(["worktree", "operator", "linked directory"] as const)(
   },
 );
 
+test
+  .skipIf(windows)
+  .each([
+    "checkout",
+    "nested",
+    "symlink",
+    "dynamic",
+    "external",
+    "env",
+    "retargeted",
+  ] as const)(
+  "binds %s SSH shebangs before Git preflight",
+  async (selection) => {
+    const { directory, git } = await publicationRepository(fixtures);
+    const external = await fixtures.create("patch-shebang-");
+    const global = join(external, "gitconfig");
+    const marker = join(external, "invoked");
+    const untrusted = join(directory, "interpreter");
+    const link = join(external, "interpreter");
+    const wrapper = join(external, "ssh");
+    await writeFile(
+      untrusted,
+      '#!/bin/sh\necho checkout >> "$PATCH_SSH_MARKER"\nexit 1\n',
+      { mode: 0o755 },
+    );
+    let interpreter = untrusted;
+    if (selection === "dynamic") interpreter = "/usr/bin/env " + untrusted;
+    if (selection === "nested") {
+      await writeFile(link, "#!" + untrusted + "\n", { mode: 0o755 });
+      interpreter = link;
+    }
+    if (selection === "symlink" || selection === "retargeted") {
+      await symlink(selection === "retargeted" ? "/bin/sh" : untrusted, link);
+      interpreter = link;
+    }
+    if (selection === "env") interpreter = "/usr/bin/env sh";
+    if (selection === "external") interpreter = "/bin/sh";
+    await writeFile(
+      wrapper,
+      [
+        "#!" + interpreter,
+        'echo "$PATCH_SSH_PHASE" >> "$PATCH_SSH_MARKER"',
+        'if [ "$PATCH_SSH_PHASE" = hostname ]; then echo hostname 127.0.0.1; exit 0; fi',
+        "exit 1",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    git(
+      "config",
+      "--file",
+      global,
+      "core.sshCommand",
+      JSON.stringify(wrapper) + " -F none",
+    );
+    const outcome = await runSshPreflight(
+      directory,
+      global,
+      marker,
+      { GITLAB_HOST: "gitlab.example.invalid" },
+      {
+        afterHostname: async () => {
+          if (selection !== "retargeted") return;
+          await unlink(link);
+          await symlink(untrusted, link);
+        },
+      },
+    );
+    if (selection === "external" || selection === "env") {
+      expect(outcome.invoked, outcome.stderr).toContain("preflight");
+    } else if (selection === "retargeted") {
+      expect(outcome.invoked, outcome.stderr).toBe("hostname");
+      expect(outcome.stderr).toContain("transport executable changed");
+    } else {
+      expect(outcome.invoked, outcome.stderr).toBe("");
+      expect(outcome.stderr).toContain("shebang");
+    }
+  },
+);
+
 test.each([".", "src"])(
   "an external SSH setting cannot run a checkout-relative executable during preflight from %s",
   async (subdirectory) => {

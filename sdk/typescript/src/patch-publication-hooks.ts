@@ -122,9 +122,10 @@ export function patchCredentialKind(
       base,
     ) ||
     /(?:^|_)(?:ERLANG|RELEASE)_COOKIE$/iu.test(base) ||
-    /^(?:AZURE_STORAGE_(?:KEY|CONNECTION_STRING)|ARM_CLIENT_CERTIFICATE)$/iu.test(
-      base,
-    )
+    /^(?:AZURE_STORAGE_KEY|ARM_CLIENT_CERTIFICATE)$/iu.test(base) ||
+    /CONNECTION_?STRINGS?$/iu.test(base) ||
+    // .NET configuration sections and Azure App Service connection bindings.
+    /^(?:CONNECTIONSTRINGS(?:__|:)|[A-Z]+CONNSTR_)/iu.test(base)
   )
     return name === withoutFile ? "value" : "file";
   if (
@@ -185,7 +186,11 @@ export function removePatchCredentials(
       // Git command config is filtered as key/value pairs by filterCommandConfig.
       (!/^GIT_CONFIG_(?:PARAMETERS|(?:KEY|VALUE)_\d+)$/iu.test(name) &&
         value !== undefined &&
-        stripUrlCredentials(value) !== value) ||
+        (stripUrlCredentials(value) !== value ||
+          // Azure Functions also accepts application-defined binding names.
+          /(?:^|;)\s*(?:SharedAccessKey|SharedAccessSignature|AccountKey|AccessKey)\s*=/iu.test(
+            value,
+          ))) ||
       (/^(?:https?|all|pip)_proxy$/i.test(name) &&
         value !== undefined &&
         proxyCredentials.test(value))

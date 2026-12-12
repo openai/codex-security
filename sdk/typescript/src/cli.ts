@@ -13426,7 +13426,11 @@ async function inspectPatchGitExecutable(
   dependencies: CliDependencies,
   protectedRoots: string[],
   transportDirectory: string,
-  { afterHook, implicit }: { afterHook?: boolean; implicit?: boolean } = {},
+  {
+    afterHook,
+    implicit,
+    allowEnv,
+  }: { afterHook?: boolean; implicit?: boolean; allowEnv?: boolean } = {},
 ) {
   let execPath = environmentEntry(dependencies.environment, "GIT_EXEC_PATH");
   const hostPath =
@@ -13520,7 +13524,8 @@ async function inspectPatchGitExecutable(
       }
     }
   }
-  if (!result.executable || !result.gitTransport) return result;
+  if (!result.executable || !result.gitTransport)
+    return { ...result, envInterpreter: undefined };
   const { launcher, target } = result.gitTransport;
   await bindPatchTransportFile(launcher, "executable", dependencies);
   if (afterHook) access?.afterHook.add(launcher);
@@ -13553,8 +13558,74 @@ async function inspectPatchGitExecutable(
       result.executable = target;
     }
   }
+  const envInterpreter = await bindTransportInterpreters(
+    target,
+    transportDirectory,
+    protectedRoots,
+    dependencies,
+    allowEnv,
+  );
   access?.invocations.set(result.executable, target);
-  return result;
+  return { ...result, envInterpreter };
+}
+
+async function bindTransportInterpreters(
+  target: string,
+  directory: string,
+  roots: readonly string[],
+  dependencies: CliDependencies,
+  allowEnv = false,
+) {
+  if (process.platform === "win32") return;
+  const access = dependencies.patchTransportAccess;
+  const seen = new Set<string>();
+  // Covers Linux's 256-byte and macOS's 512-byte script headers.
+  const header = Buffer.alloc(512);
+  while (!seen.has(target)) {
+    seen.add(target);
+    const file = await open(target, constants.O_RDONLY | constants.O_NONBLOCK);
+    let line: string;
+    try {
+      if (!(await file.stat()).isFile()) break;
+      const { bytesRead } = await file.read(header, 0, header.length, 0);
+      if (bytesRead < 2 || header[0] !== 35 || header[1] !== 33) return;
+      const end = header.indexOf(10);
+      if (end < 0 || end >= bytesRead) break;
+      line = header.toString("utf8", 2, end);
+    } finally {
+      await file.close();
+    }
+    if (allowEnv && seen.size === 1) {
+      const program = /^[ \t]*\/usr\/bin\/env[ \t]+([\w][\w.+-]*)[ \t]*$/u.exec(
+        line,
+      )?.[1];
+      if (program) return program;
+    }
+    // The kernel executes the literal spelling, including intermediate links.
+    // An operand can delegate to another program (env) or name another script.
+    const path = /^[ \t]*(\/[^\s#\0\ufffd]+)[ \t]*$/u.exec(line)?.[1];
+    if (!path) break;
+    const host = await trustedHostPathResolver(directory, [
+      ...roots,
+      ...processRelativePaths,
+      ...(access?.writable ?? []),
+    ]);
+    const physical = host(path);
+    if (
+      !physical ||
+      basename(physical) === "env" ||
+      physical !== (await realpath(path))
+    )
+      break;
+    requireStablePatchTransportTarget(physical, access);
+    await bindPatchTransportFile(path, "executable", dependencies);
+    access?.invocations.set(path, physical);
+    access?.afterHook.add(path);
+    target = physical;
+  }
+  throw new CodexSecurityError(
+    "Cannot bind the transport shebang. Use a direct absolute interpreter path without arguments, outside the checkout and all patch-writable directories.",
+  );
 }
 
 async function patchTransportHelperDirectory(roots: string[]) {
@@ -13633,6 +13704,12 @@ async function selectPatchProxy(
           dependencies.patchTransportAccess,
         );
         await bindPatchTransportFile(target, "executable", dependencies);
+        await bindTransportInterpreters(
+          target,
+          directory,
+          [root, caller],
+          dependencies,
+        );
         dependencies.patchTransportAccess?.invocations.set(target, target);
       }
       transportBindings.proxy.set(command, target);
@@ -14263,6 +14340,13 @@ async function bindSshConfiguration(
         !index && exists ? "executable" : "ssh-input",
         dependencies,
       );
+      if (!index && exists)
+        await bindTransportInterpreters(
+          physical,
+          directory,
+          roots,
+          dependencies,
+        );
       access?.afterHook.add(path);
     }
   };
@@ -14326,14 +14410,15 @@ async function pinPublicationCommand(
     (typeof command === "string" ? literalTransportWords(command) : command) ??
     [];
   if (!program) throw unsupported();
-  const { executable, environment } = await inspectPatchGitExecutable(
-    program,
-    repository,
-    dependencies,
-    protectedRoots,
-    directory,
-    { afterHook: kind === "credential" },
-  );
+  const { executable, environment, envInterpreter } =
+    await inspectPatchGitExecutable(
+      program,
+      repository,
+      dependencies,
+      protectedRoots,
+      directory,
+      { afterHook: kind === "credential", allowEnv: true },
+    );
   if (!executable) {
     // A credential manager installed on another platform may precede the
     // usable helper. Git tries the next helper when a named command is absent.
@@ -14534,8 +14619,28 @@ async function pinPublicationCommand(
     }
   }
 
+  // Run the named interpreter directly. PATH or a hook could otherwise
+  // redirect a second lookup by /usr/bin/env after preflight.
+  let invocation = executable;
+  if (envInterpreter) {
+    const runner = await inspectPatchGitExecutable(
+      envInterpreter,
+      repository,
+      dependencies,
+      protectedRoots,
+      directory,
+      { afterHook: true },
+    );
+    if (
+      !runner.executable ||
+      basename(runner.gitTransport?.target ?? runner.executable) === "env"
+    )
+      throw unsupported();
+    invocation = runner.executable;
+    args.unshift(executable);
+  }
   return {
-    command: externalPatchCommand(executable, args),
+    command: externalPatchCommand(invocation, args),
     async environment() {
       // Later turns can grant writes to a previously safe search directory.
       const writers = [...(dependencies.patchTransportAccess?.writable ?? [])];
