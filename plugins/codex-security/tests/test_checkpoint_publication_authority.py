@@ -1606,7 +1606,9 @@ def test_selected_terminal_coverage_has_root_worker_parity(
         (True, True, True),
     ],
 )
+@pytest.mark.parametrize("current_checkpoint_time", [50, 300])
 def test_terminal_coverage_replacement_does_not_cross_into_a_partial_attempt(
+    current_checkpoint_time,
     workbench_db,
     publication_scan,
     monkeypatch,
@@ -1630,7 +1632,9 @@ def test_terminal_coverage_replacement_does_not_cross_into_a_partial_attempt(
     if registered:
         register_result(scan, result, accepted_path)
     scan.fail()
-    current = scan.checkpoint(directory, complete=current_terminal, mtime_ns=300)
+    current = scan.checkpoint(
+        directory, complete=current_terminal, mtime_ns=current_checkpoint_time
+    )
     select_checkpoint(directory, current, mtime_ns=300)
 
     interrupt_retry(monkeypatch, scan, scan.recover)

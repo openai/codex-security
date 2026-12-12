@@ -38,6 +38,7 @@ export function createWorkbenchRunner(
   root: string,
   interruptFinalization = false,
   signal?: AbortSignal,
+  workflowVersion?: string,
 ) {
   return async (
     args: string[],
@@ -45,6 +46,11 @@ export function createWorkbenchRunner(
     format: "json" | "text" = "json",
   ) => {
     const command = [workbenchPath, ...args];
+    if (workflowVersion && args[0] === "begin-deep-scan") {
+      const index = command.indexOf("--workflow-version");
+      if (index < 0) throw new Error("Missing workflow version.");
+      command[index + 1] = workflowVersion;
+    }
     if (interruptFinalization && args[0] === "fail-scan")
       command.unshift("-c", interruptPublication);
     const execution = exec(fixturePython, command, {

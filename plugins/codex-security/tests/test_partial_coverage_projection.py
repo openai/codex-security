@@ -473,11 +473,11 @@ def test_missing_projection_keeps_surface_links_and_independent_reviews(
 
 
 @pytest.mark.parametrize(
-    ("worker_attempt", "claimed_attempt", "resolved"),
-    [(1, 1, True), (2, 1, False), (1, True, False)],
+    ("worker_attempt", "claimed_attempt", "retained_origin", "resolved"),
+    [(1, 1, False, True), (2, 1, False, False), (1, True, False, False), (2, 1, True, True)],
 )
-def test_parent_resolution_requires_matching_worker_attempt(
-    publication_scan, stopped_coverage, worker_attempt, claimed_attempt, resolved
+def test_parent_resolution_uses_only_current_or_verified_inherited_attempt(
+    publication_scan, stopped_coverage, worker_attempt, claimed_attempt, retained_origin, resolved
 ):
     scan = publication_scan()
     result = scan.add_worker(attempt=worker_attempt)
@@ -485,6 +485,12 @@ def test_parent_resolution_requires_matching_worker_attempt(
     deferred = {"candidateId": "candidate-1", "reason": "Validate the current attempt."}
     draft = scan.worker_draft(completeness="partial", deferred=[deferred])
     write_result_draft(result, draft, mtime_ns=100)
+    originals = {result: result.read_bytes()}
+    if retained_origin:
+        archived = result.parent / "attempts/attempt-01/result.json"
+        archived.parent.mkdir(parents=True)
+        write_result_draft(archived, {**draft, "complete": False}, mtime_ns=0)
+        originals[archived] = archived.read_bytes()
     surface = review_surface(
         "resolved", "Parent disposition", "rejected", candidate_id=deferred["candidateId"]
     )
@@ -496,6 +502,7 @@ def test_parent_resolution_requires_matching_worker_attempt(
     task = projected_row(worker_id, deferred, "deferred-1", attempt=worker_attempt)
     assert pending == ([] if resolved else [task])
     assert all(type(row["provenance"]["attempt"]) is int for row in pending)
+    assert all(path.read_bytes() == contents for path, contents in originals.items())
 
 
 @pytest.mark.parametrize("selected_checkpoint", [False, True])

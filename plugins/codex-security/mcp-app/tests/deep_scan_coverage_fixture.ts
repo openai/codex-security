@@ -30,6 +30,7 @@ export type DiscoveryAttempt = (context: {
 }) => Promise<void>;
 
 interface CoverageFixtureOptions {
+  workflowVersion?: "deep-scan-mcp/v1" | "deep-security-scan/v2";
   // Prepopulate an accepted legacy reducer from the first N discovery workers.
   acceptedWorkers?: number;
   acceptedFindings?: JsonObject[];
@@ -121,6 +122,7 @@ export async function publishCoverageFixture(
   t: TestContext,
   discovery: DiscoveryAttempt[][],
   {
+    workflowVersion,
     acceptedWorkers = 0,
     acceptedFindings = [],
     outcome = "completion",
@@ -145,6 +147,7 @@ export async function publishCoverageFixture(
     root,
     outcome === "frozen recovery",
     workbenchAbort.signal,
+    workflowVersion,
   );
   const store = new WorkbenchDeepScanStore(runWorkbench);
   let run = await store.begin({

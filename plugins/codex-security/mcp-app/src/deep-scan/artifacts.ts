@@ -1,4 +1,4 @@
-import { promises as fs } from "node:fs";
+import { constants, promises as fs } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { replaceArtifactJson } from "../artifact-io.js";
 import { errorMessage } from "./errors.js";
@@ -101,8 +101,49 @@ export async function requireRegularFile(
 export async function archiveDirectory(
   source: string,
   destination: string,
+  keepSource = false,
 ): Promise<void> {
-  await fs.mkdir(dirname(destination), { recursive: true });
+  const parent = dirname(destination);
+  await fs.mkdir(parent, { recursive: true });
+  if (keepSource) {
+    // A same-thread retry continues in source. Publish the archive only after
+    // copying its readable files, replacing any stale attempt as a unit.
+    const staging = await fs.mkdtemp(join(parent, ".snapshot-"));
+    try {
+      await fs.cp(source, staging, {
+        recursive: true,
+        preserveTimestamps: true,
+        verbatimSymlinks: true,
+        filter: async (source) => {
+          try {
+            const entry = await fs.lstat(source);
+            if (entry.isSymbolicLink()) return true;
+            if (!entry.isDirectory() && !entry.isFile()) return false;
+            await fs.access(
+              source,
+              entry.isDirectory()
+                ? constants.R_OK | constants.X_OK
+                : constants.R_OK,
+            );
+            return true;
+          } catch (error) {
+            if (
+              ["EACCES", "EPERM", "ENOENT"].includes(
+                (error as NodeJS.ErrnoException).code ?? "",
+              )
+            )
+              return false;
+            throw error;
+          }
+        },
+      });
+      await fs.rm(destination, { recursive: true, force: true });
+      await fs.rename(staging, destination);
+    } finally {
+      await fs.rm(staging, { recursive: true, force: true });
+    }
+    return;
+  }
   await fs.rm(destination, { recursive: true, force: true });
   try {
     await fs.rename(source, destination);
