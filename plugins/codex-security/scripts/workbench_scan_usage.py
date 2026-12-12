@@ -676,7 +676,10 @@ def collect_retry_usage(
     stale_writes = _retain_reported_writes(
         current, events, counts, {**confirmations, **surviving}, stored, parents | matched
     )
-    if _token_quality(current) < _token_quality(previous):
+    if _token_quality(current) < _token_quality(previous) and not (
+        current.get("totalTokens") == previous.get("totalTokens")
+        and _newer_worker_minimum(stored, events)
+    ):
         return stored, current, False
     originals = _sdk_clocks(stored, counts, times)
     cutoffs = _sdk_cutoffs(originals, times, surviving)

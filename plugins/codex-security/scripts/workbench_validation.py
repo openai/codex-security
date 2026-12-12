@@ -398,36 +398,40 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
                         )
                     ):
                         allowed.add("rolloutWriteTimes")
+
+                        def valid_floor(key, row):
+                            if key not in write_times or not isinstance(row, dict):
+                                return False
+                            later = row.get("later", [])
+                            if not isinstance(later, list) or ("later" in row and not later):
+                                return False
+                            limit = counts[key]["cacheWriteInputTokens"]
+                            time = write_times[key]
+                            if time is not None:
+                                limit += 1
+                            for item in [{k: v for k, v in row.items() if k != "later"}, *later]:
+                                if (
+                                    not isinstance(item, dict)
+                                    or item.keys() != {"writes", "at"}
+                                    or type(item["writes"]) is not int
+                                    or not 0 < item["writes"] < limit
+                                    or usage_timestamp(item["at"]) is None
+                                    or (
+                                        time
+                                        and usage_timestamp(time) >= usage_timestamp(item["at"])
+                                    )
+                                    or usage_timestamp(item["at"])
+                                    > usage_timestamp(write_bounds[key])
+                                ):
+                                    return False
+                                limit, time = item["writes"], item["at"]
+                            return True
+
                         floors = cost.get("rolloutWriteFloors")
                         if (
                             isinstance(floors, dict)
                             and floors
-                            and all(
-                                key in write_times
-                                and isinstance(row, dict)
-                                and row.keys() == {"writes", "at"}
-                                and type(row["writes"]) is int
-                                and 0 < row["writes"] <= counts[key]["cacheWriteInputTokens"]
-                                and usage_timestamp(row["at"]) is not None
-                                and usage_timestamp(row["at"]) <= usage_timestamp(write_bounds[key])
-                                and (
-                                    (
-                                        write_times[key] is None
-                                        and row["writes"] < counts[key]["cacheWriteInputTokens"]
-                                    )
-                                    or (
-                                        write_times[key] is not None
-                                        and (
-                                            counts[key].get("cacheWriteInputTokensReported")
-                                            is not False
-                                            or row["writes"] < counts[key]["cacheWriteInputTokens"]
-                                        )
-                                        and usage_timestamp(write_times[key])
-                                        < usage_timestamp(row["at"])
-                                    )
-                                )
-                                for key, row in floors.items()
-                            )
+                            and all(valid_floor(key, row) for key, row in floors.items())
                         ):
                             allowed.add("rolloutWriteFloors")
                     cutoffs = cost.get("sdkCutoffs")

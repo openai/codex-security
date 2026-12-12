@@ -483,6 +483,28 @@ def test_sdk_clock_marker_is_private_to_saved_usage(deep, workbench_api):
                 {**mixed, "rolloutWriteFloors": {"thread:worker": {**floor, **change}}}
             )
 
+    # Later, smaller minimums survive a save. Equal or larger counts
+    # would supersede the first one, and cannot be a second minimum.
+    later = {"writes": 7, "at": at}
+
+    def with_later(rows):
+        return {**mixed, "rolloutWriteFloors": {"thread:worker": {**floor, "later": rows}}}
+
+    history = with_later([later])
+    encoded = workbench_api["encode_scan_cost"](history)
+    restored = scan_usage.stored_scan_cost_fields(encoded, for_merge=True)
+    assert merge(restored)["rolloutWriteFloors"] == history["rolloutWriteFloors"]
+    for invalid in (
+        [],
+        [None],
+        [floor],
+        [later, later],
+        [{**later, "writes": 9}],
+        [{**later, "at": deep.at(3).isoformat()}],
+    ):
+        with pytest.raises(SystemExit, match="invalid measured"):
+            workbench_api["encode_scan_cost"](with_later(invalid))
+
     # A complete count can predate confirmation of part of that count.
     complete = {
         **promoted,
@@ -2087,6 +2109,100 @@ def test_an_omission_cannot_confirm_a_workers_zero_writes(deep, reject_retry):
         usage = deep.fail()["scan"]["usage"]
         assert usage["cachedInputTokens"] == 0
         assert usage["cacheWriteInputTokens"] == 12
+
+
+@pytest.mark.parametrize("parent_writes", [None, 0])
+@pytest.mark.parametrize("save_first", [True, False])
+@pytest.mark.parametrize("replay", [True, False])
+def test_worker_minimum_preserves_independent_sibling_updates(
+    deep, parent_writes, save_first, replay
+):
+    deep.write_parent_rollout([_token_event(deep.at(2), 100, writes=parent_writes)])
+    deep.write_rollout("worker", [_token_event(deep.at(4), 150, writes=9)], parent="scan-parent")
+    sibling = (
+        _token_event(deep.at(10), 100, writes=12)
+        if replay
+        else _token_event(deep.at(3), 150, cached_input_tokens=140, writes=0)
+    )
+    deep.write_rollout("sibling", [sibling], parent="scan-parent")
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == (21 if replay else 9)
+
+    def update(name, events):
+        _rollout(deep.target.parent, name, events, parent_thread_id="scan-parent")
+
+    update(
+        "sibling",
+        [_token_event(deep.at(3), 100, writes=12)]
+        if replay
+        else [_token_event(deep.at(7), 150, writes=0)],
+    )
+    if save_first:
+        deep.fail()
+    update(
+        "worker",
+        [
+            _token_event(deep.at(8), 100, writes=13),
+            _token_event(deep.at(9), 150, writes=None),
+        ],
+    )
+    usage = deep.fail()["scan"]["usage"]
+    assert usage["cacheWriteInputTokens"] == (25 if replay else 13)
+    assert usage["cachedInputTokens"] == 0
+    update(
+        "sibling",
+        [_token_event(deep.at(5), 100, writes=0)]
+        if replay
+        else [_token_event(deep.at(5), 150, cached_input_tokens=140, writes=0)],
+    )
+    for _ in range(2):
+        usage = deep.fail()["scan"]["usage"]
+        assert usage["totalTokens"] == (350 if replay else 400)
+        assert usage["cacheWriteInputTokens"] == (25 if replay else 13)
+        assert usage["cachedInputTokens"] == 0
+
+
+@pytest.mark.parametrize("parent_writes", [None, 0])
+@pytest.mark.parametrize("order", list(permutations(range(3))))
+@pytest.mark.parametrize("correction, expected", [(5, 12), (7, 9), (10, 0)])
+def test_worker_minimum_expires_only_after_its_own_correction(
+    deep, parent_writes, order, correction, expected
+):
+    deep.write_parent_rollout([_token_event(deep.at(2), 100, writes=parent_writes)])
+    deep.write_rollout("worker", [_token_event(deep.at(4), 150, writes=13)], parent="scan-parent")
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 13
+
+    def partial(delay, count):
+        return [
+            _token_event(deep.at(delay), 100, writes=count),
+            _token_event(deep.at(delay + 1), 150, writes=None),
+        ]
+
+    reports = [partial(6, 12), partial(8, 9), [_token_event(deep.at(correction), 150, writes=0)]]
+    for index in order:
+        _rollout(deep.target.parent, "worker", reports[index], parent_thread_id="scan-parent")
+        usage = deep.fail()["scan"]["usage"]
+        assert usage["totalTokens"] == 250
+    assert usage["cacheWriteInputTokens"] == expected
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == expected
+
+
+@pytest.mark.parametrize("order", list(permutations(range(3))))
+@pytest.mark.parametrize("parent_writes", [None, 0])
+def test_worker_minimum_keeps_the_latest_complete_report_time(deep, order, parent_writes):
+    deep.write_parent_rollout([_token_event(deep.at(2), 100, writes=parent_writes)])
+    reports = [
+        [_token_event(deep.at(3), 150, writes=15)],
+        [_token_event(deep.at(4), 150, writes=13)],
+        [_token_event(deep.at(6), 100, writes=14), _token_event(deep.at(7), 150, writes=None)],
+    ]
+    deep.write_rollout("worker", reports[order[0]], parent="scan-parent")
+    deep.fail()
+    for index in order[1:]:
+        _rollout(deep.target.parent, "worker", reports[index], parent_thread_id="scan-parent")
+        usage = deep.fail()["scan"]["usage"]
+        assert usage["totalTokens"] == 250
+    assert usage["cacheWriteInputTokens"] == 14
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 14
 
 
 @pytest.mark.parametrize("order", list(permutations(range(3))))

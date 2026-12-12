@@ -592,21 +592,39 @@ def _newer_worker_minimum(previous: Mapping[str, Any], events: RolloutEvents | N
         prior = saved[key]
         if event.counts == prior:
             continue
-        at = event.writes_at or event.at
-        if (
-            not at
-            or not (confirmed := write_times.get(key, times.get(key)))
-            or prior.get("cacheWriteInputTokensReported") is False
-            or key in previous.get("rolloutWriteCounters", {})
-            or event.sdk_writes
-            or event.counts.get("cacheWriteInputTokensReported") is not False
-            or event.counts["cacheWriteInputTokens"] <= prior["cacheWriteInputTokens"]
-            or _breakdown(event.counts) != _breakdown(prior)
-            or _timestamp_ns(at) <= _timestamp_ns(confirmed)
-        ):
+        if not event.at or key not in times or event.sdk_writes:
             return False
-        increased = True
+        if (
+            prior.get("cacheWriteInputTokensReported") is not False
+            and event.counts.get("cacheWriteInputTokensReported") is False
+            and _breakdown(event.counts) == _breakdown(prior)
+            and event.counts["cacheWriteInputTokens"] > prior["cacheWriteInputTokens"]
+            and key not in previous.get("rolloutWriteCounters", {})
+            and (confirmed := write_times.get(key, times[key]))
+            and event.write_floor
+            and _timestamp_ns(event.write_floor["at"]) > _timestamp_ns(confirmed)
+        ):
+            increased = True
+        elif _timestamp_ns(event.at) <= _timestamp_ns(times[key]):
+            return False
     return increased
+
+
+def _write_minima(row: dict[str, Any] | None) -> list[dict[str, Any]]:
+    if not row:
+        return []
+    return [{"at": row["at"], "writes": row["writes"]}, *row.get("later", [])]
+
+
+def _dated_minima(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Keep a minimum only if no later report confirms at least that many writes."""
+    kept = []
+    for row in sorted(rows, key=lambda r: (_timestamp_ns(r["at"]), r["writes"]), reverse=True):
+        if not kept or row["writes"] > kept[-1]["writes"]:
+            kept.append(row)
+    if len(kept) < 2:
+        return kept[0] if kept else None
+    return {**kept[-1], "later": kept[-2::-1]}
 
 
 def _merge_write_floors(
@@ -619,6 +637,7 @@ def _merge_write_floors(
         if key not in bounds:
             continue
         current = merged["rolloutCounts"][key]
+        rows = []
         for prior in observations:
             previous = prior.get("rolloutCounts", {}).get(key)
             if previous is None or _breakdown(previous) != _breakdown(current):
@@ -627,21 +646,18 @@ def _merge_write_floors(
             if not floor:
                 read = prior.get("rolloutTimes", {}).get(key)
                 floor = _write_floor(previous, prior.get("rolloutWriteTimes", {}).get(key, read))
-            if not floor or floor["writes"] > current["cacheWriteInputTokens"]:
-                continue
-            if floor["writes"] == current["cacheWriteInputTokens"] and (
-                at is None or current.get("cacheWriteInputTokensReported") is False
-            ):
-                continue
-            # An earlier complete report can establish extra writes without
-            # changing when the worker confirmed the smaller subtotal.
-            if at is not None and _timestamp_ns(at) >= _timestamp_ns(floor["at"]):
-                continue
-            # A rejected retry cannot move the clock past the winning read.
-            if _timestamp_ns(floor["at"]) > _timestamp_ns(bounds[key]):
-                continue
-            if key not in floors or _timestamp_ns(floor["at"]) > _timestamp_ns(floors[key]["at"]):
-                floors[key] = floor
+            for row in _write_minima(floor):
+                if row["writes"] > current["cacheWriteInputTokens"]:
+                    continue
+                if at is None and row["writes"] == current["cacheWriteInputTokens"]:
+                    continue
+                if at is not None and _timestamp_ns(at) >= _timestamp_ns(row["at"]):
+                    continue
+                # A rejected retry cannot move the clock past the winning read.
+                if _timestamp_ns(row["at"]) <= _timestamp_ns(bounds[key]):
+                    rows.append(row)
+        if minimum := _dated_minima(rows):
+            floors[key] = minimum
     if floors:
         merged["rolloutWriteFloors"] = floors
 
@@ -710,7 +726,10 @@ def _merge_write_counters(
             and event.counts.get("cacheWriteInputTokensReported") is False
             and _breakdown(event.counts) == _breakdown(previous)
         )
-        if previous.get("cacheWriteInputTokensReported") is False:
+        # When a minimum overtakes a complete report, the earlier
+        # timestamp still rules out replays of older complete reports.
+        promoted = floor and complete and floor["writes"] == previous["cacheWriteInputTokens"]
+        if previous.get("cacheWriteInputTokensReported") is False and not promoted:
             prior_at = write_times.get(key, times[key])
             if partial and prior_at and event.at:
                 # Keep the larger count with its own timestamp. A later
@@ -744,6 +763,13 @@ def _merge_write_counters(
             newer = _timestamp_ns(reported) > _timestamp_ns(complete)
             extra = previous["cacheWriteInputTokens"] - event.counts["cacheWriteInputTokens"]
             if newer and extra < 0:
+                events[key] = replace(
+                    event,
+                    at=max(times[key], event.at, key=_timestamp_ns),
+                    writes_at=complete,
+                    write_floor=_write_floor(event.counts, reported),
+                )
+                matched.add(key)
                 continue
             usage["cacheWriteInputTokens"] += extra
             usage["byRole"]["workers"]["cacheWriteInputTokens"] += extra
@@ -759,10 +785,35 @@ def _merge_write_counters(
             continue
         if not floor:
             continue
+        reported = event.writes_at or event.at
+        if (
+            promoted
+            and reported
+            and event.at
+            and not event.sdk_writes
+            and _breakdown(event.counts) == _breakdown(previous)
+            and _timestamp_ns(reported) <= _timestamp_ns(complete)
+        ):
+            extra = previous["cacheWriteInputTokens"] - event.counts["cacheWriteInputTokens"]
+            usage["cacheWriteInputTokens"] += extra
+            usage["byRole"]["workers"]["cacheWriteInputTokens"] += extra
+            events[key] = RolloutEvent(
+                max(times[key], event.at, key=_timestamp_ns), previous, complete, write_floor=floor
+            )
+            matched.add(key)
+            restored = True
+            continue
         if not event.supplies_writes(saved[key], complete, sdk_only=complete is None):
             continue
-        reported = event.writes_at or event.at
-        if _timestamp_ns(reported) > _timestamp_ns(floor["at"]):
+        floor = next(
+            (
+                row
+                for row in _write_minima(floor)
+                if _timestamp_ns(reported) <= _timestamp_ns(row["at"])
+            ),
+            None,
+        )
+        if floor is None:
             continue
         change = floor["writes"] - event.counts["cacheWriteInputTokens"]
         if change < 0:
