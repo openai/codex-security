@@ -30,6 +30,12 @@ import {
   severityCheckpoint,
   type SeverityCheckpoint,
 } from "./severity";
+import {
+  listGlobalFindings,
+  listRepositories,
+  type GlobalFindings,
+  type RepositoryList,
+} from "./finding-index";
 import { scanFeedback } from "./scan-feedback";
 import { listScans, type ScanList } from "./scan-list";
 import { readScanRecipe, renameScan } from "./scan-metadata";
@@ -45,6 +51,16 @@ export async function workbenchCommand(
     payload: unknown;
   };
   const { stateDirectory, payload } = request;
+  if (command === "list-global-findings")
+    return listGlobalFindings(
+      workbenchDatabasePath(stateDirectory),
+      payload as GlobalFindings,
+    );
+  if (command === "list-repositories")
+    return listRepositories(
+      workbenchDatabasePath(stateDirectory),
+      payload as RepositoryList,
+    );
   if (command === "list-scans")
     return listScans(
       workbenchDatabasePath(stateDirectory),

@@ -104,6 +104,13 @@ export function repositoryScope(
   requested: string,
   decoder: TextDecoder,
 ): RepositoryScope | undefined {
+  return repositoryScopeReader(database, decoder)(requested);
+}
+
+export function repositoryScopeReader(
+  database: DatabaseSync,
+  decoder: TextDecoder,
+) {
   const targets: Target[] = [];
   for (const row of database
     .prepare(
@@ -121,71 +128,81 @@ export function repositoryScope(
     });
   }
 
+  const byPath = new Map(targets.map((target) => [target.path, target]));
   function targetAt(path: string) {
     const canonical = resolvedPathText(path, false);
     return (
-      targets.find((t) => t.path === path) ??
-      targets.find((t) => t.path === canonical) ??
+      byPath.get(path) ??
+      byPath.get(canonical) ??
       targets.find((t) => sameFile(t.path, path))
     );
   }
-  try {
-    let path = requested;
-    let target = targetAt(path);
-    if (!statSync(path, { throwIfNoEntry: false })) {
-      // A deleted worktree keeps only its own history, never its siblings'.
-      return target
-        ? { path, clause: "scans.target_id = ?", values: [target.id] }
-        : { path, clause: "0", values: [] };
-    }
+  // Discovery already protects every recorded path. Reuse those tools only
+  // within this snapshot, and only for exact recorded paths.
+  let recordedTools: ReturnType<typeof historyTools>;
+  return (requested: string): RepositoryScope | undefined => {
+    try {
+      let path = requested;
+      let target = targetAt(path);
+      if (!statSync(path, { throwIfNoEntry: false })) {
+        // A deleted worktree keeps only its own history, never its siblings'.
+        return target
+          ? { path, clause: "scans.target_id = ?", values: [target.id] }
+          : { path, clause: "0", values: [] };
+      }
 
-    const tools = historyTools(database, targets, path);
-    if (!tools) return;
-    const inspect = (selected: string) =>
-      linuxGitGeneration(selected, tools.git, tools.stat);
-    let live = inspect(target?.path ?? path);
-    if (!live) return;
-    // A component with its own history, even in a sibling worktree, wins
-    // over the enclosing checkout.
-    if (
-      !target &&
-      live.relative !== "." &&
-      !database
-        .prepare("SELECT 1 FROM scans WHERE repository_generation = ? LIMIT 1")
-        .get(live.generation)
-    ) {
-      path = live.root;
-      target = targetAt(path);
-      live = inspect(target?.path ?? path);
+      const tools = byPath.has(path)
+        ? (recordedTools ??= historyTools(database, targets, path))
+        : historyTools(database, targets, path);
+      if (!tools) return;
+      const inspect = (selected: string) =>
+        linuxGitGeneration(selected, tools.git, tools.stat);
+      let live = inspect(target?.path ?? path);
       if (!live) return;
-    }
+      // A component with its own history, even in a sibling worktree, wins
+      // over the enclosing checkout.
+      if (
+        !target &&
+        live.relative !== "." &&
+        !database
+          .prepare(
+            "SELECT 1 FROM scans WHERE repository_generation = ? LIMIT 1",
+          )
+          .get(live.generation)
+      ) {
+        path = live.root;
+        target = targetAt(path);
+        live = inspect(target?.path ?? path);
+        if (!live) return;
+      }
 
-    if (target && target.identity !== live.generation) return;
-    const owner = statSync(target?.path ?? path, { bigint: true });
-    if (owner.dev >= 1n << 63n || owner.ino >= 1n << 63n) return;
-    const stale = database
-      .prepare(
-        `SELECT 1 FROM scans
+      if (target && target.identity !== live.generation) return;
+      const owner = statSync(target?.path ?? path, { bigint: true });
+      if (owner.dev >= 1n << 63n || owner.ino >= 1n << 63n) return;
+      const stale = database
+        .prepare(
+          `SELECT 1 FROM scans
          WHERE (target_id = ? OR target_path = ?)
            AND (target_device IS NOT ? OR target_inode IS NOT ? OR repository_generation IS NOT ?)
          LIMIT 1`,
-      )
-      .get(
-        target?.id ?? "",
-        target?.path ?? path,
-        owner.dev,
-        owner.ino,
-        live.generation,
-      );
-    if (stale) return;
-    return {
-      path,
-      generation: live.generation,
-      clause: "scans.repository_generation = ?",
-      values: [live.generation],
-    };
-  } catch (error) {
-    if (error instanceof Error && "syscall" in error) return;
-    throw error;
-  }
+        )
+        .get(
+          target?.id ?? "",
+          target?.path ?? path,
+          owner.dev,
+          owner.ino,
+          live.generation,
+        );
+      if (stale) return;
+      return {
+        path,
+        generation: live.generation,
+        clause: "scans.repository_generation = ?",
+        values: [live.generation],
+      };
+    } catch (error) {
+      if (error instanceof Error && "syscall" in error) return;
+      throw error;
+    }
+  };
 }

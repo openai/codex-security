@@ -1,40 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
-import { compareCodePoints, parseJson } from "../helpers/json";
+import { parseJson } from "../helpers/json";
 import { truncateUtf8 } from "../helpers/source-preview";
 import { databaseEncoding, readHistory } from "./database";
 import { repositoryScope } from "./repository-scope";
-import { scanStartKey } from "./scan-summary";
+import { findingGroups } from "./finding-groups";
 import { resolveScanId } from "./scan-thread";
-
-// A comparison may connect different finding IDs through several scans.
-// Both endpoints must be in the verified repository generation.
-function matchedFindings(database: DatabaseSync, generation: string) {
-  const parents = new Map<string, string>();
-  function root(id: string): string {
-    while (parents.has(id)) {
-      const parent = parents.get(id)!;
-      const next = parents.get(parent) ?? parent;
-      parents.set(id, next);
-      id = next;
-    }
-    return id;
-  }
-  const matches = database.prepare(`
-    SELECT json_array(a.finding_id, b.finding_id) AS pair
-    FROM scan_comparison_matches m
-    JOIN finding_occurrences a ON a.id = m.before_occurrence_id
-    JOIN finding_occurrences b ON b.id = m.after_occurrence_id
-    JOIN scans sa ON sa.id = a.scan_id
-    JOIN scans sb ON sb.id = b.scan_id
-    WHERE sa.repository_generation = ? AND sb.repository_generation = ?`);
-  for (const row of matches.iterate(generation, generation)) {
-    const [a, b] = JSON.parse(String(row.pair)) as [string, string];
-    const left = root(a),
-      right = root(b);
-    if (left !== right) parents.set(right, left);
-  }
-  return root;
-}
 
 // Rank every eligible occurrence before filtering. A newer, unreviewed
 // occurrence can displace an older dismissal of the same finding.
@@ -91,54 +61,21 @@ type Preview = {
   role: string | null;
 };
 
-type Decision = { time: string; id: string; dismissed: boolean };
-
 function reviewedFeedback(
   database: DatabaseSync,
   generation: string,
   scanId: string,
   targetId: string,
 ) {
-  const root = matchedFindings(database, generation);
-  const decisions = new Map<string, Decision>();
-  const times = new Map<string, string>();
-  // Like Python's finding index, include explicit decisions from the current
-  // scan and unfinished scans. A reopen on any linked ID vetoes the preview.
-  const rows = database.prepare(`
-    SELECT json_array(o.id, o.finding_id, t.updated_at, s.completed_at,
-      o.created_at, s.started_at, s.updated_at) AS history,
-      t.status = 'closed' AND t.close_reason = 'false_positive' AS dismissed
-    FROM finding_occurrences o JOIN scans s ON s.id = o.scan_id
-    LEFT JOIN finding_triage t ON t.occurrence_id = o.id
-    WHERE s.repository_generation = ?`);
-  for (const row of rows.iterate(generation)) {
-    const [id, finding, updated, ...timestamps] = JSON.parse(
-      String(row.history),
-    ) as [string, string, string | null, ...(string | null)[]];
-    // The index also parses occurrence and scan timestamps. Let Python handle
-    // invalid or legacy values even when the row cannot supply a preview.
-    for (const timestamp of [updated, ...timestamps]) {
-      if (timestamp === null || times.has(timestamp)) continue;
-      const key = scanStartKey(timestamp);
-      if (!key || key === "legacy") return { requiresPython: true };
-      times.set(timestamp, key);
-    }
-    if (updated === null) continue;
-    const group = root(finding);
-    // Python datetime compares decisions to microseconds. Source ordering
-    // below uses the entire fraction, including sub-nanosecond digits.
-    const [seconds, fraction] = times.get(updated)!.split(".");
-    const time = seconds + fraction.slice(0, 6).padEnd(6, "0");
-    const previous = decisions.get(group);
-    if (
-      !previous ||
-      time > previous.time ||
-      (time === previous.time && compareCodePoints(id, previous.id) > 0)
+  const index = findingGroups(database, generation);
+  if (!index) return { requiresPython: true };
+  const { root, groups, times } = index;
+  if (
+    ![...groups.values()].some(
+      (group) => group.decision?.reason === "false_positive",
     )
-      decisions.set(group, { time, id, dismissed: Boolean(row.dismissed) });
-  }
-
-  if (!decisions.size) return { scanId, targetId, falsePositives: [] };
+  )
+    return { scanId, targetId, falsePositives: [] };
   database.function(
     "feedback_time",
     { deterministic: true },
@@ -158,9 +95,11 @@ function reviewedFeedback(
       endLine,
       ...source
     } = parseJson(String(row.preview)) as Preview;
-    const group = root(source.findingId);
-    if (!decisions.get(group)?.dismissed) continue;
-    decisions.delete(group);
+    const group = root(generation, source.findingId);
+    const decision = groups.get(group)?.decision;
+    if (decision?.status !== "closed" || decision.reason !== "false_positive")
+      continue;
+    groups.delete(group);
     falsePositives.push({
       ...source,
       identity: { anchor, ...(instance === null ? {} : { instance }) },

@@ -4,56 +4,25 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseJson } from "../src/helpers/json.ts";
 import { bundledMcpUrl } from "./import-module.ts";
-import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
+import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 
 const helper = fileURLToPath(bundledMcpUrl("helpers"));
-const git = "/usr/bin/git";
 
 test(
   "feedback agrees with Python across linked checkouts and matched decisions",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { state, request, command, runWorkbench, openDatabase, targetPath } =
-      await createWorkbenchFixture(t);
-    const linked = targetPath + "-linked";
-    const previous = process.env.CODEX_SECURITY_GIT;
-    process.env.CODEX_SECURITY_GIT = git;
-    t.after(() => {
-      if (previous === undefined) delete process.env.CODEX_SECURITY_GIT;
-      else process.env.CODEX_SECURITY_GIT = previous;
-    });
-    for (const args of [
-      ["init", "-q"],
-      ["add", "fixture.py"],
-      [
-        "-c",
-        "user.name=Fixture",
-        "-c",
-        "user.email=fixture@example.invalid",
-        "commit",
-        "--no-gpg-sign",
-        "-qm",
-        "fixture",
-      ],
-      ["worktree", "add", "--quiet", "--detach", linked],
-    ])
-      execFileSync(git, args, { cwd: targetPath });
-
-    async function start(path: string, completion?: string): Promise<string> {
-      const { deepScan } = await command("begin-deep-scan", {
-        ...request,
-        targetPath: path,
-      });
-      if (completion)
-        openDatabase()
-          .prepare(
-            "UPDATE scans SET status='complete', completed_at=? WHERE id=?",
-          )
-          .run(completion, deepScan.scanId);
-      return deepScan.scanId;
-    }
+    const {
+      state,
+      runWorkbench,
+      openDatabase,
+      targetPath,
+      linked,
+      git,
+      start,
+    } = await createRepositoryHistory(t);
     const clone = targetPath + "-clone";
-    execFileSync(git, ["clone", "--quiet", targetPath, clone]);
+    git("clone", "--quiet", targetPath, clone);
     const unrelated = await start(clone, "2099-01-04T00:00:00Z");
     const first = await start(targetPath, "2099-01-01T00:00:00Z");
     const second = await start(linked, "2099-01-02T00:00:00Z");

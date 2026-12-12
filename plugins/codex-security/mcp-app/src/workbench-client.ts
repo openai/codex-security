@@ -73,7 +73,8 @@ async function resolveScanRoot(): Promise<string> {
 }
 
 export async function savedScanCommand(
-  command: "rename-scan" | "list-scans",
+  command:
+    "rename-scan" | "list-scans" | "list-global-findings" | "list-repositories",
   fields: WorkbenchFields,
 ): Promise<JsonObject> {
   const stateDirectory = bundledDirectory(process.env.CODEX_SECURITY_STATE_DIR);
@@ -86,7 +87,7 @@ export async function savedScanCommand(
         typeof value === "string" ? value.toWellFormed() : value,
     );
     const result = await executeWorkbench([command], input);
-    if (command !== "list-scans" || result.requiresPython !== true)
+    if (command === "rename-scan" || result.requiresPython !== true)
       return result;
   }
   return runWorkbench(workbenchArgs(command, fields));

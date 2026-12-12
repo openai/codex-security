@@ -2425,7 +2425,12 @@ function workbench(
   fields: WorkbenchFields,
   input?: string | Buffer,
 ) {
-  if (command === "list-scans" || command === "rename-scan")
+  if (
+    command === "list-scans" ||
+    command === "rename-scan" ||
+    command === "list-global-findings" ||
+    command === "list-repositories"
+  )
     return savedScanCommand(command, fields);
   return runWorkbench(workbenchArgs(command, fields), input);
 }
