@@ -301,20 +301,26 @@ test("detached or malformed Git directories remain protected beside ordinary sou
     await policy(path);
     metadata.push(path);
   }
-  for (const [file, contents] of [
+  for (const [file, contents, alias] of [
     ["HEAD", "application header"],
+    ["header", "linked application header", "HEAD"],
     ["config", "[app]\nname = example\n"],
+    ["app.config", "[app]\nname = example\n", "config"],
   ] as const) {
     const dir = join(f.repository, "source-" + file);
     await mkdir(join(dir, "objects"), { recursive: true });
     await mkdir(join(dir, "refs"));
     await writeFile(join(dir, file), contents);
+    if (alias) await symlink(join(dir, file), join(dir, alias), "file");
+    if ((alias ?? file) === "HEAD") await mkdir(join(dir, "commondir"));
     await policy(join(dir, "objects"));
   }
   const inventory = await inspect(f.repository);
   expect(inventory.policyPaths).toEqual([
     "source-HEAD/objects/SECURITY.md",
+    "source-app.config/objects/SECURITY.md",
     "source-config/objects/SECURITY.md",
+    "source-header/objects/SECURITY.md",
   ]);
   expect(inventory.gitMetadataPaths).toEqual(expect.arrayContaining(metadata));
   expect(await readFile(join(f.repository, "malformed/config"), "utf8")).toBe(
@@ -333,6 +339,10 @@ test("copied worktree metadata protects its common directory and alternate objec
   const f = await fixture();
   const linked = createPolicyWorktree(f.repository, f.root);
   const archived = join(f.repository, "archived-admin");
+  await writeFile(
+    join(f.repository, ".gitignore"),
+    "/archived-admin/\n/shared-data/\n",
+  );
   const common = join(f.repository, "shared-data");
   const store = join(f.repository, "cache");
   await cp(join(f.repository, ".git"), common, { recursive: true });
@@ -348,6 +358,29 @@ test("copied worktree metadata protects its common directory and alternate objec
     expect.arrayContaining([archived, common, store]),
   );
 });
+
+test.each(["commondir", "config", "objects/info/alternates", "objects/info"])(
+  "policy discovery refuses linked Git metadata at %s",
+  async (name) => {
+    const { repository } = await fixture();
+    init(repository);
+    const archived = join(repository, "archived");
+    init(repository, "--bare", archived);
+    const pointer = join(archived, name);
+    const target = join(archived, "original");
+    if (name === "objects/info" || name === "config")
+      await rename(pointer, target);
+    else await writeFile(target, "objects\n");
+    await symlink(target, pointer, name === "objects/info" ? dirLink : "file");
+    const check = () =>
+      expect(inspect(repository)).rejects.toThrow(
+        "Unexpected symbolic link in Git metadata",
+      );
+    if (name === "commondir") await check();
+    await rm(join(archived, "HEAD"));
+    await check();
+  },
+);
 
 test("bare and headless metadata protect relocated primary and alternate stores", async () => {
   const f = await fixture();
@@ -487,6 +520,24 @@ test.skipIf(process.platform !== "linux")(
   },
 );
 
+test.skipIf(process.platform !== "linux")(
+  "reports a non-UTF-8 directory name during policy discovery",
+  async () => {
+    const f = await fixture();
+    init(f.repository);
+    const raw = Buffer.concat([
+      Buffer.from(join(f.repository, "dependency-")),
+      Buffer.from([0xff]),
+    ]);
+    await mkdir(raw);
+    try {
+      await expect(inspect(f.repository)).rejects.toThrow("valid UTF-8");
+    } finally {
+      await rm(raw, { recursive: true });
+    }
+  },
+);
+
 test("leaves Git-ignored dependencies out of the policy inventory", async () => {
   const f = await fixture();
   policyGit(f.repository, "init", "--quiet");
@@ -497,7 +548,9 @@ test("leaves Git-ignored dependencies out of the policy inventory", async () => 
   await writeFile(join(f.repository, "SECURITY.md"), POLICY);
   for (const directory of [
     "node_modules/dependency",
+    "node_modules/dependency/nested",
     "node_modules/tracked",
+    "node_modules/tracked/nested",
     ".venv/src/dependency",
     "services/api",
   ]) {
@@ -512,6 +565,7 @@ test("leaves Git-ignored dependencies out of the policy inventory", async () => 
   expect(inventory.policyPaths).toEqual([
     "SECURITY.md",
     "node_modules/tracked/SECURITY.md",
+    "node_modules/tracked/nested/SECURITY.md",
     "services/api/SECURITY.md",
   ]);
   const selectedDependency = await inspectSecurityPolicySources(
@@ -576,6 +630,57 @@ test("rejects files, outside paths, and outside directory links", async () => {
   await expect(
     resolveSecurityPolicyTarget(f.repository, "external"),
   ).rejects.toThrow("outside the repository");
+});
+
+test.each(["service/jobs", ".github"])(
+  "a change to %s guidance prevents draft completion",
+  async (directory) => {
+    const f = await fixture();
+    const nested = join(f.repository, directory);
+    await mkdir(join(f.repository, "service"));
+    await mkdir(nested);
+    await policy(nested, "Internal jobs only");
+    await expect(
+      f.generate({
+        path: "service",
+        run: async (stage, prompt) => {
+          if (stage === "architecture") {
+            expect(prompt).toContain("Internal jobs only");
+            await policy(nested, "External jobs allowed");
+          }
+          return stageResult(stage);
+        },
+      }),
+    ).rejects.toThrow("changed after");
+    expect(await policyCheckpoint(f)).toMatchObject({
+      status: "threat_model_ready",
+    });
+    expect(await readFile(guidance(nested), "utf8")).toBe(
+      "External jobs allowed",
+    );
+  },
+);
+
+test("a blocked final policy retains its reason and review notes with the partial draft", async () => {
+  const f = await fixture();
+  await expect(
+    f.generate({
+      run: async (stage) => ({
+        ...stageResult(stage),
+        blockedReason:
+          stage === "policy" ? "Missing interface definition" : null,
+      }),
+    }),
+  ).rejects.toThrow("Missing interface definition");
+  expect(await readFile(guidance(f.outputDir), "utf8")).toBe(POLICY);
+  expect(await policyCheckpoint(f)).toMatchObject({
+    status: "blocked",
+    reviewNotes: expect.arrayContaining([
+      ...stageResult("architecture").questions,
+      ...stageResult("policy").reviewNotes,
+      expect.stringContaining("Missing interface definition"),
+    ]),
+  });
 });
 
 test("an interrupted model stage preserves only completed evidence", async () => {

@@ -114,6 +114,19 @@ test("Tenzai verifies the declared checkout even for empty reports and normalize
   const wrongId = structuredClone(preview);
   wrongId.findings[0]!.source_finding_id = "different-id";
   await expect(fixture.prepareNormalized(wrongId)).rejects.toThrow(/identity/u);
+  const wrongTest = structuredClone(preview);
+  wrongTest.findings[0]!.evidence.source_scan_id = "another-test";
+  await expect(fixture.prepareNormalized(wrongTest)).rejects.toThrow(
+    "Test and application",
+  );
+  for (const provider of ["wiz", "custom"])
+    await expect(
+      prepareNormalizedLocalImport(
+        preview,
+        { ...source, provider, repository: fixture.repository },
+        { environment: fixture.environment },
+      ),
+    ).rejects.toThrow(/tenzai provider/u);
   for (const field of ["testId", "appId"]) {
     const other = structuredClone(preview);
     other.report![field] = "foreign";
@@ -140,11 +153,41 @@ test("Tenzai verifies the declared checkout even for empty reports and normalize
     updated: 0,
     unchanged: 0,
   });
+});
+
+test("Tenzai keeps the SCM mapping and checks every retained repository", async () => {
+  const url = "https://git.example.test/team/project";
+  await using fixture = await localReportFixture(
+    "tenzai.json",
+    { ...source, sourceRepositoryUrl: url },
+    { remote: url },
+  );
+  await fixture.writeJson([finding]);
+  const { preview } = await fixture.prepare();
   await expect(
-    prepareNormalizedLocalImport(
-      preview,
-      { ...source, provider: "wiz", repository: fixture.repository },
-      { environment: fixture.environment },
-    ),
-  ).rejects.toThrow(/tenzai provider/u);
+    fixture.prepareNormalized(preview, {
+      sourceRepositories: [{ url: url + ".git" }],
+    }),
+  ).rejects.toThrow(/repository/u);
+  const conflicting = structuredClone(preview);
+  conflicting.findings[0]!.evidence.details = {
+    kind: "sast",
+    repository: { url: url + "/other" },
+  };
+  await expect(fixture.prepareNormalized(conflicting)).rejects.toThrow(
+    /repository/u,
+  );
+  fixture.git(
+    "remote",
+    "set-url",
+    "origin",
+    "git@git.example.test:team/project.git",
+  );
+  await expect(fixture.prepareNormalized(preview)).rejects.toThrow(
+    /fetch remote/u,
+  );
+  const plan = await fixture.prepareNormalized(preview, {
+    sourceRepositories: [{ url, platform: "github" }],
+  });
+  expect(plan.matchesRepositoryRemote).toBe(true);
 });

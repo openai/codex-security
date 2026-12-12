@@ -1,5 +1,7 @@
 /* Generated from the plugin JSON Schemas. Run `pnpm generate:models`. */
 
+export type TextList = string[];
+
 export interface ScaResult {
   schemaVersion: "sca/v0";
   status: "completed" | "partial" | "failed";
@@ -126,9 +128,9 @@ export interface TriageFinding {
     claimed_sink: string;
     claimed_control: string;
     affected_version_or_path: string;
-    preconditions: string[];
+    preconditions: TextList;
     impact: string;
-    references: string[];
+    references: TextList;
   };
   verdict: "confirmed" | "not_actionable" | "needs_review";
   confidence: "high" | "medium" | "low";
@@ -138,7 +140,7 @@ export interface TriageFinding {
     lines: string;
     detail: string;
   }[];
-  reachable_path: string[];
+  reachable_path: TextList;
   boundary_assessment: {
     product_surface: string;
     source_trust:
@@ -156,9 +158,9 @@ export interface TriageFinding {
     rationale: string;
     drivers: string[];
   };
-  evidence: string[];
-  counterevidence: string[];
-  proof_gaps: string[];
+  evidence: TextList;
+  counterevidence: TextList;
+  proof_gaps: TextList;
   recommended_next_step: string;
   fix_finding_handoff: string | null;
 }

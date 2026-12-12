@@ -98,9 +98,10 @@ export async function dependencyTriageContract(pluginRoot: string) {
     ...schema,
     properties: { ...properties, findings: { type: "array" } },
   });
-  const validateFinding = ajv.compile<TriageFinding>(
-    properties["findings"]!["items"] as Record<string, unknown>,
-  );
+  const validateFinding = ajv.compile<TriageFinding>({
+    definitions: schema["definitions"],
+    ...(properties["findings"]!["items"] as Record<string, unknown>),
+  });
   return {
     schema: modelOutputSchema(schema) as Record<string, unknown>,
     skillPath: join(pluginRoot, files[0]!),

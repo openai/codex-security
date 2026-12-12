@@ -909,6 +909,145 @@ test("standard scans do not require Deep Scan plugin capabilities", async () => 
   }
 });
 
+test("fresh and resumed discovery use native provider headers without OpenAI account auth", async () => {
+  if (
+    runTestInSubprocess(
+      import.meta.path,
+      "fresh and resumed discovery use native provider headers without OpenAI account auth",
+    )
+  )
+    return;
+  const root = await temporaryDirectory();
+  const repository = join(root, "repository");
+  const home = join(root, "ambient");
+  const state = join(root, "state");
+  await mkdir(repository);
+  await mkdir(home, { mode: 0o700 });
+  await writeFile(
+    join(home, "auth.json"),
+    JSON.stringify({
+      auth_mode: "apikey",
+      OPENAI_API_KEY: "synthetic-ambient",
+    }),
+    { mode: 0o600 },
+  );
+  const inference: (string | null)[] = [];
+  const accountRequests: string[] = [];
+  using server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const path = new URL(request.url).pathname;
+      const hasAccount =
+        request.headers.has("authorization") ||
+        request.headers.has("chatgpt-account-id");
+      if (hasAccount) accountRequests.push(path);
+      if (path !== "/v1/responses") return Response.json({});
+      inference.push(request.headers.get("x-api-key"));
+      return new Response(
+        'data: {"type":"response.completed","response":{"id":"synthetic","output":[]}}\n\n',
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    },
+  });
+  const managed = join(state, "codex-home");
+  await mkdir(managed, { recursive: true, mode: 0o700 });
+  await writeFile(
+    join(managed, "config.toml"),
+    stringifyToml({ chatgpt_base_url: new URL("/workspace", server.url).href }),
+    { mode: 0o600 },
+  );
+  const { CodexSdkWorkerExecutor } = await import(workerExecutorUrl);
+  const promptPath = join(repository, "prompt");
+  await writeFile(promptPath, "Inspect the synthetic source.");
+  await using client = new TestClient(
+    {
+      pluginPath: PLUGIN_ROOT,
+      codexOverrides: {
+        model: "gpt-test",
+        model_catalog_json: modelCatalog,
+        profile: "selected",
+        profiles: {
+          selected: {
+            model_provider: "gateway",
+            chatgpt_base_url: new URL("/project", server.url).href,
+          },
+        },
+        model_providers: {
+          gateway: {
+            name: "Gateway",
+            base_url: new URL("/v1", server.url).href,
+            wire_api: "responses",
+            requires_openai_auth: false,
+            env_http_headers: { "X-Api-Key": "CODEX_API_KEY" },
+            supports_websockets: false,
+          },
+          unused: {
+            name: "Unused",
+            env_http_headers: { "X-Other": "OPENAI_API_KEY" },
+          },
+        },
+      },
+    },
+    {
+      environment: {
+        CODEX_HOME: home,
+        CODEX_SECURITY_STATE_DIR: state,
+        OPENAI_API_KEY: "synthetic-openai",
+        CODEX_API_KEY: "synthetic-codex",
+      },
+      resolvePluginPython: async () => "/managed/python",
+      repositoryRevision: async () => "deadbeef",
+      createCodex: async (options) => {
+        expect(options.apiKey).toBeUndefined();
+        expect(options.env).not.toHaveProperty("OPENAI_API_KEY");
+        expect(options.config).not.toHaveProperty("chatgpt_base_url");
+        const login = join(options.env!["CODEX_HOME"]!, "auth.json");
+        expect(existsSync(login)).toBe(false);
+        const stored = JSON.stringify({
+          auth_mode: "chatgpt",
+          tokens: { ...chatGptTokens, account_id: "synthetic-account" },
+          last_refresh: new Date().toISOString(),
+        });
+        await writeFile(login, stored, { mode: 0o600 });
+        Object.assign(process.env, options.env, {
+          CODEX_CLI_PATH: resolveCodexCommand({}).command,
+        });
+        // Workers must restore the provider header from their scan snapshot.
+        for (const [name, value] of Object.entries(options.env!))
+          if (value === "synthetic-codex") delete process.env[name];
+        const worker = new CodexSdkWorkerExecutor({
+          model: "gpt-test",
+          parentSandbox: { filesystemDenies: [] },
+        });
+        const run = (resumeThreadId?: string) =>
+          worker.run({
+            kind: "discovery",
+            workingDirectory: repository,
+            promptPath,
+            subagents: 0,
+            resumeThreadId,
+            signal: AbortSignal.timeout(20_000),
+          });
+        const first = await run();
+        expect(first.threadId).toBeTruthy();
+        expect((await run(first.threadId)).threadId).toBe(first.threadId);
+        expect(inference).toEqual(["synthetic-codex", "synthetic-codex"]);
+        expect(options.env).not.toHaveProperty("CODEX_API_KEY");
+        expect(Object.values(options.env!)).not.toContain("synthetic-openai");
+        expect(accountRequests.length).toBeGreaterThan(0);
+        for (const path of accountRequests)
+          expect(path).toStartWith("/workspace/");
+        expect(await readFile(login, "utf8")).toBe(stored);
+        throw new Error("discovery complete");
+      },
+    },
+  );
+  await expect(
+    client.run(repository, { mode: "deep", outputDir: join(root, "scan") }),
+  ).rejects.toThrow("discovery complete");
+});
+
 async function xaiDiscoveryProbe(
   repository: string,
   catalogPath: string,
@@ -968,9 +1107,9 @@ async function xaiDiscoveryProbe(
     expect(fetch).toHaveBeenCalledTimes(1);
     const [url, options] = fetch.mock.calls[0]!;
     expect(url.href).toBe("https://api.x.ai/v1/responses?version=preview");
-    expect(new Headers(options.headers).get("authorization")).toBe(
-      "Bearer synthetic-xai-key",
-    );
+    const headers = new Headers(options.headers);
+    expect(headers.get("authorization")).toBe("Bearer synthetic-xai-key");
+    expect(headers.get("x-synthetic")).toBe(workerHeader);
     const { tools } = JSON.parse(options.body);
     const hasTool = (name: string) =>
       tools.some(
@@ -982,6 +1121,8 @@ async function xaiDiscoveryProbe(
     fetch.mockClear();
   };
 }
+
+const workerHeader = "synthetic-worker-header";
 
 test.each([
   ["root", "openai", "rerun", "api-key"],
@@ -1015,6 +1156,18 @@ test.each([
       provider === "xai"
         ? "https://api.x.ai/v1"
         : "https://endpoint.example.test/v1";
+    const providerTable = {
+      ...(probe
+        ? { name: "xAI", env_key: "XAI_API_KEY" }
+        : OPENROUTER_CODEX_PROVIDER),
+      base_url: endpoint,
+      query_params: { version: "preview" },
+      ...(probe &&
+        selection === "profile" && {
+          "http_headers.X-Synthetic": workerHeader,
+        }),
+    };
+    const overridden = "https://unused-provider.example.test/v1";
     const routing: JsonObject =
       provider === "openai"
         ? {
@@ -1024,25 +1177,41 @@ test.each([
         : {
             ...(probe && {
               model_catalog_json: catalogPath,
+              "model_providers.gateway": {
+                name: "Synthetic",
+                auth: { command: "synthetic-auth" },
+              },
+              ...(selection === "root"
+                ? {
+                    "model_providers.gateway.auth.env.HELPER_MODE":
+                      "synthetic-mode",
+                    "model_providers.xai.http_headers": {
+                      "X-Synthetic": workerHeader,
+                    },
+                  }
+                : {
+                    "model_providers.gateway.auth": {
+                      "env.HELPER_MODE": "synthetic-mode",
+                    },
+                    model_providers: {
+                      xai: { http_headers: { "X-Synthetic": "unused" } },
+                    },
+                  }),
               "features.incremental_tools": true,
               features: { incremental_tools: true },
               "features ": { incremental_tools: true },
             }),
             model_provider: provider,
-            model_providers: {
-              [provider]: {
-                ...(probe
-                  ? { name: "xAI", env_key: "XAI_API_KEY" }
-                  : OPENROUTER_CODEX_PROVIDER),
-                base_url: endpoint,
-                query_params: { version: "preview" },
-              },
-            },
+            ...(probe
+              ? { "model_providers.xai": providerTable }
+              : { model_providers: { [provider]: providerTable } }),
           };
     const environment = {
       CODEX_HOME: join(root, "ambient"),
       CODEX_SECURITY_STATE_DIR: join(root, "state"),
       OPENAI_API_KEY: "synthetic-openai-key",
+      CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-embedding-key",
+      Codex_Security_Embeddings_Api_Key: "mixed-case-key",
       OPENROUTER_API_KEY: "synthetic-openrouter-key",
       XAI_API_KEY: "synthetic-xai-key",
       NO_PROXY: "example.invalid",
@@ -1076,6 +1245,10 @@ test.each([
           repositoryRevision: async () => "deadbeef",
           createCodex: async (options) => {
             const worker = await workerRuntimeSettings(options.env!);
+            const keys = Object.keys({ ...options.env, ...worker.environment });
+            expect(keys.map((key) => key.toUpperCase())).not.toContain(
+              "CODEX_SECURITY_EMBEDDINGS_API_KEY",
+            );
             const profile = worker.nativeProfile
               ? await readProviderProfile(
                   options.env!["CODEX_HOME"]!,
@@ -1097,6 +1270,20 @@ test.each([
               );
             }
             if (probe) {
+              const flags = [
+                worker.config,
+                options.config,
+                options.configOverrides,
+              ];
+              expect(JSON.stringify(flags)).not.toContain(workerHeader);
+              expect(JSON.stringify(flags)).not.toContain(overridden);
+              expect(JSON.stringify(flags)).not.toContain("synthetic-mode");
+              expect(profile).toMatchObject({
+                model_providers: {
+                  xai: { http_headers: { "X-Synthetic": workerHeader } },
+                  gateway: { auth: { env: { HELPER_MODE: "synthetic-mode" } } },
+                },
+              });
               expect(options.configOverrides).toContain(
                 "features.incremental_tools=false",
               );
@@ -1117,14 +1304,16 @@ test.each([
         },
       );
     await using client = createSecurity({
-      codexOverrides:
-        selection === "root"
+      codexOverrides: {
+        ...(probe && { "model_providers.xai.base_url": overridden }),
+        ...(selection === "root"
           ? routing
           : {
               openai_base_url: "https://unused.example.test/v1",
               profile: "selected",
               profiles: { selected: routing },
-            },
+            }),
+      },
     });
     await expect(
       client.run(repository, { mode: "deep", outputDir: scan, auth }),
@@ -1145,6 +1334,9 @@ test.each([
     expect(status, stderr.text()).toBe(2);
     expect(JSON.parse(stdout.text()).message).toContain(
       "worker snapshot ready",
+    );
+    expect(environment.CODEX_SECURITY_EMBEDDINGS_API_KEY).toBe(
+      "synthetic-embedding-key",
     );
   },
 );
