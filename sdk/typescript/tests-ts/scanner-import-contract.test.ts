@@ -151,7 +151,8 @@ test.each(sarifCases)(
   async (provider, fixture) => {
     const report = fixture();
     const first = report.runs[0]!;
-    const { results: _results, ...empty } = first;
+    const { results: _results, ...missing } = first;
+    const empty = { ...first, results: [] };
     await using root = await scopedTemporaryDirectory(
       "scanner-import-contract-",
     );
@@ -166,6 +167,15 @@ test.each(sarifCases)(
     };
     expect((await read([])).findings).toMatchObject(emptySelection);
     expect((await read([empty])).findings).toMatchObject(emptySelection);
+    expect((await read([first, empty])).findings.findings).toHaveLength(1);
+    await expect(read([missing])).rejects.toThrow("runs[0].results");
+    await expect(read([first, missing])).rejects.toThrow("runs[1].results");
+    if (provider === "endor") {
+      const driver = { name: "endorctl", semanticVersion: "v1.2.3" };
+      const run = { tool: { driver } };
+      expect((await read([run])).findings).toMatchObject(emptySelection);
+      await expect(read([first, run])).rejects.toThrow("runs[1].results");
+    }
     await expect(read(null)).rejects.toThrow("must be an array");
     await expect(read([{ ...empty, results: null }])).rejects.toThrow(
       "must be an array",
@@ -174,7 +184,7 @@ test.each(sarifCases)(
       read([
         first,
         {
-          ...empty,
+          ...missing,
           invocations: [
             {
               executionSuccessful: false,
@@ -191,7 +201,6 @@ test.each(sarifCases)(
     const url = "https://github.com/example/other";
     const foreign = {
       ...empty,
-      results: [],
       versionControlProvenance: [{ repositoryUri: url }],
     };
     for (const runs of [
