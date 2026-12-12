@@ -1,3 +1,5 @@
+import { isFindingAction } from "../workbench-arguments";
+import { assignedRemediation, findingAction } from "./finding-actions";
 import { lstatSync } from "node:fs";
 import { deepScanCommand } from "./deep-state";
 import { parseJson } from "../helpers/json";
@@ -122,6 +124,12 @@ export async function workbenchCommand(
       throw new Error("Invalid save-scan-comparison request.");
     return saveScanComparison(workbenchDatabasePath(stateDirectory), request);
   }
+  if (isFindingAction(command))
+    return findingAction(
+      workbenchDatabasePath(stateDirectory),
+      command,
+      payload,
+    );
   if (command === "list-global-findings")
     return listGlobalFindings(
       workbenchDatabasePath(stateDirectory),
@@ -165,6 +173,11 @@ export async function workbenchCommand(
     if (typeof metadata?.scanId !== "string")
       throw new Error(`${command} requires payload.scanId.`);
     if (command === "get-scan") {
+      if ("requestId" in metadata || "actionToken" in metadata)
+        return assignedRemediation(
+          workbenchDatabasePath(stateDirectory),
+          payload,
+        );
       // Never treat an authenticated model request or a target recheck as
       // a plain history read. Python owns those authorization checks.
       if (

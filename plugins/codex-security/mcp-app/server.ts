@@ -1,6 +1,7 @@
 import {
   workbenchArgs,
   type WorkbenchFields,
+  isFindingAction,
 } from "./src/workbench-arguments.js";
 import { CodexSecurityStdioTransport } from "./src/stdio-transport.js";
 import {
@@ -2418,6 +2419,7 @@ function workbench(
   input?: string | Buffer,
 ) {
   if (
+    isFindingAction(command) ||
     command === "list-scans" ||
     command === "rename-scan" ||
     (process.platform === "linux" &&
@@ -2429,9 +2431,7 @@ function workbench(
         command === "save-workspace")) ||
     (command === "get-scan" &&
       fields.modelThreadId === undefined &&
-      fields.contextClaimToken === undefined &&
-      fields.requestId === undefined &&
-      fields.actionToken === undefined) ||
+      fields.contextClaimToken === undefined) ||
     command === "list-findings" ||
     command === "acknowledge-deep-scan-result" ||
     command === "list-global-findings" ||

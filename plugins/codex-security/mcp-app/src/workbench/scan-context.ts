@@ -234,62 +234,81 @@ export async function getScan(
       throw new Error("Scan ID prefixes must be at least eight characters.");
     throw new Error("Codex Security scan not found.");
   }
-  const snapshot = await readHistory(path, false, (database) => {
-    const scanId = resolveScanId(database, request.scanId);
-    const saved = scanResult(
+  const render = await readHistory(path, false, (database) =>
+    scanContext(
       database,
-      scanId,
+      resolveScanId(database, request.scanId),
       request.occurrenceId,
-      request.includeCoverageDetails ?? false,
       pluginRoot,
-    );
-    if (!saved) return;
-    const others = otherRunningDeepScans(database, scanId);
-    if (!others) return;
-    const workspace = workspaceState(database, String(saved.scan.workspace_id));
-    return { ...saved, workspace, others };
-  });
-  if (!snapshot || "requiresPython" in snapshot)
-    return { requiresPython: true };
-  const { scan, result, loadFiles, workspace, others, recipe } = snapshot;
-  const files = await loadFiles();
-  if (!files) return { requiresPython: true };
-  const { coverage, reviewerFeedbackPath, ...artifacts } = files;
-  const full = { ...result, ...artifacts };
-  const filesTotal = result.progress.coverage.filesTotal;
-  const context = {
-    otherRunningDeepScans: others,
-    ...(reviewerFeedbackPath ? { reviewerFeedbackPath } : {}),
-    ...(result.progress.status === "running" &&
-    scan.investigation_policy !== null
-      ? { investigationPolicy: scan.investigation_policy }
-      : {}),
-    ...(recipe ? { recipe, parentScanId: scan.parent_scan_id } : {}),
-    scan: {
-      ...full,
-      ...(coverage === undefined ? {} : { coverage }),
-      ...(request.includeCoverageDetails &&
-      scan.status === "complete" &&
-      filesTotal !== null
-        ? {
-            sourceFileCountEstimated:
-              String(scan.completed_scope_file_count) !== String(filesTotal),
-          }
+      request.includeCoverageDetails ?? false,
+    ),
+  );
+  const result = typeof render === "function" ? await render() : undefined;
+  return result ?? { requiresPython: true };
+}
+
+// Plain get-scan asks for verified coverage and the live investigation policy.
+// Actions return the same scan and workspace, without those additional fields.
+export function scanContext(
+  database: DatabaseSync,
+  scanId: string,
+  occurrenceId?: string,
+  pluginRoot?: string,
+  includeCoverageDetails?: boolean,
+) {
+  const saved = scanResult(
+    database,
+    scanId,
+    occurrenceId,
+    includeCoverageDetails,
+    pluginRoot,
+  );
+  if (!saved) return;
+  const others = otherRunningDeepScans(database, scanId);
+  if (!others) return;
+  const workspace = workspaceState(database, String(saved.scan.workspace_id));
+  const { scan, result, loadFiles, recipe } = saved;
+  return async () => {
+    const files = await loadFiles();
+    if (!files) return;
+    const { coverage, reviewerFeedbackPath, ...artifacts } = files;
+    const full = { ...result, ...artifacts };
+    const filesTotal = result.progress.coverage.filesTotal;
+    const context = {
+      otherRunningDeepScans: others,
+      ...(reviewerFeedbackPath ? { reviewerFeedbackPath } : {}),
+      ...(includeCoverageDetails !== undefined &&
+      result.progress.status === "running" &&
+      scan.investigation_policy !== null
+        ? { investigationPolicy: scan.investigation_policy }
         : {}),
-    },
-    workspace: {
-      ...workspace,
-      userContext: result.userContext,
-      results:
-        result.findings.length > scanFindingLimit
+      ...(recipe ? { recipe, parentScanId: scan.parent_scan_id } : {}),
+      scan: {
+        ...full,
+        ...(coverage === undefined ? {} : { coverage }),
+        ...(includeCoverageDetails &&
+        scan.status === "complete" &&
+        filesTotal !== null
           ? {
-              ...full,
-              findings: result.findings.slice(0, scanFindingLimit),
-              findingsTruncated: true,
+              sourceFileCountEstimated:
+                String(scan.completed_scope_file_count) !== String(filesTotal),
             }
-          : full,
-    },
+          : {}),
+      },
+      workspace: {
+        ...workspace,
+        userContext: result.userContext,
+        results:
+          result.findings.length > scanFindingLimit
+            ? {
+                ...full,
+                findings: result.findings.slice(0, scanFindingLimit),
+                findingsTruncated: true,
+              }
+            : full,
+      },
+    };
+    requireFiniteNumbers(context);
+    return context;
   };
-  requireFiniteNumbers(context);
-  return context;
 }

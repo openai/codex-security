@@ -11,7 +11,11 @@ import {
 } from "./python_command.js";
 import { WORKBENCH_PYTHON } from "./server/workbench-process.js";
 import { resolvedPathText } from "./helpers/helper-files.js";
-import { workbenchArgs, type WorkbenchFields } from "./workbench-arguments.js";
+import {
+  workbenchArgs,
+  type FindingActionName,
+  type WorkbenchFields,
+} from "./workbench-arguments.js";
 import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
 // Use MCP's native environment lookup in both source and packaged builds.
 import { codexSecurityStateDirectory } from "./standalone-validation.js";
@@ -75,6 +79,7 @@ async function resolveScanRoot(): Promise<string> {
 
 export async function savedScanCommand(
   command:
+    | FindingActionName
     | "get-scan"
     | "inspect-target"
     | "inspect-setup"

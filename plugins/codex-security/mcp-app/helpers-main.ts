@@ -1,3 +1,4 @@
+import { findingActionNames } from "./src/workbench-arguments";
 export { startDependencyToolServer } from "./src/dependency-trace/host-server.js";
 import { closeSync, readFileSync, existsSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -85,6 +86,12 @@ function runHelper(): void {
   }
   const [command, ...args] = commandLine;
   const workbenchUsage: Record<string, string> = {
+    ...Object.fromEntries(
+      findingActionNames.map((command) => [
+        command,
+        `Usage: ${command}\nReads a JSON object on stdin with stateDirectory and payload. Updates the selected finding or returns requiresPython before committing.`,
+      ]),
+    ),
     "database-info":
       "Usage: database-info (reads a JSON absolute state-directory string from stdin)",
     "local-dedupe":
@@ -148,7 +155,7 @@ function runHelper(): void {
     "save-workspace":
       "Usage: save-workspace\nReads stateDirectory and a workspace setup payload from JSON on stdin.",
     "get-scan":
-      "Usage: get-scan\nReads stateDirectory, payload.scanId, occurrenceId and includeCoverageDetails from JSON on stdin. Returns plain saved scan context or requiresPython.",
+      "Usage: get-scan\nReads stateDirectory and payload.scanId from JSON on stdin. Plain reads accept occurrenceId and includeCoverageDetails. Remediation assignments require occurrenceId, requestId and actionToken. Unsupported reads return requiresPython.",
     "get-scan-progress":
       "Usage: get-scan-progress\nReads stateDirectory and payload.scanId from JSON on stdin. Returns current progress.",
     "update-progress":
