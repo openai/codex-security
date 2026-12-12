@@ -160,6 +160,36 @@ def stored_diff_target(row: sqlite3.Row) -> dict[str, str] | None:
     return target
 
 
+def protect_archive_paths(
+    connection: sqlite3.Connection, scan_dir: Path, archived_scan_dir: Path | None
+) -> None:
+    endpoints = (scan_dir, archived_scan_dir) if archived_scan_dir else (scan_dir,)
+    configured = state_dir(canonical=False)
+    locks = (configured / "completion-locks").resolve()
+    protected = [
+        *(path.resolve() for path in (configured, *configured.parents)),
+        locks,
+        *(
+            Path(row[2]).resolve().parent
+            for row in connection.execute("PRAGMA database_list")
+            if row[2]
+        ),
+    ]
+    if any(
+        base.is_relative_to(locks) or any(path.is_relative_to(base) for path in protected)
+        for base in endpoints
+    ):
+        raise SystemExit(
+            "Cannot archive or restore output overlapping the workbench state or active database."
+        )
+    # Relocation updates only the exact owner of scan_dir. Other scans must stay put.
+    for (directory,) in connection.execute("SELECT scan_dir FROM scans"):
+        if directory != str(scan_dir) and any(
+            Path(directory).is_relative_to(base) for base in endpoints
+        ):
+            raise SystemExit("Cannot archive or restore output containing another registered scan.")
+
+
 @contextmanager
 def archive_scan(
     connection: sqlite3.Connection,
@@ -197,6 +227,8 @@ def archive_scan(
     has_contents = next(scan_dir.iterdir(), None) is not None
     if has_contents and (not args.archive_existing or archived_scan_dir is not None):
         raise SystemExit("The scan artifact directory must be empty before the scan starts.")
+    if args.archive_existing:
+        protect_archive_paths(connection, scan_dir, archived_scan_dir)
     if previous_scan is None and not (args.archive_existing and has_contents):
         yield archived_scan_dir
         return
@@ -210,19 +242,6 @@ def archive_scan(
     moved = False
     try:
         if archived_scan_dir is None:
-            configured_state = state_dir(canonical=False)
-            protected_directories = [
-                *(path.resolve() for path in (configured_state, *configured_state.parents)),
-                *(
-                    Path(row[2]).resolve().parent
-                    for row in connection.execute("PRAGMA database_list")
-                    if row[2]
-                ),
-            ]
-            if any(path == scan_dir or scan_dir in path.parents for path in protected_directories):
-                raise SystemExit(
-                    "Cannot archive output containing the workbench state or active database."
-                )
             if has_artifacts and not has_contents:
                 raise SystemExit(
                     "The archived scan directory is required to preserve existing scan artifacts."
@@ -359,6 +378,7 @@ def restore_cli_scan_archive(
                 raise SystemExit(
                     "The archived scan must be a previous sibling of the scan directory."
                 )
+            protect_archive_paths(connection, scan_dir, archived_scan_dir)
             try:
                 supplied_scan_dir.lstat()
             except FileNotFoundError:

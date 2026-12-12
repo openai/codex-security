@@ -147,6 +147,70 @@ test(
 );
 
 test(
+  "archive and restore preserve nested scans and completion locks",
+  linux,
+  async (t) => {
+    const {
+      state,
+      openDatabase,
+      scanRoot,
+      targetPath: repository,
+    } = await createWorkbenchFixture(t);
+    const scanDir = join(scanRoot, "output");
+    const archivedScanDir = scanDir + ".previous-client";
+    const child = join(archivedScanDir, "child");
+    const registration = JSON.stringify({
+      recipe: {
+        repository,
+        mode: "standard",
+        config: {},
+        target: { kind: "repository", paths: [] },
+      },
+    });
+    const register = (dir: string, sibling?: string) =>
+      registerCliScan(
+        join(state, "workbench.sqlite3"),
+        {
+          repository,
+          scanDir: dir,
+          registration,
+          archiveExisting: true,
+          archivedScanDir: sibling,
+        },
+        pluginRoot,
+      );
+    await mkdir(child, { recursive: true, mode: 0o700 });
+    await mkdir(scanDir, { mode: 0o700 });
+    const { scanId } = await register(child);
+    const db = openDatabase();
+    await writeFile(join(child, "marker"), "saved");
+    const nested = /another registered scan/;
+    await assert.rejects(register(archivedScanDir), nested);
+    await assert.rejects(register(scanDir, archivedScanDir), nested);
+    assert.throws(
+      () => restoreArchive(db, { scanDir, archivedScanDir }),
+      nested,
+    );
+
+    const locks = join(state, "completion-locks");
+    await mkdir(locks, { recursive: true, mode: 0o700 });
+    await writeFile(join(locks, "marker"), "saved");
+    await assert.rejects(register(locks), /workbench state/);
+    assert.equal(await readFile(join(locks, "marker"), "utf8"), "saved");
+    assert.deepEqual(await readdir(scanDir), []);
+    assert.equal(await readFile(join(child, "marker"), "utf8"), "saved");
+    assert.equal(
+      db.prepare("SELECT scan_dir FROM scans WHERE id=?").get(scanId)!.scan_dir,
+      child,
+    );
+
+    // A sibling sharing only the name prefix does not prevent reuse.
+    await writeFile(join(scanDir, "other"), "unrelated");
+    assert.ok((await register(scanDir)).archivedScanDir);
+  },
+);
+
+test(
   "restore only touches a matching unrecorded previous sibling",
   linux,
   async (t) => {
