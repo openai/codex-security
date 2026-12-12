@@ -3,7 +3,10 @@ import { createHash } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
-import { createWorkbenchRunner } from "./deep_scan_coverage_fixture.ts";
+import {
+  createWorkbenchRunner,
+  fixtureExecutionSettings,
+} from "./deep_scan_coverage_fixture.ts";
 import {
   assertWorkerPermissionProfile,
   fakeCodexFixture,
@@ -53,6 +56,7 @@ export async function testDeepScanContextSnapshots() {
     },
   });
   const previousPath = process.env.CODEX_CLI_PATH;
+  const previousHome = process.env.CODEX_HOME;
   const previousConfig = process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH;
   const { root } = await fakeCodexFixture(null);
   const executable = path.join(root, "context-worker.mjs");
@@ -75,6 +79,7 @@ export async function testDeepScanContextSnapshots() {
     scan: { max_time_minutes: 16.5, deep: { subagents_per_worker: 1 } },
   });
   process.env.CODEX_CLI_PATH = executable;
+  process.env.CODEX_HOME = path.join(root, "codex-home");
   process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH = config;
   try {
     const runWorkbench = createWorkbenchRunner(root, false);
@@ -127,9 +132,16 @@ export async function testDeepScanContextSnapshots() {
     ]);
     await update(scanId, original);
     const init = new WorkbenchDeepScanStore(runWorkbench);
+    const executionSettings = await fixtureExecutionSettings(root, executable);
     const scans = [
-      await init.begin({ scanId, threadId: owner, scanRoot }),
       await init.begin({
+        executionSettings,
+        scanId,
+        threadId: owner,
+        scanRoot,
+      }),
+      await init.begin({
+        executionSettings,
         confirmedConcurrentScanIds: [scanId],
         targetPath,
         projectConfigPath,
@@ -219,6 +231,7 @@ export async function testDeepScanContextSnapshots() {
       if (check.status === "rejected") throw check.reason;
   } finally {
     restoreEnv("CODEX_CLI_PATH", previousPath);
+    restoreEnv("CODEX_HOME", previousHome);
     restoreEnv("CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH", previousConfig);
   }
 }

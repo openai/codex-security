@@ -1,3 +1,8 @@
+import {
+  testSuccessfulDeepCoveragePreservesWorkerReviewStatus,
+  testSuccessfulDeepCoverageRetainsIndependentWorkerReviewStatus,
+} from "./deep_scan_coverage_cases.ts";
+import { testSelectedFinalizationOwner } from "./deep_scan_selected_finalization_cases.ts";
 import { testSharedReceiptSurvivesWorkerRetry } from "./deep_scan_receipt_cases.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import {
@@ -15,7 +20,7 @@ import type {
 } from "../src/deep-scan/types.js";
 import { after, mock, test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   mkdir,
   readFile,
@@ -1392,6 +1397,10 @@ async function testRestartRestoresDispatchOrderAfterMixedResults(
     second.resultManifestPath,
     standardScanDraft(fixture.run.scanId, "issue", "discovery-0002"),
   );
+  second.acceptedResultPath = second.resultManifestPath;
+  second.acceptedResultSha256 = createHash("sha256")
+    .update(await readFile(second.resultManifestPath))
+    .digest("hex");
   for (const worker of persisted) store.workers.set(worker.id, worker);
   Object.assign(store.run, {
     persistedWorkers: persisted,
@@ -1703,3 +1712,9 @@ test(testCoordinatorHeartbeatsContinueDuringBlockedOwnershipRead);
 test(testStaleMutationObservesReplacement);
 test(testDiscoveryDeadlineWithoutAcceptedWorkersReturnsPartialEvidence);
 test(testTerminalFailureStopsDispatchBeforeWorkerShutdown);
+
+test(testSuccessfulDeepCoveragePreservesWorkerReviewStatus);
+
+test(testSuccessfulDeepCoverageRetainsIndependentWorkerReviewStatus);
+
+test(testSelectedFinalizationOwner);

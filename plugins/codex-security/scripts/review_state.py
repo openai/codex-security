@@ -78,5 +78,19 @@ def checkpoint_review_state(state: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def final_review_checkpoint(
+    scan: dict[str, Any], findings: dict[str, Any], coverage: dict[str, Any]
+) -> dict[str, Any]:
+    """Build the review checkpoint that preserves the finalized coverage and findings."""
+    return {
+        "scanId": scan["id"],
+        "complete": scan["status"] == "completed",
+        "scope": scan["scope"],
+        "findings": findings["findings"],
+        "reviewState": checkpoint_review_state(coverage),
+        **({"threatModel": scan["threatModel"]} if "threatModel" in scan else {}),
+    }
+
+
 if __name__ == "__main__":
     argparse.ArgumentParser(description=__doc__).parse_args()

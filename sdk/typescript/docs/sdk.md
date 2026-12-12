@@ -499,10 +499,25 @@ If a provider omits usage for a response, `maxCostUsd` can underestimate
 spending even when coverage appears complete.
 
 After successful Deep discovery, an observed subtotal above the limit can
-still yield a completed report.
+still yield a completed report. Aborting `signal` during local publication
+cancels the scan and retains its partial report. The operation that hit the
+limit still throws `ScanCostLimitExceededError`. An abort after completion
+leaves the saved result intact.
+
 If usage is partial, `cost` and `turnResult.usage` are null. Use `onMeasurement`
-for the subtotal and `onWarning` for the cost stop.
+for the subtotal and `onWarning` for the cost stop. A saved receipt labels
+a priced subtotal with `cost.coverage: "partial"`. When a scan uses several
+models, `cost.modelCosts` lists their token counts and prices.
 See [progress and cost](cli.md#progress-and-cost) for accounting and budget callbacks.
+
+New Deep scans preserve the selected aggregate and original terminal reason through
+publication and completion retries. Resuming a selected result reuses accepted
+findings instead of starting another discovery or reducer run; older scans keep
+their recorded workflow. Remaining workers use their recorded execution settings,
+while authentication continues to use the original configured account.
+Saved execution attribution and recorded worker homes let resumed usage and
+session logs retain their original scan membership. A known priced lower bound can
+still stop an explicit budget when another model's price is unavailable.
 
 ### Validate an existing finding
 

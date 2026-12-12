@@ -353,3 +353,41 @@ test("begin, progress and failure transitions report contention without repeatin
     await assert.rejects(request, (error) => error === busy);
   assert.equal(command.mock.callCount(), 3);
 });
+
+test("lost finalization responses retry the same selection", async () => {
+  const selection = {
+    version: 1,
+    resultPath: "artifacts/merge/checkpoints/aggregate.json",
+    resultSha256: "a".repeat(64),
+    terminalReason: "saturated",
+    omittedWorkerIds: [],
+    selectedAt: "2026-01-01T00:00:00Z",
+  };
+  const response = state({
+    scanDir: "/scan",
+    schemaVersion: 1,
+    workflowVersion: "deep-security-scan/v2",
+    coordinatorGeneration: 2,
+    finalizationInput: selection,
+  });
+  const calls: unknown[][] = [];
+  const store = new WorkbenchDeepScanStore(async (...args: unknown[]) => {
+    calls.push(structuredClone(args));
+    if (calls.length === 1)
+      throw Object.assign(new Error("Synthetic lost selection response"), {
+        code: "ETIMEDOUT",
+      });
+    return response;
+  });
+  const result = await store.selectFinalization({
+    scanId,
+    coordinatorGeneration: 2,
+    reason: "saturated",
+    manifestPath: "/scan/scan-manifest.json",
+    resultPath: "/scan/artifacts/merge/checkpoints/aggregate.json",
+    omittedWorkerIds: [],
+  });
+  assert.deepEqual(result.finalizationInput, selection);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1], calls[0]);
+});

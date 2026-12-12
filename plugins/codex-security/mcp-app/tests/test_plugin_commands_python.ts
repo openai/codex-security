@@ -69,7 +69,9 @@ for (const [extra, code, stderr] of [
   test(`create-workspace handles invalid stdin before opening state (${extra[0] ?? "stdin alone"})`, async (t) => {
     const { state, runWorkbench } = await createWorkbenchFixture(t);
     const args = workbenchArgs("create-workspace", workspace);
-    const result = runWorkbench([...args, ...extra], invalid, "text");
+    const result = runWorkbench([...args, ...extra], invalid, {
+      format: "text",
+    });
     if (code === 0) assert.match(await result, /usage:/i);
     else await assert.rejects(result, { code, stderr });
     await assert.rejects(stat(state), { code: "ENOENT" });

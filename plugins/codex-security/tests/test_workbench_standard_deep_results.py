@@ -995,6 +995,8 @@ def deep_scan_fixture(
         run(
             state_dir,
             "begin-deep-scan",
+            "--workflow-version",
+            "deep-security-scan/v1",
             "--thread-id",
             "standard-worker-thread",
             "--scan-id",
@@ -1005,6 +1007,8 @@ def deep_scan_fixture(
         begun = run(
             state_dir,
             "begin-deep-scan",
+            "--workflow-version",
+            "deep-security-scan/v1",
             "--thread-id",
             "standard-worker-thread",
             "--target-path",
@@ -1028,6 +1032,7 @@ def accepted_standard_worker(
     scan_id: str,
     *,
     name: str = "standard-worker",
+    legacy: bool = True,
     run=run_workbench,
 ) -> tuple[str, Path]:
     worker_id = str(uuid.uuid4())
@@ -1068,6 +1073,16 @@ def accepted_standard_worker(
         str(result_path),
         environment=environment,
     )
+    if not legacy:
+        return worker_id, result_path
+    # Recreate a v1 worker accepted before immutable attempt snapshots existed.
+    with workbench_transaction(state_dir) as db:
+        accepted = db.execute(
+            "SELECT accepted_result_path FROM deep_scan_attempts WHERE worker_id = ?", (worker_id,)
+        ).fetchone()
+        if accepted and accepted[0]:
+            Path(accepted[0]).unlink()
+        db.execute("DELETE FROM deep_scan_attempts WHERE worker_id = ?", (worker_id,))
     return worker_id, result_path
 
 
@@ -1434,11 +1449,17 @@ def test_stopped_scan_recovers_latest_numbered_iteration_after_upgrade(tmp_path:
     )
     old["threatModel"] = {"summary": "Obsolete iteration"}
     legacy.write_text(json.dumps(old))
-    write_checkpoint(legacy.parent / "checkpoints", old)
+    accepted = write_checkpoint(legacy.parent / "checkpoints", old)
     seal_legacy_reducer(state_dir, scan_id, legacy_id, str(legacy), "0")
 
+    with workbench_transaction(state_dir) as db:
+        db.execute(
+            "UPDATE deep_scan_attempts SET status = 'succeeded', completed_at = CURRENT_TIMESTAMP, "
+            "accepted_result_path = ?, accepted_result_sha256 = ? WHERE worker_id = ?",
+            (str(accepted), hashlib.sha256(accepted.read_bytes()).hexdigest(), legacy_id),
+        )
     worker_id, _ = accepted_standard_worker(
-        state_dir, codex_home, scan_dir, scan_id, name="second-worker"
+        state_dir, codex_home, scan_dir, scan_id, name="second-worker", legacy=False
     )
     finding = archive_finding("app.py")
     finding["provenance"]["deepScanRepairGroups"] = [{"order": 0, "sources": [f"{worker_id}:1"]}]

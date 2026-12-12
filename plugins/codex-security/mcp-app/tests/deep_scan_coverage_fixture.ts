@@ -14,7 +14,8 @@ import type { CodexWorkerRequest } from "../src/deep-scan/types.js";
 import { bundledMcpServerUrl, importModule } from "./import-module.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
-type FixtureRuntime = typeof import("../src/deep-scan/artifacts.js") &
+type FixtureRuntime = typeof import("../src/deep-scan/recovery-settings.js") &
+  typeof import("../src/deep-scan/artifacts.js") &
   typeof import("../src/deep-scan/coordinator.js") &
   typeof import("../src/deep-scan/store.js") &
   typeof import("../src/artifact-context.js") &
@@ -85,6 +86,7 @@ print(json.dumps(read_review_state(Path(sys.argv[2]),Path(sys.argv[3]))))`,
 }
 
 const {
+  captureDeepScanExecutionSettings,
   archiveDirectory,
   getCodexSecurityCompletedScan,
   DeepScanCoordinator,
@@ -95,6 +97,7 @@ const {
 } = (await importModule({
   stdin: {
     contents: [
+      'export { captureDeepScanExecutionSettings } from "./src/deep-scan/recovery-settings.ts";',
       'export { archiveDirectory } from "./src/deep-scan/artifacts.ts";',
       'export { DeepScanCoordinator } from "./src/deep-scan/coordinator.ts";',
       'export { WorkbenchDeepScanStore } from "./src/deep-scan/store.ts";',
@@ -113,6 +116,23 @@ export async function writeReceipt(
   const file = path.join(root, ref);
   await mkdir(path.dirname(file), { recursive: true });
   await writeFile(file, contents);
+}
+
+export async function fixtureExecutionSettings(
+  root: string,
+  executable = process.execPath,
+) {
+  const home = path.join(root, "codex-home");
+  await mkdir(home, { recursive: true });
+  return captureDeepScanExecutionSettings(
+    {},
+    { filesystemDenies: [] },
+    {
+      ...process.env,
+      CODEX_CLI_PATH: executable,
+      CODEX_HOME: home,
+    },
+  );
 }
 
 export { createWorkbenchRunner };
@@ -146,8 +166,16 @@ export async function publishCoverageFixture(
     outcome === "frozen recovery",
     workbenchAbort.signal,
   );
-  const store = new WorkbenchDeepScanStore(runWorkbench);
+  // Exercise the installed v1 workflow's recovery contract across upgrades.
+  const store = new WorkbenchDeepScanStore((args, ...options) => {
+    if (args[0] === "begin-deep-scan")
+      args = args.map((value, index) =>
+        args[index - 1] === "--workflow-version" ? "deep-scan-mcp/v1" : value,
+      );
+    return runWorkbench(args, ...options);
+  });
   let run = await store.begin({
+    executionSettings: await fixtureExecutionSettings(root),
     targetPath,
     scope: ".",
     threadId,

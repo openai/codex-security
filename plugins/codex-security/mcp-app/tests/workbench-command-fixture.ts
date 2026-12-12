@@ -1,3 +1,5 @@
+import type { WorkbenchOptions } from "../src/workbench-client.js";
+import { WORKBENCH_PYTHON } from "../src/server/workbench-process.ts";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
@@ -42,22 +44,29 @@ export function createWorkbenchRunner(
   return async (
     args: string[],
     input?: string | Buffer,
-    format: "json" | "text" = "json",
+    options: WorkbenchOptions & { format?: "text" } = {},
   ) => {
-    const command = [workbenchPath, ...args];
-    if (interruptFinalization && args[0] === "fail-scan")
-      command.unshift("-c", interruptPublication);
+    const interrupt = interruptFinalization && args[0] === "fail-scan";
+    const command = interrupt
+      ? ["-c", interruptPublication, workbenchPath, ...args]
+      : [
+          "-c",
+          WORKBENCH_PYTHON,
+          workbenchPath,
+          ...(options.operation ? [options.operation] : []),
+        ];
     const execution = exec(fixturePython, command, {
-      signal,
+      signal: options.signal ?? signal,
       env: {
         ...process.env,
         CODEX_HOME: join(root, "codex-home"),
         CODEX_SECURITY_STATE_DIR: join(root, "state"),
       },
     });
+    if (!interrupt) execution.child.stdin!.write(JSON.stringify(args) + "\n");
     execution.child.stdin!.end(input);
     const { stdout } = await execution;
-    return format === "text" ? stdout : JSON.parse(stdout);
+    return options.format === "text" ? stdout : JSON.parse(stdout);
   };
 }
 
@@ -90,7 +99,14 @@ export async function createWorkbenchFixture(t: TestContext) {
       store: WorkbenchDeepScanStore,
       options: { threadId: string; scope?: string },
     ) {
-      const run = await store.begin({ targetPath, ...options, scanRoot });
+      const { fixtureExecutionSettings } =
+        await import("./deep_scan_coverage_fixture.ts");
+      const run = await store.begin({
+        targetPath,
+        ...options,
+        scanRoot,
+        executionSettings: await fixtureExecutionSettings(root),
+      });
       const claim = await store.claimCoordinator({
         scanId: run.scanId,
         threadId: options.threadId,

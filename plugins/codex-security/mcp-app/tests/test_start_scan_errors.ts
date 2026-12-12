@@ -33,7 +33,7 @@ test("scan startup failures reach the MCP caller", async (t) => {
       join(root, "scripts/workbench_db.py"),
       `import os, signal, sys
 
-def main():
+def main(*, framed_input):
     assert sys.argv[1] == "start-scan"
     assert sys.argv[sys.argv.index("--scan-root") + 1] == os.path.join(os.getcwd(), "scans")
     ${beforeExit}

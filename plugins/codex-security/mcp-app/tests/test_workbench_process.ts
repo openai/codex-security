@@ -79,7 +79,7 @@ await test("Python compressed-rollout reads inherit the plugin Node without Node
 from pathlib import Path
 sys.path.insert(0, ${JSON.stringify(scripts)})
 from workbench_scan_usage import _rollout_lines
-def main():
+def main(*, framed_input):
     with _rollout_lines(Path(sys.argv[1])) as source:
         contents = b"".join(source).decode("utf-8")
     print(json.dumps({"contents": contents, "node": os.environ["CODEX_MCP_NODE_PATH"]}))
@@ -107,7 +107,7 @@ await test("workbench scalar arguments reach the Python parser literally", async
     `import json, sys
 sys.path.insert(0, ${JSON.stringify(scripts)})
 from workbench_cli import parse_args
-def main():
+def main(*, framed_input):
     print(json.dumps(vars(parse_args("argument transport"))))
 `,
   );
@@ -172,7 +172,7 @@ try:
     from fixture_dependency import VALUE
 except ModuleNotFoundError:
     VALUE = None
-def main():
+def main(*, framed_input):
     print(json.dumps({"value": VALUE, "bytecode": not sys.dont_write_bytecode}))
 `,
   );

@@ -24,6 +24,10 @@ for (const stage of ["queued", "claim", "takeover"]) {
   test(`transport close prevents coordinator admission during ${stage}`, async (t) => {
     const fixture = await fixtureRun();
     const { run } = fixture;
+    run.executionSettings = {
+      version: 1,
+      settings: { codexPath: process.execPath, codexHome: fixture.pluginRoot },
+    };
     const shutdown = pausePoint();
     let claims = 0;
     let now = 0;

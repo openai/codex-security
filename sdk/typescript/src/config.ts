@@ -1,16 +1,37 @@
 import type { ScanPricingContext } from "./cost-model.js";
-import { randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { readFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
 import { parse, stringify, TomlError } from "smol-toml";
-import { ConfigurationError, errorMessage } from "./errors.js";
-
-export type JsonPrimitive = string | number | boolean | null;
-export type JsonValue = JsonPrimitive | JsonValue[] | JsonObject;
-export interface JsonObject {
-  [key: string]: JsonValue;
-}
+import {
+  NULL_TOML_VALUE_MESSAGE,
+  normalizeCyberSettings,
+  validateOverrideKeys,
+  isBedrockProvider,
+  deepMerge,
+  isObject,
+  resolveCodexProfile,
+  selectedScanProfile,
+  type JsonObject,
+  type JsonValue,
+} from "./codex-profile.js";
+/** @internal */
+export {
+  deepMerge,
+  selectedScanProfile,
+  DAYBREAK_FEATURES,
+  isBedrockProvider,
+} from "./codex-profile.js";
+export {
+  resolveCodexProfile,
+  type JsonObject,
+  type JsonValue,
+  type JsonPrimitive,
+} from "./codex-profile.js";
+export { writeCodexConfig } from "./private-config.js";
+/** @internal */
+export { writePrivateConfig } from "./private-config.js";
+import { ConfigurationError } from "./errors.js";
 
 export interface CodexSecurityConfig {
   pluginPath?: string;
@@ -52,12 +73,6 @@ export function isExternalModelProvider(
     Object.hasOwn(EXTERNAL_CODEX_PROVIDERS, provider)
   );
 }
-
-export const DAYBREAK_FEATURES = [
-  "cli_daybreak",
-  "api_key_cyber_access_programs",
-  "api_key_model_discovery",
-] as const;
 
 export const MODEL_FILE_SETTINGS = [
   "model_instructions_file",
@@ -172,13 +187,6 @@ export function scanModel(config: Readonly<JsonObject>): unknown {
 
 export function scanModelProvider(config: Readonly<JsonObject>): unknown {
   return selectedSetting(config, "model_provider");
-}
-
-/** @internal Mantle and Runtime both authenticate with AWS and select Daybreak by model ID. */
-export function isBedrockProvider(
-  provider: unknown,
-): provider is "amazon-bedrock" | "amazon-bedrock-runtime" {
-  return provider === "amazon-bedrock" || provider === "amazon-bedrock-runtime";
 }
 
 /** @internal */
@@ -353,9 +361,6 @@ export function quoteTomlString(value: string): string {
   return JSON.stringify(value).replaceAll("\u007f", "\\u007f");
 }
 
-const NULL_TOML_VALUE_MESSAGE =
-  "Codex TOML overrides cannot contain null values.";
-
 /** @internal Serialize one Codex CLI override value without flattening its keys. */
 export function inlineToml(value: JsonValue): string {
   if (value === null) throw new ConfigurationError(NULL_TOML_VALUE_MESSAGE);
@@ -376,142 +381,6 @@ export function scanApprovalPolicy(
 ): "never" | "on-request" {
   const configured = selectedSetting(config, "approval_policy");
   return configured === "never" ? "never" : "on-request";
-}
-
-/** @internal */
-export function selectedScanProfile(
-  config: Readonly<JsonObject>,
-): Record<string, JsonValue> | undefined {
-  const profileName = config["profile"];
-  const profiles = config["profiles"];
-  const configuredProfile =
-    typeof profileName === "string" &&
-    isObject(profiles) &&
-    Object.hasOwn(profiles, profileName)
-      ? profiles[profileName]
-      : undefined;
-  return isObject(configuredProfile) ? configuredProfile : undefined;
-}
-
-// Match native Codex's whitespace handling for the flags we read before
-// launch. Literal keys inside provider definitions and other tables stay intact.
-function normalizeScanFlags(
-  table: JsonObject,
-  names: readonly string[],
-  target = table,
-): void {
-  for (const [key, value] of Object.entries(table)) {
-    const name = key.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
-    if (!names.includes(name)) continue;
-    if (key !== name || table !== target) delete table[key];
-    target[name] = value;
-  }
-}
-
-// TOML emits literal scalar flags before nested tables. Fold these per layer
-// so inline profiles win and workers can forward a single features table.
-function normalizeCyberSettings(layer: JsonObject): void {
-  normalizeScanFlags(layer, [
-    "chatgpt_base_url",
-    "openai_base_url",
-    "daybreak",
-    ...DAYBREAK_FEATURES.map((name) => `features.${name}`),
-  ]);
-  // The SDK emits a nested setting as `features.name`. Only leading
-  // whitespace on the table name reaches the outside of that flag.
-  const featureFlags: JsonObject = {};
-  for (const [key, value] of Object.entries(layer)) {
-    if (!/^\p{White_Space}*features$/u.test(key) || !isObject(value)) continue;
-    normalizeScanFlags(value, DAYBREAK_FEATURES, featureFlags);
-    if (key !== "features" && !Object.keys(value).length) delete layer[key];
-  }
-  if (Object.keys(featureFlags).length)
-    deepMerge(layer, { features: featureFlags });
-  for (const name of DAYBREAK_FEATURES) {
-    const key = `features.${name}`;
-    const value = layer[key];
-    if (typeof value !== "boolean") continue;
-    const features = isObject(layer["features"]) ? layer["features"] : {};
-    features[name] ??= value;
-    layer["features"] = features;
-    delete layer[key];
-  }
-  // Literal SDK overrides and nested provider tables must share the same
-  // private profile. Merge provider tables last so they win over sibling fields.
-  const providerFields: JsonObject = {};
-  const nested = [layer["model_providers"]];
-  const providerTables: JsonObject[] = [];
-  for (const [key, value] of Object.entries(layer)) {
-    const [table, id, ...fields] = key
-      .replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "")
-      .split(".");
-    if (table !== "model_providers" || key === table) continue;
-    if (id === undefined) {
-      if (!isObject(value)) nested.length = 0;
-      nested.push(value);
-      layer["model_providers"] = value;
-    } else if (fields.length) {
-      const field = { [id]: { [fields.join(".")]: value } };
-      validateOverrideKeys(field);
-      deepMerge(providerFields, field);
-    } else if (isObject(value)) {
-      providerTables.push({ [id]: value });
-    } else continue;
-    delete layer[key];
-  }
-  // Expand each source first so a dotted override can replace a nested value.
-  const providers: JsonObject = {};
-  for (const source of [providerFields, ...nested, ...providerTables]) {
-    if (!isObject(source)) continue;
-    validateOverrideKeys(source);
-    for (const [id, provider] of Object.entries(source)) {
-      const settings = isObject(provider)
-        ? expandProviderSettings(provider)
-        : provider;
-      deepMerge(providers, { [id]: settings });
-    }
-  }
-  if (Object.keys(providers).length) layer["model_providers"] = providers;
-}
-
-// Dotted paths can start inside a table too. Expand each level before merging
-// its explicit tables, without splitting literal header and query names.
-function expandProviderSettings(settings: JsonObject): JsonObject {
-  const dotted: JsonObject = {};
-  const direct: JsonObject = {};
-  for (const [key, value] of Object.entries(settings)) {
-    const dot = key.indexOf(".");
-    if (dot < 0) {
-      direct[key] = value;
-      continue;
-    }
-    const field = { [key.slice(0, dot)]: { [key.slice(dot + 1)]: value } };
-    validateOverrideKeys(field);
-    deepMerge(dotted, field);
-  }
-  for (const source of [dotted, direct]) {
-    for (const [name, value] of Object.entries(source)) {
-      if (
-        isObject(value) &&
-        name !== "http_headers" &&
-        name !== "env_http_headers" &&
-        name !== "query_params"
-      )
-        source[name] = expandProviderSettings(value);
-    }
-  }
-  return deepMerge(dotted, direct);
-}
-
-export function resolveCodexProfile(config: JsonObject): JsonObject {
-  const normalized = parse(serializeCodexConfig(config)) as JsonObject;
-  const selected = selectedScanProfile(normalized) ?? {};
-  normalizeCyberSettings(normalized);
-  normalizeCyberSettings(selected);
-  const resolved = deepMerge(normalized, selected);
-  delete resolved["profile"];
-  delete resolved["profiles"];
-  return resolved;
 }
 
 /** @internal */
@@ -689,75 +558,6 @@ export function normalizeLegacyWindowsSandboxOverride(
   };
 }
 
-function containsNullArrayElement(value: JsonValue): boolean {
-  if (Array.isArray(value))
-    return value.some(
-      (item) => item === null || containsNullArrayElement(item),
-    );
-  return isObject(value) && Object.values(value).some(containsNullArrayElement);
-}
-
-function serializeCodexConfig(config: JsonObject): string {
-  try {
-    return stringify(config);
-  } catch (error) {
-    const message =
-      error instanceof TypeError && containsNullArrayElement(config)
-        ? NULL_TOML_VALUE_MESSAGE
-        : `Invalid Codex configuration: ${errorMessage(error)}`;
-    throw new ConfigurationError(message, { cause: error });
-  }
-}
-
-export async function writeCodexConfig(
-  path: string,
-  config: JsonObject,
-): Promise<void> {
-  await writePrivateConfig(path, serializeCodexConfig(config));
-}
-
-/** @internal Write private configuration without changing its serialized contents. */
-export async function writePrivateConfig(
-  path: string,
-  contents: string,
-): Promise<void> {
-  const parent = dirname(path);
-  await mkdir(parent, { recursive: true, mode: 0o700 });
-  const temporary = join(parent, `.${randomUUID()}.config.toml.tmp`);
-  let created = false;
-  try {
-    const handle = await open(temporary, "wx", 0o600);
-    created = true;
-    try {
-      await handle.chmod(0o600);
-      await handle.writeFile(contents, "utf8");
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    await rename(temporary, path);
-    created = false;
-  } finally {
-    if (created) {
-      await unlink(temporary).catch(() => undefined);
-    }
-  }
-}
-
-function validateOverrideKeys(value: JsonValue): void {
-  if (Array.isArray(value)) {
-    for (const item of value) validateOverrideKeys(item);
-    return;
-  }
-  if (!isObject(value)) return;
-  for (const [key, item] of Object.entries(value)) {
-    if (["__proto__", "constructor", "prototype"].includes(key)) {
-      throw new ConfigurationError(`Invalid Codex override key: ${key}.`);
-    }
-    validateOverrideKeys(item);
-  }
-}
-
 // Validate the root before visiting profiles in configuration order.
 function* overrideTables(
   overrides: JsonObject,
@@ -844,26 +644,6 @@ export function mergeCodexOverrides(
   validateOverrideKeys(base);
   validateOverrideKeys(overrides);
   return deepMerge(structuredClone(base), overrides);
-}
-
-/** @internal */
-export function deepMerge(base: JsonObject, overrides: JsonObject): JsonObject {
-  for (const [key, value] of Object.entries(overrides)) {
-    const existing = Object.hasOwn(base, key) ? base[key] : undefined;
-    base[key] =
-      isObject(value) && isObject(existing)
-        ? deepMerge({ ...existing }, value)
-        : structuredClone(value);
-  }
-  return base;
-}
-
-function isObject(value: unknown): value is Record<string, JsonValue> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
 }
 
 /** @internal TOML tables are plain objects. Dates and arrays are separate value types. */

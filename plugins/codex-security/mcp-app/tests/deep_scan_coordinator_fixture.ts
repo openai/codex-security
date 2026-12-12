@@ -91,7 +91,7 @@ export async function fixtureRun(
 export type TestWorker = PersistedDeepScanWorker &
   Pick<DeepScanWorkerMutation, "replaceableFailureKind">;
 type StoreInput<Method extends keyof DeepScanStore> = Parameters<
-  DeepScanStore[Method]
+  NonNullable<DeepScanStore[Method]>
 >[0];
 
 export function pausePoint() {
@@ -108,6 +108,7 @@ export function pausePoint() {
 }
 
 export class FakeStore {
+  declare selectFinalization: DeepScanStore["selectFinalization"];
   run: DeepScanRunState;
   failNextProgress = false;
   constructor(run: DeepScanRunState) {
@@ -189,6 +190,8 @@ export class FakeStore {
       update.status === "succeeded" &&
       !persisted.completionSequence
     ) {
+      persisted.acceptedResultPath = update.resultManifestPath;
+      persisted.acceptedResultSha256 = update.validatedResultSha256;
       persisted.completionSequence = ++this.completionSequence;
       persisted.mergeState = "buffered";
       this.run.consecutiveErrors = 0;
@@ -218,6 +221,8 @@ export class FakeStore {
       promptPath: input.resultPath,
       artifactDir: path.dirname(input.resultPath),
       resultManifestPath: input.resultPath,
+      acceptedResultPath: input.resultPath,
+      acceptedResultSha256: input.validatedResultSha256,
     });
     this.iterations.push(structuredClone(input));
     this.run.noNewStreak = input.noNewStreak;

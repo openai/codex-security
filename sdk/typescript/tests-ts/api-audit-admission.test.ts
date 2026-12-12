@@ -1,6 +1,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, mock, test } from "bun:test";
+import { copyCompletedScan } from "./plugin-root.js";
 import { completedEvents, runEvents } from "./support/api-events.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
@@ -107,3 +108,59 @@ test.each([
     expect(await Bun.file(join(scanDir, "report.md")).exists()).toBe(false);
   },
 );
+
+test("recovered admission does not repeat successful managed finalization", async () => {
+  const scanDir = await copyCompletedScan(await temporaryDirectory());
+  const file = join(scanDir, "findings.json");
+  const saved = await readFile(file);
+  await writeFile(file, "interrupted synthetic artifact");
+  const finalizedUsage = { input_tokens: 13, output_tokens: 5 };
+  let finalizations = 0;
+  let recoveries = 0;
+  const result = await runEvents(scanDir, completedEvents("standard-thread"), {
+    workbenchValidated: true,
+    onFinalize: async () => {
+      finalizations++;
+      return finalizedUsage;
+    },
+    recoverCompletion: async () => {
+      recoveries++;
+      await writeFile(file, saved);
+      return {
+        threadId: "standard-thread",
+        status: "completed",
+        finalResponse: "Recovered synthetic scan.",
+        usage: null,
+        lastStreamError: null,
+      };
+    },
+  });
+  expect(recoveries).toBe(1);
+  expect(finalizations).toBe(1);
+  expect(result.turnResult.usage).toEqual(finalizedUsage);
+});
+
+test("managed admission rechecks historical findings without accepted authority", async () => {
+  const scanDir = await temporaryDirectory();
+  const path = join(scanDir, "findings.json");
+  const saved = JSON.stringify(
+    report({ root_cause: { summary: "Unaccepted legacy detail." } }),
+  );
+  await writeFile(
+    join(scanDir, "scan-manifest.json"),
+    JSON.stringify({ scan }),
+  );
+  await writeFile(join(scanDir, "coverage.json"), JSON.stringify(coverage));
+  await writeFile(path, saved);
+  const onFinalize = mock(async () => null);
+  await expect(
+    runEvents(scanDir, completedEvents(), {
+      scanId,
+      workbenchValidated: true,
+      acceptedFindings: () => false,
+      onFinalize,
+    }),
+  ).rejects.toThrow("root_cause");
+  expect(onFinalize).toHaveBeenCalledTimes(1);
+  expect(await readFile(path, "utf8")).toBe(saved);
+});

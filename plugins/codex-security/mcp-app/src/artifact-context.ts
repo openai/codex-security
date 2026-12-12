@@ -15,6 +15,8 @@ export interface ScanArtifactContextOptions {
   requireRunning?: boolean;
   command?: "get-scan" | "prepare-scan-draft";
   requireClaim?: boolean;
+  /** Selected publication only uses the saved target contract, without reading its checkout. */
+  requireCurrentTarget?: boolean;
   modelThreadId?: string;
   handoffClaimToken?: string;
   pluginRoot?: string;
@@ -88,11 +90,14 @@ export async function createScanArtifactContext(
       rawRoot,
       "Codex Security scan artifact root",
     ),
-    repoRoot: await canonicalDirectory(
-      rawRepoRoot,
-      "Codex Security scan target root",
-      options.requireRunning === false && status === "complete",
-    ),
+    repoRoot:
+      options.requireCurrentTarget === false
+        ? absoluteDirectory(rawRepoRoot, "Codex Security scan target root")
+        : await canonicalDirectory(
+            rawRepoRoot,
+            "Codex Security scan target root",
+            options.requireRunning === false && status === "complete",
+          ),
     layout: "scan",
     scanId,
     ...defined("scope", optionalString(scan.scope)),
@@ -127,10 +132,7 @@ export async function canonicalDirectory(
   label: string,
   allowMissing = false,
 ): Promise<string> {
-  if (!value || !isAbsolute(value)) {
-    throw new Error(label + " must be an absolute directory.");
-  }
-  const requested = resolve(value);
+  const requested = absoluteDirectory(value, label);
   let entry;
   try {
     entry = await fs.lstat(requested);
@@ -148,6 +150,12 @@ export async function canonicalDirectory(
   } catch {
     throw new Error(label + " cannot be resolved.");
   }
+}
+
+function absoluteDirectory(value: string, label: string): string {
+  if (!value || !isAbsolute(value))
+    throw new Error(label + " must be an absolute directory.");
+  return resolve(value);
 }
 
 function requireString(value: unknown, message: string): string {
