@@ -1942,7 +1942,9 @@ fetching. Use `--recover` to scan in a fresh checkout, or inspect and move the
 existing checkout before an ordinary retry.
 If checkout cleanup previously failed, the next invocation removes it only when
 its marker still identifies the same directory and scan attempt. Older or
-replacement checkouts without a matching marker are preserved.
+replacement checkouts without a matching marker are preserved. Fresh retries use
+`recovery-checkouts/<id>/attempt-<n>/<id>` to keep each checkout distinct in scan history
+while preserving its basename.
 Completed results are skipped only when their saved contract and seal are valid
 and the manifest records a completed scan. Damaged or unsuccessful results get a
 new attempt, including with `--recover`, while the old artifacts remain available.
@@ -1954,6 +1956,11 @@ filenames, direct Codex overrides, or explicit `--plugin-path`/`--python` select
 require a new output directory. Version 1 manifests also require a new directory
 because their original knowledge inputs and direct overrides cannot be verified.
 Worker and retry counts can change when resuming.
+
+Reusing a sealed result also requires its original private scan registration,
+complete request identity, and recorded manifest seal. Older artifacts remain
+readable, but campaigns without that authority start a fresh attempt. An editable
+campaign receipt alone cannot establish that a result used the requested settings.
 
 On POSIX, local repository paths retain `..` components in the campaign manifest
 so distinct symlink traversals remain distinct sources. Older campaigns may have
@@ -2015,19 +2022,28 @@ restore the original manifest before rerunning, or choose a new `--output-dir`.
 Both files must be regular files. Keep the results free of other hard links
 so appends and interrupted-line repairs stay local to the campaign.
 
-Each nonempty committed line in `results.jsonl` must be valid JSON with a string
-task ID from the manifest and a positive safe integer attempt number. Recovery
-ignores an older attempt-zero budget denial after a pre-scan failure. The CLI
-checks a saved report's revision, coverage mode and paths against the campaign
-and reapplies the severity threshold to its findings before skipping a completed
-row. New receipts also record the scan ID and resolved path targets. A mismatch
-preserves the existing output and starts a fresh attempt. For an invalid line,
-the command reports its line number and preserves the ledger. Restore a complete
-ledger backup that includes every committed attempt, or start a separate campaign
-in a new `--output-dir`. If a repository exhausts its attempt numbers, starting
-a fresh attempt requires a new campaign.
+Each nonempty committed line in `results.jsonl` must be a JSON object with a task
+ID from the manifest, a supported status, and a positive safe integer attempt
+number. Recovery ignores a legacy attempt-zero budget denial after a pre-scan
+failure. New receipts record the scan ID and resolved paths. Recovery verifies
+the revision, coverage mode and paths against the campaign before reuse.
+A mismatch preserves the old output and starts a fresh attempt.
+Each absolute output directory must end with the corresponding
+`artifacts/<task-id>/attempt-<number>` path. To skip a completed attempt, the
+saved path must identify that attempt under the canonical or user-selected
+campaign directory. Resume evaluates the campaign severity threshold against
+the sealed findings when reusing a completed scan.
 
-New attempts use `recovery-checkouts/<id>/attempt-<n>`. Recovery defaults to four
+An occupied checkout or knowledge base failure happens before scanning, so its
+receipt must have failed status and omit the policy verdict. Optional receipt
+flags must be booleans, and a pending checkout cleanup must name `checkout` or
+`recovery-checkout`. If a line fails these checks, the command reports its line
+number and preserves the ledger and campaign manifest. Restore a complete
+ledger backup that includes every committed attempt, or start a separate
+campaign in a new `--output-dir`. If a repository exhausts its attempt numbers,
+starting a fresh attempt requires a new campaign.
+
+New attempts use `recovery-checkouts/<id>/attempt-<n>/<id>`. Recovery defaults to four
 workers and one recovery/new attempt per repository. A resume connection failure
 stops only that repository for this invocation. Failed recovery checkouts remain;
 fresh completed checkouts are removed after recording their result.

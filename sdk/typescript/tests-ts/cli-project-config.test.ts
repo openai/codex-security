@@ -20,8 +20,8 @@ import { readProjectConfig } from "../src/project-config.js";
 import { git } from "./git-fixture.js";
 import { dependencies, fakeResult, fakeSecurity } from "./cli-fixtures.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
-import { completeRun } from "./support/multiscan.js";
 import { rejecting, throwing } from "./support/errors.js";
+import { registeredCampaignResult } from "./support/multiscan.js";
 import {
   createCliTest,
   captureCli,
@@ -638,12 +638,23 @@ test("bulk scans apply config and linked operator prompts, preserve CSV scope ov
     ["deep", "deep"],
   ]);
   const selected: ScanOptions[] = [];
-  const deps = dependencies({ currentDirectory: input.root });
+  const environment = {
+    ...process.env,
+    CODEX_HOME: join(input.root, "codex-home"),
+    CODEX_SECURITY_STATE_DIR: join(input.root, "state"),
+  };
+  const deps = dependencies({ currentDirectory: input.root, environment });
   deps.createSecurity = (native) => {
     expect(native.codexOverrides?.["model"]).toBe("gpt-5.6-terra");
     return fakeSecurity(async (repository, options = {}) => {
       selected.push(options);
-      return completeRun(repository, options);
+      return registeredCampaignResult(
+        environment,
+        native,
+        repository,
+        options,
+        "findings",
+      );
     });
   };
   const args = [
@@ -656,7 +667,7 @@ test("bulk scans apply config and linked operator prompts, preserve CSV scope ov
     "--json",
   ];
   const output = captureCli(main, "stdout");
-  expect(await output.run(args, deps)).toBe(1);
+  expect(await output.run(args, deps), output.text()).toBe(1);
   expect(JSON.parse(output.text())).toMatchObject({
     completed: 2,
     failed: 0,
