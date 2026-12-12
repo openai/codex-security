@@ -1,3 +1,4 @@
+import { worktreeConfig } from "../git-worktree";
 import { isUtf8 } from "node:buffer";
 import { spawnSync } from "node:child_process";
 import { createHash, type Hash } from "node:crypto";
@@ -136,24 +137,30 @@ export function checkoutGit(
   env?: NodeJS.ProcessEnv,
   input?: Buffer,
 ) {
-  return spawnSync(
-    git,
-    [
-      "-c",
-      "core.fsmonitor=false",
-      "-c",
-      "i18n.logOutputEncoding=UTF-8",
-      "-C",
-      root,
-      ...args,
-    ],
-    {
-      env: { ...offlineGitEnvironment(), ...env },
+  const environment = { ...offlineGitEnvironment(), ...env };
+  const base = [
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "i18n.logOutputEncoding=UTF-8",
+    "-C",
+    root,
+  ];
+  const config = worktreeConfig(args);
+  if (config) {
+    const cfg = spawnSync(git, [...base, ...config.query], {
+      env: environment,
       maxBuffer: Infinity,
-      stdio: input ? ["pipe", "pipe", "pipe"] : ["ignore", "pipe", "ignore"],
-      input,
-    },
-  );
+    });
+    if (cfg.status !== 0) return cfg;
+    args = config.command(cfg.stdout);
+  }
+  return spawnSync(git, [...base, ...args], {
+    env: environment,
+    maxBuffer: Infinity,
+    stdio: input ? ["pipe", "pipe", "pipe"] : ["ignore", "pipe", "ignore"],
+    input,
+  });
 }
 
 function trackedHash(diff: Buffer, stable: boolean) {

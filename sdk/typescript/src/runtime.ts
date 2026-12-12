@@ -1707,7 +1707,13 @@ export async function tryBundledScanHistory(
       !args[4]
     )
       return;
-    payload = { scanDir: value, archivedScanDir: args[4] };
+    payload = {
+      scanDir: value,
+      archivedScanDir: args[4],
+      configuredState:
+        options.stateDirectory ??
+        codexSecurityStateDirectory(options.environment),
+    };
     if (args[5] === "--previous-scan-id" && args.length === 7)
       payload["previousScanId"] = args[6]!;
     else if (args[5] !== "--previous-scan-absent" || args.length !== 6) return;
