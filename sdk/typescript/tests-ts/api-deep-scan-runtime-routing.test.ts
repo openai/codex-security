@@ -197,13 +197,17 @@ test.each([
   {
     name: "configured transport overriding the plugin",
     defaults: excluded,
-    configured: allowed,
+    configured: {
+      [owner]: { ...allowed[owner], args: ["fixture-private"] as string[] },
+    },
     expected: transport,
   },
   {
     name: "configured direct exclusion",
     defaults: allowed,
-    configured: excluded,
+    configured: {
+      [owner]: { ...excluded[owner], args: ["fixture-private"] as string[] },
+    },
     expected: {},
   },
   {

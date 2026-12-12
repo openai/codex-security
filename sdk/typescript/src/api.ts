@@ -3773,6 +3773,9 @@ export class CodexSecurity {
             : deepScanParentToolOverrides(
                 parentConfig,
                 pluginServers === "native" ? {} : pluginServers,
+                runtime.providerProfile?.mcpServerNames?.length
+                  ? resolveCodexProfile(effectiveConfig)["mcp_servers"]
+                  : undefined,
               );
         if (overrides.length > 0) {
           // Only the coordinator turn needs to keep its MCP call outside a yielding cell.

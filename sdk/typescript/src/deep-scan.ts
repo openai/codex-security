@@ -231,7 +231,12 @@ function normalizedServerName(server: string): string {
 export function deepScanParentToolOverrides(
   config: JsonObject,
   pluginServers: Record<string, unknown>,
+  profileServers?: JsonValue,
 ): string[] {
+  // Native preflight cannot load the private profile. Read its routing
+  // settings locally so transport arguments never enter the overrides.
+  if (isRecord(profileServers))
+    config = deepMerge({ ...config }, { mcp_servers: profileServers });
   const features = config["features"] ?? {};
   if (!isRecord(features)) return [];
   const mode = features["code_mode"];

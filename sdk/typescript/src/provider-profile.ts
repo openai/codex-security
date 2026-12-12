@@ -137,6 +137,7 @@ export async function createProviderProfile(
     replay?: boolean;
     environment?: ProcessEnvironment;
     headerEnvironment?: ProcessEnvironment;
+    parent?: Pick<ProviderProfile, "name" | "environment">;
   } = {},
 ): Promise<ProviderProfile> {
   const name = `codex_security_${randomUUID()}`;
@@ -164,14 +165,18 @@ export async function createProviderProfile(
   const headers = isRecord(provider) ? provider["env_http_headers"] : undefined;
   const headerEnvironment: Record<string, string> = {};
   // Passing the original key name also selects API-key auth for workspace policy.
-  if (options.headerEnvironment && isRecord(headers)) {
+  if ((options.headerEnvironment || options.parent) && isRecord(headers)) {
     for (const [header, key] of Object.entries(headers)) {
       if (
         typeof key !== "string" ||
         !["OPENAI_API_KEY", "CODEX_API_KEY"].includes(key.toUpperCase())
       )
         continue;
-      const value = environmentEntry(options.headerEnvironment, key);
+      // A comparison may rebuild the profile after removing the scan's shell settings.
+      const parent = options.parent;
+      const value =
+        parent?.environment?.[`${parent.name}_${key}`] ??
+        environmentEntry(options.headerEnvironment ?? {}, key);
       if (value === undefined) continue;
       const alias = `${name}_${key}`;
       headers[header] = alias;

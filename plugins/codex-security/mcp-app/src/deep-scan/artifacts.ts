@@ -33,11 +33,15 @@ export async function writePrivateFile(
   content: string,
 ): Promise<void> {
   await fs.mkdir(dirname(path), { recursive: true });
-  await fs.writeFile(path, content, {
-    encoding: "utf8",
-    mode: 0o600,
-    flag: "wx",
-  });
+  const handle = await fs.open(path, "wx", 0o600);
+  try {
+    await handle.writeFile(content, "utf8");
+    await handle.close();
+  } catch (error) {
+    await handle.close().catch(() => {});
+    await fs.rm(path, { force: true });
+    throw error;
+  }
 }
 
 export async function writeJsonAtomic(

@@ -764,7 +764,11 @@ export async function withReadOnlyCodex<T>(
       ? await createProviderProfile(
           configuredCodexHome(environment),
           profileSettings,
-          { environment, headerEnvironment: hostAuth ? source : undefined },
+          {
+            environment,
+            headerEnvironment: hostAuth ? source : undefined,
+            parent: options.nativeProfile,
+          },
         )
       : undefined;
   const profile = inheritedProfile ?? ownProfile;

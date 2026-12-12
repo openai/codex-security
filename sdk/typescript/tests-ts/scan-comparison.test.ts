@@ -415,6 +415,9 @@ describe("semantic scan comparison", () => {
               env_key: "GATEWAY_KEY",
             }),
         http_headers: { "X-Private": "secret-marker" },
+        ...(shellOverrides && {
+          env_http_headers: { "X-From-Host": "CODEX_API_KEY" },
+        }),
       };
       const settings = {
         ...selection(definition, id),
@@ -424,7 +427,9 @@ describe("semantic scan comparison", () => {
       };
       const parent =
         id === "fireworks"
-          ? await providerProfiles.createProviderProfile(home, settings)
+          ? await providerProfiles.createProviderProfile(home, settings, {
+              headerEnvironment: { CODEX_API_KEY: "fixture-header" },
+            })
           : undefined;
       const model = captureModel(home);
       try {
@@ -444,9 +449,20 @@ describe("semantic scan comparison", () => {
           nativeProfile: parent,
         });
         const turn = await model.turn();
-        expect(turn.privateConfig).toEqual({
-          model_providers: settings.model_providers,
-        });
+        if (shellOverrides) {
+          const alias = (turn.privateConfig as any).model_providers[id]
+            .env_http_headers["X-From-Host"];
+          expect(alias).not.toBe("CODEX_API_KEY");
+          expect(
+            model.launches.find(({ args }) => args[0] === "exec")?.env?.[alias],
+          ).toBe("fixture-header");
+          expect(turn.privateConfig).not.toHaveProperty(
+            "shell_environment_policy",
+          );
+        } else
+          expect(turn.privateConfig).toEqual({
+            model_providers: settings.model_providers,
+          });
         expect(turn.config).toMatchObject({
           model_provider: id,
           responses_api_metadata: { codex_security_provider: id },
