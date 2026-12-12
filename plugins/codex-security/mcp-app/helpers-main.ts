@@ -218,6 +218,10 @@ function runHelper(): void {
       "Usage: finalize-scan-usage\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId, threadId, turnId and optional turnStatus. Requires Linux and /usr/bin/flock.",
     "cancel-scan":
       "Usage: cancel-scan\nReads stateDirectory and payload containing scanId, optional threadId and costJson from JSON on stdin.",
+    "preserve-scan-results":
+      "Usage: preserve-scan-results\nReads stateDirectory and payload containing scanId, optional threadId, claimToken and coordinatorGeneration from JSON on stdin.",
+    "recover-scan-results":
+      "Usage: recover-scan-results\nReads stateDirectory and payload.scanId from JSON on stdin.",
     "fail-scan":
       "Usage: fail-scan\nReads stateDirectory and payload containing scanId, message, optional modelThreadId, claimToken and costJson from JSON on stdin.",
     "severity-classification":

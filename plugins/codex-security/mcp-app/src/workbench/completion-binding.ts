@@ -234,17 +234,27 @@ export function indexScan(
   dir: string,
   prepared: PreparedScanFinalization,
   timestamp: string,
+  retain = false,
 ) {
-  database.prepare("DELETE FROM scan_artifacts WHERE scan_id=?").run(id);
+  if (!retain)
+    database.prepare("DELETE FROM scan_artifacts WHERE scan_id=?").run(id);
   const insert = database.prepare(
-    "INSERT INTO scan_artifacts(scan_id,kind,path,created_at) VALUES(?,?,?,?)",
+    "INSERT OR REPLACE INTO scan_artifacts(scan_id,kind,path,created_at) VALUES(?,?,?,?)",
   );
   for (const [kind, file] of Object.entries(artifacts)) {
     if (!scanLocalRegularFile(dir, file, true))
       throw new Error("Expected a scan-local artifact: " + file);
     insert.run(id, kind, join(dir, file), timestamp);
   }
-  database.prepare("DELETE FROM finding_occurrences WHERE scan_id=?").run(id);
+  // Stable occurrence IDs retain their triage and remediation on recovery.
+  const preserved = retain
+    ? prepared.findings.findings.map((row) => row.occurrenceId)
+    : [];
+  database
+    .prepare(
+      "DELETE FROM finding_occurrences WHERE scan_id=? AND id NOT IN (SELECT value FROM json_each(?))",
+    )
+    .run(id, JSON.stringify(preserved));
   indexFindings(database, id, prepared.findings, timestamp);
   return Object.keys(artifacts).length;
 }

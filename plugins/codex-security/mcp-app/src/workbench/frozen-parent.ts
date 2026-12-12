@@ -1,0 +1,177 @@
+import { hash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { contractJson } from "../contract-json";
+import { isRecord } from "../record";
+import { openScanReadRoot } from "../scan-read-root";
+import { readCompletionFile, type CompletionScan } from "./completion-binding";
+import { completionDocument, simpleParent } from "./completion-parent";
+
+export const publicationWarning =
+  "Saved scan evidence remains on disk; result publication needs follow-up:";
+
+type Fields = Record<string, unknown>;
+
+// The native reader admits one immutable parent observation. Older layouts,
+// multiple observations and any new evidence require chronology reconciliation.
+export function frozenParent(scan: CompletionScan, body?: Fields) {
+  if (
+    !scan.retained_source_digests_json ||
+    !scan.retained_checkpoint_heads_json
+  )
+    return;
+  const retained: unknown = JSON.parse(
+    String(scan.retained_source_digests_json),
+  );
+  const heads: unknown = JSON.parse(
+    String(scan.retained_checkpoint_heads_json),
+  );
+  if (!isRecord(retained) || !isRecord(heads) || "heads" in heads) return;
+  const wrapped = isRecord(retained.sources);
+  const sources = wrapped ? retained.sources : retained;
+  if (
+    !isRecord(sources) ||
+    Object.keys(sources).length < 3 ||
+    Object.keys(sources).length > 5 ||
+    (wrapped &&
+      Object.keys(retained).some(
+        (name) => !["sources", "threatModelSource"].includes(name),
+      ))
+  )
+    return;
+  if (
+    body &&
+    (!isDeepStrictEqual(body.preservedSources, sources) ||
+      !isDeepStrictEqual(body.preservedCheckpointHeads, heads))
+  )
+    return;
+  const dir = String(scan.scan_dir),
+    root = openScanReadRoot(dir, true);
+  try {
+    function load(directory: string, limit: number) {
+      const files = root.readDirectory(directory);
+      if (!files.length || files.length > limit) return;
+      const entries = [];
+      for (const file of files) {
+        const name = file.name.toString();
+        if (!/^[a-f0-9]{64}[.]json$/u.test(name)) return;
+        const path = directory + "/" + name;
+        const digest = (sources as Fields)[path];
+        if (typeof digest !== "string") return;
+        const bytes = readCompletionFile(dir, path);
+        const value = bytes && completionDocument(bytes);
+        if (!value || hash("sha256", contractJson(value)) !== digest) return;
+        // Raw typed inputs can name the original JSON bytes instead.
+        if (
+          name !== digest + ".json" &&
+          (directory !== "checkpoints" ||
+            name !== hash("sha256", bytes!) + ".json")
+        )
+          return;
+        entries.push({ value, name, digest, path });
+      }
+      return entries;
+    }
+    const checkpoints = load("checkpoints", 3),
+      head = load("checkpoint-heads", 1)?.[0],
+      order = load("source-order", 1)?.[0];
+    if (
+      !checkpoints ||
+      !head ||
+      !order ||
+      checkpoints.length + 2 !== Object.keys(sources).length
+    )
+      return;
+    const { parentContext, sources: times } = order.value;
+    if (
+      order.value.scanId !== scan.id ||
+      !isRecord(parentContext) ||
+      !isRecord(times)
+    )
+      return;
+    const canonical = checkpoints.find(
+      (item) => item.path === parentContext.canonical,
+    );
+    if (
+      !canonical ||
+      (wrapped && retained.threatModelSource !== canonical.path)
+    )
+      return;
+    const { checkpoint, observedAtNs } = head.value;
+    const validTime = (value: unknown) =>
+      typeof value === "string" && /^-?[0-9]+$/u.test(value);
+    if (
+      !validTime(observedAtNs) ||
+      !validTime(parentContext.canonicalObservedAtNs) ||
+      !isDeepStrictEqual(head.value, { checkpoint, observedAtNs }) ||
+      !checkpoints.some((item) => item.name === checkpoint)
+    )
+      return;
+    const selected = Object.hasOwn(heads, ".");
+    if (
+      !isDeepStrictEqual(heads, selected ? { ".": head.path } : {}) ||
+      !isDeepStrictEqual(parentContext, {
+        canonical: canonical.path,
+        canonicalObservedAtNs: parentContext.canonicalObservedAtNs,
+        ...(selected ? { head: head.path } : {}),
+      })
+    )
+      return;
+    if (
+      !selected &&
+      (checkpoints.length !== 1 ||
+        parentContext.canonicalObservedAtNs !== observedAtNs)
+    )
+      return;
+    if (
+      Object.keys(times).length !== checkpoints.length + 1 ||
+      !isDeepStrictEqual(times[head.path], {
+        digest: head.digest,
+        observedAtNs,
+      })
+    )
+      return;
+    for (const item of checkpoints) {
+      const seen = times[item.path];
+      if (
+        !isRecord(seen) ||
+        !validTime(seen.observedAtNs) ||
+        seen.digest !== item.digest ||
+        item.value.scanId !== scan.id ||
+        !Array.isArray(item.value.findings) ||
+        !isRecord(item.value.reviewState) ||
+        !simpleParent(item.value.findings, item.value.reviewState)
+      )
+        return;
+    }
+    const live = root.openFile("checkpoint-head.json");
+    if (live) {
+      try {
+        if (!selected || String(live.stat().mtimeNs) !== observedAtNs) return;
+        const bytes = readCompletionFile(dir, "checkpoint-head.json");
+        if (
+          !bytes ||
+          !isDeepStrictEqual(completionDocument(bytes), {
+            checkpoint,
+          })
+        )
+          return;
+      } finally {
+        live.close();
+      }
+    } else if (selected) return;
+    root.verify();
+    return { canonical, sources, heads };
+  } finally {
+    root.close();
+  }
+}
+
+export function unchangedParent(scan: CompletionScan) {
+  if (!scan.seal_manifest_digest || !scan.retained_source_digests_json)
+    return false;
+  const bytes = readCompletionFile(String(scan.scan_dir), "scan-manifest.json");
+  if (!bytes || "sha256:" + hash("sha256", bytes) !== scan.seal_manifest_digest)
+    return false;
+  const body = completionDocument(bytes)?.scan;
+  return isRecord(body) && body.id === scan.id && !!frozenParent(scan, body);
+}

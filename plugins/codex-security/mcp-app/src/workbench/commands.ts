@@ -79,6 +79,7 @@ import { completionCommand, isCompletionCommand } from "./scan-completion";
 import { readScanUsage } from "./scan-usage";
 import { finalizeScanUsage } from "./usage-completion";
 import { stopScan } from "./scan-stop";
+import { recoverResults } from "./scan-recovery";
 
 export async function workbenchCommand(
   command: string,
@@ -305,6 +306,8 @@ export async function workbenchCommand(
         command !== "set-scan-cost-limit" &&
         command !== "finalize-scan-usage" &&
         command !== "cancel-scan" &&
+        command !== "preserve-scan-results" &&
+        command !== "recover-scan-results" &&
         command !== "fail-scan" &&
         !isCompletionCommand(command) &&
         command !== "severity-classification",
@@ -401,6 +404,11 @@ export async function workbenchCommand(
       return await finalizeScanUsage(database, stateDirectory, payload);
     if (command === "fail-scan" || command === "cancel-scan")
       return await stopScan(database, stateDirectory, command, payload);
+    if (
+      command === "preserve-scan-results" ||
+      command === "recover-scan-results"
+    )
+      return await recoverResults(database, stateDirectory, command, payload);
     if (command === "find-potential-duplicates")
       return findPotentialDuplicates(
         database,

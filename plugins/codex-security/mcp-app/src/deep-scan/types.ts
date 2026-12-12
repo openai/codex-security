@@ -52,10 +52,10 @@ export type DeepScanWorkerMutation = Omit<
 export type DeepScanReplaceableFailureKind =
   "policy_refusal" | "transient_error" | "invalid_discovery_artifacts";
 
-/** Durable operations implemented by the Python workbench. */
+/** Durable coordinator operations implemented by the workbench. */
 export type DeepScanStore = Omit<
   WorkbenchDeepScanStore,
-  "begin" | "coordinatorGeneration"
+  "begin" | "coordinatorGeneration" | "preserveResults"
 >;
 
 /** Host-bound worker artifact state; never populate this from model input. */

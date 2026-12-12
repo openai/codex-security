@@ -100,6 +100,8 @@ export async function savedScanCommand(
     | "fail-deep-scan"
     | "record-deep-scan-publication-failure"
     | "cancel-scan"
+    | "preserve-scan-results"
+    | "recover-scan-results"
     | "fail-scan"
     | "get-deep-scan"
     | "upsert-deep-scan-worker"
