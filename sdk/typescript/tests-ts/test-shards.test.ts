@@ -5,6 +5,7 @@ import { bunTestTimeout } from "../scripts/bun-test-timeout.mts";
 import { partitionTests, type TestTimings } from "../scripts/test-shards.mts";
 import { runCommand } from "./support/shell.js";
 import { createTemporaryDirectories } from "./support/temporary-directories.js";
+import { interpolate, namedStep, workflow } from "./support/workflow.js";
 
 const node = Bun.which("node")!;
 const directories = createTemporaryDirectories(true);
@@ -30,6 +31,10 @@ async function runner(timings: TestTimings = {}) {
     JSON.stringify(timings),
   );
   const file = (name: string) => join(root, "tests-ts", name);
+  const env = {
+    ...process.env,
+    PATH: `${dirname(process.execPath)}${delimiter}${process.env["PATH"] ?? ""}`,
+  };
   const run = (
     selection: string,
     options: string[] = [],
@@ -45,14 +50,10 @@ async function runner(timings: TestTimings = {}) {
       ],
       {
         timeout: 30_000,
-        env: {
-          ...process.env,
-          PATH: `${dirname(process.execPath)}${delimiter}${process.env["PATH"] ?? ""}`,
-          ...environment,
-        },
+        env: { ...env, ...environment },
       },
     );
-  return { root, file, run };
+  return { root, file, run, env };
 }
 
 test("balances by platform, estimating unknown files from the remaining history", () => {
@@ -287,6 +288,38 @@ test("isolated timeout", async () => {
   expect(status, stderr).toBe(1);
   expect(stderr).toContain("this test timed out after 100ms");
 });
+
+test.skipIf(process.platform === "win32").each(["SIGINT", "SIGTERM"])(
+  "SDK shards forward %s and fail even when Bun exits cleanly",
+  async (signal) => {
+    const { root, file, env } = await runner();
+    const step = namedStep(workflow("node-ci").jobs["test"]!.steps!, "Test");
+    const command = interpolate(step.run!, {
+      matrix: { os: "ubuntu-latest", shard: 1 },
+      github: { run_number: 1 },
+    });
+    // Actions signals the step shell's PID, which exec preserves.
+    await writeFile(join(root, "step.sh"), `export STEP_PID=$$\n${command}\n`);
+    await writeFile(
+      file("cancel.test.ts"),
+      `import { once } from "node:events";
+import { test } from "bun:test";
+test("cancel the shard", async () => {
+  const forwarded = once(process, "${signal}");
+  process.kill(Number(process.env.STEP_PID), "${signal}");
+  await forwarded;
+  console.log("received ${signal}");
+}, 5000);`,
+    );
+    const { status, stdout, stderr } = await runCommand(
+      "bash",
+      ["-e", "step.sh"],
+      { cwd: root, env, timeout: 30_000 },
+    );
+    expect(stdout, stderr).toContain(`received ${signal}`);
+    expect(status, stderr).toBe(1);
+  },
+);
 
 function runMcpShard(root: string, shard: number, count: number) {
   return runCommand(

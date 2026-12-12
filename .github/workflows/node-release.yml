@@ -245,6 +245,7 @@ jobs:
           trap 'rm -rf "$consumer"' EXIT
           printf '%s\n' '{"name":"codex-security-smoke","private":true,"type":"module"}' > "$consumer/package.json"
           sfw npm install --ignore-scripts --prefix "$consumer" --include=optional --no-audit --no-fund ./dist/*.tgz
+          sfw npm audit --prefix "$consumer" --omit=dev --audit-level=high
           (cd "$consumer" && node --input-type=module --eval 'const sdk = await import("@openai/codex-security"); if (typeof sdk.CodexSecurity !== "function") process.exit(1);')
           "$consumer/node_modules/.bin/codex-security" --version
           "$consumer/node_modules/.bin/codex-security" --help
@@ -295,7 +296,7 @@ jobs:
           TMP: ${{ runner.temp }}
           TMPDIR: ${{ runner.temp }}
           CODEX_SECURITY_ALLOW_MACHINE_POLICY_TEST: "false"
-        run: node --experimental-strip-types scripts/run-ci-tests.mts ${{ matrix.suite }}/3
+        run: exec node --experimental-strip-types scripts/run-ci-tests.mts ${{ matrix.suite }}/3
       - name: Test MCP app
         if: matrix.suite == 'mcp'
         run: pnpm --dir sdk/typescript run test:mcp
