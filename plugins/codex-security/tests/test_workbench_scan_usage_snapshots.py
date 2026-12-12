@@ -2775,13 +2775,7 @@ def test_parent_replay_respects_confirmed_worker_counts(
     assert usage.tokens["reasoningOutputTokens"] == reasoning
 
 
-@pytest.mark.parametrize("position", [0, 1, 2])
-@pytest.mark.parametrize(
-    "reads, writes", [(55, 5), (55, 10), (50, 15), (50, 16), (55, 16), (None, 10)]
-)
-def test_filled_cache_counts_must_fit_the_same_receipts(
-    scan_usage, tmp_path, position, reads, writes
-):
+def _receipts_with_missing_cache_counts():
     first, second, third = _worker_cache_receipts(
         [(60, 60, 0, 0), (60, 50, None, None), (10, 0, 0, None)]
     )
@@ -2789,6 +2783,17 @@ def test_filled_cache_counts_must_fit_the_same_receipts(
     del second["payload"]["usage"]["cached_input_tokens"]
     for receipt in (second, third):
         del receipt["payload"]["turn_token_usage"]["cached_input_tokens"]
+    return first, second, third
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+@pytest.mark.parametrize(
+    "reads, writes", [(55, 5), (55, 10), (50, 15), (50, 16), (55, 16), (None, 10)]
+)
+def test_filled_cache_counts_must_fit_the_same_receipts(
+    scan_usage, tmp_path, position, reads, writes
+):
+    first, second, third = _receipts_with_missing_cache_counts()
     third["payload"]["thread_token_usage"] = _tokens(70, 7, cached_input_tokens=55, writes=None)
     # Only the second response left any input unclassified. Its 55 reads
     # and five writes already account for all 60 tokens.
@@ -2936,9 +2941,36 @@ def test_thread_reasoning_survives_a_replayed_parent_total(scan_usage, tmp_path,
     assert usage.tokens["reasoningOutputTokens"] == 3 - reasoning
 
 
-@pytest.mark.parametrize("parent_reads, parent_writes", [(6, 5), (5, 6), (0, 0)])
+@pytest.mark.parametrize("writes", [0, 5, 60])
+def test_worker_writes_can_rule_out_inherited_reads(scan_usage, tmp_path, writes):
+    first, second = _worker_cache_receipts([(60, 0, None, None), (20, 20, 0, writes)])
+    for key in ("usage", "thread_token_usage", "turn_token_usage"):
+        del first["payload"][key]["cached_input_tokens"]
+    for key in ("thread_token_usage", "turn_token_usage"):
+        del second["payload"][key]["cached_input_tokens"]
+    parent = _token_event(START, 60, 6, cached_input_tokens=60)
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        parent,
+        [
+            first,
+            _token_event(START, 120, 12, cached_input_tokens=60, writes=writes),
+            parent,
+            second,
+            _token_event(START, 80, 8, cached_input_tokens=None, writes=None),
+        ],
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 88
+    assert usage.tokens["cachedInputTokens"] == 20
+    assert usage.tokens["cacheWriteInputTokens"] == 0
+
+
+@pytest.mark.parametrize("parent_reads, parent_writes", [(6, 5), (5, 6), (0, 0), (78, None)])
+@pytest.mark.parametrize("snapshot_first", [False, True])
 def test_thread_cache_survives_a_replayed_parent_total(
-    scan_usage, tmp_path, parent_reads, parent_writes
+    scan_usage, tmp_path, parent_reads, parent_writes, snapshot_first
 ):
     first, second = _worker_cache_receipts([(60, 0, 0, 0), (20, 0, None, None)])
     second["payload"]["usage"] = _tokens(20, 2, cached_input_tokens=None, writes=None)
@@ -2955,9 +2987,8 @@ def test_thread_cache_survives_a_replayed_parent_total(
             START, 140, 14, cached_input_tokens=parent_reads, writes=parent_writes, reasoning=3
         ),
         _token_event(START, 60, 6, reasoning=0),
-        second,
-        parent,
     ]
+    events.extend([parent, second] if snapshot_first else [second, parent])
     usage = _read_worker_snapshots(
         scan_usage,
         tmp_path,
@@ -2975,13 +3006,7 @@ def test_thread_cache_survives_a_replayed_parent_total(
 
 @pytest.mark.parametrize("position", [0, 1, 2])
 def test_matching_thread_writes_limit_a_replayed_snapshot(scan_usage, tmp_path, position):
-    first, second, third = _worker_cache_receipts(
-        [(60, 60, 0, 0), (60, 50, None, None), (10, 0, 0, None)]
-    )
-    del second["payload"]["thread_token_usage"]
-    del second["payload"]["usage"]["cached_input_tokens"]
-    for receipt in (second, third):
-        del receipt["payload"]["turn_token_usage"]["cached_input_tokens"]
+    first, second, third = _receipts_with_missing_cache_counts()
     third["payload"]["thread_token_usage"] = _tokens(70, 7, cached_input_tokens=None, writes=5)
     parent = _token_event(START, 70, 7, cached_input_tokens=45, writes=10, reasoning=0)
     receipts = [second, third]
@@ -3025,13 +3050,7 @@ def test_matching_thread_writes_limit_a_replayed_snapshot(scan_usage, tmp_path, 
 def test_replay_keeps_the_cache_count_confirmed_by_the_thread(
     scan_usage, tmp_path, position, confirmed
 ):
-    first, second, third = _worker_cache_receipts(
-        [(60, 60, 0, 0), (60, 50, None, None), (10, 0, 0, None)]
-    )
-    del second["payload"]["thread_token_usage"]
-    del second["payload"]["usage"]["cached_input_tokens"]
-    for receipt in (second, third):
-        del receipt["payload"]["turn_token_usage"]["cached_input_tokens"]
+    first, second, third = _receipts_with_missing_cache_counts()
     reasoning = {"reasoning": 1, "higher_reasoning": 1, "explicit_zero": 0}.get(confirmed)
     parent_reasoning = {"higher_reasoning": 2, "explicit_zero": 1}.get(confirmed, 0)
     next_reasoning = parent_reasoning or reasoning

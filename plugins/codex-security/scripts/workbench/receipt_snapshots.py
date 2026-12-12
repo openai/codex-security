@@ -158,6 +158,10 @@ def _match_thread_snapshot(
     if thread.get("cacheWriteInputTokensReported") is not False:
         baseline["cacheWriteInputTokens"] = thread["cacheWriteInputTokens"]
         baseline.pop("cacheWriteInputTokensReported", None)
+        # A replayed parent can supply tentative reads that leave no room
+        # for confirmed writes. Keep the reads reported by the worker itself.
+        if "cachedInputTokens" not in thread and limits.exceeded(baseline):
+            baseline["cachedInputTokens"] = limits.known_reads
     if not limits.fits_reasoning(snapshot["reasoningOutputTokens"], thread):
         missing = missing | {"reasoningOutputTokens"}
     filled, remaining = _with_receipt_details(snapshot, missing, baseline)

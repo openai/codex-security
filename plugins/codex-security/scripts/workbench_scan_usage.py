@@ -1269,12 +1269,17 @@ def _read_rollout_usage(
             warnings.add("token_breakdown_unavailable")
 
     def reconcile_resumed_snapshot(
-        receipts: dict[str, int], *, defer_conflict: bool = False
+        receipts: dict[str, int],
+        *,
+        thread: dict[str, int] | None = None,
+        defer_conflict: bool = False,
     ) -> None:
         # Both totals have matched. Use the snapshot's explicit values as
         # the starting point for later receipts, even when a value is zero.
         nonlocal previous, previous_missing, native_baseline, continued_baseline, unmatched_snapshot
-        matched, missing = _with_receipt_details(previous, previous_missing, receipts)
+        matched, missing = _match_thread_snapshot(
+            previous, previous_missing, receipts, thread, cache_limits
+        )
         if defer_conflict:
             if matched is None:
                 pending_conflicts.append((previous, previous_missing))
@@ -1888,7 +1893,11 @@ def _read_rollout_usage(
                             and (requires_reset or period_receipts["totalTokens"] > 0)
                         )
                     ) and _same_token_totals(previous, native_baseline):
-                        reconcile_resumed_snapshot(native_baseline)
+                        # Once a reset rules out the parent, a conflicting
+                        # worker snapshot must still trigger a warning.
+                        reconcile_resumed_snapshot(
+                            native_baseline, thread=None if requires_reset else reported_thread
+                        )
                 last_thread_usage = thread_usage
                 if thread_usage is not None:
                     # A later receipt can omit a count that the thread already
