@@ -7,7 +7,7 @@ import { basename, join } from "node:path";
 const {
   GITHUB_REPOSITORY: repo,
   RELEASE_SHA: sha,
-  RELEASE_TAG: tag,
+  RELEASE_TAG: tag = "action-v0.1.2",
   RELEASE_ARCHIVE: archive,
 } = process.env;
 const {
@@ -25,7 +25,7 @@ const {
   downloadedArchive,
   registryVersions = ["0.1.2", "0.1.3"],
 } = JSON.parse(process.env.PUBLISH_INPUT);
-const name = basename(archive);
+const name = archive && basename(archive);
 const tagged = "a".repeat(40);
 let commit = sha;
 let request;
@@ -42,6 +42,7 @@ const existing = release(tag, {
   assets: [{ name, digest }],
 });
 const history = [
+  ...(latestStatus === 200 ? [release(latestTag)] : []),
   release("npm-v0.3.0", { draft: true }),
   release("npm-v0.2.0", { prerelease: true }),
   release("npm-v0.1.1"), // Tagged on a different commit.

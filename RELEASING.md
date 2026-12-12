@@ -323,8 +323,13 @@ for that exact commit:
    `action-vX.Y.Z` and publishes a companion GitHub Release with the Action
    manifest and SBOM attached before publication makes those assets immutable.
    The companion links to the `npm-vX.Y.Z` changelog and lists the full Action
-   distribution commit SHA. It is never marked Latest. A final status job
-   reports publication, installation smoke, Action, and container results.
+   distribution commit SHA. The workflow leaves the previous **Latest** release
+   in place while it prepares the Action. After publishing and verifying the
+   Action metadata, it rechecks npm and GitHub for newer stable versions. If
+   this version is still the newest, it marks `action-vX.Y.Z` **Latest** so
+   Marketplace's **Use latest version** button selects the tested distribution.
+   A final status job reports publication, installation smoke, Action, and
+   container results.
 
 Recovery of an already published
 version uses the original npm archive.
@@ -421,9 +426,10 @@ must publish the companion `action-vX.Y.Z` release to GitHub Marketplace.
 4. Select **Security** as the primary category and **Code review** as the
    optional secondary category. Confirm the security contact and complete any
    organization-owned Marketplace agreement requirements.
-5. Review the listing details, keep the Action release unmarked as **Latest**,
-   and choose **Update release**. Verify that the public Marketplace page links
-   to this repository and offers the intended `action-vX.Y.Z` version.
+5. Review the listing details, leave the workflow's **Latest** selection in
+   place, and choose **Update release**. On the public Marketplace page, verify
+   that **Use latest version** shows `uses: openai/codex-security@action-vX.Y.Z`
+   for the newest version. For a backfill, select the older version explicitly.
 
 Changing the Marketplace display name does not change the repository reference
 used by workflows or the npm package name. Existing releases retain their tagged
@@ -450,8 +456,10 @@ Check the published state before announcing the release:
   runtime lock identify the same CLI version and npm integrity.
 - For new releases with the Action, the public Marketplace listing offers the
   matching `action-vX.Y.Z` version.
-- The newest npm release is marked Latest. Action releases and historical
-  backfills are not.
+- GitHub's **Latest** release is `action-vX.Y.Z` for the newest stable version
+  with an Action. Only releases that predate the Action can mark `npm-vX.Y.Z`
+  **Latest**, and only if no newer stable version exists. Backfills leave the
+  newer release in place.
 - For releases created under this process, the reviewed highlights, category
   headings, documentation links, and full comparison link are correct.
   Historical releases may have generated notes only.

@@ -169,6 +169,12 @@ test("runs CLI verification read-only and passes only its identified runtime loc
   expect(verification.permissions).toEqual({ contents: "read" });
   expect(publication.permissions).toEqual({ contents: "write" });
   expect(publication.needs).toContain("action-verify");
+  const steps = publication.steps!;
+  const promote = step("action", "Promote the latest Action release");
+  expect(steps.indexOf(promote)).toBeGreaterThan(
+    steps.indexOf(step("action", publish)),
+  );
+  expect(promote.if).toBeUndefined();
   expect(step("action", "Checkout verified CLI source").with).toMatchObject({
     ref: "${{ needs.release.outputs.sha }}",
     path: "release-source",

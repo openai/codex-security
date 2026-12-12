@@ -332,6 +332,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          HAS_ACTION: ${{ steps.action.outputs.present }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
           RELEASE_SHA: ${{ steps.release.outputs.sha }}
@@ -600,6 +601,16 @@ jobs:
             printf 'CLI source: `%s`\n\n' "$RELEASE_SHA"
             printf 'Action: `uses: %s@%s` (`action-v%s`)\n' "$GITHUB_REPOSITORY" "$(git rev-parse HEAD)" "$RELEASE_VERSION"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Promote the latest Action release
+        working-directory: automation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node --input-type=module --eval '
+            import { promoteActionRelease } from "./sdk/typescript/scripts/publish-github-release.mjs";
+            promoteActionRelease(process.env);
+          '
 
   container:
     name: publish matching container
