@@ -68,17 +68,17 @@ test("rank passing pairs by app size and then dev size, keeping exact ties stabl
   assert.ok(smallerPair({ ...big, bytes: 699 }, small));
 });
 
-test("cleanup failures identify the operation and generated resources", () => {
+test("cleanup failures identify the operation and generated resources", async () => {
   const unavailable = () => {
     throw new Error("unavailable");
   };
-  assert.throws(
+  await assert.rejects(
     () =>
       withCleanup(
         () => remove("container", ["example"], unavailable),
         () => remove("volume", ["one", "two"], unavailable),
       ),
-    /Docker rm -fv example failed.*\nDocker volume rm one two failed/,
+    /Docker rm -fv example failed: unavailable\nDocker volume rm one two failed: unavailable/,
   );
 });
 

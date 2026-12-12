@@ -185,6 +185,65 @@ async function fixture(extraFiles: Record<string, string> = {}) {
   };
 }
 
+test("a rejected correction cannot hide the approved caller from a later disposition", async () => {
+  await using f = await fixture();
+  let replacement;
+  const batch = await f.check(
+    { vulnDescription: "Parser issue" },
+    {
+      async runAgent(req) {
+        if (!req.coordinator) {
+          const { claims } = agentInput(req.prompt);
+          const [claim] = claims;
+          if (claim.revision === 2) {
+            const decision = approval(claim, "Caller not established.");
+            decision.approved = false;
+            return JSON.stringify({ decisions: [decision] });
+          }
+          if (claim.payload.kind === "disposition")
+            replacement = claim.previousUse;
+          return approvedReview(claims);
+        }
+        const { call } = await req.investigationTools!();
+        const record = (expectedRevision: number, change: object) =>
+          call("record-assessments", {
+            assessments: [{ id: "handler", expectedRevision, ...change }],
+          });
+        const review = () =>
+          call("query-claims", { ids: ["assessment:handler"], wait: true });
+        await record(0, { use: f.use });
+        expect(await review()).toMatchObject([{ state: "approved" }]);
+        await record(1, { use: { ...f.use, location: "another handler" } });
+        expect(await review()).toMatchObject([{ state: "rejected" }]);
+        const dismiss = (path: string) =>
+          record(2, {
+            disposition: {
+              kind: "dismissed",
+              scope: f.use.scope,
+              locations: [{ path, line: 2 }],
+              reason: "Only called in a test fixture.",
+              evidence: [
+                { path, startLine: 1, endLine: 2, supports: ["context"] },
+              ],
+              observations: [],
+            },
+          });
+        await expect(dismiss("secondary.js")).rejects.toThrow(
+          "same scope and caller",
+        );
+        await dismiss("app.js");
+        return proposalJson();
+      },
+    },
+  );
+  expect(batch.status).toBe("complete");
+  expect(replacement).toMatchObject({
+    id: "assessment:handler",
+    revision: 1,
+    payload: { kind: "use", use: { proof: f.use.proof } },
+  });
+});
+
 test("a large coverage review keeps every approved caller and can page the original source", async () => {
   const app =
     'import parse from "fixture-parser";\nparse(request.body); // ' +
@@ -314,6 +373,8 @@ test("reviewed trace and service citations keep their revision through publicati
     }),
   ).rejects.toThrow(/trace/u);
   site.path = "app.js";
+  f.use.proof.sink!.callSite.path = "./app.js";
+  f.use.proof.conditions[0]!.citations[0]!.path = "./app.js";
   const evidence = [
     { kind: "source" as const, path: "app.js", startLine: 2, endLine: 2 },
   ];
@@ -343,7 +404,11 @@ test("reviewed trace and service citations keep their revision through publicati
     site: { commit: f.revision },
     argument: "request.body",
   });
-  expect(saved.proof?.sink?.callSite.commit).toBe(f.revision);
+  expect(saved.proof?.sink?.callSite).toMatchObject({
+    path: "app.js",
+    commit: f.revision,
+  });
+  expect(saved.proof?.conditions[0]?.citations[0]?.path).toBe("app.js");
   const expected = { ...evidence[0]!, commit: f.revision };
   expect(saved.services?.[0]?.evidence[0]).toEqual(expected);
   for (const render of [
@@ -722,6 +787,67 @@ test("an empty sink list fails before advisory lookup, while an empty source lis
     status: "blocked",
     reason: expect.stringContaining("explicitly empty source boundary"),
   });
+});
+
+test("review gets the requested endpoints, resolved alias and opposing verdicts together", async () => {
+  await using f = await fixture({
+    "app.js":
+      'import { decode as parse } from "fixture-parser";\nexport const handler = request => parse(request.body);\n',
+    "secondary.js":
+      'import { inspect as parse } from "fixture-parser";\nexport const handler = request => parse(request.body);\n',
+  });
+  const sources = [{ function: "handler" }];
+  const sinks = [{ function: "decode" }];
+  const exclusion = structuredClone(f.use);
+  exclusion.verdict = "ruled_out";
+  exclusion.reason = "The caller cannot supply input.";
+  exclusion.evidence[0]!.supports.push("exclusion");
+  exclusion.proof.conditions[0]!.status = "ruled_out";
+  exclusion.proof.conditions[0]!.explanation = exclusion.reason;
+  exclusion.remainingQuestions = [];
+  const unrelated = structuredClone(f.use);
+  unrelated.location = "secondary";
+  unrelated.evidence[0]!.path = "secondary.js";
+  unrelated.proof.sink!.callSite.path = "secondary.js";
+  unrelated.proof.conditions[0]!.citations[0]!.path = "secondary.js";
+
+  let reviews = 0;
+  const reason =
+    "Reconcile the handler verdicts and exclude the unrelated inspect call.";
+  const result = await f.check(
+    { vulnDescription: "Incorrect length validation.", sources, sinks },
+    {
+      runAgent: async ({ prompt }) => {
+        const { claims, feedback, ...input } = agentInput(prompt);
+        if (feedback) {
+          expect(feedback.reason).toContain(reason);
+          return proposalJson(f.use);
+        }
+        expect(input).toMatchObject({ sources, sinks });
+        if (!claims) return proposalJson(f.use, exclusion, unrelated);
+        if (++reviews === 2) return approvedReview(claims);
+        const [positive, negative, other] = claims;
+        expect(positive.payload.use.proof.sink.function).toBe("parse");
+        expect(positive.payload.use.evidence[0].excerpt).toContain(
+          "decode as parse",
+        );
+        expect(negative.payload.use.verdict).toBe("ruled_out");
+        expect(other.payload.use.evidence[0].excerpt).toContain(
+          "inspect as parse",
+        );
+        return JSON.stringify({
+          decisions: claims.map((claim: ReviewClaim) => ({
+            ...approval(claim, reason),
+            approved: false,
+          })),
+        });
+      },
+    },
+  );
+  expect(reviews).toBe(2);
+  expect(firstIssue(result).findings.map((use) => use.verdict)).toEqual([
+    "potentially_exploitable",
+  ]);
 });
 
 test("Git repositories and an npm package sharing a name keep distinct package scopes", async () => {
@@ -1199,6 +1325,130 @@ function deploymentFor(
   };
   return { records, positive };
 }
+
+test("deployment and caller access must cover this workload and selected build", async () => {
+  await using f = await fixture({
+    "package-lock.json": JSON.stringify({
+      packages: {
+        "node_modules/helper": {
+          version: "2.0.0",
+          dependencies: { "fixture-parser": "3.0.0" },
+        },
+        "node_modules/fixture-parser": { version: "1.0.0" },
+      },
+    }),
+    "pnpm-lock.yaml":
+      "packages:\n  fixture-parser@4.0.0:\n  helper@1.0.0(fixture-parser@1.0.0):\n",
+    "packages.lock.json":
+      '{"Fixture-Parser":{"type":"Direct","requested":"[1.0.0, )","resolved":"4.0.5"},"helper":{"type":"Transitive","resolved":"1.0.0"}}',
+    "requirements.txt": "fixture-parser[fast]==4.0.9\nhelper[io]==1.0.0\n",
+    "Pipfile.lock":
+      '{"default":{"fixture_parser":{"version":"==4.0.6"},"helper":{"version":"==1.0.0"}}}',
+    "Gemfile.lock":
+      "  specs:\n    fixture-parser (4.0.7)\n    helper (1.0.0)\n      fixture-parser (>= 1.0.0, < 5)\n",
+    "gradle.lockfile":
+      "test:fixture-parser:4.0.8=compileClasspath\ntest:helper:1.0.0=runtimeClasspath\n",
+    "importer/pnpm-lock.yaml":
+      "  fixture-parser:\n    specifier: ^4.0.0\n    version: 4.0.4(helper@1.0.0)\n  helper:\n    version: 1.0.0\n",
+    "v6/pnpm-lock.yaml":
+      'packages:\n  /fixture-parser@4.0.1:\n  "/@other/fixture-parser@1.0.0":\n',
+    "yarn.lock":
+      'fixture-parser@^4.0.0:\n  version "4.0.2"\nhelper@^1:\n  version "1.0.0"\n',
+    "Cargo.lock":
+      '[[package]]\nname = "fixture-parser"\nversion = "4.0.3"\n[[package]]\nname = "helper"\nversion = "1.0.0"\n',
+  });
+  const { positive } = deploymentFor(f, "example");
+  const running = positive.observations[0]!.quote;
+  const access = positive.observations[1]!.quote;
+  const deployed = `Deployed example at ${f.revision}`;
+  function verify(
+    build: string | string[],
+    {
+      caller = access,
+      scope = f.scope,
+      version = "1.0.0",
+      evidence = positive.evidence,
+    } = {},
+  ) {
+    const records: DependencyEvidenceRecord[] = [];
+    function cite(quote: string, index: number) {
+      const ref = positive.observations[index]!;
+      const record = returnedEvidence(ref.tool, quote);
+      records.push(record);
+      return { ...ref, quote, sha256: record.sha256 };
+    }
+    const observations = [
+      ...[build].flat().map((q) => cite(q, 0)),
+      cite(caller, 1),
+    ];
+    return validateDraftFinding({
+      ...context(f.path, scope, records),
+      use: { ...positive, version, evidence, observations },
+    });
+  }
+  for (const [path, endLine, ecosystem, version, name] of [
+    ["pnpm-lock.yaml", 3, "npm", "4.0.0"],
+    ["importer/pnpm-lock.yaml", 5, "npm", "4.0.4"],
+    ["v6/pnpm-lock.yaml", 3, "npm", "4.0.1"],
+    ["yarn.lock", 4, "npm", "4.0.2"],
+    ["Cargo.lock", 6, "crates.io", "4.0.3"],
+    ["packages.lock.json", 1, "NuGet", "4.0.5"],
+    ["Pipfile.lock", 1, "PyPI", "4.0.6"],
+    ["requirements.txt", 2, "PyPI", "4.0.9"],
+    ["Gemfile.lock", 4, "RubyGems", "4.0.7"],
+    ["gradle.lockfile", 2, "Maven", "4.0.8", "test:fixture-parser"],
+  ] as const) {
+    const scope = { ...f.scope, ecosystem };
+    if (name) scope.component = name;
+    const evidence = [
+      positive.evidence[0]!,
+      { ...positive.evidence[1]!, path, endLine },
+    ];
+    await verify(deployed, { scope, version, evidence });
+    await expect(verify(deployed, { scope, evidence })).rejects.toThrow(
+      "version",
+    );
+  }
+  await verify(deployed, {
+    caller: `${deployed} accepts unauthenticated calls.`,
+  });
+  await verify(`${deployed} with fixture-parser.`);
+  await verify(
+    `${deployed} with helper@2.0.0 and fixture-parser version v1.0.0.`,
+  );
+  await verify(
+    `${deployed} with {"packages":[{"name":"helper","version":"1.0.0"},{"version":"2.0.0","package":"fixture-parser"}]}`,
+    { version: "2.0.0" },
+  );
+  const alias = { ...f.scope, component: "Fixture_Parser" };
+  await verify(running, { scope: { ...alias, ecosystem: "PyPI" } });
+  await expect(verify(running, { scope: alias })).rejects.toThrow("version");
+  for (const version of ["2.0.0", "3.0.0"])
+    await expect(verify(deployed, { version })).rejects.toThrow("version");
+  for (const copy of [
+    "fixture-parser@2.0.0 and helper@1.0.0.",
+    "helper@1.0.0, fixture-parser@2.0.0",
+    '{"packages":[{"version":"2.0.0","name":"fixture-parser"},{"name":"helper","version":"1.0.0"}]}',
+    '{"dependencies":{"fixture-parser":"2.0.0","helper":"1.0.0"}}',
+    "fixture-parser@1.0.0-rc1",
+    "fixture-parser 2.0.0",
+    "fixture-parser version v2.0.0",
+  ])
+    await expect(verify(`${deployed} with ${copy}`)).rejects.toThrow("version");
+
+  const wrongCopy = running.replace("1.0.0", "2.0.0");
+  const wrongRevision = running.replace(f.revision, "0".repeat(40));
+  const wrongService = running.replace("example", "example-worker");
+  for (const build of [
+    "Healthy",
+    [wrongRevision, wrongService],
+    [wrongCopy, wrongRevision],
+    [wrongCopy, wrongService],
+  ])
+    await expect(verify(build)).rejects.toThrow("running workload");
+  for (const caller of [running, access.replace("example", "other")])
+    await expect(verify(running, { caller })).rejects.toThrow("access");
+});
 
 test("the reviewer corrects an omitted direct access citation without repeating the investigation", async () => {
   await using f = await fixture();
