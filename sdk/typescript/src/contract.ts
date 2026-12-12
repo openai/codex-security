@@ -107,24 +107,40 @@ export async function loadContract(
   return (await loadContractWithScanDirectory(scanDirectory, options)).contract;
 }
 
+export interface SealedFindingsExport extends LoadedContract {
+  findingsBytes: Buffer;
+  decimalFields: ReadonlyMap<object, ReadonlySet<string>>;
+  deferredCount: number | undefined;
+  deferredReasons: string[];
+}
+
 export async function readSealedFindingsExport(
   scanDirectory: string,
   signal?: AbortSignal,
-): Promise<{ findingsBytes: Buffer; deferredCount: number | undefined }> {
+  findingsFormat: "json" | "csv" | "servicenow-avit" | "sarif" = "json",
+): Promise<SealedFindingsExport> {
   return translateContractError(signal, async (helper) => {
-    const { findingsBytes, contract } = await helper.loadSealedContract(
-      scanDirectory,
-      {
+    const { findingsBytes, decimalFields, deferredReasons, contract } =
+      await helper.loadSealedContract(scanDirectory, {
         profile: "findings-export",
+        findingsFormat,
         signal,
-      },
-    );
+      });
     const { manifest, review } = contract as LoadedContract;
-    // Tracking materializes synthetic coverage for inline manifests.
+    // Legacy SARIF lists each reason. Other legacy exports print the count.
+    // For inline reviews a missing count can be supplied by saved history.
     const deferredCount = manifest.scan.coverageRef
-      ? (review["deferredCount"] ?? 0)
-      : manifest.scan.review?.["deferredCount"];
-    return { findingsBytes, deferredCount };
+      ? findingsFormat === "sarif"
+        ? 0
+        : (review.deferredCount ?? 0)
+      : manifest.scan.review?.deferredCount;
+    return {
+      ...(contract as LoadedContract),
+      findingsBytes,
+      decimalFields,
+      deferredCount,
+      deferredReasons,
+    };
   });
 }
 

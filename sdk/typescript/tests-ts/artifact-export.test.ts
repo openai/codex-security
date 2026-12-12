@@ -15,6 +15,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { PassThrough, Writable } from "node:stream";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { createCliTest } from "./support/cli-run.js";
@@ -28,6 +29,7 @@ import {
   runArtifactHelper,
   writeThreatModel,
 } from "../src/artifact-export.js";
+import { reseal } from "./support/sealed-scan.js";
 import { copyCompletedScan, PLUGIN_ROOT } from "./plugin-root.js";
 import { loadContract } from "../src/contract.js";
 import { withProtectedExecutableRoots } from "../src/trusted-executable.js";
@@ -95,6 +97,94 @@ describe("offline artifact export", () => {
         await readFile(join(scanDir, "findings.json"), "utf8"),
       );
       expect(python).toHaveBeenCalled();
+    },
+  );
+
+  const native = process.platform === "linux" || process.platform === "darwin";
+  const formats = ["csv", "servicenow-avit", "sarif"] as const;
+  const template = fileURLToPath(
+    new URL("../../../examples/servicenow-avit-template.csv", import.meta.url),
+  );
+  function projection(scanDir: string, format: (typeof formats)[number]) {
+    return {
+      scanDir,
+      format,
+      output: "-",
+      savedDeferredCount: 3,
+      avitTemplate: format === "servicenow-avit" ? template : undefined,
+    };
+  }
+
+  test.skipIf(!native).each(formats)(
+    "directory %s stdout matches Python bytes and diagnostics without invoking it",
+    async (format) => {
+      const dir = await fixtures.temporaryDirectory();
+      await cp(scanDir, dir, { recursive: true });
+      const path = join(dir, "findings.json");
+      const doc = JSON.parse(await readFile(path, "utf8"));
+      // A legacy scalar step needs normalization and spreadsheet escaping.
+      doc.findings[0].attackPath.steps = "=verify";
+      await writeFile(
+        path,
+        JSON.stringify(doc).replace('"startLine":41', '"startLine":41.0'),
+      );
+      await reseal(dir);
+      const args = projection(dir, format);
+      const expected = new PassThrough();
+      const reference = await runArtifactExport(
+        { ...args, pythonPath: PYTHON },
+        undefined,
+        expected,
+      );
+      const actual = new PassThrough();
+      const output = new PassThrough();
+      using python = spyOn(runtime, "resolvePluginPython");
+      await runArtifactExport(args, output, actual);
+      expect(output.read()).toEqual(Buffer.from(reference!));
+      expect(actual.read()).toEqual(expected.read());
+      expect(python).not.toHaveBeenCalled();
+    },
+  );
+
+  test.skipIf(!native)(
+    "never retries rejected seals or emits partial findings",
+    async () => {
+      const dir = await copyCompletedScan(await fixtures.temporaryDirectory());
+      const path = join(dir, "scan-manifest.json");
+      const original = await readFile(path, "utf8");
+      const manifest = JSON.parse(original);
+      const output = new PassThrough();
+      using python = spyOn(runtime, "resolvePluginPython");
+      manifest.scan.target.snapshotDigest += "\n";
+      await writeFile(path, JSON.stringify(manifest));
+      await expect(
+        runArtifactExport(projection(dir, "csv"), output),
+      ).rejects.toThrow("snapshotDigest");
+      manifest.scan.target.snapshotDigest =
+        manifest.scan.target.snapshotDigest.trimEnd();
+      manifest.scan.artifacts = {};
+      await writeFile(path, JSON.stringify(manifest));
+      await expect(
+        runArtifactExport(projection(dir, "csv"), output),
+      ).rejects.toThrow("artifacts");
+      manifest.scan.artifacts = [];
+      await writeFile(path, JSON.stringify(manifest));
+      for (const format of formats) {
+        const purpose =
+          format === "sarif"
+            ? "SARIF projection"
+            : format.toUpperCase() + " export";
+        await expect(
+          runArtifactExport(projection(dir, format), output),
+        ).rejects.toThrow(purpose + " requires a sealed scan");
+      }
+      await writeFile(path, original);
+      await filesystem.appendFile(join(dir, "findings.json"), "\n");
+      await expect(
+        runArtifactExport(projection(dir, "sarif"), output),
+      ).rejects.toThrow(/digest|SHA-256|seal/iu);
+      expect(output.read()).toBeNull();
+      expect(python).not.toHaveBeenCalled();
     },
   );
 

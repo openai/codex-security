@@ -115,6 +115,7 @@ export async function loadSealedContract(
     signal?: AbortSignal;
     // Preserve the existing readers' admission rules without changing public SDK options.
     profile?: ContractProfile | "findings-export";
+    findingsFormat?: "json" | "csv" | "servicenow-avit" | "sarif";
   } = {},
 ): Promise<{
   contract: LoadedSealedContract;
@@ -122,12 +123,15 @@ export async function loadSealedContract(
   scanDirectory: string;
   fileDigests: ReadonlyMap<string, string>;
   findingsBytes: Buffer | undefined;
+  decimalFields: Map<object, Set<string>>;
+  deferredReasons: string[];
 }> {
   const operation = options.profile ?? "sdk";
   // Saved models share tracking's file checks, but follow the current
   // projection rules for Markdown content and integral line numbers.
-  const validationProfile =
-    operation === "findings-export" ? "tracking" : operation;
+  const exporting = operation === "findings-export";
+  const format = options.findingsFormat ?? "json";
+  const sarif = exporting && format === "sarif";
   const profile = operation === "sdk" ? "sdk" : "tracking";
   const validators = await loadContractValidators(
     options.pluginRoot ??
@@ -139,7 +143,7 @@ export async function loadSealedContract(
         ),
       ),
     options.signal,
-    validationProfile,
+    exporting ? "sdk" : operation,
   );
   return withVerifiedScanRoot(
     scanDirectory,
@@ -153,6 +157,7 @@ export async function loadSealedContract(
     const payloads: Record<string, unknown> = {};
     const manifestFile = "scan-manifest.json";
     let findingsBytes: Buffer | undefined;
+    const decimalFields = new Map<object, Set<string>>();
     async function readScanJson(filename: keyof typeof DOCUMENTS) {
       const bytes = await readHeldFile(
         scanRoot,
@@ -160,12 +165,16 @@ export async function loadSealedContract(
         filename,
         options.signal,
       );
-      if (operation === "findings-export" && filename === "findings.json")
-        findingsBytes = bytes;
+      if (exporting && filename === "findings.json") findingsBytes = bytes;
       fileDigests.set(filename, hash("sha256", bytes));
       const path =
         profile === "tracking" ? filename : join(scanRoot.path, filename);
-      return parseJson(path, bytes, validationProfile);
+      return parseJson(
+        path,
+        bytes,
+        operation,
+        sarif && filename === "findings.json" ? decimalFields : undefined,
+      );
     }
     const rawManifest = await readScanJson(manifestFile);
     if (
@@ -180,12 +189,13 @@ export async function loadSealedContract(
     payloads[manifestFile] = rawManifest;
     const scan = rawManifest["scan"];
     if (
-      operation === "findings-export" &&
+      exporting &&
       isRecord(scan) &&
-      (!Array.isArray(scan["artifacts"]) || scan["artifacts"].length === 0)
+      (scan["artifacts"] == null ||
+        (Array.isArray(scan["artifacts"]) && scan["artifacts"].length === 0))
     )
       throw new ContractValidationError(
-        "manifest.scan: JSON export requires a sealed scan",
+        `manifest.scan: ${format === "sarif" ? "SARIF projection" : format.toUpperCase() + " export"} requires a sealed scan`,
       );
     const hasCoverage = isRecord(scan) && scan["coverageRef"] !== undefined;
     for (const filename of ["findings.json", "coverage.json"] as const) {
@@ -194,6 +204,11 @@ export async function loadSealedContract(
     }
     throwIfAborted(options.signal);
 
+    // Only SARIF needs evidence rows discarded by legacy normalization.
+    const original = sarif
+      ? (payloads["findings.json"] as FindingsDocument)
+      : undefined;
+    if (original) payloads["findings.json"] = structuredClone(original);
     for (const { filename, schemaName, validate } of validators) {
       if (filename === "coverage.json" && !hasCoverage) {
         if (profile === "sdk") continue;
@@ -294,7 +309,7 @@ export async function loadSealedContract(
     if (operation === "tracking")
       await checkScanFile(scanRoot, "report.md", "report.md", options.signal);
     return {
-      contract: { mode, manifest, findings, review },
+      contract: { mode, manifest, findings: original ?? findings, review },
       threatModelPath:
         operation === "threat-model"
           ? await readThreatModelPath(scanRoot, manifest.scan, options.signal)
@@ -302,6 +317,10 @@ export async function loadSealedContract(
       scanDirectory: scanRoot.path,
       fileDigests,
       findingsBytes,
+      decimalFields,
+      deferredReasons: sarif
+        ? (coverage?.deferred ?? []).map((item) => item.reason)
+        : [],
     };
   }
 }
@@ -993,7 +1012,8 @@ async function readJson(
 function parseJson(
   path: string,
   bytes: Uint8Array,
-  profile: ContractProfile = "sdk",
+  profile: ContractProfile | "findings-export" = "sdk",
+  sarifDecimals?: Map<object, Set<string>>,
 ): Record<string, unknown> {
   let text: string;
   try {
@@ -1004,29 +1024,31 @@ function parseJson(
     });
   }
   let payload: unknown;
-  // Tracking must distinguish integer line tokens from 41.0 or 41e0.
-  const decimalFields = new Map<object, string>();
+  // Tracking rejects decimal line tokens. SARIF needs them for historical
+  // evidence and for formatting severity scores (8 versus 8.0).
+  const decimals = sarifDecimals ?? new Map<object, Set<string>>();
+  function rememberDecimals(
+    this: object,
+    key: string,
+    value: unknown,
+    context?: { source?: string },
+  ) {
+    if (
+      typeof value === "number" &&
+      (key === "startLine" ||
+        key === "endLine" ||
+        (sarifDecimals && key === "score")) &&
+      /[.eE]/u.test(context?.source ?? "")
+    ) {
+      const fields = decimals.get(this) ?? new Set<string>();
+      decimals.set(this, fields.add(key));
+    }
+    return value;
+  }
   try {
     payload = JSON.parse(
       text,
-      function (
-        this: object,
-        key: string,
-        value: unknown,
-        context?: { source?: string },
-      ) {
-        if (
-          profile === "tracking" &&
-          (key === "startLine" || key === "endLine") &&
-          typeof value === "number" &&
-          /[.eE]/u.test(context?.source ?? "") &&
-          // Report startLine first regardless of JSON field order.
-          (key === "startLine" || !decimalFields.has(this))
-        ) {
-          decimalFields.set(this, key);
-        }
-        return value;
-      },
+      profile === "tracking" || sarifDecimals ? rememberDecimals : undefined,
     );
   } catch (error) {
     const message = `${path}: invalid JSON: ${String(error)}`;
@@ -1044,7 +1066,7 @@ function parseJson(
     profile !== "sdk" && payload["documentType"] === "codex-security.findings";
   validateParsedJson(payload, path, !trackingFindings);
   const findings = payload["findings"];
-  if (!trackingFindings || !decimalFields.size || !Array.isArray(findings))
+  if (!trackingFindings || !decimals.size || !Array.isArray(findings))
     return payload;
   for (const [findingIndex, finding] of findings.entries()) {
     if (!isRecord(finding)) continue;
@@ -1052,8 +1074,13 @@ function parseJson(
       const rows = finding[field];
       if (!Array.isArray(rows)) continue;
       for (const [rowIndex, row] of rows.entries()) {
-        const line = decimalFields.get(row);
-        if (line) {
+        const fields = decimals.get(row);
+        if (!fields) continue;
+        if (sarifDecimals) {
+          // Python normalizes canonical coordinates, including 41.0 or 41e0.
+          decimals.delete(row);
+        } else {
+          const line = fields.has("startLine") ? "startLine" : "endLine";
           throw new ContractValidationError(
             `${path}.findings[${findingIndex}].${field}[${rowIndex}].${line}: expected an integer JSON number.`,
           );
