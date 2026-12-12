@@ -9,6 +9,7 @@ import {
 import { assignedRemediation, findingAction } from "./finding-actions";
 import { lstatSync } from "node:fs";
 import { deepScanCommand } from "./deep-state";
+import { findingIssues } from "./finding-issues";
 import { parseJson } from "../helpers/json";
 import {
   openWorkbenchDatabase,
@@ -99,6 +100,8 @@ export async function workbenchCommand(
     const { scanWriteCommand } = await import("./scan-draft");
     return scanWriteCommand(stateDirectory, command, payload);
   }
+  if (command === "finding-issues")
+    return findingIssues(workbenchDatabasePath(stateDirectory), payload);
   if (isScanStart(command))
     return startScan(
       workbenchDatabasePath(stateDirectory),

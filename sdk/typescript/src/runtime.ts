@@ -1230,6 +1230,8 @@ export async function runWorkbench(
         arguments_[0] === "restore-cli-scan-archive" ||
         arguments_[0] === "register-cli-scan" ||
         arguments_[0] === "get-scan-recipe" ||
+        (arguments_[0] === "finding-issues" &&
+          options.stateDirectory !== undefined) ||
         arguments_[0] === "get-scan-feedback" ||
         arguments_[0] === "list-findings" ||
         arguments_[0] === "list-global-findings" ||
@@ -1597,8 +1599,22 @@ export async function tryBundledScanHistory(
   if (process.versions["bun"]) return;
   let [command, flag, value] = args;
   let payload: JsonObject | undefined;
-  if (input !== undefined && command !== "save-scan-comparison") return;
-  if (isScanCompletion(command)) {
+  if (
+    input !== undefined &&
+    command !== "save-scan-comparison" &&
+    command !== "finding-issues"
+  )
+    return;
+  if (command === "finding-issues") {
+    if (
+      process.platform !== "linux" ||
+      !isBuiltin("node:sqlite") ||
+      args.length !== 1 ||
+      input === undefined
+    )
+      return;
+    payload = JSON.parse(input) as JsonObject;
+  } else if (isScanCompletion(command)) {
     // Keep unsupported argv and future protocol extensions with the selected plugin.
     if (
       process.platform !== "linux" ||

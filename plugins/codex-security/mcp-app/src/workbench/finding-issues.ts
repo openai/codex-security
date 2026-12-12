@@ -1,0 +1,323 @@
+import { statSync } from "node:fs";
+import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
+import * as z from "zod/v4";
+import { hasRequiredFindingText } from "../contract-values";
+import { resolvedPathText } from "../helpers/helper-files";
+import { parseJson } from "../helpers/json";
+import { expandHome } from "../helpers/resolve-security-md";
+import { loadSealedContract } from "../sealed-contract";
+import { receiptSchema, sourceSchema } from "../server/finding-issue-tools";
+import {
+  openWorkbenchDatabase,
+  requireSqliteText,
+  withReadOnlyDatabase,
+} from "./database";
+import { canonicalRoot, timestamp } from "./deep-workers";
+import { openScanReadRoot } from "../scan-read-root";
+import { verifySeal } from "./save-reviewed-patch";
+import { transaction } from "./transaction";
+
+const receipt = receiptSchema.extend({ handoffOnly: z.boolean().optional() });
+const request = sourceSchema.extend({
+  action: z.enum(["inspect", "prepare", "record"]),
+  expectedScanId: z.string().optional(),
+  requireHistory: z.boolean().optional(),
+  receipts: z.array(receipt).optional(),
+});
+type Destination = z.infer<typeof sourceSchema>["destination"];
+type Source = Awaited<ReturnType<typeof loadSealedContract>>;
+
+function destinationKey(destination: Destination) {
+  if (!Object.values(destination).every(hasRequiredFindingText))
+    throw new Error(
+      "Finding issue destination fields must be nonempty strings.",
+    );
+  requireSqliteText(Object.values(destination));
+  switch (destination.type) {
+    case "linear":
+      return JSON.stringify([
+        destination.type,
+        destination.teamId,
+        destination.projectId ?? null,
+      ]);
+    case "jira":
+      return JSON.stringify([
+        destination.type,
+        destination.cloudId,
+        destination.projectId,
+      ]);
+    default:
+      return JSON.stringify([
+        destination.type,
+        destination.hostname,
+        destination.repository,
+      ]);
+  }
+}
+
+function columns(db: DatabaseSync, table: string) {
+  return new Set(
+    db
+      .prepare("SELECT name FROM pragma_table_info(?)")
+      .all(table)
+      .map((row) => row.name),
+  );
+}
+
+function requireHistory(db: DatabaseSync, source: Source) {
+  const scanId = source.contract.manifest.scan.id;
+  const schema = columns(db, "scans");
+  const pin = schema.has("seal_manifest_digest")
+    ? "seal_manifest_digest"
+    : "NULL";
+  const scan =
+    schema.size &&
+    db
+      .prepare(
+        `SELECT status = 'complete' AS completed, json_quote(scan_dir) AS directory,
+       json_quote(${pin}) AS pin FROM scans WHERE id=?`,
+      )
+      .get(scanId);
+  if (!scan)
+    throw new Error(
+      "The completed scan is not present in the local Codex Security scan-history database. Use the state directory where the scan was completed.",
+    );
+  if (!scan.completed)
+    throw new Error("Only completed scans can publish findings to Linear.");
+  const directory: string = JSON.parse(String(scan.directory));
+  canonicalRoot(directory);
+  if (directory !== source.scanDirectory)
+    throw new Error(
+      "The selected scan directory does not match its local Codex Security scan history.",
+    );
+  const digest: string | null = JSON.parse(String(scan.pin));
+  if (digest !== null) {
+    // Bind both the bytes we parsed and the file present under the database lock.
+    if (digest !== "sha256:" + source.fileDigests.get("scan-manifest.json"))
+      throw new Error("The sealed scan manifest changed after completion.");
+    const root = openScanReadRoot(directory, true);
+    try {
+      verifySeal(root, digest);
+      root.verify();
+    } finally {
+      root.close();
+    }
+  }
+  // A subset selected for publication cannot authorize a different full scan.
+  const expected = new Map(
+    source.contract.findings.findings.map((f) => [f.occurrenceId, f.findingId]),
+  );
+  const rows = db
+    .prepare(
+      "SELECT json_array(id, finding_id) AS pair FROM finding_occurrences WHERE scan_id=?",
+    )
+    .all(scanId);
+  if (
+    rows.length !== expected.size ||
+    rows.some((row) => {
+      const [id, findingId] = JSON.parse(String(row.pair));
+      return expected.get(id) !== findingId;
+    })
+  )
+    throw new Error(
+      "The completed scan findings do not exactly match local Codex Security scan history.",
+    );
+}
+
+// SQLite's JSON encoding preserves embedded NULs in tracker IDs and URLs.
+function projection(schema: "linear" | "shared" | "handoff") {
+  return `json_object('scanId', scan_id, 'findingId', finding_id, 'occurrenceId', occurrence_id,
+    'issueIdentifier', external_id, 'operation', ${schema === "linear" ? "'create'" : "operation"},
+    'url', external_url, 'handoff', ${schema === "handoff" ? "handoff_only" : "0"},
+    'readback', ${schema === "linear" ? "NULL" : "readback_json"}) AS receipt`;
+}
+
+function storedReceipt(row: Record<string, SQLOutputValue>) {
+  const { url, readback, handoff, ...fields } = JSON.parse(String(row.receipt));
+  return {
+    ...fields,
+    ...(url !== null && { url }),
+    ...(readback && { readback: parseJson(readback) }),
+    ...(handoff && { handoffOnly: true }),
+  };
+}
+
+function inspect(
+  db: DatabaseSync,
+  destination: Destination,
+  key: string,
+  ids: Set<string>,
+) {
+  const selection = JSON.stringify([...ids]);
+  const filter =
+    "AND finding_id IN (SELECT value FROM json_each(?)) ORDER BY id";
+  const schema = columns(db, "finding_issue_receipts");
+  if (schema.size)
+    return db
+      .prepare(
+        `SELECT ${projection(schema.has("handoff_only") ? "handoff" : "shared")}
+       FROM finding_issue_receipts WHERE destination_key=? ${filter}`,
+      )
+      .all(key, selection)
+      .map(storedReceipt);
+  if (destination.type === "linear" && columns(db, "finding_publications").size)
+    return db
+      .prepare(
+        `SELECT ${projection("linear")} FROM finding_publications
+       WHERE destination_type='linear' AND team_id=? AND project_id IS ? ${filter}`,
+      )
+      .all(destination.teamId, destination.projectId ?? null, selection)
+      .map(storedReceipt);
+  return [];
+}
+
+function record(
+  db: DatabaseSync,
+  scanId: string,
+  key: string,
+  receipts: z.infer<typeof receipt>[],
+) {
+  const now = timestamp();
+  const conflict = db.prepare(`SELECT 1 FROM finding_issue_receipts
+    WHERE destination_key=? AND external_id=? AND finding_id!=? LIMIT 1`);
+  const save = db.prepare(`INSERT INTO finding_issue_receipts
+    (scan_id, finding_id, occurrence_id, destination_key, external_id, external_url,
+     operation, readback_json, handoff_only, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT (occurrence_id, destination_key, external_id, operation)
+    DO UPDATE SET external_url = coalesce(external_url, excluded.external_url),
+      readback_json = coalesce(excluded.readback_json, readback_json),
+      handoff_only = min(handoff_only, excluded.handoff_only),
+      updated_at = excluded.updated_at
+    RETURNING ${projection("handoff")}`);
+  return receipts.map((r) => {
+    if (conflict.get(key, r.issueIdentifier, r.findingId))
+      throw new Error(
+        "The issue identifier is already associated with another finding in this destination.",
+      );
+    return storedReceipt(
+      save.get(
+        scanId,
+        r.findingId,
+        r.occurrenceId,
+        key,
+        r.issueIdentifier,
+        r.url ?? null,
+        r.operation,
+        r.readback ? JSON.stringify(r.readback) : null,
+        r.handoffOnly ? 1 : 0,
+        now,
+        now,
+      )!,
+    );
+  });
+}
+
+export async function findingIssues(path: string, payload: unknown) {
+  const parsed = request.safeParse(payload);
+  if (process.platform !== "linux" || !parsed.success)
+    return { requiresPython: true };
+  const data = parsed.data;
+  const { action, destination } = data;
+  const key = destinationKey(destination);
+  let source: Source;
+  try {
+    const directory = resolvedPathText(
+      expandHome(data.scanDirectory, process.env.HOME),
+    );
+    if (!directory.isWellFormed()) return { requiresPython: true };
+    source = await loadSealedContract(directory, { profile: "tracking" });
+  } catch (error) {
+    throw new Error(
+      `Finding issue source validation failed: ${error instanceof Error ? error.message : error}`,
+    );
+  }
+  const scanId = source.contract.manifest.scan.id;
+  if (data.expectedScanId !== undefined && scanId !== data.expectedScanId)
+    throw new Error(
+      "Scan artifacts do not match the selected scan identifier.",
+    );
+  const available = new Map(
+    source.contract.findings.findings.map((f) => [f.findingId, f.occurrenceId]),
+  );
+  const ids = new Set(data.findingIds ?? available.keys());
+  for (const id of ids)
+    if (!available.has(id))
+      throw new Error("Selected finding IDs must belong to the sealed scan.");
+  if (action === "record") {
+    if (!data.receipts)
+      throw new Error("Finding issue receipts must be an array.");
+    for (const r of data.receipts) {
+      if (
+        !ids.has(r.findingId) ||
+        available.get(r.findingId) !== r.occurrenceId
+      )
+        throw new Error(
+          "A finding issue receipt does not belong to the selected sealed findings.",
+        );
+      if (!hasRequiredFindingText(r.issueIdentifier))
+        throw new Error(
+          "A finding issue receipt is missing its source or issue identity.",
+        );
+      if (r.url !== undefined && !hasRequiredFindingText(r.url))
+        throw new Error(
+          "A finding issue URL must be a nonempty string when supplied.",
+        );
+      requireSqliteText([r.issueIdentifier, r.url]);
+    }
+  }
+  const result = {
+    scanId,
+    destination,
+    findingCount: ids.size,
+    storeExists: true,
+    receipts: [],
+  };
+  if (action === "inspect" || data.requireHistory) {
+    try {
+      statSync(path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        if (data.requireHistory)
+          throw new Error(
+            "Cannot publish findings because the local Codex Security scan-history database does not exist. Use the state directory where this scan was completed.",
+          );
+        return { ...result, storeExists: false };
+      }
+      if ((error as NodeJS.ErrnoException).code !== "EACCES") throw error;
+    }
+  }
+  if (action === "inspect") {
+    let opened = false;
+    try {
+      return withReadOnlyDatabase(path, (db) => {
+        opened = true;
+        return transaction(db, "BEGIN", () => {
+          if (data.requireHistory) requireHistory(db, source);
+          return { ...result, receipts: inspect(db, destination, key, ids) };
+        });
+      });
+    } catch (error) {
+      // MCP permits a local-state fallback only on SQLITE_CANTOPEN.
+      if (
+        !opened &&
+        error instanceof Error &&
+        "errcode" in error &&
+        error.errcode === 14
+      )
+        throw Object.assign(error, { exitCode: 73 });
+      throw error;
+    }
+  }
+  const db = await openWorkbenchDatabase(path);
+  try {
+    return transaction(db, "BEGIN IMMEDIATE", () => {
+      if (data.requireHistory) requireHistory(db, source);
+      return action === "prepare"
+        ? result
+        : { ...result, receipts: record(db, scanId, key, data.receipts!) };
+    });
+  } finally {
+    db.close();
+  }
+}
