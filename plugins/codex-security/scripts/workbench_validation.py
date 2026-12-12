@@ -330,7 +330,7 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
                         isinstance(observed, dict)
                         and observed
                         and observed.keys() <= counts.keys()
-                        and all(usage_timestamp(at) is not None for at in observed.values())
+                        and all(_timestamp_ns(at) is not None for at in observed.values())
                     ):
                         allowed.add("sdkObservedAt")
                         written = cost.get("sdkWriteObservedAt")
@@ -341,8 +341,8 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
                             and all(
                                 counts[key].get("cacheWriteInputTokensReported") is False
                                 and counts[key]["cacheWriteInputTokens"] > 0
-                                and usage_timestamp(at) is not None
-                                and usage_timestamp(at) < usage_timestamp(observed[key])
+                                and _timestamp_ns(at) is not None
+                                and _timestamp_ns(at) < _timestamp_ns(observed[key])
                                 for key, at in written.items()
                             )
                         ):

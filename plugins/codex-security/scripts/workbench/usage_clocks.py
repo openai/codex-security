@@ -358,23 +358,22 @@ def _retain_reported_writes(
             and event.sdk_at is not None
             and key in sdk_times
         ):
-            # A receipt can advance the read time without reporting writes.
-            # Compare the two write reports only for this same breakdown.
+            # As in _best_usage, keep the largest partial count for this
+            # breakdown, even if a later receipt reports fewer writes.
             read = max(event.sdk_at, sdk_times[key], key=_timestamp_ns)
             prior = stored.get("sdkWriteObservedAt", {}).get(key, sdk_times[key])
             written = event.sdk_write_at or event.sdk_at
-            if previous["cacheWriteInputTokens"] and (
-                not event.counts["cacheWriteInputTokens"]
-                or _timestamp_ns(written) < _timestamp_ns(prior)
-            ):
-                # If both reports are older, let the caller check the replay
-                # alongside the other workers before restoring this count.
+            if difference > 0:
+                # Check an older receipt alongside the other workers before
+                # restoring its count, so it cannot hide a sibling replay.
                 if _timestamp_ns(event.sdk_at) < _timestamp_ns(sdk_times[key]):
                     continue
                 usage["cacheWriteInputTokens"] += difference
                 workers["cacheWriteInputTokens"] += difference
                 event = replace(event, counts=previous)
                 written = prior
+            elif not difference:
+                written = max(prior, written, key=_timestamp_ns)
             events[key] = replace(
                 event,
                 sdk_at=read,
@@ -597,6 +596,7 @@ def _merge_write_counters(
     events: RolloutEvents,
     saved: Mapping[str, dict[str, int]],
     times: Mapping[str, str],
+    write_times: Mapping[str, str | None],
     counters: Mapping[str, WriteCounters],
     parents: set[str],
 ) -> set[str]:
@@ -624,6 +624,11 @@ def _merge_write_counters(
         usage["byRole"]["workers"][field] += change
         at = max(event.at, times[key], key=_timestamp_ns)
         last_write = max((row["at"] for row in best), key=_timestamp_ns)
+        # A later report can confirm the total without dating either row.
+        # Keep that confirmation only while the total still agrees.
+        confirmed = write_times.get(key, times[key])
+        if writes == saved[key][field] and confirmed is not None:
+            last_write = max(last_write, confirmed, key=_timestamp_ns)
         counts = {**event.counts, field: writes}
         if counts.pop("cacheWriteInputTokensReported", None) is False:
             restored = True

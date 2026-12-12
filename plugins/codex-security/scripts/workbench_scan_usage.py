@@ -664,7 +664,9 @@ def collect_retry_usage(
     # Without a separate write time, a matching rollout confirmed both
     # counters together, even if a later parent kept it out of rolloutTimes.
     counters = stored.get("rolloutWriteCounters", {})
-    matched = _merge_write_counters(current, events, counts, surviving, counters, parents)
+    matched = _merge_write_counters(
+        current, events, counts, surviving, write_times, counters, parents
+    )
     stale_writes = _retain_reported_writes(
         current, events, counts, {**confirmations, **surviving}, stored, parents | matched
     )

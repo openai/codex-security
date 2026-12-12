@@ -401,6 +401,21 @@ def test_sdk_clock_marker_is_private_to_saved_usage(deep, workbench_api):
     assert json.loads(encoded) == borrowed
     scan_usage = workbench_api["_WORKBENCH_DB_CONTEXT"].scan_usage
     assert "sdkWriteObservedAt" not in scan_usage.stored_scan_cost_fields(encoded)
+    precise = {
+        **borrowed,
+        "sdkObservedAt": {"thread:worker": "2026-01-01T00:00:01.000000002Z"},
+        "sdkWriteObservedAt": {"thread:worker": "2026-01-01T00:00:01.000000001Z"},
+    }
+    raw = workbench_api["encode_scan_cost"](precise)
+    restored = scan_usage.stored_scan_cost_fields(raw, for_merge=True)
+    merged = scan_usage.merge_scan_usage_fields(restored)
+    assert merged["sdkWriteObservedAt"] == precise["sdkWriteObservedAt"]
+    assert merged["sdkObservedAt"] == precise["sdkObservedAt"]
+    assert json.loads(workbench_api["encode_scan_cost"](merged)) == merged
+    with pytest.raises(SystemExit, match="invalid measured"):
+        workbench_api["encode_scan_cost"](
+            {**precise, "sdkWriteObservedAt": precise["sdkObservedAt"]}
+        )
     saved = scan_usage.stored_scan_cost_fields(encoded, for_merge=True)
     assert (
         scan_usage.merge_scan_usage_fields(saved)["sdkWriteObservedAt"]
@@ -1382,9 +1397,11 @@ def test_stale_writes_allow_an_sdk_receipt_to_fill_missing_writes(
         assert saved["cacheWriteInputTokens"] == 12 + writes
 
 
-@pytest.mark.parametrize("keep_latest", [False, True])
-@pytest.mark.parametrize("writes, expected", [(15, 15), (9, 12)])
-def test_sdk_write_update_keeps_the_later_read_time(deep, keep_latest, writes, expected):
+@pytest.mark.parametrize("keep", ["both", "older", "neither"])
+@pytest.mark.parametrize(
+    "writes, delay, expected", [(15, 7, 15), (15, 11, 15), (9, 11, 12), (9, 13, 12)]
+)
+def test_sdk_write_update_keeps_the_later_read_time(deep, keep, writes, delay, expected):
     deep.write_parent_rollout([_token_event(deep.at(2), 100)])
 
     def receipt(writes, delay, attempt, reads=0):
@@ -1392,21 +1409,23 @@ def test_sdk_write_update_keeps_the_later_read_time(deep, keep_latest, writes, e
         tokens["cache_write_input_tokens_reported"] = False
         return deep.receipt("worker", tokens, delay=delay, attempt=attempt)
 
-    receipt(12, 8, 1)
+    older = receipt(12, 8, 1)
     latest = receipt(0, 12, 2)
     assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
-    if not keep_latest:
+    if keep != "both":
         latest.unlink()
-    update = receipt(writes, 11, 3)
+    if keep == "neither":
+        older.unlink()
+    update = receipt(writes, delay, 3)
     assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == expected
 
-    # A write increase does not move the read time back from 12 to 11.
+    # Keeping the largest subtotal must not move the read time backward.
     update.unlink()
     receipt(0, 11, 4, reads=140)
     usage = deep.fail()["scan"]["usage"]
     assert usage["cachedInputTokens"] == 0
     assert usage["cacheWriteInputTokens"] == expected
-    receipt(0, 13, 5, reads=140)
+    receipt(0, 14, 5, reads=140)
     assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 140
 
 
@@ -1688,10 +1707,13 @@ def test_rejected_retry_can_confirm_one_side_of_a_reset(deep, rejected_rows, nex
 
 
 @pytest.mark.parametrize("partial", [None, 7, 11])
+@pytest.mark.parametrize("accept", [False, True])
 @pytest.mark.parametrize(
     "confirm, correction, expected", [(False, 8, 12), (False, 10, 3), (True, 10, 12), (True, 12, 3)]
 )
-def test_rejected_retry_dates_the_saved_write_total(deep, partial, confirm, correction, expected):
+def test_rejected_retry_dates_the_saved_write_total(
+    deep, partial, accept, confirm, correction, expected
+):
     deep.write_parent_rollout([_token_event(deep.at(1), 100)])
     deep.write_rollout("worker", _reset_turns(deep, (2, 12), (6, 0)), parent="scan-parent")
     deep.write_rollout(
@@ -1718,9 +1740,13 @@ def test_rejected_retry_dates_the_saved_write_total(deep, partial, confirm, corr
         confirmed = save([_token_event(deep.at(11), 150, writes=12)], sibling=1)
         assert confirmed["cachedInputTokens"] == 140
         assert confirmed["cacheWriteInputTokens"] == 12
-    rejected = save(_reset_turns(deep, (4, 4), (9, 0)), sibling=1)
-    assert rejected["cachedInputTokens"] == 140
-    assert rejected["cacheWriteInputTokens"] == 12
+    if accept:
+        retried = save(_reset_turns(deep, (2, 12), (9, 0)), sibling=12)
+        assert retried["cachedInputTokens"] == 0
+    else:
+        retried = save(_reset_turns(deep, (4, 4), (9, 0)), sibling=1)
+        assert retried["cachedInputTokens"] == 140
+    assert retried["cacheWriteInputTokens"] == 12
     saved = save([_token_event(deep.at(correction), 150, writes=3)], sibling=12)
     assert saved["cachedInputTokens"] == 0
     assert saved["cacheWriteInputTokens"] == expected
