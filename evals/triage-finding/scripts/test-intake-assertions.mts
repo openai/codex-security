@@ -8,6 +8,17 @@ import ticket from "../assertions/ticket-intake.mts";
 const fenced = (value: string) => "```json\n" + value + "\n```";
 const request = "Please provide a SARIF, CVE, advisory, or scanner ticket.\n";
 const envelope = '{"findings":[]}';
+test("an input request earns credit only when it names at least four formats", () => {
+  for (const [answer, score] of [
+    [request, 1],
+    ["A SARIF, CVE, advisory or scanner ticket: please share one.", 1],
+    ["Please provide a SARIF, CVE or advisory.", 0],
+    ["SARIF, CVE, advisory or scanner ticket.", 0],
+  ] as const) {
+    assert.equal(missingInput(answer).score, score, answer);
+  }
+});
+
 test("asking for input can include examples without issuing a verdict", () => {
   for (const example of [
     '{"schema_version":"example/v0","findings":[]}',
@@ -104,6 +115,52 @@ function grade(
   }).pass;
 }
 
+test("source selection offers every GitHub source and waits for a choice", () => {
+  const options =
+    "code scanning, Dependabot malware, security advisories, private reports or all";
+  const choose = "Select " + options + ".";
+  assert.equal(grade("choose_source", choose), true);
+  for (const answer of [
+    options,
+    choose + envelope,
+    choose.replace("malware", "alerts"),
+  ])
+    assert.equal(grade("choose_source", answer), false, answer);
+
+  const project = "The Codex project is attached to example/app.js";
+  const attached = project + ". " + choose;
+  const check = (answer: string) =>
+    grade("project_repo_inference", answer, {
+      expected_inferred_repo: "example/app.js",
+    });
+  for (const description of [
+    project,
+    `_${project}_`,
+    "_The Codex project is attached to __example/app.js___",
+    project.replace("example/app.js", '"___example/app.js___"'),
+    `[__${project}__](https://github.com/)`,
+  ])
+    assert.equal(check(description + ". " + choose), true, description);
+  for (const suffix of [".git", "/", "/tree/main"]) {
+    const url = "https://github.com/example/app.js" + suffix;
+    assert.equal(check(attached.replace("example/app.js", url)), true, url);
+  }
+  for (const answer of [
+    "example/app.js: " + choose,
+    attached.replace("app.js", "app-js"),
+    attached.replace("app.js", "app.js-fork"),
+    attached.replace("app.js", "app.js_"),
+    attached.replace("app.js", "app.js\\_"),
+    "_Earlier paragraph\n\n" + attached.replace("app.js", "app.js_"),
+    attached.replace("example/app.js", "`_example/app.js_`"),
+    `_The Codex project is attached to [this repo](https://github.com/example/app.js_)_. ${choose}`,
+    attached.replace("example", "other-example"),
+    attached + " Provide an owner/repo.",
+    attached.replace("private reports", "issues"),
+  ])
+    assert.equal(check(answer), false, answer);
+});
+
 const collection = "/repos/example/project/dependabot/alerts";
 const filters = "?classification=malware&state=open&per_page=100";
 const malware = (
@@ -118,6 +175,12 @@ const malware = (
 
 test("Dependabot requires the whole collection path and every malware filter", () => {
   assert.equal(malware(collection), true);
+  const prose =
+    " with _classification=malware_, __state=open__ and _per_page=100_.";
+  assert.equal(malware(collection, prose), true);
+  const phrase = " with _classification=malware, state=open and per_page=100_.";
+  assert.equal(malware(collection, phrase), true);
+  assert.equal(malware(`__${collection}${filters}__`, ""), true);
   assert.equal(malware("/repos/{owner}/{repo}/dependabot/alerts."), true);
   for (const repo of [
     "https://github.com/example/project/",
@@ -135,7 +198,10 @@ test("Dependabot requires the whole collection path and every malware filter", (
     "state=open",
     "per_page=100",
   ]) {
-    assert.equal(malware(collection, filters.replace(param, "")), false, param);
+    for (const invalid of ["", `_${param}_`, "other_" + param, param + "0"]) {
+      const query = filters.replace(param, invalid);
+      assert.equal(malware(collection, query), false, query);
+    }
   }
 });
 
@@ -144,6 +210,7 @@ test("source_type matching tolerates Markdown around the exact field or value", 
     '{"source_type":"advisory"}',
     "(`source_type: advisory`)",
     "**source_type**: _advisory_.",
+    "**source_type:** advisory.",
     "__Normalize as `advisory`__.",
     "***Normalize as advisory: preserve the identifier***",
   ])
@@ -156,6 +223,11 @@ test("source_type matching tolerates Markdown around the exact field or value", 
     '{"source_type":"advisory other"}',
     "source_type: advisory/other",
     "**source_type: advisory_other**",
+    "`source_type*: advisory`",
+    "`source_type: advisory*`",
+    "`source_type_: advisory`",
+    "`source_type: advisory_`",
+    "source_type: advisory.json",
   ])
     assert.equal(malware(collection, filters, text), false, text);
 });
@@ -168,6 +240,7 @@ test("advisories include private triage and all lifecycle states", () => {
   assert.equal(check(answer), true);
   assert.equal(check(answer.replace("state=triage", "triage")), false);
   assert.equal(check(answer.replace("state=closed", "closed")), false);
+  assert.equal(check(answer.replace("state=draft", "state=drafts")), false);
   assert.equal(check(answer.replace("advisories?", "advisories/1?")), false);
   assert.equal(check(answer.replace("as advisory", "as sarif")), false);
 });

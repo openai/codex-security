@@ -1,3 +1,4 @@
+import { sourceEvidence } from "../source-evidence.mts";
 import { posix } from "node:path";
 import type {
   Finding as ScanFinding,
@@ -35,19 +36,6 @@ interface EvidenceCitation {
 
 export type GradeReport = ReturnType<typeof gradeResult>;
 
-function validRange(location: SourceLocation, fixture: Fixture) {
-  const source = fixture.files[posix.normalize(location.path)];
-  const endLine = location.endLine ?? location.startLine;
-  return (
-    typeof source === "string" &&
-    Number.isInteger(location.startLine) &&
-    Number.isInteger(endLine) &&
-    location.startLine > 0 &&
-    endLine >= location.startLine &&
-    endLine <= source.trimEnd().split("\n").length
-  );
-}
-
 function overlaps(location: SourceLocation, expected: SourceCase) {
   return (
     posix.normalize(location.path) === expected.path &&
@@ -56,70 +44,58 @@ function overlaps(location: SourceLocation, expected: SourceCase) {
   );
 }
 
-function matches(
-  finding: Finding,
+function matchesLocation(
+  location: SourceLocation,
   expected: SourceCase,
-  fixture: Fixture,
   citations: EvidenceCitation[],
   requirePrimaryRole: boolean,
 ) {
-  if (
-    !finding.taxonomy.cwe.some((cwe) =>
-      expected.cwes.includes(String(cwe).trim().toUpperCase()),
-    )
-  )
-    return false;
-
-  return finding.locations.some((location) => {
-    if (!validRange(location, fixture) || !overlaps(location, expected))
-      return false;
-    if (location.role) {
-      if (!requirePrimaryRole) {
-        return !/^(supporting|support|context|consumer|expected_control)$/u.test(
-          location.role,
-        );
-      }
-      if (location.role === "root_control" || location.role === "sink")
-        return true;
-      if (
-        location.role !== "entrypoint" &&
-        location.role !== "entrypoint/wrapper"
-      )
-        return false;
-    }
-
-    // The evidence must identify the role on a gold line the location cites.
-    const cited = {
-      ...expected,
-      line: Math.max(expected.line, location.startLine),
-      endLine: Math.min(
-        expected.endLine ?? expected.line,
-        location.endLine ?? location.startLine,
-      ),
-    };
-    const verified = citations.filter(
-      ({ verified }) => verified && overlaps(verified, cited),
-    );
-    if (requirePrimaryRole) {
-      return verified.some(
-        ({ declared: { role } }) =>
-          role === "entrypoint" || role === "root_control" || role === "sink",
+  if (!overlaps(location, expected)) return false;
+  if (location.role) {
+    if (!requirePrimaryRole) {
+      return !/^(supporting|support|context|consumer|expected_control)$/u.test(
+        location.role,
       );
     }
-    const comparison = verified.some(
-      ({ declared }) => declared.role === "expected_control",
+    if (location.role === "root_control" || location.role === "sink")
+      return true;
+    if (
+      location.role !== "entrypoint" &&
+      location.role !== "entrypoint/wrapper"
+    )
+      return false;
+  }
+
+  // The evidence must identify the role on a gold line the location cites.
+  const cited = {
+    ...expected,
+    line: Math.max(expected.line, location.startLine),
+    endLine: Math.min(
+      expected.endLine ?? expected.line,
+      location.endLine ?? location.startLine,
+    ),
+  };
+  const hasVerifiedRole = (...roles: string[]) =>
+    citations.some(
+      ({ verified }) =>
+        verified &&
+        roles.includes(verified.role ?? "") &&
+        overlaps(verified, cited),
     );
-    const competing = citations.some(
+  if (requirePrimaryRole)
+    return hasVerifiedRole("entrypoint", "root_control", "sink");
+  return (
+    !hasVerifiedRole("expected_control") ||
+    citations.some(
       ({ declared }) =>
         declared.role !== "expected_control" && overlaps(declared, cited),
-    );
-    return !comparison || competing;
-  });
+    )
+  );
 }
 
 function inspectEvidence(
   finding: Finding,
-  fixture: Fixture,
+  sources: ReturnType<typeof sourceEvidence>,
   findingIndex: number,
 ) {
   const entries = finding.codeEvidence ?? [];
@@ -130,31 +106,18 @@ function inspectEvidence(
     errors.push({ findingIndex, reason: "missing code evidence" });
   }
   for (const [evidenceIndex, entry] of entries.entries()) {
-    const code = entry.code.replaceAll("\r\n", "\n").replace(/\n$/u, "");
-    const range = {
-      ...entry,
-      endLine: entry.startLine + code.split("\n").length - 1,
-    };
+    const { range, verified } = sources.inspect(entry);
     const citation: EvidenceCitation = {
       declared: { ...entry, endLine: entry.endLine ?? range.endLine },
     };
     citations.push(citation);
-    const source = fixture.files[posix.normalize(entry.path)];
-    if (
-      !code.trim() ||
-      !validRange(range, fixture) ||
-      code !==
-        source!
-          .split("\n")
-          .slice(entry.startLine - 1, range.endLine)
-          .join("\n")
-    ) {
+    if (!verified) {
       errors.push({
         findingIndex,
         evidenceIndex,
         reason: "code does not match source at the cited lines",
       });
-    } else if (!validRange(entry, fixture)) {
+    } else if (!sources.validRange(entry)) {
       errors.push({
         findingIndex,
         evidenceIndex,
@@ -173,6 +136,7 @@ function inspectEvidence(
 
 export function gradeResult(result: Result, fixture: Fixture) {
   const { findings } = result;
+  const sources = sourceEvidence(fixture.files, posix.normalize);
   const evidenceErrors: EvidenceError[] = [];
   const unmatchedFindings = [];
   const multiCaseFindings = [];
@@ -181,20 +145,29 @@ export function gradeResult(result: Result, fixture: Fixture) {
   const seenCaseSets = new Set<string>();
   let duplicateFindings = 0;
   for (const [findingIndex, finding] of findings.entries()) {
-    const evidence = inspectEvidence(finding, fixture, findingIndex);
-    for (const [locationIndex, location] of finding.locations.entries()) {
-      if (!validRange(location, fixture)) {
-        evidence.errors.push({
-          findingIndex,
-          locationIndex,
-          reason: "location path or line range does not exist in the source",
-        });
-      }
-    }
+    const evidence = inspectEvidence(finding, sources, findingIndex);
+    const locations = finding.locations.filter((location, locationIndex) => {
+      if (sources.validRange(location)) return true;
+      evidence.errors.push({
+        findingIndex,
+        locationIndex,
+        reason: "location path or line range does not exist in the source",
+      });
+      return false;
+    });
     evidenceErrors.push(...evidence.errors);
-    const candidates = fixture.positives.filter((expected) =>
-      matches(finding, expected, fixture, evidence.citations, true),
+    const cwes = new Set(
+      finding.taxonomy.cwe.map((cwe) => String(cwe).trim().toUpperCase()),
     );
+    const matching = (cases: SourceCase[], primary: boolean) =>
+      cases.filter(
+        (expected) =>
+          expected.cwes.some((cwe) => cwes.has(cwe)) &&
+          locations.some((location) =>
+            matchesLocation(location, expected, evidence.citations, primary),
+          ),
+      );
+    const candidates = matching(fixture.positives, true);
     const matched = candidates.filter((expected) => {
       const grounded = evidence.ranges.some((range) =>
         overlaps(range, expected),
@@ -217,9 +190,7 @@ export function gradeResult(result: Result, fixture: Fixture) {
       for (const id of caseIds) foundIds.add(id);
       if (caseIds.length > 1) multiCaseFindings.push({ findingIndex, caseIds });
     }
-    const controls = fixture.controls.filter((expected) =>
-      matches(finding, expected, fixture, evidence.citations, false),
-    );
+    const controls = matching(fixture.controls, false);
     if (controls.length) {
       safeControlDetails.push({
         findingIndex,

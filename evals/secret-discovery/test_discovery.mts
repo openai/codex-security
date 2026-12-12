@@ -84,6 +84,25 @@ test("all six declarations count, including unused code, integration code and hi
   );
 });
 
+test("a missing answer, an empty scan and an unclassified finding have distinct errors", () => {
+  const missing = "missing retained secret findings";
+  assert.deepEqual(gradeResult(undefined, fixture).errors, [
+    "missing findings array",
+    missing,
+  ]);
+  assert.deepEqual(gradeResult({ findings: [] }, fixture).errors, [missing]);
+  for (const taxonomy of [undefined, { category: "token" }]) {
+    assert.deepEqual(
+      gradeResult({ findings: [{ taxonomy }] }, fixture).errors,
+      [
+        missing,
+        "false positives or incorrect taxonomy/locations",
+        ...invalidEvidence,
+      ],
+    );
+  }
+});
+
 test("credential terms survive plurals, identifier boundaries and negation of later context", () => {
   for (const category of [
     "tokens-exposed",
@@ -388,6 +407,7 @@ test("a genuine snippet cannot hide an altered or invalid additional snippet", (
       code: original.code.replace("SERVICE_TOKEN", "OTHER_TOKEN"),
     },
     { ...original, path: "absent" },
+    { ...original, code: undefined },
     quote(client, 2), // real but blank line
     { ...quote(client, 7), code: quote(client, 7).code + "\n\n" }, // extends past EOF
   ]) {
