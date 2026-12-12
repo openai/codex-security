@@ -58,6 +58,7 @@ import { scanFeedback } from "./scan-feedback";
 import { listScans, type ScanList } from "./scan-list";
 import { readProgress, updateProgress } from "./scan-progress";
 import { readScanRecipe, renameScan, setScanCostLimit } from "./scan-metadata";
+import { registerCliScan, type Registration } from "./scan-registration";
 import { bindScanThread } from "./scan-thread";
 import type { Setup } from "./setup-inspection";
 import {
@@ -78,6 +79,11 @@ export async function workbenchCommand(
     payload: unknown;
   };
   const { stateDirectory, payload } = request;
+  if (command === "register-cli-scan")
+    return registerCliScan(
+      workbenchDatabasePath(stateDirectory),
+      payload as Registration,
+    );
   if (command === "inspect-target" || command === "inspect-setup")
     return inspectionCommand(command, payload as Setup);
   if (

@@ -1,0 +1,193 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdir, symlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { test } from "node:test";
+import { importSource } from "./import-module.ts";
+import {
+  createWorkbenchFixture,
+  pluginRoot,
+} from "./workbench-command-fixture.ts";
+import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
+
+const { registerCliScan } = (await importSource(
+  "src/workbench/scan-registration.ts",
+)) as typeof import("../src/workbench/scan-registration.ts");
+const linux = { skip: process.platform !== "linux" };
+
+test(
+  "fresh Git registrations preserve Python scope, provenance and lifecycle",
+  linux,
+  async (t) => {
+    const {
+      targetPath: repository,
+      scanRoot,
+      command,
+      openDatabase,
+      git,
+      state,
+    } = await createRepositoryHistory(t);
+    git("mv", "fixture.py", "renamed.py");
+    git(
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      "commit",
+      "--no-gpg-sign",
+      "-qm",
+      "rename",
+    );
+    const cases = [
+      { target: { kind: "paths", paths: ["renamed.py"] } },
+      { mode: "deep" },
+      { hosted: true },
+      { mock: true },
+      { import: { format: "json" } },
+      { target: { kind: "refs", base: "HEAD~1", head: "HEAD", paths: [] } },
+      {
+        target: {
+          kind: "working_tree",
+          base: "HEAD~1",
+          head: "HEAD",
+          paths: [],
+        },
+      },
+    ];
+    for (const [index, entry] of cases.entries()) {
+      if (entry.target?.kind === "working_tree")
+        await writeFile(join(repository, "renamed.py"), "local changes");
+      const registration = {
+        recipe: {
+          repository,
+          mode: "standard",
+          config: { model: "configured" },
+          target: { kind: "repository", paths: [] },
+          maxTimeMinutes: 5,
+          scopeFilePaths: ["invented"],
+          excludePaths: ["ignored"],
+          _codexSecurityHostedScanId: "old",
+          ...entry,
+        },
+        ...(entry.hosted ? { hosted: true } : {}),
+        userContext: "context é",
+        surface: "sdk",
+        reasoningEffort: "high",
+        packageVersion: "22.0",
+      };
+      const scanDir = join(scanRoot, "node" + index),
+        reference = join(scanRoot, "python" + index);
+      await mkdir(scanDir, { recursive: true, mode: 0o700 });
+      await mkdir(reference, { mode: 0o700 });
+      const scanId = randomUUID();
+      const actual = await registerCliScan(
+        join(state, "workbench.sqlite3"),
+        {
+          repository,
+          scanDir,
+          registration: JSON.stringify({ ...registration, scanId }),
+        },
+        pluginRoot,
+      );
+      assert.ok("scanId" in actual);
+      const expected = await command(
+        "register-cli-scan",
+        { repository, scanDir: reference, registrationJsonStdin: true },
+        JSON.stringify(registration),
+      );
+      const snapshot = (id: string) => {
+        const query = openDatabase().prepare("SELECT * FROM scans WHERE id=?");
+        query.setReadBigInts(true);
+        const row = query.get(id)!;
+        for (const key of [
+          "id",
+          "workspace_id",
+          "scan_dir",
+          "created_at",
+          "started_at",
+          "updated_at",
+        ])
+          delete row[key];
+        row.recipe_json = String(row.recipe_json).replace(id, "scan-id");
+        return row;
+      };
+      assert.deepEqual(snapshot(scanId), snapshot(expected.scanId));
+      assert.deepEqual(actual.contract, expected.contract);
+      assert.equal(actual.phase, expected.phase);
+      assert.equal(
+        actual.canSaveTimeBudgetStart,
+        expected.canSaveTimeBudgetStart,
+      );
+      assert.equal(actual.targetId, expected.targetId);
+      assert.equal(actual.scanId, scanId);
+      assert.ok(actual.lifecycle);
+    }
+  },
+);
+
+test(
+  "invalid recipes, occupied outputs and unsupported launches leave existing history intact",
+  linux,
+  async (t) => {
+    const {
+      targetPath: repository,
+      scanRoot,
+      openDatabase,
+      state,
+    } = await createWorkbenchFixture(t);
+    const scanDir = join(scanRoot, "fresh");
+    await mkdir(scanDir, { recursive: true, mode: 0o700 });
+    const recipe = {
+      repository,
+      mode: "standard",
+      target: { kind: "repository", paths: [] },
+      config: {},
+    };
+    const register = (value: unknown, output = scanDir) =>
+      registerCliScan(
+        join(state, "workbench.sqlite3"),
+        { repository, scanDir: output, registration: JSON.stringify(value) },
+        pluginRoot,
+      );
+    await symlink(scanRoot, join(repository, "outside"));
+    for (const [edit, message] of [
+      [{ mode: "unsupported" }, /mode must be/],
+      [{ config: [] }, /config must be/],
+      [{ excludePaths: ["./bad"] }, /exclusions must be/],
+      [
+        { target: { kind: "paths", paths: ["outside"] } },
+        /inside the repository/,
+      ],
+      [{ target: { kind: "refs", paths: [] } }, /base and head/],
+    ] as const)
+      await assert.rejects(
+        register({ recipe: { ...recipe, ...edit } }),
+        message,
+      );
+    assert.deepEqual(await register({ recipe, workflowId: "workflow" }), {
+      requiresPython: true,
+    });
+    const db = openDatabase();
+    const count = () => db.prepare("SELECT count(*) AS n FROM scans").get()!.n;
+    assert.equal(count(), 0);
+    const result = await register({ recipe });
+    assert.ok("targetRevision" in result);
+    assert.equal(result.targetRevision, "unversioned");
+    assert.equal(count(), 1);
+    await assert.rejects(
+      register({ recipe }),
+      /already|belongs to an existing scan/,
+    );
+    const other = join(scanRoot, "duplicate");
+    await mkdir(other, { mode: 0o700 });
+    const workspaces = () =>
+      db.prepare("SELECT count(*) AS n FROM workspaces").get()!.n;
+    const before = workspaces();
+    await assert.rejects(
+      register({ recipe, scanId: result.scanId }, other),
+      /UNIQUE/,
+    );
+    assert.equal(workspaces(), before);
+    assert.equal(count(), 1);
+  },
+);
