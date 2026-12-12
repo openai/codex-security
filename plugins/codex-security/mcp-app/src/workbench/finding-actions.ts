@@ -1,3 +1,4 @@
+import { backfillLegacyDetails } from "./legacy-findings";
 import { prepareWorker, workerUpdate } from "./remediation-update";
 import { patchPreview } from "./finding-artifacts";
 import { isFindingAction } from "../workbench-operations";
@@ -271,10 +272,15 @@ export async function assignedRemediation(path: string, payload: unknown) {
     false,
     (database) =>
       renderAssigned(database, parsed.data) ?? { requiresPython: true },
+    (db) =>
+      backfillLegacyDetails(db, parsed.data.scanId, {
+        assignedOccurrence: parsed.data.occurrenceId,
+        authorize: () => assignedRow(db, parsed.data),
+      }),
   );
 }
 
-function renderAssigned(
+function assignedRow(
   database: DatabaseSync,
   request: z.infer<typeof assigned>,
   writtenVersion?: number,
@@ -302,6 +308,16 @@ function renderAssigned(
     );
   if (!row || (!row.action && writtenVersion === undefined))
     throw new Error(notOwned);
+  return row;
+}
+
+function renderAssigned(
+  database: DatabaseSync,
+  request: z.infer<typeof assigned>,
+  writtenVersion?: number,
+) {
+  const { scanId, occurrenceId, requestId, actionToken } = request;
+  const row = assignedRow(database, request, writtenVersion);
   const occurrence = JSON.parse(String(row.occurrence)) as FindingOccurrence;
   if (
     (occurrence.details_json === "{}" && row.status === "complete") ||
