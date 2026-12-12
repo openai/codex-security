@@ -212,6 +212,8 @@ def create_cli_scan(
     }
     if mock:
         recipe["mock"] = True
+        if locations is None:
+            locations = [{"path": "mock/extract.ts", "startLine": 1, "role": "sink"}]
     arguments = [
         "register-cli-scan",
         "--scan-dir",
