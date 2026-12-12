@@ -42,6 +42,24 @@ await Promise.all([
       if (request.method === "thread/start") {
         observations.thread = request.params;
       }
+      if (
+        request.method === "model/list" &&
+        process.env.SYNTHETIC_PATCH_CANDIDATE
+      ) {
+        const candidate = JSON.parse(process.env.SYNTHETIC_PATCH_CANDIDATE);
+        if (candidate === "error") {
+          send({
+            id: request.id,
+            error: { code: -32601, message: "Catalog unavailable" },
+          });
+        } else {
+          const result = request.params.cursor
+            ? { data: [candidate], nextCursor: null }
+            : { data: [], nextCursor: "next" };
+          send({ id: request.id, result });
+        }
+        continue;
+      }
       if (request.method === "command/exec") {
         observations.sandbox = request.params.sandboxPolicy.type;
         send({ id: request.id, result: { exitCode: 0 } });
