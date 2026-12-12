@@ -135,12 +135,15 @@ Try the [example with two callers](../../../evals/lead-scan/README.md).
 
 **Leads cannot edit or drop an in-scope Standard finding.** The SDK checks
 that a proposal cites an active alert and includes inline code evidence.
-It applies the scan’s scope before comparing identities, titles and source
-ranges. If a remaining proposal cites the same file as a Standard finding,
-the SDK reuses its
-[read-only matcher](cli.md#matching-saved-scans) in one fresh model turn
-without tools. Only high-confidence matches on root cause and fix count.
-If that comparison fails, the SDK warns and keeps those findings separate.
+After applying scope, it groups proposals with the same rule, source ranges,
+control anchor and instance. A matching title alone is insufficient.
+
+If a remaining proposal shares a file with a Standard finding, the SDK
+reuses its [read-only matcher](cli.md#matching-saved-scans) in one fresh
+model turn without tools. It asks whether the findings describe the same
+broken control and need the same fix. Two callers of one library can
+expose different bugs. If matching fails, the SDK warns and keeps the
+findings separate.
 
 - **New issue.** The SDK appends the finding to `findings.json` with
   `provenance.lead`.
