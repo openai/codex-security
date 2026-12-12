@@ -7728,15 +7728,11 @@ export async function main(
                 linearClient: dependencies.linearClient,
               })
             : [];
-          const identifiers =
-            selected === undefined
-              ? suppliedIssueIds(positionals, imports)
-              : selected.findings.map(({ occurrenceId }) => occurrenceId);
-          if (new Set(identifiers).size !== identifiers.length) {
-            throw new CodexSecurityError(
-              "Verification inputs must have unique finding or issue identifiers.",
-            );
-          }
+          const identifiers = suppliedIssueIds(
+            positionals,
+            imports,
+            selected?.findings,
+          );
           const repository =
             selected?.repository ?? dependencies.currentDirectory();
           const results: FindingVerification[] = [];
@@ -10360,8 +10356,9 @@ function patchPullRequestBodyKey(branch: string): string {
 function suppliedIssueIds(
   positionals: readonly string[],
   imports: readonly ImportedIssue[],
+  findings?: readonly { occurrenceId: string }[],
 ) {
-  const identifiers = [
+  const identifiers = findings?.map(({ occurrenceId }) => occurrenceId) ?? [
     ...positionals.map((_, i) => `finding-${i + 1}`),
     ...imports.map(({ id }) => id),
   ];
@@ -10641,7 +10638,6 @@ async function preparePatchSelection(
           before,
           after,
           "--",
-          ".",
         ],
         { trim: false },
       );

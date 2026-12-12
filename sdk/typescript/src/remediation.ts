@@ -201,8 +201,8 @@ export function parseFindingVerifications(
 ): FindingVerification[] {
   let reported: unknown;
   try {
-    assertUniqueJsonKeys(response);
     reported = JSON.parse(response);
+    assertUniqueJsonKeys(response);
   } catch {
     throw new CodexSecurityError("Verification results were not valid JSON.");
   }
@@ -234,8 +234,8 @@ export function parseFindingPatches(
 ): FindingPatch[] {
   let reported: unknown;
   try {
-    assertUniqueJsonKeys(response);
     reported = JSON.parse(response);
+    assertUniqueJsonKeys(response);
   } catch {
     throw new CodexSecurityError("Patch results were not valid JSON.");
   }
