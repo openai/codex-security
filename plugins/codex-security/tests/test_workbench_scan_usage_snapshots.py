@@ -2941,25 +2941,40 @@ def test_thread_reasoning_survives_a_replayed_parent_total(scan_usage, tmp_path,
     assert usage.tokens["reasoningOutputTokens"] == 3 - reasoning
 
 
-@pytest.mark.parametrize("writes", [0, 5, 60])
-def test_worker_writes_can_rule_out_inherited_reads(scan_usage, tmp_path, writes):
-    first, second = _worker_cache_receipts([(60, 0, None, None), (20, 20, 0, writes)])
-    for key in ("usage", "thread_token_usage", "turn_token_usage"):
+def _read_sparse_worker_replay(
+    scan_usage, tmp_path, first, second, parent, combined, following=None
+):
+    for key in ("usage", "turn_token_usage"):
         del first["payload"][key]["cached_input_tokens"]
-    for key in ("thread_token_usage", "turn_token_usage"):
-        del second["payload"][key]["cached_input_tokens"]
-    parent = _token_event(START, 60, 6, cached_input_tokens=60)
-    usage = _read_worker_snapshots(
+    del second["payload"]["turn_token_usage"]["cached_input_tokens"]
+    return _read_worker_snapshots(
         scan_usage,
         tmp_path,
         parent,
         [
             first,
-            _token_event(START, 120, 12, cached_input_tokens=60, writes=writes),
+            combined,
             parent,
             second,
             _token_event(START, 80, 8, cached_input_tokens=None, writes=None),
         ],
+        turn="next" if following else None,
+        following=following,
+    )
+
+
+@pytest.mark.parametrize("writes", [0, 5, 60])
+def test_worker_writes_can_rule_out_inherited_reads(scan_usage, tmp_path, writes):
+    first, second = _worker_cache_receipts([(60, 0, None, None), (20, 20, 0, writes)])
+    for receipt in (first, second):
+        del receipt["payload"]["thread_token_usage"]["cached_input_tokens"]
+    usage = _read_sparse_worker_replay(
+        scan_usage,
+        tmp_path,
+        first,
+        second,
+        _token_event(START, 60, 6, cached_input_tokens=60),
+        _token_event(START, 120, 12, cached_input_tokens=60, writes=writes),
     )
     assert not usage.warnings
     assert usage.tokens["totalTokens"] == 88
@@ -2967,10 +2982,66 @@ def test_worker_writes_can_rule_out_inherited_reads(scan_usage, tmp_path, writes
     assert usage.tokens["cacheWriteInputTokens"] == 0
 
 
+@pytest.mark.parametrize(
+    "first_writes, partial_writes, known_writes",
+    [(None, None, 20), (None, 20, 20), (None, 25, 25), (50, None, 70)],
+)
+@pytest.mark.parametrize("next_turn", [False, True])
+def test_worker_reads_can_rule_out_inherited_writes(
+    scan_usage, tmp_path, first_writes, partial_writes, known_writes, next_turn
+):
+    first, second = _worker_cache_receipts([(60, 0, None, first_writes), (20, 0, 20, None)])
+    del first["payload"]["thread_token_usage"]["cached_input_tokens"]
+    thread = _tokens(80, 8, cached_input_tokens=5, writes=partial_writes)
+    if partial_writes is not None:
+        thread["cache_write_input_tokens_reported"] = False
+    second["payload"]["thread_token_usage"] = thread
+    combined = _token_event(START, 120, 12, cached_input_tokens=5, writes=60 + (first_writes or 0))
+    following = _token_event(START, 90, 9, cached_input_tokens=5, writes=known_writes)
+    usage = _read_sparse_worker_replay(
+        scan_usage,
+        tmp_path,
+        first,
+        second,
+        _token_event(START, 60, 6, writes=60),
+        combined,
+        following if next_turn else None,
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == (99 if next_turn else 88)
+    assert usage.tokens["cachedInputTokens"] == 0
+    assert usage.tokens["cacheWriteInputTokens"] == 20
+
+
+@pytest.mark.parametrize("repeat_reads", [False, True])
+def test_worker_keeps_the_last_confirmed_reads_across_a_sparse_report(
+    scan_usage, tmp_path, repeat_reads
+):
+    first, second = _worker_cache_receipts([(60, 0, None, None), (20, 20, 0, 5)])
+    first["payload"]["thread_token_usage"]["cached_input_tokens"] = 50
+    second["payload"]["thread_token_usage"] = _tokens(
+        80, 8, cached_input_tokens=70 if repeat_reads else None, writes=5
+    )
+    usage = _read_sparse_worker_replay(
+        scan_usage,
+        tmp_path,
+        first,
+        second,
+        _token_event(START, 60, 6, cached_input_tokens=60),
+        _token_event(START, 120, 12, cached_input_tokens=110, writes=5),
+        _token_event(START, 90, 9, cached_input_tokens=70, writes=5),
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 99
+    assert usage.tokens["cachedInputTokens"] == 20
+    assert usage.tokens["cacheWriteInputTokens"] == 0
+
+
+@pytest.mark.parametrize("partial", [False, True])
 @pytest.mark.parametrize("parent_reads, parent_writes", [(6, 5), (5, 6), (0, 0), (78, None)])
 @pytest.mark.parametrize("snapshot_first", [False, True])
 def test_thread_cache_survives_a_replayed_parent_total(
-    scan_usage, tmp_path, parent_reads, parent_writes, snapshot_first
+    scan_usage, tmp_path, parent_reads, parent_writes, snapshot_first, partial
 ):
     first, second = _worker_cache_receipts([(60, 0, 0, 0), (20, 0, None, None)])
     second["payload"]["usage"] = _tokens(20, 2, cached_input_tokens=None, writes=None)
@@ -2978,6 +3049,8 @@ def test_thread_cache_survives_a_replayed_parent_total(
     second["payload"]["thread_token_usage"] = _tokens(
         80, 8, cached_input_tokens=5, writes=5, reasoning=0
     )
+    if partial:
+        second["payload"]["thread_token_usage"]["cache_write_input_tokens_reported"] = False
     parent = _token_event(
         START, 80, 8, cached_input_tokens=parent_reads, writes=parent_writes, reasoning=3
     )
@@ -2989,18 +3062,24 @@ def test_thread_cache_survives_a_replayed_parent_total(
         _token_event(START, 60, 6, reasoning=0),
     ]
     events.extend([parent, second] if snapshot_first else [second, parent])
+    # With matching reads, six writes can extend a partial count of five.
+    # The next report of seven then adds just one.
+    can_extend = partial and parent_reads == 5 and parent_writes == 6
+    following_writes = 7 if can_extend else 5
     usage = _read_worker_snapshots(
         scan_usage,
         tmp_path,
         parent,
         events,
         turn="next",
-        following=_token_event(START, 110, 11, cached_input_tokens=10, writes=5, reasoning=3),
+        following=_token_event(
+            START, 110, 11, cached_input_tokens=10, writes=following_writes, reasoning=3
+        ),
     )
     assert not usage.warnings
     assert usage.tokens["totalTokens"] == 121
     assert usage.tokens["cachedInputTokens"] == 5
-    assert usage.tokens["cacheWriteInputTokens"] == 0
+    assert usage.tokens["cacheWriteInputTokens"] == (1 if can_extend else 0)
     assert usage.tokens["reasoningOutputTokens"] == 3
 
 

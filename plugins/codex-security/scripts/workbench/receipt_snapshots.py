@@ -55,6 +55,12 @@ class _CacheLimits:
         # Reads and writes can draw on the same missing input only once.
         self.combined += usage["inputTokens"] - (0 if reads_missing or writes_missing else free)
 
+    def confirm(self, thread: dict[str, int]) -> None:
+        # A thread total can cover details missing from individual responses.
+        # Later receipts add to that subtotal until this counter restarts.
+        self.known_reads = max(self.known_reads, thread.get("cachedInputTokens", 0))
+        self.known_writes = max(self.known_writes, thread["cacheWriteInputTokens"])
+
     def fits_reasoning(self, count: int, thread: dict[str, int] | None) -> bool:
         # Only an omitted thread count can be filled from a snapshot.
         if thread is not None and thread.get("reasoningOutputTokens", count) != count:
@@ -155,13 +161,22 @@ def _match_thread_snapshot(
     for field in ("reasoningOutputTokens", "cachedInputTokens"):
         if field in thread:
             baseline[field] = thread[field]
-    if thread.get("cacheWriteInputTokensReported") is not False:
+    partial = thread.get("cacheWriteInputTokensReported") is False
+    if "cachedInputTokens" not in thread:
+        baseline["cachedInputTokens"] = max(baseline["cachedInputTokens"], limits.known_reads)
+    if partial:
+        minimum = max(limits.known_writes, thread["cacheWriteInputTokens"])
+        baseline["cacheWriteInputTokens"] = max(baseline["cacheWriteInputTokens"], minimum)
+        baseline["cacheWriteInputTokensReported"] = False
+    else:
         baseline["cacheWriteInputTokens"] = thread["cacheWriteInputTokens"]
         baseline.pop("cacheWriteInputTokensReported", None)
-        # A replayed parent can supply tentative reads that leave no room
-        # for confirmed writes. Keep the reads reported by the worker itself.
-        if "cachedInputTokens" not in thread and limits.exceeded(baseline):
+    # Discard inferred parent counts when the worker's own reports rule them out.
+    if limits.exceeded(baseline):
+        if "cachedInputTokens" not in thread:
             baseline["cachedInputTokens"] = limits.known_reads
+        if partial:
+            baseline["cacheWriteInputTokens"] = minimum
     if not limits.fits_reasoning(snapshot["reasoningOutputTokens"], thread):
         missing = missing | {"reasoningOutputTokens"}
     filled, remaining = _with_receipt_details(snapshot, missing, baseline)

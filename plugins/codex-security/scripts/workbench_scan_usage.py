@@ -1194,6 +1194,8 @@ def _read_rollout_usage(
         cache_limits.add(usage, reads_missing, reasoning_missing)
         if cache_limits.exceeded(thread):
             warnings.add("token_breakdown_unavailable")
+        else:
+            cache_limits.confirm(thread)
 
     def backfill_worker_counts(
         receipt: dict[str, int], comparison: dict[str, int], thread: dict[str, int]
