@@ -4,7 +4,7 @@ FROM node:26.14-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343
 
 RUN apt-get update \
     && apt-get upgrade --no-install-recommends --yes \
-    && apt-get install --no-install-recommends --yes ca-certificates git openssh-client python3 \
+    && apt-get install --no-install-recommends --yes ca-certificates git openssh-client coreutils util-linux \
     && rm -rf /var/lib/apt/lists/*
 
 FROM base AS package
@@ -42,8 +42,7 @@ RUN groupadd --gid 10001 codex-security \
     && chown 10001:10001 /output /state
 
 ENV CODEX_SECURITY_STATE_DIR=/output/.codex-security-state \
-    GIT_TERMINAL_PROMPT=0 \
-    PYTHON=/usr/bin/python3
+    GIT_TERMINAL_PROMPT=0
 
 WORKDIR /state
 
