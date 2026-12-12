@@ -1,5 +1,5 @@
 import { createInterface } from "node:readline";
-import { type Readable, Writable } from "node:stream";
+import { type Readable, Transform, Writable } from "node:stream";
 import { z } from "zod";
 
 const rpcId = z.union([z.string(), z.number().int()]);
@@ -107,8 +107,27 @@ export async function runHostProtocol(
       output.destroy();
     }
   };
+  // readline alone silently substitutes U+FFFD in request IDs and paths.
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  const decode = (chunk?: Buffer) => {
+    try {
+      return decoder.decode(chunk, { stream: chunk !== undefined });
+    } catch {
+      fail(-32700, "Invalid UTF-8.");
+      return "";
+    }
+  };
+  const decoded = new Transform({
+    transform(chunk, _encoding, done) {
+      done(null, decode(chunk));
+    },
+    flush(done) {
+      done(null, decode());
+    },
+  });
+  let activeRun: Promise<void> | undefined;
   const lines = createInterface({
-    input,
+    input: decoded,
     crlfDelay: Infinity,
     terminal: false,
   });
@@ -242,7 +261,7 @@ export async function runHostProtocol(
         return;
       }
       runId = run.data.id;
-      void operation
+      activeRun = operation
         .run(
           run.data.params,
           (id, params, onProgress, method = operation.requestMethod) => {
@@ -279,17 +298,13 @@ export async function runHostProtocol(
           },
         )
         .then(
-          async (result) => {
+          (result) => {
             if (terminalCode !== undefined) return;
             const code = result.status === "completed" ? 0 : 1;
             terminalCode = code;
-            try {
-              await send({ jsonrpc: "2.0", id: runId, result }, () =>
-                complete(code),
-              );
-            } catch {
-              complete(2);
-            }
+            void send({ jsonrpc: "2.0", id: runId, result }, () =>
+              complete(code),
+            ).catch(() => complete(2));
           },
           (error: unknown) =>
             fail(
@@ -338,15 +353,21 @@ export async function runHostProtocol(
       execution.resolve(new PendingReviewSubmission(reply.data.result));
     else execution.resolve(reply.data.result);
   });
+  input.pipe(decoded);
   if (signal?.aborted) interrupted();
   if (input.readableEnded || input.destroyed) disconnected();
   try {
-    return await completion;
+    const code = await completion;
+    // A rejected execution can still be saving terminal scan status and usage.
+    await activeRun;
+    return code;
   } finally {
     lines.removeAllListeners("line");
     lines.removeListener("close", disconnected);
     lines.removeListener("error", inputError);
     lines.close();
+    input.unpipe(decoded);
+    decoded.destroy();
     input.pause();
     input.removeListener("error", inputError);
     input.removeListener("close", disconnected);

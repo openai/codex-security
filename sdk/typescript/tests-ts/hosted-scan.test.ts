@@ -1764,7 +1764,6 @@ test.each(["cancel", "signal"])(
       release();
       input.destroy();
       output.destroy();
-      // Transport cancellation can finish before the scan closes its client.
       await Promise.allSettled(run.mock.results.map(({ value }) => value));
       run.mockRestore();
     }
@@ -1856,4 +1855,59 @@ test("ordinary SDK rejects the removed hosted option instead of using local infe
   } finally {
     await client.close();
   }
+});
+
+test.each(["invalid", "truncated", "valid"])(
+  "decodes %s UTF-8 across host writes",
+  async (variant) => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const run = mock(async () => ({ status: "completed" }));
+    const finished = runHostProtocol(input, output, {
+      label: "Scan",
+      requestMethod: "execution.run",
+      run,
+    });
+    input.write('{"jsonrpc":"2.0","id":"');
+    input.write(Buffer.from([0xc3]));
+    if (variant === "truncated") input.end();
+    else {
+      input.write(Buffer.from([variant === "valid" ? 0xa9 : 0xff]));
+      input.write('","method":"run","params":{}}\r\n');
+    }
+    expect(await finished).toBe(variant === "valid" ? 0 : 2);
+    expect(run).toHaveBeenCalledTimes(variant === "valid" ? 1 : 0);
+    expect(JSON.parse(output.read().toString())).toMatchObject(
+      variant === "valid" ? { id: "é" } : { error: { code: -32700 } },
+    );
+    input.destroy();
+    output.destroy();
+  },
+);
+
+test("a disconnected host waits for local execution cleanup", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const started = Promise.withResolvers<void>();
+  let cleaned = false;
+  const finished = runHostProtocol(input, output, {
+    label: "Scan",
+    requestMethod: "execution.run",
+    async run(_params, execute) {
+      started.resolve();
+      try {
+        await execute("worker", {});
+        return { status: "completed" };
+      } finally {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        cleaned = true;
+      }
+    },
+  });
+  send(input, { id: "run", method: "run", params: {} });
+  await started.promise;
+  input.end();
+  expect(await finished).toBe(2);
+  expect(cleaned).toBe(true);
+  output.destroy();
 });
