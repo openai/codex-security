@@ -1262,7 +1262,7 @@ export async function abortable<T>(
     const onAbort = (): void => reject(abortReason(signal));
     signal.addEventListener("abort", onAbort, { once: true });
     const finish =
-      <U,>(settle: (value: U) => void) =>
+      <U>(settle: (value: U) => void) =>
       (value: U): void => {
         signal.removeEventListener("abort", onAbort);
         settle(value);
