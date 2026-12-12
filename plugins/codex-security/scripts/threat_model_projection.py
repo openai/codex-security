@@ -159,6 +159,46 @@ def render_threat_model(
     )
 
 
+def matches_saved_projection(
+    saved: bytes,
+    contents: bytes,
+    model: dict[str, Any],
+    provenance: dict[str, Any],
+    scan: dict[str, Any],
+) -> bool:
+    """Compare full documents, including older footer and diff revision formats."""
+
+    def matches_projection(context: dict[str, Any], current: bytes) -> bool:
+        if saved == current:
+            return True
+        # Earlier renderers left block markers unescaped and used different URL rules.
+        # Compare whole documents so unrelated changes never count as a match.
+        markers = b"\\" in current
+        if markers and saved == render_threat_model(model, context, legacy_markers=True):
+            return True
+        if b"_" not in current:
+            return False
+        return any(
+            saved == render_threat_model(model, context, url_pattern=pattern, legacy_markers=legacy)
+            for pattern in EARLIER_URL_LITERALS
+            for legacy in ((False, True) if markers else (False,))
+        )
+
+    if matches_projection(provenance, contents):
+        return True
+    if "baseRevision" not in provenance:
+        return False
+    # Older diff documents omitted the base and preferred revision over headRevision.
+    legacy = provenance.copy()
+    del legacy["baseRevision"]
+    legacy["revision"] = scan["target"].get("revision") or provenance["revision"]
+    try:
+        legacy_contents = render_threat_model(model, legacy)
+    except (ValueError, TypeError):
+        return False
+    return matches_projection(legacy, legacy_contents)
+
+
 def main() -> int:
     """Render a JSON payload from stdin to UTF-8 Markdown on stdout and return zero on success."""
     parser = argparse.ArgumentParser(description=__doc__)

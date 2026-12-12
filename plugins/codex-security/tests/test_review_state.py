@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import shutil
@@ -13,11 +14,14 @@ from workbench_test_support import load_script
 finalizer = load_script("finalize_scan_contract")
 validator = load_script("validate_scan_contract")
 history = load_script("workbench_scan_history")
+workbench = load_script("workbench_db")
+saved_results = load_script("workbench_saved_results")
 
 
 @pytest.mark.parametrize("count", [0, 1, 2])
+@pytest.mark.parametrize("prior_review", ["none", "head", "preserved"])
 def test_results_without_coverage_file(
-    tmp_path: Path, count: int, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, count: int, prior_review: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     scan_dir = (tmp_path / "scan").resolve()
     example = Path(__file__).resolve().parents[1] / "examples" / "legacy-completed-scan"
@@ -44,6 +48,32 @@ def test_results_without_coverage_file(
         {"id": f"task-{i}", "reason": "Check the background worker"} for i in range(count)
     ]
     scan["review"] = {"excludedPaths": [], "deferredCount": 99}
+    preserved = {}
+    if prior_review != "none":
+        previous = {
+            "scanId": scan["id"],
+            "findings": [],
+            "reviewState": {
+                "deferred": [{"id": "prior-work", "reason": "Prior incomplete review"}]
+            },
+        }
+        contents = finalizer._json_bytes(previous)
+        name = hashlib.sha256(contents).hexdigest() + ".json"
+        finalizer.write_scan_local_bytes(scan_dir, "checkpoints/" + name, contents)
+        finalizer._write_scan_local_json(scan_dir, "checkpoint-head.json", {"checkpoint": name})
+        state["resolvedDeferred"] = [{"id": "prior-work", "reason": "Review completed."}]
+        if prior_review == "preserved":
+            heads = {}
+            sources = saved_results._capture_saved_source(
+                scan_dir, "checkpoint-head.json", scan["id"], checkpoint_heads=heads
+            )
+            scan["preservedSources"] = {path: value[0] for path, value in sources.items()}
+            scan["preservedCheckpointHeads"] = heads
+        preserved = {
+            path: (path.read_bytes(), path.stat().st_mtime_ns)
+            for path in scan_dir.rglob("*.json")
+            if path.name == "checkpoint-head.json" or path.parent.name.startswith("checkpoint")
+        }
     scan["mode"] = state["mode"]
     scan["reviewState"] = state
     (scan_dir / "scan-manifest.json").write_text(json.dumps(manifest))
@@ -57,14 +87,26 @@ def test_results_without_coverage_file(
     assert "reviewState" not in result["manifest"]["scan"]
     assert "coverageRef" not in result["manifest"]["scan"]
     assert not (scan_dir / "coverage.json").exists()
-    head = json.loads((scan_dir / "checkpoint-head.json").read_text())
-    checkpoint = json.loads((scan_dir / "checkpoints" / head["checkpoint"]).read_text())
+    checkpoint_artifact = next(
+        artifact
+        for artifact in result["manifest"]["scan"]["artifacts"]
+        if artifact["path"].startswith("artifacts/checkpoints/")
+    )
+    checkpoint_path = scan_dir / checkpoint_artifact["path"]
+    checkpoint_bytes = checkpoint_path.read_bytes()
+    assert hashlib.sha256(checkpoint_bytes).hexdigest() == checkpoint_artifact["sha256"]
+    checkpoint = json.loads(checkpoint_bytes)
     assert checkpoint["reviewState"]["surfaces"][0]["candidateId"] == "candidate-1"
     assert checkpoint["reviewState"]["deferred"] == state["deferred"]
     assert checkpoint["reviewState"]["openQuestions"] == [
         {"question": "Which runtime controls apply?"}
     ]
     assert "coverage" not in checkpoint
+    assert all(
+        (path.read_bytes(), path.stat().st_mtime_ns) == value for path, value in preserved.items()
+    )
+    for key in ("preservedSources", "preservedCheckpointHeads"):
+        assert result["manifest"]["scan"].get(key) == scan.get(key)
     report = (scan_dir / "report.md").read_text()
     assert "coverage.json" not in report
     assert "Reviewed Surfaces" not in report
@@ -102,6 +144,38 @@ def test_results_without_coverage_file(
         assert "Deferred review items" not in diagnostics
         assert "Deferred review items" not in report
         assert "Deferred review items" not in json.dumps(run)
+
+    row = {
+        "id": scan["id"],
+        "scan_dir": str(scan_dir),
+        "seal_manifest_digest": "sha256:" + hashlib.sha256(before).hexdigest(),
+    }
+    original_files = {
+        path: (path.read_bytes(), path.stat().st_mtime_ns)
+        for path in scan_dir.rglob("*")
+        if path.is_file()
+    }
+    compared = workbench.coverage_for_comparison(row)
+    assert compared["deferred"] == state["deferred"]
+    assert original_files == {
+        path: (path.read_bytes(), path.stat().st_mtime_ns)
+        for path in scan_dir.rglob("*")
+        if path.is_file()
+    }
+
+    old_manifest = copy.deepcopy(result["manifest"])
+    old_manifest["scan"]["artifacts"].remove(checkpoint_artifact)
+    old_bytes = finalizer._json_bytes(old_manifest)
+    (scan_dir / "scan-manifest.json").write_bytes(old_bytes)
+    row["seal_manifest_digest"] = "sha256:" + hashlib.sha256(old_bytes).hexdigest()
+    old_coverage = workbench.coverage_for_comparison(row)
+    assert "deferred" not in old_coverage
+
+    (scan_dir / "scan-manifest.json").write_bytes(before)
+    row["seal_manifest_digest"] = "sha256:" + hashlib.sha256(before).hexdigest()
+    checkpoint_path.write_bytes(checkpoint_bytes + b" ")
+    with pytest.raises(SystemExit, match="sealed artifact changed"):
+        workbench.coverage_for_comparison(row)
 
 
 def test_older_inline_reports_do_not_imply_zero_deferred_items(tmp_path: Path) -> None:

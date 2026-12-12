@@ -27,12 +27,11 @@ from finalize_scan_contract import (
     write_export_output,
     write_sarif_projection,
 )
-from review_state import deferred_review_count
+from review_state import deferred_review_count, finalized_review
 from snapshot_sqlite import readonly_sqlite_uri
 from validate_scan_contract import validate_contract
 from windows_scan_local_files import _extended_path
 from workbench_constants import PRIMARY_FINDING_LOCATION_SQL
-from workbench_scan_history import finalized_review
 
 
 def destination_key(destination: Any) -> str:
@@ -336,7 +335,8 @@ def export_findings(
     # Older inline manifests recorded the deferred list only in the workbench.
     saved_count = None
     if artifact == "findings" and deferred_review_count(manifest["scan"], {}) is None:
-        deferred = (finalized_review(scan) or {}).get("deferred")
+        review = finalized_review(scan["finalized_review_json"], scan["seal_manifest_digest"])
+        deferred = (review or {}).get("deferred")
         if isinstance(deferred, list):
             saved_count = len(deferred)
             saved["savedDeferredCount"] = saved_count

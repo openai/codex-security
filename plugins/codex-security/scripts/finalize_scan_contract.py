@@ -41,7 +41,7 @@ from posix_scan_local_files import (
 )
 from posix_scan_local_files import managed_fd, stage_write
 from report_projection import _has_identity_text
-from review_state import checkpoint_review_state, review_state, review_summary
+from review_state import final_review_checkpoint, review_state, review_summary
 from scan_schema_values import (
     matches_sealed_path_exclusion,
     normalize_finding_lines,
@@ -52,6 +52,7 @@ from scan_schema_values import (
 SCHEMA_VERSION = "1.0"
 PRODUCER_NAME = "codex-security-plugin"
 FINGERPRINT_ALGORITHM = "codex-security/v1"
+DIFF_INVENTORY_PATH = "artifacts/02_discovery/in_scope_files.txt"
 SARIF_SCHEMA = "https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/schemas/sarif-schema-2.1.0.json"
 SEVERITIES = {"critical", "high", "medium", "low", "informational"}
 CONFIDENCES = {"high", "medium", "low"}
@@ -263,31 +264,9 @@ def _read_saved_threat_model(
                 with os.fdopen(descriptor, "rb") as handle:
                     saved = handle.read()
 
-                def matches_projection(context: dict[str, Any], current: bytes) -> bool:
-                    if saved == current:
-                        return True
-                    # Earlier structured bodies left block markers unescaped.
-                    # Only accept an exact rendering with the same metadata.
-                    render = threat_model_projection.render_threat_model
-                    markers = b"\\" in current
-                    if markers and saved == render(model, context, legacy_markers=True):
-                        return True
-                    if b"_" not in current:
-                        return False
-                    return any(
-                        saved == render(model, context, url_pattern=pattern, legacy_markers=legacy)
-                        for pattern in threat_model_projection.EARLIER_URL_LITERALS
-                        for legacy in ([False, True] if markers else [False])
-                    )
-
-                matches = matches_projection(provenance, contents)
-                if not matches and "baseRevision" in provenance:
-                    # Older diff documents omitted the base and preferred revision over headRevision.
-                    legacy = provenance.copy()
-                    del legacy["baseRevision"]
-                    legacy["revision"] = scan["target"].get("revision") or provenance["revision"]
-                    matches = matches_projection(legacy, _render_threat_model(model, legacy))
-                if matches:
+                if threat_model_projection.matches_saved_projection(
+                    saved, contents, model, provenance, scan
+                ):
                     current_path = str(scan_dir / "threatmodel.md")
             except (ContractError, OSError):
                 # An unavailable projection does not invalidate the canonical model.
@@ -3092,6 +3071,13 @@ def _write_sarif_projection_if_possible(
         )
 
 
+def _final_review_checkpoint(
+    scan: dict[str, Any], findings: dict[str, Any], coverage: dict[str, Any]
+) -> tuple[str, bytes]:
+    contents = _json_bytes(final_review_checkpoint(scan, findings, coverage))
+    return "checkpoints/" + hashlib.sha256(contents).hexdigest() + ".json", contents
+
+
 class PreparedScanFinalization(NamedTuple):
     """Validated in-memory scan documents, rendered report bytes, and warnings awaiting publication."""
 
@@ -3114,6 +3100,7 @@ def _prepare_scan_finalization(
     scan_dir: Path,
     schema_dir: Path | None = None,
     *,
+    expected_manifest_digest: str | None = None,
     expected_coverage_mode: str | None = None,
     completion_binding: dict[str, Any] | None = None,
     recover_unsealed: bool = False,
@@ -3126,11 +3113,17 @@ def _prepare_scan_finalization(
     warnings: list[str] = []
     scan_dir = _require_scan_directory(scan_dir)
     schema_dir = schema_dir or Path(__file__).resolve().parent.parent / "schemas"
-    manifest = (
-        copy.deepcopy(draft_documents[0])
-        if draft_documents is not None
-        else _read_scan_local_json(scan_dir, "scan-manifest.json", "scan-manifest.json")
-    )
+    if draft_documents is None:
+        manifest, contents = _read_scan_local_json_bytes(
+            scan_dir, "scan-manifest.json", "scan-manifest.json"
+        )
+        if (
+            expected_manifest_digest is not None
+            and f"sha256:{hashlib.sha256(contents).hexdigest()}" != expected_manifest_digest
+        ):
+            raise ContractError("The sealed scan manifest changed after completion.")
+    else:
+        manifest = copy.deepcopy(draft_documents[0])
     scan = _require_dict(manifest, "scan", "manifest")
     if scan.get("artifacts") == []:
         del scan["artifacts"]
@@ -3277,6 +3270,9 @@ def _prepare_scan_finalization(
             scan.pop("reviewState", None)
         report_markdown_bytes = _generate_report_projection(manifest, findings, coverage)
         _validate_scan_local_output_path(scan_dir, scan_dir / "report.md", "report.md")
+        supplementary = _supplementary_artifact_refs(scan, coverage)
+        if scan["target"]["kind"] == "git_diff" and (scan_dir / DIFF_INVENTORY_PATH).is_file():
+            supplementary.setdefault(DIFF_INVENTORY_PATH, "diff inventory")
         scan["artifacts"] = [
             _artifact_record(scan_dir, "findings.json", "application/json", findings_bytes),
             *(
@@ -3284,11 +3280,17 @@ def _prepare_scan_finalization(
                 if "coverageRef" in scan
                 else []
             ),
-            *[
-                _artifact_record(scan_dir, ref, "application/octet-stream")
-                for ref in _supplementary_artifact_refs(scan, coverage)
-            ],
+            *[_artifact_record(scan_dir, ref, "application/octet-stream") for ref in supplementary],
         ]
+        if "coverageRef" not in scan and completion_binding is None:
+            checkpoint_path, checkpoint_bytes = _final_review_checkpoint(scan, findings, coverage)
+            scan["artifacts"].append(
+                {
+                    "path": "artifacts/" + checkpoint_path,
+                    "mediaType": "application/json",
+                    "sha256": hashlib.sha256(checkpoint_bytes).hexdigest(),
+                }
+            )
         _validate_manifest(manifest)
         validate_against_schema(manifest, schema_dir / "scan-manifest.schema.json")
         _contract_json_bytes("scan-manifest.json", manifest)
@@ -3336,19 +3338,18 @@ def _write_prepared_scan_finalization(
         _write_scan_local_json(scan_dir, "findings.json", prepared.findings)
         if "coverageRef" in scan:
             _write_scan_local_json(scan_dir, "coverage.json", prepared.coverage)
-        elif "preservedSources" not in scan and not (scan_dir / "checkpoint-head.json").exists():
-            checkpoint = {
-                "scanId": scan["id"],
-                "complete": scan["status"] == "completed",
-                "scope": scan["scope"],
-                "findings": prepared.findings["findings"],
-                "reviewState": checkpoint_review_state(prepared.coverage),
-                **({"threatModel": scan["threatModel"]} if "threatModel" in scan else {}),
-            }
-            contents = _json_bytes(checkpoint)
-            name = hashlib.sha256(contents).hexdigest() + ".json"
-            write_scan_local_bytes(scan_dir, "checkpoints/" + name, contents)
-            _write_scan_local_json(scan_dir, "checkpoint-head.json", {"checkpoint": name})
+        else:
+            checkpoint_path, contents = _final_review_checkpoint(
+                scan, prepared.findings, prepared.coverage
+            )
+            artifact_path = "artifacts/" + checkpoint_path
+            if any(artifact["path"] == artifact_path for artifact in scan["artifacts"]):
+                write_scan_local_bytes(scan_dir, artifact_path, contents)
+            if "preservedSources" not in scan and not (scan_dir / "checkpoint-head.json").exists():
+                write_scan_local_bytes(scan_dir, checkpoint_path, contents)
+                _write_scan_local_json(
+                    scan_dir, "checkpoint-head.json", {"checkpoint": Path(checkpoint_path).name}
+                )
     if not prepared.was_sealed and "coverageRef" not in scan:
         _remove_scan_local_file_if_exists(scan_dir, "coverage.json")
     sealed_paths = (

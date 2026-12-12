@@ -298,7 +298,8 @@ def test_unavailable_statx_hides_history_without_executing_checkout_tools(
 
 def close(db, occurrence):
     db.execute(
-        "INSERT INTO finding_triage VALUES (?, 'closed', 'false_positive', ?, '2026-08-01T00:00:00Z')",
+        "INSERT INTO finding_triage (occurrence_id, status, close_reason, note, updated_at) "
+        "VALUES (?, 'closed', 'false_positive', ?, '2026-08-01T00:00:00Z')",
         (occurrence, f"Explained {occurrence}"),
     )
 

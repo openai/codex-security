@@ -4,7 +4,42 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
 from typing import Any
+
+
+def finalized_deferred_review(
+    stored: str | None, manifest_digest: str | None
+) -> list[dict[str, Any]] | None:
+    """Read deferred work recorded by the workbench for this sealed manifest."""
+    return deferred_review(finalized_review(stored, manifest_digest))
+
+
+def finalized_review(stored: str | None, manifest_digest: str | None) -> dict[str, Any] | None:
+    """Return only the workbench review bound to the recorded seal."""
+    if stored is None or manifest_digest is None:
+        return None
+    try:
+        receipt = json.loads(stored)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(receipt, dict) or receipt.get("manifestDigest") != manifest_digest:
+        return None
+    return receipt
+
+
+def deferred_review(state: Any) -> list[dict[str, Any]] | None:
+    """Return deferred work from a validated review document or completion record."""
+    deferred = state.get("deferred") if isinstance(state, dict) else None
+    if isinstance(deferred, list) and all(
+        isinstance(row, dict)
+        and isinstance(row.get("reason"), str)
+        and isinstance(row.get("paths", []), list)
+        and all(isinstance(path, str) for path in row.get("paths", []))
+        for row in deferred
+    ):
+        return deferred
+    return None
 
 
 def uses_legacy_review(scan: dict[str, Any]) -> bool:
@@ -75,6 +110,20 @@ def checkpoint_review_state(state: dict[str, Any]) -> dict[str, Any]:
             for key in ("resolvedDeferred", "openQuestions", "reviews")
             if key in state
         },
+    }
+
+
+def final_review_checkpoint(
+    scan: dict[str, Any], findings: dict[str, Any], coverage: dict[str, Any]
+) -> dict[str, Any]:
+    """Build the review checkpoint that preserves the finalized coverage and findings."""
+    return {
+        "scanId": scan["id"],
+        "complete": scan["status"] == "completed",
+        "scope": scan["scope"],
+        "findings": findings["findings"],
+        "reviewState": checkpoint_review_state(coverage),
+        **({"threatModel": scan["threatModel"]} if "threatModel" in scan else {}),
     }
 
 

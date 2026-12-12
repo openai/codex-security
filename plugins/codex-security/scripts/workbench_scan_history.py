@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import sys
+import uuid
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from fractions import Fraction
@@ -18,18 +19,28 @@ from typing import Any, Callable, Literal, TypeVar
 # Some plugin hosts launch Python with safe-path isolation enabled.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from finalize_scan_contract import (
+    DIFF_INVENTORY_PATH,
     ContractError,
     _prepare_scan_finalization,
     _read_scan_local_json_bytes,
     _read_sealed_scan,
     manifest_is_sealed,
+    open_scan_local_file_descriptor,
 )
 from report_projection import SEVERITY_ORDER
-from review_state import review_state
+from review_state import deferred_review, finalized_deferred_review, review_state
 from workbench_constants import ARTIFACTS, FINDINGS_PAGE_MAX, PRIMARY_FINDING_LOCATION_SQL
 from workbench_scan_usage import stored_scan_cost_fields
-from workbench_source_scopes import public_scan_recipe
+from workbench_source_scopes import (
+    OBJECT_ID,
+    load_source_scopes,
+    public_scan_recipe,
+    requested_scan_paths,
+    resolve_tree_path,
+    source_object_for_path,
+)
 from workbench_target import (
+    clean_worktree_content_digest,
     require_remediation_target,
     require_scan_target_identity,
     verified_windows_checkout,
@@ -59,8 +70,10 @@ def read_snapshot(connection: sqlite3.Connection) -> Iterator[None]:
 
 def reads_missing_history(args: argparse.Namespace, path: Path) -> bool:
     """Select an in-memory database only for history reads on a fresh profile."""
-    if args.command not in {"list-scans", "list-repositories", "list-global-findings"} and not (
-        args.command == "get-scan" and not (args.request_id or args.action_token)
+    if not (
+        args.command in {"list-scans", "list-repositories", "list-global-findings"}
+        or (args.command == "get-scan" and not (args.request_id or args.action_token))
+        or (args.command == "compare-scans" and args.require_matches)
     ):
         return False
     try:
@@ -255,17 +268,20 @@ def cli_scan_resume(
     return result
 
 
-def finalized_review(scan: sqlite3.Row) -> dict[str, Any] | None:
-    """Return only the workbench review bound to the recorded seal."""
-    if scan["seal_manifest_digest"] is None:
-        return None
-    try:
-        review = json.loads(scan["finalized_review_json"] or "null")
-    except (ValueError, RecursionError):
-        return None
-    if isinstance(review, dict) and review.get("manifestDigest") == scan["seal_manifest_digest"]:
-        return review
-    return None
+def _pinned_manifest(scan: sqlite3.Row, scan_dir: Path) -> dict[str, Any]:
+    manifest, manifest_bytes = _read_scan_local_json_bytes(
+        scan_dir, ARTIFACTS["manifest"], ARTIFACTS["manifest"]
+    )
+    if f"sha256:{hashlib.sha256(manifest_bytes).hexdigest()}" != scan["seal_manifest_digest"]:
+        raise ContractError("The sealed scan manifest changed after completion.")
+    sealed_scan = manifest["scan"]
+    if sealed_scan["id"] != scan["id"] or not manifest_is_sealed(sealed_scan):
+        raise ContractError("The sealed coverage does not belong to this scan.")
+    return manifest
+
+
+def _artifact_digest(scan: dict[str, Any], path: str) -> str | None:
+    return next((row["sha256"] for row in scan["artifacts"] if row["path"] == path), None)
 
 
 def coverage_summary_for_history(
@@ -288,17 +304,8 @@ def coverage_summary_for_history(
         else:
             # Completion already validated the full scan. History only needs the
             # pinned manifest and any legacy coverage artifact, not findings or receipts.
-            manifest, manifest_bytes = _read_scan_local_json_bytes(
-                scan_dir, ARTIFACTS["manifest"], ARTIFACTS["manifest"]
-            )
-            if (
-                f"sha256:{hashlib.sha256(manifest_bytes).hexdigest()}"
-                != scan["seal_manifest_digest"]
-            ):
-                raise ContractError("The sealed scan manifest changed after completion.")
+            manifest = _pinned_manifest(scan, scan_dir)
             sealed_scan = manifest["scan"]
-            if sealed_scan["id"] != scan["id"] or not manifest_is_sealed(sealed_scan):
-                raise ContractError("The sealed coverage does not belong to this scan.")
             if "coverageRef" not in sealed_scan:
                 coverage = review_state(sealed_scan)
             else:
@@ -307,14 +314,7 @@ def coverage_summary_for_history(
                 coverage, coverage_bytes = _read_scan_local_json_bytes(
                     scan_dir, coverage_ref, coverage_ref
                 )
-                expected = next(
-                    (
-                        artifact["sha256"]
-                        for artifact in sealed_scan["artifacts"]
-                        if artifact["path"] == coverage_ref
-                    ),
-                    None,
-                )
+                expected = _artifact_digest(sealed_scan, coverage_ref)
                 if (
                     hashlib.sha256(coverage_bytes).hexdigest() != expected
                     or coverage.get("scanId") != scan["id"]
@@ -333,20 +333,15 @@ def coverage_summary_for_history(
     }
     if include_deferred:
         saved_scan = manifest["scan"]
-        state = None
         if "coverageRef" in saved_scan:
-            state = coverage
-        elif scan["seal_manifest_digest"] is not None:
-            # A preserved checkpoint is a finalization input, even if its digest is sealed.
-            state = finalized_review(scan) or saved_scan.get("reviewState")
-        deferred = state.get("deferred") if isinstance(state, dict) else None
-        if isinstance(deferred, list) and all(
-            isinstance(row, dict)
-            and isinstance(row.get("reason"), str)
-            and isinstance(row.get("paths", []), list)
-            and all(isinstance(path, str) for path in row.get("paths", []))
-            for row in deferred
-        ):
+            deferred = deferred_review(coverage)
+        else:
+            deferred = finalized_deferred_review(
+                scan["finalized_review_json"], scan["seal_manifest_digest"]
+            )
+            if deferred is None and scan["seal_manifest_digest"] is not None:
+                deferred = deferred_review(saved_scan.get("reviewState"))
+        if deferred is not None:
             summary["deferredReview"] = [
                 {"reason": row["reason"], "paths": row.get("paths", [])} for row in deferred
             ]
@@ -960,6 +955,34 @@ class _MatchingHistory:
         return self.groups
 
 
+def diff_inventory(scan: sqlite3.Row) -> set[PurePosixPath] | None:
+    """Diff scans can include the repository root while reviewing only changed files."""
+    if scan["mode"] != "diff":
+        return None
+    scan_dir = Path(scan["scan_dir"])
+    try:
+        sealed_scan = _pinned_manifest(scan, scan_dir)["scan"]
+        expected = _artifact_digest(sealed_scan, DIFF_INVENTORY_PATH)
+        if expected is None:
+            return set()
+        # Verify the bytes we consume, even if the file changed since seal validation.
+        digest = hashlib.sha256()
+        paths = set()
+        descriptor = open_scan_local_file_descriptor(
+            scan_dir, DIFF_INVENTORY_PATH, "Diff inventory"
+        )
+        with os.fdopen(descriptor, "rb") as inventory:
+            for line in inventory:
+                digest.update(line)
+                paths.add(
+                    PurePosixPath(line.decode("utf-8").removesuffix("\r\n").removesuffix("\n"))
+                )
+        return paths if digest.hexdigest() == expected else set()
+    except (ContractError, OSError, UnicodeError):
+        # Without the saved inventory we cannot infer absence from a diff.
+        return set()
+
+
 def _reverse_comparison_hash(
     connection: sqlite3.Connection, before_id: str, after_id: str
 ) -> str | None:
@@ -1012,7 +1035,76 @@ def compare_scans(
         backfill_finding_details(connection, before)
         backfill_finding_details(connection, after)
     after_coverage = read_coverage(after)
+    diff_paths = diff_inventory(after)
+    after_revision = after["target_revision"]
+    target = Path(after["target_path"])
+
+    @cache
+    def committed_scopes() -> tuple[Path, str, list[dict[str, str]], set[PurePosixPath]] | None:
+        if (
+            not OBJECT_ID.fullmatch(after_revision or "")
+            or not after["source_scopes_json"]
+            or after["diff_target_kind"] not in {"commit", "range"}
+            and after["target_snapshot_digest"] != clean_worktree_content_digest()
+        ):
+            return None
+        try:
+            requested = requested_scan_paths(after)
+            binding = load_source_scopes(after, target, requested)
+            if binding is None:
+                return None
+            unbound = set(map(PurePosixPath, requested)) - {
+                PurePosixPath(s["path"]) for s in binding[2]
+            }
+            return (*binding, unbound)
+        except (OSError, SystemExit, ValueError, KeyError, TypeError, RecursionError):
+            # An unavailable checkout or unreadable scope cannot verify the saved tree.
+            return None
+
+    @cache
+    def covers_committed_path(path: str) -> bool:
+        binding = committed_scopes()
+        if binding is None:
+            return False
+        repository, tree, scopes, unbound = binding
+        # An explicitly selected path with no binding can contain local-only content.
+        candidate = PurePosixPath(path)
+        if candidate in unbound or not unbound.isdisjoint(candidate.parents):
+            return False
+        return any(
+            source_object_for_path(repository, tree, target, path, scope) for scope in scopes
+        )
+
+    @cache
+    def review_path(path: str) -> PurePosixPath:
+        # Compare the tree's spelling, using a filesystem witness for aliases.
+        binding = committed_scopes()
+        if binding is not None:
+            repository, tree, _, _ = binding
+            entry = resolve_tree_path(repository, tree, path) or resolve_tree_path(
+                repository, tree, path, target
+            )
+            if entry is not None:
+                return PurePosixPath(entry[0])
+        return PurePosixPath(path)
+
+    deferred_paths = {
+        review_path(path)
+        for task in after_coverage.get("deferred", [])
+        for path in task.get("paths") or ["."]
+    }
     before_findings = _scan_findings(connection, before["id"], include_evidence=load_inputs)
+    before_paths: dict[str, set[str]] = {key: set() for key in before_findings}
+    for occurrence_id, path in connection.execute(
+        """
+        SELECT occurrences.id, COALESCE(locations.relative_path, '')
+        FROM finding_occurrences AS occurrences
+        LEFT JOIN finding_locations AS locations ON locations.occurrence_id = occurrences.id
+        WHERE occurrences.scan_id = ?
+        """,
+        (before["id"],),
+    ):
+        before_paths[occurrence_id].add(path)
     after_findings = _scan_findings(connection, after["id"], include_evidence=load_inputs)
     matches = json.loads(cached["result_json"]) if cached is not None else None
     saved_matches = matches["matches"] if matches is not None else []
@@ -1043,6 +1135,7 @@ def compare_scans(
             "severity": selected["severity"],
             "title": selected["title"],
         }
+        paths = {path for row in previous_rows for path in before_paths[row["id"]]}
         side = "after" if current_rows else "before"
         uncertain_reason = next(
             (
@@ -1070,24 +1163,42 @@ def compare_scans(
         elif current_rows:
             status = "new"
         elif not all(
-            scan_covers_path(
-                after,
-                target_id=after["target_id"],
-                path=row["relative_path"],
-                coverage=after_coverage,
+            (diff_paths is None or PurePosixPath(path) in diff_paths)
+            and scan_covers_path(
+                after, target_id=after["target_id"], path=path, coverage=after_coverage
             )
-            for row in previous_rows
+            for path in paths
         ):
             status = "unknown"
             item["reason"] = "The affected path was excluded or outside the later scope."
-        elif all(
-            row["triage_status"] == "closed" and row["close_reason"] == "already_fixed"
-            for row in previous_rows
+        elif deferred_paths and any(
+            path in deferred_paths or not deferred_paths.isdisjoint(path.parents)
+            for path in map(review_path, paths)
+        ):
+            status = "not_observed"
+            item["reason"] = "Review of the affected path was deferred in the later scan."
+        elif (
+            "deferred" in after_coverage
+            and all(
+                row["triage_status"] == "closed"
+                and row["close_reason"] == "already_fixed"
+                and row["fixed_revision"] == after_revision
+                for row in previous_rows
+            )
+            and all(map(covers_committed_path, paths))
         ):
             status = "resolved"
         else:
             status = "not_observed"
             item["reason"] = "Not observed in the later scan; remediation has not been verified."
+        if not current_rows:
+            decisions = [
+                {"occurrenceId": row["id"], **_triage_fields(row)}
+                for row in previous_rows
+                if row["triage_status"] == "closed"
+            ]
+            if decisions:
+                item["beforeTriage"] = decisions
         if len(previous_rows) == 1:
             item["beforeOccurrenceId"] = previous_rows[0]["id"]
         elif previous_rows:
@@ -1107,6 +1218,7 @@ def compare_scans(
 
     result = {
         "afterScanId": after["id"],
+        "afterRevision": after["target_revision"],
         "beforeScanId": before["id"],
         "findings": findings,
         "repository": before["target_path"],
@@ -1505,19 +1617,74 @@ def finding_management_updated_at(connection: sqlite3.Connection, scan_id: str) 
     return max((row[0] for row in timestamps), key=activity_timestamp_key, default=None)
 
 
+def record_finding_decision(
+    connection: sqlite3.Connection,
+    occurrence_id: str,
+    status: str,
+    close_reason: str | None,
+    note: str | None,
+    fixed_revision: str | None,
+    timestamp: str,
+) -> bool:
+    """Update current triage and append changed decisions in the caller's transaction."""
+    decision = (occurrence_id, status, close_reason, note, fixed_revision, timestamp)
+    changed = connection.execute(
+        """
+        INSERT INTO finding_triage (occurrence_id, status, close_reason, note, fixed_revision, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(occurrence_id) DO UPDATE SET
+            status = excluded.status,
+            close_reason = excluded.close_reason,
+            note = excluded.note,
+            fixed_revision = excluded.fixed_revision,
+            updated_at = excluded.updated_at
+        WHERE (status, close_reason, note, fixed_revision)
+            IS NOT (excluded.status, excluded.close_reason, excluded.note, excluded.fixed_revision)
+          AND NOT (
+            -- Keep verification evidence when a legacy client replays the same closure.
+            fixed_revision IS NOT NULL AND excluded.fixed_revision IS NULL
+            AND close_reason IS 'already_fixed'
+            AND (status, close_reason) IS (excluded.status, excluded.close_reason)
+            AND (excluded.note IS NULL OR excluded.note IS note)
+          )
+        """,
+        decision,
+    )
+    if changed.rowcount:
+        connection.execute(
+            """
+            INSERT INTO finding_decisions (
+                id, occurrence_id, status, close_reason, note, fixed_revision, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (str(uuid.uuid4()), *decision),
+        )
+    else:
+        connection.execute(
+            "UPDATE finding_triage SET updated_at = ? WHERE occurrence_id = ?",
+            (timestamp, occurrence_id),
+        )
+    return bool(changed.rowcount)
+
+
+def _triage_fields(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "status": row["triage_status"],
+        "closeReason": row["close_reason"],
+        "note": row["note"],
+        **({"fixedRevision": row["fixed_revision"]} if row["fixed_revision"] is not None else {}),
+    }
+
+
 def finding_triage_result(connection: sqlite3.Connection, occurrence_id: str) -> dict[str, Any]:
     row = connection.execute(
-        "SELECT status, close_reason, note, updated_at FROM finding_triage WHERE occurrence_id = ?",
+        "SELECT status AS triage_status, close_reason, note, updated_at, fixed_revision "
+        "FROM finding_triage WHERE occurrence_id = ?",
         (occurrence_id,),
     ).fetchone()
     if row is None:
         return {"status": "open"}
-    return {
-        "closeReason": row["close_reason"],
-        "note": row["note"],
-        "status": row["status"],
-        "updatedAt": row["updated_at"],
-    }
+    return {**_triage_fields(row), "updatedAt": row["updated_at"]}
 
 
 def finding_matches(
@@ -1749,6 +1916,7 @@ def _scan_findings(
         SELECT occurrences.id, occurrences.finding_id, occurrences.title, occurrences.severity,
             {evidence}
             COALESCE(triage.status, 'open') AS triage_status, triage.close_reason,
+            triage.note, triage.fixed_revision,
             (SELECT relative_path {PRIMARY_FINDING_LOCATION_SQL}) AS relative_path
         FROM finding_occurrences AS occurrences
         LEFT JOIN finding_triage AS triage ON triage.occurrence_id = occurrences.id
