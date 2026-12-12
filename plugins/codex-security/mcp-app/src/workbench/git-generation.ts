@@ -1,13 +1,97 @@
 import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
-import { realpathSync, lstatSync, statSync } from "node:fs";
-import { isAbsolute, relative, join } from "node:path";
-import { offlineGitEnvironment } from "../helpers/inventory-git.ts";
+import {
+  realpathSync,
+  lstatSync,
+  statSync,
+  accessSync,
+  constants,
+} from "node:fs";
+import {
+  basename,
+  dirname,
+  delimiter,
+  isAbsolute,
+  relative,
+  join,
+  resolve,
+  sep,
+} from "node:path";
+import {
+  offlineGitEnvironment,
+  protectedHostPathResolver,
+  toolHeader,
+} from "../helpers/inventory-git.ts";
 
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 function canonical(path: string): string {
   return utf8.decode(realpathSync.native(path, { encoding: "buffer" }));
+}
+
+// Treat every recorded and live checkout as untrusted, including the path
+// reached through each symlink. Schema migrations require a native image.
+export function repositoryTools(
+  roots: Set<string>,
+  allowConfiguredScript: boolean,
+) {
+  const external = protectedHostPathResolver(process.cwd(), [...roots]);
+  const stat = process.platform === "linux" ? "/usr/bin/stat" : undefined;
+  if (stat && (!external(stat) || toolHeader(stat) !== "native")) return;
+  const configured = process.env.CODEX_SECURITY_GIT;
+  const windows = process.platform === "win32";
+  const candidates =
+    configured === undefined
+      ? (process.env.PATH ?? (windows ? "" : "/bin:/usr/bin"))
+          .split(delimiter)
+          .map((directory) =>
+            windows
+              ? join(directory.replace(/^"|"$/gu, ""), "git.exe")
+              : directory
+                ? directory + "/git"
+                : "git",
+          )
+      : [configured];
+  for (const candidate of candidates) {
+    if (
+      !candidate ||
+      !isAbsolute(candidate) ||
+      (windows && /^[\\/](?![\\/])/u.test(candidate)) ||
+      (!windows && resolve(candidate) !== candidate)
+    )
+      continue;
+    if (!statSync(candidate, { throwIfNoEntry: false })?.isFile()) continue;
+    try {
+      accessSync(candidate, constants.X_OK);
+    } catch {
+      continue;
+    }
+    const trusted = external(candidate);
+    const header = windows ? undefined : toolHeader(candidate);
+    // Windows invokes the PE loader directly. Restrict both spellings to
+    // native executable names so command scripts cannot be dispatched.
+    if (
+      !trusted?.isWellFormed() ||
+      !(windows
+        ? /\.(exe|com)$/iu.test(candidate) && /\.(exe|com)$/iu.test(trusted)
+        : header === "native" ||
+          (configured !== undefined &&
+            allowConfiguredScript &&
+            Array.isArray(header) &&
+            header.length === 1 &&
+            !!external(header[0]) &&
+            toolHeader(header[0]) === "native"))
+    ) {
+      if (configured !== undefined && allowConfiguredScript)
+        throw new Error(
+          "CODEX_SECURITY_GIT must stay outside the protected repository.",
+        );
+      continue;
+    }
+    // Preserve the invocation name even when a PATH directory is a link.
+    const git = join(canonical(dirname(candidate)), basename(candidate));
+    if (git.isWellFormed()) return { git, stat };
+  }
 }
 
 function run(executable: string, args: string[], env: NodeJS.ProcessEnv) {
@@ -25,7 +109,24 @@ export function filesystemId(value: bigint) {
   return id < 1n << 63n ? id : "stat:" + id.toString(16);
 }
 
-function directoryEvidence(stat: string, paths: string[]) {
+function directoryEvidence(stat: string | undefined, paths: string[]) {
+  if (process.platform !== "linux") {
+    // v2 binds both directories by native device, inode and birth time.
+    // Never substitute ctime (which changes on metadata updates) or mtime.
+    const evidence = [];
+    for (const path of paths) {
+      const info = statSync(path, { bigint: true });
+      if (!info.isDirectory() || info.birthtimeNs <= 0n) return;
+      evidence.push({
+        path,
+        dev: filesystemId(info.dev),
+        ino: filesystemId(info.ino),
+        birth: info.birthtimeNs,
+      });
+    }
+    return evidence;
+  }
+  if (!stat || !isAbsolute(stat)) return;
   const read = (...args: string[]) =>
     run(stat, [...args, "--", ...paths], { LC_ALL: "C", TZ: "UTC0" }).split(
       "\n",
@@ -69,12 +170,15 @@ function directoryEvidence(stat: string, paths: string[]) {
 }
 
 /** The caller selects trusted Git and stat and verifies the saved digest. */
-export function linuxGitGeneration(path: string, git: string, stat: string) {
+export function gitGeneration(
+  path: string,
+  git: string,
+  stat: string | undefined,
+) {
   if (
-    process.platform !== "linux" ||
-    !["x64", "arm64"].includes(process.arch) ||
+    (process.platform === "linux" &&
+      !["x64", "arm64"].includes(process.arch)) ||
     !isAbsolute(git) ||
-    !isAbsolute(stat) ||
     !path.isWellFormed()
   )
     return;
@@ -102,21 +206,34 @@ export function linuxGitGeneration(path: string, git: string, stat: string) {
       "objects",
       "--show-toplevel",
       "--show-prefix",
-    ).split("\n");
+    ).split(process.platform === "win32" ? /\r?\n/u : "\n");
     // Extra line feeds make the fields ambiguous. Defer those paths.
     if (fields.length !== 5 || fields[4] !== "") return;
     const [common, objects, top, prefix] = fields;
     if (![common, objects, top].every(isAbsolute)) return;
     const root = canonical(top);
-    const component = relative(root, canonical(path));
+    const component = relative(root, canonical(path)).split(sep).join("/");
     if (
+      isAbsolute(component) ||
       component === ".." ||
       component.startsWith("../") ||
       prefix !== (component ? component + "/" : "")
     )
       return;
     const registered = probe("worktree", "list", "--porcelain", "-z");
-    if (!registered.split("\0").includes("worktree " + root)) return;
+    if (
+      !registered.split("\0").some((record) => {
+        if (!record.startsWith("worktree ")) return false;
+        const path = record.slice("worktree ".length);
+        if (!isAbsolute(path)) return false;
+        try {
+          return canonical(path) === root;
+        } catch {
+          return false; // A prunable sibling worktree can be absent.
+        }
+      })
+    )
+      return;
     const evidence = directoryEvidence(stat, [
       canonical(common),
       canonical(objects),
@@ -126,11 +243,25 @@ export function linuxGitGeneration(path: string, git: string, stat: string) {
     const [directory, objectsDir] = evidence;
     const digest = (...parts: (string | bigint)[]) =>
       "repository_sha256_" + hash("sha256", parts.join("\0"));
-    const fieldsFor = (device: "fsid" | "dev") =>
-      evidence.flatMap((e) => [e.path, e[device], e.ino, e.birth]);
-    const material = ["git-generation-v3", ...fieldsFor("fsid"), scope].join(
-      "\0",
+    const previous = digest(
+      "git-generation-v2",
+      ...evidence.flatMap((e) => [e.path, e.dev, e.ino, e.birth]),
+      scope,
     );
+    let generation = previous;
+    if ("fsid" in directory && "fsid" in objectsDir) {
+      const material = [
+        "git-generation-v3",
+        ...[directory, objectsDir].flatMap((e) => [
+          e.path,
+          e.fsid,
+          e.ino,
+          e.birth,
+        ]),
+        scope,
+      ].join("\0");
+      generation = "repository_v3_sha256_" + hash("sha256", material);
+    }
     const legacyPrefix = [
       "git-common-dir",
       directory.path,
@@ -138,8 +269,8 @@ export function linuxGitGeneration(path: string, git: string, stat: string) {
       directory.ino,
     ];
     return {
-      generation: "repository_v3_sha256_" + hash("sha256", material),
-      previous: digest("git-generation-v2", ...fieldsFor("dev"), scope),
+      generation,
+      previous,
       legacy: digest(...legacyPrefix, directory.birth, scope),
       predates: (time: bigint) =>
         directory.birth <= time && objectsDir.birth <= time,

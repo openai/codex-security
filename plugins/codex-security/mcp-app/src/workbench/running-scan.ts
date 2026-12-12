@@ -1,5 +1,6 @@
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import { contains } from "./scan-archive";
 import type { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { resolvedPathText } from "../helpers/helper-files";
@@ -31,15 +32,14 @@ export function createScanDirectory(
     throw new Error(
       "The scan artifact directory must stay within the scan root.",
     );
-  const suffix = relative(repository, parent);
-  if (suffix !== ".." && !suffix.startsWith("../"))
+  if (contains(repository, parent))
     throw new Error(
       "The scan artifact directory must be outside the selected target.",
     );
   for (const path of [...ancestors(parent)].reverse()) {
     if (!lstatSync(path, { throwIfNoEntry: false }))
       mkdirSync(path, { mode: 0o700 });
-    const problem = scanParentProblem(lstatSync(path), process.geteuid!());
+    const problem = scanParentProblem(lstatSync(path), process.geteuid?.());
     if (problem) throw new Error(`Scan output parent ${problem}.`);
   }
   const date = timestamp.replace(/[-:]|\.\d+/gu, "");

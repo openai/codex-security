@@ -2,9 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { workbenchPath } from "./support/commands.ts";
 import { backfillTargets } from "../src/workbench/repository-migrations.ts";
-const { linuxGitGeneration } = await importSource(
-  "src/workbench/git-generation.ts",
-);
+const { gitGeneration } = await importSource("src/workbench/git-generation.ts");
 import { createHash } from "node:crypto";
 import { chmod, mkdir, readFile, stat, symlink } from "node:fs/promises";
 import { join, normalize } from "node:path";
@@ -1661,11 +1659,7 @@ test("database-info upgrades a linked repository's stored43 history without losi
     .prepare("INSERT INTO schema_migrations VALUES (?,?,?)")
     .run(migration.version, migration.name, "original");
   backfillTargets(database);
-  const details = linuxGitGeneration(
-    repository,
-    "/usr/bin/git",
-    "/usr/bin/stat",
-  );
+  const details = gitGeneration(repository, "/usr/bin/git", "/usr/bin/stat");
   assert.ok(details);
   database
     .prepare("UPDATE security_targets SET repository_identity=?")

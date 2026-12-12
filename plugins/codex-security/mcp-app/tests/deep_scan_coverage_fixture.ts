@@ -477,6 +477,8 @@ export async function publishCoverageFixture(
   for (const [file, bytes] of rawSources)
     assert.equal(await readFile(file, "utf8"), bytes);
   return {
+    runWorkbench,
+    scanId: run.scanId,
     scanDir: run.scanDir,
     beforeCancellation,
     coverage: await readFixtureCoverage(run.scanDir),

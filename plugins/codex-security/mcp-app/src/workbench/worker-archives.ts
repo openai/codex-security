@@ -1,4 +1,4 @@
-import { dirname, basename, relative, resolve } from "node:path";
+import { posix, relative, resolve, sep } from "node:path";
 import type { openScanReadRoot } from "../scan-read-root";
 import type { savedWorkers } from "./worker-observation";
 
@@ -6,10 +6,13 @@ import type { savedWorkers } from "./worker-observation";
 // Keep each archive's own head namespace, even if the new output is still empty.
 export function getWorkerOutputs(
   dir: string,
-  worker: ReturnType<typeof savedWorkers>[number],
+  worker: Pick<
+    ReturnType<typeof savedWorkers>[number],
+    "artifactDir" | "attempt" | "kind"
+  >,
   readDirectory: ReturnType<typeof openScanReadRoot>["readDirectory"],
 ) {
-  const path = relative(dir, worker.artifactDir);
+  const path = relative(dir, worker.artifactDir).split(sep).join("/");
   if (
     !Number.isSafeInteger(worker.attempt) ||
     worker.attempt < 0 ||
@@ -19,7 +22,8 @@ export function getWorkerOutputs(
   )
     return;
   const attempts =
-    (basename(path) === "output" ? dirname(path) : path) + "/attempts";
+    (posix.basename(path) === "output" ? posix.dirname(path) : path) +
+    "/attempts";
   const current = { path, attempt: worker.attempt, archived: false };
   const outputs = [current];
   const seen = new Set<number>();

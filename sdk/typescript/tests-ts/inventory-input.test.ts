@@ -89,7 +89,10 @@ function fixture(name = "repository", selected = name) {
     CODEX_SECURITY_GIT: "",
     INVENTORY_SEARCH: rg,
   });
-  const write = (path: string, data: string | Buffer = "value = 1\n") => {
+  const write = (
+    path: string,
+    data: string | Buffer = "const value = 1;\n",
+  ) => {
     const file = join(repo, path);
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, data);

@@ -1,7 +1,10 @@
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
-import { portableRelativePath } from "../contract-values";
+import {
+  normalizedScanRelativePath,
+  portableRelativePath,
+} from "../contract-values";
 import { archivedPath } from "./deep-manifest";
 import { isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
@@ -30,7 +33,7 @@ export function savedWorkers(db: DatabaseSync, scanId: string) {
   return db
     .prepare(
       `SELECT json_object('id',id,'kind',kind,'status',status,'attempt',attempt,
-    'artifactDir',artifact_dir,'resultManifestPath',result_manifest_path) AS item
+    'artifactDir',artifact_dir,'resultManifestPath',result_manifest_path,'completedAt',completed_at) AS item
     FROM deep_scan_workers WHERE scan_id=? ORDER BY created_at,id`,
     )
     .all(scanId)
@@ -43,6 +46,7 @@ export function savedWorkers(db: DatabaseSync, scanId: string) {
           attempt: number;
           artifactDir: string;
           resultManifestPath: string | null;
+          completedAt: string | null;
         },
     );
 }
@@ -73,15 +77,16 @@ export function observeWorkers(
     if (!trustedRoot(dir, root)) return;
     const roots: string[] = [];
     for (const row of workers) {
-      if (row.kind !== "discovery" && row.kind !== "setup") return;
+      // A setup worker may use the scan root itself. It contributes context,
+      // never discovery evidence, so don't open its output as a worker draft.
+      if (row.kind === "setup") continue;
+      if (row.kind !== "discovery") return;
       row.artifactDir = archivedPath(dir, row.artifactDir);
       row.resultManifestPath = archivedPath(dir, row.resultManifestPath);
       const outputs = getWorkerOutputs(dir, row, (path) =>
         root.readDirectory(path),
       );
       if (!outputs) return;
-      // Setup may contribute context but never publishes discovery evidence.
-      if (row.kind === "setup") continue;
       if (
         row.resultManifestPath !== null &&
         row.resultManifestPath !== join(row.artifactDir, "result.json")
@@ -108,7 +113,8 @@ export function observeWorkers(
           path,
           observations,
           saved,
-          deadline ? warnings : undefined,
+          warnings,
+          deadline,
         );
         if (!evidence) return;
         const { payload, hasResult, model } = evidence;
@@ -147,10 +153,11 @@ export function observeWorkers(
         // A local writeup must never be rebound to the parent's same-named file.
         const findings = structuredClone(payload.findings).filter(
           (item, index) => {
+            const { locations } = item;
             const valid =
               typeof item.title === "string" &&
-              Array.isArray(item.locations) &&
-              item.locations.every(
+              Array.isArray(locations) &&
+              locations.every(
                 (entry) => isRecord(entry) && typeof entry.path === "string",
               ) &&
               (item.identity === undefined || isRecord(item.identity));
@@ -158,6 +165,17 @@ export function observeWorkers(
               warnings.push(
                 `Skipped malformed finding ${index + 1} in ${path}: invalid title, locations or identity.`,
               );
+            if (
+              valid &&
+              !locations.some(
+                (location: Fields) =>
+                  normalizedScanRelativePath(location.path as string) !==
+                  undefined,
+              )
+            ) {
+              warnings.push(`Skipped out-of-scope finding from ${path}.`);
+              return false;
+            }
             return valid;
           },
         );

@@ -57,7 +57,14 @@ function capture(
   ];
   const result = spawnSync(
     "node",
-    ["--experimental-strip-types", cli, ...args, "--output", path],
+    [
+      "--disable-warning=ExperimentalWarning",
+      "--experimental-strip-types",
+      cli,
+      ...args,
+      "--output",
+      path,
+    ],
     { encoding: "utf8" },
   );
   if (result.error) throw result.error;

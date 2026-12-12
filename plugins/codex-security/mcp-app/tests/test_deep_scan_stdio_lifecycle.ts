@@ -969,7 +969,7 @@ async function createFixture(t: TestContext) {
   const helpers = () => readLogLines(env.FAKE_WORKBENCH_LAUNCH_LOG);
   const failNext = (op: string) => writeFile(env.FAKE_WORKBENCH_FAILURE, op);
   await mkdir(targetPath);
-  await writeFile(at("target", "fixture.py"), "print('fixture')\n");
+  await writeFile(at("target", "fixture.py"), "console.log('fixture');\n");
   await mkdir(path.join(codexHome, "codex-security"), { recursive: true });
   await writeFile(
     path.join(codexHome, "codex-security/config.toml"),

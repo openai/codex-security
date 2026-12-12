@@ -23,7 +23,6 @@ import {
   frozenParent,
   publishedSelection,
   retainedTarget,
-  unchangedParent,
   publicationWarning,
 } from "./frozen-parent";
 import { stripScanText } from "./scan-text";
@@ -32,7 +31,7 @@ import { transaction } from "./transaction";
 import { scanContext } from "./scan-context";
 import { captureSavedResults, frozenSelection } from "./retained-coverage";
 import { savedWorkers } from "./worker-observation";
-import { captureWorkers, unchangedWorkers } from "./retained-workers";
+import { captureWorkers, unchangedSelection } from "./retained-workers";
 
 export async function stoppedContext(db: DatabaseSync, scanId: string) {
   const render = transaction(db, "BEGIN", () => scanContext(db, scanId));
@@ -173,7 +172,7 @@ export async function prepareRetention(
         return true;
       }
     }
-    return workers ? unchangedWorkers(db, scan) : unchangedParent(scan);
+    return unchangedSelection(db, scan);
   };
   const bytes = readCompletionFile(dir, "scan-manifest.json");
   const savedManifest = bytes ? completionDocument(bytes) : undefined;

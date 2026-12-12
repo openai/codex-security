@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { parseJson } from "../helpers/json";
 import { truncateUtf8 } from "../helpers/source-preview";
+import { iterateRows } from "./sqlite-rows";
 import { databaseDecoder, readHistory, usesScanAdmissions } from "./database";
 import { repositoryScope, scanFilter } from "./repository-scope";
 import { findingGroups, indexedScans, type ScanFilter } from "./finding-groups";
@@ -85,9 +86,10 @@ export function reviewedFeedback(
     (value) => times.get(String(value)) ?? null,
   );
   const falsePositives = [];
-  for (const row of database
-    .prepare(sources(scope))
-    .iterate(...scope.values, scanId)) {
+  for (const row of iterateRows(database.prepare(sources(scope)), [
+    ...scope.values,
+    scanId,
+  ])) {
     // SQLite JSON quoting preserves text after embedded NULs on Node 22.
     const {
       anchor,
@@ -124,7 +126,6 @@ export function reviewedFeedback(
 }
 
 export function scanFeedback(path: string, requested: string) {
-  if (process.platform !== "linux") return { requiresCompatibility: true };
   return readHistory(path, (database) => {
     if (usesScanAdmissions(database)) return { requiresCompatibility: true };
     const scanId = resolveScanId(database, requested);

@@ -55,7 +55,10 @@ export async function createWorkbenchFixture(t: TestContext) {
     await rm(root, { recursive: true, force: true, maxRetries: 10 });
   });
   const targetPath = join(root, "target");
-  await writePrivateFile(join(targetPath, "fixture.py"), "print('fixture')\n");
+  await writePrivateFile(
+    join(targetPath, "fixture.py"),
+    "console.log('fixture');\n",
+  );
   const scanRoot = join(root, "scans");
   const config = join(root, "codex-home/codex-security/config.toml");
   const runWorkbench = createWorkbenchRunner(root);

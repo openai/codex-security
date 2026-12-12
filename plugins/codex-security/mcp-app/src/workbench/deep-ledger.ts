@@ -1,4 +1,4 @@
-import { relative, resolve } from "node:path";
+import { relative, resolve, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { portableRelativePath } from "../contract-values";
 import type { openScanReadRoot } from "../scan-read-root";
@@ -79,7 +79,7 @@ export function ledgerRecovery(
     if (resolve(artifact) !== artifact)
       throw new Error("Expected a canonical reducer directory.");
     const path = portableRelativePath(
-      relative(dir, artifact) + "/canonical/" + name,
+      relative(dir, artifact).split(sep).join("/") + "/canonical/" + name,
       "Candidate ledger snapshot",
     );
     const snapshot = root.openFile(path);

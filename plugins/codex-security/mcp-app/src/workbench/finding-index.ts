@@ -4,6 +4,7 @@ import { expandHome } from "../helpers/resolve-security-md";
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
 import { truncateUtf8 } from "../helpers/source-preview";
+import { iterateRows } from "./sqlite-rows";
 import { databaseDecoder, readHistory, usesScanAdmissions } from "./database";
 import { findingGroups, indexedScans } from "./finding-groups";
 import { repositoryScope, repositoryScopeReader } from "./repository-scope";
@@ -126,15 +127,16 @@ export async function listGlobalFindings(
     database.function("completion_time", { deterministic: true }, (value) =>
       scanStartKey(String(value)),
     );
-    for (const row of database
-      .prepare(
+    for (const row of iterateRows(
+      database.prepare(
         `${indexedScans(scope)}
         SELECT group_key,id FROM selected WHERE status='complete'
         ORDER BY completion_sequence,
           CASE WHEN completion_sequence IS NULL THEN coalesce(completion_time(completed_at),completion_time(started_at)) END,
           id`,
-      )
-      .iterate(...(scope?.values ?? []))) {
+      ),
+      scope?.values ?? [],
+    )) {
       latestScan.set(String(row.group_key), completed.length);
       completed.push(String(row.id));
     }
@@ -248,7 +250,7 @@ function repositorySummaries(database: DatabaseSync, decoder: TextDecoder) {
   const sequence = new Map<string, bigint>();
   const activity = new Map<string, string>();
   const names = new Map<string, number>();
-  for (const row of rows.iterate()) {
+  for (const row of iterateRows(rows)) {
     for (const [column, value] of Object.entries(row))
       if (value instanceof Uint8Array) row[column] = decoder.decode(value);
     const id = String(row.repository_id);
@@ -314,7 +316,6 @@ export async function listRepositories(path: string, request: RepositoryList) {
     };
   }
   if (!lstatSync(path, { throwIfNoEntry: false })) return page([]);
-  if (process.platform !== "linux") return defer;
   const query = caseFold(stripScanText(request.query ?? ""));
   return readIndex(path, (database, decoder) => {
     const rows = repositorySummaries(database, decoder);

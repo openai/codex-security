@@ -7,7 +7,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { ancestors } from "../helpers/inventory-paths";
 import { parseJson, requireFiniteNumbers } from "../helpers/json";
 import { openWorkbenchDatabase } from "./database";
-import { linuxGitGeneration } from "./git-generation";
+import { gitGeneration } from "./git-generation";
 import { stableTargetId } from "./repository-migrations";
 import { repositoryOwner } from "./repository-scope";
 import { requireUuid } from "./scan-owner";
@@ -77,7 +77,7 @@ export function targetBinding(
     if (lstatSync(join(parent, ".git"), { throwIfNoEntry: false }))
       root = parent;
   const live = targetMetadata.isGit
-    ? linuxGitGeneration(path, tools.git, tools.stat)
+    ? gitGeneration(path, tools.git, tools.stat)
     : undefined;
   if (targetMetadata.isGit && !live)
     throw new Error("Cannot establish the selected Git checkout identity.");

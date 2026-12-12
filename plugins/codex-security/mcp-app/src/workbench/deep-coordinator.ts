@@ -1,5 +1,5 @@
 import { readdirSync } from "node:fs";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
 import { checkManifest } from "./deep-manifest";
@@ -281,9 +281,10 @@ export function requireEmptyDrafts(
     }
     empty(".");
     for (const worker of workers) {
-      const path = relative(dir, worker.artifactDir);
+      const path = relative(dir, worker.artifactDir).split(sep).join("/");
       if (
         resolve(worker.artifactDir) !== worker.artifactDir ||
+        isAbsolute(path) ||
         path === ".." ||
         path.startsWith("../") ||
         worker.resultManifestPath !== null
@@ -291,9 +292,9 @@ export function requireEmptyDrafts(
         throw new DeepStateUnavailable();
       empty(path || ".");
       if (
-        basename(path) === "output" &&
-        dirname(path) !== "." &&
-        entries(root, dirname(path)).includes("attempts")
+        posix.basename(path) === "output" &&
+        posix.dirname(path) !== "." &&
+        entries(root, posix.dirname(path)).includes("attempts")
       )
         throw new DeepStateUnavailable();
     }

@@ -172,10 +172,20 @@ export async function workbenchCli(
     stateDirectory,
   } = request;
   if (request.args.includes("--help") || request.args.includes("-h")) {
-    const names = Object.hasOwn(commands, command)
-      ? commands[command].options.split(" ").map((name) => "--" + name)
+    const spec = Object.hasOwn(commands, command)
+      ? commands[command]
+      : undefined;
+    const names = spec
+      ? [
+          command,
+          ...spec.options
+            .split(" ")
+            .filter(Boolean)
+            .map((name) => "--" + name),
+        ]
       : Object.keys(commands);
     console.log(`usage: workbench_db.mjs ${names.join(" ")}`);
+    if (spec?.description) console.log(spec.description);
     return;
   }
   const payload = fields(command, args);

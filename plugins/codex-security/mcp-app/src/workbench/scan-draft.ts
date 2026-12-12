@@ -30,6 +30,7 @@ import { openWorkbenchDatabase, workbenchDatabasePath } from "./database";
 import { requireGeneration } from "./deep-coordinator";
 import { timestamp } from "./deep-workers";
 import { trustedRoot } from "./finding-artifacts";
+import { reducerIteration } from "./reducer-selection";
 import {
   requireClaim,
   requireModelOwner,
@@ -104,11 +105,7 @@ function latestResult(db: DatabaseSync, id: string) {
     )
     .all(id)) {
     const path: string = JSON.parse(String(row.path));
-    const output = dirname(path);
-    const label = basename(
-      basename(output) === "output" ? dirname(output) : output,
-    );
-    const iteration = BigInt(/^dedup-(\d+)$/u.exec(label)?.[1] ?? "0");
+    const iteration = reducerIteration(dirname(path));
     if (iteration > latest) {
       latest = iteration;
       selected = path;
@@ -423,6 +420,7 @@ export async function scanWriteCommand(
   pluginRoot?: string,
 ) {
   if (
+    process.platform !== "win32" &&
     process.platform !== "darwin" &&
     (process.platform !== "linux" || !existsSync("/proc/self/fd"))
   )

@@ -2,22 +2,37 @@ import { statSync } from "node:fs";
 import { resolve } from "node:path";
 import type { SQLOutputValue } from "node:sqlite";
 import { resolvedPathText } from "../helpers/helper-files";
+import { filesystemId } from "./git-generation";
 
-/** Match checked_scan_target. Windows needs the pinned checkout reader. */
-export function checkoutFailure(path: string, expected: SQLOutputValue) {
-  if (process.platform === "win32" || resolve(path) !== path) return;
+function matches(saved: SQLOutputValue, current: bigint) {
+  return (
+    (typeof saved === "number" && Number.isSafeInteger(saved)
+      ? BigInt(saved)
+      : saved) === filesystemId(current)
+  );
+}
+
+/** Check the recorded directory itself, before and after reading a checkout. */
+export function checkoutFailure(
+  path: string,
+  inode: SQLOutputValue,
+  device: SQLOutputValue,
+) {
+  if (resolve(path) !== path) return;
   const replaced =
     "Remediation is unavailable because the selected checkout path was replaced. Start a new scan.";
   try {
     const metadata = statSync(path, { bigint: true });
     if (!metadata.isDirectory() || resolvedPathText(path) !== path)
       return replaced;
-    if (expected === null)
+    if (inode === null || device === null)
       return "Remediation is unavailable because this scan does not record checkout identity. Start a new scan.";
-    const inode = BigInt.asUintN(64, metadata.ino);
-    const id = inode < 1n << 63n ? inode : "stat:" + inode.toString(16);
-    const saved = typeof expected === "number" ? BigInt(expected) : expected;
-    return saved === id ? null : replaced;
+    // Linux device numbers can change across remounts. Elsewhere the
+    // directory's native file ID is unique only within its volume.
+    return matches(inode, metadata.ino) &&
+      (process.platform === "linux" || matches(device, metadata.dev))
+      ? null
+      : replaced;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOTDIR") return replaced;

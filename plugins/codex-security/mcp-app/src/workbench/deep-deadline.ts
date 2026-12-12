@@ -4,6 +4,7 @@ import type { FindingsDocument, ScanManifest } from "../models";
 import { recoverUnsealedFindings } from "./retained-findings";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
+import { recoverSavedDraft } from "../artifact-scan-draft";
 import { isRecord } from "../record";
 import { contractJson } from "../contract-json";
 import {
@@ -90,6 +91,25 @@ export async function prepareDeepDeadline(
   if (!plan) return;
   const [document, draft, review] = plan.documents;
   if (!isRecord(document.scan)) return;
+  if (plan.pendingProgress) {
+    // Replay later partial inputs without letting an unselected checkpoint
+    // replace the accepted aggregate's scope or threat model.
+    const recovered = await recoverSavedDraft(
+      {
+        root: dir,
+        repoRoot: String(scan.target_path),
+        scanId: id,
+        mode: "deep",
+        layout: "scan",
+        includePaths: binding.scope.includePaths as string[],
+        excludePaths: binding.scope.excludePaths as string[],
+      },
+      plan.warnings,
+    );
+    if (!recovered) return;
+    draft.findings = recovered.input.findings;
+    Object.assign(review, recovered.input.reviewState);
+  }
   // The completed reduction has already passed strict validation. Salvage
   // each unfinished worker finding independently before combining it with
   // that authoritative parent, keeping all valid siblings.

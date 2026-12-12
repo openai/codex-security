@@ -117,7 +117,7 @@ test(
       `INSERT INTO finding_occurrences(id,finding_id,scan_id,title,summary,severity,confidence,remediation,created_at)
       VALUES(?,?,'previous','title','summary','high','high','fix','then')`,
     ).run(previous.occurrenceId, previous.findingId);
-    await writeFile(join(repository, "fixture.py"), "print('changed')");
+    await writeFile(join(repository, "fixture.py"), "console.log('changed');");
     const prepared = await native("prepare-scan-completion");
     assert.ok("scan" in prepared);
     assert.equal(prepared.scan.progress.status, "running");

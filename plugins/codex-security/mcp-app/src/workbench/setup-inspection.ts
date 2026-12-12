@@ -51,7 +51,10 @@ function gitReader(path: string, git: string) {
       fatal: args[0] !== "log",
       ignoreBOM: true,
     }).decode(output.stdout);
-    return value.replace(/\n$/u, "") || null;
+    return (
+      value.replace(process.platform === "win32" ? /\r?\n$/u : /\n$/u, "") ||
+      null
+    );
   };
 }
 

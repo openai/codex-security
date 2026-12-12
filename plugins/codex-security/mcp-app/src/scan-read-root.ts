@@ -25,6 +25,7 @@ import {
 import { dirname, join, relative, resolve } from "node:path";
 import { portableRelativePath } from "./contract-values.js";
 import { fsPath } from "./helpers/helper-files.js";
+import { windowsUnsafePathComponent } from "./windows-path.js";
 
 const linux = process.platform === "linux" && existsSync("/proc/self/fd");
 const windows = process.platform === "win32";
@@ -45,10 +46,28 @@ function verifyIdentity(before: BigIntStats, after: BigIntStats) {
 
 export function scanParentProblem(parent: Stats, uid: number | undefined) {
   if (!parent.isDirectory()) return "must be a non-symlink directory";
+  // Windows exposes synthetic POSIX permission bits, not the directory ACL.
+  if (windows) return;
   if (uid !== undefined && parent.uid !== 0 && parent.uid !== uid)
     return "must have a trusted owner";
   if ((parent.mode & 0o022) !== 0 && (parent.mode & 0o1000) === 0)
     return "must not be group- or world-writable without the sticky bit";
+}
+
+// A junction in any component can redirect an otherwise regular leaf.
+// Save the identities of the entire chain and recheck them across publication.
+function windowsParents(path: string) {
+  const parents = new Map<string, BigIntStats>();
+  if (!windows) return parents;
+  if (windowsUnsafePathComponent(path) || resolve(path) !== path)
+    throw new Error("Expected a canonical Windows scan path.");
+  for (let current = dirname(path); ; current = dirname(current)) {
+    const info = metadata(current);
+    if (!info.isDirectory() || info.isSymbolicLink())
+      throw new Error("Expected a non-symlink scan directory parent.");
+    parents.set(current, info);
+    if (dirname(current) === current) return parents;
+  }
 }
 
 const readChunk = promisify(read);
@@ -105,6 +124,7 @@ export function openScanReadRoot(path: string, readable = false) {
   const bytes = fsPath(path);
   const root = metadata(path);
   if (!root.isDirectory()) throw new Error("Expected a scan directory");
+  const ancestors = windowsParents(path);
   const rootFd = windows ? undefined : openSync(bytes, directoryFlags);
   let closed = false;
 
@@ -112,8 +132,16 @@ export function openScanReadRoot(path: string, readable = false) {
     if (closed) throw new Error("Scan directory is closed");
     const current = metadata(path);
     verifyIdentity(root, current);
-    if (windows && relative(path, realpathSync.native(path)) !== "")
-      throw new Error("Scan directory must remain canonical");
+    if (windows) {
+      if (relative(path, realpathSync.native(bytes)) !== "")
+        throw new Error("Scan directory must remain canonical");
+      for (const [name, original] of ancestors) {
+        const parent = metadata(name);
+        if (!parent.isDirectory() || parent.isSymbolicLink())
+          throw new Error("Expected a non-symlink scan directory parent.");
+        verifyIdentity(original, parent);
+      }
+    }
     if (rootFd !== undefined) {
       verifyIdentity(root, identity(rootFd));
       if (
@@ -140,6 +168,11 @@ export function openScanReadRoot(path: string, readable = false) {
         const info = linux ? identity(parent!) : metadata(current);
         if (!info.isDirectory())
           throw new Error("Expected a non-symlink scan file parent");
+        if (
+          windows &&
+          relative(current, realpathSync.native(fsPath(current))) !== ""
+        )
+          throw new Error("Scan file parent must remain canonical");
         const before = parents[index];
         if (before) {
           verifyIdentity(before, info);

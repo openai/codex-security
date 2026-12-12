@@ -2,6 +2,7 @@ import { basename, dirname, join, relative, isAbsolute, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
 import { isRecord } from "../record";
+import { iterateRows } from "./sqlite-rows";
 import { rolloutLines, rolloutPath } from "./rollout-files";
 import { resolveScanId, scanThreads, threads } from "./scan-thread";
 import { previousSibling } from "./scan-archive";
@@ -254,7 +255,7 @@ export async function discoverRollouts(
       if (cwd !== undefined)
         for (const source of sources.get(cwd) ?? []) unmatched.delete(source);
       sessions.set(id, { threadId: id, path });
-      for (const row of children.iterate(id)) {
+      for (const row of iterateRows(children, [id])) {
         const [parent, child, cycle, file] = JSON.parse(String(row.session));
         if (typeof child !== "string" || typeof parent !== "string") {
           warnings.add("thread_lineage_incomplete");

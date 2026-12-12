@@ -1,13 +1,13 @@
 import { hash } from "node:crypto";
-import { parse, sep, join, resolve, isAbsolute } from "node:path";
-import { lstatSync, statSync, accessSync, constants } from "node:fs";
+import { parse, sep, join, resolve } from "node:path";
+import { lstatSync, statSync } from "node:fs";
 import { ancestors } from "../helpers/inventory-paths.ts";
 import { resolvedPathText } from "../helpers/helper-files.ts";
 import {
-  protectedHostPathResolver,
-  toolHeader,
-} from "../helpers/inventory-git.ts";
-import { linuxGitGeneration, filesystemId } from "./git-generation.ts";
+  gitGeneration,
+  filesystemId,
+  repositoryTools,
+} from "./git-generation.ts";
 import { historicalTime } from "./completion-time.ts";
 import type { DatabaseSync } from "node:sqlite";
 
@@ -26,7 +26,6 @@ function validatedWorkspace(database: DatabaseSync): string {
 // A missing historical checkout boundary prevents safe PATH discovery.
 // Explicitly selected tools are still verified against live checkout roots.
 function migrationTools(database: DatabaseSync) {
-  if (process.platform !== "linux") return;
   const configured = process.env.CODEX_SECURITY_GIT;
   const known = hasColumn(database, "security_targets", "git_checkout_root");
   if (!configured && !known) return;
@@ -72,32 +71,13 @@ function migrationTools(database: DatabaseSync) {
         }
       }
     }
-    const external = protectedHostPathResolver(process.cwd(), [...roots]);
-    const stat = "/usr/bin/stat";
-    if (!external(stat) || toolHeader(stat) !== "native") return;
-    const candidates =
-      configured !== undefined
-        ? [configured]
-        : (process.env.PATH ?? "/bin:/usr/bin")
-            .split(":")
-            .map((directory) => join(directory, "git"));
-    for (const git of candidates) {
-      if (
-        !isAbsolute(git) ||
-        !statSync(git, { throwIfNoEntry: false })?.isFile() ||
-        !external(git) ||
-        toolHeader(git) !== "native"
-      )
-        continue;
-      accessSync(git, constants.X_OK);
-      return { git, stat };
-    }
+    return repositoryTools(roots, false);
   } catch {
     // No generation can be authenticated without a trusted tool chain.
   }
 }
 
-type Generation = NonNullable<ReturnType<typeof linuxGitGeneration>>;
+type Generation = NonNullable<ReturnType<typeof gitGeneration>>;
 
 export function historyPredates(identity: Generation, timestamps: unknown[]) {
   return timestamps.every((value) => {
@@ -122,7 +102,7 @@ function repositoryEvidence(database: DatabaseSync, preview: boolean) {
     if (!tools) return;
     const metadata = statSync(path, { bigint: true, throwIfNoEntry: false });
     if (!metadata?.isDirectory()) return;
-    const identity = linuxGitGeneration(path, tools.git, tools.stat);
+    const identity = gitGeneration(path, tools.git, tools.stat);
     if (!identity) return;
     const rows = scans.all(id, path);
     const strict = rows.every(
@@ -359,8 +339,7 @@ export function backfillTargets(database: DatabaseSync): void {
     )
       continue;
     const generation =
-      tools &&
-      linuxGitGeneration(String(row.current_path), tools.git, tools.stat);
+      tools && gitGeneration(String(row.current_path), tools.git, tools.stat);
     bind.run(generation?.generation ?? null, row.id);
   }
 }

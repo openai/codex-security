@@ -11,12 +11,7 @@ type Root = ReturnType<typeof openScanReadRoot>;
 type File = NonNullable<ReturnType<Root["openFile"]>>;
 
 function withRoot<T>(scanDir: string, read: (root: Root) => T): T | undefined {
-  if (
-    process.platform !== "linux" ||
-    !scanDir.isWellFormed() ||
-    resolve(scanDir) !== scanDir
-  )
-    return;
+  if (!scanDir.isWellFormed() || resolve(scanDir) !== scanDir) return;
   try {
     const root = openScanReadRoot(scanDir, true);
     try {
@@ -28,7 +23,7 @@ function withRoot<T>(scanDir: string, read: (root: Root) => T): T | undefined {
       root.close();
     }
   } catch {
-    // Defer inaccessible directories, unsupported paths and concurrent changes.
+    // Never expose artifacts through inaccessible or replaced directories.
     return;
   }
 }
@@ -36,8 +31,9 @@ function withRoot<T>(scanDir: string, read: (root: Root) => T): T | undefined {
 // Remediation patches and top-level artifact paths require a trusted scan
 // directory. The writeup and feedback lists check only local file identity.
 export function trustedRoot(scanDir: string, root: Root) {
-  const uid = process.geteuid!();
-  if (root.verify().uid !== BigInt(uid)) return false;
+  const uid = process.geteuid?.();
+  const current = root.verify();
+  if (uid !== undefined && current.uid !== BigInt(uid)) return false;
   for (const parent of ancestors(dirname(scanDir))) {
     if (scanParentProblem(lstat(parent), uid)) return false;
   }

@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { stringifyJson } from "../helpers/json";
 import { isRecord } from "../record";
+import { iterateRows } from "./sqlite-rows";
 import {
   FindingAliases,
   matchingInput,
@@ -100,16 +101,17 @@ function matchingHistory(
 ) {
   const order = new Map(selected.map((scan, index) => [scan.id, index]));
   const timeline = new Map<number, [string, string][]>();
-  const rows = database
-    .prepare(
+  const rows = iterateRows(
+    database.prepare(
       `
     SELECT json_array(a.scan_id,b.scan_id,a.finding_id,b.finding_id) AS item
     FROM scan_comparison_matches m
     JOIN finding_occurrences a ON a.id=m.before_occurrence_id
     JOIN finding_occurrences b ON b.id=m.after_occurrence_id
     WHERE m.before_scan_id IN (SELECT value FROM json_each(?))`,
-    )
-    .iterate(JSON.stringify([...order.keys()]));
+    ),
+    [JSON.stringify([...order.keys()])],
+  );
   for (const row of rows) {
     const [a, b, first, last] = JSON.parse(String(row.item)) as string[];
     if (!order.has(a) || !order.has(b) || (exclude?.has(a) && exclude.has(b)))
@@ -187,13 +189,14 @@ export function matchingPlan(
   const saved = new Set<string>();
   const pair = (a: string, b: string) => JSON.stringify([a, b].sort());
   if (!force && available.size > 1) {
-    for (const row of database
-      .prepare(
+    for (const row of iterateRows(
+      database.prepare(
         `
       SELECT before_scan_id,after_scan_id FROM scan_comparisons
       WHERE before_scan_id IN (SELECT value FROM json_each(?))`,
-      )
-      .iterate(JSON.stringify([...available])))
+      ),
+      [JSON.stringify([...available])],
+    ))
       saved.add(pair(String(row.before_scan_id), String(row.after_scan_id)));
   }
   const inputs = new Map<string, Input[]>();

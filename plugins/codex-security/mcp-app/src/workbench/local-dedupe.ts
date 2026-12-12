@@ -8,6 +8,7 @@ import {
   stringifyJson,
 } from "../helpers/json";
 import { decodeUtf8 } from "../helpers/utf8";
+import { iterateRows } from "./sqlite-rows";
 import { databaseEncoding, requireSqliteText } from "./database";
 import { findingTable, writeFindingState, type Finding } from "./findings";
 import { stableTargetId } from "./migrations";
@@ -249,8 +250,9 @@ function prepare(
   );
   const cacheKeys = new Map<SQLOutputValue, string>();
   const findingsToEmbed: unknown[] = [];
-  for (const row of rows.iterate(
-    ...(payload.repositoryId === undefined ? [] : [payload.repositoryId]),
+  for (const row of iterateRows(
+    rows,
+    payload.repositoryId === undefined ? [] : [payload.repositoryId],
   )) {
     const [id, document, savedKey] = ["id", "details", "cache_key"].map(
       (name) => value(row, name),

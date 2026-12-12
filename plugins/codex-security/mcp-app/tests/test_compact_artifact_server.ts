@@ -525,13 +525,22 @@ test("a diff retains the selected changes and reads sealed artifacts after the c
       { cwd: repoRoot },
     ).trim();
   git("init", "-q");
-  await writeFile(path.join(repoRoot, "src", "guard.py"), "allowed = True\n");
-  await writeFile(path.join(repoRoot, "src", "handler.py"), "value = 1\n");
+  await writeFile(
+    path.join(repoRoot, "src", "guard.py"),
+    "const allowed = true;\n",
+  );
+  await writeFile(
+    path.join(repoRoot, "src", "handler.py"),
+    "const value = 1;\n",
+  );
   git("add", ".");
   git("commit", "-qm", "base");
   const baseRevision = git("rev-parse", "HEAD");
   await rm(path.join(repoRoot, "src", "guard.py"));
-  await writeFile(path.join(repoRoot, "src", "handler.py"), "value = 2\n");
+  await writeFile(
+    path.join(repoRoot, "src", "handler.py"),
+    "const value = 2;\n",
+  );
   git("add", ".");
   git("commit", "-qm", "selected changes");
   const headRevision = git("rev-parse", "HEAD");

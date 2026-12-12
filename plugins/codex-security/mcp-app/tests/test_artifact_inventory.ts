@@ -171,10 +171,10 @@ test("inventory skips Git directories and pointers at every depth", async () => 
   const fixture = await createFixture(true);
   for (const [name, source] of [
     ["vendor/lib/.git/HEAD", "ref: refs/heads/main\n"],
-    ["vendor/lib/.git/hooks/example.py", "pass\n"],
-    ["vendor/lib/handler.py", "pass\n"],
+    ["vendor/lib/.git/hooks/example.py", "export {};\n"],
+    ["vendor/lib/handler.py", "export {};\n"],
     ["vendor/worktree/.git", "gitdir: ../../.git/worktrees/example\n"],
-    ["vendor/worktree/handler.py", "pass\n"],
+    ["vendor/worktree/handler.py", "export {};\n"],
     [".gitignore", "*.skip\n"],
     [".github/workflows/check.yml", "name: example\n"],
     ["src/widget.git", "example\n"],
@@ -253,7 +253,7 @@ test("working inventories include staged, unstaged and untracked changes", async
 
 test("working-tree inventory expands untracked repositories using their own ignore rules", async () => {
   const { git, scan, commit, writeRepositoryFile } = await createFixture(true);
-  await writeRepositoryFile("base.py", "pass\n");
+  await writeRepositoryFile("base.py", "export {};\n");
   const revision = commit();
   await writeRepositoryFile("nested/committed.py", "old\n");
   git("-C", "nested", "init", "-q");

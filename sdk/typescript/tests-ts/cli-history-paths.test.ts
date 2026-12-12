@@ -94,7 +94,7 @@ test.skipIf(process.platform !== "linux")(
     const repository = join(root, "repo");
     const other = join(root, "other");
     for (const target of [repository, other])
-      initGitFixture(target, { "source.py": "value = 1\n" });
+      initGitFixture(target, { "source.ts": "const value = 1;\n" });
     const [local] = await registerFixtureScans(
       { CODEX_SECURITY_STATE_DIR: state, PATH: "/usr/bin" },
       [
@@ -177,7 +177,7 @@ test.skipIf(process.platform !== "linux")(
     const root = await realpath(dir.path);
     const state = join(root, "state");
     const target = join(root, "repo");
-    initGitFixture(target, { "source.py": "value=1\n" });
+    initGitFixture(target, { "source.ts": "const value = 1;\n" });
     const environment = { CODEX_SECURITY_STATE_DIR: state, PATH: "/usr/bin" };
     const scans = await registerFixtureScans(
       environment,

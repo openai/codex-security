@@ -82,6 +82,21 @@ test("paged relations follow recurring identities and confirmed links in both di
   db.exec("DELETE FROM scan_comparison_matches WHERE before_scan_id='d'");
 
   db.exec("UPDATE scans SET started_at='20260101T000000Z' WHERE id='b'");
+  const proposed = findingRelations(db, "d", times.d, { proposed: "a" })?.get(
+    "proposed",
+  );
+  assert.equal(proposed?.knownSince, "20260101T000000Z");
+  assert.deepEqual(proposed.knownScanIds, ["b", "d"]);
+  assert.deepEqual(
+    proposed.matches?.map((link) => link.occurrenceId),
+    ["a", "b", "d"],
+  );
+  const indexed = findingRelations(db, "a", times.a, ["a"])?.get("a");
+  assert.equal(indexed?.knownSince, "20260101T000000Z");
+  assert.deepEqual(indexed.knownScanIds, ["b", "d"]);
+
+  // Invalid timestamps only prevent traversal of the affected component.
+  db.exec("UPDATE scans SET started_at='20260230T000000Z' WHERE id='b'");
   assert.equal(
     findingRelations(db, "d", times.d, { proposed: "a" }),
     undefined,

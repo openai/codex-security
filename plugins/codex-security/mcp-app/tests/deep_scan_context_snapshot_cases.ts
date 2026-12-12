@@ -65,7 +65,7 @@ export async function testDeepScanContextSnapshots() {
   const targetPath = path.join(root, "target");
   for (const directory of [repo, targetPath]) {
     await mkdir(directory);
-    await writeFile(path.join(directory, "fixture.py"), "value = 1\n");
+    await writeFile(path.join(directory, "fixture.py"), "const value = 1;\n");
   }
   await writeFile(executable, child, { mode: 0o755 });
   await writeFile(

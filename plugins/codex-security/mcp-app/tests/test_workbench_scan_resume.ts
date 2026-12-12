@@ -294,6 +294,11 @@ test(
     const path = () =>
       db.prepare("SELECT path FROM scan_artifacts WHERE scan_id=?").get(scanId)!
         .path;
+    db.exec("UPDATE workspaces SET rejected_checkout_roots_json='[]'");
+    await assert.rejects(register(flags), /saved checkout boundaries/);
+    db.exec("UPDATE workspaces SET rejected_checkout_roots_json=NULL");
+    assert.equal(path(), artifact);
+    assert.equal(await readFile(artifact, "utf8"), "private report");
     db.exec(
       "CREATE TRIGGER fail_insert BEFORE INSERT ON scans BEGIN SELECT RAISE(ABORT,'stop'); END",
     );
@@ -481,6 +486,33 @@ test(
         }),
       /previous sibling/,
     );
+    const roots = db.prepare(
+      "UPDATE workspaces SET rejected_checkout_roots_json=?",
+    );
+    for (const invalid of ["[]", "null", "{", '["relative"]']) {
+      roots.run(invalid);
+      assert.throws(
+        () =>
+          restoreArchive(db, {
+            scanDir,
+            archivedScanDir,
+            previousScanId: scanId,
+          }),
+        /saved checkout boundaries/,
+      );
+    }
+    roots.run(JSON.stringify([join(archivedScanDir, "checkout")]));
+    assert.throws(
+      () =>
+        restoreArchive(db, {
+          scanDir,
+          archivedScanDir,
+          previousScanId: scanId,
+        }),
+      /containing a saved checkout/,
+    );
+    assert.equal(await readFile(join(archivedScanDir, "file"), "utf8"), "old");
+    roots.run(JSON.stringify([repository]));
     assert.equal(
       restoreArchive(db, { scanDir, archivedScanDir, previousScanId: scanId })
         .disposition,

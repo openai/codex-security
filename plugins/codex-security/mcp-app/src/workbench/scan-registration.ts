@@ -272,93 +272,107 @@ async function register(
   const now = new Date().toISOString();
   const scope = paths.length === 1 ? paths[0] : ".";
   const standard = kind === "scan" && mode === "standard";
+  const resume =
+    process.platform === "win32" &&
+    kind === "scan" &&
+    (mode === "standard" || mode === "deep")
+      ? { scanId, repository, original: binding.original }
+      : undefined;
   const hosted = registration.hosted === true;
   if (standard && hosted) recipe._codexSecurityHostedScanId = scanId;
   const parent =
     args.parentScanId === undefined
       ? null
       : requireUuid(args.parentScanId, "parent-scan-id");
-  return archiveTransaction(db, args, now, (archive) => {
-    if (dataVersion() !== before)
-      throw new Error(
-        "The selected scan target changed while the scan was starting. Try again.",
-      );
-    if (parent) {
-      const previous = db
-        .prepare("SELECT target_id,repository_generation FROM scans WHERE id=?")
-        .get(parent);
-      if (!previous) throw new Error("Codex Security scan not found.");
-      if (
-        previous.repository_generation === null
-          ? previous.target_id !== binding.id
-          : previous.repository_generation !== binding.generation
-      )
+  return archiveTransaction(
+    db,
+    args,
+    now,
+    (archive) => {
+      if (dataVersion() !== before)
         throw new Error(
-          "A rerun must belong to the same repository as its parent scan.",
+          "The selected scan target changed while the scan was starting. Try again.",
         );
-    }
-    requireOutput(
-      repository,
-      scanDir,
-      !!args.archiveExisting && !args.archivedScanDir,
-    );
-    const archivedScanDir = archive();
-    binding.register(now);
-    db.prepare(
-      `
+      if (parent) {
+        const previous = db
+          .prepare(
+            "SELECT target_id,repository_generation FROM scans WHERE id=?",
+          )
+          .get(parent);
+        if (!previous) throw new Error("Codex Security scan not found.");
+        if (
+          previous.repository_generation === null
+            ? previous.target_id !== binding.id
+            : previous.repository_generation !== binding.generation
+        )
+          throw new Error(
+            "A rerun must belong to the same repository as its parent scan.",
+          );
+      }
+      requireOutput(
+        repository,
+        scanDir,
+        !!args.archiveExisting && !args.archivedScanDir,
+      );
+      const archivedScanDir = archive();
+      binding.register(now);
+      db.prepare(
+        `
       INSERT INTO workspaces(id,target_id,target_path,target_title,default_scope,default_mode,
         diff_target_kind,diff_base_revision,diff_head_revision,diff_content_digest,submitted,created_at,updated_at)
       VALUES (?,?,?,?,?,?,?,?,?,?,1,?,?)`,
-    ).run(
-      workspace,
-      binding.id,
-      repository,
-      target.displayName,
-      scope,
-      mode,
-      ...diffValues(identity),
-      now,
-      now,
-    );
-    insertRunningScan(db, {
-      scanId,
-      workspaceId: workspace,
-      repository,
-      mode,
-      scope,
-      binding,
-      identity,
-      scanDir,
-      timestamp: now,
-      handoffStatus: "delivered",
-      model,
-      reasoningEffort: effort,
-      pluginRoot,
-      cli: { kind, surface, packageVersion, hosted },
-    });
-    db.prepare(
-      "UPDATE scans SET recipe_json=?,user_context=?,parent_scan_id=? WHERE id=?",
-    ).run(saved(recipe), userContext, parent, scanId);
-    if (typeof registration.workflowId === "string")
-      registerWorkflowScan(db, registration.workflowId, scanId, scanDir, now);
-    const query = db.prepare(
-      "SELECT scans.*,snapshot AS lifecycle FROM scans JOIN scan_lifecycles ON scan_id=scans.id WHERE scans.id=?",
-    );
-    query.setReadBigInts(true);
-    const scan = query.get(scanId)!;
-    return {
-      ...(archivedScanDir ? { archivedScanDir } : {}),
-      contract: scanContract(scan),
-      lifecycle: JSON.parse(String(scan.lifecycle)),
-      ...(mode === "standard" ? { phase: scan.phase } : {}),
-      ...(mode !== "deep" && "maxTimeMinutes" in recipe
-        ? { canSaveTimeBudgetStart: true }
-        : {}),
-      scanDir,
-      scanId,
-      scopeFileCount: null,
-      targetId: binding.id,
-      targetRevision: revision,
-    };
-  });
+      ).run(
+        workspace,
+        binding.id,
+        repository,
+        target.displayName,
+        scope,
+        mode,
+        ...diffValues(identity),
+        now,
+        now,
+      );
+      insertRunningScan(db, {
+        scanId,
+        workspaceId: workspace,
+        repository,
+        mode,
+        scope,
+        binding,
+        identity,
+        scanDir,
+        timestamp: now,
+        handoffStatus: "delivered",
+        model,
+        reasoningEffort: effort,
+        pluginRoot,
+        cli: { kind, surface, packageVersion, hosted },
+      });
+      db.prepare(
+        "UPDATE scans SET recipe_json=?,user_context=?,parent_scan_id=? WHERE id=?",
+      ).run(saved(recipe), userContext, parent, scanId);
+      if (typeof registration.workflowId === "string")
+        registerWorkflowScan(db, registration.workflowId, scanId, scanDir, now);
+      const query = db.prepare(
+        "SELECT scans.*,snapshot AS lifecycle FROM scans JOIN scan_lifecycles ON scan_id=scans.id WHERE scans.id=?",
+      );
+      query.setReadBigInts(true);
+      const scan = query.get(scanId)!;
+      return {
+        ...(archivedScanDir ? { archivedScanDir } : {}),
+        contract: scanContract(scan),
+        lifecycle: JSON.parse(String(scan.lifecycle)),
+        ...(mode === "standard" ? { phase: scan.phase } : {}),
+        ...(mode !== "deep" && "maxTimeMinutes" in recipe
+          ? { canSaveTimeBudgetStart: true }
+          : {}),
+        scanDir,
+        scanId,
+        scopeFileCount: null,
+        targetId: binding.id,
+        targetRevision: revision,
+      };
+    },
+    resume,
+  );
 }

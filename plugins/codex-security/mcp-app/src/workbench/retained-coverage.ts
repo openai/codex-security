@@ -8,6 +8,7 @@ import {
   preserveFindingDetails,
   findingsWithinScope,
   recoverSavedDraft,
+  recoverThreatModel,
 } from "../artifact-scan-draft";
 import { contractJson, parseContractJson } from "../contract-json";
 import {
@@ -19,6 +20,7 @@ import { isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
 import { readCompletionArtifact } from "./completion-binding";
 import { reviewRows } from "./worker-retention";
+import { selectReducer } from "./reducer-selection";
 import { trustedRoot } from "./finding-artifacts";
 
 type Fields = Record<string, unknown>;
@@ -300,7 +302,11 @@ export function frozenSelection(
   };
 }
 
-function observeDrafts(dir: string, scanId: string, locations: string[]) {
+export function observeDrafts(
+  dir: string,
+  scanId: string,
+  locations: string[],
+) {
   const sources: Record<string, { digest: string; observedAtNs: string }> = {};
   const heads: Record<string, string | null> = {};
   const writes = new Map<string, Buffer>();
@@ -488,6 +494,7 @@ function combineReports(
   worker: Fields[],
   id: string,
   latest: boolean,
+  reduced: Set<Fields>,
 ) {
   const claimed = new Set<Fields>();
   const added: Fields[] = [];
@@ -498,8 +505,13 @@ function combineReports(
           incorporated(row, id, observation) ||
           (provenance(row).workerId === undefined &&
             sameObservation(row, observation) &&
-            row.summary === observation.summary &&
-            isDeepStrictEqual(row.severity, observation.severity)),
+            ((row.summary === observation.summary &&
+              isDeepStrictEqual(row.severity, observation.severity)) ||
+              (!latest &&
+                reduced.has(row) &&
+                row.identity !== undefined &&
+                !Array.isArray(provenance(row).sourceFindings) &&
+                isDeepStrictEqual(row.identity, observation.identity)))),
       )
     )
       continue;
@@ -529,6 +541,53 @@ function combineReports(
   return added;
 }
 
+export function savedInputs(
+  dir: string,
+  workers: Fields[],
+  frozen?: Record<string, string>,
+) {
+  const inputs = workers
+    .filter((worker) => worker.kind === "discovery" || worker.kind === "dedup")
+    .map((worker) => {
+      const root = String(worker.artifact_dir ?? worker.artifactDir);
+      if (!isAbsolute(root)) throw new Error("Invalid saved worker directory.");
+      const path = portableRelativePath(
+        relative(dir, root).split(sep).join("/"),
+        "Saved worker directory",
+      );
+      const attempt = Number(worker.attempt ?? 1);
+      const result = worker.result_manifest_path ?? worker.resultManifestPath;
+      if (result && result !== root + "/result.json")
+        throw new Error("Invalid saved worker result path.");
+      return {
+        id: String(worker.id),
+        reducer: worker.kind === "dedup",
+        completedAt: String(worker.completed_at ?? worker.completedAt ?? ""),
+        path,
+        root,
+        attempt,
+        accepted: worker.status === "succeeded" && !!result,
+      };
+    });
+  const reducer = selectReducer(
+    dir,
+    inputs.filter((input) => input.reducer),
+    frozen,
+  );
+  return [
+    {
+      id: "",
+      path: "",
+      root: dir,
+      attempt: 0,
+      accepted: false,
+      reducer: false,
+    },
+    ...(reducer ? [reducer] : []),
+    ...inputs.filter((input) => !input.reducer),
+  ];
+}
+
 export async function captureSavedResults(
   dir: string,
   scanId: string,
@@ -544,44 +603,7 @@ export async function captureSavedResults(
   const excludePaths = Array.isArray(scope.excludePaths)
     ? scope.excludePaths
     : [];
-  const inputs = [
-    {
-      id: "",
-      path: "",
-      root: dir,
-      attempt: 0,
-      accepted: false,
-      reducer: false,
-    },
-    ...workers
-      .filter(
-        (worker) =>
-          worker.kind === "discovery" ||
-          (worker.kind === "dedup" && worker.status === "succeeded"),
-      )
-      .sort((a, b) => Number(b.kind === "dedup") - Number(a.kind === "dedup"))
-      .map((worker) => {
-        const root = String(worker.artifact_dir ?? worker.artifactDir);
-        if (!isAbsolute(root))
-          throw new Error("Invalid saved worker directory.");
-        const path = portableRelativePath(
-          relative(dir, root).split(sep).join("/"),
-          "Saved worker directory",
-        );
-        const attempt = Number(worker.attempt ?? 1);
-        const result = worker.result_manifest_path ?? worker.resultManifestPath;
-        if (result && result !== root + "/result.json")
-          throw new Error("Invalid saved worker result path.");
-        return {
-          id: String(worker.id),
-          reducer: worker.kind === "dedup",
-          path,
-          root,
-          attempt,
-          accepted: worker.status === "succeeded" && !!result,
-        };
-      }),
-  ];
+  const inputs = savedInputs(dir, workers, options.frozenSourceDigests);
   const locations = inputs.map(({ path }) => path);
   const { frozenSourceDigests, checkpointHeads = {} } = options;
   const replay = frozenSourceDigests
@@ -620,25 +642,48 @@ export async function captureSavedResults(
   let parent: Fields[] = [];
   let parentTime = 0;
   let terminalParent = false;
+  const reduced = new Set<Fields>();
   for (const { id, path, root, attempt, accepted, reducer } of inputs) {
     if (reducer) {
       if (!accepted || terminalParent) continue;
-      const bytes = readCompletionArtifact(dir, path + "/result.json");
-      if (!bytes) continue;
-      const result: unknown = JSON.parse(bytes.data.toString("utf8"));
+      const source = path + "/result.json";
+      const saved = replay?.(path).result;
+      const bytes = replay ? undefined : readCompletionArtifact(dir, source);
+      if (!saved && !bytes) continue;
+      const result: unknown = saved?.value ?? parseContractJson(bytes!.data);
       if (
         !isRecord(result) ||
         result.scanId !== scanId ||
         !Array.isArray(result.findings)
       )
         throw new Error("Invalid saved reduction.");
+      if (!scan.threatModel) {
+        // Reducers publish the aggregate model. Only models salvaged from
+        // an individual discovery attempt receive a recovered origin.
+        const model = recoverThreatModel(
+          result.threatModel,
+          source,
+          warnings,
+          false,
+        );
+        if (model) {
+          scan.threatModel = model;
+          options.selectedModelSource?.push(source);
+        }
+      }
       for (const row of result.findings)
         if (
           isRecord(row) &&
           !parent.some((current) => sameObservation(current, row))
-        )
+        ) {
+          delete provenance(row).deepScanRepairGroups;
+          reduced.add(row);
           parent.push(row);
-      parentTime = Math.max(parentTime, Number(bytes.modified) / 1e6);
+        }
+      parentTime = Math.max(
+        parentTime,
+        saved?.modifiedMs ?? Number(bytes!.modified) / 1e6,
+      );
       continue;
     }
     if (!id && options.ignoreInvalidParent && !replay) continue;
@@ -672,11 +717,19 @@ export async function captureSavedResults(
       if (input.scope) scan.scope = { ...input.scope, ...scope };
     }
     if (input.threatModel && !scan.threatModel) {
-      scan.threatModel = input.threatModel;
       const source = recovered.source
         ? (path ? path + "/" : "") + recovered.source
         : parentContext?.canonical;
-      if (source) options.selectedModelSource?.push(source);
+      const model = recoverThreatModel(
+        input.threatModel,
+        source ?? "parent",
+        warnings,
+        !!id,
+      );
+      if (model) {
+        scan.threatModel = model;
+        if (source) options.selectedModelSource?.push(source);
+      }
     }
     const rows = findingsWithinScope(
       JSON.parse(JSON.stringify(input.findings)) as Fields[],
@@ -729,6 +782,7 @@ export async function captureSavedResults(
           reports,
           id,
           recovered.modifiedMs > parentTime,
+          reduced,
         ),
       );
     else {

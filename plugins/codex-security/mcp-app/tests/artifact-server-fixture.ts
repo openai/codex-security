@@ -87,7 +87,7 @@ export async function artifactFixture(
     await rm(root, { recursive: true, force: true, maxRetries: 10 });
   });
   await mkdir(path.join(repo, "src"), { recursive: true });
-  await writeFile(path.join(repo, "src", "fixture.py"), "value = 1\n");
+  await writeFile(path.join(repo, "src", "fixture.py"), "const value = 1;\n");
   await mkdir(scratch, { mode: 0o700 });
   const env = {
     ...process.env,

@@ -151,7 +151,7 @@ await test("large saved context retains cancellation results and diagnostics", a
   const root = await fixture(t);
   const target = path.join(root, "target");
   await mkdir(target);
-  await writeFile(path.join(target, "example.py"), "value = 1\n");
+  await writeFile(path.join(target, "example.ts"), "const value = 1;\n");
   const userContext = "--context\0café\n" + "x".repeat(1_500_000);
   const { deepScan } = await run(
     workbenchArgs("begin-deep-scan", {

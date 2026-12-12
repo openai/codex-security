@@ -1,4 +1,3 @@
-import { relative } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
   checkoutGit,
@@ -34,7 +33,7 @@ export async function targetWarning(db: DatabaseSync, scan: CompletionScan) {
   const working = scan.diff_target_kind === "working_tree";
   if (!working && !scan.target_snapshot_digest) return null;
   const path = String(scan.target_path);
-  const problem = checkoutFailure(path, scan.target_inode);
+  const problem = checkoutFailure(path, scan.target_inode, scan.target_device);
   if (problem === undefined)
     return unverifiable("Could not inspect the selected checkout.");
   if (problem) return unverifiable(problem);
@@ -47,7 +46,10 @@ export async function targetWarning(db: DatabaseSync, scan: CompletionScan) {
         error instanceof Error ? error.message : String(error),
       );
     }
-    if (!digest || checkoutFailure(path, scan.target_inode) !== null)
+    if (
+      !digest ||
+      checkoutFailure(path, scan.target_inode, scan.target_device) !== null
+    )
       return unverifiable("The selected checkout changed during verification.");
     return digest === scan.target_snapshot_digest ? null : drift.directory;
   }
@@ -70,13 +72,16 @@ export async function targetWarning(db: DatabaseSync, scan: CompletionScan) {
     actual = await worktreeContentDigest(
       git,
       root,
-      relative(root, path) || ".",
+      scope.checkout.relative,
       expected,
     );
   } catch (error) {
     return unverifiable(error instanceof Error ? error.message : String(error));
   }
-  if (!actual || checkoutFailure(path, scan.target_inode) !== null)
+  if (
+    !actual ||
+    checkoutFailure(path, scan.target_inode, scan.target_device) !== null
+  )
     return unverifiable("The selected checkout changed during verification.");
   return actual === expected ? null : drift.worktree;
 }

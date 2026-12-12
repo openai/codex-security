@@ -17,7 +17,13 @@ import {
   retainedTarget,
 } from "./frozen-parent";
 import {
+  frozenSelection,
+  observeDrafts,
+  savedInputs,
+} from "./retained-coverage";
+import {
   observeWorkers,
+  savedWorkers,
   type Observations,
   type WorkerDraft,
 } from "./worker-observation";
@@ -135,25 +141,61 @@ function verifyWorkerSelection(
   return { known, orders };
 }
 
-export function unchangedWorkers(db: DatabaseSync, scan: CompletionScan) {
+// A published result is current only while the selected inputs and their
+// heads still match. Complex parent histories and reducers need the full
+// source comparison even if there are no live discovery workers.
+export function unchangedSelection(db: DatabaseSync, scan: CompletionScan) {
   const body = publishedSelection(scan);
   if (!body || !isRecord(body.preservedSources)) return false;
   const observed = observeWorkers(db, scan);
-  if (!observed || observed.saved.size) return false;
-  const model = observed.drafts.find((draft) => draft.model)?.model;
-  if (
-    Object.keys(body.preservedSources).some((name) =>
-      name.startsWith("checkpoints/"),
+  if (observed && !observed.saved.size) {
+    const model = observed.drafts.find((draft) => draft.model)?.model;
+    if (
+      Object.keys(body.preservedSources).some((name) =>
+        name.startsWith("checkpoints/"),
+      )
+    ) {
+      if (frozenParent(scan, body, observed.observations, model)) return true;
+    } else {
+      const previous = verifyWorkerSelection(
+        scan,
+        observed.observations,
+        model,
+        body,
+      );
+      if (isDeepStrictEqual(previous?.known, observed.observations.sources))
+        return true;
+    }
+  }
+  try {
+    const dir = String(scan.scan_dir);
+    const id = String(scan.id);
+    const state = JSON.parse(String(scan.retained_source_digests_json));
+    const sources = state.sources ?? state;
+    const heads = JSON.parse(String(scan.retained_checkpoint_heads_json));
+    if (
+      !isDeepStrictEqual(body.preservedSources, sources) ||
+      !isDeepStrictEqual(body.preservedCheckpointHeads, heads)
     )
-  )
-    return !!frozenParent(scan, body, observed.observations, model);
-  const previous = verifyWorkerSelection(
-    scan,
-    observed.observations,
-    model,
-    body,
-  );
-  return isDeepStrictEqual(previous?.known, observed.observations.sources);
+      return false;
+    frozenSelection(dir, id, sources, heads);
+    const locations = savedInputs(dir, savedWorkers(db, id)).map(
+      ({ path }) => path,
+    );
+    const current = observeDrafts(dir, id, locations);
+    const selected = Object.keys(sources).filter(
+      (path) => !path.startsWith("source-order/"),
+    );
+    return (
+      Object.keys(current.sources).length === selected.length &&
+      Object.entries(current.sources).every(
+        ([path, value]) => sources[path] === value.digest,
+      ) &&
+      isDeepStrictEqual(current.heads, heads)
+    );
+  } catch {
+    return false;
+  }
 }
 
 function freshDraft(binding: Binding): Draft {
@@ -195,7 +237,14 @@ export function captureWorkers(
   const { observations } = observed;
   const captured =
     manifest &&
-    captureParent(scan, manifest, true, observations, preserveReduction);
+    captureParent(
+      scan,
+      manifest,
+      true,
+      observations,
+      preserveReduction,
+      deadline && !preserveReduction && observed.drafts.length === 0,
+    );
   if (manifest && !captured) return;
   if (captured && observed.drafts.length && !preserveReduction) {
     const [parent, result] = captured.documents;
@@ -309,6 +358,7 @@ export function captureWorkers(
   const created = new Map<string, string>();
   return {
     documents,
+    pendingProgress: captured?.pendingProgress,
     modelSource: model?.source,
     workerStart,
     warnings: [...observed.warnings],

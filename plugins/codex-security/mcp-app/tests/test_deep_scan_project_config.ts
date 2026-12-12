@@ -89,7 +89,10 @@ await test("built MCP setup previews and saves the selected project before scan 
   });
   try {
     await mkdir(targetPath);
-    await writeFile(join(targetPath, "fixture.py"), "print('fixture')\n");
+    await writeFile(
+      join(targetPath, "fixture.py"),
+      "console.log('fixture');\n",
+    );
     await writeFile(
       projectConfigPath,
       "scan:\n  mode: deep\n  max_time_minutes: 30\n  deep:\n    workers: 2\n    subagents_per_worker: 1\n    stop_after_no_new: 3\n    max_discovery_runs: 4\n",

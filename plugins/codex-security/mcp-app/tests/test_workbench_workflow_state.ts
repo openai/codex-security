@@ -143,7 +143,8 @@ test("stage replay preserves completed results, pending writes and workflow owne
     { action: "invalid", stage: "publish" },
   ]) {
     await assert.rejects(apply(args.action, args), /Unknown workflow/);
-    assert.equal(db.isTransaction, false);
+    // BEGIN rejects a nested transaction, including on Node 22.13.
+    db.exec("BEGIN; ROLLBACK");
   }
   assert.deepEqual(await apply("get"), original);
   const stages = (await apply("fail", {

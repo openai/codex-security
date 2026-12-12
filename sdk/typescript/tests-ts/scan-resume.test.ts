@@ -1305,7 +1305,7 @@ test("an upgraded plugin validates historical sealed artifacts before either res
   const f = await interruptedScan({ bulk: true });
   await finishDiscovery(f);
   const oldPlugin = join(f.root, "old-plugin");
-  for (const path of ["scripts", "schemas", "shared", ".codex-plugin"]) {
+  for (const path of ["mcp", "scripts", "schemas", "shared", ".codex-plugin"]) {
     await cp(join(PLUGIN_ROOT, path), join(oldPlugin, path), {
       recursive: true,
     });

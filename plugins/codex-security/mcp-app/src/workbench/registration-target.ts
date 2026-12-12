@@ -1,5 +1,5 @@
 import { lstatSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { compareCodePoints } from "../helpers/json";
 import { resolvedPathText } from "../helpers/helper-files";
 import {
@@ -151,8 +151,9 @@ export async function captureTarget(
     const git = inspected.tools.git;
     const root = inspected.git("rev-parse", "--show-toplevel");
     if (!root || !objectId.test(revision)) return;
-    const prefix = relative(root, path) || ".";
-    if (prefix === ".." || prefix.startsWith("../")) return;
+    const prefix = relative(root, path).split(sep).join("/") || ".";
+    if (isAbsolute(prefix) || prefix === ".." || prefix.startsWith("../"))
+      return;
     const live = !diff || diff.kind === "working_tree";
     if (live) {
       const digest =

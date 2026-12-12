@@ -61,7 +61,6 @@ async function withHistory<T>(
   path: string,
   action: (db: DatabaseSync) => Promise<T>,
 ) {
-  if (process.platform === "win32") return defer;
   let database: DatabaseSync | undefined;
   try {
     database = await openWorkbenchDatabase(path, {
@@ -277,11 +276,7 @@ export async function listUnmatchedScanPairs(
   request: MatchingPlan,
   pluginRoot?: string,
 ) {
-  if (
-    process.platform !== "linux" ||
-    resolve(request.repository) !== request.repository
-  )
-    return defer;
+  if (resolve(request.repository) !== request.repository) return defer;
   return withHistory(path, async (db) => {
     const repository = resolvedPathText(request.repository, false);
     const decoder = databaseDecoder(db);

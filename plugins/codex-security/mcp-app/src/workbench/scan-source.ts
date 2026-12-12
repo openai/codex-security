@@ -106,9 +106,8 @@ function priority(role: string | null) {
 
 /** Only sealed Git blobs can supply source bytes. */
 export function sourceForScan(database: DatabaseSync, scanId: string) {
-  if (process.platform === "win32") return;
   const statement = database.prepare(`
-    SELECT target_inode, CAST(json_object('path',target_path, 'revision',target_revision,
+    SELECT target_device, target_inode, CAST(json_object('path',target_path, 'revision',target_revision,
       'generation',repository_generation,'scope',scope,'mode',mode,'diff',diff_target_kind,
       'snapshot',target_snapshot_digest,'scopes',source_scopes_json,'recipe',recipe_json
     ) AS BLOB) AS data FROM scans WHERE id=?`);
@@ -126,7 +125,11 @@ export function sourceForScan(database: DatabaseSync, scanId: string) {
     absolutePath: (_path: string) => undefined,
     excerpt: (_locations: Location[]) => null,
   };
-  const failure = checkoutFailure(scan.path, row.target_inode);
+  const failure = checkoutFailure(
+    scan.path,
+    row.target_inode,
+    row.target_device,
+  );
   if (failure === undefined) return;
   if (failure !== null) return unavailable;
   return scanSource(scan, () => {

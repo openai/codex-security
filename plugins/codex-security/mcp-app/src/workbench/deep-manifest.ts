@@ -1,6 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import {
+  basename,
+  dirname,
+  join,
+  posix,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
 import { openScanReadRoot } from "../scan-read-root";
 import { checkedPath } from "./deep-workers";
 import { previousSibling } from "./scan-archive";
@@ -55,10 +63,13 @@ export function promoteManifest(dir: string, output: string, staged: string) {
       "A staged Deep Scan artifact must not be its published output path.",
     );
   checkedPath(dir, staged, "Staged Deep Scan manifest path");
-  const published = relative(dir, output);
-  const source = relative(dir, staged);
+  const published = relative(dir, output).split(sep).join("/");
+  const source = relative(dir, staged).split(sep).join("/");
   const backup = lstatSync(output, { throwIfNoEntry: false })
-    ? join(dirname(published), `.${basename(output)}.${randomUUID()}.backup`)
+    ? posix.join(
+        posix.dirname(published),
+        `.${basename(output)}.${randomUUID()}.backup`,
+      )
     : undefined;
   const root = openScanReadRoot(dir, true);
   try {

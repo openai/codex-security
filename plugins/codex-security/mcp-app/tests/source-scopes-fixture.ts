@@ -41,7 +41,7 @@ if (scenario === "migrate") {
     if (step === "expect-conflict")
       assert.throws(migrate, /unsupported source-scope migration history/);
     else migrate();
-    assert.equal(db.isTransaction, false);
+    db.exec("BEGIN; ROLLBACK");
   } finally {
     db.close();
   }

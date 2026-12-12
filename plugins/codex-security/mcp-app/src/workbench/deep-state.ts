@@ -157,9 +157,6 @@ export async function deepScanCommand(
   type Request = z.infer<(typeof requests)[keyof typeof requests]>;
   const request = parsed.data as Request;
   const writing = command !== "get-deep-scan";
-  // Windows output paths require the workbench's handle and reparse-point checks.
-  if ("workerId" in request && process.platform === "win32")
-    return { requiresCompatibility: true };
   const locked =
     command === "claim-deep-scan-coordinator" ||
     command === "finish-deep-scan" ||

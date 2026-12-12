@@ -171,8 +171,10 @@ export async function findingAction(
       if (!prepared)
         throw new Error("Could not verify the remediation checkout.");
     }
+    let active = false;
     try {
       database.exec("BEGIN IMMEDIATE");
+      active = true;
       if (scanForOccurrence(database, id) !== scanId)
         throw new Error("The finding occurrence changed during this action.");
       const time = new Date().toISOString();
@@ -226,10 +228,11 @@ export async function findingAction(
           ? { ...context, actionToken: request.actionToken }
           : context;
       database.exec("COMMIT");
+      active = false;
       return result;
     } finally {
       try {
-        if (database.isTransaction) database.exec("ROLLBACK");
+        if (active) database.exec("ROLLBACK");
       } finally {
         worker?.publication?.close();
       }

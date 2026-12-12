@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import {
+  chmod,
   mkdir,
   readFile,
   readdir,
@@ -25,7 +26,7 @@ const { findingAction } = await importSource(
   options,
 );
 const patch = Buffer.from(
-  "--- a/fixture.py\n+++ b/fixture.py\n@@ -1 +1 @@\n-print('fixture')\n+print('fixed')\n",
+  "--- a/fixture.py\n+++ b/fixture.py\n@@ -1 +1 @@\n-console.log('fixture');\n+console.log('fixed');\n",
 );
 
 async function fixture(t: TestContext) {
@@ -156,13 +157,21 @@ test("failed remediation retries preserve ownership and verify only the exact re
   grant.actionToken = randomUUID();
   await act(retry);
   const file = join(targetPath, "fixture.py");
-  await writeFile(file, "print('fixed')\n");
+  await writeFile(file, "console.log('fixed');\n");
+  if (process.platform !== "win32") {
+    await chmod(file, 0o640);
+    await assert.rejects(
+      update("applied", applyFailed.version, { baseRevision: "unversioned" }),
+      /outside the reviewed patch/,
+    );
+    await chmod(file, 0o600);
+  }
   const applied = await update("applied", applyFailed.version, {
     baseRevision: "unversioned",
   });
   assert.equal(applied.state, "applied");
   assert.equal(applied.summary, null);
-  assert.equal(await readFile(file, "utf8"), "print('fixed')\n");
+  assert.equal(await readFile(file, "utf8"), "console.log('fixed');\n");
   const verify = await act(action, {
     action: "verify",
     expectedVersion: applied.version,

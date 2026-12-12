@@ -1,6 +1,6 @@
 import { copyFileSync, lstatSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, posix, relative, resolve } from "node:path";
+import { dirname, join, posix, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { resolvedPathText } from "../helpers/helper-files";
 import { ancestors } from "../helpers/inventory-paths";
@@ -22,7 +22,7 @@ const patchError = "Patch path must identify a scan-local regular file.";
 
 export function readScan(database: DatabaseSync, scanId: string) {
   const query = database.prepare(`
-    SELECT target_inode, CAST(json_array(target_path,target_revision,scan_dir,repository_generation)
+    SELECT target_device, target_inode, CAST(json_array(target_path,target_revision,scan_dir,repository_generation)
       AS BLOB) AS data FROM scans WHERE id=?`);
   query.setReadBigInts(true);
   const row = query.get(scanId);
@@ -38,6 +38,7 @@ export function readScan(database: DatabaseSync, scanId: string) {
     generation,
     decoder,
     inode: row.target_inode,
+    device: row.target_device,
   };
 }
 
@@ -89,7 +90,7 @@ export function prepareCheckoutSnapshot(
 ) {
   const scan = readScan(database, scanId);
   function verified() {
-    const reason = checkoutFailure(scan.path, scan.inode);
+    const reason = checkoutFailure(scan.path, scan.inode, scan.device);
     if (reason)
       throw new Error(
         reason.replace("checkout was replaced", "checkout path was replaced"),
@@ -141,7 +142,7 @@ export function prepareCheckoutSnapshot(
       const checkHead = () => {
         const head = checkoutGit(git, scan.path, ["rev-parse", "HEAD"]);
         if (head.status !== 0) return false;
-        if (head.stdout.toString().replace(/\n$/u, "") !== revision)
+        if (head.stdout.toString().trimEnd() !== revision)
           throw new Error(validation?.headChanged ?? changed);
         return true;
       };
@@ -149,7 +150,7 @@ export function prepareCheckoutSnapshot(
       digest = await worktreeContentDigest(
         git,
         root,
-        relative(root, scan.path) || ".",
+        scope.checkout.relative,
         expectedDigest,
       );
       if (!digest || !checkHead()) return;

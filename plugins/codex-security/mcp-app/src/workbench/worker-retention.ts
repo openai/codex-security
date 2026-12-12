@@ -3,8 +3,10 @@ import {
   buildFindings,
   findingCandidateId,
   findingsWithinScope,
+  scanDraftInputSchema,
 } from "../artifact-scan-draft";
 import { contractJson } from "../contract-json";
+import { projectAcceptedReview } from "../deep-scan/artifact-validation";
 import { isRecord } from "../record";
 import {
   requestedFindingScope,
@@ -24,17 +26,35 @@ function empty(value: unknown) {
 // checkpoints retain their local IDs, qualified by their owner on the parent.
 export function reviewRows(draft: WorkerDraft, coverage: Fields) {
   const { review, workerId, attempt, accepted } = draft;
-  if (!empty(review.reviews)) return false;
-  const prefix = workerId + "-attempt-" + attempt;
+  const reported = (id: unknown) =>
+    draft.findings.some((value) => findingCandidateId(value) === id);
   if (accepted) {
-    const reviews = (coverage.reviews ??= []);
-    if (!Array.isArray(reviews)) return false;
-    reviews.push({
-      workerId,
-      attempt,
-      completeness: review.completeness ?? "partial",
+    const result = scanDraftInputSchema.shape.reviewState.safeParse({
+      surfaces: [],
+      deferred: [],
+      explicitExclusions: [],
+      ...review,
     });
+    if (!result.success) return false;
+    for (const surface of result.data.surfaces)
+      if (
+        surface.disposition === "reported" &&
+        surface.candidateId &&
+        !reported(surface.candidateId)
+      )
+        surface.disposition = "needs_follow_up";
+    const projected = projectAcceptedReview(
+      { id: workerId, attempt },
+      result.data,
+    );
+    for (const [key, rows] of Object.entries(projected)) {
+      const output = (coverage[key] ??= []);
+      if (!Array.isArray(output) || !Array.isArray(rows)) return false;
+      output.push(...rows);
+    }
+    return true;
   }
+  if (!empty(review.reviews)) return false;
   const surfaceIds = new Map<string, string>();
   for (const key of [
     "surfaces",
@@ -46,7 +66,7 @@ export function reviewRows(draft: WorkerDraft, coverage: Fields) {
     const items = review[key] ?? [],
       output = (coverage[key] ??= []);
     if (!Array.isArray(items) || !Array.isArray(output)) return false;
-    for (const [index, value] of items.entries()) {
+    for (const value of items) {
       const item =
         key === "openQuestions" && typeof value === "string"
           ? { question: stripScanText(value) }
@@ -60,35 +80,19 @@ export function reviewRows(draft: WorkerDraft, coverage: Fields) {
         "finding" in item
       )
         return false;
-      const row: Fields = { ...item };
-      if (accepted)
-        row.provenance = {
-          workerId,
-          attempt,
-          ...(typeof item.id === "string" ? { sourceId: item.id } : {}),
-        };
-      else row.workerId = workerId;
+      const row: Fields = { ...item, workerId };
       if (key === "explicitExclusions")
         row.id =
-          (accepted ? "" : workerId + "/") +
-          "saved-" +
-          hash("sha256", contractJson(row)).slice(0, 16);
+          workerId + "/saved-" + hash("sha256", contractJson(row)).slice(0, 16);
       if ("candidateId" in item) {
         const candidateId = item.candidateId;
         if (typeof candidateId !== "string" || !candidateId) return false;
         if (
           key === "surfaces" &&
           item.disposition === "reported" &&
-          !draft.findings.some(
-            (value) => findingCandidateId(value) === candidateId,
-          )
+          !reported(candidateId)
         ) {
           row.disposition = "needs_follow_up";
-        }
-        if (accepted) {
-          (row.provenance as Fields).candidateId = candidateId;
-          row.candidateId =
-            prefix + "-candidate-" + hash("sha256", candidateId);
         }
       }
       if (
@@ -100,13 +104,7 @@ export function reviewRows(draft: WorkerDraft, coverage: Fields) {
           typeof item.id === "string" && item.id
             ? item.id
             : `saved-${hash("sha256", contractJson(row)).slice(0, 16)}`;
-        const projected = accepted
-          ? prefix +
-            "-" +
-            (key === "surfaces" ? "surface" : "deferred") +
-            "-" +
-            (index + 1)
-          : workerId + "/" + sourceId;
+        const projected = workerId + "/" + sourceId;
         let next = projected;
         for (
           let suffix = 2;

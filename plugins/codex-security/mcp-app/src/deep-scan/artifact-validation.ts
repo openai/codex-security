@@ -146,11 +146,27 @@ export function scanCoverage(
   scanDir: string,
   additionalModel?: ScanDraftInput["threatModel"],
 ): ScanDraftInput["reviewState"] {
-  const coverage = worker.result.reviewState;
   const artifactPrefix = relative(scanDir, dirname(worker.resultPath))
     .split(sep)
     .join("/");
-  const archivePrefix = `${posix.dirname(artifactPrefix)}/attempts/`;
+  return projectAcceptedReview(
+    worker,
+    worker.result.reviewState,
+    artifactPrefix,
+    additionalModel,
+  );
+}
+
+// Recovery has already resolved receipt paths against the saved worker or
+// archive. Live reduction still needs to qualify worker-relative paths.
+export function projectAcceptedReview(
+  worker: Pick<AcceptedDiscovery, "id" | "attempt">,
+  coverage: ScanDraftInput["reviewState"],
+  artifactPrefix?: string,
+  additionalModel?: ScanDraftInput["threatModel"],
+): ScanDraftInput["reviewState"] {
+  const archivePrefix =
+    artifactPrefix && `${posix.dirname(artifactPrefix)}/attempts/`;
   const provenance = {
     workerId: worker.id,
     ...(worker.attempt === undefined ? {} : { attempt: worker.attempt }),
@@ -195,7 +211,8 @@ export function scanCoverage(
       receiptRefs: ((surface.receiptRefs as string[] | undefined) ?? []).map(
         (receipt) => {
           const ref = posix.normalize(receipt);
-          return ref.startsWith(archivePrefix) ||
+          return !artifactPrefix ||
+            (archivePrefix && ref.startsWith(archivePrefix)) ||
             ref.startsWith(`${artifactPrefix}/`) ||
             scanRefs.has(receipt)
             ? ref

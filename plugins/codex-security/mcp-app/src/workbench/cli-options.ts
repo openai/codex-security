@@ -1,6 +1,7 @@
 // Options accepted by each workbench verb. Groups specify whether one choice is required.
 export type CommandOptions = {
   options: string;
+  description?: string;
   choices?: Record<string, string[]>;
   required?: string;
   exclusive?: [string, boolean][];
@@ -267,7 +268,12 @@ export const commands: Record<string, CommandOptions> = {
     options: "scan-id thread-id claim-token coordinator-generation",
     required: "scan-id",
   },
-  "recover-scan-results": { options: "scan-id", required: "scan-id" },
+  "recover-scan-results": {
+    options: "scan-id",
+    required: "scan-id",
+    description:
+      "Validate and republish retained checkpoints for a failed, non-canceled scan.",
+  },
   "prepare-scan-draft": {
     options: "scan-id model-thread-id",
     required: "scan-id model-thread-id",

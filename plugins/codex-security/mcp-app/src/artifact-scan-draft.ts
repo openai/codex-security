@@ -66,6 +66,32 @@ function provisionalPaths(schema: Record<string, unknown>) {
   };
 }
 
+const savedModelSchema = z.lazy(() =>
+  canonicalFieldSchema({
+    ...scanManifestDocument.properties.scan.properties.threatModel,
+    $defs: scanManifestDocument.$defs,
+  }),
+);
+
+// A broken model must not discard the worker's valid findings and reviews.
+export function recoverThreatModel(
+  value: unknown,
+  source: string,
+  warnings: string[],
+  worker: boolean,
+) {
+  if (value === undefined) return;
+  if (isObject(value)) {
+    const model = worker ? { ...value, origin: "recovered" } : value;
+    if (savedModelSchema.safeParse(model).success) return model;
+  }
+  const detail =
+    isObject(value) && !("summary" in value) && !("content" in value)
+      ? "missing required schema property"
+      : "invalid threat model";
+  warnings.push(`Skipped malformed saved threat model ${source}: ${detail}.`);
+}
+
 // Canonical files can retain fields that the compact tool input does not accept.
 const canonicalScanDraftInputSchema = z.lazy(
   () =>
@@ -77,10 +103,7 @@ const canonicalScanDraftInputSchema = z.lazy(
           z.toJSONSchema(draftDefinitions.scope, { io: "input" }).required ??
           [],
       }).optional(),
-      threatModel: canonicalFieldSchema({
-        ...scanManifestDocument.properties.scan.properties.threatModel,
-        $defs: scanManifestDocument.$defs,
-      }).optional(),
+      threatModel: savedModelSchema.optional(),
       findings: canonicalFieldSchema({
         ...findingsDocument.properties.findings,
         $defs: findingsDocument.$defs,
@@ -673,6 +696,14 @@ export function workerCoverageReceiptLocation(
     };
   }
   return { context, components };
+}
+
+function repairableReceiptError(error: unknown): error is Error {
+  return (
+    error instanceof Error &&
+    (error.message.includes("the requested artifact is unavailable") ||
+      ("code" in error && error.code === "invalid_coverage_receipt_path"))
+  );
 }
 
 function sameAuthoredSurface(left: JsonObject, right: JsonObject): boolean {
@@ -1584,7 +1615,45 @@ async function preserveScanDraft(
           (sameSavedSurface(surface, previous) ||
             resolvedSurfaces.has(previous)),
       );
-      if (!current || !isObject(previous.provenance)) continue;
+      if (!current) continue;
+      // A retry can repair a single broken receipt on an otherwise unchanged
+      // review. Keep independent evidence from that archive alongside the fix.
+      if (
+        Array.isArray(previous.receiptRefs) &&
+        previous.receiptRefs.length > 1 &&
+        Array.isArray(current.receiptRefs) &&
+        current.receiptRefs.length &&
+        archived.some((entry) => entry.input === source) &&
+        sameAuthoredSurface(
+          { ...current, receiptRefs: [] },
+          { ...previous, receiptRefs: [] },
+        )
+      ) {
+        const valid: string[] = [];
+        let repaired = false;
+        for (const ref of previous.receiptRefs as string[]) {
+          try {
+            const location =
+              archivedReceipts.get(ref) ??
+              workerCoverageReceiptLocation(context, previous, ref);
+            const components = coverageReceiptComponents(
+              location.components.join("/"),
+            );
+            await artifactSourcePath(
+              location.context,
+              components,
+              "archived coverage receipt",
+            );
+            valid.push(ref);
+          } catch (error) {
+            if (!repairableReceiptError(error)) throw error;
+            repaired = true;
+          }
+        }
+        if (repaired)
+          current.receiptRefs = exactUnion(current.receiptRefs, valid);
+      }
+      if (!isObject(previous.provenance)) continue;
       const inherited = previous.provenance.scanReceiptRefs;
       if (!Array.isArray(inherited)) continue;
       const refs = new Set(
@@ -1938,11 +2007,7 @@ async function preserveScanDraft(
         if (
           (!unchangedDisposition &&
             (closedDeferredIds.size === 0 || !closesSavedSurface)) ||
-          !(error instanceof Error) ||
-          !(
-            error.message.includes("the requested artifact is unavailable") ||
-            ("code" in error && error.code === "invalid_coverage_receipt_path")
-          )
+          !repairableReceiptError(error)
         ) {
           if (!origin) continue;
           throw error;

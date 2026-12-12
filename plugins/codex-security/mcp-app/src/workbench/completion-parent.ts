@@ -59,7 +59,7 @@ function observation(dir: string, input: string, allowHead: boolean) {
             return;
           const path = "checkpoints/" + name,
             time = mtime(path);
-          if (time === undefined || time > head)
+          if (time === undefined)
             throw new Error(
               "Saved checkpoint changed after the accepted head.",
             );
@@ -92,6 +92,7 @@ export function captureParent(
   allowHead = false,
   workers?: Observations,
   validatedReduction = false,
+  allowPendingProgress = false,
 ) {
   const dir = String(scan.scan_dir),
     body = manifest.scan;
@@ -180,6 +181,7 @@ export function captureParent(
   const canonical = record("checkpoints", current);
   let checkpoint = preservedSources[canonical] + ".json";
   let inputCheckpoint: string | undefined;
+  let pendingProgress = false;
   if (head !== undefined) {
     const accepted = read("checkpoint-head.json");
     if (
@@ -197,7 +199,7 @@ export function captureParent(
     checkpoint = accepted.checkpoint;
     inputCheckpoint = accepted.inputCheckpoint as string | undefined;
     const entries = new Map<string, Document>();
-    for (const path of checkpoints.keys()) {
+    for (const [path, modified] of checkpoints) {
       const payload = read(path);
       const name = path.slice("checkpoints/".length);
       if (!payload || name !== hash("sha256", inputs.get(path)!) + ".json")
@@ -205,7 +207,25 @@ export function captureParent(
       const digest = hash("sha256", contractJson(payload));
       if ((inputCheckpoint || name === checkpoint) && name !== digest + ".json")
         return;
-      entries.set(name, payload);
+      // Typed progress can arrive between accepting a Deep aggregate and
+      // finishing it. Only a partial input linked to this exact head can
+      // follow it without changing which aggregate the coordinator selected.
+      if (
+        allowPendingProgress &&
+        inputCheckpoint &&
+        payload.scanId === scanId &&
+        payload.complete === false &&
+        isDeepStrictEqual(payload.publication, {
+          previousCheckpoint: checkpoint,
+          previousInputCheckpoint: inputCheckpoint,
+        })
+      )
+        pendingProgress = true;
+      else {
+        if (modified > head)
+          throw new Error("Saved checkpoint changed after the accepted head.");
+        entries.set(name, payload);
+      }
       preservedSources[path] = digest;
       saved.delete(path);
     }
@@ -283,6 +303,7 @@ export function captureParent(
   }
   return {
     documents,
+    pendingProgress,
     verify,
     async publishCheckpoint() {
       verify();

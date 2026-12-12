@@ -1,6 +1,6 @@
 import { hash } from "node:crypto";
-import { lstatSync, readdirSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { lstatSync } from "node:fs";
+import { relative, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { parseJson } from "../helpers/json";
 import { SealedContractError } from "../contract-values";
@@ -26,6 +26,7 @@ import {
 } from "./checkout-digest";
 import { filesystemId } from "./running-scan";
 import { validateRecipe } from "./scan-registration";
+import { verifyResumeIdentity } from "./scan-resume-identity";
 import { requireScanDirectory } from "./scan-archive";
 
 const retry = "The saved scan changed during lookup. Retry the command.";
@@ -96,56 +97,6 @@ function resumeSealProblem(error: unknown) {
   if (message === "manifest.scan.producer: must match the workbench scan")
     return "manifest.scan.producer: must match the workbench producer";
   return message;
-}
-
-// Legacy Windows registrations store native directory IDs as JSON integers.
-// Preserve the decimal spelling so large IDs never pass through a JS number.
-function verifyResumeIdentity(
-  scan: CompletionScan,
-  repository: string,
-  dir: string,
-) {
-  function identity(path: string) {
-    const info = lstatSync(path, { bigint: true });
-    if (!info.isDirectory() || resolvedPathText(path) !== path)
-      throw new Error(replaced);
-    return [info.dev, info.ino].map((id) => BigInt.asUintN(64, id).toString());
-  }
-  function matches(saved: unknown, actual: string[]) {
-    const ids = typeof saved === "string" ? parseJson(saved) : null;
-    return (
-      Array.isArray(ids) &&
-      ids.length === actual.length &&
-      ids.every(
-        (id, index) =>
-          (typeof id === "bigint" || Number.isSafeInteger(id)) &&
-          String(id) === actual[index],
-      )
-    );
-  }
-  if (
-    scan.windows_resume_target_identity != null &&
-    !matches(scan.windows_resume_target_identity, identity(repository))
-  )
-    throw new Error(replaced);
-  const retained = ".codex-security-resume";
-  if (scan.windows_resume_output_identity != null) {
-    if (
-      !matches(scan.windows_resume_output_identity, [
-        ...identity(dir),
-        ...identity(join(dir, retained)),
-      ])
-    )
-      throw new Error(
-        "Cannot resume: the original Windows output directory was replaced.",
-      );
-  } else if (!readdirSync(dir).some((name) => name !== retained)) {
-    throw new Error(
-      "Cannot resume this empty Windows output because its original directory identity was not saved. Start a new scan with 'codex-security scans rerun " +
-        scan.id +
-        "'.",
-    );
-  }
 }
 
 export async function resumeCliScan(

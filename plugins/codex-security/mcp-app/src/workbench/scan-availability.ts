@@ -10,9 +10,9 @@ import { manifestIsSealed } from "../scan-finalization";
 import { readCompletionFile } from "./completion-binding";
 import { completionDocument } from "./completion-parent";
 import { requireEmptyDrafts } from "./deep-coordinator";
-import { unchangedWorkers } from "./retained-workers";
+import { unchangedSelection } from "./retained-workers";
 import { observeWorkers, savedWorkers } from "./worker-observation";
-import { unchangedParent, publicationWarning } from "./frozen-parent";
+import { publicationWarning } from "./frozen-parent";
 import { setupTools } from "./repository-scope";
 import { checkoutFailure } from "./scan-target";
 
@@ -32,7 +32,7 @@ export function remediationReason(database: DatabaseSync, scan: Row) {
   if (scan.status !== "complete")
     return "Remediation is available only for successfully completed scans.";
   const path = String(scan.target_path);
-  const failure = checkoutFailure(path, scan.target_inode);
+  const failure = checkoutFailure(path, scan.target_inode, scan.target_device);
   if (failure !== null) return failure;
   const revision = currentRevision(database, scan);
   return revision === scan.target_revision
@@ -130,9 +130,7 @@ export function recoveryNeeded(database: DatabaseSync, scan: Row) {
   )
     return true;
   if (scan.retained_source_digests_json !== null) {
-    return workers.length
-      ? !unchangedWorkers(database, scan)
-      : !unchangedParent(scan);
+    return !unchangedSelection(database, scan);
   }
   if (workers.length && observeWorkers(database, scan)?.drafts.length)
     return true;

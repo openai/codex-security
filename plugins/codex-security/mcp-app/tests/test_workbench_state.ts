@@ -10,7 +10,7 @@ import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import path from "node:path";
 
-import { applicationRoot, buildServer } from "./build-server.ts";
+import { buildServer } from "./build-server.ts";
 import { startRpcServer } from "./support/rpc-server.ts";
 
 const fixtureRoot = await temporaryDirectory("workbench-state-λ-", true);
@@ -29,7 +29,10 @@ const environment = {
 function runWorkbench(args: string[], env: NodeJS.ProcessEnv, framed = false) {
   return spawnSync(
     process.execPath,
-    framed ? [helpersPath, "workbench-cli"] : [script, ...args],
+    [
+      "--disable-warning=ExperimentalWarning",
+      ...(framed ? [helpersPath, "workbench-cli"] : [script, ...args]),
+    ],
     {
       env,
       encoding: "utf8",
@@ -61,7 +64,10 @@ async function openWorkspace(env: NodeJS.ProcessEnv) {
 try {
   await buildServer(serverPath);
   await mkdir(targetPath);
-  await writeFile(path.join(targetPath, "fixture.py"), "print('fixture')\n");
+  await writeFile(
+    path.join(targetPath, "fixture.ts"),
+    "console.log('fixture')\n",
+  );
 
   assertNoError(await openWorkspace(environment));
   assert.equal(
@@ -74,7 +80,7 @@ try {
   await writeFile(defaultState, "occupied state path\n");
   const direct = runWorkbench(["database-info"], environment);
   assert.equal(direct.status, 1);
-  const diagnostic = direct.stderr.trim().split("\n").at(-1)!;
+  const diagnostic = direct.stderr.trim();
   assert.match(diagnostic, /EEXIST|already exists|directory/i);
   assert.match(diagnostic, /workbench-state-λ/);
   const failure = await openWorkspace({

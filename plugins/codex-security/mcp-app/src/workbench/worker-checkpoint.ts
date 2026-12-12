@@ -1,6 +1,7 @@
 import { hash } from "node:crypto";
 import { basename } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { recoverThreatModel } from "../artifact-scan-draft";
 import { contractJson } from "../contract-json";
 import { isRecord } from "../record";
 import type { openScanReadRoot } from "../scan-read-root";
@@ -75,8 +76,10 @@ export function selectWorkerCheckpoint(
   path: string,
   observations: Observations,
   saved: Map<string, Buffer>,
-  deadlineWarnings?: string[],
+  warnings: string[],
+  deadline: boolean,
 ) {
+  const deadlineWarnings = deadline ? warnings : undefined;
   function names(suffix: string) {
     try {
       return root
@@ -188,12 +191,22 @@ export function selectWorkerCheckpoint(
       current = deadlineHistory(priorDrafts, deadlineWarnings);
   }
   const payload = current.value;
-  if ("threatModel" in payload && !isRecord(payload.threatModel)) return;
-  const model = isRecord(payload.threatModel)
-    ? {
-        source: current.path,
-        value: { ...payload.threatModel, origin: "recovered" },
-      }
-    : undefined;
+  const selected =
+    deadlineWarnings && payload.threatModel === undefined
+      ? priorDrafts
+          .filter((entry) => entry.value.threatModel !== undefined)
+          .sort((a, b) =>
+            Number(BigInt(b.observedAtNs) - BigInt(a.observedAtNs)),
+          )[0]
+      : current;
+  const value =
+    selected &&
+    recoverThreatModel(
+      selected.value.threatModel,
+      selected.path,
+      warnings,
+      true,
+    );
+  const model = value && { source: selected!.path, value };
   return { hasResult: !!result && !stale, payload, model };
 }

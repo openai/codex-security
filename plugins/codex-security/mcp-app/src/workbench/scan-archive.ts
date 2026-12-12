@@ -23,7 +23,12 @@ import {
 import type { DatabaseSync } from "node:sqlite";
 import { resolvedPathText } from "../helpers/helper-files";
 import { ancestors } from "../helpers/inventory-paths";
-import { scanParentProblem } from "../scan-read-root";
+import { openScanReadRoot, scanParentProblem } from "../scan-read-root";
+import { recordedCheckoutRoots } from "./repository-scope";
+import {
+  registerResumeIdentity,
+  type ResumeRegistration,
+} from "./scan-resume-identity";
 import { transaction } from "./transaction";
 
 export function contains(parent: string, child: string) {
@@ -32,6 +37,15 @@ export function contains(parent: string, child: string) {
 }
 
 export function requireScanDirectory(dir: string) {
+  if (process.platform === "win32") {
+    const root = openScanReadRoot(dir);
+    try {
+      root.verify();
+    } finally {
+      root.close();
+    }
+    return;
+  }
   const info = lstatSync(dir, { throwIfNoEntry: false });
   if (!info?.isDirectory() || resolvedPathText(dir) !== dir)
     throw new Error(
@@ -173,6 +187,19 @@ function protectArchivePaths(
     throw new Error(
       "Cannot archive or restore output containing another registered scan.",
     );
+  // Inspection may proceed without Git, but an incomplete checkout history
+  // must never authorize moving an existing directory.
+  const checkouts = recordedCheckoutRoots(db);
+  if (!checkouts)
+    throw new Error(
+      "Cannot archive or restore output without verifying the saved checkout boundaries.",
+    );
+  for (const checkout of checkouts) {
+    if (endpoints.some((base) => contains(base, checkout)))
+      throw new Error(
+        "Cannot archive or restore output containing a saved checkout.",
+      );
+  }
 }
 
 function acknowledge() {
@@ -197,9 +224,21 @@ export function archiveTransaction<T>(
   args: ArchiveOptions,
   now: string,
   register: (archive: () => string | undefined) => T,
+  resume?: ResumeRegistration,
 ): T {
   const { scanDir: dir, archiveExisting } = args;
   let moved: string | undefined;
+  let undoResume: (() => void) | undefined;
+  let confirmed = false;
+  function confirmChange() {
+    if (!args.confirmOutput || confirmed) return;
+    const before = lstatSync(dir, { bigint: true });
+    acknowledge();
+    const after = lstatSync(dir, { bigint: true });
+    if (before.dev !== after.dev || before.ino !== after.ino)
+      throw new Error("Scan output changed before it could be archived.");
+    confirmed = true;
+  }
   function archive() {
     let sibling = args.archivedScanDir;
     if (sibling !== undefined) {
@@ -233,13 +272,7 @@ export function archiveTransaction<T>(
         throw new Error(
           "The archived scan directory is required to preserve existing scan artifacts.",
         );
-      if (args.confirmOutput) {
-        const before = lstatSync(dir, { bigint: true });
-        acknowledge();
-        const after = lstatSync(dir, { bigint: true });
-        if (before.dev !== after.dev || before.ino !== after.ino)
-          throw new Error("Scan output changed before it could be archived.");
-      }
+      confirmChange();
       requireScanDirectory(dir);
       sibling = reserve(dir);
       // POSIX rename replaces our empty reservation atomically.
@@ -259,10 +292,15 @@ export function archiveTransaction<T>(
   db.exec("BEGIN IMMEDIATE");
   try {
     const result = register(archive);
+    if (resume) {
+      confirmChange();
+      undoResume = registerResumeIdentity(db, dir, resume);
+    }
     db.exec("COMMIT");
     return result;
   } catch (error) {
     try {
+      undoResume?.();
       if (moved) {
         if (lstatSync(dir, { throwIfNoEntry: false })) rmdirSync(dir);
         renameSync(moved, dir);

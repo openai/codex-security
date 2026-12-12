@@ -70,7 +70,7 @@ test(
       const update = "set-finding-remediation";
       const action = "request-finding-remediation-action";
       const patch = Buffer.from(
-        "diff --git a/fixture.py b/fixture.py\n--- a/fixture.py\n+++ b/fixture.py\n@@ -1 +1 @@\n-print('fixture')\n+print('fixed')\n",
+        "diff --git a/fixture.py b/fixture.py\n--- a/fixture.py\n+++ b/fixture.py\n@@ -1 +1 @@\n-console.log('fixture');\n+console.log('fixed');\n",
       );
       const generate = {
         ...grant,
@@ -182,9 +182,9 @@ test(
       };
       assert.throws(() => run(update, apply), /checkout is unchanged/);
       const file = join(targetPath, "fixture.py");
-      writeFileSync(file, "print('different')\n");
+      writeFileSync(file, "console.log('different');\n");
       assert.throws(() => run(update, apply), /does not contain the reviewed/);
-      writeFileSync(file, "print('fixed')\n");
+      writeFileSync(file, "console.log('fixed');\n");
       writeFileSync(join(targetPath, "extra"), "untracked");
       assert.throws(
         () => run(update, apply),

@@ -1051,10 +1051,10 @@ test("workspace setup, prompt launch and inventory preserve literal scope and ta
   }
   for (const name of new Set([scope, "-sub", " component", "component"])) {
     await mkdir(path.join(targetPath, name));
-    await writeFile(path.join(targetPath, name, "source.py"), "pass\n");
+    await writeFile(path.join(targetPath, name, "source.py"), "export {};\n");
   }
   await writeFile(path.join(targetPath, "SECURITY.md"), "Review this scope.");
-  await writeFile(path.join(targetPath, "outside.py"), "pass\n");
+  await writeFile(path.join(targetPath, "outside.py"), "export {};\n");
   const userContext = "--data\nUnicode Ä 日本語";
   const inspected = await server.read("inspect_codex_security_target", {
     targetPath: windows ? targetPath : alias,

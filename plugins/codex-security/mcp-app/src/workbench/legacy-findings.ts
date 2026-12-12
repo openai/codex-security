@@ -114,6 +114,7 @@ export async function backfillLegacyDetails(
 
   if (!updates.length) return false;
   db.exec("BEGIN IMMEDIATE");
+  let committed = false;
   try {
     // Do not refresh reports or pin history against changed authorization,
     // occurrence fields, directory ownership or manifest bytes.
@@ -142,8 +143,11 @@ export async function backfillLegacyDetails(
       "UPDATE scans SET seal_manifest_digest=? WHERE id=? AND seal_manifest_digest IS NULL",
     ).run(digest, id);
     db.exec("COMMIT");
+    committed = true;
     return true;
   } finally {
-    if (db.isTransaction) db.exec("ROLLBACK");
+    // Early returns must release the writer lock even on Node versions
+    // without DatabaseSync.isTransaction.
+    if (!committed) db.exec("ROLLBACK");
   }
 }

@@ -30,8 +30,11 @@ test("local diff previews keep Unicode paths, deleted files and links inside the
   git(repository, "init", "-q");
   git(repository, "config", "--local", "core.autocrlf", "false");
   function commit(value: number, link: string) {
-    writeFileSync(join(repository, "src", "変更.py"), `value = ${value}\n`);
-    writeFileSync(join(nested, "linked.py"), `nested = ${value}\n`);
+    writeFileSync(
+      join(repository, "src", "変更.py"),
+      `const value = ${value};\n`,
+    );
+    writeFileSync(join(nested, "linked.py"), `const nested = ${value};\n`);
     writeFileSync(join(repository, "src", "entry.py"), link);
     git(repository, "add", ".");
     const blob = git(repository, "hash-object", "src/entry.py");
@@ -45,14 +48,17 @@ test("local diff previews keep Unicode paths, deleted files and links inside the
     return git(repository, "rev-parse", "HEAD");
   }
   const deleted = join(repository, "src", "deleted.py");
-  writeFileSync(deleted, "removed = True\n");
+  writeFileSync(deleted, "const removed = true;\n");
   const base = commit(1, "変更.py");
   rmSync(deleted);
   const head = commit(2, "nested/linked.py");
-  writeFileSync(join(repository, "src", "変更.py"), "value = 3\n");
+  writeFileSync(join(repository, "src", "変更.py"), "const value = 3;\n");
   const externalFixture = join(root, "synthetic-fixture");
   mkdirSync(externalFixture);
-  writeFileSync(join(externalFixture, "linked.py"), "synthetic = True\n");
+  writeFileSync(
+    join(externalFixture, "linked.py"),
+    "const synthetic = true;\n",
+  );
   rmSync(nested, { recursive: true });
   symlinkSync(externalFixture, nested, "junction");
 
@@ -89,12 +95,12 @@ test("local diff previews keep Unicode paths, deleted files and links inside the
     ["src/deleted.py", ""],
     ["src/entry.py", "nested/linked.py"],
     ["src/nested/linked.py", ""],
-    ["src/変更.py", "value = 3"],
+    ["src/変更.py", "const value = 3;"],
   ]);
   expect(rank("revisions")).toEqual([
     ["src/deleted.py", ""],
-    ["src/nested/linked.py", "nested = 2"],
-    ["src/変更.py", "value = 2"],
+    ["src/nested/linked.py", "const nested = 2;"],
+    ["src/変更.py", "const value = 2;"],
   ]);
 });
 
@@ -175,11 +181,11 @@ testPosix(
     mkdirSync(externalBin);
     git(repository, "init", "-q");
     git(repository, "config", "--local", "core.autocrlf", "false");
-    writeFileSync(join(repository, "source.py"), "value = 1\n");
+    writeFileSync(join(repository, "source.py"), "const value = 1;\n");
     git(repository, "add", ".");
     git(repository, "commit", "-qm", "base");
     const base = git(repository, "rev-parse", "HEAD");
-    writeFileSync(join(repository, "source.py"), "value = 2\n");
+    writeFileSync(join(repository, "source.py"), "const value = 2;\n");
     git(repository, "add", ".");
     git(repository, "commit", "-qm", "head");
     const head = git(repository, "rev-parse", "HEAD");

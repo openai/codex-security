@@ -25,9 +25,7 @@ const { diffPaths } = await importSource(
 const { directoryContentDigest, worktreeContentDigest } = await importSource(
   "src/workbench/checkout-digest.ts",
 );
-const { linuxGitGeneration } = await importSource(
-  "src/workbench/git-generation.ts",
-);
+const { gitGeneration } = await importSource("src/workbench/git-generation.ts");
 const linux = { skip: process.platform !== "linux" };
 const working = { kind: "working_tree", base: "HEAD", head: "HEAD" };
 
@@ -171,7 +169,7 @@ test(
   async (t) => {
     const { root, git, dir } = await checkout(t);
     const generation = (path: string) => {
-      const result = linuxGitGeneration(path, gitPath, "/usr/bin/stat");
+      const result = gitGeneration(path, gitPath, "/usr/bin/stat");
       assert.ok(result, path);
       return result;
     };
@@ -191,10 +189,7 @@ test(
     mkdirSync(join(root, "src"));
     assert.equal(generation(join(root, "src")).generation, scoped.generation);
     git("worktree", "remove", "--force", linked);
-    assert.equal(
-      linuxGitGeneration(linked, gitPath, "/usr/bin/stat"),
-      undefined,
-    );
+    assert.equal(gitGeneration(linked, gitPath, "/usr/bin/stat"), undefined);
     git("worktree", "add", "--quiet", "--detach", linked);
     assert.equal(generation(linked).generation, main.generation);
     const description = join(root, ".git/description");

@@ -220,11 +220,6 @@ export function publishedSelection(scan: CompletionScan) {
   return body;
 }
 
-export function unchangedParent(scan: CompletionScan) {
-  const body = publishedSelection(scan);
-  return !!body && !!frozenParent(scan, body);
-}
-
 export function retainedTarget(
   binding: ReturnType<typeof workbenchCompletionBinding>,
 ) {

@@ -1,14 +1,11 @@
-import { accessSync, constants, lstatSync, statSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { lstatSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { resolvedPathText } from "../helpers/helper-files";
-import {
-  protectedHostPathResolver,
-  toolHeader,
-} from "../helpers/inventory-git";
 import { ancestors, sameFile } from "../helpers/inventory-paths";
+import { iterateRows } from "./sqlite-rows";
 import { databaseDecoder } from "./database";
-import { filesystemId, linuxGitGeneration } from "./git-generation";
+import { filesystemId, gitGeneration, repositoryTools } from "./git-generation";
 import { historyPredates } from "./repository-migrations";
 
 type Target = {
@@ -18,6 +15,60 @@ type Target = {
   identity: string | null;
 };
 
+// A previously rejected checkout may remain on PATH even after its .git
+// directory has moved. Never infer a missing boundary from today's checkout.
+export function recordedCheckoutRoots(
+  database: DatabaseSync,
+  targets = recordedTargets(database, databaseDecoder(database)),
+) {
+  const roots = new Set<string>();
+  for (const row of iterateRows(
+    database.prepare(
+      `SELECT rejected_checkout_roots_json AS rejected FROM workspaces WHERE
+       rejected_checkout_roots_json IS NOT NULL OR (target_path IS NOT NULL AND target_path_unvalidated=1 AND target_id IS NULL)`,
+    ),
+  )) {
+    if (typeof row.rejected !== "string") return;
+    let excluded: unknown;
+    try {
+      excluded = JSON.parse(row.rejected);
+    } catch {
+      return;
+    }
+    if (!Array.isArray(excluded) || !excluded.length) return;
+    for (const path of excluded) {
+      if (
+        typeof path !== "string" ||
+        resolve(path) !== path ||
+        !path.isWellFormed() ||
+        path.includes("\0")
+      )
+        return;
+      roots.add(path);
+    }
+  }
+  if (
+    database
+      .prepare(
+        `SELECT 1 FROM workspaces
+         WHERE target_path_unvalidated=0 AND target_path IS NOT NULL AND target_path NOT IN (SELECT current_path FROM security_targets)
+         UNION ALL SELECT 1 FROM scans WHERE target_path IS NOT NULL AND target_path NOT IN (SELECT current_path FROM security_targets) LIMIT 1`,
+      )
+      .get()
+  )
+    return;
+  for (const target of targets) {
+    if (
+      !target.root ||
+      resolve(target.root) !== target.root ||
+      target.root.includes("\0")
+    )
+      return;
+    roots.add(target.root);
+  }
+  return roots;
+}
+
 // Only discover Git on PATH when every historical checkout boundary is known.
 function historyTools(
   database: DatabaseSync | undefined,
@@ -25,43 +76,14 @@ function historyTools(
   requested: string,
 ) {
   const configured = process.env.CODEX_SECURITY_GIT;
-  const paths = new Set([process.cwd(), requested]);
-  const savedRoots = new Set<string>();
-  if (database && configured === undefined) {
-    // A previously rejected checkout may still be on PATH after its .git
-    // directory has moved. Only use discovery if the original roots survive.
-    for (const row of database
-      .prepare(
-        `SELECT target_path,target_path_unvalidated,rejected_checkout_roots_json AS rejected FROM workspaces WHERE
-      rejected_checkout_roots_json IS NOT NULL OR (target_path IS NOT NULL AND target_path_unvalidated=1 AND target_id IS NULL)`,
-      )
-      .iterate()) {
-      if (typeof row.rejected !== "string") return;
-      const excluded: unknown = JSON.parse(row.rejected);
-      if (!Array.isArray(excluded) || !excluded.length) return;
-      for (const path of excluded) {
-        if (typeof path !== "string") return;
-        savedRoots.add(path);
-        paths.add(path);
-      }
-    }
-    if (
-      database
-        .prepare(
-          `SELECT 1 FROM workspaces
-      WHERE target_path_unvalidated=0 AND target_path IS NOT NULL AND target_path NOT IN (SELECT current_path FROM security_targets)
-      UNION ALL SELECT 1 FROM scans WHERE target_path IS NOT NULL AND target_path NOT IN (SELECT current_path FROM security_targets) LIMIT 1`,
-        )
-        .get()
-    )
-      return;
-  }
-  for (const target of configured === undefined ? targets : []) {
-    if (!target.root) return;
-    paths.add(target.path);
-    paths.add(target.root);
-    savedRoots.add(target.root);
-  }
+  const savedRoots =
+    database && configured === undefined
+      ? recordedCheckoutRoots(database, targets)
+      : new Set<string>();
+  if (!savedRoots) return;
+  const paths = new Set([process.cwd(), requested, ...savedRoots]);
+  if (configured === undefined)
+    for (const target of targets) paths.add(target.path);
   const roots = new Set<string>();
   // Explicit Git may still be used when historical boundaries are missing.
   // Never trust a tool inside a known checkout, even on a cached lookup
@@ -93,53 +115,14 @@ function historyTools(
       }
     }
   }
-  const external = protectedHostPathResolver(process.cwd(), [...roots]);
-  const stat = "/usr/bin/stat";
-  if (!external(stat) || toolHeader(stat) !== "native") return;
-  const candidates =
-    configured === undefined
-      ? (process.env.PATH ?? "/bin:/usr/bin")
-          .split(":")
-          .map((dir) => (dir ? dir + "/git" : "git"))
-      : [configured];
-  for (const candidate of candidates) {
-    if (!candidate || resolve(candidate) !== candidate) continue;
-    if (!statSync(candidate, { throwIfNoEntry: false })?.isFile()) continue;
-    try {
-      accessSync(candidate, constants.X_OK);
-    } catch {
-      continue;
-    }
-    const header = toolHeader(candidate);
-    if (
-      !external(candidate)?.isWellFormed() ||
-      !(
-        header === "native" ||
-        (configured !== undefined &&
-          Array.isArray(header) &&
-          header.length === 1 &&
-          !!external(header[0]) &&
-          toolHeader(header[0]) === "native")
-      )
-    ) {
-      if (configured !== undefined)
-        throw new Error(
-          "CODEX_SECURITY_GIT must stay outside the protected repository.",
-        );
-      continue;
-    }
-    // Retain the invocation name even when a PATH directory is a link.
-    const git = join(resolvedPathText(dirname(candidate)), basename(candidate));
-    if (!git.isWellFormed()) return;
-    return { git, stat };
-  }
+  return repositoryTools(roots, true);
 }
 
 export type RepositoryScope = {
   path: string;
   generation?: string;
   targetId?: string;
-  checkout?: { root: string; git: string };
+  checkout?: { root: string; git: string; relative: string };
   clause: string;
   values: string[];
 };
@@ -175,13 +158,13 @@ export function repositoryScope(
 
 function recordedTargets(database: DatabaseSync, decoder: TextDecoder) {
   const targets: Target[] = [];
-  for (const row of database
-    .prepare(
+  for (const row of iterateRows(
+    database.prepare(
       `SELECT CAST(id AS BLOB) AS id,
       CAST(current_path AS BLOB) AS path, CAST(git_checkout_root AS BLOB) AS root,
       CAST(repository_identity AS BLOB) AS identity FROM security_targets`,
-    )
-    .iterate()) {
+    ),
+  )) {
     const decode = (field: string) => decoder.decode(row[field] as Uint8Array);
     targets.push({
       id: decode("id"),
@@ -221,7 +204,7 @@ export function repositoryOwner(
   targetId: string,
   path: string,
   stored: string | null,
-  live: ReturnType<typeof linuxGitGeneration>,
+  live: ReturnType<typeof gitGeneration>,
   registering = false,
 ) {
   const owner = statSync(path, { bigint: true });
@@ -235,7 +218,7 @@ export function repositoryOwner(
     mismatch = false,
     predates = true;
   let generation: string | null = null;
-  for (const row of rows.iterate(targetId, path)) {
+  for (const row of iterateRows(rows, [targetId, path])) {
     historical = true;
     const current = row.repository_generation;
     if (current !== null) {
@@ -273,6 +256,7 @@ export function repositoryOwner(
         stored,
       );
       const upgraded =
+        process.platform === "linux" &&
         generation === live.generation &&
         /^repository_sha256_[0-9a-f]{64}$/u.test(stored);
       if (!known && !upgraded) return;
@@ -361,7 +345,7 @@ export function repositoryScopeReader(
           : historyTools(database, targets, canonical);
       if (!tools) return;
       const inspect = (selected: string) =>
-        linuxGitGeneration(selected, tools.git, tools.stat);
+        gitGeneration(selected, tools.git, tools.stat);
       let live = inspect(target?.path ?? path);
       if (!live) return;
       // A component with its own history, even in a sibling worktree, wins
@@ -393,7 +377,7 @@ export function repositoryScopeReader(
       return {
         path,
         generation,
-        checkout: { root: live.root, git: tools.git },
+        checkout: { root: live.root, git: tools.git, relative: live.relative },
         targetId: target?.id,
         ...scanFilter(generation, target?.id),
       };

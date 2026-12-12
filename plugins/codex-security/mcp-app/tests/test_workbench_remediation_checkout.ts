@@ -16,7 +16,7 @@ const {
   "src/workbench/remediation-checkout.ts",
 )) as typeof import("../src/workbench/remediation-checkout.ts");
 
-// Snapshot v1 hashes from the original implementation for these exact changes.
+// Snapshot v1 hashes for these exact bytes and permissions, independent of umask.
 function checkout(revision: string, digest: string) {
   return { revision, digest: "codex-security-snapshot/v1:sha256:" + digest };
 }
@@ -40,12 +40,12 @@ test(
     git("config", "diff.noprefix", "true");
     const dirty = checkout(
       clean.revision,
-      "cb1a26bcd08e3a0d162e94ad4f1fdfc4868b80189e98061c469dee1f6a1cd4f8",
+      "a8b58458474a1fc4ec766ff9d347153328df881f5ab5aef9ce1953cbbdaae93e",
     );
     assert.deepEqual(await snapshot(db, scanId), dirty);
     const legacy = checkout(
       clean.revision,
-      "e6071664b4ef2af500f4359b9844bd7a9ef5947e45ad2a43bbdfaa32b3ebcde7",
+      "29d0d6b285a6be941ba799b22766995cacafcf3addc3a0cb7f8fe201bedfc141",
     );
     assert.notEqual(legacy.digest, dirty.digest);
     assert.deepEqual(
@@ -57,12 +57,12 @@ test(
       /Working-tree contents changed/,
     );
     await assert.rejects(snapshot(db, scanId, "bad-revision"), /HEAD changed/);
-    await writeFile(join(targetPath, "untracked"), "new");
+    await writeFile(join(targetPath, "untracked"), "new", { mode: 0o600 });
     assert.deepEqual(
       await snapshot(db, scanId),
       checkout(
         clean.revision,
-        "636981afbd7d460bfbdd6678bba594885b209ab64c8bda62ce5fbd2377cc3470",
+        "0f9f2dd522dc310b601a443935b4bd175abfd714330c3bd5d232ab879b31958c",
       ),
     );
     await rm(join(targetPath, "untracked"));
@@ -74,7 +74,13 @@ test(
       clean.revision,
       "sub",
     );
-    assert.equal(await snapshot(db, scanId), undefined);
+    // An uninitialized gitlink contributes no local files. Once populated,
+    // the submodule has to be a clean checkout of the recorded commit.
+    assert.deepEqual(await snapshot(db, scanId), dirty);
+    git("clone", "--quiet", "--local", "--no-hardlinks", ".", "sub");
+    assert.equal((await snapshot(db, scanId))?.revision, clean.revision);
+    await writeFile(join(targetPath, "sub", "fixture.py"), "dirty\n");
+    await assert.rejects(snapshot(db, scanId), /Dirty Git submodules/);
   },
 );
 
@@ -91,7 +97,7 @@ test(
     const excluded = join(targetPath, "nested-output");
     db.prepare("UPDATE scans SET scan_dir=? WHERE id=?").run(excluded, scanId);
     await mkdir(excluded);
-    await mkdir(join(targetPath, "a"));
+    await mkdir(join(targetPath, "a"), { mode: 0o700 });
     await writeFile(join(targetPath, "a", "🗝"), Buffer.alloc(80000, 0xff), {
       mode: 0o600,
     });
@@ -99,7 +105,7 @@ test(
     await symlink("missing", join(targetPath, "link"));
     const captured = checkout(
       "unversioned",
-      "c00a10862d8da50170fc28c9ca5b8395d37dae83a171bce8b84da79f3770b15a",
+      "9695b063a4cb35432fe3e0b8bc6a6c647bebf24b7e47d77cff9a7601005435fc",
     );
     assert.equal(captured.revision, "unversioned");
     await writeFile(join(excluded, "private"), "scan output");
@@ -170,7 +176,7 @@ test(
       execFileSync("git", ["-C", targetPath, "rev-parse", "HEAD"], {
         encoding: "utf8",
       }).trim(),
-      "8f8955de2d1105fdd0bf70d049a3104b6f7ab881923da11dbffbee35a4f4e033",
+      "62aa7f5edc63ca21d1d7e424aec4b78310bd65c845c1800cc4a4864e4bc5f56d",
     );
     const attributes = join(targetPath, ".git", "info", "attributes");
     for (const setting of ["clean", "process"]) {
@@ -202,11 +208,14 @@ test(
     );
     const preexisting = join(targetPath, "local.txt");
     await writeFile(preexisting, "present before the review\n");
+    const privateFile = join(targetPath, "private.txt");
+    await writeFile(privateFile, "before\n", { mode: 0o600 });
     await writeFile(join(targetPath, "fixture.py"), "already changed\n");
     const base = await snapshot(db, scanId);
     assert.ok(base);
     const patch = Buffer.from(
-      "--- /dev/null\n+++ b/added.txt\n@@ -0,0 +1 @@\n+new\n",
+      "--- /dev/null\n+++ b/added.txt\n@@ -0,0 +1 @@\n+new\n" +
+        "--- a/private.txt\n+++ b/private.txt\n@@ -1 +1 @@\n-before\n+after\n",
     );
     const attempt = {
       base_revision: base.revision,
@@ -221,10 +230,17 @@ test(
     );
     const added = join(targetPath, "added.txt");
     await writeFile(added, "new\n");
+    await writeFile(privateFile, "after\n");
     const observed = await snapshot(db, scanId);
     assert.ok(observed);
     assert.equal(await appliedDigest(db, scanId, attempt), observed.digest);
     assert.deepEqual(await snapshot(db, scanId), observed);
+    await chmod(privateFile, 0o640);
+    await assert.rejects(
+      appliedDigest(db, scanId, attempt),
+      /outside the reviewed patch/,
+    );
+    await chmod(privateFile, 0o600);
     await writeFile(preexisting, "unrelated edit\n");
     await assert.rejects(
       appliedDigest(db, scanId, attempt),

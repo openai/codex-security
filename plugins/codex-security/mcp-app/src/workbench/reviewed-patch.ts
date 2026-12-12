@@ -1,4 +1,5 @@
 import { hash } from "node:crypto";
+import { lstatSync } from "node:fs";
 import { cp, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, relative, sep } from "node:path";
@@ -127,10 +128,11 @@ export async function appliedDigest(
   try {
     const replay = async (lf: boolean) => {
       const copy = join(temporary, lf ? "checkout-lf" : "checkout");
+      const modes = new Map<string, number>();
       await cp(source, copy, {
         recursive: true,
         verbatimSymlinks: true,
-        filter(path) {
+        filter(path, destination) {
           if (path === source) return true;
           if (
             path === temporary ||
@@ -138,9 +140,14 @@ export async function appliedDigest(
             [".git", ".svn"].includes(basename(path))
           )
             return false;
-          if (!selected) return true;
-          const name = relative(source, path).split(sep).join("/");
-          return selected.names.has(name) || selected.directories.has(name);
+          if (selected) {
+            const name = relative(source, path).split(sep).join("/");
+            if (!selected.names.has(name) && !selected.directories.has(name))
+              return false;
+          }
+          const info = lstatSync(path);
+          if (info.isFile()) modes.set(destination, info.mode);
+          return true;
         },
       });
       const env: NodeJS.ProcessEnv = {
@@ -171,8 +178,8 @@ export async function appliedDigest(
           "The selected checkout does not contain the reviewed remediation patch. Apply exactly that patch before recording it as applied.",
         );
       return unversioned
-        ? directoryContentDigest(copy)
-        : worktreeContentDigest(git, copy, scope, base, env);
+        ? directoryContentDigest(copy, [], "checkout", undefined, modes)
+        : worktreeContentDigest(git, copy, scope, base, env, modes);
     };
     if (
       (await replay(false)) !== base &&

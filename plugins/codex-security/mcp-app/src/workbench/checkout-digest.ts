@@ -92,11 +92,22 @@ export function gitSelection(git: string, target: string) {
   return { names, directories };
 }
 
+// Reversing a patch recreates regular files under the process umask. For
+// content-only changes keep the checkout's actual permissions in the digest.
+function snapshotMode(mode: number, original?: number) {
+  return String(
+    (original !== undefined && ((original ^ mode) & 0o100) === 0
+      ? original
+      : mode) & 0o7777,
+  );
+}
+
 export async function directoryContentDigest(
   target: string,
   excluded: readonly string[] = [],
   mode: "checkout" | "source" | "evidence" = "checkout",
   git?: string,
+  replayModes?: ReadonlyMap<string, number>,
 ): Promise<string | undefined> {
   if (resolve(target) !== target) return;
   const scope =
@@ -171,7 +182,10 @@ export async function directoryContentDigest(
           continue;
         }
         field(hash, "path", relative);
-        field(hash, "mode", String(info.mode & 0o7777));
+        const originalMode = info.isFile()
+          ? replayModes?.get(join(target, relative))
+          : undefined;
+        field(hash, "mode", snapshotMode(info.mode, originalMode));
         if (info.isSymbolicLink()) {
           field(hash, "kind", "symlink");
           field(hash, "content", readlinkSync(child, { encoding: "buffer" }));
@@ -296,6 +310,7 @@ async function appendUntracked(
   root: string,
   names: string[],
   git: string,
+  replayModes?: ReadonlyMap<string, number>,
 ) {
   if (!names.length) return true;
   const reader = openScanReadRoot(root, true);
@@ -305,7 +320,14 @@ async function appendUntracked(
       const info = lstatSync(path, { bigint: true, throwIfNoEntry: false });
       if (!info) throw new Error("Could not read untracked file: " + name);
       field(hash, "untracked-path", name);
-      field(hash, "untracked-mode", String(info.mode & 0o7777n));
+      field(
+        hash,
+        "untracked-mode",
+        snapshotMode(
+          Number(info.mode),
+          info.isFile() ? replayModes?.get(path) : undefined,
+        ),
+      );
       if (info.isSymbolicLink()) {
         field(hash, "untracked-kind", "symlink");
         field(
@@ -316,7 +338,13 @@ async function appendUntracked(
         continue;
       }
       if (info.isDirectory()) {
-        const digest = await directoryContentDigest(path, [], "checkout", git);
+        const digest = await directoryContentDigest(
+          path,
+          [],
+          "checkout",
+          git,
+          replayModes,
+        );
         if (!digest) return false;
         field(hash, "untracked-kind", "directory");
         field(hash, "untracked-content", digest);
@@ -416,6 +444,7 @@ export async function worktreeContentDigest(
   pathspec: string,
   expected?: string | null,
   replay?: NodeJS.ProcessEnv,
+  replayModes?: ReadonlyMap<string, number>,
 ) {
   const run = (args: string[], env?: NodeJS.ProcessEnv) =>
     checkoutGit(git, root, args, { ...replay, ...env });
@@ -501,7 +530,11 @@ export async function worktreeContentDigest(
       if (diff.status !== 0) return;
       const hash = trackedHash(diff.stdout, stable);
       const names = untrackedNames(git, root, paths, replay);
-      if (!names || !(await appendUntracked(hash, root, names, git))) return;
+      if (
+        !names ||
+        !(await appendUntracked(hash, root, names, git, replayModes))
+      )
+        return;
       return format + ":sha256:" + hash.digest("hex");
     } finally {
       if (temporary) rmSync(temporary, { recursive: true, force: true });

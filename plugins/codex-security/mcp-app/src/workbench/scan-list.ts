@@ -1,7 +1,8 @@
 import { lstatSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { isAbsolute, resolve, sep } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { sameFile } from "../helpers/inventory-paths";
+import { iterateRows } from "./sqlite-rows";
 import { repositoryScope } from "./repository-scope";
 import { resolvedPathText } from "../helpers/helper-files";
 import { databaseDecoder, readHistory } from "./database";
@@ -37,7 +38,7 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
   if (request.scanRoot) {
     const root = resolvedPathText(request.scanRoot, false);
     if (!root.isWellFormed()) return { requiresCompatibility: true };
-    const prefix = root.endsWith("/") ? root : root + "/";
+    const prefix = root.endsWith(sep) ? root : root + sep;
     filters.push("(scans.scan_dir = ? OR substr(scans.scan_dir, 1, ?) = ?)");
     values.push(root, Array.from(prefix).length, prefix);
   }
@@ -132,7 +133,7 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
     ${limit === undefined ? "" : "LIMIT ? OFFSET ?"}`);
   select.setReadBigInts(true);
   const scans = [];
-  for (const row of select.iterate(...values)) {
+  for (const row of iterateRows(select, values)) {
     for (const [column, value] of Object.entries(row)) {
       if (value instanceof Uint8Array) row[column] = decoder.decode(value);
     }
@@ -161,8 +162,7 @@ export async function listScans(path: string, request: ScanList) {
       !["started_asc", "started_desc", "name_asc", "name_desc"].includes(
         request.sort,
       )) ||
-    (request.scanRoot &&
-      (process.platform === "win32" || !isAbsolute(request.scanRoot)))
+    (request.scanRoot && !isAbsolute(request.scanRoot))
   )
     return { requiresCompatibility: true };
   const { offset = 0, limit = offset ? 20 : undefined } = request;

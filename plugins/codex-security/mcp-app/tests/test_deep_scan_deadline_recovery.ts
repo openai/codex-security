@@ -20,6 +20,41 @@ const linux = {
   skip: process.platform !== "linux" || !existsSync("/usr/bin/flock"),
 };
 
+test("deadline checkpoints accept omitted bound paths but reject conflicting scope", async () => {
+  const { matchesParentCheckpoints } = await importSource(
+    "src/workbench/parent-checkpoints.ts",
+  );
+  const reviewState = { deferred: [{ id: "stopped", reason: "Deadline" }] };
+  const metadata = { limitations: ["Deadline"] };
+  const canonical = {
+    scanId: "scan",
+    findings: [],
+    reviewState,
+    scope: { ...metadata, includePaths: ["src"], excludePaths: ["build"] },
+  };
+  function matches(scope: object) {
+    const input = {
+      ...canonical,
+      scope,
+      publication: { previousCheckpoint: null, previousInputCheckpoint: null },
+    };
+    return matchesParentCheckpoints(
+      new Map<string, unknown>([
+        ["projection", canonical],
+        ["input", input],
+      ]),
+      { checkpoint: "projection", inputCheckpoint: "input" },
+      canonical,
+      reviewState,
+    );
+  }
+  assert.ok(matches(metadata));
+  assert.ok(matches({ ...metadata, includePaths: ["src"] }));
+  assert.ok(!matches({ ...metadata, includePaths: ["."] }));
+  assert.ok(!matches({ ...metadata, excludePaths: [] }));
+  assert.ok(!matches({ limitations: ["Different"] }));
+});
+
 async function fixture(t: TestContext, reduced = true) {
   const { command, request, openDatabase, state } =
     await createWorkbenchFixture(t);

@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
+import { iterateRows } from "./sqlite-rows";
 import { scanStartKey } from "./scan-summary";
 
 export type ScanFilter = { clause: string; values: string[] };
@@ -41,7 +42,7 @@ function matchedFindings(database: DatabaseSync, scope?: ScanFilter) {
     JOIN selected sa ON sa.id = a.scan_id
     JOIN selected sb ON sb.id = b.scan_id
     WHERE coalesce(sa.repository_generation = sb.repository_generation,sa.target_id = sb.target_id)`);
-  for (const row of matches.iterate(...(scope?.values ?? []))) {
+  for (const row of iterateRows(matches, scope?.values ?? [])) {
     const [before, a, after, b] = JSON.parse(String(row.pair)) as string[];
     const left = key(before, a),
       right = key(after, b);
@@ -102,7 +103,7 @@ export function findingGroups(database: DatabaseSync, scope?: ScanFilter) {
   const entries: Occurrence[] = [];
   const targets = new Map<string, string>();
   const linked = new Set<string>();
-  for (const row of rows.iterate(...(scope?.values ?? []))) {
+  for (const row of iterateRows(rows, scope?.values ?? [])) {
     const entry = JSON.parse(String(row.history)) as Occurrence;
     entries.push(entry);
     if (scope || entry.recorded === null) continue;

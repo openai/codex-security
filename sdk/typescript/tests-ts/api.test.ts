@@ -1813,7 +1813,8 @@ if (request.args?.[0] === "register-cli-scan") {
     const original = DatabaseSync.prototype.prepare;
     DatabaseSync.prototype.prepare = function(sql, ...args) {
       if (/INSERT INTO scans\\b/i.test(sql)) {
-        assert.ok(this.isTransaction);
+        // A nested BEGIN must fail even on Node 22.13, before isTransaction.
+        assert.throws(() => this.exec("BEGIN"), /within a transaction/);
         pause();
         if (${boundary === "rollback"}) throw Error("synthetic registration failure after rename");
       }

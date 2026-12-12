@@ -33,7 +33,7 @@ async function directories() {
   const scanDir = join(root, "scan");
   await mkdir(repository);
   await mkdir(home);
-  await writeFile(join(repository, "source.py"), "value = 1\n");
+  await writeFile(join(repository, "source.ts"), "const value = 1;\n");
   const environment = {
     PATH: process.env["PATH"],
     SystemRoot: process.env["SystemRoot"],
