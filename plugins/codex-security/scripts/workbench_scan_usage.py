@@ -1597,6 +1597,7 @@ def _read_rollout_usage(
                         reads_missing,
                         reasoning_missing,
                         warnings,
+                        previous,
                     )
                 # A leading snapshot can be a restart or the same worker
                 # dropping its parent. Count subsequent receipts separately

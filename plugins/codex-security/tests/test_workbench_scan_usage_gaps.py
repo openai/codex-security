@@ -1,7 +1,14 @@
 """Reconcile worker responses across gaps in cumulative thread reports."""
 
 import pytest
-from test_workbench_scan_usage import START, _allowance_event, _task, _token_event, _tokens
+from test_workbench_scan_usage import (
+    START,
+    _allowance_event,
+    _response_event,
+    _task,
+    _token_event,
+    _tokens,
+)
 from test_workbench_scan_usage import scan_usage as scan_usage
 from test_workbench_scan_usage_snapshots import _read_worker_snapshots, _worker_cache_receipts
 
@@ -305,21 +312,41 @@ def test_missing_response_details_preserve_confirmed_thread_counts(
 @pytest.mark.parametrize("late_position", [0, 1, 2, 3])
 @pytest.mark.parametrize("reads", [0, 6, 10])
 @pytest.mark.parametrize("writes, thread_reads", [(0, 0), (0, None), (10, None), (20, None)])
+@pytest.mark.parametrize(
+    "later_report, final_receipt", [(False, False), (False, True), (True, True)]
+)
 def test_later_missing_reads_cannot_validate_a_parent_replay(
-    scan_usage, tmp_path, late_position, reads, writes, thread_reads
+    scan_usage, tmp_path, late_position, reads, writes, thread_reads, later_report, final_receipt
 ):
     first, late, current, extra = _gap_receipts(20, writes)
     current["payload"]["thread_token_usage"] = _tokens(80, 8, cached_input_tokens=thread_reads)
     for name in ("usage", "turn_token_usage"):
         del extra["payload"][name]["cached_input_tokens"]
     responses = [current, _token_event(START, 80, 8, cached_input_tokens=reads), extra]
+    inputs = 100
+    if later_report:
+        extra["payload"]["thread_token_usage"] = _tokens(
+            100, 10, cached_input_tokens=None, writes=writes
+        )
+    if final_receipt:
+        last = _response_event(START, "scan-worker", "last", 10, 1)
+        del last["payload"]["thread_token_usage"]
+        last["payload"]["turn_token_usage"] = _tokens(
+            40, 4, cached_input_tokens=None, writes=writes
+        )
+        responses.append(last)
+        inputs += 10
     responses.insert(late_position, late)
-    responses.append(_token_event(START, 100, 10, cached_input_tokens=None, writes=writes))
-    following = _token_event(START, 110, 11, cached_input_tokens=reads, writes=writes)
+    responses.append(
+        _token_event(START, inputs, inputs // 10, cached_input_tokens=None, writes=writes)
+    )
+    following = _token_event(
+        START, inputs + 10, inputs // 10 + 1, cached_input_tokens=reads, writes=writes
+    )
     tokens = _next_turn(
         scan_usage, tmp_path, first, responses, 80, 0, following, parent_reads=reads
     )
-    assert tokens["totalTokens"] == 121
+    assert tokens["totalTokens"] == (132 if final_receipt else 121)
     assert tokens["cachedInputTokens"] == reads
     assert tokens["cacheWriteInputTokens"] == writes
 

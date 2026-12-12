@@ -58,6 +58,7 @@ class _CacheLimits:
         reads_missing: bool,
         reasoning_missing: bool,
         warnings: set[str],
+        previous: dict[str, int],
     ) -> _CacheLimits | None:
         limits = self.before_receipt(prior, thread, usage)
         self.add(usage, reads_missing, reasoning_missing)
@@ -68,7 +69,7 @@ class _CacheLimits:
             if limits.exceeded(thread):
                 warnings.add("token_breakdown_unavailable")
             else:
-                limits.confirm(thread)
+                limits.confirm(thread, previous)
         return limits
 
     def before_receipt(
@@ -156,7 +157,7 @@ class _CacheLimits:
             prior.unclassified_outputs + turn.unclassified_outputs + delta.unclassified_outputs,
         )
 
-    def confirm(self, thread: dict[str, int]) -> None:
+    def confirm(self, thread: dict[str, int], previous: dict[str, int] | None = None) -> None:
         # A complete subtotal closes earlier gaps. Only later responses
         # can add capacity. A partial write report sets just a lower bound.
         if "reasoningOutputTokens" in thread:
@@ -173,7 +174,14 @@ class _CacheLimits:
         self.writes = min(self.writes, self.combined - self.known_reads)
         self.combined = min(self.combined, self.reads + self.writes)
 
-        self.read_limit = (self.inputs, self.outputs, self.reads)
+        # A pending snapshot keeps its own read limit until another snapshot
+        # replaces it. Later thread totals may include inputs it cannot use.
+        if (
+            previous is None
+            or self.read_limit is None
+            or self.read_limit[:2] != (previous["inputTokens"], previous["outputTokens"])
+        ):
+            self.read_limit = (self.inputs, self.outputs, self.reads)
 
     def fits_earlier_reads(self, previous: dict[str, int]) -> bool:
         # A later response that omits reads cannot explain reads already
