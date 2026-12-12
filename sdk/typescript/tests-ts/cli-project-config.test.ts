@@ -1567,6 +1567,43 @@ test.each(["dotted", "nested"])(
   },
 );
 
+test.each(["openrouter", "fireworks"] as const)(
+  "--provider %s rejects project credential commands before session setup",
+  async (provider) => {
+    const input = await fixture({
+      codex: {
+        model: "sample-model",
+        ...(provider === "openrouter"
+          ? {
+              model_providers: {
+                openrouter: { auth: { command: "sample-helper" } },
+              },
+            }
+          : {
+              profile: "review",
+              profiles: {
+                review: {
+                  "model_providers.fireworks.auth.args": ["sample-arg"],
+                },
+              },
+            }),
+      },
+    });
+    const onConfig = mock<(_config: CodexSecurityConfig) => void>();
+    const cli = createCliTest(main);
+    expect(
+      await cli.runCli(
+        ["scan", "-c", input.config, "--provider", provider],
+        input.dependencies({ onConfig }),
+      ),
+    ).not.toBe(0);
+    expect(cli.stderr.text()).toContain(
+      `cannot set model_providers.${provider}.auth`,
+    );
+    expect(onConfig).not.toHaveBeenCalled();
+  },
+);
+
 test("presets leave non-table provider settings for native validation", () => {
   const projectLayers: JsonObject[] = [
     { model_providers: false },

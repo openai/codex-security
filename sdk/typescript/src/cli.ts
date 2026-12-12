@@ -14868,8 +14868,7 @@ function completeProviderOverrides(
 ): JsonObject {
   requireExternalProviderModel(effective, scanModelProvider(effective));
   if (!isExternalModelProvider(provider)) return explicit;
-  // Only missing fields belong in the CLI layer. Leave project and file
-  // profile settings in their original layers, including command auth.
+  // Fill gaps without overriding explicit settings or native profile auth.
   const providers = resolveCodexProfile(effective)["model_providers"] ?? {};
   if (!isConfigTable(providers)) return explicit;
   const configured = providers[provider] ?? {};

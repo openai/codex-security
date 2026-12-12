@@ -15,6 +15,7 @@ import Ajv from "ajv";
 import {
   DEFAULT_CODEX_CONFIG,
   deepMerge,
+  isExternalModelProvider,
   providerOverrideLayer,
   type JsonObject,
 } from "./config.js";
@@ -331,6 +332,21 @@ export function resolveNativeConfig(project?: JsonObject, cli?: JsonObject) {
 
   const projectLayer = providerOverrideLayer(project);
   const cliLayer = providerOverrideLayer(cli);
+  // A CLI preset must never activate or modify a credential command from
+  // the project file. A profile selected outside the project can apply too.
+  const provider = cliLayer["model_provider"];
+  if (isExternalModelProvider(provider)) {
+    const profiles = table(projectLayer, "profiles") ?? {};
+    for (const config of [projectLayer, ...Object.values(profiles)]) {
+      if (!isRecord(config)) continue;
+      const settings = asRecord(table(config, "model_providers")?.[provider]);
+      if (settings?.["auth"] != null) {
+        throw new ConfigurationError(
+          `Project configuration cannot set model_providers.${provider}.auth for a CLI-selected provider. Configure command authentication in a native Codex profile.`,
+        );
+      }
+    }
+  }
   visit("codex", DEFAULT_CODEX_CONFIG, projectLayer, cliLayer);
   return {
     codexOverrides: deepMerge(projectLayer, cliLayer),
