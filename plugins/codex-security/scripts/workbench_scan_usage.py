@@ -13,7 +13,7 @@ import sys
 import tempfile
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -22,16 +22,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from snapshot_sqlite import readonly_sqlite_uri
 from workbench.storage import archive_source_directory, worker_usage_directory
 from workbench.usage_clocks import (
+    TOKEN_FIELDS,
     RolloutEvent,
     RolloutEvents,
     RolloutUsage,
+    WriteCounters,
     _breakdown,
     _confirmed_write_times,
+    _corrects_count,
     _merge_rollout_clocks,
+    _merge_write_counters,
     _prefer_usage,
     _preserves_sdk_count,
     _retain_reported_writes,
+    _rollout_fields,
     _same_sdk_count,
+    _saved_rollout_counts,
     _sdk_clocks,
     _sdk_confirmations,
     _sdk_cutoffs,
@@ -40,14 +46,6 @@ from workbench.usage_clocks import (
 )
 from workbench_target_state import _timestamp_ns
 
-TOKEN_FIELDS = {
-    "input_tokens": "inputTokens",
-    "cached_input_tokens": "cachedInputTokens",
-    "cache_write_input_tokens": "cacheWriteInputTokens",
-    "output_tokens": "outputTokens",
-    "reasoning_output_tokens": "reasoningOutputTokens",
-    "total_tokens": "totalTokens",
-}
 STATE_DATABASE_NAME = re.compile(r"state_(\d+)\.sqlite")
 STATE_DATABASE_TIMEOUT_SECONDS = 1.0
 
@@ -81,6 +79,7 @@ def stored_scan_cost_fields(value: str | None, *, for_merge: bool = False) -> di
             ("rolloutTokenTime", bool),
             ("rolloutTimes", dict),
             ("rolloutWriteTimes", dict),
+            ("rolloutWriteCounters", dict),
             ("rolloutCounts", dict),
             ("sdkCutoffs", dict),
             ("sdkConfirmations", dict),
@@ -171,24 +170,7 @@ def merge_scan_usage_fields(
     if collected is not None:
         source = {"usage": collected, "rolloutTokenTime": True}
         if rollout_events:
-            # Failed and losing attempts belong in coverage only.
-            source["tokenScope"] = sorted(rollout_events)
-            source["rolloutTimes"] = {
-                key: event.at for key, event in rollout_events.items() if event.at is not None
-            }
-            source["sdkObservedAt"] = {
-                key: event.sdk_at
-                for key, event in rollout_events.items()
-                if event.sdk_at is not None
-            }
-            source["rolloutWriteTimes"] = {
-                key: event.writes_at
-                for key, event in rollout_events.items()
-                if event.writes_at is not None
-            }
-            # A first rollout can confirm or correct a saved SDK reading.
-            # Keep the counts even for threads that have no rollout time yet.
-            source["rolloutCounts"] = {key: event.counts for key, event in rollout_events.items()}
+            source.update(_rollout_fields(rollout_events))
         observations = (*observations, source)
     sources = []
     merged: dict[str, Any] = {}
@@ -628,41 +610,6 @@ def collect_scan_usage_safely(
         return _unavailable_usage("usage_collection_failed")
 
 
-def _saved_rollout_counts(
-    stored: Mapping[str, Any], scope: set[str], workers: Mapping[str, Any], parents: set[str]
-) -> dict[str, dict[str, int]]:
-    """Recover an omitted SDK subtotal only when one worker accounts for the difference."""
-    counts = stored.get("rolloutCounts", {})
-    threads = {key for key in scope if key.startswith("thread:")} - parents
-    missing = threads - counts.keys()
-    if (
-        not stored.get("rolloutTimes")
-        or len(missing) != 1
-        or len(threads) != workers["threadCount"]
-    ):
-        return counts
-    # Older records stored only timed counts. The parent can also omit
-    # writes, so subtract known workers from their own role's subtotal.
-    known = [counts[key] for key in threads & counts.keys()]
-    remainder = {
-        field: workers[field] - sum(row[field] for row in known) for field in TOKEN_FIELDS.values()
-    }
-    if min(remainder.values()) < 0 or _uncached_input(remainder) < 0:
-        return counts
-    if workers.get("cacheWriteInputTokensReported") is False and all(
-        row.get("cacheWriteInputTokensReported") is not False for row in known
-    ):
-        remainder["cacheWriteInputTokensReported"] = False
-    return {**counts, missing.pop(): remainder}
-
-
-def _corrects_count(current: Mapping[str, Any], saved: Mapping[str, Any]) -> bool:
-    # Gaining or losing the reporting flag cannot date a sibling's correction.
-    if all(current[key] == saved[key] for key in TOKEN_FIELDS.values()):
-        return False
-    return not (_same_sdk_count(current, saved) or _preserves_sdk_count(current, saved))
-
-
 def collect_retry_usage(
     connection: sqlite3.Connection,
     scan: sqlite3.Row,
@@ -713,8 +660,11 @@ def collect_retry_usage(
     confirmations = _sdk_confirmations(stored)
     # Without a separate write time, a matching rollout confirmed both
     # counters together, even if a later parent kept it out of rolloutTimes.
+    matched = _merge_write_counters(
+        current, events, counts, surviving, stored.get("rolloutWriteCounters", {}), parents
+    )
     stale_writes = _retain_reported_writes(
-        current, events, counts, {**confirmations, **surviving}, write_times, parents
+        current, events, counts, {**confirmations, **surviving}, write_times, parents | matched
     )
     if _token_quality(current) < _token_quality(previous):
         return stored, current, False
@@ -742,7 +692,12 @@ def collect_retry_usage(
             current[field] += delta
             current["byRole"]["workers"][field] += delta
         if best == counts[key]:
-            events[key] = RolloutEvent(at, best, write_times.get(key))
+            events[key] = RolloutEvent(
+                at,
+                best,
+                write_times.get(key),
+                sdk_writes=key in write_times and write_times[key] is None,
+            )
         else:
             events[key] = RolloutEvent(at, best)
         if best != reading:
@@ -751,6 +706,7 @@ def collect_retry_usage(
     # A fresh correction for one worker cannot authorize another worker's
     # stale rollout. Keep that worker's SDK counts in both totals.
     newer: set[str] = set()
+    older: dict[str, str | None] = {}
     replayed = stale_writes
     # SDK observations order attempts within the same scan. A newer
     # attempt cannot by itself validate a replay of the parent rollout.
@@ -758,7 +714,7 @@ def collect_retry_usage(
         events[key].at is None or _timestamp_ns(events[key].at) < _timestamp_ns(times[key])
         for key in parents & times.keys() & events.keys()
     )
-    sdk_times = {} if parent_replayed else stored.get("sdkObservedAt", {})
+    sdk_times = stored.get("sdkObservedAt", {})
     for key, cutoff in cutoffs.items():
         if key not in events or key in parents:
             continue
@@ -789,16 +745,19 @@ def collect_retry_usage(
             confirmed = events[key].confirmed(
                 confirmations.get(key), write_times.get(key, times.get(key))
             )
-            events[key] = RolloutEvent(confirmed_at, reading, confirmed.writes_at, confirmed.sdk_at)
+            events[key] = replace(confirmed, at=confirmed_at)
             continue
         if at is None:
             observed = events[key].sdk_at
-            if (
-                observed is not None
-                and key in sdk_times
-                and _timestamp_ns(observed) > _timestamp_ns(sdk_times[key])
-            ):
-                newer.add(key)
+            if observed is not None and key in sdk_times:
+                prior = _timestamp_ns(sdk_times[key])
+                if _timestamp_ns(observed) < prior and _token_quality(reading) == _token_quality(
+                    counts[key]
+                ):
+                    # Removing a newer attempt cannot make this one current.
+                    older[key] = confirmed_at
+                elif not parent_replayed and _timestamp_ns(observed) > prior:
+                    newer.add(key)
             continue
         cutoff = confirmed_at or cutoff
         if cutoff is None or _timestamp_ns(at) > _timestamp_ns(cutoff):
@@ -814,7 +773,7 @@ def collect_retry_usage(
     # reading can still win on quality and needs the verified clocks.
     stale = False
     lost_writes = False
-    corrected_writes = set()
+    corrected_writes = {key for key in matched if events[key].counts != counts[key]}
     for key, at in surviving.items():
         if key not in events:
             stale = True
@@ -828,8 +787,9 @@ def collect_retry_usage(
                 continue
             saved = counts[key]
             writes_at = write_times.get(key)
-            if events[key].supplies_writes(saved, writes_at):
-                if writes_at is not None:
+            sdk_only = key in write_times and writes_at is None
+            if events[key].supplies_writes(saved, writes_at, sdk_only):
+                if writes_at is not None or sdk_only:
                     corrected_writes.add(key)
                 writes_at = events[key].writes_at or observed
             if key not in corrected_writes and not _preserves_sdk_count(reading, saved):
@@ -839,7 +799,7 @@ def collect_retry_usage(
                 stale = True
                 continue
             events[key] = (
-                events[key].confirmed(at, writes_at or at)
+                events[key].confirmed(at, writes_at if sdk_only else writes_at or at)
                 if reading == saved
                 else RolloutEvent(at, reading, writes_at)
             )
@@ -849,6 +809,16 @@ def collect_retry_usage(
             key not in counts or _corrects_count(reading, counts[key])
         ):
             newer.add(key)
+    # Keep the saved receipt without making a partial change on a replayed
+    # sibling look like a confirmed correction.
+    if older and (
+        not replayed
+        or newer
+        or corrected_writes
+        or all(event.counts == counts.get(key) for key, event in events.items() if key not in older)
+    ):
+        for key, confirmed_at in older.items():
+            replace_worker(key, counts[key], confirmed_at)
     if replayed and (newer or corrected_writes):
         # Keep an untimed SDK fallback from undoing a sibling's count
         # when a separate worker supplies a dated correction.
@@ -907,6 +877,12 @@ def collect_retry_usage(
                 key: at
                 for key, at in write_times.items()
                 if key in surviving or key in confirmations
+            }
+        if "rolloutWriteCounters" in stored:
+            stored["rolloutWriteCounters"] = {
+                key: rows
+                for key, rows in stored["rolloutWriteCounters"].items()
+                if key in surviving
             }
         if surviving:
             previous["tokensUpdatedAt"] = max(surviving.values(), key=_timestamp_ns)
@@ -1019,6 +995,7 @@ def collect_scan_usage(
     rate_limits: dict[str, dict[str, Any]] = {}
     rollout_times: dict[str, datetime] = {}
     write_times: dict[str, str] = {}
+    counters: dict[str, WriteCounters] = {}
     accepted_thread_ids: set[str] = set()
     measured_threads: dict[str, dict[str, int]] = {}
     complete_native_thread_ids: set[str] = set()
@@ -1076,6 +1053,8 @@ def collect_scan_usage(
             complete_native_thread_ids.add(session.thread_id)
         if usage.tokens_updated_at is not None:
             rollout_times[session.thread_id] = usage.tokens_updated_at
+            if rows := usage.write_counters():
+                counters[session.thread_id] = rows
             if (
                 (
                     usage.tokens["cacheWriteInputTokens"]
@@ -1106,6 +1085,7 @@ def collect_scan_usage(
         if native is None or _prefer_usage(best, native):
             measured_threads[receipt_thread_id] = best
             write_times.pop(receipt_thread_id, None)
+            counters.pop(receipt_thread_id, None)
             accepted_thread_ids.add(receipt_thread_id)
             runtime_receipts_used = True
             if native is not None and _token_quality(best) > _token_quality(native):
@@ -1165,7 +1145,12 @@ def collect_scan_usage(
                 at.isoformat() if at else None,
                 counts,
                 write_times.get(identity),
-                reading.get("observedAt") if at is None else None,
+                reading.get("observedAt"),
+                sdk_writes=at is not None
+                and "observedAt" in reading
+                and counts.get("cacheWriteInputTokensReported") is False
+                and counts["cacheWriteInputTokens"] > 0,
+                counters=counters.get(identity),
             )
     tokens_updated_at = max(rollout_times.values(), default=None)
     if (completed_turn_id is not None or runtime_receipts_used) and tokens_updated_at is not None:

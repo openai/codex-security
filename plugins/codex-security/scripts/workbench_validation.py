@@ -16,6 +16,7 @@ from typing import Any
 # Some plugin hosts launch Python with safe-path isolation enabled.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import finalize_scan_contract as finalizer
+from workbench.usage_clocks import _CACHE_FIELDS, _counter_totals_match
 from workbench_constants import optional_text as optional_text
 from workbench_scan_usage import TOKEN_FIELDS, valid_account_rate_limit
 from workbench_scan_usage import (
@@ -212,6 +213,24 @@ def _valid_measured_scan_usage(usage: object) -> bool:
     return True
 
 
+def _valid_write_counters(rows: Any, counts: dict[str, int], at: str) -> bool:
+    return (
+        isinstance(rows, list)
+        and len(rows) > 1
+        and all(
+            isinstance(row, dict)
+            and row.keys() == {*_CACHE_FIELDS, "at"}
+            and all(type(row[field]) is int and row[field] >= 0 for field in _CACHE_FIELDS)
+            and row["inputTokens"] > 0
+            and row["cachedInputTokens"] + row["cacheWriteInputTokens"] <= row["inputTokens"]
+            and usage_timestamp(row["at"]) is not None
+            and usage_timestamp(row["at"]) <= usage_timestamp(at)
+            for row in rows
+        )
+        and _counter_totals_match(rows, counts)
+    )
+
+
 def _valid_rollout_counts(row: Any) -> bool:
     fields = set(TOKEN_FIELDS.values())
     return (
@@ -314,6 +333,17 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
                         and all(usage_timestamp(at) is not None for at in observed.values())
                     ):
                         allowed.add("sdkObservedAt")
+                    counters = cost.get("rolloutWriteCounters")
+                    if (
+                        isinstance(counters, dict)
+                        and counters
+                        and counters.keys() <= times.keys()
+                        and all(
+                            _valid_write_counters(rows, counts[key], times[key])
+                            for key, rows in counters.items()
+                        )
+                    ):
+                        allowed.add("rolloutWriteCounters")
                     write_bounds = times
                     confirmations = cost.get("sdkConfirmations")
                     if (
@@ -335,11 +365,20 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
                         and write_times
                         and write_times.keys() <= write_bounds.keys()
                         and all(
-                            usage_timestamp(at) is not None
-                            and usage_timestamp(at) < usage_timestamp(write_bounds[key])
-                            and (
-                                counts[key].get("cacheWriteInputTokensReported") is not False
-                                or counts[key]["cacheWriteInputTokens"] > 0
+                            (
+                                at is None
+                                and counts[key].get("cacheWriteInputTokensReported") is False
+                                and counts[key]["cacheWriteInputTokens"] > 0
+                                and "sdkObservedAt" in allowed
+                                and key in observed
+                            )
+                            or (
+                                usage_timestamp(at) is not None
+                                and usage_timestamp(at) < usage_timestamp(write_bounds[key])
+                                and (
+                                    counts[key].get("cacheWriteInputTokensReported") is not False
+                                    or counts[key]["cacheWriteInputTokens"] > 0
+                                )
                             )
                             for key, at in write_times.items()
                         )
