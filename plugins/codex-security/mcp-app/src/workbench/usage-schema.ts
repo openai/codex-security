@@ -1,6 +1,12 @@
 import * as z from "zod/v4";
+import { isRecord } from "../record";
 import type { mergeScanUsageFields } from "./usage-merge";
-import { timestamp, tokenFields, UsageRequiresPython } from "./usage-values";
+import {
+  parseUsageJson,
+  timestamp,
+  tokenFields,
+  UsageRequiresPython,
+} from "./usage-values";
 
 export const costWarning = "cost_estimate_covers_earlier_usage";
 const integer = z.int();
@@ -106,23 +112,50 @@ const measured = z
           warnings.every((item) => item === costWarning)
       : Boolean(missingThreadCount || warnings.length);
   });
+// Cost estimates may carry additional pricing metadata.
+const estimate = z
+  .looseObject({
+    ...counts,
+    model: identity,
+    estimatedUsd: z.number().nonnegative(),
+  })
+  .refine(withinInput);
 const stored = z
   .strictObject({
     usage: z.discriminatedUnion("coverage", [unavailable, measured]),
-    // Cost estimates may carry additional pricing metadata.
-    cost: z
-      .looseObject({
-        ...counts,
-        model: identity,
-        estimatedUsd: z.number().nonnegative(),
-      })
-      .refine(withinInput)
-      .optional(),
+    cost: estimate.optional(),
     costObservedAt: instant.optional(),
   })
   .refine(
     (value) => value.costObservedAt === undefined || value.cost !== undefined,
   );
+
+export function parseScanCost(value?: string): {
+  cost?: Record<string, unknown>;
+  usage?: Record<string, unknown>;
+} {
+  if (value === undefined) return {};
+  let parsed: unknown;
+  try {
+    if (value.startsWith("\ufeff")) throw new SyntaxError();
+    parsed = parseUsageJson(Buffer.from(value), true);
+  } catch (error) {
+    if (error instanceof UsageRequiresPython) throw error;
+    throw new Error("Scan cost must be a valid JSON object.");
+  }
+  if (isRecord(parsed) && "usage" in parsed) {
+    if ("costObservedAt" in parsed)
+      throw new Error("Scan cost includes invalid measured token usage.");
+    // Some older Python timestamps cannot be represented by this parser.
+    if (!stored.safeParse(parsed).success) throw new UsageRequiresPython();
+    return parsed;
+  }
+  if (!isRecord(parsed) || !estimate.safeParse(parsed).success)
+    throw new Error(
+      "Scan cost must include a model, nonnegative token counts, and an estimated USD amount.",
+    );
+  return { cost: parsed };
+}
 
 export function encodeScanCost(
   fields: ReturnType<typeof mergeScanUsageFields>,

@@ -2435,6 +2435,8 @@ function workbench(
         command === "save-workspace")) ||
     command === "get-scan" ||
     isHandoffCommand(command) ||
+    command === "cancel-scan" ||
+    command === "fail-scan" ||
     command === "list-findings" ||
     command === "acknowledge-deep-scan-result" ||
     command === "list-global-findings" ||

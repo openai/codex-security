@@ -4,7 +4,7 @@ import { isRecord } from "../record";
 import { isSafeNonNegativeInteger } from "../token-usage";
 import { scanStartKey } from "./scan-summary";
 import { costWarning } from "./usage-schema";
-export { encodeScanCost } from "./usage-schema";
+export { encodeScanCost, parseScanCost } from "./usage-schema";
 import { tokenFields, UsageRequiresPython } from "./usage-values";
 
 type Fields = Record<string, unknown>;
@@ -77,18 +77,25 @@ function mergeCoverage(previous: Fields, observed: Fields): Fields {
 
 // Rank the subtotal independently of coverage. A fresh read of an older
 // rollout event must not undo a previously observed cache correction.
-function best(a: Fields, b: Fields) {
+function best(readings: Fields[]) {
   const total = (value: Fields) =>
     "totalTokens" in value ? count(value.totalTokens) : -1;
-  const quality =
+  const quality = (a: Fields, b: Fields) =>
     total(a) - total(b) ||
     Number(a.cacheWriteInputTokensReported !== false) -
       Number(b.cacheWriteInputTokensReported !== false);
-  if (quality) return quality > 0 ? a : b;
-  const first = time(a.tokensUpdatedAt),
-    second = time(b.tokensUpdatedAt);
-  if (first && second && first !== second) return first > second ? a : b;
-  return time(a.observedAt) > time(b.observedAt) ? a : b;
+  const largest = readings.reduce((a, b) => (quality(a, b) > 0 ? a : b));
+  const tied = readings.filter((item) => !quality(largest, item));
+  const latest = tied
+    .map((item) => time(item.tokensUpdatedAt))
+    .sort()
+    .pop();
+  return tied
+    .filter(
+      (item) =>
+        !time(item.tokensUpdatedAt) || time(item.tokensUpdatedAt) === latest,
+    )
+    .reduce((a, b) => (time(a.observedAt) > time(b.observedAt) ? a : b));
 }
 
 function priceMatches(cost: Fields, usage: Fields) {
@@ -107,31 +114,54 @@ function priceMatches(cost: Fields, usage: Fields) {
     : writes === usage.cacheWriteInputTokens;
 }
 
-// Finalization supplies a new usage observation without a new price.
+function selectCost(observations: Fields[], usage: Fields) {
+  const estimates = observations.flatMap((item) => {
+    if (!isRecord(item.cost)) return [];
+    const at =
+      "costObservedAt" in item
+        ? item.costObservedAt
+        : isRecord(item.usage)
+          ? item.usage.observedAt
+          : undefined;
+    const matches = Number(priceMatches(item.cost, usage));
+    const tokens = count(
+      count(item.cost.inputTokens) + count(item.cost.outputTokens),
+    );
+    return [{ cost: item.cost, at, matches, tokens }];
+  });
+  if (!estimates.length) return;
+  return estimates.reduceRight((latest, earlier) => {
+    const match = earlier.matches - latest.matches;
+    const quality =
+      (usage.coverage === "complete" ? match : 0) ||
+      earlier.tokens - latest.tokens ||
+      match;
+    if (quality) return quality > 0 ? earlier : latest;
+    // Without a timestamp the most recent receipt wins.
+    return time(latest.at) && time(earlier.at) > time(latest.at)
+      ? earlier
+      : latest;
+  });
+}
+
 export function mergeScanUsageFields(
   stored: Fields,
   observed: { usage: Fields },
+  receipt: Fields = {},
 ): {
   usage: Fields;
   cost?: Fields;
   costObservedAt?: unknown;
 } {
-  if ("cost" in observed || !isRecord(stored.usage))
-    throw new UsageRequiresPython();
-  const previous = stored.usage,
-    current = observed.usage;
+  const observations: Fields[] = [stored, receipt, observed];
+  const measurements = observations.map((item) => item.usage).filter(isRecord);
   const reading = (value: Fields) =>
     "tokensObservedAt" in value
       ? { ...value, observedAt: value.tokensObservedAt }
       : value;
-  const selected = best(reading(previous), reading(current));
-  const coverage = hasCoverage(previous)
-    ? hasCoverage(current)
-      ? mergeCoverage(previous, current)
-      : previous
-    : hasCoverage(current)
-      ? current
-      : undefined;
+  const selected = best(measurements.map(reading));
+  const covered = measurements.filter(hasCoverage);
+  const coverage = covered.length ? covered.reduce(mergeCoverage) : undefined;
   const usage: Fields = { ...selected };
   if (coverage && coverage !== selected) {
     if (usage.observedAt != null && usage.observedAt !== coverage.observedAt)
@@ -154,7 +184,7 @@ export function mergeScanUsageFields(
   }
 
   const limits = new Map<string, Fields>();
-  for (const value of [previous, current]) {
+  for (const value of measurements) {
     const snapshots = value.accountRateLimits ?? [];
     if (!Array.isArray(snapshots)) throw new UsageRequiresPython();
     for (const limit of snapshots) {
@@ -168,8 +198,9 @@ export function mergeScanUsageFields(
   }
   if (limits.size) usage.accountRateLimits = [...limits.values()];
 
-  const cost = stored.cost;
-  if (!isRecord(cost)) return { usage };
+  const estimate = selectCost(observations, usage);
+  if (!estimate) return { usage };
+  const { cost, at: pricedAt } = estimate;
   if (hasCoverage(usage) && "totalTokens" in usage) {
     const warnings = new Set(strings(usage.warnings ?? []));
     const stale = !priceMatches(cost, usage);
@@ -182,8 +213,6 @@ export function mergeScanUsageFields(
       else delete usage.warnings;
     }
   }
-  const pricedAt =
-    "costObservedAt" in stored ? stored.costObservedAt : previous.observedAt;
   return {
     usage,
     cost,
