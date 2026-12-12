@@ -91,6 +91,13 @@ test(
           : fields;
         return JSON.parse(
           execFileSync(process.execPath, [helper, name], {
+            // This fixture exercises ordinary Git text edits. Host-wide LFS
+            // or conversion filters require the conservative replay path.
+            env: {
+              ...process.env,
+              GIT_CONFIG_GLOBAL: "/dev/null",
+              GIT_CONFIG_NOSYSTEM: "1",
+            },
             input: JSON.stringify({ stateDirectory: copy, payload }),
             encoding: "utf8",
             stdio: "pipe",
