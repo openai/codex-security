@@ -1,19 +1,30 @@
 import { normalizedScanRelativePath } from "./contract-values.js";
-import {
-  readCompletedThreatModelPath,
-  readSealedThreatModelExport,
-} from "./contract.js";
-import type { ScanManifest } from "./models.js";
+import type { FindingLocation, ScanManifest } from "./models.js";
 import { workbenchArgs } from "./workbench-arguments.js";
+import { isUtf8 } from "node:buffer";
 import { spawn } from "node:child_process";
 import { realpath as callbackRealpath } from "node:fs";
-import { access, constants, lstat, realpath } from "node:fs/promises";
+import { access, constants, lstat, readFile, realpath } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { finished as watchFinished, Writable } from "node:stream";
 import { finished, pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import type { JsonObject } from "./config.js";
 import { resolveConfigPath } from "./config-path.js";
+import {
+  readCompletedThreatModelPath,
+  readSealedFindingsExport,
+  readThreatModelExport,
+  type SealedFindingsExport,
+} from "./contract.js";
+import { checkTemplateOutput, writeExportFile } from "./artifact-output.js";
+import { contractHelper } from "./bundled-plugin.js";
+import {
+  primaryLocation,
+  renderFindingsCsv,
+  renderServiceNowAvit,
+} from "./findings-csv.js";
+import { findingsSarif } from "./findings-sarif.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   abortable,
@@ -271,10 +282,14 @@ export async function readThreatModelPath(
   }
 }
 
-async function supportsModelExport(): Promise<boolean> {
-  // Keep the Python reader's sharing and reparse-point checks on Windows.
-  if (process.platform !== "linux") return process.platform === "darwin";
-  // The Linux reader looks up files through held directory descriptors.
+async function supportsSealedFileLookup(
+  format: ExportFormat,
+): Promise<boolean> {
+  // Preserve the existing JSON route. New projections on Windows still
+  // rely on the Python reader's reparse-point and sharing checks.
+  if (process.platform !== "linux")
+    return process.platform === "darwin" || format === "json";
+  // On Linux the Node reader walks children through held parent descriptors.
   try {
     await access("/proc/self/fd", constants.X_OK);
     return true;
@@ -283,34 +298,165 @@ async function supportsModelExport(): Promise<boolean> {
   }
 }
 
+// The artifact helper escapes non-printable characters in errors, including
+// user-supplied paths. Preserve that boundary for in-process exports.
+function exportFailure(cause: unknown): never {
+  if (!(cause instanceof Error)) throw cause;
+  const message = cause.message.replace(/[\p{C}\p{Z}]/gu, (char) => {
+    if (char === " ") return char;
+    if (char === "\n") return "\\n";
+    if (char === "\t") return "\\t";
+    if (char === "\r") return "\\r";
+    const code = char.codePointAt(0)!;
+    const hex = code.toString(16);
+    if (code <= 255) return "\\x" + hex.padStart(2, "0");
+    if (code <= 65535) return "\\u" + hex.padStart(4, "0");
+    return "\\U" + hex.padStart(8, "0");
+  });
+  if (message === cause.message) throw cause;
+  throw new CodexSecurityError(message, { cause });
+}
+
+async function projectFindings(
+  format: Exclude<ExportFormat, "md">,
+  options: ArtifactExportArguments,
+) {
+  const { scanDir, sourceRoot, signal } = options;
+  const source = await resolveArtifactSource(sourceRoot);
+  let root;
+  if (source) {
+    root = await realpath(source.path, { encoding: "buffer" }).catch(
+      () => undefined,
+    );
+    if (!root || !(await lstat(root).catch(() => undefined))?.isDirectory())
+      throw new CodexSecurityError(
+        "source root: expected an existing directory",
+      );
+  }
+  const scan = await readSealedFindingsExport(scanDir, signal, format);
+  return {
+    scanIdentity: scan.scanIdentity,
+    ...(await renderFindings(scan, format, options, root)),
+  };
+}
+
+async function renderFindings(
+  scan: SealedFindingsExport,
+  format: Exclude<ExportFormat, "md">,
+  { savedDeferredCount, avitTemplate, signal }: ArtifactExportArguments,
+  root?: Buffer,
+) {
+  // SARIF carries review notifications inside the report.
+  if (format === "sarif") {
+    const hashes: Map<FindingLocation, string> | undefined = root
+      ? await (
+          await contractHelper()
+        ).sarifSourceHashes(
+          root,
+          scan.findings.findings.map(primaryLocation),
+          signal,
+        )
+      : undefined;
+    return {
+      contents: findingsSarif(scan, savedDeferredCount, hashes),
+      stderr: "",
+    };
+  }
+
+  const count = scan.deferredCount ?? savedDeferredCount;
+  const stderr = count
+    ? `codex-security: warning: Deferred review items: ${count}\n`
+    : "";
+  if (format === "json") return { contents: scan.findingsBytes, stderr };
+  const rows = scan.findings.findings;
+  if (format === "csv")
+    return { contents: renderFindingsCsv(rows, scan.mode), stderr };
+
+  const path = avitTemplate!; // Required by resolveArtifactFormat.
+  const template = await readFile(path, { signal }).catch((error: Error) => {
+    signal?.throwIfAborted();
+    throw new CodexSecurityError(
+      `Could not read AVIT template ${path}: ${error.message}`,
+      { cause: error },
+    );
+  });
+  const avit = renderServiceNowAvit(rows, template, path);
+  return { contents: avit.contents, stderr: stderr + avit.stderr };
+}
+
 export async function runArtifactExport(
   arguments_: ArtifactExportArguments,
   output?: ArtifactOutput,
   diagnostics: ArtifactOutput = process.stderr,
 ): Promise<string | undefined> {
   const artifact = arguments_.artifact ?? "findings";
-  resolveArtifactFormat(artifact, arguments_.format, arguments_.avitTemplate);
+  const { format, signal } = arguments_;
+  resolveArtifactFormat(artifact, format, arguments_.avitTemplate);
   if (
-    artifact === "threat-model" &&
-    arguments_.output === "-" &&
+    (artifact === "findings" || artifact === "threat-model") &&
+    Object.hasOwn(ARTIFACT_EXPORT_FILENAMES, format) &&
+    (!arguments_.includeMetadata ||
+      (format === "md" && arguments_.output !== "-")) &&
     arguments_.pythonPath === undefined &&
-    !arguments_.includeMetadata &&
-    (await supportsModelExport())
+    (arguments_.output === "-" || process.platform === "linux") &&
+    (await supportsSealedFileLookup(format))
   ) {
-    if (arguments_.sourceRoot !== undefined)
+    if (arguments_.sourceRoot !== undefined && format !== "sarif") {
       throw new CodexSecurityError(
         "source-root is only supported for SARIF exports",
       );
-    const { signal } = arguments_;
-    const markdown = await readSealedThreatModelExport(
-      arguments_.scanDir,
-      signal,
-    );
+    }
+    if (arguments_.avitTemplate && arguments_.output !== "-")
+      await checkTemplateOutput(
+        arguments_.avitTemplate,
+        arguments_.output,
+      ).catch(exportFailure);
+    const projection =
+      format === "md"
+        ? readThreatModelExport(arguments_.scanDir, signal)
+        : projectFindings(format, arguments_);
+    const result = await projection.catch((error: Error) => {
+      signal?.throwIfAborted();
+      const missing = error.cause as NodeJS.ErrnoException | undefined;
+      const path = resolve(arguments_.scanDir);
+      if (missing?.code === "ENOENT" && missing.path?.toString() === path)
+        exportFailure(
+          new CodexSecurityError(
+            `scan directory ${path}: expected an existing non-symlink directory: [Errno 2] No such file or directory: '${path}'`,
+            { cause: error },
+          ),
+        );
+      exportFailure(error);
+    });
+    const { contents: bytes, scanIdentity } = result;
+    const stderr = "stderr" in result ? result.stderr : "";
     signal?.throwIfAborted();
-    if (markdown !== undefined) {
-      if (output === undefined) return markdown;
-      // Let a pending stdout write observe its eventual error even after abort.
-      await abortable(() => writeArtifactOutput(output, markdown), signal);
+    if (arguments_.output === "-") {
+      if (stderr) writeOptionalDiagnostic(diagnostics, stderr);
+      if (output === undefined) return bytes.toString("utf8");
+      // Let the writer handle its pending callback and any late stream error.
+      await abortable(
+        () => writeArtifactOutput(output, artifactChunks(bytes, signal)),
+        signal,
+      );
+      return;
+    }
+    if (
+      await writeExportFile(
+        arguments_,
+        ARTIFACT_EXPORT_FILENAMES[format],
+        bytes,
+        scanIdentity,
+        "unsealed" in result && result.unsealed,
+      ).catch(exportFailure)
+    ) {
+      if (stderr) writeOptionalDiagnostic(diagnostics, stderr);
+      if (arguments_.includeMetadata && "threatModel" in result)
+        return JSON.stringify({
+          path: resolve(arguments_.output),
+          provenance: result.provenance,
+          threatModel: result.threatModel,
+        });
       return;
     }
   }
@@ -355,14 +501,28 @@ export async function runArtifactExport(
     : undefined;
 }
 
+// The returned path goes to Node, Python argv or both. Neither accepts a
+// lossy replacement-character spelling of an undecodable POSIX pathname.
+async function exportRealpath(path: string, allowMissing = false) {
+  const bytes = await realpath(path, { encoding: "buffer" }).catch((error) => {
+    if (allowMissing) return undefined;
+    throw error;
+  });
+  if (!path.isWellFormed() || (bytes && !isUtf8(bytes)))
+    throw new CodexSecurityError("Export path cannot be represented as UTF-8.");
+  return bytes?.toString("utf8") ?? path;
+}
+
 export async function resolveArtifactExportOutput(
   arguments_: ArtifactExportArguments,
   currentDirectory: string,
 ): Promise<ArtifactExportArguments> {
+  if (!arguments_.output.isWellFormed())
+    throw new CodexSecurityError("Export path cannot be represented as UTF-8.");
   const scanDir = await resolveParentTraversal(arguments_.scanDir, {
     allowMissing: true,
   });
-  const canonicalScan = await realpath(scanDir).catch(() => scanDir);
+  const canonicalScan = await exportRealpath(scanDir, true);
   const scanRelativeOutput = relative(scanDir, arguments_.output);
   const scanLocalOutput = join(
     "exports",
@@ -383,7 +543,7 @@ export async function resolveArtifactExportOutput(
       : !isOutsidePath(scanRelativeOutput)
         ? join(canonicalScan, scanRelativeOutput)
         : join(
-            await realpath(dirname(arguments_.output)).catch(
+            await exportRealpath(dirname(arguments_.output)).catch(
               (error: NodeJS.ErrnoException) => {
                 if (error.code === "ENOENT")
                   throw new CodexSecurityError(
@@ -395,9 +555,7 @@ export async function resolveArtifactExportOutput(
             basename(arguments_.output),
           );
   if (arguments_.output !== "-") {
-    const canonicalCurrent = await realpath(currentDirectory).catch(
-      () => currentDirectory,
-    );
+    const canonicalCurrent = await exportRealpath(currentDirectory, true);
     let traversedSymlink = false;
     let expectedOutput: string | undefined;
     for (const directory of pathAncestors(dirname(arguments_.output))) {
@@ -412,7 +570,9 @@ export async function resolveArtifactExportOutput(
           ? canonicalCurrent
           : metadata === undefined
             ? undefined
-            : await nativeRealpath(directory);
+            : process.platform === "win32"
+              ? await nativeRealpath(directory)
+              : await exportRealpath(directory);
       if (canonicalDirectory !== undefined) {
         expectedOutput ??= resolve(
           canonicalDirectory,
@@ -544,6 +704,14 @@ export async function exportArtifact(
     path: arguments_.output === "-" ? null : arguments_.output,
     provenance: description?.provenance ?? null,
   };
+}
+
+async function* artifactChunks(bytes: Buffer, signal?: AbortSignal) {
+  const chunkSize = 64 * 1024;
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    if (signal?.aborted) return;
+    yield bytes.subarray(offset, offset + chunkSize);
+  }
 }
 
 export function writeOptionalDiagnostic(
