@@ -549,7 +549,14 @@ def _target_scope_lines(target: dict[str, Any]) -> list[str]:
 
 
 def _surface_notes(surface: dict[str, Any]) -> str:
-    notes = surface.get("notes", "No additional canonical notes were recorded.")
+    notes = surface.get(
+        "notes", surface.get("reason", "No additional canonical notes were recorded.")
+    )
+    if "notes" in surface and "reason" in surface and surface["reason"] != notes:
+        notes += f" {surface['reason']}"
+    source = _coverage_source(surface)
+    if source:
+        notes = f"{source}. {notes}"
     receipt_refs = surface.get("receiptRefs", [])
     if not isinstance(receipt_refs, list) or not receipt_refs:
         return _cell(notes)
@@ -557,6 +564,16 @@ def _surface_notes(surface: dict[str, Any]) -> str:
     if not evidence:
         return _cell(notes)
     return _cell(f"{notes} Evidence: {evidence}")
+
+
+def _coverage_source(item: dict[str, Any]) -> str:
+    provenance = item.get("provenance", {})
+    if not isinstance(provenance, dict) or not provenance.get("workerId"):
+        return ""
+    source = f"Review {provenance['workerId']}"
+    if provenance.get("attempt") is not None:
+        source += f", attempt {provenance['attempt']}"
+    return source
 
 
 def _remediation_section(finding: dict[str, Any]) -> list[str]:
@@ -808,14 +825,16 @@ def _path_list(paths: list[str]) -> str:
 
 
 def _deferred_note(item: dict[str, Any]) -> str:
-    reason = _text(item.get("reason"), "Deferred review requires follow-up.")
+    reason = _block_text(item.get("reason"), "Deferred review requires follow-up.")
     unit = _text(item.get("id"), "unknown")
     prompt = f"Review deferred unit {unit} and close its stated proof gap."
     if paths := item.get("paths"):
         prompt += f" Paths: {_path_list(paths)}."
     if surfaces := item.get("surfaceIds"):
         prompt += f" Surfaces: {', '.join(_strings(surfaces))}."
-    return f"{_escape_block_marker(reason)}\n  - Follow-up prompt: {prompt}"
+    if source := _coverage_source(item):
+        reason += f"\n  - {_text(source, '')}."
+    return f"{reason}\n  - Follow-up prompt: {prompt}"
 
 
 def _has_distinct_model(reviews: object, canonical: dict[str, Any]) -> bool:
@@ -1051,6 +1070,22 @@ def build_report_markdown(
                 f"[Open the structural hardening portfolio]({hardening_portfolio_path})",
             ]
         )
+    reviews = coverage.get("reviews", [])
+    if reviews:
+        lines.extend(
+            [
+                "",
+                "## Source Review Coverage",
+                "",
+                "| Review | Attempt | Coverage |",
+                "| --- | --- | --- |",
+            ]
+        )
+        for review in reviews:
+            if isinstance(review, dict):
+                lines.append(
+                    f"| {_cell(review.get('workerId'))} | {_cell(str(review.get('attempt', 'unknown')))} | {_cell(review.get('completeness'))} |"
+                )
     surfaces = coverage.get("surfaces", [])
     if surfaces:
         lines.extend(
@@ -1092,6 +1127,9 @@ def build_report_markdown(
             if not isinstance(question, dict):
                 continue
             lines.append(f"- {_block_text(question.get('question'), 'Unspecified open question.')}")
+            source = _coverage_source(question)
+            if source:
+                lines.append(f"  - {_text(source, '')}.")
             prompt = _text(question.get("followUpPrompt"), "")
             if prompt:
                 lines.append(f"  - Follow-up prompt: {prompt}")

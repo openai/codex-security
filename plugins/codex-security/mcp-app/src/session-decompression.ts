@@ -80,11 +80,11 @@ function decodeFrames(emit: (data: Uint8Array) => void) {
           continue;
         }
         if (magic !== 0xfd2fb528) throw new Error("invalid zstd data");
-        const descriptor = input[4];
+        const descriptor = input.readUInt8(4);
         const singleSegment = (descriptor & 0x20) !== 0;
         const sizeFlag = descriptor >> 6;
         const sizeBytes = sizeFlag ? 1 << sizeFlag : Number(singleSegment);
-        const dictionaryBytes = [0, 1, 2, 4][descriptor & 3];
+        const dictionaryBytes = [0, 1, 2, 4][descriptor & 3]!;
         // Only multi-segment frames include a window descriptor.
         remaining = (singleSegment ? 5 : 6) + dictionaryBytes + sizeBytes;
         checksum = descriptor & 4 ? createZstdChecksum() : undefined;

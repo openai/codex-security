@@ -116,3 +116,24 @@ test("a legacy stage keeps the baseline but leaves the upper estimate unknown", 
     });
   }
 });
+
+test("combining different models keeps partial costs and per-model prices", () => {
+  const first = measurementFromUsage(usage, "gpt-5.6-sol");
+  const second = measurementFromUsage(usage, "gpt-5.5");
+  const partial = {
+    ...first,
+    coverage: "partial" as const,
+    cost: { ...first.cost!, coverage: "partial" as const },
+  };
+  for (const stages of [
+    [partial, second],
+    [second, partial],
+  ]) {
+    expect(combineMeasurements(stages).cost).toMatchObject({
+      coverage: "partial",
+      inputTokens: 20,
+      estimatedUsd: first.cost!.estimatedUsd + second.cost!.estimatedUsd,
+      modelCosts: stages.map((stage) => stage.cost),
+    });
+  }
+});

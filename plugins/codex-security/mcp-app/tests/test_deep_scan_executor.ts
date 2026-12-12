@@ -1,5 +1,6 @@
 import {
   CodexSdkWorkerExecutor,
+  restoredDeepScanWorkerSettings,
   resolveCodexPath,
   snapshotWorkerEnvironment,
   appendItemDiagnostic,
@@ -66,6 +67,7 @@ import type {
 import { testExecutorExecutablePinning } from "./deep_scan_executable_cases.ts";
 import { testWorkerSelectedProfileFiles } from "./deep_scan_profile_file_cases.ts";
 import { testDeepScanContextSnapshots } from "./deep_scan_context_snapshot_cases.ts";
+import { testIsolatedReconstructedWorkers } from "./deep_scan_reconstructed_worker_cases.ts";
 import { testWorkerCyberAccessSettings } from "./deep_scan_worker_settings_cases.ts";
 
 const sdkRequire = createRequire(import.meta.resolve("@openai/codex-sdk"));
@@ -98,6 +100,8 @@ try {
     await check(t, testOpenAiCredentialsReachWorker);
     await check(t, testWorkerSelectedProfileFiles, "selected profile files");
     await check(t, testUnsupportedProviderSnapshotFailsBeforeLaunch);
+    await check(t, testReconstructedWorkerProfileHome);
+    await check(t, testIsolatedReconstructedWorkers);
     await check(t, testWorkerCyberAccessSettings, "cyber access settings");
     await check(t, testReportOnlyComparison);
     await check(t, testRuntimeSnapshotReadRetry);
@@ -1239,6 +1243,40 @@ env_key = "CODEX_API_KEY"
       for (const [name, value] of previousEnvironment) restoreEnv(name, value);
     }
   }
+}
+
+async function testReconstructedWorkerProfileHome() {
+  const fixture = await fakeCodexFixture();
+  const originalHome = path.join(fixture.root, "original");
+  const config = path.join(fixture.root, "config.toml");
+  const snapshot = path.join(fixture.root, "worker.toml");
+  const prompt = path.join(fixture.root, "prompt.md");
+  await mkdir(originalHome);
+  await writeFile(config, "");
+  await writeFile(snapshot, '[worker_runtime]\nnative_profile = "private"\n');
+  await writeFile(path.join(fixture.root, "private.config.toml"), "");
+  await writeFile(prompt, "Synthetic worker recovery.");
+  const restored = restoredDeepScanWorkerSettings(
+    { codexHome: originalHome, codexPath: process.execPath },
+    trustedParentSandbox,
+    () => ({
+      CODEX_HOME: fixture.root,
+      CODEX_SECURITY_CONFIG_PATH: config,
+      CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: snapshot,
+    }),
+  );
+  const worker = new CodexSdkWorkerExecutor(restored);
+  for (const resumeThreadId of [undefined, "saved-worker"]) {
+    if (resumeThreadId)
+      await writeFile(path.join(originalHome, "private.config.toml"), "");
+    await assert.rejects(
+      worker.run(workerRequest(prompt, fixture.root, { resumeThreadId })),
+      { name: "DeepScanNonRetryableError", message: /original Codex home/ },
+    );
+  }
+  await assert.rejects(readFile(fixture.preflightMarkerPath), {
+    code: "ENOENT",
+  });
 }
 
 async function testUnsupportedProviderSnapshotFailsBeforeLaunch() {

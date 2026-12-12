@@ -41,6 +41,19 @@ export function addScanCosts(
     estimatedUsd: unitsToUsd(
       usdUnits(previous.estimatedUsd) + usdUnits(current.estimatedUsd),
     ),
+    ...(previous.coverage === "partial"
+      ? { coverage: "partial" as const }
+      : {}),
+    ...(previous.modelCosts ||
+    current.modelCosts ||
+    previous.model !== current.model
+      ? {
+          modelCosts: [
+            ...(previous.modelCosts ?? [previous]),
+            ...(current.modelCosts ?? [current]),
+          ],
+        }
+      : {}),
     ...(previous.cacheWriteInputTokensReported === false
       ? { cacheWriteInputTokensReported: false }
       : {}),
@@ -105,6 +118,11 @@ export function measuredScanCost(
 ) {
   if (measurement?.usage == null) return null;
   const tokens = measurement.usage;
+  // The index can price every observed token while a worker is still missing.
+  const cost =
+    measurement.cost && measurement.coverage === "partial"
+      ? { ...measurement.cost, coverage: "partial" as const }
+      : measurement.cost;
   return {
     usage: {
       source: "codex_runtime",
@@ -132,6 +150,6 @@ export function measuredScanCost(
       reasoningOutputTokens: tokens.reasoning_output_tokens,
       totalTokens: tokens.total_tokens,
     },
-    ...(measurement.cost === null ? {} : { cost: measurement.cost }),
+    ...(cost === null ? {} : { cost }),
   };
 }

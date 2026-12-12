@@ -11,10 +11,13 @@ import { sessionFiles } from "./cost.js";
 import { CodexSecurityError } from "./errors.js";
 import type { JsonObject } from "./config.js";
 import {
+  attributedScanThreads,
+  isAttributedScanEvent,
   isScanArtifactDirectory,
   sessionOwnsTurn,
   sessionParentThreadId,
   sessionStartedAt,
+  type ScanExecutionAttribution,
 } from "./scan-sessions.js";
 import { compareTimestamps } from "./timestamps.js";
 import { shortArchivePrefix } from "./scan-archive-path.js";
@@ -30,6 +33,7 @@ interface ScanLogOptions {
   completedAt?: string | null;
   logCompletedAt?: string | null;
   allowMissingRoot?: boolean;
+  executionAttribution?: ScanExecutionAttribution | null;
 }
 
 export type ScanLogSource = JsonObject & {
@@ -37,6 +41,7 @@ export type ScanLogSource = JsonObject & {
   continuationThreadId?: string;
   threadIds?: string[];
   executionThreadIds?: string[];
+  executionAttribution?: ScanExecutionAttribution | null;
   mode?: string;
   scanDir?: string;
   logCompletedAt?: string | null;
@@ -77,6 +82,7 @@ export function readSavedScanLogs(
     threadId: threadId ?? scan.threadIds?.[0],
     threadIds: scan.threadIds,
     executionThreadIds: scan.executionThreadIds ?? [],
+    executionAttribution: scan.executionAttribution,
     codexHome,
     allowMissingRoot: options.allowMissingRoot,
     scanDirectory: scan.mode === "deep" ? scan.scanDir : undefined,
@@ -129,6 +135,8 @@ export async function readScanLogs(options: ScanLogOptions) {
       ? [options.codexHome]
       : options.codexHome,
   );
+  const workerHome = options.executionAttribution?.codexHome;
+  if (workerHome) homes.add(workerHome);
   const damage: HeaderDamage = {};
   for (const directory of ["sessions", "archived_sessions"]) {
     for (const home of homes) {
@@ -153,24 +161,35 @@ export async function readScanLogs(options: ScanLogOptions) {
     typeof timestamp === "string" &&
     compareTimestamps(timestamp, options.logCompletedAt) >= 0;
 
-  const included = new Set([
-    ...(options.threadId ? [options.threadId] : []),
-    ...(options.threadIds ?? []),
-    ...(options.executionThreadIds ?? []),
-  ]);
-  // A Desktop owner can contain other work. Include its log without treating
-  // the whole conversation tree as part of this scan.
-  const traversed = new Set(options.executionThreadIds ?? included);
+  const attribution = options.executionAttribution?.legacy
+    ? null
+    : options.executionAttribution;
   const children = Map.groupBy(
     logs.values().map(([session]) => session),
     (session) => session.parentThreadId,
   );
+  const included = attribution
+    ? attributedScanThreads(children, attribution)
+    : new Set([
+        ...(options.threadId ? [options.threadId] : []),
+        ...(options.threadIds ?? []),
+        ...(options.executionThreadIds ?? []),
+      ]);
+  // A Desktop owner can contain other work. Include its log without treating
+  // the whole conversation tree as part of this scan.
+  const traversed = new Set(
+    attribution?.executionThreadIds ?? options.executionThreadIds ?? included,
+  );
   // Comparisons have no spawn edge. The saved scan window also works for a
   // shared Desktop owner, whose unrelated child threads must stay excluded.
+  const scanStart = attribution?.startedAt ?? options.startedAt;
+  const completedAt = attribution
+    ? attribution.completedAt
+    : options.completedAt;
   const startedAt =
-    options.startedAt === undefined && root && traversed.has(root.threadId)
+    scanStart === undefined && root && traversed.has(root.threadId)
       ? root.timestamp
-      : options.startedAt;
+      : scanStart;
   if (
     options.scanDirectory &&
     typeof startedAt === "string" &&
@@ -221,7 +240,10 @@ export async function readScanLogs(options: ScanLogOptions) {
     for (const session of children.get(null) ?? []) {
       if (
         session !== root &&
-        belongsToScan(session, directories, startedAt, options)
+        belongsToScan(session, directories, startedAt, {
+          ...options,
+          completedAt,
+        })
       ) {
         included.add(session.threadId);
         traversed.add(session.threadId);
@@ -238,40 +260,43 @@ export async function readScanLogs(options: ScanLogOptions) {
   // A damaged header might belong to a missing owner or registered worker.
   if (damage.error && (!included.size || !included.isSubsetOf(logs)))
     throw damage.error;
+  const eventsForComparison = attribution
+    ? selectedEvents
+    : (session: SessionLog) => sessionEvents(session.path);
   const sessions: SessionLog[] = [];
   for (const threadId of included) {
     const copies = logs.get(threadId);
     if (copies === undefined) continue;
     let session = copies[0];
     for (const copy of copies.slice(1)) {
-      if (await extendsSessionLog(session.path, copy.path)) session = copy;
+      if (
+        await extendsSessionLog(
+          eventsForComparison(session),
+          eventsForComparison(copy),
+        )
+      )
+        session = copy;
     }
     sessions.push(session);
   }
   const events: Record<string, unknown>[] = [];
+  // Explicit attribution already filters turns. Otherwise retain both boundary turns.
   const logStart =
-    options.completedAt === null ||
-    sessionStartedAt(options.logCompletedAt) !== null
+    !attribution &&
+    (options.completedAt === null ||
+      sessionStartedAt(options.logCompletedAt) !== null)
       ? options.startedAt
       : undefined;
-  // Keep the preamble and both boundary turns, even if a scan starts or
-  // finishes mid-turn. Another start ends an interrupted turn.
   for (const session of sessions) {
     let pendingTurn:
       { index: number; start: number; beforeScan: boolean } | undefined;
-    let replaying = false;
     let inTurn = false;
-    for await (const event of sessionEvents(session.path)) {
-      const payload = asRecord(event["payload"]);
-      if (event["type"] === "session_meta" && payload)
-        replaying = payload["id"] !== session.threadId;
-      const message = event["type"] === "event_msg" ? payload : undefined;
+    for await (const event of selectedEvents(session)) {
+      const message =
+        event["type"] === "event_msg" ? asRecord(event["payload"]) : undefined;
       const taskStarted = message?.["type"] === "task_started";
       const timestamp = event["timestamp"];
       if (taskStarted) {
-        if (replaying && !sessionOwnsTurn(session, message)) continue;
-        if (startsAfterCompletion(timestamp)) break;
-        replaying = false;
         // Another start ends an interrupted turn. Keep the preamble.
         if (pendingTurn?.beforeScan) events.length = pendingTurn.index;
         pendingTurn = {
@@ -283,6 +308,7 @@ export async function readScanLogs(options: ScanLogOptions) {
       // Bound orphaned messages by their own time.
       inTurn ||= taskStarted;
       if (
+        !attribution &&
         !inTurn &&
         (message || event["type"] === "response_item") &&
         typeof timestamp === "string" &&
@@ -296,7 +322,6 @@ export async function readScanLogs(options: ScanLogOptions) {
         message?.["type"] === "turn_aborted"
       )
         inTurn = false;
-      if (replaying) continue;
       if (
         pendingTurn &&
         logStart !== undefined &&
@@ -335,6 +360,84 @@ export async function readScanLogs(options: ScanLogOptions) {
     })),
     events,
   };
+
+  // Recorded completion can precede the scan turn's final response. Keep that
+  // turn's remaining events, then stop before a post-completion turn starts.
+  async function* selectedEvents(session: SessionLog) {
+    let replaying = false;
+    let finishingOwnerTurn = false;
+    const completedAt = attribution?.completedAt;
+    let turnId: string | null = null;
+    for await (const event of sessionEvents(session.path)) {
+      const payload = event["payload"];
+      const turnMarker =
+        event["type"] === "turn_context" ||
+        (isRecord(payload) && payload["type"] === "task_started");
+      if (
+        turnMarker &&
+        isRecord(payload) &&
+        typeof payload["turn_id"] === "string"
+      )
+        turnId = payload["turn_id"];
+      if (event["type"] === "session_meta" && isRecord(payload)) {
+        replaying = payload["id"] !== session.threadId;
+        finishingOwnerTurn = false;
+      }
+      const taskStarted =
+        event["type"] === "event_msg" &&
+        isRecord(payload) &&
+        payload["type"] === "task_started";
+      if (replaying) {
+        if (!taskStarted || !sessionOwnsTurn(session, payload)) continue;
+        replaying = false;
+      }
+      if (taskStarted && startsAfterCompletion(event["timestamp"])) break;
+      const time = event["timestamp"];
+      const completionOrder =
+        typeof time === "string" && typeof completedAt === "string"
+          ? compareTimestamps(time, completedAt)
+          : Number.NaN;
+      if (turnMarker) {
+        finishingOwnerTurn =
+          (finishingOwnerTurn || completionOrder <= 0) &&
+          attribution?.owner.threadId === session.threadId &&
+          typeof attribution.owner.turnId === "string" &&
+          isRecord(payload) &&
+          payload["turn_id"] === attribution.owner.turnId;
+      }
+      // Publication can precede the completion tool response and final message.
+      // Extend the log only for the already-active, explicitly bound owner turn.
+      const ownerTail =
+        finishingOwnerTurn &&
+        completionOrder > 0 &&
+        isRecord(payload) &&
+        (payload["turn_id"] === undefined || payload["turn_id"] === turnId);
+      if (
+        !attribution ||
+        event["type"] === "session_meta" ||
+        ownerTail ||
+        isAttributedScanEvent(
+          attribution,
+          session.threadId,
+          event["type"] === "token_usage_record" &&
+            isRecord(payload) &&
+            typeof payload["turn_id"] === "string"
+            ? payload["turn_id"]
+            : turnId,
+          event["timestamp"],
+        )
+      ) {
+        yield event;
+      }
+      if (
+        event["type"] === "event_msg" &&
+        isRecord(payload) &&
+        (payload["type"] === "task_complete" ||
+          payload["type"] === "turn_aborted")
+      )
+        finishingOwnerTurn = false;
+    }
+  }
 }
 
 function belongsToScan(
@@ -366,12 +469,11 @@ function belongsToScan(
 // Prefer a longer copy only when it preserves every event in the earlier copy.
 // Identical or divergent copies keep the existing home/archive precedence.
 async function extendsSessionLog(
-  previousPath: string,
-  path: string,
+  previousEvents: AsyncGenerator<Record<string, unknown>>,
+  events: AsyncGenerator<Record<string, unknown>>,
 ): Promise<boolean> {
-  const events = sessionEvents(path);
   try {
-    for await (const previous of sessionEvents(previousPath)) {
+    for await (const previous of previousEvents) {
       const next = await events.next();
       if (next.done || !isDeepStrictEqual(previous, next.value)) return false;
     }

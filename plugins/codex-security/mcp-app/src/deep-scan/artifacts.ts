@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { replaceArtifactJson } from "../artifact-io.js";
@@ -50,10 +51,20 @@ export async function writeJsonAtomic(
 
 export async function readJsonObject(
   path: string,
+  expectedSha256?: string,
 ): Promise<Record<string, unknown>> {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(await fs.readFile(path, "utf8"));
+    const contents = await fs.readFile(path);
+    if (
+      expectedSha256 !== undefined &&
+      createHash("sha256").update(contents).digest("hex") !== expectedSha256
+    ) {
+      throw new Error(
+        "The recorded Deep Scan result changed after acceptance.",
+      );
+    }
+    parsed = JSON.parse(contents.toString("utf8"));
   } catch (error) {
     throw new Error(
       `Invalid Deep Scan JSON artifact ${path}: ${errorMessage(error)}`,

@@ -35,6 +35,7 @@ import type {
 
 export interface AcceptedDiscovery {
   id: string;
+  artifactDir?: string;
   resultPath: string;
   result: ScanDraftInput;
   attempt?: number;
@@ -73,6 +74,8 @@ type WorkerAttemptOutcome =
   | {
       status: "failed";
       error: Error;
+      attempt?: number;
+      threadId?: string;
       replaceableFailureKind?: DeepScanReplaceableFailureKind;
     }
   | { status: "canceled"; validated: boolean };
@@ -193,7 +196,8 @@ export class DeepScanWorkerRunner {
       status: "succeeded",
       worker: {
         id: workerId,
-        resultPath,
+        artifactDir,
+        resultPath: persisted.acceptedResultPath ?? resultPath,
         result: outcome.result,
         attempt: persisted.attempt,
       },
@@ -302,6 +306,7 @@ export class DeepScanWorkerRunner {
         const resumePrompt = resumableThreadId
           ? (continuationPrompt ?? transientExecutionContinuation(attempt))
           : undefined;
+        signal.throwIfAborted();
         const result = await this.options.executor.run({
           attemptId,
           workerUsageDirectory: run.workerUsageDirectory,
@@ -375,9 +380,8 @@ export class DeepScanWorkerRunner {
         receipt.threadId = activeThreadId;
         receipt.turnId = result.turnId ?? receipt.turnId;
         if (result.usage !== undefined) receipt.usage = result.usage;
-        if (terminalFailure) return terminalFailure;
-        if (signal.aborted) return await cancel(activeThreadId);
         await persistUsage();
+        signal.throwIfAborted();
         validationStarted = true;
         // Keep the validation promise boundary so a pending abort can precede acceptance.
         draft = await validateDiscoveryArtifacts(
@@ -388,7 +392,8 @@ export class DeepScanWorkerRunner {
         ).catch((validationError) => {
           throw withWorkerDiagnostics(validationError, result.diagnostics);
         });
-        if (signal.aborted) return await cancel(activeThreadId);
+        signal.throwIfAborted();
+        if (terminalFailure) return terminalFailure;
         outcome = "validated";
         return {
           status: "validated",
@@ -429,6 +434,8 @@ export class DeepScanWorkerRunner {
             status: "failed",
             error: normalized,
             ...(replaceableFailureKind ? { replaceableFailureKind } : {}),
+            attempt,
+            threadId: activeThreadId,
           };
         }
         await this.options.store.updateWorker({

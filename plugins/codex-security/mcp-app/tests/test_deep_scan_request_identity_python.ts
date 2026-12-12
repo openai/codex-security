@@ -95,6 +95,9 @@ for (const mode of ["begin", "resume"]) {
   test(`saved request identity after table repair on ${mode}`, async (t) => {
     const f = await savedRequest(t, draft);
     f.db.exec(`DROP TABLE deep_scan_dedup_inputs;
+      DROP TABLE deep_scan_merge_claims;
+      DROP TABLE deep_scan_attempt_sessions;
+      DROP TABLE deep_scan_attempts;
       DROP TABLE deep_scan_workers;
       DROP TABLE deep_scan_runs;`);
     const resume = mode === "resume";

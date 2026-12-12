@@ -6386,10 +6386,11 @@ if __name__ == "__main__":
       };
       await using client = TestClient.withDependencies({
         ...scanRuntimeDependencies(codexHome, scanDir),
-        runWorkbench: async (_options, args, input): Promise<JsonObject> =>
-          args[0] === "get-cli-scan-resume"
-            ? registration
-            : mockWorkbench(args, input),
+        runWorkbench: async (_options, args, input): Promise<JsonObject> => {
+          if (args[0] === "get-cli-scan-resume") return registration;
+          if (args[0] === "get-scan") return { scan: registration };
+          return mockWorkbench(args, input);
+        },
         createCodex: () => ({
           startThread: throwing("Expected a resumed thread"),
           resumeThread: (id) => ({
@@ -7817,7 +7818,7 @@ if __name__ == "__main__":
           await expect(scan).rejects.toBeInstanceOf(ScanCostLimitExceededError);
         expect(f.events).toHaveBeenCalledTimes(1);
         expect(costReceipt(f.commands, recovery)).toMatchObject({
-          cost,
+          cost: missingWorker ? { ...cost, coverage: "partial" } : cost,
           usage: missingWorker
             ? { ...usage, coverage: "partial", missingThreadCount: 1 }
             : usage,

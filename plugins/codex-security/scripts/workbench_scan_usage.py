@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -42,6 +43,14 @@ class RolloutSession:
     thread_id: str
     parent_thread_id: str | None
     path: Path
+
+
+@dataclass
+class _ResponseCounterRecord:
+    start: int
+    end: int
+    timestamp: datetime
+    kind: str
 
 
 @dataclass
@@ -352,13 +361,51 @@ def collect_scan_usage(
 
     owners, workers = _scan_threads(connection, scan)
     parents = _thread_ids(thread_id, *owners)
-    roots = _thread_ids(*parents, *workers)
     parent_ids = set(parents)
+    run = _usage_run(connection, scan)
+    attribution = _execution_attribution(scan, run, _thread_fields(scan, owners, workers))
+    if attribution and attribution.get("legacy"):
+        attribution = None
+    execution_roots = set(attribution["executionThreadIds"]) if attribution else None
+    roots = (
+        _thread_ids(attribution["owner"].get("threadId"), *attribution["executionThreadIds"])
+        if attribution
+        else _thread_ids(*parents, *workers)
+    )
     if validation_thread_id:
+        if execution_roots is not None and validation_thread_id != attribution["owner"].get(
+            "threadId"
+        ):
+            execution_roots.add(validation_thread_id)
         roots.append(validation_thread_id)
         parent_ids.add(validation_thread_id)
     warnings: set[str] = set()
     worker_directories = _scan_worker_directories(connection, scan, warnings)
+    if attribution and attribution["owner"].get("threadId"):
+        parent_ids.add(attribution["owner"]["threadId"])
+    current_database = _codex_state_database()
+    worker_codex_home = None
+    if run is not None:
+        from deep_scan_workbench import recorded_deep_scan_codex_home
+
+        home = recorded_deep_scan_codex_home(run)
+        if home is not None:
+            worker_codex_home = Path(home)
+    groups = [(current_database, roots)]
+    worker_roots: set[str] = set()
+    recorded_roots: set[str] = set()
+    if worker_codex_home is not None:
+        worker_roots = set(_thread_ids(*workers))
+        recorded_roots = worker_roots | (
+            {attribution["owner"]["threadId"]}
+            if attribution and attribution["owner"].get("threadId")
+            else set()
+        )
+        # Workers retain their Codex home, but inherit an explicit current
+        # SQLite home. Their earlier and resumed sessions can be in either index.
+        worker_database = _codex_state_database(worker_codex_home)
+        if worker_database != current_database:
+            groups.append((worker_database, [root for root in roots if root in recorded_roots]))
     started_at = _timestamp(scan["started_at"])
     observed_at = datetime.now(timezone.utc)
     stopped_at = _timestamp(completed_at or scan["completed_at"]) or observed_at
@@ -368,33 +415,63 @@ def collect_scan_usage(
     receipts, missing_receipts, receipt_scope = _worker_usage_receipts(
         scan, started_at, stopped_at, warnings
     )
-    state_database = _codex_state_database()
-    sessions: list[RolloutSession] = []
+    sessions: dict[str, list[RolloutSession]] = {}
     missing_thread_ids: set[str] = set()
-    if state_database is None:
-        if not receipts:
-            return _unavailable_usage("codex_state_unavailable", warnings=warnings)
-        warnings.add("codex_state_unavailable")
-        missing_thread_ids.update(roots)
-    else:
+    seen_thread_ids: set[str] = set()
+    for state_database, group_roots in groups:
+        if not group_roots and not worker_directories:
+            continue
         try:
-            sessions, missing_thread_ids = _discover_rollout_sessions(
+            if state_database is None:
+                raise FileNotFoundError("Codex state is unavailable")
+            discovered, missing = _discover_rollout_sessions(
                 state_database,
-                roots,
+                group_roots,
                 warnings,
+                descendant_roots=execution_roots,
                 worker_directories=worker_directories,
                 scan_directory=Path(scan["scan_dir"]) if worker_directories else None,
                 started_at=started_at,
                 completed_at=stopped_at,
             )
         except (OSError, sqlite3.Error, ValueError):
-            if not receipts:
-                return _unavailable_usage("codex_state_unavailable", warnings=warnings)
             warnings.add("codex_state_unavailable")
-            missing_thread_ids.update(roots)
+            missing_thread_ids.update(group_roots)
+            continue
+        missing_thread_ids.update(missing)
+        for session in discovered:
+            copies = sessions.setdefault(session.thread_id, [])
+            if session not in copies:
+                copies.append(session)
+            seen_thread_ids.add(session.thread_id)
+
+    if worker_codex_home is not None and recorded_roots:
+        # An external SQLite location can change on recovery. Native rollouts
+        # still live in the recorded worker home; they retain their lineage.
+        for session in _discover_recorded_worker_sessions(
+            worker_codex_home,
+            recorded_roots,
+            descendant_roots=execution_roots,
+        ):
+            copies = sessions.setdefault(session.thread_id, [])
+            if session not in copies:
+                copies.append(session)
+            seen_thread_ids.add(session.thread_id)
+
+    # Absence from one known index is not missing usage when another has it.
+    missing_thread_ids.difference_update(seen_thread_ids)
+    if not missing_thread_ids:
+        warnings.difference_update(
+            {"scan_root_unavailable", "codex_state_unavailable", "rollout_unavailable"}
+        )
 
     if not sessions and not receipts:
-        return _unavailable_usage("scan_thread_unavailable", warnings=warnings)
+        return _unavailable_usage(
+            "codex_state_unavailable"
+            if "codex_state_unavailable" in warnings
+            else "scan_thread_unavailable",
+            warnings=warnings,
+        )
 
     rate_limits: dict[str, dict[str, Any]] = {}
     tokens_updated_at = None
@@ -402,7 +479,22 @@ def collect_scan_usage(
     measured_threads: dict[str, dict[str, int]] = {}
     complete_native_thread_ids: set[str] = set()
     excluded_thread_ids: set[str] = set()
-    for session in sessions:
+    thread_models: dict[str, dict[str | None, dict[str, int]]] = {}
+    for copies in _parent_first_rollout_copies(sessions):
+        session = copies[0]
+        owner_turn_id = None
+        if (
+            attribution
+            and session.thread_id not in execution_roots
+            and session.thread_id in parent_ids
+            and session.parent_thread_id is None
+        ):
+            owner = attribution["owner"]
+            if session.thread_id != owner.get("threadId") or not owner.get("turnId"):
+                missing_thread_ids.add(session.thread_id)
+                warnings.add("scan_owner_turn_unavailable")
+                continue
+            owner_turn_id = owner["turnId"]
         if session.parent_thread_id in excluded_thread_ids:
             excluded_thread_ids.add(session.thread_id)
             continue
@@ -413,11 +505,14 @@ def collect_scan_usage(
             missing_thread_ids.add(session.thread_id)
             warnings.add("thread_lineage_incomplete")
             continue
+        models: dict[str | None, dict[str, int]] = {}
         try:
-            usage = _read_rollout_usage(
-                session,
+            usage = _read_rollout_copies_usage(
+                copies,
                 started_at=started_at,
                 completed_at=stopped_at,
+                owner_turn_id=owner_turn_id,
+                model_usage=models,
                 completed_turn_id=completed_turn_id if session.thread_id == thread_id else None,
                 resume_owner=(
                     scan["mode"] == "standard"
@@ -451,6 +546,7 @@ def collect_scan_usage(
             missing_thread_ids.add(session.thread_id)
             continue
         measured_threads[session.thread_id] = usage.tokens
+        thread_models[session.thread_id] = models
         if not usage.warnings:
             complete_native_thread_ids.add(session.thread_id)
         if usage.tokens_updated_at is not None:
@@ -464,6 +560,7 @@ def collect_scan_usage(
         extends_native = native is None or receipt.tokens["totalTokens"] > native["totalTokens"]
         if native is None or _token_quality(receipt.tokens) > _token_quality(native):
             measured_threads[receipt_thread_id] = receipt.tokens
+            thread_models.pop(receipt_thread_id, None)
             accepted_thread_ids.add(receipt_thread_id)
             runtime_receipts_used = True
             if extends_native:
@@ -532,7 +629,245 @@ def collect_scan_usage(
         result["missingThreadCount"] = len(missing_thread_ids)
     if warnings:
         result["warnings"] = sorted(warnings)
+    model_usage: dict[str | None, dict[str, int]] = {}
+    for measured_id, tokens in measured_threads.items():
+        models = thread_models.get(measured_id, {})
+        # A cumulative worker receipt or a late cache refinement may lack a
+        # model breakdown. Keep that thread's total once as unpriced usage.
+        if any(
+            sum(part[k] for part in models.values()) != tokens[k] for k in TOKEN_FIELDS.values()
+        ):
+            models = {None: tokens}
+        for model, part in models.items():
+            _add_token_usage(model_usage.setdefault(model, _empty_token_usage()), part)
+    if model_usage and (attribution or any(model is not None for model in model_usage)):
+        result["modelUsage"] = [{"model": model, **counts} for model, counts in model_usage.items()]
     return result
+
+
+def _parent_first_rollout_copies(
+    sessions: dict[str, list[RolloutSession]],
+) -> list[list[RolloutSession]]:
+    """Preserve discovery order while visiting recovered parents before children."""
+    ordered: dict[str, list[RolloutSession]] = {}
+    for thread_id in sessions:
+        lineage: dict[str, list[RolloutSession]] = {}
+        current: str | None = thread_id
+        while current in sessions and current not in ordered and current not in lineage:
+            copies = sessions[current]
+            lineage[current] = copies
+            current = copies[0].parent_thread_id
+        ordered.update(reversed(tuple(lineage.items())))
+    return list(ordered.values())
+
+
+def _read_rollout_copies_usage(
+    copies: list[RolloutSession],
+    *,
+    started_at: datetime,
+    completed_at: datetime | None,
+    owner_turn_id: str | None,
+    model_usage: dict[str | None, dict[str, int]],
+    completed_turn_id: str | None = None,
+    is_scan_owner: bool = False,
+    resume_owner: bool = False,
+) -> RolloutUsage:
+    readings = []
+    for session in copies:
+        local_models: dict[str | None, dict[str, int]] = {}
+        response_ids: set[str] = set()
+        try:
+            usage = _read_rollout_usage(
+                session,
+                started_at=started_at,
+                completed_at=completed_at,
+                owner_turn_id=owner_turn_id,
+                model_usage=local_models,
+                accepted_response_ids=response_ids,
+                completed_turn_id=completed_turn_id,
+                is_scan_owner=is_scan_owner,
+                resume_owner=resume_owner,
+            )
+        except (OSError, UnicodeError, ValueError):
+            continue
+        readings.append((usage, usage.warnings, local_models, response_ids))
+    if not readings:
+        raise ValueError("No readable rollout copy.")
+    attributable = [
+        reading
+        for reading in readings
+        if not reading[1].intersection(
+            {
+                "thread_identity_mismatch",
+                "thread_ownership_unavailable",
+                "thread_outside_scan_window",
+                "token_usage_unavailable",
+            }
+        )
+    ]
+    # Restored indexes can reference a prefix and its complete continuation.
+    # Keep totals and model attribution from the same copy, counting it once.
+    usage, warnings, selected_models, _ = max(
+        attributable or readings,
+        key=lambda reading: (len(reading[3]), reading[0].tokens["totalTokens"], -len(reading[1])),
+    )
+    for model, tokens in selected_models.items():
+        _add_token_usage(model_usage.setdefault(model, _empty_token_usage()), tokens)
+    return usage
+
+
+def _initial_usage_owner(scan: sqlite3.Row, roots: list[str]) -> dict[str, Any]:
+    return {
+        "threadId": roots[0] if roots else None,
+        "turnId": None,
+        "startedAt": scan["started_at"],
+        "dedicated": scan["recipe_json"] is not None,
+    }
+
+
+def _capture_scan_usage_owner(scan: sqlite3.Row, roots: list[str]) -> dict[str, Any]:
+    result = _initial_usage_owner(scan, roots)
+    owner = result["threadId"]
+    database = _codex_state_database()
+    if owner is None or database is None:
+        return result
+    try:
+        sessions, _ = _discover_rollout_sessions(
+            database,
+            [owner],
+            set(),
+            descendant_roots=set(),
+            worker_directories={},
+            started_at=_timestamp(scan["started_at"]) or datetime.now(timezone.utc),
+            completed_at=None,
+        )
+        if not sessions:
+            return result
+        with _rollout_lines(sessions[0].path) as source:
+            for line in source:
+                if not line.endswith(b"\n"):
+                    continue
+                event = json.loads(line)
+                payload = event.get("payload")
+                if not isinstance(payload, dict):
+                    continue
+                if event.get("type") == "turn_context" or (
+                    event.get("type") == "event_msg" and payload.get("type") == "task_started"
+                ):
+                    turn_id = payload.get("turn_id")
+                    if isinstance(turn_id, str):
+                        result["turnId"] = turn_id
+                elif event.get("type") == "event_msg" and payload.get("type") == "task_complete":
+                    result["turnId"] = None
+    except (OSError, ValueError, sqlite3.Error):
+        # Accounting availability must not prevent a scan from starting.
+        pass
+    return result
+
+
+def _usage_run(connection: sqlite3.Connection, scan: sqlite3.Row) -> sqlite3.Row | None:
+    if scan["mode"] != "deep":
+        return None
+    return connection.execute(
+        "SELECT * FROM deep_scan_runs WHERE scan_id = ?", (scan["id"],)
+    ).fetchone()
+
+
+def _execution_attribution(
+    scan: sqlite3.Row, run: sqlite3.Row | None, fields: dict[str, list[str]]
+) -> dict[str, Any] | None:
+    if run is None:
+        executions = fields["executionThreadIds"].copy()
+        if scan["mode"] != "deep" or scan["recipe_json"] is None or not executions:
+            return None
+        # The registered CLI parent is dedicated to this scan before it starts
+        # the coordinator. Its live usage already belongs to the scan window.
+        return {
+            "formatVersion": 1,
+            "executionThreadIds": executions,
+            "owner": _capture_scan_usage_owner(scan, fields["threadIds"]),
+            "startedAt": scan["started_at"],
+            "completedAt": scan["completed_at"],
+        }
+    owner_json = run["usage_owner_json"] if "usage_owner_json" in run.keys() else None
+    legacy = owner_json is None
+    owner = _initial_usage_owner(scan, fields["threadIds"]) if legacy else json.loads(owner_json)
+    executions = fields["executionThreadIds"].copy()
+    if owner.get("dedicated") and owner.get("threadId") not in executions:
+        executions.append(owner["threadId"])
+    return {
+        "formatVersion": 1,
+        **({"legacy": True} if legacy else {}),
+        "executionThreadIds": executions,
+        "owner": owner,
+        "startedAt": scan["started_at"],
+        "completedAt": scan["completed_at"],
+    }
+
+
+def scan_execution_fields(connection: sqlite3.Connection, scan: sqlite3.Row) -> dict[str, Any]:
+    fields = _thread_fields(scan, *_scan_threads(connection, scan))
+    return {
+        **fields,
+        "executionAttribution": _execution_attribution(scan, _usage_run(connection, scan), fields),
+    }
+
+
+def _discover_recorded_worker_sessions(
+    codex_home: Path, roots: set[str], *, descendant_roots: set[str] | None = None
+) -> list[RolloutSession]:
+    recorded: dict[str, list[RolloutSession]] = {}
+    children: dict[str, set[str]] = {}
+    for candidate in sorted(
+        path
+        for directory in ("sessions", "archived_sessions")
+        for path in (codex_home / directory).rglob("*.jsonl*")
+        if path.name.endswith((".jsonl", ".jsonl.zst"))
+    ):
+        path = _rollout_path(str(candidate))
+        if path is None:
+            continue
+        try:
+            with _rollout_lines(path) as stream:
+                metadata = json.loads(next(stream, b""))
+        except (OSError, UnicodeError, ValueError):
+            continue
+        if not isinstance(metadata, dict) or metadata.get("type") != "session_meta":
+            continue
+        payload = metadata.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        thread_id = payload.get("id") or payload.get("session_id")
+        if not isinstance(thread_id, str):
+            continue
+        parent_id = _session_parent_thread_id(payload)
+        recorded.setdefault(thread_id, []).append(RolloutSession(thread_id, parent_id, path))
+        if parent_id is not None:
+            children.setdefault(parent_id, set()).add(thread_id)
+
+    sessions: list[RolloutSession] = []
+    included = set(roots)
+    pending = deque(sorted(roots))
+    while pending:
+        thread_id = pending.popleft()
+        for session in recorded.get(thread_id, []):
+            sessions.append(
+                RolloutSession(
+                    thread_id,
+                    None if thread_id in roots else session.parent_thread_id,
+                    session.path,
+                )
+            )
+        if (
+            descendant_roots is not None
+            and thread_id in roots
+            and thread_id not in descendant_roots
+        ):
+            continue
+        for child_id in sorted(children.get(thread_id, set()) - included):
+            included.add(child_id)
+            pending.append(child_id)
+    return sessions
 
 
 def _worker_usage_receipts(
@@ -629,16 +964,20 @@ def _scan_threads(
                 SELECT DISTINCT sdk_thread_id
                 FROM deep_scan_worker_threads
                 WHERE scan_id = ?
+                UNION
+                SELECT sdk_thread_id FROM deep_scan_attempt_sessions
+                WHERE scan_id = ?
                 ORDER BY sdk_thread_id
                 """,
-                (scan["id"],),
+                (scan["id"], scan["id"]),
             )
         ]
     return owners, workers
 
 
-def scan_thread_fields(connection: sqlite3.Connection, scan: sqlite3.Row) -> dict[str, list[str]]:
-    owners, workers = _scan_threads(connection, scan)
+def _thread_fields(
+    scan: sqlite3.Row, owners: list[str | None], workers: list[str | None]
+) -> dict[str, list[str]]:
     # CLI recipes identify dedicated executions; Desktop continuations can be shared.
     execution = scan["continuation_thread_id"] if scan["recipe_json"] is not None else None
     return {
@@ -678,15 +1017,21 @@ def _scan_worker_directories(
     return directories
 
 
-def _codex_state_database() -> Path | None:
-    configured_database = os.environ.get("CODEX_STATE_DB", "")
+def _codex_state_database(worker_codex_home: Path | None = None) -> Path | None:
+    configured_home = os.environ.get("CODEX_HOME", "")
+    current_home = Path(configured_home) if configured_home.strip() else Path.home() / ".codex"
+    if current_home.parts[:1] == ("~",):
+        current_home = current_home.expanduser()
+    codex_home = worker_codex_home if worker_codex_home is not None else current_home
+    same_home = worker_codex_home is None or codex_home.resolve() == current_home.resolve()
+    configured_database = os.environ.get("CODEX_STATE_DB", "") if same_home else ""
     if configured_database.strip():
-        path = Path(os.path.expanduser(configured_database))
+        path = Path(configured_database)
+        if path.parts[:1] == ("~",):
+            path = path.expanduser()
         return path.resolve() if path.is_file() and os.access(path, os.R_OK) else None
 
-    configured_home = os.environ.get("CODEX_HOME", "")
-    codex_home = Path(configured_home) if configured_home.strip() else Path.home() / ".codex"
-    configured_sqlite_home = os.environ.get("CODEX_SQLITE_HOME", "")
+    configured_sqlite_home = os.environ.get("CODEX_SQLITE_HOME", "") if same_home else ""
     search_roots = [
         *([Path(configured_sqlite_home)] if configured_sqlite_home.strip() else []),
         codex_home,
@@ -720,6 +1065,7 @@ def _discover_rollout_sessions(
     roots: list[str],
     warnings: set[str],
     *,
+    descendant_roots: set[str] | None = None,
     worker_directories: dict[str, bool],
     scan_directory: Path | None = None,
     started_at: datetime,
@@ -841,6 +1187,8 @@ def _discover_rollout_sessions(
             if directory is not None:
                 unmatched.difference_update(directory_sources[directory])
             sessions[root] = RolloutSession(root, None, path)
+            if descendant_roots is not None and root in roots and root not in descendant_roots:
+                continue
             descendants = database.execute(
                 """
                 WITH RECURSIVE descendants(
@@ -996,26 +1344,40 @@ def _read_rollout_usage(
     *,
     started_at: datetime,
     completed_at: datetime | None,
+    owner_turn_id: str | None = None,
+    model_usage: dict[str | None, dict[str, int]] | None = None,
+    accepted_response_ids: set[str] | None = None,
     completed_turn_id: str | None = None,
     is_scan_owner: bool = False,
     resume_owner: bool = False,
 ) -> RolloutUsage:
     result = RolloutUsage(_empty_token_usage(), set(), None, {})
     total = result.tokens
+    counter_total = _empty_token_usage()
+    # Collect each turn's receipts minus counter deltas in turn order. Receipts
+    # can arrive after counters from later turns, even across a restart.
+    turn_balances: dict[str | None, dict[str, int]] = {}
+    before_restart: dict[str | None, dict[str | None, dict[str, int]]] = {}
+    receipts_at_boundary = _empty_token_usage()
+    first_counters: dict[str | None, int] = {}
+    receipt_counters: dict[str | None, int] = {}
+    receipt_total = boundary_total = 0
+    boundary_turn = None
     warnings = result.warnings
     previous = _empty_token_usage()
+    previous_counter_turn: str | None = None
+    after_compaction = False
     previous_cache_writes_reported = True
     prefix_unclassified = 0
     prefix_missing_cache: set[str] = set()
-    ambiguous_legacy_cache = False
+    ambiguous_legacy_turns: set[str | None] = set()
+    regressed_turns: set[str | None] = set()
+    unpartitioned_turns: set[str | None] = set()
     boundary_reached = False
     first_replay_counter = True
-    legacy_usage = _empty_token_usage()
-    completed_legacy_usage = _empty_token_usage()
-    response_usage: dict[str, int] | None = None
-    observed_response_usage = _empty_token_usage()
-    response_ids: set[str] = set()
+    usage_observed = False
     current_turn_id: str | None = None
+    current_model: str | None = None
     completed_turn_measured = False
     direct_control_session = False
     started_turns: set[str] = set()
@@ -1023,6 +1385,126 @@ def _read_rollout_usage(
     closed_turns: set[str] = set()
     failed_turns: set[str] = set()
     measured_turns: set[str] = set()
+    observed_by_turn: dict[str | None, dict[str, int]] = {}
+    exact_turns: set[str | None] = set()
+    legacy_by_turn: dict[str | None, dict[str | None, dict[str, int]]] = {}
+    turn_models: dict[str | None, str | None] = {}
+    response_ids: set[str] = set()
+    response_tokens = 0
+    expected_response_tokens = 0
+    response_baseline_tokens = 0
+    response_counter_baseline: tuple[int, datetime] | None = None
+    response_counter_records: dict[str, _ResponseCounterRecord] = {}
+
+    def mark_counter_boundary():
+        nonlocal receipts_at_boundary, receipt_total, boundary_total, boundary_turn
+        boundary_turn = current_turn_id
+        receipts_at_boundary = total.copy()
+        boundary_total = receipt_total or boundary_total
+        receipt_total = 0
+
+    def legacy_parts(*, final: bool):
+        # Settle receipts against later counters in turn order, regardless of arrival order.
+        unmatched = _empty_token_usage()
+        prior_receipt = 0
+        for turn, balance in turn_balances.items():
+            # A delayed receipt may establish a restart after the counter arrived.
+            if turn in first_counters and first_counters[turn] < prior_receipt:
+                unmatched = _empty_token_usage()
+                regressed_turns.add(turn)
+            prior_receipt = receipt_counters.get(turn, 0) if turn not in first_counters else 0
+            if turn in exact_turns:
+                if turn in before_restart:
+                    unmatched = _empty_token_usage()
+                for key in TOKEN_FIELDS.values():
+                    unmatched[key] = max(0, unmatched[key] + balance[key])
+                continue
+            parts = legacy_by_turn.get(turn, {})
+            for model, part in before_restart.get(turn, parts).items():
+                if unmatched["inputTokens"] or unmatched["outputTokens"]:
+                    part = part.copy()
+                    for key in TOKEN_FIELDS.values():
+                        overlap = min(part[key], unmatched[key])
+                        unmatched[key] -= overlap
+                        part[key] -= overlap
+                    part["totalTokens"] = part["inputTokens"] + part["outputTokens"]
+                    if _uncached_input(part) < 0:
+                        if final:
+                            warnings.add("token_breakdown_unavailable")
+                        part["cachedInputTokens"] = part["cacheWriteInputTokens"] = 0
+                    part["reasoningOutputTokens"] = min(
+                        part["reasoningOutputTokens"], part["outputTokens"]
+                    )
+                yield model, part
+            if turn in before_restart:
+                unmatched = _empty_token_usage()
+                yield from parts.items()
+
+    def record_receipt_counter(
+        response_id: str, tokens: int, cumulative: int, timestamp: datetime, kind: str
+    ) -> None:
+        response_counter_records.setdefault(
+            response_id, _ResponseCounterRecord(cumulative - tokens, cumulative, timestamp, kind)
+        )
+
+    def reconcile_receipt_counters() -> None:
+        nonlocal response_baseline_tokens, expected_response_tokens, excluded_response_tokens
+        timeline = [
+            (identity, record, False) for identity, record in response_counter_records.items()
+        ]
+        if response_counter_baseline is not None:
+            tokens, baseline_timestamp = response_counter_baseline
+            timeline.insert(
+                0,
+                (
+                    None,
+                    _ResponseCounterRecord(tokens, tokens, baseline_timestamp, "baseline"),
+                    True,
+                ),
+            )
+        # Native timestamps place delayed receipts in the original reset window.
+        timeline.sort(key=lambda item: item[1].timestamp)
+        offset = window_tokens = baseline = expected = 0
+        intervals: list[_ResponseCounterRecord] = []
+        excluded: dict[str, tuple[int, int]] = {}
+        for identity, record, anchor in timeline:
+            if anchor:
+                if record.end < window_tokens:
+                    offset += window_tokens
+                    intervals = []
+                window_tokens = record.end
+                baseline = offset + record.end
+                continue
+            if (
+                record.end < window_tokens
+                and (not intervals or record.timestamp != intervals[-1].timestamp)
+            ) or (
+                record.start < window_tokens
+                and any(
+                    record.start < prior.end and record.end > prior.start for prior in intervals
+                )
+            ):
+                offset += window_tokens
+                if expected == 0:
+                    # The closed epoch precedes all owned receipts.
+                    baseline = offset
+                window_tokens = 0
+                intervals = []
+            intervals.append(record)
+            window_tokens = max(window_tokens, record.end)
+            end = offset + record.end
+            if record.kind == "baseline":
+                baseline = max(baseline, end)
+            elif record.kind == "owned":
+                expected = max(expected, end)
+            else:
+                excluded[identity] = (record.end - record.start, end)
+        response_baseline_tokens = baseline
+        expected_response_tokens = expected
+        excluded_response_tokens = excluded
+
+    excluded_response_tokens: dict[str, tuple[int, int]] = {}
+    local_models: dict[str | None, dict[str, int]] = {}
 
     def past_scan_end(timestamp: datetime, turn_id: object) -> bool:
         # The requested completion turn may finish after the scan was marked complete.
@@ -1050,6 +1532,10 @@ def _read_rollout_usage(
                     warnings.add("rollout_record_invalid")
                 continue
             payload = event.get("payload")
+            if event.get("type") in {"session_meta", "turn_context"} and isinstance(payload, dict):
+                model = payload.get("model")
+                if isinstance(model, str) and model:
+                    current_model = model
             if line_number == 1:
                 if event.get("type") != "session_meta" or not isinstance(payload, dict):
                     warnings.add("thread_identity_mismatch")
@@ -1068,8 +1554,6 @@ def _read_rollout_usage(
                     and not recorded_parent
                     and not payload.get("forked_from_id")
                 )
-                # prepareCliDeepScanSession creates this owner through app-server
-                # without a model turn, so its initial token usage is known zero.
                 direct_control_session = (
                     boundary_reached
                     and is_scan_owner
@@ -1079,6 +1563,13 @@ def _read_rollout_usage(
 
             if not isinstance(payload, dict):
                 continue
+            if event.get("type") == "turn_context":
+                turn_id = payload.get("turn_id")
+                if turn_id != current_turn_id:
+                    mark_counter_boundary()
+                current_turn_id = turn_id if isinstance(turn_id, str) else None
+                turn_models[current_turn_id] = current_model
+                turn_balances.setdefault(current_turn_id, _empty_token_usage())
             if not boundary_reached:
                 if _is_owned_task_start(session.thread_id, event, payload):
                     task_started_at = _timestamp(event.get("timestamp"))
@@ -1111,6 +1602,9 @@ def _read_rollout_usage(
                             previous = baseline
                             prefix_unclassified = _uncached_input(baseline)
                             prefix_missing_cache = missing_cache
+                        timestamp = _timestamp(event.get("timestamp"))
+                        if timestamp is not None:
+                            response_counter_baseline = (inherited_usage["totalTokens"], timestamp)
                 if not boundary_reached:
                     continue
             if event.get("type") == "event_msg" and payload.get("type") == "task_started":
@@ -1125,19 +1619,14 @@ def _read_rollout_usage(
                     and payload.get("turn_id") != completed_turn_id
                 ):
                     break
-                _add_token_usage(
-                    total, response_usage if response_usage is not None else legacy_usage
-                )
-                if response_usage is None:
-                    _add_token_usage(completed_legacy_usage, legacy_usage)
-                    if ambiguous_legacy_cache:
-                        warnings.add("token_breakdown_unavailable")
-                ambiguous_legacy_cache = False
-                legacy_usage = _empty_token_usage()
-                response_usage = None
-                if payload.get("turn_id") != current_turn_id:
-                    observed_response_usage = _empty_token_usage()
-                current_turn_id = payload.get("turn_id")
+                turn_id = payload.get("turn_id")
+                if turn_id != current_turn_id:
+                    mark_counter_boundary()
+                current_turn_id = turn_id if isinstance(turn_id, str) else None
+                turn_models[current_turn_id] = current_model
+                turn_balances.setdefault(current_turn_id, _empty_token_usage())
+                if owner_turn_id is not None and current_turn_id != owner_turn_id:
+                    continue
                 if not isinstance(current_turn_id, str) or not current_turn_id or timestamp is None:
                     warnings.add("turn_record_invalid")
                 elif not past_scan_end(timestamp, current_turn_id):
@@ -1150,6 +1639,8 @@ def _read_rollout_usage(
             }:
                 timestamp = _timestamp(event.get("timestamp"))
                 terminal_turn_id = payload.get("turn_id") or current_turn_id
+                if owner_turn_id is not None and terminal_turn_id != owner_turn_id:
+                    continue
                 if (
                     not isinstance(terminal_turn_id, str)
                     or not terminal_turn_id
@@ -1164,7 +1655,6 @@ def _read_rollout_usage(
                             if payload.get("type") == "task_complete" and payload.get("error"):
                                 failed_turns.add(terminal_turn_id)
                         if payload.get("type") == "turn_aborted":
-                            # Later successful work does not recover interrupted request usage.
                             warnings.add("turn_interrupted")
             if (
                 completed_turn_id is not None
@@ -1174,61 +1664,121 @@ def _read_rollout_usage(
             ):
                 break
             if event.get("type") == "compacted":
+                after_compaction = True
+                mark_counter_boundary()
                 timestamp = _timestamp(event.get("timestamp"))
                 if (
                     timestamp is not None
                     and timestamp >= started_at
                     and not past_scan_end(timestamp, current_turn_id)
+                    and (owner_turn_id is None or current_turn_id == owner_turn_id)
                     and "compaction_response_id" not in payload
-                    and response_usage is None
+                    and current_turn_id not in exact_turns
                 ):
                     warnings.add("compaction_usage_unavailable")
                 continue
+            if (
+                event.get("type") == "session_meta"
+                and (payload.get("id") or payload.get("session_id")) == session.thread_id
+            ):
+                previous_counter_turn = None
+                mark_counter_boundary()
             if event.get("type") == "token_usage_record":
-                if not isinstance(payload.get("thread_id"), str):
-                    warnings.add("token_record_invalid")
-                    continue
-                if payload.get("thread_id") != session.thread_id:
-                    continue
-                timestamp = _timestamp(event.get("timestamp"))
-                usage = _usage_counts(payload.get("usage"))
                 response_id = payload.get("response_id")
+                usage = _token_snapshot({"info": {"total_token_usage": payload.get("usage")}})
                 if (
-                    timestamp is None
-                    or usage is None
-                    or not isinstance(response_id, str)
+                    not isinstance(response_id, str)
                     or not response_id
+                    or usage is None
+                    or not isinstance(payload.get("thread_id"), str)
                 ):
                     warnings.add("token_record_invalid")
                     continue
+                if payload["thread_id"] != session.thread_id or response_id in response_ids:
+                    continue
+                timestamp = _timestamp(event.get("timestamp"))
+                if timestamp is None:
+                    warnings.add("token_record_invalid")
+                    continue
+                cumulative = _token_snapshot(
+                    {"info": {"total_token_usage": payload.get("thread_token_usage")}}
+                )
                 receipt_turn_id = payload.get("turn_id")
                 if past_scan_end(timestamp, receipt_turn_id):
                     continue
-                if response_usage is None:
-                    response_usage = _empty_token_usage()
-                if current_turn_id is None:
-                    current_turn_id = receipt_turn_id
-                    if isinstance(current_turn_id, str):
-                        open_turns.add(current_turn_id)
-                if response_id in response_ids:
+                if cumulative is not None:
+                    record_receipt_counter(
+                        response_id,
+                        usage["totalTokens"],
+                        cumulative["totalTokens"],
+                        timestamp,
+                        "baseline"
+                        if timestamp < started_at
+                        else "excluded"
+                        if owner_turn_id is not None
+                        and payload.get("turn_id", current_turn_id) != owner_turn_id
+                        else "owned",
+                    )
+                if (
+                    owner_turn_id is not None
+                    and payload.get("turn_id", current_turn_id) != owner_turn_id
+                ):
                     continue
-                response_ids.add(response_id)
-                _add_token_usage(observed_response_usage, usage)
                 turn_usage = _usage_counts(payload.get("turn_token_usage"))
+                if not isinstance(receipt_turn_id, str):
+                    receipt_turn_id = current_turn_id
                 if isinstance(receipt_turn_id, str):
                     measured_turns.add(receipt_turn_id)
+                    if current_turn_id is None:
+                        current_turn_id = receipt_turn_id
+                        open_turns.add(current_turn_id)
+                        # This receipt identifies preceding counters with no turn context.
+                        if None in legacy_by_turn:
+                            legacy_by_turn[current_turn_id] = legacy_by_turn.pop(None)
+                            turn_balances[current_turn_id] = turn_balances.pop(None)
+                            if None in before_restart:
+                                before_restart[current_turn_id] = before_restart.pop(None)
+                        if None in ambiguous_legacy_turns:
+                            ambiguous_legacy_turns.remove(None)
+                            ambiguous_legacy_turns.add(current_turn_id)
+                observed = observed_by_turn.setdefault(receipt_turn_id, _empty_token_usage())
+                _add_token_usage(observed, usage)
                 if timestamp < started_at:
                     if turn_usage is not None:
-                        observed_response_usage = turn_usage
+                        observed_by_turn[receipt_turn_id] = turn_usage
                     continue
+                response_ids.add(response_id)
+                if accepted_response_ids is not None:
+                    accepted_response_ids.add(response_id)
+                legacy_by_turn.pop(receipt_turn_id, None)
+                _add_token_usage(
+                    turn_balances.setdefault(receipt_turn_id, _empty_token_usage()), usage
+                )
+                if cumulative is not None:
+                    receipt_counters[receipt_turn_id] = max(
+                        receipt_counters.get(receipt_turn_id, 0), cumulative["totalTokens"]
+                    )
+                if receipt_turn_id != current_turn_id:
+                    _add_token_usage(receipts_at_boundary, usage)
+                    if cumulative is not None and receipt_turn_id == boundary_turn:
+                        boundary_total = max(boundary_total, cumulative["totalTokens"])
+                elif cumulative is not None:
+                    receipt_total = max(receipt_total, cumulative["totalTokens"])
+                exact_turns.add(receipt_turn_id)
                 if completed_turn_id is not None and receipt_turn_id == completed_turn_id:
                     completed_turn_measured = True
                 if turn_usage is not None and any(
-                    turn_usage[key] > observed_response_usage[key] for key in TOKEN_FIELDS.values()
+                    turn_usage[key] > observed[key] for key in TOKEN_FIELDS.values()
                 ):
                     warnings.add("token_record_incomplete")
                 result.tokens_updated_at = max(result.tokens_updated_at or timestamp, timestamp)
-                _add_token_usage(response_usage, usage)
+                response_tokens += usage["totalTokens"]
+                usage_observed = True
+                model = payload.get("model", turn_models.get(receipt_turn_id, current_model))
+                if not isinstance(model, str):
+                    model = None
+                _add_token_usage(total, usage)
+                _add_token_usage(local_models.setdefault(model, _empty_token_usage()), usage)
                 if (
                     resume_owner
                     and receipt_turn_id == current_turn_id
@@ -1237,9 +1787,11 @@ def _read_rollout_usage(
                 ):
                     # Matching thread totals account for turns left open or failed before resume.
                     cumulative = _usage_counts(payload.get("thread_token_usage"))
+                    measured = total.copy()
+                    for _, part in legacy_parts(final=False):
+                        _add_token_usage(measured, part)
                     if cumulative is not None and all(
-                        cumulative[key] == total[key] + response_usage[key]
-                        for key in TOKEN_FIELDS.values()
+                        cumulative[key] == measured[key] for key in TOKEN_FIELDS.values()
                     ):
                         open_turns.intersection_update({current_turn_id})
                         closed_turns.difference_update(failed_turns - {current_turn_id})
@@ -1251,6 +1803,7 @@ def _read_rollout_usage(
                 timestamp is not None
                 and timestamp >= started_at
                 and not past_scan_end(timestamp, current_turn_id)
+                and (owner_turn_id is None or current_turn_id == owner_turn_id)
             )
             if in_window:
                 limit = _rate_limit_snapshot(payload.get("rate_limits"), timestamp)
@@ -1261,7 +1814,33 @@ def _read_rollout_usage(
             if timestamp is None or snapshot is None:
                 warnings.add("token_record_invalid")
                 continue
-            reset = snapshot["totalTokens"] < previous["totalTokens"]
+            # A receipt can establish the previous counter without a legacy snapshot.
+            reset = snapshot["totalTokens"] < max(previous["totalTokens"], boundary_total)
+            if reset and (after_compaction or previous_counter_turn != current_turn_id):
+                # The restarted counter can overlap only receipts since the boundary.
+                if current_turn_id not in before_restart:
+                    before_restart[current_turn_id] = legacy_by_turn.pop(current_turn_id, {})
+                turn_balances[current_turn_id] = {
+                    key: total[key] - receipts_at_boundary[key] for key in TOKEN_FIELDS.values()
+                }
+            if reset and after_compaction:
+                previous = _empty_token_usage()
+                previous_cache_writes_reported = True
+                prefix_unclassified = 0
+                prefix_missing_cache.clear()
+                reset = False
+            after_compaction = False
+            if (
+                reset
+                and current_turn_id is not None
+                and (owner_turn_id is None or owner_turn_id == current_turn_id)
+                and timestamp >= started_at
+                and not past_scan_end(timestamp, current_turn_id)
+            ):
+                regressed_turns.add(current_turn_id)
+                # A reconnect or a new turn can restart the cumulative counter.
+                if previous_counter_turn == current_turn_id:
+                    continue
             if reset:
                 prefix_unclassified = 0
             missing_cache = _missing_cache_fields(payload)
@@ -1297,31 +1876,62 @@ def _read_rollout_usage(
             ):
                 delta["cacheWriteInputTokensReported"] = False
             previous = baseline
+            boundary_total = 0
+            boundary_turn = None
+            previous_counter_turn = current_turn_id
             if past_scan_end(timestamp, current_turn_id):
                 continue
-            if isinstance(current_turn_id, str):
+            if isinstance(current_turn_id, str) and (
+                owner_turn_id is None or current_turn_id == owner_turn_id
+            ):
                 measured_turns.add(current_turn_id)
             if timestamp < started_at:
                 prefix_unclassified = _uncached_input(baseline)
                 prefix_missing_cache = missing_cache
+                response_baseline_tokens = snapshot["totalTokens"]
+                response_counter_baseline = (snapshot["totalTokens"], timestamp)
+                response_counter_records.clear()
                 continue
-            if completed_turn_id is not None and current_turn_id == completed_turn_id:
+            if owner_turn_id is not None and current_turn_id != owner_turn_id:
+                continue
+            is_completion_turn = (
+                completed_turn_id is not None and current_turn_id == completed_turn_id
+            )
+            usage_observed = True
+            if is_completion_turn:
                 completed_turn_measured = True
             result.tokens_updated_at = max(result.tokens_updated_at or timestamp, timestamp)
             delta["totalTokens"] = delta["inputTokens"] + delta["outputTokens"]
+            legacy = current_turn_id not in exact_turns
+            part = (
+                legacy_by_turn.setdefault(current_turn_id, {}).setdefault(
+                    current_model, _empty_token_usage()
+                )
+                if legacy
+                else None
+            )
+            first_counters.setdefault(current_turn_id, snapshot["totalTokens"])
+            balance = turn_balances.setdefault(current_turn_id, _empty_token_usage())
             if delta["totalTokens"] <= 0 and not refines_classification:
                 continue
-            cache_write_capacity = (
-                _uncached_input(legacy_usage) + delta["inputTokens"]
-                if refines_classification
-                else delta["inputTokens"]
-            )
-            # Late cumulative cache details can classify an earlier legacy turn.
-            completed_capacity = (
-                _uncached_input(completed_legacy_usage)
-                if refines_classification and response_usage is None
-                else 0
-            )
+            for key in TOKEN_FIELDS.values():
+                balance[key] -= delta[key]
+            cache_write_capacity = delta["inputTokens"]
+            previous_parts = []
+            if refines_classification and part is not None:
+                cache_write_capacity += _uncached_input(part)
+                if (
+                    delta["cachedInputTokens"] + delta["cacheWriteInputTokens"]
+                    > cache_write_capacity
+                ):
+                    # A cumulative refinement can describe another model or turn.
+                    previous_parts = [
+                        (turn, model, tokens)
+                        for turn, parts in legacy_by_turn.items()
+                        for model, tokens in parts.items()
+                        if tokens is not part and _uncached_input(tokens) > 0
+                    ]
+            completed_capacity = sum(_uncached_input(part) for _, _, part in previous_parts)
             if (
                 prefix_unclassified > 0
                 and refines_classification
@@ -1334,28 +1944,77 @@ def _read_rollout_usage(
                 )
             ):
                 # The newly classified tokens could have occurred before this scan.
-                ambiguous_legacy_cache = True
+                ambiguous_legacy_turns.add(current_turn_id)
             for key in ("cacheWriteInputTokens", "cachedInputTokens"):
                 current = min(delta[key], cache_write_capacity)
                 completed = min(delta[key] - current, completed_capacity)
-                if completed and ambiguous_legacy_cache:
+                if completed and current_turn_id in ambiguous_legacy_turns:
                     warnings.add("token_breakdown_unavailable")
                 delta[key] = current
                 cache_write_capacity -= current
                 completed_capacity -= completed
-                completed_legacy_usage[key] += completed
-                total[key] += completed
+                if completed:
+                    # An aggregate refinement spanning different models has no priced partition.
+                    if completed_capacity and len({model for _, model, _ in previous_parts}) > 1:
+                        unpartitioned_turns.update(turn for turn, _, _ in previous_parts)
+                    for _, _, prior in previous_parts:
+                        classified = min(_uncached_input(prior), completed)
+                        prior[key] += classified
+                        completed -= classified
+                        if completed == 0:
+                            break
             delta["reasoningOutputTokens"] = min(
                 delta["reasoningOutputTokens"], delta["outputTokens"]
             )
-            _add_token_usage(legacy_usage, delta)
+            _add_token_usage(counter_total, delta)
+            if part is not None:
+                _add_token_usage(part, delta)
 
-    _add_token_usage(total, response_usage if response_usage is not None else legacy_usage)
-    if response_usage is None and ambiguous_legacy_cache:
+    for model, part in legacy_parts(final=True):
+        _add_token_usage(total, part)
+        _add_token_usage(local_models.setdefault(model, _empty_token_usage()), part)
+    if ambiguous_legacy_turns - exact_turns:
         warnings.add("token_breakdown_unavailable")
+    reconcile_receipt_counters()
+
+    if (
+        counter_total["inputTokens"] > total["inputTokens"]
+        or counter_total["outputTokens"] > total["outputTokens"]
+    ):
+        remainder = {key: max(0, counter_total[key] - total[key]) for key in TOKEN_FIELDS.values()}
+        remainder["totalTokens"] = remainder["inputTokens"] + remainder["outputTokens"]
+        if (
+            remainder["cachedInputTokens"] + remainder["cacheWriteInputTokens"]
+            > remainder["inputTokens"]
+        ):
+            # Conflicting cache categories cannot classify the additional input.
+            remainder["cachedInputTokens"] = remainder["cacheWriteInputTokens"] = 0
+        _add_token_usage(total, remainder)
+        _add_token_usage(local_models.setdefault(None, _empty_token_usage()), remainder)
+        if exact_turns and remainder["totalTokens"]:
+            warnings.add("token_receipts_incomplete")
+    if regressed_turns - exact_turns:
+        warnings.add("token_counter_regressed")
+    if (
+        expected_response_tokens
+        - response_baseline_tokens
+        - sum(
+            tokens
+            for tokens, cumulative in excluded_response_tokens.values()
+            if response_baseline_tokens < cumulative <= expected_response_tokens
+        )
+        > response_tokens
+    ):
+        if "token_record_incomplete" not in warnings:
+            warnings.add("token_receipts_incomplete")
+    if model_usage is not None:
+        if unpartitioned_turns.intersection(legacy_by_turn):
+            local_models = {None: total}
+        for model, usage in local_models.items():
+            _add_token_usage(model_usage.setdefault(model, _empty_token_usage()), usage)
     if not boundary_reached:
         warnings.add("thread_ownership_unavailable")
-    elif result.tokens_updated_at is None and not direct_control_session:
+    elif not usage_observed and not direct_control_session:
         warnings.add("token_usage_unavailable")
     if completed_turn_id is not None:
         open_turns.discard(completed_turn_id)

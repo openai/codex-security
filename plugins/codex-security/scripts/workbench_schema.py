@@ -99,6 +99,9 @@ def apply_migrations(
                     or version not in applied
                     or should_backfill_targets
                 )
+            elif 92 <= version <= 95 or (version == 83 and version not in applied):
+                # Earlier readers created these objects under other previews’ receipts.
+                repair_schema(connection, version)
             elif version in applied:
                 if version in (
                     2,

@@ -66,6 +66,7 @@ async function resolveScanRoot(): Promise<string> {
 
 interface WorkbenchOptions {
   isolatedPython?: boolean;
+  withExecutionSettings?: boolean;
   signal?: AbortSignal;
 }
 
@@ -148,6 +149,7 @@ async function executeWorkbench(
       "-c",
       WORKBENCH_PYTHON,
       workbenchScriptPath(),
+      ...(options.withExecutionSettings ? ["with_execution_settings"] : []),
     ],
     {
       cwd: PLUGIN_ROOT,

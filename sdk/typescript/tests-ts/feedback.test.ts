@@ -64,6 +64,52 @@ const history = [
   ...active,
 ];
 
+test("attaches bound discovery and reducer logs from the recorded worker home", async () => {
+  const context = await setup();
+  const recordedHome = join(
+    context.options.workingDirectory,
+    "original-worker-home",
+  );
+  await writeSessionEvents(context.home, "thread-1", active);
+  await writeSessionEvents(recordedHome, "worker-1", [], {
+    parent: "thread-1",
+  });
+  await writeSessionEvents(recordedHome, "reducer-1");
+  await writeSessionEvents(recordedHome, "other-scan-worker");
+  await sendFeedback(
+    {
+      ...context.options,
+      scan: {
+        ...context.options.scan,
+        continuationThreadId: "thread-1",
+        mode: "deep",
+        executionThreadIds: ["worker-1", "reducer-1"],
+        executionAttribution: {
+          formatVersion: 1,
+          codexHome: recordedHome,
+          executionThreadIds: ["worker-1", "reducer-1"],
+          owner: {
+            threadId: "thread-1",
+            turnId: "owned-turn",
+            startedAt: "2026-09-10T10:00:00Z",
+          },
+          startedAt: "2026-09-10T10:00:00Z",
+          completedAt: "2026-09-10T12:00:00Z",
+        },
+      },
+    },
+    context.start,
+  );
+  const { params, logs } = await context.receipt();
+  expect(params["threadId"]).toBeUndefined();
+  expect(logs).toHaveLength(1);
+  expect(logs[0]!.sessions.map((session) => session.threadId)).toEqual([
+    "worker-1",
+    "reducer-1",
+    "thread-1",
+  ]);
+});
+
 test.each([
   ["complete", cutoff, undefined, finishingTurn],
   ["complete", null, "owner", history],

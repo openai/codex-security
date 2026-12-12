@@ -16,7 +16,12 @@ export function createZstdChecksum() {
   const prime4 = 0x85ebca77c2b2ae63n;
   const prime5 = 0x27d4eb2f165667c5n;
 
-  const lanes = [u64(prime1 + prime2), prime2, 0n, u64(-prime1)];
+  const lanes: [bigint, bigint, bigint, bigint] = [
+    u64(prime1 + prime2),
+    prime2,
+    0n,
+    u64(-prime1),
+  ];
   let length = 0n;
   let tail = Buffer.alloc(0);
 
@@ -32,7 +37,7 @@ export function createZstdChecksum() {
     let offset = 0;
     for (; offset + 32 <= bytes.length; offset += 32) {
       for (let i = 0; i < lanes.length; i++) {
-        lanes[i] = round(lanes[i], bytes.readBigUInt64LE(offset + 8 * i));
+        lanes[i] = round(lanes[i]!, bytes.readBigUInt64LE(offset + 8 * i));
       }
     }
     tail = Buffer.from(bytes.subarray(offset));
@@ -58,9 +63,8 @@ export function createZstdChecksum() {
       hash = u64(rotate(hash, 23n) * prime2 + prime3);
       offset += 4;
     }
-    for (; offset < tail.length; offset++) {
-      hash ^= BigInt(tail[offset]) * prime5;
-      hash = u64(rotate(hash, 11n) * prime1);
+    for (const byte of tail.subarray(offset)) {
+      hash = u64(rotate(hash ^ (BigInt(byte) * prime5), 11n) * prime1);
     }
     hash = u64((hash ^ (hash >> 33n)) * prime2);
     hash = u64((hash ^ (hash >> 29n)) * prime3);

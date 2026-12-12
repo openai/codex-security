@@ -1,3 +1,4 @@
+import type { ScanExecutionAttribution } from "../src/scan-sessions.js";
 import { feedbackServer } from "./support/feedback-server.js";
 import { writeSessionEvents } from "./support/usage-rollout.js";
 import { Database } from "bun:sqlite";
@@ -201,6 +202,66 @@ test("reports lookup and upload errors without a receipt", async () => {
   expect(failed).toMatchObject({ code: 2, stdout: "" });
   expect(failed.stderr).toContain("Upload failed");
 });
+
+test.each([false, true])(
+  "feedback requests private execution settings only with log opt-in (%s)",
+  async (includeLogs) => {
+    const executionAttribution = {
+      formatVersion: 1,
+      codexHome: "synthetic-recorded-worker-home",
+      executionThreadIds: ["discovery-thread", "reducer-thread"],
+      owner: {
+        threadId: "owner-thread",
+        turnId: "owned-turn",
+        startedAt: "2026-09-10T10:00:00Z",
+      },
+      startedAt: "2026-09-10T10:00:00Z",
+      completedAt: "2026-09-10T12:00:00Z",
+    } satisfies ScanExecutionAttribution;
+    const deps = dependencies();
+    deps.runWorkbench = async (
+      args,
+      _input,
+      _signal,
+      _python,
+      _protectedRoot,
+      _gitProtectedRoots,
+      _pluginPath,
+      withExecutionSettings,
+    ) => {
+      expect(args).toEqual(["get-scan", "--scan-id", "scan-pre"]);
+      expect(withExecutionSettings === true).toBe(includeLogs);
+      return {
+        scan: {
+          scanId: "scan-pre",
+          ...(withExecutionSettings ? { executionAttribution } : {}),
+        },
+      };
+    };
+    deps.sendFeedback = async ({ scan }) => {
+      expect(scan?.executionAttribution).toEqual(
+        includeLogs ? executionAttribution : undefined,
+      );
+      return {
+        feedbackId: "feedback-1",
+        scanId: "scan-pre",
+        includedLogs: includeLogs,
+      };
+    };
+    const result = await run(
+      [
+        "scan-pre",
+        "--reason",
+        "Synthetic scan stopped",
+        ...(includeLogs ? ["--include-logs"] : []),
+        "--json",
+      ],
+      deps,
+    );
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe("");
+  },
+);
 
 test("feedback respects an explicit cancellation of log uploads", async () => {
   for (const cancel of ["--no-include-logs", "--include-logs=false"]) {
