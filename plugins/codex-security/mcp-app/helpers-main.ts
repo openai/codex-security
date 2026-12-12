@@ -18,6 +18,11 @@ export {
   protectedHostPathResolver,
 } from "./src/helpers/inventory-git.js";
 export { validateTrackingSource } from "./src/helpers/validate-tracking-source.js";
+export async function validatePatchRiskAssessment(value: unknown) {
+  const validator =
+    await import("./src/helpers/validate-patch-risk-assessment.js");
+  return validator.validatePatchRiskAssessment(value);
+}
 export async function createDependencyGraphSession(
   ...args: Parameters<
     typeof import("./src/dependency-trace/session.js").createDependencyGraphSession

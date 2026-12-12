@@ -388,6 +388,9 @@ def test_completion_warns_and_preserves_scanned_snapshot_after_directory_changes
         target.rename(tmp_path / "moved")
     else:
         source.write_text("version = 2\n")
+        prepared = scan_command(state, "prepare-scan-completion", scan_id)
+        assert prepared["targetWarnings"] == [DIRECTORY_CHANGED_WARNING]
+        source.write_text("version = 1\n")
 
     completed = scan_command(state, "complete-scan", scan_id)
     result = completed["scan"]
@@ -395,6 +398,7 @@ def test_completion_warns_and_preserves_scanned_snapshot_after_directory_changes
     assert (
         result["warnings"]
         == completed["targetWarnings"]
+        == scan_command(state, "complete-scan", scan_id)["targetWarnings"]
         == get_scan(state, scan_id)["scan"]["warnings"]
     )
     [warning] = result["warnings"]
@@ -413,13 +417,14 @@ def test_completion_warns_and_preserves_scanned_snapshot_after_directory_changes
 def test_running_scan_tracks_its_model_and_monotonic_progress(tmp_path):
     state, target = empty_target_paths(tmp_path)
     workspace = create_saved_workspace(state, target)
+    effort = "future_reasoning_effort_exampleAB"
     started = start_delivered_scan(
-        state, workspace["id"], "--model", "gpt-5.6-sol", "--reasoning-effort", "high"
+        state, workspace["id"], "--model", "gpt-5.6-sol", "--reasoning-effort", effort
     )
     scan_id = started["scanId"]
     [listed] = run_workbench(state, "list-scans")["scans"]
     for row in (started, listed):
-        assert (row["model"], row["reasoningEffort"]) == ("gpt-5.6-sol", "high")
+        assert (row["model"], row["reasoningEffort"]) == ("gpt-5.6-sol", effort)
     update = partial(update_progress, state, scan_id)
     changed = update(
         "--phase",
@@ -431,7 +436,7 @@ def test_running_scan_tracks_its_model_and_monotonic_progress(tmp_path):
         "--model",
         "gpt-5.6-terra",
         "--reasoning-effort",
-        "low",
+        effort + "-updated",
     )["scan"]
     assert changed["progress"]["updatedAt"] > started["progress"]["updatedAt"]
     preserved = update("--phase", "validation")["scan"]
@@ -440,7 +445,7 @@ def test_running_scan_tracks_its_model_and_monotonic_progress(tmp_path):
     reject("cannot exceed", update, "--review-items-completed", "11")
     reject("Only Deep Scan", update, "--deep-review-pass", "1")
     for row in (changed, preserved, get_scan(state, scan_id)["scan"]):
-        assert (row["model"], row["reasoningEffort"]) == ("gpt-5.6-terra", "low")
+        assert (row["model"], row["reasoningEffort"]) == ("gpt-5.6-terra", effort + "-updated")
         assert row["progress"]["phase"] == "validation"
         assert row["progress"]["coverage"] == {
             "closedRows": 6,
@@ -1802,12 +1807,14 @@ def commit_source_fixture(target: Path, source: bytes) -> str:
         ),
         ("first\r\r\n", "1  first\n2  ", 2),
         ("\r\n", "1  ", 1),
+        ("\ufeffone\r\n二😀".encode("utf-16-le"), "1  one\n2  二😀", 2),
+        ("\ufeffone\r\n二😀".encode("utf-16-be"), "1  one\n2  二😀", 2),
         pytest.param("é" * 8_000 + "\nnearby\ncited", "2  nearby\n3  cited", 3, id="large-context"),
     ],
 )
 def test_source_excerpt_at_last_source_line(tmp_path, workbench_api, source, expected, last):
     target = tmp_path / "target"
-    revision = commit_source_fixture(target, source.encode())
+    revision = commit_source_fixture(target, source.encode() if isinstance(source, str) else source)
     scan = {"target_revision": revision, "target_snapshot_digest": None, "diff_target_kind": None}
     excerpt = partial(workbench_api["finding_source_excerpt"], scan, target, scopes=["."])
     assert excerpt([{"path": "README.md", "startLine": last}]) == expected

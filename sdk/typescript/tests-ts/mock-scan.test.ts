@@ -256,6 +256,7 @@ test("mock scans preserve output protection and archive existing completed resul
       workflowId: "synthetic-archived-workflow",
     };
     const first = await client.run(repository, firstOptions);
+    expect(first.findings.findings).toHaveLength(12);
     const original = await readFile(first.manifestPath, "utf8");
     await expect(
       client.run(repository, { mock: true, outputDir }),
@@ -385,6 +386,7 @@ test("mock scans bind clean Git, committed diff, and working-tree snapshots", as
       ["diff", "running"],
       ["diff", "completed"],
     ]);
+    expect(diff.findings.findings).toHaveLength(12);
     expect(diff.manifest.scan.target.kind).toBe("git_diff");
     expect(diff.manifest.scan.mode).toBe("branch_diff");
     await writeFile(
@@ -396,6 +398,7 @@ test("mock scans bind clean Git, committed diff, and working-tree snapshots", as
       target: DiffTarget.workingTree({}),
       onFindingUpdate,
     });
+    expect(workingTree.findings.findings).toHaveLength(12);
     expect(workingTree.manifest.scan.target.kind).toBe("git_diff");
     expect(workingTree.manifest.scan.mode).toBe("working_tree");
     for (const result of [diff, workingTree]) {

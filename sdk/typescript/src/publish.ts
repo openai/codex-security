@@ -10,6 +10,7 @@ import {
 } from "./publication-telemetry.js";
 import type { CodexSecuritySurface } from "./api.js";
 import { codexSecurityRequestContext } from "./request-metadata.js";
+import { definedEnvironment } from "./codex-sdk-environment.js";
 import {
   spawn,
   spawnSync,
@@ -18,6 +19,7 @@ import {
 import { createHash, randomUUID } from "node:crypto";
 import {
   appendFile,
+  lstat,
   mkdir,
   mkdtemp,
   open,
@@ -27,6 +29,7 @@ import {
 } from "node:fs/promises";
 import { basename, dirname, join, win32 } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { nullIfMissingFile } from "./targets.js";
 import { readRegularInputFile } from "./prompt-files.js";
 import { isRecord } from "./record.js";
 import type { LinearClient, Team, User } from "@linear/sdk";
@@ -322,13 +325,7 @@ async function publishScanAttempt(
     receipt: PublishScanResult,
     environment: NodeJS.ProcessEnv,
   ) => {
-    receipt.telemetry = telemetry.snapshot(
-      receipt.indeterminate
-        ? "indeterminate"
-        : options.signal?.aborted
-          ? "canceled"
-          : telemetry.outcome,
-    );
+    receipt.telemetry = telemetry.snapshot();
     await (dependencies.writeReceipt ?? writePublicationReceipt)(
       receipt,
       environment,
@@ -391,15 +388,31 @@ async function publishScanAttempt(
   telemetry.counts.acknowledged = null;
   telemetry.counts.failed = null;
   telemetry.outcome = "indeterminate";
-  if (linearClient !== undefined) {
-    await publishLinearApiIssues(
-      handoff,
-      linearClient,
-      assigneeId,
-      progressObserver,
-      options.signal,
-    );
-  } else {
+  // Keep the inode allocated through reconciliation. On Windows an open
+  // reader can block the child from renaming the handoff.
+  const original =
+    !linearClient && process.platform !== "win32"
+      ? await open(handoff.file, "r")
+      : undefined;
+  let handoffEvidence: PublicationHandoffEvidence[];
+  try {
+    if (linearClient !== undefined) {
+      await publishLinearApiIssues(
+        handoff,
+        linearClient,
+        assigneeId,
+        progressObserver,
+        options.signal,
+      );
+    } else {
+      invocation = await invokeCodex();
+    }
+    handoffEvidence = await collectPublicationHandoffEvidence(handoff);
+  } finally {
+    await original?.close();
+  }
+
+  async function invokeCodex() {
     const requestContext = codexSecurityRequestContext(
       {},
       {
@@ -410,7 +423,7 @@ async function publishScanAttempt(
         providerResolved: false,
       },
     );
-    invocation = await (dependencies.runCodex ?? runPublicationCodex)(
+    return (dependencies.runCodex ?? runPublicationCodex)(
       command!,
       [
         "exec",
@@ -430,7 +443,7 @@ async function publishScanAttempt(
         "-",
       ],
       publicationPrompt(handoff),
-      environment,
+      definedEnvironment(environment),
       progressObserver === undefined
         ? undefined
         : (event) => {
@@ -450,6 +463,10 @@ async function publishScanAttempt(
         typeof cause["syscall"] === "string" &&
         cause["syscall"].startsWith("spawn ")
       ) {
+        telemetry.outcome = "failed";
+        telemetry.counts.created = 0;
+        telemetry.counts.acknowledged = 0;
+        telemetry.counts.failed = prepared.issues.length;
         await rm(handoff.directory, { recursive: true, force: true }).catch(
           () => undefined,
         );
@@ -484,7 +501,6 @@ async function publishScanAttempt(
       eventLogNotice = `Could not preserve Linear connector-event evidence: ${errorMessage(error)}.`;
     }
   };
-  const handoffEvidence = await collectPublicationHandoffEvidence(handoff);
   const evidence = [...events, ...handoffEvidence];
   const handoffResults = reconcilePublicationEvidence(
     prepared,
@@ -556,11 +572,19 @@ async function publishScanAttempt(
   if (handoffResults.created.length > 0) {
     try {
       await preserveVerifiedHandoff(handoff, handoffResults.created);
+    } catch (cause) {
+      // A failed recovery copy must not turn a confirmed write into a duplicate on retry.
+      persistenceFailure = { cause, detail: errorMessage(cause) };
+    }
+    try {
       result.created = await (
         dependencies.recordPublishedIssues ?? recordPublishedIssues
       )(preparedScan, handoffResults.created, environment, handoffKeys);
     } catch (cause) {
-      persistenceFailure = { cause, detail: errorMessage(cause) };
+      const detail = [errorMessage(cause), persistenceFailure?.detail]
+        .filter(Boolean)
+        .join(". ");
+      persistenceFailure = { cause, detail };
     }
   }
   result.counts.created = result.created.length;
@@ -569,6 +593,8 @@ async function publishScanAttempt(
     options.signal?.aborted ||
     handoffResults.indeterminate
   ) {
+    if (!result.indeterminate && persistenceFailure === undefined)
+      telemetry.outcome = "canceled";
     await preserveConnectorEvents();
     const warnings = (result.warnings ??= []);
     if (!result.indeterminate) warnings.unshift(recoveryMessage);
@@ -578,7 +604,9 @@ async function publishScanAttempt(
     const reason =
       persistenceFailure === undefined
         ? `Linear publication ${options.signal?.aborted ? "was interrupted" : "could not verify every completed mutation"}`
-        : `Could not persist created Linear issues: ${persistenceFailure.detail}`;
+        : result.created.length
+          ? `Linear issues were recorded in local history, but the recovery copy failed: ${persistenceFailure.detail}`
+          : `Could not persist created Linear issues: ${persistenceFailure.detail}`;
     const cause =
       persistenceFailure === undefined
         ? options.signal?.aborted
@@ -983,7 +1011,8 @@ async function createPublicationHandoff(
     const writeOptions = { flag: "wx", mode: 0o600 };
     await writeFile(file, "", writeOptions);
     await writeFile(publicationFile, JSON.stringify(plan), writeOptions);
-    return { directory, file, publicationFile, issues, ...plan };
+    const identity = await lstat(file, { bigint: true });
+    return { directory, file, identity, publicationFile, issues, ...plan };
   } catch (error) {
     await rm(directory, { recursive: true, force: true }).catch(
       () => undefined,
@@ -992,24 +1021,32 @@ async function createPublicationHandoff(
   }
 }
 
-async function readPublicationHandoff(file: string): Promise<string> {
-  try {
-    return await readRegularInputFile(file, []);
-  } catch (error) {
-    if (isRecord(error) && error["code"] === "ENOENT") return "";
-    throw new CodexSecurityError(
-      `Could not read the publication handoff: ${errorMessage(error)}. The publication handoff remains at ${file}; recover it before retrying to avoid creating duplicate issues.`,
-      { cause: error },
-    );
-  }
-}
-
 async function collectPublicationHandoffEvidence(
   publication: PublicationHandoff,
 ): Promise<PublicationHandoffEvidence[]> {
   let content: string;
   try {
-    content = await readPublicationHandoff(publication.file);
+    const { file, identity } = publication;
+    const current = await lstat(file, { bigint: true }).catch(
+      nullIfMissingFile,
+    );
+    if (
+      !current?.isFile() ||
+      current.dev !== identity.dev ||
+      current.ino !== identity.ino
+    ) {
+      // Preserve the connector's confirmed results separately from the replaced file.
+      const recovery = join(
+        dirname(publication.directory),
+        `recovered-${randomUUID()}.jsonl`,
+      );
+      await writeFile(recovery, "", { flag: "wx", mode: 0o600 });
+      publication.file = recovery;
+      throw new CodexSecurityError(
+        "The original Linear publication handoff was replaced or removed.",
+      );
+    }
+    content = await readRegularInputFile(file, [], current);
   } catch (error) {
     return [
       {
@@ -1303,7 +1340,7 @@ async function preserveVerifiedHandoff(
   issues: readonly PublishedScanIssue[],
 ): Promise<void> {
   const { file } = publication;
-  const current = await readPublicationHandoff(file);
+  const current = await readRegularInputFile(file, []);
   const missing = new Map(issues.map(findingEntry));
   for (const { ownerFindingId, resolution, status } of parsePublicationHandoff(
     current,

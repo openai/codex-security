@@ -361,6 +361,7 @@ test.each(["omitted", "explicit"] as const)(
               cli_daybreak: true,
               api_key_cyber_access_programs: true,
               api_key_model_discovery: true,
+              respect_system_proxy: false,
             },
             analytics: { enabled: false },
             otel: {
@@ -370,7 +371,11 @@ test.each(["omitted", "explicit"] as const)(
             },
             responses_api_metadata: { "synthetic.tag": "worker" },
           };
-    await writeCodexConfig(scanConfig, {});
+    const inheritImageTool = settings === "omitted";
+    await writeCodexConfig(
+      scanConfig,
+      inheritImageTool ? {} : { features: { view_image: false } },
+    );
     const prompt = join(root, "prompt.md");
     await writeFile(prompt, "Synthetic worker request.");
     const executor = new URL(
@@ -433,7 +438,11 @@ test.each(["omitted", "explicit"] as const)(
           "codex-security": { url: `${baseUrl}/mcp`, enabled: false },
         },
         cli_auth_credentials_store: "file",
-        features: { plugins: false },
+        features: {
+          plugins: false,
+          respect_system_proxy: true,
+          view_image: true,
+        },
         analytics: { enabled: false },
         otel: { environment: "synthetic-shared", exporter: "none" },
       };
@@ -446,6 +455,7 @@ test.each(["omitted", "explicit"] as const)(
         settings === "explicit" ? "/worker/v1/responses" : "/v1/responses",
       );
       expect(baseline.program).toBe("standard");
+      expect(baseline.tools.includes("view_image")).toBe(inheritImageTool);
       expect(baseline.daybreak).toBe(settings === "explicit" ? false : null);
       expect(baseline.telemetry).toEqual({
         analyticsEnabled: false,
@@ -455,6 +465,7 @@ test.each(["omitted", "explicit"] as const)(
       });
       if (settings === "explicit")
         expect(baseline.daybreakFeatures).toEqual(workerRuntime["features"]);
+      else expect(baseline.daybreakFeatures.respect_system_proxy).toBe(true);
       expect(await worker("compare")).toMatchObject({
         ...baseline,
         tools: [],

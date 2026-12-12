@@ -520,6 +520,24 @@ test.skipIf(process.platform !== "linux")(
   },
 );
 
+test.skipIf(process.platform !== "linux")(
+  "reports a non-UTF-8 directory name during policy discovery",
+  async () => {
+    const f = await fixture();
+    init(f.repository);
+    const raw = Buffer.concat([
+      Buffer.from(join(f.repository, "dependency-")),
+      Buffer.from([0xff]),
+    ]);
+    await mkdir(raw);
+    try {
+      await expect(inspect(f.repository)).rejects.toThrow("valid UTF-8");
+    } finally {
+      await rm(raw, { recursive: true });
+    }
+  },
+);
+
 test("leaves Git-ignored dependencies out of the policy inventory", async () => {
   const f = await fixture();
   policyGit(f.repository, "init", "--quiet");
@@ -612,6 +630,57 @@ test("rejects files, outside paths, and outside directory links", async () => {
   await expect(
     resolveSecurityPolicyTarget(f.repository, "external"),
   ).rejects.toThrow("outside the repository");
+});
+
+test.each(["service/jobs", ".github"])(
+  "a change to %s guidance prevents draft completion",
+  async (directory) => {
+    const f = await fixture();
+    const nested = join(f.repository, directory);
+    await mkdir(join(f.repository, "service"));
+    await mkdir(nested);
+    await policy(nested, "Internal jobs only");
+    await expect(
+      f.generate({
+        path: "service",
+        run: async (stage, prompt) => {
+          if (stage === "architecture") {
+            expect(prompt).toContain("Internal jobs only");
+            await policy(nested, "External jobs allowed");
+          }
+          return stageResult(stage);
+        },
+      }),
+    ).rejects.toThrow("changed after");
+    expect(await policyCheckpoint(f)).toMatchObject({
+      status: "threat_model_ready",
+    });
+    expect(await readFile(guidance(nested), "utf8")).toBe(
+      "External jobs allowed",
+    );
+  },
+);
+
+test("a blocked final policy retains its reason and review notes with the partial draft", async () => {
+  const f = await fixture();
+  await expect(
+    f.generate({
+      run: async (stage) => ({
+        ...stageResult(stage),
+        blockedReason:
+          stage === "policy" ? "Missing interface definition" : null,
+      }),
+    }),
+  ).rejects.toThrow("Missing interface definition");
+  expect(await readFile(guidance(f.outputDir), "utf8")).toBe(POLICY);
+  expect(await policyCheckpoint(f)).toMatchObject({
+    status: "blocked",
+    reviewNotes: expect.arrayContaining([
+      ...stageResult("architecture").questions,
+      ...stageResult("policy").reviewNotes,
+      expect.stringContaining("Missing interface definition"),
+    ]),
+  });
 });
 
 test("an interrupted model stage preserves only completed evidence", async () => {
