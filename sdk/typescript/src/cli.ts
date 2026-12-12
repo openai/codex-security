@@ -4492,6 +4492,12 @@ export async function main(
           if (cloudBatch === undefined) throw error;
           return cloudBatch;
         } finally {
+          if (cloudBatch && exitCode !== 0)
+            recordBatchFailure(
+              format,
+              "PUBLICATION_FAILED",
+              "Cloud publication did not complete for every scan.",
+            );
           removeSignalListeners?.();
         }
       });
@@ -4848,6 +4854,7 @@ export async function main(
               controller.signal.aborted ? controller.signal.reason : undefined,
             );
             if (error instanceof ExternalPublicationError) {
+              retainBatchTotals = true;
               if (humanSummary)
                 renderedOutput = renderExternalPublicationSummary(error.result);
               return { ...error.result };
@@ -8906,10 +8913,12 @@ export async function main(
     if (command === "info") {
       for (const selector of frameworkFlags.filters) {
         if (selector === undefined) continue;
-        const valid = selector.split(/,(?!\d+\])/u).every((field) => {
-          const match = /^([\w-]+)(?:\.[\w-]+|\[\d+,\d+\])*$/u.exec(field);
-          return match !== null && Object.hasOwn(infoOutput.shape, match[1]!);
-        });
+        const valid = parseOutputFilter(selector).every(
+          ([first]) =>
+            first !== undefined &&
+            "key" in first &&
+            Object.hasOwn(infoOutput.shape, first.key),
+        );
         if (!valid)
           return "--filter-output must select an info metadata field.";
       }

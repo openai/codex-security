@@ -19,8 +19,14 @@ test("projects a single index and preserves every column in overlapping slices",
     findings: [{ title: "first", severity: "low" }, { severity: "high" }],
   });
   expect(select("findings[2,4].severity")).toEqual({ findings: [] });
-  expect(() => select("findings[0].typo")).toThrow("--filter-output");
+  expect(selectOutput({ value: null }, parseOutputFilter("value"))).toBeNull();
+  expect(() =>
+    selectOutput({ value: undefined }, parseOutputFilter("value")),
+  ).toThrow("--filter-output");
   for (const bad of [
+    "findings[0].typo",
+    "findings,findings[0].typo",
+    `findings[0,${"9".repeat(310)}]`,
     "findings[0,x]",
     "findings[2,3,4]",
     "findings[0.5]",
