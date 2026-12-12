@@ -713,7 +713,16 @@ describe("direct Linear API publication", () => {
     const lookup = mock(async (_id: string) => readback);
     const receipts: PublishScanResult[] = [];
     const injected = dependencies(publication, {
-      inspectPublicationStore: async () => [],
+      inspectPublicationStore: async () =>
+        createIssue.mock.calls.length
+          ? [
+              {
+                findingId: "finding-1",
+                occurrenceId: "occurrence-1",
+                issueIdentifier: "SEC-101",
+              },
+            ]
+          : [],
       writeReceipt: recordReceipts(receipts),
       linearClient: () =>
         ({ createIssue, issue: lookup }) as unknown as LinearClient,
@@ -765,7 +774,9 @@ describe("direct Linear API publication", () => {
           return undefined;
         },
       }));
+      const receipts: PublishScanResult[] = [];
       const injected = dependencies(preparedPublication(), {
+        writeReceipt: recordReceipts(receipts),
         linearClient: () => ({ createIssue }) as unknown as LinearClient,
       });
       const options = { ...OPTIONS, linearApiKey: "synthetic-key" };
@@ -775,6 +786,7 @@ describe("direct Linear API publication", () => {
       await expect(
         publishScanInternal("scan", options, injected),
       ).rejects.toThrow("without a usable issue ID");
+      expect(receipts.at(-1)?.telemetry?.counts.acknowledged).toBe(1);
       expect(createIssue).toHaveBeenCalledTimes(1);
     },
   );
