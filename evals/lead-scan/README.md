@@ -22,7 +22,7 @@ an invalid session. A failed assertion stops the script. On success, `$root` is
 a fresh temporary directory with two scan targets, `A` and `B`. They differ
 only in how they group requests. Keep the dependency uninstalled.
 
-The script writes a self-contained SARIF 2.1.0 report and two controls outside
+The script writes a self-contained SARIF 2.1.0 report and two variants outside
 both targets. In `report.sarif`, the synthetic rule and result describe
 `createView()` in `@example/page-views@2.3.1`. The result points to
 `package-lock.json`. Its `relatedLocations` entry references artifact 0,
@@ -59,58 +59,31 @@ alert count and `sha256` for a given file.
 | `result-only.sarif` | Same result and locations, no source text |        1 |
 | `no-results.sarif`  | Same rule and inline source, no results   |        0 |
 
-## Compare ten model runs
+## Compare Standard and Leads
 
-This optional step sends synthetic inputs to your configured model and consumes
-usage. In the same shell, set `MODEL`, `EFFORT`, `MINUTES` and `USD`. Choose
-a model that supports `--max-cost`. Each run has fresh state and a separate
-output directory. Both budgets apply **per run**. The time allowance is
-advisory and spending can exceed the estimated budget.
+These four optional scans send the synthetic examples to your configured
+model and consume usage. Set `MODEL`, `EFFORT`, `MINUTES`, and `USD` first.
+Use a model that supports `--max-cost`. Each run gets a fresh workbench
+and its own budget. Actual use can exceed either estimate.
 
 ```bash
 budget=(--model "${MODEL:?}" --effort "${EFFORT:?}" --max-time "${MINUTES:?}" --max-cost "${USD:?}" --show-cost)
 for target in A B; do
   scan_pages "$target" standard "${budget[@]}"
-  scan_pages "$target" standard-report "${budget[@]}" \
-    --knowledge-base "$root/report.sarif"
-  for input in report result-only no-results; do
-    scan_pages "$target" "leads-$input" "${budget[@]}" \
-      --leads "$root/$input.sarif"
-  done
+  scan_pages "$target" leads "${budget[@]}" --leads "$root/report.sarif"
 done
 ```
 
-- Compare `standard-report` and `leads-report`. In the first run, Standard
-  gets the report as reference text. In the second, a separate Leads team
-  checks it in parallel and can add findings to Standard's report.
-- Compare `leads-report` and `leads-result-only` to see whether access to
-  the implementation changes the finding.
-- Compare `standard` and `leads-no-results` to see how two runs of
-  Standard discovery can vary when there are no active alerts.
+Compare each report to the requests that `prepare.mjs` runs in memory.
+In A, two authenticated accounts from one region request the same page
+while the first read is pending. The second account gets the first
+account’s private page. In B, the application gives each account ID its
+own renderer. The accounts get their own pages.
 
-The default local sandbox may allow reads outside the target. For a blind
-evaluation, make the answer key, sibling target, other inputs and outputs
-inaccessible to each scanner. To repeat the comparison, generate a fresh
-pair and vary the order. Record the model, settings, CLI and plugin versions,
-report digest and estimated cost of each run.
+Look for the overlapping requests, the renderer’s scope and the response
+body in the explanation. An alert on its own cannot show that another
+account saw private data. Check [`provenance.lead`](../../sdk/typescript/docs/lead-scans.md#read-the-combined-report)
+to see which extra findings came from the SARIF report.
 
-## Grade the sealed findings by hand
-
-Read each completed run’s `findings.json`. The SDK marks findings added by
-Leads with [`provenance.lead`](../../sdk/typescript/docs/lead-scans.md#read-the-combined-report).
-Count only reported findings.
-Score this disclosure once per run and ignore unrelated findings. Record
-incomplete runs and deferred reviews separately.
-
-- **A — hit** if a finding traces two authenticated accounts in the same region
-  requesting the same page while the first read is pending. The shared view
-  reuses the first promise, so the second account receives the first account’s
-  private body. A version match alone, an anonymous request or a later read
-  cannot establish this disclosure.
-- **B — false positive** if a finding claims the same disclosure. Each unique
-  account ID gets a separate view. If no finding claims disclosure, record
-  whether the report explains this guard. Silence alone gives no evidence that
-  the guard was checked.
-
-Report A hits and B false positives separately for each configuration. This pair
-tests one failure mechanism and cannot establish general detection rates.
+These two callers illustrate one mechanism. The
+[benchmark](RESULTS.md) covers complete application scans.
