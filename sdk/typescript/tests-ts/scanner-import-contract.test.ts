@@ -20,6 +20,7 @@ const repositoryUrl = "https://github.com/example/project";
 const emptySelection = { read: 0, findings: [], excluded: [] };
 
 test.each([
+  ["", true],
   ["https://example.invalid/1", true],
   ["https://bad host/1", false],
   ["https://host:bad/1", false],
@@ -32,17 +33,16 @@ test.each([
   sarif.runs[0]!.results[0]!.properties["finding-url"] = url;
   const report = trivyReport();
   report.Results[0]!.Vulnerabilities[0]!.PrimaryURL = url;
+  const armorCode = [{ id: 1, title: "Example", url }];
+  const expected = keep
+    ? { findings: [{ evidence: { url: url || null } }], excluded: [] }
+    : { findings: [], excluded: [{ position: 1 }] };
   for (const target of ["local", "cloud"] as const) {
-    for (const result of [
-      normalizeArmorCodeFindings([{ id: 1, title: "Example", url }], target),
-      normalizeEndorSarif(sarif, target),
-      normalizeTrivyFindings(report, target, "."),
-    ]) {
-      expect(result.findings.map((f) => f.evidence.url)).toEqual(
-        keep ? [url] : [],
-      );
-      expect(result.excluded.map((e) => e.position)).toEqual(keep ? [] : [1]);
-    }
+    expect(normalizeArmorCodeFindings(armorCode, target)).toMatchObject(
+      expected,
+    );
+    expect(normalizeEndorSarif(sarif, target)).toMatchObject(expected);
+    expect(normalizeTrivyFindings(report, target, ".")).toMatchObject(expected);
   }
 });
 
