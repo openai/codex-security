@@ -49,6 +49,12 @@ import { listScans, type ScanList } from "./scan-list";
 import { readProgress, updateProgress } from "./scan-progress";
 import { readScanRecipe, renameScan, setScanCostLimit } from "./scan-metadata";
 import { bindScanThread } from "./scan-thread";
+import type { Setup } from "./setup-inspection";
+import {
+  inspectionCommand,
+  workspaceCommand,
+  type WorkspaceSetup,
+} from "./workspace-setup";
 
 export async function workbenchCommand(
   command: string,
@@ -60,6 +66,18 @@ export async function workbenchCommand(
     payload: unknown;
   };
   const { stateDirectory, payload } = request;
+  if (command === "inspect-target" || command === "inspect-setup")
+    return inspectionCommand(command, payload as Setup);
+  if (
+    command === "create-workspace" ||
+    command === "save-workspace" ||
+    command === "get-workspace"
+  )
+    return workspaceCommand(
+      workbenchDatabasePath(stateDirectory),
+      command,
+      payload as WorkspaceSetup,
+    );
   if (command === "list-global-findings")
     return listGlobalFindings(
       workbenchDatabasePath(stateDirectory),
