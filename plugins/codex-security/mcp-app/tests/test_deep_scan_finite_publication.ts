@@ -35,6 +35,17 @@ test("Deep engine preserves stopped results for an option-shaped thread ID", asy
   registry.start = (options: CoordinatorOptions) =>
     start({ ...options, executor, checkFreshTarget: async () => {} });
   const calls: string[][] = [];
+  const runWorkbench = async (args: string[]) => {
+    calls.push(args);
+    return {};
+  };
+  const { WorkbenchDeepScanStore } = await importSource(
+    "src/deep-scan/store.ts",
+  );
+  const persistence = new WorkbenchDeepScanStore(runWorkbench);
+  Object.assign(store, {
+    preserveResults: persistence.preserveResults.bind(persistence),
+  });
   const { coordinator } = await startDeepScanEngine({
     run: store.run,
     store,
@@ -44,10 +55,7 @@ test("Deep engine preserves stopped results for an option-shaped thread ID", asy
     parentSandbox: { filesystemDenies: [] },
     threadId: "--fixture-owner",
     handoffClaimToken,
-    runWorkbench: async (args: string[]) => {
-      calls.push(args);
-      return {};
-    },
+    runWorkbench,
   });
   await executor.discoveryStarted.promise;
   store.run.status = "canceled";
