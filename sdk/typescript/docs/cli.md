@@ -1698,6 +1698,20 @@ directory name, so `scan .` shows the current directory's name. CI, redirected o
 summaries, and diagnostics go to stderr. Press `d` in the dashboard for details, then `a` for
 all sources, `m` for the main scan, or `1`–`9` for a worker.
 
+Local Standard, Diff (`cs scan . --diff main`), and Deep (`cs scan . --mode deep`)
+scans show reviewed findings. Standard and Diff report accepted checkpoints.
+Deep reports findings when the coordinator merges a batch of completed passes.
+Use `--headless` for plain progress lines on stderr.
+Follow the same finding ID to see revisions, withdrawals, and the final
+assessment. The completed report remains the source for the final set.
+The [plugin MCP feed](https://github.com/openai/codex-security/blob/main/docs/agent-workflows.md#follow-reviewed-findings-during-a-scan)
+lets another client replay these changes by scan ID.
+
+If startup reports `Unsupported workbench migration 87`, a different build used
+that version for another schema change. Use the build that created the database
+to open its history. To start a separate history with this build, set
+`CODEX_SECURITY_STATE_DIR` to a new private directory.
+
 In plain progress output, `scan-components` marks token and cost subtotals
 as `(partial)` when some usage is missing. If there is no reading or estimate,
 the corresponding line says `unavailable`. Cost lines still require

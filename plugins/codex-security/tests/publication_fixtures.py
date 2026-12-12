@@ -75,9 +75,10 @@ def stage_publication(scan, *, generation, result_path, title, complete=True):
             "resultPath": str(result_path),
         }
     draft_path.write_text(json.dumps(draft))
-    checkpoint_path.write_text(
-        json.dumps({"scanId": scan.scan_id, "findings": findings, "coverage": scan.coverage})
-    )
+    checkpoint = {"scanId": scan.scan_id, "findings": findings, "coverage": scan.coverage}
+    if not complete:
+        checkpoint["complete"] = False
+    checkpoint_path.write_text(json.dumps(checkpoint))
     return Namespace(
         scan_id=scan.scan_id,
         claim_token=None,

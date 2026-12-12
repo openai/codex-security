@@ -271,7 +271,11 @@ async function testWorkerScopedCandidateSourceAggregation() {
   assert.equal(executor.discoveryCalls, 2);
   const reducer = await readJson(store.iterations[0].resultPath);
   assert.equal(reducer.scanId, fixture.run.scanId);
-  assert.deepEqual(reducer.findings, reports);
+  assert.equal(reducer.findings.length, 1);
+  const { deepScanPublicationIdentity, ...provenance } =
+    reducer.findings[0].provenance;
+  assert.deepEqual(provenance, reports[0].provenance);
+  assert.deepEqual(deepScanPublicationIdentity, reports[0].identity);
 }
 
 test("namespace exhaustion takes priority over a tool failure and requires fresh threads", async () => {

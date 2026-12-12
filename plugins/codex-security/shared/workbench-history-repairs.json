@@ -1,5 +1,13 @@
 [
   [
+    "SELECT 'error' AS operation,",
+    "    'Unsupported workbench migration 87: expected ' || quote(json_extract(migration.value, '$.name'))",
+    "    || ', found ' || quote(receipt.name) || '. Open this database with the build that created it.' AS value",
+    "FROM schema_migrations AS receipt JOIN json_each(:history) AS migration",
+    "    ON receipt.version = json_extract(migration.value, '$.version')",
+    "WHERE receipt.version = 87 AND receipt.name != json_extract(migration.value, '$.name');"
+  ],
+  [
     "WITH input AS (SELECT :history AS history),",
     "previews AS (",
     "    SELECT version, CASE",
@@ -34,6 +42,8 @@
     "        WHEN version IN (63, 64, 67, 73) AND name = 'retain native investigation time allowances'",
     "            THEN CASE WHEN EXISTS (SELECT 1 FROM pragma_table_info('scans') WHERE name = 'investigation_policy')",
     "                THEN 'UPDATE schema_migrations SET version = 81' ELSE 'DELETE FROM schema_migrations' END",
+    "        WHEN version = 73 AND name = 'Standard scan reviewed finding updates'",
+    "            THEN 'UPDATE schema_migrations SET version = 87'",
     "    END AS repair FROM schema_migrations AS receipt",
     ")",
     "SELECT 'sql' AS operation, repair || ' WHERE version = ' || version AS value",

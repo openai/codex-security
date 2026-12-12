@@ -142,6 +142,7 @@ import {
   combineMeasurements,
 } from "./scan-measurement.js";
 import { ScanProgressTracker, type DeepScanProgress } from "./scan-progress.js";
+import { FindingUpdateTracker, type FindingUpdate } from "./finding-updates.js";
 import { findScanSession } from "./scan-logs.js";
 import {
   DIRECT_DEEP_SCAN_CONTROL_USAGE,
@@ -501,6 +502,9 @@ export interface ScanOptions extends ScanSettings {
   onSessionEvent?: (event: ScanSessionEvent) => void;
   onProgress?: (progress: ScanProgress) => void;
   onDeepProgress?: (progress: DeepScanProgress) => void;
+  /** Reviewed finding changes for local scans in cursor order. Resuming replays
+   * earlier updates; use (scanId, cursor) as the delivery identity. */
+  onFindingUpdate?: (update: FindingUpdate) => void;
   /** Best-effort, model-reported phase dispatch counts. */
   onWorkerStatus?: (status: ScanWorkerStatus) => void;
   /**
@@ -749,6 +753,7 @@ type ScanObserverName =
   | "onSessionEvent"
   | "onProgress"
   | "onDeepProgress"
+  | "onFindingUpdate"
   | "onWorkerStatus"
   | "onWorkerEvent"
   | "onStage"
@@ -2318,6 +2323,7 @@ export class CodexSecurity {
     let knowledgeBase: PreparedKnowledgeBase | null = null;
     let costTracker: ScanCostTracker | null = null;
     let scanProgressTracker: ScanProgressTracker | null = null;
+    let findingUpdateTracker: FindingUpdateTracker | undefined;
     let savedProviderProfile: ProviderProfile | undefined;
     let artifactRestorationFailure: OutputDirectoryError | null = null;
     const customValidation = {
@@ -3422,6 +3428,16 @@ export class CodexSecurity {
         await chmod(targetPathsFile, 0o400);
       }
       const localStandard = standard && !hosted;
+      if (!hosted) {
+        findingUpdateTracker = await findingUpdatesForScan(
+          activeScan,
+          workbench,
+          options,
+          skillName,
+          standardCapabilities,
+        );
+        findingUpdateTracker?.start();
+      }
       latestPhase =
         scanPhaseSchema.safeParse(registration["phase"]).data ?? latestPhase;
       const registeredFileCount = registration["scopeFileCount"];
@@ -4062,6 +4078,8 @@ export class CodexSecurity {
       stopHeadDriftMonitor?.();
       activeScan = null;
       const completedScan = completion["scan"];
+      await findingUpdateTracker?.finish(callerSignal);
+      findingUpdateTracker = undefined;
       notifyScanLifecycle(options, completedScan);
       await finalizeScanUsage(
         scanId,
@@ -4500,6 +4518,7 @@ export class CodexSecurity {
       stopHeadDriftMonitor?.();
       budgetAbortController.abort();
       scanProgressTracker?.stop();
+      await findingUpdateTracker?.finish(callerSignal);
       // Temporary-input cleanup must not replace the scan's outcome.
       try {
         for (const cleanup of await Promise.allSettled([
@@ -5727,6 +5746,12 @@ export class CodexSecurity {
         );
       }
       activeScan = { id: scanId, options: workbenchOptions };
+      const findingUpdates = await findingUpdatesForScan(
+        activeScan,
+        workbench,
+        options,
+        skillNameFor(local.target, local.mode),
+      );
       notifyScanLifecycle(options, registration);
       notifyObserver(
         options,
@@ -5768,6 +5793,7 @@ export class CodexSecurity {
       ]);
       activeScan = undefined;
       const completedScan = completion["scan"];
+      await findingUpdates?.finish(signal);
       notifyScanLifecycle(options, completedScan);
       notifyCompletionWarnings(
         options,
@@ -7243,6 +7269,43 @@ function observeSettledScan(
   } catch {
     // Preserve the original failure when its persisted outcome cannot be read.
   }
+}
+
+async function findingUpdatesForScan(
+  scan: RegisteredScan,
+  workbench: typeof runWorkbench,
+  options: ScanOptions,
+  skillName: string,
+  capabilities?: Record<string, unknown>,
+): Promise<FindingUpdateTracker | undefined> {
+  if (!options.onFindingUpdate) return;
+  const warn = notifyObserver(options, "onWarning");
+  const onError = (error: unknown) =>
+    warn(`Could not read live finding updates: ${errorMessage(error)}`);
+  capabilities ??= await pluginCapabilities(scan.options.pluginRoot).catch(
+    (error: unknown) => {
+      onError(error);
+      return undefined;
+    },
+  );
+  if (
+    capabilities?.["findingUpdates"] !== 1 &&
+    !(
+      skillName === "security-scan" &&
+      capabilities?.["standardFindingUpdates"] === 1
+    )
+  )
+    return;
+  return new FindingUpdateTracker({
+    scanId: scan.id,
+    read: (afterCursor, signal) =>
+      workbench(
+        { ...scan.options, signal },
+        workbenchArgs("list-finding-updates", { scanId: scan.id, afterCursor }),
+      ),
+    onUpdate: notifyObserver(options, "onFindingUpdate"),
+    onError,
+  });
 }
 
 function notifyObserver<Name extends ScanObserverName>(

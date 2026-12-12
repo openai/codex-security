@@ -30,7 +30,7 @@ def prepare_scan_draft(
         with connection:
             connection.execute(
                 """UPDATE scans SET continuation_thread_id = ?, updated_at = ?
-                   WHERE id = ? AND scan_dir = ? AND canceled_at IS NULL
+                   WHERE id = ? AND scan_dir = ? AND canceled_at IS NULL AND mode = 'standard'
                      AND json_extract(recipe_json, '$._codexSecurityHostedScanId') = id
                      AND status = 'running' AND handoff_status = 'delivered'
                      AND handoff_claim_token IS NULL AND continuation_thread_id IS NULL
