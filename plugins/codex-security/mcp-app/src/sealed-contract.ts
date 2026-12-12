@@ -7,6 +7,7 @@ import { setImmediate } from "node:timers/promises";
 import Ajv2020, { type ErrorObject } from "ajv/dist/2020.js";
 import { regexes } from "zod";
 import { normalizePersistedFindingDetails } from "./finding-normalization.js";
+import { coverageCandidateKey } from "./artifact-candidates.js";
 import { earlierUrlLiterals } from "./threat-model-format.js";
 import { renderThreatModel } from "./threat-model-render.js";
 import { isRecord } from "./record.js";
@@ -118,6 +119,7 @@ export async function loadSealedContract(
   } = {},
 ): Promise<{
   contract: LoadedSealedContract;
+  legacyCoverage?: CoverageDocument;
   threatModelPath: string | null;
   scanDirectory: string;
   fileDigests: ReadonlyMap<string, string>;
@@ -282,6 +284,7 @@ export async function loadSealedContract(
       await checkScanFile(scanRoot, "report.md", "report.md", options.signal);
     return {
       contract: { mode, manifest, findings, review },
+      ...(hasCoverage ? { legacyCoverage: coverage } : {}),
       threatModelPath:
         operation === "threat-model"
           ? await readThreatModelPath(scanRoot, manifest.scan, options.signal)
@@ -466,9 +469,6 @@ function validateCanonicalContract(
   const activeDeferredIds = new Set<string>();
   for (const [index, deferred] of (coverage?.deferred ?? []).entries()) {
     activeDeferredIds.add(deferred.id);
-    if (typeof deferred["candidateId"] === "string") {
-      activeDeferredIds.add(deferred["candidateId"]);
-    }
     for (const [pathIndex, path] of (deferred.paths ?? []).entries()) {
       const context = `coverage.deferred[${index}].paths[${pathIndex}]`;
       try {
@@ -667,11 +667,27 @@ async function validateSeal(
       );
     }
   };
+  const requireReceipts = (receipts: unknown) => {
+    if (!Array.isArray(receipts)) {
+      throw new ContractValidationError(
+        "Coverage receipt references must be an array.",
+      );
+    }
+    for (const receipt of receipts)
+      requireSealedReference(receipt, "Coverage receipt");
+  };
   for (const surface of coverage?.surfaces ?? []) {
     if (root.profile === "tracking" && surface.receiptRefs === undefined)
       continue;
-    for (const receipt of surface.receiptRefs) {
-      requireSealedReference(receipt, "Coverage receipt");
+    requireReceipts(surface.receiptRefs);
+  }
+  if (coverage?.receiptSealVersion === 1) {
+    for (const exclusion of coverage.explicitExclusions ?? []) {
+      if (
+        coverageCandidateKey(exclusion) !== undefined &&
+        exclusion["receiptRefs"] !== undefined
+      )
+        requireReceipts(exclusion["receiptRefs"]);
     }
   }
   const extensions = scan["extensions"];

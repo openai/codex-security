@@ -1,3 +1,4 @@
+import type { ScanDraftInput } from "../src/artifact-scan-draft.ts";
 import assert from "node:assert/strict";
 import {
   mkdir,
@@ -22,11 +23,17 @@ import {
   workerDraft as draft,
 } from "./scan-draft-fixture.ts";
 import { snapshotFiles } from "./scan-draft-recovery-fixture.ts";
-import { writeJsonLine } from "./support/json.ts";
+import { readJson, writeJsonLine } from "./support/json.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
-const { addScanCoverage, scanCoverage, validateDiscoveryArtifacts } =
-  await importSource("src/deep-scan/artifact-validation.ts");
+const {
+  addScanCoverage,
+  scanCoverage,
+  validateDiscoveryArtifacts,
+  scanUnionToDraft,
+  persistedScanUnion,
+  parseScanUnion,
+} = await importSource("src/deep-scan/artifact-validation.ts");
 const {
   recordCodexSecurityWorkerScanDraft,
   parseScanDraft,
@@ -59,8 +66,10 @@ async function worker(t: TestContext) {
   const resultPath = path.join(output, "result.json");
   const context = { root: output, repoRoot: scanDir, layout: "worker", scanId };
   await mkdir(output, { recursive: true });
-  const validate = () =>
-    validateDiscoveryArtifacts({ workersRoot }, resultPath, scanId);
+  const validate = (workerId?: string) =>
+    validateDiscoveryArtifacts({ workersRoot, scanDir }, resultPath, scanId, {
+      workerId,
+    });
   return {
     output,
     resultPath,
@@ -193,6 +202,11 @@ test("only safe regular receipts qualify as worker evidence", async (t) => {
 test("invalid coverage fails admission before any parent IDs are allocated", async (t) => {
   const w = await worker(t);
   const closed = close("api");
+  const pending = { id: "other", candidateId: "api", reason: "Still pending." };
+  await w.write(
+    review([], { deferred: [pending], resolvedDeferred: [closed] }),
+  );
+  assert.deepEqual((await w.validate()).reviewState.deferred, [pending]);
   for (const [extra, error] of [
     [
       {
@@ -227,15 +241,6 @@ test("invalid coverage fails admission before any parent IDs are allocated", asy
     [
       {
         deferred: [{ id: "api", reason: "Still pending." }],
-        resolvedDeferred: [closed],
-      },
-      /deferred work is still active/,
-    ],
-    [
-      {
-        deferred: [
-          { id: "other", candidateId: "api", reason: "Still pending." },
-        ],
         resolvedDeferred: [closed],
       },
       /deferred work is still active/,
@@ -715,4 +720,207 @@ test("archived case collisions preserve the independent receipt while a linked t
     [prefix + "/" + replacement],
   );
   assert.deepEqual(await snapshotFiles(archive), original);
+});
+
+test("unresolved candidates retain distinct worker identities across aggregation and replay", async (t) => {
+  const source = await worker(t);
+  const root = source.scanDir;
+  const candidate = {
+    candidateId: "candidate-review",
+    reason: "Validation remains pending.",
+    paths: ["src/handler.ts"],
+    candidate: { evidence: "The handler still requires review." },
+  };
+  const confirmed = {
+    ...finding("confirmed", "src/other.ts"),
+    provenance: { source: "local_plugin", candidateId: "confirmed" },
+  };
+  const submitted = draft([confirmed], {
+    reviewState: {
+      completeness: "partial",
+      surfaces: [
+        {
+          label: "Shared review surface",
+          candidateId: "candidate-review",
+          disposition: "reported",
+        },
+        {
+          label: "Reviewed candidate",
+          candidateId: "rejected",
+          disposition: "rejected",
+        },
+      ],
+      explicitExclusions: [],
+      deferred: [
+        { reason: "General review work remains." },
+        candidate,
+        { candidateId: "confirmed", reason: "Old checkpoint." },
+        { candidateId: "rejected", reason: "Old checkpoint." },
+      ],
+    },
+  });
+  const aggregate: ScanUnion = { scanId, findings: [] };
+  const accept = (union: ScanUnion, id: string, result: ScanDraftInput) =>
+    addScanCoverage(
+      union,
+      { id, result, resultPath: path.join(root, id, "result.json") },
+      root,
+    );
+  accept(aggregate, "worker-1", submitted);
+  assert.deepEqual(aggregate.unresolvedCandidates, [
+    { ...candidate, sourceWorkerId: "worker-1" },
+  ]);
+
+  // A worker owns the evidence it submitted, even when a finding imported another owner.
+  const importedFinding = {
+    ...finding("imported-owner", "src/imported.ts"),
+    provenance: {
+      source: "local_plugin",
+      candidateId: candidate.candidateId,
+      sourceWorkerId: "worker-2",
+    },
+  };
+  const original = draft([importedFinding], {
+    reviewState: { ...submitted.reviewState, deferred: [candidate] },
+  });
+  await source.write(original);
+  const accepted = await source.validate("worker-1");
+  assert.equal(accepted.findings[0].provenance.sourceWorkerId, "worker-1");
+  assert.equal(
+    accepted.findings[0].provenance.previousFindings[0].provenance
+      .sourceWorkerId,
+    "worker-2",
+  );
+  assert.deepEqual(await readJson(source.resultPath), original);
+
+  const pendingWorker = draft([], {
+    reviewState: { ...submitted.reviewState, deferred: [candidate, candidate] },
+  });
+  accept(aggregate, "worker-2", pendingWorker);
+  const resumed = parseScanUnion(persistedScanUnion(aggregate));
+  accept(resumed, "worker-2", pendingWorker);
+  assert.deepEqual(
+    resumed.unresolvedCandidates,
+    ["worker-1", "worker-2"].map((sourceWorkerId) => ({
+      ...candidate,
+      sourceWorkerId,
+    })),
+  );
+  accept(resumed, "worker-1", accepted);
+  assert.deepEqual(resumed.unresolvedCandidates, [
+    { ...candidate, sourceWorkerId: "worker-2" },
+  ]);
+  const historical = parseScanUnion(
+    JSON.parse(JSON.stringify(persistedScanUnion(resumed))),
+  );
+  const published = scanUnionToDraft(historical);
+  assert.equal(published.reviewState.completeness, undefined);
+  assert.deepEqual(
+    published.reviewState.deferred,
+    resumed.unresolvedCandidates,
+  );
+  assert.equal(Object.hasOwn(published, "unresolvedCandidates"), false);
+});
+
+test("candidate coverage retains unresolved worker receipts and generic tasks", async (t) => {
+  const { scanDir } = await worker(t);
+  const candidate = {
+    id: "pending",
+    candidateId: "shared-candidate",
+    reason: "Needs validation.",
+    surfaceIds: ["review"],
+    receiptRefs: ["artifacts/review.json"],
+    provenance: {
+      workerId: "imported-worker",
+      candidateId: "imported-candidate",
+      note: "Imported observation.",
+    },
+  };
+  const discoveries = ["worker-1", "worker-2"].map((id) => ({
+    id,
+    resultPath: path.join(scanDir, "workers", id, "output", "result.json"),
+    result: draft(
+      id === "worker-1"
+        ? [
+            {
+              ...finding("confirmed-shared", "src/handler.ts"),
+              provenance: {
+                source: "local_plugin",
+                candidateId: candidate.candidateId,
+              },
+            },
+          ]
+        : [],
+      {
+        reviewState: {
+          surfaces: [
+            {
+              id: "review",
+              label: "Review",
+              candidateId: "shared-candidate",
+              disposition: id === "worker-1" ? "reported" : "needs_follow_up",
+              receiptRefs: ["artifacts/review.json"],
+            },
+          ],
+          explicitExclusions: [
+            {
+              id: "excluded",
+              pattern: "generated/**",
+              reason: "Generated files.",
+            },
+          ],
+          deferred: [
+            { id: "general", reason: "Review another entry point." },
+            candidate,
+          ],
+          openQuestions: ["Which entry point accepts requests?"],
+        },
+      },
+    ),
+  }));
+  const original = structuredClone(discoveries);
+  const aggregate: ScanUnion = { scanId, findings: [] };
+  for (const worker of discoveries) addScanCoverage(aggregate, worker, scanDir);
+  const coverage = scanUnionToDraft(aggregate).reviewState;
+  assert.equal(coverage.surfaces.length, 2);
+  assert.equal(coverage.explicitExclusions.length, 2);
+  assert.equal(coverage.openQuestions.length, 2);
+  assert.equal(
+    coverage.deferred.length,
+    3,
+    "both generic tasks and the unresolved worker candidate survive",
+  );
+  const pending = coverage.deferred.filter(
+    (row: Record<string, unknown>) =>
+      (row.provenance as Record<string, unknown>)?.candidateId ===
+      "shared-candidate",
+  );
+  assert.equal(
+    pending.length,
+    1,
+    "the resolved worker's checkpoint is not reopened",
+  );
+  assert.equal(pending[0].provenance.workerId, "worker-2");
+  assert.equal(pending[0].provenance.note, "Imported observation.");
+  assert.equal(pending[0].id, "worker-2-attempt-unknown-deferred-2");
+  assert.deepEqual(pending[0].surfaceIds, [
+    "worker-2-attempt-unknown-surface-1",
+  ]);
+  assert.deepEqual(pending[0].receiptRefs, [
+    "workers/worker-2/output/artifacts/review.json",
+  ]);
+  assert.equal(coverage.surfaces[0].provenance.workerId, "worker-1");
+  const legacy = scanUnionToDraft({
+    scanId,
+    findings: [],
+    unresolvedCandidates: [{ ...candidate, sourceWorkerId: "worker-2" }],
+  }).reviewState.deferred[0];
+  assert.equal(legacy.sourceWorkerId, "worker-2");
+  assert.equal(legacy.candidateId, candidate.candidateId);
+  assert.deepEqual(legacy.provenance, { note: "Imported observation." });
+  assert.deepEqual(
+    discoveries,
+    original,
+    "aggregation leaves resumed source artifacts unchanged",
+  );
 });

@@ -458,8 +458,10 @@ def finish_after_crashes(deadline_scan, tmp_path):
             completed = scan.complete(connection)
         assert completed["progress"]["status"] == "complete"
         coverage, findings = publication()
-        for previous in publications:
-            assert previous == (coverage, findings)
+        for draft_coverage, draft_findings in publications:
+            assert "receiptSealVersion" not in draft_coverage
+            assert coverage == {**draft_coverage, "receiptSealVersion": 1}
+            assert findings == draft_findings
         assert all(path.read_bytes() == contents for path, (contents, _) in inputs.items())
         return completed, coverage
 
@@ -478,7 +480,7 @@ def assert_published_aggregate(scan):
         coverage = json.loads((scan.scan_dir / "coverage.json").read_text())
         for field in ("documentType", "schemaVersion", "scanId"):
             coverage.pop(field)
-        assert coverage == scan.coverage
+        assert coverage == {**scan.coverage, "receiptSealVersion": 1}
     else:
         assert manifest["scan"]["review"] == {
             "excludedPaths": [item["pattern"] for item in scan.coverage["explicitExclusions"]],

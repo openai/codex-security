@@ -21,6 +21,7 @@ import {
   fixtureRun,
   runCoordinator,
 } from "./deep_scan_coordinator_fixture.ts";
+import { mergeWorkerFiles, scanUnionToDraft } from "./scan-union-fixture.ts";
 import { finding, scanId, workerDraft } from "./scan-draft-fixture.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 
@@ -52,16 +53,13 @@ async function fixture() {
     root,
     prefix,
     workerRoot,
+    resultPath: source.resultPath,
     worker,
     write: (input: unknown) =>
       recordCodexSecurityWorkerScanDraft(worker, input),
-    // Project an archived worker exactly as the loop does after admission.
     async readCoverage(includePaths?: string[]) {
       const saved = await readJson(source.resultPath);
-      await retainRecordedReceiptOwnership(
-        { ...worker, ...(includePaths ? { includePaths } : {}) },
-        saved,
-      );
+      await retainRecordedReceiptOwnership({ ...worker, includePaths }, saved);
       return scanCoverage(
         { ...source, result: parsePersistedScanDraft(saved) },
         root,
@@ -672,5 +670,84 @@ for (const [disposition, archived] of [
       assert.equal(recovered.surfaces[0].disposition, disposition);
       assert.deepEqual(recovered.warnings, []);
     }
+  });
+}
+
+test("direct worker receipts fall back to an existing shared file without a local receipt", async () => {
+  const f = await fixture();
+  try {
+    const ref = "artifacts/evidence.txt";
+    await receipt(f.root, ref, "Shared evidence\n");
+    await writeFile(
+      path.join(f.workerRoot, "result.json"),
+      JSON.stringify(draft([ref])),
+    );
+    const projectedCoverage = scanUnionToDraft(
+      await mergeWorkerFiles(f.root, [
+        { id: "worker-1", resultPath: f.resultPath },
+      ]),
+    ).reviewState;
+    assert.deepEqual(projectedCoverage.surfaces[0].receiptRefs, [ref]);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("a pending candidate keeps its nested shared receipt on retry", async (t) => {
+  const f = await fixture();
+  t.after(() => rm(f.root, { recursive: true, force: true }));
+  const ref = "artifacts/other/artifacts/retained-receipts/note.txt";
+  await receipt(f.root, ref, "Shared evidence");
+  const candidateId = "candidate-1";
+  const pending = draft([ref], { candidateId, disposition: "needs_follow_up" });
+  await recordCodexSecurityWorkerScanDraft(f.worker, {
+    ...pending,
+    complete: false,
+    reviewState: {
+      ...pending.reviewState,
+      completeness: "partial",
+      deferred: [{ candidateId, reason: "Verify the observation." }],
+    },
+  });
+  await archiveDirectory(
+    f.workerRoot,
+    path.join(path.dirname(f.workerRoot), "attempts/attempt-01"),
+  );
+  await recordCodexSecurityWorkerScanDraft(f.worker, workerDraft([]));
+  await rm(path.join(f.workerRoot, "result.json"));
+  await receipt(f.root, ref, "Updated shared evidence");
+  await recordCodexSecurityWorkerScanDraft(f.worker, workerDraft([]));
+  const projectedCoverage = scanUnionToDraft(
+    await mergeWorkerFiles(f.root, [
+      { id: "worker-1", resultPath: f.resultPath },
+    ]),
+  ).reviewState;
+  const [surface] = projectedCoverage.surfaces;
+  assert.deepEqual(surface.receiptRefs, [ref]);
+  assert.equal(
+    await readFile(path.join(f.root, surface.receiptRefs[0]), "utf8"),
+    "Updated shared evidence",
+  );
+});
+
+for (const candidateId of ["", " "]) {
+  test(`blank candidate ID ${JSON.stringify(candidateId)} keeps a generic surface's shared receipt`, async (t) => {
+    const f = await fixture();
+    t.after(() => rm(f.root, { recursive: true, force: true }));
+    const ref = "artifacts/evidence.txt";
+    await receipt(f.root, ref, "Shared review evidence.");
+    await recordCodexSecurityWorkerScanDraft(
+      f.worker,
+      draft([ref], { candidateId }),
+    );
+    const projectedCoverage = scanUnionToDraft(
+      await mergeWorkerFiles(f.root, [
+        { id: "worker-1", resultPath: f.resultPath },
+      ]),
+    ).reviewState;
+    const surfaces = projectedCoverage.surfaces;
+    assert.equal(surfaces.length, 1);
+    assert.equal(surfaces[0].candidateId, candidateId);
+    assert.deepEqual(surfaces[0].receiptRefs, [ref]);
   });
 }

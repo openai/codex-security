@@ -196,7 +196,7 @@ const measurement = (
 
 async function runProgress(
   observe: (options: ScanOptions, text: () => string) => Promise<void>,
-  finalResult = result,
+  finalResult: ScanResult = result,
   flags: readonly string[] = ["--show-cost"],
 ) {
   const { stderr, runCli } = createCliTest(main);

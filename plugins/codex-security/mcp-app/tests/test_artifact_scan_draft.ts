@@ -378,7 +378,12 @@ test("a generic closure leaves independent tasks active and cannot close candida
   });
   await f.writeReviewState({ deferred: [generic, ...pending] });
   await f.writeReviewState(close(generic.id), true);
-  assert.deepEqual((await f.read()).deferred, pending);
+  assert.deepEqual((await f.read()).deferred, [
+    pending[0],
+    pending[1],
+    { ...pending[2], candidateId: "payload" },
+    { ...pending[3], candidateId: "previous" },
+  ]);
   const before = await snapshotFiles(f.root);
   await assert.rejects(
     f.writeReviewState(close("other")),
@@ -592,6 +597,27 @@ test("the parent rejects an unbound owner, scan or target before replacing its s
   assert.deepEqual(await snapshotFiles(f.root), before);
 });
 
+test("legacy task identities survive promotion to semantic candidate IDs and replay", async (t) => {
+  const f = await fixture(t, "standard");
+  const deferred = [
+    "..",
+    "candidate/nested",
+    "candidate\\nested",
+    "control\u0001character",
+    "a".repeat(513),
+  ].map((id) => ({
+    id,
+    candidate: { title: "Retained observation" },
+    reason: "Check source",
+  }));
+  const expected = deferred.map((row) => ({ ...row, candidateId: row.id }));
+  await f.writeReviewState({ deferred });
+  const promoted = (await f.read()).deferred;
+  assert.deepEqual(promoted, expected);
+  await f.writeReviewState({ deferred: promoted });
+  assert.deepEqual((await f.read()).deferred, expected);
+});
+
 test("malformed semantic inputs and host-owned fields fail at the schema and preserve prior files", async (t) => {
   const f = await fixture(t, "standard");
   await f.write(input);
@@ -651,14 +677,7 @@ test("malformed semantic inputs and host-owned fields fail at the schema and pre
       { openQuestions: [{ followUpPrompt: "Check caller" }] },
       { openQuestions: [{ question: "  \n  " }] },
     ].map(coverageInput),
-    ...[
-      "   ",
-      "..",
-      "candidate/nested",
-      "candidate\\nested",
-      "control\u0001character",
-      "a".repeat(513),
-    ].map((candidateId) =>
+    ...["   ", null, 42].map((candidateId) =>
       coverageInput({
         deferred: [{ id: "explicit", candidateId, reason: "Check source" }],
       }),

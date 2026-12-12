@@ -1698,6 +1698,25 @@ directory name, so `scan .` shows the current directory's name. CI, redirected o
 summaries, and diagnostics go to stderr. Press `d` in the dashboard for details, then `a` for
 all sources, `m` for the main scan, or `1`–`9` for a worker.
 
+When unresolved candidates remain, the final `FINDINGS` line includes their count.
+
+```text
+FINDINGS  2 (1 high, 1 medium) + 3 candidates
+```
+
+Candidates are potential issues awaiting confirmation or dismissal. They do
+not affect finding counts, severity totals, or exit thresholds. JSON and the
+SDK expose `unresolvedCandidateCount` and `unresolvedCandidates`. The report
+includes saved details and reasons for follow-up. Detailed saved-scan context
+includes the count. Scan and repository listings skip candidate artifacts.
+
+The count preserves each non-empty `candidateId` exactly, including IDs like
+`review/auth`. It counts each ID once per logical Deep worker across resumes.
+Multiple workers can report the same issue. Rejected or inapplicable candidates,
+superseded checkpoints, and unfinished reviews without a candidate are excluded.
+Older entries without IDs remain available for follow-up but are excluded from
+the count.
+
 In plain progress output, `scan-components` marks token and cost subtotals
 as `(partial)` when some usage is missing. If there is no reading or estimate,
 the corresponding line says `unavailable`. Cost lines still require

@@ -1257,3 +1257,27 @@ def usage_counts(
         "reasoningOutputTokens": 0,
         "totalTokens": input_tokens + output_tokens,
     }
+
+
+def write_provisional_review_state(scan_dir: Path, state: dict[str, Any]) -> None:
+    manifest_path = scan_dir / "scan-manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    review = load_script("review_state")
+    if review.uses_legacy_review(manifest["scan"]):
+        (scan_dir / "coverage.json").write_text(json.dumps(state))
+    else:
+        manifest["scan"]["reviewState"] = {
+            key: value
+            for key, value in state.items()
+            if key
+            not in {
+                "documentType",
+                "schemaVersion",
+                "scanId",
+                "mode",
+                "inventoryStrategy",
+                "includePaths",
+                "excludePaths",
+            }
+        }
+        manifest_path.write_text(json.dumps(manifest))

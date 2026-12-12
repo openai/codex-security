@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from test_partial_coverage_projection import stop_scan as stop_scan
 from test_partial_coverage_projection import stopped_coverage as stopped_coverage
-from test_saved_deferred_identity import replayed, save_worker
+from test_saved_deferred_identity import recover, replayed, save_worker
 from workbench_test_support import (
     pending_review,
     read_review_state,
@@ -194,3 +194,33 @@ def test_legacy_file_scope_preserves_shared_receipts_when_stopped(
     saved.preserve_scan_results(db, workbench_db, args)
     assert (scan.scan_dir / "scan-manifest.json").read_bytes() == published
     assert {path: path.read_bytes() for path in original} == original
+
+
+def test_blank_candidate_ids_preserve_unmarked_shared_receipts_on_recovery(tmp_path):
+    ref = "artifacts/shared.txt"
+    receipt = tmp_path / ref
+    receipt.parent.mkdir()
+    receipt.write_text("Synthetic shared proof.")
+    ids = {"empty": "", "space": " "}
+    surfaces = [
+        {
+            "id": name,
+            "label": name,
+            "candidateId": value,
+            "disposition": "no_issue_found",
+            "receiptRefs": [ref],
+        }
+        for name, value in ids.items()
+    ]
+    draft = saved_draft("identity-scan", complete=True, surfaces=surfaces)
+    worker = save_worker(tmp_path, "reviewer", [], draft)
+    worker.update(
+        status="succeeded", result_manifest_path=str(tmp_path / "reviewer" / "result.json")
+    )
+    recovered = recover(tmp_path, [worker])
+    assert len(recovered[2]["surfaces"]) == len(ids)
+    for row in recovered[2]["surfaces"]:
+        assert row["candidateId"] == ids[row["provenance"]["sourceId"]]
+        assert row["receiptRefs"] == [ref]
+        assert row["disposition"] == "no_issue_found"
+    assert recover(tmp_path, [worker], recovered[0]["scan"]["preservedSources"])[2] == recovered[2]

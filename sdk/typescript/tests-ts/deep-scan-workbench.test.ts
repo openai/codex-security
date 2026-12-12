@@ -260,7 +260,7 @@ test.each(["scoped_path", "repository"] as const)(
       evidence: "The request reaches a protected handler.",
     });
     const ignored = { decision: "ignore" };
-    const { manifestPath } = await f.artifacts(sourcePath, [
+    const candidates = [
       candidate("pending"),
       { ...candidate("suppressed"), validation: { disposition: "suppressed" } },
       {
@@ -280,7 +280,8 @@ test.each(["scoped_path", "repository"] as const)(
         },
         attack_path: ignored,
       },
-    ]);
+    ];
+    const { manifestPath } = await f.artifacts(sourcePath, candidates);
     updateRun(
       "status='succeeded', phase='terminal', terminal_reason='saturated', manifest_path=?",
       manifestPath,
@@ -306,7 +307,10 @@ test.each(["scoped_path", "repository"] as const)(
       )
     )["scan"];
     expect(scan).toMatchObject({
-      progress: { status: "complete" },
+      progress: {
+        status: "complete",
+        candidates: { reportable: 0, unresolved: 2 },
+      },
       warnings: expect.arrayContaining([warning]),
     });
     const json = async (name: string) =>
@@ -344,7 +348,13 @@ test.each(["scoped_path", "repository"] as const)(
       ]);
     } else {
       expect(deferred).toEqual([
-        ...priorWork,
+        ...priorWork.map((row) => ({
+          ...row,
+          candidate: candidates.find(
+            ({ candidate_id }) => candidate_id === row.candidateId,
+          ),
+          surfaceIds: [`candidate-${row.candidateId}`],
+        })),
         {
           id: "scan-cost-limit",
           reason:

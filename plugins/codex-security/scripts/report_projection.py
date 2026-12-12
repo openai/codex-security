@@ -4,16 +4,36 @@
 from __future__ import annotations
 
 import argparse
+import csv
+import io
 import json
 import re
+import sys
 from collections import Counter
 from collections.abc import Iterator
 from itertools import chain
+from pathlib import Path
 from typing import Any
 
-from review_state import deferred_review_count
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from candidate_identity import (
+    CandidateKey,
+    coverage_candidate_key,
+    coverage_owner,
+    finding_candidate_id,
+    finding_candidate_key,
+    unresolved_candidate_rows,
+)
+from review_state import deferred_review_count, manifest_is_sealed, review_state
 from scan_schema_values import ECMASCRIPT_WHITESPACE
 
+SARIF_SECURITY_SCORES = {
+    "critical": 9.5,
+    "high": 8.0,
+    "medium": 5.0,
+    "low": 2.0,
+    "informational": 0.0,
+}
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "informational": 4}
 CONFIDENCE_ORDER = {"high": 0, "medium": 1, "low": 2}
 REPORTABLE_SEVERITIES = {"critical", "high", "medium", "low"}
@@ -56,8 +76,145 @@ class ReportProjectionError(ValueError):
     """Raised when a canonical scan cannot be projected into a valid report."""
 
 
-def _has_identity_text(value: Any) -> bool:
-    return isinstance(value, str) and bool(value.strip(ECMASCRIPT_WHITESPACE))
+def _sarif_label(value: str) -> str:
+    words = re.sub(r"[-_./]+", " ", value).split()
+    acronyms = {"api", "csrf", "html", "http", "id", "rce", "sql", "ssrf", "url", "xml", "xss"}
+    label = " ".join(word.upper() if word.lower() in acronyms else word for word in words)
+    return label[:1].upper() + label[1:]
+
+
+def _sarif_rule(rule_id: str, findings: list[dict[str, Any]]) -> dict[str, Any]:
+    name = ": ".join(_sarif_label(part) for part in rule_id.split("."))
+    categories = sorted({finding["taxonomy"]["category"] for finding in findings})
+    cwes = sorted({cwe for finding in findings for cwe in finding["taxonomy"]["cwe"]})
+    tags = {"security", *categories}
+    for cwe in cwes:
+        match = re.fullmatch(r"CWE-([0-9]+)", cwe, re.IGNORECASE)
+        if match and (digits := match[1].lstrip("0")):
+            tags.add(f"external/cwe/cwe-{digits.zfill(3)}")
+    description = f"{name}. Categories: {', '.join(map(_sarif_label, categories))}."
+    if cwes:
+        description += f" Weaknesses: {', '.join(cwes)}."
+    remediation = "\n\n".join(sorted({finding["remediation"] for finding in findings}))
+    properties: dict[str, Any] = {"tags": sorted(tags)}
+    # GitHub assigns security severity to the shared rule, not each result.
+    score = max(
+        finding["severity"].get("score", SARIF_SECURITY_SCORES[finding["severity"]["level"]])
+        for finding in findings
+    )
+    if score > 0:
+        properties["security-severity"] = str(score)
+    return {
+        "id": rule_id,
+        "name": name,
+        "shortDescription": {"text": name},
+        "fullDescription": {"text": description},
+        "help": {
+            "text": f"{description}\n\nRemediation:\n\n{remediation}",
+            "markdown": f"{description}\n\n## Remediation\n\n{remediation}",
+        },
+        "properties": properties,
+    }
+
+
+def _sarif_finding_message(finding: dict[str, Any]) -> str:
+    taxonomy = finding["taxonomy"]
+    details = [
+        finding["title"],
+        finding["summary"],
+        f"Severity: {finding['severity']['level']}",
+        f"Category: {_sarif_label(taxonomy['category'])}",
+    ]
+    if taxonomy["cwe"]:
+        details.append(f"Weaknesses: {', '.join(taxonomy['cwe'])}")
+    details.append(f"Remediation:\n{finding['remediation']}")
+    for key, label in (
+        ("remediationTests", "Remediation tests"),
+        ("preventiveControls", "Preventive controls"),
+    ):
+        if finding.get(key):
+            details.append(f"{label}:\n" + "\n".join(f"- {item}" for item in finding[key]))
+    return "\n\n".join(details)
+
+
+def _sarif_primary_location(finding: dict[str, Any]) -> dict[str, Any]:
+    return next(
+        (location for location in finding["locations"] if location.get("role") == "root_control"),
+        finding["locations"][0],
+    )
+
+
+def csv_cell(value: Any) -> Any:
+    if isinstance(value, str) and (
+        value.startswith(("'", "\t", "\r", "\n"))
+        or value.lstrip().startswith(("=", "+", "-", "@", "＝", "＋", "－", "＠"))
+    ):
+        return f"'{value}"
+    return value
+
+
+def _csv_candidate_id(finding: dict[str, Any]) -> str | None:
+    candidate_id = finding_candidate_id(finding)
+    if candidate_id is not None:
+        return candidate_id
+    # Preserve literal CSV metadata, such as FEFF, that is not a canonical identity.
+    for metadata, fields in (
+        (finding.get("provenance"), ("candidateId",)),
+        (finding.get("extensions"), ("candidateId", "reportId", "ledgerRowId")),
+    ):
+        if isinstance(metadata, dict):
+            for field in fields:
+                value = metadata.get(field)
+                if isinstance(value, str) and value.strip():
+                    return value
+    return None
+
+
+def finding_csv_columns(deep_scan: bool) -> tuple[str, ...]:
+    return (
+        "occurrence_id",
+        "finding_id",
+        *(("candidate_id",) if deep_scan else ()),
+        "title",
+        "summary",
+        "severity",
+        "confidence",
+        "status",
+        "close_reason",
+        "note",
+        "remediation",
+        "path",
+        "start_line",
+        "end_line",
+    )
+
+
+def build_csv_projection(findings: dict[str, Any], coverage: dict[str, Any]) -> bytes:
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    deep_scan = uses_deep_presentation(coverage, findings["findings"])
+    writer.writerow(finding_csv_columns(deep_scan))
+    for finding in findings["findings"]:
+        location = _sarif_primary_location(finding)
+        writer.writerow(
+            (
+                csv_cell(finding["occurrenceId"]),
+                csv_cell(finding["findingId"]),
+                *((csv_cell(_csv_candidate_id(finding)),) if deep_scan else ()),
+                csv_cell(finding["title"]),
+                csv_cell(finding["summary"]),
+                csv_cell(finding["severity"]["level"]),
+                csv_cell(finding["confidence"]["level"]),
+                "open",
+                "",
+                "",
+                csv_cell(finding["remediation"]),
+                csv_cell(location["path"]),
+                location["startLine"],
+                location.get("endLine", location["startLine"]),
+            )
+        )
+    return output.getvalue().encode("utf-8")
 
 
 def markdown_threat_model_content(model: dict[str, Any]) -> str | None:
@@ -170,25 +327,27 @@ def _deep_report_id(finding: dict[str, Any]) -> str:
     )
 
 
-def _deep_candidate_key(finding: dict[str, Any]) -> str | tuple[str | None, str]:
-    candidate = next(filter(_has_identity_text, explicit_candidate_id_values(finding)), None)
+def _deep_candidate_key(finding: dict[str, Any]) -> str | CandidateKey:
+    candidate = finding_candidate_key(finding)
     if candidate is None:
         return _deep_report_id(finding)
     provenance = finding.get("provenance")
     if not isinstance(provenance, dict):
-        return None, candidate
+        return candidate
     # The reducer keeps the first worker:index source as its representative.
     sources = provenance.get("sourceFindingIds") or provenance.get("sourceFindings")
     if isinstance(sources, list) and sources:
         first = sources[0]
         source = first.get("id") if isinstance(first, dict) else first
         if isinstance(source, str) and (match := re.fullmatch(r"(.+):[0-9]+", source)):
-            return match[1], candidate
-    owner = provenance.get("workerId")
-    return owner if _has_identity_text(owner) else None, candidate
+            return match[1], candidate[1]
+    return candidate
 
 
 def _has_deep_child_metadata(finding: dict[str, Any]) -> bool:
+    candidate = finding_candidate_key(finding)
+    if candidate is not None and candidate[0] is not None:
+        return True
     extensions = finding.get("extensions")
     if not isinstance(extensions, dict):
         return False
@@ -204,8 +363,8 @@ def uses_deep_presentation(coverage: dict[str, Any], findings: list[dict[str, An
         return True
     if coverage.get("mode") != "scoped_path":
         return False
-    # Scoped deep scans can arrive as scoped_path artifacts. The child ids are
-    # the stable deep-scan signal; ordinary scoped scans do not emit them.
+    # Standard scans also use candidate IDs. Deep children add worker ownership
+    # or the legacy extension identifiers to scoped_path artifacts.
     return any(_has_deep_child_metadata(finding) for finding in findings)
 
 
@@ -466,8 +625,8 @@ def _code_evidence_location(item: dict[str, Any]) -> str:
         return " ".join(location.split())
     item = code_evidence_coordinates(item)
     path = item.get("path")
-    start = item.get("startLine")
-    end = item.get("endLine")
+    start = item.get("startLine", item.get("start_line"))
+    end = item.get("endLine", item.get("end_line", start))
     if not isinstance(path, str) or not path:
         return ""
     path = _path_label(path)
@@ -518,6 +677,41 @@ def _locations(finding: dict[str, Any]) -> str:
         suffix = f":{start}" if end == start else f":{start}-{end}"
         rendered.append(f"{_path_text(location['path'])}{suffix}")
     return ", ".join(rendered)
+
+
+def _candidate_details(candidate: dict[str, Any], saved: dict[str, Any]) -> tuple[str, str]:
+    """Render the evidence shapes saved by discovery and finding validation."""
+    locations = []
+    evidence = []
+    validation = candidate.get("validation")
+    for value in (
+        candidate.get("evidence"),
+        validation.get("evidence") if isinstance(validation, dict) else None,
+    ):
+        evidence.extend(
+            item
+            for item in (value if isinstance(value, list) else [value])
+            if isinstance(item, str) and item.strip()
+        )
+    for field in ("locations", "sourceEvidence", "codeEvidence", "code_evidence", "evidence"):
+        items = candidate.get(field, [])
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict):
+                continue
+            if location := _code_evidence_location(item):
+                locations.append(location)
+            if field != "locations":
+                evidence.extend(
+                    value
+                    for key in ("explanation", "code")
+                    if isinstance(value := item.get(key), str) and value.strip()
+                )
+    paths = saved.get("paths", [])
+    return (
+        ", ".join(dict.fromkeys(locations))
+        or ", ".join(path for path in paths if isinstance(path, str)),
+        "; ".join(dict.fromkeys(evidence)) or candidate.get("summary", ""),
+    )
 
 
 def _finding_sort_key(finding: dict[str, Any]) -> tuple[int, str, str]:
@@ -853,8 +1047,6 @@ def build_report_markdown(
     """
     scan = manifest["scan"]
     if "review" in scan and "coverageRef" not in scan:
-        from review_state import review_state
-
         coverage = review_state(scan)
     target = scan["target"]
     scope = scan["scope"]
@@ -879,9 +1071,10 @@ def build_report_markdown(
             + ", ".join(duplicate_writeup_paths)
         )
     deep_presentation = uses_deep_presentation(coverage, findings)
-    deep_finding_groups: dict[
-        str | tuple[str | None, str], list[tuple[int, dict[str, Any], str | None]]
-    ] = {}
+    sealed = manifest_is_sealed(scan)
+    pending_rows = unresolved_candidate_rows(coverage, findings_document["findings"], sealed=sealed)
+    pending_count = len({coverage_candidate_key(row) for row in pending_rows})
+    deep_finding_groups: dict[str | CandidateKey, list[tuple[int, dict[str, Any], str | None]]] = {}
     if deep_presentation:
         for entry in numbered_findings:
             _, finding, _ = entry
@@ -943,6 +1136,7 @@ def build_report_markdown(
             "| --- | --- |",
             f"| Scan outcome | {scan.get('status', 'completed')} |",
             *summary_count_lines,
+            f"| Unresolved candidates | {pending_count} |",
             f"| Validation mode | {_cell(scope.get('validationMode', 'not recorded'))} |",
             "",
             "Canonical artifacts: `scan-manifest.json` and `findings.json`. This report is a deterministic projection of those files.",
@@ -1051,6 +1245,32 @@ def build_report_markdown(
                 f"[Open the structural hardening portfolio]({hardening_portfolio_path})",
             ]
         )
+    if pending_rows:
+        lines.extend(
+            [
+                "",
+                "## Unresolved candidates",
+                "",
+                "These saved candidates have not resolved into a saved finding or a terminal disposition.",
+                "",
+                "| Candidate | Source worker | Title | Remaining review | Locations | Evidence |",
+                "| --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        for candidate in pending_rows:
+            candidate_id = coverage_candidate_key(candidate)[1]
+            original = candidate.get("candidate", candidate.get("finding", {}))
+            original = original if isinstance(original, dict) else {}
+            title = original.get("title", original.get("summary"))
+            locations, evidence = _candidate_details(original, candidate)
+            lines.append(
+                f"| {_cell(candidate_id)} "
+                f"| {_cell(coverage_owner(candidate))} "
+                f"| {_cell(title or candidate.get('title', candidate_id))} "
+                f"| {_cell(candidate.get('reason'))} "
+                f"| {_cell(locations)} "
+                f"| {_cell(evidence)} |"
+            )
     surfaces = coverage.get("surfaces", [])
     if surfaces:
         lines.extend(
@@ -1081,10 +1301,19 @@ def build_report_markdown(
                 )
                 + " |"
             )
-    deferred = coverage.get("deferred")
-    if isinstance(deferred, list):
-        notes = [_deferred_note(item) for item in deferred if isinstance(item, dict)]
-        lines.extend(_bullet_section("## Deferred Requested Work", notes))
+    deferred = coverage.get("deferred", [])
+    follow_ups = (
+        [
+            item
+            for item in deferred
+            if isinstance(item, dict) and coverage_candidate_key(item) is None
+        ]
+        if isinstance(deferred, list)
+        else []
+    )
+    follow_ups.extend(pending_rows)
+    notes = [_deferred_note(item) for item in follow_ups]
+    lines.extend(_bullet_section("## Deferred Requested Work", notes))
     open_questions = coverage.get("openQuestions", [])
     if isinstance(open_questions, list) and open_questions:
         lines.extend(["", "## Open Questions And Follow Up", ""])

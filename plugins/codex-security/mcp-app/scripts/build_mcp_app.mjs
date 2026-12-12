@@ -91,6 +91,7 @@ export async function buildMcpApp({ output }) {
   async function writeRuntime(name, entryPoint) {
     const bundle = join(mcpDir, name + ".bundle.cjs");
     const result = await build({
+      absWorkingDir: root,
       alias,
       bundle: true,
       define: { "import.meta.url": "__filename" },

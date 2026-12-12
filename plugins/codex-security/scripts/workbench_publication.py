@@ -15,18 +15,17 @@ from typing import Any
 
 # Some plugin hosts launch Python with safe-path isolation enabled.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from candidate_identity import finding_candidate_id
 from finalize_scan_contract import (
     EXPORT_PATHS,
     ContractError,
     SealedArtifactError,
     build_threat_model_export,
-    csv_cell,
     finalize_scan,
-    finding_candidate_id,
-    finding_csv_columns,
     write_export_output,
     write_sarif_projection,
 )
+from report_projection import csv_cell, finding_csv_columns
 from review_state import deferred_review_count
 from snapshot_sqlite import readonly_sqlite_uri
 from validate_scan_contract import validate_contract
