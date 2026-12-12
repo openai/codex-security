@@ -118,12 +118,8 @@ export async function runHostProtocol(
     }
   };
   const decoded = new Transform({
-    transform(chunk, _encoding, done) {
-      done(null, decode(chunk));
-    },
-    flush(done) {
-      done(null, decode());
-    },
+    transform: (chunk, _encoding, done) => done(null, decode(chunk)),
+    flush: (done) => done(null, decode()),
   });
   let activeRun: Promise<void> | undefined;
   const lines = createInterface({
@@ -166,6 +162,9 @@ export async function runHostProtocol(
       onFlushed?.();
     }
   };
+  const outputBlocked = () =>
+    output instanceof Writable &&
+    (output.writableLength > 0 || output.writableNeedDrain);
   const fail = (
     code: number,
     message: string,
@@ -178,26 +177,24 @@ export async function runHostProtocol(
       return;
     }
     terminalCode = 2;
-    controller.abort(new Error(message));
-    pending?.reject(new Error(message));
+    const error = new Error(message);
+    controller.abort(error);
+    pending?.reject(error);
     pending = undefined;
     // A peer that stopped reading cannot receive an error. Unblock both the
     // request write and completion instead of waiting for a write callback.
-    if (
-      !canWrite ||
-      (output instanceof Writable &&
-        (output.writableLength > 0 || output.writableNeedDrain))
-    ) {
+    if (!canWrite || outputBlocked()) {
       stopOutput(2);
       return;
     }
-    void send({
-      jsonrpc: "2.0",
-      id: runId ?? null,
-      error: { code, message, ...(data === undefined ? {} : { data }) },
-    })
-      .catch(() => undefined)
-      .then(() => complete(2));
+    void send(
+      {
+        jsonrpc: "2.0",
+        id: runId ?? null,
+        error: { code, message, ...(data === undefined ? {} : { data }) },
+      },
+      () => complete(2),
+    ).catch(() => complete(2));
   };
   const disconnected = () => {
     // Stdin EOF does not close stdout. If a terminal response is already being
@@ -216,8 +213,7 @@ export async function runHostProtocol(
     if (
       !operation.awaitCancellationReceipt ||
       terminalCode !== undefined ||
-      (output instanceof Writable &&
-        (output.writableLength > 0 || output.writableNeedDrain))
+      outputBlocked()
     ) {
       interrupted();
       return;
