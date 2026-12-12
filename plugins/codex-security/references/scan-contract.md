@@ -27,7 +27,7 @@ Retention is an explicit consumer decision. Producing a sealed bundle must not s
 
 ## Validation receipts
 
-Run `python scripts/validate_scan_contract.py --scan-dir <scan-dir> --json-errors` from the plugin directory to get one JSON receipt on stdout. A valid bundle exits with code 0 and returns the usual success receipt. A missing completion timestamp produces this receipt.
+From the installed plugin directory, run `scripts/launch_codex_security_mcp --helper validate-scan-contract --scan-dir <scan-dir> --json-errors` to get one JSON receipt on stdout. On Windows use `scripts\launch_codex_security_mcp.cmd` with the same arguments. For a source checkout without a built helper, run `python scripts/validate_scan_contract.py --scan-dir <scan-dir> --json-errors`. A valid bundle exits with code 0 and returns the usual success receipt. A missing completion timestamp produces this receipt.
 
 ```json
 {"status":"invalid","reason":"missing_required_field","location":"manifest.scan.completedAt"}
