@@ -3165,8 +3165,8 @@ exits with `0` or `1`, use these steps:
 3. If the scan exited with `1`, keep the CI job failed so the severity threshold
    remains enforced.
 
-JSON scans have no interactive controls. `validate`, `login`, and `logout` reject
-`--json`. Use `validate --output-schema FILE` for a schema-checked JSON assessment.
+JSON scans have no interactive controls. Interactive sign-in and sign-out reject
+`--json`. Standalone `validate` accepts JSON output with `--output-schema FILE`.
 For GitHub Actions setup, see the
 [Action guide](https://github.com/openai/codex-security/blob/main/github-action/README.md)
 or the [Bedrock workflow](https://github.com/openai/codex-security/blob/main/examples/github-actions/README.md).
@@ -3223,7 +3223,7 @@ execution. Both `validate` and `patch` accept files or literal text in the
 current directory. Patching by saved finding or occurrence ID selects the
 original repository.
 
-For standalone validation, `--token-count`, `--token-limit`, `--token-offset`,
+For standalone validation without an output schema, `--token-count`, `--token-limit`, `--token-offset`,
 `--full-output` and `--filter-output` apply to a result with the model text
 in `report`. If validation stops after producing a partial report, full
 output retains that text and reports `ok: false`. Token counts and excerpts
@@ -3273,8 +3273,12 @@ native structured output. The CLI also checks the completed JSON before writing
 stdout; it does not convert a prose assessment into JSON afterward. Invalid JSON
 or a schema mismatch fails with exit code 2 and no assessment on stdout.
 
-Links inside the checkout cannot select outside documents, even when running
-from a subdirectory. Select external inputs directly.
+With `--output-schema`, output controls such as `--filter-output`, `--token-count`
+and `--full-output` apply to the validated result. For example, add
+`--json --filter-output disposition` to return just that field. Validation
+requires a synchronous schema and rejects non-finite numbers. Links inside
+the checkout cannot select outside documents, even when running from a
+subdirectory. Select external inputs directly.
 
 Save the output schema as UTF-8 without a byte-order mark so both the CLI and
 Codex can read it.
@@ -3594,6 +3598,13 @@ Use `--llms` for the command manifest, `--llms-full` for argument details, and `
 `--format toon|json|yaml|jsonl` and `--full-output`. The existing `--format`,
 `--filter-output`, `--token-limit`, and `--token-offset` options accept either
 `--option value` or `--option=value`.
+
+For commands that support filtering, select fields by name and use a dot
+for nested fields. `findings[0].title` selects the first row.
+`findings[0,3].title,findings[0,3].severity` selects both columns from the
+first three rows. An unmatched field or malformed selection fails. A valid
+empty slice returns an empty list. A failed bulk scan, component scan or
+issue publication retains its failure totals even when a filter is supplied.
 
 `--token-limit` and `--token-offset` take nonnegative integers and select a
 text view of the formatted result. Truncated JSON and JSONL views are returned

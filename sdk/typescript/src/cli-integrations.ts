@@ -1,3 +1,4 @@
+import { filterCommands } from "./cli-output-filter.js";
 import { Cli, Completions, Help, SyncSkills, z } from "incur";
 import { statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -27,8 +28,14 @@ export function supportsJsonOutput(
   commandPath: string,
   argv: readonly string[],
 ) {
-  if (commandPath === "validate")
-    return argv.some((arg) => arg === "--scan" || arg.startsWith("--scan="));
+  if (commandPath === "validate") {
+    for (const arg of argv) {
+      if (arg === "--") break;
+      if (/^--(?:scan|output-schema|outputSchema)(?:=|$)/u.test(arg))
+        return true;
+    }
+    return false;
+  }
   return commandPath !== "logout" && commandPath !== "login";
 }
 
@@ -496,6 +503,8 @@ export async function serveIntegration(
   output: Cli.serve.Options,
   command: string | undefined,
   literalArgs: readonly string[],
+  filter?: string,
+  captureArgumentErrors?: (section: Cli.Cli) => void,
 ): Promise<boolean> {
   const manifest =
     (argv.includes("--llms") || argv.includes("--llms-full")) &&
@@ -554,9 +563,9 @@ export async function serveIntegration(
     tokens: true,
     strict: integration,
   });
-  const plain = !Object.keys(formatOptions).some((key) =>
-    Object.hasOwn(values, key),
-  );
+  const plain =
+    !filter &&
+    !Object.keys(formatOptions).some((key) => Object.hasOwn(values, key));
   const full = values["full-output"] === true;
   const { skills, mcp, register } = integrationGroups(
     cli,
@@ -627,6 +636,8 @@ export async function serveIntegration(
     if (token.name === "no-global") args[token.index] = "--noGlobal";
   }
   args.splice(groupToken.index, 1);
+  captureArgumentErrors?.(section);
+  if (filter) filterCommands(Cli.toCommands.get(section)!, filter, () => false);
   await section.serve(args, output);
   return true;
 }

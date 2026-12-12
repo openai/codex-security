@@ -86,6 +86,7 @@ import {
   stripVTControlCharacters,
 } from "node:util";
 import { Cli, Errors, Formatter, Mcp, z } from "incur";
+import { parseOutputFilter, filterCommands } from "./cli-output-filter.js";
 import {
   cliOutputFormats,
   completeCli,
@@ -101,6 +102,10 @@ import {
   OUTPUT_SWITCHES,
 } from "./cli-integrations.js";
 import stringWidth from "string-width";
+import {
+  compileReviewSchema,
+  checkReviewNumbers,
+} from "./validation-records.js";
 import Ajv2020, { type ValidateFunction } from "ajv/dist/2020.js";
 import { formatCliHelp } from "./cli-help.js";
 import {
@@ -2532,6 +2537,8 @@ async function runCodexSkillProcess(
         let message = events.message.trimEnd();
         if (output.responseSchema !== undefined) {
           const result: unknown = JSON.parse(message);
+          assertUniqueJsonKeys(message);
+          checkReviewNumbers(result);
           if (output.responseSchema(result) !== true) {
             throw new CodexSecurityError(
               `Validation output does not match the requested schema: ${new Ajv2020().errorsText(output.responseSchema.errors)}`,
@@ -2852,6 +2859,16 @@ export async function main(
   let deferredVerificationDiagnostic: string | undefined;
   let streamedLogs: Awaited<ReturnType<typeof readSavedScanLogs>> | undefined;
   let renderedOutput: string | undefined;
+  // Incur treats null as absent and reparses strings that look like JSON.
+  // Keep the actual scalar type when a worker or a field selection supplies it.
+  function preserveScalar(value: unknown) {
+    if (
+      frameworkFlags.jsonFormat &&
+      !frameworkFlags.fullOutput &&
+      (value === null || typeof value === "string")
+    )
+      renderedOutput = JSON.stringify(value) + "\n";
+  }
   let structuredError = false;
   let failedResultOutput:
     | {
@@ -2866,6 +2883,16 @@ export async function main(
   ): format is "json" | "jsonl" | "toon" | "yaml" =>
     fullOutput &&
     (isJsonFormat(format) || format === "toon" || format === "yaml");
+  let retainBatchTotals = false;
+  const recordBatchFailure = (
+    format: string,
+    code: string,
+    message: string,
+  ) => {
+    retainBatchTotals = true;
+    if (includeFailureResults(format))
+      failedResultOutput = { format, code, message };
+  };
   const finishScan = (
     outcome: ScanOutcome,
     format: string,
@@ -3486,7 +3513,7 @@ export async function main(
               throw new CodexSecurityError(
                 `No saved session logs are available for scan ${scanId}.`,
               );
-            // Incur owns filtering, envelopes and token controls. Keep those
+            // Filtering, envelopes and token controls require full results. Keep those
             // requests on its formatter; plain JSON needs no aggregate string.
             if (format === "json" && !frameworkFlags.transformFlag) {
               streamedLogs = logs;
@@ -4412,7 +4439,14 @@ export async function main(
           } finally {
             progress.stop();
           }
-          if (result.failed.length > 0) exitCode = 2;
+          if (result.failed.length > 0) {
+            exitCode = 2;
+            recordBatchFailure(
+              format,
+              "PUBLICATION_FAILED",
+              `${result.failed.length} issue publication(s) failed.`,
+            );
+          }
           if ("warnings" in result && Array.isArray(result.warnings)) {
             for (const warning of result.warnings) {
               if (typeof warning !== "string") continue;
@@ -6638,7 +6672,7 @@ export async function main(
           },
         ),
       output: z.record(z.string(), z.unknown()).optional(),
-      async run({ args, options }) {
+      async run({ args, options, format }) {
         const controller = new AbortController();
         let dashboard: ScanDashboard | null = null;
         const componentNames = new Map<string, string>();
@@ -6882,6 +6916,12 @@ export async function main(
               : result.policyFailed
                 ? 1
                 : 0);
+          if (exitCode > 1)
+            recordBatchFailure(
+              format,
+              "SCAN_FAILED",
+              "Component scan or finding matching failed.",
+            );
           return { ...result };
         } catch (error) {
           stopDashboard();
@@ -6963,7 +7003,7 @@ export async function main(
       ],
       hint: "Omit the CSV to select repositories interactively. A configured output.directory can supply the results directory; --max-cost applies per repository attempt.",
       output: z.record(z.string(), z.unknown()).optional(),
-      async run({ args, options }) {
+      async run({ args, options, format }) {
         const controller = new AbortController();
 
         const removeSignals = listenForAbort(dependencies, controller);
@@ -7215,14 +7255,21 @@ export async function main(
               : result.policyFailed
                 ? 1
                 : 0);
+          if (exitCode > 1)
+            recordBatchFailure(
+              format,
+              "SCAN_FAILED",
+              "Bulk scan has failed or deferred repositories.",
+            );
           return { ...result };
         } catch (error) {
           exitCode =
             interruptedExitCode(controller.signal) ??
-            (error instanceof Error && error.name === "ExitPromptError"
-              ? 130
-              : 2);
-          errorOutput.write(`codex-security: ${diagnosticLines(error)}\n`);
+            (promptSignal(error) ? 130 : 2);
+          writeOptionalDiagnostic(
+            errorOutput,
+            `codex-security: ${diagnosticLines(error)}\n`,
+          );
           throw error;
         } finally {
           removeSignals();
@@ -7409,7 +7456,7 @@ export async function main(
       ],
       examples: [{ args: { findings: ["findings.json"] } }],
       hint: "With --scan, submit all open findings or pass IDs to narrow the selection. Review full findings locally with codex-security export --scan ID --export-format json --output -. With include_local_validation enabled, Continuum receives the complete validation method and summary, including any secrets. Use --records alone for host-provided reviews over JSON-RPC.",
-      output: jsonDocument.optional(),
+      output: z.unknown().optional(),
       description:
         "Assess candidate security findings using source evidence, or submit sealed findings to a validation provider.",
       destructive: false,
@@ -7620,6 +7667,15 @@ export async function main(
             return 2;
           });
           const text = report.text();
+          if (
+            exitCode === 0 &&
+            options.outputSchema !== undefined &&
+            frameworkFlags.explicitOutput
+          ) {
+            const result = JSON.parse(text) as JsonValue;
+            if (!frameworkFlags.filters.length) preserveScalar(result);
+            return result;
+          }
           if (frameworkFlags.transformFlag && (text || exitCode === 0))
             return validationResult({ report: text });
           if (text)
@@ -8842,6 +8898,11 @@ export async function main(
       // raw result objects and arrays keep notices in full-output metadata.
       cliOptions.sync = false;
     }
+    if (command === "init" && !inspection) {
+      const filter = frameworkFlags.filters.at(-1);
+      if (filter && filter.split(",").some((field) => field !== "path"))
+        return "--filter-output must select path for init.";
+    }
     if (command === "info") {
       for (const selector of frameworkFlags.filters) {
         if (selector === undefined) continue;
@@ -9064,15 +9125,27 @@ export async function main(
   }
   // Incur applies token controls to errors too. Keep the parser diagnostic
   // before the formatter replaces it with a token count or an excerpt.
-  let scanDiagnostic: string | undefined;
-  if (scanCommand && !inspection && !jsonFormat) {
-    cli.use(async (_, next) => {
+  let argumentDiagnostic: string | undefined;
+  function captureArgumentErrors(section: Cli.Cli) {
+    if (
+      inspection ||
+      jsonFormat ||
+      !(
+        scanCommand ||
+        frameworkFlags.tokenView ||
+        dependencyReport ||
+        frameworkFlags.formats.includes("md")
+      )
+    )
+      return;
+    section.use(async (_, next) => {
       try {
         await next();
       } catch (error) {
-        if (error instanceof Errors.ParseError) scanDiagnostic = error.message;
+        if (error instanceof Errors.ParseError)
+          argumentDiagnostic = error.message;
         if (error instanceof Errors.ValidationError) {
-          scanDiagnostic = error.fieldErrors
+          argumentDiagnostic = error.fieldErrors
             .map(({ path, message }) => {
               const [name] = path.split(".");
               if (!name) return message;
@@ -9085,6 +9158,7 @@ export async function main(
       }
     });
   }
+  captureArgumentErrors(cli);
   const updateController = new AbortController();
   const pendingUpdate =
     errorOutput.isTTY === true &&
@@ -9104,6 +9178,14 @@ export async function main(
 
   let notice: UpdateNotice | undefined;
   try {
+    const filter = inspection ? undefined : frameworkFlags.filters.at(-1);
+    if (filter)
+      filterCommands(
+        commands,
+        filter,
+        () => retainBatchTotals || unfilteredFailure !== undefined,
+        preserveScalar,
+      );
     const serveOptions: Cli.serve.Options = {
       stdout: frameworkCapture.stream.write,
       exit: (code) => {
@@ -9133,6 +9215,8 @@ export async function main(
         serveOptions,
         command,
         literalArgs,
+        filter,
+        captureArgumentErrors,
       ))
     ) {
       await cli.serve(frameworkArgv, serveOptions);
@@ -9174,7 +9258,8 @@ export async function main(
   };
   if (deferredVerificationDiagnostic === undefined) writeUpdateNotice();
   if (frameworkExit !== undefined) {
-    if (scanDiagnostic !== undefined) return reportError(scanDiagnostic);
+    if (argumentDiagnostic !== undefined)
+      return reportError(argumentDiagnostic);
     // A canceled command can deliberately finish without a result.
     if (
       !structuredError &&
@@ -9242,6 +9327,7 @@ export async function main(
   if (rawExportOutput) return exitCode;
   if (
     frameworkOutput.length === 0 &&
+    renderedOutput === undefined &&
     !(jsonFormat && frameworkFlags.tokenView?.count && exitCode === 0) &&
     streamedLogs === undefined &&
     unfilteredFailure === undefined &&
@@ -9730,6 +9816,14 @@ function parseFrameworkArguments(
           "--filter-output requires matching brackets for array slices.";
         continue;
       }
+      if (operand) {
+        try {
+          parseOutputFilter(operand);
+        } catch (error) {
+          argumentError ??= errorMessage(error);
+        }
+      }
+      continue;
     }
     if (flag === "--token-limit" || flag === "--token-offset") {
       if (
@@ -11693,12 +11787,13 @@ async function runSkill(
     options.outputSchema === undefined
       ? undefined
       : resolveInputPath(options.outputSchema, directory);
-  const responseSchema =
-    schemaPath === undefined
-      ? undefined
-      : new Ajv2020({ strict: false }).compile(
-          JSON.parse(await readRegularInputFile(schemaPath, directory)),
-        );
+  let responseSchema: ValidateFunction | undefined;
+  if (schemaPath !== undefined) {
+    const text = await readRegularInputFile(schemaPath, directory);
+    const schema = JSON.parse(text);
+    assertUniqueJsonKeys(text);
+    responseSchema = compileReviewSchema(schema);
+  }
   const verify = skill === "verify-fix";
   const assess = skill === "assess-patch-risk";
   const patch = skill === "fix-finding";
@@ -15140,6 +15235,12 @@ function invokedAsMain(): boolean {
   } catch {
     return false;
   }
+}
+
+function promptSignal(error: unknown): "SIGINT" | undefined {
+  return error instanceof Error && error.name === "ExitPromptError"
+    ? "SIGINT"
+    : undefined;
 }
 
 const interruptedExitCode = (signal: AbortSignal): number | undefined =>

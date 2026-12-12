@@ -173,3 +173,25 @@ test("host schema edits cannot change which verdicts are valid", async () => {
   await expect(review(keep)).resolves.toEqual(keep);
   expect(outputSchema.enum).toEqual([keep]);
 });
+
+test("requires own properties and finite review numbers", async () => {
+  const outputSchema = {
+    type: "object",
+    required: ["constructor", "score"],
+    properties: { score: { type: "number" } },
+  };
+  const review = (value: unknown) =>
+    validateRecords(
+      { ...input, outputSchema },
+      { reviewRunner: { run: async () => value } },
+    );
+  await expect(review({ score: 1 })).rejects.toThrow();
+  await expect(
+    review({ constructor: "ok", score: Infinity }),
+  ).rejects.toThrow();
+  await expect(
+    review({ constructor: "ok", score: 1, extra: [NaN] }),
+  ).rejects.toThrow();
+  const good = { constructor: "ok", score: 1 };
+  expect(await review(good)).toEqual(good);
+});

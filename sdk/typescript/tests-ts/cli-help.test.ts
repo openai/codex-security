@@ -461,12 +461,13 @@ describe("CLI help", () => {
 
   test("the equals form keeps a dash-leading filter value literal", async () => {
     await using temp = await scopedTemporaryDirectory("cli-explicit-filter-");
-    await expectCliExit(
-      0,
+    const { stderr } = await expectCliExit(
+      2,
       ["--filter-output=-h", "init", "new.yaml"],
       dependencies({ currentDirectory: temp.path }),
     );
-    expect(await readdir(temp.path)).toEqual(["new.yaml"]);
+    expect(stderr).toContain("--filter-output");
+    expect(await readdir(temp.path)).toEqual([]);
   });
 
   test("passes option-shaped filenames after -- through positional validation", async () => {

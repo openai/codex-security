@@ -246,7 +246,9 @@ isolatedTest(
           deps,
         ),
       ).toBe(2);
-      expect(JSON.parse(cli.stdout.text())).toMatchObject({ status: "failed" });
+      const failure = JSON.parse(cli.stdout.text());
+      expect(failure.status).toBe("failed");
+      expect(failure.manifest).toBeUndefined();
       expect(cli.stderr.text()).toContain(message);
       expect(prepareRuntime).not.toHaveBeenCalled();
     }

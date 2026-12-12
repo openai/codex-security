@@ -171,6 +171,28 @@ describe("CLI skill commands", () => {
       if (status === 0) {
         expect(stdout.text()).not.toContain("\u009f");
         expect(JSON.parse(stdout.text())).toEqual(JSON.parse(response));
+        for (const controls of [
+          ["--token-count"],
+          ["--json", "--filter-output", "disposition"],
+        ]) {
+          const selected = createCliTest(main);
+          expect(
+            await selected.runCli(
+              [
+                "validate",
+                "text:issue",
+                "--output-schema",
+                schemaPath,
+                ...controls,
+              ],
+              dependencies({ currentDirectory: directory, onCodex }),
+            ),
+          ).toBe(0);
+          const result = JSON.parse(selected.stdout.text());
+          if (controls[0] === "--token-count")
+            expect(result).toBeGreaterThan(0);
+          else expect(result).toBe(JSON.parse(response).disposition);
+        }
         expect(stderr.text()).toBe("");
       } else {
         expect(stdout.text()).toBe("");
@@ -1779,4 +1801,36 @@ process.stdout.write(JSON.stringify({
       "did not return a completed patch response",
     );
   });
+});
+
+test("structured validation preserves null and strings containing JSON", async () => {
+  const directory = await skillState.temporaryDirectory();
+  const schema = join(directory, "result.schema.json");
+  await writeJson(schema, {});
+  for (const response of [null, '{"literal":1}', { result: "[1,2]" }]) {
+    const cli = createCliTest(main);
+    const field = response !== null && typeof response === "object";
+    const args = [
+      "validate",
+      "text:issue",
+      "--output-schema",
+      schema,
+      "--json",
+    ];
+    if (field) args.push("--filter-output=result");
+    const status = await cli.runCli(
+      args,
+      dependencies({
+        currentDirectory: directory,
+        onCodex: async (_args, output) => {
+          output!.stdout.write(JSON.stringify(response));
+          return 0;
+        },
+      }),
+    );
+    expect(status).toBe(0);
+    expect(JSON.parse(cli.stdout.text())).toBe(
+      field ? response.result : response,
+    );
+  }
 });
