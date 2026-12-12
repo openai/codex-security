@@ -5,13 +5,18 @@ import type {
   ExternalFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
-import { validateExternalEvidence } from "./external-import-contract.js";
 import {
+  type ExternalImportTarget,
+  validateExternalEvidence,
+} from "./external-import-contract.js";
+import {
+  normalizeRecords,
   readScannerJson,
   repositoryFilePath,
   scannerSeverity,
+  text,
 } from "./scanner-import.js";
-import { localScannerRepository } from "./scanner-repository-url.js";
+import { scannerRepositoryBinding } from "./scanner-repository-url.js";
 
 export const tenableReportFormat = "tenable-one-code-repository/v1";
 
@@ -56,29 +61,37 @@ function findingLocations(rawPath?: string, rawLine?: number | string) {
   return [{ path, line }];
 }
 
-/** Verify retained identities when importing a normalized selection through the SDK. */
+/** Stored findings may have only their retained native rows, without a report header. */
 export function tenableSourceRepository(
-  input: ExternalFindings,
+  input: Pick<ExternalFindings, "findings" | "report">,
   declared: string | undefined,
   references: readonly ExternalSourceRepository[],
+  target: ExternalImportTarget = "local",
 ): ExternalSourceRepository {
-  const asset = asRecord(input.report?.["asset"]);
+  const first =
+    target === "cloud" ? input.findings[0]?.evidence.source_data : undefined;
+  const header = input.report ?? first;
+  const asset = asRecord(header?.["asset"]);
   if (
-    input.report?.["format"] !== tenableReportFormat ||
+    header?.["format"] !== tenableReportFormat ||
     asset?.["asset_class"] !== "CODE_REPOSITORY" ||
-    !nonblank.safeParse(asset["asset_id"]).success
+    !(target === "cloud" ? assetId : nonblank).safeParse(asset["asset_id"])
+      .success
   )
     throw new CodexSecurityError(
       "Tenable imports require a report for one code repository asset.",
     );
-  const { source, check } = localScannerRepository(
-    declared,
-    references,
+  const binding = scannerRepositoryBinding(
+    declared ??
+      (target === "cloud"
+        ? (input.report?.["repositoryUrl"] ?? first?.["repository_url"])
+        : undefined),
     "Tenable",
+    target,
+    references,
   );
-  check(input.report["repositoryUrl"]);
+  binding.validateReport(input);
   for (const { source_finding_id, evidence } of input.findings) {
-    validateExternalEvidence(evidence, "local");
     const data = evidence.source_data;
     const rowAsset = asRecord(data?.["asset"]);
     const finding = asRecord(data?.["finding"]);
@@ -92,31 +105,37 @@ export function tenableSourceRepository(
       throw new CodexSecurityError(
         "Tenable findings must retain their native finding ID and one code repository asset.",
       );
-    check(data["repository_url"]);
-    if (evidence.details?.repository?.url !== undefined)
-      check(evidence.details.repository.url);
+    binding.check(data["repository_url"]);
   }
-  return source;
+  return binding.source;
 }
 
 export async function readTenableFindings(
   path: string,
   sourceRepositoryUrl: string,
-  references: readonly ExternalSourceRepository[] = [],
+  destination:
+    ExternalImportTarget | readonly ExternalSourceRepository[] = "local",
 ): Promise<ExternalFindings> {
-  const { check } = localScannerRepository(
+  const target = typeof destination === "string" ? destination : "local";
+  const binding = scannerRepositoryBinding(
     sourceRepositoryUrl,
-    references,
     "Tenable",
+    target,
+    typeof destination === "string" ? [] : destination,
   );
   const {
     asset,
     repository_url,
     findings: rows,
   } = selection.parse(await readScannerJson(path));
-  const repository = check(repository_url);
+  const repository = binding.check(repository_url);
   const ids = new Set<string>();
-  const findings = rows.map((finding) => {
+  const report = {
+    format: tenableReportFormat,
+    repositoryUrl: repository,
+    asset,
+  };
+  for (const finding of rows) {
     if (finding.asset_id !== asset.asset_id)
       throw new Error(
         "Every Tenable finding must belong to the selected Code Repository asset.",
@@ -124,35 +143,46 @@ export async function readTenableFindings(
     if (ids.has(finding.finding_id))
       throw new Error(`Duplicate Tenable finding ID: ${finding.finding_id}`);
     ids.add(finding.finding_id);
+  }
+  function evidence(finding: (typeof rows)[number]) {
     const severity = finding.severity.trim().toLowerCase();
-    return {
-      source_finding_id: finding.finding_id,
-      evidence: validateExternalEvidence(
-        {
-          title: finding.finding_name,
-          severity: scannerSeverity(
-            severity === "info" ? "informational" : severity,
-          ),
-          description: finding.description,
-          locations: findingLocations(
-            finding.code_file_path,
-            finding.code_line_number,
-          ),
-          source_data: {
-            format: tenableReportFormat,
-            repository_url,
-            asset,
-            finding,
-          },
+    const locations = findingLocations(
+      finding.code_file_path,
+      finding.code_line_number,
+    );
+    return validateExternalEvidence(
+      {
+        title: finding.finding_name,
+        severity: scannerSeverity(
+          severity === "info" ? "informational" : severity,
+        ),
+        description: text(finding.description),
+        locations,
+        source_data: {
+          format: tenableReportFormat,
+          repository_url,
+          asset,
+          finding,
         },
-        "local",
-      ),
-    };
-  });
+      },
+      target,
+    );
+  }
+  if (target === "cloud")
+    return normalizeRecords(
+      rows,
+      evidence,
+      (finding) => finding.finding_id,
+      target,
+      { report },
+    );
   return {
     read: rows.length,
-    report: { format: tenableReportFormat, repositoryUrl: repository, asset },
-    findings,
+    report,
+    findings: rows.map((finding) => ({
+      source_finding_id: finding.finding_id,
+      evidence: evidence(finding),
+    })),
     excluded: [],
   };
 }

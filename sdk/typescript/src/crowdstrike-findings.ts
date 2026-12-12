@@ -20,7 +20,7 @@ import {
 } from "./scanner-import.js";
 import {
   declaredScannerRepositoryUrl,
-  localScannerRepository,
+  scannerRepositoryBinding,
   validScannerRepositoryUrl,
 } from "./scanner-repository-url.js";
 import { isWithin } from "./trusted-executable.js";
@@ -233,7 +233,7 @@ export async function crowdstrikeCheckout(
   const [first, ...rest] = [...claims].filter((claim) => claim != null);
   const binding =
     first != null
-      ? localScannerRepository(first, references, "CrowdStrike")
+      ? scannerRepositoryBinding(first, "CrowdStrike", "local", references)
       : undefined;
   if (binding) {
     for (const claim of rest) binding.check(claim);

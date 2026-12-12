@@ -1,3 +1,11 @@
+import {
+  tenableReportFormat,
+  tenableSourceRepository,
+} from "./tenable-findings.js";
+import {
+  tenzaiReportFormat,
+  tenzaiSourceRepository,
+} from "./tenzai-findings.js";
 import { relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -37,6 +45,7 @@ import {
   type ExternalSourceRepository,
 } from "./external-findings.js";
 import {
+  addSourceFindingId,
   cloudRepositoryUrlKey,
   requireSafeJsonInteger,
   repositoryUrlKey,
@@ -52,10 +61,6 @@ import {
   fileSourceDeclaration,
   localFindingRepositories,
   semgrepSarifRepositories,
-  LOCAL_ONLY_PROVIDERS,
-  localOnlyReaders,
-  isLocalOnly,
-  type LocalFindingProvider,
 } from "./external-findings-read.js";
 import {
   crowdstrikeCheckout,
@@ -247,14 +252,7 @@ function validateLocalFindings(current: ExternalFindings, selected: string) {
   const identities = new Set<string>();
   for (const finding of current.findings) {
     requireIdentity(finding.source_finding_id, "Source finding id");
-    // Older Tenzai previews preserve the original UUID spelling.
-    const id = finding.source_finding_id;
-    const key = selected === "tenzai" ? id.toLowerCase() : id;
-    if (identities.has(key))
-      throw new CodexSecurityError(
-        `Duplicate source finding id ${JSON.stringify(id)}.`,
-      );
-    identities.add(key);
+    addSourceFindingId(identities, selected, finding.source_finding_id);
     if (!isRecord(finding.evidence))
       throw new CodexSecurityError("Imported evidence must be an object.");
     if (
@@ -266,11 +264,7 @@ function validateLocalFindings(current: ExternalFindings, selected: string) {
       );
     formats.add(finding.evidence.source_data?.["format"]);
   }
-  for (const { provider, name, format } of checkoutReaders)
-    if (selected !== provider && formats.has(format))
-      throw new CodexSecurityError(
-        `Retained ${name} evidence requires the ${provider} provider.`,
-      );
+  for (const format of formats) checkNativeProvider(format, selected);
 }
 
 function checkStoredNumber(value: number): void {
@@ -963,7 +957,32 @@ const crowdstrike = {
   format: crowdstrikeReportFormat,
   checkout: crowdstrikeCheckout,
 } as const;
-const checkoutReaders = [...localOnlyReaders, crowdstrike];
+const checkoutReaders = [
+  {
+    provider: "tenable",
+    name: "Tenable",
+    format: tenableReportFormat,
+    checkout: tenableSourceRepository,
+  },
+  {
+    provider: "tenzai",
+    name: "Tenzai",
+    format: tenzaiReportFormat,
+    checkout: tenzaiSourceRepository,
+  },
+  crowdstrike,
+] as const;
+const readersByFormat = new Map<unknown, (typeof checkoutReaders)[number]>(
+  checkoutReaders.map((reader) => [reader.format, reader]),
+);
+
+export function checkNativeProvider(format: unknown, selected: string) {
+  const reader = readersByFormat.get(format);
+  if (reader && reader.provider !== selected)
+    throw new CodexSecurityError(
+      `Retained ${reader.name} evidence requires the ${reader.provider} provider.`,
+    );
+}
 
 async function bindScannerCheckout(
   source: ExternalSourceRepository,
@@ -1033,7 +1052,7 @@ export async function prepareCrowdStrikeCloudReport(
 /** @internal Prepare evidence using settings captured by either local import entrypoint. */
 export async function prepareLocalImport(
   input: ExternalFindings & Partial<SnykIssuesFindings>,
-  options: NormalizedLocalImportOptions & { provider: LocalFindingProvider },
+  options: NormalizedLocalImportOptions & { provider: Provider },
   dependencies: LocalExternalImportDependencies,
   readerSources = distinctSourceRepositories(
     snapshotSourceRepositories(dependencies.sourceRepositories),
@@ -1082,16 +1101,13 @@ export async function prepareLocalImport(
   if (parsedInput === undefined) validateSourceRecords(current, "reader");
   const context = await localContext(options.repository, dependencies);
   const references = [...readerSources, ...parsedSources];
-  if (provider === "crowdstrike" || isLocalOnly(provider)) {
-    const local =
-      provider === "crowdstrike" ? crowdstrike : LOCAL_ONLY_PROVIDERS[provider];
-    const source = await local.checkout(
-      current,
-      options.sourceRepositoryUrl,
-      references,
-      context.repository,
-      dependencies.signal,
-    );
+  const local = checkoutReaders.find((reader) => reader.provider === provider);
+  if (local) {
+    const args = [current, options.sourceRepositoryUrl, references] as const;
+    const source =
+      local.provider === "crowdstrike"
+        ? await local.checkout(...args, context.repository, dependencies.signal)
+        : local.checkout(...args);
     const bound = source
       ? await bindScannerCheckout(
           source,

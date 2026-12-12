@@ -392,7 +392,9 @@
             "checkmarx",
             "trivy",
             "armorcode",
-            "crowdstrike"
+            "crowdstrike",
+            "tenable",
+            "tenzai"
           ],
           "title": "Provider",
           "type": "string"

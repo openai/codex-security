@@ -1,7 +1,4 @@
-import {
-  scannerImportMediaType,
-  checkScannerImportMedia,
-} from "./external-import-contract.js";
+import { checkScannerImportMedia } from "./external-import-contract.js";
 import { hash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
@@ -440,12 +437,13 @@ export function privateImportClient(
         repository: { id: string; repo_connector_id: string };
         jobId?: string;
         jobApiVersion?: PrivateJobVersion;
+        mediaType: string;
       },
       accepted: (id: string) => Promise<void>,
     ) {
       const prefix = input.jobApiVersion ? `/v${input.jobApiVersion}` : "";
       const jobs = prefix + "/finding-imports/jobs";
-      const mediaType = scannerImportMediaType(input.source.provider);
+      const { mediaType } = input;
       let id = input.jobId;
       let response = id
         ? await request(`${jobs}/${id}`, undefined, mediaType)
