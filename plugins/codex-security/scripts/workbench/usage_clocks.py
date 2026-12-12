@@ -601,10 +601,15 @@ def _newer_worker_minimum(previous: Mapping[str, Any], events: RolloutEvents | N
     times = previous.get("rolloutTimes", {})
     write_times = previous.get("rolloutWriteTimes", {})
     saved = previous.get("rolloutCounts")
-    if not times or not events or not saved or events.keys() != saved.keys():
+    if not times or not events or not saved or not saved.keys() <= events.keys():
         return False
     increased = False
     for key, event in events.items():
+        # An idle worker adds coverage without changing the token totals.
+        if key not in saved:
+            if event.counts["totalTokens"]:
+                return False
+            continue
         prior = saved[key]
         if event.counts == prior:
             continue
