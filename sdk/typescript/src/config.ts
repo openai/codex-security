@@ -3,7 +3,7 @@ import { writePrivateFile } from "./private-file.js";
 import { mkdir, readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
-import { parse, stringify } from "smol-toml";
+import { parse, stringify, TomlError } from "smol-toml";
 import { ConfigurationError, errorMessage } from "./errors.js";
 
 export type JsonPrimitive = string | number | boolean | null;
@@ -95,6 +95,19 @@ export const CODEX_AUTH_CONFIG_KEYS = [
   "forced_login_method",
   "forced_chatgpt_workspace_id",
 ] as const;
+
+/** Report the parser reason and location for Codex settings. */
+export function parseCodexSettings(contents: string): JsonObject {
+  try {
+    return parse(contents, { integersAsBigInt: "asNeeded" }) as JsonObject;
+  } catch (error) {
+    if (!(error instanceof TomlError)) throw error;
+    const reason = error.message.slice(0, -error.codeblock.length - 2);
+    throw new ConfigurationError(
+      `${reason} (line ${error.line}, column ${error.column})`,
+    );
+  }
+}
 
 /**
  * @internal Read only the native sign-in preferences. Scans with independently
@@ -835,3 +848,6 @@ function isObject(value: unknown): value is Record<string, JsonValue> {
   const prototype = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
 }
+
+/** @internal TOML tables are plain objects. Dates and arrays are separate value types. */
+export { isObject as isConfigTable };

@@ -138,7 +138,9 @@ describe("Codex authentication process boundary", () => {
     await expect(loginApiKey(echo, {}, " ")).rejects.toBeInstanceOf(
       PluginBootstrapError,
     );
-    await expect(loginApiKey(echo, {}, "secret-key")).resolves.toMatchObject({
+    await expect(
+      loginApiKey(echo, {}, "secret-key\r\n"),
+    ).resolves.toMatchObject({
       success: true,
       stdout: '["login","--with-api-key"]\nsecret-key\n',
     });
