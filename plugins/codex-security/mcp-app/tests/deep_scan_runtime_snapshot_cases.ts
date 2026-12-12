@@ -47,6 +47,7 @@ export async function testDurableWorkerRuntimeSnapshots() {
       model_context_window: context,
       developer_instructions: `Original ${name} instructions.`,
       model_instructions_file: instructionsPath,
+      model_catalog_json: "catalog.json",
       otel: {
         exporter: {
           "otlp-http": {
@@ -101,6 +102,7 @@ export async function testDurableWorkerRuntimeSnapshots() {
     const environment = {
       ...process.env,
       CODEX_HOME: home,
+      CODEX_SECURITY_SCAN_DIR: fixture.root,
       CODEX_CLI_PATH: process.execPath,
       CODEX_SECURITY_CONFIG_PATH: configPath,
       CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: snapshotPath,
@@ -153,6 +155,7 @@ export async function testDurableWorkerRuntimeSnapshots() {
     }
     const currentEnvironment = {
       ...environment,
+      CODEX_SECURITY_SCAN_DIR: path.join(fixture.root, "continuation"),
       CODEX_SECURITY_CONFIG_PATH: currentConfigPath,
       CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: currentSnapshotPath,
     };
@@ -243,6 +246,7 @@ export async function testDurableWorkerRuntimeSnapshots() {
             model_context_window: owner.workerConfig.model_context_window,
             developer_instructions: owner.workerConfig.developer_instructions,
             model_instructions_file: owner.workerConfig.model_instructions_file,
+            model_catalog_json: path.join(owner.root, "catalog.json"),
             "otel.exporter.otlp-http.headers.Authorization": `synthetic-${owner.name}-telemetry`,
           });
           assert.equal(
@@ -313,9 +317,13 @@ export async function testDurableWorkerRuntimeSnapshots() {
       assert.equal(spawned, before);
     }
     const owner = owners[0]!;
-    for (const invalid of [false, true]) {
+    for (const contents of [
+      undefined,
+      "invalid = [",
+      "model_context_window = 8888",
+    ]) {
       const snapshot = owner.saved.runtimeConfigPath!;
-      if (invalid) await writeFile(snapshot, "invalid = [");
+      if (contents !== undefined) await writeFile(snapshot, contents);
       else await rm(snapshot);
       const before = spawned;
       const executor = new CodexSdkWorkerExecutor(
@@ -329,7 +337,7 @@ export async function testDurableWorkerRuntimeSnapshots() {
       assert.equal(
         spawned,
         before,
-        "unavailable saved settings must fail before launch",
+        "missing or changed saved settings must fail before launch",
       );
     }
   } finally {

@@ -27,7 +27,7 @@ from finalize_scan_contract import (
     write_scan_local_bytes,
 )
 from review_state import checkpoint_review_state, review_state, uses_legacy_review
-from workbench.storage import archived_deep_path, archived_worker_paths
+from workbench.storage import archived_deep_path, saved_deep_workers
 from workbench_coverage_receipts import capture_receipt_checkpoints, clear_scan_receipt_refs
 
 
@@ -767,25 +767,14 @@ def _require_selected_result(scan: Any, selection: dict[str, Any]) -> None:
 
 def _latest_publication_reference(connection: Any, scan: Any) -> tuple[str | None, str | None]:
     # Publication follows the reducer's original prompt directory, even after archival.
+    workers, _ = _saved_worker_inputs(connection, scan)
     reducer = _latest_iteration(
-        _saved_workers(connection, scan),
+        workers,
         key=lambda worker: (_reducer_sequence(Path(worker["prompt_path"]).parent), worker["id"]),
     )
     if reducer is None:
         return None, None
-    if reducer["accepted_result_path"] and reducer["accepted_result_sha256"]:
-        return reducer["accepted_result_path"], reducer["accepted_result_sha256"]
-
-    # A migrated reducer can have its only frozen reference in a successor's merge claim.
-    claim = connection.execute(
-        "SELECT previous_result_path, previous_result_sha256 FROM deep_scan_merge_claims "
-        "WHERE scan_id = ? AND previous_worker_id = ? "
-        "AND previous_result_path <> '' AND previous_result_sha256 <> '' ORDER BY rowid LIMIT 1",
-        (scan["id"], reducer["id"]),
-    ).fetchone()
-    if claim:
-        return archived_deep_path(Path(scan["scan_dir"]), claim[0]), claim[1]
-    return reducer["result_manifest_path"], None
+    return reducer["result_manifest_path"], reducer["accepted_result_sha256"]
 
 
 def has_verified_selected_result(
@@ -998,31 +987,68 @@ if __name__ == "__main__":
     argparse.ArgumentParser(description=__doc__).parse_args()
 
 
-def _saved_workers(connection: Any, scan: Any) -> list[dict[str, Any]]:
-    rows = connection.execute(
-        "SELECT worker.*, attempt.accepted_result_path, attempt.accepted_result_sha256 "
-        "FROM deep_scan_workers AS worker "
-        "LEFT JOIN deep_scan_attempts AS attempt "
-        "ON attempt.worker_id = worker.id AND attempt.attempt = worker.attempt "
-        "WHERE worker.scan_id = ? ORDER BY worker.created_at, worker.id",
-        (scan["id"],),
-    ).fetchall()
+def merge_result_reference(connection: Any, worker: Any) -> tuple[str, str] | None:
+    # Migrated workers may have a frozen reducer input or predecessor without an attempt row.
+    if worker["kind"] == "discovery":
+        references = connection.execute(
+            "SELECT DISTINCT result_manifest_path, result_manifest_sha256 FROM deep_scan_dedup_inputs "
+            "WHERE scan_id = ? AND discovery_worker_id = ? AND (attempt IS NULL OR attempt = ?) "
+            "AND result_manifest_path IS NOT NULL AND result_manifest_sha256 IS NOT NULL",
+            (worker["scan_id"], worker["id"], worker["attempt"]),
+        ).fetchall()
+    else:
+        references = connection.execute(
+            "SELECT DISTINCT previous_result_path, previous_result_sha256 FROM deep_scan_merge_claims "
+            "WHERE scan_id = ? AND previous_worker_id = ? "
+            "AND previous_result_path IS NOT NULL AND previous_result_sha256 IS NOT NULL",
+            (worker["scan_id"], worker["id"]),
+        ).fetchall()
+    if len(references) > 1:
+        raise RecoverableContractError(
+            "Accepted Deep Scan worker requires an unambiguous recorded result digest."
+        )
+    return tuple(references[0]) if references else None
+
+
+def _saved_worker_inputs(connection: Any, scan: Any) -> tuple[list[dict[str, Any]], dict[str, str]]:
     scan_dir = Path(scan["scan_dir"])
-    workers = [
-        {
-            **dict(row),
-            "accepted_result_path": archived_deep_path(scan_dir, row["accepted_result_path"]),
-            "result_manifest_path": row["accepted_result_path"] or row["result_manifest_path"],
-        }
-        for row in rows
-    ]
-    workers = archived_worker_paths(workers, scan_dir)
+    # Keep earlier attempts bound to their original bytes even after a retry.
+    attempts = {
+        (worker_id, attempt): (path, digest)
+        for worker_id, attempt, path, digest in connection.execute(
+            "SELECT worker_id, attempt, accepted_result_path, accepted_result_sha256 "
+            "FROM deep_scan_attempts WHERE scan_id = ? "
+            "AND accepted_result_path IS NOT NULL",
+            (scan["id"],),
+        )
+    }
+    digests = {
+        archived_deep_path(scan_dir, path): digest for path, digest in attempts.values() if digest
+    }
     retained = _retained_source_state(scan["retained_source_digests_json"]).get("sources", {})
-    for worker in workers:
+    workers = []
+    for row in saved_deep_workers(connection, scan):
+        worker = dict(row, accepted_result_path=None, accepted_result_sha256=None)
+        workers.append(worker)
+        reference = attempts.get((worker["id"], worker["attempt"]))
+        if (
+            (not reference or not reference[1])
+            and worker["status"] == "succeeded"
+            and worker["kind"] in {"discovery", "dedup"}
+        ):
+            reference = merge_result_reference(connection, worker) or reference
+        if not reference:
+            continue
+        path, digest = reference
+        accepted = archived_deep_path(scan_dir, path)
+        worker["accepted_result_path"] = worker["result_manifest_path"] = accepted
+        if not digest:
+            continue
+        worker["accepted_result_sha256"] = digests[accepted] = digest
         if not _has_accepted_discovery_result(worker):
             continue
-        accepted = worker["accepted_result_path"]
         alias = Path(worker["artifact_dir"]) / "result.json"
+        digests[str(alias)] = digest
         try:
             relative = Path(accepted).relative_to(scan_dir).as_posix()
             if relative not in retained and alias.relative_to(scan_dir).as_posix() in retained:
@@ -1033,32 +1059,12 @@ def _saved_workers(connection: Any, scan: Any) -> list[dict[str, Any]]:
                 scan_dir,
                 relative,
                 scan["id"],
-                accepted_source_digests={accepted: worker["accepted_result_sha256"]},
+                accepted_source_digests=digests,
             )
         except (ContractError, OSError, ValueError):
             # Reads of this alternative must still verify the same acceptance digest.
             worker["result_manifest_path"] = str(alias)
-    return workers
-
-
-def _accepted_source_digests(connection: Any, scan: Any) -> dict[str, str]:
-    scan_dir = Path(scan["scan_dir"])
-    digests = {}
-    for row in connection.execute(
-        "SELECT attempt.accepted_result_path, attempt.accepted_result_sha256, worker.artifact_dir "
-        "FROM deep_scan_attempts AS attempt LEFT JOIN deep_scan_workers AS worker "
-        "ON worker.id = attempt.worker_id AND worker.attempt = attempt.attempt "
-        "AND worker.kind = 'discovery' AND worker.status = 'succeeded' "
-        "WHERE attempt.scan_id = ? AND attempt.accepted_result_path IS NOT NULL "
-        "AND attempt.accepted_result_sha256 IS NOT NULL",
-        (scan["id"],),
-    ):
-        digest = row["accepted_result_sha256"]
-        digests[archived_deep_path(scan_dir, row["accepted_result_path"])] = digest
-        if row["artifact_dir"]:
-            output = Path(archived_deep_path(scan_dir, row["artifact_dir"]))
-            digests[str(output / "result.json")] = digest
-    return digests
+    return workers, digests
 
 
 def _has_accepted_discovery_result(worker: Any) -> bool:
@@ -1078,8 +1084,8 @@ def _reducer_sequence(output: Path) -> int:
 
 
 def _iteration_order(worker: Any) -> tuple[int, str, str]:
-    result = worker["result_manifest_path"]
-    output = Path(result).parent if result else Path(worker["artifact_dir"])
+    # An accepted result can live under checkpoints/ rather than beside result.json.
+    output = Path(worker["artifact_dir"])
     return (_reducer_sequence(output), worker["completed_at"] or "", worker["id"])
 
 

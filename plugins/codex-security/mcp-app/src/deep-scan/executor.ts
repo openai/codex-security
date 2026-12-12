@@ -10,6 +10,7 @@ import {
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import {
+  basename,
   delimiter,
   dirname,
   isAbsolute,
@@ -100,6 +101,7 @@ interface BoundCodexExecutable {
 export interface WorkerRuntimeConfigSource {
   configPath?: string;
   workerConfigPath: string;
+  scanDirectory?: string;
   digest: string;
 }
 
@@ -1260,7 +1262,15 @@ export async function workerRuntimeSettings(
     native_profile: nativeProfile,
     model_providers: legacyProviders,
   } = isRecord(snapshot) ? snapshot : {};
-  settings.config = workerRuntimeConfiguration(config, snapshot);
+  settings.config = workerRuntimeConfiguration(
+    config,
+    snapshot,
+    environmentVariable(
+      environment,
+      "CODEX_SECURITY_SCAN_DIR",
+      process.platform,
+    ),
+  );
   if (isRecord(workerEnvironment)) {
     settings.environment = workerEnvironment as Record<string, string>;
   }
@@ -1335,34 +1345,13 @@ export async function workerRuntimeSettings(
   settings.features = workerRuntimeSettingsFromConfig({
     features: settings.config.features,
   }).features;
-  const parentScanDirectory = environmentVariable(
-    environment,
-    "CODEX_SECURITY_SCAN_DIR",
-    process.platform,
-  );
-  if (parentScanDirectory) {
-    for (const key of [
-      "model_instructions_file",
-      "model_catalog_json",
-      "experimental_compact_prompt_file",
-    ]) {
-      const value = settings.config[key];
-      if (
-        typeof value === "string" &&
-        value.length > 0 &&
-        !isAbsolute(value) &&
-        !value.startsWith("~")
-      ) {
-        settings.config[key] = resolve(parentScanDirectory, value);
-      }
-    }
-  }
   return settings;
 }
 
 export function workerRuntimeConfiguration(
   config: Record<string, unknown>,
   snapshot: unknown,
+  parentScanDirectory?: string,
 ): Record<string, unknown> {
   const profiles = config.profiles;
   const profile =
@@ -1415,6 +1404,24 @@ export function workerRuntimeConfiguration(
   ]) {
     delete projected[key];
   }
+  // Resolve paths against the initiating scan before either launch or capture.
+  if (parentScanDirectory) {
+    for (const key of [
+      "model_instructions_file",
+      "model_catalog_json",
+      "experimental_compact_prompt_file",
+    ]) {
+      const value = projected[key];
+      if (
+        typeof value === "string" &&
+        value.length > 0 &&
+        !isAbsolute(value) &&
+        !value.startsWith("~")
+      ) {
+        projected[key] = resolve(parentScanDirectory, value);
+      }
+    }
+  }
   return projected;
 }
 
@@ -1443,19 +1450,30 @@ async function restoredWorkerRuntimeConfig(
   >,
 ): Promise<Record<string, unknown>> {
   try {
+    let runtime: Record<string, unknown>;
+    let digest: string;
     if (settings.runtimeConfigPath !== undefined) {
-      return parseToml(await fs.readFile(settings.runtimeConfigPath, "utf8"));
+      runtime = parseToml(
+        await fs.readFile(settings.runtimeConfigPath, "utf8"),
+      );
+      digest = basename(settings.runtimeConfigPath, ".toml");
+    } else {
+      const source = settings.runtimeConfigSource!;
+      const config =
+        source.configPath === undefined
+          ? {}
+          : parseToml(await fs.readFile(source.configPath, "utf8"));
+      const snapshot = parseToml(
+        await fs.readFile(source.workerConfigPath, "utf8"),
+      ).worker_runtime;
+      runtime = workerRuntimeConfiguration(
+        config,
+        snapshot,
+        source.scanDirectory,
+      );
+      digest = source.digest;
     }
-    const source = settings.runtimeConfigSource!;
-    const config =
-      source.configPath === undefined
-        ? {}
-        : parseToml(await fs.readFile(source.configPath, "utf8"));
-    const snapshot = parseToml(
-      await fs.readFile(source.workerConfigPath, "utf8"),
-    ).worker_runtime;
-    const runtime = workerRuntimeConfiguration(config, snapshot);
-    if (workerRuntimeConfigDigest(runtime) !== source.digest) {
+    if (workerRuntimeConfigDigest(runtime) !== digest) {
       throw new Error("The original worker runtime configuration has changed.");
     }
     return runtime;

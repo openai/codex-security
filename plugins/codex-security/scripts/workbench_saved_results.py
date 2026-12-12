@@ -46,7 +46,6 @@ from workbench.saved_coverage import (
 )
 from workbench.saved_outputs import _restore_published_outputs, _snapshot_published_outputs
 from workbench.saved_sources import (
-    _accepted_source_digests,
     _admit_parent_checkpoint,
     _capture_saved_source,
     _CheckpointSnapshotError,
@@ -66,7 +65,7 @@ from workbench.saved_sources import (
     _retained_checkpoint_state,
     _retained_source_state,
     _saved_result_paths,
-    _saved_workers,
+    _saved_worker_inputs,
     _source_digests,
     _worker_checkpoint_heads,
     has_verified_selected_result,
@@ -158,8 +157,7 @@ def _saved_results_changed(db: Any, connection: Any, scan: Any) -> bool:
     try:
         scan_dir = db.require_canonical_scan_directory(Path(scan["scan_dir"]))
         manifest_path = db.artifact_path(scan_dir, db.ARTIFACTS["manifest"], required=False)
-        workers = _saved_workers(connection, scan)
-        accepted_digests = _accepted_source_digests(connection, scan)
+        workers, accepted_digests = _saved_worker_inputs(connection, scan)
         paths = dict(_saved_result_paths(scan_dir, workers))
         frozen_sources = scan["retained_source_digests_json"]
 
@@ -305,8 +303,7 @@ def _recovery_source_digests(
             else:
                 include_parent = True
 
-    workers = _saved_workers(connection, scan)
-    accepted_digests = _accepted_source_digests(connection, scan)
+    workers, accepted_digests = _saved_worker_inputs(connection, scan)
     previous_heads = checkpoint_heads
     if previous_heads is None:
         previous_heads = _frozen_checkpoint_heads(scan_dir, scan["id"], frozen_sources or {})
@@ -1020,12 +1017,13 @@ def preserve_scan_results_locked(
             (*state, scan_id, raw_frozen_sources),
         )
 
+    workers, accepted_digests = _saved_worker_inputs(connection, scan)
     try:
         documents = merge_saved_results(
             scan_dir,
             scan_id,
             binding,
-            _saved_workers(connection, scan),
+            workers,
             warnings,
             stopped=True,
             scan_mode=scan["mode"],
@@ -1036,7 +1034,7 @@ def preserve_scan_results_locked(
             ).strip(),
             frozen_source_digests=frozen_source_digests,
             checkpoint_heads=checkpoint_heads,
-            accepted_source_digests=_accepted_source_digests(connection, scan),
+            accepted_source_digests=accepted_digests,
             frozen_model_source=model_source[0] if model_source else None,
             selected_model_source=model_source,
             project_worker_coverage=scan["mode"] == "deep",

@@ -1,7 +1,7 @@
 import { isWithin } from "../trusted-executable.js";
 import { promises as fs } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, sep, win32 } from "node:path";
+import { isAbsolute, join, resolve, sep, win32 } from "node:path";
 import type { CodexOptions, CyberAccessProgram } from "@openai/codex-sdk";
 import { parse as parseToml } from "smol-toml";
 import {
@@ -143,7 +143,14 @@ export async function captureDeepScanExecutionSettings(
       ? undefined
       : parseToml(await fs.readFile(workerConfigPath, "utf8")).worker_runtime;
   if (isRecord(workerSnapshot)) {
-    const runtimeConfig = workerRuntimeConfiguration(config, workerSnapshot);
+    const scanDirectory = environment.CODEX_SECURITY_SCAN_DIR
+      ? resolve(environment.CODEX_SECURITY_SCAN_DIR)
+      : undefined;
+    const runtimeConfig = workerRuntimeConfiguration(
+      config,
+      workerSnapshot,
+      scanDirectory,
+    );
     runtimeSettings.features = workerRuntimeSettingsFromConfig({
       features: runtimeConfig.features,
     }).features;
@@ -157,6 +164,7 @@ export async function captureDeepScanExecutionSettings(
           ? {}
           : { configPath: await fs.realpath(originalConfigPath) }),
         workerConfigPath: await fs.realpath(workerConfigPath!),
+        ...(scanDirectory === undefined ? {} : { scanDirectory }),
         digest,
       };
     } else {

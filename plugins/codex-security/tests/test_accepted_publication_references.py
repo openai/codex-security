@@ -53,6 +53,24 @@ def accept_reducer(connection, scan):
     return result, accepted, coverage
 
 
+def move_acceptance_to_claim(workbench_db, scan, result, accepted):
+    # This reducer predates attempt receipts. A later interrupted reducer froze its input.
+    successor = scan.add_worker(workbench_db, status="canceled").parent.name
+    with workbench_db:
+        workbench_db.execute(
+            "DELETE FROM deep_scan_attempts WHERE worker_id = ?", (result.parent.name,)
+        )
+        workbench_db.execute(
+            "UPDATE deep_scan_workers SET kind = 'dedup' WHERE id = ?", (successor,)
+        )
+        workbench_db.execute(
+            "INSERT INTO deep_scan_merge_claims "
+            "(worker_id, scan_id, previous_worker_id, previous_result_path, previous_result_sha256) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (successor, scan.scan_id, result.parent.name, str(accepted), accepted.stem),
+        )
+
+
 @pytest.mark.parametrize("claim_only", [False, True], ids=["attempt", "historical-claim"])
 @pytest.mark.parametrize("selected", [True, False], ids=["accepted", "replaceable-output"])
 def test_legacy_publication_compares_registered_accepted_reference(
@@ -61,21 +79,7 @@ def test_legacy_publication_compares_registered_accepted_reference(
     scan = publication_scan()
     result, accepted, _ = accept_reducer(workbench_db, scan)
     if claim_only:
-        # This reducer predates attempt receipts. A later interrupted reducer froze its input.
-        successor = scan.add_worker(workbench_db, status="canceled").parent.name
-        with workbench_db:
-            workbench_db.execute(
-                "DELETE FROM deep_scan_attempts WHERE worker_id = ?", (result.parent.name,)
-            )
-            workbench_db.execute(
-                "UPDATE deep_scan_workers SET kind = 'dedup' WHERE id = ?", (successor,)
-            )
-            workbench_db.execute(
-                "INSERT INTO deep_scan_merge_claims "
-                "(worker_id, scan_id, previous_worker_id, previous_result_path, previous_result_sha256) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (successor, scan.scan_id, result.parent.name, str(accepted), accepted.stem),
-            )
+        move_acceptance_to_claim(workbench_db, scan, result, accepted)
     staged = stage_publication(
         scan, generation=3, result_path=accepted if selected else result, title="Accepted aggregate"
     )
@@ -101,11 +105,14 @@ def test_legacy_publication_compares_registered_accepted_reference(
         assert {path: path.read_bytes() for path in scan.scan_dir.rglob("*.json")} == before
 
 
+@pytest.mark.parametrize("claim_only", [False, True], ids=["attempt", "historical-claim"])
 def test_stopped_recovery_uses_accepted_bytes_after_replaceable_output_disappears(
-    workbench_api, workbench_db, publication_scan
+    workbench_api, workbench_db, publication_scan, claim_only
 ):
     scan = publication_scan()
-    _, accepted, coverage = accept_reducer(workbench_db, scan)
+    result, accepted, coverage = accept_reducer(workbench_db, scan)
+    if claim_only:
+        move_acceptance_to_claim(workbench_db, scan, result, accepted)
     (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
     contents = accepted.read_bytes()
 
@@ -131,7 +138,7 @@ def test_stopped_recovery_uses_accepted_bytes_after_replaceable_output_disappear
     assert accepted.read_bytes() == contents
 
 
-@pytest.mark.parametrize("source", ["frozen", "alias", "both", "neither", "legacy"])
+@pytest.mark.parametrize("source", ["frozen", "alias", "both", "neither", "legacy", "merge-input"])
 def test_stopped_discovery_retains_only_bound_attempt_output(
     workbench_db, publication_scan, source
 ):
@@ -149,13 +156,24 @@ def test_stopped_discovery_retains_only_bound_attempt_output(
     contents = json.dumps(draft("accepted-review")).encode()
     digest = hashlib.sha256(contents).hexdigest()
     frozen = result.parent / f"accepted-{digest}.json"
-    frozen.write_bytes(contents if source in {"frozen", "both"} else b"{}")
+    frozen.write_bytes(contents if source in {"frozen", "both", "merge-input"} else b"{}")
     result.write_bytes(
         contents if source in {"alias", "both"} else json.dumps(draft("changed-alias")).encode()
     )
     with workbench_db:
         workbench_db.execute("UPDATE deep_scan_workers SET attempt = 2 WHERE id = ?", (worker_id,))
-        if source != "legacy":
+        if source == "merge-input":
+            reducer = scan.add_worker(workbench_db, status="canceled").parent.name
+            workbench_db.execute(
+                "UPDATE deep_scan_workers SET kind = 'dedup' WHERE id = ?", (reducer,)
+            )
+            workbench_db.execute(
+                "INSERT INTO deep_scan_dedup_inputs (scan_id, dedup_worker_id, discovery_worker_id, "
+                "input_order, attempt, result_manifest_path, result_manifest_sha256) "
+                "VALUES (?, ?, ?, 0, 2, ?, ?)",
+                (scan.scan_id, reducer, worker_id, str(frozen), digest),
+            )
+        elif source != "legacy":
             workbench_db.execute(
                 "INSERT INTO deep_scan_attempts (scan_id, worker_id, attempt, status, started_at, "
                 "completed_at, accepted_result_path, accepted_result_sha256) "
@@ -187,13 +205,13 @@ def test_stopped_discovery_retains_only_bound_attempt_output(
         item["reason"] for item in read_review_state(workbench_db, scan.scan_dir)["deferred"]
     }
     expected = {"previous-attempt", "independent-partial"}
-    if source in {"frozen", "alias", "both"}:
+    if source in {"frozen", "alias", "both", "merge-input"}:
         expected.add("accepted-review")
     if source == "legacy":
         expected.update({"changed-alias", "changed-checkpoint"})
     assert titles == expected
     assert "independent-partial" in reasons
-    assert ("accepted-review" in reasons) == (source in {"frozen", "alias", "both"})
+    assert ("accepted-review" in reasons) == (source in {"frozen", "alias", "both", "merge-input"})
     assert ("changed-alias" in reasons) == (source == "legacy")
     assert ("changed-checkpoint" in reasons) == (source == "legacy")
     manifest = (scan.scan_dir / "scan-manifest.json").read_bytes()

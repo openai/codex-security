@@ -1753,26 +1753,15 @@ def worker_result_reference(
     if accepted and all(accepted):
         return accepted[0], accepted[1]
 
-    # Migrated workers may have a frozen reducer input or predecessor without an attempt row.
-    if worker["kind"] == "discovery":
-        references = connection.execute(
-            "SELECT DISTINCT result_manifest_path, result_manifest_sha256 FROM deep_scan_dedup_inputs "
-            "WHERE scan_id = ? AND discovery_worker_id = ? AND (attempt IS NULL OR attempt = ?) "
-            "AND result_manifest_path IS NOT NULL AND result_manifest_sha256 IS NOT NULL",
-            (scan["id"], worker["id"], worker["attempt"]),
-        ).fetchall()
-    else:
-        references = connection.execute(
-            "SELECT DISTINCT previous_result_path, previous_result_sha256 FROM deep_scan_merge_claims "
-            "WHERE scan_id = ? AND previous_worker_id = ? "
-            "AND previous_result_path IS NOT NULL AND previous_result_sha256 IS NOT NULL",
-            (scan["id"], worker["id"]),
-        ).fetchall()
-    if len(references) != 1:
+    try:
+        reference = saved_sources.merge_result_reference(connection, worker)
+    except saved_sources.RecoverableContractError as exc:
+        raise SystemExit(str(exc)) from exc
+    if reference is None:
         raise SystemExit(
             "Accepted Deep Scan worker requires an unambiguous recorded result digest."
         )
-    path, digest = references[0]
+    path, digest = reference
     frozen = deep_scan_path(scan, path, "Accepted worker result", kind="file")
     scan_dir = Path(scan["scan_dir"])
     relative = Path(frozen).relative_to(scan_dir).as_posix()

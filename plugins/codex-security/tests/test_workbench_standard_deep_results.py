@@ -1437,7 +1437,10 @@ def test_canceled_reducer_checkpoint_supersedes_discovery_result(accepted_scan, 
     assert coverage["surfaces"][0]["notes"] == "Reducer-validated merged evidence."
 
 
-def test_stopped_scan_recovers_latest_numbered_iteration_after_upgrade(tmp_path: Path) -> None:
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_stopped_scan_recovers_latest_numbered_iteration_after_upgrade(
+    tmp_path: Path, checkpoint: bool
+) -> None:
     state_dir, codex_home, _, scan_dir, scan_id = deep_scan_fixture(tmp_path, workers=2)
     first_id, _ = accepted_standard_worker(state_dir, codex_home, scan_dir, scan_id)
     # Flat legacy and nested worker outputs identify the iteration in different directories.
@@ -1465,7 +1468,10 @@ def test_stopped_scan_recovers_latest_numbered_iteration_after_upgrade(tmp_path:
     finding["provenance"]["deepScanRepairGroups"] = [{"order": 0, "sources": [f"{worker_id}:1"]}]
     _, _, result = worker_paths(scan_dir, "dedup-10000/output")
     model = {"summary": "The most recent scan found another trust boundary."}
-    result.write_text(json.dumps({"scanId": scan_id, "findings": [finding], "threatModel": model}))
+    draft = {"scanId": scan_id, "findings": [finding], "threatModel": model}
+    result.write_text(json.dumps(draft))
+    if checkpoint:
+        write_checkpoint(result.parent / "checkpoints", draft)
     scan_command(
         state_dir,
         "record-deep-scan-iteration",

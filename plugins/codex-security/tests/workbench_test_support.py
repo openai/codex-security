@@ -110,8 +110,7 @@ def read_review_state(state_dir: Path | sqlite3.Connection, scan_dir: Path) -> d
     ) as connection:
         connection.row_factory = sqlite3.Row
         scan = connection.execute("SELECT * FROM scans WHERE id = ?", (summary["id"],)).fetchone()
-        workers = saved._saved_workers(connection, scan)
-        accepted_digests = saved._accepted_source_digests(connection, scan)
+        workers, accepted_digests = saved._saved_worker_inputs(connection, scan)
     if summary["status"] == "completed" and scan["mode"] == "deep":
         # Deep completion saves the accepted parent aggregate before sealing,
         # including deadline recovery's validated records and pending tasks.
