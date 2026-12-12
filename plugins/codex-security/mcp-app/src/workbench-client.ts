@@ -95,6 +95,7 @@ export async function savedScanCommand(
     | "list-findings"
     | "begin-deep-scan"
     | "claim-deep-scan-coordinator"
+    | "finish-deep-scan"
     | "fail-deep-scan"
     | "record-deep-scan-publication-failure"
     | "cancel-scan"

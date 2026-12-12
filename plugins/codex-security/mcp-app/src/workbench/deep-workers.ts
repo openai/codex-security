@@ -96,7 +96,7 @@ export function canonicalRoot(root: string) {
   }
 }
 
-function checkedPath(
+export function checkedPath(
   root: string,
   path: string,
   label: string,

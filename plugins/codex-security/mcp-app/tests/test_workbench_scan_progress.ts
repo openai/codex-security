@@ -120,7 +120,7 @@ test("Standard model progress enforces the same ownership and counter transition
   assert.deepEqual(read(), before);
 });
 
-test("Deep progress reads include independent review state, but writes defer before changing ownership", async (t) => {
+test("Deep model preflight observes committed progress without a writer lock", async (t) => {
   const { state, request, command, openDatabase } =
     await createWorkbenchFixture(t);
   const {
@@ -133,6 +133,14 @@ test("Deep progress reads include independent review state, but writes defer bef
   try {
     db.prepare("UPDATE scans SET phase='validation' WHERE id=?").run(scanId);
     assert.deepEqual(read(), committed);
+    assert.deepEqual(
+      native(state, "update-progress", {
+        scanId,
+        modelUpdate: true,
+        phase: "validation",
+      }).scan.progress,
+      committed.scan.progress,
+    );
   } finally {
     db.exec("ROLLBACK");
   }
@@ -156,8 +164,60 @@ test("Deep progress reads include independent review state, but writes defer bef
         phase: "validation",
         modelUpdate: true,
       }),
-      { requiresPython: true },
+      await command("update-progress", {
+        scanId,
+        phase: "validation",
+        modelUpdate: true,
+      }),
     );
     assert.deepEqual(read(), before);
   }
+});
+
+test("Deep coordinator updates fence stale writers and reset counters only between passes", async (t) => {
+  const { state, request, command } = await createWorkbenchFixture(t);
+  const {
+    deepScan: { scanId },
+  } = await command("begin-deep-scan", request);
+  const {
+    deepScan: { coordinatorGeneration },
+  } = await command("claim-deep-scan-coordinator", {
+    scanId,
+    threadId: "owner",
+  });
+  const fields = { scanId, coordinatorGeneration, phase: "discovery" };
+  const update = (values: WorkbenchFields) =>
+    native(state, "update-progress", { ...fields, ...values });
+  const reject = async (values: WorkbenchFields, error: RegExp) => {
+    const before = native(state, "get-scan-progress", { scanId });
+    assert.throws(() => update(values), error);
+    await assert.rejects(
+      command("update-progress", { ...fields, ...values }),
+      error,
+    );
+    assert.deepEqual(native(state, "get-scan-progress", { scanId }), before);
+  };
+  await reject({ coordinatorGeneration: 1 }, /newer generation/);
+  await reject({ deepReviewPass: 1 }, /start with zero/);
+  update({ deepReviewPass: 1, reviewItemsTotal: 4, reviewItemsCompleted: 0 });
+  update({ reviewItemsCompleted: 3 });
+  await reject(
+    { reviewItemsTotal: 2, reviewItemsCompleted: 0 },
+    /cannot decrease/,
+  );
+  await reject(
+    { coordinatorGeneration: undefined, modelUpdate: true },
+    /current coordinator lease/,
+  );
+  const args = {
+    deepReviewPass: 2,
+    reviewItemsTotal: 1,
+    reviewItemsCompleted: 0,
+    modelUpdate: true,
+  };
+  const result = update(args);
+  const expected = await command("update-progress", { ...fields, ...args });
+  result.scan.progress.updatedAt = expected.scan.progress.updatedAt;
+  assert.deepEqual(result, expected);
+  await reject({ deepReviewPass: 1 }, /earlier review pass/);
 });

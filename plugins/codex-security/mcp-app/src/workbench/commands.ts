@@ -183,6 +183,7 @@ export async function workbenchCommand(
     command === "begin-deep-scan" ||
     command === "claim-deep-scan-coordinator" ||
     command === "fail-deep-scan" ||
+    command === "finish-deep-scan" ||
     command === "record-deep-scan-publication-failure" ||
     command === "get-deep-scan" ||
     command === "upsert-deep-scan-worker" ||
