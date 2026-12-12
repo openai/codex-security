@@ -27,6 +27,38 @@ const {
 
 const noWorkbench = () => assert.fail("unexpected workbench invocation");
 
+test(
+  "a bundled read propagates an I/O failure after opening a document whose name is reused",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const dirs = createTemporaryDirectories(true);
+    t.after(() => dirs.cleanup());
+    const root = await dirs.create("saved-document-");
+    const input = {
+      storage: "persistent",
+      path: "threatmodel.md",
+      encoding: "utf8",
+    };
+    const name = path.join(root, input.path);
+    await fs.writeFile(name, "original");
+    await fs.writeFile(name + ".next", "replacement");
+    const failure = new Error("read failed");
+    const mock = t.mock.method(
+      syncFs,
+      "read",
+      (...args: Parameters<typeof syncFs.read>) => {
+        syncFs.renameSync(name + ".next", name);
+        const done = args.at(-1) as (error: Error) => void;
+        setImmediate(() => done(failure));
+      },
+    );
+    await assert.rejects(read({ root }, input, noWorkbench), failure);
+    mock.mock.restore();
+    const result = await read({ root }, input, noWorkbench);
+    assert.equal(result.content, "replacement");
+  },
+);
+
 test("scan writes reject unsafe names and host-owned documents before dispatch", async () => {
   const context = { scanId: "scan" };
   const write = (name: string) =>
@@ -61,6 +93,36 @@ test("scan writes reject unsafe names and host-owned documents before dispatch",
     await assert.rejects(write(name), /canonical artifacts/, name);
 });
 
+test("a separately selected workbench resolves canonical standalone targets", async (t) => {
+  const root = await fs.realpath(applicationRoot);
+  const dirs = createTemporaryDirectories(true);
+  t.after(() => dirs.cleanup());
+  const alternate = await dirs.create("alternate-workbench-");
+  const child = path.join(alternate, "child");
+  await fs.symlink(root, child, "junction");
+  const throughParent = child + path.sep + "..";
+  const redirected = path.dirname(root);
+  const redirect = async () => ({ targetPath: redirected });
+  async function loadResolver(plugin: string) {
+    const { standaloneArtifactContext: select } = await importStorage(plugin);
+    return async (target = root) =>
+      (await select(target, redirect, false, root, "temporary")).repoRoot;
+  }
+
+  for (const plugin of [alternate, throughParent]) {
+    const inspect = await loadResolver(plugin);
+    assert.equal(await inspect(), redirected);
+  }
+  const alias = path.join(alternate, "selected");
+  await fs.symlink(redirected, alias, "junction");
+  const inspect = await loadResolver(alias);
+  assert.equal(await inspect(), root);
+  assert.equal(await inspect(throughParent), redirected);
+  await fs.unlink(alias);
+  await fs.symlink(root, alias, "junction");
+  assert.equal(await inspect(), redirected);
+});
+
 test("a repository can store persistent artifacts in a sibling, including one sharing its name prefix", async (t) => {
   const dirs = createTemporaryDirectories(true);
   t.after(() => dirs.cleanup());
@@ -68,15 +130,11 @@ test("a repository can store persistent artifacts in a sibling, including one sh
   const repo = path.join(root, "repository");
   await fs.mkdir(repo);
   const context = (target: string, scanRoot: string, storage = "persistent") =>
-    standaloneArtifactContext(
-      target,
-      async () => ({ targetPath: target }),
-      true,
-      scanRoot,
-      storage,
-    );
+    standaloneArtifactContext(target, noWorkbench, true, scanRoot, storage);
   const sibling = repo + "-scans";
   const result = await context(repo, sibling);
+  for (const spelling of [repo + path.sep, repo + path.sep + "." + path.sep])
+    assert.deepEqual(await context(spelling, sibling), result);
   assert.equal(path.dirname(path.dirname(result.root)), sibling);
   const filesystemRoot = path.parse(repo).root;
   const nested = path.join(repo, "scans");
@@ -86,7 +144,12 @@ test("a repository can store persistent artifacts in a sibling, including one sh
     [repo, nested],
   ])
     await assert.rejects(context(target, dir), /must be outside the target/);
-  const temporary = await context(filesystemRoot, nested, "temporary");
+  const contained = await context(filesystemRoot, nested, "temporary");
+  await assert.rejects(
+    save(contained, { storage: "temporary" }, noWorkbench),
+    /must be outside the target/,
+  );
+  const temporary = await context(repo, nested, "temporary");
   const scratch = await save(temporary, { storage: "temporary" }, noWorkbench);
   dirs.track(scratch.directory);
   assert.deepEqual(await fs.readdir(repo), []);
@@ -98,7 +161,10 @@ test(
   async (t) => {
     const dirs = createTemporaryDirectories(true);
     t.after(() => dirs.cleanup());
-    const context = { root: await dirs.create("storage-owner-") };
+    const context = {
+      root: await dirs.create("storage-owner-"),
+      repoRoot: await dirs.create("storage-repo-"),
+    };
     const otherUid = process.geteuid!() + 1;
     t.mock.method(
       process as typeof process & { getuid: () => number },
@@ -188,7 +254,7 @@ for (const [operation, storage, replacement] of [
         saveCodexSecurityArtifact: save,
       } = externalStorage;
       const root = await dirs.create("storage-swap-");
-      const context = { root };
+      const context = { root, repoRoot: await dirs.create("storage-repo-") };
       const artifact = { storage, path: "artifacts/nested/proof.bin" };
       const { directory } = await save(context, { storage }, noWorkbench);
       if (storage === "temporary") dirs.track(directory);

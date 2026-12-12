@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import {
   hasSarifExternalPropertyReferences,
+  parseJsonOrJsonl,
   readScannerJson,
   readScannerText,
   relativePath,
@@ -48,14 +49,15 @@ test("distinguishes unreadable bytes from decoding and JSON errors", async () =>
     message: expect.stringContaining(`not valid UTF-8. ${decoding}`),
     cause: expect.any(TypeError),
   });
-  await writeFile(path, "{");
+  const report = '{\n  "findings": [\n    {"id": }\n  ]\n}';
+  const message = parserMessage(() => JSON.parse(report));
+  await writeFile(path, report);
   await expect(readScannerJson(path)).rejects.toMatchObject({
     name: "CodexSecurityError",
-    message: expect.stringContaining(
-      `could not be parsed. ${parserMessage(() => JSON.parse("{"))}`,
-    ),
+    message: expect.stringContaining(`could not be parsed. ${message}`),
     cause: expect.any(SyntaxError),
   });
+  expect(() => parseJsonOrJsonl(report)).toThrow(message);
 });
 
 test("only Semgrep scanner execution warnings indicate a scan failure", () => {
