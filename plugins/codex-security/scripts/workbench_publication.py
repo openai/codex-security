@@ -24,6 +24,7 @@ from finalize_scan_contract import (
     finalize_scan,
     finding_candidate_id,
     finding_csv_columns,
+    scan_root_identity,
     write_export_output,
     write_sarif_projection,
 )
@@ -328,6 +329,7 @@ def export_findings(
                 "Findings can be exported after the scan completes or preserves stopped results."
             )
     scan_dir = db.require_canonical_scan_directory(Path(scan["scan_dir"]))
+    _, identity = scan_root_identity(scan_dir)
     db.require_recorded_manifest_digest(scan, scan_dir)
     manifest_path = scan_dir / db.ARTIFACTS["manifest"]
     manifest = db.read_json_object(manifest_path)
@@ -349,7 +351,7 @@ def export_findings(
         path = scan_dir / "exports" / "threatmodel.md"
         try:
             contents = build_threat_model_export(scan_dir)
-            write_export_output(scan_dir, path, "md", contents)
+            write_export_output(scan_dir, path, "md", contents, expected_root_identity=identity)
         except ContractError as exc:
             raise SystemExit(str(exc)) from exc
         return {
@@ -372,12 +374,14 @@ def export_findings(
         path = db.artifact_path(scan_dir, db.ARTIFACTS["findings"], required=True)
     elif args.format == "sarif":
         try:
-            write_sarif_projection(scan_dir, saved_count=saved_count)
+            write_sarif_projection(
+                scan_dir, saved_count=saved_count, expected_root_identity=identity
+            )
         except ContractError as exc:
             raise SystemExit(str(exc)) from exc
         path = db.artifact_path(scan_dir, "exports/results.sarif", required=True)
     else:
-        path = write_csv_export(db, connection, scan, findings_document)
+        path = write_csv_export(db, connection, scan, findings_document, identity)
     del findings_document
     if path is None:
         raise SystemExit(f"Could not export Codex Security findings as {args.format.upper()}.")
@@ -397,6 +401,7 @@ def write_csv_export(
     connection: sqlite3.Connection,
     scan: sqlite3.Row,
     findings_document: dict[str, Any],
+    identity: tuple[int, int],
 ) -> Path:
     """Write indexed findings to exports/findings.csv, adding candidate IDs for Deep Scans, and return its path."""
     scan_dir = db.require_canonical_scan_directory(Path(scan["scan_dir"]))
@@ -428,6 +433,7 @@ def write_csv_export(
             scan_dir / EXPORT_PATHS["csv"],
             "csv",
             output.getvalue().encode("utf-8"),
+            expected_root_identity=identity,
         )
     except SealedArtifactError as exc:
         raise SystemExit(str(exc)) from exc
