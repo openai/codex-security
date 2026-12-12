@@ -149,6 +149,17 @@ export async function directoryContentDigest(
   }
 }
 
+export function checkoutGitFlags(root: string) {
+  return [
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "i18n.logOutputEncoding=UTF-8",
+    "-C",
+    root,
+  ];
+}
+
 export function checkoutGit(
   git: string,
   root: string,
@@ -157,14 +168,7 @@ export function checkoutGit(
   input?: Buffer,
 ) {
   const environment = { ...offlineGitEnvironment(), ...env };
-  const base = [
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "i18n.logOutputEncoding=UTF-8",
-    "-C",
-    root,
-  ];
+  const base = checkoutGitFlags(root);
   const config = worktreeConfig(args);
   if (config) {
     const cfg = spawnSync(git, [...base, ...config.query], {

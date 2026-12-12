@@ -1,7 +1,6 @@
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import * as z from "zod/v4";
 import { ancestors } from "../helpers/inventory-paths";
 import { parseJson, requireFiniteNumbers } from "../helpers/json";
 import { openWorkbenchDatabase } from "./database";
@@ -12,6 +11,7 @@ import {
   stableTargetId,
 } from "./repository-migrations";
 import { matchesScanOwners } from "./repository-scope";
+import { requireUuid } from "./scan-owner";
 import {
   scanResult,
   validationSelection,
@@ -157,7 +157,7 @@ async function prepare(
   command: WorkspaceCommand,
   args: WorkspaceSetup,
 ) {
-  const id = z.guid().parse(args.workspaceId).toLowerCase();
+  const id = requireUuid(args.workspaceId, "workspace-id");
   const create = command === "create-workspace";
   const read = command === "get-workspace";
   const thread = optionalText(args.threadId, 512);

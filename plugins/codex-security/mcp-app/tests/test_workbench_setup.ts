@@ -148,6 +148,7 @@ test(
     const basic = { mode: "standard", scope: ".", targetPath };
     await compare("create-workspace", {
       ...basic,
+      workspaceId: "urn:uuid:" + workspaceId,
       threadId: "owner",
       targetTitle: "Mine",
       targetSummary: "Summary",
@@ -247,6 +248,15 @@ test(
       await command("inspect-setup", deep),
     );
     const saved = await compare("save-workspace", deep);
+    for (const invalid of [{ settings: {} }, { path: "project" }])
+      assert.deepEqual(
+        await workspaceCommand(path, "save-workspace", {
+          ...deep,
+          workspaceId,
+          deepScanProjectJson: JSON.stringify(invalid),
+        }),
+        { requiresPython: true },
+      );
     await writeFile(
       config,
       '[deep_scan]\nworkers = "auto"\nmax_time_hours = 1.5\n',

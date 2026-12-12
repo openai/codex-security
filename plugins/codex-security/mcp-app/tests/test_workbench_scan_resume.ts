@@ -29,6 +29,7 @@ test(
   async (t) => {
     const {
       command,
+      git,
       state,
       openDatabase,
       scanRoot,
@@ -67,6 +68,22 @@ test(
       "UPDATE scans SET continuation_thread_id='owner' WHERE id=?",
     ).run(scanId);
     assert.equal((await compare()).recipe._codexSecurityHostedScanId, scanId);
+    // A clean digest is the same across commits. Resume must check HEAD
+    // again after the asynchronous digest calculation.
+    const pending = resumeCliScan(db, scanId, true);
+    git(
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      "commit",
+      "--allow-empty",
+      "--no-gpg-sign",
+      "-qm",
+      "new head",
+    );
+    assert.match((await pending).unavailable, /revision or contents changed/);
+    git("checkout", "--quiet", "--detach", "HEAD~1");
     await writeFile(join(repository, "fixture.py"), "edited");
     assert.match((await compare()).unavailable, /contents changed/);
     await rename(repository, repository + "-moved");

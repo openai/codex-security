@@ -1,8 +1,12 @@
 import { parse as parseToml } from "smol-toml";
 import { DEEP_SCAN_SETTINGS } from "../deep-scan-settings";
 import { isRecord } from "../record";
-import { worktreeContentDigest } from "./checkout-digest";
-import { spawn, spawnSync } from "node:child_process";
+import {
+  checkoutGit,
+  checkoutGitFlags,
+  worktreeContentDigest,
+} from "./checkout-digest";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { readFileSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
@@ -35,25 +39,9 @@ export function optionalText(value: string | undefined, maximum?: number) {
   return result || null;
 }
 
-function gitFlags(path: string) {
-  return [
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "i18n.logOutputEncoding=UTF-8",
-    "-C",
-    path,
-  ];
-}
-
 function gitReader(path: string, git: string) {
-  const env = offlineGitEnvironment();
   return (...args: string[]) => {
-    const output = spawnSync(git, [...gitFlags(path), ...args], {
-      env,
-      stdio: ["ignore", "pipe", "ignore"],
-      maxBuffer: Infinity,
-    });
+    const output = checkoutGit(git, path, args);
     if (output.error) throw output.error;
     if (output.status !== 0) return null;
     // Subjects may contain arbitrary bytes. Paths and refs must round trip.
@@ -149,10 +137,14 @@ export function commitResolver(git: ReturnType<typeof gitReader>) {
 // Read the raw parent even in shallow clones. Drain the message without
 // retaining it, and check Git's exit status before trusting the header.
 async function firstParent(path: string, git: string, head: string) {
-  const child = spawn(git, [...gitFlags(path), "cat-file", "-p", head], {
-    env: offlineGitEnvironment(),
-    stdio: ["ignore", "pipe", "ignore"],
-  });
+  const child = spawn(
+    git,
+    [...checkoutGitFlags(path), "cat-file", "-p", head],
+    {
+      env: offlineGitEnvironment(),
+      stdio: ["ignore", "pipe", "ignore"],
+    },
+  );
   const closed = once(child, "close");
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   let parent: string | undefined;
@@ -333,7 +325,12 @@ export function deepSetup(projectJson?: string) {
   const path = configured ?? (home && home + "/codex-security/config.toml");
   if (!path || resolve(path) !== path) return;
   const project: DeepScanProjectConfig | undefined =
-    projectJson && JSON.parse(projectJson);
+    projectJson === undefined ? undefined : JSON.parse(projectJson);
+  if (
+    project != null &&
+    (typeof project.path !== "string" || !isRecord(project.settings))
+  )
+    return;
   const overrides = project?.settings ?? {};
   if (Object.keys(overrides).some((key) => !Object.hasOwn(defaults, key)))
     return;
