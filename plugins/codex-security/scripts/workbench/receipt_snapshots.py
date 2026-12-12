@@ -41,20 +41,13 @@ class _CacheLimits:
     unclassified_outputs: int = 0
 
     @classmethod
-    def after_gap(cls, thread: dict[str, int] | None) -> _CacheLimits | None:
-        # The receipts no longer cover the whole thread. Start with the
-        # reported totals and leave unclassified tokens available.
-        if thread is None:
+    def before_receipt(cls, thread: dict[str, int], usage: dict[str, int]) -> _CacheLimits | None:
+        # Only the part before this response is unknown after a gap.
+        inputs = thread["inputTokens"] - usage["inputTokens"]
+        outputs = thread["outputTokens"] - usage["outputTokens"]
+        if inputs < 0 or outputs < 0:
             return None
-        inputs = thread["inputTokens"]
-        limits = cls(
-            reads=inputs,
-            writes=inputs,
-            combined=inputs,
-            unclassified_outputs=thread["outputTokens"],
-        )
-        limits.confirm(thread)
-        return limits
+        return cls(reads=inputs, writes=inputs, combined=inputs, unclassified_outputs=outputs)
 
     def add(self, usage: dict[str, int], reads_missing: bool, reasoning_missing: bool) -> None:
         self.known_reads += usage["cachedInputTokens"]

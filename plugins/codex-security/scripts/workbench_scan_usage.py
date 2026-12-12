@@ -1176,20 +1176,21 @@ def _read_rollout_usage(
         reasoning_missing: bool,
     ) -> None:
         nonlocal cache_limits
-        # Accumulate receipts only while the worker's totals are continuous.
-        if thread is not None and _same_token_totals(thread, usage):
-            cache_limits = _CacheLimits()
-        elif (
+        if thread is None:
+            cache_limits = None
+            return
+        if (
             cache_limits is None
-            or thread is None
             or last_thread_usage is None
+            or _same_token_totals(thread, usage)
             or any(
                 thread[key] != last_thread_usage[key] + usage[key]
                 for key in ("inputTokens", "outputTokens")
             )
         ):
-            cache_limits = _CacheLimits.after_gap(thread)
-            return
+            cache_limits = _CacheLimits.before_receipt(thread, usage)
+            if cache_limits is None:
+                return
         cache_limits.add(usage, reads_missing, reasoning_missing)
         if cache_limits.exceeded(thread):
             warnings.add("token_breakdown_unavailable")
