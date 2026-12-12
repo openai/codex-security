@@ -7,7 +7,7 @@ import { gitEnvironment } from '../src/targets.ts';
 
 export async function testDirectory(t: TestContext) {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'action-test-'));
-  t.after(() => rm(root, {recursive: true, force: true}));
+  t.after(() => rm(root, {recursive: true, force: true, maxRetries: 10}));
   return root;
 }
 
