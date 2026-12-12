@@ -30,6 +30,7 @@ from workbench_constants import ARTIFACTS, FINDINGS_PAGE_MAX, PRIMARY_FINDING_LO
 from workbench_scan_usage import stored_scan_cost_fields
 from workbench_source_scopes import public_scan_recipe
 from workbench_target import (
+    requested_scan_file_paths,
     require_remediation_target,
     require_scan_target_identity,
     verified_windows_checkout,
@@ -139,7 +140,10 @@ def _windows_resume_checkout(scan: sqlite3.Row) -> Path:
     with verified_windows_checkout(scan, repository, replaced_message=replaced):
         expected = (scan["target_revision"], scan["target_snapshot_digest"])
         current = scan_target_identity(
-            repository, None, expected_digest=scan["target_snapshot_digest"]
+            repository,
+            None,
+            expected_digest=scan["target_snapshot_digest"],
+            scope_files=tuple(requested_scan_file_paths(scan)),
         )
         if current[:2] != expected:
             raise SystemExit("Cannot resume: the original checkout revision or contents changed.")
@@ -191,7 +195,10 @@ def cli_scan_resume(
                 "Cannot resume: the original checkout is missing or was replaced."
             ) from exc
         if scan_target_identity(
-            repository, None, expected_digest=scan["target_snapshot_digest"]
+            repository,
+            None,
+            expected_digest=scan["target_snapshot_digest"],
+            scope_files=tuple(requested_scan_file_paths(scan)),
         ) != (
             scan["target_revision"],
             scan["target_snapshot_digest"],

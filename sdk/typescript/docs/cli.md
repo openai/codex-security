@@ -919,8 +919,9 @@ the execution status, completed assessment count, and report path. Completion me
 not that every finding was confirmed. A scan with no findings needs no second
 pass.
 
-A workflow retry checks the saved scan against the checkout. Use a new
-workflow ID if the source changed or the original scan recorded target drift.
+A workflow can run only one scan at a time. Before reusing its completed scan,
+the CLI checks the checkout, resolved diff revisions and knowledge-base contents.
+Use a new workflow ID to scan changed inputs or if the original scan recorded target drift.
 
 With `--workflow-id`, retries reuse completed assessments for unchanged findings,
 source, validation settings, and saved evidence. Missing or changed evidence

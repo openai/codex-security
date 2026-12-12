@@ -35,6 +35,7 @@ import {
   cleanupSdkDirectory,
   codexSecurityStateDirectory,
   resolveInputPath,
+  acquireScanExecutionLock,
   pluginMetadata,
   prepareScanRegistrationOutput,
   preparePersistentOutputRoot,
@@ -142,6 +143,7 @@ export async function importScan(
   const workbench = dependencies.runWorkbench ?? runWorkbench;
   let activeScan: RegisteredScan | undefined;
   let scanDir = "";
+  let releaseScan: (() => void) | undefined;
   try {
     const pluginRoot = await resolvePluginPath(
       options.config?.pluginPath,
@@ -229,6 +231,7 @@ export async function importScan(
       (path) => requireOutputOutsideRepository(repository, path),
       options.archiveExisting,
     );
+    releaseScan = await acquireScanExecutionLock(stateDirectory, scanDir);
     const workbenchOptions: WorkbenchCommandOptions = {
       python,
       pluginRoot,
@@ -381,6 +384,7 @@ export async function importScan(
     }
     throw error;
   } finally {
+    releaseScan?.();
     await cleanupSdkDirectory(workspace).catch((error: unknown) => {
       void Promise.resolve()
         .then(() =>

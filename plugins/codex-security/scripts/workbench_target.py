@@ -673,12 +673,25 @@ def _update_digest_field_from_git(
             digest.update(chunk)
 
 
-def worktree_content_digest(target: Path, *, expected_digest: str | None = None) -> str:
+def requested_scan_file_paths(scan: sqlite3.Row) -> list[str]:
+    # Older scans did not record path kinds. Retain their lexical scope semantics
+    # rather than infer the original target from a possibly changed checkout.
+    from workbench_validation import reject_non_finite_json
+
+    if "recipe_json" not in scan.keys() or scan["recipe_json"] is None:
+        return []
+    recipe = json.loads(scan["recipe_json"], parse_constant=reject_non_finite_json)
+    return recipe.get("scopeFilePaths", [])
+
+
+def worktree_content_digest(
+    target: Path, *, expected_digest: str | None = None, scope_files: tuple[str, ...] = ()
+) -> str:
     """Return the worktree digest for the selected path after checking the state of its submodules."""
     require_clean_submodule_worktrees(target)
     repository, pathspec = git_worktree_context(target)
     return worktree_content_digest_for_context(
-        repository, pathspec, expected_digest=expected_digest
+        repository, pathspec, expected_digest=expected_digest, scope_files=scope_files
     )
 
 
@@ -698,7 +711,11 @@ def remediation_checkout_snapshot(
         if revision != required_revision:
             raise SystemExit(head_changed_message)
         content_digest = (
-            worktree_content_digest(target, expected_digest=expected_digest)
+            worktree_content_digest(
+                target,
+                expected_digest=expected_digest,
+                scope_files=tuple(requested_scan_file_paths(scan)),
+            )
             if revision != "unversioned"
             else directory_content_digest(target, excluded=(Path(scan["scan_dir"]),))
         )
@@ -788,9 +805,12 @@ def worktree_content_digest_for_context(
     git_dir: Path | None = None,
     work_tree: Path | None = None,
     expected_digest: str | None = None,
+    scope_files: tuple[str, ...] = (),
 ) -> str:
     def calculate(stable_display: bool) -> str:
-        return _git_content_digest(repository, pathspec, git_dir, work_tree, stable_display)
+        return _git_content_digest(
+            repository, pathspec, git_dir, work_tree, stable_display, scope_files
+        )
 
     current = calculate(True)
     # Older sealed snapshots may have included the user's Git display settings.
@@ -803,12 +823,66 @@ def worktree_content_digest_for_context(
     return current
 
 
+@contextmanager
+def _snapshot_index(
+    repository: Path,
+    hidden: list[bytes],
+    git_dir: Path | None,
+    work_tree: Path | None,
+) -> Iterator[dict[str, str]]:
+    """Expose materialized files hidden by index flags without changing the caller's index."""
+    environment = {"GIT_OPTIONAL_LOCKS": "0"}
+    if not hidden:
+        yield environment
+        return
+    index = git_output(
+        repository,
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "index",
+        git_dir=git_dir,
+        work_tree=work_tree,
+    )
+    if index is None:
+        raise SystemExit("Could not locate the Git index for the scan target.")
+    with tempfile.TemporaryDirectory(prefix="codex-security-git-index-") as directory:
+        private_index = Path(directory) / "index"
+        shutil.copy2(index, private_index)
+        environment["GIT_INDEX_FILE"] = str(private_index)
+        for flag in ("--no-assume-unchanged", "--no-skip-worktree"):
+            result = git_command(
+                repository,
+                "-c",
+                f"core.hooksPath={directory}",
+                "-c",
+                "core.splitIndex=false",
+                "update-index",
+                flag,
+                "-z",
+                "--stdin",
+                text=False,
+                input_data=b"\0".join(hidden) + b"\0",
+                git_dir=git_dir,
+                work_tree=work_tree,
+                environment_overrides=environment,
+                inherit_git_environment=False,
+                offline=True,
+            )
+            if result.returncode:
+                raise SystemExit(
+                    os.fsdecode(result.stderr) or "Could not inspect hidden tracked files."
+                )
+        yield environment
+
+
 def _git_content_digest(
     repository: Path,
     pathspec: str,
     git_dir: Path | None,
     work_tree: Path | None,
     stable_display: bool,
+    scope_files: tuple[str, ...] = (),
 ) -> str:
     digest = hashlib.sha256()
     update_digest_field(digest, b"format", b"codex-security-snapshot/v1")
@@ -847,32 +921,12 @@ def _git_content_digest(
         if stable_display
         else ()
     )
-    _update_digest_field_from_git(
-        digest,
-        b"tracked-diff",
-        repository,
-        *config,
-        "--no-literal-pathspecs",
-        "diff",
-        *display,
-        "--binary",
-        "--full-index",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--ignore-submodules=none",
-        "HEAD",
-        "--",
-        *source_pathspecs,
-        git_dir=git_dir,
-        work_tree=work_tree,
-        # GIT_DIFF_OPTS overrides even an explicit --unified option.
-        environment_overrides={"GIT_DIFF_OPTS": ""} if stable_display else None,
-        stable_display=stable_display,
-    )
-    untracked = git_bytes(
+    entries = git_bytes(
         repository,
         "--no-literal-pathspecs",
         "ls-files",
+        "-v",
+        "--cached",
         "--others",
         "--exclude-standard",
         "-z",
@@ -881,9 +935,55 @@ def _git_content_digest(
         git_dir=git_dir,
         work_tree=work_tree,
     )
-    if untracked is None:
+    if entries is None:
         raise SystemExit("Could not snapshot the selected working-tree changes.")
-    for raw_path in sorted(path for path in untracked.split(b"\0") if path):
+    root = work_tree or repository
+    selected = {os.fsencode((PurePosixPath(pathspec) / path).as_posix()) for path in scope_files}
+    untracked = set()
+    hidden = []
+    for entry in entries.split(b"\0"):
+        if not entry:
+            continue
+        tag, name = entry[:1], entry[2:]
+        selected.discard(name)
+        if tag == b"?":
+            untracked.add(name)
+        elif tag == b"h" or (tag in (b"S", b"s") and os.path.lexists(root / os.fsdecode(name))):
+            hidden.append(name)
+    # Files explicitly selected outside Git's visible inventory still bind the scan.
+    for name in selected:
+        path = root / os.fsdecode(name)
+        if not path.resolve().is_relative_to(root / pathspec):
+            raise SystemExit("Selected file no longer belongs to the scan target.")
+        if path.is_file():
+            untracked.add(name)
+
+    with _snapshot_index(repository, hidden, git_dir, work_tree) as environment:
+        _update_digest_field_from_git(
+            digest,
+            b"tracked-diff",
+            repository,
+            *config,
+            "--no-literal-pathspecs",
+            "diff",
+            *display,
+            "--binary",
+            "--full-index",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=none",
+            "HEAD",
+            "--",
+            *source_pathspecs,
+            git_dir=git_dir,
+            work_tree=work_tree,
+            # GIT_DIFF_OPTS overrides even an explicit --unified option.
+            environment_overrides={**environment, "GIT_DIFF_OPTS": ""}
+            if stable_display
+            else environment,
+            stable_display=stable_display,
+        )
+    for raw_path in sorted(untracked):
         relative_path = os.fsdecode(raw_path)
         path = (work_tree or repository) / relative_path
         try:
@@ -1711,7 +1811,14 @@ def scan_target_warning(scan: sqlite3.Row) -> str | None:
             expected_digest = (
                 scan["diff_content_digest"] if working_tree else scan["target_snapshot_digest"]
             )
-            if worktree_content_digest(target, expected_digest=expected_digest) != expected_digest:
+            if (
+                worktree_content_digest(
+                    target,
+                    expected_digest=expected_digest,
+                    scope_files=tuple(requested_scan_file_paths(scan)),
+                )
+                != expected_digest
+            ):
                 return _TARGET_DRIFT_WARNINGS["worktree"]
     except (OSError, SystemExit) as error:
         return (

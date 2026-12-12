@@ -871,6 +871,7 @@ export class CodexSecurity {
 
   readonly #dependencies: ClientDependencies;
   readonly #surface: CodexSecuritySurface;
+  readonly #scanLocks: (() => void)[] = [];
   readonly #onDeepScanDiagnostic: CodexSecurityRuntimeOptions["onDeepScanDiagnostic"];
   readonly #loginHandles = new Set<CodexLoginHandle>();
   readonly #loginPreparation = new AbortController();
@@ -916,10 +917,17 @@ export class CodexSecurity {
       severityRubric: options.severityRubric && { ...options.severityRubric },
     };
     return await this.#trackOperation(
-      () =>
-        options.workflowId === undefined
-          ? this.#run(repository, options)
-          : this.#runWorkflow(repository, options, options.workflowId),
+      async () => {
+        this.#unlockScan();
+        try {
+          return options.workflowId === undefined
+            ? await this.#run(repository, options)
+            : await this.#runWorkflow(repository, options, options.workflowId);
+        } finally {
+          // The CLI may still write a supplemental validation report before close().
+          if (this.#surface !== "cli") this.#unlockScan();
+        }
+      },
       options.mock
         ? undefined
         : {
@@ -929,6 +937,14 @@ export class CodexSecurity {
             mode: options.mode ?? DEFAULT_SCAN_MODE,
           },
     );
+  }
+
+  async #lockScan(stateDirectory: string, key: string) {
+    this.#scanLocks.push(await acquireScanExecutionLock(stateDirectory, key));
+  }
+
+  #unlockScan() {
+    for (const release of this.#scanLocks.splice(0).reverse()) release();
   }
 
   async #runWorkflow(
@@ -960,6 +976,7 @@ export class CodexSecurity {
       await workflow.protectArtifacts(options.outputDir);
       artifactRoots.push(canonicalOutput);
     }
+    await this.#lockScan(local.stateDirectory, `workflow:${workflowId}`);
     const state = await workflow.bind({
       repositoryPath: local.repository,
       scanRequestDigest: workflowDigest({
@@ -1019,6 +1036,7 @@ export class CodexSecurity {
         else local.retryRecipe = isRecord(recipe) ? recipe : {};
       }
       if (completed) {
+        await this.#lockScan(local.stateDirectory, state.scanDir);
         const contract = await loadContract(state.scanDir, {
           pluginRoot: await bundledPluginRoot(),
           expectedScanId: state.scanId,
@@ -1035,16 +1053,31 @@ export class CodexSecurity {
             "The diff revisions changed. Use a new workflow ID.",
           );
         metadata ??= { threadId: "", turnResult: { status: "completed" } };
+        const knowledge = options.knowledgeBasePaths?.length
+          ? (options.knowledgeBaseSnapshot ??
+            (await readKnowledgeBaseSnapshot(
+              options.knowledgeBasePaths,
+              signal,
+              local.repository,
+            )))
+          : undefined;
         const verified = await workflow.completeScan(
           contract,
           state.scanDir,
           metadata,
-          "replay",
+          {
+            target: local.target,
+            knowledgeDigest: knowledge && workflowDigest(knowledge),
+          },
         );
         const result = new ScanResult({
           ...contract,
           scanDir: state.scanDir,
           ...metadata,
+          ownerSuggestionsPath:
+            metadata.ownerSuggestionsPath === undefined
+              ? undefined
+              : join(state.scanDir, "owner-suggestions.json"),
           recordedCost: verified.recordedCost,
           threatModelPath: await readThreatModelPath(state.scanDir, {
             ...this.#modelPathOptions(local.protectedRoot),
@@ -1071,7 +1104,7 @@ export class CodexSecurity {
         ownerSuggestionsError: result.ownerSuggestionsError,
       };
       await workflow.protectArtifacts(result.scanDir);
-      await workflow.completeScan(result, result.scanDir, metadata, "fresh");
+      await workflow.completeScan(result, result.scanDir, metadata);
       return result;
     } catch (error) {
       await workflow.fail("scan", error, metadata);
@@ -2311,7 +2344,7 @@ export class CodexSecurity {
     let latestMeasurement: Readonly<ScanUsageMeasurement> | null = null;
     let notifiedLimit: number | undefined;
     let scanDir = "";
-    let releaseStandardScan: (() => void) | undefined;
+    let localStandardScan = false;
     let targetPathsFile: string | null = null;
     let stagedPluginRoot: string | undefined;
     let stagedPluginDirectory: string | undefined;
@@ -2521,16 +2554,11 @@ export class CodexSecurity {
             );
       requireOutputOutsideRepository(protectedRoot, scanDir);
       requireModelSafeOutputDir(scanDir);
-      if (
+      await this.#lockScan(stateDirectory, scanDir);
+      localStandardScan =
         !hosted &&
         mode === "standard" &&
-        (normalized.kind === "repository" || normalized.kind === "paths")
-      ) {
-        releaseStandardScan = await acquireScanExecutionLock(
-          stateDirectory,
-          scanDir,
-        );
-      }
+        (normalized.kind === "repository" || normalized.kind === "paths");
       if (!options.archiveExisting && options.resumeScanId === undefined) {
         notifyObserver(options, "onOutputDirReady")(scanDir);
       }
@@ -4411,7 +4439,7 @@ export class CodexSecurity {
       }
       if (
         activeScan !== null &&
-        releaseStandardScan !== undefined &&
+        localStandardScan &&
         !signal.aborted &&
         options.validationPrompt === undefined &&
         scanTurnStatus !== null &&
@@ -4438,8 +4466,7 @@ export class CodexSecurity {
       // A resumed Deep Scan persists its own terminal status.
       if (
         activeScan !== null &&
-        (options.resumeScanId === undefined ||
-          releaseStandardScan !== undefined)
+        (options.resumeScanId === undefined || localStandardScan)
       ) {
         if (
           options.validationPrompt !== undefined &&
@@ -4518,7 +4545,6 @@ export class CodexSecurity {
         warnCleanupFailed(options, error);
       }
       observeSettledScan(options, activeScan);
-      releaseStandardScan?.();
     }
   }
 
@@ -4654,6 +4680,7 @@ export class CodexSecurity {
       ...(activeOperation ? [activeOperation.done] : []),
       ...loginHandles.map((handle) => handle.wait()),
     ]);
+    this.#unlockScan();
     const runtime = this.#runtime;
     this.#runtime = null;
     const cleanupErrors: unknown[] = [];
@@ -5637,8 +5664,13 @@ export class CodexSecurity {
         signal,
       });
       if (options.knowledgeBasePaths?.length) {
+        options.knowledgeBaseSnapshot ??= await readKnowledgeBaseSnapshot(
+          options.knowledgeBasePaths,
+          signal,
+          local.repository,
+        );
         const knowledgeBase = await prepareKnowledgeBase(
-          options.knowledgeBaseSnapshot ?? options.knowledgeBasePaths,
+          options.knowledgeBaseSnapshot,
           signal,
           undefined,
           local.repository,
@@ -5657,6 +5689,7 @@ export class CodexSecurity {
         options.archiveExisting,
       );
       requireModelSafeOutputDir(scanDir);
+      await this.#lockScan(local.stateDirectory, scanDir);
       if (!options.archiveExisting) {
         notifyObserver(options, "onOutputDirReady")(scanDir);
       }
@@ -5704,6 +5737,10 @@ export class CodexSecurity {
               options,
               knowledgeBasePaths: options.knowledgeBasePaths,
             }),
+            scanInputs: scanInputIdentity(
+              options.scanPrompt,
+              options.knowledgeBaseSnapshot,
+            ),
             mock: true,
           },
           surface: this.#surface,

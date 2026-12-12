@@ -1,8 +1,9 @@
+import { git, initGitFixture } from "./git-fixture.js";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { Database } from "bun:sqlite";
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
-import type { ScanOptions } from "../src/index.js";
+import { CodexSecurity, DiffTarget, type ScanOptions } from "../src/index.js";
 import {
   OperationTelemetry,
   readOperationTelemetry,
@@ -200,6 +201,21 @@ test.each(["model interruption", "lost receipt"] as const)(
     expect(summarizeOperationTelemetry(events).reusedAttempts).toBe(1);
 
     if (!lostReceipt) {
+      await writeFile(ownerPath, "synthetic owner report");
+      await using replacement = TestClient.withDependencies({
+        environment,
+        runWorkbench,
+      });
+      await replacement.run(repository, {
+        mock: true,
+        outputDir: scanDir,
+        archiveExisting: true,
+      });
+      const archived = await run("reload");
+      expect(archived.scanDir).not.toBe(scanDir);
+      expect(await readFile(archived.ownerSuggestionsPath!, "utf8")).toBe(
+        "synthetic owner report",
+      );
       await expect(run("reload", { mode: "deep" })).rejects.toThrow(
         "already bound to a different",
       );
@@ -569,4 +585,99 @@ test("a deep workflow ignores ambient and shipped default changes when checking 
     defaults.workers = originalWorkers;
     await client.close();
   }
+});
+
+test("a scan owns its workflow through dispatch and CLI output through follow-up", async () => {
+  const root = await temporaryDirectory();
+  const repository = join(root, "repo");
+  await mkdir(repository);
+  const environment = {
+    PATH: process.env["PATH"],
+    SystemRoot: process.env["SystemRoot"],
+    CODEX_HOME: join(root, "codex"),
+    CODEX_SECURITY_STATE_DIR: join(root, "state"),
+  };
+  const options = { mock: true, workflowId: "one-scan" };
+  await using rival = TestClient.withDependencies({
+    environment,
+    runWorkbench,
+  });
+  let attempted = false;
+  await using first = new CodexSecurity(
+    {},
+    {
+      environment,
+      createCodex: () => {
+        throw new Error("Unexpected worker");
+      },
+      runWorkbench: async (context, args, input) => {
+        if (args[0] === "register-cli-scan") {
+          attempted = true;
+          await expect(rival.run(repository, options)).rejects.toThrow(
+            "already running",
+          );
+        }
+        return runWorkbench(context, args, input);
+      },
+    },
+    { surface: "cli" },
+  );
+  const saved = await first.run(repository, options);
+  expect(attempted).toBe(true);
+  await expect(
+    rival.run(repository, {
+      mock: true,
+      outputDir: saved.scanDir,
+      archiveExisting: true,
+    }),
+  ).rejects.toThrow("already running");
+  await first.close();
+  expect((await rival.run(repository, options)).manifest.scan.id).toBe(
+    saved.manifest.scan.id,
+  );
+  await writeFile(join(repository, "changed"), "changed");
+  await expect(rival.run(repository, options)).rejects.toThrow(
+    "contents changed",
+  );
+});
+
+test("workflow replay checks resolved diff revisions and current knowledge documents", async () => {
+  const root = await temporaryDirectory();
+  const repository = join(root, "repo");
+  await mkdir(repository);
+  initGitFixture(repository, { file: "first" });
+  git(repository, "branch", "base");
+  await writeFile(join(repository, "file"), "second");
+  git(repository, "commit", "-qam", "second");
+  const document = join(root, "guide.md");
+  await writeFile(document, "guidance");
+  const environment = {
+    PATH: process.env["PATH"],
+    SystemRoot: process.env["SystemRoot"],
+    CODEX_HOME: join(root, "codex"),
+    CODEX_SECURITY_STATE_DIR: join(root, "state"),
+  };
+  await using client = TestClient.withDependencies({
+    environment,
+    runWorkbench,
+  });
+  const request = {
+    mock: true,
+    workflowId: "diff",
+    target: DiffTarget.refs({ base: "base" }),
+    knowledgeBasePaths: [document],
+  };
+  const saved = await client.run(repository, request);
+  expect((await client.run(repository, request)).manifest.scan.id).toBe(
+    saved.manifest.scan.id,
+  );
+  await writeFile(document, "changed");
+  await expect(client.run(repository, request)).rejects.toThrow(
+    "knowledge base changed",
+  );
+  await writeFile(document, "guidance");
+  git(repository, "branch", "-f", "base", "HEAD");
+  await expect(client.run(repository, request)).rejects.toThrow(
+    "diff revisions changed",
+  );
 });

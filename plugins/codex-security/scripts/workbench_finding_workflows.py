@@ -237,6 +237,14 @@ def finding_workflow(
         ).fetchone()
         if scan is None:
             raise SystemExit("Cannot verify the saved scan. Use a new workflow ID.")
+        if "replayTarget" in payload:
+            recipe = json.loads(scan["recipe_json"] or "{}")
+            if recipe.get("target") != payload["replayTarget"]:
+                raise SystemExit("Workflow scan target changed. Use a new workflow ID.")
+            if "knowledgeDigest" in payload:
+                knowledge = (recipe.get("scanInputs") or {}).get("knowledgeBase") or {}
+                if knowledge.get("sha256") != payload["knowledgeDigest"]:
+                    raise SystemExit("Workflow knowledge base changed. Use a new workflow ID.")
         if warnings := saved_target_warnings(json.loads(scan["completion_warnings_json"])):
             raise SystemExit(f"{warnings[0]} Use a new workflow ID.")
         try:

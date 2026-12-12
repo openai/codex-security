@@ -141,6 +141,7 @@ from workbench_target import (
     git_worktree_context,
     rejected_checkout_roots,
     remediation_checkout_snapshot,
+    requested_scan_file_paths,
     require_remediation_target,
     require_scan_target_identity,
     require_scan_target_unchanged,
@@ -343,15 +344,6 @@ def apply_migrations(
         immediate=immediate,
         discovery_roots=discovery_roots,
     )
-
-
-def requested_scan_file_paths(scan: sqlite3.Row) -> list[str]:
-    # Older scans did not record path kinds. Retain their lexical scope semantics
-    # rather than infer the original target from a possibly changed checkout.
-    if scan["recipe_json"] is None:
-        return []
-    recipe = json.loads(scan["recipe_json"], parse_constant=reject_non_finite_json)
-    return recipe.get("scopeFilePaths", [])
 
 
 def requested_finding_scope(scan: sqlite3.Row) -> FindingScope:
@@ -1639,7 +1631,7 @@ def register_cli_scan(
             diff_target["contentDigest"] = worktree_content_digest(repository)
     mode = "diff" if diff_target is not None else recipe["mode"]
     target_identity, resume_target = prepare_cli_scan_target(
-        repository, diff_target, mode, launch_kind
+        repository, diff_target, mode, launch_kind, tuple(file_paths)
     )
     source_scopes = capture_source_scopes(
         repository,
@@ -2371,6 +2363,7 @@ def require_reviewed_patch_applied(
             else worktree_content_digest_for_context(
                 checkout_root,
                 pathspec or ".",
+                scope_files=tuple(requested_scan_file_paths(scan)),
                 git_dir=short or metadata,
                 work_tree=checkout_root,
                 expected_digest=remediation["base_content_digest"],

@@ -2560,3 +2560,43 @@ def test_diff_removals_read_only_the_original_regular_blobs(tmp_path: Path) -> N
         for path in ("strict.conf", "entry.py"):
             source = workbench_target.candidate_source_lines(target, diff, [path], [path])
             assert source[path] == {"path": path, "lineCount": 1}
+
+
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+def test_snapshot_binds_materialized_hidden_edits_without_changing_index(tmp_path: Path, flag: str):
+    target = tmp_path / "repo"
+    initialize_git_repository(target)
+    file = target / "README.md"
+    clean = workbench_target.worktree_content_digest(target)
+    git_in(target, "update-index", flag, file.name)
+    index = (target / ".git" / "index").read_bytes()
+    assert workbench_target.worktree_content_digest(target) == clean
+    file.write_text("edited behind index flag")
+    edited = workbench_target.worktree_content_digest(target, expected_digest=clean)
+    assert edited != clean
+    assert (target / ".git" / "index").read_bytes() == index
+    if flag == "--skip-worktree":
+        file.unlink()
+        assert workbench_target.worktree_content_digest(target) == clean
+
+
+@pytest.mark.cross_platform
+def test_snapshot_includes_only_explicitly_selected_ignored_files(tmp_path: Path):
+    target = tmp_path / "repo"
+    initialize_git_repository(target)
+    (target / ".git" / "info" / "exclude").write_text("*.tmp\n")
+    selected = target / "selected.tmp"
+    selected.write_text("original")
+    snapshot = partial(
+        workbench_target.worktree_content_digest, target, scope_files=(selected.name,)
+    )
+    original = snapshot()
+    (target / "other.tmp").write_text("unrelated")
+    assert snapshot() == original
+    selected.write_text("changed")
+    assert snapshot() != original
+    assert (
+        workbench_target.worktree_content_digest(target)
+        == workbench_target.clean_worktree_content_digest()
+    )

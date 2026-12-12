@@ -89,6 +89,7 @@ def scan_target_identity(
     *,
     metadata: os.stat_result | None = None,
     expected_digest: str | None = None,
+    scope_files: tuple[str, ...] = (),
 ) -> tuple[str, str | None, int | str, int | str]:
     """Return revision, content digest, device ID, and inode for scan registration.
 
@@ -103,7 +104,9 @@ def scan_target_identity(
         snapshot_digest = (
             directory_content_digest(target)
             if revision == "unversioned"
-            else worktree_content_digest(target, expected_digest=expected_digest)
+            else worktree_content_digest(
+                target, expected_digest=expected_digest, scope_files=scope_files
+            )
         )
     return (
         revision,
@@ -118,18 +121,23 @@ class WindowsResumeTarget:
     path: Path
     snapshot: tuple[str, str | None, int | str, int | str]
     native_id: tuple[int, int] | None
+    scope_files: tuple[str, ...] = ()
 
 
 def prepare_cli_scan_target(
-    target: Path, diff_target: dict[str, str] | None, mode: str, launch_kind: str
+    target: Path,
+    diff_target: dict[str, str] | None,
+    mode: str,
+    launch_kind: str,
+    scope_files: tuple[str, ...] = (),
 ) -> tuple[tuple[str, str | None, int | str, int | str], WindowsResumeTarget | None]:
     if os.name == "nt" and mode in {"standard", "deep"} and launch_kind == "scan":
         from windows_scan_local_files import pinned_resume_checkout
 
         with pinned_resume_checkout(target) as native:
-            snapshot = scan_target_identity(target, diff_target)
-            return snapshot, WindowsResumeTarget(target, snapshot, native)
-    return scan_target_identity(target, diff_target), None
+            snapshot = scan_target_identity(target, diff_target, scope_files=scope_files)
+            return snapshot, WindowsResumeTarget(target, snapshot, native, scope_files)
+    return scan_target_identity(target, diff_target, scope_files=scope_files), None
 
 
 def scan_diff_identity(
@@ -404,7 +412,9 @@ def register_windows_resume_output(
 
     with pinned_resume_checkout(target.path) as current:
         if current != target.native_id or (
-            current is None and scan_target_identity(target.path, None) != target.snapshot
+            current is None
+            and scan_target_identity(target.path, None, scope_files=target.scope_files)
+            != target.snapshot
         ):
             raise SystemExit(
                 "The selected scan target changed while the scan was starting. Try again."

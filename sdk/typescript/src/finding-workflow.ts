@@ -15,6 +15,7 @@ import {
   runWorkbench,
   type WorkbenchCommandOptions,
 } from "./runtime.js";
+import type { NormalizedTarget } from "./targets.js";
 
 export type WorkflowStage = "scan" | "publish" | "dedupe";
 export interface WorkflowBinding {
@@ -167,7 +168,7 @@ export class FindingWorkflow {
     artifacts: ScanArtifacts,
     scanDir: string,
     result: unknown,
-    mode: "replay" | "fresh",
+    replay?: { target: NormalizedTarget; knowledgeDigest?: string },
   ): Promise<WorkflowState> {
     return (await this.command({
       action: "complete",
@@ -178,7 +179,9 @@ export class FindingWorkflow {
         scanDir,
         artifactDigest: scanArtifactDigest(artifacts),
       },
-      replay: mode === "replay",
+      replay: replay !== undefined,
+      replayTarget: replay?.target,
+      knowledgeDigest: replay?.knowledgeDigest,
     }))!;
   }
 
