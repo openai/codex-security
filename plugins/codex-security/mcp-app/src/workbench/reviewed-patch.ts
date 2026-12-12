@@ -148,6 +148,10 @@ export async function appliedDigest(
     "^(core\\.(autocrlf|eol)|apply\\.|filter\\.)",
   ]);
   if (config.status !== 1) return;
+  // A whole-checkout snapshot can include untracked files. A tracked
+  // diff alone cannot prove those additions belong to the reviewed patch.
+  const extra = git(["ls-files", "--others", "--exclude-standard", "-z"]);
+  if (extra.status !== 0 || extra.stdout.length) return;
   const index = git(["ls-files", "-v", "--stage", "-z"]);
   if (
     index.status !== 0 ||
