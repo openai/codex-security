@@ -25,9 +25,12 @@ test.each([
   ["https://bad host/1", false],
   ["https://host:bad/1", false],
   ["https://[example.test]/1", false],
-  ["https://[::1]:non-numeric/finding", true],
+  ["https://[::1]:non-numeric/finding", false],
+  ["https://[::1]:65536/finding", false],
+  ["https://[::1]:65535/finding", true],
   ["https://[fe80::1%25eth0]:8443/1", true],
-  ["https://[vF.example]:service/1", true],
+  ["https://[vF.example]:service/1", false],
+  ["https://[vF.example]:8443/1", true],
 ] as const)("scanner imports agree on the primary link %s", (url, keep) => {
   const sarif = endorSarif();
   sarif.runs[0]!.results[0]!.properties["finding-url"] = url;
