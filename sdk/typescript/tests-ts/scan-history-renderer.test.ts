@@ -293,7 +293,12 @@ describe("scan history renderer", () => {
       parentScanId: "87654321-abcd",
       progress: {
         status: "complete",
-        coverage: { closedRows: 12, worklistRows: 15, filesTotal: 9 },
+        coverage: {
+          closedRows: 12,
+          worklistRows: 15,
+          filesTotal: 9,
+          filesReviewed: 3,
+        },
       },
       sourceFileCountEstimated: true,
       coverage: {
@@ -346,6 +351,7 @@ describe("scan history renderer", () => {
       'trusted_paths=["src"]',
       "SOURCE FILES  9 in scope (estimated)",
       "SOURCE REVIEW TASKS  12 of 15 closed",
+      "FILES REVIEWED  3",
       "DEFERRED REVIEW",
       "Review incomplete",
       "src/extract.py",
@@ -374,12 +380,12 @@ describe("scan history renderer", () => {
     expect(text).toContain("COMPLETE");
     expect(text).toContain("WARNING  HEAD changed");
     expect(text).not.toContain("ERROR");
-    expect(
-      show({
-        failureMessage: "Checkout disappeared",
-        progress: { status: "failed" },
-      }),
-    ).toMatch(/FAILED.*ERROR  Checkout disappeared/s);
+    const failed = show({
+      failureMessage: "Checkout disappeared",
+      progress: { status: "failed", coverage: { filesReviewed: 0 } },
+    });
+    expect(failed).toMatch(/FAILED.*ERROR  Checkout disappeared/s);
+    expect(failed).not.toContain("FILES REVIEWED");
   });
 
   test("uses independent counts and singular nouns in match-all output", () => {
