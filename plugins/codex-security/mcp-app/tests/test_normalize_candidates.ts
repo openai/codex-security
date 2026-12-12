@@ -62,6 +62,31 @@ test("normalizer preserves filename whitespace and accepts a missing scope file 
   assert.equal(await normalizeCandidatesCommand(args), 0);
 });
 
+test("line 1 anchors an empty file on disk", async (t) => {
+  const repoRoot = await temporaryDirectory("empty-policy-");
+  t.after(() => rm(repoRoot, { recursive: true, force: true }));
+  const path = "policy.conf";
+  const scopePath = join(repoRoot, "inventory.txt");
+  await writeFile(scopePath, path);
+  await writeFile(join(repoRoot, path), "");
+  const submit = (line: number) =>
+    normalizeCandidateBatch({
+      repoRoot,
+      scopePath,
+      allowMissing: false,
+      candidates: [
+        {
+          cwe_ids: ["CWE-862"],
+          locations: [{ path, start_line: line, role: "entrypoint" }],
+          summary: "The empty policy disables access checks.",
+          evidence: "The deny rule was removed.",
+        },
+      ],
+    });
+  await submit(1);
+  await assert.rejects(submit(2), /exceeds/);
+});
+
 test("reports the candidate field that invalidates the second batch row", async (t) => {
   const root = await temporaryDirectory("normalize-candidates-");
   t.after(() => rm(root, { recursive: true, force: true }));

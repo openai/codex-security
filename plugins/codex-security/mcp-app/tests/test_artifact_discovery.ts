@@ -341,6 +341,25 @@ async function gitFixture(t: TestContext, paths: string[]) {
   };
 }
 
+test("renames and replaced regular files use their original blobs", async (t) => {
+  const { git, put, commit, select, write } = await gitFixture(t, [
+    "strict.conf",
+    "entry.ts",
+  ]);
+  await put("strict.conf", "deny\n");
+  await put("entry.ts", "safe()\n");
+  const base = commit();
+  git("mv", "strict.conf", "retired.conf");
+  const head = commit("entry.ts");
+  for (const detection of ["true", "false"]) {
+    git("config", "diff.renames", detection);
+    await write(select("range", base, head), [
+      ["strict.conf", 1],
+      ["entry.ts", 1],
+    ]);
+  }
+});
+
 test("revision diffs use the selected head and deleted base blobs after the checkout changes", async (t) => {
   const { git, repo, commit, put, remove, select, write, reject, checkLedger } =
     await gitFixture(t, ["deleted.ts", "changed.ts", "added.ts"]);
@@ -387,11 +406,12 @@ test("revision diffs use the selected head and deleted base blobs after the chec
   // Each invalid location has an eligible companion so scope rejection cannot mask it.
   for (const [bad, reason] of [
     ["base-link.ts", /no selected source|expected a regular file/],
-    ["empty.ts", /line range 1-1 exceeds empty.ts:0/],
     ["head-link.ts", /no selected source|expected a regular file/],
     [windows ? "UNRELATED.TS" : "unrelated.ts", /no selected source/],
   ] as const)
     await reject(range, [changed, [bad, 1]], reason);
+  await write(range, [changed, ["empty.ts", 1]]);
+  await reject(range, [changed, ["empty.ts", 2]], /line range/);
   for (const [file, limit] of selected) {
     await reject(range, [changed, [file, limit + 1]], /line range/);
   }

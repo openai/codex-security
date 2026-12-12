@@ -556,6 +556,8 @@ test.each([
       showCost: true,
     });
     expect(/^\s*COST\b/m.test(t.frame())).toBe(priced);
+    t.dashboard.setMeasurement(measurementFromUsage(null, model));
+    expect(/COST\s+unavailable/.test(t.frame())).toBe(priced);
   },
 );
 
@@ -694,7 +696,8 @@ function components(names: string[]): ComponentReceipt[] {
 }
 
 test("component costs distinguish unpriced usage from pending and priced scans", () => {
-  using t = terminal({ presentation: "components", showCost: true }, 110, 20);
+  const model = { model: "gpt-5.6-sol", reasoningEffort: "high" };
+  using t = terminal({ presentation: "components", showCost: true, model });
   const receipts = components(["API", "Web"]);
   t.dashboard.setComponents(receipts);
   expect(t.frame()).toContain("waiting for usage");
@@ -707,6 +710,9 @@ test("component costs distinguish unpriced usage from pending and priced scans",
     t.dashboard.updateComponent({ ...receipt, status: "started", measurement });
   expect(t.frame()).toMatch(/COST\s+unavailable/);
   expect(t.frame()).not.toContain("waiting for usage");
+  t.send("\r");
+  expect(t.frame()).toMatch(/COST\s+unavailable/);
+  t.send("b");
 
   for (const [index, receipt] of receipts.entries()) {
     t.dashboard.recordComponentEvent({
@@ -1000,6 +1006,42 @@ test("component cost rows identify partial amounts on narrow terminals", () => {
   const rows = t.frame().split("\n");
   expect(rows.find((row) => row.includes("Backend"))).toMatch(/partial.*\$/u);
   expect(rows.find((row) => row.includes("Frontend"))).not.toContain("partial");
+});
+
+test("keeps the budget value and cursor visible at 32 columns", async () => {
+  using t = terminal({ maxCostUsd: 20 }, 32, 10);
+  const response = t.dashboard.requestBudgetIncrease(budgetRequest());
+  t.send("9".repeat(40));
+  expect(t.frame()).toContain("999_");
+  t.send("\u0015" + "121.50");
+  fits(t.frame(), 32, 10);
+  expect(t.frame()).toContain("USD: 121.50_");
+  expect(t.frame()).toContain("Ctrl+C");
+  t.send("\r");
+  expect(await response).toBe(121.5);
+});
+
+test("small component dashboards preserve selection, status, findings and cost", () => {
+  using t = terminal(
+    { presentation: "components", showCost: true, maxTotalCostUsd: 60 },
+    40,
+    12,
+  );
+  const receipts = components(["API", "Web"]);
+  t.dashboard.setComponents(receipts);
+  t.dashboard.updateComponent({
+    ...receipts[1]!,
+    status: "completed",
+    findingCount: 3,
+    measurement: measurementFromUsage(
+      { input_tokens: 100, output_tokens: 1 },
+      "gpt-5.6-sol",
+    ),
+  });
+  t.send("\u001b[B");
+  fits(t.frame(), 40, 12);
+  for (const text of ["1 done", "Web", "Findings: 3", "Cost: $", "Ctrl+C"])
+    expect(t.frame()).toContain(text);
 });
 
 test("publication displays findings progress and ignores scan-only input", () => {

@@ -27,7 +27,8 @@ Request metadata includes command, surface, package/plugin versions, configured
 provider family, and scan mode when available. Wrapper operations and workers add
 opaque operation, attempt, and parent-attempt IDs. IDs are join keys, not metric
 labels. Hosted scan execution receives the same attribution in
-`request.runtime.requestMetadata`; the executor owns forwarding it to its runtime.
+`request.runtime.requestMetadata`. Provider selection and forwarding belong
+to the executor. Hosted receipts omit the provider family when it is unknown.
 Native analytics opt-out does not remove request attribution or configure an OTel
 exporter. Hosted schema and checkout preparation precede the SDK invocation;
 rejections at that boundary remain the host's responsibility to record.
@@ -76,9 +77,12 @@ If a spending limit ends a scan with an error, the outcome is `failed` and
 the failure category is `budget`, including when the scan was resumed.
 Completion describes operation execution; finding counts do not measure accuracy.
 A terminal `reusedResult: true` identifies a cached workflow return. The summary
-counts these as `reusedAttempts`; exclude them from new-work, finding-yield, and
-usage-coverage denominators. Older receipts without the field have unrecorded
-reuse status. Completed scans report the finding count and whether the scan
+includes cached calls in `attempts`, `outcomes`, `durationMs`, and
+`reusedAttempts`. It excludes them from `operations`, `successfulOperations`,
+usage coverage, tokens, and cost. Exclude them from finding yield as well. Replaying
+older journals with this summary can reduce operation counts. Receipts without
+the reuse field remain eligible because their reuse status is unknown.
+Completed scans report the finding count and whether the scan
 manifest records completion. When the scan reports how many review items it
 deferred, the terminal receipt includes `deferredCount`, including zero. A
 missing count means the number is unknown. Older receipts can also contain
@@ -87,7 +91,11 @@ model-reported reviewed surface and deferred counts.
 Resuming a saved scan keeps its operation ID but creates a new attempt ID.
 `usageScopeId` identifies cumulative accounting across those attempts. Do not sum
 resumed cumulative receipts. The supplied summary takes the maximum observed cost
-per usage scope. Separate retry scans have separate scopes.
+per usage scope. When a scope contains only resumed attempts, its usage may
+overlap earlier work. The summary excludes that scope from observed cost and
+tokens and leaves both totals unknown. Each valid estimate still counts toward
+`pricedAttempts`. Include the initial attempt when
+filtering journals. Separate retry scans have separate scopes.
 
 `observedTokens` sums the largest valid input plus output token count in
 each usage scope, including partial measurements. Cached input and reasoning
@@ -156,7 +164,9 @@ await security.run(repository, {
 The observation contains `usage`, `cost`, `coverage`, `observedAt`, measured
 `threadCount`, and `missingThreadCount`. Coverage is `complete`, `partial`, or
 `unavailable`. An incompletely measured thread can contribute to both thread
-counts. Complete coverage means all discovered threads are accounted for;
+counts. An interrupted turn can leave usage partial even with zero missing
+threads. Its `turn_interrupted` warning persists after later successful turns.
+Complete coverage means all discovered threads are accounted for;
 descendants absent from native metadata and worker receipts cannot be detected.
 A newly discovered worker can change complete usage to partial. The
 dashboard updates the qualifier and clears unavailable values. If coverage
@@ -164,6 +174,11 @@ remains partial, the CLI scan summary labels the observed token count and
 any displayed cost estimate as partial. The full totals remain unknown.
 The `onUsage` and `onCost` observers still report only complete totals.
 Budget enforcement still uses known spending subtotals.
+
+Token coverage and price availability are independent. The component dashboard
+marks a subtotal as partial when a component has no price. Use the latest
+`onMeasurement` observation for comparisons that require complete coverage.
+An earlier `onUsage` callback can become stale when a worker is discovered.
 
 Coverage applies to the tracked scan threads, including optional owner evidence
 recorded during the scan. Automatic owner reports validate that evidence without
@@ -230,8 +245,10 @@ unavailable.
 Missing cache-write usage is represented with
 `cache_write_input_tokens_reported: false` in SDK token usage and
 `cacheWriteInputTokensReported: false` in saved usage. Its numeric zero is a
-placeholder, not an observed zero. Worker receipts also treat SDK-defaulted zeroes
-without field-presence evidence as unknown. Known total usage remains usable. Cost is an
+placeholder. When there is no uncached input, writes must be zero. Otherwise
+the SDK and workers treat defaulted cache-write zeroes without field-presence
+evidence as unknown. A matching native rollout
+can resolve this uncertainty. Known total usage remains usable. Cost is an
 estimate with its existing price provenance and uncertainty, not a billing total.
 Late saved usage can exceed an earlier supplied price estimate; the warning
 `cost_estimate_covers_earlier_usage` identifies that cost subtotal.
@@ -242,6 +259,11 @@ provider receipt. Publication telemetry uses existing publication results and
 receipts, with destination family, duration, outcome, and counts. An upsert
 acknowledgement does not establish whether a finding was newly created or reused;
 those counts remain unknown when the integration cannot distinguish them.
+Count one publication attempt per `attemptId`. A partial and a final receipt,
+the returned result, and the observer can describe the same attempt. Use the
+final snapshot and keep indeterminate mutations separate from confirmed failures.
+After an interruption, reconcile any retained handoff before retrying, even
+if the attempt is marked failed or canceled.
 
 ## Reporting and data selection
 
