@@ -691,6 +691,14 @@ test("registration rejects malformed project config before updating any client",
 test("registration preserves unrelated TOML and JSONC entries on first install and refresh", async () => {
   const { agents } = await import("add-mcp");
   const { editMcpConfig } = await import("../src/cli-mcp-config.js");
+  const edited = editMcpConfig(
+    '{"theme":{"type":"dark"}}',
+    agents.cursor,
+    "test",
+    { command: "test", args: [] },
+    true,
+  );
+  expect(JSON.parse(edited!)).toHaveProperty("theme.type", "dark");
   const number = "9007199254740993";
   for (const [agent, original] of [
     [

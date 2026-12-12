@@ -128,12 +128,9 @@ function readAssessment(path: string): unknown {
   } catch (error) {
     throw new Error(`cannot read assessment: ${filesystemErrorMessage(error)}`);
   }
-  const text =
-    path === "-"
-      ? decodeUtf8(contents)
-      : decodeUtf8(contents)
-          .replace(/^\uFEFF/u, "")
-          .replace(/\r\n?/gu, "\n");
+  let text = decodeUtf8(contents);
+  if (path !== "-")
+    text = text.replace(/^\uFEFF/u, "").replace(/\r\n?/gu, "\n");
   try {
     const assessment = parseJson(text);
     // Syntax is already checked. A later member must not hide a failed

@@ -177,10 +177,14 @@ export function editMcpConfig(
     agent.name === "opencode" &&
     isRecord(settings["mcp"]) &&
     "servers" in settings["mcp"]
-  )
+  ) {
+    if (!isRecord(settings["mcp"]["servers"]))
+      throw new Error(`Invalid OpenCode MCP servers in ${path}.`);
     return;
+  }
   if (
-    !Object.hasOwn(settings, key) &&
+    local &&
+    (agent.name === "github-copilot-cli" || agent.name === "claude-code") &&
     !Object.hasOwn(settings, "mcpServers") &&
     Object.values(settings).length &&
     Object.values(settings).every(
