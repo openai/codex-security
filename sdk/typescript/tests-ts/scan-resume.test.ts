@@ -273,7 +273,8 @@ async function interruptedScan({
   };
   let registration: JsonObject | undefined;
   if (registrationFiles) {
-    const stop = "Synthetic interruption after registration";
+    const stop = "Captured SDK registration";
+    let register: (() => Promise<JsonObject>) | undefined;
     const { codexOverrides, ...files } = registrationFiles;
     await using client = new TestClient(
       { pythonPath: python, ...(codexOverrides && { codexOverrides }) },
@@ -281,12 +282,11 @@ async function interruptedScan({
         environment,
         prepareRuntime: async () => preparedRuntime(codexHome),
         runWorkbench: async (options, args, input) => {
-          const result = await runWorkbench(options, args, input);
           if (args[0] === "register-cli-scan") {
-            registration = result;
+            register = () => command(args, input);
             throw new Error(stop);
           }
-          return result;
+          return runWorkbench(options, args, input);
         },
       },
     );
@@ -297,6 +297,9 @@ async function interruptedScan({
         ...files,
       }),
     ).rejects.toThrow(stop);
+    // Save the actual SDK request after cleanup so the fixture models a crash
+    // with a running scan. A rejected registration is recovered and failed.
+    registration = await register!();
   }
   registration ??= await command(
     [
@@ -869,7 +872,9 @@ test("Standard resume preserves checkpoints through another disconnect and compl
           );
           if (attempts === 1)
             return {
-              events: failedEvents("Connection failed: error sending request"),
+              events: failedEvents(
+                "stream disconnected before completion: stream closed before response.completed",
+              ),
             };
           await saveDraft(true);
           return { events: completedEvents(id) };
@@ -1134,6 +1139,7 @@ test.each([
     ).toEqual([
       expect.stringContaining(`$${expected}.00 per repository attempt`),
     ]);
+    expect(error.match(/Model-based finding matching/g)).toHaveLength(1);
     expect(seen).toMatchObject([
       {
         resumeScanId: f.scanId,
@@ -1358,9 +1364,10 @@ test("bulk resume restores a lost completion receipt for the original attempt an
   expect(receipts).toHaveLength(2);
   expect(receipts[1]).toMatchObject(receipt);
   await writeFile(resultsPath, JSON.stringify(receipts[0]) + "\n");
-  const restored = await f.resume(noLaunch(f));
+  const restored = await f.resume(noLaunch(f), "--max-total-cost", "6");
   expect(restored.code, restored.error).toBe(0);
   expect(restored.error).not.toContain("repo started");
+  expect(restored.error).not.toContain("Model-based finding matching");
   expect(JSON.parse(restored.output)).toMatchObject({
     completed: 1,
     failed: 0,
@@ -1368,8 +1375,9 @@ test("bulk resume restores a lost completion receipt for the original attempt an
   const saved = await readJsonLines(resultsPath);
   expect(saved[1]).toMatchObject(receipt);
   expect(saved[1]).not.toHaveProperty("operationId");
-  const next = await f.resume(noLaunch(f));
+  const next = await f.resume(noLaunch(f), "--max-total-cost", "6");
   expect(next.code, next.error).toBe(0);
+  expect(next.error).not.toContain("Model-based finding matching");
   expect(JSON.parse(next.output)).toMatchObject({
     skipped: 1,
     completed: 1,
@@ -2106,6 +2114,8 @@ test
     "knowledge",
     "legacy-knowledge",
     "legacy-model-instructions",
+    "legacy-agent",
+    "legacy-telemetry",
     "legacy-skill",
     "legacy-profile-skill",
     "legacy-home-skill",
@@ -2116,7 +2126,10 @@ test
     const { checkout, source, bin, python } = await modelInputCheckout(
       sourceKind.includes("skill") ? "SKILL.md" : undefined,
     );
-    const configuredSources = { executableSourcePaths: [source] };
+    const configuredSources = {
+      executableSourcePaths: [source],
+      executableSourceRoots: [checkout],
+    };
     const skills = { config: [{ path: source, enabled: true }] };
     const recipes = {
       config: configuredSources,
@@ -2127,6 +2140,10 @@ test
       },
       "legacy-knowledge": { knowledgeBasePaths: [source] },
       "legacy-skill": { config: { skills } },
+      "legacy-agent": {
+        config: { agents: { reviewer: { config_file: source } } },
+      },
+      "legacy-telemetry": { config: telemetryOverrides(source) },
       "legacy-home-skill": {
         config: {
           skills: {
@@ -2153,7 +2170,12 @@ test
     const f = await interruptedScan({ settings: recipes[sourceKind] });
     await sealWithOriginalPlugin(f);
     await rm(f.repository, { recursive: true });
-    if (sourceKind === "skill-without-marker" || sourceKind === "knowledge")
+    const legacy = sourceKind.startsWith("legacy-");
+    if (
+      legacy ||
+      sourceKind === "skill-without-marker" ||
+      sourceKind === "knowledge"
+    )
       await rm(join(checkout, ".git"), { recursive: true });
     const environment = {
       ...f.environment,
@@ -2172,7 +2194,11 @@ test
         ...f.resumeOptions,
         requireSealedResume: true,
       }),
-    ).rejects.toThrow("interpreter is unavailable or unusable");
+    ).rejects.toThrow(
+      legacy
+        ? "absolute trusted interpreter"
+        : "interpreter is unavailable or unusable",
+    );
     await expectUnprobed(python);
   },
 );
@@ -2338,6 +2364,7 @@ test.skipIf(process.platform === "win32").each([
   ["bulk", "config", "absolute"],
   ["single", "legacy prompt", "named"],
   ["bulk", "legacy prompt", "ambient"],
+  ["single", "legacy prompt", "trusted absolute"],
   ["single", "legacy native profile", "named"],
   ["single", "legacy native profile", "trusted absolute"],
   ["bulk", "legacy native profile", "ambient"],
@@ -2347,21 +2374,28 @@ test.skipIf(process.platform === "win32").each([
   async (command, source, selection) => {
     const {
       source: instructions,
+      checkout,
       bin,
       python,
     } = await modelInputCheckout(source === "skill" ? "SKILL.md" : undefined);
     const bulk = command === "bulk";
-    const legacyProfile = source === "legacy native profile";
+    const legacy = source.startsWith("legacy ");
     const recipes = {
       "legacy prompt": { pythonDiscoveryRoots: undefined },
       "legacy native profile": legacyNativeProfileRecipe(),
-      config: { config: { model_instructions_file: instructions } },
+      config: {
+        executableSourceRoots: [checkout],
+        config: { model_instructions_file: instructions },
+      },
       skill: {
+        executableSourceRoots: [checkout],
         config: { skills: { config: [{ path: instructions, enabled: true }] } },
       },
     };
     const f = await interruptedScan({ bulk, settings: recipes[source] });
     await sealWithOriginalPlugin(f);
+    if (source === "legacy prompt")
+      await rm(join(checkout, ".git"), { recursive: true });
     if (bulk) await rm(join(f.root, "results.jsonl"));
     else await rm(f.repository, { recursive: true });
     const args = bulk
@@ -2379,10 +2413,6 @@ test.skipIf(process.platform === "win32").each([
             "checkout symlink": join(alias, "python3"),
           }[selection];
     const cli = join(import.meta.dirname, "../src/cli.ts");
-    const fallback =
-      source === "legacy prompt"
-        ? [dirname(await trustedRecoveryPython(f.python))]
-        : [];
     const result = Bun.spawnSync([process.execPath, cli, ...args, "--json"], {
       cwd: f.root,
       env: {
@@ -2390,15 +2420,14 @@ test.skipIf(process.platform === "win32").each([
         HOME: f.root,
         TMPDIR: f.root,
         XDG_CACHE_HOME: join(f.root, "cache"),
-        PATH: [bin, ...fallback, f.environment["PATH"]].join(delimiter),
+        PATH: [bin, f.environment["PATH"]].join(delimiter),
         PYTHON: configuredPython,
         CODEX_CLI_PATH: join(f.root, "absent-codex"),
       },
     });
     await expectUnprobed(python);
     const refused =
-      selection === "absolute" ||
-      (legacyProfile && selection !== "trusted absolute");
+      selection === "absolute" || (legacy && selection !== "trusted absolute");
     expect(result.exitCode, result.stderr.toString()).toBe(refused ? 2 : 0);
     expect(
       (await f.command(["get-scan", "--scan-id", f.scanId]))["scan"],

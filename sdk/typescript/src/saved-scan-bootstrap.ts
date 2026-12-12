@@ -23,6 +23,7 @@ import {
   type ProcessEnvironment,
   sqliteDatabaseOpener,
   type RuntimeDatabase,
+  type WorkbenchCommandOptions,
 } from "./runtime.js";
 
 type TargetRelation = "same-target" | "clone" | "shared-ancestor" | "unrelated";
@@ -325,15 +326,16 @@ function loadRecipeSources(
     throw new CodexSecurityError(invalidPaths);
   };
   target.executableSourcePaths = paths("executableSourcePaths");
-  target.sourceRoots = [
-    ...paths("executableSourceRoots"),
-    ...paths("knowledgeBasePaths"),
-    ...paths("knowledgeBaseProtectedRoots"),
-  ];
+  target.sourceRoots = paths("executableSourceRoots");
+  const recorded = target.sourceRoots.length > 0;
+  const knowledge = paths("knowledgeBasePaths");
+  const knowledgeRoots = paths("knowledgeBaseProtectedRoots");
   // Older Deep Scan recipes kept document contents without their source paths.
+  // Skip PATH even if the original checkout no longer has a Git marker.
   if (recipe["mode"] === "deep" && recipe["pythonDiscoveryRoots"] === undefined)
     target.excludeCheckoutPython = "discovery";
   // Older recipes recorded some file inputs only in the selected configuration.
+  let missingProfile = false;
   const config = recipe["config"];
   if (isRecord(config)) {
     const configPaths = scanConfigSourcePaths(
@@ -345,18 +347,21 @@ function loadRecipeSources(
     target.sourceRoots.push(...configPaths.nested);
     const profile = config["profile"];
     const profiles = config["profiles"];
-    const nativeProfile =
+    missingProfile =
+      recipe["executableSourceRoots"] === undefined &&
       typeof profile === "string" &&
       !(isRecord(profiles) && isRecord(profiles[profile]));
-    // Even receipts with model file identities could omit inherited skills.
-    // Reading today's profile cannot recover the original source checkouts.
-    if (
-      recipe["mode"] === "deep" &&
-      nativeProfile &&
-      !Array.isArray(recipe["executableSourceRoots"])
-    )
-      target.excludeCheckoutPython = true;
   }
+  // File paths cannot recover a checkout whose Git marker has disappeared.
+  // A native profile could also have inherited sources absent from the receipt.
+  const missingRoots =
+    !recorded &&
+    (target.executableSourcePaths.length > 0 ||
+      target.sourceRoots.length > 0 ||
+      (knowledge.length > 0 && !knowledgeRoots.length));
+  if (recipe["mode"] === "deep" && (missingProfile || missingRoots))
+    target.excludeCheckoutPython = true;
+  target.sourceRoots.push(...knowledge, ...knowledgeRoots);
   target.pythonDiscoveryRoots = paths("pythonDiscoveryRoots");
 }
 
@@ -433,6 +438,23 @@ export async function savedDiscoveryRoots(
     targets.map((path) => gitProtectionRoots(path, signal)),
   );
   return [...new Set([...targets, ...currentRoots.flat()])];
+}
+
+export type RegisteredScan = { id: string; options: WorkbenchCommandOptions };
+
+// Registration can commit before its reply reaches the SDK. The output path
+// may already belong to another scan, so only recover the UUID we submitted.
+export function recoverScanRegistration(
+  options: WorkbenchCommandOptions,
+  id: string,
+): RegisteredScan | undefined {
+  try {
+    const lifecycle = readSavedScanLifecycle(options.environment, id);
+    if (isRecord(lifecycle) && lifecycle["status"] === "running")
+      return { id, options };
+  } catch {
+    // Keep the registration error if the transaction cannot be confirmed.
+  }
 }
 
 export function readSavedScanLifecycle(
