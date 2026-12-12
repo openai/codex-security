@@ -7,10 +7,11 @@ import { isRecord } from "./record.js";
 import {
   deriveFindingIdentity,
   hasRequiredFindingText,
+  normalizedScanRelativePath,
   sha256Text as sha256,
-} from "./contract.js";
+} from "./contract-values.js";
 import { readFile } from "node:fs/promises";
-import { isAbsolute, join, posix } from "node:path";
+import { join } from "node:path";
 import Ajv2020 from "ajv/dist/2020.js";
 import { z } from "zod";
 import Papa from "papaparse";
@@ -66,9 +67,11 @@ const csvFindingRowSchema = z
         value.trim() === "" && !value.includes("\uFEFF") ? undefined : value,
       ),
     remediation: requiredCsvText("remediation"),
-    path: z.string().refine(safeFindingPath, {
-      error: "has an invalid path",
-    }),
+    path: z
+      .string()
+      .refine((value) => normalizedScanRelativePath(value) !== undefined, {
+        error: "has an invalid path",
+      }),
     start_line: z
       .string()
       .refine(validCsvLine, { error: "has an invalid start_line" })
@@ -370,22 +373,6 @@ function requiredCsvText(column: string) {
 function validCsvLine(value: string): boolean {
   if (!/^[1-9]\d*$/u.test(value)) return false;
   return Number.isSafeInteger(Number(value));
-}
-
-function safeFindingPath(value: string): boolean {
-  if (
-    value.length === 0 ||
-    value === "." ||
-    isAbsolute(value) ||
-    /^[A-Za-z]:/u.test(value) ||
-    value.includes("\\") ||
-    /[\u0000-\u001F]/u.test(value) ||
-    value.split("/").includes("..")
-  ) {
-    return false;
-  }
-  const normalized = posix.normalize(value).replace(/\/+$/u, "");
-  return normalized !== "." && !normalized.startsWith("../");
 }
 
 function csvRowError(rowNumber: number, detail: string): CodexSecurityError {

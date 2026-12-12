@@ -220,10 +220,10 @@ def _render_threat_model(model: dict[str, Any], provenance: dict[str, Any]) -> b
         raise ContractError(f"threat model projection failed: {exc}") from exc
 
 
-def _sealed_artifact_paths(scan: dict[str, Any]) -> set[str]:
+def _sealed_artifact_digests(scan: dict[str, Any]) -> dict[str, str]:
     return {
-        _require_portable_relative_path(artifact["path"], "sealed artifact path")
-        for artifact in scan["artifacts"]
+        _require_portable_relative_path(entry["path"], "sealed artifact path"): entry["sha256"]
+        for entry in scan["artifacts"]
     }
 
 
@@ -237,7 +237,7 @@ def _read_saved_threat_model(
     """Read canonical content first; old documents are a read-only compatibility path."""
     scan_dir = _require_scan_directory(scan_dir)
     provenance: dict[str, Any] | None = None
-    sealed_artifact_paths: set[str] | None = None
+    digests: dict[str, str] | None = None
     manifest_path = scan_dir / "scan-manifest.json"
     is_scan = manifest is not None or manifest_path.exists() or manifest_path.is_symlink()
     if not is_scan:
@@ -250,7 +250,7 @@ def _read_saved_threat_model(
         if validate_seal and is_scan and manifest_is_sealed(scan):
             if "threatModel" not in scan:
                 _validate_manifest(manifest)
-                if _sealed_artifact_paths(scan).isdisjoint(_LEGACY_THREAT_MODEL_PATHS):
+                if _sealed_artifact_digests(scan).keys().isdisjoint(_LEGACY_THREAT_MODEL_PATHS):
                     validate_against_schema(
                         manifest,
                         (schema_dir or Path(__file__).resolve().parent.parent / "schemas")
@@ -261,7 +261,7 @@ def _read_saved_threat_model(
                 scan_dir, schema_dir, "threat model export", manifest
             )
             scan = manifest["scan"]
-            sealed_artifact_paths = _sealed_artifact_paths(scan)
+            digests = _sealed_artifact_digests(scan)
         provenance = threat_model_provenance(manifest)
         if "threatModel" in scan:
             context = "manifest.scan" if is_scan else "policy draft"
@@ -306,7 +306,7 @@ def _read_saved_threat_model(
                 pass
             return {"threatModel": model, "provenance": provenance, "path": current_path}, contents
     for filename in _LEGACY_THREAT_MODEL_PATHS:
-        if sealed_artifact_paths is not None and filename not in sealed_artifact_paths:
+        if digests is not None and filename not in digests:
             continue
         path = scan_dir / filename
         if not path.exists() and not path.is_symlink():
@@ -315,20 +315,13 @@ def _read_saved_threat_model(
             scan_dir,
             filename,
             "Saved threat model",
-            resolve_spelling=sealed_artifact_paths is None,
+            resolve_spelling=digests is None,
         )
         path = scan_dir / filename
         with os.fdopen(descriptor, "rb") as handle:
             contents = handle.read()
-        if sealed_artifact_paths is not None:
-            expected = next(
-                artifact["sha256"]
-                for artifact in scan["artifacts"]
-                if _require_portable_relative_path(artifact["path"], "sealed artifact path")
-                == filename
-            )
-            if hashlib.sha256(contents).hexdigest() != expected:
-                raise ContractError(f"{filename}: saved threat model changed during export")
+        if digests is not None and hashlib.sha256(contents).hexdigest() != digests[filename]:
+            raise ContractError(f"{filename}: saved threat model changed during export")
         try:
             body = contents.decode("utf-8")
         except UnicodeDecodeError as exc:
@@ -2683,7 +2676,7 @@ def _supplementary_artifact_refs(scan: dict[str, Any], coverage: dict[str, Any])
 
 
 def _validate_sealed_coverage_receipts(scan: dict[str, Any], coverage: dict[str, Any]) -> None:
-    artifact_paths = _sealed_artifact_paths(scan)
+    artifact_paths = _sealed_artifact_digests(scan)
     for ref, context in _supplementary_artifact_refs(scan, coverage).items():
         if ref not in artifact_paths:
             raise ContractError(f"{context} is missing from sealed artifacts: {ref}")
