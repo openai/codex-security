@@ -29,6 +29,7 @@ import {
   weaknessIds,
 } from "./native-json-findings.js";
 import {
+  acceptedSarifSuppression,
   array,
   normalizeRecords,
   optionalArray,
@@ -339,10 +340,7 @@ export function normalizeSemgrepSarif(
             },
             source_status:
               Array.isArray(result["suppressions"]) &&
-              result["suppressions"].some((value) => {
-                const status = record(value, "Suppression")["status"];
-                return status === undefined || status === "accepted";
-              })
+              result["suppressions"].some(acceptedSarifSuppression)
                 ? "suppressed"
                 : null,
           },

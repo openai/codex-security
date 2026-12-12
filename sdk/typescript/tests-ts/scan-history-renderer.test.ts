@@ -17,7 +17,12 @@ const show = (fields: JsonObject) =>
 
 describe("scan history renderer", () => {
   test("distinguishes recorded coverage from the saved recipe", () => {
-    const recipe = { target: { kind: "paths", paths: ["src"] } };
+    const recipe = {
+      target: { kind: "paths", paths: ["src"] },
+      leadSources: ["dependencies", "/data/re\u001b[2Jsults.sarif"],
+      leadWorkers: "100%",
+      leadsSha256: "b".repeat(64),
+    };
     const text = show({
       recipe,
       coverage: {
@@ -37,6 +42,9 @@ describe("scan history renderer", () => {
       expect(output).toContain('SAVED SCOPE  {"kind":"paths","paths":["src"]}');
     }
     expect(historical).not.toContain("scoped paths:");
+    expect(historical).toContain("dependencies, /data/results.sarif");
+    expect(historical).toContain("100%");
+    expect(historical).toContain("sha256:" + recipe.leadsSha256);
   });
 
   test("orders severity totals and strips terminal controls from unknown labels", () => {

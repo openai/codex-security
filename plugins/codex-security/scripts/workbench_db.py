@@ -51,6 +51,7 @@ from finalize_scan_contract import (
     _require_scan_directory,
     _write_prepared_scan_finalization,
     finalize_scan,
+    finding_within_scope,
     manifest_is_sealed,
     open_scan_local_file_descriptor,
 )
@@ -1150,7 +1151,7 @@ def read_scan_usage(connection: sqlite3.Connection, args: argparse.Namespace) ->
         connection,
         require_scan(connection, args.scan_id),
         thread_id=args.thread_id,
-        validation_thread_id=args.validation_thread_id,
+        additional_thread_ids=args.validation_thread_id,
         completed_at=now(),
     )
     if "cacheWriteInputTokens" in usage:
@@ -3377,6 +3378,16 @@ def main(*, before_archive: Callable[[], None] | None = None) -> None:
             )
         elif args.command == "get-scan-feedback":
             result = get_scan_feedback(connection, require_scan(connection, args.scan_id))
+        elif args.command == "check-finding-scope":
+            scan = require_scan(connection, args.scan_id)
+            scope = requested_finding_scope(scan)
+            exclusions = requested_exclude_paths(scan)
+            result = {
+                "included": [
+                    finding_within_scope({"locations": locations}, scope, exclusions)
+                    for locations in json.load(sys.stdin)
+                ]
+            }
         elif args.command == "list-unmatched-scan-pairs":
             result = scan_history.list_unmatched_scan_pairs(
                 connection,

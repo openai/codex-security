@@ -21,6 +21,22 @@
           "type": "string",
           "enum": ["standard", "deep"]
         },
+        "inputs": {
+          "description": "Pass a SARIF 2.1.0 file or use dependencies to have Codex find pinned versions and check them against OSV within the scan budget. Repeat to combine sources.",
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "lead_workers": {
+          "description": "Size the extra review team as a percentage of Standard's initial workers (default 20%). Its coordinator counts as one reviewer and runs even at 0%.",
+          "type": "string",
+          "pattern": "^\\d+%$"
+        },
+        "on_lead_resolution_failure": {
+          "default": "warn",
+          "description": "If a matched version lacks readable local source, warn and skip it (default) or fail before Standard review. Requires --leads=dependencies.",
+          "type": "string",
+          "enum": ["fail", "warn"]
+        },
         "max_time_minutes": {
           "description": "Investigation minutes: advisory in Standard (default: unset); enforced Deep discovery limit (default and maximum: 5760). Scans may finish early; reporting may run longer.",
           "type": "number",

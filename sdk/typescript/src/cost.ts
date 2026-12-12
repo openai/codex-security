@@ -51,7 +51,7 @@ export async function readScanBudgetUsage(
   workbench: (args: readonly string[]) => Promise<JsonObject>,
   scanId: string,
   threadId: string,
-  validationThreadId?: string,
+  validationThreadId?: string | readonly string[],
   requireWorkerUsage = false,
 ) {
   const result = await workbench(
@@ -338,17 +338,19 @@ function sessionObservation<T>(
 
 type MeasuredUsage = Awaited<ReturnType<typeof readScanBudgetUsage>>;
 
-interface ScanCostTrackerOptions {
+export interface ScanCostTrackerOptions {
   codexHome: string;
   pricingContext?: ScanPricingContext;
   model: string;
   repository?: string;
   scanDirectory?: string;
+  reviewDirectory?: string;
   /** Host-bound store outside model-writable scan artifacts, for Deep scans only. */
   workerReceipts?: { directory: string; scanId: string };
   maxCostUsd?: number;
   readBudgetUsage?: (
     threadId: string,
+    additionalThreadIds: readonly string[],
   ) => ReturnType<typeof readScanBudgetUsage>;
   expectedFilesTotal?: number;
   /** Incomplete costs are measured subtotals, usable for spending limits only. */
@@ -2304,6 +2306,20 @@ export class ScanCostTracker {
     }
   }
 
+  /** Exclude other coordinators, including lead reviews from earlier attempts. */
+  public async observedWorkerCount(): Promise<number> {
+    // Budget-only callers may never have tailed the session logs.
+    this.#pending = this.#pending
+      .then(() => this.#readSessions())
+      .catch((error) => this.#options.onObservationError?.(error));
+    await this.#pending;
+    const workers = new Set<string>();
+    for (const { parentThreadId, threadId } of this.#sessions.values())
+      if (threadId && parentThreadId && parentThreadId === this.#threadId)
+        workers.add(threadId);
+    return workers.size;
+  }
+
   public start(threadId: string): void {
     if (this.#threadId !== null) return;
     this.#threadId = threadId;
@@ -2385,7 +2401,10 @@ export class ScanCostTracker {
     // Reading the indexed graph is more expensive than tailing session activity.
     // Always get fresh usage when stopping, even after a recent live poll.
     if (polling && performance.now() - this.#lastBudgetPoll < 1_000) return;
-    const measured = await readBudgetUsage(this.#threadId);
+    const measured = await readBudgetUsage(
+      this.#threadId,
+      [...this.#receipts.keys()].filter((id) => id !== this.#threadId),
+    );
     this.#lastBudgetPoll = performance.now();
     this.#updateCost(measured);
   }
@@ -2503,13 +2522,14 @@ export class ScanCostTracker {
           !usages.has(session.threadId) &&
           session.parentThreadId === null &&
           session.workingDirectory !== null &&
-          scanStartedAt !== null &&
-          session.startedAt !== null &&
-          session.startedAt >= scanStartedAt &&
-          isScanArtifactDirectory(
-            this.#options.scanDirectory,
-            session.workingDirectory,
-          )
+          (session.workingDirectory === this.#options.reviewDirectory ||
+            (scanStartedAt !== null &&
+              session.startedAt !== null &&
+              session.startedAt >= scanStartedAt &&
+              isScanArtifactDirectory(
+                this.#options.scanDirectory,
+                session.workingDirectory,
+              )))
         ) {
           usages.set(session.threadId, null);
         }

@@ -3275,6 +3275,16 @@ def _prepare_scan_finalization(
         if inline_review:
             scan.update(inline_review)
             scan.pop("reviewState", None)
+        extensions = scan.get("extensions")
+        if isinstance(extensions, dict) and isinstance(
+            citations := extensions.get("corroboratingLeads"), dict
+        ):
+            # Custom validation or scope filtering can remove correlated findings.
+            retained = {row["findingId"] for row in findings["findings"]}
+            for removed in citations.keys() - retained:
+                del citations[removed]
+            if not citations:
+                del extensions["corroboratingLeads"]
         report_markdown_bytes = _generate_report_projection(manifest, findings, coverage)
         _validate_scan_local_output_path(scan_dir, scan_dir / "report.md", "report.md")
         scan["artifacts"] = [

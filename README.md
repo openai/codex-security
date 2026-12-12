@@ -68,7 +68,8 @@ For a headless machine, see [device or SSH login](sdk/typescript/docs/cli.md#aut
 
 ### Scan options
 
-Choose a scope and scan mode:
+By default, `cs scan .` runs a Standard review of the whole checkout.
+You can narrow its scope or switch to Deep.
 
 ```bash
 # Scan selected paths.
@@ -83,6 +84,17 @@ cs scan . --diff origin/main
 # Run a deep scan of the repository.
 cs scan . --mode deep
 ```
+
+To [check alerts alongside a local Standard scan](sdk/typescript/docs/lead-scans.md),
+pass `--leads ../results.sarif` or `--leads=dependencies`. A separate team
+checks whether the application can trigger the reported flaws. Leads
+adds new findings and cites alerts that confirm existing ones, leaving
+Standard's records intact.
+
+`--leads=dependencies` checks pinned versions against OSV within the scan
+budget. It never installs or downloads packages. By default, the scan warns
+and skips matched versions without readable local source. Set
+`--on-lead-resolution-failure=fail` to stop on missing source.
 
 Use `cs scan . --max-time 15` for an advisory 15-minute Standard investigation
 allowance. See [investigation time](sdk/typescript/docs/cli.md#set-investigation-time)
@@ -233,6 +245,7 @@ for examples.
 - [Online documentation](https://learn.chatgpt.com/docs/security/cli)
 - [Agent workflows and recovery](docs/agent-workflows.md)
 - [CLI reference](sdk/typescript/docs/cli.md)
+- [Review dependency and SARIF alerts](sdk/typescript/docs/lead-scans.md)
 - [Dependency exploitability](sdk/typescript/docs/dependency-exploitability.md)
 - [Imported finding identity and evidence](docs/scanner-imports/schema-guide.md)
 - [Project configuration](docs/project-configuration.md)

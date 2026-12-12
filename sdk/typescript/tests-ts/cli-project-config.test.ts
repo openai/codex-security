@@ -20,6 +20,7 @@ import { readProjectConfig } from "../src/project-config.js";
 import { git } from "./git-fixture.js";
 import { dependencies, fakeResult, fakeSecurity } from "./cli-fixtures.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { snykSarif } from "./support/snyk-import-fixtures.js";
 import { completeRun } from "./support/multiscan.js";
 import { rejecting, throwing } from "./support/errors.js";
 import {
@@ -239,6 +240,84 @@ test.each(["yaml", "json"])(
     expect(reference.href).toBe(pathToFileURL(schema).href);
   },
 );
+
+test("--lead-workers requires inputs and a whole percentage", async () => {
+  const input = await fixture({});
+  await dryRun(input, ["--lead-workers", "20%"], {}, "requires --leads");
+  await dryRun(input, ["--lead-workers", "0.5%"], {}, "whole percentage");
+});
+
+test("missing local source defaults to warn only for dependency leads", async () => {
+  const input = await fixture({});
+  const plain = await dryRun(input);
+  expect(plain.projectConfig.sources["scan.inputs"]).toBeUndefined();
+  expect(plain.projectConfig.sources["scan.lead_workers"]).toBeUndefined();
+  expect(
+    plain.projectConfig.sources["scan.on_lead_resolution_failure"],
+  ).toBeUndefined();
+  expect(await dryRun(input, ["--leads=dependencies"])).toMatchObject({
+    onLeadResolutionFailure: "warn",
+    projectConfig: {
+      sources: {
+        "scan.inputs": "cli",
+        "scan.lead_workers": "default",
+        "scan.on_lead_resolution_failure": "default",
+      },
+    },
+  });
+  await dryRun(
+    input,
+    ["--on-lead-resolution-failure=warn"],
+    {},
+    "dependencies",
+  );
+});
+
+test("CLI leads replace configured inputs and resolve relative to the caller", async () => {
+  const input = await fixture({
+    scan: {
+      inputs: ["dependencies", "report.sarif"],
+      lead_workers: "100%",
+      on_lead_resolution_failure: "warn",
+    },
+  });
+  const report = JSON.stringify(snykSarif());
+  const configured = join(input.configDirectory, "report.sarif");
+  await writeFile(configured, report);
+  const plan = await dryRun(input);
+  expect(plan).toMatchObject({
+    leadWorkers: "100%",
+    onLeadResolutionFailure: "warn",
+  });
+  expect(plan.leadSources).toEqual([
+    { source: "dependencies" },
+    { source: configured, sha256: expect.any(String), alerts: 1 },
+  ]);
+
+  expect(
+    await dryRun(input, ["--on-lead-resolution-failure=fail"]),
+  ).toMatchObject({
+    onLeadResolutionFailure: "fail",
+  });
+
+  const file = join(input.repository, "report.sarif");
+  await writeFile(file, report);
+  const preview = await dryRun(input, [
+    "--leads",
+    "report.sarif",
+    "--lead-workers=0%",
+  ]);
+  expect(preview).toMatchObject({
+    mode: "standard",
+    leadWorkers: "0%",
+    leadSources: [{ source: file, alerts: 1 }],
+  });
+  expect(preview).not.toHaveProperty("onLeadResolutionFailure");
+  expect(
+    preview.projectConfig.sources["scan.on_lead_resolution_failure"],
+  ).toBeUndefined();
+  expect(JSON.stringify(preview)).not.toContain("SNYK-EXAMPLE-1");
+});
 
 test("info resolves a config and its sources without a target, prompt reads, or runtime", async () => {
   const input = await fixture({

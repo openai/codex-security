@@ -10,6 +10,8 @@ export const SCAN_AUTH_MODES = ["auto", "chatgpt", "api-key"] as const;
 export type ScanAuthMode = (typeof SCAN_AUTH_MODES)[number];
 export const DEFAULT_SCAN_AUTH = "auto";
 export const DEFAULT_SCAN_MODE = "standard";
+export const DEFAULT_LEAD_WORKERS = "20%";
+export const DEFAULT_ON_LEAD_RESOLUTION_FAILURE = "warn";
 export const REPORTABLE_SEVERITIES = [
   "critical",
   "high",
@@ -104,6 +106,24 @@ export const ScanSettingsSchema = DeepScanSettingsSchema.extend({
       "Experimental Cyber access program for OpenAI scan turns. With bundled Codex, scans request Daybreak Blue when the selected model advertises it for the scan credentials.",
     ),
   mode: z.enum(SCAN_MODES).optional().meta({ default: DEFAULT_SCAN_MODE }),
+  leadSources: z
+    .array(inputPath)
+    .optional()
+    .describe(
+      "Pass a SARIF 2.1.0 file or use dependencies to have Codex find pinned versions and check them against OSV within the scan budget. Repeat to combine sources.",
+    ),
+  leadWorkers: z
+    .string()
+    .regex(/^\d+%$/u, "Use a whole percentage such as 20%, 100% or 200%.")
+    .optional()
+    .describe(
+      `Size the extra review team as a percentage of Standard's initial workers (default ${DEFAULT_LEAD_WORKERS}). Its coordinator counts as one reviewer and runs even at 0%.`,
+    ),
+  onLeadResolutionFailure: z.enum(["fail", "warn"]).optional().meta({
+    default: DEFAULT_ON_LEAD_RESOLUTION_FAILURE,
+    description:
+      "If a matched version lacks readable local source, warn and skip it (default) or fail before Standard review. Requires --leads=dependencies.",
+  }),
   maxTimeMinutes: z
     .number()
     .positive()
@@ -141,6 +161,7 @@ export interface ResolvedScanSettings extends ScanSettings {
   mode: ScanMode;
   target: ScanTarget;
   knowledgeBasePaths: AbsolutePath[];
+  leadSources?: (AbsolutePath | "dependencies")[];
   scanPromptFile?: AbsolutePath;
   validationPromptFile?: AbsolutePath;
   postScanPromptFile?: AbsolutePath;

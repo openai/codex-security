@@ -28,6 +28,7 @@ import {
 } from "./project-config-schema.js";
 import { asRecord, isRecord } from "./record.js";
 import { resolveInputPath } from "./runtime.js";
+import { resolveLeadSources } from "./scan-leads.js";
 import {
   DEFAULT_SCAN_AUTH,
   DEFAULT_SCAN_MODE,
@@ -58,7 +59,7 @@ export interface ResolvedProjectConfig {
 }
 
 export type ConfigurationSource = "default" | "legacy" | "project" | "cli";
-const PROJECT_SETTING_KEYS = {
+const BASE_SETTING_KEYS = {
   auth: "auth",
   mode: "scan.mode",
   maxTimeMinutes: "scan.max_time_minutes",
@@ -73,18 +74,24 @@ const PROJECT_SETTING_KEYS = {
   outputDir: "output.directory",
   failureSeverity: "policy.fail_on_severity",
   maxCostUsd: "limits.max_cost_usd_per_scan",
+} as const;
+const PROJECT_SETTING_KEYS = {
+  ...BASE_SETTING_KEYS,
+  leadSources: "scan.inputs",
+  leadWorkers: "scan.lead_workers",
+  onLeadResolutionFailure: "scan.on_lead_resolution_failure",
 } as const satisfies Partial<Record<keyof ScanSettings, string>>;
-type SettingProvenanceKey =
-  (typeof PROJECT_SETTING_KEYS)[keyof typeof PROJECT_SETTING_KEYS];
+type BaseSettingKey =
+  (typeof BASE_SETTING_KEYS)[keyof typeof BASE_SETTING_KEYS];
 export type ScopeProvenanceKey =
   "scan.scope" | "scan.scope.diff.head" | "scan.scope.working_tree.base";
 export type ProvenanceKey =
-  | SettingProvenanceKey
+  | (typeof PROJECT_SETTING_KEYS)[keyof typeof PROJECT_SETTING_KEYS]
   | ScopeProvenanceKey
   | `scan.deep.${(typeof DEEP_SCAN_SETTINGS)[number][2]}`
   | `codex.${string}`;
 export type ConfigurationSources = Readonly<
-  Record<SettingProvenanceKey, ConfigurationSource> &
+  Record<BaseSettingKey, ConfigurationSource> &
     Partial<Record<ProvenanceKey, ConfigurationSource>>
 >;
 export interface ProjectConfigProvenance {
@@ -99,10 +106,10 @@ export function configurationSources(
 ): ConfigurationSources {
   const sources = {
     ...Object.fromEntries(
-      Object.values(PROJECT_SETTING_KEYS).map((key) => [key, "default"]),
+      Object.values(BASE_SETTING_KEYS).map((key) => [key, "default"]),
     ),
     ...values,
-  } as Record<SettingProvenanceKey, ConfigurationSource> &
+  } as Record<BaseSettingKey, ConfigurationSource> &
     Partial<Record<ProvenanceKey, ConfigurationSource>>;
   for (const [name, , key] of DEEP_SCAN_SETTINGS) {
     const source = deepSources?.[name];
@@ -227,6 +234,7 @@ export function projectConfigStarter(
     "#     paths: [src] # Relative to each selected repository.",
     "#   exclude_paths: [examples] # Relative to each selected repository.",
     "#   knowledge_base: [] # Paths relative to this file.",
+    "#   inputs: [dependencies, results.sarif] # Automatic OSV lookup, SARIF file, or both.",
     "#   instructions_file: instructions.md",
     "#   validation_file: validation.md # Standard mode only.",
     "#   max_time_minutes: 15 # Advisory in Standard; enforced discovery limit in Deep.",
@@ -420,6 +428,14 @@ export function resolveScanSettings(
     ),
     mode,
     maxTimeMinutes,
+    leadSources: pathSetting("leadSources", scan?.inputs, resolveLeadSources),
+    leadWorkers: setting("leadWorkers", scan?.lead_workers),
+    onLeadResolutionFailure: setting(
+      "onLeadResolutionFailure",
+      overrides.leadSources && !overrides.leadSources.includes("dependencies")
+        ? undefined
+        : scan?.on_lead_resolution_failure,
+    ),
     target,
     excludePaths: setting("excludePaths", scan?.exclude_paths),
     ownerSuggestions: setting("ownerSuggestions", scan?.owner_suggestions),
@@ -444,6 +460,10 @@ export function resolveScanSettings(
     maxCostUsd: setting("maxCostUsd", file?.limits?.max_cost_usd_per_scan),
     ...deep,
   };
+  if (settings.leadSources?.length)
+    sources[PROJECT_SETTING_KEYS.leadWorkers] ??= "default";
+  if (settings.leadSources?.includes("dependencies"))
+    sources[PROJECT_SETTING_KEYS.onLeadResolutionFailure] ??= "default";
   const resolvedSources = configurationSources({ ...sources, ...scopeSources });
   return {
     config: { codexOverrides },

@@ -458,6 +458,18 @@ export function renderScanHistory(
         `  ${strong("KNOWLEDGE BASE")}  ${knowledgeBase.map((path) => dim(clean(path))).join(", ")}`,
       );
     }
+    if (Array.isArray(recipe?.["leadSources"])) {
+      lines.push(
+        `  ${strong("SCAN INPUTS")}  ${dim(recipe["leadSources"].map(clean).join(", "))}`,
+        `    Additional workers: ${clean(recipe["leadWorkers"])} of Standard workers`,
+      );
+      if (recipe["onLeadResolutionFailure"] !== undefined)
+        lines.push(
+          `    Missing dependency source: ${clean(recipe["onLeadResolutionFailure"])}`,
+        );
+      if (recipe["leadsSha256"] !== undefined)
+        lines.push(`    sha256:${clean(recipe["leadsSha256"])}`);
+    }
     const inputs = recipe?.["scanInputs"] as JsonObject | undefined;
     if (inputs) {
       lines.push(

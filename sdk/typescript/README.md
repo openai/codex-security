@@ -49,6 +49,22 @@ To scan only committed changes from `origin/main` to `HEAD`, run
 even when it finds vulnerabilities. Add `--fail-on-severity high` to exit with
 code `1` for high or critical findings.
 
+To [review alerts alongside a local Standard scan](docs/lead-scans.md),
+supply a SARIF report or check pinned dependencies against OSV. A separate
+Leads team investigates the alerts. In one report, the SDK keeps Standard's
+records intact, adds new findings and cites alerts that confirm existing ones.
+
+```sh
+cs scan . --leads=dependencies
+cs scan . --leads ../results.sarif
+```
+
+Both reviews and dependency setup share `--max-cost`. Codex never downloads
+or installs packages. It warns and skips dependency matches without
+[readable source](docs/lead-scans.md#prepare-local-source). Set
+`--on-lead-resolution-failure=fail` to stop on missing source.
+`--dry-run --json` previews SARIF counts offline and leaves dependency checks pending.
+
 ## Run a scan from TypeScript
 
 Run this ES module from the repository you want to scan.

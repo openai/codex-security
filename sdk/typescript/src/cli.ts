@@ -523,6 +523,7 @@ import {
 import { resolveConfigPath, type AbsolutePath } from "./config-path.js";
 import { deepScanOptions, resolveDeepScanConfig } from "./deep-config.js";
 import { SCAN_MODES } from "./scan-modes.js";
+import { leadSourcePreview, resolveLeadSources } from "./scan-leads.js";
 import {
   DEEP_SCAN_SETTINGS,
   DeepScanSettingsSchema,
@@ -1418,6 +1419,9 @@ const scanPreflightOutput = z.looseObject({
   costLimitNote: z.string().optional(),
   timeLimitNote: z.string().optional(),
   knowledgeBasePaths: ScanSettingsSchema.shape.knowledgeBasePaths,
+  leadSources: z.array(leadSourcePreview).optional(),
+  leadWorkers: ScanSettingsSchema.shape.leadWorkers,
+  onLeadResolutionFailure: ScanSettingsSchema.shape.onLeadResolutionFailure,
   excludePaths: ScanSettingsSchema.shape.excludePaths,
   scanPromptFile: ScanSettingsSchema.shape.scanPromptFile,
   validationPromptFile: ScanSettingsSchema.shape.validationPromptFile,
@@ -5857,6 +5861,12 @@ export async function main(
           mode: ScanSettingsSchema.shape.mode.describe(
             "standard runs one scan; deep repeats discovery across workers for repository/path targets (default: standard).",
           ),
+          leads: optionalRepeatedValue("--leads").describe(
+            ScanSettingsSchema.shape.leadSources.description!,
+          ),
+          leadWorkers: ScanSettingsSchema.shape.leadWorkers,
+          onLeadResolutionFailure:
+            ScanSettingsSchema.shape.onLeadResolutionFailure,
           maxTime: ScanSettingsSchema.shape.maxTimeMinutes,
           ...DEEP_SCAN_OPTION_SCHEMAS,
           ...modelOptions(
@@ -5958,6 +5968,7 @@ export async function main(
             project,
             {
               ...pickScanSettings(options),
+              leadSources: options.leads,
               target: scope.target,
               excludePaths: options.excludePath,
               knowledgeBasePaths: options.knowledgeBase,
@@ -9481,6 +9492,7 @@ async function prepareScanArgumentsFromRecipe(
     invalidRecipe("contains an invalid target");
   }
   const mode = read("mode", "an invalid mode");
+  const leadSources = read("leadSources", "invalid scan inputs");
   const config = recipe["config"];
   if (config === undefined || !isJsonObject(config)) {
     invalidRecipe("contains invalid configuration");
@@ -9580,6 +9592,12 @@ async function prepareScanArgumentsFromRecipe(
           : kind === "working_tree"
             ? DiffTarget.workingTree({ base: reference ?? "HEAD" })
             : "repository",
+    leadSources: leadSources && resolveLeadSources(leadSources, directory),
+    leadWorkers: read("leadWorkers", "an invalid lead worker percentage"),
+    onLeadResolutionFailure: read(
+      "onLeadResolutionFailure",
+      "an invalid lead resolution failure policy",
+    ),
     knowledgeBasePaths: knowledgeBasePaths.map((path) =>
       resolveInputPath(path, directory),
     ),
@@ -13370,6 +13388,17 @@ async function executeScan(
           return;
         }
         refreshProgress(message);
+      },
+      onDependencySources: ({ matched, resolved }) => {
+        const message = matched
+          ? `Readable local source for ${resolved} of ${matched} matched dependency ${matched === 1 ? "version" : "versions"}.`
+          : "No dependency versions matched.";
+        const summary = resolved
+          ? message
+          : `${message} No automatic dependency leads to review.`;
+        writeAboveProgress(() =>
+          errorOutput.write(`codex-security: ${summary}\n`),
+        );
       },
       onWarning: (warning, details) => {
         const message = diagnosticValue(warning);

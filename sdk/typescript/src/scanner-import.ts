@@ -64,6 +64,11 @@ function notificationDescriptors(value: unknown) {
   return (ref: unknown) => component(asRecord(ref)?.["toolComponent"])?.(ref);
 }
 
+export function acceptedSarifSuppression(value: unknown) {
+  const status = record(value, "Suppression")["status"];
+  return status === undefined || status === "accepted";
+}
+
 export function validateSarifRun(
   run: Record<string, unknown>,
   producer: string,

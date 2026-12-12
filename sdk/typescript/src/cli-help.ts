@@ -27,6 +27,10 @@ const SCAN_GROUPS: readonly Group[] = [
     ["path", "diff", "head", "working-tree", "base"],
   ],
   ["Configuration", ["config", "mode", "knowledge-base", "dry-run"]],
+  [
+    "Alerts for local Standard scans",
+    ["leads", "lead-workers", "on-lead-resolution-failure"],
+  ],
   ["Model and authentication", ["auth", "model", "effort", "provider"]],
   [
     "Deep Scan (deep mode only)",
@@ -75,6 +79,9 @@ const VALUE_LABELS: Record<string, string> = {
   config: "file",
   path: "path",
   "knowledge-base": "path",
+  leads: "dependencies|file.sarif",
+  "lead-workers": "percent",
+  "on-lead-resolution-failure": "fail|warn",
   "scan-prompt-file": "file",
   "validation-prompt-file": "file",
   "post-scan-prompt-file": "file",
