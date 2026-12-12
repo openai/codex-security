@@ -157,7 +157,8 @@ export async function readProjectConfig(
   try {
     path = await resolveConfigParent(path);
     const bytes = await readFile(path);
-    if (!isUtf8(bytes)) throw new Error("Expected UTF-8 text.");
+    if (!isUtf8(bytes))
+      throw new Error("Project configuration must be valid UTF-8.");
     text = bytes.toString("utf8");
   } catch (error) {
     throw new ConfigurationError(
