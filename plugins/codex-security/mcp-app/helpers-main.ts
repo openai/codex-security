@@ -192,6 +192,12 @@ function runHelper(): void {
         `Usage: ${command}\nReads workspace or conversation scan settings as JSON on stdin.`,
       ]),
     ),
+    "prepare-scan-completion":
+      "Usage: prepare-scan-completion\nReads stateDirectory and payload.scanId, optionally claimToken, from JSON on stdin.",
+    "complete-scan":
+      "Usage: complete-scan\nReads stateDirectory and scan ownership, turn and cost fields in payload from JSON on stdin.",
+    "complete-budget-exhausted-scan":
+      "Usage: complete-budget-exhausted-scan\nReads stateDirectory and payload.scanId, costJson and optional message from JSON on stdin.",
     "register-cli-scan":
       "Usage: register-cli-scan\nReads a fresh scan registration from JSON on stdin.",
     "get-scan-recipe":
