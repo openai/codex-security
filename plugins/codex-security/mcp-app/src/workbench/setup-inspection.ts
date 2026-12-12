@@ -124,8 +124,8 @@ function scopeFor(path: string, requested: string, deep: boolean) {
   return stripScanText(scope) ? scope : "./" + scope;
 }
 
-function diffTarget(args: Setup, git: ReturnType<typeof gitReader>) {
-  function resolve(revision: string | undefined, label: string) {
+export function commitResolver(git: ReturnType<typeof gitReader>) {
+  return (revision: string | undefined, label: string) => {
     const value = optionalText(revision, 512);
     if (!value) throw new Error(`${label} is required.`);
     const commit = git(
@@ -139,8 +139,11 @@ function diffTarget(args: Setup, git: ReturnType<typeof gitReader>) {
         `${label} does not resolve to a local Git commit: ${value}`,
       );
     return commit;
-  }
+  };
+}
 
+function diffTarget(args: Setup, git: ReturnType<typeof gitReader>) {
+  const resolve = commitResolver(git);
   const kind = args.diffTargetKind;
   if (kind === "range") {
     const baseRevision = resolve(args.diffBaseRevision, "Base revision");

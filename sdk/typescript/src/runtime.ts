@@ -1126,6 +1126,34 @@ export async function runWorkbench(
   args: readonly string[],
   input?: string,
 ): Promise<JsonObject> {
+  // Only the fresh SDK launch shape is eligible. Archives keep their
+  // cancellation handshake and external plugins keep their own protocol.
+  if (
+    args[0] === "register-cli-scan" &&
+    args.length === 6 &&
+    args[1] === "--repository" &&
+    args[3] === "--scan-dir" &&
+    args[5] === "--registration-json-stdin" &&
+    input !== undefined &&
+    process.platform === "linux" &&
+    !process.versions["bun"] &&
+    !options.skipBundledHistory
+  ) {
+    const stateDirectory = await bundledWorkbenchStateDirectory(options);
+    if (stateDirectory !== undefined) {
+      const result = await runWorkbench(
+        { ...options, python: undefined, stateDirectory },
+        ["register-cli-scan"],
+        JSON.stringify({
+          repository: args[2],
+          scanDir: args[4],
+          registration: input,
+        }),
+      );
+      if (result["requiresPython"] !== true) return result;
+      options.signal?.throwIfAborted();
+    }
+  }
   if (
     (input === undefined || args[0] === "save-scan-comparison") &&
     !options.skipBundledHistory &&
@@ -1158,6 +1186,7 @@ export async function runWorkbench(
     const scanHistory =
       (isScanComparison(arguments_[0]) ||
         arguments_[0] === "set-finding-triage" ||
+        arguments_[0] === "register-cli-scan" ||
         arguments_[0] === "get-scan-recipe" ||
         arguments_[0] === "get-scan-feedback" ||
         arguments_[0] === "list-findings" ||
