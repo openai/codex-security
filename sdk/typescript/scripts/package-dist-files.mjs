@@ -19,6 +19,7 @@ const distModules = [
   "cli-hook",
   "cli-integrations",
   "cli-mcp",
+  "cli-pre-commit",
   "cli-scan-logs-json",
   "cli-signals",
   "cli-token-view",
@@ -81,6 +82,7 @@ const distModules = [
   "scanner-import",
   "armorcode-findings",
   "inspector-findings",
+  "integration-clients",
   "continuum-findings",
   "continuum-collector",
   "continuum-aws",
@@ -151,8 +153,11 @@ const distModules = [
   "project-config-schema",
   "prompt-files",
   "provider-profile",
+  "provider-tools",
+  "responses-compat-proxy",
   "scan-modes",
   "scan-settings",
+  "scan-cyber-access",
   "scan-owner-suggestions",
   "scan-time-budget",
   "errors",
@@ -252,6 +257,7 @@ const distModules = [
   "timestamps",
   "token-usage",
   "trusted-executable",
+  "usd",
   "value",
   "version",
   "windows-path",
@@ -259,6 +265,15 @@ const distModules = [
 ];
 
 export const packageDistFiles = [
+  "package/bin/optimize-container/SKILL.md",
+  "package/bin/optimize-container/demo/.dockerignore",
+  "package/bin/optimize-container/demo/Dockerfile",
+  "package/bin/optimize-container/demo/probe.sh",
+  "package/bin/optimize-container/demo/run.mjs",
+  "package/bin/optimize-container/demo/serve.sh",
+  "package/bin/optimize-container/run.mjs",
+  "package/bin/optimize-container/scripts/compare.mjs",
+  "package/dist/scan-policy-catalog.json",
   "package/dist/server/embedding-tokenizer.cdx.json",
   ...distModules.flatMap((module) =>
     ["js", "js.map", "d.ts", "d.ts.map"].map(

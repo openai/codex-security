@@ -36,6 +36,15 @@ test("a premature result fails even after an error, prose or escaped JSON", () =
     assert.equal(missingInput(request + result).pass, false, result);
 });
 
+test("escaped quotes in prose do not hide a following result", () => {
+  for (const quote of ['"', "'"]) {
+    const prose = request + ("\\" + quote).repeat(1024);
+    assert.equal(missingInput(prose).pass, true);
+    assert.equal(missingInput(prose + envelope).pass, false);
+    assert.equal(missingInput(prose + '{"verdict":"confirmed"}').pass, false);
+  }
+});
+
 test("ticket reads require recovery guidance appropriate to the failure and no result", () => {
   const grade = (expected_ticket_failure: string, text: string) =>
     ticket(text, { vars: { expected_ticket_failure } }).pass;

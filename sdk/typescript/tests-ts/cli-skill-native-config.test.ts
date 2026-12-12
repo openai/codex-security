@@ -351,7 +351,7 @@ test.each(["omitted", "explicit"] as const)(
       await storedApiKey(temp.path);
     await writeCodexConfig(join(ambientHome, "config.toml"), {});
     const scanConfig = join(root, "scan.toml");
-    const workerConfig = join(root, "workers.toml");
+    const workerConfigPath = join(root, "workers.toml");
     const workerRuntime: JsonObject =
       settings !== "explicit"
         ? {}
@@ -361,6 +361,7 @@ test.each(["omitted", "explicit"] as const)(
               cli_daybreak: true,
               api_key_cyber_access_programs: true,
               api_key_model_discovery: true,
+              respect_system_proxy: false,
             },
             analytics: { enabled: false },
             otel: {
@@ -370,8 +371,11 @@ test.each(["omitted", "explicit"] as const)(
             },
             responses_api_metadata: { "synthetic.tag": "worker" },
           };
-    await writeCodexConfig(scanConfig, {});
-    await writeCodexConfig(workerConfig, { worker_runtime: workerRuntime });
+    const inheritImageTool = settings === "omitted";
+    await writeCodexConfig(
+      scanConfig,
+      inheritImageTool ? {} : { features: { view_image: false } },
+    );
     const prompt = join(root, "prompt.md");
     await writeFile(prompt, "Synthetic worker request.");
     const executor = new URL(
@@ -395,7 +399,7 @@ test.each(["omitted", "explicit"] as const)(
           CODEX_CLI_PATH: environment["SYNTHETIC_NATIVE_CODEX"],
           CODEX_API_KEY: "SYNTHETIC_KEY",
           CODEX_SECURITY_CONFIG_PATH: scanConfig,
-          CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: workerConfig,
+          CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: workerConfigPath,
         },
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
@@ -422,6 +426,11 @@ test.each(["omitted", "explicit"] as const)(
     };
     try {
       const { baseUrl } = await response();
+      if (settings === "explicit")
+        workerRuntime["openai_base_url"] = new URL("/worker/v1", baseUrl).href;
+      await writeCodexConfig(workerConfigPath, {
+        worker_runtime: workerRuntime,
+      });
       const workerConfig = {
         model_catalog_json: modelCatalog,
         openai_base_url: baseUrl,
@@ -429,7 +438,11 @@ test.each(["omitted", "explicit"] as const)(
           "codex-security": { url: `${baseUrl}/mcp`, enabled: false },
         },
         cli_auth_credentials_store: "file",
-        features: { plugins: false },
+        features: {
+          plugins: false,
+          respect_system_proxy: true,
+          view_image: true,
+        },
         analytics: { enabled: false },
         otel: { environment: "synthetic-shared", exporter: "none" },
       };
@@ -438,7 +451,11 @@ test.each(["omitted", "explicit"] as const)(
       const { threadId, resumed, ...baseline } = await worker("discovery");
       expect(threadId).toBeString();
       expect(resumed).toBe(false);
+      expect(baseline.requestPath).toBe(
+        settings === "explicit" ? "/worker/v1/responses" : "/v1/responses",
+      );
       expect(baseline.program).toBe("standard");
+      expect(baseline.tools.includes("view_image")).toBe(inheritImageTool);
       expect(baseline.daybreak).toBe(settings === "explicit" ? false : null);
       expect(baseline.telemetry).toEqual({
         analyticsEnabled: false,
@@ -448,6 +465,7 @@ test.each(["omitted", "explicit"] as const)(
       });
       if (settings === "explicit")
         expect(baseline.daybreakFeatures).toEqual(workerRuntime["features"]);
+      else expect(baseline.daybreakFeatures.respect_system_proxy).toBe(true);
       expect(await worker("compare")).toMatchObject({
         ...baseline,
         tools: [],

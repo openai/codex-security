@@ -1,3 +1,4 @@
+import { progressEvents } from "./support/dependency-cli-fixture.js";
 import { approvedReview } from "./support/dependency-review-fixture.js";
 import { expect, spyOn, test } from "bun:test";
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
@@ -15,6 +16,7 @@ import {
   indexStackPacket,
   prepareStackInput,
 } from "../src/exploitability/analyzers/stacks/packet.js";
+import { firstPinnedCaller } from "../src/exploitability/analyzers/stacks/observations.js";
 import { resolveSink } from "../src/exploitability/analyzers/stacks/sinks.js";
 import { capture, dependencies } from "./cli-fixtures.js";
 import { git, initGitFixture } from "./git-fixture.js";
@@ -29,6 +31,26 @@ import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const cve = "CVE-2099-0001";
 const condition = "Caller controls the decoder input.";
+
+test("pinned callers resolve only the main Bazel runfiles tree at the selected revision", () => {
+  const sourceRevision = "a".repeat(40);
+  const frame = { name: "request", sourceRevision };
+  const caller = (location: string, line?: number, revision = sourceRevision) =>
+    firstPinnedCaller(
+      { frames: [{ name: "decode" }, { ...frame, location, line }] },
+      0,
+      revision,
+    );
+  const main = "/build/app.runfiles/_main/src/app.js";
+  const expected = { path: "src/app.js", line: 2 };
+  expect(caller(main, 2)).toEqual(expected);
+  expect(caller(main + ":2")).toEqual(expected);
+  expect(caller("C:" + main.replaceAll("/", "\\") + ":2")).toEqual(expected);
+  expect(caller(main, 2, "b".repeat(40))).toBeUndefined();
+  expect(caller("/build/app.runfiles/other/src/app.js:2")).toBeUndefined();
+  expect(caller("/build/src/app.js", 2)).toBeUndefined();
+});
+
 async function sample(root: string, bindSource: boolean) {
   const repo = join(root, "target");
   await mkdir(repo);
@@ -294,6 +316,7 @@ test("invalid captures and catalogs fail before either analyzer starts", async (
     ["legacy.json", /stacks\/v2|unsupported/i],
     ["empty.json", /query|empty/i],
     ["link.json", /symlink|symbolic link|regular file/i],
+    ["link*.json", /symlink|symbolic link|regular file/i],
     ["../", /Supply at least one sink/],
   ] as const) {
     const io = createCliTest(main);
@@ -348,6 +371,49 @@ test("capture parsing preserves input positions, empty searches, and opaque cata
     /duplicate|repeated/i,
   );
 });
+
+test.skipIf(process.platform !== "linux")(
+  "directory and glob inputs catch invalid UTF-8 in capture names and subdirectories",
+  async () => {
+    await using dir = await scopedTemporaryDirectory("stack-filenames-");
+    const { repo, stacksPath } = await sample(dir.path, false);
+    const folder = join(dir.path, "captures");
+    await mkdir(folder);
+    const document = await readFile(stacksPath);
+    await writeFile(join(folder, "\ufffd.json"), document);
+    const load = (input: string) =>
+      prepareStackInput({ repository: repo, input, cve });
+    const inputs = [folder, join(folder, "*.json")];
+    for (const input of inputs)
+      expect((await load(input)).stacks.captures).toHaveLength(1);
+
+    const raw = (parent: string, suffix = "") =>
+      Buffer.concat([
+        Buffer.from(parent + "/"),
+        Buffer.from([0xff]),
+        Buffer.from(suffix),
+      ]);
+    const recursive = join(folder, "**/*.json");
+    await writeFile(raw(folder, ".txt"), "ignored");
+    expect((await load(recursive)).stacks.captures).toHaveLength(1);
+    await mkdir(raw(folder));
+    await writeFile(raw(folder, "/valid.json"), document);
+    await expect(load(recursive)).rejects.toThrow(/UTF-8/u);
+
+    const part = join(folder, "part");
+    await mkdir(part);
+    await writeFile(raw(part), "ignored");
+    await writeFile(join(part, "valid.json"), document);
+    for (const pattern of ["*/valid.json", "{*/valid.json,part/valid.json}"])
+      await expect(load(join(folder, pattern))).rejects.toThrow(/UTF-8/u);
+    const subset = await load(join(folder, "part*/**/*.json"));
+    expect(subset.stacks.captures).toHaveLength(1);
+
+    await writeFile(raw(folder, ".json"), document);
+    for (const input of inputs)
+      await expect(load(input)).rejects.toThrow(/UTF-8/u);
+  },
+);
 
 test("a glob preserves identical captures from separate files in lexical order", async () => {
   await using dir = await scopedTemporaryDirectory("stack-glob-order-");
@@ -409,6 +475,7 @@ for (const mode of [
       }),
     );
     const destination = join(dir.path, "report.json");
+    const progress = join(dir.path, "events.jsonl");
     const advisory = {
       id: cve,
       details: condition,
@@ -477,6 +544,10 @@ for (const mode of [
             await readFile(session.reportFile, "utf8"),
           );
           const [issue] = report.vulnerabilities;
+          if (mode === "hypothesis")
+            expect(
+              await child("query-graph", { search: "decode" }),
+            ).toMatchObject({ matches_found: expect.any(Number) });
           expect(issue.findings).toHaveLength(2);
           expect(issue.findings[0].conclusionClaim.revision).toBe(reviews + 1);
           expect(issue.findings[1].conclusionClaim.revision).toBe(1);
@@ -489,12 +560,12 @@ for (const mode of [
           const decisions = session.assessmentIds.map(
             (assessmentId: string, i: number) => ({
               assessmentId: mode === "duplicate" ? "sample-0" : assessmentId,
-              reason: "Reviewed the cited source and captured frames.",
+              reason: `Reviewed ${assessmentId}.`,
               followUp:
                 !i && challenge ? "Check the decoder guard again." : null,
             }),
           );
-          out.stdout.write(JSON.stringify({ decisions }));
+          out.stdout.write(JSON.stringify({ decisions: decisions.reverse() }));
           return 0;
         }
         investigations++;
@@ -602,6 +673,8 @@ for (const mode of [
       configPath,
       "--report-file",
       destination,
+      "--progress-events",
+      progress,
       "--json",
     ];
     if (mode === "combined")
@@ -642,6 +715,13 @@ for (const mode of [
         issue.analyses.map((a: { analyzer: string }) => a.analyzer),
       ).toEqual(mode === "combined" ? ["repository", "stacks"] : ["stacks"]);
       expect(issue.analyses.at(-1).audit.reviews).toHaveLength(2);
+      const reviewed = (await progressEvents(progress)).filter(
+        (event) => event.type === "reviewed" && event.analyzer === "stacks",
+      );
+      expect(reviewed.map((event) => event.reason)).toEqual([
+        "Reviewed sample-0.",
+        "Reviewed sample-1.",
+      ]);
       if (mode === "hypothesis") expect(lookup).not.toHaveBeenCalled();
       else expect(lookup).toHaveBeenCalled();
     }
