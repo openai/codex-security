@@ -309,6 +309,37 @@ def test_missing_response_details_preserve_confirmed_thread_counts(
     assert tokens["reasoningOutputTokens"] == 0
 
 
+def _last_gap_receipt(writes, reads):
+    last = _response_event(START, "scan-worker", "last", 10, 1, cached_input_tokens=reads)
+    del last["payload"]["thread_token_usage"]
+    last["payload"]["turn_token_usage"] = _tokens(40, 4, cached_input_tokens=None, writes=writes)
+    return last
+
+
+def test_missing_thread_reads_preserve_the_workers_own_snapshot(scan_usage, tmp_path):
+    first, late, current, extra = _gap_receipts(20, 0)
+    for response in (current, extra):
+        for name in ("usage", "turn_token_usage"):
+            del response["payload"][name]["cached_input_tokens"]
+    current["payload"]["thread_token_usage"] = _tokens(80, 8, cached_input_tokens=None)
+    extra["payload"]["thread_token_usage"] = _tokens(100, 10, cached_input_tokens=None)
+
+    # The delayed receipt leaves ten inputs unclassified at 80/8.
+    # The worker's six reads fit there, so the next turn adds none.
+    responses = [
+        current,
+        _token_event(START, 80, 8, cached_input_tokens=6),
+        extra,
+        late,
+        _last_gap_receipt(0, 0),
+        _token_event(START, 110, 11, cached_input_tokens=None),
+    ]
+    following = _token_event(START, 120, 12, cached_input_tokens=6)
+    tokens = _next_turn(scan_usage, tmp_path, first, responses, 20, 0, following)
+    assert tokens["totalTokens"] == 132
+    assert tokens["cachedInputTokens"] == 0
+
+
 @pytest.mark.parametrize("late_position", [0, 1, 2, 3])
 @pytest.mark.parametrize("reads", [0, 6, 10])
 @pytest.mark.parametrize("writes, thread_reads", [(0, 0), (0, None), (10, None), (20, None)])
@@ -330,19 +361,7 @@ def test_later_missing_reads_cannot_validate_a_parent_replay(
             100, 10, cached_input_tokens=0 if later_report == "zero" else None, writes=writes
         )
     if final_receipt:
-        last = _response_event(
-            START,
-            "scan-worker",
-            "last",
-            10,
-            1,
-            cached_input_tokens=None if final_receipt == "missing" else 0,
-        )
-        del last["payload"]["thread_token_usage"]
-        last["payload"]["turn_token_usage"] = _tokens(
-            40, 4, cached_input_tokens=None, writes=writes
-        )
-        responses.append(last)
+        responses.append(_last_gap_receipt(writes, None if final_receipt == "missing" else 0))
         inputs += 10
     responses.insert(late_position, late)
     responses.append(
