@@ -25,6 +25,14 @@ export function completionDocument(bytes: Buffer): Document | undefined {
   return isRecord(value) ? value : undefined;
 }
 
+// Initial publication, replay and interrupted writes must derive identical
+// content-addressed names from the same canonical JSON bytes.
+export function checkpointSnapshot(folder: string, value: unknown) {
+  const bytes = Buffer.from(contractJson(value));
+  const digest = hash("sha256", bytes);
+  return { name: folder + "/" + digest + ".json", digest, bytes };
+}
+
 // An accepted head takes precedence over a partially published canonical set.
 // Require canonical files written after the accepted head.
 function observation(dir: string, input: string, allowHead: boolean) {
@@ -163,9 +171,7 @@ export function captureParent(
   const saved = new Map<string, Buffer>();
   const preservedSources: Record<string, string> = {};
   function record(directory: string, value: unknown) {
-    const bytes = Buffer.from(contractJson(value)),
-      digest = hash("sha256", bytes);
-    const name = directory + "/" + digest + ".json";
+    const { name, digest, bytes } = checkpointSnapshot(directory, value);
     saved.set(name, bytes);
     preservedSources[name] = digest;
     return name;
@@ -280,17 +286,10 @@ export function captureParent(
     };
   for (const key of ["sealedAt", "artifacts", "coverageRef"])
     delete merged[key];
-  const review: Document = { openQuestions: [], ...coverage };
-  if (Array.isArray(review.surfaces))
-    review.surfaces = review.surfaces.map((row) => ({
-      receiptRefs: [],
-      ...row,
-    }));
-  delete review.completeness;
   const documents: [Document, Document, Document] = [
     { ...manifest, scan: merged },
     { findings },
-    review,
+    parentReview(coverage),
   ];
   function verify() {
     if (
@@ -324,6 +323,18 @@ export function captureParent(
       }
     },
   };
+}
+
+export function parentReview(coverage: Document) {
+  const review: Document = { openQuestions: [], ...coverage };
+  if (Array.isArray(review.surfaces))
+    review.surfaces = review.surfaces.map((row) => ({
+      receiptRefs: [],
+      ...row,
+    }));
+  delete review.completeness;
+
+  return review;
 }
 
 export function simpleParent(

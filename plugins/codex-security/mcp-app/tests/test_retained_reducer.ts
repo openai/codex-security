@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { hash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, utimes } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { importSource } from "./import-module.ts";
+import { apiSurface } from "./scan-draft-fixture.ts";
 import {
   finding,
   recoveryPair,
@@ -14,6 +15,82 @@ import { writePrivateFile } from "./workbench-command-fixture.ts";
 const { mergeSavedResults } = await importSource(
   "src/workbench/retained-coverage.ts",
 );
+
+function mergeFor(
+  root: string,
+  scanId: string | undefined,
+  workers: Record<string, unknown>[],
+  projectWorkerCoverage = false,
+) {
+  assert.ok(scanId);
+  const binding = {
+    coverageMode: "deep_repository",
+    scope: { includePaths: ["."], excludePaths: [] },
+  };
+  return (selection = {}) =>
+    mergeSavedResults(root, scanId, binding, workers, [], {
+      reason: "Stopped",
+      stopped: true,
+      scanMode: "deep",
+      projectWorkerCoverage,
+      ...selection,
+    });
+}
+
+for (const state of ["canceled", "checkpoint only", "incomplete", "complete"])
+  test(`projected findings keep their registered worker and review authority (${state})`, async (t) => {
+    const {
+      recovered: { root, context },
+    } = await recoveryPair(t, "deep");
+    const dir = join(
+      root,
+      "artifacts/deep_discovery/workers/discovery-1/output",
+    );
+    const row = finding("Recovered");
+    row.provenance.workerId = "unrelated";
+    const reportPath = "findings/example/example.md";
+    row.writeup = { reportPath };
+    await writePrivateFile(join(dir, reportPath), "Worker report");
+    await writePrivateFile(join(root, reportPath), "Different parent report");
+    const payload = JSON.stringify({
+      scanId: context.scanId,
+      complete: state !== "incomplete",
+      findings: [row],
+      reviewState: {
+        surfaces: [apiSurface("needs_follow_up", [])],
+        deferred: [],
+        explicitExclusions: [],
+      },
+    });
+    if (state === "checkpoint only") {
+      const checkpoint = hash("sha256", payload) + ".json";
+      await writePrivateFile(join(dir, "checkpoints", checkpoint), payload);
+      await writePrivateFile(
+        join(dir, "checkpoint-head.json"),
+        JSON.stringify({ checkpoint }),
+      );
+    } else await writePrivateFile(join(dir, "result.json"), payload);
+    const status = state === "canceled" ? "canceled" : "succeeded";
+    const worker = savedWorker(dir, "registered", status);
+    const merge = mergeFor(root, context.scanId, [worker], true);
+    const live = await merge();
+    const { scan } = live[0];
+    const replay = await merge({
+      frozenSourceDigests: scan.preservedSources,
+      checkpointHeads: scan.preservedCheckpointHeads,
+    });
+    for (const [, { findings }, review] of [live, replay]) {
+      assert.equal(findings.length, 1);
+      assert.equal(findings[0].provenance.workerId, "registered");
+      assert.ok(!("writeup" in findings[0]));
+      assert.equal(
+        review.surfaces[0].id,
+        state === "complete"
+          ? "registered-attempt-1-surface-1"
+          : "registered/api",
+      );
+    }
+  });
 
 for (const archived of [false, true]) {
   test(`a frozen reduction retains the latest numbered ${archived ? "archived" : "committed"} iteration`, async (t) => {
@@ -55,18 +132,7 @@ for (const archived of [false, true]) {
       "Selected",
       archived,
     );
-    const merge = (frozen = {}) =>
-      mergeSavedResults(
-        root,
-        context.scanId,
-        {
-          coverageMode: "deep_repository",
-          scope: { includePaths: ["."], excludePaths: [] },
-        },
-        workers,
-        [],
-        { reason: "Stopped", stopped: true, scanMode: "deep", ...frozen },
-      );
+    const merge = mergeFor(root, context.scanId, workers);
     const documents = await merge();
     const { preservedSources, preservedCheckpointHeads, threatModel } =
       documents[0].scan;
@@ -125,6 +191,11 @@ test("a legacy reducer may strengthen an identified report without duplicating i
     join(reduction, "result.json"),
     JSON.stringify({ scanId: source.scanId, findings: [revised] }),
   );
+  // Equal clocks must stay equal across live reads and frozen nanosecond
+  // observations, even where converting the epoch to Number loses precision.
+  const tied = 1700000000.000007;
+  for (const dir of [discovery, reduction])
+    await utimes(join(dir, "result.json"), tied, tied);
   await normal.writeFindings([revised], { complete: true });
   const result = await recover({
     workers: [

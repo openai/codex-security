@@ -30,9 +30,23 @@ export function getWorkerOutputs(
     path.includes("\\")
   )
     return;
-  const attempts = workerAttemptsPath(path);
+  const saved = workerArchives(path, readDirectory);
+  if (!saved) return;
+  const { archives, latest } = saved;
   const current = { path, attempt: worker.attempt, archived: false };
-  const outputs = [current];
+  if (worker.kind === "discovery" && !current.attempt) {
+    current.attempt = latest + 1;
+    if (!Number.isSafeInteger(current.attempt)) return;
+  }
+  return [current, ...archives];
+}
+
+export function workerArchives(
+  path: string,
+  readDirectory: ReturnType<typeof openScanReadRoot>["readDirectory"],
+) {
+  const attempts = workerAttemptsPath(path);
+  const archives = [];
   const seen = new Set<number>();
   let latest = 0;
   try {
@@ -47,14 +61,10 @@ export function getWorkerOutputs(
       if (!Number.isSafeInteger(attempt) || seen.has(attempt)) return;
       seen.add(attempt);
       latest = Math.max(latest, attempt);
-      outputs.push({ path: attempts + "/" + name, attempt, archived: true });
+      archives.push({ path: attempts + "/" + name, attempt, archived: true });
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
-  if (worker.kind === "discovery" && !current.attempt) {
-    current.attempt = latest + 1;
-    if (!Number.isSafeInteger(current.attempt)) return;
-  }
-  return outputs;
+  return { archives, latest };
 }

@@ -1,7 +1,6 @@
 import { hash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
-import { contractJson } from "../contract-json";
 import { isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
 import {
@@ -9,15 +8,14 @@ import {
   type CompletionScan,
   type workbenchCompletionBinding,
 } from "./completion-binding";
-import { captureParent, completionDocument } from "./completion-parent";
+import { captureParent, checkpointSnapshot } from "./completion-parent";
 import { trustedRoot } from "./finding-artifacts";
 import {
-  frozenParent,
+  retainedEvidence,
   publishedSelection,
   retainedTarget,
 } from "./frozen-parent";
 import {
-  captureSavedResults,
   frozenSelection,
   observeDrafts,
   savedInputs,
@@ -26,7 +24,6 @@ import {
   observeWorkers,
   savedWorkers,
   type Observations,
-  type WorkerDraft,
 } from "./worker-observation";
 import { projectWorkers, type Draft } from "./worker-retention";
 
@@ -34,9 +31,11 @@ type Fields = Record<string, unknown>;
 type Binding = ReturnType<typeof workbenchCompletionBinding>;
 
 function workerOrder(scan: CompletionScan, sources: Observations["sources"]) {
-  const data = Buffer.from(contractJson({ scanId: scan.id, sources }));
-  const digest = hash("sha256", data),
-    name = "source-order/" + digest + ".json";
+  const {
+    bytes: data,
+    digest,
+    name,
+  } = checkpointSnapshot("source-order", { scanId: scan.id, sources });
   const preservedSources: Record<string, string> = Object.fromEntries(
     Object.entries(sources).map(([key, value]) => [key, value.digest]),
   );
@@ -68,129 +67,39 @@ function noParent(dir: string) {
   }
 }
 
-// Each recovery can add a new immutable ordering record. Every earlier
-// observation, including its clock, must still belong to the selection.
-function verifyWorkerSelection(
-  scan: CompletionScan,
-  current: Observations,
-  model?: WorkerDraft["model"],
-  body = publishedSelection(scan),
-) {
-  const dir = String(scan.scan_dir);
-  if (!body || !noParent(dir)) return;
-  const state = JSON.parse(String(scan.retained_source_digests_json));
-  const selected = isRecord(state?.sources) ? state.sources : state;
-  const heads = JSON.parse(String(scan.retained_checkpoint_heads_json));
-  if (
-    !isRecord(selected) ||
-    !isRecord(heads) ||
-    !isDeepStrictEqual(body.preservedSources, selected) ||
-    !isDeepStrictEqual(body.preservedCheckpointHeads, heads)
-  )
-    return;
-  if (model && Object.hasOwn(selected, model.source)) {
-    if (
-      !isDeepStrictEqual(state, {
-        sources: selected,
-        threatModelSource: model.source,
-      }) ||
-      !isDeepStrictEqual(body.threatModel, model.value)
-    )
-      return;
-  } else if ("threatModel" in body || state !== selected) return;
-  const known = Object.fromEntries(
-    Object.entries(current.sources).filter(([name]) =>
-      Object.hasOwn(selected, name),
-    ),
-  );
-  const previousHeads = Object.fromEntries(
-    Object.entries(current.heads).filter(([, name]) =>
-      Object.hasOwn(known, name),
-    ),
-  );
-  if (!Object.keys(known).length || !isDeepStrictEqual(heads, previousHeads))
-    return;
-  const previous = workerOrder(scan, known);
-  const orders: Record<string, string> = {};
-  for (const [path, digest] of Object.entries(selected)) {
-    if (Object.hasOwn(known, path)) {
-      if (known[path].digest !== digest) return;
-      continue;
-    }
-    if (
-      typeof digest !== "string" ||
-      !/^[0-9a-f]{64}$/u.test(digest) ||
-      path !== "source-order/" + digest + ".json"
-    )
-      return;
-    const data = readCompletionFile(dir, path);
-    if (!data || hash("sha256", data) !== digest) return;
-    const record = completionDocument(data);
-    if (
-      !isRecord(record?.sources) ||
-      record.scanId !== scan.id ||
-      Object.keys(record).length !== 2 ||
-      !Object.entries(record.sources).every(
-        ([name, value]) =>
-          Object.hasOwn(known, name) && isDeepStrictEqual(known[name], value),
-      )
-    )
-      return;
-    orders[path] = digest;
-  }
-  if (!Object.hasOwn(orders, previous.name)) return;
-  return { known, orders };
-}
+// Immutable snapshots remain part of the seal even after another head is
+// selected. Compare only current evidence with the live worker directories.
+const headSnapshot = /(?:^|\/)checkpoint-heads\/[a-f0-9]{64}\.json$/u;
 
-// A published result is current only while the selected inputs and their
-// heads still match. Complex parent histories and reducers need the full
-// source comparison even if there are no live discovery workers.
-export function unchangedSelection(db: DatabaseSync, scan: CompletionScan) {
-  const body = publishedSelection(scan);
-  if (!body || !isRecord(body.preservedSources)) return false;
-  const workers = savedWorkers(db, String(scan.id));
-  if (!workers.length && frozenParent(scan, body)) return true;
-  const observed = workers.length ? observeWorkers(db, scan) : undefined;
-  if (observed && !observed.saved.size) {
-    const model = observed.drafts.find((draft) => draft.model)?.model;
-    if (
-      Object.keys(body.preservedSources).some((name) =>
-        name.startsWith("checkpoints/"),
-      )
-    ) {
-      if (frozenParent(scan, body, observed.observations, model)) return true;
-    } else {
-      const previous = verifyWorkerSelection(
-        scan,
-        observed.observations,
-        model,
-        body,
-      );
-      if (isDeepStrictEqual(previous?.known, observed.observations.sources))
-        return true;
-    }
-  }
+export function unchangedSelection(
+  db: DatabaseSync,
+  scan: CompletionScan,
+  preserve = false,
+) {
   try {
-    const dir = String(scan.scan_dir);
-    const id = String(scan.id);
-    const state = JSON.parse(String(scan.retained_source_digests_json));
-    const sources = state.sources ?? state;
-    const heads = JSON.parse(String(scan.retained_checkpoint_heads_json));
+    const published = publishedSelection(scan);
+    const retained = retainedEvidence(scan);
+    if (!published || !retained || retained.replayingRecovery) return false;
+    const { frozenSourceDigests: sources, checkpointHeads: heads } = retained;
     if (
-      !isDeepStrictEqual(body.preservedSources, sources) ||
-      !isDeepStrictEqual(body.preservedCheckpointHeads, heads)
+      !isDeepStrictEqual(published.preservedSources, sources) ||
+      !isDeepStrictEqual(published.preservedCheckpointHeads, heads)
     )
       return false;
+    const dir = String(scan.scan_dir),
+      id = String(scan.id);
     frozenSelection(dir, id, sources, heads);
-    const locations = savedInputs(dir, workers).map(({ path }) => path);
+    if (preserve) return true;
+
+    const locations = savedInputs(dir, savedWorkers(db, id)).map(
+      ({ path }) => path,
+    );
     const current = observeDrafts(dir, id, locations);
-    // Recovery retains older head snapshots as evidence. Only the selected
-    // head for each worker has a corresponding live observation.
     const activeHeads = new Set(Object.values(heads));
     const selected = Object.keys(sources).filter(
       (path) =>
         !path.startsWith("source-order/") &&
-        (!path.includes("/checkpoint-heads/") || activeHeads.has(path)),
+        (!headSnapshot.test(path) || activeHeads.has(path)),
     );
     return (
       Object.keys(current.sources).length === selected.length &&
@@ -200,25 +109,21 @@ export function unchangedSelection(db: DatabaseSync, scan: CompletionScan) {
       isDeepStrictEqual(current.heads, heads)
     );
   } catch {
+    // A damaged live draft requires recovery. It must not block reads of
+    // findings from a previously verified, sealed publication.
     return false;
   }
 }
 
-// Reconcile a later selection by an existing discovery worker using the
+// Reconcile new and updated discovery workers in one pass using the
 // immutable inputs and clocks of the original stopped publication.
-export async function recoverWorkerCheckpoints(
-  db: DatabaseSync,
+export function extendWorkerSelection(
   scan: CompletionScan,
-  binding: Binding,
-  retained: {
-    frozenSourceDigests: Record<string, string>;
-    checkpointHeads: Record<string, string | null>;
-    replayingRecovery: boolean;
-  },
+  workers: ReturnType<typeof savedWorkers>,
+  retained: NonNullable<ReturnType<typeof retainedEvidence>>,
 ) {
   const dir = String(scan.scan_dir),
     id = String(scan.id);
-  const workers = savedWorkers(db, id);
   const published = publishedSelection(scan);
   if (
     !published ||
@@ -227,54 +132,60 @@ export async function recoverWorkerCheckpoints(
     workers.some((row) => row.kind !== "setup" && row.kind !== "discovery")
   )
     return;
-  const sources = { ...retained.frozenSourceDigests };
+  const { frozenSourceDigests, checkpointHeads } = retained;
+  if (retained.replayingRecovery) {
+    if (
+      Object.entries(published.preservedSources).some(
+        ([path, digest]) => frozenSourceDigests[path] !== digest,
+      )
+    )
+      return;
+    return { frozenSourceDigests, checkpointHeads };
+  }
   if (
-    Object.entries(published.preservedSources).some(
-      ([path, digest]) => sources[path] !== digest,
+    !isDeepStrictEqual(published.preservedSources, frozenSourceDigests) ||
+    !isDeepStrictEqual(published.preservedCheckpointHeads, checkpointHeads)
+  )
+    return;
+  const sources = { ...frozenSourceDigests };
+  const pendingSnapshots = new Map<string, Buffer>();
+  const locations = savedInputs(dir, workers)
+    .map((input) => input.path)
+    .filter(Boolean);
+  const observe = () => observeDrafts(dir, id, locations, retained);
+  const current = observe();
+  if (
+    Object.keys(checkpointHeads).some(
+      (owner) => !Object.hasOwn(current.heads, owner),
     )
   )
     return;
-  let heads = retained.checkpointHeads;
-  let verify = () => {};
-  const pendingSnapshots = new Map<string, Buffer>();
-  if (!retained.replayingRecovery) {
+  const { heads } = current;
+  // Missing or rewritten published inputs cannot be replaced by new files.
+  for (const [path, digest] of Object.entries(sources))
     if (
-      !isDeepStrictEqual(published.preservedSources, sources) ||
-      !isDeepStrictEqual(published.preservedCheckpointHeads, heads)
+      !path.startsWith("source-order/") &&
+      !headSnapshot.test(path) &&
+      current.sources[path]?.digest !== digest
     )
       return;
-    const locations = savedInputs(dir, workers)
-      .map((input) => input.path)
-      .filter(Boolean);
-    const observe = () => observeDrafts(dir, id, locations, true);
-    const current = observe();
-    if (
-      isDeepStrictEqual(heads, current.heads) ||
-      Object.keys(heads).some((owner) => !Object.hasOwn(current.heads, owner))
-    )
-      return;
-    heads = current.heads;
-    // Missing or rewritten published inputs cannot be replaced by new files.
-    for (const [path, digest] of Object.entries(sources))
-      if (
-        !path.startsWith("source-order/") &&
-        !path.includes("/checkpoint-heads/") &&
-        current.sources[path]?.digest !== digest
-      )
-        return;
-    const added = Object.fromEntries(
-      Object.entries(current.sources).filter(
-        ([path]) => !Object.hasOwn(sources, path),
-      ),
-    );
-    if (Object.keys(added).length) {
-      const order = workerOrder(scan, added);
-      Object.assign(sources, order.preservedSources);
-      pendingSnapshots.set(order.name, order.data);
-    }
-    for (const [path, bytes] of current.writes)
-      if (Object.hasOwn(added, path)) pendingSnapshots.set(path, bytes);
-    verify = () => {
+  const added = Object.fromEntries(
+    Object.entries(current.sources).filter(
+      ([path]) => !Object.hasOwn(sources, path),
+    ),
+  );
+  if (Object.keys(added).length) {
+    const order = workerOrder(scan, added);
+    Object.assign(sources, order.preservedSources);
+    pendingSnapshots.set(order.name, order.data);
+  } else if (isDeepStrictEqual(checkpointHeads, heads)) return;
+  for (const [path, bytes] of current.writes)
+    if (Object.hasOwn(added, path)) pendingSnapshots.set(path, bytes);
+  return {
+    frozenSourceDigests: sources,
+    checkpointHeads: heads,
+    pendingSnapshots,
+    verify() {
       const after = observe();
       if (
         !noParent(dir) ||
@@ -282,34 +193,6 @@ export async function recoverWorkerCheckpoints(
         !isDeepStrictEqual(current.heads, after.heads)
       )
         throw new Error("Saved worker evidence changed during recovery.");
-    };
-  }
-  const warnings: string[] = [],
-    selectedModelSource: string[] = [];
-  const plan = await captureSavedResults(
-    dir,
-    id,
-    { ...binding, target: retainedTarget(binding) },
-    workers,
-    warnings,
-    {
-      reason: "",
-      stopped: false,
-      scanMode: String(scan.mode),
-      projectWorkerCoverage: true,
-      frozenSourceDigests: sources,
-      checkpointHeads: heads,
-      pendingSnapshots,
-      selectedModelSource,
-    },
-  );
-  return {
-    documents: plan.documents,
-    modelSource: selectedModelSource[0],
-    warnings,
-    async publishCheckpoint() {
-      verify();
-      await plan.publishCheckpoint();
     },
   };
 }
@@ -336,12 +219,11 @@ export function captureWorkers(
   scan: CompletionScan,
   binding: Binding,
   manifest?: Fields,
-  {
-    preserveReduction = false,
-    recovering = false,
-  }: { preserveReduction?: boolean; recovering?: boolean } = {},
+  { preserveReduction = false }: { preserveReduction?: boolean } = {},
 ) {
   const dir = String(scan.scan_dir);
+  // Once a selection is frozen, only replay or explicit recovery may use it.
+  if (scan.retained_source_digests_json !== null) return;
   const deadline = !("status" in binding);
   const observed = observeWorkers(db, scan, preserveReduction, deadline);
   if (
@@ -377,8 +259,7 @@ export function captureWorkers(
       return;
   }
   const workerOnly = () =>
-    noParent(dir) &&
-    (recovering || !readCompletionFile(dir, "scan-manifest.json"));
+    noParent(dir) && !readCompletionFile(dir, "scan-manifest.json");
   if (!captured && !workerOnly()) return;
   // Keep the parent checkpoint and its embedded review state untouched
   // when adding worker evidence to the materialized documents.
@@ -426,40 +307,6 @@ export function captureWorkers(
   )
     return;
   const selected = body.preservedSources as Record<string, string>;
-  if (recovering) {
-    const previous = verifyWorkerSelection(scan, observations, model);
-    if (!previous || captured) return;
-    const owner = (name: string) =>
-      name.replace(
-        /\/(?:result\.json|(?:checkpoints|checkpoint-heads)\/[^/]+)$/u,
-        "",
-      );
-    const known = new Set(Object.keys(previous.known).map(owner));
-    if (
-      Object.keys(observations.sources).some(
-        (name) =>
-          known.has(owner(name)) &&
-          (!Object.hasOwn(previous.known, name) || files.has(name)),
-      )
-    )
-      return;
-    Object.assign(selected, previous.orders);
-  } else if (
-    scan.retained_source_digests_json !== null &&
-    (captured ||
-      files.size ||
-      !isDeepStrictEqual(
-        model
-          ? { sources: selected, threatModelSource: model.source }
-          : selected,
-        JSON.parse(String(scan.retained_source_digests_json)),
-      ) ||
-      !isDeepStrictEqual(
-        body.preservedCheckpointHeads,
-        JSON.parse(String(scan.retained_checkpoint_heads_json)),
-      ))
-  )
-    return;
   const root = openScanReadRoot(dir, true);
   const identity = root.verify();
   root.close();
@@ -495,8 +342,7 @@ export function captureWorkers(
             observed,
             observeWorkers(db, scan, preserveReduction, deadline),
           ) ||
-          (!captured && !workerOnly()) ||
-          (recovering && !verifyWorkerSelection(scan, observations, model))
+          (!captured && !workerOnly())
         )
           throw new Error("Saved worker evidence changed during preparation.");
         if (captured && preserveReduction) captured.verify();

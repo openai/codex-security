@@ -57,11 +57,21 @@ async function stoppedWorker(t: TestContext) {
   const manifest = () => readFile(join(scanDir, "scan-manifest.json"), "utf8");
   const original = await manifest();
   const second = await write("first", "second");
-  return { head, write, run, manifest, original, second, openDatabase };
+  return {
+    head,
+    write,
+    run,
+    manifest,
+    original,
+    second,
+    openDatabase,
+    deepScan,
+  };
 }
 
 test("only explicit recovery can extend a stopped worker's selected checkpoints", async (t) => {
-  const { run, manifest, original } = await stoppedWorker(t);
+  const { run, manifest, original, openDatabase, deepScan } =
+    await stoppedWorker(t);
   assert.equal((await run("get-scan")).resultsRecoveryNeeded, true);
   assert.equal((await run("preserve-scan-results")).findings.length, 1);
   assert.equal(await manifest(), original);
@@ -79,10 +89,46 @@ test("only explicit recovery can extend a stopped worker's selected checkpoints"
     assert.equal(selected.preservedSources[path], digest);
   assert.deepEqual(await run("recover-scan-results"), recovered);
   assert.equal(await manifest(), published);
+
+  // Another worker can finish after an earlier worker has changed its head.
+  const late = await createWorkerFixture(deepScan, "late", "discovery");
+  await writePrivateFile(
+    late.resultPath,
+    JSON.stringify({
+      scanId: deepScan.scanId,
+      findings: [finding("late", "fixture.py")],
+      reviewState: { surfaces: [], deferred: [] },
+    }),
+  );
+  openDatabase()
+    .prepare(
+      `INSERT INTO deep_scan_workers(id,scan_id,kind,status,prompt_path,artifact_dir,attempt,created_at,updated_at)
+     SELECT ?,scan_id,'discovery','canceled',?,?,1,updated_at,updated_at FROM deep_scan_runs WHERE scan_id=?`,
+    )
+    .run(late.id, late.promptPath, late.artifactDir, deepScan.scanId);
+  const combined = await run("recover-scan-results");
+  assert.deepEqual(
+    combined.findings.map((item: { title: string }) => item.title).sort(),
+    [
+      "Unsafe request output first",
+      "Unsafe request output late",
+      "Unsafe request output second",
+    ],
+  );
+  assert.equal(combined.resultsRecoveryNeeded, false);
+  assert.deepEqual(await run("recover-scan-results"), combined);
 });
 
 test("a missing, ambiguous or malformed worker head cannot replace sealed evidence", async (t) => {
   const { run, head, second, manifest, original } = await stoppedWorker(t);
+  await writeFile(head, "{");
+  const sealed = await run("get-scan");
+  assert.equal(sealed.resultsRecoveryNeeded, true);
+  assert.deepEqual(
+    sealed.findings.map((item: { title: string }) => item.title),
+    ["Unsafe request output first"],
+  );
+  await assert.rejects(run("recover-scan-results"), /JSON|checkpoint/i);
   await unlink(head);
   await assert.rejects(
     run("recover-scan-results"),

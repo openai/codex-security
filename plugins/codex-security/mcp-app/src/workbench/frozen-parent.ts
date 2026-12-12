@@ -5,195 +5,152 @@ import { isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
 import {
   readCompletionFile,
+  readCompletionArtifact,
   type CompletionScan,
   type workbenchCompletionBinding,
 } from "./completion-binding";
 import { completionDocument, simpleParent } from "./completion-parent";
-import type { Observations, WorkerDraft } from "./worker-observation";
 
 export const publicationWarning =
   "Saved scan evidence remains on disk; result publication needs follow-up:";
 
-type Fields = Record<string, unknown>;
-
-// The native reader admits one immutable parent observation. Older layouts,
-// multiple observations and any new evidence require chronology reconciliation.
-export function frozenParent(
-  scan: CompletionScan,
-  body?: Fields,
-  workers?: Observations,
-  model?: WorkerDraft["model"],
-) {
-  if (
-    !scan.retained_source_digests_json ||
-    !scan.retained_checkpoint_heads_json
-  )
-    return;
-  const retained: unknown = JSON.parse(
-    String(scan.retained_source_digests_json),
-  );
-  const heads: unknown = JSON.parse(
+export function retainedEvidence(scan: CompletionScan) {
+  if (scan.retained_source_digests_json === null) return;
+  const state: unknown = JSON.parse(String(scan.retained_source_digests_json));
+  const selected: unknown = JSON.parse(
     String(scan.retained_checkpoint_heads_json),
   );
-  if (!isRecord(retained) || !isRecord(heads) || "heads" in heads) return;
-  const wrapped = isRecord(retained.sources);
-  const sources = wrapped ? retained.sources : retained;
-  const workerCount = Object.keys(workers?.sources ?? {}).length;
+  if (!isRecord(state) || (selected !== null && !isRecord(selected)))
+    throw new Error("Malformed stopped scan state.");
+  const sources = isRecord(state.sources) ? state.sources : state;
+  if (!Object.values(sources).every((value) => typeof value === "string"))
+    throw new Error("Invalid saved source digest.");
   if (
-    !isRecord(sources) ||
-    Object.keys(sources).length - workerCount < 3 ||
-    (wrapped &&
-      Object.keys(retained).some(
-        (name) => !["sources", "threatModelSource"].includes(name),
-      ))
+    isRecord(selected?.heads) &&
+    selected.recoveryBaseDigest !== scan.seal_manifest_digest
   )
-    return;
+    throw new Error("Stopped scan changed after selection.");
+  const heads = isRecord(selected?.heads) ? selected.heads : (selected ?? {});
   if (
-    body &&
-    (!isDeepStrictEqual(body.preservedSources, sources) ||
-      !isDeepStrictEqual(body.preservedCheckpointHeads, heads))
+    !Object.values(heads).every(
+      (value) => value === null || typeof value === "string",
+    )
   )
-    return;
-  const dir = String(scan.scan_dir),
-    root = openScanReadRoot(dir, true);
+    throw new Error("Invalid saved checkpoint head.");
+  if (
+    state.threatModelSource !== undefined &&
+    (typeof state.threatModelSource !== "string" ||
+      !Object.hasOwn(sources, state.threatModelSource))
+  )
+    throw new Error("Missing saved threat model source.");
+  return {
+    frozenSourceDigests: sources as Record<string, string>,
+    checkpointHeads: heads as Record<string, string | null>,
+    replayingRecovery: isRecord(selected?.heads),
+    modelSource: state.threatModelSource,
+    pendingOrder:
+      typeof state.pendingOrder === "string" ? state.pendingOrder : undefined,
+  };
+}
+
+// A compact parent-only retry has exactly one checkpoint, head and order.
+// Multi-source selections are replayed by captureSavedResults instead.
+export function frozenParent(scan: CompletionScan) {
+  const retained = retainedEvidence(scan);
+  if (!retained || retained.replayingRecovery || retained.pendingOrder) return;
+  const {
+    frozenSourceDigests: sources,
+    checkpointHeads: heads,
+    modelSource,
+  } = retained;
+  if (Object.keys(sources).length !== 3) return;
+  const dir = String(scan.scan_dir);
+  const root = openScanReadRoot(dir, true);
   try {
-    function load(directory: string, limit: number) {
-      const files = root.readDirectory(directory);
-      if (!files.length || files.length > limit) return;
-      const entries = [];
-      for (const file of files) {
-        const name = file.name.toString();
-        if (!/^[a-f0-9]{64}[.]json$/u.test(name)) return;
-        const path = directory + "/" + name;
-        const digest = (sources as Fields)[path];
-        if (typeof digest !== "string") return;
-        const bytes = readCompletionFile(dir, path);
-        const value = bytes && completionDocument(bytes);
-        if (!value || hash("sha256", contractJson(value)) !== digest) return;
-        // Raw typed inputs can name the original JSON bytes instead.
-        if (
-          name !== digest + ".json" &&
-          (directory !== "checkpoints" ||
-            name !== hash("sha256", bytes!) + ".json")
-        )
-          return;
-        entries.push({ value, name, digest, path });
-      }
-      return entries;
+    function load(folder: string) {
+      const entries = root.readDirectory(folder);
+      if (entries.length !== 1) return;
+      const name = entries[0].name.toString(),
+        path = folder + "/" + name;
+      const digest = sources[path];
+      if (!/^[a-f0-9]{64}\.json$/u.test(name) || !digest) return;
+      const bytes = readCompletionFile(dir, path);
+      const value = bytes && completionDocument(bytes);
+      if (!bytes || !value || hash("sha256", contractJson(value)) !== digest)
+        return;
+      if (
+        name !== digest + ".json" &&
+        (folder !== "checkpoints" || name !== hash("sha256", bytes) + ".json")
+      )
+        return;
+      return { value, name, path, digest };
     }
-    const checkpoints = load(
-        "checkpoints",
-        Object.keys(sources).length - workerCount - 2,
-      ),
-      head = load("checkpoint-heads", 1)?.[0],
-      order = load("source-order", 1)?.[0];
+    const canonical = load("checkpoints"),
+      head = load("checkpoint-heads"),
+      order = load("source-order");
     if (
-      !checkpoints ||
+      !canonical ||
       !head ||
       !order ||
-      checkpoints.length + 2 + workerCount !== Object.keys(sources).length
+      (modelSource && modelSource !== canonical.path)
     )
       return;
     const { parentContext, sources: times } = order.value;
-    if (
-      order.value.scanId !== scan.id ||
-      !isRecord(parentContext) ||
-      !isRecord(times)
-    )
-      return;
-    const canonical = checkpoints.find(
-      (item) => item.path === parentContext.canonical,
-    );
-    if (!canonical) return;
-    if (
-      wrapped &&
-      retained.threatModelSource !== canonical.path &&
-      (canonical.value.threatModel != null ||
-        !model ||
-        retained.threatModelSource !== model.source ||
-        !workers?.sources[model.source] ||
-        !isDeepStrictEqual(body?.threatModel, model.value))
-    )
-      return;
     const { checkpoint, inputCheckpoint, observedAtNs } = head.value;
+    const selected = Object.hasOwn(heads, ".");
     const selection =
       inputCheckpoint === undefined
         ? { checkpoint }
         : { checkpoint, inputCheckpoint };
-    if (
-      inputCheckpoint === undefined
-        ? checkpoints.length > 3
-        : scan.mode !== "deep" ||
-          !checkpoints.some((item) => item.name === inputCheckpoint)
-    )
-      return;
     const validTime = (value: unknown) =>
       typeof value === "string" && /^-?[0-9]+$/u.test(value);
     if (
+      checkpoint !== canonical.name ||
+      (inputCheckpoint !== undefined &&
+        (scan.mode !== "deep" || inputCheckpoint !== checkpoint)) ||
       !validTime(observedAtNs) ||
-      !validTime(parentContext.canonicalObservedAtNs) ||
       !isDeepStrictEqual(head.value, { ...selection, observedAtNs }) ||
-      !checkpoints.some((item) => item.name === checkpoint)
-    )
-      return;
-    const selected = Object.hasOwn(heads, ".");
-    if (
-      !isDeepStrictEqual(heads, {
-        ...workers?.heads,
-        ...(selected ? { ".": head.path } : {}),
-      }) ||
+      !isDeepStrictEqual(heads, selected ? { ".": head.path } : {}) ||
+      order.value.scanId !== scan.id ||
+      !isRecord(parentContext) ||
+      !validTime(parentContext.canonicalObservedAtNs) ||
+      (!selected && parentContext.canonicalObservedAtNs !== observedAtNs) ||
       !isDeepStrictEqual(parentContext, {
         canonical: canonical.path,
         canonicalObservedAtNs: parentContext.canonicalObservedAtNs,
         ...(selected ? { head: head.path } : {}),
-      })
-    )
-      return;
-    if (
-      !selected &&
-      (checkpoints.length !== 1 ||
-        parentContext.canonicalObservedAtNs !== observedAtNs)
-    )
-      return;
-    if (
-      Object.keys(times).length !== checkpoints.length + 1 + workerCount ||
-      Object.entries(workers?.sources ?? {}).some(
-        ([name, item]) =>
-          sources[name] !== item.digest ||
-          !isDeepStrictEqual(times[name], item),
-      ) ||
+      }) ||
+      !isRecord(times) ||
+      Object.keys(times).length !== 2 ||
       !isDeepStrictEqual(times[head.path], {
         digest: head.digest,
         observedAtNs,
       })
     )
       return;
-    for (const item of checkpoints) {
-      const seen = times[item.path];
-      if (
-        !isRecord(seen) ||
-        !validTime(seen.observedAtNs) ||
-        seen.digest !== item.digest ||
-        item.value.scanId !== scan.id ||
-        !Array.isArray(item.value.findings) ||
-        !isRecord(item.value.reviewState) ||
-        !simpleParent(item.value.findings, item.value.reviewState)
-      )
-        return;
-    }
-    const live = root.openFile("checkpoint-head.json");
-    if (live) {
-      try {
-        if (!selected || String(live.stat().mtimeNs) !== observedAtNs) return;
-        const bytes = readCompletionFile(dir, "checkpoint-head.json");
-        if (!bytes || !isDeepStrictEqual(completionDocument(bytes), selection))
-          return;
-      } finally {
-        live.close();
-      }
-    } else if (selected) return;
+    const seen = times[canonical.path];
+    const { scanId, findings, reviewState } = canonical.value;
+    if (
+      !isRecord(seen) ||
+      !validTime(seen.observedAtNs) ||
+      seen.digest !== canonical.digest ||
+      scanId !== scan.id ||
+      !Array.isArray(findings) ||
+      !isRecord(reviewState) ||
+      !simpleParent(findings, reviewState)
+    )
+      return;
+    const live = readCompletionArtifact(dir, "checkpoint-head.json");
+    if (
+      selected
+        ? !live ||
+          String(live.modified) !== observedAtNs ||
+          !isDeepStrictEqual(completionDocument(live.data), selection)
+        : !!live
+    )
+      return;
     root.verify();
-    return { canonical, sources, heads };
+    return { canonical: canonical.value, sources, heads };
   } finally {
     root.close();
   }

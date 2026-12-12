@@ -905,6 +905,18 @@ export type FrozenDraft = {
   checkpoints: { name: string; value: JsonObject; modifiedMs: number }[];
 };
 
+// Older worker results omit empty review arrays. Keep the stored object
+// intact for checkpoint and receipt authentication before filling them in.
+function replayWorkerInput(value: JsonObject) {
+  const key = "reviewState" in value ? "reviewState" : "coverage";
+  const review = value[key];
+  if (!isObject(review)) return value;
+  return {
+    ...value,
+    [key]: { surfaces: [], explicitExclusions: [], deferred: [], ...review },
+  };
+}
+
 async function replayDraft(
   context: ArtifactContext,
   frozen: FrozenDraft,
@@ -919,7 +931,7 @@ async function replayDraft(
         name,
         input: parent
           ? parseCanonicalCheckpoint(value)
-          : parsePersistedCheckpoint(value),
+          : parsePersistedCheckpoint(replayWorkerInput(value)),
         head: selected,
         snapshot: value,
         inputCheckpoint: selected ? head?.inputCheckpoint : undefined,
@@ -941,7 +953,7 @@ async function replayDraft(
     }
     input = parent
       ? parseCanonicalCheckpoint(value)
-      : parsePersistedScanDraft(value);
+      : parsePersistedScanDraft(replayWorkerInput(value));
   }
   return { previous: { input, modifiedMs: result?.modifiedMs ?? 0 }, saved };
 }

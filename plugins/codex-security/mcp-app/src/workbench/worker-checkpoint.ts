@@ -10,7 +10,7 @@ import {
   readCompletionFile,
 } from "./completion-binding";
 import { deadlineHistory } from "./deep-worker-history";
-import { completionDocument } from "./completion-parent";
+import { checkpointSnapshot, completionDocument } from "./completion-parent";
 import type { Observations } from "./worker-observation";
 
 type Fields = Record<string, unknown>;
@@ -135,11 +135,14 @@ export function selectWorkerCheckpoint(
   if (result) observe(result);
   if (checkpoint) observe(checkpoint);
   if (head) {
-    const bytes = Buffer.from(
-      contractJson({ checkpoint: name, observedAtNs: head.observedAtNs }),
-    );
-    const digest = hash("sha256", bytes),
-      key = path + "/checkpoint-heads/" + digest + ".json";
+    const {
+      name: key,
+      digest,
+      bytes,
+    } = checkpointSnapshot(path + "/checkpoint-heads", {
+      checkpoint: name,
+      observedAtNs: head.observedAtNs,
+    });
     if (
       snapshots.length &&
       (snapshots[0] !== basename(key) ||

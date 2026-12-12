@@ -19,8 +19,10 @@ import { coverageReceiptComponents } from "../coverage-publication";
 import { isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
 import { readCompletionArtifact } from "./completion-binding";
-import { workerAttemptsPath } from "./worker-archives";
-import { reviewRows } from "./worker-retention";
+import { checkpointSnapshot } from "./completion-parent";
+import { workerAttemptsPath, workerArchives } from "./worker-archives";
+import { archivedPath } from "./deep-manifest";
+import { retainedFinding, reviewRows } from "./worker-retention";
 import { selectReducer } from "./reducer-selection";
 import { trustedRoot } from "./finding-artifacts";
 
@@ -172,6 +174,13 @@ export async function recoverUnsealedCoverage(
   return discarded;
 }
 
+// Match fs.Stats.mtimeMs for live drafts. Converting the entire nanosecond
+// timestamp to Number first can turn equal worker and reducer clocks into
+// distinct times and change which findings survive replay.
+function observedMillis(ns: bigint) {
+  return Number(ns / 1_000_000_000n) * 1000 + Number(ns % 1_000_000_000n) / 1e6;
+}
+
 // Reconstruct a stopped publication from its selected inputs, even after
 // a worker selects another head or the parent publishes a sealed manifest.
 export function frozenSelection(
@@ -200,7 +209,7 @@ export function frozenSelection(
     else
       files.set(path, {
         value: JSON.parse(file.data.toString("utf8")),
-        modifiedMs: Number(file.modified) / 1e6,
+        modifiedMs: observedMillis(file.modified),
       });
   }
   let canonical: string | undefined;
@@ -222,7 +231,7 @@ export function frozenSelection(
           "Saved source order does not match its frozen sources.",
         );
       times.set(key, entry.observedAtNs);
-      file.modifiedMs = Number(entry.observedAtNs) / 1e6;
+      file.modifiedMs = observedMillis(BigInt(entry.observedAtNs));
     }
     const context = order.parentContext;
     if (isRecord(context)) {
@@ -314,16 +323,17 @@ export function observeDrafts(
   dir: string,
   scanId: string,
   locations: string[],
-  strictWorkerHeads = false,
+  previous?: {
+    frozenSourceDigests: Record<string, string>;
+    checkpointHeads: Record<string, string | null>;
+  },
 ) {
   const sources: Record<string, { digest: string; observedAtNs: string }> = {};
   const heads: Record<string, string | null> = {};
   const writes = new Map<string, Buffer>();
   const canonicalFiles = new Map<string, { data: Buffer; modified: bigint }>();
   function snapshot(folder: string, data: Fields) {
-    const bytes = Buffer.from(contractJson(data));
-    const digest = hash("sha256", bytes);
-    const name = folder + "/" + digest + ".json";
+    const { name, digest, bytes } = checkpointSnapshot(folder, data);
     writes.set(name, bytes);
     return { name, digest };
   }
@@ -334,16 +344,9 @@ export function observeDrafts(
     const directories = new Set(locations);
     for (const owner of locations) {
       if (!owner) continue;
-      const attempts = workerAttemptsPath(owner);
-      try {
-        for (const item of root.readDirectory(attempts)) {
-          const name = item.name.toString();
-          if (item.isDirectory() && /^attempt-\d+$/u.test(name))
-            directories.add(attempts + "/" + name);
-        }
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      }
+      const saved = workerArchives(owner, root.readDirectory);
+      if (!saved) throw new Error("Invalid archived worker directory.");
+      for (const archive of saved.archives) directories.add(archive.path);
     }
     for (const location of directories) {
       const prefix = location ? location + "/" : "";
@@ -362,7 +365,11 @@ export function observeDrafts(
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
       const head = readCompletionArtifact(dir, prefix + "checkpoint-head.json");
-      if (strictWorkerHeads && !head && names.length > 1)
+      if (
+        previous &&
+        !head &&
+        (names.length > 1 || previous.checkpointHeads[location])
+      )
         throw new Error("Saved worker checkpoint selection is ambiguous.");
       if (
         head &&
@@ -373,7 +380,7 @@ export function observeDrafts(
         const value = parseContractJson(head.data);
         if (
           !isRecord(value) ||
-          (strictWorkerHeads && Object.keys(value).length !== 1) ||
+          (previous && Object.keys(value).length !== 1) ||
           typeof value.checkpoint !== "string" ||
           !names.includes(value.checkpoint) ||
           (value.inputCheckpoint !== undefined &&
@@ -389,6 +396,21 @@ export function observeDrafts(
         heads[location || "."] = name;
         sources[name] = { digest, observedAtNs };
       }
+      // A loose checkpoint must never displace a selected head. A new
+      // worker can contribute a single unambiguous checkpoint without one.
+      if (
+        previous &&
+        previous.checkpointHeads[location] === heads[location] &&
+        (heads[location] ||
+          previous.frozenSourceDigests[prefix + "result.json"]) &&
+        names.some(
+          (name) =>
+            !previous.frozenSourceDigests[prefix + "checkpoints/" + name],
+        )
+      )
+        throw new Error(
+          "Saved worker checkpoint changed without a selected head.",
+        );
       for (const name of [
         ...names.map((n) => "checkpoints/" + n),
         ...(location
@@ -561,7 +583,10 @@ export function savedInputs(
   const inputs = workers
     .filter((worker) => worker.kind === "discovery" || worker.kind === "dedup")
     .map((worker) => {
-      const root = String(worker.artifact_dir ?? worker.artifactDir);
+      const root = archivedPath(
+        dir,
+        String(worker.artifact_dir ?? worker.artifactDir),
+      );
       if (!isAbsolute(root)) throw new Error("Invalid saved worker directory.");
       const path = portableRelativePath(
         relative(dir, root).split(sep).join("/"),
@@ -569,7 +594,10 @@ export function savedInputs(
       );
       const attempt = Number(worker.attempt ?? 1);
       const result = worker.result_manifest_path ?? worker.resultManifestPath;
-      if (result && result !== root + sep + "result.json")
+      if (
+        result &&
+        archivedPath(dir, String(result)) !== root + sep + "result.json"
+      )
         throw new Error("Invalid saved worker result path.");
       return {
         id: String(worker.id),
@@ -711,7 +739,7 @@ export async function captureSavedResults(
         }
       parentTime = Math.max(
         parentTime,
-        saved?.modifiedMs ?? Number(bytes!.modified) / 1e6,
+        saved?.modifiedMs ?? observedMillis(bytes!.modified),
       );
       continue;
     }
@@ -763,15 +791,11 @@ export async function captureSavedResults(
     );
     const reports: Fields[] = [];
     for (const row of rows) {
-      const finding: Fields = { ...row };
-      for (const key of ["occurrenceId", "findingId", "fingerprints"])
-        delete finding[key];
-      if (id)
-        finding.provenance = {
-          source: "local_plugin",
-          workerId: id,
-          ...(isRecord(row.provenance) ? row.provenance : {}),
-        };
+      const finding = retainedFinding(row, id, options.projectWorkerCoverage);
+      if (id && options.projectWorkerCoverage && "writeup" in row)
+        warnings.push(
+          `Skipped worker-local writeup from ${path} during parent publication.`,
+        );
       const original = provenance(finding).preservedIdentity;
       if (
         !id &&
@@ -814,6 +838,17 @@ export async function captureSavedResults(
       parentTime = recovered.modifiedMs;
     }
     if (id && options.projectWorkerCoverage) {
+      // A recorded success alone cannot promote a missing, partial or stale
+      // result. Only the selected observation can own an accepted review.
+      const digest = (name: string) =>
+        frozenSourceDigests?.[name] ?? before.sources[name]?.digest;
+      const result = digest(path + "/result.json");
+      const acceptedReview =
+        accepted &&
+        input.complete !== false &&
+        !!result &&
+        !!recovered.source &&
+        result === digest(recovered.source);
       const review = structuredClone(input.reviewState) as Fields;
       if (Array.isArray(review.surfaces))
         for (const surface of review.surfaces) {
@@ -823,7 +858,13 @@ export async function captureSavedResults(
       const projected: Fields = {};
       if (
         reviewRows(
-          { workerId: id, attempt, accepted, review, findings: reports },
+          {
+            workerId: id,
+            attempt,
+            accepted: acceptedReview,
+            review,
+            findings: reports,
+          },
           projected,
         )
       ) {
