@@ -4,17 +4,16 @@ import { hash } from "node:crypto";
 import {
   lstatSync,
   mkdirSync,
-  mkdtempSync,
+  mkdtempDisposableSync,
   readFileSync,
   readdirSync,
   renameSync,
-  rmSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 
 const arch = "x86_64";
-const repo = "https://packages.wolfi.dev/os/" + arch;
+export const wolfi = "https://packages.wolfi.dev/os";
 type Part = { range: string; checksum: string };
 export interface Apk {
   name: string;
@@ -26,12 +25,10 @@ export interface Apk {
   data: Part;
 }
 
-async function stagePackage(
-  pkg: Apk,
-  directory: string,
-  download: typeof fetch,
+export function apkFilename(
+  { name, version, url, architecture }: Apk,
+  repository = wolfi,
 ) {
-  const { name, version, url } = pkg;
   const filename = `${name}-${version}.apk`;
   assert(
     [name, version].every(
@@ -42,10 +39,19 @@ async function stagePackage(
     "Invalid package name or version: " + filename,
   );
   assert(
-    pkg.architecture === arch && url === repo + "/" + filename,
+    architecture === arch && url === `${repository}/${arch}/${filename}`,
     "Unexpected package source or architecture: " + filename,
   );
+  return filename;
+}
 
+async function stagePackage(
+  pkg: Apk,
+  directory: string,
+  download: typeof fetch,
+) {
+  const { url } = pkg;
+  const filename = apkFilename(pkg);
   let size = 0;
   const ranges = [];
   for (const part of ["signature", "control", "data"] as const) {
@@ -105,14 +111,10 @@ export async function snapshot(
     !lstatSync(output).isSymbolicLink() && !readdirSync(output).length,
     "Builder repository must be a new or empty directory",
   );
-  const staging = mkdtempSync(join(output, ".staging-"));
-  try {
-    for (const pkg of lock.contents.packages)
-      await stagePackage(pkg, staging, download);
-    renameSync(staging, join(output, arch)); // Publish only after the entire lock verifies.
-  } finally {
-    rmSync(staging, { recursive: true, force: true });
-  }
+  using staging = mkdtempDisposableSync(join(output, ".staging-"));
+  for (const pkg of lock.contents.packages)
+    await stagePackage(pkg, staging.path, download);
+  renameSync(staging.path, join(output, arch)); // Publish only after the entire lock verifies.
 }
 
 if (import.meta.main) {

@@ -2,13 +2,12 @@
 // local APK and its signing key are the only variable entries.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash, hash } from "node:crypto";
-import { createReadStream, readFileSync, writeFileSync } from "node:fs";
+import { hash } from "node:crypto";
+import { copyFileSync, readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
-import { pipeline } from "node:stream/promises";
-import { createGunzip } from "node:zlib";
 import { canonicalJson } from "../../sdk/typescript/src/record.ts";
-import type { Apk } from "./snapshot-builder.mts";
+import { stage } from "./payload/stage.mts";
+import { apkFilename, snapshot, wolfi, type Apk } from "./snapshot-builder.mts";
 
 export type Lock = {
   packages: Apk[];
@@ -20,24 +19,13 @@ const inputs = JSON.parse(read("build-inputs.json"));
 function checkLock(kind: "builder" | "runtime", contents: Lock) {
   const local = [];
   const rows = [];
-  for (const {
-    name,
-    version,
-    architecture,
-    url,
-    ...details
-  } of contents.packages) {
-    const filename = `/x86_64/${name}-${version}.apk`;
-    assert.equal(architecture, "x86_64", "Unexpected architecture: " + name);
-    if (url === "./packages" + filename) local.push(name + "=" + version);
-    else {
-      assert.equal(
-        url,
-        inputs.repository + filename,
-        "Unexpected package URL: " + name,
-      );
-      rows.push({ name, version, architecture, ...details });
-    }
+  assert.equal(inputs.repository, wolfi);
+  for (const pkg of contents.packages) {
+    const { url, ...identity } = pkg;
+    const scanner = pkg.name === "codex-security";
+    apkFilename(pkg, scanner ? "./packages" : wolfi);
+    if (scanner) local.push(pkg.name + "=" + pkg.version);
+    else rows.push(identity);
   }
   // The reviewed identity hashes canonical JSON, including nested checksums.
   rows.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
@@ -65,17 +53,11 @@ async function render() {
   const version = process.env["SCANNER_VERSION"];
   assert(version, "Missing scanner version");
   inputs.local_package = `codex-security=${version}-r${inputs.local_package.split("-r").at(-1)}`;
-  if (process.env["STAGED_PAYLOAD"])
+  const staged = process.env["STAGED_PAYLOAD"];
+  if (staged) {
+    copyFileSync(staged, "src/payload.tar.gz");
     inputs.payload_sha256 = process.env["BASE_PAYLOAD_SHA"];
-  else {
-    const digest = createHash("sha256");
-    await pipeline(
-      createReadStream("src/payload.tar.gz"),
-      createGunzip(),
-      digest,
-    );
-    inputs.payload_sha256 = digest.digest("hex");
-  }
+  } else inputs.payload_sha256 = await stage("src");
   writeFileSync("build-inputs.json", JSON.stringify(inputs, null, 2) + "\n");
   const revision = execFileSync("git", ["rev-parse", "HEAD"], {
     cwd: import.meta.dirname,
@@ -94,7 +76,7 @@ async function render() {
     );
 }
 
-const [action, file] = process.argv.slice(2);
+const [action, file, output] = process.argv.slice(2);
 switch (action) {
   case "key":
     assert.equal(
@@ -104,10 +86,21 @@ switch (action) {
     );
     break;
   case "builder":
-  case "runtime":
+  case "runtime": {
     assert(file, "Missing lock path");
-    checkLock(action, JSON.parse(read(file)).contents);
+    const lock = JSON.parse(read(file));
+    checkLock(action, lock.contents);
+    if (action === "builder" && output) {
+      // Download and pin the exact package list we just authenticated.
+      await snapshot(lock, output);
+      console.log(
+        lock.contents.packages
+          .map((p: Apk) => p.name + "=" + p.version)
+          .join(","),
+      );
+    }
     break;
+  }
   case "render":
     await render();
     break;

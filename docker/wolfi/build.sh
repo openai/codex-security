@@ -58,20 +58,13 @@ stamp=$(git -C "$root" show -s --format=%cI "$SCANNER_SHA")
 # Authenticate the upstream indexes with the reviewed Wolfi key.
 node "$root/build-inputs.mts" key
 "$apko" lock builder.yaml --arch x86_64 --output builder.lock.json --cache-dir "$scratch/cache"
-node "$root/build-inputs.mts" builder builder.lock.json
 # Sign an index over exactly the APK bytes authenticated by the builder lock.
 snapshot=$scratch/builder-repo
-node "$root/snapshot-builder.mts" builder.lock.json "$snapshot"
+pins=$(node "$root/build-inputs.mts" builder builder.lock.json "$snapshot")
 "$melange" index --arch x86_64 --signing-key "$scratch/melange.rsa" \
   --output "$snapshot/x86_64/APKINDEX.tar.gz" "$snapshot"/x86_64/*.apk
-if [[ -n ${STAGED_PAYLOAD:-} ]]; then
-  cp "$STAGED_PAYLOAD" src/payload.tar.gz
-else
-  node "$root/payload/stage.mts" "$out/src"
-fi
-# Render only the scanner-specific fields. The reviewed OS locks stay fixed.
+# Stage the scanner and render its digest. The reviewed OS locks stay fixed.
 node "$root/build-inputs.mts" render
-pins=$(node -p 'require("./builder.lock.json").contents.packages.map(p => p.name+"="+p.version).join(",")')
 "$melange" build melange.yaml --source-dir "$out/src" --arch x86_64 --runner bubblewrap \
   --signing-key "$scratch/melange.rsa" --generate-index --out-dir "$out/packages" \
   --repository-append "$snapshot" --keyring-append "$out/melange.rsa.pub" --package-append "$pins" \

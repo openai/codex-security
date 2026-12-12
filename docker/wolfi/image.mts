@@ -11,6 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
 import { resolveNpmTar } from "../../sdk/typescript/scripts/package-smoke-npm.mjs";
 
@@ -42,27 +43,17 @@ export function collect(entry: Entry, callback: (data: Buffer) => void) {
   entry.on("end", () => callback(Buffer.concat(chunks)));
 }
 
-export async function readTar(
-  file: string,
-  compressed: boolean,
-  visit: (entry: Entry) => void,
-) {
+export async function readLayer(file: string, visit: (entry: Entry) => void) {
   const tar = await resolveNpmTar();
   const parser = tar.t({ sync: true, strict: true, onReadEntry: visit });
   const digest = createHash("sha256");
-  const source = createReadStream(file);
-  const stream = compressed ? source.pipe(createGunzip()) : source;
-  source.on("error", (error) => stream.destroy(error));
-  try {
-    for await (const chunk of stream) {
+  await pipeline(createReadStream(file), createGunzip(), async (chunks) => {
+    for await (const chunk of chunks) {
       digest.update(chunk);
       parser.write(chunk);
     }
     parser.end();
-  } finally {
-    source.destroy();
-    stream.destroy();
-  }
+  });
   return "sha256:" + digest.digest("hex");
 }
 
@@ -75,70 +66,64 @@ export async function readImage(file: string, work: string) {
     { path: string; size: number; digest: string }
   >();
   const seen = new Set<string>();
-  await readTar(file, false, (entry) => {
-    assert(
-      !seen.has(entry.path),
-      "Archive contains duplicate member names: " + entry.path,
-    );
-    seen.add(entry.path);
-    if (!regular(entry)) return;
-    const path = join(work, String(seen.size));
-    const digest = createHash("sha256");
-    writeFileSync(path, "", { flag: "wx" });
-    let size = 0;
-    entry.on("data", (chunk) => {
-      size += chunk.length;
-      digest.update(chunk);
-      appendFileSync(path, chunk);
-    });
-    entry.on("end", () => {
-      assert.equal(size, entry.size, "Size mismatch: " + entry.path);
-      members.set(entry.path, {
-        path,
-        size,
-        digest: "sha256:" + digest.digest("hex"),
+  const tar = await resolveNpmTar();
+  tar.t({
+    file,
+    sync: true,
+    strict: true,
+    onReadEntry(entry: Entry) {
+      assert(
+        !seen.has(entry.path),
+        "Archive contains duplicate member names: " + entry.path,
+      );
+      seen.add(entry.path);
+      if (!regular(entry)) return;
+      const path = join(work, String(seen.size));
+      const digest = createHash("sha256");
+      writeFileSync(path, "", { flag: "wx" });
+      let size = 0;
+      entry.on("data", (chunk) => {
+        size += chunk.length;
+        digest.update(chunk);
+        appendFileSync(path, chunk);
       });
-    });
+      entry.on("end", () => {
+        assert.equal(size, entry.size, "Size mismatch: " + entry.path);
+        members.set(entry.path, {
+          path,
+          size,
+          digest: "sha256:" + digest.digest("hex"),
+        });
+      });
+    },
   });
-  function member(name: string) {
+  function member(name: string, descriptor?: Descriptor) {
     const item = members.get(name);
     assert(item, "Expected a regular archive member: " + name);
-    return item;
-  }
-  function blob(name: string, descriptor: Descriptor) {
-    const item = member(name);
-    assert.match(
-      descriptor.digest,
-      /^sha256:[0-9a-f]{64}$/,
-      "Invalid blob digest",
-    );
+    if (descriptor === undefined) return item;
+    assert(descriptor, "Missing descriptor for " + name);
     assert.equal(item.size, descriptor.size, "Size mismatch: " + name);
     assert.equal(
       item.digest,
       descriptor.digest,
       "Blob does not match its descriptor: " + name,
     );
-    const dest = join(blobs, descriptor.digest.slice(7));
+    // Always derive the destination from our own SHA-256 computation.
+    const dest = join(blobs, item.digest.slice(7));
     renameSync(item.path, dest);
     item.path = dest;
-    return dest;
+    return item;
   }
   const json = (name: string, descriptor?: Descriptor) => {
-    assert(
-      member(name).size <= 32 * 1024 * 1024,
-      "Oversized image metadata: " + name,
-    );
-    return JSON.parse(
-      readFileSync(
-        descriptor ? blob(name, descriptor) : member(name).path,
-        "utf8",
-      ),
-    );
+    const { size, path } = member(name, descriptor);
+    assert(size <= 32 * 1024 * 1024, "Oversized image metadata: " + name);
+    return JSON.parse(readFileSync(path, "utf8"));
   };
   const index = json("index.json");
   assert(
     index.schemaVersion === 2 &&
       index.mediaType === "application/vnd.oci.image.index.v1+json" &&
+      Array.isArray(index.manifests) &&
       index.manifests.length === 1,
     "Expected a single OCI image",
   );
@@ -153,8 +138,19 @@ export async function readImage(file: string, work: string) {
     "Unexpected OCI manifest",
   );
   const docker = json("manifest.json");
-  assert.equal(docker.length, 1, "Expected a single Docker image");
+  assert(
+    Array.isArray(docker) && docker.length === 1,
+    "Expected a single Docker image",
+  );
   const { Config, Layers, RepoTags } = docker[0];
+  // docker load installs every listed tag, including ones the caller never inspected.
+  if (RepoTags !== undefined)
+    assert(
+      Array.isArray(RepoTags) &&
+        RepoTags.length === 1 &&
+        typeof RepoTags[0] === "string",
+      "Expected a single Docker tag",
+    );
   assert.equal(
     Config,
     manifest.config.digest,
@@ -166,13 +162,14 @@ export async function readImage(file: string, work: string) {
     config.os === os && config.architecture === architecture,
     "OCI config and platform descriptor disagree",
   );
-  assert.equal(
-    Layers.length,
-    manifest.layers.length,
+  assert(
+    Array.isArray(Layers) &&
+      Array.isArray(manifest.layers) &&
+      Layers.length === manifest.layers.length,
     "Docker and OCI layer counts disagree",
   );
-  const layers: string[] = Layers.map((name: string, i: number) =>
-    blob(name, manifest.layers[i]),
+  const layers: string[] = Layers.map(
+    (name: string, i: number) => member(name, manifest.layers[i]).path,
   );
   return {
     index,

@@ -1,3 +1,5 @@
+import assert from "node:assert/strict";
+
 // Shared install paths in the Wolfi root filesystem.
 export const INSTALL = "usr/lib/codex-security";
 export const SCANNER = "node_modules/@openai/codex-security";
@@ -31,16 +33,109 @@ export interface Package {
 export type Packages = Record<string, Package>;
 export type NativeRecord = { path: string; source: string; sha256: string };
 
-export function validSource(path: string, pkg: Package) {
-  // Local builds and PR smoke tests stage the checkout's npm pack output.
-  // Published builds require public registry URLs for every lock entry.
-  const local =
-    process.env["SCANNER_LOCAL"] === "1" &&
-    path === SCANNER &&
-    pkg.resolved === "file:scanner.tgz" &&
-    pkg.integrity === process.env["SCANNER_INTEGRITY"];
-  return (
-    (local || pkg.resolved.startsWith("https://registry.npmjs.org/")) &&
-    pkg.integrity.startsWith("sha512-")
-  );
+export const executables = [
+  "bin/codex",
+  "bin/codex-code-mode-host",
+  "codex-resources/bwrap",
+  "codex-path/rg",
+];
+
+const target = { os: "linux", cpu: "x64", libc: "glibc" } as const;
+const licenses = new Set([
+  "Apache-2.0",
+  "BSD-3-Clause",
+  "ISC",
+  "MIT",
+  "(MIT OR CC0-1.0)",
+]);
+function matchesTarget(pkg: Package) {
+  return (["os", "cpu", "libc"] as const).every((key) => {
+    const values = pkg[key] ?? [];
+    const allowed = values.filter((v) => !v.startsWith("!"));
+    return (
+      !values.includes("!" + target[key]) &&
+      (!allowed.length || allowed.includes(target[key]))
+    );
+  });
+}
+
+export function repository(pkg: Manifest) {
+  return typeof pkg.repository === "object"
+    ? pkg.repository?.url
+    : pkg.repository;
+}
+function sourceUrl(pkg: Manifest) {
+  const raw = repository(pkg);
+  const match =
+    /^(?:(?:git\+https:\/\/|https:\/\/|git:\/\/|git@)github\.com[:/]|github:)?([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)$/.exec(
+      raw ?? "",
+    );
+  assert(match?.[1], `Review repository for ${pkg.name}: ${raw}`);
+  return "https://github.com/" + match[1].replace(/\.git$/, "");
+}
+
+export function archiveChecksum(integrity: string) {
+  const digest = Buffer.from(integrity.slice("sha512-".length), "base64");
+  const canonical = `sha512-${digest.toString("base64")}`;
+  if (digest.length !== 64 || integrity !== canonical)
+    throw new Error("Missing or invalid integrity");
+  return { algorithm: "SHA512", checksumValue: digest.toString("hex") };
+}
+
+export const npmManifest =
+  /^(?:node_modules\/(?:@[^/]+\/)?(?!\.\.?\/)[^/]+\/)+package\.json$/;
+
+// Stage and verify the same Linux graph, including optional dependencies.
+export function targetPackages(packages: Packages) {
+  const wanted: Packages = {};
+  for (const [path, pkg] of Object.entries(packages)) {
+    if (!path) continue;
+    assert(
+      npmManifest.test(path + "/package.json"),
+      "Invalid npm package path: " + path,
+    );
+    const local = process.env["SCANNER_LOCAL"] === "1" && path === SCANNER;
+    const validSource = local
+      ? pkg.resolved === "file:scanner.tgz" &&
+        pkg.integrity === process.env["SCANNER_INTEGRITY"]
+      : pkg.resolved.startsWith("https://registry.npmjs.org/");
+    assert(
+      validSource && !pkg.hasInstallScript,
+      "Unexpected npm source or lifecycle script: " + path,
+    );
+    archiveChecksum(pkg.integrity);
+    if (matchesTarget(pkg)) wanted[path] = pkg;
+  }
+  return wanted;
+}
+
+export function npmSources(
+  wanted: Packages,
+  manifest: (path: string) => Manifest,
+) {
+  return Object.keys(wanted)
+    .sort()
+    .map((path) => {
+      const pkg = manifest(path);
+      const record = wanted[path]!;
+      // npm aliases carry their original name in the lock.
+      assert.deepEqual(
+        [pkg.name, pkg.version],
+        [record.name ?? path.split("node_modules/").at(-1), record.version],
+        "npm metadata mismatch: " + path,
+      );
+      assert(
+        pkg.license === record.license && licenses.has(pkg.license),
+        `Review license for ${path}: ${pkg.license}`,
+      );
+      return {
+        path,
+        name: pkg.name,
+        version: pkg.version,
+        license: pkg.license,
+        repository: sourceUrl(pkg),
+        input_archive: record.resolved,
+        integrity: record.integrity,
+      };
+    });
 }

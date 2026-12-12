@@ -12,7 +12,7 @@ import {
   createReadStream,
   existsSync,
   mkdirSync,
-  mkdtempSync,
+  mkdtempDisposableSync,
   openSync,
   readFileSync,
   readSync,
@@ -24,7 +24,6 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { archive } from "./archive.mts";
 import {
@@ -34,22 +33,14 @@ import {
   LICENSE_DIR,
   SCANNER,
   VENDOR,
-  validSource,
-  type Manifest,
-  type Package,
+  executables,
+  targetPackages,
+  npmSources,
   type Packages,
 } from "./metadata.mts";
 
 const here = import.meta.dirname;
 const docker = resolve(here, "../..");
-const target = { os: "linux", cpu: "x64", libc: "glibc" } as const;
-const licenses = new Set([
-  "Apache-2.0",
-  "BSD-3-Clause",
-  "ISC",
-  "MIT",
-  "(MIT OR CC0-1.0)",
-]);
 const offTarget = [
   "darwin-arm64",
   "darwin-x64",
@@ -59,13 +50,6 @@ const offTarget = [
   "win32-arm64",
   "win32-x64",
 ];
-const executables = [
-  "bin/codex",
-  "bin/codex-code-mode-host",
-  "codex-resources/bwrap",
-  "codex-path/rg",
-];
-
 // Record the reviewed ripgrep source from each Codex native archive.
 const ripgrep = new Map<string, string>();
 for (const version of [
@@ -115,28 +99,6 @@ const extras = [
 const readJson = (file: string) => JSON.parse(readFileSync(file, "utf8"));
 const writeJson = (file: string, data: unknown) =>
   writeFileSync(file, JSON.stringify(data, null, 2) + "\n");
-function matchesTarget(pkg: Package) {
-  return (["os", "cpu", "libc"] as const).every((key) => {
-    const values = pkg[key] ?? [];
-    const allowed = values.filter((v) => !v.startsWith("!"));
-    return (
-      !values.includes("!" + target[key]) &&
-      (!allowed.length || allowed.includes(target[key]))
-    );
-  });
-}
-
-function sourceUrl(pkg: Manifest) {
-  const raw =
-    typeof pkg.repository === "object" ? pkg.repository?.url : pkg.repository;
-  const match =
-    /^(?:(?:git\+https:\/\/|https:\/\/|git:\/\/|git@)github\.com[:/]|github:)?([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)$/.exec(
-      raw ?? "",
-    );
-  assert(match?.[1], `Review repository for ${pkg.name}: ${raw}`);
-  return "https://github.com/" + match[1].replace(/\.git$/, "");
-}
-
 function selectScannerPayload(app: string) {
   const vendor = join(app, VENDOR);
   rmSync(join(vendor, "codex-resources/voice"), { recursive: true });
@@ -218,25 +180,9 @@ export async function writeAttributions(root: string, wanted: Packages) {
     copyFileSync(source, join(licenseDir, name));
   }
   writeJson(join(licenseDir, "NOTICE-SOURCES.json"), notices);
-  const npm = Object.keys(wanted)
-    .sort()
-    .map((path) => {
-      const pkg: Manifest = readJson(join(app, path, "package.json"));
-      const record = wanted[path]!;
-      assert(
-        pkg.license === record.license && licenses.has(pkg.license),
-        `Review license for ${path}: ${pkg.license}`,
-      );
-      return {
-        path,
-        name: pkg.name,
-        version: pkg.version,
-        license: pkg.license,
-        repository: sourceUrl(pkg),
-        input_archive: record.resolved,
-        integrity: record.integrity,
-      };
-    });
+  const npm = npmSources(wanted, (path) =>
+    readJson(join(app, path, "package.json")),
+  );
   const scannerSource =
     "https://github.com/openai/codex-security/tree/" +
     (process.env["SCANNER_SHA"] || "f05a0b096cc881242ddf34a4d6b3ce0f322f3cf9");
@@ -305,14 +251,7 @@ async function stageRoot(root: string) {
   else
     for (const name of ["package.json", "package-lock.json"])
       copyFileSync(join(here, name), join(app, name));
-  const packages: Packages = readJson(lockPath).packages;
-  delete packages[""];
-  for (const [name, pkg] of Object.entries(packages)) {
-    assert(
-      validSource(name, pkg) && !pkg.hasInstallScript,
-      "Unexpected source, integrity, or lifecycle script: " + name,
-    );
-  }
+  const wanted = targetPackages(readJson(lockPath).packages);
   const config = join(dirname(root), "empty-npmrc");
   writeFileSync(config, "");
   execFileSync(
@@ -336,21 +275,15 @@ async function stageRoot(root: string) {
   // npm tolerates failed optional installs. Check the entire target graph.
   const cache = join(app, "node_modules/.package-lock.json");
   const installed: Packages = readJson(cache).packages;
-  const wanted = Object.fromEntries(
-    Object.entries(packages).filter(([, pkg]) => matchesTarget(pkg)),
-  );
-  assert.deepEqual(
-    Object.keys(installed).sort(),
-    Object.keys(wanted).sort(),
-    "Installed graph differs from lock",
-  );
-  for (const [name, pkg] of Object.entries(wanted)) {
-    assert(
-      installed[name]!.integrity === pkg.integrity &&
-        readJson(join(app, name, "package.json")).version === pkg.version,
-      "Installed version/integrity differs for " + name,
+  const integrities = (packages: Packages) =>
+    new Map(
+      Object.entries(packages).map(([path, pkg]) => [path, pkg.integrity]),
     );
-  }
+  assert.deepEqual(
+    integrities(installed),
+    integrities(wanted),
+    "Installed graph or integrity differs from lock",
+  );
   if (archive) {
     unlinkSync(join(app, "scanner.tgz"));
     copyFileSync(lockPath, join(app, "package-lock.json"));
@@ -381,30 +314,26 @@ async function stageRoot(root: string) {
   return Object.keys(wanted).length;
 }
 
+export async function stage(output: string) {
+  mkdirSync(output, { recursive: true });
+  using scratch = mkdtempDisposableSync(resolve(output, ".payload-"));
+  const root = join(scratch.path, "root");
+  const count = await stageRoot(root);
+  const path = join(scratch.path, "payload.tar.gz");
+  const sha = await archive(root, path);
+  chmodSync(path, 0o644);
+  renameSync(path, join(output, "payload.tar.gz"));
+  console.log(
+    `${count} locked production packages; uncompressed tar SHA-256: ${sha}`,
+  );
+  return sha;
+}
+
 if (import.meta.main) {
   const output = process.argv[2];
   assert(
     output && process.argv.length === 3,
     "Usage: stage.mts PATH_TO_MELANGE_SOURCE_DIR",
   );
-  mkdirSync(output, { recursive: true });
-  const scratch = mkdtempSync(join(tmpdir(), "codex-security-payload-"));
-  try {
-    const root = join(scratch, "root");
-    const count = await stageRoot(root);
-    const staging = mkdtempSync(join(output, ".payload-"));
-    try {
-      const path = join(staging, "payload.tar.gz");
-      const sha = await archive(root, path);
-      chmodSync(path, 0o644);
-      renameSync(path, join(output, "payload.tar.gz"));
-      console.log(
-        `${count} locked production packages; uncompressed tar SHA-256: ${sha}`,
-      );
-    } finally {
-      rmSync(staging, { recursive: true, force: true });
-    }
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
-  }
+  await stage(output);
 }

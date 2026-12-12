@@ -42,10 +42,11 @@ test("publish only verified OCI blobs and reject duplicate or tampered members",
       manifests: [{ ...manifest, mediaType, platform }],
     }),
   );
-  writeFileSync(
-    join(src, "manifest.json"),
-    JSON.stringify([{ Config: config.digest, Layers: ["layer"] }]),
-  );
+  const tags = (...RepoTags: string[]) =>
+    writeFileSync(
+      join(src, "manifest.json"),
+      JSON.stringify([{ Config: config.digest, Layers: ["layer"], RepoTags }]),
+    );
   const expected = {
     platform: "linux/amd64",
     oci_manifest: manifest.digest,
@@ -66,6 +67,11 @@ test("publish only verified OCI blobs and reject duplicate or tampered members",
       ...extra,
     ]);
   const publish = () => convert(archive, report, output);
+  tags("codex-security:wolfi-amd64", "unrelated:latest");
+  pack();
+  await assert.rejects(publish(), /single Docker tag/);
+  assert(!existsSync(output));
+  tags("codex-security:wolfi-amd64");
   pack("layer");
   await assert.rejects(publish(), /duplicate/);
   assert(!existsSync(output));

@@ -2,10 +2,9 @@
 import assert from "node:assert/strict";
 import {
   lstatSync,
-  mkdtempSync,
+  mkdtempDisposableSync,
   readFileSync,
   renameSync,
-  rmSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
@@ -21,37 +20,32 @@ export async function convert(
     "Destination already exists: " + destination,
   );
   const expected = JSON.parse(readFileSync(verification, "utf8"));
-  const tmp = mkdtempSync(join(dirname(destination), ".oci-"));
-  try {
-    const { index, descriptor, layout, platform, configDigest } =
-      await readImage(archive, tmp);
-    assert.equal(
-      descriptor.digest,
-      expected.oci_manifest,
-      "OCI manifest does not match verification.json",
-    );
-    assert.equal(
-      platform,
-      expected.platform,
-      "OCI platform does not match verification.json",
-    );
-    assert.equal(
-      configDigest,
-      expected.config_digest,
-      "Unexpected configuration digest",
-    );
-    writeFileSync(
-      join(layout, "oci-layout"),
-      '{"imageLayoutVersion":"1.0.0"}\n',
-    );
-    descriptor.annotations ??= {};
-    descriptor.annotations["org.opencontainers.image.ref.name"] = "wolfi";
-    writeFileSync(join(layout, "index.json"), JSON.stringify(index) + "\n");
-    renameSync(layout, destination);
-    return descriptor.digest;
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
+  using tmp = mkdtempDisposableSync(join(dirname(destination), ".oci-"));
+  const { index, descriptor, layout, platform, configDigest } = await readImage(
+    archive,
+    tmp.path,
+  );
+  assert.equal(
+    descriptor.digest,
+    expected.oci_manifest,
+    "OCI manifest does not match verification.json",
+  );
+  assert.equal(
+    platform,
+    expected.platform,
+    "OCI platform does not match verification.json",
+  );
+  assert.equal(
+    configDigest,
+    expected.config_digest,
+    "Unexpected configuration digest",
+  );
+  writeFileSync(join(layout, "oci-layout"), '{"imageLayoutVersion":"1.0.0"}\n');
+  descriptor.annotations ??= {};
+  descriptor.annotations["org.opencontainers.image.ref.name"] = "wolfi";
+  writeFileSync(join(layout, "index.json"), JSON.stringify(index) + "\n");
+  renameSync(layout, destination);
+  return descriptor.digest;
 }
 
 if (import.meta.main) {

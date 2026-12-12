@@ -22,7 +22,11 @@ import {
   type Packages,
   type NativeRecord,
 } from "../payload/metadata.mts";
-import { checkNativeInventory, inventoryTokenizer } from "../verify-public.mts";
+import {
+  checkNativeInventory,
+  inventoryNpm,
+  inventoryTokenizer,
+} from "../verify-public.mts";
 
 const notices = join(import.meta.dirname, "../payload/notices");
 async function stage(
@@ -58,7 +62,7 @@ async function stage(
       version,
       license,
       resolved: "https://registry.npmjs.org/example.tgz",
-      integrity: "sha512-example",
+      integrity: "sha512-" + hash("sha512", path, "base64"),
     };
     wanted[path] = pkg;
     mkdirSync(join(app, path), { recursive: true });
@@ -81,12 +85,34 @@ async function stage(
     native.set(INSTALL + "/" + path, hash("sha256", path));
   }
   await writeAttributions(root, wanted);
-  const records: NativeRecord[] = JSON.parse(
+  const { native_executables_and_addons: records, npm } = JSON.parse(
     readFileSync(join(licenses, "SOURCES.json"), "utf8"),
-  ).native_executables_and_addons;
+  ) as {
+    native_executables_and_addons: NativeRecord[];
+    npm: { path: string; repository: string }[];
+  };
   checkNativeInventory(native, records);
-  return { records, native, licenses };
+  return { records, native, licenses, app, wanted, npm };
 }
+
+test("verify the complete Linux lock even when SOURCES.json also omits a package", async (t) => {
+  const { app, wanted, npm } = await stage(t, "0.175.0-linux-x64");
+  const manifests = new Map(
+    npm.map(({ path }) => [
+      path,
+      JSON.parse(readFileSync(join(app, path, "package.json"), "utf8")),
+    ]),
+  );
+  const [first] = npm;
+  const verify = () => inventoryNpm(manifests, wanted, npm);
+  wanted["node_modules/other"] = { ...wanted[first!.path]!, cpu: ["!x64"] };
+  assert.equal(verify().length, 2);
+  npm[0] = { ...first!, repository: "https://github.com/example/other" };
+  assert.throws(verify, /SOURCES.json/);
+  npm.shift();
+  manifests.delete(first!.path);
+  assert.throws(verify, /differ from lock/);
+});
 
 test("retain the pinned notice and attribute the new ripgrep sources", async (t) => {
   for (const [version, source] of [
