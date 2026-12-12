@@ -75,11 +75,11 @@ case "${CODEX_CLI_PATH:-}" in
 esac
 
 # Collection passes credentials to the caller-selected runtime. Never probe
-# another executable if that selection has become unavailable.
-if [ "${1:-}" = "--helper" ] && [ "${2:-}" = collect-checkmarx ] && [ "${CODEX_MCP_NODE_PATH+x}" ]; then
-  case "$CODEX_MCP_NODE_PATH" in
+# another executable when that selection is missing or unavailable.
+if [ "${1:-}" = "--helper" ] && [ "${2:-}" = collect-checkmarx ]; then
+  case "${CODEX_MCP_NODE_PATH:-}" in
     /*) launch_node "$CODEX_MCP_NODE_PATH" "$@" ;;
-    *) echo "Select a trusted absolute Node.js executable." >&2; exit 1 ;;
+    *) echo "Set CODEX_MCP_NODE_PATH to a trusted absolute Node.js executable." >&2; exit 1 ;;
   esac
 fi
 
