@@ -208,9 +208,9 @@ describe("CLI help", () => {
     { command: ["scans", "resume"] },
   ])("advertises supported formats for $command", async ({ command }) => {
     const text = await help([...command, "--help"]);
-    const format = option(text, "--format");
-    expect(format).toContain("json");
-    expect(format).not.toMatch(/\bmd\b/u);
+    expect(option(text, "--format")).toContain(
+      "Choices: toon, json, yaml, jsonl.",
+    );
     if (command[0] === "scan") {
       expect(option(text, "--filter-output")).toBe("");
     }
