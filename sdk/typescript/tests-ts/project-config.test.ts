@@ -165,6 +165,23 @@ describe("project configuration input contract", () => {
     expect((await readProjectConfig(json)).input).toEqual(marked);
   });
 
+  test.each(["json", "yaml"])(
+    "rejects invalid UTF-8 in %s exclusions without rejecting a literal replacement character",
+    async (extension) => {
+      const path = join(await temporaryDirectory(), `scan.${extension}`);
+      const source = (name: string) =>
+        extension === "json"
+          ? JSON.stringify({ scan: { exclude_paths: [name] } })
+          : `scan:\n  exclude_paths: ["${name}"]\n`;
+      await writeFile(path, Buffer.from(source("café"), "latin1"));
+      await expect(readProjectConfig(path)).rejects.toThrow("UTF-8");
+      await writeFile(path, source("caf\uFFFD"));
+      expect((await readProjectConfig(path)).input.scan?.exclude_paths).toEqual(
+        ["caf\uFFFD"],
+      );
+    },
+  );
+
   test("loads 500 YAML profiles reusing a 20-field table", async () => {
     const root = await temporaryDirectory();
     const path = join(root, "profiles.yaml");
