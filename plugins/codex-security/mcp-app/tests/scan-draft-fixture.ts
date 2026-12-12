@@ -2,6 +2,15 @@ import type { SurfaceDisposition } from "../src/models.js";
 
 export const scanId = "7fc17317-9594-49e0-b06a-d72fd7e14bba";
 
+export const evidence = {
+  id: "archive-input",
+  label: "Archive entry name",
+  path: "src/extract.py",
+  startLine: 41,
+  code: "name = entry.filename",
+  explanation: "Read the file name supplied by the archive.",
+};
+
 export function apiSurface(
   disposition: SurfaceDisposition,
   receiptRefs: string[],

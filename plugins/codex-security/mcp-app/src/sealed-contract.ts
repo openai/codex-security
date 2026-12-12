@@ -5,14 +5,13 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setImmediate } from "node:timers/promises";
 import Ajv2020, { type ErrorObject } from "ajv/dist/2020.js";
-import { regexes } from "zod";
+import { isTrackingDateTime, isRfc3339 } from "./contract-date-time.js";
 import { normalizePersistedFindingDetails } from "./finding-normalization.js";
 import { earlierUrlLiterals } from "./threat-model-format.js";
 import { renderThreatModel } from "./threat-model-render.js";
 import { isRecord } from "./record.js";
 import {
   adaptTrackingSchema,
-  isTrackingDateTime,
   isTrackingRemoteAuthority,
   trackingPortableRelativePath,
 } from "./tracking-contract-compat.js";
@@ -1109,10 +1108,7 @@ async function loadContractValidators(
   const ajv = new Ajv2020({ allErrors: false, strict: false, verbose: true });
   ajv.addFormat("date-time", {
     type: "string",
-    validate:
-      profile !== "sdk"
-        ? (value: string) => isTrackingDateTime(value, validRfc3339DateTime)
-        : validRfc3339DateTime,
+    validate: profile === "sdk" ? isRfc3339 : isTrackingDateTime,
   });
   const validators = [];
   for (const [filename, schemaName] of Object.entries(DOCUMENTS)) {
@@ -1154,15 +1150,6 @@ function throwIfAborted(signal?: AbortSignal): void {
     signal.reason ??
     new DOMException("The operation was aborted.", "AbortError")
   );
-}
-
-const RFC3339_DATE_TIME = new RegExp(
-  regexes.datetime({ offset: true }).source,
-  "i",
-);
-
-function validRfc3339DateTime(value: string): boolean {
-  return !value.startsWith("0000") && RFC3339_DATE_TIME.test(value);
 }
 
 function schemaError(
