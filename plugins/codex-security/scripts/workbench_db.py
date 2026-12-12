@@ -141,6 +141,7 @@ from workbench_target import (
     require_scan_target_identity,
     require_scan_target_unchanged,
     restore_directory_junctions,
+    saved_target_warnings,
     scan_target_warning,
     scoped_git_discovery,
     worktree_content_digest,
@@ -1247,12 +1248,18 @@ def completed_scan_context(
     ):
         scan = require_scan(connection, scan_id)
         coverage = deep_scan.saved_parent_review(Path(scan["scan_dir"]), scan_id, manifest_scan)
-    context = scan_context(connection, scan_id)
+    context = completion_context(connection, scan_id)
     context["coverageSummary"] = {
         "surfaceCount": len(coverage["surfaces"]),
         "deferredCount": len(coverage.get("deferred", [])),
         "explicitExclusionCount": len(coverage.get("explicitExclusions", [])),
     }
+    return context
+
+
+def completion_context(connection: sqlite3.Connection, scan_id: str) -> dict[str, Any]:
+    context = scan_context(connection, scan_id)
+    context["targetWarnings"] = saved_target_warnings(context["scan"]["warnings"])
     return context
 
 
@@ -1284,13 +1291,10 @@ def complete_scan_locked(
         )
     deep_scan.require_deep_scan_ready_for_parent_completion(connection, scan)
     warnings = json.loads(scan["completion_warnings_json"])
-    target_warnings: list[str] = []
 
     def add_warning() -> None:
-        if (warning := scan_target_warning(scan)) is not None:
-            for items in (target_warnings, warnings):
-                if warning not in items:
-                    items.append(warning)
+        if (warning := scan_target_warning(scan)) is not None and warning not in warnings:
+            warnings.append(warning)
 
     add_warning()
     scan_dir = require_canonical_scan_directory(Path(scan["scan_dir"]))
@@ -1458,8 +1462,7 @@ def complete_scan_locked(
                         scan["handoff_claim_token"],
                     ),
                 )
-        context = scan_context(connection, scan["id"])
-        context["targetWarnings"] = target_warnings
+        context = completion_context(connection, scan["id"])
         context["acceptedFindings"] = accepted
         return context
 
@@ -1557,9 +1560,7 @@ def complete_scan_locked(
         )
         if updated.rowcount != 1:
             raise SystemExit("Only a running scan can be completed.")
-    context = completed_scan_context(connection, scan["id"], coverage)
-    context["targetWarnings"] = target_warnings
-    return context
+    return completed_scan_context(connection, scan["id"], coverage)
 
 
 def require_cli_scan_directory(repository: Path, args: argparse.Namespace) -> Path:
@@ -1934,7 +1935,7 @@ def set_finding_triage(connection: sqlite3.Connection, args: argparse.Namespace)
             """,
             (occurrence["id"], args.status, close_reason, note, timestamp),
         )
-    return scan_context(connection, occurrence["scan_id"])
+    return scan_context(connection, occurrence["scan_id"], occurrence["id"])
 
 
 def require_finding_open(connection: sqlite3.Connection, occurrence_id: str) -> None:

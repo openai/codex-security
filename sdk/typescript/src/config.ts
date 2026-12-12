@@ -2,7 +2,7 @@ import type { ScanPricingContext } from "./cost-model.js";
 import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
-import { parse, stringify } from "smol-toml";
+import { parse, stringify, TomlError } from "smol-toml";
 import {
   NULL_TOML_VALUE_MESSAGE,
   normalizeCyberSettings,
@@ -110,6 +110,19 @@ export const CODEX_AUTH_CONFIG_KEYS = [
   "forced_login_method",
   "forced_chatgpt_workspace_id",
 ] as const;
+
+/** Report the parser reason and location for Codex settings. */
+export function parseCodexSettings(contents: string): JsonObject {
+  try {
+    return parse(contents, { integersAsBigInt: "asNeeded" }) as JsonObject;
+  } catch (error) {
+    if (!(error instanceof TomlError)) throw error;
+    const reason = error.message.slice(0, -error.codeblock.length - 2);
+    throw new ConfigurationError(
+      `${reason} (line ${error.line}, column ${error.column})`,
+    );
+  }
+}
 
 /**
  * @internal Read only the native sign-in preferences. Scans with independently
@@ -632,3 +645,6 @@ export function mergeCodexOverrides(
   validateOverrideKeys(overrides);
   return deepMerge(structuredClone(base), overrides);
 }
+
+/** @internal TOML tables are plain objects. Dates and arrays are separate value types. */
+export { isObject as isConfigTable };

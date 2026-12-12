@@ -223,6 +223,19 @@ test("a revision diff includes changed text in alternate encodings and applies c
   await checkInventory(context, ["src/entrypoint", "src/legacy.cgi"]);
 });
 
+test("renaming a control into an excluded directory still inventories the removal", async (t) => {
+  const fixture = await createFixture(true);
+  await fixture.writeRepositoryFile("strict.conf", "strict\n");
+  const base = fixture.commit();
+  await fixture.writeRepositoryFile("archive/strict.conf", "strict\n");
+  await unlink(path.join(fixture.repoRoot, "strict.conf"));
+  const head = fixture.commit();
+  setEnvironment(t, "CODEX_SECURITY_EXCLUDE_PATHS", '["archive"]');
+  await checkInventory(diff(fixture.scan, "range", base, head), [
+    "strict.conf",
+  ]);
+});
+
 test("working inventories include staged, unstaged and untracked changes", async () => {
   const fixture = await createFixture(true);
   await fixture.writeRepositoryFile("src/changed.ts", "old\n");

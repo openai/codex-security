@@ -28,6 +28,9 @@ def requested_scan_file_paths(scan: sqlite3.Row) -> list[str]:
 
 def requested_finding_scope(scan: sqlite3.Row) -> FindingScope:
     """Use the frozen diff inventory when available, or the scan’s original path selection."""
+    if scan["recipe_json"] and json.loads(scan["recipe_json"]).get("mock") is True:
+        # Only a registered mock launch writes fictional mock/*.ts locations.
+        return [("mock", False)]
     if scan["mode"] == "diff" and scan["source_scopes_json"]:
         saved = json.loads(scan["source_scopes_json"])
         if "diffPaths" in saved:
