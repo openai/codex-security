@@ -431,6 +431,12 @@ describe("CodexSecurity orchestration", () => {
       "rate_limited",
     ],
     ["Provider configured in config.toml returned ECONNRESET", "network_error"],
+    [
+      "unexpected status 502 Bad Gateway: getaddrinfo EAI_AGAIN api.example.test",
+      "network_error",
+    ],
+    ["connect ENETUNREACH 2001:db8::1:443", "network_error"],
+    ["read ECONNABORTED", "network_error"],
     ["Provider configured in config.toml timed out", "timeout"],
   ] as const)("classifies %s as %s", (message, expected) => {
     expect(classifyConnectionFailure(new Error(message))).toBe(expected);
