@@ -3950,6 +3950,28 @@ command="synthetic-auth"`,
     expect(plan.costLimitNote).toContain("short-context API prices");
     expect(plan.costLimitNote).toContain("In-flight requests");
     expect(plan.costLimitNote).toContain("ChatGPT allowance");
+    expect(plan.costLimitNote).not.toContain("Deep Scan");
+  });
+
+  test("a capped Deep Scan previews recovery without starting a scan", async () => {
+    const { stdout, runCli } = createCliTest(main);
+    const onRun = mock();
+    const preflight = {
+      ...fakePreflight("repo"),
+      mode: "deep" as const,
+      maxCostUsd: 5,
+    };
+    const args = ["scan", "repo", "--mode=deep", "--max-cost=5", "--dry-run"];
+    expect(await runCli(args, dependencies({ onRun, preflight }))).toBe(0);
+    expect(onRun).not.toHaveBeenCalled();
+    const note = stdout.text();
+    expect(note).toMatch(/before discovery finishes.*fails.*checkpoints/i);
+    expect(note).toMatch(
+      /after discovery finishes.*validated findings.*defer/i,
+    );
+    expect(note).toContain("scan-manifest.json");
+    expect(note).toContain("scan.review.deferredCount");
+    expect(note).toContain("codex-security scans show SCAN_ID");
   });
 
   test("previews an existing output archive during a dry run", async () => {

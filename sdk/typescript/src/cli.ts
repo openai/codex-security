@@ -626,6 +626,17 @@ const VERBOSE_OPTION = optInFlag(
 const SHOW_COST_OPTION = optInFlag(
   "Show estimated USD cost; always shown when a cost limit is set.",
 );
+const COST_LIMIT_NOTE =
+  "The limit uses reported token usage at short-context API prices. In-flight requests can push the estimate above the limit. Actual charges and ChatGPT allowance depend on your account.";
+const DEEP_COST_LIMIT_NOTE = [
+  COST_LIMIT_NOTE,
+  "If a Deep Scan exceeds the limit before discovery finishes, it fails.",
+  "The workbench can merge saved worker or parent checkpoints into a sealed result marked failed.",
+  "Without a usable checkpoint, no report or findings are sealed.",
+  "After discovery finishes, a measured overrun can leave a sealed partial result that keeps validated findings and defers unfinished validation.",
+  "Sealed results include findings.json, report.md and scan-manifest.json. Writing exports/results.sarif is best effort.",
+  "Check scan.status and scan.review.deferredCount in the manifest. If there is no manifest, run codex-security scans show SCAN_ID.",
+].join(" ");
 const CREATE_PR_OPTION = optInFlag(
   "Create a draft GitHub pull request or GitLab merge request after verified patches.",
 );
@@ -13781,12 +13792,12 @@ async function executeScan(
             checkpointNote:
               "Standard scans can save the first incomplete draft with a usable threat model and zero validated findings.",
           }),
-        ...(effectivePreflight.maxCostUsd === undefined
-          ? {}
-          : {
-              costLimitNote:
-                "The limit uses reported token usage at short-context API prices. In-flight requests can push the estimate above the limit. Actual charges and ChatGPT allowance depend on your account.",
-            }),
+        ...(effectivePreflight.maxCostUsd !== undefined && {
+          costLimitNote:
+            effectivePreflight.mode === "deep"
+              ? DEEP_COST_LIMIT_NOTE
+              : COST_LIMIT_NOTE,
+        }),
         ...(effectivePreflight.maxTimeMinutes !== undefined && {
           timeLimitNote:
             effectivePreflight.mode === "deep"
