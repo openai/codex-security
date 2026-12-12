@@ -225,6 +225,7 @@ import { runHostRecordsProtocol } from "./host-records-protocol.js";
 import { runHostedScanProtocol } from "./hosted-scan-protocol.js";
 import { runHostedRemediationProtocol } from "./hosted-remediation-protocol.js";
 import {
+  parseFindingPatch,
   parseFindingVerifications,
   remediationPrompt,
   standaloneRemediationText,
@@ -7937,6 +7938,7 @@ export async function main(
       async run({ format, options, error: commandError }) {
         const jsonOutput = format === "json" || format === "jsonl";
         const structuredOutput = !useDefaultOutput(format);
+        let directReport = "";
         let patchResult: Record<string, unknown> = {
           applied: false,
           filesChanged: 0,
@@ -8081,6 +8083,7 @@ export async function main(
                   errorOutput,
                   dependencies,
                   patchRisk,
+                  savedPatchIntroduction(patches),
                 )
               : undefined;
             if (structuredOutput) {
@@ -8149,10 +8152,11 @@ export async function main(
               verificationMode: options.verificationMode,
             },
           );
+          directReport = report.text();
           if (!structuredOutput)
             await writeCliOutput(
               output,
-              escapeTerminalText(report.text(), true),
+              escapeTerminalText(directReport, true),
             );
           const { files, git } = await capturePatchChanges(
             repository,
@@ -8219,7 +8223,7 @@ export async function main(
           if (structuredOutput)
             return {
               ...patchResult,
-              report: report.text(),
+              report: directReport,
               ...(pullRequest === undefined ? {} : { pullRequest }),
             };
         } catch (error) {
@@ -8233,6 +8237,14 @@ export async function main(
               error instanceof PatchCommandError ? error.code : "PATCH_FAILED",
             message,
           };
+          if (directReport) patchResult["report"] = directReport;
+          if (
+            (directReport || "patches" in patchResult) &&
+            includeFailureResults(format)
+          ) {
+            failedResultOutput = { format, ...failure };
+            return patchResult;
+          }
           if (jsonOutput && !fullOutput) {
             renderedOutput =
               JSON.stringify({
@@ -10302,6 +10314,15 @@ function patchExitCode(patches: readonly FindingPatch[]): number {
 const PATCH_PR_TITLE = "fix: apply security patch";
 const PATCH_PR_BODY =
   "Applies verified code changes for findings from a completed scan.";
+const CREDENTIAL_REVOCATION_FOLLOW_UP =
+  "Confirm revocation of the exposed credential with its issuer or owner. If it is still active, revoke it or deploy a replacement and disable the old value.";
+
+function savedPatchIntroduction(patches: readonly FindingPatch[]): string {
+  return patches.some((patch) => patch.credentialRevocationPending)
+    ? `${PATCH_PR_BODY} ${CREDENTIAL_REVOCATION_FOLLOW_UP}`
+    : PATCH_PR_BODY;
+}
+
 const PATCH_RISK_SUMMARY_START =
   "<!-- codex-security:patch-risk-summary:start -->";
 const PATCH_RISK_SUMMARY_END = "<!-- codex-security:patch-risk-summary:end -->";
@@ -11093,7 +11114,7 @@ async function runFindingPatches(
       },
     });
     let status: number;
-    let changes: Set<string> | { before: string; after: string };
+    let changes: Awaited<ReturnType<typeof capturePatchChanges>>;
     try {
       const base = await snapshotPatchState(repository, dependencies);
       status = await runSkill(
@@ -11117,29 +11138,18 @@ async function runFindingPatches(
       if (status === 130 || status === 143) {
         throw new CodexSecurityError("Patch operation was interrupted.");
       }
-      if (publication && typeof base === "string") {
-        changes = {
-          before: base,
-          after: await snapshotPatchTree(repository, dependencies),
-        };
-      } else {
-        // Compare against this turn only, including both sides of a rename.
-        const { files } = await capturePatchChanges(
-          repository,
-          base,
-          dependencies,
-          ["--relative", "--no-renames"],
-        );
-        changes = new Set(files.map((file) => resolve(repository, file)));
-      }
+      changes = await capturePatchChanges(
+        repository,
+        base,
+        dependencies,
+        publication
+          ? ["--ignore-submodules=none"]
+          : ["--relative", "--no-renames"],
+      );
     } finally {
       progress.stop();
     }
 
-    const changed =
-      changes instanceof Set
-        ? changes.size > 0
-        : changes.before !== changes.after;
     const failed = (reason: string, files: string[] = []): FindingPatch => ({
       occurrenceId: finding.occurrenceId,
       status: "failed",
@@ -11151,73 +11161,63 @@ async function runFindingPatches(
       patch = failed(`Patch command exited with status ${status}.`);
     } else {
       try {
-        const reported = JSON.parse(response.text()) as { patches?: unknown };
-        const entries = Array.isArray(reported?.patches)
-          ? reported.patches
-          : [];
-        const matches = entries.filter(
-          (entry) =>
-            isJsonObject(entry) &&
-            "occurrenceId" in entry &&
-            entry["occurrenceId"] === finding.occurrenceId,
+        const reported = parseFindingPatch(
+          response.text(),
+          finding.occurrenceId,
         );
-        const parsed = FindingPatchSchema.safeParse(matches[0]);
-        if (matches.length !== 1 || !parsed.success) {
-          patch = failed(
-            "No complete patch result was returned for this finding.",
-          );
-        } else if (
-          (parsed.data.status === "verified" ||
-            parsed.data.status === "no_change") &&
-          !parsed.data.verification?.trim()
-        ) {
-          patch = failed(
-            "Patch verification was not reported.",
-            parsed.data.files,
-          );
-        } else if (parsed.data.status === "verified" && !changed) {
+        if (reported.status === "verified" && changes.files.length === 0) {
           patch = failed("No patch was applied; 0 files changed.");
-        } else if (parsed.data.status === "no_change" && changed) {
-          patch = failed("The patch reported no change, but files changed.");
         } else if (
-          parsed.data.status === "verified" &&
-          parsed.data.files.length === 0
+          reported.status === "no_change" &&
+          changes.files.length > 0
         ) {
           patch = failed(
-            "The verified patch did not identify any changed files.",
+            "Patch changed files but reported no change.",
+            changes.files,
           );
         } else {
-          patch = parsed.data;
+          patch = reported;
         }
-      } catch {
-        stderr.write("codex-security: Patch results were not valid JSON.\n");
-        patch = failed("Patch results were not valid JSON.");
+      } catch (error) {
+        patch = failed(errorMessage(error), changes.files);
       }
     }
 
     if (patch.status === "verified") {
-      if (changes instanceof Set) {
-        if (
-          patch.files.some((file) => !changes.has(resolve(repository, file)))
-        ) {
+      if (!publication || changes.git === undefined) {
+        const paths = new Set(
+          changes.files.map((file) => resolve(repository, file)),
+        );
+        if (patch.files.some((file) => !paths.has(resolve(repository, file)))) {
           patch = failed(
             "The patch reported files that did not change for this finding.",
             patch.files,
           );
         }
-      } else if (publication) {
+      } else {
         const reason = await publication.record(
           verifiedPatchFiles(selected, [patch]),
-          changes.before,
-          changes.after,
+          changes.git.base,
+          changes.git.head,
         );
         if (reason) patch = failed(reason);
       }
     }
     const title = safePatchText(finding.title);
+    const label =
+      patch.status.toUpperCase() +
+      (patch.credentialRevocationPending &&
+      (patch.status === "verified" || patch.status === "no_change")
+        ? " · REVOCATION PENDING"
+        : "");
     stderr.write(
-      `  ${patch.status.toUpperCase()}  ${title}${patch.reason === undefined ? "" : `: ${safePatchText(patch.reason)}`}\n`,
+      `  ${label}  ${title}${patch.reason === undefined ? "" : `: ${safePatchText(patch.reason)}`}\n`,
     );
+    if (patch.credentialRevocationPending) {
+      stderr.write(
+        `  ${safePatchText(patch.verification?.trim() || CREDENTIAL_REVOCATION_FOLLOW_UP)}\n`,
+      );
+    }
     patches.push(patch);
   }
   return patches;
@@ -14046,6 +14046,8 @@ async function executeScan(
           publication,
           errorOutput,
           dependencies,
+          undefined,
+          savedPatchIntroduction(patches),
         );
         if (pullRequest !== undefined) {
           scanData = { ...scanData, pullRequest };
@@ -14062,7 +14064,11 @@ async function executeScan(
 
   const resolved = new Set(
     patches
-      .filter(({ status }) => status === "verified" || status === "no_change")
+      .filter(
+        ({ status, credentialRevocationPending }) =>
+          (status === "verified" || status === "no_change") &&
+          !credentialRevocationPending,
+      )
       .map(({ occurrenceId }) => occurrenceId),
   );
   const blockingCount =

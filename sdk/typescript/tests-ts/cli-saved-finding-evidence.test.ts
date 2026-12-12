@@ -357,6 +357,8 @@ test("saved patch and verification tasks receive complete sealed evidence and li
 
 test("patch rechecks files against the workbench's identity and digest before starting Codex", async () => {
   const root = await temporaryDirectory();
+  await mkdir(join(root, "src"));
+  const source = join(root, "src", "extract.py");
   const scanDir = await copyCompletedScan(root);
   const manifest = join(scanDir, "scan-manifest.json");
   const original = await readFile(manifest);
@@ -375,8 +377,10 @@ test("patch rechecks files against the workbench's identity and digest before st
   };
   const current = dependencies({
     onWorkbench: () => ({ scan }),
-    onCodex: (_args, output) => {
-      completePatch(output);
+    onRepositoryCommand: runRepositoryCommand,
+    onCodex: async (_args, output) => {
+      await writeFile(source, "fixed");
+      completePatch(output, { files: ["src/extract.py"] });
       return 0;
     },
   });

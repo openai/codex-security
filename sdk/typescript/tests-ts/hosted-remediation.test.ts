@@ -117,11 +117,18 @@ test.each([
       );
       expect(request.prompt).not.toContain('"checks"');
       expect(result.verification).toEqual(verificationResult);
-    } else
+    } else {
+      expect(request.prompt).toContain(
+        "true for a committed credential or a confirmed runtime disclosure",
+      );
+      expect(request.prompt).toContain(
+        "no confirmed disclosure, set the field to false",
+      );
       expect(result.patch).toMatchObject({
         status: "verified",
         verification: verificationResult.evidence,
       });
+    }
     expect(result).toMatchObject({
       status: "completed",
       provenance: { buildId: input.identity.buildId },
@@ -191,7 +198,48 @@ test("static verification keeps the CLI verdict and rejects contradictory well-f
   }
 });
 
+test.each([true, false])(
+  "hosted patch preserves outstanding credential work (pending: %p)",
+  async (pending) => {
+    const input = await fixture();
+    const result = await recorded(input, {
+      finalResponse: JSON.stringify({
+        patches: [
+          {
+            occurrenceId: input.finding.id,
+            status: "verified",
+            files: ["guard.ts"],
+            verification: "The source now uses the configured replacement.",
+            credentialRevocationPending: pending,
+          },
+        ],
+      }),
+    });
+    expect(result.status).toBe("completed");
+    expect(result.patch?.credentialRevocationPending).toBe(
+      pending || undefined,
+    );
+  },
+);
+
 test.each([
+  {
+    status: "verified",
+    verification: "Only source cleanup was verified.",
+    files: ["app.ts"],
+  },
+  ...[[], [""]].map((files) => ({
+    status: "verified",
+    verification: "Checked the guard.",
+    files,
+    credentialRevocationPending: false,
+  })),
+  {
+    status: "no_change",
+    verification: "Already configured.",
+    files: ["app.ts"],
+    credentialRevocationPending: false,
+  },
   { status: "verified", verification: undefined },
   { status: "no_change", verification: " " },
   { status: "blocked", reason: undefined },

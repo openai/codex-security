@@ -602,8 +602,10 @@ the replacement can affect their guidance too.
 
 Codex looks for credentials in the selected source, including tests and unused
 code. It assesses exposure offline. Severity reflects who can read the value
-and what access the evidence supports. Live status stays unknown unless the
-issuer or credential owner provides evidence.
+and what access the evidence supports. Findings say “Validity unchecked”
+unless you supply dated evidence from the issuer or owner that establishes
+the status of that specific credential. If you use custom validation, include
+the confirmation in your validation workflow.
 
 If another scanner handles known-format API keys and tokens, add one line to
 the repository’s root `SECURITY.md`:
@@ -615,16 +617,17 @@ credentials, and bugs such as a server token sent to a browser. Remove the rule
 to restore the default, or put “Report standalone findings for known-format API
 keys and tokens” in a component’s `SECURITY.md` to opt that component back in.
 
-For one scan, override repository policy with an instruction file. Project
-configs use `scan.instructions_file`, and the SDK accepts `scanPrompt` or
-`scanPromptFile`.
+For one scan, override repository policy with an instruction file you control.
+Project configs use [`scan.instructions_file`](../../../docs/project-configuration.md#settings),
+and the SDK accepts `scanPrompt` or `scanPromptFile`.
 
 ```bash
 codex-security scan . --scan-prompt-file credential-policy.md
 ```
 
 When a scan finds a credential, share its type and location with the owner.
-Source snippets and diffs can contain the value.
+Source snippets and diffs can contain the value, and previous commits or copies
+can retain it after cleanup.
 
 - **If you own the code**, replace a committed literal with a lookup in the
   project’s secret store, or stop the runtime leak. For example, remove the
@@ -3266,10 +3269,13 @@ in `report`. If validation stops after producing a partial report, full
 output retains that text and reports `ok: false`. Token counts and excerpts
 use the escaped text in the requested format.
 
-For a checked-in credential, `patch` can leave a verified source change in
-your working tree and report `blocked` pending confirmation of revocation.
-Review the diff and follow the [credential owner steps](#checked-in-credentials).
-Saved-finding `--create-pr` stops when a finding is blocked.
+For a checked-in credential or a confirmed runtime disclosure, patch results
+distinguish the code change from retirement of the old value. A saved finding
+can return `verified` after a code change or `no_change` if the source was
+already clean. If
+`credentialRevocationPending` is `true`, follow the [credential owner steps](#checked-in-credentials).
+You can review the diff or use `--create-pr` with a verified source change while
+the owner retires the old credential.
 
 Basic patching also works in ordinary directories and Git worktrees before their
 first commit. Directory change tracking excludes `.git` and `.svn` metadata.
@@ -3465,6 +3471,8 @@ Results list `applied`, `filesChanged`, and `files`, excluding preexisting edits
 File changes alone do not prove a fix. Saved findings require a verified result.
 For supplied issues, output controls such as `--token-count`, `--full-output`
 and `--filter-output` apply to a single result with the model text in `report`.
+The report includes any setup or retirement guidance even if no files changed.
+With `--full-output --json`, read it under `data.report`.
 
 For a controlled container providing its own isolation:
 
@@ -3488,8 +3496,11 @@ While editing, Enter saves and Esc discards the edit. Ctrl+C skips patching,
 including while editing. `--create-pr` starts the draft pull or merge request
 checkbox checked. Press `r` to toggle it. Enter in the browser applies the
 current selection and checkbox state. Selecting none skips patching.
-Patch results are `verified`, `no_change`, `blocked`, or
-`failed`. Verified/already-fixed findings no longer fail the severity threshold.
+Patch results are `verified`, `no_change`, `blocked`, or `failed`. A verified
+patch or an already-fixed finding clears the severity threshold for that run
+unless an exposed credential still needs retirement. A later scan evaluates the
+source as it exists then. To [verify retirement](#verify-fixes), use the original
+finding and the issuer’s or owner’s confirmation that the old credential was disabled.
 
 ### Choose a patch model
 
@@ -3611,9 +3622,13 @@ SDK's local `validate()` and `patch()` methods use the same fallback.
 for `patch`. Omit it or use `--verification-mode standard` for the default checks.
 
 Results include evidence and `fixed`, `still_vulnerable`, or `inconclusive` status.
-For a checked-in credential, verified source cleanup with unknown retirement
-returns `inconclusive`. To verify again, put the original finding, source location,
-and issuer or owner confirmation in one file, omitting the credential value.
+For a checked-in credential or a confirmed runtime disclosure, verified code
+cleanup with unknown retirement returns `inconclusive`. If only a vulnerable
+endpoint is known, verifying that it no longer discloses a credential can yield
+`fixed`. Check the deployment history to determine whether any credential was
+exposed. To verify retirement, put the original finding, source location, and
+dated issuer or owner confirmation identifying the old credential and when it
+was disabled in one file. Omit the credential value.
 Run `codex-security verify-fix finding.md` from the affected checkout.
 
 Without output options, each finding prints a verdict and its evidence.

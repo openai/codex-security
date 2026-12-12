@@ -606,7 +606,19 @@ describe("custom validation", () => {
     expect(prompt).toContain("extensions.customValidationSurfaceIds");
     expect(prompt).not.toContain("finalize_scan_contract.py");
   }
-  const workflow = "Run the synthetic validation script, then clean up.";
+  const ownerEvidence =
+    "The issuer confirmed that the integration token was disabled on 2025-12-10.";
+  const workflow = `Run the synthetic validation script, then clean up.\n${ownerEvidence}`;
+  async function expectRetirementEvidence(
+    scanDir: string,
+    report: string,
+    findings: FindingsDocument,
+  ) {
+    const saved = await json<FindingsDocument>(join(scanDir, "findings.json"));
+    expect(saved.findings[0]?.validation?.summary).toBe(ownerEvidence);
+    expect(findings.findings[0]?.validation?.summary).toBe(ownerEvidence);
+    expect(report).toContain(ownerEvidence);
+  }
   const candidatesPath = "artifacts/custom-validation/candidates.json";
   type Turn = {
     prompt: string;
@@ -784,10 +796,12 @@ describe("custom validation", () => {
       sha256: sha256(policy),
     };
     const file = join(root, "validation.md");
+    const scanPrompt = "Review the integration entry point first.";
     await writeFile(file, workflow);
     const note = "Synthetic validation activity.";
     const output = result("reportable");
     const validation = output.validations[0]!.validation;
+    validation.evidence = [ownerEvidence];
     validation.counterevidence_or_proof_gap =
       "Synthetic counterevidence from validation.";
     validation.remaining_uncertainty = "Synthetic limitation from validation.";
@@ -860,6 +874,7 @@ describe("custom validation", () => {
     };
     const completed = await f.run({
       validationPromptFile: file,
+      scanPrompt,
       maxTimeMinutes: 5,
       severityRubric,
       cyberAccessProgram: "daybreak_blue",
@@ -931,7 +946,11 @@ describe("custom validation", () => {
       expect.arrayContaining([resultName, candidatesPath]),
     );
     expect(await f.receipt()).toMatchObject(output);
+    expect(turns[0]!.prompt).toContain(scanPrompt);
+    expect(turns[0]!.prompt).not.toContain(ownerEvidence);
+    expect(turns[1]!.prompt).not.toContain(scanPrompt);
     const report = await f.report();
+    await expectRetirementEvidence(scanDir, report, completed.findings);
     expect(report).toContain(validation.counterevidence_or_proof_gap);
     expect(report).toContain(validation.remaining_uncertainty);
   });
@@ -941,8 +960,9 @@ describe("custom validation", () => {
       { reason: "The fixture is not included in the deployed application." },
     ];
     await using f = await validationScan({ diff: true, count: 2, feedback });
-    f.stages.validate = async () =>
-      responseEvents(result("suppressed", "reportable"));
+    const resultWithEvidence = result("suppressed", "reportable");
+    resultWithEvidence.validations[1]!.validation.evidence = [ownerEvidence];
+    f.stages.validate = async () => responseEvents(resultWithEvidence);
     const completed = await f.run({ maxTimeMinutes: 5 });
     expect(f.turns).toHaveLength(2);
     for (const t of f.turns)
@@ -956,6 +976,15 @@ describe("custom validation", () => {
       });
     const diff = f.turns[0]!.prompt;
     assertDiscovery(diff);
+    expect(diff).not.toContain(ownerEvidence);
+    expect(diff).toContain(
+      "<plugin_dir>/references/core-scan.md#secrets-exposed-in-source",
+    );
+    await expectRetirementEvidence(
+      f.scanDir,
+      await f.report(),
+      completed.findings,
+    );
     expect(diff).toContain("<plugin_dir>/references/scan-runtime.md");
     expect(diff).toContain(
       "<plugin_dir>/skills/security-diff-scan/references/compact-phases.md",

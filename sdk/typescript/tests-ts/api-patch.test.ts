@@ -38,7 +38,11 @@ describe("CodexSecurity headless patching", () => {
     verificationReport:
       "The injection payload is rejected and ordinary queries still pass.",
   } as const;
-  const verifiedResponse = { ...verified, reason: null } as const;
+  const verifiedResponse = {
+    ...verified,
+    reason: null,
+    credentialRevocationPending: false,
+  } as const;
 
   async function* patchEvents(
     response: unknown = verifiedResponse,
@@ -261,9 +265,16 @@ describe("CodexSecurity headless patching", () => {
     expect(captured.prompt!).toEndWith(JSON.stringify(finding));
     expect(captured.prompt).not.toContain("Synthetic file contents");
     expect(captured.prompt).toContain("Do not commit, push, publish");
+    expect(captured.prompt).toContain(
+      "true for a committed credential or a confirmed runtime disclosure",
+    );
+    expect(captured.prompt).toContain(
+      "no confirmed disclosure, set the field to false",
+    );
     expect(captured.turn?.outputSchema).toMatchObject({
       type: "object",
       properties: {
+        credentialRevocationPending: { type: "boolean" },
         verificationReport: {
           anyOf: [{ type: "string", minLength: 1 }, { type: "null" }],
         },
@@ -271,7 +282,13 @@ describe("CodexSecurity headless patching", () => {
           anyOf: [{ type: "string", minLength: 1 }, { type: "null" }],
         },
       },
-      required: ["status", "changedFiles", "verificationReport", "reason"],
+      required: [
+        "status",
+        "changedFiles",
+        "verificationReport",
+        "reason",
+        "credentialRevocationPending",
+      ],
       additionalProperties: false,
     });
     expect(captured.turn?.outputSchema).not.toHaveProperty("oneOf");
@@ -444,6 +461,20 @@ describe("CodexSecurity headless patching", () => {
 
   test.each([
     {
+      status: "verified",
+      changedFiles: ["config.ts"],
+      verificationReport:
+        "The service reads the token from its secret store. The owner still needs to disable the old token.",
+      credentialRevocationPending: true,
+    },
+    {
+      status: "no_change",
+      changedFiles: [],
+      verificationReport:
+        "Source cleanup was already complete. Confirm retirement with the issuer.",
+      credentialRevocationPending: true,
+    },
+    {
       status: "no_change",
       changedFiles: [],
       verificationReport: "The reported query already uses bound parameters.",
@@ -463,6 +494,9 @@ describe("CodexSecurity headless patching", () => {
     "returns the structured $status outcome",
     async (outcome) => {
       const response = {
+        ...(outcome.status === "no_change"
+          ? { credentialRevocationPending: false }
+          : {}),
         ...outcome,
         verificationReport: outcome.verificationReport ?? null,
         reason: outcome.reason ?? null,
@@ -536,6 +570,11 @@ describe("CodexSecurity headless patching", () => {
     for (const [response, complete, message] of [
       ["not JSON", true, "invalid result"],
       [
+        { ...verifiedResponse, credentialRevocationPending: undefined },
+        true,
+        "invalid result",
+      ],
+      [
         { ...verifiedResponse, verificationReport: " " },
         true,
         "invalid result",
@@ -543,6 +582,7 @@ describe("CodexSecurity headless patching", () => {
       [
         {
           status: "no_change",
+          credentialRevocationPending: false,
           changedFiles: ["src/query.ts"],
           verificationReport: "The finding is already safe.",
           reason: null,

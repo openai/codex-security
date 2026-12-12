@@ -9,6 +9,8 @@ import { PLUGIN_NAME } from "./runtime.js";
 // the ordinary validation sequence with a custom-validation request.
 const SOURCES = {
   "references/core-scan.md": [
+    "322614d51d56639b529ae6ca9d32c6f99f872d07ecc4f77719b6b011162ef108",
+    "fe115014eb0abf7c611ecd3c8e7a5db8a18d26016a4ef5a95def80adc275e81b",
     "288b65546ea059428277c978c0fadb55802abf0fa4d9076135611fab28ee108b",
     "9196dcf24f2904ace31a11a8374191ba5fe9a2ffff1f268eb377a08d0be21e8b",
     "07abac7382a66338bfbe3def9a0e89e715a89561332c88ccb4477f97b6e84fe5",
@@ -25,8 +27,12 @@ const SOURCES = {
     "06a52530840184f9cb93120b73d724d54b97ab622a4ed35c4d11c603dcd4d6ee",
   ],
   "skills/security-diff-scan/SKILL.md": [
+    "891901c73009dd2c01fc4c9062e62387e08a88086eb0799af2efcbed3fd255e9",
     "3bf359453b5b691ae686dd8211c36cdcdc92fcf8c1cbf0e64004f2b38d736710",
     "9dc01a3038baa9f5a2d30376ea4eb203fe207bc812959dc0ac10a6ef4c161652",
+    "c1fac922cafa9e1878f3726e832c688973925f60a3a3bc6cded93d445176c0f7",
+    "b2f26d94a1baa6e023eb59b1609563bf15c4ddfc4786a6318e9deaa4c2c54551",
+    "fab9c451897babe2f1adee1b9e4ae6a3db6e7fb8562f0831be8cbb767a3370be",
     "f57dc821c85c6d9077c41c362cc65c4007a0895483f41021c26400ad316cacad",
     "555ba36af457ce6ef93691ddb789bc0d3e01aac6d977fd733e8ac23660c7a2a4",
     "ef42deb0084bbea3068a17d3a5cae88e25fad3f3fbe7e1506998b647383a1e84",
@@ -46,7 +52,7 @@ const DISABLED_TOOLS = [
 ];
 
 const HANDOFF =
-  "Preserve every surviving source-backed candidate as a provisional finding, including its identity, source locations, evidence, counterevidence, and preliminary assessments. Assemble unsealed scan-manifest.json and findings.json using <plugin_dir>/examples/completed-scan/ and <plugin_dir>/schemas/ as shape references. Put candidate dispositions and pending work in scan.reviewState. Set scan.scope.validationMode to custom_pending and put each finding's matching review-state surface IDs in extensions.customValidationSurfaceIds. Every reported review-state surface must have a candidate. When source discovery finishes and a bound semantic draft tool is available, submit an accepted final source-discovery draft with complete: true, preserving the provisional findings, reviewState, threat model, and custom_pending validation mode. This marks source discovery finished; it does not claim custom validation has occurred or seal the scan. Keep complete: false when requested source review remains unfinished. Verify both files exist, then return control to the SDK without invoking validation or attack-path skills, running application code, sealing files, generating a report, or calling a scan completion tool or helper.";
+  "Leave credential status out of provisional titles and summaries. Keep any supplied status evidence in provisional validation as context for the custom workflow. Preserve every surviving source-backed candidate as a provisional finding, including its identity, source locations, evidence, counterevidence, and preliminary assessments. Assemble unsealed scan-manifest.json and findings.json using <plugin_dir>/examples/completed-scan/ and <plugin_dir>/schemas/ as shape references. Put candidate dispositions and pending work in scan.reviewState. Set scan.scope.validationMode to custom_pending and put each finding's matching review-state surface IDs in extensions.customValidationSurfaceIds. Every reported review-state surface must have a candidate. When source discovery finishes and a bound semantic draft tool is available, submit an accepted final source-discovery draft with complete: true, preserving the provisional findings, reviewState, threat model, and custom_pending validation mode. This marks source discovery finished; it does not claim custom validation has occurred or seal the scan. Keep complete: false when requested source review remains unfinished. Verify both files exist, then return control to the SDK without invoking validation or attack-path skills, running application code, sealing files, generating a report, or calling a scan completion tool or helper.";
 
 async function source(pluginRoot: string, name: keyof typeof SOURCES) {
   const text = (await readFile(join(pluginRoot, name), "utf8")).replaceAll(

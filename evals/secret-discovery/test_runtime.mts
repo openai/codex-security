@@ -262,6 +262,7 @@ if (kind === "preflight") {
     const code = readFileSync(join(cwd, path), "utf8").split("\\n")[startLine - 1];
     return {
       taxonomy: { category:"credential", cwe:["CWE-798"] },
+      validation: { summary: "Validity unchecked." },
       locations: [{path, startLine}], codeEvidence: [{path, startLine, code}],
     };
   }

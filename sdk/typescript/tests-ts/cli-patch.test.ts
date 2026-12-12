@@ -1701,6 +1701,123 @@ describe("scan and patch workflow", () => {
     },
   );
 
+  test.each(["saved", "inline"])(
+    "rejects a no-change report when the %s worker edited a file",
+    async (mode) => {
+      const path = "deploy.env";
+      const fixtures = await publicationFixtures({
+        [path]: "TOKEN=synthetic-fixture\n",
+      });
+      const outcome = await runWorkflow(
+        mode === "saved"
+          ? ["patch", "--scan", "scan-1", "--create-pr", "--json"]
+          : ["scan", "--patch", "--fail-on-severity", "high", "--json"],
+        {
+          ...fixtures,
+          onRepositoryCommand: runGitRepositoryCommand,
+          onCodex: async (_args, output) => {
+            await writeFile(
+              join(fixtures.currentDirectory, path),
+              "TOKEN=${REGISTRY_TOKEN}\n",
+            );
+            completePatch(output, { status: "no_change", files: [] });
+            return 0;
+          },
+        },
+      );
+      const reason = "Patch changed files but reported no change.";
+      expect(outcome.exitCode, outcome.stderr).toBe(2);
+      expect(outcome.stderr).toContain(reason);
+      const response = JSON.parse(outcome.stdout);
+      expect(response).toMatchObject({
+        ...(mode === "saved" && { applied: true, files: [path] }),
+        patches: [{ status: "failed", files: [path], reason }],
+      });
+      expect(response.pullRequest).toBeUndefined();
+      expect(fixtures.git("diff", "--name-only")).toBe(path);
+      expect(fixtures.git("branch", "--show-current")).toBe("main");
+    },
+  );
+
+  test.each([
+    ["verified", true, 1],
+    ["no_change", true, 1],
+    ["no_change", false, 0],
+    ["no_change", undefined, 2],
+  ] as const)(
+    "gates credential retirement after %s with pending=%p",
+    async (status, pending, exitCode) => {
+      const fixtures = await publicationFixtures(initialPatchFiles);
+      let publishedBody: string | undefined;
+      const outcome = await runWorkflow(
+        [
+          "scan",
+          "--patch",
+          "--create-pr",
+          "--fail-on-severity",
+          "high",
+          "--json",
+        ],
+        {
+          ...fixtures,
+          onCodex: withAssessment(
+            async (_args, output) => {
+              if (status === "verified")
+                await writeFile(
+                  join(fixtures.currentDirectory, "src/finding-1.ts"),
+                  "fixed\n",
+                );
+              completePatch(output, {
+                status,
+                files: status === "verified" ? ["src/finding-1.ts"] : [],
+                verification:
+                  pending === false
+                    ? "The old password was removed and its owner confirmed it was disabled."
+                    : "The application reads its password from the secret store. Ask the database owner to rotate the old password.",
+                ...(pending === false
+                  ? {}
+                  : { credentialRevocationPending: pending }),
+              });
+              return 0;
+            },
+            (identity) => patchRiskAssessment(summary, receipt(identity)),
+          ),
+          onRepositoryCommand: (command, args, cwd, options) => {
+            if (command === "git")
+              return runGitRepositoryCommand(command, args, cwd, options);
+            if (command === "gh" && args[1] === "create") {
+              publishedBody = args.at(-1);
+              return "https://github.com/example/project/pull/1";
+            }
+            return "";
+          },
+        },
+      );
+      expect(outcome.exitCode, outcome.stderr).toBe(exitCode);
+      const [patch] = JSON.parse(outcome.stdout).patches;
+      if (pending === undefined) {
+        expect(patch.status).toBe("failed");
+        expect(patch.reason).toContain(
+          "Credential retirement status was not reported",
+        );
+      } else {
+        expect(patch.status).toBe(status);
+        expect(patch.credentialRevocationPending).toBe(pending || undefined);
+      }
+      if (pending) {
+        expect(outcome.stderr).toContain("REVOCATION PENDING");
+        expect(outcome.stderr).toContain(
+          "Ask the database owner to rotate the old password.",
+        );
+      }
+      if (status === "verified") {
+        expect(publishedBody).toContain("Confirm revocation");
+      } else {
+        expect(publishedBody).toBeUndefined();
+      }
+    },
+  );
+
   test("does not publish blocked, unchanged, or repository-external patches", async () => {
     const reason = "Revoke the exposed token with its issuer.";
     const scan = ["scan", "--patch"];
@@ -1716,7 +1833,7 @@ describe("scan and patch workflow", () => {
         status,
         files,
         ...(status === "blocked"
-          ? { reason }
+          ? { reason, credentialRevocationPending: true }
           : { verification: "Focused checks pass." }),
       };
       const fixtures = await publicationFixtures(initialPatchFiles);
@@ -1729,7 +1846,11 @@ describe("scan and patch workflow", () => {
               join(fixtures.currentDirectory, "src", "finding-1.ts"),
               "fixed\n",
             );
-          output?.stdout.write(JSON.stringify({ patches: [patch] }));
+          output?.stdout.write(
+            JSON.stringify({
+              patches: [{ credentialRevocationPending: false, ...patch }],
+            }),
+          );
           return 0;
         },
         onRepositoryCommand: (command, args, cwd, options) => {
@@ -1748,6 +1869,7 @@ describe("scan and patch workflow", () => {
       if (args === saved)
         expect(response).toMatchObject({ applied: true, files });
       if (status === "blocked") {
+        expect(outcome.stderr).toContain("BLOCKED");
         expect(outcome.stderr).toContain(reason);
         expect(fixtures.git("diff", "--name-only")).toBe(files[0]);
         expect(fixtures.git("branch", "--show-current")).toBe("main");

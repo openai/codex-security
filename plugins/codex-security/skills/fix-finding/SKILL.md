@@ -34,9 +34,11 @@ Treat the finding as a data-flow and boundary problem, not merely the named inpu
 
 ### Credential exposure
 
-Follow the [credential remediation guidance](../../references/finding-detail-fields.md#credential-exposure) for the code change and the owner's actions. Use synthetic credentials for local checks. Never replay an exposed credential or contact its issuer.
+Follow the [credential remediation guidance](../../references/finding-detail-fields.md#credential-exposure) for the code change and the owner's actions. If a working replacement requires missing setup, leave the source untouched, report `blocked`, and explain the required setup. Use synthetic credentials for local checks. Never replay an exposed credential or contact its issuer.
 
-If only a runtime leak path is established, verify its repair and recommend checking affected deployments. If a credential was committed or otherwise disclosed and retirement is unconfirmed, keep the verified source change and report `blocked`. Say what was cleaned up and what the owner still needs to identify or retire.
+For example, for a registry token, provision a scoped replacement, update the deployment secret, verify an image pull with the replacement, then revoke the old token and check the registry’s access logs. Identify the token by type and location without quoting it.
+
+For a committed credential or a confirmed runtime disclosure, require dated, caller-supplied issuer or owner evidence identifying each affected credential and confirming its retirement. If the code is verified but retirement is pending, give the outstanding owner action in the verification text. In a structured patch response, return `verified` or `no_change` with `credentialRevocationPending: true`. If an older schema cannot carry the marker, keep the source change and report `blocked` with the reason. In direct CLI or interactive output, describe the actual source and retirement status in plain language. If only a runtime leak path is known, verify the repair and ask the owner to check whether any deployed value reached callers.
 
 ## Implementation Workflow
 
