@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseJson } from "../src/helpers/json.ts";
-import { bundledMcpUrl } from "./import-module.ts";
+import { bundledMcpUrl, importSource } from "./import-module.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 
 const helper = fileURLToPath(bundledMcpUrl("helpers"));
@@ -122,5 +124,94 @@ test(
       "UPDATE scans SET target_inode=target_inode-1,repository_generation=NULL WHERE id=?",
     ).run(current);
     assert.deepEqual(feedback(), { requiresPython: true });
+  },
+);
+
+test(
+  "unrelated decisions do not require Python for an unversioned scan",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { state, start, targetPath, command, openDatabase, scanRoot } =
+      await createRepositoryHistory(t);
+    const { scanFeedback } = await importSource(
+      "src/workbench/scan-feedback.ts",
+    );
+    const local = targetPath + "-unversioned";
+    const other = local + "-other";
+    await mkdir(local);
+    await mkdir(other);
+    const at = "2099-01-01T00:00:00Z";
+    const unrelated = await start(other, at);
+    const previous = await start(local, at);
+    const scanId = await start(local);
+    const db = openDatabase();
+    const scan = db
+      .prepare("SELECT target_id,repository_generation FROM scans WHERE id=?")
+      .get(scanId)!;
+    assert.equal(scan.repository_generation, null);
+    const read = () => scanFeedback(join(state, "workbench.sqlite3"), scanId);
+    const expected = () => command("get-scan-feedback", { scanId });
+    db.prepare(
+      "INSERT INTO findings (id,fingerprint,rule_id,identity_anchor,created_at,updated_at) VALUES ('same','fp','rule','anchor',?,?)",
+    ).run(at, at);
+    function dismiss(source: string) {
+      db.prepare(
+        `INSERT INTO finding_occurrences(id,finding_id,scan_id,title,summary,severity,confidence,remediation,created_at)
+        VALUES (?,'same',?,'title','summary','high','high','fix',?)`,
+      ).run(source, source, at);
+      db.prepare(
+        "INSERT INTO finding_locations (occurrence_id,relative_path,start_line,end_line,sort_order) VALUES (?,'fixture.py',1,1,0)",
+      ).run(source);
+      db.prepare(
+        `INSERT INTO finding_triage (occurrence_id,status,close_reason,note,updated_at)
+        VALUES (?,'closed','false_positive','reviewed',?)`,
+      ).run(source, at);
+    }
+    dismiss(unrelated);
+    const empty = await expected();
+    assert.deepEqual(empty, {
+      scanId,
+      targetId: scan.target_id,
+      falsePositives: [],
+    });
+    assert.deepEqual(await read(), empty);
+    dismiss(previous);
+    assert.equal((await expected()).falsePositives[0].sourceScanId, previous);
+    assert.deepEqual(await read(), { requiresPython: true });
+
+    const { registerCliScan } = await importSource(
+      "src/workbench/scan-registration.ts",
+    );
+    const scanDir = join(scanRoot, "replace");
+    await mkdir(scanDir, { recursive: true, mode: 0o700 });
+    const marker = join(scanDir, "previous");
+    await writeFile(marker, "original");
+    const replace = () =>
+      registerCliScan(join(state, "workbench.sqlite3"), {
+        scanDir,
+        repository: local,
+        archiveExisting: true,
+        registration: JSON.stringify({
+          recipe: {
+            repository: local,
+            mode: "standard",
+            config: {},
+            target: { kind: "repository", paths: [] },
+          },
+        }),
+      });
+    assert.deepEqual(await replace(), { requiresPython: true });
+    assert.equal(await readFile(marker, "utf8"), "original");
+
+    db.prepare("UPDATE finding_triage SET note=' ' WHERE occurrence_id=?").run(
+      previous,
+    );
+    assert.deepEqual(await expected(), empty);
+    assert.deepEqual(await read(), empty);
+    const { archivedScanDir } = await replace();
+    assert.equal(
+      await readFile(join(archivedScanDir, "previous"), "utf8"),
+      "original",
+    );
   },
 );

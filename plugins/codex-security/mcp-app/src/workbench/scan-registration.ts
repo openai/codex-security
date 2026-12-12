@@ -19,6 +19,7 @@ import { registerWorkflowScan } from "./finding-workflow";
 import { registrationTarget } from "./registration-target";
 import { scanContract } from "./scan-contract";
 import { inspectTarget } from "./setup-inspection";
+import { hasUnversionedFeedback } from "./scan-feedback";
 import { requireUuid } from "./scan-owner";
 import { targetBinding } from "./workspace-setup";
 
@@ -300,6 +301,15 @@ async function register(
       scanDir,
       !!args.archiveExisting && !args.archivedScanDir,
     );
+    // A real scan loads feedback after registration. Defer before moving
+    // existing output if interpreting its prior decisions needs Python.
+    if (
+      args.archiveExisting &&
+      kind === "scan" &&
+      binding.generation === null &&
+      hasUnversionedFeedback(db, binding.id, scanId)
+    )
+      return defer;
     const archivedScanDir = archive();
     binding.register(now);
     db.prepare(
