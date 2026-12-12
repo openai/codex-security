@@ -27,6 +27,7 @@ import { captureParent, completionDocument } from "./completion-parent";
 import { targetWarning, targetWarnings } from "./completion-target";
 import { requireDeepScanWorkersFinished } from "./deep-finish";
 import { timestamp } from "./deep-workers";
+import { canPreviewFindings } from "./finding-page";
 import { remediationReason } from "./scan-availability";
 import { scanContext } from "./scan-context";
 import {
@@ -268,6 +269,9 @@ async function completeLocked(
   if (!completed && !warn(await targetWarning(db, scan))) return defer;
   if (
     !scanContext(db, id, undefined, pluginRoot) ||
+    (!prepare &&
+      !completed &&
+      !canPreviewFindings(db, id, prepared.findings)) ||
     (!prepare &&
       remediationReason(db, { ...scan, status: "complete" }) === undefined)
   )

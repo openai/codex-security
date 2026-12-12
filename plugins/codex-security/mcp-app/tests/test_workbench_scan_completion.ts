@@ -85,6 +85,22 @@ test(
       /another continuation/,
     );
     assert.ok(!(await readdir(scanDir)).includes("checkpoints"));
+    const scopes = db
+      .prepare("SELECT source_scopes_json FROM scans WHERE id=?")
+      .get(scanId)!.source_scopes_json;
+    const setScopes = db.prepare(
+      "UPDATE scans SET source_scopes_json=? WHERE id=?",
+    );
+    setScopes.run(null, scanId);
+    const draft = await readFile(manifest);
+    assert.deepEqual(await native("complete-scan"), { requiresPython: true });
+    assert.deepEqual(await readFile(manifest), draft);
+    assert.ok(!(await readdir(scanDir)).includes("checkpoints"));
+    assert.equal(
+      db.prepare("SELECT status FROM scans WHERE id=?").get(scanId)!.status,
+      "running",
+    );
+    setScopes.run(scopes, scanId);
     await writeFile(join(repository, "fixture.py"), "print('changed')");
     const prepared = await native("prepare-scan-completion");
     assert.ok("scan" in prepared);
