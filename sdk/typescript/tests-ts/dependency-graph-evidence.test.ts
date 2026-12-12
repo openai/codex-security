@@ -57,14 +57,17 @@ test("only a cited declaration can settle a catalog lookup; observed rows surviv
       },
     ],
   };
-  const lookup = (data: object, complete?: boolean) =>
+  const lookup = (data: object, page = {}, envelope = {}) =>
     tools([
       {
         ...make(data),
-        result: { structuredContent: { data, coverage: { complete } } },
+        result: { ...envelope, structuredContent: { data, ...page } },
       },
     ])[resolve]!(input);
-  expect(await lookup({ services: [] }, true)).toMatchObject({
+  const complete = { coverage: { complete: true } };
+  const empty = { services: [] };
+  const match = { services: [row] };
+  expect(await lookup(empty, complete)).toMatchObject({
     complete: true,
     services: [],
     receiptSelections: [
@@ -72,20 +75,37 @@ test("only a cited declaration can settle a catalog lookup; observed rows surviv
       { record: ["coverage", "complete"] },
     ],
   });
-  expect(await lookup({ services: [row] }, false)).toMatchObject({
-    complete: false,
-    services: [
-      {
-        scope: "service-registry:93",
-        name: "mailer",
-        receiptSelections: [{ record: ["data", "services", 0] }],
-      },
-    ],
-  });
-  expect(await lookup({ services: [] }, false)).toMatchObject({
-    complete: false,
-  });
-  expect(await lookup({ services: [] })).toMatchObject({ complete: false });
+  for await (const result of [
+    lookup(match, { coverage: { complete: false } }),
+    lookup({ ...match, hasMore: true }, complete),
+    lookup(match, complete, { nextCursor: "page-2" }),
+  ]) {
+    expect(result).toMatchObject({
+      complete: false,
+      services: [
+        {
+          scope: "service-registry:93",
+          name: "mailer",
+          receiptSelections: [{ record: ["data", "services", 0] }],
+        },
+      ],
+    });
+  }
+  for (const page of [
+    {},
+    { coverage: { complete: false } },
+    { coverage: { complete: true, truncated: true } },
+    { ...complete, truncated: true },
+    { ...complete, hasMore: true },
+    { ...complete, nextCursor: "page-2" },
+  ])
+    expect(await lookup(empty, page)).toMatchObject({
+      complete: false,
+      services: [],
+    });
+  expect(
+    await lookup(empty, { ...complete, nextCursor: null, hasMore: false }),
+  ).toMatchObject({ complete: true });
   const linked = {
     ...make({ services: [], everyPageRead: true }),
     tool: "read_mcp_resource",
@@ -97,6 +117,23 @@ test("only a cited declaration can settle a catalog lookup; observed rows surviv
   await expect(tools([wrong])[resolve]!(input)).rejects.toThrow(
     /file or its project/,
   );
+  const imported = tools([
+    {
+      ...make({ services: [row] }),
+      arguments: {
+        arguments: { project: "jobs", file: "unrelated.js" },
+        provenance: "caller_imported",
+        verification: "unverified",
+      },
+    },
+  ])[resolve]!;
+  const select = (target: string[]) =>
+    imported({ ...input, lookups: [{ ...input.lookups[0], target }] });
+  expect(await select(["project"])).toMatchObject({
+    services: [{ name: "mailer" }],
+  });
+  expect(await select(["arguments", "project"])).toEqual(await imported(input));
+  await expect(select(["file"])).rejects.toThrow(/file or its project/);
 });
 
 test("keeps the exact text block and offset path of the original sampled resource", () => {

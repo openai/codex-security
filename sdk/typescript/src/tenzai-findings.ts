@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { CodexSecurityError } from "./errors.js";
 import type {
   ExternalFindings,
@@ -24,6 +25,14 @@ import {
 
 export const tenzaiReportFormat = "tenzai-test-findings/v1";
 
+const findingUuid = z.guid().toLowerCase();
+
+function findingId(finding: Record<string, unknown>) {
+  const result = findingUuid.safeParse(finding["id"]);
+  if (!result.success) throw new Error("Tenzai finding ID must be a UUID.");
+  return result.data;
+}
+
 function testScope(rows: Record<string, unknown>[]) {
   const tests = new Set(
     rows.map((row) => requiredText(row["testId"], "Tenzai Test ID")),
@@ -47,9 +56,10 @@ function reportRows(input: unknown) {
   const document = record(input, "Tenzai report");
   if (document["items"] !== undefined) {
     const items = array(document["items"], "Tenzai findings");
+    const empty = !items.length && document["pages"] === 0;
     if (
       document["page"] !== 1 ||
-      (document["pages"] !== 0 && document["pages"] !== 1) ||
+      (!empty && document["pages"] !== 1) ||
       document["total"] !== items.length
     )
       throw new CodexSecurityError(
@@ -117,7 +127,7 @@ export async function readTenzaiFindings(
         target,
       );
     },
-    (finding) => requiredText(finding["id"], "Tenzai finding ID"),
+    findingId,
     target,
     { report: { format: tenzaiReportFormat, repositoryUrl, ...scope } },
   );
@@ -148,14 +158,15 @@ export function tenzaiSourceRepository(
         : undefined),
     "Tenzai",
     target,
+    references,
   );
-  binding.validateReport(input, references);
+  binding.validateReport(input);
   const rows = input.findings.map(({ source_finding_id, evidence }) => {
     const data = evidence.source_data;
     const finding = record(data?.["finding"], "Tenzai retained finding");
     if (
       data?.["format"] !== tenzaiReportFormat ||
-      finding["id"] !== source_finding_id ||
+      findingId(finding) !== source_finding_id.toLowerCase() ||
       (evidence.source_scan_id != null &&
         evidence.source_scan_id !== finding["testId"]) ||
       (report &&
@@ -168,5 +179,5 @@ export function tenzaiSourceRepository(
     return finding;
   });
   testScope(rows);
-  return { url: binding.url };
+  return binding.source;
 }
