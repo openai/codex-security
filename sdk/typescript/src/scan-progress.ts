@@ -50,13 +50,13 @@ export function formatDeepScanReviews(progress: DeepScanProgress): string {
 }
 
 interface ScanProgressTrackerOptions {
-  read: (signal: AbortSignal) => Promise<unknown>;
+  read: (signal: AbortSignal, afterCursor?: number) => Promise<unknown>;
   onProgress?: (progress: SavedScanProgress) => void;
   onDeepProgress?: (progress: DeepScanProgress) => void;
   onError?: (error: unknown) => void;
 }
 
-const PROGRESS_POLL_INTERVAL_MS = 5_000;
+export const PROGRESS_POLL_INTERVAL_MS = 5_000;
 
 export class ScanProgressTracker {
   readonly #options: ScanProgressTrackerOptions;
@@ -101,21 +101,50 @@ export class ScanProgressTracker {
     return true;
   }
 
-  async #publishProgress(signal: AbortSignal) {
+  #report(result: unknown, signal: AbortSignal): void {
     const options = this.#options;
+    if (!signal.aborted && options.onProgress) {
+      const progress = scanProgressFromWorkbench(result);
+      if (this.#changed("scan", progress)) options.onProgress(progress);
+    }
+    if (!signal.aborted && options.onDeepProgress) {
+      const progress = deepScanProgressFromWorkbench(result);
+      if (this.#changed("deep", progress)) options.onDeepProgress(progress);
+    }
+  }
+
+  async #publishProgress(signal: AbortSignal) {
     try {
-      const result = await options.read(signal);
-      if (!signal.aborted && options.onProgress) {
-        const progress = scanProgressFromWorkbench(result);
-        if (this.#changed("scan", progress)) options.onProgress(progress);
-      }
-      if (!signal.aborted && options.onDeepProgress) {
-        const progress = deepScanProgressFromWorkbench(result);
-        if (this.#changed("deep", progress)) options.onDeepProgress(progress);
-      }
+      this.#report(await this.#options.read(signal), signal);
     } catch (error) {
       if (!signal.aborted) throw error;
     }
+  }
+
+  /** The findings poll owns this read and handles pagination and terminal delivery. */
+  public async readWithFindings(
+    afterCursor: number,
+    signal: AbortSignal,
+  ): Promise<unknown> {
+    const combined = AbortSignal.any([signal, this.#abortController.signal]);
+    if (combined.aborted) return;
+    let result: unknown;
+    try {
+      try {
+        result = await this.#options.read(combined, afterCursor);
+      } catch {
+        // A failed combined command may still permit both standalone reads.
+        if (!combined.aborted) await this.#publishProgress(combined);
+        return;
+      }
+      this.#report(result, combined);
+    } catch (error) {
+      if (!combined.aborted) this.#options.onError?.(error);
+    }
+    if (combined.aborted || !isRecord(result)) return;
+    if (typeof result["findingUpdatesError"] === "string")
+      throw new Error(result["findingUpdatesError"]);
+    return result["findingUpdates"];
   }
 
   public stop(): void {
