@@ -1,4 +1,3 @@
-import { DefaultArtifactClient } from '@actions/artifact';
 import { mkdtemp, chmod, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -44,6 +43,7 @@ export async function uploadReports(reports: Map<string, Buffer>, inputs: Inputs
       await writeFile(dest, bytes, {mode: 0o600, flag: 'wx'});
       files.push(dest);
     }
+    const { DefaultArtifactClient } = await import('@actions/artifact');
     const artifact = await new DefaultArtifactClient().uploadArtifact(inputs.artifactName, files, staging, {retentionDays: inputs.retentionDays, compressionLevel: 0});
     return artifact.id;
   } finally { await rm(staging, {recursive: true, force: true}); }
