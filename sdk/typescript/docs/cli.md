@@ -2913,11 +2913,14 @@ versions when its saved checkout identity can be verified. If the workbench
 cannot verify it, resume with the Python runtime that started the scan or use
 `codex-security scans rerun SCAN_ID` to start a new scan.
 
-Resume keeps the scan ID, saved settings and instructions, completed workers, artifacts,
-and accumulated cost. Before continuing model work, Deep Scan checks that
-`developer_instructions` and the selected model instruction file
-match the saved inputs. If a setting changed, restore its
-original value and resume the scan. A Standard scan continues in its original Codex session with
+Resume keeps the scan ID, settings, instructions, completed workers, artifacts,
+and accumulated cost. Before resuming model work, Deep Scan verifies
+`developer_instructions` and the files selected by `model_instructions_file`,
+`experimental_compact_prompt_file`, and `model_catalog_json`. It checks only
+the inputs recorded by the original scan. If a check fails, restore the saved
+setting or file contents and resume.
+
+A Standard scan continues in its original Codex session with
 the same `--max-cost` limit and `--max-time` deadline. Only one CLI or SDK call
 can run it at a time. If the connection fails after the session is saved, the CLI
 prints the resume command. Work since the last checkpoint may need to be repeated.

@@ -236,6 +236,7 @@ test.each([
   async (command, skills) => {
     const { root, repository, home, runtimeHome, scanDir } =
       await scanDirectories();
+    await writeFile(join(root, "caller-catalog.json"), '{"models":[]}');
     const profilePath = join(home, "review.config.toml");
     const ambientAuth = {
       cli_auth_credentials_store: "file",
@@ -275,6 +276,7 @@ test.each([
       features: { view_image: true },
     });
     await writeFile(profilePath, stringify(fileProfile("first")));
+    const instructions = "Follow the fixture workflow.";
     const explicit: JsonObject = {
       ...authOverrides,
       profile: "review",
@@ -286,6 +288,7 @@ test.each([
       },
       otel: { exporter: "none" },
       agents: { reviewer: { config_file: "caller-reviewer.toml" } },
+      developer_instructions: instructions,
       model_instructions_file: null,
       model_catalog_json: "../caller-catalog.json",
       features: { view_image: false, shell_tool: false },
@@ -370,6 +373,7 @@ test.each([
       ...ambientAuth,
       ...authOverrides,
       openai_base_url: explicitEndpoint ?? "https://reloaded.example.test/v1",
+      developer_instructions: instructions,
       model: "updated-model",
       model_reasoning_effort: "high",
       analytics: { enabled: false },
@@ -421,6 +425,8 @@ test.each([
       `${profile["name"]}.config.json`,
     );
     const saved = JSON.parse(await readFile(privatePath, "utf8"));
+    expect(saved["developer_instructions"]).toBe(instructions);
+    expect(JSON.stringify(recipe)).not.toContain(instructions);
     expect(saved["openai_base_url"]).toBe(explicitEndpoint);
     expect(saved).not.toHaveProperty("model_catalog_json");
     expect(saved).not.toHaveProperty("features.shell_tool");
