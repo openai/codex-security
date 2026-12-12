@@ -3395,9 +3395,11 @@ For saved findings the assessment covers verified patch files. The report
 notes how many other changed files need separate review.
 With `--create-pr`, the draft description includes the concise Markdown summary.
 The CLI checks the returned JSON against the plugin's assessment schema and
-recommendation rules before displaying the report or creating a draft. If the
-assessment is missing or invalid, the command exits with code 2 and leaves
-the local edits available for review.
+recommendation rules. It compares the repository, source type, base, head,
+changed files and diff digest with the patch before displaying the report or
+creating a draft. A strong regression-protection rating requires passing
+validation at the assessed head. If the assessment is missing or invalid,
+the command exits with code 2 and leaves local edits available for review.
 The assessment does not change the patch or merge state.
 If a saved finding reports no change after editing files, or reports a verified
 patch without naming any files, the command exits with code 2 before assessment
@@ -3408,7 +3410,9 @@ and leaves the finding unresolved. Inspect the local edits before retrying.
 Patching first checks that its sandbox can start. Failure reports
 `SANDBOX_UNAVAILABLE`; no file changes from the task reports `NO_PATCH_APPLIED`.
 Results list `applied`, `filesChanged`, and `files`, excluding preexisting edits.
-File changes alone do not prove a fix; saved findings require a verified result.
+File changes alone do not prove a fix. Saved findings require a verified result.
+For supplied issues, output controls such as `--token-count`, `--full-output`
+and `--filter-output` apply to a single result with the model text in `report`.
 
 For a controlled container providing its own isolation:
 
@@ -3510,10 +3514,14 @@ GITLAB_HOST=gitlab.example.com codex-security patch --scan SCAN_ID --create-pr
 Both providers return `pullRequest: { branch, url }`. Saved-finding publication
 includes files changed and verified in the same patch turn. If a selected file
 already had local edits, the CLI keeps the patch in the working tree for review.
-The risk assessment and commit use the same verified tree. If staging changed
+For both supplied issues and saved findings, the risk assessment and commit
+use the same Git tree. If a selected file changes during assessment, the CLI
+stops publication and keeps the edits for review. If staging changed
 during the run and Git cannot update the index, the CLI reports it and keeps
 the existing staging.
-Supplied-issue patching requires a clean tree. If publication fails, run the printed
+Existing reviews are reused only for the same commit in the same project.
+For supplied issues, `--create-pr` requires a clean working tree and index.
+If publication fails, run the printed
 `patch --resume-pr BRANCH` command in the same repository. It reuses the saved
 commit and refuses changed branches. Retain the GitLab host setting on resume.
 

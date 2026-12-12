@@ -1549,15 +1549,16 @@ interface SkillRunOptions {
   environment?: NodeJS.ProcessEnv;
   requestMetadata?: JsonObject;
   otel?: JsonObject;
-  patchArtifact?: {
-    path: string;
-    repository: string;
-    sourceType: "patch_file";
-    base: string;
-    head: string;
-    changedFiles: readonly string[];
-    sha256: string;
-  };
+  patchArtifact?: PatchIdentity & { path: string };
+}
+
+interface PatchIdentity {
+  repository: string;
+  sourceType: "patch_file";
+  base: string;
+  head: string;
+  changedFiles: readonly string[];
+  sha256: string;
 }
 
 interface SelectedFindings {
@@ -1571,17 +1572,14 @@ interface PatchRiskRequest {
   readonly environment?: NodeJS.ProcessEnv;
   repository: string;
   base: string;
-  head?: string;
+  head: string;
   files?: readonly string[];
   observedFiles?: readonly string[];
   configuration: SkillConfiguration;
 }
 
-interface PatchRiskReport {
+interface PatchRiskAssessment {
   report: string;
-}
-
-interface PatchRiskAssessment extends PatchRiskReport {
   summary: string;
 }
 
@@ -1652,7 +1650,6 @@ interface CliDependencies {
       input?: string;
     },
   ): Promise<string>;
-  assessPatchRisk?: (request: PatchRiskRequest) => Promise<PatchRiskReport>;
   bulkScan?: BulkScanDiscoveryDependencies;
   planComponents?: typeof planComponents;
   linearClient?: LinearClientFactory;
@@ -7921,7 +7918,7 @@ export async function main(
       output: z.record(z.string(), z.unknown()).optional(),
       async run({ format, options, error: commandError }) {
         const jsonOutput = format === "json" || format === "jsonl";
-        const structuredOutput = jsonOutput || fullOutput;
+        const structuredOutput = !useDefaultOutput(format);
         let patchResult: Record<string, unknown> = {
           applied: false,
           filesChanged: 0,
@@ -7961,9 +7958,7 @@ export async function main(
               errorOutput,
               dependencies,
             );
-            if (format === "json" || format === "jsonl") {
-              return { pullRequest };
-            }
+            if (structuredOutput) return { pullRequest };
             return;
           }
           const { savedFindings, linear } = resolveRemediationInputs(
@@ -8015,7 +8010,7 @@ export async function main(
               },
             );
             exitCode = patchExitCode(patches);
-            const files = await changedPatchFiles(
+            const { files, git } = await capturePatchChanges(
               selected.repository,
               patchBase,
               dependencies,
@@ -8039,7 +8034,7 @@ export async function main(
               `Patch applied. Files changed: ${files.length}.\n`,
             );
             let patchRisk: PatchRiskAssessment | undefined;
-            if (options.assessPatchRisk && typeof patchBase === "string") {
+            if (options.assessPatchRisk && git) {
               const verified = publication
                 ? undefined
                 : verifiedPatchFiles(selected, patches);
@@ -8048,8 +8043,8 @@ export async function main(
                   {
                     repository: selected.repository,
                     environment: snapshots.assessmentEnvironment(),
-                    base: publication?.parent ?? patchBase,
-                    head: publication?.tree,
+                    base: publication?.parent ?? git.base,
+                    head: publication?.tree ?? git.head,
                     files: verified,
                     observedFiles: files,
                     configuration: patchConfiguration,
@@ -8108,20 +8103,18 @@ export async function main(
             imports.length === 0
               ? undefined
               : withoutLinearCredentials(dependencies.environment);
-          const patchGitBase =
-            options.assessPatchRisk || options.createPr
-              ? await snapshotPatchTree(repository, dependencies)
-              : undefined;
-          const patchBase =
-            patchGitBase ??
-            (await snapshotPatchState(repository, dependencies));
-          if (options.createPr) {
-            await requireCleanPatchPullRequestBase(
-              repository,
-              patchGitBase!,
-              dependencies,
+          const publication = options.createPr
+            ? await prepareSavedPatchPublication(repository, dependencies)
+            : undefined;
+          if (publication && !publication.isClean)
+            throw new CodexSecurityError(
+              "Pull request creation for supplied issues requires a clean working tree and index.",
             );
-          }
+          const patchBase =
+            publication?.worktree ??
+            (options.assessPatchRisk
+              ? await snapshotPatchTree(repository, dependencies)
+              : await snapshotPatchState(repository, dependencies));
           const report = captureOutput();
           exitCode = await runSkill(
             "fix-finding",
@@ -8138,11 +8131,16 @@ export async function main(
               verificationMode: options.verificationMode,
             },
           );
-          if (!jsonOutput) await writeCliOutput(output, report.text());
-          const files = await changedPatchFiles(
+          if (!structuredOutput)
+            await writeCliOutput(
+              output,
+              escapeTerminalText(report.text(), true),
+            );
+          const { files, git } = await capturePatchChanges(
             repository,
             patchBase,
             dependencies,
+            publication ? ["--relative", "--ignore-submodules=none"] : [],
           );
           patchResult = {
             repository,
@@ -8163,27 +8161,35 @@ export async function main(
             );
           }
           errorOutput.write(`Patch applied. Files changed: ${files.length}.\n`);
-          const patchRisk = options.assessPatchRisk
-            ? await runPatchRiskAssessment(
-                {
-                  repository,
-                  environment: snapshots.assessmentEnvironment(environment),
-                  base: patchGitBase!,
-                  files,
-                  configuration: patchConfiguration,
-                  auth: options.auth,
-                },
-                errorOutput,
-                dependencies,
-              )
-            : undefined;
+          if (publication && git) {
+            // Supplied issues select the changes under the current directory,
+            // including both sides of a rename, from the completed snapshot.
+            const reason = await publication.record(["."], git.base, git.head);
+            if (reason) throw new CodexSecurityError(reason);
+          }
+          const patchRisk =
+            options.assessPatchRisk && git
+              ? await runPatchRiskAssessment(
+                  {
+                    repository,
+                    environment: snapshots.assessmentEnvironment(environment),
+                    base: publication?.parent ?? git.base,
+                    head: publication?.tree ?? git.head,
+                    files: publication ? undefined : files,
+                    configuration: patchConfiguration,
+                    auth: options.auth,
+                  },
+                  errorOutput,
+                  dependencies,
+                )
+              : undefined;
           let pullRequest: { branch: string; url: string } | undefined;
-          if (options.createPr) {
+          if (publication) {
             const identifier = directPatchIdentifier(positionals, imports);
             pullRequest = await createPatchPullRequest(
               repository,
               identifier ?? directPatchDigest(positionals, imports),
-              files,
+              publication,
               errorOutput,
               dependencies,
               patchRisk,
@@ -8195,21 +8201,21 @@ export async function main(
           if (structuredOutput)
             return {
               ...patchResult,
-              ...(jsonOutput ? { report: report.text() } : {}),
+              report: report.text(),
               ...(pullRequest === undefined ? {} : { pullRequest }),
             };
         } catch (error) {
           if (exitCode === 0) exitCode = 2;
           const message = errorMessage(error);
           errorOutput.write(`codex-security: ${diagnosticValue(message)}\n`);
-          if (!structuredOutput) throw error;
+          if (!jsonOutput && !fullOutput) throw error;
           structuredError = true;
           const failure = {
             code:
               error instanceof PatchCommandError ? error.code : "PATCH_FAILED",
             message,
           };
-          if (!fullOutput) {
+          if (jsonOutput && !fullOutput) {
             renderedOutput =
               JSON.stringify({
                 ok: false,
@@ -10326,6 +10332,7 @@ async function publishPatchBranch(
     );
     const url = await publishPatchReview({
       branch,
+      commit,
       title: PATCH_PR_TITLE,
       body,
       publisher,
@@ -10425,7 +10432,7 @@ function verifiedPatchFiles(
   });
 }
 
-type SavedPatchPublication = Awaited<
+type PatchPublication = Awaited<
   ReturnType<typeof prepareSavedPatchPublication>
 >;
 
@@ -10499,6 +10506,7 @@ async function prepareSavedPatchPublication(
   return {
     parent,
     worktree,
+    isClean: dirty.size === 0,
     get tree() {
       return tree;
     },
@@ -10554,7 +10562,7 @@ async function prepareSavedPatchPublication(
       );
       if ([...verified.keys()].some((path) => later.has(path)))
         throw new CodexSecurityError(
-          "The working tree differs from the verified changes. Local edits were kept for review.",
+          `The working tree differs from the verified changes. Local edits were kept for review on branch ${branch}. No patch was committed or published.`,
         );
       await withPatchIndex(repository, dependencies, async (run) => {
         await run(["read-tree", tree]);
@@ -10585,13 +10593,13 @@ async function prepareSavedPatchPublication(
 async function createPatchPullRequest(
   repository: string,
   patchId: string,
-  selection: readonly string[] | SavedPatchPublication,
+  selection: PatchPublication,
   stderr: Writable,
   dependencies: CliDependencies,
   patchRisk?: PatchRiskAssessment,
   introduction = PATCH_PR_BODY,
 ): Promise<{ branch: string; url: string } | undefined> {
-  if ("commit" in selection ? !selection.hasChanges : selection.length === 0) {
+  if (!selection.hasChanges) {
     stderr.write("No verified patch changes to publish.\n");
     return;
   }
@@ -10606,23 +10614,7 @@ async function createPatchPullRequest(
   stderr.write(
     "Creating a draft pull request or merge request for verified patches...\n",
   );
-  let commit: string;
-  if ("commit" in selection) {
-    commit = await selection.commit(branch, stderr);
-  } else {
-    await run(["switch", "-c", branch]);
-    await run(["--literal-pathspecs", "add", "--", ...selection]);
-    await run([
-      "--literal-pathspecs",
-      "commit",
-      "--only",
-      "-m",
-      PATCH_PR_TITLE,
-      "--",
-      ...selection,
-    ]);
-    commit = await run(["rev-parse", "HEAD"]);
-  }
+  const commit = await selection.commit(branch, stderr);
   await run(["config", "--local", patchCommitKey(branch), commit]);
   await run(["config", "--local", patchPullRequestBodyKey(branch), body]);
   return publishPatchBranch(
@@ -10635,34 +10627,18 @@ async function createPatchPullRequest(
   );
 }
 
-async function requireCleanPatchPullRequestBase(
-  repository: string,
-  base: string,
-  dependencies: CliDependencies,
-): Promise<void> {
-  const head = await dependencies.runRepositoryCommand(
-    "git",
-    ["rev-parse", "HEAD^{tree}"],
-    repository,
-  );
-  if (base !== head) {
-    throw new CodexSecurityError(
-      "Pull request creation for supplied issues requires a clean working tree.",
-    );
-  }
-}
-
-async function changedPatchFiles(
+async function capturePatchChanges(
   repository: string,
   base: string | Map<string, string>,
   dependencies: CliDependencies,
   diffOptions: readonly string[] = [],
-): Promise<string[]> {
+): Promise<{ files: string[]; git?: { base: string; head: string } }> {
   if (base instanceof Map) {
     const head = await snapshotPatchDirectory(repository);
-    return [...new Set([...base.keys(), ...head.keys()])]
+    const files = [...new Set([...base.keys(), ...head.keys()])]
       .filter((path) => base.get(path) !== head.get(path))
       .sort();
+    return { files };
   }
   const head = await snapshotPatchTree(repository, dependencies);
   const output = await dependencies.runRepositoryCommand(
@@ -10679,7 +10655,7 @@ async function changedPatchFiles(
     repository,
     { trim: false },
   );
-  return output.split("\0").filter(Boolean);
+  return { files: output.split("\0").filter(Boolean), git: { base, head } };
 }
 
 async function snapshotPatchState(
@@ -10749,6 +10725,7 @@ function safePatchReport(value: string): string {
 
 async function parsePatchRiskReport(
   report: string,
+  expected: PatchIdentity,
 ): Promise<PatchRiskAssessment> {
   const start = report.indexOf(PATCH_RISK_SUMMARY_START);
   const end = report.indexOf(
@@ -10771,13 +10748,25 @@ async function parsePatchRiskReport(
   const receipt = report.slice(end + PATCH_RISK_SUMMARY_END.length).trim();
   const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n```$/iu.exec(receipt);
   const helper = await contractHelper();
-  const errors = await helper.validatePatchRiskAssessment(
-    parseJson(() => fenced?.[1] ?? receipt),
-  );
+  const value = parseJson(() => fenced?.[1] ?? receipt);
+  const errors = await helper.validatePatchRiskAssessment(value);
   if (errors.length) {
     throw new CodexSecurityError(
       `Invalid patch risk assessment: ${errors.join("\n")}`,
     );
+  }
+  const patch = asRecord(asRecord(value)?.["patch"]);
+  for (const [field, expectedValue] of Object.entries(expected)) {
+    const actual = patch?.[field];
+    const matches =
+      field === "changedFiles"
+        ? Array.isArray(actual) &&
+          isDeepStrictEqual(new Set(actual), new Set(expected.changedFiles))
+        : actual === expectedValue;
+    if (!matches)
+      throw new CodexSecurityError(
+        `Invalid patch risk assessment: patch.${field} does not match the assessed patch.`,
+      );
   }
   const cleanReport = [
     report.slice(0, start).trim(),
@@ -10795,25 +10784,6 @@ async function runPatchRiskAssessment(
   dependencies: CliDependencies,
 ): Promise<PatchRiskAssessment> {
   stderr.write("\nAssessing the completed patch...\n");
-  const result = await (
-    dependencies.assessPatchRisk ??
-    ((input) => assessPatchRisk(input, stderr, dependencies))
-  )(request);
-  if (!result.report.trim()) {
-    throw new CodexSecurityError("Patch risk assessment returned no report.");
-  }
-  const assessment = await parsePatchRiskReport(result.report);
-  stderr.write(
-    `Patch risk assessment:\n${safePatchReport(assessment.report)}\n`,
-  );
-  return assessment;
-}
-
-async function assessPatchRisk(
-  request: PatchRiskRequest,
-  stderr: Writable,
-  dependencies: CliDependencies,
-): Promise<PatchRiskReport> {
   const run = (
     args: string[],
     options?: { trim?: boolean; environment?: NodeJS.ProcessEnv },
@@ -10828,12 +10798,21 @@ async function assessPatchRisk(
   );
   const patchPath = join(root, "patch.diff");
   try {
-    const head =
-      request.head ??
-      (await snapshotPatchTree(request.repository, dependencies));
+    const { head } = request;
     await writeFile(patchPath, "", { encoding: "utf8", mode: 0o600 });
-    const diff = ["--literal-pathspecs", "diff"];
-    if (request.head !== undefined) diff.push("--ignore-submodules=none");
+    // Assess stored blobs and gitlinks regardless of local diff display settings.
+    const diff = [
+      "--literal-pathspecs",
+      "diff",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--no-color",
+      "--no-relative",
+      "--src-prefix=a/",
+      "--dst-prefix=b/",
+      "--ignore-submodules=none",
+      "--submodule=short",
+    ];
     const [, changedFilesOutput] = await Promise.all([
       run([
         ...diff,
@@ -10857,6 +10836,14 @@ async function assessPatchRisk(
     for await (const chunk of createReadStream(patchPath)) {
       digest.update(chunk);
     }
+    const patch: PatchIdentity = {
+      repository: basename(resolve(request.repository)),
+      sourceType: "patch_file",
+      base: request.base,
+      head,
+      changedFiles,
+      sha256: digest.digest("hex"),
+    };
     const report = captureOutput();
     const status = await runSkill(
       "assess-patch-risk",
@@ -10869,15 +10856,7 @@ async function assessPatchRisk(
         directory: request.repository,
         auth: request.auth,
         environment: request.environment,
-        patchArtifact: {
-          path: patchPath,
-          repository: basename(resolve(request.repository)),
-          sourceType: "patch_file",
-          base: request.base,
-          head,
-          changedFiles,
-          sha256: digest.digest("hex"),
-        },
+        patchArtifact: { path: patchPath, ...patch },
       },
     );
     if (status !== 0) {
@@ -10885,15 +10864,20 @@ async function assessPatchRisk(
         `Patch risk assessment exited with status ${status}.`,
       );
     }
-    const text = report.text().trim();
+    const text = report.text();
+    if (!text.trim())
+      throw new CodexSecurityError("Patch risk assessment returned no report.");
+    const assessment = await parsePatchRiskReport(text, patch);
     const assessed = new Set(changedFiles);
     const omitted = request.observedFiles?.filter(
       (file) => !assessed.has(file),
     ).length;
-    if (!text || !omitted) return { report: text };
-    return {
-      report: `Review ${formatItemCount(omitted, "changed file")} outside this assessment separately.\n\n${text}`,
-    };
+    if (omitted)
+      assessment.report = `Review ${formatItemCount(omitted, "changed file")} outside this assessment separately.\n\n${assessment.report}`;
+    stderr.write(
+      `Patch risk assessment:\n${safePatchReport(assessment.report)}\n`,
+    );
+    return assessment;
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -11057,7 +11041,7 @@ async function runFindingPatches(
     publication,
     ...options
   }: Omit<SkillRunOptions, "directory" | "findings"> & {
-    publication?: SavedPatchPublication;
+    publication?: PatchPublication;
   } = {},
   interactive = true,
 ): Promise<FindingPatch[]> {
@@ -11120,10 +11104,12 @@ async function runFindingPatches(
         };
       } else {
         // Compare against this turn only, including both sides of a rename.
-        const files = await changedPatchFiles(repository, base, dependencies, [
-          "--relative",
-          "--no-renames",
-        ]);
+        const { files } = await capturePatchChanges(
+          repository,
+          base,
+          dependencies,
+          ["--relative", "--no-renames"],
+        );
         changes = new Set(files.map((file) => resolve(repository, file)));
       }
     } finally {
@@ -11746,7 +11732,7 @@ async function runSkill(
             join(plugin, "skills", skill, "references", "risk-rubric.md"),
             "utf8",
           ),
-          "Assess the immutable patch artifact described by this JSON object:",
+          "Assess the immutable patch artifact described by this JSON object. Copy every field except path into the assessment’s patch identity:",
           JSON.stringify(options.patchArtifact),
           `Use the following validation instructions. The literal <plugin-root> path is this JSON string: ${JSON.stringify(plugin)}.`,
           await readSkillRuntimeInstructions(plugin, "patch-risk-validation"),
