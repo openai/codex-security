@@ -425,6 +425,7 @@ describe("semantic scan comparison", () => {
             {
               profile: "selected",
               profiles: { selected: settings },
+              "features.view_image": true,
               default_permissions: "writable",
               permissions: { writable: { filesystem: { [home]: "write" } } },
               projects: { [home]: { trust_level: "trusted" } },
@@ -440,6 +441,7 @@ describe("semantic scan comparison", () => {
         expect(turn.config).toMatchObject({
           model_provider: id,
           responses_api_metadata: { codex_security_provider: id },
+          features: { view_image: false },
           approval_policy: "never",
           sandbox_workspace_write: { network_access: false },
         });
@@ -620,6 +622,7 @@ describe("semantic scan comparison", () => {
       plugins: false,
       multi_agent: false,
       unified_exec: false,
+      view_image: false,
     });
     expect(config).not.toHaveProperty("daybreak");
     expect(config["features"]).not.toHaveProperty("cli_daybreak");

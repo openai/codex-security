@@ -1,3 +1,4 @@
+import { requireJsonNumber } from "./external-import-contract.js";
 import { isRecord } from "./record.js";
 import {
   deriveFindingIdentity,
@@ -124,7 +125,14 @@ export async function parseImportedFindings(
   try {
     // Exported findings files often start with a UTF-8 byte order mark, which
     // the CSV parser already skips.
-    payload = JSON.parse(source.replace(/^\uFEFF/u, ""));
+    payload = JSON.parse(
+      source.replace(/^\uFEFF/u, ""),
+      (_key, value: unknown) => {
+        if (typeof value === "number")
+          requireJsonNumber(value, "Findings JSON");
+        return value;
+      },
+    );
   } catch (error) {
     throw new CodexSecurityError(
       `Findings JSON could not be parsed. ${errorMessage(error)}`,
