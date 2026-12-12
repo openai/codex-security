@@ -3013,14 +3013,36 @@ def test_worker_reads_can_rule_out_inherited_writes(
     assert usage.tokens["cacheWriteInputTokens"] == 20
 
 
+@pytest.mark.parametrize("partial", [False, True])
+def test_confirmed_counts_limit_only_the_inputs_available_at_that_point(scan_usage, partial):
+    limits = scan_usage._CacheLimits()
+    first = {**_counts(60, 0, 6), "cacheWriteInputTokensReported": False}
+    limits.add(first, reads_missing=True, reasoning_missing=False)
+    thread = {"cachedInputTokens": 50, "cacheWriteInputTokens": 5}
+    if partial:
+        thread["cacheWriteInputTokensReported"] = False
+    limits.confirm(thread)
+    # The first report leaves at most five more writes if it was partial.
+    # The next ten inputs can only add reads.
+    limits.add(_counts(10, 0, 1), reads_missing=True, reasoning_missing=False)
+    assert limits.fits_cache({"cachedInputTokens": 60, "cacheWriteInputTokens": 5}, None)
+    assert (
+        limits.fits_cache({"cachedInputTokens": 50, "cacheWriteInputTokens": 10}, None) is partial
+    )
+    assert not limits.fits_cache({"cachedInputTokens": 50, "cacheWriteInputTokens": 11}, None)
+    assert not limits.fits_cache({"cachedInputTokens": 61, "cacheWriteInputTokens": 5}, None)
+
+
 @pytest.mark.parametrize("repeat_reads", [False, True])
+@pytest.mark.parametrize("first_reads, writes, extra", [(50, 5, 0), (50, 0, 10), (0, 0, 10)])
 def test_worker_keeps_the_last_confirmed_reads_across_a_sparse_report(
-    scan_usage, tmp_path, repeat_reads
+    scan_usage, tmp_path, repeat_reads, first_reads, writes, extra
 ):
-    first, second = _worker_cache_receipts([(60, 0, None, None), (20, 20, 0, 5)])
-    first["payload"]["thread_token_usage"]["cached_input_tokens"] = 50
+    first, second = _worker_cache_receipts([(60, 0, None, None), (20, 20, 0, writes)])
+    first["payload"]["thread_token_usage"]["cached_input_tokens"] = first_reads
+    known = first_reads + 20
     second["payload"]["thread_token_usage"] = _tokens(
-        80, 8, cached_input_tokens=70 if repeat_reads else None, writes=5
+        80, 8, cached_input_tokens=known if repeat_reads else None, writes=writes
     )
     usage = _read_sparse_worker_replay(
         scan_usage,
@@ -3028,13 +3050,47 @@ def test_worker_keeps_the_last_confirmed_reads_across_a_sparse_report(
         first,
         second,
         _token_event(START, 60, 6, cached_input_tokens=60),
-        _token_event(START, 120, 12, cached_input_tokens=110, writes=5),
-        _token_event(START, 90, 9, cached_input_tokens=70, writes=5),
+        _token_event(START, 120, 12, cached_input_tokens=60 + first_reads, writes=writes),
+        _token_event(START, 90, 9, cached_input_tokens=known + extra, writes=writes),
     )
     assert not usage.warnings
     assert usage.tokens["totalTokens"] == 99
-    assert usage.tokens["cachedInputTokens"] == 20
+    assert usage.tokens["cachedInputTokens"] == 20 + extra
     assert usage.tokens["cacheWriteInputTokens"] == 0
+
+
+@pytest.mark.parametrize("parent_reads", [0, 50, 60])
+@pytest.mark.parametrize("extra", [0, 10])
+def test_delayed_reset_keeps_confirmed_reads_when_the_next_report_omits_them(
+    scan_usage, tmp_path, parent_reads, extra
+):
+    first, second, third = _receipts_with_missing_cache_counts()
+    third["payload"]["thread_token_usage"] = _tokens(70, 7, cached_input_tokens=50)
+    fourth = _response_event(START, "scan-worker", "fourth", 10, 1)
+    fourth["payload"]["thread_token_usage"] = _tokens(80, 8, cached_input_tokens=None)
+    fourth["payload"]["turn_token_usage"] = _tokens(140, 14, cached_input_tokens=None)
+    parent = _token_event(START, 80, 8, cached_input_tokens=parent_reads)
+    events = [
+        first,
+        _token_event(START, 140, 14, cached_input_tokens=60 + parent_reads),
+        _token_event(START, 60, 6, cached_input_tokens=50),
+        second,
+        third,
+        fourth,
+        _token_event(START, 80, 8, cached_input_tokens=50),
+        parent,
+    ]
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        parent,
+        events,
+        turn="next",
+        following=_token_event(START, 90, 9, cached_input_tokens=50 + extra),
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 165
+    assert usage.tokens["cachedInputTokens"] == 60 + extra
 
 
 @pytest.mark.parametrize("partial", [False, True])

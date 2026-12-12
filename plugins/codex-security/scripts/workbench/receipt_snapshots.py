@@ -56,10 +56,18 @@ class _CacheLimits:
         self.combined += usage["inputTokens"] - (0 if reads_missing or writes_missing else free)
 
     def confirm(self, thread: dict[str, int]) -> None:
-        # A thread total can cover details missing from individual responses.
-        # Later receipts add to that subtotal until this counter restarts.
-        self.known_reads = max(self.known_reads, thread.get("cachedInputTokens", 0))
+        # A complete subtotal closes earlier gaps. Only later responses
+        # can add capacity. A partial write report sets just a lower bound.
+        if "cachedInputTokens" in thread:
+            self.known_reads = max(self.known_reads, thread["cachedInputTokens"])
+            self.reads = self.known_reads
         self.known_writes = max(self.known_writes, thread["cacheWriteInputTokens"])
+        if thread.get("cacheWriteInputTokensReported") is not False:
+            self.writes = self.known_writes
+        # Later receipts cannot spend this response's input a second time.
+        self.reads = min(self.reads, self.combined - self.known_writes)
+        self.writes = min(self.writes, self.combined - self.known_reads)
+        self.combined = min(self.combined, self.reads + self.writes)
 
     def fits_reasoning(self, count: int, thread: dict[str, int] | None) -> bool:
         # Only an omitted thread count can be filled from a snapshot.

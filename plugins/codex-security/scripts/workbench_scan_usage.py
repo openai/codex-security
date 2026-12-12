@@ -1573,7 +1573,7 @@ def _read_rollout_usage(
                 reads_missing = "cached_input_tokens" not in payload["usage"]
                 reasoning_missing = "reasoning_output_tokens" not in payload["usage"]
                 if session.parent_thread_id is not None:
-                    check_worker_cache(usage, thread_usage, reads_missing, reasoning_missing)
+                    check_worker_cache(usage, reported_thread, reads_missing, reasoning_missing)
                 first_after_resume = (
                     receipt_turn_id == current_turn_id
                     and response_usage["totalTokens"] == 0
@@ -1670,6 +1670,10 @@ def _read_rollout_usage(
                         if thread_usage is None:
                             warnings.add("token_breakdown_unavailable")
                             thread_usage = reset_usage.copy()
+                        elif delayed_reset is not None:
+                            # The reset adopted a different receipt history.
+                            # Confirm only fields the thread actually reported.
+                            cache_limits.confirm(reported_thread)
                         # The comparison period starts with the same counts
                         # as the reset thread. Only the receipt is billed.
                         comparison = thread_usage
