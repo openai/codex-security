@@ -295,6 +295,24 @@ test("preserves PDF line breaks and separates words in a form", async () => {
   ]);
 });
 
+test.each(["LE", "BE"])("reads UTF-16%s DOCX document XML", async (order) => {
+  for (const bom of ["\uFEFF", ""]) {
+    const encoding = bom ? "UTF-16" : `UTF-16${order}`;
+    const xml = Buffer.from(
+      `${bom}<?xml version="1.0" encoding="${encoding}"?>` +
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">' +
+        "<w:body><w:p><w:r><w:t>Résumé &amp; 東京 📘</w:t></w:r></w:p></w:body></w:document>",
+      "utf16le",
+    );
+    if (order === "BE") xml.swap16();
+    const path = await document(
+      "guide.docx",
+      zipSync({ "word/document.xml": xml }),
+    );
+    expect(await documents(path)).toEqual(["Résumé & 東京 📘\n"]);
+  }
+});
+
 test.each([
   [
     "ordinary and positional tabs, breaks, hyphens and paragraph tab stops",
@@ -604,6 +622,16 @@ test.each([
   [
     "incomplete.docx",
     zipSync({ "README.md": strToU8("not DOCX") }),
+    "Cannot extract text from knowledge base DOCX",
+  ],
+  [
+    "invalid-utf16.docx",
+    zipSync({
+      "word/document.xml": Buffer.from(
+        "\uFEFF<document>\uD800</document>",
+        "utf16le",
+      ),
+    }),
     "Cannot extract text from knowledge base DOCX",
   ],
   [

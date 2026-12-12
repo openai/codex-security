@@ -23,6 +23,7 @@ import {
   isGitMetadataDirectory,
   nullIfMissingFile,
 } from "./targets.js";
+import { xmlEncoding } from "./xml-encoding.js";
 
 const DOCUMENT_EXTENSIONS = new Set([
   ".md",
@@ -335,7 +336,11 @@ function extractDocx(path: string, bytes: Uint8Array): string {
     });
     const document = files["word/document.xml"];
     if (document === undefined) throw new Error("Missing word/document.xml.");
-    const xml = decodeText(path, document);
+    const encoding = xmlEncoding(document);
+    const xml =
+      encoding === "utf-8"
+        ? decodeText(path, document)
+        : new TextDecoder(encoding, { fatal: true }).decode(document);
     let text: string[] = [];
     let fields: {
       instructions: boolean;
