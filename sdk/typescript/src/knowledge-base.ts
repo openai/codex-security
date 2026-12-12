@@ -23,6 +23,7 @@ import {
   isGitMetadataDirectory,
   nullIfMissingFile,
 } from "./targets.js";
+import { xmlEncoding } from "./xml-encoding.js";
 
 const DOCUMENT_EXTENSIONS = new Set([
   ".md",
@@ -261,16 +262,17 @@ async function isAppleDouble(path: string): Promise<boolean> {
   }
 }
 
-function decodeText(path: string, bytes: Uint8Array): string {
-  if (bytes.includes(0)) {
+function decodeText(path: string, bytes: Uint8Array, encoding = "utf-8") {
+  if (encoding === "utf-8" && bytes.includes(0)) {
     throw new Error(`Knowledge base document contains binary data: ${path}`);
   }
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  } catch (error) {
-    throw new Error(`Knowledge base document is not valid UTF-8: ${path}`, {
-      cause: error,
-    });
+    return new TextDecoder(encoding, { fatal: true }).decode(bytes);
+  } catch (cause) {
+    throw new Error(
+      `Knowledge base document is not valid ${encoding.toUpperCase()}: ${path}`,
+      { cause },
+    );
   }
 }
 
@@ -335,7 +337,7 @@ function extractDocx(path: string, bytes: Uint8Array): string {
     });
     const document = files["word/document.xml"];
     if (document === undefined) throw new Error("Missing word/document.xml.");
-    const xml = decodeText(path, document);
+    const xml = decodeText(path, document, xmlEncoding(document));
     let text: string[] = [];
     let fields: {
       instructions: boolean;
