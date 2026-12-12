@@ -308,7 +308,7 @@ export function failDeepScan(
   requireGeneration(state.coordinatorGeneration, request.coordinatorGeneration);
   const scan = db
     .prepare(
-      `SELECT s.status, s.seal_manifest_digest, json_quote(s.failure_message) AS failure,
+      `SELECT s.status, s.canceled_at, s.seal_manifest_digest, json_quote(s.failure_message) AS failure,
     json_quote(r.error_message) AS original FROM scans s JOIN deep_scan_runs r ON r.scan_id=s.id WHERE s.id=?`,
     )
     .get(scanId)!;
@@ -354,20 +354,34 @@ export function failDeepScan(
   if ((state.status !== "running" && !pending) || scan.status !== "running")
     throw new Error("Only a running Deep Scan can be failed or interrupted.");
   if (state.manifestPath !== null) throw new DeepRequiresPython();
-  requireEmptyDrafts(db, scanId, dir, workers());
   // Cleanup must not overwrite a terminal cause saved by a worker.
   const cause = state.status === "running" ? (original ?? message) : message;
-  db.prepare(
-    `UPDATE deep_scan_runs SET status=?, phase='terminal', cancel_requested=1,
+  const transition = () => {
+    db.prepare(
+      `UPDATE deep_scan_runs SET status=?, phase='terminal', cancel_requested=1,
     error_message=?,completed_at=?,updated_at=? WHERE scan_id=?`,
-  ).run(request.deepStatus, cause, now, now, scanId);
-  cancelActiveWorkers(db, scanId, now);
-  if (!markRunningScanFailed(db, scanId, cause, now))
-    throw new Error(
-      "Deep Scan failure could not be persisted to its parent scan.",
+    ).run(request.deepStatus, cause, now, now, scanId);
+    cancelActiveWorkers(db, scanId, now);
+    if (!markRunningScanFailed(db, scanId, cause, now))
+      throw new Error(
+        "Deep Scan failure could not be persisted to its parent scan.",
+      );
+    db.prepare("UPDATE scan_progress SET updated_at=? WHERE scan_id=?").run(
+      now,
+      scanId,
     );
-  db.prepare("UPDATE scan_progress SET updated_at=? WHERE scan_id=?").run(
-    now,
-    scanId,
-  );
+  };
+  try {
+    requireEmptyDrafts(db, scanId, dir, workers());
+  } catch (error) {
+    if (!(error instanceof DeepRequiresPython)) throw error;
+    return {
+      kind: "stopped" as const,
+      now,
+      cause,
+      outcome: scan.canceled_at ? ("canceled" as const) : request.deepStatus,
+      transition,
+    };
+  }
+  transition();
 }

@@ -3,7 +3,7 @@ import type { PreparedScanFinalization } from "../scan-finalization";
 import { readCompletionFile } from "./completion-binding";
 import { trustedRoot } from "./finding-artifacts";
 
-const outputs = [
+const materializedOutputs = [
   "findings.json",
   "coverage.json",
   "scan-manifest.json",
@@ -13,12 +13,13 @@ const outputs = [
   "exports/results.sarif",
 ];
 
-// Checkpoints survive a failed publication. Only the materialized scan
-// outputs are rolled back, against the same directory opened for preparation.
+// Stopped scans retain their selected checkpoints. Deadline drafts include
+// the new head among the outputs to roll back against the prepared directory.
 export async function publishStoppedOutputs(
   prepared: PreparedScanFinalization,
   select: () => Promise<void>,
-  publish: () => Promise<void>,
+  publish: (root: ReturnType<typeof openScanReadRoot>) => Promise<void>,
+  outputs = materializedOutputs,
 ) {
   const { scanDir, identity } = prepared;
   const root = openScanReadRoot(scanDir, true);
@@ -56,7 +57,7 @@ export async function publishStoppedOutputs(
     }
     root.verify();
     try {
-      await publish();
+      await publish(root);
     } catch (error) {
       root.verify();
       for (const [name, { bytes, modified }] of saved) {
