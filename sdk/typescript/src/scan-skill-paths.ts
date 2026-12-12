@@ -42,7 +42,12 @@ export async function scanSkillConfig(
     ...configured,
     config: [
       ...(entries ?? []).filter(
-        (entry) => !isRecord(entry) || !paths.has(String(entry["path"])),
+        (entry) =>
+          !isRecord(entry) ||
+          typeof entry["enabled"] !== "boolean" ||
+          Object.keys(entry).length !== 2 ||
+          typeof entry["path"] !== "string" ||
+          !paths.has(entry["path"]),
       ),
       // Codex resolves path aliases and applies the last matching rule.
       ...Array.from(paths, (path) => ({ path, enabled: false })),

@@ -952,6 +952,10 @@ Codex Security runs with your operating-system permissions. Scan subprocesses
 can inherit your environment, so start them with only the credentials they need.
 Local tools running under the same account are trusted.
 
+If the installed security plugin is inside the protected Codex credential home,
+scans disable its cached skills and load the workflows from a readable copy.
+Codex resolves skill path aliases and reports malformed skill settings.
+
 The scan profile allows reads across the local filesystem and writes to workspace
 roots. Execution approvals are reviewed automatically and may grant extra
 permissions for an operation. Set `codexOverrides.approval_policy: "never"`
