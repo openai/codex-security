@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -7,6 +7,7 @@ import { cleanup, render } from "ink-testing-library";
 import { act, createElement } from "react";
 import type { Finding, SeverityLevel } from "../src/index.js";
 import { PatchTui, type PatchSelection } from "../src/patch-tui.js";
+import { graphemes } from "../src/terminal-columns.js";
 import { fakeResult } from "./cli-fixtures.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
@@ -25,7 +26,7 @@ function findings(severities: readonly SeverityLevel[]): Finding[] {
 function renderSelection(
   inputFindings: Finding[],
   repository = "/work/example",
-  options: { color?: boolean } = { color: false },
+  options: { color?: boolean; createPullRequest?: boolean } = { color: false },
 ) {
   const selected: (PatchSelection | null)[] = [];
   const app = render(
@@ -224,9 +225,153 @@ test("combines the high severity preset, individual selection and an optional dr
   ]);
 });
 
+test("submits the current selection when keys arrive together", async () => {
+  for (const [keys, expected] of [
+    ["n" + enter, null],
+    [
+      "r" + enter,
+      {
+        severity: "low",
+        occurrenceIds: ["occ_1", "occ_2", "occ_3"],
+        createPullRequest: true,
+      },
+    ],
+    [
+      "1iUse middleware" + enter + "r" + enter,
+      {
+        severity: "critical",
+        occurrenceIds: ["occ_1"],
+        instructions: { occ_1: "Use middleware" },
+        createPullRequest: true,
+      },
+    ],
+    ["n" + down + enter, null],
+    ["nj" + down + enter, null],
+    ["n " + down + enter, { severity: "critical", occurrenceIds: ["occ_1"] }],
+    ["1" + down + enter, { severity: "critical", occurrenceIds: ["occ_1"] }],
+    [
+      "n" + down + " " + down + enter,
+      { severity: "high", occurrenceIds: ["occ_2"] },
+    ],
+  ] satisfies [string, PatchSelection | null][]) {
+    const { app, selected } = renderSelection(
+      findings(["critical", "high", "low"]),
+    );
+    await press(app, keys);
+    expect(selected).toEqual([expected]);
+  }
+});
+
+test("buffered editing and PR toggles cannot submit stale instructions or consent", async () => {
+  const { app, selected } = renderSelection(
+    findings(["high"]),
+    "/work/example",
+    { createPullRequest: true, color: false },
+  );
+  expect(app.lastFrame()).toContain("[✓] Create draft pull request");
+  await press(app, "i" + down + "p");
+  expect(app.lastFrame()).toContain("Enter save");
+  expect(app.lastFrame()).not.toContain("Enter patch");
+  expect(selected).toEqual([]);
+  await press(app, enter + down + "r" + down + enter);
+  expect(selected).toEqual([
+    {
+      severity: "high",
+      occurrenceIds: ["occ_1"],
+      instructions: { occ_1: "p" },
+    },
+  ]);
+});
+
+test("modified keys cannot submit a patch or enable publication", async () => {
+  // Ctrl, Alt, and Kitty protocol Shift with P, R, or Enter.
+  for (const keys of [
+    ["\u0010", "\u0012"],
+    ["\u001bp", "\u001br"],
+    ["\u001b[112;2u", "\u001b[114;2u", "\u001b[13;2u"],
+  ]) {
+    const { app, selected } = renderSelection(findings(["high"]));
+    await press(app, ...keys);
+    expect(selected).toEqual([]);
+    await press(app, enter);
+    expect(selected).toEqual([{ severity: "high", occurrenceIds: ["occ_1"] }]);
+  }
+});
+
+test("bracketed paste is text only and cannot authorize a patch", async () => {
+  const { app, selected } = renderSelection(findings(["high"]));
+  const paste = (text: string) => "\u001b[200~" + text + "\u001b[201~";
+  await press(app, paste("p"), paste("r"), paste("r" + enter));
+  expect(selected).toEqual([]);
+  await press(app, "i" + paste("p\nr\rp") + enter + enter);
+  expect(selected).toEqual([
+    {
+      severity: "high",
+      occurrenceIds: ["occ_1"],
+      instructions: { occ_1: "p\nr\rp" },
+    },
+  ]);
+});
+
+test("Ctrl+C while editing cancels even if submission is buffered", async () => {
+  const { app, selected } = renderSelection(findings(["high"]));
+  await press(app, "i", "notes", "\u0003" + down + enter);
+  expect(selected).toEqual([null]);
+});
+
+test("wraps a long mixed-width line without segmenting each remaining suffix", () => {
+  const item = findings(["high"])[0]!;
+  item.summary = "a".repeat(4096) + "界";
+  using segment = spyOn(graphemes, "segment");
+  renderSelection([item]);
+  const scans = segment.mock.calls.filter(([text]) => text.endsWith("界"));
+  expect(scans).toHaveLength(1);
+});
+
+test("wraps wide details and preserves controls after a narrow resize", async () => {
+  const item = findings(["high"])[0]!;
+  item.title = "日".repeat(24) + "TAIL";
+  item.summary = "漢".repeat(25) + "IMPORTANT-END";
+  const { app } = renderSelection([item]);
+  for (const [columns, rows] of [
+    [80, 24],
+    [60, 15],
+    [32, 10],
+  ]) {
+    Object.defineProperties(app.stdout, {
+      columns: { configurable: true, value: columns },
+      rows: { configurable: true, value: rows },
+    });
+    await update(() => app.stdout.emit("resize"));
+    const frame = app.lastFrame()!;
+    expect(frame).toContain("q skip");
+    expect(frame).toContain("r toggle");
+    expect(frame.split("\n").length).toBeLessThan(rows!);
+    if (columns === 80) {
+      expect(frame).toContain("TAIL");
+      expect(frame).toContain("IMPORTANT-END");
+    } else if (columns === 60) expect(frame).toContain("DETAILS");
+    else {
+      await press(app, "\t");
+      expect(app.lastFrame()).toContain("DETAILS");
+      await press(app, "\u001B[Z"); // Shift+Tab
+      expect(app.lastFrame()).toContain("FINDINGS");
+    }
+  }
+});
+
 test("returns only saved instructions for selected occurrences", async () => {
   const { app, selected } = renderSelection(findings(["high", "medium"]));
-  await press(app, "i", "Ask 👩‍💻", backspace, "the owner 👍🏽", backspace, enter);
+  await press(
+    app,
+    "i",
+    "A",
+    "sk 👩‍💻",
+    backspace,
+    "the owner 👍🏽",
+    backspace,
+    enter,
+  );
   expect(app.lastFrame()).toContain("Ask the owner");
   await press(app, down, "i", "Use middleware", enter);
   expect(app.lastFrame()).toContain("Use middleware");

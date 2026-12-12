@@ -48,6 +48,8 @@ test.each([
   "late tokens",
   "late USD",
   "late worker",
+  "missing receipt",
+  "earlier price",
   "legacy usage",
 ] as const)(
   "finalizes saved completion-turn usage when accounting is %s",
@@ -102,6 +104,21 @@ test.each([
                 },
               },
             };
+          if (scenario === "missing receipt" || scenario === "earlier price")
+            return {
+              scan: {
+                usage: {
+                  ...measuredScanUsage(10, 2, 3),
+                  coverage: "partial",
+                  missingThreadCount: 0,
+                  warnings: [
+                    scenario === "missing receipt"
+                      ? "token_record_incomplete"
+                      : "cost_estimate_covers_earlier_usage",
+                  ],
+                },
+              },
+            };
           if (scenario === "legacy usage")
             return {
               scan: {
@@ -126,12 +143,14 @@ test.each([
     if (
       scenario === "late tokens" ||
       scenario === "late USD" ||
-      scenario === "late worker"
+      scenario === "late worker" ||
+      scenario === "missing receipt"
     ) {
       const errors = {
         "late tokens": "ScanTokenLimitExceededError",
         "late USD": "ScanCostLimitExceededError",
         "late worker": "IncompleteScanError",
+        "missing receipt": "IncompleteScanError",
       };
       const limits =
         scenario === "late USD"
@@ -145,7 +164,10 @@ test.each([
     }
     const result = await client.run(repository, {
       mode,
-      maxTokens: scenario === "legacy usage" ? 100 : undefined,
+      maxTokens:
+        scenario === "legacy usage" || scenario === "earlier price"
+          ? 100
+          : undefined,
       onWarning: (warning) => {
         warnings.push(warning);
         if (warning.includes(accountingFailure))
