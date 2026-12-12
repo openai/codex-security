@@ -606,7 +606,11 @@ def _newer_worker_minimum(previous: Mapping[str, Any], events: RolloutEvents | N
         ):
             increased = True
         elif _timestamp_ns(event.at) <= _timestamp_ns(times[key]):
-            return False
+            # A sibling can correct writes without moving its read clock.
+            if event.at != times[key] or not event.supplies_writes(
+                prior, write_times.get(key, times[key]), sdk_only=False
+            ):
+                return False
     return increased
 
 
@@ -614,6 +618,21 @@ def _write_minima(row: dict[str, Any] | None) -> list[dict[str, Any]]:
     if not row:
         return []
     return [{"at": row["at"], "writes": row["writes"]}, *row.get("later", [])]
+
+
+def _saved_write_floor(
+    counts: Mapping[str, int], at: str | None, floor: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """Include the primary partial count before any smaller, later minimums."""
+    if not floor:
+        return _write_floor(counts, at)
+    if (
+        at
+        and counts.get("cacheWriteInputTokensReported") is False
+        and floor["writes"] < counts["cacheWriteInputTokens"]
+    ):
+        return {"writes": counts["cacheWriteInputTokens"], "at": at, "later": _write_minima(floor)}
+    return floor
 
 
 def _dated_minima(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -642,10 +661,12 @@ def _merge_write_floors(
             previous = prior.get("rolloutCounts", {}).get(key)
             if previous is None or _breakdown(previous) != _breakdown(current):
                 continue
-            floor = prior.get("rolloutWriteFloors", {}).get(key)
-            if not floor:
-                read = prior.get("rolloutTimes", {}).get(key)
-                floor = _write_floor(previous, prior.get("rolloutWriteTimes", {}).get(key, read))
+            read = prior.get("rolloutTimes", {}).get(key)
+            floor = _saved_write_floor(
+                previous,
+                prior.get("rolloutWriteTimes", {}).get(key, read),
+                prior.get("rolloutWriteFloors", {}).get(key),
+            )
             for row in _write_minima(floor):
                 if row["writes"] > current["cacheWriteInputTokens"]:
                     continue
@@ -750,10 +771,8 @@ def _merge_write_counters(
                         )
                         matched.add(key)
                         continue
-            if floor is None:
-                # Before the first correction, the rollout itself is the minimum.
-                floor = _write_floor(previous, prior_at)
-                complete = None
+            floor = _saved_write_floor(previous, prior_at, floor)
+            complete = None
         elif partial and event.at:
             # A partial report can disprove an earlier total only if the
             # worker has since confirmed more writes. Otherwise preserve

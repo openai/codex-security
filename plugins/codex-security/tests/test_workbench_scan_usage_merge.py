@@ -2161,23 +2161,53 @@ def test_worker_minimum_preserves_independent_sibling_updates(
         assert usage["cachedInputTokens"] == 0
 
 
+def _partial_writes(deep, delay, count):
+    return [
+        _token_event(deep.at(delay), 100, writes=count),
+        _token_event(deep.at(delay + 1), 150, writes=None),
+    ]
+
+
+@pytest.mark.parametrize("save_first", [True, False])
+@pytest.mark.parametrize("correction, expected", [(5, 25), (8, 13)])
+def test_worker_minimum_with_a_sibling_write_correction(deep, save_first, correction, expected):
+    deep.write_parent_rollout([_token_event(deep.at(2), 100, writes=0)])
+    deep.write_rollout("worker", [_token_event(deep.at(4), 150, writes=9)], parent="scan-parent")
+    deep.write_rollout("sibling", _partial_writes(deep, 6, 12), parent="scan-parent")
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 21
+
+    def update(name, events):
+        _rollout(deep.target.parent, name, events, parent_thread_id="scan-parent")
+
+    update("sibling", [_token_event(deep.at(3), 150, writes=13)])
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 22
+    update("sibling", [_token_event(deep.at(correction), 150, writes=0)])
+    if save_first:
+        deep.fail()
+    update("worker", _partial_writes(deep, 8, 13))
+    for _ in range(2):
+        usage = deep.fail()["scan"]["usage"]
+        assert usage["totalTokens"] == 400
+        assert usage["cacheWriteInputTokens"] == expected
+
+
 @pytest.mark.parametrize("parent_writes", [None, 0])
+@pytest.mark.parametrize("partial_first", [False, True])
 @pytest.mark.parametrize("order", list(permutations(range(3))))
 @pytest.mark.parametrize("correction, expected", [(5, 12), (7, 9), (10, 0)])
 def test_worker_minimum_expires_only_after_its_own_correction(
-    deep, parent_writes, order, correction, expected
+    deep, parent_writes, partial_first, order, correction, expected
 ):
     deep.write_parent_rollout([_token_event(deep.at(2), 100, writes=parent_writes)])
-    deep.write_rollout("worker", [_token_event(deep.at(4), 150, writes=13)], parent="scan-parent")
-    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 13
-
-    def partial(delay, count):
-        return [
-            _token_event(deep.at(delay), 100, writes=count),
-            _token_event(deep.at(delay + 1), 150, writes=None),
-        ]
-
-    reports = [partial(6, 12), partial(8, 9), [_token_event(deep.at(correction), 150, writes=0)]]
+    complete = [_token_event(deep.at(4), 150, writes=13)]
+    partial = _partial_writes(deep, 6, 12)
+    deep.write_rollout("worker", partial if partial_first else complete, parent="scan-parent")
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == (12 if partial_first else 13)
+    reports = [
+        complete if partial_first else partial,
+        _partial_writes(deep, 8, 9),
+        [_token_event(deep.at(correction), 150, writes=0)],
+    ]
     for index in order:
         _rollout(deep.target.parent, "worker", reports[index], parent_thread_id="scan-parent")
         usage = deep.fail()["scan"]["usage"]
@@ -2193,7 +2223,7 @@ def test_worker_minimum_keeps_the_latest_complete_report_time(deep, order, paren
     reports = [
         [_token_event(deep.at(3), 150, writes=15)],
         [_token_event(deep.at(4), 150, writes=13)],
-        [_token_event(deep.at(6), 100, writes=14), _token_event(deep.at(7), 150, writes=None)],
+        _partial_writes(deep, 6, 14),
     ]
     deep.write_rollout("worker", reports[order[0]], parent="scan-parent")
     deep.fail()
@@ -2213,16 +2243,10 @@ def test_worker_write_count_is_independent_of_save_order(
 ):
     deep.write_parent_rollout([_token_event(deep.at(2), 100, writes=parent_writes)])
 
-    def partial(delay, count):
-        return [
-            _token_event(deep.at(delay), 100, writes=count),
-            _token_event(deep.at(delay + 1), 150, writes=None),
-        ]
-
     reports = [
-        partial(6, 12),
+        _partial_writes(deep, 6, 12),
         [_token_event(deep.at(4), 150, writes=13)],
-        partial(at, writes),
+        _partial_writes(deep, at, writes),
     ]
     deep.write_rollout("worker", reports[order[0]], parent="scan-parent")
     deep.fail()

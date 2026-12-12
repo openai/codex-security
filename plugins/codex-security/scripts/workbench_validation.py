@@ -406,8 +406,10 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
                             if not isinstance(later, list) or ("later" in row and not later):
                                 return False
                             limit = counts[key]["cacheWriteInputTokens"]
-                            time = write_times[key]
-                            if time is not None:
+                            upper = usage_timestamp(write_bounds[key])
+                            lower = None
+                            if write_times[key] is not None:
+                                lower = usage_timestamp(write_times[key])
                                 limit += 1
                             for item in [{k: v for k, v in row.items() if k != "later"}, *later]:
                                 if (
@@ -415,16 +417,12 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
                                     or item.keys() != {"writes", "at"}
                                     or type(item["writes"]) is not int
                                     or not 0 < item["writes"] < limit
-                                    or usage_timestamp(item["at"]) is None
-                                    or (
-                                        time
-                                        and usage_timestamp(time) >= usage_timestamp(item["at"])
-                                    )
-                                    or usage_timestamp(item["at"])
-                                    > usage_timestamp(write_bounds[key])
                                 ):
                                     return False
-                                limit, time = item["writes"], item["at"]
+                                at = usage_timestamp(item["at"])
+                                if at is None or (lower is not None and at <= lower) or at > upper:
+                                    return False
+                                limit, lower = item["writes"], at
                             return True
 
                         floors = cost.get("rolloutWriteFloors")
