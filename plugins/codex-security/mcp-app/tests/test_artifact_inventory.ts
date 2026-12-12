@@ -239,6 +239,24 @@ test("working inventories include staged, unstaged and untracked changes", async
   ]);
 });
 
+test("working-tree inventory expands untracked repositories using their own ignore rules", async () => {
+  const { git, scan, commit, writeRepositoryFile } = await createFixture(true);
+  await writeRepositoryFile("base.py", "pass\n");
+  const revision = commit();
+  await writeRepositoryFile("nested/committed.py", "old\n");
+  git("-C", "nested", "init", "-q");
+  git("-C", "nested", "add", "committed.py");
+  git("-C", "nested", "commit", "-qm", "Nested revision");
+  await writeRepositoryFile("nested/.git/info/exclude", "*.py\n");
+  await writeRepositoryFile("nested/ignored.py", "ignored\n");
+  await writeRepositoryFile("nested/new.ts", "new\n");
+  await writeRepositoryFile("nested/binary", Buffer.from([0]));
+  await checkInventory(diff(scan, "working_tree", revision), [
+    "nested/committed.py",
+    "nested/new.ts",
+  ]);
+});
+
 const driver = `
   import assert from "node:assert/strict";
   const [modulePath, context, settingsJson] = process.argv.slice(1);

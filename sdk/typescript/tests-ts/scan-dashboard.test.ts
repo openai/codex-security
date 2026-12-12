@@ -140,7 +140,11 @@ function fits(frame: string, columns: number, rows: number) {
 }
 
 test("partial and unavailable usage supersede complete totals", () => {
-  using t = terminal({ showCost: true });
+  using t = terminal({
+    showCost: true,
+    model: { model: "gpt-5.6-sol", reasoningEffort: "high" },
+  });
+  expect(t.frame()).toMatch(/COST\s+waiting for usage/);
   const usage = {
     input_tokens: 100,
     cached_input_tokens: 0,
@@ -182,6 +186,15 @@ test("partial and unavailable usage supersede complete totals", () => {
   });
   expect(t.frame()).toContain("usage unavailable");
   expect(t.frame()).not.toContain("105");
+  expect(t.frame()).toMatch(/COST\s+unavailable/);
+  expect(t.frame()).not.toContain("waiting for usage");
+
+  t.dashboard.setMeasurement({ ...sample, coverage: "complete", cost: null });
+  expect(t.frame()).toMatch(/105\s+total/);
+  expect(t.frame()).toMatch(/COST\s+unavailable/);
+
+  t.dashboard.setMeasurement({ ...sample, coverage: "complete" });
+  expect(t.frame()).toMatch(/COST\s+\$/);
 });
 
 test("backpressure retains events and still allows the terminal to close", () => {
@@ -543,6 +556,8 @@ test.each([
       showCost: true,
     });
     expect(/^\s*COST\b/m.test(t.frame())).toBe(priced);
+    t.dashboard.setMeasurement(measurementFromUsage(null, model));
+    expect(/COST\s+unavailable/.test(t.frame())).toBe(priced);
   },
 );
 
@@ -681,7 +696,8 @@ function components(names: string[]): ComponentReceipt[] {
 }
 
 test("component costs distinguish unpriced usage from pending and priced scans", () => {
-  using t = terminal({ presentation: "components", showCost: true }, 110, 20);
+  const model = { model: "gpt-5.6-sol", reasoningEffort: "high" };
+  using t = terminal({ presentation: "components", showCost: true, model });
   const receipts = components(["API", "Web"]);
   t.dashboard.setComponents(receipts);
   expect(t.frame()).toContain("waiting for usage");
@@ -694,6 +710,9 @@ test("component costs distinguish unpriced usage from pending and priced scans",
     t.dashboard.updateComponent({ ...receipt, status: "started", measurement });
   expect(t.frame()).toMatch(/COST\s+unavailable/);
   expect(t.frame()).not.toContain("waiting for usage");
+  t.send("\r");
+  expect(t.frame()).toMatch(/COST\s+unavailable/);
+  t.send("b");
 
   for (const [index, receipt] of receipts.entries()) {
     t.dashboard.recordComponentEvent({
@@ -964,6 +983,29 @@ test("cost columns align across wide names, file counts, review counts and missi
     }
     expect(column(rows.at(-1)!, "—")).toBe(costColumn);
   }
+});
+
+test("component cost rows identify partial amounts on narrow terminals", () => {
+  using t = terminal({ presentation: "components", showCost: true }, 80);
+  const receipts = components(["Backend", "Frontend"]);
+  t.dashboard.setComponents(receipts);
+  for (const [index, receipt] of receipts.entries()) {
+    t.dashboard.updateComponent({
+      ...receipt,
+      status: "completed",
+      measurement: {
+        ...measurementFromUsage(
+          { input_tokens: 100, output_tokens: 1 },
+          "gpt-5.6-sol",
+        ),
+        coverage: index === 0 ? "partial" : "complete",
+        missingThreadCount: index === 0 ? 1 : 0,
+      },
+    });
+  }
+  const rows = t.frame().split("\n");
+  expect(rows.find((row) => row.includes("Backend"))).toMatch(/partial.*\$/u);
+  expect(rows.find((row) => row.includes("Frontend"))).not.toContain("partial");
 });
 
 test("publication displays findings progress and ignores scan-only input", () => {
@@ -1433,3 +1475,45 @@ test("milestones and warnings stay distinguishable with and without color", () =
     } else expect(t.raw()).not.toMatch(/\u001B\[[\d;]*m/u);
   }
 });
+
+test.each(["complete", "partial", "missing"] as const)(
+  "unstarted components preserve %s cost coverage for dispatched scans",
+  (coverage) => {
+    using t = terminal({ presentation: "components", showCost: true }, 110, 20);
+    const receipts = components(["API", "Web", "Shared"]);
+    t.dashboard.setComponents(receipts);
+    t.dashboard.updateComponent({
+      ...receipts[0]!,
+      status: "completed",
+      cost: fakeCost(),
+    });
+    t.dashboard.updateComponent({
+      ...receipts[1]!,
+      status: "failed",
+      notStarted: true,
+    });
+    t.dashboard.updateComponent({
+      ...receipts[2]!,
+      status: coverage === "complete" ? "completed" : "failed",
+      measurement:
+        coverage === "missing"
+          ? undefined
+          : {
+              ...measurementFromUsage(
+                { input_tokens: 100, output_tokens: 5 },
+                "gpt-5.6-sol",
+              ),
+              coverage,
+              cost: fakeCost(),
+              missingThreadCount: coverage === "partial" ? 1 : 0,
+            },
+    });
+    expect(t.frame()).toContain("Not started");
+    const cost = t
+      .frame()
+      .split("\n")
+      .find((line) => line.includes("COST"));
+    expect(cost).toMatch(/COST\s+(?:at least )?\$/);
+    expect(cost?.includes("(partial)")).toBe(coverage !== "complete");
+  },
+);
