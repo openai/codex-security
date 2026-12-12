@@ -14,6 +14,8 @@ import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   lstatSync,
+  copyFileSync,
+  mkdtempSync,
   mkdirSync,
   readdirSync,
   readlinkSync,
@@ -792,7 +794,7 @@ function inheritedToolPaths(additional: string[] = []): Record<string, string> {
   );
 }
 
-function gitProcess(repo: string, args: string[]) {
+function gitProcess(repo: string, args: string[], index?: string) {
   const root = protectedToolRoot(repo);
   const command = trustedTools("git", repo, root).next().value;
   if (!command) return undefined;
@@ -802,6 +804,7 @@ function gitProcess(repo: string, args: string[]) {
     const key = windows ? name.toUpperCase() : name;
     if (repositoryEnvironment.includes(key)) delete env[name];
   }
+  if (index) env.GIT_INDEX_FILE = index;
   env.GIT_LITERAL_PATHSPECS = "1";
   env.GIT_NO_LAZY_FETCH = "1";
   env.GIT_ALLOW_PROTOCOL = "";
@@ -929,11 +932,17 @@ const unavailableGit: ToolResult = {
   stderr: "",
 };
 
-export async function git(repo: string, args: string[]) {
+export async function git(
+  repo: string,
+  args: string[],
+  index?: string,
+  input?: Buffer,
+) {
   try {
-    const execution = gitProcess(repo, args);
+    const execution = gitProcess(repo, args, index);
     if (execution) {
-      execution.child.stdin!.end();
+      if (input) execution.child.stdin!.on("error", () => {});
+      execution.child.stdin!.end(input);
       return await collect(execution);
     }
   } catch (error) {
@@ -1063,16 +1072,78 @@ export interface Change {
   path: string;
   status: string;
 }
-async function changed(repo: string, args: string[]): Promise<Change[]> {
-  const result = await git(repo, [
-    "diff",
-    "--ignore-submodules=all",
-    "--raw",
-    "-z",
-    "--diff-filter=ACMRDT",
-    ...args,
-    "--",
-  ]);
+async function localChanges(repo: string, base: string) {
+  const entries = paths(
+    requireSuccess(await git(repo, ["ls-files", "-v", "-z"])),
+  );
+  const hidden = entries.filter(
+    (entry) =>
+      entry.startsWith("h ") ||
+      (/^[Ss] /u.test(entry) &&
+        lstatSync(fsPath(append(repo, entry.slice(2))), {
+          throwIfNoEntry: false,
+        })),
+  );
+  if (!hidden.length) return changed(repo, [base]);
+  // Inspect materialized hidden files without changing the user's index.
+  const original = decodeGitPath(
+    requireSuccess(
+      await git(repo, [
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "index",
+      ]),
+    ),
+  ).replace(/\r?\n$/u, "");
+  const directory = mkdtempSync(resolve(tmpdir(), "codex-security-index-"));
+  try {
+    const index = resolve(directory, "index");
+    copyFileSync(fsPath(original), index);
+    const names = hidden.map((entry) => entry.slice(2) + "\0").join("");
+    const input = windows ? Buffer.from(names) : encodePosixPath(names);
+    for (const flag of ["--no-assume-unchanged", "--no-skip-worktree"])
+      requireSuccess(
+        await git(
+          repo,
+          [
+            "-c",
+            "core.hooksPath=" + directory,
+            "-c",
+            "core.splitIndex=false",
+            "update-index",
+            flag,
+            "-z",
+            "--stdin",
+          ],
+          index,
+          input,
+        ),
+      );
+    return await changed(repo, [base], index);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+async function changed(
+  repo: string,
+  args: string[],
+  index?: string,
+): Promise<Change[]> {
+  const result = await git(
+    repo,
+    [
+      "diff",
+      "--ignore-submodules=all",
+      "--raw",
+      "-z",
+      "--diff-filter=ACMRDT",
+      ...args,
+      "--",
+    ],
+    index,
+  );
   if (result.status !== 0 && result.stderr.trim()) {
     const detail = result.stderr
       .trim()
@@ -1115,7 +1186,7 @@ export async function changedPaths(
   for (const { path, status } of await changed(repo, ["--cached", base])) {
     if (status !== "D") result.set(path, status);
   }
-  for (const { path, status } of await changed(repo, [base]))
+  for (const { path, status } of await localChanges(repo, base))
     result.set(path, status);
   function localStatus(path: string, status: string): string | undefined {
     if (path.split("/").some((part) => sourceMetadata.has(part))) return;

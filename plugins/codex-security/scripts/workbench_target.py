@@ -350,7 +350,9 @@ def git_command(
         return subprocess.CompletedProcess(full_command, 127, empty_output, empty_output)
 
 
-def run_git_changed_paths(repo: Path, diff_args: list[str]) -> list[tuple[str, str]]:
+def run_git_changed_paths(
+    repo: Path, diff_args: list[str], environment: dict[str, str] | None = None
+) -> list[tuple[str, str]]:
     """Include removed regular paths independently of Git rename detection."""
     result = git_command(
         repo,
@@ -362,6 +364,7 @@ def run_git_changed_paths(repo: Path, diff_args: list[str]) -> list[tuple[str, s
         *diff_args,
         "--",
         text=False,
+        environment_overrides=environment,
         offline=True,
     )
     result.check_returncode()
@@ -400,7 +403,11 @@ def git_changed_paths(repo: Path, base: str, head: str, mode: str) -> list[tuple
         # A staged removal may have been undone. Take removals only from the
         # diff between the baseline and the working tree.
         combined = {name: status for name, status in staged if status != "D"}
-        combined.update(run_git_changed_paths(repo, [base]))
+        entries = git_command(repo, "ls-files", "-v", "-z", text=False, offline=True)
+        entries.check_returncode()
+        hidden = [entry[2:] for entry in entries.stdout.split(b"\0") if _hidden_entry(repo, entry)]
+        with _snapshot_index(repo, hidden, None, None) as environment:
+            combined.update(run_git_changed_paths(repo, [base], environment))
         untracked = git_command(
             repo,
             "ls-files",
@@ -761,6 +768,15 @@ def require_scan_target_unchanged(scan: sqlite3.Row) -> None:
             )
         if any(entry.startswith(b"h ") for entry in entries):
             verify_assumed_unchanged_files(target)
+    if scan["diff_target_kind"] == "working_tree" and scan["source_scopes_json"]:
+        saved = json.loads(scan["source_scopes_json"])
+        if "diffPaths" in saved:
+            target = Path(scan["target_path"])
+            changes = git_changed_paths(
+                target, scan["diff_base_revision"], scan["diff_head_revision"], "local-patch"
+            )
+            if saved["diffPaths"] != [path.relative_to(target).as_posix() for path, _ in changes]:
+                raise SystemExit("Scan target contents changed since the scan. Run a new scan.")
     if current_digest != expected_digest:
         raise SystemExit(
             "Scan target contents changed since the scan. "
@@ -824,6 +840,12 @@ def worktree_content_digest_for_context(
     ):
         return expected_digest
     return current
+
+
+def _hidden_entry(root: Path, entry: bytes) -> bool:
+    return entry[:1] == b"h" or (
+        entry[:1] in (b"S", b"s") and os.path.lexists(root / os.fsdecode(entry[2:]))
+    )
 
 
 @contextmanager
@@ -966,7 +988,7 @@ def _git_content_digest(
         selected.discard(name)
         if tag == b"?":
             untracked.add(name)
-        elif tag == b"h" or (tag in (b"S", b"s") and os.path.lexists(root / os.fsdecode(name))):
+        elif _hidden_entry(root, entry):
             hidden.append(name)
     # Files explicitly selected outside Git's visible inventory still bind the scan.
     for name in selected:
