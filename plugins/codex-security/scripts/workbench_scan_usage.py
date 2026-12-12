@@ -988,7 +988,7 @@ def _read_rollout_usage(
     pending_conflicts: deque[tuple[dict[str, int], set[str]]] = deque()
     requires_reset = False
     unmatched_snapshot = None
-    last_thread_usage = None
+    last_thread_usage = reported_thread = None
     confirmed_cache: dict[str, tuple[int, int]] = {}
     pre_scan_baseline = False
     has_inherited_prefix = False
@@ -1245,6 +1245,7 @@ def _read_rollout_usage(
             if counter is not None and (
                 counter["totalTokens"] < snapshot["totalTokens"]
                 or reset_receipts is not None
+                and not _same_token_totals(counter, snapshot)
                 and snapshot["inputTokens"] >= reset_receipts["inputTokens"]
                 and snapshot["outputTokens"] >= reset_receipts["outputTokens"]
             ):
@@ -1556,7 +1557,8 @@ def _read_rollout_usage(
                 if response_id in response_ids:
                     continue
                 response_ids.add(response_id)
-                thread_usage = _usage_counts(payload.get("thread_token_usage"))
+                # Filling a sparse total must not turn a snapshot into thread evidence.
+                reported_thread = thread_usage = _usage_counts(payload.get("thread_token_usage"))
                 reads_missing = "cached_input_tokens" not in payload["usage"]
                 reasoning_missing = "reasoning_output_tokens" not in payload["usage"]
                 if session.parent_thread_id is not None:
@@ -2020,7 +2022,7 @@ def _read_rollout_usage(
             matched_earlier = False
             if matches_receipts:
                 baseline, filled = _match_thread_snapshot(
-                    snapshot, missing, native_baseline, last_thread_usage, cache_limits
+                    snapshot, missing, native_baseline, reported_thread, cache_limits
                 )
                 if baseline is None and has_inherited_prefix and not reset:
                     # As with a leading snapshot, the worker alone may still

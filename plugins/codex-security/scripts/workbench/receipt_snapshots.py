@@ -132,7 +132,14 @@ def _match_thread_snapshot(
     if not limits.fits_reasoning(snapshot["reasoningOutputTokens"]):
         missing = missing | {"reasoningOutputTokens"}
     filled, remaining = _with_receipt_details(snapshot, missing, baseline)
-    if filled is None or not limits.fits_cache(filled):
+    # Even when a receipt omitted a count, a replay cannot take back
+    # reads or writes that the thread confirmed at this total.
+    if (
+        filled is None
+        or not limits.fits_cache(filled)
+        or filled["cachedInputTokens"] < thread["cachedInputTokens"]
+        or filled["cacheWriteInputTokens"] < thread["cacheWriteInputTokens"]
+    ):
         missing = missing | {"cachedInputTokens", "cacheWriteInputTokens"}
         snapshot = {**snapshot, "cachedInputTokens": 0, "cacheWriteInputTokens": 0}
         return _with_receipt_details(snapshot, missing, baseline)
@@ -269,12 +276,17 @@ def _match_reset_snapshot(
                 matched["reasoningOutputTokens"] = receipts["reasoningOutputTokens"] = reasoning
         if not limits.fits_cache(details):
             continue
-        # Check the confirmed reads before replacing an earlier match.
-        # Inherited reads alone cannot rule out a pending write count.
+        # A pending count must fit alongside the other count confirmed
+        # by the thread, even if a receipt omitted it.
         if (
             thread is not None
             and _same_token_totals(thread, receipts)
-            and limits.exceeded({**details, "cachedInputTokens": thread["cachedInputTokens"]})
+            and (
+                limits.exceeded({**details, "cachedInputTokens": thread["cachedInputTokens"]})
+                or limits.exceeded(
+                    {**details, "cacheWriteInputTokens": thread["cacheWriteInputTokens"]}
+                )
+            )
         ):
             continue
         matched.update(details)
