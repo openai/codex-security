@@ -390,21 +390,22 @@ def _retain_reported_writes(
             if (
                 difference > 0
                 and partial
-                and key in write_times
                 and at is None
                 and key in sdk_times
-                and (
-                    event.sdk_at is None
-                    or _timestamp_ns(event.sdk_at) <= _timestamp_ns(sdk_times[key])
-                )
+                and (key in write_times or event.at is not None)
+                and previous.get("cacheWriteInputTokensReported") is False
             ):
-                # The rollout dates the reads. Losing an SDK receipt doesn't
-                # lower the write subtotal, even if the reads are current.
+                # The rollout dates the reads. A newer partial SDK receipt
+                # cannot lower the known writes for that same breakdown.
                 usage["source"] = "codex_runtime"
                 usage["cacheWriteInputTokens"] += difference
                 workers["cacheWriteInputTokens"] += difference
                 events[key] = RolloutEvent(
-                    event.at, previous, sdk_at=sdk_times[key], sdk_writes=True
+                    event.at,
+                    previous,
+                    sdk_at=sdk_times[key],
+                    sdk_writes=True,
+                    sdk_write_at=stored.get("sdkWriteObservedAt", {}).get(key),
                 )
                 continue
             if difference < 0 or at is None or event.at is None:
@@ -606,7 +607,13 @@ def _merge_write_counters(
     for key in (events.keys() & counters.keys() & times.keys()) - parents:
         event = events[key]
         rows, prior = event.counters, counters[key]
-        if not rows or not event.at or _breakdown(saved[key]) != _breakdown(event.counts):
+        if not event.at or _breakdown(saved[key]) != _breakdown(event.counts):
+            continue
+        if not rows:
+            # Confirming the total does not change when each side of the
+            # reset was last observed.
+            if event.counts == saved[key]:
+                events[key] = replace(event, counters=prior)
             continue
         if len(rows) != len(prior) or any(
             a["inputTokens"] != b["inputTokens"] or a["cachedInputTokens"] != b["cachedInputTokens"]

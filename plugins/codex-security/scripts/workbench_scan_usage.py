@@ -702,6 +702,8 @@ def collect_retry_usage(
                 write_times.get(key),
                 sdk_writes=key in write_times and write_times[key] is None,
             )
+        elif events[key].sdk_writes:
+            events[key] = replace(events[key], at=at)
         else:
             events[key] = RolloutEvent(at, best)
         if best != reading:
