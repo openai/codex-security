@@ -1,13 +1,13 @@
-import * as fs from "node:fs/promises";
-import { setImmediate } from "node:timers/promises";
+import { endorSarif } from "./support/endor-import-fixtures.js";
+import { snykJson } from "./support/snyk-import-fixtures.js";
 import { gzipSync } from "node:zlib";
 import { access, symlink, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, spyOn, test } from "bun:test";
-import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { prepareLocalExternalImport } from "../src/external-findings-import.js";
 import { readVendorFindings } from "../src/wiz-findings.js";
 import {
+  expectLookupCancellation,
   localFindingsFixture,
   localReportFixture,
 } from "./external-findings-local-helpers.js";
@@ -70,43 +70,21 @@ test("resolves the repository using the caller's environment and stores the sele
   ]);
 });
 
-const cancellation =
-  "cancels preparation while the source file read is pending";
-test(cancellation, async () => {
-  if (runTestInSubprocess(import.meta.filename, cancellation)) return;
+test("cancels preparation while the source file read is pending", async () => {
   await using f = await report();
-  const entered = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<Buffer>();
-  const read = fs.readFile;
-  using _reading = spyOn(fs, "readFile").mockImplementation(((
-    ...args: Parameters<typeof read>
-  ) => {
-    if (args[0] !== f.file) return read(...args);
-    entered.resolve();
-    return release.promise;
-  }) as typeof read);
+  await f.writeJson([packageRecord]);
   const controller = new AbortController();
-  const reason = new Error("Caller canceled");
-  const pending = prepareLocalExternalImport(
-    f.file,
-    { ...selection, repository: f.repository },
-    { environment: f.environment, signal: controller.signal },
-  ).catch((error) => error);
-  await entered.promise;
-  controller.abort(reason);
-  try {
-    expect(await Promise.race([pending, setImmediate()])).toBe(reason);
-  } finally {
-    release.resolve(Buffer.from("[]"));
-    await pending;
-  }
+  await expectLookupCancellation("readFile", f.file, controller, () =>
+    prepareLocalExternalImport(
+      f.file,
+      { ...selection, repository: f.repository },
+      { environment: f.environment, signal: controller.signal },
+    ),
+  );
   await absent(f.stateDirectory);
 });
 
-const rotatedRepository =
-  "rejects a repository link that changes after the scanner findings are read";
-test(rotatedRepository, async () => {
-  if (runTestInSubprocess(import.meta.filename, rotatedRepository)) return;
+test("rejects a repository link that changes after the scanner findings are read", async () => {
   await using fixture = await localFindingsFixture();
   const link = join(fixture.root, "selected");
   const other = join(fixture.root, "other");
@@ -314,4 +292,27 @@ test("inventory provenance survives named and normalized findings, while JSONL n
   );
   expect((await hints.import()).counts.unchanged).toBe(3);
   expect(await f.read()).toEqual(initial);
+});
+
+test("unbound vendor files honor the declared source checkout", async () => {
+  await using f = await report("https://github.com/example/project.git");
+  for (const [provider, data] of [
+    ["endor", endorSarif()],
+    ["snyk", snykJson()],
+  ] as const) {
+    await f.writeJson(data);
+    const prepare = (repo: string) =>
+      prepareLocalExternalImport(
+        f.file,
+        {
+          ...selection,
+          provider,
+          repository: f.repository,
+          sourceRepositoryUrl: "https://github.com/example/" + repo,
+        },
+        { environment: f.environment },
+      );
+    expect((await prepare("project")).preview.findings).toHaveLength(1);
+    await expect(prepare("other")).rejects.toThrow(/match/u);
+  }
 });

@@ -4,9 +4,10 @@ import { asRecord as record } from "../record.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface, type Interface } from "node:readline";
 import { createReadStream } from "node:fs";
+import { open } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import { version as MCP_APP_VERSION } from "../../package.json";
-import { DeepScanNonRetryableError } from "./errors.js";
+import { DeepScanNonRetryableError, parentPolicyRefusal } from "./errors.js";
 import { executablePathForSpawn } from "../executable-path.js";
 import { isPermissionProfileFallbackWarning } from "../../../scripts/codex_profile.mjs";
 
@@ -57,7 +58,7 @@ type RuntimeConfigReadOptions = Pick<
   readonly providerConfigOverrides?: readonly string[];
 };
 
-type PreflightContext = "helper" | "parent-config";
+type PreflightContext = "helper" | "parent-config" | "scan-catalog";
 
 /** Read native effective settings, including managed provider requirements, without a turn. */
 export async function readDeepScanRuntimeConfig(
@@ -133,17 +134,49 @@ export async function readDeepScanRuntimeConfigWithOrigins(
   );
 }
 
+/** Codex exec can omit the policy code and turn ID from its failure event. */
+export async function workerTurnWasRefused(
+  options: RuntimeConfigReadOptions,
+  threadId: string,
+  failure: { turnId?: string; startedAt: number; message: string },
+): Promise<boolean> {
+  return withPreflightClient(options, async (client) => {
+    const { data } = await client.request("thread/turns/list", {
+      threadId,
+      limit: 1,
+    });
+    const turn = Array.isArray(data) ? record(data[0]) : undefined;
+    if (turn?.status !== "failed") return false;
+    // A resumed thread may still show the previous failed attempt.
+    if (
+      failure.turnId !== undefined
+        ? turn.id !== failure.turnId
+        : typeof turn.startedAt !== "number" ||
+          turn.startedAt < failure.startedAt
+    )
+      return false;
+    const error = record(turn.error);
+    if (error?.message !== failure.message) return false;
+    return (
+      error.codexErrorInfo === "cyberPolicy" ||
+      error.codexErrorInfo === "bioPolicy" ||
+      error.codexErrorInfo === "misalignmentPolicyViolation"
+    );
+  });
+}
+
 export interface DeepScanParentTurn {
   readonly threadId: string;
   readonly turnId: string;
 }
 
-/** Read the program of the exact parent turn that invoked the plugin. */
-export async function readDeepScanParentCyberAccessProgram(
+/** Read the program and monitor the outcome of the exact turn that invoked the plugin. */
+export async function readDeepScanParentTurn(
   options: RuntimeConfigReadOptions & {
     readonly parentTurn: DeepScanParentTurn;
+    readonly watchRefusal?: boolean;
   },
-): Promise<CyberAccessProgram | undefined> {
+) {
   return withPreflightClient(options, async (client) => {
     let response: JsonRecord;
     try {
@@ -170,26 +203,90 @@ export async function readDeepScanParentCyberAccessProgram(
       typeof thread.path !== "string"
     )
       return undefined;
-    const input = createReadStream(thread.path, { encoding: "utf8" });
-    const lines = createInterface({ input, crlfDelay: Infinity });
-    try {
-      for await (const line of lines) {
-        if (!line.trim()) continue;
-        const entry = record(JSON.parse(line));
-        if (entry?.type !== "turn_context") continue;
-        const context = record(entry.payload);
-        if (context?.turn_id !== options.parentTurn.turnId) continue;
-        const program = context.cyber_access_program;
-        return typeof program === "string"
-          ? (program as CyberAccessProgram)
-          : undefined;
-      }
-      return undefined;
-    } finally {
-      lines.close();
-      input.destroy();
-    }
+    return readParentRollout(
+      thread.path,
+      options.parentTurn,
+      options.watchRefusal,
+    );
   });
+}
+
+async function readParentRollout(
+  path: string,
+  { threadId, turnId }: DeepScanParentTurn,
+  watchRefusal = false,
+) {
+  let position = 0;
+  let identity: string | undefined;
+  let replaying = false;
+  let context: JsonRecord | undefined;
+  let outcome: Promise<string | undefined> | undefined;
+
+  async function refresh(initial = false) {
+    let file;
+    try {
+      file = await open(path, "r");
+      const { dev, ino, size } = await file.stat();
+      const id = `${dev}:${ino}`;
+      identity ??= id;
+      // Never apply an offset or a turn context to a replacement log.
+      if (identity !== id || size < position) return;
+      let incomplete = false;
+      let malformed: unknown;
+      if (size > position)
+        for await (const line of file.readLines({
+          start: position,
+          end: size - 1,
+          autoClose: false,
+        })) {
+          if (!line.trim()) continue;
+          let entry;
+          try {
+            entry = record(JSON.parse(line));
+            incomplete = false;
+          } catch (error) {
+            if (initial && !context) malformed ??= error;
+            incomplete = true;
+            continue;
+          }
+          const payload = record(entry?.payload);
+          if (entry?.type === "session_meta")
+            replaying = payload?.id !== threadId;
+          if (payload?.turn_id !== turnId) continue;
+          if (entry?.type === "event_msg" && payload.type === "task_started")
+            replaying = false;
+          if (replaying) continue;
+          if (entry?.type === "turn_context") {
+            context ??= payload;
+            if (!watchRefusal) return;
+          }
+          if (!context || !watchRefusal || entry?.type !== "event_msg")
+            continue;
+          if (payload.type === "task_complete")
+            return parentPolicyRefusal(payload.error);
+          if (payload.type === "turn_aborted") return;
+        }
+      // Older rows can be damaged while the exact initiating turn is intact.
+      if (malformed && !context) throw malformed;
+      // Retry a partial tail, but keep inspecting records after a damaged line.
+      if (!incomplete) position = size;
+    } catch (error) {
+      if (initial && !context) throw error;
+    } finally {
+      await file?.close();
+    }
+    // Share reads across workers. Only terminal records keep a cached outcome.
+    outcome = undefined;
+  }
+
+  outcome = refresh(true);
+  await outcome;
+  const program = context?.cyber_access_program;
+  return {
+    cyberAccessProgram:
+      typeof program === "string" ? (program as CyberAccessProgram) : undefined,
+    readRefusal: watchRefusal ? () => (outcome ??= refresh()) : undefined,
+  };
 }
 
 /** Persist the owning session and obtain native permissions without a model turn. */
@@ -309,7 +406,7 @@ export async function preflightDeepScanWorkerPermissionProfile(
   });
 }
 
-async function withPreflightClient<T>(
+export async function withPreflightClient<T>(
   options: RuntimeConfigReadOptions,
   operation: (client: AppServerPreflightClient) => Promise<T>,
 ): Promise<T> {
@@ -688,6 +785,8 @@ function profileCollisionError(context?: "helper"): DeepScanNonRetryableError {
 }
 
 function failedOperation(context?: PreflightContext): string {
+  if (context === "scan-catalog")
+    return "Could not read the scan model catalog";
   return context === "parent-config"
     ? "Could not read the Deep Scan parent configuration"
     : `${subject(context)} cannot safely verify its read-only worker permission profile`;
@@ -695,7 +794,7 @@ function failedOperation(context?: PreflightContext): string {
 
 function malformedPreflightError(context?: PreflightContext): Error {
   return new Error(
-    context === "parent-config"
+    context === "parent-config" || context === "scan-catalog"
       ? `${failedOperation(context)}. Codex returned an invalid app-server response.`
       : `${failedOperation(context)} with this Codex configuration. ${subject(context)} did not run.`,
   );
@@ -717,16 +816,32 @@ function jsonRpcPreflightError(
       : undefined;
   const api = JSON.stringify(method);
   const prefix = executableFailurePrefix(options);
+  const message =
+    typeof error?.message === "string" ? error.message : undefined;
   const suffix =
     `${subject(options.context)} did not run.` +
-    (typeof error?.message === "string" ? "\n" + error.message : "");
+    (message === undefined ? "" : "\n" + message);
   if (code === -32601)
     return new DeepScanNonRetryableError(
       `${prefix} does not support the required ${api} API. Update the Codex installation at that path (the desktop app if it is bundled, otherwise the selected CLI) and retry. ${suffix}`,
     );
   const detail = code === undefined ? "" : ` (JSON-RPC code ${code})`;
-  return new Error(
-    `${prefix} returned an error for ${api}${detail}. Check the Codex configuration and retry. ${suffix}`,
+  const configError =
+    method === "config/read" && code === -32603 ? (message ?? "") : "";
+  const typeMismatch = configError.startsWith(
+    "invalid configuration: invalid type: ",
+  );
+  const duplicateKey =
+    /^failed to read configuration layers: .+:\d+:\d+: duplicate key$/u.test(
+      configError,
+    );
+  const advice = typeMismatch
+    ? "Check the setting's type against the selected Codex version. Update that installation if the setting requires a newer version."
+    : "Check the Codex configuration and retry.";
+  const Failure =
+    typeMismatch || duplicateKey ? DeepScanNonRetryableError : Error;
+  return new Failure(
+    `${prefix} returned an error for ${api}${detail}. ${advice} ${suffix}`,
     { cause: value },
   );
 }
@@ -751,7 +866,7 @@ function codexExecutableExitError(
   signal: NodeJS.Signals | null,
 ): Error {
   const operation =
-    options.context === "parent-config"
+    options.context === "parent-config" || options.context === "scan-catalog"
       ? "the configuration read"
       : "permission-profile verification";
   const detail =
@@ -777,7 +892,7 @@ function codexExecutableFailureMessage(
   detail: string,
 ): string {
   const { context, codexPath } = options;
-  if (context === "parent-config")
+  if (context === "parent-config" || context === "scan-catalog")
     return `${failedOperation(context)}. Codex executable ${JSON.stringify(codexPath)} ${detail}.`;
   return `${executableFailurePrefix(options)} ${detail}. Check that the named executable runs with --version, and check CODEX_CLI_PATH/PATH, then retry. ${subject(context)} did not run.`;
 }
@@ -805,6 +920,7 @@ export function deepScanPermissionProfileFallbackError(
 }
 
 function subject(context?: PreflightContext): string {
+  if (context === "scan-catalog") return "The scan";
   return context === "helper" ? "Read-only Codex helper" : "Deep Scan";
 }
 
@@ -815,9 +931,11 @@ function isAbortError(error: unknown): boolean {
 function abortError(reason: unknown, context?: PreflightContext): Error {
   if (reason instanceof Error) return reason;
   return new DOMException(
-    context === "parent-config"
-      ? "Deep Scan parent configuration read aborted."
-      : "Deep Scan worker permission profile preflight aborted.",
+    context === "scan-catalog"
+      ? "Scan model catalog read aborted."
+      : context === "parent-config"
+        ? "Deep Scan parent configuration read aborted."
+        : "Deep Scan worker permission profile preflight aborted.",
     "AbortError",
   );
 }

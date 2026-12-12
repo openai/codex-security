@@ -30,7 +30,7 @@ export async function runProviderSkill(
   const repository = join(stateDirectory, "repository");
   const ambientHome = join(stateDirectory, "ambient");
   const log = join(stateDirectory, "provider.jsonl");
-  await mkdir(repository);
+  await mkdir(repository, { recursive: true });
   await mkdir(ambientHome);
   if (ambientConfig !== undefined) {
     await writeFile(join(ambientHome, "config.toml"), ambientConfig);
@@ -45,7 +45,7 @@ export async function runProviderSkill(
       { mode: 0o600 },
     );
   }
-  const { stderr, runCli } = createCliTest(main);
+  const { stdout, stderr, runCli } = createCliTest(main);
 
   const status = await runCli(
     [
@@ -95,6 +95,7 @@ export async function runProviderSkill(
   }
   return {
     status,
+    stdout: stdout.text(),
     stderr: stderr.text(),
     launch: records[0],
     requests: records.slice(1),

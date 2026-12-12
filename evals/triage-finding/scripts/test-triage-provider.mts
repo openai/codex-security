@@ -518,7 +518,7 @@ text = "ok";
     try {
       const row = database
         .prepare(
-          `SELECT evals.id, config, metadata, test_case
+          `SELECT evals.id, config, prompts, metadata, test_case
         FROM evals JOIN eval_results ON eval_id = evals.id
         ORDER BY evals.created_at DESC LIMIT 1`,
         )
@@ -529,6 +529,7 @@ text = "ok";
         id: row.id,
         provider: JSON.parse(String(row.config)).providers[0],
         metrics: meta.sastbench,
+        namedScores: JSON.parse(String(row.prompts))[0].metrics.namedScores,
         vars: meta.inputVars ?? JSON.parse(String(row.test_case)).vars,
       };
     } finally {
@@ -935,6 +936,14 @@ for (const name of ["calibration", "sastbench", "legacy-sastbench"]) {
       const file = json(join(f.root, "provider.json"), provider);
       await f.startFailed({
         providers: [legacy ? provider : { $ref: file }],
+        derivedMetrics: sast
+          ? [
+              {
+                name: "error_percent",
+                value: "100 * execution_or_parse_error_rate",
+              },
+            ]
+          : config.derivedMetrics,
         extensions,
         prompts: ["{{target_repo}}"],
         defaultTest: sast
@@ -956,13 +965,21 @@ for (const name of ["calibration", "sastbench", "legacy-sastbench"]) {
       });
       const initial = f.saved();
       assert.equal(initial.provider.id, provider.id);
-      if (sast) assert.equal(initial.metrics.status, "model_error");
+      if (sast) {
+        assert.equal(initial.metrics.status, "model_error");
+        assert.equal(initial.namedScores.execution_or_parse_error_rate, 1);
+        assert.equal(initial.namedScores.error_percent, 100);
+      }
       // Re-evaluation has to work after the original provider file disappears.
       fs.unlinkSync(file);
       await f.retryAndResume();
       const saved = f.saved();
       assert.equal(saved.vars.target_repo, target);
-      if (sast) assert.equal(saved.metrics.status, "invalid_output"); // The fixture answers "ok".
+      if (sast) {
+        assert.equal(saved.metrics.status, "invalid_output"); // The fixture answers "ok".
+        assert.equal(saved.namedScores.execution_or_parse_error_rate, 1);
+        assert.equal(saved.namedScores.error_percent, 100);
+      }
       await replayInViewer(t, f, saved.vars.target_repo);
       const rows = f.launches(4);
       staged(rows, 4);

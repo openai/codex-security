@@ -6,7 +6,7 @@ import {
   resolveCodexCommand,
 } from "../../src/runtime.js";
 
-export const nativeTestTimeoutMs = Number(
+const nativeTestTimeoutMs = Number(
   process.env["CODEX_SECURITY_TEST_TIMEOUT_MS"] ?? 30_000,
 );
 

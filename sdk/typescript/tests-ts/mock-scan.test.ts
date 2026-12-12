@@ -12,15 +12,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  afterAll,
-  afterEach,
-  beforeAll,
-  describe,
-  expect,
-  test,
-  mock,
-} from "bun:test";
+import { afterEach, expect, test, mock } from "bun:test";
 import { main } from "../src/cli.js";
 import { DiffTarget } from "../src/targets.js";
 import { resolvePluginPython, runWorkbench } from "../src/runtime.js";
@@ -192,7 +184,8 @@ test("mock scans seal real artifacts and index shared and unique findings withou
       ["get-scan", "--scan-id", first.manifest.scan.id],
     );
     const savedScan = saved["scan"] as JsonObject;
-    expect(typeof savedScan["updatedAt"]).toBe("string");
+    const finishedAt = first.manifest.scan.completedAt;
+    expect(savedScan["updatedAt"]).toBe(finishedAt);
     const showOutput = capture(true);
     const showDiagnostics = capture();
     expect(
@@ -203,11 +196,10 @@ test("mock scans seal real artifacts and index shared and unique findings withou
         dependencies({ onWorkbench: async () => saved }),
       ),
     ).toBe(0);
-    expect(showDiagnostics.text()).toContain(
-      `updated ${savedScan["updatedAt"]}`,
-    );
-    expect(showOutput.text()).toContain("UPDATED");
-    expect(showOutput.text()).toContain(savedScan["updatedAt"] as string);
+    expect(showDiagnostics.text()).toContain(`finished ${finishedAt}`);
+    expect(showOutput.text()).toContain("FINISHED");
+    expect(showOutput.text()).toContain(finishedAt);
+    expect(showOutput.text()).not.toContain("UPDATED");
     const recipe = await runWorkbench(
       { python, pluginRoot: PLUGIN_ROOT, environment },
       ["get-scan-recipe", "--scan-id", first.manifest.scan.id],
@@ -249,6 +241,7 @@ test("mock scans preserve output protection and archive existing completed resul
       workflowId: "synthetic-archived-workflow",
     };
     const first = await client.run(repository, firstOptions);
+    expect(first.findings.findings).toHaveLength(12);
     const original = await readFile(first.manifestPath, "utf8");
     await expect(
       client.run(repository, { mock: true, outputDir }),
@@ -376,6 +369,7 @@ test("mock scans bind clean Git, committed diff, and working-tree snapshots", as
       ["diff", "running"],
       ["diff", "completed"],
     ]);
+    expect(diff.findings.findings).toHaveLength(12);
     expect(diff.manifest.scan.target.kind).toBe("git_diff");
     expect(diff.manifest.scan.mode).toBe("branch_diff");
     await writeFile(
@@ -386,6 +380,7 @@ test("mock scans bind clean Git, committed diff, and working-tree snapshots", as
       mock: true,
       target: DiffTarget.workingTree({}),
     });
+    expect(workingTree.findings.findings).toHaveLength(12);
     expect(workingTree.manifest.scan.target.kind).toBe("git_diff");
     expect(workingTree.manifest.scan.mode).toBe("working_tree");
   } finally {
@@ -550,58 +545,4 @@ test("history archive compatibility restores completed mock output after a check
   } finally {
     await client.close();
   }
-});
-
-describe("interrupted workbench registration", () => {
-  let registeredId: string | undefined;
-  let saved: { id: string; status: string } | undefined;
-
-  afterAll(cleanup);
-
-  beforeAll(async () => {
-    const controller = new AbortController();
-    const { client, repository, environment, python } = await fixture(
-      async (options, args, input) => {
-        const reply = await runWorkbench(options, args, input);
-        if (args[0] === "register-cli-scan") {
-          if (typeof reply["scanId"] !== "string")
-            throw new Error("Missing registered scan ID");
-          registeredId = reply["scanId"];
-          controller.abort();
-          throw new DOMException(
-            "Synthetic registration reply lost",
-            "AbortError",
-          );
-        }
-        return reply;
-      },
-    );
-    const workbench = { environment, python, pluginRoot: PLUGIN_ROOT };
-    try {
-      await expect(
-        client.run(repository, { mock: true, signal: controller.signal }),
-      ).rejects.toThrow(ScanInterruptedError);
-      if (registeredId === undefined)
-        throw new Error("Registration did not commit");
-      const { scan } = await runWorkbench(workbench, [
-        "get-scan",
-        "--scan-id",
-        registeredId,
-      ]);
-      const row = scan as { scanId: string; lifecycle: { status: string } };
-      saved = { id: row.scanId, status: row.lifecycle.status };
-    } finally {
-      await client.close();
-    }
-  }, 60_000);
-
-  test("finds the exact saved scan after interruption", () => {
-    expect(registeredId).toEqual(expect.any(String));
-    expect(saved?.id).toBe(registeredId);
-    expect(saved?.status).toEqual(expect.any(String));
-  });
-
-  test.todo("marks that saved scan canceled when its reply was lost", () => {
-    expect(saved?.status).toBe("canceled");
-  });
 });

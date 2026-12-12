@@ -68,7 +68,7 @@ After browser-driven JSON edits, repeat the affected source/selection checks and
 
 Start browser QA only with the current JSON's `PASS` receipt from phase 3.
 
-Run the [`build-explorer` command](../../references/skill-runtime.md) on the build host with the model, assessment and output HTML paths.
+Run the [`build-explorer` command](../../references/skill-runtime.md) on the build host with the model, assessment and output HTML paths. Use regular files and direct paths without symbolic links or directory junctions. An existing output file must have no other hard links.
 
 Use a permitted browser with interaction and screenshot support from the current tool surface or an installed local runtime such as Playwright with Chromium. Check the executor's installed browser tooling when no browser tool is exposed. Open the HTML using the browser's supported local transport. For browsers that require HTTP, serve only the output directory from your own server on `127.0.0.1` at an unused or OS-assigned port. Stop it after QA. Respect any policy denial. When no permitted browser is available, deliver the local files and mark browser QA incomplete.
 

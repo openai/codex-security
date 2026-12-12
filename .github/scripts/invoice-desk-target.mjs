@@ -1,6 +1,6 @@
-import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
 import { isMain } from "../../sdk/typescript/scripts/is-main.mjs";
+import { readRepositoryApi } from "./repository-api.mjs";
 
 function eligible(pr, repository, sha) {
   return (
@@ -36,12 +36,11 @@ export async function resolveScanTarget(context, getPullRequest) {
 }
 
 if (isMain(import.meta.url)) {
-  const repository = process.env.GITHUB_REPOSITORY;
   const target = await resolveScanTarget(
     {
       eventName: process.env.GITHUB_EVENT_NAME,
       event: JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8")),
-      repository,
+      repository: process.env.GITHUB_REPOSITORY,
       sha: process.env.GITHUB_SHA,
       target:
         process.env.PR_NUMBER === undefined
@@ -51,12 +50,7 @@ if (isMain(import.meta.url)) {
               sha: process.env.SOURCE_SHA,
             },
     },
-    (number) =>
-      JSON.parse(
-        execFileSync("gh", ["api", `repos/${repository}/pulls/${number}`], {
-          encoding: "utf8",
-        }),
-      ),
+    (number) => readRepositoryApi(`pulls/${number}`),
   );
   appendFileSync(
     process.env.GITHUB_OUTPUT,
