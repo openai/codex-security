@@ -30,7 +30,7 @@ export interface TrustedExecutable {
 export type TraceTool = "git" | "opengrep" | "rg";
 
 export async function resolveTrustedExecutable(
-  name: TraceTool | "python" | "python3",
+  name: string,
   environment: Readonly<Record<string, string | undefined>>,
   protectedRoot: string,
 ): Promise<TrustedExecutable | null> {
@@ -56,7 +56,10 @@ export async function resolveTrustedExecutable(
 
   // Inspect all entries, even after finding a runnable tool. Batch files and
   // later symlinks into the checkout can still make the inherited PATH unsafe.
-  const suffixes = windows ? [".exe", ".com", ".bat", ".cmd", ""] : [""];
+  const suffixes =
+    windows && !/\.(?:exe|com)$/iu.test(name)
+      ? [".exe", ".com", ".bat", ".cmd", ""]
+      : [""];
   const unsafeEntries = new Set<string>();
   let executable: string | null = null;
   for (const entry of entries) {
@@ -69,7 +72,7 @@ export async function resolveTrustedExecutable(
         continue;
       }
       if (windows) {
-        if (suffix !== ".exe" && suffix !== ".com") continue;
+        if (!/\.(?:exe|com)$/iu.test(path)) continue;
         if (/\.(?:bat|cmd)$/iu.test(canonical)) continue;
       }
       try {
@@ -86,9 +89,12 @@ export async function resolveTrustedExecutable(
   for (const name of Object.keys(sanitizedEnvironment)) {
     if (name.toUpperCase() === "PATH") delete sanitizedEnvironment[name];
   }
-  sanitizedEnvironment["PATH"] = entries
-    .filter((entry) => !unsafeEntries.has(entry))
-    .join(delimiter);
+  sanitizedEnvironment["PATH"] =
+    entries
+      .filter(
+        (entry) => !entry.includes(delimiter) && !unsafeEntries.has(entry),
+      )
+      .join(delimiter) || (windows ? "" : "/dev/null");
   return { executable, environment: sanitizedEnvironment };
 }
 
