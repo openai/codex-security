@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   chmod,
@@ -16,8 +15,8 @@ import {
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
-import { promisify } from "node:util";
 import { startRpc } from "./package-rpc.mjs";
 import { packageSmokeTimeouts } from "../package-smoke-timeouts.mjs";
 import { setTimeout as delay } from "node:timers/promises";
@@ -255,16 +254,17 @@ async function runDetachedPlugin(pluginRoot, executable) {
     ),
     { force: true },
   );
-  await promisify(execFile)(
-    f.env.PYTHON,
-    [
-      "-c",
-      "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('UPDATE deep_scan_runs SET updated_at = ? WHERE scan_id = ?', ('2000-01-01T00:00:00Z',sys.argv[2])); c.commit()",
-      join(f.env.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
-      scanId,
-    ],
-    { env: f.env },
+  const db = new DatabaseSync(
+    join(f.env.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
   );
+  try {
+    db.exec("PRAGMA busy_timeout=5000");
+    db.prepare(
+      "UPDATE deep_scan_runs SET updated_at = '2000-01-01T00:00:00Z' WHERE scan_id = ?",
+    ).run(scanId);
+  } finally {
+    db.close();
+  }
   await rm(hold);
   const bound = { scanId, handoffClaimToken: claimToken };
   const titles = (findings) => findings.map((f) => f.title).sort();
