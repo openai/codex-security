@@ -48,7 +48,7 @@ import {
 } from "./deduplication-prompts.js";
 import { isRetryableHttpStatus, retryDelay, waitForRetry } from "./retry.js";
 import type { DeduplicationReviewRequest } from "./review.js";
-import { isReviewRefusal, transportErrorVariants } from "./refusal.js";
+import { isReviewRefusal } from "./refusal.js";
 import {
   emitDiagnostic,
   type DeduplicationDiagnosticObserver,
@@ -113,7 +113,12 @@ function transientCodexError(info: unknown): boolean {
   )
     return true;
   if (info === null || typeof info !== "object") return false;
-  for (const variant of transportErrorVariants) {
+  for (const variant of [
+    "httpConnectionFailed",
+    "responseStreamConnectionFailed",
+    "responseStreamDisconnected",
+    "responseTooManyFailedAttempts",
+  ]) {
     const detail = (info as Record<string, unknown>)[variant];
     if (detail === null || typeof detail !== "object") continue;
     const status = (detail as { httpStatusCode?: unknown }).httpStatusCode;
