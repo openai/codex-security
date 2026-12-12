@@ -175,6 +175,7 @@ const distModules = [
   "host-records-protocol",
   "index",
   "import-scan",
+  "json-keys",
   "knowledge-base",
   "linear",
   "models",
