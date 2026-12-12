@@ -113,7 +113,12 @@ export async function testExecutorExecutablePinning() {
             },
             model: { model_catalog_json: sources[1]! },
             skill: {
-              skills: { config: [{ path: selected }, { path: sources[1]! }] },
+              skills: { config: [{ path: selected }] },
+              profile: "review",
+              profiles: {
+                review: { skills: { config: [{ path: sources[1]! }] } },
+                unused: { model_catalog_json: trusted },
+              },
             },
             tls: {
               otel: {
@@ -170,7 +175,11 @@ export async function testExecutorExecutablePinning() {
             configSourcePaths,
           });
           await assert.rejects(
-            executor.run(request),
+            executor.run(
+              kind === "skill"
+                ? { ...request, resumeThreadId: "fixture-thread-id" }
+                : request,
+            ),
             /protected scan or configuration checkout/,
           );
           await assert.rejects(readFile(fixture.preflightMarkerPath), {

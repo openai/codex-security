@@ -292,6 +292,10 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
           document.physical,
           ...workerConfigSourcePaths(document.config, document.home),
         );
+        // A selected profile can add nested inputs alongside the base settings.
+        const profile = selectedInlineProfile(document.config);
+        if (profile)
+          sources.push(...workerConfigSourcePaths(profile, document.home));
       }
       // Retain original boundaries and include sources the native worker will read this turn.
       for (const root of await workerExecutableRoots(sources))
@@ -1145,6 +1149,15 @@ function mergeConfigTables(
   ]);
 }
 
+function selectedInlineProfile(config: Record<string, unknown>) {
+  const { profile, profiles } = config;
+  const selected =
+    typeof profile === "string" && isRecord(profiles)
+      ? profiles[profile]
+      : undefined;
+  return isRecord(selected) ? selected : undefined;
+}
+
 export async function workerRuntimeSettings(
   environment: Record<string, string>,
 ): Promise<CodexSdkWorkerRuntimeSettings> {
@@ -1164,14 +1177,10 @@ export async function workerRuntimeSettings(
     return parseToml(await fs.readFile(physical, "utf8"));
   }
   const config = await readSnapshot(configPath);
-  const profiles = config.profiles;
-  const profile =
-    typeof config.profile === "string" && isRecord(profiles)
-      ? profiles[config.profile]
-      : undefined;
+  const profile = selectedInlineProfile(config);
   const selected: Record<string, unknown> = {
     ...config,
-    ...(isRecord(profile) ? profile : {}),
+    ...profile,
   };
   for (const key of [
     "analytics",
@@ -1179,7 +1188,7 @@ export async function workerRuntimeSettings(
     "responses_api_metadata",
     "features",
   ]) {
-    if (isRecord(config[key]) && isRecord(profile) && isRecord(profile[key])) {
+    if (isRecord(config[key]) && profile && isRecord(profile[key])) {
       selected[key] = mergeConfigTables(config[key], profile[key]);
     }
   }
