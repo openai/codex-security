@@ -1,3 +1,4 @@
+import { assertUniqueJsonKeys } from "../src/json-keys.js";
 import { assessment } from "./support/patch-risk.js";
 import { spawnSync } from "node:child_process";
 import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
@@ -449,4 +450,12 @@ test("does not let a second status erase failed verification", () => {
   expect(ambiguous).not.toBe(input);
   expect(validateText(ambiguous).status).toBe(1);
   expect(validateText(input).status).toBe(0);
+});
+
+test("checks keys without buffering a large string as a regex match", () => {
+  const payload = assessment();
+  payload.impact.rationale = '}"\\' + "a".repeat(8 * 1024 * 1024);
+  const text = JSON.stringify(payload);
+  assertUniqueJsonKeys(text);
+  expect(validateText(text).status).toBe(0);
 });
