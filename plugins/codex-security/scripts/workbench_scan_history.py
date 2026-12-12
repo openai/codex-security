@@ -615,15 +615,15 @@ def list_scans(
     paginated = args is not None and (args.limit is not None or args.offset != 0)
     limit = (args.limit or FINDINGS_PAGE_MAX) if paginated else None
     pagination = "LIMIT ? OFFSET ?" if paginated else ""
+    # SQLite's julianday rounds to milliseconds and rejects some RFC 3339 offsets.
+    connection.create_collation("scan_start", scan_start_order(ascending=sort == "started_asc"))
+    # In the default newest-first order, MIN selects the latest activity.
     order = """
         CASE WHEN scans.status = 'running' AND scans.canceled_at IS NULL THEN 0 ELSE 1 END,
-        MAX(julianday(upper(scans.updated_at)), julianday(upper(progress.updated_at))) DESC,
-        julianday(upper(scans.started_at)) DESC
+        MIN(scans.updated_at COLLATE scan_start, progress.updated_at) COLLATE scan_start,
+        scans.started_at COLLATE scan_start
     """
     if sort or completion_order:
-        # SQLite's julianday rounds to milliseconds and rejects some RFC 3339 offsets.
-        compare_starts = scan_start_order(ascending=sort == "started_asc")
-        connection.create_collation("scan_start", compare_starts)
         if completion_order:
             order = f"{completion_order} NULLS LAST"
         elif sort.startswith("name_"):

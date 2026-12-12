@@ -284,6 +284,14 @@ ORDER_CASES = [
         ["2026-10-08T01:00:00.000Z", "2026-10-08T01:00:00Z", "2026-10-08t03:00:00.000000+02:00"],
         [0, 1, 2],
     ),
+    (
+        ["2026-10-08T01:00:00.0001Z", "2026-10-08T01:00:00.0003Z", "2026-10-08T01:00:00.0002Z"],
+        [1, 2, 0],
+    ),
+    (
+        ["2026-10-08T01:00:00Z", "2026-10-08T17:00:00+15:00", "2026-10-08T03:00:00Z"],
+        [2, 1, 0],
+    ),
 ]
 
 
@@ -727,6 +735,7 @@ def test_scan_page_preserves_the_callers_transaction(workbench_api, indexed_coll
     )
 
 
+@pytest.mark.cross_platform
 @pytest.mark.parametrize(("timestamps", "order"), ORDER_CASES)
 def test_scan_pages_compare_updates_and_preserve_ties(
     workbench_api, indexed_collections, timestamps, order
@@ -755,12 +764,32 @@ def test_scan_pages_compare_updates_and_preserve_ties(
     assert connection.total_changes == before
 
 
+@pytest.mark.cross_platform
+def test_scan_activity_skips_invalid_dates_before_paging(workbench_api, indexed_collections):
+    db, _ = indexed_collections
+    # The invalid date has the normal workbench shape and would sort first as text.
+    db.execute("UPDATE scans SET updated_at = '2026-02-29T00:00:00.123456Z'")
+    db.executemany(
+        "UPDATE scan_progress SET updated_at = ? WHERE scan_id = ?",
+        [
+            ("2026-02-28T23:59:59.123Z", SCAN_IDS[0]),
+            ("2026-02-28T23:59:59.123000Z", SCAN_IDS[1]),
+            ("2026-02-28T23:59:59.123000001Z", SCAN_IDS[2]),
+        ],
+    )
+    query = workbench_api["scan_history"].list_scans
+    pages = [query(db, query_args(limit=1, offset=i)) for i in range(3)]
+    assert [page["scans"][0]["scanId"] for page in pages] == [SCAN_IDS[2], *SCAN_IDS[:2]]
+    assert pages[0]["scans"][0]["updatedAt"] == "2026-02-28T23:59:59.123000001Z"
+
+
 @pytest.mark.parametrize(
     ("older", "newer", "equal"),
     [
         ("2026-10-08T03:00:00+02:00", "2026-10-08T01:00:00.100000Z", False),
         ("2026-10-08T03:00:00.1+02:00", "2026-10-08t01:00:00.100000z", True),
         ("2026-10-08T01:00:00.1Z", "2026-10-08T01:00:00.12Z", False),
+        ("2026-10-08T01:00:00.0001Z", "2026-10-08T01:00:00.0002Z", False),
         (
             "2026-10-08T01:00:00." + "123456789" * 8 + "Z",
             "2026-10-08T01:00:00." + "234567891" * 8 + "Z",
