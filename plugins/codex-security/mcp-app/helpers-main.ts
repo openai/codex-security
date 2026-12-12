@@ -12,6 +12,7 @@ export {
   digestSealedScanFiles,
   loadSealedContract,
   readSealedScanFile,
+  readThreatModelExport,
   requireSealedScanFile,
 } from "./src/sealed-contract.js";
 import { withInventoryToolPaths } from "./src/helpers/inventory-git.js";

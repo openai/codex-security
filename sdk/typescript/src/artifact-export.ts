@@ -14,9 +14,10 @@ import { resolveConfigPath } from "./config-path.js";
 import {
   readCompletedThreatModelPath,
   readSealedFindingsExport,
+  readThreatModelExport,
   type SealedFindingsExport,
 } from "./contract.js";
-import { checkTemplateOutput, writeFindingsOutput } from "./findings-output.js";
+import { checkTemplateOutput, writeExportFile } from "./artifact-output.js";
 import { contractHelper } from "./bundled-plugin.js";
 import {
   primaryLocation,
@@ -332,20 +333,7 @@ async function projectFindings(
         "source root: expected an existing directory",
       );
   }
-  const scan = await readSealedFindingsExport(scanDir, signal, format).catch(
-    (error: Error) => {
-      signal?.throwIfAborted();
-      const missing = error.cause as NodeJS.ErrnoException | undefined;
-      const path = resolve(scanDir);
-      if (missing?.code === "ENOENT" && missing.path?.toString() === path) {
-        throw new CodexSecurityError(
-          `scan directory ${path}: expected an existing non-symlink directory: [Errno 2] No such file or directory: '${path}'`,
-          { cause: error },
-        );
-      }
-      throw error;
-    },
-  );
+  const scan = await readSealedFindingsExport(scanDir, signal, format);
   return {
     scanIdentity: scan.scanIdentity,
     ...(await renderFindings(scan, format, options, root)),
@@ -405,12 +393,10 @@ export async function runArtifactExport(
   const { format, signal } = arguments_;
   resolveArtifactFormat(artifact, format, arguments_.avitTemplate);
   if (
-    artifact === "findings" &&
-    (format === "json" ||
-      format === "csv" ||
-      format === "servicenow-avit" ||
-      format === "sarif") &&
-    !arguments_.includeMetadata &&
+    (artifact === "findings" || artifact === "threat-model") &&
+    Object.hasOwn(ARTIFACT_EXPORT_FILENAMES, format) &&
+    (!arguments_.includeMetadata ||
+      (format === "md" && arguments_.output !== "-")) &&
     arguments_.pythonPath === undefined &&
     (arguments_.output === "-" || process.platform === "linux") &&
     (await supportsSealedFileLookup(format))
@@ -425,31 +411,52 @@ export async function runArtifactExport(
         arguments_.avitTemplate,
         arguments_.output,
       ).catch(exportFailure);
-    const {
-      contents: bytes,
-      stderr,
-      scanIdentity,
-    } = await projectFindings(format, arguments_).catch(exportFailure);
+    const projection =
+      format === "md"
+        ? readThreatModelExport(arguments_.scanDir, signal)
+        : projectFindings(format, arguments_);
+    const result = await projection.catch((error: Error) => {
+      signal?.throwIfAborted();
+      const missing = error.cause as NodeJS.ErrnoException | undefined;
+      const path = resolve(arguments_.scanDir);
+      if (missing?.code === "ENOENT" && missing.path?.toString() === path)
+        exportFailure(
+          new CodexSecurityError(
+            `scan directory ${path}: expected an existing non-symlink directory: [Errno 2] No such file or directory: '${path}'`,
+            { cause: error },
+          ),
+        );
+      exportFailure(error);
+    });
+    const { contents: bytes, scanIdentity } = result;
+    const stderr = "stderr" in result ? result.stderr : "";
     signal?.throwIfAborted();
     if (arguments_.output === "-") {
       if (stderr) writeOptionalDiagnostic(diagnostics, stderr);
       if (output === undefined) return bytes.toString("utf8");
       // Let the writer handle its pending callback and any late stream error.
       await abortable(
-        () => writeArtifactOutput(output, findingsChunks(bytes, signal)),
+        () => writeArtifactOutput(output, artifactChunks(bytes, signal)),
         signal,
       );
       return;
     }
     if (
-      await writeFindingsOutput(
+      await writeExportFile(
         arguments_,
         ARTIFACT_EXPORT_FILENAMES[format],
         bytes,
         scanIdentity,
+        "unsealed" in result && result.unsealed,
       ).catch(exportFailure)
     ) {
       if (stderr) writeOptionalDiagnostic(diagnostics, stderr);
+      if (arguments_.includeMetadata && "threatModel" in result)
+        return JSON.stringify({
+          path: resolve(arguments_.output),
+          provenance: result.provenance,
+          threatModel: result.threatModel,
+        });
       return;
     }
   }
@@ -699,7 +706,7 @@ export async function exportArtifact(
   };
 }
 
-async function* findingsChunks(bytes: Buffer, signal?: AbortSignal) {
+async function* artifactChunks(bytes: Buffer, signal?: AbortSignal) {
   const chunkSize = 64 * 1024;
   for (let offset = 0; offset < bytes.length; offset += chunkSize) {
     if (signal?.aborted) return;

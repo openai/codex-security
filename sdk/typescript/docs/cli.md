@@ -3026,7 +3026,7 @@ back to Python if a path aliases the scan directory or the filesystem
 cannot use hard links to preserve an existing default output.
 
 Other platforms use Python for file output. Selecting a saved scan by ID
-or latest and exporting a threat model still require Python. Supplying
+or latest still requires Python. Supplying
 `--python` uses that interpreter.
 
 To select a saved scan by its ID and export JSON, run:
@@ -3111,6 +3111,20 @@ child. With an explicit results directory, you can export a saved threat model
 even if the workflow has not completed or later failed. Missing models return
 an error rather than generating or substituting one. Historical models in sealed
 scans need a matching manifest digest.
+
+On macOS and Linux with procfs, the CLI and SDK can print threat models
+from results directories without Python. This includes policy drafts and
+historical Markdown. For sealed scans, they verify the indexed artifacts and
+render the manifest model even if `threatmodel.md` is missing or stale.
+
+```bash
+codex-security export /path/to/scan-results --artifact threat-model --output -
+```
+
+On Linux, model files use the same atomic publication and Python fallbacks
+as findings. Other platforms use Python for file output. Saved-scan lookup
+and Windows model exports require Python. An explicit `--python` or SDK
+`pythonPath` also selects Python.
 
 To print a policy workflow's saved threat model, pass its results directory and
 `--output -`:
