@@ -1570,7 +1570,9 @@ def _read_rollout_usage(
                 thread_usage = None if late else _usage_counts(payload.get("thread_token_usage"))
                 if late:
                     delayed.add(usage, payload)
-                    native_baseline = delayed.reconcile(native_baseline, cache_limits, turn_limits)
+                    native_baseline = delayed.reconcile(
+                        native_baseline, cache_limits, turn_limits, (previous, previous_missing)
+                    )
                 else:
                     reported_thread = _reported_thread(thread_usage, payload)
                 reads_missing = "cached_input_tokens" not in payload["usage"]
@@ -1874,6 +1876,7 @@ def _read_rollout_usage(
                             turn_limits,
                             restore or bool(pending_conflicts),
                             period_reads_missing,
+                            payload["usage"],
                         )
                     if pending_conflicts:
                         check_pending_conflicts(native_baseline)
@@ -2051,7 +2054,7 @@ def _read_rollout_usage(
                     snapshot, missing = replay
                     snapshot_missing = missing
                 baseline, filled = _match_thread_snapshot(
-                    snapshot, missing, native_baseline, reported_thread, cache_limits
+                    snapshot, missing, native_baseline, reported_thread, cache_limits, previous
                 )
                 if baseline is None and has_inherited_prefix and not reset:
                     # As with a leading snapshot, the worker alone may still

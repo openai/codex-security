@@ -213,6 +213,72 @@ def test_late_response_after_a_missing_thread_report(
     assert tokens["cacheWriteInputTokens"] == extra_writes
 
 
+@pytest.mark.parametrize("late_position", [0, 1, 2, 3])
+@pytest.mark.parametrize("repeat", [False, True])
+@pytest.mark.parametrize("writes", [0, 4, 10])
+def test_parent_replay_cannot_lower_writes_after_a_missing_report(
+    scan_usage, tmp_path, late_position, repeat, writes
+):
+    first, late, current, extra = _gap_receipts(10, writes)
+    responses = [current, extra, _token_event(START, 90, 9, writes=writes)]
+    responses.insert(late_position, late)
+    if repeat:
+        responses.append(_token_event(START, 90, 9))
+    following = _token_event(START, 100, 10, writes=writes)
+    tokens = _next_turn(scan_usage, tmp_path, first, responses, 90, 0, following)
+    assert tokens["totalTokens"] == 110
+    assert tokens["cacheWriteInputTokens"] == writes
+
+
+def _gap_receipts(size, writes):
+    first, late, current, extra = _worker_cache_receipts(
+        [(60, 0, 0, 0), (10, 0, None, None), (10, 0, None, None), (size, 0, writes, None)]
+    )
+    first["payload"]["turn_id"] = late["payload"]["turn_id"] = "first"
+    del late["payload"]["turn_token_usage"], extra["payload"]["thread_token_usage"]
+    current["payload"]["thread_token_usage"] = _tokens(80, 8)
+    current["payload"]["turn_token_usage"] = _tokens(10, 1, writes=None)
+    extra["payload"]["turn_token_usage"] = _tokens(size + 10, size // 10 + 1, writes=writes)
+    return first, late, current, extra
+
+
+@pytest.mark.parametrize("late_position", [0, 1, 2, 3])
+@pytest.mark.parametrize("reads", [0, 6])
+def test_missing_response_reads_do_not_erase_an_earlier_snapshot(
+    scan_usage, tmp_path, late_position, reads
+):
+    first, late, current, extra = _gap_receipts(20, 0)
+    for name in ("usage", "turn_token_usage"):
+        del extra["payload"][name]["cached_input_tokens"]
+    responses = [current, extra, _token_event(START, 90, 9, cached_input_tokens=reads)]
+    responses.insert(late_position, late)
+    snapshot = _token_event(START, 100, 10)
+    del snapshot["payload"]["info"]["total_token_usage"]["cached_input_tokens"]
+    responses.append(snapshot)
+    following = _token_event(START, 110, 11, cached_input_tokens=reads)
+    tokens = _next_turn(scan_usage, tmp_path, first, responses, 20, 0, following)
+    assert tokens["totalTokens"] == 121
+    assert tokens["cachedInputTokens"] == 0
+
+
+@pytest.mark.parametrize("late_position", [0, 1, 2, 3])
+@pytest.mark.parametrize("writes", [0, 6, 10])
+def test_late_response_matches_a_snapshot_before_the_next_receipt(
+    scan_usage, tmp_path, late_position, writes
+):
+    first, late, current, extra = _gap_receipts(10, None)
+    responses = [current, extra, _token_event(START, 90, 9, writes=writes)]
+    responses.insert(late_position, late)
+    last = list(_worker_cache_receipts([(10, 0, 0, None)] * 5))[-1]
+    del last["payload"]["thread_token_usage"]
+    last["payload"]["turn_token_usage"] = _tokens(30, 3, writes=None)
+    responses.append(last)
+    following = _token_event(START, 110, 11, writes=writes)
+    tokens = _next_turn(scan_usage, tmp_path, first, responses, 20, 0, following)
+    assert tokens["totalTokens"] == 121
+    assert tokens["cacheWriteInputTokens"] == 0
+
+
 @pytest.mark.parametrize("late_first", [True, False])
 @pytest.mark.parametrize("prior, delayed", [(0, 10), (6, 0), (6, 4)])
 @pytest.mark.parametrize("repeat", [False, True])

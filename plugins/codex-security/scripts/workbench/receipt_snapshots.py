@@ -310,6 +310,7 @@ class _LateResponses:
         baseline: dict[str, int],
         limits: _CacheLimits | None,
         turn: _CacheLimits,
+        waiting: tuple[dict[str, int], set[str]] | None = None,
     ) -> dict[str, int]:
         report, delta = self.report, self.pending
         if (
@@ -340,7 +341,14 @@ class _LateResponses:
         self.gap = None
         thread = {"cachedInputTokens": 0, "reasoningOutputTokens": 0, **report}
         filled, _ = _with_receipt_details(thread, _missing_thread_fields(report), counts)
-        return filled or thread
+        baseline = filled or thread
+        if waiting and _same_token_totals(waiting[0], baseline):
+            # The next response advances past this snapshot. Apply its
+            # explicit counts as soon as the delayed receipt explains it.
+            matched, _ = _match_thread_snapshot(*waiting, baseline, report, limits)
+            if matched is not None:
+                return matched
+        return baseline
 
     def advance(
         self,
@@ -351,6 +359,7 @@ class _LateResponses:
         turn: _CacheLimits,
         fill_gaps: bool,
         reads_missing: bool,
+        fields: Mapping[str, Any] | None = None,
     ) -> dict[str, int]:
         if report is None:
             # An omitted total doesn't close the gap. Include newer receipts
@@ -362,6 +371,11 @@ class _LateResponses:
                 }
                 if self.report.get(flag) is False or receipt.get(flag) is False:
                     carried[flag] = False
+                if fields is not None:
+                    if "cached_input_tokens" not in fields:
+                        carried.pop("cachedInputTokens", None)
+                    if "reasoning_output_tokens" not in fields:
+                        carried.pop("reasoningOutputTokens", None)
                 self.report = carried
             return baseline
         self.report = report
@@ -422,7 +436,34 @@ def _match_thread_snapshot(
     baseline: dict[str, int],
     thread: dict[str, int] | None,
     limits: _CacheLimits | None,
+    previous: dict[str, int] | None = None,
 ) -> tuple[dict[str, int] | None, set[str]]:
+    if (
+        thread is None
+        and previous is not None
+        and limits is not None
+        and (limits.inputs, limits.outputs) == (snapshot["inputTokens"], snapshot["outputTokens"])
+    ):
+        # An omitted thread total does not let a copied parent snapshot
+        # erase writes or reads that the worker has already confirmed.
+        baseline = baseline.copy()
+        if (
+            "cachedInputTokens" in missing
+            and limits.reads_missing
+            and previous["inputTokens"] <= snapshot["inputTokens"]
+            and previous["outputTokens"] <= snapshot["outputTokens"]
+            and previous["cachedInputTokens"] <= limits.reads
+        ):
+            baseline["cachedInputTokens"] = max(
+                baseline["cachedInputTokens"], previous["cachedInputTokens"]
+            )
+        for field, minimum in (
+            ("cachedInputTokens", limits.known_reads),
+            ("cacheWriteInputTokens", limits.known_writes),
+        ):
+            if snapshot[field] < minimum:
+                missing = missing | {field}
+                baseline[field] = max(baseline[field], minimum)
     if limits is None or thread is None or not _same_token_totals(thread, snapshot):
         return _with_receipt_details(snapshot, missing, baseline)
     # A parent can have the same totals. Check reasoning separately so a
