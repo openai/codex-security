@@ -142,7 +142,7 @@ def refresh_completed_scan(
                 "UPDATE scans SET completion_warnings_json = ? WHERE id = ?",
                 (json.dumps(warnings), scan["id"]),
             )
-    return db.scan_context(connection, scan["id"])
+    return db.completion_context(connection, scan["id"])
 
 
 def _saved_results_changed(db: Any, connection: Any, scan: Any) -> bool:

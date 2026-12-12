@@ -835,6 +835,12 @@ def test_completed_findings_are_returned_in_bounded_pages(tmp_path: Path) -> Non
     assert remediation["patchDigest"] == f"sha256:{digest}"
     assert generated["workspace"]["results"]["findings"] == completed["findings"]
 
+    occurrence_id = last["findings"][-1]["occurrenceId"]
+    dismissed = close_finding(state_dir, occurrence_id, "false_positive", "Already mitigated")
+    triage = {row["occurrenceId"]: row["triage"] for row in dismissed["scan"]["findings"]}
+    assert triage[occurrence_id]["note"] == "Already mitigated"
+    assert dismissed["workspace"]["results"]["findings"] == completed["findings"]
+
 
 def test_embedded_and_paged_findings_bound_large_stored_fields(tmp_path: Path) -> None:
     state_dir, target, scan_id, scan_dir = empty_target_scan(tmp_path)

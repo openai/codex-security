@@ -807,8 +807,9 @@ class RepositoryIdentityCache:
             else RepositoryScanScope(target_id=target_id)
         )
 
-    def history_path(self, target_path: str) -> str:
+    def history_path(self, repository: str | Path) -> str:
         """Use the worktree root when a subdirectory has no saved history of its own."""
+        target_path = str(Path(repository).expanduser().absolute())
         requested = self.for_path(target_path)
         if (
             not requested.ownership_matches

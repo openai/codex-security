@@ -8,6 +8,7 @@ import os
 import sqlite3
 import sys
 from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from fractions import Fraction
 from functools import cache
 from itertools import chain
@@ -45,6 +46,19 @@ from workbench_target_state import (
     scan_repository_generation,
 )
 from workbench_validation import timestamp_key
+
+
+@contextmanager
+def read_snapshot(connection: sqlite3.Connection) -> Iterator[None]:
+    """Keep related reads consistent without ending the caller's transaction."""
+    owns_snapshot = not connection.in_transaction
+    if owns_snapshot:
+        connection.execute("BEGIN")
+    try:
+        yield
+    finally:
+        if owns_snapshot:
+            connection.rollback()
 
 
 def reads_missing_history(args: argparse.Namespace, path: Path) -> bool:
@@ -642,23 +656,24 @@ def repository_scan_scope(
     identities: RepositoryIdentityCache | None = None,
 ) -> tuple[list[str], list[Any]]:
     identities = identities or RepositoryIdentityCache(connection)
-    path = identities.history_path(str(Path(repository).expanduser().absolute()))
+    return history_scan_scope(identities, identities.history_path(repository))
+
+
+def history_scan_scope(
+    identities: RepositoryIdentityCache, path: str
+) -> tuple[list[str], list[Any]]:
+    """Scope scans to the history path already selected for this query."""
     requested = identities.for_path(path)
     parent = _legacy_parent(identities, requested)
     if parent is not None:
         requested = parent
         path = requested.target_path
-    if requested.target_id:
-        scope = identities.scope_for_path(path)
-        if requested.stored_identity is not None or scope.generation is not None:
-            clause, values = scope.sql(supports_generation=identities.supports_generation)
-        else:
-            clause, values = _legacy_owner_clause(identities, requested.target_id)
+    scope = identities.scope_for_path(path)
+    if requested.target_id and requested.stored_identity is None and scope.generation is None:
+        clause, values = _legacy_owner_clause(identities, requested.target_id)
     else:
-        clause, values = identities.scope_for_path(path).sql(
-            supports_generation=identities.supports_generation
-        )
-        if _unclaimed_path(identities, path):
+        clause, values = scope.sql(supports_generation=identities.supports_generation)
+        if not requested.target_id and _unclaimed_path(identities, path):
             clause = (
                 f"({clause} OR (scans.target_id IS NULL AND scans.target_path = CAST(? AS TEXT)))"
             )
@@ -723,11 +738,10 @@ def list_scans(
     completion_order = ""
     if args is not None and args.repository:
         identities = RepositoryIdentityCache(connection)
-        clauses, values = repository_scan_scope(connection, args.repository, identities=identities)
+        path = identities.history_path(args.repository)
+        clauses, values = history_scan_scope(identities, path)
         if getattr(args, "prefer_worktree", False):
-            selected_path = Path(
-                identities.history_path(str(Path(args.repository).expanduser().absolute()))
-            )
+            selected_path = Path(path)
 
             @cache
             def in_worktree(target_path: str) -> bool:
