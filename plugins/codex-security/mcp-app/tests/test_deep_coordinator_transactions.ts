@@ -18,6 +18,7 @@ const linux = { skip: process.platform !== "linux" };
 const threadId = "owner";
 
 beforeEach((t) => {
+  if (!("after" in t)) return;
   const previous = process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH;
   process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH = join(
     import.meta.dirname,
