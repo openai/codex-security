@@ -1,4 +1,5 @@
 import { lstatSync } from "node:fs";
+import { deepScanCommand } from "./deep-state";
 import { parseJson } from "../helpers/json";
 import {
   openWorkbenchDatabase,
@@ -83,6 +84,13 @@ export async function workbenchCommand(
       selectedScanId,
     );
   }
+  if (
+    command === "get-deep-scan" ||
+    command === "upsert-deep-scan-worker" ||
+    command === "record-deep-scan-iteration" ||
+    command === "acknowledge-deep-scan-result"
+  )
+    return deepScanCommand(command, stateDirectory, payload);
   const metadata = payload as { scanId: string; name: string };
   if (
     command === "get-scan" ||
