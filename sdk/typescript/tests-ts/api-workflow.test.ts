@@ -26,7 +26,7 @@ import {
   scanRegistrationArguments,
   workbenchCommand,
 } from "./support/workbench-command.js";
-import { FindingWorkflow } from "../src/finding-workflow.js";
+import { FindingWorkflow, workflowDigest } from "../src/finding-workflow.js";
 import { readKnowledgeBaseSnapshot } from "../src/knowledge-base.js";
 import { DEFAULT_DEEP_SCAN_SETTINGS } from "../src/deep-scan-defaults.js";
 
@@ -87,7 +87,7 @@ test.each(["model interruption", "lost receipt"] as const)(
     ) {
       const promptFile = join(root, phase + ".md");
       await writeFile(promptFile, scanPrompt);
-      await using client = new TestClient(config, {
+      await using client = new TestClient(phase === "reload" ? {} : config, {
         environment,
         prepareRuntime: async () => prepared,
         resolveScanCyberAccessProgram: resolveProgram,
@@ -224,6 +224,53 @@ test.each(["model interruption", "lost receipt"] as const)(
   },
 );
 
+test("only uses an exact legacy workflow binding and protects inputs before tool discovery", async () => {
+  const root = await temporaryDirectory();
+  const repository = join(root, "repository");
+  const knowledge = join(root, "knowledge");
+  const outputDir = join(root, "output");
+  await mkdir(repository);
+  await mkdir(knowledge);
+  const config = { pythonPath: "legacy" };
+  const options = {
+    target: "repository",
+    mode: "standard",
+    outputDir,
+    knowledgeBasePaths: [knowledge],
+  } as const;
+  const previous = workflowDigest({ config, options });
+  const stop = new Error("Stop after binding");
+  for (const pythonPath of ["legacy", "other"]) {
+    await using client = new TestClient(
+      { pythonPath },
+      {
+        environment: { CODEX_SECURITY_STATE_DIR: join(root, "state") },
+        runWorkbench: async ({ protectedRoot }, _, input) => {
+          expect(protectedRoot).toEqual(
+            expect.arrayContaining([repository, knowledge, outputDir]),
+          );
+          const request = JSON.parse(input!);
+          if (request.action === "get")
+            return { workflow: { scanRequestDigest: previous } };
+          expect(request.binding.scanRequestDigest).toBe(
+            pythonPath === "legacy"
+              ? previous
+              : workflowDigest({ config: {}, options }),
+          );
+          throw stop;
+        },
+      },
+    );
+    await expect(
+      client.run(repository, {
+        workflowId: "legacy",
+        outputDir,
+        knowledgeBasePaths: [knowledge],
+      }),
+    ).rejects.toBe(stop);
+  }
+});
+
 async function registeredWorkflow(differentDirectory = false) {
   const root = await temporaryDirectory();
   const repository = join(root, "repository");
@@ -287,7 +334,13 @@ test("lost artifact binding cannot admit a re-sealed scan with fewer findings", 
   await reseal(scanDir);
   await using client = TestClient.withDependencies({
     environment,
-    runWorkbench,
+    runWorkbench: async (options, args, input) => {
+      if (args[0] === "finding-workflow")
+        expect(options.protectedRoot).toContain(join(root, "state", "scans"));
+      if (args[0] === "get-scan")
+        expect(options.protectedRoot).toContain(scanDir);
+      return runWorkbench(options, args, input);
+    },
   });
   const retry = () => client.run(repository, { workflowId: workflow.id });
   await expect(retry()).rejects.toThrow("manifest changed");

@@ -4,7 +4,8 @@ import { mkdir, writeFile, readFile, lstat, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { CodexSecurity } from "../../src/api.ts";
 import { importScan } from "../../src/import-scan.ts";
-import { runWorkbench, setScanThread } from "../../src/runtime.ts";
+import { runWorkbench } from "../../src/runtime.ts";
+import { workbenchArgs } from "../../src/workbench-arguments.ts";
 
 const [root, pluginRoot] = process.argv.slice(2);
 const home = join(root, "home");
@@ -181,10 +182,10 @@ await runWorkbench(
     },
   }),
 );
-await setScanThread(runWorkbench, workbench, {
-  scanId,
-  threadId: savedThreadId,
-});
+await runWorkbench(
+  workbench,
+  workbenchArgs("set-scan-thread", { scanId, threadId: savedThreadId }),
+);
 const resume = { resumeScanId: scanId };
 await assert.rejects(
   runScan(outputDir, resume),

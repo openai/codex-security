@@ -112,33 +112,31 @@ async function findingIssues(
       "Cannot publish findings because the local Codex Security scan-history database is not a regular file.",
     );
   }
-  const options = {
-    environment,
-    protectedRoot: publication.scanDirectory,
-    signal,
-    failureMessage:
-      action === "record"
-        ? "Could not persist created Linear issues in the local Codex Security scan history"
-        : "Cannot publish findings without their existing local Codex Security scan history",
-  };
-  const args = ["finding-issues"];
-  const input = JSON.stringify({
-    action,
-    scanDirectory: publication.scanDirectory,
-    expectedScanId: publication.scanId,
-    destination: publication.destination,
-    findingIds: publication.issues.map(({ findingId }) => findingId),
-    requireHistory: true,
-    receipts: issues?.map((issue) => ({
-      ...issue,
-      operation: "create",
-      handoffOnly: handoffKeys?.has(issue.issueIdentifier),
-    })),
-  });
   const result = await runWorkbench(
-    { ...options, pluginRoot: await bundledPluginRoot() },
-    args,
-    input,
+    {
+      environment,
+      pluginRoot: await bundledPluginRoot(),
+      protectedRoot: publication.scanDirectory,
+      signal,
+      failureMessage:
+        action === "record"
+          ? "Could not persist created Linear issues in the local Codex Security scan history"
+          : "Cannot publish findings without their existing local Codex Security scan history",
+    },
+    ["finding-issues"],
+    JSON.stringify({
+      action,
+      scanDirectory: publication.scanDirectory,
+      expectedScanId: publication.scanId,
+      destination: publication.destination,
+      findingIds: publication.issues.map(({ findingId }) => findingId),
+      requireHistory: true,
+      receipts: issues?.map((issue) => ({
+        ...issue,
+        operation: "create",
+        handoffOnly: handoffKeys?.has(issue.issueIdentifier),
+      })),
+    }),
   );
   const receipts = publicationRecordsSchema.safeParse(result["receipts"]);
   if (

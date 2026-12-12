@@ -147,14 +147,21 @@ test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/flock"))(
       bundle,
     );
     const script = `
-      const [runtime, pluginRoot, scanId] = process.argv.slice(1);
-      const { runWorkbench, setScanCostLimit } = await import(runtime);
+      const [runtime, pluginRoot, ...args] = process.argv.slice(1);
+      const { runWorkbench } = await import(runtime);
       const options = { pluginRoot, environment: process.env };
-      console.log(JSON.stringify(await setScanCostLimit(runWorkbench, options, { scanId, maxCostUsd: 2.50 })));
+      console.log(JSON.stringify(await runWorkbench(options, args)));
     `;
     const result = await runCommand(
       nodeCommand().command,
-      ["--input-type=module", "-e", script, runtime, PLUGIN_ROOT, scanId],
+      [
+        "--input-type=module",
+        "-e",
+        script,
+        runtime,
+        PLUGIN_ROOT,
+        ...workbenchArgs("set-scan-cost-limit", { scanId, maxCostUsd: 2.5 }),
+      ],
       {
         cwd: root,
         timeout: 30_000,

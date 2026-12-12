@@ -1271,6 +1271,12 @@ async function ensureManifest(
           : workflowDigest(knowledge.snapshot.documents),
       ]),
     );
+  const { codexOverrides: codex, pluginPath, pythonPath } = options.config;
+  const configuration = {
+    scanOptions: options.scanOptionsByMode,
+    codex,
+    pluginPath,
+  };
   const manifest = {
     version: 2,
     tasks,
@@ -1282,19 +1288,12 @@ async function ensureManifest(
     ...(Object.keys(knowledgeDigests).length > 0
       ? { knowledgeBaseDigests: knowledgeDigests }
       : {}),
-    ...(options.scanOptionsByMode === undefined &&
-    Object.keys(options.config.codexOverrides ?? {}).length === 0 &&
-    options.config.pluginPath === undefined &&
-    options.config.pythonPath === undefined
-      ? {}
-      : {
-          configurationDigest: workflowDigest({
-            scanOptions: options.scanOptionsByMode,
-            codex: options.config.codexOverrides,
-            pluginPath: options.config.pluginPath,
-            pythonPath: options.config.pythonPath,
-          }),
-        }),
+    configurationDigest:
+      configuration.scanOptions === undefined &&
+      Object.keys(codex ?? {}).length === 0 &&
+      pluginPath === undefined
+        ? undefined
+        : workflowDigest(configuration),
   };
   const expected = `${JSON.stringify(manifest, null, 2)}\n`;
   try {
@@ -1307,6 +1306,15 @@ async function ensureManifest(
       JSON.parse(existing) as Record<string, unknown> & {
         knowledgeBaseDigests?: Partial<Record<ScanMode, string | null>>;
       };
+    // Legacy manifests included the interpreter. Verify the complete original
+    // configuration before rewriting one without the now ignored option.
+    if (
+      pythonPath !== undefined &&
+      savedInputs["configurationDigest"] ===
+        workflowDigest({ ...configuration, pythonPath })
+    ) {
+      savedInputs["configurationDigest"] = manifest.configurationDigest;
+    }
     const { knowledgeBaseDigests: _, ...expectedInputs } = manifest;
     const mismatch = (): never => {
       throw new Error(

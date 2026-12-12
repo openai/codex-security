@@ -400,7 +400,6 @@ import {
   workbenchEnvironment,
   setCodexSecurityCredentialLogout,
   type CodexCommand,
-  type PluginPythonOptions,
 } from "./runtime.js";
 import {
   recordFindingLinks,
@@ -1314,12 +1313,12 @@ interface ScanArguments extends ResolvedScanSettings {
   resumeScanId?: string;
   mock?: boolean;
   workflowId?: string;
+  pythonPath?: string;
   safetyIdentifier?: string;
   verbose?: boolean;
   repository?: string;
   archiveExisting: boolean;
   pluginPath?: string;
-  pythonPath?: string;
   patch?: boolean;
   validate?: boolean;
   patchSeverity?: FailureSeverity;
@@ -1662,10 +1661,11 @@ interface CliDependencies {
     args: readonly string[],
     input?: string,
     signal?: AbortSignal,
-    pythonPath?: string,
-    protectedRoot?: PluginPythonOptions["protectedRoot"],
-    gitProtectedRoots?: readonly string[],
-    pluginPath?: string,
+    options?: {
+      protectedRoots?: readonly string[];
+      gitProtectedRoots?: readonly string[];
+      pluginPath?: string;
+    },
   ): Promise<JsonObject>;
   matchFindings: typeof matchScanFindings;
   checkForUpdate(signal: AbortSignal): Promise<UpdateNotice | undefined>;
@@ -1771,16 +1771,13 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
     args,
     input,
     signal,
-    _pythonPath,
-    protectedRoot,
-    gitProtectedRoots = [],
-    pluginPath,
+    { protectedRoots: roots = [], gitProtectedRoots = [], pluginPath } = {},
   ) => {
     const checkingTarget =
       args[0] === "get-scan" && args.includes("--check-target");
     const configuredGit = environmentEntry(process.env, "CODEX_SECURITY_GIT");
     let environment: NodeJS.ProcessEnv =
-      !checkingTarget || protectedRoot === undefined
+      !checkingTarget || roots.length === 0
         ? {
             ...exportEnvironment(),
             CODEX_SECURITY_GIT: configuredGit,
@@ -1788,12 +1785,7 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
           }
         : workbenchEnvironment(process.env);
     const protectedRoots = await Promise.all(
-      (protectedRoot === undefined
-        ? []
-        : typeof protectedRoot === "string"
-          ? [protectedRoot]
-          : protectedRoot
-      ).map(
+      roots.map(
         async (root) =>
           (await gitMarkerRoot(root, signal, "outermost")) ?? root,
       ),
@@ -1820,11 +1812,7 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
       ? await savedCheckoutBoundaries(environment)
       : undefined;
     const discoveryRoots = boundaries
-      ? await savedDiscoveryRoots(
-          boundaries,
-          [...boundaries.byTarget.keys()],
-          signal,
-        )
+      ? await savedDiscoveryRoots(boundaries, boundaries.targets, signal)
       : [];
     const workspace =
       pluginPath === undefined
@@ -2942,20 +2930,15 @@ export async function main(
     args: readonly string[] | (() => Promise<JsonObject>),
     select: (value: JsonObject) => JsonObject | Promise<JsonObject> = (value) =>
       value,
-    pythonPath?: string,
-    protectedRoot?: PluginPythonOptions["protectedRoot"],
+    protectedRoots?: readonly string[],
   ): Promise<JsonObject> => {
     try {
       return await select(
         await (typeof args === "function"
           ? args()
-          : dependencies.runWorkbench(
-              args,
-              undefined,
-              undefined,
-              pythonPath,
-              protectedRoot,
-            )),
+          : dependencies.runWorkbench(args, undefined, undefined, {
+              protectedRoots,
+            })),
       );
     } catch (error) {
       failCommand(error);
@@ -2965,8 +2948,7 @@ export async function main(
     count = 1,
     status: "complete" | "any" = "complete",
     options: {
-      pythonPath?: string;
-      protectedRoot?: PluginPythonOptions["protectedRoot"];
+      protectedRoots?: readonly string[];
       preferWorktree?: boolean;
     } = {},
   ): Promise<SavedScan[] | undefined> => {
@@ -2989,8 +2971,7 @@ export async function main(
         }
         return value;
       },
-      options.pythonPath,
-      options.protectedRoot,
+      options.protectedRoots,
     );
     return result?.["scans"] as SavedScan[] | undefined;
   };
@@ -5681,7 +5662,6 @@ export async function main(
                 repository: resolveInputPath(args.repository ?? ".", directory),
                 config: {
                   pluginPath: options.pluginPath,
-                  pythonPath: options.python,
                   codexOverrides,
                 },
                 generation: {
@@ -5999,12 +5979,13 @@ export async function main(
             codexOverrides: config.codexOverrides,
             projectConfig: provenance,
             workflowId: options.workflowId,
+            pythonPath:
+              options.workflowId === undefined ? undefined : options.python,
             safetyIdentifier: options.safetyIdentifier,
             verbose: options.verbose,
             repository: args.repository,
             archiveExisting: options.archiveExisting,
             pluginPath: options.pluginPath,
-            pythonPath: options.python,
             patch: options.patch,
             validate: options.validate,
             patchSeverity: options.patchSeverity,
@@ -6678,7 +6659,6 @@ export async function main(
           const config: CodexSecurityConfig = {
             ...resolved.config,
             pluginPath: options.pluginPath,
-            pythonPath: options.python,
           };
           const components =
             options.componentsFile === undefined
@@ -7049,6 +7029,7 @@ export async function main(
                 ),
               ),
               pluginPath: options.pluginPath,
+              // Only needed to verify manifests written before the migration.
               pythonPath: options.python,
             },
             createSecurity: dependencies.createSecurity,
@@ -7060,10 +7041,7 @@ export async function main(
                         args,
                         undefined,
                         controller.signal,
-                        options.python,
-                        undefined,
-                        undefined,
-                        prompts.pluginRoot,
+                        { pluginPath: prompts.pluginRoot },
                       );
                     const history = await readHistory(
                       workbenchArgs("list-scans", { scanRoot: scanDir }),
@@ -7128,7 +7106,6 @@ export async function main(
                     );
                     const security = dependencies.createSecurity({
                       pluginPath: options.pluginPath,
-                      pythonPath: options.python,
                       codexOverrides: recipe.codexOverrides,
                     });
                     try {
@@ -7321,7 +7298,7 @@ export async function main(
             options.sourceRoot === undefined
               ? undefined
               : resolveInputPath(options.sourceRoot, currentDirectory);
-          const protectedRoot = await artifactSourceProtectionRoots(
+          const protectedRoots = await artifactSourceProtectionRoots(
             sourceRoot,
             currentDirectory,
           );
@@ -7334,8 +7311,7 @@ export async function main(
             let scanId = options.scan;
             if (!scanId || scanId === "latest") {
               const scans = await latestScans(1, "complete", {
-                pythonPath: options.python,
-                protectedRoot,
+                protectedRoots,
               });
               scanId = scans?.[0]?.scanId;
             }
@@ -7344,13 +7320,9 @@ export async function main(
               scanId,
               options.artifact,
               (args) =>
-                dependencies.runWorkbench(
-                  args,
-                  undefined,
-                  undefined,
-                  options.python,
-                  protectedRoot,
-                ),
+                dependencies.runWorkbench(args, undefined, undefined, {
+                  protectedRoots,
+                }),
             );
           }
           const destination = options.output ?? EXPORT_DEFAULT_OUTPUTS[format];
@@ -7367,7 +7339,6 @@ export async function main(
               noClobber: options.output === undefined,
               sourceRoot,
               avitTemplate: options.avitTemplate,
-              pythonPath: options.python,
             },
             currentDirectory,
           );
@@ -13454,7 +13425,7 @@ async function executeScan(
             scanId,
             repository,
             signal,
-            config,
+            config.pluginPath,
             options.knowledgeBaseSnapshot?.protectedRoots,
           );
         const findings = result.findings.findings;
@@ -14674,17 +14645,14 @@ async function checkValidationTarget(
   scanId: string,
   repository: string,
   signal?: AbortSignal,
-  config?: { pythonPath?: string; pluginPath?: string },
-  protectedRoots?: readonly string[],
+  pluginPath?: string,
+  gitProtectedRoots?: readonly string[],
 ) {
   const { scan } = await dependencies.runWorkbench(
     ["get-scan", "--scan-id", scanId, "--check-target"],
     undefined,
     signal,
-    config?.pythonPath,
-    repository,
-    protectedRoots,
-    config?.pluginPath,
+    { protectedRoots: [repository], gitProtectedRoots, pluginPath },
   );
   if (
     !isJsonObject(scan) ||

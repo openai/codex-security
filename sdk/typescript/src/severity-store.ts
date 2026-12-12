@@ -9,7 +9,6 @@ import {
 } from "./classify-severity.js";
 import type { ScanSeverityClassification } from "./classify-scan-severity.js";
 import type { JsonObject } from "./config.js";
-import { gitProtectionRoots } from "./targets.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   canonicalizeModelSafePath,
@@ -168,12 +167,7 @@ export class SeverityStore {
     return {
       pluginRoot: await bundledPluginRoot(),
       environment,
-      protectedRoot: [
-        this.scanDirectory,
-        ...this.protectedRoots,
-        ...(await gitProtectionRoots(process.cwd(), this.signal)),
-        ...(await gitProtectionRoots(this.scanDirectory, this.signal)),
-      ],
+      protectedRoot: [this.scanDirectory, ...this.protectedRoots],
       signal: this.signal,
       failureMessage: "Could not access severity assessments",
     };

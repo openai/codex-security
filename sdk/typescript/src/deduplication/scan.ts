@@ -12,10 +12,7 @@ import {
   resolveCompletedScan,
   type SavedScanDependencies,
 } from "../saved-scan.js";
-import {
-  savedScanWorkbench,
-  type SavedToolDiscovery,
-} from "../saved-scan-bootstrap.js";
+import { savedScanWorkbench } from "../saved-scan-bootstrap.js";
 import { CodexReviewRunner, reviewSqliteHome } from "./codex-review.js";
 import { mkdir } from "node:fs/promises";
 import { isWithin } from "../trusted-executable.js";
@@ -167,11 +164,14 @@ export async function deduplicateScanInternal(
     scan.scanId,
     options,
     bootstrap
-      ? { ...dependencies, environment: bootstrap.environment }
+      ? {
+          ...dependencies,
+          environment: bootstrap.environment,
+          runWorkbench: bootstrap,
+        }
       : dependencies,
     pluginRoot,
     false,
-    bootstrap?.nodeDiscovery,
   );
 }
 
@@ -183,7 +183,6 @@ async function deduplicateResolvedScan(
   dependencies: DeduplicateScanDependencies,
   pluginRoot: string,
   bindRepository: boolean,
-  nodeDiscovery?: SavedToolDiscovery,
 ): Promise<DeduplicateScanResult> {
   const environment = dependencies.environment ?? process.env;
   if (options.embedding !== undefined && options.findingsUrl !== undefined)
@@ -218,7 +217,6 @@ async function deduplicateResolvedScan(
           workbench,
           options.embedding,
           options.onEmbeddingUsage,
-          nodeDiscovery,
         )
       : undefined;
   const client =
@@ -233,7 +231,7 @@ async function deduplicateResolvedScan(
     options.workflowId === undefined
       ? undefined
       : new FindingWorkflow(options.workflowId, environment, workbench, {
-          protectedRoot: repositoryPath,
+          protectedRoot: [repositoryPath, scanDirectory],
         });
   if (workflow) {
     await workflow.protectArtifacts(scanDirectory);

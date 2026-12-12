@@ -1441,8 +1441,12 @@ describe("multiscan", () => {
         run,
         flags,
         async (...args): Promise<JsonObject> => {
-          const [[command], , , , , , root] = args;
-          const schema = join(root!, "schemas", "coverage.schema.json");
+          const [[command], , , selection] = args;
+          const schema = join(
+            selection!.pluginPath!,
+            "schemas",
+            "coverage.schema.json",
+          );
           expect(await readFile(schema, "utf8")).toContain("custom-test");
           commands.push(command!);
           return command === "list-scans"

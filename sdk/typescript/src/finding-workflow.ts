@@ -81,14 +81,14 @@ export function workflowDestination(url: string): string {
 
 /** State lives in the workbench database, never in sealed scan artifacts. */
 export class FindingWorkflow {
-  private options?: Promise<Parameters<typeof runWorkbench>[0]>;
+  private options?: Promise<WorkbenchCommandOptions>;
 
   constructor(
     readonly id: string,
     private readonly environment: NodeJS.ProcessEnv = process.env,
     private readonly workbench: typeof runWorkbench = runWorkbench,
     private readonly selection: {
-      protectedRoot?: string;
+      protectedRoot?: WorkbenchCommandOptions["protectedRoot"];
       workbenchOptions?: WorkbenchCommandOptions;
     } = {},
   ) {

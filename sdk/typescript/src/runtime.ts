@@ -24,7 +24,6 @@ import {
   resolveTargetPath,
 } from "./targets.js";
 import type { AbsolutePath } from "./config-path.js";
-import { workbenchArgs } from "./workbench-arguments.js";
 import { notify } from "./value.js";
 import {
   spawn,
@@ -1190,26 +1189,6 @@ export async function runWorkbench(
       "The Codex Security workbench does not support this operation on the saved state.",
     );
   return result as JsonObject;
-}
-
-export async function setScanThread(
-  workbench: typeof runWorkbench,
-  options: Parameters<typeof runWorkbench>[0],
-  binding: {
-    scanId: string;
-    threadId: string;
-    timeBudgetStartedAt?: string | undefined;
-  },
-): Promise<JsonObject> {
-  return workbench(options, workbenchArgs("set-scan-thread", binding));
-}
-
-export async function setScanCostLimit(
-  workbench: typeof runWorkbench,
-  options: Parameters<typeof runWorkbench>[0],
-  limit: { scanId: string; maxCostUsd: number },
-): Promise<JsonObject> {
-  return workbench(options, workbenchArgs("set-scan-cost-limit", limit));
 }
 
 export async function resolveScanOutputPath(

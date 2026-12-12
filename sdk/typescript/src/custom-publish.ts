@@ -138,6 +138,7 @@ async function publishScanToCustomAttempt(
     options.workflowId,
     dependencies.environment,
     dependencies.runWorkbench,
+    { protectedRoot: canonicalDirectory },
   );
   await workflow.protectArtifacts(canonicalDirectory);
   await workflow.bind({

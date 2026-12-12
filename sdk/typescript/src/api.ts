@@ -331,8 +331,6 @@ import {
   resolvePluginSource,
   resolveScanOutputPath,
   runWorkbench,
-  setScanCostLimit,
-  setScanThread,
   setCodexSecurityCredentialLogout,
   type CodexCommand,
   type PluginInstall,
@@ -933,48 +931,63 @@ export class CodexSecurity {
       { ...options, outputDir: undefined, archiveExisting: false },
       signal,
     );
+    // The workflow caches its command options. Extend the same exclusions as
+    // each output becomes known, before discovering Node for the next command.
+    const toolRoots = [
+      ...local.protectedRoots,
+      ...(options.knowledgeBaseSnapshot?.protectedRoots ??
+        options.knowledgeBaseSnapshot?.sources ??
+        options.knowledgeBasePaths?.map((path) => resolve(expandHome(path))) ??
+        []),
+    ];
     const workflow = new FindingWorkflow(
       workflowId,
       this.#dependencies.environment,
       this.#dependencies.runWorkbench,
+      { protectedRoot: toolRoots },
     );
-    const artifactRoots: string[] = [];
+    const protectArtifacts = async (directory: string) => {
+      await workflow.protectArtifacts(directory);
+      const canonical = await canonicalConfigPath(expandHome(directory));
+      if (!toolRoots.includes(canonical)) toolRoots.push(canonical);
+      return canonical;
+    };
     if (options.outputDir !== undefined) {
       options.outputDir = await resolveScanOutputPath(
         options.outputDir,
         (path) => requireOutputOutsideRepositories(local.protectedRoots, path),
       );
-      const canonicalOutput = await canonicalConfigPath(options.outputDir);
+      const canonicalOutput = await protectArtifacts(options.outputDir);
       requireOutputOutsideRepositories(local.protectedRoots, canonicalOutput);
-      await workflow.protectArtifacts(options.outputDir);
-      artifactRoots.push(canonicalOutput);
-    }
+    } else toolRoots.push(join(local.stateDirectory, "scans"));
+    const request = {
+      ...options,
+      ...local.prompts,
+      target: options.target ?? "repository",
+      mode: options.mode ?? DEFAULT_SCAN_MODE,
+      workflowId: undefined,
+      severityRubric: undefined,
+      rubricPath: undefined,
+      signal: undefined,
+      auth: undefined,
+      archiveExisting: undefined,
+    };
+    const { pythonPath, ...config } = this.config;
+    // Existing immutable bindings still require the exact original request.
+    const previous =
+      pythonPath === undefined
+        ? undefined
+        : (await workflow.get())?.scanRequestDigest;
     const state = await workflow.bind({
       repositoryPath: local.repository,
-      scanRequestDigest: workflowDigest({
-        config: this.config,
-        options: {
-          ...options,
-          ...local.prompts,
-          target: options.target ?? "repository",
-          mode: options.mode ?? DEFAULT_SCAN_MODE,
-          workflowId: undefined,
-          severityRubric: undefined,
-          rubricPath: undefined,
-          signal: undefined,
-          auth: undefined,
-          archiveExisting: undefined,
-        },
-      }),
+      scanRequestDigest:
+        previous &&
+        previous === workflowDigest({ config: this.config, options: request })
+          ? previous
+          : workflowDigest({ config, options: request }),
     });
-    if (state.scanId && state.scanDir) {
-      await workflow.protectArtifacts(state.scanDir);
-      artifactRoots.push(await canonicalConfigPath(expandHome(state.scanDir)));
-    }
-    await this.#operationTelemetry?.activatePersistence([
-      ...local.protectedRoots,
-      ...artifactRoots,
-    ]);
+    if (state.scanId && state.scanDir) await protectArtifacts(state.scanDir);
+    await this.#operationTelemetry?.activatePersistence(toolRoots);
     type ScanMetadata = Pick<
       ScanResultOptions,
       | "threadId"
@@ -1058,7 +1071,7 @@ export class CodexSecurity {
         ownerSuggestionsPath: result.ownerSuggestionsPath,
         ownerSuggestionsError: result.ownerSuggestionsError,
       };
-      await workflow.protectArtifacts(result.scanDir);
+      await protectArtifacts(result.scanDir);
       await workflow.completeScan(result, result.scanDir, metadata, "fresh");
       return result;
     } catch (error) {
@@ -2467,6 +2480,7 @@ export class CodexSecurity {
       session.toolRoots = [
         (await gitMarkerRoot(repo, signal, "outermost")) ?? repo,
         ...(knowledgeBase?.protectedRoots ?? []),
+        ...(requestedOutput ? [requestedOutput] : []),
       ];
       for (const root of session.toolRoots) {
         git = await inspectTrustedExecutable("git", git.environment, root);
@@ -2504,6 +2518,8 @@ export class CodexSecurity {
             );
       requireOutputOutsideRepository(protectedRoot, scanDir);
       requireModelSafeOutputDir(scanDir);
+      if (scanDir !== requestedOutput)
+        session.toolRoots = [...session.toolRoots, scanDir];
       if (
         !hosted &&
         mode === "standard" &&
@@ -3299,10 +3315,12 @@ export class CodexSecurity {
                         "The new cost limit must exceed the current limit and estimated cost.",
                       );
                     }
-                    await setScanCostLimit(
-                      workbench,
+                    await workbench(
                       { ...activeScan.options, signal: budgetSignal },
-                      { scanId: activeScan.id, maxCostUsd: next },
+                      workbenchArgs("set-scan-cost-limit", {
+                        scanId: activeScan.id,
+                        maxCostUsd: next,
+                      }),
                     );
                     if (budgetSignal.aborted) return;
                     maxCostUsd = next;
@@ -3450,7 +3468,6 @@ export class CodexSecurity {
           read: async (progressSignal) => {
             const progressOptions = {
               ...workbenchOptions,
-              protectedRoot: session.toolRoots,
               signal: AbortSignal.any([signal, progressSignal]),
             };
             if (trackScopedInventory) {
@@ -3863,13 +3880,17 @@ export class CodexSecurity {
             tracker.recordUsage(DIRECT_DEEP_SCAN_CONTROL_USAGE, threadId);
           tracker.start(threadId);
           try {
-            await setScanThread(workbench, workbenchOptions, {
-              scanId,
-              threadId,
-              ...(registration["canSaveTimeBudgetStart"] === true && {
-                timeBudgetStartedAt,
+            await workbench(
+              workbenchOptions,
+              workbenchArgs("set-scan-thread", {
+                scanId,
+                threadId,
+                timeBudgetStartedAt:
+                  registration["canSaveTimeBudgetStart"] === true
+                    ? timeBudgetStartedAt
+                    : undefined,
               }),
-            });
+            );
           } catch (error) {
             notifyObserver(
               options,
@@ -5571,6 +5592,7 @@ export class CodexSecurity {
           "The selected plugin version does not match the expected plugin version.",
         );
       }
+      const toolRoots = [...local.protectedRoots];
       if (options.knowledgeBasePaths?.length) {
         const knowledgeBase = await prepareKnowledgeBase(
           options.knowledgeBaseSnapshot ?? options.knowledgeBasePaths,
@@ -5578,6 +5600,7 @@ export class CodexSecurity {
           undefined,
           local.repository,
         );
+        toolRoots.push(...knowledgeBase.protectedRoots);
         await knowledgeBase.cleanup();
       }
       const outputRoot =
@@ -5606,7 +5629,7 @@ export class CodexSecurity {
         this.#dependencies.environment,
       );
       const workbenchOptions: WorkbenchCommandOptions = {
-        protectedRoot: local.protectedRoots,
+        protectedRoot: [...toolRoots, scanDir],
         pluginRoot,
         environment: {
           ...this.#dependencies.environment,
