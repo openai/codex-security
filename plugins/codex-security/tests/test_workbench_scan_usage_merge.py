@@ -2309,7 +2309,7 @@ def test_worker_minimum_survives_a_correction_to_a_reset_total(
     assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == expected + 1
 
 
-def _save_worker_minimum_after_reset(deep, gap=1):
+def _save_worker_minimum_after_reset(deep, gap=1, *, complete_sibling=False):
     deep.write_parent_rollout([_token_event(deep.at(2), 100, writes=0)])
     deep.write_rollout("worker", _reset_turns(deep, (2, 3), (6, 9)), parent="scan-parent")
     deep.write_rollout("sibling", [_token_event(deep.at(4), 150, writes=9)], parent="scan-parent")
@@ -2319,9 +2319,38 @@ def _save_worker_minimum_after_reset(deep, gap=1):
         _rollout(deep.target.parent, name, events, parent_thread_id="scan-parent")
 
     update("worker", _partial_writes(deep, 8, 7, gap=gap))
-    update("sibling", _partial_writes(deep, 8, 13))
-    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 25
+    update(
+        "sibling",
+        [_token_event(deep.at(8), 150, writes=13)]
+        if complete_sibling
+        else _partial_writes(deep, 8, 13),
+    )
+    usage = deep.fail()["scan"]["usage"]
+    assert usage["cacheWriteInputTokens"] == 25
+    assert usage.get("cacheWriteInputTokensReported", True) is complete_sibling
     return update
+
+
+@pytest.mark.parametrize("sibling", [13, 14, 20])
+@pytest.mark.parametrize(
+    "at, writes, reported",
+    [(5, 12, True), (6, 12, True), (7, 7, False), (8, 7, False), (10, 4, True)],
+)
+def test_worker_minimum_replaces_a_corrected_reset_total(deep, sibling, at, writes, reported):
+    update = _save_worker_minimum_after_reset(deep, complete_sibling=True)
+    # The worker saved three writes before the reset and nine after it.
+    # A correction between the second row and the minimum invalidates
+    # the exact count of 12, but the worker still reported at least seven.
+    update("worker", _reset_turns(deep, (1, 0), (at, 1)))
+    update("sibling", [_token_event(deep.at(10), 150, writes=sibling)])
+    for _ in range(2):
+        usage = deep.fail()["scan"]["usage"]
+        assert usage["totalTokens"] == 400
+        assert usage["cacheWriteInputTokens"] == writes + sibling
+        assert usage.get("cacheWriteInputTokensReported", True) is reported
+        workers = usage["byRole"]["workers"]
+        assert workers["cacheWriteInputTokens"] == writes + sibling
+        assert workers.get("cacheWriteInputTokensReported", True) is reported
 
 
 @pytest.mark.parametrize("first", [0, 10])

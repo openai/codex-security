@@ -154,6 +154,7 @@ class RolloutEvent:
     counters: WriteCounters | None = None
     sdk_write_at: str | None = None
     write_floor: dict[str, Any] | None = None
+    corrected_reset: bool = False
 
     @classmethod
     def from_reading(
@@ -628,7 +629,7 @@ def _newer_worker_minimum(previous: Mapping[str, Any], events: RolloutEvents | N
     # Only idle workers can join or leave without changing the token totals.
     if any(saved[key]["totalTokens"] for key in saved.keys() - events.keys()):
         return False
-    increased = False
+    corrected = False
     for key, event in events.items():
         if key not in saved:
             if event.counts["totalTokens"]:
@@ -639,23 +640,27 @@ def _newer_worker_minimum(previous: Mapping[str, Any], events: RolloutEvents | N
             continue
         if not event.at or key not in times or event.sdk_writes:
             return False
-        if (
-            prior.get("cacheWriteInputTokensReported") is not False
-            and event.counts.get("cacheWriteInputTokensReported") is False
-            and _breakdown(event.counts) == _breakdown(prior)
-            and event.counts["cacheWriteInputTokens"] > prior["cacheWriteInputTokens"]
-            and (confirmed := write_times.get(key, times[key]))
+        confirmed = write_times.get(key, times[key])
+        raised = (
+            event.counts["cacheWriteInputTokens"] > prior["cacheWriteInputTokens"]
+            and confirmed
             and event.write_floor
             and _timestamp_ns(event.write_floor["at"]) > _timestamp_ns(confirmed)
+        )
+        if (
+            (raised or event.corrected_reset)
+            and prior.get("cacheWriteInputTokensReported") is not False
+            and event.counts.get("cacheWriteInputTokensReported") is False
+            and _breakdown(event.counts) == _breakdown(prior)
         ):
-            increased = True
+            corrected = True
         elif _timestamp_ns(event.at) <= _timestamp_ns(times[key]):
             # A sibling can correct writes without moving its read clock.
             if event.at != times[key] or not event.supplies_writes(
-                prior, write_times.get(key, times[key]), sdk_only=False
+                prior, confirmed, sdk_only=False
             ):
                 return False
-    return increased
+    return corrected
 
 
 def _write_minima(
@@ -966,7 +971,16 @@ def _merge_write_counters(
             if rows or (promoted and previous.get("cacheWriteInputTokensReported") is False):
                 # A lower sum or an older total cannot confirm the minimum.
                 counts["cacheWriteInputTokensReported"] = False
-            events[key] = RolloutEvent(at, counts, written, counters=rows)
+            # A newer row can invalidate the old total even when the
+            # remaining minimum is smaller. A later timestamp alone cannot.
+            corrected = (
+                rows is not None
+                and sum(row["cacheWriteInputTokens"] for row in counters[key])
+                != event.counts["cacheWriteInputTokens"]
+            )
+            events[key] = RolloutEvent(
+                at, counts, written, counters=rows, corrected_reset=corrected
+            )
             restored = True
         else:
             events[key] = replace(event, at=at, writes_at=written)
