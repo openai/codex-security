@@ -45,9 +45,9 @@ if (scenario === "cli") {
         output.cork();
         const before = output.listenerCount("close");
         for (let i = 0; i < 24; i++) onProgress(i);
-        const added = output.listenerCount("close") - before;
-        process.stderr.write(JSON.stringify({ added }) + "\n");
+        const addedCloseListeners = output.listenerCount("close") - before;
         output.uncork();
+        return { status: "completed", addedCloseListeners };
       }
       if (scenario === "queued-execution") {
         const execution = execute("request-1", {
