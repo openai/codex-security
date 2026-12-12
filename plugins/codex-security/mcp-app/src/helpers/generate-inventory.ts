@@ -42,6 +42,7 @@ import {
 import {
   blobPreviews,
   changedPaths,
+  type DiffSelection,
   directoryPaths,
   encodeGitPath,
   ignoredTrackedPaths,
@@ -68,7 +69,7 @@ export interface InventoryOptions {
   previewBytes?: number;
   base?: string;
   head?: string;
-  mode?: string;
+  mode?: DiffSelection["mode"];
   excludePaths?: readonly string[];
 }
 
@@ -418,7 +419,7 @@ export async function generateInventory(
     const mode = options.mode ?? "revisions",
       base = options.base!,
       head = options.head ?? "HEAD";
-    const changes = await changedPaths(repo, base, head, mode).catch(
+    const changes = await changedPaths(repo, { base, head, mode }).catch(
       (error: unknown) => {
         if (inventory)
           throw new Error(
@@ -430,28 +431,24 @@ export async function generateInventory(
     const selectedChanges = changes.filter(
       ({ path }) => !excluded(path, exclusions),
     );
-    const refs = selectedChanges.filter(
-      ({ status }) => mode === "revisions" || status === "D",
-    );
-    const samples = new Map(refs.map((change, index) => [change.path, index]));
     const previewBytes = inventory
       ? 0
       : (options.previewBytes ?? PREVIEW_BYTES);
-    const blobs = await blobPreviews(
+    const samples = await blobPreviews(
       repo,
-      refs.map(({ path, status }) => ({
-        name: `${status === "D" ? base : head}:${path}`,
-        previewBytes: status === "D" ? 0 : previewBytes,
-      })),
+      selectedChanges.flatMap(({ blob, status }) =>
+        blob
+          ? [{ name: blob, previewBytes: status === "D" ? 0 : previewBytes }]
+          : [],
+      ),
     );
-    for (const { path, status } of selectedChanges) {
+    let index = 0;
+    for (const { path, blob } of selectedChanges) {
       let preview = "";
-      if (samples.has(path)) {
-        const sample = blobs[samples.get(path)!];
+      if (blob) {
+        const sample = samples[index++];
         if (!sample)
-          throw new Error(
-            `Unable to read committed diff blob: ${status === "D" ? base : head}:${path}`,
-          );
+          throw new Error(`Unable to read committed diff blob: ${blob}`);
         if (sample.binary) continue;
         preview = sample.preview;
       } else {
@@ -636,7 +633,7 @@ Defaults: scope=., head=HEAD, mode=revisions, preview-bytes=1024; area uses the 
             : Number(values["preview-bytes"]),
         base: (values["diff-base"] ?? values.base) as string | undefined,
         head: (values["diff-head"] ?? values.head) as string | undefined,
-        mode: (values["diff-mode"] ?? values.mode) as string | undefined,
+        mode: (values["diff-mode"] ?? values.mode) as InventoryOptions["mode"],
       },
       home,
     );

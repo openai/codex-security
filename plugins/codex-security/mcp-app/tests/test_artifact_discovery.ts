@@ -1,3 +1,4 @@
+import { canonicalJson } from "../src/record.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import {
@@ -15,6 +16,7 @@ import { gitText } from "../scripts/git.mjs";
 import type { CompactDiscoveryCandidate } from "../src/artifact-discovery.js";
 import type { ArtifactContext } from "../src/artifact-io.js";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
+import { replaceEnvironment } from "./support/fake-codex-source.ts";
 import { readJsonLines } from "./support/json.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
@@ -26,7 +28,6 @@ const {
   define: bundledMcpDefine("server"),
 });
 const windows = process.platform === "win32";
-const pluginRoot = path.resolve(import.meta.dirname, "../..");
 
 async function fixture(
   t: TestContext,
@@ -34,6 +35,11 @@ async function fixture(
 ) {
   const root = await temporaryDirectory("candidate-discovery-", true);
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 10 }));
+  t.after(
+    replaceEnvironment({
+      CODEX_SECURITY_PYTHON_COMMAND: path.join(root, "missing-python"),
+    }),
+  );
   const repo = path.join(root, "repository");
   const scan = path.join(root, "scan");
   const dir = path.join(scan, "artifacts", "02_discovery");
@@ -245,13 +251,10 @@ test(
     );
     syncBuiltinESMExports();
     try {
-      assert.deepEqual(
-        await record(
-          { candidates: [candidate] },
-          { ...context, pythonCommand: path.join(repo, "missing-python") },
-        ),
-        { operation: "replace", candidatesRecorded: 1 },
-      );
+      assert.deepEqual(await record({ candidates: [candidate] }, context), {
+        operation: "replace",
+        candidatesRecorded: 1,
+      });
     } finally {
       t.mock.restoreAll();
       syncBuiltinESMExports();
@@ -262,26 +265,35 @@ test(
 type Source = [path: string, lastLine: number];
 type Diff = "range" | "commit" | "working_tree";
 
+function diffCandidate(sources: Source[]) {
+  return {
+    ...candidate,
+    locations: sources.map(([path, end_line]) => ({
+      path,
+      start_line: 1,
+      end_line,
+      role: "sink",
+    })),
+  };
+}
+
 async function gitFixture(t: TestContext, paths: string[]) {
   const f = await fixture(t, paths);
   const git = (...args: string[]) => gitText(args, { cwd: f.repo }).trim();
   git("init", "-q");
   git("config", "user.name", "Fixture");
   git("config", "user.email", "fixture@example.test");
+  const blob = (input: string) =>
+    gitText(["hash-object", "-w", "--stdin"], { cwd: f.repo, input }).trim();
   function commit(link?: string) {
     git("add", "-A");
-    if (link) {
-      const blob = gitText(["hash-object", "-w", "--stdin"], {
-        cwd: f.repo,
-        input: "support.ts",
-      }).trim();
+    if (link)
       git(
         "update-index",
         "--add",
         "--cacheinfo",
-        "120000," + blob + "," + link,
+        "120000," + blob("support.ts") + "," + link,
       );
-    }
     git("commit", "-qm", "sources");
     return git("rev-parse", "HEAD");
   }
@@ -293,46 +305,68 @@ async function gitFixture(t: TestContext, paths: string[]) {
   ) {
     return {
       ...f.context,
-      pluginRoot,
       mode: "diff",
       targetContract: { diffTarget: { kind, baseRevision, headRevision } },
     };
   }
   const write = (context: ArtifactContext, locations: Source[]) =>
-    record(
-      {
-        candidates: [
-          {
-            ...candidate,
-            locations: locations.map(([path, end_line]) => ({
-              path,
-              start_line: 1,
-              end_line,
-              role: "sink",
-            })),
-          },
-        ],
-      },
-      context,
+    record({ candidates: [diffCandidate(locations)] }, context);
+
+  async function checkLedger(locations: Source[], candidate_id: string) {
+    const expected = { ...diffCandidate(locations), candidate_id };
+    assert.equal(
+      await readFile(f.ledger, "utf8"),
+      canonicalJson(expected) + "\n",
     );
+  }
   async function reject(
     context: ArtifactContext,
     locations: Source[],
-    reason: RegExp | { code: string },
+    reason: RegExp,
   ) {
     const before = await readFile(f.ledger);
     await assert.rejects(write(context, locations), reason);
     assert.deepEqual(await readFile(f.ledger), before);
   }
-  return { ...f, git, commit, select, remove, write, reject };
+  return {
+    ...f,
+    git,
+    commit,
+    select,
+    remove,
+    write,
+    reject,
+    checkLedger,
+    blob,
+  };
 }
 
+test("renames and replaced regular files use their original blobs", async (t) => {
+  const { git, put, commit, select, write } = await gitFixture(t, [
+    "strict.conf",
+    "entry.ts",
+  ]);
+  await put("strict.conf", "deny\n");
+  await put("entry.ts", "safe()\n");
+  const base = commit();
+  git("mv", "strict.conf", "retired.conf");
+  const head = commit("entry.ts");
+  for (const detection of ["true", "false"]) {
+    git("config", "diff.renames", detection);
+    await write(select("range", base, head), [
+      ["strict.conf", 1],
+      ["entry.ts", 1],
+    ]);
+  }
+});
+
 test("revision diffs use the selected head and deleted base blobs after the checkout changes", async (t) => {
-  const { git, repo, commit, put, remove, select, write, reject } =
+  const { git, repo, commit, put, remove, select, write, reject, checkLedger } =
     await gitFixture(t, ["deleted.ts", "changed.ts", "added.ts"]);
   await put("deleted.ts", "one\rtwo\r\nthree\nfour");
   await put("changed.ts", "one\ntwo\n");
   await put("support.ts", "one\n");
+  await put("empty.ts", "");
   const base = commit("base-link.ts");
   await remove("deleted.ts");
   await put("changed.ts", "one\ntwo\nthree\n");
@@ -355,29 +389,18 @@ test("revision diffs use the selected head and deleted base blobs after the chec
   ];
   const range = select("range", base, head);
   for (const scan of [select("commit", base, head), range]) {
-    assert.deepEqual(
-      await write(
-        scan,
-        windows
-          ? [
-              ["added.ts", 2],
-              ["./CHANGED.ts", 3],
-              [".\\DELETED.TS", 4],
-              [".//./SUPPORT.TS", 1],
-            ]
-          : selected,
-      ),
-      { operation: "replace", candidatesRecorded: 1 },
+    await write(
+      scan,
+      windows
+        ? [
+            ["added.ts", 2],
+            ["./CHANGED.ts", 3],
+            [".\\DELETED.TS", 4],
+            [".//./SUPPORT.TS", 1],
+          ]
+        : selected,
     );
-    assert.deepEqual(
-      (await list({}, scan)).rows[0].locations,
-      selected.map(([path, end_line]) => ({
-        path,
-        start_line: 1,
-        end_line,
-        role: "sink",
-      })),
-    );
+    await checkLedger(selected, "candidate-7f48d589ba481306");
   }
   const changed: Source = ["changed.ts", 1];
   // Each invalid location has an eligible companion so scope rejection cannot mask it.
@@ -387,6 +410,8 @@ test("revision diffs use the selected head and deleted base blobs after the chec
     [windows ? "UNRELATED.TS" : "unrelated.ts", /no selected source/],
   ] as const)
     await reject(range, [changed, [bad, 1]], reason);
+  await write(range, [changed, ["empty.ts", 1]]);
+  await reject(range, [changed, ["empty.ts", 2]], /line range/);
   for (const [file, limit] of selected) {
     await reject(range, [changed, [file, limit + 1]], /line range/);
   }
@@ -397,26 +422,56 @@ test("revision diffs use the selected head and deleted base blobs after the chec
     /candidate input row 1: path: expected a repository-relative path without traversal/,
   );
   await reject(
-    { ...range, pythonCommand: path.join(repo, "missing-python") },
-    [changed],
-    { code: "ENOENT" },
-  );
-  await reject(
     select("range", "missing-revision", head),
     [changed],
     /fatal: (?:ambiguous argument|bad revision)/,
   );
 });
 
+test(
+  "CRLF inventory checks sibling spellings together in the selected commit",
+  { skip: windows },
+  async (t) => {
+    const files = ["src/first.ts", "src/second.ts"];
+    const { put, commit, select, write, reject } = await gitFixture(t, files);
+    for (const file of files) await put(file, "first");
+    const base = commit();
+    for (const file of files) await put(file, "second");
+    const target = select("commit", base, commit());
+    await put("src/first.ts\r", "checkout only");
+
+    const shim = path.join(target.root, "git-probe");
+    await writeFile(
+      shim,
+      `#!/bin/sh
+for arg do
+  if [ "$arg" = ls-tree ]; then
+    [ ! -e "$0.called" ] || exit 73
+    : > "$0.called"
+  fi
+done
+exec git "$@"
+`,
+      { mode: 0o700 },
+    );
+    t.after(replaceEnvironment({ CODEX_SECURITY_GIT: shim }));
+    const locations: Source[] = files.map((file) => [file, 1]);
+    await write(target, locations);
+    // A failed tree lookup on the next batch must preserve the published ledger.
+    await reject(target, locations, /Git exited with status 73/);
+  },
+);
+
 test("working diffs distinguish live sources from deleted, ignored and metadata paths", async (t) => {
   const files = ["changed.ts", "directory.ts", "ignored.ts"];
-  const { repo, git, put, remove, select, commit, write, reject } =
+  const { repo, git, put, remove, select, commit, write, reject, checkLedger } =
     await gitFixture(t, files);
   const metadata = [".svn/entries", "nested/.svn/entries"];
   const support = ".svn-backup/support.ts";
   for (const file of [...files, ...metadata, support])
     await put(file, "original\nsource\n");
   const base = commit();
+  await put(base, "revision-named file");
   await put("changed.ts", "live\n");
   await remove("directory.ts");
   await mkdir(path.join(repo, "directory.ts"));
@@ -425,7 +480,9 @@ test("working diffs distinguish live sources from deleted, ignored and metadata 
   await put(".git/info/exclude", "ignored.ts\n");
   git("rm", "--", metadata[0]!);
   await remove(metadata[1]!);
-  await remove(support);
+  git("config", "diff.renames", "true");
+  await mkdir(path.join(repo, ".svn"), { recursive: true });
+  git("mv", support, ".svn/destination.ts");
   const scan = select("working_tree", base);
   const sources: Source[] = [
     ["changed.ts", 1],
@@ -434,10 +491,14 @@ test("working diffs distinguish live sources from deleted, ignored and metadata 
     [support, 2],
   ];
   await write(scan, sources);
-  const saved = (await list({}, scan)).rows[0].locations;
-  assert.deepEqual(
-    saved.map(({ path }: { path: string }) => path),
-    [support, ...files],
+  await checkLedger(
+    [
+      [support, 2],
+      ["changed.ts", 1],
+      ["directory.ts", 2],
+      ["ignored.ts", 2],
+    ],
+    "candidate-b302a2ab33d86b81",
   );
   for (const file of metadata)
     await reject(
@@ -457,4 +518,106 @@ test("working diffs distinguish live sources from deleted, ignored and metadata 
       ],
       /line range/,
     );
+  // An ignored replacement can also be a link outside the repository.
+  await remove("ignored.ts");
+  await symlink(scan.root, path.join(repo, "ignored.ts"), "junction");
+  await write(scan, sources);
 });
+
+test("exact selected names stay distinct on case-insensitive filesystems", async (t) => {
+  const { git, put, commit, blob, select, write, reject } = await gitFixture(
+    t,
+    ["Foo.ts"],
+  );
+  await put("folder/support.ts", "text");
+  const base = commit("link.ts");
+  git("config", "core.ignorecase", "false");
+  // Build a tree that cannot be checked out on case-insensitive filesystems.
+  for (const [name, contents] of [
+    ["Foo.ts", "one"],
+    ["foo.ts", "one\ntwo"],
+  ])
+    git(
+      "update-index",
+      "--add",
+      "--cacheinfo",
+      `100644,${blob(contents)},${name}`,
+    );
+  git("commit", "-qm", "distinct names");
+  const range = select("range", base, git("rev-parse", "HEAD"));
+  const upper: Source = ["Foo.ts", 1];
+  await write(range, [upper, ["foo.ts", 2]]);
+  await reject(range, [["Foo.ts", 2]], /line range/);
+  await reject(range, [upper, ["FOO.ts", 1]], /no selected source/);
+  for (const path of ["folder", "link.ts"])
+    await reject(
+      range,
+      [upper, [windows ? path.toUpperCase() : path, 1]],
+      /regular file/,
+    );
+});
+
+test("working diffs read the base below a replaced parent directory", async (t) => {
+  const name = "nested/source.ts";
+  const { repo, git, put, commit, select, write, reject } = await gitFixture(
+    t,
+    [name],
+  );
+  await put(name, "base line one\nbase line two\n");
+  const base = commit();
+  await put(name, "changed\n");
+  const scan = select("working_tree", base, commit());
+  git("update-index", "--skip-worktree", name);
+  const parent = path.join(repo, "nested");
+  await rm(parent, { recursive: true });
+  await writeFile(path.join(scan.root, "source.ts"), "\0binary");
+  await symlink(scan.root, parent, "junction");
+  await write(scan, [[name, 2]]);
+  await reject(scan, [[name, 3]], /line range/);
+});
+
+test("blob line counts follow Git replacement settings", async (t) => {
+  const { git, put, commit, blob, select, write, reject } = await gitFixture(
+    t,
+    ["added.ts"],
+  );
+  await put("base.ts", "");
+  const base = commit();
+  await put("added.ts", "one\n");
+  const scan = select("range", base, commit());
+  git("replace", git("rev-parse", "HEAD:added.ts"), blob("\0binary\nlines\n"));
+  t.after(replaceEnvironment({ GIT_NO_REPLACE_OBJECTS: undefined }));
+  await write(scan, [["added.ts", 2]]);
+  await reject(scan, [["added.ts", 3]], /line range/);
+  process.env.GIT_NO_REPLACE_OBJECTS = "1";
+  await write(scan, [["added.ts", 1]]);
+  await reject(scan, [["added.ts", 2]], /line range/);
+});
+
+test(
+  "the Windows worker honors mixed-case Git search paths and overrides",
+  { skip: !windows },
+  async (t) => {
+    const { put, select, commit, write, reject } = await gitFixture(t, [
+      "file.ts",
+    ]);
+    await put("file.ts", "source\n");
+    const scan = select("working_tree", commit());
+    const path = process.env.PATH!;
+    const saved = Object.entries(process.env).filter(([name]) =>
+      /^(path|codex_security_git)$/iu.test(name),
+    );
+    delete process.env.PATH;
+    delete process.env.CODEX_SECURITY_GIT;
+    try {
+      process.env.Path = path;
+      await write(scan, [["file.ts", 1]]);
+      process.env.Codex_Security_Git = "";
+      await reject(scan, [["file.ts", 1]], /Git exited with status 127/);
+    } finally {
+      delete process.env.Path;
+      delete process.env.Codex_Security_Git;
+      for (const [key, value] of saved) process.env[key] = value;
+    }
+  },
+);

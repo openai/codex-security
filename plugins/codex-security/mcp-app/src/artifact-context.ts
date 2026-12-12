@@ -1,10 +1,30 @@
 import { workbenchArgs } from "./workbench-arguments.js";
+import type { DiffSelection } from "./helpers/inventory-git";
 import { asRecord } from "./record.js";
 import { promises as fs } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import type { ArtifactContext } from "./artifact-io.js";
 
 export type { ArtifactContext } from "./artifact-io.js";
+
+export function artifactDiffSelection(
+  context: ArtifactContext,
+  label: string,
+): DiffSelection | undefined {
+  if (context.mode !== "diff") return;
+  const target = asRecord(context.targetContract?.diffTarget);
+  if (!target)
+    throw new Error(`${label}: the diff scan has no authoritative change set.`);
+  const invalid = `${label}: the diff scan has an invalid authoritative change set.`;
+  const { kind } = target;
+  if (kind !== "working_tree" && kind !== "commit" && kind !== "range")
+    throw new Error(invalid);
+  return {
+    base: requireString(target.baseRevision, invalid),
+    head: requireString(target.headRevision, invalid),
+    mode: kind === "working_tree" ? "local-patch" : "revisions",
+  };
+}
 
 export type RunArtifactWorkbench = (
   arguments_: string[],
@@ -18,7 +38,6 @@ export interface ScanArtifactContextOptions {
   modelThreadId?: string;
   handoffClaimToken?: string;
   pluginRoot?: string;
-  pythonCommand?: string;
 }
 
 /**
@@ -98,7 +117,6 @@ export async function createScanArtifactContext(
     ...defined("scope", optionalString(scan.scope)),
     ...defined("pluginRoot", options.pluginRoot),
     ...defined("modelThreadId", options.modelThreadId),
-    ...defined("pythonCommand", options.pythonCommand),
     ...defined("targetContract", targetContract),
     ...defined("targetRevision", optionalString(scan.targetRevision)),
     ...defined("handoffClaimToken", suppliedClaim ?? expectedClaim),

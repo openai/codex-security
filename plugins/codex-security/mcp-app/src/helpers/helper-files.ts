@@ -84,6 +84,14 @@ function inheritedLinuxValue(name: string): Buffer | undefined {
 
 export function environmentValue(name: string): string | undefined {
   const value = process.env[name];
+  // Node gives Windows workers a case-sensitive copy of the host environment.
+  if (value === undefined && process.platform === "win32") {
+    const upper = name.toUpperCase();
+    const key = Object.keys(process.env)
+      .sort()
+      .find((key) => key.toUpperCase() === upper);
+    return key === undefined ? undefined : process.env[key];
+  }
   if (!value?.includes("\ufffd")) return value;
   // A replacement character can also be literal. Only recover bytes
   // that decode to the value observed by this caller.

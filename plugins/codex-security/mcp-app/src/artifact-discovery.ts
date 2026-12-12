@@ -1,19 +1,14 @@
-import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { join } from "node:path";
 import { Worker } from "node:worker_threads";
-import { decodeUtf8 } from "./helpers/utf8.js";
-import { decodePosixBytes } from "./helpers/posix-path.js";
-import { resolvePythonCommand, runPythonWithInput } from "./python_command.js";
 import {
   stableJson,
-  candidateRelativePath,
   type CandidateNormalizationInput,
-  type CandidateSource,
-  type normalizeCandidateBatch,
 } from "./helpers/normalize-candidates.js";
 import type * as z from "zod/v4";
-import type { ArtifactContext } from "./artifact-context.js";
+import {
+  artifactDiffSelection,
+  type ArtifactContext,
+} from "./artifact-context.js";
 import {
   artifactDestination,
   type ArtifactPage,
@@ -57,11 +52,9 @@ export async function recordCodexSecurityDiscoveryCandidates(
   input: DiscoveryCandidatesInput,
   context: ArtifactContext,
 ) {
-  const { candidates } = input;
-  const inventoryComponents = [...discoveryComponents, "in_scope_files.txt"];
   const inventory = await artifactSourcePath(
     context,
-    inventoryComponents,
+    [...discoveryComponents, "in_scope_files.txt"],
     "discovery review inventory",
   );
   const destination = await artifactDestination(
@@ -72,15 +65,11 @@ export async function recordCodexSecurityDiscoveryCandidates(
   const workerData: CandidateNormalizationInput = {
     repoRoot: context.repoRoot,
     scopePath: inventory,
-    allowMissing: context.mode === "diff",
-    sources:
-      context.mode === "diff"
-        ? await diffCandidateSources(context, inventory, candidates)
-        : undefined,
-    candidates,
+    diff: artifactDiffSelection(context, discoveryLabel),
+    candidates: input.candidates,
   };
   // Inventory traversal and source reads must not block other MCP requests.
-  const rows = await new Promise<ReturnType<typeof normalizeCandidateBatch>>(
+  const rows = await new Promise<CompactDiscoveryCandidate[]>(
     (resolve, reject) => {
       const worker = new Worker(
         createRequire(import.meta.url).resolve("./helpers.mjs"),
@@ -98,83 +87,6 @@ export async function recordCodexSecurityDiscoveryCandidates(
     rows.map((row) => `${stableJson(row)}\n`).join(""),
   );
   return { operation: "replace" as const, candidatesRecorded: rows.length };
-}
-
-async function diffCandidateSources(
-  context: ArtifactContext,
-  inventory: string,
-  candidates: RawDiscoveryCandidate[],
-): Promise<Map<string, CandidateSource>> {
-  const target = context.targetContract?.diffTarget as
-    Record<string, unknown> | undefined;
-  if (
-    !context.pluginRoot ||
-    !target ||
-    !["working_tree", "commit", "range"].includes(String(target.kind)) ||
-    typeof target.baseRevision !== "string" ||
-    !target.baseRevision ||
-    typeof target.headRevision !== "string" ||
-    !target.headRevision
-  ) {
-    throw new Error(
-      "discovery candidates: the diff scan has no authoritative change set.",
-    );
-  }
-  const nativePath = (value: string) =>
-    process.platform === "win32" ? value.replaceAll("\\", "/") : value;
-  const contents = await readFile(inventory);
-  const paths = (
-    process.platform === "win32"
-      ? decodeUtf8(contents)
-      : decodePosixBytes(contents)
-  )
-    .split(/\r?\n/u)
-    .filter(Boolean)
-    .map(nativePath);
-  const locations = candidates.flatMap((candidate, index) => {
-    try {
-      return candidate.locations.map((location) =>
-        candidateRelativePath(location.path),
-      );
-    } catch (error) {
-      throw new Error(
-        `${discoveryLabel}: candidate input row ${index + 1}: ${(error as Error).message}`,
-        { cause: error },
-      );
-    }
-  });
-  const python = context.pythonCommand ?? (await resolvePythonCommand());
-  const output = await runPythonWithInput(
-    python,
-    [
-      "-I",
-      "-X",
-      "utf8",
-      "-c",
-      `import json, subprocess, sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-from workbench_target import candidate_source_lines
-try:
-    json.dump(candidate_source_lines(Path(sys.argv[2]), **json.load(sys.stdin)), sys.stdout)
-except subprocess.CalledProcessError as error:
-    if error.stderr:
-        sys.stderr.buffer.write(error.stderr)
-    raise`,
-      join(context.pluginRoot, "scripts"),
-      context.repoRoot,
-    ],
-    JSON.stringify({
-      diff_target: target,
-      paths,
-      locations,
-      case_insensitive: process.platform === "win32",
-    }),
-    "Diff source reader",
-  );
-  return new Map(
-    Object.entries(JSON.parse(output) as Record<string, CandidateSource>),
-  );
 }
 
 /** Read the actual compact ledger, including records added by later shared phases. */

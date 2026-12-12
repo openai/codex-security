@@ -94,10 +94,7 @@ test(
     await unlink(deleted);
     await writeFile(present, "changed\n");
     const headRevision = f.commit();
-    const context = {
-      ...diff(f.scan, "range", baseRevision, headRevision),
-      pythonCommand: undefined,
-    };
+    const context = diff(f.scan, "range", baseRevision, headRevision);
     await prepare(context);
     assert.deepEqual(
       await readFile(scope),
@@ -129,15 +126,15 @@ test(
       "--in-scope-files",
       scope,
     ];
-    assert.equal(normalizeCandidatesCommand(args), 2);
+    assert.equal(await normalizeCandidatesCommand(args), 2);
     args.push("--allow-missing-in-scope");
-    assert.equal(normalizeCandidatesCommand(args), 0);
+    assert.equal(await normalizeCandidatesCommand(args), 0);
     const retained = await readFile(output, "utf8");
     assert.equal(JSON.parse(retained).locations[0].path, paths[0]);
 
     // Candidate JSON is UTF-8 even when path bytes are not.
     await writeFile(input, Buffer.from([0xff]));
-    assert.equal(normalizeCandidatesCommand(args), 2);
+    assert.equal(await normalizeCandidatesCommand(args), 2);
     assert.equal(await readFile(output, "utf8"), retained);
   },
 );
@@ -571,7 +568,6 @@ async function createFixture(versioned = false) {
         import.meta.dirname,
         "../../../../sdk/typescript/_bundled_plugin",
       ),
-      pythonCommand: path.join(root, "missing-python"),
     },
   };
 }
@@ -579,3 +575,23 @@ async function writeInventory(destination: string, source: string | Buffer) {
   await mkdir(path.dirname(destination), { recursive: true });
   await writeFile(destination, source);
 }
+
+test(
+  "restoring a file on disk cancels its staged type change",
+  { skip: process.platform === "win32" },
+  async () => {
+    const fixture = await createFixture(true);
+    const file = path.join(fixture.repoRoot, "rule.conf");
+    await fixture.writeRepositoryFile("rule.conf", "deny\n");
+    const base = fixture.commit();
+    await unlink(file);
+    await symlink("replacement", file);
+    fixture.git("add", "rule.conf");
+    await unlink(file);
+    await fixture.writeRepositoryFile("rule.conf", "deny\n");
+    await fixture.writeRepositoryFile("other.ts", "changed\n");
+    await checkInventory(diff(fixture.scan, "working_tree", base), [
+      "other.ts",
+    ]);
+  },
+);

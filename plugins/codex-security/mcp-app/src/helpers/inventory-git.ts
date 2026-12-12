@@ -22,6 +22,7 @@ import {
 } from "node:fs";
 import type { Writable } from "node:stream";
 import {
+  posix,
   basename,
   dirname,
   delimiter,
@@ -783,10 +784,7 @@ function inheritedToolPaths(additional: string[] = []): Record<string, string> {
       ...additional,
       ...toolConfiguration,
     ].flatMap((name) => {
-      const key = windows
-        ? (keys.find((key) => key.toUpperCase() === name.toUpperCase()) ?? name)
-        : name;
-      const value = environmentValue(key);
+      const value = environmentValue(name);
       return value === undefined ? [] : [[name, value]];
     }),
   );
@@ -1102,13 +1100,32 @@ async function changed(repo: string, args: string[]): Promise<Change[]> {
   }
   return changes;
 }
+export interface DiffSelection {
+  base: string;
+  head: string;
+  mode: "local-patch" | "revisions";
+}
+
+/** Bind each changed file to a Git blob or the live working tree. */
 export async function changedPaths(
   repo: string,
-  base: string,
-  head: string,
-  mode: string,
-): Promise<Change[]> {
-  if (mode === "revisions") return changed(repo, [`${base}..${head}`]);
+  { base, head, mode }: DiffSelection,
+) {
+  const committed = mode === "revisions";
+  const changes = committed
+    ? await changed(repo, [`${base}..${head}`])
+    : await localChanges(repo, base);
+  return changes.map(({ path, status }) => {
+    const revision = status === "D" ? base : committed ? head : undefined;
+    return {
+      path,
+      status,
+      blob: revision === undefined ? undefined : `${revision}:${path}`,
+    };
+  });
+}
+
+async function localChanges(repo: string, base: string): Promise<Change[]> {
   // A staged removal may have been undone. Take removals only from the
   // diff between the baseline and the working tree.
   const result = new Map<string, string>();
@@ -1159,6 +1176,63 @@ export async function changedPaths(
     }
   }
   return [...selected].map(([path, status]) => ({ path, status }));
+}
+
+export class GitTreeLookupError extends Error {}
+
+/** Include supporting files at the selected head, while retaining the base for deletions. */
+export async function diffSourceLookup(repo: string, selection: DiffSelection) {
+  const local = selection.mode === "local-patch";
+  const blobs = new Map(
+    (await changedPaths(repo, selection)).map(({ path, blob }) => [path, blob]),
+  );
+  async function includeTree(args: string[]) {
+    try {
+      const tree = requireSuccess(await git(repo, ["ls-tree", "-z", ...args]));
+      for (const row of paths(tree)) {
+        const name = row.slice(row.indexOf("\t") + 1);
+        if (!blobs.has(name))
+          blobs.set(
+            name,
+            row.startsWith("100") ? `${selection.head}:${name}` : undefined,
+          );
+      }
+    } catch (error) {
+      throw new GitTreeLookupError((error as Error).message, { cause: error });
+    }
+  }
+
+  const aliases = new Map<string, string | null>();
+  if (windows) {
+    if (!local) await includeTree(["-r", "-t", selection.head]);
+    for (const path of blobs.keys()) {
+      const key = path.toLowerCase();
+      aliases.set(key, aliases.has(key) ? null : path);
+    }
+  }
+  const directories = new Set<string>();
+  return async (raw: string) => {
+    const path = posix.normalize(raw).replace(/\/$/u, "");
+    const directory = posix.dirname(path);
+    if (!local && !windows && !blobs.has(path) && !directories.has(directory)) {
+      await includeTree([selection.head, "--", directory + "/"]);
+      directories.add(directory);
+    }
+    const name = blobs.has(path) ? path : aliases.get(path.toLowerCase());
+    const blob = name && blobs.get(name);
+    if (local && name !== null && !blob) return;
+    if (!name)
+      throw Object.assign(new Error(`path: no selected source for ${raw}`), {
+        code: "ENOENT",
+      });
+    if (!blob) throw new Error("path: expected a regular file");
+    return {
+      path: name,
+      key: blob,
+      read: async () =>
+        requireSuccess(await git(repo, ["cat-file", "blob", blob])),
+    };
+  };
 }
 
 interface BlobPreview {

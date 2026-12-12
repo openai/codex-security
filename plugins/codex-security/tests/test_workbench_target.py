@@ -51,6 +51,12 @@ def test_local_diff_expands_untracked_repositories(tmp_path: Path) -> None:
     changed = workbench_target.git_changed_paths(target, "HEAD", "HEAD", "local-patch")
     assert changed == sorted(expected)
 
+    diff = workbench_db.require_diff_target(target, "working_tree", None, None, None)
+    identity = workbench_db.scan_target_identity(target, diff)
+    saved = workbench_db.capture_source_scopes(target, identity, ["."], diff_target=diff)
+    assert sorted(saved["diffPaths"]) == ["nested/README.md", "nested/new.py"]
+    assert saved["scopes"] == []
+
 
 @pytest.mark.cross_platform
 @pytest.mark.parametrize(
@@ -2421,102 +2427,6 @@ def test_git_context_rejects_an_unrelated_configured_worktree(tmp_path: Path) ->
         verify()
 
 
-@pytest.mark.cross_platform
-@pytest.mark.parametrize("case_insensitive", [False, True])
-def test_deleted_candidate_sources_keep_selected_blob_despite_replacements(
-    tmp_path, case_insensitive
-):
-    target = tmp_path / "repository"
-    initialize_git_repository(target)
-    files = {
-        "directory.ts": b"one\rtwo\r\nthree\nfour",
-        "ignored.ts": b"original\nsource",
-        "link.ts": b"private\n",
-    }
-    for name, source in files.items():
-        (target / name).write_bytes(source)
-    git_in(target, "add", ".")
-    git_in(target, "commit", "-qm", "sources")
-    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=target, text=True).strip()
-    git_in(target, "rm", "-q", *files)
-    (target / revision).write_text("revision-named file")
-    (target / ".git/info/exclude").write_text("*.ts\n")
-    (target / "directory.ts").mkdir()
-    (target / "ignored.ts").write_text("replacement")
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    if os.name == "nt":
-        import _winapi
-
-        _winapi.CreateJunction(str(outside), str(target / "link.ts"))
-    else:
-        (target / "link.ts").symlink_to(outside, target_is_directory=True)
-    changes = dict(workbench_target.git_changed_paths(target, revision, revision, "local-patch"))
-    assert [changes[target / name] for name in files] == ["D", "D", "D"]
-    diff = {"kind": "working_tree", "baseRevision": revision, "headRevision": revision}
-    sources = workbench_target.candidate_source_lines(
-        target, diff, list(files), [*files, "IGNORED.TS"], case_insensitive=case_insensitive
-    )
-    expected = {
-        "directory.ts": {"path": "directory.ts", "lineCount": 4},
-        "ignored.ts": {"path": "ignored.ts", "lineCount": 2},
-        "link.ts": {"path": "link.ts", "lineCount": 1},
-    }
-    if case_insensitive:
-        expected["IGNORED.TS"] = expected["ignored.ts"]
-    assert sources == expected
-
-
-@pytest.mark.parametrize("case_insensitive", [False, True])
-def test_candidate_aliases_use_selected_tree_and_preserve_ambiguity(
-    tmp_path: Path, case_insensitive: bool
-) -> None:
-    target = tmp_path / "repository"
-    initialize_git_repository(target)
-    support = target / "Support.ts"
-    support.write_text("support\nsecond\n")
-    git_in(target, "add", "Support.ts")
-    git_in(target, "commit", "-qm", "support source")
-    base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=target, text=True).strip()
-    for name, mode, content in (
-        ("Foo.ts", "100644", b"upper\n"),
-        ("foo.ts", "100644", b"lower\nsecond\nthird\n"),
-        ("folder/file.ts", "100644", b"nested\n"),
-        ("link.ts", "120000", b"Support.ts"),
-    ):
-        blob = (
-            subprocess.check_output(
-                ["git", "hash-object", "-w", "--stdin"], cwd=target, input=content
-            )
-            .decode()
-            .strip()
-        )
-        git_in(target, "update-index", "--add", "--cacheinfo", f"{mode},{blob},{name}")
-    git_in(target, "commit", "-qm", "selected tree")
-    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=target, text=True).strip()
-    support.unlink()
-    git_in(target, "update-index", "--force-remove", "Support.ts", "Foo.ts")
-    git_in(target, "commit", "-qm", "later tree")
-    (target / "foo.ts").write_text("different current content\n")
-    requested = ["Foo.ts", "foo.ts", "FOO.ts", "SUPPORT.TS", "./SUPPORT.TS", "LINK.TS", "FOLDER"]
-    sources = workbench_target.candidate_source_lines(
-        target,
-        {"kind": "range", "baseRevision": base, "headRevision": head},
-        ["Foo.ts", "foo.ts"],
-        requested,
-        case_insensitive=case_insensitive,
-    )
-    assert sources["Foo.ts"] == {"path": "Foo.ts", "lineCount": 1}
-    assert sources["foo.ts"] == {"path": "foo.ts", "lineCount": 3}
-    assert sources["FOO.ts"] == {"error": "missing"}
-    for name in ("SUPPORT.TS", "./SUPPORT.TS"):
-        assert sources[name] == (
-            {"path": "Support.ts", "lineCount": 2} if case_insensitive else {"error": "missing"}
-        )
-    for name in ("LINK.TS", "FOLDER"):
-        assert sources[name] == {"error": "not_file" if case_insensitive else "missing"}
-
-
 @pytest.mark.skipif(os.name == "nt", reason="POSIX symlink fixture")
 def test_local_diff_uses_worktree_after_staged_type_change(tmp_path: Path) -> None:
     target = tmp_path / "repository"
@@ -2534,13 +2444,10 @@ def test_local_diff_uses_worktree_after_staged_type_change(tmp_path: Path) -> No
     path.unlink()
     path.write_text("original\n")
     assert workbench_target.git_changed_paths(target, "HEAD", "HEAD", "local-patch") == []
-    # Restored files should resolve on disk without a baseline blob override.
-    diff = {"kind": "working_tree", "baseRevision": "HEAD", "headRevision": "HEAD"}
-    assert workbench_target.candidate_source_lines(target, diff, [path.name], [path.name]) == {}
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX symlink fixture")
-def test_diff_removals_read_only_the_original_regular_blobs(tmp_path: Path) -> None:
+def test_diff_removals_include_renames_and_symlink_replacements(tmp_path: Path) -> None:
     target = tmp_path / "repository"
     initialize_git_repository(target)
     (target / "strict.conf").write_text("deny\n")
@@ -2552,11 +2459,7 @@ def test_diff_removals_read_only_the_original_regular_blobs(tmp_path: Path) -> N
     (target / "entry.py").symlink_to(tmp_path / "missing")
     git_in(target, "add", ".")
     git_in(target, "commit", "-qm", "remove original controls")
-    diff = {"kind": "range", "baseRevision": "HEAD~1", "headRevision": "HEAD"}
     for detection in ("true", "false"):
         git_in(target, "config", "diff.renames", detection)
         changes = dict(workbench_target.git_changed_paths(target, "HEAD~1", "HEAD", "revisions"))
         assert changes[target / "strict.conf"] == changes[target / "entry.py"] == "D"
-        for path in ("strict.conf", "entry.py"):
-            source = workbench_target.candidate_source_lines(target, diff, [path], [path])
-            assert source[path] == {"path": path, "lineCount": 1}

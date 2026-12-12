@@ -24,7 +24,6 @@ export interface ArtifactContext {
   excludePaths?: readonly string[];
   filePaths?: readonly string[];
   pluginRoot?: string;
-  pythonCommand?: string;
   targetContract?: Readonly<Record<string, unknown>>;
   targetRevision?: string;
   handoffClaimToken?: string;

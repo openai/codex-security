@@ -1,3 +1,4 @@
+import { artifactDiffSelection } from "./artifact-context.js";
 import { readFile } from "node:fs/promises";
 import * as z from "zod/v4";
 import { join } from "node:path";
@@ -51,32 +52,13 @@ export async function prepareCodexSecurityReviewItems(
     `--out=${destination}`,
   ];
 
-  if (context.mode === "diff") {
-    const target = context.targetContract?.diffTarget;
-    if (!target || typeof target !== "object" || Array.isArray(target)) {
-      throw new Error(
-        `${label}: the diff scan has no authoritative change set.`,
-      );
-    }
-    const diffTarget = target as Record<string, unknown>;
-    const { kind, baseRevision, headRevision } = diffTarget;
-    if (
-      (kind !== "working_tree" && kind !== "commit" && kind !== "range") ||
-      typeof baseRevision !== "string" ||
-      !baseRevision ||
-      typeof headRevision !== "string" ||
-      !headRevision
-    ) {
-      throw new Error(
-        `${label}: the diff scan has an invalid authoritative change set.`,
-      );
-    }
+  const diff = artifactDiffSelection(context, label);
+  if (diff)
     arguments_.push(
-      `--diff-base=${baseRevision}`,
-      `--diff-head=${headRevision}`,
-      `--diff-mode=${kind === "working_tree" ? "local-patch" : "revisions"}`,
+      `--diff-base=${diff.base}`,
+      `--diff-head=${diff.head}`,
+      `--diff-mode=${diff.mode}`,
     );
-  }
 
   try {
     if (arguments_.some((argument) => argument.includes("\0")))
