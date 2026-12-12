@@ -962,11 +962,11 @@ def _merge_write_counters(
             usage["cacheWriteInputTokens"] += change
             usage["byRole"]["workers"]["cacheWriteInputTokens"] += change
             counts = {**event.counts, "cacheWriteInputTokens": floor["writes"]}
-            # The minimum changes the displayed count only. The next retry
-            # still needs the dated rows on either side of a reset.
-            events[key] = RolloutEvent(
-                at, counts, written, counters=event.counters if key in matched else None
-            )
+            rows = event.counters if key in matched else None
+            if rows or (promoted and previous.get("cacheWriteInputTokensReported") is False):
+                # A lower sum or an older total cannot confirm the minimum.
+                counts["cacheWriteInputTokensReported"] = False
+            events[key] = RolloutEvent(at, counts, written, counters=rows)
             restored = True
         else:
             events[key] = replace(event, at=at, writes_at=written)

@@ -2384,6 +2384,44 @@ def test_worker_minimum_after_saving_reset_rows(deep, at, complete, minimum, spl
         assert usage["cacheWriteInputTokens"] == expected
 
 
+@pytest.mark.parametrize(
+    "second, expected, reported",
+    [
+        ((13, None), 24, False),
+        ((9, 1), 24, False),
+        (None, 24, False),
+        ((9, 5), 24, True),
+        ((9, 6), 25, True),
+        ((13, 1), 20, True),
+    ],
+)
+def test_worker_minimum_after_an_incomplete_reset(deep, second, expected, reported):
+    update = _save_worker_minimum_after_reset(deep)
+    update("worker", _reset_turns(deep, (1, 0), (8, 1)))
+    update("sibling", _partial_writes(deep, 10, 14))
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 21
+
+    update("worker", _partial_writes(deep, 10, 8))
+    update("sibling", _partial_writes(deep, 12, 15))
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 23
+
+    # The worker saved three writes before the reset and one after it.
+    # Only a newer count or a sum of at least eight can settle the minimum.
+    retry = (
+        _reset_turns(deep, (1, 0), second)
+        if second is not None
+        else [_token_event(deep.at(9), 150, writes=4)]
+    )
+    update("worker", retry)
+    update("sibling", [_token_event(deep.at(14), 150, writes=16)])
+    for _ in range(2):
+        usage = deep.fail()["scan"]["usage"]
+        assert usage["totalTokens"] == 400
+        for counts in (usage["byRole"]["workers"], usage):
+            assert counts["cacheWriteInputTokens"] == expected
+            assert counts.get("cacheWriteInputTokensReported", True) is reported
+
+
 @pytest.mark.parametrize("inputs, expected", [(0, 13), (1, 9)])
 def test_worker_minimum_after_losing_a_worker(deep, inputs, expected):
     deep.write_parent_rollout([_token_event(deep.at(2), 100, writes=0)])
