@@ -558,7 +558,7 @@ export function readSarifResults(
       selectRun: sarifRunContextSelector(runContext),
     };
     const label = snyk ? "SARIF" : producer;
-    return array(run["results"], `${label} results`).map((result) => ({
+    return optionalArray(run["results"], `${label} results`).map((result) => ({
       result,
       context,
     }));

@@ -3,6 +3,7 @@ import { canonicalNumber } from "./external-import-contract.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import { normalizeHostedGitRepositoryUrl } from "./hosted-git-repository.js";
 import { sortedJsonMembers } from "./record.js";
+import { assertUniqueJsonKeys } from "./json-keys.js";
 import { record } from "./scanner-import.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
 
@@ -28,11 +29,13 @@ export function hostedResponseRecord(value: unknown, label: string) {
 
 /** Keep vendor numeric IDs and evidence exact when a response is saved as JSON. */
 export function parseHostedScannerJson(source: string): unknown {
-  return JSON.parse(
+  const parsed = JSON.parse(
     source,
     (_key: string, value: unknown, context?: { source?: string }) =>
       typeof value === "number" ? wireJson.rawJSON(context!.source!) : value,
   );
+  assertUniqueJsonKeys(source);
+  return parsed;
 }
 
 /** Order members on capture so replay ignores differences in vendor member order. */

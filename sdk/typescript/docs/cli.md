@@ -2129,8 +2129,8 @@ codex-security publish findings /private/path/endor-findings.json --provider end
   --to local --repository . --source-key NAMESPACE/PROJECT/main --dry-run --format json
 ```
 
-JSON reports must have unique member names in each object. Each SARIF run
-must include a `results` array, even when the scanner found no issues.
+JSON reports must have unique member names in each object, including saved
+response documents. A SARIF run may omit `results` or provide an array.
 Linked evidence requires a valid HTTP(S) host and port without credentials.
 These link checks do not change raw vendor evidence.
 

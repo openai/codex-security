@@ -167,8 +167,10 @@ test.each(sarifCases)(
     };
     expect((await read([])).findings).toMatchObject(emptySelection);
     expect((await read([empty])).findings).toMatchObject(emptySelection);
-    for (const runs of [[missing], [first, missing]])
-      await expect(read(runs)).rejects.toThrow("results must be an array");
+    expect((await read([missing])).findings).toMatchObject(emptySelection);
+    expect((await read([first, missing])).findings).toEqual(
+      (await read([first])).findings,
+    );
     await expect(read(null)).rejects.toThrow("must be an array");
     await expect(read([{ ...empty, results: null }])).rejects.toThrow(
       "must be an array",

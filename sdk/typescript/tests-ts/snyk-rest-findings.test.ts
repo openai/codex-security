@@ -190,6 +190,12 @@ test("rejects malformed cursors and links that leave the scoped Issues endpoint"
   }
 });
 
+test("saved pages reject repeated members inside the original JSON", () => {
+  const report = snykRestFixture();
+  report.pages[0]!.responseJson = String.raw`{"data":[{}],"d\u0061ta":[]}`;
+  expect(() => normalizeSnykIssues(report)).toThrow("Duplicate JSON key");
+});
+
 test("saved pages require a complete cursor chain and scoped backward links", () => {
   const report = snykRestFixture();
   report.pages[0]!.responseJson = JSON.stringify({
