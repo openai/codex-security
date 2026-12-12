@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import Papa from "papaparse";
@@ -49,10 +50,44 @@ function capture(
   const path = join(directory, output);
   const bytes = () => (existsSync(path) ? readFileSync(path) : undefined);
   const previous = bytes();
-  const inputs = ["-X", "utf8", cli, "--assets", inventory, ...identity];
-  const args = [...inputs, "--output", path, "--findings", ...files, ...flags];
-  const result = runNodePython(python()!, args);
+  const args = [
+    "--assets",
+    inventory,
+    ...identity,
+    "--findings",
+    ...files,
+    ...flags,
+  ];
+  const result = runNodePython(python()!, [
+    "-X",
+    "utf8",
+    cli,
+    ...args,
+    "--output",
+    path,
+  ]);
   if (result.error) throw result.error;
+  if (process.platform === "linux") {
+    const nativePath = join(directory, "node-" + output);
+    const native = spawnSync(
+      "node",
+      [
+        "--experimental-strip-types",
+        cli.replace(/py$/u, "mts"),
+        ...args,
+        "--output",
+        nativePath,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(native.status, native.stderr).toBe(result.status);
+    if (typeof expected === "string") expect(native.stderr).toContain(expected);
+    expect(
+      existsSync(nativePath) ? readFileSync(nativePath) : undefined,
+    ).toStrictEqual(bytes());
+    if (native.status === 0)
+      expect(statSync(nativePath).mode & 0o777).toBe(0o600);
+  }
   if (typeof expected === "string") {
     expect(result.status, result.stderr).toBe(1);
     expect(result.stderr).toStartWith("capture.py: ");
@@ -92,6 +127,17 @@ test("selects fields and preserves case-sensitive IDs across chunks", () => {
   ];
   capture([first, second], expected, { flags: locations });
 });
+
+test("accepts a UTF-8 BOM and mixed line endings", () => {
+  capture(["\uFEFF" + chunk.replace("\r\n", "\r\n\n")], [finding]);
+});
+
+test.each([
+  ["row width", chunk + "truncated\n"],
+  ["unexpected end of data", chunk + '"unterminated'],
+  ["expected after", chunk + '"closed"more'],
+  ["duplicate or empty CSV column", chunk.replace("state", "state,state")],
+])("rejects malformed CSV: %s", (message, data) => capture([data], message));
 
 test("maps default vendor headers and omits unmapped locations", () => {
   const { finding_name, severity, ...fields } = finding;
