@@ -151,12 +151,17 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         childEnv,
         this.modelSettings.nativeProfileHome,
       );
+      const hasSnapshot =
+        this.modelSettings.runtimeConfigPath !== undefined ||
+        this.modelSettings.runtimeConfigSource !== undefined;
+      // Native launches and legacy recipes without a bound executable still
+      // take their defaults from the current runtime.
       if (
-        this.modelSettings.runtimeConfigPath === undefined &&
-        this.modelSettings.runtimeConfigSource === undefined
-      ) {
+        !hasSnapshot &&
+        (this.modelSettings.runtimeSettings === undefined ||
+          resolved?.codexPathOverride === undefined)
+      )
         return { ...current, ...this.modelSettings.runtimeSettings };
-      }
       return {
         environment: current.environment,
         nativeProfile: current.nativeProfile,
@@ -165,7 +170,9 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         completeToolCatalog: current.completeToolCatalog,
         preflightProviderOverrides: current.preflightProviderOverrides,
         ...this.modelSettings.runtimeSettings,
-        config: await restoredWorkerRuntimeConfig(this.modelSettings),
+        config: hasSnapshot
+          ? await restoredWorkerRuntimeConfig(this.modelSettings)
+          : continuationConfig(current.config),
       };
     })().catch((error: unknown) => {
       this.runtimeSettings = undefined;
@@ -1020,20 +1027,41 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
+const MODEL_KEYS = [
+  "model",
+  "model_provider",
+  "model_reasoning_effort",
+  "model_reasoning_summary",
+  "service_tier",
+  "model_providers",
+];
+const API_FEATURES = [
+  "api_key_cyber_access_programs",
+  "api_key_model_discovery",
+] as const;
+
+// A continuation can refresh credentials and tools. Missing model selections
+// must stay unset when the original scan has no full runtime snapshot.
+function continuationConfig(current: Record<string, unknown> = {}) {
+  const config = { ...current };
+  for (const key of MODEL_KEYS) delete config[key];
+  for (const key of API_FEATURES) delete config[`features.${key}`];
+  if (isRecord(current.features)) {
+    const features = { ...current.features };
+    for (const key of API_FEATURES) delete features[key];
+    config.features = features;
+  }
+  return config;
+}
+
 function workerModelSelection(
   config: NonNullable<CodexOptions["config"]>,
 ): NonNullable<CodexOptions["config"]> {
   return Object.fromEntries(
-    [
-      "model",
-      "model_provider",
-      "model_reasoning_effort",
-      "model_reasoning_summary",
-      "service_tier",
-      "model_providers",
-    ]
-      .filter((key) => config[key] !== undefined)
-      .map((key) => [key, config[key]]),
+    MODEL_KEYS.filter((key) => config[key] !== undefined).map((key) => [
+      key,
+      config[key],
+    ]),
   ) as NonNullable<CodexOptions["config"]>;
 }
 
@@ -1085,10 +1113,7 @@ export function workerRuntimeSettingsFromConfig(
   }
   const features = config.features;
   if (isRecord(features)) {
-    for (const name of [
-      "api_key_cyber_access_programs",
-      "api_key_model_discovery",
-    ] as const) {
+    for (const name of API_FEATURES) {
       const value = features[name];
       if (typeof value === "boolean") {
         (settings.features ??= {})[name] = value;
@@ -1336,11 +1361,6 @@ export async function workerRuntimeSettings(
     throw new DeepScanNonRetryableError(
       "This Deep Scan provider snapshot needs private native profile support. Update the SDK and bundled plugin together.",
     );
-  }
-  const security = config.codex_security;
-  if (isRecord(security) && typeof security.cyber_access_program === "string") {
-    settings.cyberAccessProgram =
-      security.cyber_access_program as CyberAccessProgram;
   }
   settings.features = workerRuntimeSettingsFromConfig({
     features: settings.config.features,

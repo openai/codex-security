@@ -5935,9 +5935,14 @@ test.each([
 
 for (const attributed of [false, true])
   for (const index of [1, 3, 4])
-    test.each([50, 150])(
-      `counter %d after a receipt-only reconnect (receipt index ${index}, attributed ${attributed})`,
-      async (count) => {
+    test.each([
+      [50, 0],
+      [150, 0],
+      [50, 40],
+      [150, 40],
+    ])(
+      `counter %d after reconnect with prior count %d (receipt index ${index}, attributed ${attributed})`,
+      async (count, prior) => {
         const home = await codexHome();
         const tracker = costTracker(home);
         const timestamp = "2026-09-01T00:00:00Z";
@@ -5973,6 +5978,7 @@ for (const attributed of [false, true])
           legacyUsageRecord(basicUsage(count, 0)),
         ];
         events.splice(index, 0, receipt);
+        if (prior) events.splice(1, 0, legacyUsageRecord(basicUsage(prior, 0)));
         if (index === 4)
           events.push(legacyUsageRecord(basicUsage(count + 10, 0)));
         for (const event of events) Object.assign(event, { timestamp });

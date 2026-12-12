@@ -232,14 +232,22 @@ def test_stopped_discovery_retains_only_bound_attempt_output(
         assert {finding["title"] for finding in recovered} == expected | {"new-partial"}
 
 
-@pytest.mark.parametrize("source", ["matching", "changed", "unselected-checkpoint"])
+@pytest.mark.parametrize(
+    "source", ["matching", "changed", "unselected-checkpoint", "selected-head", "derived-head"]
+)
 def test_recover_previously_frozen_discovery_alias(workbench_db, publication_scan, source):
     scan = publication_scan()
     result = scan.add_worker()
-    contents = json.dumps(scan.worker_draft(scan.findings)).encode()
+    draft = scan.worker_draft(scan.findings)
+    contents = json.dumps(draft).encode()
+    selected = source in {"selected-head", "derived-head"}
     digest = hashlib.sha256(contents).hexdigest()
-    frozen = result.with_name(f"accepted-{digest}.json")
-    frozen.write_bytes(contents)
+    if selected:
+        frozen = write_checkpoint(result.parent / "checkpoints", draft)
+        select_checkpoint(result.parent, frozen)
+    else:
+        frozen = result.with_name(f"accepted-{digest}.json")
+        frozen.write_bytes(contents)
     result.write_bytes(contents)
     # Older stopped reports selected the replaceable name alongside the registered result.
     with workbench_db:
@@ -262,16 +270,28 @@ def test_recover_previously_frozen_discovery_alias(workbench_db, publication_sca
             "VALUES (?, ?, 1, 'succeeded', ?, ?, ?, ?)",
             (scan.scan_id, result.parent.name, scan.timestamp, scan.timestamp, str(frozen), digest),
         )
+        if source == "derived-head":
+            workbench_db.execute(
+                "UPDATE scans SET retained_checkpoint_heads_json = NULL WHERE id = ?",
+                (scan.scan_id,),
+            )
     if source == "changed":
         result.write_bytes(contents + b" ")
     _, independent = scan.canceled_discovery_output()
     write_checkpoint(
         independent / "checkpoints", scan.worker_draft([worker_finding(scan, "late-partial")])
     )
-    if source == "matching":
+    if selected:
+        # A newer live head must not replace the checkpoint accepted before the upgrade.
+        later = write_checkpoint(
+            result.parent / "checkpoints", scan.worker_draft([worker_finding(scan, "later")])
+        )
+        select_checkpoint(result.parent, later)
+    if source == "matching" or selected:
         scan.recover()
-        findings = json.loads((scan.scan_dir / "findings.json").read_text())["findings"]
-        assert "late-partial" in {finding["title"] for finding in findings}
+        titles = {finding["title"] for finding in scan.published_findings()}
+        assert "late-partial" in titles
+        assert "later" not in titles
     else:
         with pytest.raises(scan.api["ContractError"], match="checkpoint set is incomplete"):
             scan.recover()

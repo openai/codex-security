@@ -1380,7 +1380,32 @@ class _TurnUsage:
         self.ambiguous_model = False
         self.counter_regressed = False
         self.receipt_counter: dict[str, int] | None = None
-        self.initial_counter: tuple[int, str | None] | None = None
+        self.initial_counter: tuple[int, str | None, dict[str, int]] | None = None
+        self.before_reset: dict[str, int] | None = None
+        self.advanced = _empty_token_usage()
+
+
+def _take_counter_delta(
+    counter: dict[str, int], unmatched: dict[str, int], warnings: set[str] | None = None
+) -> dict[str, int]:
+    """Consume the part of a counter already covered by earlier response receipts."""
+    delta = counter.copy()
+    for key in TOKEN_FIELDS.values():
+        overlap = min(unmatched[key], counter[key])
+        unmatched[key] -= overlap
+        delta[key] -= overlap
+    if warnings is not None and _uncached_input(delta) < 0:
+        # A later model cannot inherit more cached input than its remaining usage.
+        warnings.add("token_breakdown_unavailable")
+        delta["cachedInputTokens"] = delta["cacheWriteInputTokens"] = 0
+    for usage in (delta, unmatched):
+        usage["totalTokens"] = usage["inputTokens"] + usage["outputTokens"]
+        usage["cachedInputTokens"] = min(usage["cachedInputTokens"], usage["inputTokens"])
+        usage["cacheWriteInputTokens"] = min(
+            usage["cacheWriteInputTokens"], usage["inputTokens"] - usage["cachedInputTokens"]
+        )
+        usage["reasoningOutputTokens"] = min(usage["reasoningOutputTokens"], usage["outputTokens"])
+    return delta
 
 
 def _read_rollout_usage_with_extent(
@@ -1418,10 +1443,13 @@ def _read_rollout_usage_with_extent(
     response_counter_baseline: tuple[int, datetime] | None = None
     response_counter_records: dict[str, _ResponseCounterRecord] = {}
 
-    def advance_counter(cumulative):
+    def advance_counter(owner):
         # A completed turn may have only receipts, including delayed ones.
         nonlocal previous
+        cumulative = owner.receipt_counter
         if cumulative is not None and cumulative["totalTokens"] > previous["totalTokens"]:
+            for key in TOKEN_FIELDS.values():
+                owner.advanced[key] += max(0, cumulative[key] - previous[key])
             previous = cumulative
 
     def record_receipt_counter(
@@ -1615,7 +1643,7 @@ def _read_rollout_usage_with_extent(
                     break
                 if next_turn_id != current_turn_id:
                     boundary_turn = current_turn_id
-                    advance_counter(turn.receipt_counter)
+                    advance_counter(turn)
                 current_turn_id = next_turn_id if isinstance(next_turn_id, str) else None
                 turn = turns.setdefault(current_turn_id, _TurnUsage())
                 turn.model = current_model
@@ -1767,10 +1795,13 @@ def _read_rollout_usage_with_extent(
                 model = payload.get("model", receipt_turn.model)
                 if not isinstance(model, str):
                     model = None
-                if cumulative is not None:
+                if cumulative is not None and (
+                    receipt_turn.receipt_counter is None
+                    or cumulative["totalTokens"] >= receipt_turn.receipt_counter["totalTokens"]
+                ):
                     receipt_turn.receipt_counter = cumulative
                     if receipt_turn_id != current_turn_id and receipt_turn_id == boundary_turn:
-                        advance_counter(cumulative)
+                        advance_counter(receipt_turn)
                 _add_token_usage(receipt_turn.total, usage)
                 _add_token_usage(receipt_turn.models.setdefault(model, _empty_token_usage()), usage)
                 if (
@@ -1854,12 +1885,23 @@ def _read_rollout_usage_with_extent(
                 or previous.get("cacheWriteInputTokensReported") is False
             ):
                 delta["cacheWriteInputTokensReported"] = False
-            if in_window and boundary_turn is not None and not previous["totalTokens"]:
-                turn.initial_counter = snapshot["totalTokens"], current_model
+            if (
+                in_window
+                and boundary_turn is not None
+                and not reset
+                and (owner_turn_id is None or current_turn_id == owner_turn_id)
+            ):
+                turn.initial_counter = (
+                    snapshot["totalTokens"],
+                    current_model,
+                    {key: snapshot[key] - delta[key] for key in TOKEN_FIELDS.values()},
+                )
             previous = baseline
             boundary_turn = None
             if reset:
                 turn.receipt_counter = None
+                if turn.before_reset is None:
+                    turn.before_reset = turn.counters.copy()
             previous_counter_turn = current_turn_id
             if reset and turn.exact_at_reconnect is not None:
                 # The previous turn total covers only work before the reconnect.
@@ -1947,50 +1989,44 @@ def _read_rollout_usage_with_extent(
                 _add_token_usage(turn.total, delta)
                 _add_token_usage(turn.models.setdefault(current_model, _empty_token_usage()), delta)
 
+    # Settle in turn order. A delayed receipt can cover a later counter, but
+    # cannot overlap usage after a counter restart.
     prior = None
+    unmatched = _empty_token_usage()
     for turn in turns.values():
-        # A late receipt can establish the missing baseline of the first legacy counter.
-        if prior and turn.initial_counter:
-            count, model = turn.initial_counter
-            if count < prior["totalTokens"]:
-                turn.counter_regressed = True
-            elif not turn.has_receipts:
-                for part in (turn.counters, turn.total, turn.models[model]):
-                    for key in TOKEN_FIELDS.values():
-                        part[key] = max(0, part[key] - prior[key])
-                    part["totalTokens"] = part["inputTokens"] + part["outputTokens"]
-                    if _uncached_input(part) < 0:
-                        warnings.add("token_breakdown_unavailable")
-                        part["cachedInputTokens"] = part["cacheWriteInputTokens"] = 0
-                    part["reasoningOutputTokens"] = min(
-                        part["reasoningOutputTokens"], part["outputTokens"]
-                    )
+        if prior and turn.initial_counter and turn.initial_counter[0] < prior["totalTokens"]:
+            # The prior receipt arrived after this counter. Restore the baseline
+            # subtracted before we knew that this was the first count after a reset.
+            _, model, baseline = turn.initial_counter
+            _add_token_usage(turn.counters, baseline)
+            if not turn.has_receipts:
+                _add_token_usage(turn.total, baseline)
+                _add_token_usage(turn.models[model], baseline)
+            turn.counter_regressed = True
+            unmatched = _empty_token_usage()
         prior = turn.receipt_counter
-        if turn.ambiguous_cache and not turn.has_receipts:
-            warnings.add("token_breakdown_unavailable")
-        # Turn receipts supersede overlapping legacy counters. Older receipts
-        # lack a turn total, so retain the measured counter remainder as unknown-model usage.
-        remainder = (
-            {key: max(0, turn.counters[key] - turn.total[key]) for key in TOKEN_FIELDS.values()}
-            if not turn.has_turn_total
-            else _empty_token_usage()
-        )
-        remainder["cachedInputTokens"] = min(
-            remainder["cachedInputTokens"], remainder["inputTokens"]
-        )
-        remainder["cacheWriteInputTokens"] = min(
-            remainder["cacheWriteInputTokens"],
-            remainder["inputTokens"] - remainder["cachedInputTokens"],
-        )
-        remainder["reasoningOutputTokens"] = min(
-            remainder["reasoningOutputTokens"], remainder["outputTokens"]
-        )
-        remainder["totalTokens"] = remainder["inputTokens"] + remainder["outputTokens"]
-        if remainder["totalTokens"] > 0:
-            if turn.has_receipts:
+        if turn.before_reset is not None:
+            for key in TOKEN_FIELDS.values():
+                unmatched[key] = min(unmatched[key], turn.before_reset[key])
+        if turn.has_receipts:
+            _add_token_usage(unmatched, turn.total)
+            remainder = _take_counter_delta(turn.counters, unmatched)
+            if not turn.has_turn_total and remainder["totalTokens"]:
                 warnings.add("token_receipts_incomplete")
-            _add_token_usage(turn.total, remainder)
-            _add_token_usage(turn.models.setdefault(None, _empty_token_usage()), remainder)
+                _add_token_usage(turn.total, remainder)
+                _add_token_usage(turn.models.setdefault(None, _empty_token_usage()), remainder)
+            # A known thread total already advanced the next counter's baseline.
+            _take_counter_delta(turn.advanced, unmatched)
+        else:
+            if turn.ambiguous_cache:
+                warnings.add("token_breakdown_unavailable")
+            if unmatched["totalTokens"]:
+                turn.total = _empty_token_usage()
+                for model, usage in turn.models.items():
+                    turn.models[model] = _take_counter_delta(usage, unmatched, warnings)
+                    _add_token_usage(turn.total, turn.models[model])
+            if turn.before_reset is not None:
+                unmatched = _empty_token_usage()
         if turn.counter_regressed and not turn.has_receipts:
             warnings.add("token_counter_regressed")
         _add_token_usage(finished_total, turn.total)

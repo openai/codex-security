@@ -356,7 +356,11 @@ interface StreamedProgressItem {
 type ModelUsage = Map<string | null, ScanTokenUsage>;
 
 interface TurnUsage {
-  firstCounter?: number;
+  firstCounter?: {
+    total: number;
+    baseline: ScanTokenUsage | null;
+    model: string | null;
+  };
   receiptCounter?: number;
   model?: string | null;
   receipts: ModelUsage;
@@ -4032,17 +4036,27 @@ function reconcileTurnUsage(session: SessionUsage): ScanTokenUsage {
   let restored: ScanTokenUsage | null = null;
   for (const [id, turn] of session.turnUsage) {
     // A late receipt can prove that the next turn had already restarted its counter.
-    if (turn.firstCounter !== undefined && turn.firstCounter < priorReceipt) {
+    const first = turn.firstCounter;
+    if (first && first.total < priorReceipt) {
       unmatched = null;
       if (!turn.receipts.size) session.regressedTurns.add(id);
+      // A partial snapshot from the preceding turn was subtracted before
+      // the delayed receipt proved this counter had started over.
+      if (first.baseline) {
+        addModelUsage(
+          turn.beforeReset ?? turn.counters,
+          first.model,
+          first.baseline,
+        );
+        first.baseline = null;
+      }
       if (
         total &&
         total.total_tokens > (session.priorCounterEpochs?.total_tokens ?? 0)
       )
         restored = session.priorCounterEpochs = total;
     }
-    priorReceipt =
-      turn.firstCounter === undefined ? (turn.receiptCounter ?? 0) : 0;
+    priorReceipt = turn.receiptCounter ?? 0;
     if (turn.receipts.size && turn.beforeReset) unmatched = null;
     for (const [model, receipt] of turn.receipts) {
       addModelUsage(session.modelUsage, model, receipt);
@@ -4519,7 +4533,10 @@ function readSessionEvent(
     session.previousUsage = null;
     // Receipts before the boundary belong to the closed epoch. Receipts
     // recorded since the boundary may already be included in the reset counter.
-    const boundary = session.counterBoundary?.usage;
+    const boundary =
+      session.counterBoundary && !session.responseTurns.has(turnId)
+        ? session.usage
+        : session.counterBoundary?.usage;
     if (boundary && boundary.total_tokens > (priorLegacy?.total_tokens ?? 0)) {
       priorLegacy = boundary;
       if (attribution) session.counterUsage = boundary;
@@ -4542,21 +4559,22 @@ function readSessionEvent(
       losesCacheWriteDetail(session.previousUsage, ownUsage)
     )
       return;
-    const hadPreviousUsage = session.previousUsage !== null;
+    const baseline = session.previousUsage;
     const delta =
-      session.previousUsage === null
-        ? ownUsage
-        : subtractTokenUsage(ownUsage, session.previousUsage);
+      baseline === null ? ownUsage : subtractTokenUsage(ownUsage, baseline);
     session.previousUsage = ownUsage;
     const at = sessionStartedAt(event["timestamp"]);
     if (attribution && at !== null && at < Date.parse(attribution.startedAt))
       session.responseBaseline = usage.total_tokens;
     if (!attributable) return;
     if (turnId !== null)
-      usageForTurn(session, turnId).firstCounter ??= usage.total_tokens;
+      usageForTurn(session, turnId).firstCounter ??= {
+        total: usage.total_tokens,
+        baseline: delta === null ? ownUsage : baseline,
+        model: session.model,
+      };
     if (delta !== null) {
-      const model =
-        !hadPreviousUsage && responseUsageObserved ? null : session.model;
+      const model = !baseline && responseUsageObserved ? null : session.model;
       addModelUsage(session.counterModelUsage, model, delta);
       if (turnId !== null)
         addModelUsage(

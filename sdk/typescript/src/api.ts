@@ -6,7 +6,11 @@ import { scanPreflightCodexConfig } from "./preflight-config.js";
 import { captureOriginalReasoningSummary } from "./reasoning-summary.js";
 export { scanPreflightCodexConfig } from "./preflight-config.js";
 import { resumeSelectedDeepScan } from "./deep-scan-finalization.js";
-import { recoverSelectedScanStartup } from "./selected-scan-recovery.js";
+import {
+  completeScan,
+  deepWorkerReceipts,
+  recoverSelectedScanStartup,
+} from "./selected-scan-recovery.js";
 import {
   explicitlyCanceled,
   hostedScanFailureStatus,
@@ -2392,6 +2396,18 @@ export class CodexSecurity {
       }
       return result;
     };
+    const usageObservers = {
+      onMeasurement: (measurement: Readonly<ScanUsageMeasurement>) => {
+        latestMeasurement = measurement;
+        if (this.#operationTelemetry !== null)
+          this.#operationTelemetry.measurement = measurement;
+        notifyObserver(options, "onMeasurement")(measurement);
+      },
+      onUsage: options.onUsage && notifyObserver(options, "onUsage"),
+      onUsageObservation:
+        options.onUsageObservation &&
+        notifyObserver(options, "onUsageObservation"),
+    };
     const recoverStartup = async (
       startupError: unknown,
     ): Promise<ScanResult> => {
@@ -2418,10 +2434,27 @@ export class CodexSecurity {
           selectedDeepFinalization = true;
           scanDir = scan.scanDir;
           notifyObserver(options, "onOutputDirReady")(scan.scanDir);
-          notifyObserver(options, "onScanRegistered")(scan);
+          notifyObserver(
+            options,
+            "onScanRegistered",
+          )({
+            ...scan,
+            ...(cyberAccessProgram === undefined ? {} : { cyberAccessProgram }),
+          });
         },
         cost: (cost) =>
           notifyObserver(options, "onCost")(cost, options.maxCostUsd),
+        usageObservers,
+        completed: (completion, targetWarnings, fallback) => {
+          activeScan = null;
+          notifyScanLifecycle(options, completion["scan"]);
+          notifyCompletionWarnings(
+            options,
+            completion,
+            targetWarnings,
+            fallback,
+          );
+        },
         collect: async (context) => {
           const result = await collectResult(
             {
@@ -2462,26 +2495,7 @@ export class CodexSecurity {
         },
       });
       if (recovered === null) throw startupError;
-      activeScan = null;
       return recovered;
-    };
-    const recoverCompletedScan = async (
-      commandOptions: WorkbenchCommandOptions,
-      scanId: string,
-      error: unknown,
-      completionArgs: readonly string[],
-    ): Promise<JsonObject> => {
-      const saved = await workbench(commandOptions, [
-        "get-scan",
-        "--scan-id",
-        scanId,
-      ]).catch(() => null);
-      const savedScan = saved?.["scan"];
-      const progress = isRecord(savedScan) ? savedScan["progress"] : null;
-      if (!isRecord(progress) || progress["status"] !== "complete") throw error;
-      // A lost response can follow a durable seal. Only the existing normal
-      // completion command can validate and return that committed receipt.
-      return workbench(commandOptions, completionArgs);
     };
     const terminalScanTurnStatus = () =>
       scanTurnStatus === "completed" || scanTurnStatus === "failed"
@@ -3405,14 +3419,7 @@ export class CodexSecurity {
         scanDirectory: scanDir,
         ...(mode === "deep"
           ? {
-              workerReceipts: {
-                directory: join(
-                  await canonicalConfigPath(join(stateDirectory, "codex-home")),
-                  "worker-usage",
-                  scanId,
-                ),
-                scanId,
-              },
+              workerReceipts: await deepWorkerReceipts(stateDirectory, scanId),
             }
           : {}),
         onObservationError: warnTrackingError,
@@ -3435,20 +3442,7 @@ export class CodexSecurity {
                   directDeepScan,
                 ),
         maxCostUsd: options.maxCostUsd,
-        onMeasurement: (measurement) => {
-          latestMeasurement = measurement;
-          if (this.#operationTelemetry !== null)
-            this.#operationTelemetry.measurement = measurement;
-          notifyObserver(options, "onMeasurement")(measurement);
-        },
-        onUsage:
-          options.onUsage === undefined
-            ? undefined
-            : (usage) => notifyObserver(options, "onUsage")(usage),
-        onUsageObservation:
-          options.onUsageObservation === undefined
-            ? undefined
-            : notifyObserver(options, "onUsageObservation"),
+        ...usageObservers,
         onActivity:
           options.onActivity === undefined
             ? undefined
@@ -4357,19 +4351,11 @@ export class CodexSecurity {
       });
       if (hosted) await snapshotHostedSources(scanDir, result.manifest);
       checkOpen();
-      const completionArgs = [
-        "complete-scan",
-        "--scan-id",
-        scanId,
-        ...(completionCost === null
-          ? []
-          : ["--cost-json", JSON.stringify(completionCost)]),
-      ];
-      const completion = await workbench(
+      const completion = await completeScan(
+        workbench,
         workbenchOptions,
-        completionArgs,
-      ).catch((error) =>
-        recoverCompletedScan(workbenchOptions, scanId, error, completionArgs),
+        scanId,
+        completionCost,
       );
       stopHeadDriftMonitor?.();
       activeScan = null;
@@ -4650,10 +4636,6 @@ export class CodexSecurity {
           const budgetScanId = activeScan.id;
           const completionCost =
             measuredScanCost(snapshot.measurement) ?? snapshot.cost;
-          const budgetCost =
-            verifiedCost && verifiedCost.coverage !== "partial"
-              ? (completionCost ?? verifiedCost)
-              : { lowerBound: failure.cost };
           const completionOptions = {
             ...activeScan.options,
             signal: callerSignal,
@@ -4683,22 +4665,18 @@ export class CodexSecurity {
                 workbench(completionOptions, args, input),
             });
           }
-          const completion = await workbench(completionOptions, [
-            "complete-budget-exhausted-scan",
-            "--scan-id",
+          const completion = await completeScan(
+            workbench,
+            completionOptions,
             budgetScanId,
-            "--cost-json",
-            JSON.stringify(budgetCost),
-            `--message=${failure.message}`,
-          ]).catch((error) =>
-            recoverCompletedScan(completionOptions, budgetScanId, error, [
-              "complete-scan",
-              "--scan-id",
-              budgetScanId,
-              ...(completionCost
-                ? ["--cost-json", JSON.stringify(completionCost)]
-                : []),
-            ]),
+            completionCost ?? verifiedCost ?? null,
+            {
+              message: failure.message,
+              lowerBound:
+                verifiedCost && verifiedCost.coverage !== "partial"
+                  ? undefined
+                  : failure.cost,
+            },
           );
           if (terminalTurnStatus !== null)
             await finalizeScanUsage(

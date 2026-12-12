@@ -1010,6 +1010,35 @@ def merge_result_reference(connection: Any, worker: Any) -> tuple[str, str] | No
     return tuple(references[0]) if references else None
 
 
+def _selected_reducer_reference(connection: Any, scan: Any, worker: Any) -> tuple[str, str] | None:
+    # The final reducer has no successor to record its result. Some previews
+    # saved the selected bytes without a complete attempt record.
+    row = connection.execute(
+        "SELECT finalization_input_json FROM deep_scan_runs WHERE scan_id = ? "
+        "AND workflow_version = 'deep-security-scan/v2' AND finalization_input_json IS NOT NULL",
+        (scan["id"],),
+    ).fetchone()
+    selection = json.loads(row[0]) if row else None
+    if not isinstance(selection, dict) or selection.get("version") != 1:
+        return None
+    path, digest = selection.get("resultPath"), selection.get("resultSha256")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return None
+    scan_dir, output = Path(scan["scan_dir"]), Path(worker["artifact_dir"])
+    if not output.is_relative_to(scan_dir):
+        return None
+    # Only this worker's own result or snapshot can supply the missing receipt.
+    root = output.relative_to(scan_dir).as_posix()
+    if path not in (
+        f"{root}/result.json",
+        f"{root}/accepted-{digest}.json",
+        f"{root}/accepted/{digest}.json",
+        f"{root}/checkpoints/{digest}.json",
+    ):
+        return None
+    return str(scan_dir / path), digest
+
+
 def _saved_worker_inputs(connection: Any, scan: Any) -> tuple[list[dict[str, Any]], dict[str, str]]:
     scan_dir = Path(scan["scan_dir"])
     # Keep earlier attempts bound to their original bytes even after a retry.
@@ -1036,7 +1065,10 @@ def _saved_worker_inputs(connection: Any, scan: Any) -> tuple[list[dict[str, Any
             and worker["status"] == "succeeded"
             and worker["kind"] in {"discovery", "dedup"}
         ):
-            reference = merge_result_reference(connection, worker) or reference
+            recorded = merge_result_reference(connection, worker)
+            if recorded is None and worker["kind"] == "dedup":
+                recorded = _selected_reducer_reference(connection, scan, worker)
+            reference = recorded or reference
         if not reference:
             continue
         path, digest = reference

@@ -147,13 +147,16 @@ async function seedAcceptedSelection({
   historicalFindings?: boolean;
   terminalReason: "capped" | "saturated";
 }): Promise<{ resultPath: string }> {
-  await runWorkbench(workbenchOptions, [
-    "begin-deep-scan",
-    "--scan-id",
-    scanId,
-    "--thread-id",
-    threadId,
+  const owner = ["--scan-id", scanId, "--thread-id", threadId];
+  await runWorkbench(workbenchOptions, ["begin-deep-scan", ...owner]);
+  const claim = await runWorkbench(workbenchOptions, [
+    "claim-deep-scan-coordinator",
+    ...owner,
   ]);
+  expect(claim["coordinatorDisposition"]).toBe("claimed");
+  const { coordinatorGeneration } = claim["deepScan"] as {
+    coordinatorGeneration: number;
+  };
   const draft = {
     scanId,
     complete: true,
@@ -239,7 +242,7 @@ async function seedAcceptedSelection({
       "--scan-id",
       scanId,
       "--coordinator-generation",
-      "2",
+      String(coordinatorGeneration),
       "--terminal-reason",
       terminalReason,
       "--manifest-path",
@@ -969,6 +972,28 @@ for (const {
       resumedStartup = true;
       client = makeClient();
       if (initialResumeUsage) await recordBudgetUsage();
+      if (outcome === "restart-missing-knowledge") {
+        // A comparison worker can leave a usage receipt without a discovery row or log.
+        const directory = join(codexHome, "worker-usage", scanId);
+        await mkdir(directory, { recursive: true });
+        await writeFile(
+          join(directory, "compare.json"),
+          JSON.stringify({
+            schemaVersion: 1,
+            source: "codex_sdk",
+            usageScope: "thread_cumulative",
+            scanId,
+            kind: "compare",
+            attemptId: "compare",
+            threadId: "comparison-worker",
+            usage: {
+              input_tokens: 100,
+              cached_input_tokens: 0,
+              output_tokens: 20,
+            },
+          }),
+        );
+      }
     }
 
     async function rejectResumeValidation() {
@@ -1315,6 +1340,8 @@ for (const {
     }
 
     async function completePublication() {
+      const lifecycles: string[] = [];
+      const measuredTokens: number[] = [];
       if (excludePaths) {
         await expect(
           client.run(repository, {
@@ -1329,6 +1356,10 @@ for (const {
         mode: "deep",
         excludePaths,
         ownerSuggestions: recoverOwners,
+        onLifecycle: (scan) => lifecycles.push(scan.status),
+        onMeasurement: ({ usage }) => {
+          if (usage) measuredTokens.push(usage.input_tokens);
+        },
         ...(outcome === "restart-missing-knowledge"
           ? { knowledgeBasePaths: [join(root, "missing-knowledge.md")] }
           : {}),
@@ -1340,6 +1371,15 @@ for (const {
         ...(restart ? { resumeScanId: scanId, outputDir: scanDir } : {}),
       });
       expect(result.threadId).toBe(threadId);
+      if (recoveryBudget && !unpricedUsage)
+        expect(measuredTokens).toContain(1_250);
+      if (outcome === "restart-missing-knowledge")
+        expect(measuredTokens).toContain(100);
+      if (recoveryBudget && unpricedUsage) {
+        expect(warnings.join(" ")).toContain("partial, total unknown");
+        expect(warnings.join(" ")).not.toContain("limit could not be verified");
+      }
+      if (restart) expect(lifecycles).toEqual(["completed"]);
       if (recoverOwners)
         expect(result.requestedCyberAccessProgram).toBe("daybreak_blue");
       if (outcome === "restart-missing-logs") {

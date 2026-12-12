@@ -8,6 +8,8 @@ import {
   CodexSdkWorkerExecutor,
   captureWorkerLaunches,
   fakeCodexFixture,
+  loadDeepScanExecutionSettings,
+  restoredDeepScanWorkerSettings,
   workerRequest,
 } from "./deep_scan_executor_fixture.ts";
 import { replaceEnvironment, restoreEnv } from "./support/fake-codex-source.ts";
@@ -101,6 +103,27 @@ export async function testWorkerCyberAccessSettings() {
       gate: false,
       tier: "default",
     },
+    {
+      name: "a private profile cannot supply the missing selections of a saved run",
+      recorded: await loadDeepScanExecutionSettings({
+        executionSettings: {
+          version: 1,
+          settings: { codexPath: process.execPath, codexHome: root },
+        },
+        usageOwner: null,
+      }),
+      config: {
+        ...base,
+        model: "continuation-model",
+        model_provider: "continuation-provider",
+        "features.api_key_model_discovery": true,
+        model_reasoning_effort: "high",
+        model_reasoning_summary: "detailed",
+      },
+      snapshot: { native_profile: "private" },
+      daybreak: true,
+      cli: false,
+    },
   ];
   const restore = replaceEnvironment({
     CODEX_HOME: root,
@@ -125,13 +148,17 @@ export async function testWorkerCyberAccessSettings() {
       if (c.config) await writeFile(configPath, stringify(c.config));
       if (c.snapshot)
         await writeFile(deepPath, stringify({ worker_runtime: c.snapshot }));
-      const executor = new CodexSdkWorkerExecutor({
-        parentSandbox,
-        parentTurn: c.parentTurn,
-        serviceTier: c.parentServiceTier,
-      });
+      const executor = new CodexSdkWorkerExecutor(
+        c.recorded
+          ? restoredDeepScanWorkerSettings(c.recorded, parentSandbox)
+          : {
+              parentSandbox,
+              parentTurn: c.parentTurn,
+              serviceTier: c.parentServiceTier,
+            },
+      );
       const request = workerRequest(prompt, root);
-      if (c.snapshot) {
+      if (c.snapshot && c.parentTurn) {
         await writeFile(path.join(root, "thread.read-fails-once"), "");
         launches.length = 0;
         await assert.rejects(
@@ -163,8 +190,13 @@ export async function testWorkerCyberAccessSettings() {
           Boolean(c.parentTurn && !resumeThreadId),
           c.name,
         );
+        if (c.recorded) assertFlagPair(worker.argv, "--profile", "private");
         for (const { argv } of [worker, preflight]) {
           assertConfigOverrides(argv, {
+            model: undefined,
+            model_provider: undefined,
+            model_reasoning_effort: undefined,
+            model_reasoning_summary: undefined,
             daybreak: c.daybreak,
             service_tier: c.tier,
             "features.cli_daybreak": c.cli,

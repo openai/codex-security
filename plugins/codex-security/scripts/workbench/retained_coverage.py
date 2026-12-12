@@ -366,13 +366,14 @@ def merge_saved_results(
                     warnings.append(f"Preserved unreadable checkpoint {relative}: {exc}")
 
     if frozen_source_digests is not None:
-        source_digests.update(
-            {
-                path: digest
-                for path, digest in frozen_source_digests.items()
-                if _is_source_order_snapshot(path)
-            }
-        )
+        for path, digest in frozen_source_digests.items():
+            if _is_source_order_snapshot(path):
+                source_digests[path] = digest
+            # Older publications retained head snapshots alongside accepted worker results.
+            # Replay only these recorded observations, even if the live head has moved.
+            elif (directory := _checkpoint_head_directory(path)) is not None:
+                if owner := worker_attempts.get(directory.as_posix()):
+                    paths[path] = owner[0]
         paths = {
             relative: worker_id
             for relative, worker_id in paths.items()

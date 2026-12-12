@@ -16,8 +16,7 @@ with sqlite3.connect(payload["database"]) as connection:
         "SELECT created_at FROM deep_scan_runs WHERE scan_id = ?", (scan_id,)
     ).fetchone()[0]
     connection.execute(
-        "UPDATE deep_scan_runs SET workflow_version = 'deep-security-scan/v2', "
-        "coordinator_generation = 2, phase = 'reducing', "
+        "UPDATE deep_scan_runs SET phase = 'reducing', "
         "discovery_runs_dispatched = 2, completion_sequence = 2, "
         "consecutive_no_new = 2, stop_after_no_new = 2, max_discovery_runs = 2 "
         "WHERE scan_id = ?",

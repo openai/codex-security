@@ -532,9 +532,8 @@ export function restoredDeepScanWorkerSettings(
       ? {}
       : { runtimeConfigSource: settings.runtimeConfigSource }),
     parentCyberAccessProgram: settings.cyberAccessProgram,
-    ...(settings.runtimeSettings === undefined
-      ? {}
-      : { runtimeSettings: settings.runtimeSettings }),
+    // Older snapshots may contain only the bound executable and home.
+    runtimeSettings: settings.runtimeSettings ?? {},
     parentSandbox: {
       // Named read access comes from the current parent, including when resuming.
       ...(currentParentSandbox.pluginReadRoot === undefined

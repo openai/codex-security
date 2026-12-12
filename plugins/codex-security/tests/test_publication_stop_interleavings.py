@@ -34,6 +34,58 @@ def saved_selection(connection, scan, accepted, omitted=None, *, reason="saturat
     return selection
 
 
+@pytest.mark.parametrize("attempt", ["missing", "path-only", "digest-only"])
+@pytest.mark.parametrize("changed", [False, True])
+def test_stopping_uses_selected_result_with_incomplete_attempt(
+    workbench_db, publication_scan, attempt, changed
+):
+    scan = publication_scan()
+    result, accepted, _ = accept_reducer(workbench_db, scan)
+    saved_selection(workbench_db, scan, accepted)
+    with workbench_db:
+        if attempt == "missing":
+            workbench_db.execute("DELETE FROM deep_scan_attempts")
+        elif attempt == "path-only":
+            workbench_db.execute("UPDATE deep_scan_attempts SET accepted_result_sha256 = NULL")
+        else:
+            workbench_db.execute("UPDATE deep_scan_attempts SET accepted_result_path = NULL")
+
+    # The replaceable output is present but has no authority once selection commits.
+    result.write_bytes(accepted.read_bytes() + b" ")
+    if changed:
+        accepted.write_bytes(accepted.read_bytes() + b" ")
+    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+
+    stopped = scan.fail()
+    sources = scan.manifest()["preservedSources"]
+    assert result.relative_to(scan.scan_dir).as_posix() not in sources
+    assert (accepted.relative_to(scan.scan_dir).as_posix() in sources) == (not changed)
+    assert stopped["findingCount"] == (0 if changed else 1)
+
+
+@pytest.mark.parametrize("invalid", ["unrelated", "nested", "path", "digest"])
+def test_stopping_does_not_attribute_an_unowned_selection(workbench_db, publication_scan, invalid):
+    scan = publication_scan()
+    result, accepted, _ = accept_reducer(workbench_db, scan)
+    selection = saved_selection(workbench_db, scan, accepted)
+    if invalid in {"unrelated", "nested"}:
+        other = scan.scan_dir if invalid == "unrelated" else result.parent
+        moved = other / "another-worker" / "accepted" / accepted.name
+        moved.parent.mkdir(parents=True)
+        accepted.rename(moved)
+        selection["resultPath"] = moved.relative_to(scan.scan_dir).as_posix()
+    else:
+        selection["resultPath" if invalid == "path" else "resultSha256"] = [accepted.stem]
+    with workbench_db:
+        workbench_db.execute("DELETE FROM deep_scan_attempts")
+        workbench_db.execute(
+            "UPDATE deep_scan_runs SET finalization_input_json = ?", (json.dumps(selection),)
+        )
+    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    assert scan.fail()["findingCount"] == 0
+    assert scan.manifest()["status"] == "failed"
+
+
 def reject_worker_candidate(scan, result):
     reported = save_disposition(scan, result.parent, "reported")
     result.write_text(json.dumps(reported))

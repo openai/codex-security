@@ -769,9 +769,72 @@ def test_delayed_response_receipt_resolves_missing_cumulative_usage(
     assert warnings == set()
 
 
+def test_delayed_receipt_leaves_conflicting_cache_counts_unclassified(tmp_path, scan_usage):
+    at = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
+    receipt = _counted_receipt(at, "late", 100, 100)
+    receipt["payload"]["turn_id"] = "first"
+    events = [
+        _event(at, "turn_context", {"turn_id": "first", "model": "native"}),
+        _event(at, "turn_context", {"turn_id": "second", "model": "legacy"}),
+        _token_event(at, 150, 0, cached_input_tokens=100),
+        receipt,
+    ]
+    result = _measure_rollout(
+        scan_usage, _rollout(tmp_path, "parent", events), at, at, thread_id="parent"
+    )
+    assert result.tokens == _counts(150, 0, 0)
+    assert result.warnings == {"token_breakdown_unavailable"}
+
+
+@pytest.mark.parametrize("prior", [0, 70, 100])
+@pytest.mark.parametrize("restart", [None, "new-turn", "reconnect"])
+def test_delayed_receipt_overlaps_only_later_counters_in_the_same_epoch(
+    tmp_path, scan_usage, prior, restart
+):
+    at = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
+    events = [
+        _event(at, "turn_context", {"turn_id": "a", "model": "native"}),
+        *([_token_event(at, prior, 0, cached_input_tokens=30)] if prior else []),
+        _event(at, "turn_context", {"turn_id": "b", "model": "legacy"}),
+        _token_event(at, 150, 0, cached_input_tokens=45),
+    ]
+    if restart:
+        events += [
+            _event(at, "session_meta", {"id": "parent"})
+            if restart == "reconnect"
+            else _event(at, "turn_context", {"turn_id": "c", "model": "legacy"}),
+            _token_event(at, 20, 0, cached_input_tokens=5),
+        ]
+    events.append(
+        _receipt(
+            at,
+            "late",
+            _tokens(100, cached_input_tokens=30, cache_write_input_tokens=0),
+            turn_id="a",
+            model="native",
+        )
+    )
+    models = {}
+    result = _measure_rollout(
+        scan_usage,
+        _rollout(tmp_path, "parent", events),
+        at,
+        at,
+        thread_id="parent",
+        model_usage=models,
+    )
+    assert result.tokens == (_counts(170, 50, 0) if restart else _counts(150, 45, 0))
+    assert result.warnings == ({"token_counter_regressed"} if restart else set())
+    assert models == {
+        "native": _counts(100, 30, 0),
+        "legacy": _counts(70, 20, 0) if restart else _counts(50, 15, 0),
+    }
+
+
 @pytest.mark.parametrize("counter", [50, 150])
 @pytest.mark.parametrize("index", [1, 3, 4])
-def test_counter_after_receipt_only_reconnect(tmp_path, workbench_api, counter, index):
+@pytest.mark.parametrize("partial", [False, True])
+def test_counter_after_reconnect(tmp_path, workbench_api, counter, index, partial):
     reader = sys.modules["workbench_scan_usage"]
     start = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
     events = [
@@ -780,9 +843,15 @@ def test_counter_after_receipt_only_reconnect(tmp_path, workbench_api, counter, 
         _event(start, "turn_context", {"turn_id": "second", "model": "legacy"}),
         _token_event(start, counter, 0),
     ]
-    receipt = _counted_receipt(start, "a", 100, 100)
-    receipt["payload"]["turn_id"] = "first"
-    events.insert(index, receipt)
+    receipts = [_counted_receipt(start, "a", 60 if partial else 100, 100)]
+    if partial:
+        # The earlier response can arrive last without lowering the thread total.
+        receipts.append(_counted_receipt(start, "b", 40, 40))
+    for receipt in receipts:
+        receipt["payload"]["turn_id"] = "first"
+    events[index:index] = receipts
+    if partial:
+        events.insert(1, _token_event(start, 40, 0))
     if index == 4:
         events.append(_token_event(start, counter + 10, 0))
     models = {}

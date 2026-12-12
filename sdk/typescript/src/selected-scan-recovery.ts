@@ -43,6 +43,57 @@ import {
 } from "./targets.js";
 import type { TurnResultMetadata } from "./result.js";
 
+export async function deepWorkerReceipts(
+  stateDirectory: string,
+  scanId: string,
+) {
+  const home = await canonicalConfigPath(join(stateDirectory, "codex-home"));
+  return { directory: join(home, "worker-usage", scanId), scanId };
+}
+
+/** A lost reply can follow a durable seal. Validate it with ordinary completion,
+ * even when the original request was a one-time budget stop. */
+export async function completeScan(
+  workbench: typeof runWorkbench,
+  command: WorkbenchCommandOptions,
+  scanId: string,
+  cost: Readonly<ScanCost> | ReturnType<typeof measuredScanCost>,
+  budget?: { message: string; lowerBound?: Readonly<ScanCost> },
+): Promise<JsonObject> {
+  const normal = [
+    "complete-scan",
+    "--scan-id",
+    scanId,
+    ...(cost === null ? [] : ["--cost-json", JSON.stringify(cost)]),
+  ];
+  const args =
+    budget === undefined
+      ? normal
+      : [
+          "complete-budget-exhausted-scan",
+          "--scan-id",
+          scanId,
+          "--cost-json",
+          JSON.stringify(
+            budget.lowerBound ? { lowerBound: budget.lowerBound } : cost,
+          ),
+          `--message=${budget.message}`,
+        ];
+  try {
+    return await workbench(command, args);
+  } catch (error) {
+    const saved = await workbench(command, [
+      "get-scan",
+      "--scan-id",
+      scanId,
+    ]).catch(() => null);
+    const scan = saved?.["scan"];
+    const progress = isRecord(scan) ? scan["progress"] : undefined;
+    if (!isRecord(progress) || progress["status"] !== "complete") throw error;
+    return workbench(command, normal);
+  }
+}
+
 /** Recover publication only when a saved selection outlived its startup inputs. */
 export async function recoverSelectedScanStartup<T>(input: {
   repository: string;
@@ -66,6 +117,15 @@ export async function recoverSelectedScanStartup<T>(input: {
     recipe: Record<string, unknown>,
   ) => void;
   cost: (cost: Readonly<ScanCost>) => void;
+  usageObservers: Pick<
+    ScanOptions,
+    "onMeasurement" | "onUsage" | "onUsageObservation"
+  >;
+  completed: (
+    completion: JsonObject,
+    targetWarnings: unknown,
+    fallback?: string,
+  ) => void;
   collect: (context: {
     scanDir: string;
     threadId: string;
@@ -251,6 +311,11 @@ export async function recoverSelectedScanStartup<T>(input: {
       model,
       pricingContext,
       scanDirectory: scanDir,
+      workerReceipts: await deepWorkerReceipts(
+        stateDirectory,
+        options.resumeScanId,
+      ),
+      ...input.usageObservers,
       ...(options.maxCostUsd === undefined
         ? {}
         : {
@@ -286,6 +351,8 @@ export async function recoverSelectedScanStartup<T>(input: {
       runWorkbench: (args, payload) => input.workbench(command, args, payload),
     });
     const budgetCost = snapshot.cost ?? lowerBound;
+    const completeCost =
+      snapshot.cost !== null && snapshot.cost.coverage !== "partial";
     const budgetError =
       options.maxCostUsd !== undefined &&
       budgetCost !== null &&
@@ -294,32 +361,11 @@ export async function recoverSelectedScanStartup<T>(input: {
             options.maxCostUsd,
             budgetCost,
             scanDir,
+            completeCost,
           )
         : null;
     const completionCost =
       measuredScanCost(snapshot.measurement) ?? snapshot.cost;
-    const completionArgs =
-      budgetError === null
-        ? [
-            "complete-scan",
-            "--scan-id",
-            options.resumeScanId,
-            ...(completionCost === null
-              ? []
-              : ["--cost-json", JSON.stringify(completionCost)]),
-          ]
-        : [
-            "complete-budget-exhausted-scan",
-            "--scan-id",
-            options.resumeScanId,
-            "--cost-json",
-            JSON.stringify(
-              snapshot.cost && snapshot.cost.coverage !== "partial"
-                ? completionCost
-                : { lowerBound: budgetCost },
-            ),
-            `--message=${budgetError.message}`,
-          ];
     const preparation =
       budgetError === null
         ? await input.workbench(command, [
@@ -328,50 +374,24 @@ export async function recoverSelectedScanStartup<T>(input: {
             options.resumeScanId,
           ])
         : undefined;
-    const completion = await input
-      .workbench(command, completionArgs)
-      .catch(async (error: unknown) => {
-        const context = await input.workbench(command, [
-          "get-scan",
-          "--scan-id",
-          options.resumeScanId!,
-        ]);
-        const scan = context["scan"];
-        if (
-          !isRecord(scan) ||
-          !isRecord(scan["progress"]) ||
-          scan["progress"]["status"] !== "complete"
-        )
-          throw error;
-        return input.workbench(command, [
-          "complete-scan",
-          "--scan-id",
-          options.resumeScanId!,
-        ]);
-      });
-    const targetWarnings = new Set([
-      ...(Array.isArray(preparation?.["targetWarnings"])
-        ? preparation["targetWarnings"]
-        : []),
-      ...(Array.isArray(completion["targetWarnings"])
-        ? completion["targetWarnings"]
-        : []),
-    ]);
-    const completed = completion["scan"];
-    if (isRecord(completed) && Array.isArray(completed["warnings"])) {
-      for (const warning of completed["warnings"])
-        if (typeof warning === "string")
-          input.warn(
-            warning,
-            targetWarnings.has(warning)
-              ? { kind: "target_changed" }
-              : undefined,
-          );
-    }
-    if (
-      options.maxCostUsd !== undefined &&
-      (snapshot.cost === null || snapshot.cost.coverage === "partial")
-    )
+    const completion = await completeScan(
+      input.workbench,
+      command,
+      options.resumeScanId,
+      completionCost,
+      budgetError
+        ? {
+            message: budgetError.message,
+            lowerBound: completeCost ? undefined : budgetError.cost,
+          }
+        : undefined,
+    );
+    input.completed(
+      completion,
+      preparation?.["targetWarnings"],
+      budgetError?.message,
+    );
+    if (!budgetError && options.maxCostUsd !== undefined && !completeCost)
       input.warn(
         "Scan completed, but its cost limit could not be verified because model pricing or token usage is unavailable.",
       );
