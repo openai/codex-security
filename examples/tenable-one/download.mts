@@ -50,8 +50,7 @@ export function tenableRequest(
       throw new Error("Invalid Tenable request path");
     const retries = method === "GET" && path.includes("/download/") ? 4 : 0;
     for (let attempt = 0; ; attempt++) {
-      // Never follow a redirect with X-ApiKeys. Discard server bodies and
-      // transport diagnostics on failure, since both can reflect credentials.
+      // Do not forward X-ApiKeys to a redirect destination.
       const response = await send("https://cloud.tenable.com" + path, {
         method,
         headers:
@@ -61,8 +60,6 @@ export function tenableRequest(
         body: payload === undefined ? undefined : JSON.stringify(payload),
         redirect: "manual",
         signal: AbortSignal.timeout(30000),
-      }).catch(() => {
-        throw new Error("Tenable request failed");
       });
       const reader = response.body?.getReader();
       try {
@@ -70,9 +67,7 @@ export function tenableRequest(
           const chunks: Uint8Array[] = [];
           let size = 0;
           while (reader) {
-            const { done, value } = await reader.read().catch(() => {
-              throw new Error("Could not read Tenable response");
-            });
+            const { done, value } = await reader.read();
             if (done) break;
             size += value.byteLength;
             if (size > maxBytes)
@@ -96,18 +91,16 @@ export function tenableRequest(
 }
 
 function json(bytes: Buffer): Record<string, unknown> {
-  try {
-    // Preserve integer syntax: fractional and exponential chunk IDs are invalid.
-    const result = JSON.parse(
-      new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-      (_key: string, value: unknown, context?: { source?: string }) =>
-        typeof value === "number" && /[.eE]/u.test(context?.source ?? "")
-          ? null
-          : value,
-    );
-    if (result && typeof result === "object" && !Array.isArray(result))
-      return result;
-  } catch {}
+  // Fractional and exponential chunk IDs are invalid.
+  const result = JSON.parse(
+    new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+    (_key: string, value: unknown, context?: { source?: string }) =>
+      typeof value === "number" && /[.eE]/u.test(context?.source ?? "")
+        ? null
+        : value,
+  );
+  if (result && typeof result === "object" && !Array.isArray(result))
+    return result;
   throw new Error("Invalid Tenable JSON response");
 }
 
@@ -159,7 +152,9 @@ async function* exportChunks(
       return;
     }
     if (status["status"] !== "QUEUED" && status["status"] !== "PROCESSING")
-      throw new Error("Tenable export ended with an unexpected status");
+      throw new Error(
+        `Tenable export ${uuid(exportId)} ended with status ${status["status"]}`,
+      );
     await sleep();
   }
   throw new Error("Tenable export did not finish within 60 polls");
