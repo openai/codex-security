@@ -306,6 +306,14 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
                     and all(_valid_rollout_counts(row) for row in counts.values())
                 ):
                     allowed.add("rolloutCounts")
+                    observed = cost.get("sdkObservedAt")
+                    if (
+                        isinstance(observed, dict)
+                        and observed
+                        and observed.keys() <= counts.keys()
+                        and all(usage_timestamp(at) is not None for at in observed.values())
+                    ):
+                        allowed.add("sdkObservedAt")
                     write_bounds = times
                     confirmations = cost.get("sdkConfirmations")
                     if (

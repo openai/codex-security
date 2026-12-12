@@ -27,6 +27,7 @@ from workbench.usage_clocks import (
     RolloutUsage,
     _breakdown,
     _confirmed_write_times,
+    _merge_rollout_clocks,
     _prefer_usage,
     _preserves_sdk_count,
     _retain_reported_writes,
@@ -83,6 +84,7 @@ def stored_scan_cost_fields(value: str | None, *, for_merge: bool = False) -> di
             ("rolloutCounts", dict),
             ("sdkCutoffs", dict),
             ("sdkConfirmations", dict),
+            ("sdkObservedAt", dict),
             ("tokenScope", list),
             ("tokenAttempts", list),
             ("tokenWrites", int),
@@ -174,6 +176,11 @@ def merge_scan_usage_fields(
             source["rolloutTimes"] = {
                 key: event.at for key, event in rollout_events.items() if event.at is not None
             }
+            source["sdkObservedAt"] = {
+                key: event.sdk_at
+                for key, event in rollout_events.items()
+                if event.sdk_at is not None
+            }
             source["rolloutWriteTimes"] = {
                 key: event.writes_at
                 for key, event in rollout_events.items()
@@ -257,46 +264,7 @@ def merge_scan_usage_fields(
         token_scope = source.get("tokenScope", selected.get("coverageScope", []))
         if "tokensUpdatedAt" in usage:
             if source.get("rolloutTimes"):
-                merged["rolloutTimes"] = source["rolloutTimes"]
-                if source.get("rolloutWriteTimes"):
-                    merged["rolloutWriteTimes"] = source["rolloutWriteTimes"]
-                if source.get("rolloutCounts"):
-                    counts = source["rolloutCounts"]
-                    merged["rolloutCounts"] = counts
-                    # Retire a clock only when its replacement wins. A
-                    # rejected retry still uses the original contributors.
-                    cutoffs = {}
-                    confirmations = {}
-                    times = source["rolloutTimes"]
-                    for prior in observations:
-                        prior_counts = prior.get("rolloutCounts", {})
-                        confirmed = _sdk_confirmations(prior)
-                        prior_cutoffs = prior.get("sdkCutoffs", {})
-                        for key in dict.fromkeys((*confirmed, *prior_cutoffs)):
-                            old = prior_counts.get(key)
-                            if key not in counts or old is None:
-                                continue
-                            if not _same_sdk_count(counts[key], old):
-                                continue
-                            # The confirmation dates the breakdown, even when
-                            # a partial reading supplies more known writes.
-                            if key in confirmed and (
-                                key not in times or times[key] == confirmed[key]
-                            ):
-                                confirmations[key] = confirmed[key]
-                            if key in times or key not in prior_cutoffs:
-                                continue
-                            clocks = prior_cutoffs[key]
-                            if isinstance(clocks, str):
-                                cutoffs[key] = clocks
-                            elif clocks != times:
-                                kept = {owner: at for owner, at in clocks.items() if owner in times}
-                                if kept != times:
-                                    cutoffs[key] = kept
-                    if cutoffs:
-                        merged["sdkCutoffs"] = cutoffs
-                    if confirmations:
-                        merged["sdkConfirmations"] = confirmations
+                _merge_rollout_clocks(merged, source, observations)
             if usage.get("source") == "codex_runtime":
                 if source.get("rolloutTokenTime"):
                     merged["rolloutTokenTime"] = True
@@ -742,14 +710,16 @@ def collect_retry_usage(
     }
     counts = _saved_rollout_counts(stored, scope, roles["workers"], parents)
     write_times = stored.get("rolloutWriteTimes", {})
-    stale_writes = _retain_reported_writes(current, events, counts, surviving, write_times, parents)
+    confirmations = _sdk_confirmations(stored)
+    # Without a separate write time, a matching rollout confirmed both
+    # counters together, even if a later parent kept it out of rolloutTimes.
+    stale_writes = _retain_reported_writes(
+        current, events, counts, {**confirmations, **surviving}, write_times, parents
+    )
     if _token_quality(current) < _token_quality(previous):
         return stored, current, False
     originals = _sdk_clocks(stored, counts, times)
     cutoffs = _sdk_cutoffs(originals, times, surviving)
-    # A worker can confirm a count before a different worker's cutoff.
-    # Store that one time separately so workers can share the original clocks.
-    confirmations = _sdk_confirmations(stored)
     # Once a confirmation becomes the worker's own rollout time, an older
     # replay still affects only this worker, not a sibling's correction.
     for key, at in confirmations.items():
@@ -771,7 +741,10 @@ def collect_retry_usage(
             delta = best[field] - reading[field]
             current[field] += delta
             current["byRole"]["workers"][field] += delta
-        events[key] = RolloutEvent(at, best)
+        if best == counts[key]:
+            events[key] = RolloutEvent(at, best, write_times.get(key))
+        else:
+            events[key] = RolloutEvent(at, best)
         if best != reading:
             current["source"] = "codex_runtime"
 
@@ -779,6 +752,13 @@ def collect_retry_usage(
     # stale rollout. Keep that worker's SDK counts in both totals.
     newer: set[str] = set()
     replayed = stale_writes
+    # SDK observations order attempts within the same scan. A newer
+    # attempt cannot by itself validate a replay of the parent rollout.
+    parent_replayed = any(
+        events[key].at is None or _timestamp_ns(events[key].at) < _timestamp_ns(times[key])
+        for key in parents & times.keys() & events.keys()
+    )
+    sdk_times = {} if parent_replayed else stored.get("sdkObservedAt", {})
     for key, cutoff in cutoffs.items():
         if key not in events or key in parents:
             continue
@@ -809,9 +789,16 @@ def collect_retry_usage(
             confirmed = events[key].confirmed(
                 confirmations.get(key), write_times.get(key, times.get(key))
             )
-            events[key] = RolloutEvent(confirmed_at, reading, confirmed.writes_at)
+            events[key] = RolloutEvent(confirmed_at, reading, confirmed.writes_at, confirmed.sdk_at)
             continue
         if at is None:
+            observed = events[key].sdk_at
+            if (
+                observed is not None
+                and key in sdk_times
+                and _timestamp_ns(observed) > _timestamp_ns(sdk_times[key])
+            ):
+                newer.add(key)
             continue
         cutoff = confirmed_at or cutoff
         if cutoff is None or _timestamp_ns(at) > _timestamp_ns(cutoff):
@@ -862,10 +849,10 @@ def collect_retry_usage(
             key not in counts or _corrects_count(reading, counts[key])
         ):
             newer.add(key)
-    if replayed and newer:
+    if replayed and (newer or corrected_writes):
         # Keep an untimed SDK fallback from undoing a sibling's count
         # when a separate worker supplies a dated correction.
-        for key in cutoffs.keys() & events.keys() - newer - parents:
+        for key in (cutoffs.keys() & events.keys()) - newer - corrected_writes - parents:
             event = events[key]
             if (
                 event.at is None
@@ -1175,7 +1162,10 @@ def collect_scan_usage(
             if reading.get("cacheWriteInputTokensReported") is False:
                 counts["cacheWriteInputTokensReported"] = False
             rollout_events[f"thread:{identity}"] = RolloutEvent(
-                at.isoformat() if at else None, counts, write_times.get(identity)
+                at.isoformat() if at else None,
+                counts,
+                write_times.get(identity),
+                reading.get("observedAt") if at is None else None,
             )
     tokens_updated_at = max(rollout_times.values(), default=None)
     if (completed_turn_id is not None or runtime_receipts_used) and tokens_updated_at is not None:
@@ -1982,7 +1972,7 @@ def _read_rollout_usage(
                 continue
             if completed_turn_id is not None and current_turn_id == completed_turn_id:
                 completed_turn_measured = True
-            result.record_snapshot(timestamp, snapshot, legacy_usage, delta)
+            result.record_snapshot(timestamp, snapshot, legacy_usage, delta, reset=reset)
             delta["totalTokens"] = delta["inputTokens"] + delta["outputTokens"]
             if delta["totalTokens"] <= 0 and not refines_classification:
                 continue

@@ -21,6 +21,7 @@ class RolloutUsage:
     snapshot_writes_at: datetime | None = None
     response_writes_at: datetime | None = None
     zero_inputs: int | None = None
+    inputs_before_reset: int = 0
     partial_response: bool = False
 
     def record_snapshot(
@@ -29,25 +30,30 @@ class RolloutUsage:
         snapshot: dict[str, int],
         legacy: dict[str, int],
         delta: dict[str, int],
+        *,
+        reset: bool,
     ) -> None:
         # A cumulative zero can cover several turns, but a reset cannot
         # account for inputs that preceded the new counter.
         self.tokens_updated_at = max(self.tokens_updated_at or timestamp, timestamp)
         flag = "cacheWriteInputTokensReported"
+        before = self.tokens["inputTokens"] + legacy["inputTokens"]
+        if reset:
+            self.inputs_before_reset = before
         if not snapshot["cacheWriteInputTokens"]:
-            if (
-                snapshot.get(flag) is False
-                or legacy["cacheWriteInputTokens"]
-                or self.tokens["cacheWriteInputTokens"]
-            ):
+            if snapshot.get(flag) is False:
                 return
-            turn_inputs = legacy["inputTokens"] + delta["inputTokens"]
-            if snapshot["inputTokens"] == self.tokens["inputTokens"] + turn_inputs:
+            # A zero can date the current counter even when earlier counters
+            # recorded writes. It only fills omissions on inputs it covers.
+            if snapshot["inputTokens"] != before + delta["inputTokens"] - self.inputs_before_reset:
+                return
+            if not self.inputs_before_reset and not self.tokens["cacheWriteInputTokens"]:
                 self.zero_inputs = snapshot["inputTokens"]
-            elif snapshot["inputTokens"] != turn_inputs:
-                return
-            # A reset dates this turn's zero without filling earlier gaps.
-            legacy.pop(flag, None)
+            if (
+                self.inputs_before_reset <= self.tokens["inputTokens"]
+                and not legacy["cacheWriteInputTokens"]
+            ):
+                legacy.pop(flag, None)
             delta.pop(flag, None)
         self.snapshot_writes_at = max(self.snapshot_writes_at or timestamp, timestamp)
 
@@ -86,6 +92,7 @@ class RolloutEvent:
     at: str | None
     counts: dict[str, int]
     writes_at: str | None = None
+    sdk_at: str | None = None
 
     def confirmed(self, at: str | None, saved_write: str | None) -> RolloutEvent:
         """Keep the last actual write report when equal counts confirm a read."""
@@ -93,7 +100,7 @@ class RolloutEvent:
             not self.counts["cacheWriteInputTokens"]
             and self.counts.get("cacheWriteInputTokensReported") is False
         ):
-            return RolloutEvent(at, self.counts)
+            return RolloutEvent(at, self.counts, sdk_at=self.sdk_at)
         reported = self.writes_at or self.at
         if saved_write is not None and (
             reported is None or _timestamp_ns(saved_write) > _timestamp_ns(reported)
@@ -101,7 +108,7 @@ class RolloutEvent:
             reported = saved_write
         if at is None or reported is None or _timestamp_ns(reported) >= _timestamp_ns(at):
             reported = None
-        return RolloutEvent(at, self.counts, reported)
+        return RolloutEvent(at, self.counts, reported, self.sdk_at)
 
     def supplies_writes(self, saved: Mapping[str, int], writes_at: str | None) -> bool:
         """A replay can fill missing writes or correct an earlier write report."""
@@ -158,10 +165,15 @@ def _stale_replay(
     if stale_writes and retired:
         # Keep the cutoff on a flag-only retry, but allow an independent
         # correction to take effect when the replacement preserves the count.
-        if not newer and not any(
-            key in saved
-            and events[key].counts["cacheWriteInputTokens"] > saved[key]["cacheWriteInputTokens"]
-            for key in retired
+        if (
+            not newer
+            and not corrected_writes
+            and not any(
+                key in saved
+                and events[key].counts["cacheWriteInputTokens"]
+                > saved[key]["cacheWriteInputTokens"]
+                for key in retired
+            )
         ):
             return True
     elif any(key not in saved or events[key].counts != saved[key] for key in retired):
@@ -320,3 +332,58 @@ def _prefer_usage(candidate: Mapping[str, Any], previous: Mapping[str, Any]) -> 
         if candidate["cacheWriteInputTokens"] != previous["cacheWriteInputTokens"]:
             return candidate["cacheWriteInputTokens"] > previous["cacheWriteInputTokens"]
     return False
+
+
+def _merge_rollout_clocks(
+    merged: dict[str, Any], source: Mapping[str, Any], observations: tuple[Mapping[str, Any], ...]
+) -> None:
+    """Keep timing evidence for the winning counts, independently of coverage."""
+    merged["rolloutTimes"] = source["rolloutTimes"]
+    if source.get("rolloutWriteTimes"):
+        merged["rolloutWriteTimes"] = source["rolloutWriteTimes"]
+    counts = source.get("rolloutCounts")
+    if not counts:
+        return
+    merged["rolloutCounts"] = counts
+    # An SDK observation orders receipts for one worker. It never dates
+    # the rollout or advances another worker's cutoff.
+    observed = {}
+    for prior in observations:
+        for key, at in prior.get("sdkObservedAt", {}).items():
+            if key in counts and counts[key] == prior.get("rolloutCounts", {}).get(key):
+                if key not in observed or _timestamp_ns(at) > _timestamp_ns(observed[key]):
+                    observed[key] = at
+    if observed:
+        merged["sdkObservedAt"] = observed
+    # Retire a clock only when its replacement wins. A
+    # rejected retry still uses the original contributors.
+    cutoffs = {}
+    confirmations = {}
+    times = source["rolloutTimes"]
+    for prior in observations:
+        prior_counts = prior.get("rolloutCounts", {})
+        confirmed = _sdk_confirmations(prior)
+        prior_cutoffs = prior.get("sdkCutoffs", {})
+        for key in dict.fromkeys((*confirmed, *prior_cutoffs)):
+            old = prior_counts.get(key)
+            if key not in counts or old is None:
+                continue
+            if not _same_sdk_count(counts[key], old):
+                continue
+            # The confirmation dates the breakdown, even when
+            # a partial reading supplies more known writes.
+            if key in confirmed and (key not in times or times[key] == confirmed[key]):
+                confirmations[key] = confirmed[key]
+            if key in times or key not in prior_cutoffs:
+                continue
+            clocks = prior_cutoffs[key]
+            if isinstance(clocks, str):
+                cutoffs[key] = clocks
+            elif clocks != times:
+                kept = {owner: at for owner, at in clocks.items() if owner in times}
+                if kept != times:
+                    cutoffs[key] = kept
+    if cutoffs:
+        merged["sdkCutoffs"] = cutoffs
+    if confirmations:
+        merged["sdkConfirmations"] = confirmations

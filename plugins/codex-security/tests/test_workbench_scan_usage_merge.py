@@ -375,6 +375,22 @@ def test_sdk_clock_marker_is_private_to_saved_usage(deep, workbench_api):
     record = {"usage": stored["usage"], "rolloutTimes": times, "rolloutCounts": counts}
     assert json.loads(workbench_api["encode_scan_cost"](record)) == record
     at = (deep.started_at + timedelta(microseconds=1)).isoformat()
+    observations = {"thread:worker": at}
+    dated = {**record, "sdkObservedAt": observations}
+    assert json.loads(workbench_api["encode_scan_cost"](dated)) == dated
+    assert (
+        workbench_api["_WORKBENCH_DB_CONTEXT"].scan_usage.merge_scan_usage_fields(dated)[
+            "sdkObservedAt"
+        ]
+        == observations
+    )
+    for invalid in [{"thread:other": at}, {"thread:worker": "bad"}]:
+        with pytest.raises(SystemExit, match="invalid measured"):
+            workbench_api["encode_scan_cost"]({**record, "sdkObservedAt": invalid})
+    with pytest.raises(SystemExit, match="invalid measured"):
+        workbench_api["parse_scan_cost"](
+            json.dumps({"usage": stored["usage"], "sdkObservedAt": observations})
+        )
     cutoffs = {"thread:worker": {"thread:scan-parent": at}}
     saved = {**record, "sdkCutoffs": cutoffs}
     assert json.loads(workbench_api["encode_scan_cost"](saved)) == saved
@@ -1191,8 +1207,21 @@ def test_restoring_writes_preserves_a_newer_read_confirmation(deep, complete):
 
 
 @pytest.mark.parametrize("later_reads", [False, True])
-@pytest.mark.parametrize("correct_reads", ["none", "before", "together"])
-def test_replayed_sibling_cannot_authorize_an_older_sdk_receipt(deep, later_reads, correct_reads):
+@pytest.mark.parametrize(
+    "correct_reads, next_writes",
+    [
+        ("none", None),
+        ("before", None),
+        ("together", None),
+        ("none", 15),
+        ("before", 15),
+        ("together", 15),
+        ("together", 9),
+    ],
+)
+def test_replayed_sibling_cannot_authorize_an_older_sdk_receipt(
+    deep, later_reads, correct_reads, next_writes
+):
     deep.write_parent_rollout([_token_event(deep.at(6), 100, writes=4)])
     initial = [_token_event(deep.at(6), 100, writes=12), _token_event(deep.at(7), 150, writes=None)]
     replay = [_token_event(deep.at(5), 150, writes=0)]
@@ -1219,21 +1248,24 @@ def test_replayed_sibling_cannot_authorize_an_older_sdk_receipt(deep, later_read
         )
         if correct_reads == "before":
             assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 0
-    recent.unlink()
+    if next_writes is None:
+        recent.unlink()
+    else:
+        deep.receipt("worker", _tokens(150, writes=next_writes), delay=11, attempt=3)
     _rollout(deep.target.parent, "sibling", replay, parent_thread_id="scan-parent")
     for _ in range(2):
         usage = deep.fail()["scan"]["usage"]
-        assert usage["cacheWriteInputTokens"] == 28
+        assert usage["cacheWriteInputTokens"] == 16 + (12 if next_writes is None else next_writes)
         assert usage["cachedInputTokens"] == 0
         latest = 10 if correct_reads != "none" else (9 if later_reads else 7)
         assert datetime.fromisoformat(usage["tokensUpdatedAt"]) == deep.at(latest)
 
 
 @pytest.mark.parametrize("save_first", [False, True])
-@pytest.mark.parametrize("correct_reads", [False, True])
+@pytest.mark.parametrize("correction", ["none", "reads", "writes"])
 @pytest.mark.parametrize("writes", [0, 4])
 def test_stale_writes_allow_an_sdk_receipt_to_fill_missing_writes(
-    deep, save_first, correct_reads, writes
+    deep, save_first, correction, writes
 ):
     deep.write_parent_rollout([_token_event(deep.at(2), 100)])
     deep.write_rollout("worker", [_token_event(deep.at(3), 150, writes=None)], parent="scan-parent")
@@ -1242,25 +1274,39 @@ def test_stale_writes_allow_an_sdk_receipt_to_fill_missing_writes(
         [_token_event(deep.at(6), 100, writes=12), _token_event(deep.at(7), 150, writes=None)],
         parent="scan-parent",
     )
-    if correct_reads:
+    if correction == "reads":
         deep.write_rollout(
             "third", [_token_event(deep.at(4), 150, cached_input_tokens=140)], parent="scan-parent"
         )
-    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
+    elif correction == "writes":
+        deep.write_rollout(
+            "third",
+            [_token_event(deep.at(4), 100, writes=12), _token_event(deep.at(10), 150, writes=None)],
+            parent="scan-parent",
+        )
+    initial = 24 if correction == "writes" else 12
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == initial
     deep.receipt("worker", _tokens(150, writes=writes), delay=8)
     if save_first:
-        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12 + writes
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == initial + writes
     _rollout(
         deep.target.parent,
         "sibling",
         [_token_event(deep.at(5), 100, writes=3), _token_event(deep.at(9), 150, writes=None)],
         parent_thread_id="scan-parent",
     )
-    if correct_reads:
+    if correction == "reads":
         _rollout(
             deep.target.parent,
             "third",
             [_token_event(deep.at(10), 150)],
+            parent_thread_id="scan-parent",
+        )
+    elif correction == "writes":
+        _rollout(
+            deep.target.parent,
+            "third",
+            [_token_event(deep.at(6), 150, writes=0)],
             parent_thread_id="scan-parent",
         )
     for _ in range(2):
@@ -1285,12 +1331,16 @@ def test_stale_writes_allow_an_sdk_receipt_to_fill_missing_writes(
         ("reverse", 8, 0),
         ("late_parent", 5, 12),
         ("late_parent", 8, 0),
+        ("same_time", 8, 12),
+        ("same_time", 11, 0),
+        ("conflict", 5, 12),
+        ("conflict", 8, 0),
     ],
 )
 def test_matching_sdk_rollout_keeps_the_time_of_the_last_write_report(
     deep, retry, correction, expected
 ):
-    parent = 10 if retry == "late_parent" else 2
+    parent = 10 if retry in ("late_parent", "same_time") else 2
     deep.write_parent_rollout([_token_event(deep.at(parent), 100)])
     if retry not in ("rollout", "reverse"):
         partial = {**_tokens(150, writes=12), "cache_write_input_tokens_reported": False}
@@ -1298,17 +1348,25 @@ def test_matching_sdk_rollout_keeps_the_time_of_the_last_write_report(
         assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
     if retry != "none":
         first = (4, 10) if retry == "reverse" else (6, 9)
+        writes = (None, 12) if retry == "same_time" else (12, None)
         path = deep.write_rollout(
             "worker",
             [
-                _token_event(deep.at(first[0]), 100, writes=12),
-                _token_event(deep.at(first[1]), 150, writes=None),
+                _token_event(deep.at(first[0]), 100, writes=writes[0]),
+                _token_event(deep.at(first[1]), 150, writes=writes[1]),
             ],
             parent="scan-parent",
         )
         assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
         if retry == "sdk":
             path.unlink()
+        elif retry == "conflict":
+            _rollout(
+                deep.target.parent,
+                "worker",
+                [_token_event(deep.at(4), 150, cached_input_tokens=40, writes=None)],
+                parent_thread_id="scan-parent",
+            )
         elif retry in ("earlier", "later", "rollout", "reverse"):
             at, reads = (6, 9) if retry == "reverse" else (9 if retry == "later" else 4, 10)
             _rollout(
@@ -1331,24 +1389,36 @@ def test_matching_sdk_rollout_keeps_the_time_of_the_last_write_report(
 
 
 @pytest.mark.parametrize("correction, expected", [(5, 12), (6, 12), (8, 0)])
-def test_reset_zero_uses_the_second_turns_write_time(deep, correction, expected):
+@pytest.mark.parametrize("prior_writes, another_turn", [(0, False), (4, False), (0, True)])
+def test_reset_zero_uses_the_current_counters_write_time(
+    deep, correction, expected, prior_writes, another_turn
+):
     deep.write_parent_rollout([_token_event(deep.at(2), 100)])
     first = [
-        _token_event(deep.at(3), 100, writes=0),
+        _token_event(deep.at(3), 100, writes=prior_writes),
         _task(deep.at(4), "task_complete", "turn-worker"),
         _task(deep.at(5), "task_started", "next"),
     ]
+    if another_turn:
+        first.extend(
+            [
+                _token_event(deep.at(5), 50, writes=0),
+                _task(deep.at(5), "task_complete", "next"),
+                _task(deep.at(5), "task_started", "third"),
+            ]
+        )
+    inputs = 75 if another_turn else 50
     deep.write_rollout(
-        "worker", [*first, _token_event(deep.at(6), 50, writes=12)], parent="scan-parent"
+        "worker", [*first, _token_event(deep.at(6), inputs, writes=12)], parent="scan-parent"
     )
-    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == prior_writes + 12
     _rollout(
         deep.target.parent,
         "worker",
-        [*first, _token_event(deep.at(correction), 50, writes=0)],
+        [*first, _token_event(deep.at(correction), inputs, writes=0)],
         parent_thread_id="scan-parent",
     )
-    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == expected
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == prior_writes + expected
 
 
 @pytest.mark.parametrize(
