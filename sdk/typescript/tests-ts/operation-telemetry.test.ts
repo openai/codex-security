@@ -59,6 +59,7 @@ test("journals early failures without copying target paths or diagnostic text", 
     command: "scan",
     surface: "sdk",
     failureCategory: "input",
+    reportReadyMs: null,
   });
   expect(saved.events[1]!.durationMs).toBeGreaterThanOrEqual(0);
   expect(observed).toEqual(saved.events);
@@ -303,6 +304,10 @@ test("reports corrupt records, including an interrupted final write, while retai
     { ...events[0]!, artifactComplete: false },
     { ...events[0]!, severityThresholdMet: false },
     { ...events[0]!, severityCounts: {} },
+    { ...events[0]!, patchApplied: false },
+    { ...events[0]!, patchStatus: "failed" },
+    { ...events[0]!, policyRefusalObserved: false },
+    { ...events[0]!, reportReadyMs: null },
   ];
   const lines = corrupt.map((event) => JSON.stringify(event));
   await appendFile(

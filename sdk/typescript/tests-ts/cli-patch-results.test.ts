@@ -22,6 +22,7 @@ import {
 } from "./cli-fixtures.js";
 import { git as gitIn } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
+import { readOperationTelemetry } from "../src/operation-telemetry.js";
 import { readJsonLines } from "./support/json.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 type FixtureOptions = NonNullable<Parameters<typeof dependencies>[0]>;
@@ -130,6 +131,7 @@ async function sandboxPatch(flags: string[], response?: unknown) {
   const requests = await readJsonLines(log);
   return {
     ...outcome,
+    events: (await readOperationTelemetry(fixture.path("../state"))).events,
     source: await readFile(fixture.path("app.ts"), "utf8"),
     request: (method: string) =>
       requests.find((request) => request.method === method)?.params,
@@ -141,6 +143,13 @@ describe("patch outcomes", () => {
     const result = await sandboxPatch(["--external-sandbox"]);
     expect(result.status, result.stderr).toBe(0);
     expect(result.result).toMatchObject({ applied: true, files: ["app.ts"] });
+    expect(result.events).toHaveLength(2);
+    expect(result.events[1]).toMatchObject({
+      command: "patch",
+      outcome: "completed",
+      patchApplied: true,
+    });
+    expect(result.events[1]).not.toHaveProperty("patchStatus");
     const policy = { type: "externalSandbox", networkAccess: "enabled" };
     expect(result.request("thread/start").sandbox).toBe("workspace-write");
     expect(result.request("command/exec").sandboxPolicy).toEqual(policy);
@@ -390,16 +399,21 @@ describe("patch outcomes", () => {
       await using fixture = await repositoryFixture(kind);
       const result = resultWithFindings(["high"]);
       await fixture.write("app.ts", "local edit");
+      const receipts: unknown[] = [];
       const outcome = await fixture.patch(["--scan", "scan-1"], {
         result,
         onWorkbench: () => savedScan(result, "scan-1", fixture.directory),
         onCodex: async (_args, output) => {
+          output!.patchReceipt!.finish = async (details) => {
+            receipts.push(details);
+          };
           await fixture.write("other.ts");
           completePatch(output, { files: ["app.ts"] });
           return 0;
         },
       });
       expect(outcome.status, outcome.stderr).toBe(2);
+      expect(receipts).toEqual([{ patchApplied: true, patchStatus: "failed" }]);
       expect(outcome.result).toMatchObject({
         files: ["other.ts"],
         patches: [{ status: "failed" }],

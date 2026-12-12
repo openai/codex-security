@@ -1301,6 +1301,7 @@ test("standalone SDK forwards progress, isolates observer errors and defaults to
   }
   const result = await runHostedScan(input, new Options());
   expect(result.status, JSON.stringify(result)).toBe("completed");
+  expect((await telemetry(input)).policyRefusalObserved).toBeUndefined();
   expect(result.scope.paths).toEqual(["."]);
   const manifest = await readJson(
     join(input.outputDirectory, "scan-manifest.json"),

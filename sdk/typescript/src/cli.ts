@@ -1510,6 +1510,7 @@ interface SkillCommandOutput {
   readonly onExecEvent?: (event: Readonly<Record<string, unknown>>) => void;
   readonly command: "validate" | "patch" | "verify-fix" | "exploitability";
   readonly telemetryCommand?: OperationTelemetryEvent["command"];
+  readonly patchReceipt?: PatchReceipt;
   readonly requestMetadata?: Readonly<Record<string, string>>;
   readonly stdout: Writable;
   readonly stderr: Writable;
@@ -1540,6 +1541,7 @@ const SANDBOX_UNAVAILABLE_MESSAGE =
   "The patch sandbox could not start. Check the runner's sandbox permissions and retry. No patch was applied; 0 files changed.";
 
 interface SkillRunOptions {
+  patchReceipt?: PatchReceipt;
   patchProgress?: FindingProgressPresenter;
   readonly signal?: AbortSignal;
   context?: string;
@@ -1887,6 +1889,26 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
 // Login and status must not load configuration from the caller's checkout.
 const NEUTRAL_CODEX_CWD = parse(process.execPath).root;
 
+type PatchDetails = Pick<
+  OperationTelemetryEvent,
+  "patchApplied" | "patchStatus"
+>;
+interface PatchReceipt {
+  details: PatchDetails;
+  finish?: (details: PatchDetails) => Promise<void>;
+}
+
+// The native process exits before the wrapper checks changes and verification.
+// Keep a single terminal receipt, even if a later check cannot finish.
+async function withPatchReceipt<T>(run: (receipt: PatchReceipt) => Promise<T>) {
+  const receipt: PatchReceipt = { details: {} };
+  try {
+    return await run(receipt);
+  } finally {
+    await receipt.finish?.(receipt.details);
+  }
+}
+
 export async function runCodexSkillCommand(
   args: readonly string[],
   output?: SkillCommandOutput,
@@ -1947,12 +1969,18 @@ export async function runCodexSkillCommand(
     const canceled =
       (status === 130 || status === 143) &&
       (!output?.signal?.aborted || explicitlyCanceled(output.signal));
-    await journal?.finish(
-      status === 0 ? "completed" : canceled ? "canceled" : "failed",
-      status === 0
-        ? {}
-        : { failureCategory: canceled ? "canceled" : "execution" },
-    );
+    const finish = async (details: PatchDetails) =>
+      journal?.finish(
+        status === 0 ? "completed" : canceled ? "canceled" : "failed",
+        status === 0
+          ? details
+          : {
+              ...details,
+              failureCategory: canceled ? "canceled" : "execution",
+            },
+      );
+    if (output?.patchReceipt) output.patchReceipt.finish = finish;
+    else await finish({});
     return status;
   } catch (error) {
     const signal = output?.signal;
@@ -8161,31 +8189,38 @@ export async function main(
               ? await snapshotPatchTree(repository, dependencies)
               : await snapshotPatchState(repository, dependencies));
           const report = captureOutput();
-          exitCode = await runSkill(
-            "fix-finding",
-            [...positionals, ...imports],
-            patchConfiguration,
-            report.stream,
-            errorOutput,
-            dependencies,
-            {
-              environment,
-              auth: options.auth,
-              externalSandbox: options.externalSandbox,
-              validationPrompt,
-              verificationMode: options.verificationMode,
+          const { files, git } = await withPatchReceipt(
+            async (patchReceipt) => {
+              exitCode = await runSkill(
+                "fix-finding",
+                [...positionals, ...imports],
+                patchConfiguration,
+                report.stream,
+                errorOutput,
+                dependencies,
+                {
+                  patchReceipt,
+                  environment,
+                  auth: options.auth,
+                  externalSandbox: options.externalSandbox,
+                  validationPrompt,
+                  verificationMode: options.verificationMode,
+                },
+              );
+              if (!structuredOutput)
+                await writeCliOutput(
+                  output,
+                  escapeTerminalText(report.text(), true),
+                );
+              const changed = await capturePatchChanges(
+                repository,
+                patchBase,
+                dependencies,
+                publication ? ["--relative", "--ignore-submodules=none"] : [],
+              );
+              patchReceipt.details.patchApplied = changed.files.length > 0;
+              return changed;
             },
-          );
-          if (!structuredOutput)
-            await writeCliOutput(
-              output,
-              escapeTerminalText(report.text(), true),
-            );
-          const { files, git } = await capturePatchChanges(
-            repository,
-            patchBase,
-            dependencies,
-            publication ? ["--relative", "--ignore-submodules=none"] : [],
           );
           patchResult = {
             repository,
@@ -11104,6 +11139,11 @@ async function runFindingPatches(
   const { repository } = selected;
   const patches: FindingPatch[] = [];
   for (const finding of await remediationFindings(selected, dependencies)) {
+    await withPatchReceipt((receipt) => patchOne(finding, receipt));
+  }
+  return patches;
+
+  async function patchOne(finding: Finding, patchReceipt: PatchReceipt) {
     const response = captureOutput();
     const instruction = options.findingInstructions?.[finding.occurrenceId];
     const progress = new FindingProgressPresenter(
@@ -11136,6 +11176,7 @@ async function runFindingPatches(
           directory: repository,
           findings: [finding],
           patchProgress: progress,
+          patchReceipt,
           findingInstructions: instruction?.trim()
             ? { [finding.occurrenceId]: instruction }
             : undefined,
@@ -11168,6 +11209,7 @@ async function runFindingPatches(
       changes instanceof Set
         ? changes.size > 0
         : changes.before !== changes.after;
+    patchReceipt.details.patchApplied = changed;
     const failed = (reason: string, files: string[] = []): FindingPatch => ({
       occurrenceId: finding.occurrenceId,
       status: "failed",
@@ -11242,13 +11284,13 @@ async function runFindingPatches(
         if (reason) patch = failed(reason);
       }
     }
+    patchReceipt.details.patchStatus = patch.status;
     const title = safePatchText(finding.title);
     stderr.write(
       `  ${patch.status.toUpperCase()}  ${title}${patch.reason === undefined ? "" : `: ${safePatchText(patch.reason)}`}\n`,
     );
     patches.push(patch);
   }
-  return patches;
 }
 
 function captureOutput() {
@@ -11900,6 +11942,7 @@ async function runSkill(
       {
         command: verify ? "verify-fix" : patch || assess ? "patch" : "validate",
         ...(assess ? { telemetryCommand: "assess-patch-risk" as const } : {}),
+        patchReceipt: options.patchReceipt,
         requestMetadata: requestContext.metadata,
         signal: options.signal,
         auth: options.auth ?? "auto",

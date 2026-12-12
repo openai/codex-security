@@ -13,6 +13,8 @@ import {
   OperationTelemetry,
   emptySeverityCounts,
   readOperationTelemetry,
+  summarizeOperationTelemetry,
+  type OperationTelemetryEvent,
 } from "../src/operation-telemetry.js";
 import {
   scanConfigurationTelemetry,
@@ -37,6 +39,113 @@ function lifecycle(fields: Partial<ScanLifecycle> = {}): ScanLifecycle {
     ...fields,
   };
 }
+
+test("measures the first report across resumes, including failures in its cost", () => {
+  const clean = lifecycle({ findingCount: 0 });
+  const failed = lifecycle({ status: "failed" });
+  function attempt(
+    scan: ScanLifecycle,
+    offset: number,
+  ): OperationTelemetryEvent {
+    const time = new Date(Date.parse(clean.startedAt) + offset).toISOString();
+    return {
+      type: "attempt_finished",
+      schemaVersion: 1,
+      eventId: randomUUID(),
+      operationId: scan.scanId,
+      attemptId: randomUUID(),
+      scanId: scan.scanId,
+      command: "scan",
+      surface: "sdk",
+      packageVersion: "1.0.0",
+      resumed: false,
+      reusedResult: false,
+      usageScopeId: scan.scanId,
+      observedAt: time,
+      occurredAt: time,
+      attemptStartedAt: time,
+      outcome: "failed",
+      reportReadyMs: null,
+      collection: { persisted: 1, writeFailures: 0 },
+    };
+  }
+  const initial = { ...attempt(clean, 0), policyRefusalObserved: true };
+  const resumed: OperationTelemetryEvent = {
+    ...attempt(clean, 100),
+    resumed: true,
+    outcome: "completed",
+    artifactComplete: true,
+    reportReadyMs: 30,
+    findingCount: 0,
+    policyRefusalObserved: false,
+  };
+  const events = [
+    resumed,
+    initial,
+    resumed,
+    attempt(failed, 0),
+    { ...attempt(clean, 200), reusedResult: true },
+  ];
+  const usage = {
+    inputTokens: 3,
+    cachedInputTokens: 1,
+    cacheWriteInputTokens: 0,
+    outputTokens: 1,
+    reasoningOutputTokens: 0,
+    totalTokens: 4,
+    coverage: "complete",
+  };
+  const scans = [clean, failed].map((lifecycle) => ({
+    lifecycle,
+    usage,
+    cost: { estimatedUsd: 1 },
+  }));
+  const expected = {
+    reports: {
+      ready: 1,
+      readyRate: 0.5,
+      notReturned: 1,
+      unknown: 0,
+      elapsedMs: { samples: 1, p50: 130, p95: 130 },
+    },
+    policyRefusals: {
+      observed: 1,
+      withReport: 1,
+      withoutReport: 0,
+      unknown: 1,
+      noneObserved: 0,
+    },
+  };
+  expect(summarizeOperationTelemetry(events).scans).toEqual(expected);
+  expect(summarizeScanAnalytics(scans, events).totals).toMatchObject({
+    ...expected,
+    estimatedUsdPerReadyReport: { min: 2, max: null },
+  });
+  expect(summarizeScanAnalytics(scans, [resumed]).totals).toMatchObject({
+    reports: {
+      ready: 1,
+      unknown: 1,
+      readyRate: null,
+      elapsedMs: { samples: 0 },
+    },
+    estimatedUsdPerReadyReport: null,
+  });
+  const legacy = { ...resumed, reportReadyMs: undefined };
+  expect(summarizeOperationTelemetry([legacy]).scans.reports.unknown).toBe(1);
+  expect(summarizeOperationTelemetry([initial]).scans).toMatchObject({
+    reports: { readyRate: 0 },
+    policyRefusals: { observed: 1, withReport: 0, withoutReport: 1 },
+  });
+  // Opposite snapshot/receipt disagreements must not cancel across scans.
+  const stale = [
+    { ...scans[0]!, lifecycle: { ...clean, status: failed.status } },
+    { ...scans[1]!, lifecycle: { ...failed, status: clean.status } },
+  ];
+  expect(summarizeScanAnalytics(stale, events).totals).toMatchObject({
+    reports: { ready: 0, unknown: 2, readyRate: null },
+    estimatedUsdPerReadyReport: null,
+  });
+});
 
 test("counts only eligible scan snapshots, preserving zeroes, partial costs and unknowns", () => {
   const failed = lifecycle({ status: "failed" });
@@ -165,6 +274,7 @@ test("CLI analytics joins registered attempts without exposing paths or charging
   await first.start();
   await first.bindOperation(scan.scanId);
   first.trustedAccessStatus = "unknown";
+  first.policyRefusalObserved = true;
   await first.finish("failed");
   const resume = new OperationTelemetry({
     ...options,
@@ -192,6 +302,7 @@ test("CLI analytics joins registered attempts without exposing paths or charging
     severityCounts: { high: 1 },
   });
   resume.trustedAccessStatus = "granted";
+  resume.markReportReady();
   await resume.finish("completed", outcome);
   result.manifest.scan.status = "interrupted";
   expect(resume.scanOutcome(result)).toEqual({ artifactComplete: false });
@@ -259,6 +370,14 @@ test("CLI analytics joins registered attempts without exposing paths or charging
       configuredScans: 1,
       cliOverrides: { samples: 1, counts: { cyberAccessProgram: 1, model: 0 } },
       resumedScans: 1,
+      reports: {
+        ready: 1,
+        notReturned: 0,
+        unknown: 0,
+        elapsedMs: { samples: 1 },
+      },
+      policyRefusals: { observed: 1, withReport: 1 },
+      estimatedUsdPerReadyReport: null,
       nativeFailures: { timeout: 1 },
       features: { patch: 1 },
       registrationMs: { samples: 1 },

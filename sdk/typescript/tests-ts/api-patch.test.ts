@@ -13,6 +13,11 @@ import { captureCodexTurn } from "./support/codex.js";
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import { parse as parseToml } from "smol-toml";
 import { ScanInterruptedError } from "../src/errors.js";
+import {
+  OperationTelemetry,
+  summarizeOperationTelemetry,
+  type OperationTelemetryEvent,
+} from "../src/operation-telemetry.js";
 import type {
   PatchOptions,
   PatchResult,
@@ -73,6 +78,7 @@ describe("CodexSecurity headless patching", () => {
     events: (signal: AbortSignal) => AsyncGenerator<ThreadEvent> = () =>
       patchEvents(),
     codexOverrides: JsonObject = {},
+    telemetry = false,
   ) {
     const root = await temporaryDirectory();
     const projectRoot = join(root, "repository with spaces");
@@ -103,6 +109,8 @@ describe("CodexSecurity headless patching", () => {
       },
       {
         environment,
+        createOperationTelemetry: (options) =>
+          telemetry ? new OperationTelemetry(options) : null,
         prepareRuntime: async () => ({
           ...preparedRuntime(codexHome),
           environment,
@@ -467,11 +475,29 @@ describe("CodexSecurity headless patching", () => {
         verificationReport: outcome.verificationReport ?? null,
         reason: outcome.reason ?? null,
       };
-      const { client, options } = await patchClient(() =>
-        patchEvents(response),
+      const { client, options } = await patchClient(
+        () => patchEvents(response),
+        {},
+        true,
       );
       await using security = client;
-      const result = await security.patch(options);
+      const observed: OperationTelemetryEvent[] = [];
+      const result = await security.patch({
+        ...options,
+        onTelemetry: (event) => observed.push(event),
+      });
+      expect(observed.at(-1)).toMatchObject({
+        outcome: "completed",
+        patchStatus: outcome.status,
+        reusedResult: false,
+      });
+      expect(observed.at(-1)).not.toHaveProperty("patchApplied");
+      expect(
+        summarizeOperationTelemetry([...observed, ...observed]).patches,
+      ).toMatchObject({
+        status: { [outcome.status]: 1 },
+        application: { unknown: 1 },
+      });
       expect(result).toMatchObject(outcome);
       if (outcome.status === "no_change") {
         expect(result).not.toHaveProperty("reason");

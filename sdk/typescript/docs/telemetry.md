@@ -73,6 +73,21 @@ settings stay unknown. `journalParseFailures` covers the whole journal.
 
 ### Reading the report
 
+- `reports` counts registered scans that returned a fresh, checked report
+  (`ready`), ended without returning one (`notReturned`), or lack conclusive
+  evidence (`unknown`). Running scans, older receipts and disagreements with
+  saved status can leave readiness unknown. `readyRate` is the fraction ready
+  across all included scans. It is null for an empty group or any unknowns.
+  A clean scan, a budget stop or deferred review can still produce a report.
+- `reports.elapsedMs` measures time to the first observed checked report.
+  Across resumes, it includes wall-clock time between attempts. A missing
+  initial attempt or unusable timestamps can leave a ready scan untimed.
+- `policyRefusals` counts scans with a refusal on any observed turn
+  (`observed`). Of those, `withReport` and `withoutReport` count known
+  outcomes. The remainder have unknown readiness.
+  `noneObserved` requires at least one observed model
+  terminal. `unknown` means no refusal evidence or observed terminal.
+  Turn coverage is partial. These counts cannot establish why a scan stopped.
 - `features` counts requested options among `configuredScans`.
   `cliOverrides.samples` counts launches with recorded configuration sources.
   Parser rejections are excluded.
@@ -100,6 +115,10 @@ settings stay unknown. `journalParseFailures` covers the whole journal.
   `incompletePrices`, which counts estimates with partial usage or an older
   token subtotal. A missing upper estimate makes the maximum null. Both
   bounds are null when there are no prices.
+- `estimatedUsdPerReadyReport` divides the group's estimated spend, including
+  failed and canceled scans, by its ready count. It is null with no ready
+  reports, any unknown readiness, or incomplete usage or pricing. An absent
+  upper price leaves `max` null. The estimate excludes unregistered attempts.
 
 Timing distributions report the sample count and nearest-rank p50 and p95.
 
@@ -159,6 +178,13 @@ provider family are added once the runtime is known.
 
 Scan receipts include [selected configuration fields](sdk.md#progress-and-cost).
 After registration, terminal receipts include `scanId` and `registrationMs`.
+Fresh scan terminals retain `attemptStartedAt`. On successful return,
+`reportReadyMs` measures time from attempt start to artifact checks and
+workbench completion. It is null on failure or cancellation and absent for
+unresolved, cached or unmeasured returns. This measures the underlying scan.
+It gives no guarantee about later CLI output, report quality or human review.
+A failed return may leave artifacts on disk.
+
 `budgetStop` records the limit, basis and observed amount that first exceeded
 it. Subtract `limit` from `observed` for the overrun at detection. In-flight
 work can increase the final subtotal.
@@ -167,6 +193,22 @@ work can increase the final subtotal.
 `nativeFailure` records the last recognized local parent-turn failure,
 including policy refusals. It excludes direct Deep Scan and hosted failures.
 A refusal alone cannot diagnose missing access.
+
+`policyRefusalObserved` retains a recognized refusal across observed parent,
+validation and post-scan turns, even when the scan returns a report. A false
+value only describes the turns observed. Synthetic completions alone leave
+the field absent. Older `nativeFailure: "policy_refusal"` receipts also count
+as evidence.
+
+`summarizeOperationTelemetry` returns `scans.reports` and
+`scans.policyRefusals` by logical operation, including failures before
+registration. Its `patches` counts non-cached attempts by structured
+`patchStatus` (`verified`, `no_change`, `blocked` or `failed`) and separately
+by `patchApplied`. The latter records whether the CLI observed a working-tree
+change. The SDK can return a status without observing file changes, and a
+literal CLI patch can observe changes without a structured status. Missing
+evidence counts as `unknown`. Process success alone establishes neither.
+These fields contain no file names, patch contents or refusal text.
 
 `measurement.observedRuntime` groups client-reported models, providers,
 efforts, and Cyber programs by parent and workers. Request usage records
