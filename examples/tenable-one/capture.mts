@@ -216,9 +216,13 @@ export async function cli(
       `Usage: node ${name} --asset-id UUID --repository-url HTTPS_URL --output FILE ${options}`,
     );
   } catch (error) {
-    console.error(
-      name + ": " + (error instanceof Error ? error.message : "capture failed"),
-    );
+    // Node fetch reports connection failures in the cause.
+    const message = error instanceof Error ? error.message : String(error);
+    const cause =
+      error instanceof Error && error.cause instanceof Error
+        ? ": " + error.cause.message
+        : "";
+    console.error(name + ": " + message + cause);
     process.exitCode = 1;
   }
 }

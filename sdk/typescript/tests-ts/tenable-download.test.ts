@@ -211,17 +211,11 @@ linux(
   },
 );
 
-test("credentials stay at the fixed origin and out of errors", async () => {
+test("validates API keys and never follows redirects", async () => {
   for (const bad of ["private\r\nheader", "private\u00e9"])
     expect(() => tenableRequest("access", bad)).toThrow(
       /^Tenable API keys must be printable ASCII header values$/u,
     );
-  const transport = tenableRequest("access", "private", async () => {
-    throw new Error("private");
-  });
-  await expect(transport("GET", base + "assets")).rejects.toThrow(
-    /^Tenable request failed$/u,
-  );
   const request = tenableRequest("access", "private", async (url, init) => {
     expect(url).toBe("https://cloud.tenable.com" + base + "assets");
     expect(init.redirect).toBe("manual");
@@ -236,6 +230,30 @@ test("credentials stay at the fixed origin and out of errors", async () => {
   await expect(request("GET", base + "assets")).rejects.toThrow(
     /^Tenable returned HTTP 302 for GET \/api\/v1\/t1\/inventory\/export\/assets$/u,
   );
+});
+
+test("preserves the original transport and response stream diagnostics", async () => {
+  const error = new Error("Connection failed for token=fixture", {
+    cause: new Error("ECONNRESET"),
+  });
+  const transport = tenableRequest("access", "secret", async () => {
+    throw error;
+  });
+  await expect(transport("GET", base + "assets")).rejects.toBe(error);
+
+  const stream = tenableRequest(
+    "access",
+    "secret",
+    async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.error(error);
+          },
+        }),
+      ),
+  );
+  await expect(stream("GET", base + "download/0")).rejects.toBe(error);
 });
 
 test("retries only pending downloads, caps retries and limits response bytes", async () => {
