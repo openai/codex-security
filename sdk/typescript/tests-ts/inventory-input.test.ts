@@ -946,6 +946,7 @@ for (const mode of ["revisions", "local-patch"]) {
         "changed.py": "unstaged",
         "deleted.py": "",
         "moved.py": "rename",
+        "renamed.py": "",
         staged: "index",
         untracked: "local",
       });
@@ -983,12 +984,13 @@ test("local diff retains the historical text when a rename destination cannot be
     "excluded.py": "",
     "linked.py": "",
     "live.py": "still selectable",
+    "moved.py": "",
     "removed.py": "",
   });
 });
 
 for (const mode of ["revisions", "local-patch"]) {
-  test(mode + " filters Git type changes by their final file type", () => {
+  test(mode + " reviews replaced files from the base", () => {
     const f = fixture();
     const file = join(f.repo, "to-file");
     const undone = join(f.repo, "undone");
@@ -1018,9 +1020,31 @@ for (const mode of ["revisions", "local-patch"]) {
       git(f.repo, "add", "undone");
       git(f.repo, "commit", "-qm", "type changes");
     }
-    f.diff(base, mode, { "to-file": "source" });
+    f.diff(base, mode, {
+      "to-file": "source",
+      "to-link": "",
+      "to-submodule": "",
+    });
   });
 }
+
+testPosix(
+  "local patch follows the working tree after staging a type change",
+  () => {
+    const f = fixture();
+    const file = f.write("rule.conf", "original\n");
+    const base = f.commit();
+    rmSync(file);
+    symlinkSync("replacement", file);
+    git(f.repo, "add", "rule.conf");
+    f.diff(base, "local-patch", { "rule.conf": "" });
+    rmSync(file);
+    writeFileSync(file, "original\n");
+    f.diff(base, "local-patch", {});
+    writeFileSync(file, "revised\n");
+    f.diff(base, "local-patch", { "rule.conf": "revised" });
+  },
+);
 
 test("local patch skips external reads and distinguishes deleted and staged files beneath directory links", () => {
   const f = fixture();

@@ -304,24 +304,31 @@ test("prepared drift and missing writeup warnings survive restoring the source b
   const document = await readJson<{ findings: { writeup?: unknown }[] }>(path);
   document.findings[0]!.writeup = { reportPath: "findings/missing/missing.md" };
   await writeJson(path, document);
-  const warning = expect.stringContaining("Directory contents changed");
-  const prepared = await f.run("prepare-scan-completion");
-  expect(prepared["targetWarnings"]).toEqual([warning]);
+  const targetWarnings = [
+    expect.stringContaining("Directory contents changed"),
+  ];
+  const warnings = expect.arrayContaining([
+    ...targetWarnings,
+    expect.stringContaining("Skipped missing writeup for finding 1"),
+  ]);
+  expect(await f.run("prepare-scan-completion")).toMatchObject({
+    targetWarnings,
+    scan: { warnings },
+  });
   expect(
     (await readJson<typeof document>(path)).findings[0],
   ).not.toHaveProperty("writeup");
   await writeFile(f.source, original);
-  const completed = await f.run("complete-scan");
-  expect(completed["targetWarnings"]).toEqual([]);
   const expected = {
     progress: { status: "complete" },
     findingCount: 1,
-    warnings: expect.arrayContaining([
-      warning,
-      expect.stringContaining("Skipped missing writeup for finding 1"),
-    ]),
+    warnings,
   };
-  expect(completed["scan"]).toMatchObject(expected);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const completed = await f.run("complete-scan");
+    expect(completed["targetWarnings"]).toEqual(targetWarnings);
+    expect(completed["scan"]).toMatchObject(expected);
+  }
   expect((await f.run("get-scan"))["scan"]).toMatchObject(expected);
 });
 

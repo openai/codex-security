@@ -1,3 +1,4 @@
+import { normalizedScanRelativePath } from "./contract-values.js";
 import { isNonEmptyString } from "./value.js";
 import { isUtf8 } from "node:buffer";
 import { execFile as execFileCallback } from "node:child_process";
@@ -6,6 +7,7 @@ import {
   copyFile,
   lstat,
   mkdtemp,
+  readdir,
   readFile,
   readlink,
   realpath,
@@ -257,12 +259,22 @@ type ReadWorktreeGit = (
 export async function enclosingGitWorktreeRoot(
   repository: string,
   signal?: AbortSignal,
-  options: { requireIfPresent?: boolean; readGit?: ReadWorktreeGit } = {},
+  options: {
+    requireIfPresent?: boolean;
+    readGit?: ReadWorktreeGit;
+    ancestor?: boolean;
+  } = {},
 ): Promise<string | null> {
   const strict = options.requireIfPresent === true;
   const readGit = options.readGit ?? gitOutput;
   const markerRoot = strict
-    ? await gitMarkerRoot(repository, signal, "nearest")
+    ? await gitMarkerRoot(
+        repository,
+        signal,
+        "nearest",
+        nativeSourcePaths,
+        options.ancestor,
+      )
     : null;
   let canonicalRoot: string;
   try {
@@ -322,6 +334,7 @@ export async function enclosingGitWorktreeRoots(
   for (;;) {
     const root = await enclosingGitWorktreeRoot(directory, signal, {
       requireIfPresent: true,
+      ancestor: roots.length > 0,
     });
     if (root === null) return roots;
     roots.push(root);
@@ -664,6 +677,22 @@ export function validatedGitEnvironment(
 }
 
 export async function normalizeTarget(
+  repository: string,
+  target: ScanTarget,
+  signal?: AbortSignal,
+): Promise<NormalizedTarget> {
+  const resolved = await normalizeSourceTarget(repository, target, signal);
+  for (const normalized of resolved.paths) {
+    if (normalizedScanRelativePath(normalized, true) === undefined)
+      throw new InvalidTargetError(
+        `Path target cannot be stored in a scan manifest: ${JSON.stringify(normalized)}`,
+      );
+  }
+  return resolved;
+}
+
+// Policy drafts share checkout safeguards but do not store scan path targets.
+export async function normalizeSourceTarget(
   repository: string,
   target: ScanTarget,
   signal?: AbortSignal,
@@ -1136,6 +1165,7 @@ export async function gitMarkerRoot(
   signal: AbortSignal | undefined,
   search: "nearest" | "outermost",
   paths = nativeSourcePaths,
+  skipEmptyAncestor = false,
 ): Promise<string | null> {
   let candidate = resolveTargetPath(repository);
   let current: string;
@@ -1158,7 +1188,11 @@ export async function gitMarkerRoot(
       candidate = parent;
     }
   }
-  return (await walkGitMarkers(current, signal, search, paths)).at(-1) ?? null;
+  return (
+    (
+      await walkGitMarkers(current, signal, search, paths, skipEmptyAncestor)
+    ).at(-1) ?? null
+  );
 }
 
 /** Protect both the stored path's checkout and its resolved destination. */
@@ -1185,14 +1219,21 @@ async function walkGitMarkers(
   signal: AbortSignal | undefined,
   search: "nearest" | "outermost",
   paths: GitMarkerPaths,
+  skipEmptyAncestor = false,
 ): Promise<string[]> {
   const roots: string[] = [];
   for (const current of pathAncestors(path)) {
     try {
-      await abortable(
-        () => lstat(paths.encode(`${current}${sep}.git`)),
-        signal,
-      );
+      const marker = paths.encode(`${current}${sep}.git`);
+      const entry = await abortable(() => lstat(marker), signal);
+      // Git ignores empty directories. After verifying the selected
+      // checkout, keep looking past placeholders for real enclosing roots.
+      if (
+        skipEmptyAncestor &&
+        entry.isDirectory() &&
+        (await abortable(() => readdir(marker), signal)).length === 0
+      )
+        continue;
       roots.push(current);
       if (search === "nearest") break;
     } catch (error) {
