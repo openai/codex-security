@@ -1,6 +1,7 @@
 """Scan history projection for the native Codex Security workbench."""
 
 import argparse
+import datetime
 import fnmatch
 import hashlib
 import json
@@ -743,6 +744,16 @@ def _cross_mode_context(
     return {"crossModeOccurrenceIds": occurrences} if occurrences else {}
 
 
+def scan_start_key(scan: tuple[str, str]) -> tuple[datetime.datetime, int | Fraction, str]:
+    started_at, scan_id = scan
+    # Retain legacy timestamp parsing, and distinguish starts within a microsecond.
+    return timestamp_key(started_at), _timestamp_ns(started_at) or 0, scan_id
+
+
+def _matching_start_order(scan: sqlite3.Row) -> tuple[datetime.datetime, int | Fraction, str]:
+    return scan_start_key((scan["started_at"], scan["id"]))
+
+
 def list_unmatched_scan_pairs(
     connection: sqlite3.Connection,
     args: argparse.Namespace,
@@ -766,7 +777,7 @@ def list_unmatched_scan_pairs(
 
     focus_scan_id = getattr(args, "after_scan_id", None)
     if focus_scan_id is None:
-        selected.sort(key=lambda scan: (timestamp_key(scan["started_at"]), scan["id"]))
+        selected.sort(key=_matching_start_order)
     else:
         selected.sort(key=_scan_completion_order)
     scan_ids = [scan["id"] for scan in selected]
@@ -1132,7 +1143,7 @@ def compare_scans(
         result["matchingCached"] = cached is not None
     if load_inputs:
         identities = RepositoryIdentityCache(connection)
-        after_key = (timestamp_key(after["started_at"]), after["id"])
+        after_key = _matching_start_order(after)
         known_scan_ids = {
             scan["id"]
             for scan in connection.execute(
@@ -1148,7 +1159,7 @@ def compare_scans(
                 )
                 """
             )
-            if (timestamp_key(scan["started_at"]), scan["id"]) <= after_key
+            if _matching_start_order(scan) <= after_key
             and _same_repository(connection, scan, after, identities=identities)
         }
         excluded_pairs = {(before["id"], after["id"]), (after["id"], before["id"])}
@@ -1557,7 +1568,7 @@ def finding_matches(
     )
     known_scans = sorted(
         {(started_at, scan_id)} | {(row["started_at"], row["scan_id"]) for row in linked_rows},
-        key=lambda scan: (timestamp_key(scan[0]), scan[1]),
+        key=scan_start_key,
     )
     included = {occurrence_id, *(row["occurrence_id"] for row in rows)}
     rows.extend(
