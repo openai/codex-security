@@ -9,6 +9,7 @@ import {
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import {
   chmod,
   cp,
@@ -17,6 +18,7 @@ import {
   readdir,
   realpath,
   stat,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { isAbsolute, join, resolve, sep } from "node:path";
@@ -75,6 +77,49 @@ async function resolveArchive() {
   }
 
   return join(archiveDirectory, archives[0].name);
+}
+
+async function smokeScanWithoutPython(consumer, launcher) {
+  if (
+    process.platform !== "linux" ||
+    process.versions.bun ||
+    !existsSync("/usr/bin/git") ||
+    !existsSync("/usr/bin/flock") ||
+    !existsSync("/proc/self/fd")
+  )
+    return;
+  const target = join(consumer, "mock-target");
+  const bin = join(consumer, "mock-bin");
+  await mkdir(target);
+  await mkdir(bin);
+  await symlink("/usr/bin/git", join(bin, "git"));
+  const cli = (...args) =>
+    run(process.execPath, [launcher, ...args], {
+      cwd: target,
+      capture: true,
+      env: {
+        HOME: consumer,
+        PATH: bin,
+        CODEX_SECURITY_STATE_DIR: join(consumer, "mock-state"),
+      },
+    });
+  const { scanDir } = JSON.parse(cli("scan", target, "--mock", "--json"));
+  const { scan } = JSON.parse(
+    await readFile(join(scanDir, "scan-manifest.json"), "utf8"),
+  );
+  assert.equal(scan.status, "completed");
+  assert.equal(
+    cli(
+      "export",
+      "--scan",
+      scan.id,
+      "--export-format",
+      "json",
+      "--output",
+      "-",
+    ),
+    await readFile(join(scanDir, "findings.json"), "utf8"),
+  );
 }
 
 async function smokeNestedDeepScanWorker(installedRoot, consumer, sdk) {
@@ -483,6 +528,8 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
   );
   assert.equal(policyPreflight.dryRun, true);
   assert.deepEqual(await readdir(policyTarget), []);
+
+  await smokeScanWithoutPython(consumer, launcher);
 
   const starterPath = join(consumer, "codex-security.yaml");
   const starter = JSON.parse(runLauncher(["init", "--json"]));
