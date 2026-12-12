@@ -108,6 +108,21 @@ async function smokeScanWithoutPython(consumer, launcher) {
     await readFile(join(scanDir, "scan-manifest.json"), "utf8"),
   );
   assert.equal(scan.status, "completed");
+  const original = await readFile(join(scanDir, "findings.json"), "utf8");
+  cli(
+    "scan",
+    target,
+    "--mock",
+    "--json",
+    "--output-dir",
+    scanDir,
+    "--archive-existing",
+  );
+  const replacement = JSON.parse(
+    await readFile(join(scanDir, "scan-manifest.json"), "utf8"),
+  );
+  assert.notEqual(replacement.scan.id, scan.id);
+  // The original ID must still resolve to the archived results.
   assert.equal(
     cli(
       "export",
@@ -118,7 +133,7 @@ async function smokeScanWithoutPython(consumer, launcher) {
       "--output",
       "-",
     ),
-    await readFile(join(scanDir, "findings.json"), "utf8"),
+    original,
   );
 }
 

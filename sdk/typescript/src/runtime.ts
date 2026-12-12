@@ -2226,6 +2226,48 @@ export async function prepareOutputDir(
   );
 }
 
+async function publishExclusive(temporary: string, destination: string) {
+  try {
+    await link(temporary, destination);
+  } catch (error) {
+    if (
+      !["EPERM", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "EMLINK"].includes(
+        nodeErrorCode(error) ?? "",
+      )
+    ) {
+      throw error;
+    }
+    await copyFile(temporary, destination, constants.COPYFILE_EXCL);
+  }
+}
+
+// An interrupted write must not leave a truncated manifest or findings file
+// for the workbench to interpret as a saved draft during failure handling.
+export async function writeScanDraft(
+  scanDir: string,
+  documents: { "scan-manifest.json": unknown; "findings.json": unknown },
+  signal?: AbortSignal,
+) {
+  for (const name of ["scan-manifest.json", "findings.json"] as const) {
+    signal?.throwIfAborted();
+    const temporary = join(scanDir, `.${randomUUID()}.tmp`);
+    const file = await open(temporary, "wx");
+    try {
+      try {
+        await file.writeFile(`${JSON.stringify(documents[name], null, 2)}\n`, {
+          signal,
+        });
+      } finally {
+        await file.close();
+      }
+      signal?.throwIfAborted();
+      await publishExclusive(temporary, join(scanDir, name));
+    } finally {
+      await rm(temporary, { force: true });
+    }
+  }
+}
+
 /** Leave archival to the scan registration transaction. */
 export async function prepareScanRegistrationOutput(
   outputDirectory: string | undefined,
@@ -2522,18 +2564,7 @@ async function copyAmbientAuth(
     await chmod(temporary, 0o600);
     await beforePublish?.(dirname(source), isolatedHome);
     try {
-      try {
-        await link(temporary, destination);
-      } catch (error) {
-        if (
-          !["EPERM", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "EMLINK"].includes(
-            nodeErrorCode(error) ?? "",
-          )
-        ) {
-          throw error;
-        }
-        await copyFile(temporary, destination, constants.COPYFILE_EXCL);
-      }
+      await publishExclusive(temporary, destination);
     } catch (error) {
       if (
         nodeErrorCode(error) === "EEXIST" &&
