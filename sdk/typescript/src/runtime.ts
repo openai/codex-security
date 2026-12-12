@@ -1190,23 +1190,9 @@ export async function runWorkbench(
   if (
     (input === undefined || args[0] === "save-scan-comparison") &&
     !options.skipBundledHistory &&
-    ((args.length > 1 && isScanComparison(args[0])) ||
-      args[0] === "set-finding-triage" ||
-      isScanCompletion(args[0]) ||
-      args[0] === "get-cli-scan-resume" ||
-      args[0] === "restore-cli-scan-archive" ||
-      args[0] === "get-scan-feedback" ||
-      (args[0] === "list-global-findings" && args[1] === "--target-id") ||
-      args[0] === "get-scan" ||
-      args[0] === "get-deep-scan" ||
-      args[0] === "list-scans" ||
-      args[0] === "get-scan-recipe" ||
-      args[0] === "read-scan-usage" ||
-      args[0] === "write-scan-draft" ||
-      args[0] === "cancel-scan" ||
-      args[0] === "fail-scan" ||
-      args[0] === "finalize-scan-usage" ||
-      args[0] === "update-progress")
+    (usesScanHistory(args[0]) ||
+      (args.length > 1 && isScanComparison(args[0])) ||
+      (args[0] === "list-global-findings" && args[1] === "--target-id"))
   ) {
     // The SDK has already pinned Python for registration. Keep that
     // interpreter for operations the bundled helper cannot handle.
@@ -1226,29 +1212,15 @@ export async function runWorkbench(
     registrationHandshake = false,
   ): Promise<string> => {
     const scanHistory =
-      (isScanComparison(arguments_[0]) ||
-        isScanCompletion(arguments_[0]) ||
-        arguments_[0] === "set-finding-triage" ||
-        arguments_[0] === "get-cli-scan-resume" ||
-        arguments_[0] === "restore-cli-scan-archive" ||
+      (usesScanHistory(arguments_[0]) ||
+        isScanComparison(arguments_[0]) ||
         arguments_[0] === "register-cli-scan" ||
-        arguments_[0] === "get-scan-recipe" ||
-        (arguments_[0] === "finding-issues" &&
-          options.stateDirectory !== undefined) ||
-        arguments_[0] === "get-scan-feedback" ||
         arguments_[0] === "export-findings" ||
         arguments_[0] === "list-findings" ||
         arguments_[0] === "list-global-findings" ||
-        arguments_[0] === "get-deep-scan" ||
-        arguments_[0] === "get-scan" ||
         arguments_[0] === "get-scan-progress" ||
-        arguments_[0] === "read-scan-usage" ||
-        arguments_[0] === "write-scan-draft" ||
-        arguments_[0] === "cancel-scan" ||
-        arguments_[0] === "fail-scan" ||
-        arguments_[0] === "finalize-scan-usage" ||
-        arguments_[0] === "update-progress" ||
-        arguments_[0] === "list-scans") &&
+        (arguments_[0] === "finding-issues" &&
+          options.stateDirectory !== undefined)) &&
       arguments_.length === 1 &&
       input !== undefined &&
       options.python === undefined &&
@@ -1525,6 +1497,29 @@ function findingsPayload(args: readonly string[]): JsonObject | undefined {
   }
   if (args[0] === "list-findings" && !("scanId" in payload)) return;
   return payload;
+}
+
+// Support the same commands at both steps: translate SDK argv to a payload,
+// then dispatch the single-command JSON request to the bundled helper.
+const scanHistoryCommands = new Set([
+  "set-finding-triage",
+  "get-cli-scan-resume",
+  "restore-cli-scan-archive",
+  "get-scan-feedback",
+  "get-scan",
+  "get-deep-scan",
+  "list-scans",
+  "get-scan-recipe",
+  "read-scan-usage",
+  "write-scan-draft",
+  "cancel-scan",
+  "fail-scan",
+  "finalize-scan-usage",
+  "update-progress",
+]);
+
+function usesScanHistory(command: string | undefined) {
+  return isScanCompletion(command) || scanHistoryCommands.has(command ?? "");
 }
 
 function isScanCompletion(command: string | undefined) {
