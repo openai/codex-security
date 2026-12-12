@@ -2369,14 +2369,6 @@ export async function createMarketplace(
     for (const [path, file] of projection) {
       const destination = join(pluginDestination, path);
       await mkdir(dirname(destination), { recursive: true });
-      // A read-only distribution can copy read-only directories and metadata.
-      // Only the private staging tree needs to be writable.
-      const parent = dirname(destination);
-      const directory = await lstat(parent);
-      if (!directory.isDirectory())
-        throw new PluginBootstrapError(`Unsafe plugin directory: ${parent}`);
-      if (!(directory.mode & 0o200))
-        await chmod(parent, directory.mode | 0o200);
       const existing = await lstat(destination).catch(nullIfMissingFileError);
       if (existing) {
         if (!existing.isFile() || existing.nlink !== 1)
@@ -3520,10 +3512,11 @@ export async function copyPluginTree(
 ): Promise<void> {
   await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
   try {
+    const readOnly: string[] = [];
     await cp(source, destination, {
       recursive: true,
       force: false,
-      filter: async (path) => {
+      filter: async (path, copy) => {
         throwIfSignalAborted(signal);
         const metadata = await lstat(path);
         if (
@@ -3534,10 +3527,18 @@ export async function copyPluginTree(
             `Plugin contains an unsafe source path: ${path}`,
           );
         }
-        throwIfSignalAborted(signal);
+        if (metadata.isDirectory() && !(metadata.mode & 0o200))
+          readOnly.push(copy);
         return true;
       },
     });
+    // Upgrades must also be able to remove directories outside the projection.
+    for (const path of readOnly) {
+      const directory = await lstat(path);
+      if (!directory.isDirectory())
+        throw new PluginBootstrapError(`Unsafe plugin directory: ${path}`);
+      await chmod(path, directory.mode | 0o200);
+    }
   } catch (error) {
     await rm(destination, { recursive: true, force: true });
     throw error;

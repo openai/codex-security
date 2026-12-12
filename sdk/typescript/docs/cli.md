@@ -3621,8 +3621,8 @@ entry includes its canonical `SKILL.md` locations in the current project and
 user profile.
 
 Project skill installation checks the destination directories of detected
-clients before installing or pruning skills. A project link cannot redirect
-the installation outside the project.
+clients before installing or pruning skills. A linked client skills directory must point
+to the project’s canonical `.agents/skills` directory.
 
 Project settings must be UTF-8. JSON project settings and MCP registrations
 reject duplicate keys. MCP registration preserves unrelated settings and

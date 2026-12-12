@@ -122,6 +122,11 @@ export async function checkProjectConfig(
         throw new Error(
           `Project configuration resolves outside ${root}: ${path}`,
         );
+      if (
+        directory &&
+        (path !== file || target !== join(root, ".agents", "skills"))
+      )
+        throw new Error(`Invalid project skill directory: ${path}`);
       if (path === file) entry = await stat(target);
     }
     if (directory && path === file && entry && !entry.isDirectory())
@@ -207,6 +212,7 @@ export async function registerMcp(
         `No compatible MCP clients detected in ${local ? "project" : "user"} scope. Select --agent NAME or use --all to register every compatible client in this scope.`,
       );
   }
+  const staged = new Map<string, string>();
   const edits = new Map<
     AgentType,
     { path: string; text: string; original: string | undefined }
@@ -225,7 +231,13 @@ export async function registerMcp(
       agent.resolveConfigPath?.(agent, { local, cwd }) ??
       (local ? join(cwd, agent.localConfigPath!) : agent.configPath);
     if (local) await checkProjectConfig(cwd, path);
-    const original = await readMcpConfig(path);
+    const resolved = await realpath(path).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+        return path;
+      },
+    );
+    const original = staged.get(resolved) ?? (await readMcpConfig(path));
     if (type === "codex" || original !== undefined) {
       const text = editMcpConfig(
         original ?? "",
@@ -235,7 +247,10 @@ export async function registerMcp(
         local,
         path,
       );
-      if (text !== undefined) edits.set(type, { path, text, original });
+      if (text !== undefined) {
+        staged.set(resolved, text);
+        edits.set(type, { path, text, original });
+      }
     }
   }
   const ampPath = join(ampDir, "settings.json");

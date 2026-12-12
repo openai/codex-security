@@ -3395,6 +3395,10 @@ testPosix(
         },
       }),
     );
+    const assets = join(source, "extra-assets");
+    await mkdir(assets);
+    await writeFile(join(assets, "file"), "data");
+    await chmod(assets, 0o555);
     await chmod(manifest, 0o444);
     await chmod(scripts, 0o555);
     try {
@@ -3407,7 +3411,9 @@ testPosix(
       ).toContain("launch_codex_security_mcp_sdk");
       expect((await stat(manifest)).mode & 0o777).toBe(0o444);
       expect((await stat(scripts)).mode & 0o777).toBe(0o555);
+      await rm(market, { recursive: true });
     } finally {
+      await chmod(assets, 0o700);
       await chmod(scripts, 0o700);
     }
   },

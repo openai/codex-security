@@ -157,6 +157,7 @@ export function editMcpConfig(
     return editCodexServer(text, path, name, value(key));
   if (agent.format === "toml") return editToml(text, key, name, value(key));
   if (agent.format !== "json") return;
+  if (agent.name === "opencode" && !stripComments(text).trim()) text += "\n{}";
   const errors: ParseError[] = [];
   const settings: unknown = parse(text, errors, { allowTrailingComma: true });
   if (
@@ -180,7 +181,26 @@ export function editMcpConfig(
   ) {
     if (!isRecord(settings["mcp"]["servers"]))
       throw new Error(`Invalid OpenCode MCP servers in ${path}.`);
-    return;
+    const mcp = settings["mcp"];
+    const servers = mcp["servers"] as Record<string, unknown>;
+    // A legacy server can itself be named "servers".
+    const isServer = (v: unknown) =>
+      isRecord(v) &&
+      (typeof v["type"] === "string" ||
+        typeof v["url"] === "string" ||
+        typeof v["command"] === "string" ||
+        Array.isArray(v["command"]) ||
+        typeof v["enabled"] === "boolean" ||
+        typeof v["disabled"] === "boolean");
+    if (
+      !isServer(servers) &&
+      (Object.hasOwn(servers, name) || !Object.values(mcp).some(isServer))
+    )
+      return editJsonServer(
+        text,
+        ["mcp", "servers", name],
+        value("mcp.servers"),
+      );
   }
   if (
     local &&

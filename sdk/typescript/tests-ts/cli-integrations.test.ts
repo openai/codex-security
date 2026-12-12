@@ -631,6 +631,77 @@ command = "other"
   });
 });
 
+test("project skills cannot replace a source directory through an internal link", async () => {
+  await using tmp = await scopedTemporaryDirectory("cli-skill-links-");
+  const { project, run } = await isolatedCli(tmp.path);
+  const src = join(project, "src");
+  const file = join(src, "codex-security", "source.ts");
+  await mkdir(join(src, "codex-security"), { recursive: true });
+  await writeFile(file, "keep");
+  await mkdir(join(project, ".agents"));
+  await symlink(
+    src,
+    join(project, ".agents", "skills"),
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  expect(
+    (await run("skills", "add", "--scope=project", "--depth=0", "--json"))
+      .status,
+  ).toBe(2);
+  expect(await readFile(file, "utf8")).toBe("keep");
+});
+
+test("registration combines project edits through a directory alias", async () => {
+  await using tmp = await scopedTemporaryDirectory("cli-mcp-alias-");
+  const { project, run } = await isolatedCli(tmp.path);
+  const dir = join(project, ".cursor");
+  await mkdir(dir);
+  await symlink(
+    dir,
+    join(project, ".vscode"),
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  const path = join(dir, "mcp.json");
+  await writeFile(path, "{}");
+  const result = await run(
+    "mcp",
+    "add",
+    "--agent=cursor",
+    "--agent=vscode",
+    "--scope=project",
+    "--json",
+  );
+  expect(result.status, result.stderr).toBe(0);
+  const json = JSON.parse(await readFile(path, "utf8"));
+  for (const key of ["servers", "mcpServers"])
+    expect(json[key]["codex-security"]).toBeDefined();
+});
+
+test("OpenCode keeps JSONC comments and exact neighboring numbers", async () => {
+  await using tmp = await scopedTemporaryDirectory("cli-mcp-opencode-");
+  const { project, run } = await isolatedCli(tmp.path);
+  const path = join(project, "opencode.jsonc");
+  for (const body of [
+    "",
+    '{"mcp":{"servers":{"other":{"timeout":9007199254740993}}}}',
+  ]) {
+    await writeFile(path, "// keep\n" + body);
+    const result = await run(
+      "mcp",
+      "add",
+      "--agent=opencode",
+      "--scope=project",
+      "--json",
+    );
+    expect(result.status, result.stderr).toBe(0);
+    const text = await readFile(path, "utf8");
+    expect(text).toContain("// keep");
+    const mcp = JSON.parse(text.slice(text.indexOf("{"))).mcp;
+    expect((body ? mcp.servers : mcp)["codex-security"]).toBeDefined();
+    if (body) expect(text).toContain("9007199254740993");
+  }
+});
+
 test("project skills refuse linked client parents before installing any skills", async () => {
   await using tmp = await scopedTemporaryDirectory("cli-skill-parents-");
   const { project, home, run } = await isolatedCli(tmp.path, {
