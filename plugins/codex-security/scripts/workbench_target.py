@@ -639,6 +639,7 @@ def _update_digest_field_from_git(
             if stable_display
             else ()
         )
+        private_index = "GIT_INDEX_FILE" in (environment_overrides or {})
         completed = git_command(
             target,
             *driver_config,
@@ -648,6 +649,8 @@ def _update_digest_field_from_git(
             work_tree=work_tree,
             stdout_file=output,
             environment_overrides=environment_overrides,
+            inherit_git_environment=not private_index,
+            offline=private_index,
         )
         if completed.returncode != 0:
             detail = completed.stderr.decode("utf-8", errors="backslashreplace").replace(
@@ -848,7 +851,7 @@ def _snapshot_index(
         raise SystemExit("Could not locate the Git index for the scan target.")
     with tempfile.TemporaryDirectory(prefix="codex-security-git-index-") as directory:
         private_index = Path(directory) / "index"
-        shutil.copy2(index, private_index)
+        shutil.copyfile(index, private_index)
         environment["GIT_INDEX_FILE"] = str(private_index)
         for flag in ("--no-assume-unchanged", "--no-skip-worktree"):
             result = git_command(
@@ -874,6 +877,21 @@ def _snapshot_index(
                     os.fsdecode(result.stderr) or "Could not inspect hidden tracked files."
                 )
         yield environment
+
+
+def _scope_file_names(pathspec: str, scope_files: tuple[str, ...]) -> set[bytes]:
+    names: set[bytes] = set()
+    for path in scope_files:
+        relative = Path(path)
+        if (
+            relative.anchor
+            or not relative.parts
+            or ".." in relative.parts
+            or not SOURCE_METADATA_DIRECTORIES.isdisjoint(map(os.path.normcase, relative.parts))
+        ):
+            raise SystemExit("Invalid file in the saved scan scope.")
+        names.add(os.fsencode((PurePosixPath(pathspec) / path).as_posix()))
+    return names
 
 
 def _git_content_digest(
@@ -938,7 +956,7 @@ def _git_content_digest(
     if entries is None:
         raise SystemExit("Could not snapshot the selected working-tree changes.")
     root = work_tree or repository
-    selected = {os.fsencode((PurePosixPath(pathspec) / path).as_posix()) for path in scope_files}
+    selected = _scope_file_names(pathspec, scope_files)
     untracked = set()
     hidden = []
     for entry in entries.split(b"\0"):
@@ -1497,6 +1515,7 @@ def copy_git_worktree_files(
     excluded: tuple[Path, ...],
     *,
     deinitialize_gitlinks: bool = False,
+    scope_files: tuple[str, ...] = (),
 ) -> tuple[Path, list[Path]]:
     repository, pathspec = git_worktree_context(source)
     listed = git_bytes(
@@ -1527,7 +1546,8 @@ def copy_git_worktree_files(
     linked_prefixes: dict[str, bool] = {}
     copied: set[Path] = set()
     indexed_gitlinks: set[Path] | None = None if deinitialize_gitlinks else set()
-    for raw_path in sorted(path for path in listed.split(b"\0") if path):
+    paths = set(listed.split(b"\0")) | _scope_file_names(pathspec, scope_files)
+    for raw_path in sorted(paths - {b""}):
         relative = Path(os.fsdecode(raw_path))
         if any(relative.is_relative_to(path) for path in excluded_relative):
             continue

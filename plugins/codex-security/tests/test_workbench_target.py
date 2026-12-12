@@ -2593,6 +2593,10 @@ def test_snapshot_includes_only_explicitly_selected_ignored_files(tmp_path: Path
     )
     original = snapshot()
     (target / "other.tmp").write_text("unrelated")
+    checkout = tmp_path / "copy"
+    workbench_target.copy_git_worktree_files(target, checkout, (), scope_files=(selected.name,))
+    assert (checkout / selected.name).read_text() == "original"
+    assert not (checkout / "other.tmp").exists()
     assert snapshot() == original
     selected.write_text("changed")
     assert snapshot() != original
