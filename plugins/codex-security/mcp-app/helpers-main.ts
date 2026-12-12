@@ -1,4 +1,5 @@
 import {
+  scanStartNames,
   handoffCommands,
   findingActionNames,
 } from "./src/workbench-operations";
@@ -177,6 +178,12 @@ function runHelper(): void {
       "Usage: get-scan-progress\nReads stateDirectory and payload.scanId from JSON on stdin. Returns current progress.",
     "update-progress":
       "Usage: update-progress\nReads stateDirectory and a modelUpdate payload from JSON on stdin. Deep Scan writes require Python.",
+    ...Object.fromEntries(
+      scanStartNames.map((command) => [
+        command,
+        `Usage: ${command}\nReads workspace or conversation scan settings as JSON on stdin.`,
+      ]),
+    ),
     "register-cli-scan":
       "Usage: register-cli-scan\nReads a fresh scan registration from JSON on stdin.",
     "get-scan-recipe":

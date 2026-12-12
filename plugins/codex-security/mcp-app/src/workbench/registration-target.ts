@@ -12,7 +12,7 @@ import { inspectTarget, commitResolver } from "./setup-inspection";
 
 type Inspection = NonNullable<ReturnType<typeof inspectTarget>>;
 type Diff = {
-  kind: "range" | "working_tree";
+  kind: "range" | "commit" | "working_tree";
   base: string;
   head: string;
   digest?: string;
@@ -85,7 +85,7 @@ function changes(git: string, root: string, args: string[]) {
 }
 
 function diffPaths(git: string, root: string, diff: Diff) {
-  if (diff.kind === "range")
+  if (diff.kind !== "working_tree")
     return changes(git, root, [diff.base + ".." + diff.head])?.map(
       ([name]) => name,
     );
@@ -167,8 +167,15 @@ export async function registrationTarget(
   target: Record<string, unknown>,
   paths: string[],
 ) {
+  return captureTarget(inspected, paths, selectedDiff(inspected, target));
+}
+
+export async function captureTarget(
+  inspected: Inspection,
+  paths: string[],
+  diff?: Diff,
+) {
   const { targetPath: path, targetMetadata: metadata } = inspected.target;
-  const diff = selectedDiff(inspected, target);
   const revision =
     diff?.head ??
     (metadata.isGit ? metadata.revision : undefined) ??
@@ -197,7 +204,8 @@ export async function registrationTarget(
         if (!scopes.diffPaths) return;
       }
       if (
-        (diff?.kind === "range" || snapshot === cleanWorktreeDigest) &&
+        ((diff && diff.kind !== "working_tree") ||
+          snapshot === cleanWorktreeDigest) &&
         !captureTree(git, root, prefix, paths, scopes)
       )
         return;

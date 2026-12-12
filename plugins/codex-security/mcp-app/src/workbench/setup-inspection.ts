@@ -232,7 +232,7 @@ export function inspectSetup(args: Setup, database?: DatabaseSync) {
       ].some((value) => value !== undefined)
     )
       throw new Error("A Git diff target requires Review changes mode.");
-    return { tools, setup: { target, scope, diffTarget: null } };
+    return { tools, git, setup: { target, scope, diffTarget: null } };
   }
   if (scope !== ".")
     throw new Error("Review changes requires the whole target; use scope '.'.");
@@ -244,7 +244,11 @@ export function inspectSetup(args: Setup, database?: DatabaseSync) {
     throw new Error(
       "Review changes requires the checked-out Git repository root as the target.",
     );
-  return { tools, setup: { target, scope, diffTarget: diffTarget(args, git) } };
+  return {
+    tools,
+    git,
+    setup: { target, scope, diffTarget: diffTarget(args, git) },
+  };
 }
 
 // MCP has already validated the explicitly selected project. Keep user TOML
