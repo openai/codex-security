@@ -2563,9 +2563,16 @@ async function readSavedCheckpoints(
       label,
     );
     let input: ScanDraftInput;
-    if (kind === "archived") input = parsePersistedScanDraft(draft);
-    else if (context.layout === "scan") input = parseCanonicalCheckpoint(draft);
-    else input = parsePersistedCheckpoint(draft);
+    try {
+      if (kind === "archived") input = parsePersistedScanDraft(draft);
+      else if (context.layout === "scan")
+        input = parseCanonicalCheckpoint(draft);
+      else input = parsePersistedCheckpoint(draft);
+    } catch (cause) {
+      throw new Error(`${label} ${entry.name}: ${(cause as Error).message}`, {
+        cause,
+      });
+    }
     if (kind === "archived") requireMatchingScan(context, input);
     else if (input.scanId !== context.scanId) {
       throw new Error(

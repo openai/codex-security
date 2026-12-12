@@ -557,7 +557,7 @@ export function savedInputs(
       );
       const attempt = Number(worker.attempt ?? 1);
       const result = worker.result_manifest_path ?? worker.resultManifestPath;
-      if (result && result !== root + "/result.json")
+      if (result && result !== root + sep + "result.json")
         throw new Error("Invalid saved worker result path.");
       return {
         id: String(worker.id),

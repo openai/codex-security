@@ -121,8 +121,11 @@ function relocate(
   db.function("archive_path", (input) => {
     if (typeof input !== "string" || input === "" || input.startsWith("//"))
       return input;
-    const path = input.replace(/\/+(?:\.\/+)*/gu, "/").replace(/\/\.?$/u, "");
-    return path === dir || path.startsWith(dir + "/")
+    const path =
+      process.platform === "win32"
+        ? input.replaceAll("/", sep)
+        : input.replace(/\/+(?:\.\/+)*/gu, "/").replace(/\/\.?$/u, "");
+    return path === dir || path.startsWith(dir + sep)
       ? archive + path.slice(dir.length)
       : input;
   });
@@ -182,7 +185,7 @@ function protectArchivePaths(
   );
   if (
     (sibling && owner(db, sibling)) ||
-    endpoints.some((base) => nested.get(base + "/"))
+    endpoints.some((base) => nested.get(base + sep))
   )
     throw new Error(
       "Cannot archive or restore output containing another registered scan.",
