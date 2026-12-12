@@ -1,4 +1,4 @@
-import { retryAfterDateDelay, waitForRetry } from "./deduplication/retry.js";
+import { retryAfterDelay, waitForRetry } from "./deduplication/retry.js";
 import { canonicalNumber } from "./external-import-contract.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import { normalizeHostedGitRepositoryUrl } from "./hosted-git-repository.js";
@@ -131,9 +131,7 @@ function retryAfterMs(response: Response): number | undefined {
   if (response.status !== 429) return;
   const hint = response.headers.get("retry-after");
   if (!hint) return;
-  const delay = /^\d+$/u.test(hint)
-    ? Number(hint) * 1000
-    : retryAfterDateDelay(hint, response.headers.get("date"));
+  const delay = retryAfterDelay(hint, response.headers.get("date"));
   return delay <= 10_000 ? delay : undefined;
 }
 
