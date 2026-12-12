@@ -1,6 +1,7 @@
 import { requestMetadata } from "./support/request-metadata.js";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
+import { existsSync, mkdirSync, renameSync } from "node:fs";
 import * as filesystem from "node:fs/promises";
 import {
   chmod,
@@ -318,6 +319,38 @@ describe("CodexSecurity policy API", () => {
     expect(await readdir(f.outputDir)).toEqual([]);
   });
 
+  test
+    .skipIf(process.platform !== "linux")
+    .each(["announcement", "policy turn"])(
+    "rejects output directory substitution during %s",
+    async (when) => {
+      const files = await fixture();
+      const archived = join(files.root, "archived");
+      function substitute() {
+        renameSync(files.outputDir, archived);
+        mkdirSync(files.outputDir, { mode: 0o700 });
+      }
+      await using f = createPolicyClient(files, {
+        stream: async function* (stage) {
+          if (stage === "policy") substitute();
+          yield* policyEvents(stage, stageResult(stage));
+        },
+      });
+      const generation = f.generate({
+        onOutputDirReady: when === "announcement" ? substitute : undefined,
+      });
+      await expect(generation).rejects.toThrow(
+        "Policy output directory changed",
+      );
+      expect(await readdir(files.outputDir)).toEqual([]);
+      if (when === "announcement") expect(f.threads).toHaveLength(0);
+      else
+        expect(await policyCheckpoint({ outputDir: archived })).toMatchObject({
+          status: "threat_model_ready",
+        });
+    },
+  );
+
   test("keeps prompt data on one encoded line", async () => {
     const marker = "source\u0085line\u2028separator\u2029end";
     const scope = `component-${marker}`;
@@ -344,10 +377,13 @@ describe("CodexSecurity policy API", () => {
     expect(draft.reviewNotes).toContain(marker);
   });
 
-  test("renders preview controls without resolving the client's Python", async () => {
+  test.each([false, true])("save and preview (custom=%s)", async (custom) => {
     const content = `${POLICY}\n\u001b]52;c;c3ludGhldGlj\u0007\u202eOwner note\n`;
     await using f = await setup({
-      config: { pythonPath: "configured-policy-python" },
+      config: {
+        pythonPath: "configured-policy-python",
+        pluginPath: custom ? PLUGIN_ROOT : undefined,
+      },
       stream: async function* (stage) {
         yield* policyEvents(stage, stageResult(stage, content));
       },
@@ -356,7 +392,14 @@ describe("CodexSecurity policy API", () => {
     let draft;
     try {
       draft = await f.generate();
-      expect(python).toHaveBeenCalled();
+      expect(draft.threatModelPath).toBe(join(f.outputDir, "threatmodel.md"));
+      if (
+        !custom &&
+        process.platform === "linux" &&
+        existsSync("/proc/self/fd")
+      )
+        expect(python).not.toHaveBeenCalled();
+      else expect(python).toHaveBeenCalled();
       for (const [selection] of python.mock.calls)
         expect(selection).toMatchObject({
           configuredPath: PYTHON,
