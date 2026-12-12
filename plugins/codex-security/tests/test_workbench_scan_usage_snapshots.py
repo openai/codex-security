@@ -2860,7 +2860,30 @@ def test_equal_totals_can_match_only_the_reset_counter(scan_usage, tmp_path):
 
 
 @pytest.mark.parametrize("position", [0, 1, 2])
-@pytest.mark.parametrize("confirmed", ["reads", "writes", "reasoning", "reads_only"])
+def test_parent_replay_cannot_replace_the_validated_reset_counts(scan_usage, tmp_path, position):
+    first, second, third = _worker_cache_receipts([(60, 0, 0, 0), (60, 0, 0, 0), (70, 70, 0, 0)])
+    del second["payload"]["thread_token_usage"]
+    third["payload"]["thread_token_usage"] = _tokens(130, 13, cached_input_tokens=70)
+    parent = _token_event(START, 130, 13, cached_input_tokens=None, writes=65)
+    receipts = [second, third]
+    receipts.insert(position, parent)
+    events = [
+        first,
+        _token_event(START, 190, 19, writes=65),
+        _token_event(START, 60, 6),
+        *receipts,
+    ]
+    usage = _read_worker_snapshots(scan_usage, tmp_path, parent, events)
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 209
+    assert usage.tokens["cachedInputTokens"] == 70
+    assert usage.tokens["cacheWriteInputTokens"] == 0
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+@pytest.mark.parametrize(
+    "confirmed", ["reads", "writes", "reasoning", "reads_only", "higher_reasoning", "explicit_zero"]
+)
 def test_replay_keeps_the_cache_count_confirmed_by_the_thread(
     scan_usage, tmp_path, position, confirmed
 ):
@@ -2871,19 +2894,26 @@ def test_replay_keeps_the_cache_count_confirmed_by_the_thread(
     del second["payload"]["usage"]["cached_input_tokens"]
     for receipt in (second, third):
         del receipt["payload"]["turn_token_usage"]["cached_input_tokens"]
-    reasoning = 1 if confirmed == "reasoning" else None
+    reasoning = {"reasoning": 1, "higher_reasoning": 1, "explicit_zero": 0}.get(confirmed)
+    parent_reasoning = {"higher_reasoning": 2, "explicit_zero": 1}.get(confirmed, 0)
+    next_reasoning = parent_reasoning or reasoning
     if confirmed != "writes":
         parent_writes = 0 if confirmed == "reads_only" else 5
         third["payload"]["thread_token_usage"] = _tokens(
             70, 7, cached_input_tokens=55, writes=None, reasoning=reasoning
         )
         parent = _token_event(
-            START, 70, 7, cached_input_tokens=45, writes=parent_writes, reasoning=0
+            START, 70, 7, cached_input_tokens=45, writes=parent_writes, reasoning=parent_reasoning
         )
         events = [
             first,
             _token_event(
-                START, 130, 13, cached_input_tokens=105, writes=parent_writes, reasoning=0
+                START,
+                130,
+                13,
+                cached_input_tokens=105,
+                writes=parent_writes,
+                reasoning=parent_reasoning,
             ),
             _token_event(START, 60, 6, cached_input_tokens=55, writes=5),
         ]
@@ -2893,7 +2923,7 @@ def test_replay_keeps_the_cache_count_confirmed_by_the_thread(
                 0, _token_event(START, 70, 7, cached_input_tokens=55, writes=5, reasoning=reasoning)
             )
         following = _token_event(
-            START, 80, 8, cached_input_tokens=55, writes=5, reasoning=reasoning
+            START, 80, 8, cached_input_tokens=55, writes=5, reasoning=next_reasoning
         )
     else:
         third["payload"]["thread_token_usage"] = _tokens(70, 7, cached_input_tokens=None, writes=55)
@@ -2914,7 +2944,7 @@ def test_replay_keeps_the_cache_count_confirmed_by_the_thread(
     assert usage.tokens["totalTokens"] == 154
     assert usage.tokens["cachedInputTokens"] == 60
     assert usage.tokens["cacheWriteInputTokens"] == 0
-    assert usage.tokens["reasoningOutputTokens"] == 0
+    assert usage.tokens["reasoningOutputTokens"] == int(parent_reasoning > 0)
 
 
 @pytest.mark.parametrize("snapshot_first", [False, True])

@@ -1557,6 +1557,12 @@ def _read_rollout_usage(
                 response_ids.add(response_id)
                 # Filling a sparse total must not turn a snapshot into thread evidence.
                 reported_thread = thread_usage = _usage_counts(payload.get("thread_token_usage"))
+                if (
+                    thread_usage is not None
+                    and "reasoning_output_tokens" not in payload["thread_token_usage"]
+                ):
+                    reported_thread = thread_usage.copy()
+                    reported_thread.pop("reasoningOutputTokens")
                 reads_missing = "cached_input_tokens" not in payload["usage"]
                 reasoning_missing = "reasoning_output_tokens" not in payload["usage"]
                 if session.parent_thread_id is not None:
@@ -1580,7 +1586,7 @@ def _read_rollout_usage(
                     _add_token_usage(raw_reset, usage)
                     _add_token_usage(reset_receipts, usage)
                     reset_details = _match_reset_snapshot(
-                        reset_receipts, reset_snapshots, reset_limits, thread_usage
+                        reset_receipts, reset_snapshots, reset_limits, reported_thread
                     )
                     if thread_usage is not None and not extends_period:
                         if not covers_thread and _same_token_totals(thread_usage, reset_receipts):
@@ -1691,7 +1697,15 @@ def _read_rollout_usage(
                     elif snapshot_ahead and _same_token_totals(previous, thread_usage):
                         drop_inherited_prefix()
                         continued_baseline = None
-                        reconcile_resumed_snapshot(thread_usage)
+                        if delayed_reset is None:
+                            reconcile_resumed_snapshot(thread_usage)
+                        else:
+                            # The reset matcher already checked every pending
+                            # report. Reapplying the last one can undo that check.
+                            previous = thread_usage
+                            previous_missing = set()
+                            native_baseline = thread_usage.copy()
+                            unmatched_snapshot = None
                     else:
                         native_baseline = thread_usage.copy()
                         # A leading snapshot can include more than one receipt.

@@ -56,7 +56,8 @@ class _CacheLimits:
         self.combined += usage["inputTokens"] - (0 if reads_missing or writes_missing else free)
 
     def fits_reasoning(self, count: int, thread: dict[str, int] | None) -> bool:
-        if thread is not None and count < thread["reasoningOutputTokens"]:
+        # Only an omitted thread count can be filled from a snapshot.
+        if thread is not None and thread.get("reasoningOutputTokens", count) != count:
             return False
         return self.known_reasoning <= count <= self.known_reasoning + self.unclassified_outputs
 
