@@ -16909,7 +16909,7 @@ var require_util7 = __commonJS({
     var { kReadyState, kController, kResponse, kBinaryType, kWebSocketURL } = require_symbols5();
     var { states, opcodes } = require_constants5();
     var { ErrorEvent, createFastMessageEvent } = require_events();
-    var { isUtf8 } = require("node:buffer");
+    var { isUtf8: isUtf82 } = require("node:buffer");
     var { collectASequenceOfCodePointsFast, removeHTTPWhitespace } = require_data_url();
     function isConnecting(ws) {
       return ws[kReadyState] === states.CONNECTING;
@@ -17049,7 +17049,7 @@ var require_util7 = __commonJS({
     var hasIntl = typeof process.versions.icu === "string";
     var fatalDecoder = hasIntl ? new TextDecoder("utf-8", { fatal: true }) : void 0;
     var utf8Decode = hasIntl ? fatalDecoder.decode.bind(fatalDecoder) : function(buffer2) {
-      if (isUtf8(buffer2)) {
+      if (isUtf82(buffer2)) {
         return buffer2.toString("utf-8");
       }
       throw new TypeError("Invalid utf-8 received.");
@@ -50898,12 +50898,12 @@ var require_unzip_stream = __commonJS({
           return requiredLength;
         case states.LOCAL_FILE_HEADER_SUFFIX:
           var entry = new Entry();
-          var isUtf8 = (this.parsedEntity.flags & 2048) !== 0;
-          entry.path = this._decodeString(chunk.slice(0, this.parsedEntity.fileNameLength), isUtf8);
+          var isUtf82 = (this.parsedEntity.flags & 2048) !== 0;
+          entry.path = this._decodeString(chunk.slice(0, this.parsedEntity.fileNameLength), isUtf82);
           var extraDataBuffer = chunk.slice(this.parsedEntity.fileNameLength, this.parsedEntity.fileNameLength + this.parsedEntity.extraFieldLength);
           var extra = this._readExtraFields(extraDataBuffer);
           if (extra && extra.parsed) {
-            if (extra.parsed.path && !isUtf8) {
+            if (extra.parsed.path && !isUtf82) {
               entry.path = extra.parsed.path;
             }
             if (Number.isFinite(extra.parsed.uncompressedSize) && this.parsedEntity.uncompressedSize === FOUR_GIGS - 1) {
@@ -50931,11 +50931,11 @@ var require_unzip_stream = __commonJS({
           this.state = states.CENTRAL_DIRECTORY_FILE_HEADER_SUFFIX;
           return requiredLength;
         case states.CENTRAL_DIRECTORY_FILE_HEADER_SUFFIX:
-          var isUtf8 = (this.parsedEntity.flags & 2048) !== 0;
-          var path6 = this._decodeString(chunk.slice(0, this.parsedEntity.fileNameLength), isUtf8);
+          var isUtf82 = (this.parsedEntity.flags & 2048) !== 0;
+          var path6 = this._decodeString(chunk.slice(0, this.parsedEntity.fileNameLength), isUtf82);
           var extraDataBuffer = chunk.slice(this.parsedEntity.fileNameLength, this.parsedEntity.fileNameLength + this.parsedEntity.extraFieldLength);
           var extra = this._readExtraFields(extraDataBuffer);
-          if (extra && extra.parsed && extra.parsed.path && !isUtf8) {
+          if (extra && extra.parsed && extra.parsed.path && !isUtf82) {
             path6 = extra.parsed.path;
           }
           this.parsedEntity.extra = extra.parsed;
@@ -51236,8 +51236,8 @@ var require_unzip_stream = __commonJS({
       return vars;
     };
     var cp437 = "\0\u263A\u263B\u2665\u2666\u2663\u2660\u2022\u25D8\u25CB\u25D9\u2642\u2640\u266A\u266B\u263C\u25BA\u25C4\u2195\u203C\xB6\xA7\u25AC\u21A8\u2191\u2193\u2192\u2190\u221F\u2194\u25B2\u25BC !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\u2302\xC7\xFC\xE9\xE2\xE4\xE0\xE5\xE7\xEA\xEB\xE8\xEF\xEE\xEC\xC4\xC5\xC9\xE6\xC6\xF4\xF6\xF2\xFB\xF9\xFF\xD6\xDC\xA2\xA3\xA5\u20A7\u0192\xE1\xED\xF3\xFA\xF1\xD1\xAA\xBA\xBF\u2310\xAC\xBD\xBC\xA1\xAB\xBB\u2591\u2592\u2593\u2502\u2524\u2561\u2562\u2556\u2555\u2563\u2551\u2557\u255D\u255C\u255B\u2510\u2514\u2534\u252C\u251C\u2500\u253C\u255E\u255F\u255A\u2554\u2569\u2566\u2560\u2550\u256C\u2567\u2568\u2564\u2565\u2559\u2558\u2552\u2553\u256B\u256A\u2518\u250C\u2588\u2584\u258C\u2590\u2580\u03B1\xDF\u0393\u03C0\u03A3\u03C3\xB5\u03C4\u03A6\u0398\u03A9\u03B4\u221E\u03C6\u03B5\u2229\u2261\xB1\u2265\u2264\u2320\u2321\xF7\u2248\xB0\u2219\xB7\u221A\u207F\xB2\u25A0 ";
-    UnzipStream.prototype._decodeString = function(buffer2, isUtf8) {
-      if (isUtf8) {
+    UnzipStream.prototype._decodeString = function(buffer2, isUtf82) {
+      if (isUtf82) {
         return buffer2.toString("utf8");
       }
       if (this.options.decodeString) {
@@ -54349,7 +54349,7 @@ function parseInputs(read, workspace) {
   const model = str("model", provider === "openai" ? "gpt-5.6-sol" : "");
   const cyberAccessProgram = str("cyber-access-program") ? choice("cyber-access-program", ["standard", "daybreak_blue", "daybreak_red"], "standard") : void 0;
   return {
-    repository: str("repository", workspace),
+    repository: read("repository") || workspace,
     scope,
     paths,
     diffBase,
@@ -54413,6 +54413,7 @@ function scanArguments(inputs, target, resultsDirectory) {
 }
 
 // src/targets.ts
+var import_node_buffer = require("node:buffer");
 var import_promises = require("node:fs/promises");
 var import_node_path2 = require("node:path");
 
@@ -54609,6 +54610,7 @@ async function containedPath(repository, input) {
   return path6;
 }
 function originMatches(url2, repository, serverUrl) {
+  if (/[^A-Za-z0-9_./:@-]/u.test(url2)) return false;
   try {
     const host = new URL(serverUrl).hostname;
     const sshUser = host === "github.com" ? "git" : host.slice(0, -".ghe.com".length);
@@ -54616,8 +54618,13 @@ function originMatches(url2, repository, serverUrl) {
     if (!remote) return false;
     const parsed = remote.url;
     const ssh = parsed.protocol === "ssh:";
+    if (!remote.scpStyle) {
+      const prefix2 = ssh ? `ssh://${sshUser}@` : "https://";
+      if (!url2.startsWith(prefix2) || url2.slice(url2.indexOf("/", prefix2.length)) !== parsed.pathname)
+        return false;
+    }
     const originHost = parsed.hostname.toLowerCase();
-    const matchesHost = originHost === host || host === "github.com" && ssh && originHost === "ssh.github.com" && parsed.port === "443";
+    const matchesHost = originHost === host && (!parsed.port || ssh && parsed.port === "22") || host === "github.com" && ssh && originHost === "ssh.github.com" && parsed.port === "443";
     return matchesHost && !parsed.password && (ssh ? parsed.username === sshUser : parsed.protocol === "https:" && !parsed.username) && remote.path.replace(/\/$/, "").replace(/\.git$/, "").toLowerCase() === repository.toLowerCase();
   } catch {
     return false;
@@ -54625,21 +54632,27 @@ function originMatches(url2, repository, serverUrl) {
 }
 async function resolveTarget(inputs, event) {
   validateEvent(event);
-  const repository = await (0, import_promises.realpath)((0, import_node_path2.resolve)(inputs.repository));
-  if ((await git(repository, ["rev-parse", "--show-toplevel"])).trim() !== repository)
+  const path6 = await (0, import_promises.realpath)(inputs.repository, { encoding: "buffer" });
+  if (!(0, import_node_buffer.isUtf8)(path6)) throw new Error("The resolved repository path must be UTF-8.");
+  const repository = path6.toString();
+  if (await git(repository, ["rev-parse", "--is-inside-work-tree", "--show-prefix"]) !== "true\n\n")
     throw new Error("repository must point to the checkout root. Use paths for folders within it.");
   const configKeys = (await git(repository, ["config", "--show-scope", "--no-includes", "--name-only", "--list"])).toLowerCase().split("\n").filter((key) => /^(?:local|worktree)\t/.test(key)).map((key) => key.slice(key.indexOf("	") + 1));
   if (configKeys.some((key) => /^credential\.|^http\..*extraheader$|^include\.path$|^includeif\..*\.path$|^core\.sshcommand$|^url\..*\.insteadof$/.test(key)))
     throw new Error("The checkout retains Git authentication or external configuration. Use actions/checkout with persist-credentials: false and a dedicated clean job. Credential values have not been printed.");
-  const origin = (await git(repository, ["config", "--no-includes", "--get", "remote.origin.url"])).trim();
-  if (!originMatches(origin, event.repository, event.serverUrl)) throw new Error("The checkout origin does not match GITHUB_SERVER_URL and GITHUB_REPOSITORY. Cross-repository checkouts are not supported.");
+  const configured = (await git(repository, ["config", "--no-includes", "--null", "--get-all", "remote.origin.url"])).slice(0, -1).split("\0");
+  const reset = configured.lastIndexOf("");
+  const origins = configured.slice(reset + 1);
+  const validReset = reset < 0 || await git(repository, ["remote", "get-url", "--all", "origin"]) === origins.join("\n") + "\n";
+  if (!validReset || !origins.length || !origins.every((url2) => originMatches(url2, event.repository, event.serverUrl)))
+    throw new Error("The checkout origin does not match GITHUB_SERVER_URL and GITHUB_REPOSITORY. Cross-repository checkouts are not supported.");
   const scannedSha = await commit(repository, "HEAD");
   const pr = event.eventName === "pull_request" ? event.payload.pull_request : void 0;
   if (pr && scannedSha !== pr.head.sha) throw new Error("PR scans must check out github.event.pull_request.head.sha, not the merge commit.");
   if (!pr && scannedSha !== event.sha) throw new Error("Checkout HEAD must match GITHUB_SHA. Select the intended branch when dispatching; do not silently check out a different revision.");
   const status = await git(repository, ["status", "--porcelain=v1", "-z", "--untracked-files=normal"]);
   if (status) throw new Error("The checkout has local changes. Scan a clean checkout.");
-  for (const path6 of inputs.paths) await containedPath(repository, path6);
+  for (const path7 of inputs.paths) await containedPath(repository, path7);
   let diffBase;
   let diffHead;
   let emptyDiff = false;
@@ -67321,8 +67334,8 @@ var BuffersStream = class extends import_node_stream2.Readable {
 };
 
 // node_modules/@azure/storage-common/dist/esm/PooledBuffer.js
-var import_node_buffer = __toESM(require("node:buffer"), 1);
-var maxBufferLength = import_node_buffer.default.constants.MAX_LENGTH;
+var import_node_buffer2 = __toESM(require("node:buffer"), 1);
+var maxBufferLength = import_node_buffer2.default.constants.MAX_LENGTH;
 var PooledBuffer = class {
   /**
    * Internal buffers used to keep the data.

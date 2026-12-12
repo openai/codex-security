@@ -1,7 +1,7 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { realpath, writeFile, mkdir, symlink } from 'node:fs/promises';
+import { appendFile, realpath, writeFile, mkdir, symlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { parseInputs } from '../src/inputs.ts';
 import { resolveTarget, validateEvent, originMatches, git, gitEnvironment, type EventContext } from '../src/targets.ts';
@@ -19,8 +19,8 @@ function eventContext(head = 'a'.repeat(40), eventName = 'pull_request', base = 
   };
 }
 
-async function fixture(t: TestContext) {
-  const path = await testDirectory(t);
+async function fixture(t: TestContext, name = '') {
+  const path = join(await testDirectory(t), name);
   const run = await initGitFixture(path);
   run('remote','add','origin','https://github.com/example/repo.git');
   await mkdir(join(path,'src')); await writeFile(join(path,'src/app.ts'),'export const n = 1;\n');
@@ -93,13 +93,61 @@ test('target resolution checks the configured SSH origin against the triggering 
   await assert.rejects(resolveTarget(f.inputs(), enterpriseEvent), /origin does not match/);
   await assert.rejects(resolveTarget(f.inputs({scope:'repository'}), {...schedule, repository:'example/other'}), /origin does not match/);
 });
+test('every origin URL must identify the same repository', async t => {
+  const f = await fixture(t);
+  const add = (url: string) => f.run('config', '--add', 'remote.origin.url', url);
+  const target = () => resolveTarget(f.inputs(), f.event(f.base));
+  const current = 'git@github.com:example/repo.git';
+  add(current);
+  assert.equal((await target()).scannedSha, f.base);
+  add('https://github.com/example/other.git');
+  add('ssh://git@github.com/example/repo.git');
+  await assert.rejects(target(), /origin does not match/);
+  add('');
+  add(current);
+  if (f.run('remote', 'get-url', '--all', 'origin') === current)
+    assert.equal((await target()).scannedSha, f.base);
+  else await assert.rejects(target(), /origin does not match/);
+});
+test('checkout roots follow filesystem paths and retain trailing spaces', async t => {
+  const f = await fixture(t);
+  const workspace = await testDirectory(t);
+  const checkout = join(workspace, 'selected ');
+  f.run('worktree', 'add', '--detach', checkout, f.base);
+  const alias = join(workspace, 'inside');
+  await symlink(join(checkout, 'src'), alias);
+  for (const input of ['', checkout, `${alias}/..`]) {
+    const inputs = parseInputs(key => key === 'repository' ? input : '', checkout);
+    const target = await resolveTarget(inputs, f.event(f.base, 'schedule'));
+    assert.equal(target.repository, checkout);
+  }
+});
+test('checkout aliases and Git worktrees reject a raw-byte sibling', {skip: process.platform !== 'linux'}, async t => {
+  const f = await fixture(t, '\uFFFD');
+  const workspace = dirname(f.path);
+  const raw = Buffer.concat([Buffer.from(workspace + '/'), Buffer.from([0xff])]);
+  const alias = join(workspace, 'selected');
+  await mkdir(raw);
+  await symlink(raw, alias);
+  await assert.rejects(resolveTarget(f.inputs({repository: alias}), f.event(f.base)), /UTF-8/);
+  await appendFile(join(f.path, '.git', 'config'), Buffer.concat([Buffer.from('[core]\nworktree = '), raw, Buffer.from('\n')]));
+  await assert.rejects(resolveTarget(f.inputs(), f.event(f.base)), /checkout root/);
+});
 test('origins must match the event host, SSH endpoint and literal repository path', () => {
   for (const origin of ['https://ssh.github.com/example/repo.git', 'ssh://git@ssh.github.com:22/example/repo.git',
+    'https://github.com:8443/example/repo.git', 'ssh://git@github.com:443/example/repo.git',
+    'HTTPS://github.com/example/repo.git', 'SSH://git@github.com/example/repo.git',
+    'https://github.com/other/%2e%2e/example/repo.git', 'https://github.com/example/repo.git?query',
+    'https://github.com/example/repo.git#fragment', 'ssh://git:@github.com/example/repo.git',
+    'https://github.com\\@elsewhere.invalid/../example/repo.git', 'https://github.com/example/re\tpo.git',
     'ssh://git@ssh.github.com:443/other/repo.git', 'ssh://other@ssh.github.com:443/example/repo.git',
+    'ssh://git@github.com/other/../example/repo.git', 'ssh://git@github.com/other/%2e%2e/example/repo.git',
+    'ssh://git@github.com/example/repo.git?query', 'ssh://git@github.com/example/repo.git#',
     'git@github.com:example/repo.git#suffix', 'git@github.com:example/repo.git?suffix',
     'git@github.com:other/../example/repo.git']) {
     assert.equal(originMatches(origin, 'example/repo', 'https://github.com'), false, origin);
   }
+  assert.equal(originMatches('git@github.com:example/K', 'example/k', 'https://github.com'), false);
   for (const origin of ['https://github.com/example/repo.git', 'https://other-enterprise.ghe.com/example/repo.git',
     'other-enterprise@other-enterprise.ghe.com:example/repo.git', 'https://example-enterprise.ghe.com/other/repo.git',
     'example-enterprise@example-enterprise.ghe.com:other/repo.git']) {
