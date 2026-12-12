@@ -142,6 +142,45 @@ describe("integration command dispatch", () => {
     ["bash", "cs info --format=ya", undefined, "--format=yaml"],
     ["bash", "cs scan --mode =", 3, "standard\vdeep"],
     ["bash", "cs info --format = ya", 4, "yaml"],
+    ["bash", "cs --token-limit = 50 scan --format m", undefined, ""],
+    [
+      "bash",
+      "cs --token-limit = 50 exploitability check --format h",
+      undefined,
+      "html",
+    ],
+    [
+      "bash",
+      "cs --format = h --token-limit = 50 exploitability check",
+      3,
+      "html",
+    ],
+    ["bash", "cs --filter-output = login scan --mode = d", undefined, "deep"],
+    ["bash", "cs scan --format=m", undefined, ""],
+    ["bash", "cs scans rerun --format m", undefined, ""],
+    ["bash", "cs scans --format m resume", 3, ""],
+    ["bash", "cs scan -- --format=j", undefined, ""],
+    [
+      "bash",
+      "cs exploitability --filter-output check run start --format h",
+      undefined,
+      "",
+    ],
+    [
+      "bash",
+      "cs exploitability run finalize --format=h",
+      undefined,
+      "--format=html",
+    ],
+    ["bash", "cs --format m scan .", 2, ""],
+    ["bash", "cs --format h exploitability check", 2, "html"],
+    ["bash", "cs validate --format j --scan saved", 3, "json\vjsonl"],
+    ["bash", "cs validate --format j -- --scan", 3, ""],
+    ["bash", "cs logout --format j", undefined, ""],
+    ["bash", "cs login --format=js", undefined, ""],
+    ["bash", "cs login status --format j", undefined, "json\vjsonl"],
+    ["bash", "cs validate --format js", undefined, ""],
+    ["bash", "cs validate --scan saved --format js", undefined, "json\vjsonl"],
     ["bash", "cs --unknown = sk", 3, ""],
     ["nushell", "cs --unknown=sk", undefined, "[]"],
     ["fish", "cs skills add --scope=pro", undefined, "--scope=project"],
@@ -175,6 +214,29 @@ describe("integration command dispatch", () => {
     expect(result.status).toBe(0);
     expect(result.stdout).toContain("#compdef codex-security");
     expect(result.stdout).toContain("#compdef cs");
+    expect(result.stdout).toContain("_files");
+  });
+
+  test("generated completion scripts preserve file fallback", async () => {
+    await using temp = await scopedTemporaryDirectory("cli-fallback-");
+    const { run } = await isolatedCli(temp.path);
+    const fish = await run("completions", "fish");
+    expect(fish.stdout).toContain("--command cs");
+    expect(fish.stdout).not.toContain("--exclusive");
+    expect((await run("completions", "nushell")).stdout).toContain(
+      "is-empty) { null }",
+    );
+    expect((await run("completions", "zsh")).stdout).toContain("_files");
+  });
+
+  test("manifest examples keep the policy command copyable and label scan summaries", async () => {
+    await using temp = await scopedTemporaryDirectory("cli-examples-");
+    const { run } = await isolatedCli(temp.path);
+    const result = await run("--llms-full");
+    expect(result.stdout).toMatch(
+      /policy \. --output-dir \.\.\/policy-draft --json[ \t]*$/mu,
+    );
+    expect(result.stdout).toContain("> ../scan-result.json");
   });
 
   test("the command manifest includes integration leaves without installing them", async () => {

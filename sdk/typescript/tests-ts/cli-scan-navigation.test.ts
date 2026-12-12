@@ -311,7 +311,9 @@ describe("scan navigation", () => {
     expect(cli.stderr.text()).toContain(`Scan ${latestId}`);
     expect(cli.stderr.text()).toContain(startedAt);
     expect(cli.stderr.text()).toContain("Last observed phase: reviewing files");
-    expect(cli.stderr.text()).toContain(`Output directory: ${scanDir}`);
+    expect(
+      cli.stderr.text().split(`Output directory: ${scanDir}`),
+    ).toHaveLength(2);
     expect(cli.stderr.text()).not.toContain("partial_output=");
     expect(cli.stderr.text()).not.toContain("Partial output was kept");
     expect(cli.stderr.text()).not.toContain("Retained results:");

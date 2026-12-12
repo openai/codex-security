@@ -108,6 +108,26 @@ async function createCredentialHome() {
   return home;
 }
 
+test.each(["update", "logout"])(
+  "%s exposes an inspectable empty schema",
+  async (name) => {
+    const { runCli, stdout } = createCliTest(main);
+    expect(await runCli([name, "--schema"], dependencies())).toBe(0);
+    expect(stdout.text()).toContain("options");
+  },
+);
+
+test("separate feedback boolean suggests supported syntax before any scan lookup", async () => {
+  const { runCli, stderr } = createCliTest(main);
+  expect(
+    await runCli(
+      ["feedback", "--reason", "test", "--include-logs", "false"],
+      dependencies(),
+    ),
+  ).toBe(2);
+  expect(stderr.text()).toContain("--include-logs=false");
+});
+
 describe("CLI authentication", () => {
   test("login status JSON uses an isolated home and returns the effective authentication source", async () => {
     const { stdout, stderr, runCli } = createCliTest(main, { stderr: true });
