@@ -79,7 +79,7 @@ test("builds and loads the standalone plugin from source", async (t) => {
     [
       "--experimental-strip-types",
       "--test",
-      "mcp-app/tests/test_plugin_bytecode.ts",
+      "mcp-app/tests/test_plugin_integrity.ts",
     ],
     { env },
   );

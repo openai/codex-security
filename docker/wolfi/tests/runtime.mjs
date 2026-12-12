@@ -81,14 +81,19 @@ git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "comm
 // child in both cases to distinguish Codex confinement from a Docker mount.
 const probe = ["--input-type=module", "-e", `
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync, writeSync } from "node:fs";
 assert.equal(readFileSync("hello.mjs", "utf8"), process.argv[1]);
-try { writeFileSync("hello.mjs", "changed"); }
-catch (error) { console.log(error.code); }`, original];
-run(process.execPath, probe, {cwd: repo});
+try {
+  writeFileSync("hello.mjs", "changed");
+  writeSync(1, "writable");
+} catch (error) {
+  writeSync(1, error.code);
+}`, original];
+assert.equal(run(process.execPath, probe, {cwd: repo}), "writable");
 assert.equal(readFileSync(source, "utf8"), "changed");
 writeFileSync(source, original);
 const why = run(codex, ["sandbox", "--permission-profile", ":read-only", "--", process.execPath, ...probe], {cwd: repo});
+assert.equal(readFileSync(source, "utf8"), original);
 assert.match(why, /^(EROFS|EACCES|EPERM)$/);
 assert.equal(git("status", "--porcelain"), "");
 console.log(`PASS read-only sandbox: the child read hello.mjs and its write failed with ${why}; the same child wrote it outside, and the checkout is clean`);

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { cp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
-import { basename, join, relative, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import test from "node:test";
 import { startRpcServer } from "./support/rpc-server.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
@@ -12,14 +12,13 @@ const source =
 
 test("repeated MCP launches leave the installed plugin unchanged", async (t) => {
   const runtime = await temporaryDirectory(
-    "codex-security-plugin-bytecode-",
+    "codex-security-plugin-integrity-",
     true,
   );
   t.after(() => rm(runtime, { recursive: true, force: true }));
   const output = join(runtime, "plugin with spaces");
   await cp(source, output, {
     recursive: true,
-    filter: (file) => basename(file) !== "__pycache__",
   });
   const windows = process.platform === "win32";
   const launcher = `launch_codex_security_mcp${windows ? ".cmd" : ""}`;
@@ -40,7 +39,7 @@ test("repeated MCP launches leave the installed plugin unchanged", async (t) => 
   const before = await snapshot();
   const target = join(runtime, "target");
   await mkdir(target);
-  await writeFile(join(target, "example.py"), "value = 1\n");
+  await writeFile(join(target, "example.ts"), "export const value = 1;\n");
   for (let launch = 0; launch < 2; launch++) {
     const server = startRpcServer({
       command: windows ? (process.env.ComSpec ?? "cmd.exe") : "sh",
@@ -57,7 +56,7 @@ test("repeated MCP launches leave the installed plugin unchanged", async (t) => 
       },
     });
     try {
-      await server.initialize("plugin-bytecode-test");
+      await server.initialize("plugin-integrity-test");
       await server.callSuccessfulTool(2, {
         name: "inspect_codex_security_target",
         arguments: { targetPath: target },
