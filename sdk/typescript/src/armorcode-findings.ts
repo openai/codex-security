@@ -8,6 +8,7 @@ import {
   normalizeRecords,
   record,
   requiredText,
+  scannerPrimaryUrl,
   text,
 } from "./scanner-import.js";
 
@@ -111,7 +112,7 @@ export function normalizeArmorCodeFindings(
           "ArmorCode SAST evidence requires its source repository. For a single-repository report, supply its verified --source-repository-url.",
         );
       const { url, findingUrl } = finding;
-      const primary = text(url ?? findingUrl);
+      const primary = scannerPrimaryUrl(url ?? findingUrl, "ArmorCode");
       const evidence = {
         title: requiredText(
           finding["title"] ?? finding["name"] ?? finding["findingName"],

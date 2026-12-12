@@ -2821,11 +2821,18 @@ def write_sarif_projection(
     schema_dir: Path | None = None,
     *,
     saved_count: int | None = None,
+    expected_root_identity: tuple[int, int] | None = None,
 ) -> None:
+    if expected_root_identity is None:
+        scan_dir, expected_root_identity = scan_root_identity(scan_dir)
     sarif = build_sarif_projection(scan_dir, source_root, schema_dir, saved_count=saved_count)
     relative_path = EXPORT_PATHS["sarif"]
     write_export_output(
-        scan_dir, scan_dir / relative_path, "sarif", _contract_json_bytes(relative_path, sarif)
+        scan_dir,
+        scan_dir / relative_path,
+        "sarif",
+        _contract_json_bytes(relative_path, sarif),
+        expected_root_identity=expected_root_identity,
     )
 
 
@@ -2994,6 +3001,7 @@ def write_export_output(
     contents: bytes,
     *,
     replace_existing: bool = True,
+    expected_root_identity: tuple[int, int] | None = None,
 ) -> None:
     output_paths = {**EXPORT_PATHS, "md": THREAT_MODEL_EXPORT_PATH}
     if export_format not in output_paths:
@@ -3055,6 +3063,7 @@ def write_export_output(
         scan_dir,
         relative_output,
         contents,
+        expected_root_identity=expected_root_identity,
         owner_read_write=export_format == "md",
         replace_existing=replace_existing,
     )
@@ -3443,6 +3452,7 @@ def main() -> int:
         if args.sarif_only:
             args.export_format, args.export_output = "sarif", args.sarif_output
         if args.export_format is not None:
+            identity = scan_root_identity(args.scan_dir)[1] if args.export_output else None
             manifest = None
             if args.saved_scan_id is not None:
                 manifest, raw = _read_scan_local_json_bytes(
@@ -3481,6 +3491,7 @@ def main() -> int:
                         args.export_output,
                         args.export_format,
                         contents,
+                        expected_root_identity=identity,
                         replace_existing=not args.no_clobber,
                     )
                 except FileExistsError:

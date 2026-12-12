@@ -197,15 +197,15 @@ def archive_scan(
     has_contents = next(scan_dir.iterdir(), None) is not None
     if has_contents and (not args.archive_existing or archived_scan_dir is not None):
         raise SystemExit("The scan artifact directory must be empty before the scan starts.")
-    if previous_scan is None and not (args.archive_existing and has_contents):
-        yield archived_scan_dir
-        return
     for row in connection.execute(
         "SELECT scan_dir FROM scans WHERE scan_dir != ?", (str(scan_dir),)
     ):
         registered = Path(row["scan_dir"])
         if registered.is_relative_to(scan_dir) or scan_dir.is_relative_to(registered):
-            raise SystemExit("Cannot archive output overlapping another registered scan directory.")
+            raise SystemExit("Cannot use output overlapping another registered scan directory.")
+    if previous_scan is None and not (args.archive_existing and has_contents):
+        yield archived_scan_dir
+        return
     has_artifacts = (
         connection.execute(
             "SELECT 1 FROM scan_artifacts WHERE scan_id = ? LIMIT 1", (previous_scan["id"],)

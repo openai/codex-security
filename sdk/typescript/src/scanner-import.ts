@@ -142,6 +142,18 @@ export function validateSarifRun(
   }
 }
 
+export function scannerPrimaryUrl(
+  value: unknown,
+  scanner: string,
+): string | null {
+  const url = text(value);
+  // The shared evidence contract validates bracketed hosts, including
+  // scoped IPv6 and IPvFuture addresses that URL.canParse rejects.
+  if (url && !URL.canParse(url) && !/^https?:\/\/\[/iu.test(url.trimStart()))
+    throw new Error(`Invalid ${scanner} finding URL.`);
+  return url;
+}
+
 export function text(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value : null;
 }
