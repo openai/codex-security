@@ -145,7 +145,9 @@ The SDK uses `auth` on `run()`, `validate()`, and `preflight()`.
 
 The `openrouter` and `fireworks` presets use their provider API key even
 with `--auth chatgpt`. This also applies when you override the preset's
-endpoint or `env_key`. Requests use the account associated with that key.
+endpoint or `env_key` in a native Codex profile or with `--codex`. When the CLI
+selects either preset, project files cannot set its endpoint, headers, query
+parameters, or authentication. Requests use the account associated with the key.
 To use your ChatGPT sign-in, select the OpenAI provider instead.
 
 For a scan using a custom native provider, `auto` and `api-key` use the

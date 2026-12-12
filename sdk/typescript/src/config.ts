@@ -436,6 +436,10 @@ function normalizeCyberSettings(layer: JsonObject): void {
     layer["features"] = features;
     delete layer[key];
   }
+  normalizeProviderTables(layer);
+}
+
+function normalizeProviderTables(layer: JsonObject): void {
   // Literal SDK overrides and nested provider tables must share the same
   // private profile. Merge provider tables last so they win over sibling fields.
   const providerFields: JsonObject = {};
@@ -454,9 +458,9 @@ function normalizeCyberSettings(layer: JsonObject): void {
       const field = { [id]: { [fields.join(".")]: value } };
       validateOverrideKeys(field);
       deepMerge(providerFields, field);
-    } else if (isObject(value)) {
+    } else {
       providerTables.push({ [id]: value });
-    } else continue;
+    }
     delete layer[key];
   }
   // Expand each source first so a dotted override can replace a nested value.
@@ -835,6 +839,20 @@ function validateNativeMultiAgentV2Overrides(overrides: JsonObject): void {
           : "features.multi_agent_v2 must remain a table with enabled = true.";
     throw new ConfigurationError(required + message);
   }
+}
+
+// Resolve provider tables within one configuration source.
+export function providerOverrideLayer(source: JsonObject = {}): JsonObject {
+  validateOverrideKeys(source);
+  const layer = structuredClone(source);
+  normalizeProviderTables(layer);
+  // Higher layers can replace a scalar profile. Validate the merged profiles later.
+  const profiles = layer["profiles"];
+  if (isObject(profiles)) {
+    for (const profile of Object.values(profiles))
+      if (isObject(profile)) normalizeProviderTables(profile);
+  }
+  return layer;
 }
 
 export function mergeCodexOverrides(

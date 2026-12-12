@@ -10,6 +10,7 @@ import {
 import { ScanResult } from "../src/result.js";
 import { main, parseCodexOverrides } from "../src/cli.js";
 import {
+  OPENROUTER_CODEX_PROVIDER,
   scanModel,
   scanModelProvider,
   type CodexSecurityConfig,
@@ -605,7 +606,10 @@ test("bulk scans apply config and linked operator prompts, preserve CSV scope ov
       instructions_file: "linked/instructions.md",
       deep: { workers: 2, subagents_per_worker: 0 },
     },
-    codex: { model: "gpt-5.6-terra" },
+    codex: {
+      model: "gpt-5.6-terra",
+      model_providers: { sample: { query_params: { mode: "project" } } },
+    },
     limits: { max_cost_usd_per_scan: 5 },
     policy: { fail_on_severity: "high" },
     output: { directory: "../batch-results" },
@@ -641,6 +645,9 @@ test("bulk scans apply config and linked operator prompts, preserve CSV scope ov
   const deps = dependencies({ currentDirectory: input.root });
   deps.createSecurity = (native) => {
     expect(native.codexOverrides?.["model"]).toBe("gpt-5.6-terra");
+    expect(native.codexOverrides?.["model_providers"]).toEqual({
+      sample: { query_params: { mode: "cli" } },
+    });
     return fakeSecurity(async (repository, options = {}) => {
       selected.push(options);
       return completeRun(repository, options);
@@ -651,6 +658,8 @@ test("bulk scans apply config and linked operator prompts, preserve CSV scope ov
     csv,
     "-c",
     input.config,
+    "--codex",
+    "model_providers.sample={'query_params.mode'='cli'}",
     "--max-cost",
     "3",
     "--json",
@@ -1506,3 +1515,139 @@ test.each(["yaml", "toon", "json"])(
     expect(message).toContain(missing);
   },
 );
+
+test.each(["dotted", "nested"])(
+  "a provider preset fills gaps in %s project settings and accepts explicit refinements",
+  async (form) => {
+    const provider = { request_max_retries: 2 };
+    const input = await fixture({
+      codex: {
+        model: "sample-model",
+        profiles: {
+          unused: { "model_providers.openrouter.auth.command": "helper" },
+        },
+        ...(form === "dotted"
+          ? { "model_providers.openrouter": provider }
+          : { model_providers: { openrouter: provider } }),
+      },
+    });
+    for (const explicit of [false, true]) {
+      const envKey = explicit ? "CLI_KEY" : OPENROUTER_CODEX_PROVIDER.env_key;
+      const onConfig = mock<(_config: CodexSecurityConfig) => void>();
+      const cli = createCliTest(main);
+      expect(
+        await cli.runCli(
+          [
+            "scan",
+            "-c",
+            input.config,
+            "--provider",
+            "openrouter",
+            ...(explicit
+              ? ["--codex", "model_providers.openrouter.env_key='CLI_KEY'"]
+              : []),
+          ],
+          input.dependencies({
+            onConfig,
+            environment: { [envKey]: "synthetic" },
+          }),
+        ),
+        cli.stderr.text(),
+      ).toBe(0);
+      expect(onConfig.mock.lastCall?.[0].codexOverrides).toMatchObject({
+        model_providers: {
+          openrouter: {
+            ...OPENROUTER_CODEX_PROVIDER,
+            ...provider,
+            env_key: envKey,
+          },
+        },
+      });
+    }
+  },
+);
+
+test.each([
+  ["openrouter", "auth", { command: "sample-helper" }],
+  ["fireworks", "auth.args", ["sample-arg"]],
+  ["openrouter", "base_url", "http://127.0.0.1:1/v1"],
+  ["fireworks", "env_key", "UNRELATED_KEY"],
+  ["fireworks", "env_http_headers.X-Key", "UNRELATED_KEY"],
+] satisfies [string, string, JsonObject[string]][])(
+  "--provider %s rejects project %s before session setup",
+  async (provider, field, value) => {
+    const table = { [field]: value };
+    const input = await fixture({
+      codex: {
+        model: "sample-model",
+        ...(provider === "openrouter"
+          ? { model_providers: { openrouter: table } }
+          : {
+              profile: "review",
+              profiles: { review: { "model_providers.fireworks": table } },
+            }),
+      },
+    });
+    const onConfig = mock<(_config: CodexSecurityConfig) => void>();
+    const cli = createCliTest(main);
+    expect(
+      await cli.runCli(
+        ["scan", "-c", input.config, "--provider", provider],
+        input.dependencies({ onConfig }),
+      ),
+    ).not.toBe(0);
+    expect(cli.stderr.text()).toContain(
+      `cannot set model_providers.${provider}.${field.split(".")[0]}`,
+    );
+    expect(onConfig).not.toHaveBeenCalled();
+  },
+);
+
+test("the CLI profile selection determines which project credentials apply", () => {
+  const parse = (project: string, cli: string) =>
+    parseCodexOverrides(
+      [`profile='${cli}'`],
+      "sample-model",
+      undefined,
+      "openrouter",
+      {
+        profile: project,
+        profiles: {
+          key: {},
+          helper: {
+            "model_providers.openrouter.auth.command": "sample-helper",
+          },
+        },
+      },
+    );
+  expect(parse("helper", "key")).toMatchObject({
+    model_providers: { openrouter: { env_key: "OPENROUTER_API_KEY" } },
+  });
+  expect(() => parse("key", "helper")).toThrow(
+    "cannot set model_providers.openrouter.auth",
+  );
+});
+
+test("presets leave non-table provider settings for native validation", () => {
+  const projectLayers: JsonObject[] = [
+    { model_providers: false },
+    { model_providers: { openrouter: false } },
+    { "model_providers.openrouter": false },
+  ];
+  for (const project of projectLayers) {
+    const parse = (values: string[]) =>
+      parseCodexOverrides(
+        values,
+        "sample-model",
+        undefined,
+        "openrouter",
+        project,
+      );
+    expect(parse([])).not.toHaveProperty("model_providers");
+    expect(parse(["model_providers.openrouter.name='Sample'"])).toMatchObject({
+      model_providers: {
+        openrouter: { name: "Sample", wire_api: "responses" },
+      },
+    });
+  }
+});
