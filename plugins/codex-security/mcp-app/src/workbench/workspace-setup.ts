@@ -87,7 +87,7 @@ export function targetBinding(
     path,
     tools.target?.identity ?? null,
     live,
-    true,
+    "register",
   );
   if (!owner || (owner.historical && !tools.target)) {
     throw new Error(

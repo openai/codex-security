@@ -17,6 +17,7 @@ export function checkoutFailure(
   path: string,
   inode: SQLOutputValue,
   device: SQLOutputValue,
+  requireDevice = process.platform !== "linux",
 ) {
   if (resolve(path) !== path) return;
   const replaced =
@@ -30,7 +31,7 @@ export function checkoutFailure(
     // Linux device numbers can change across remounts. Elsewhere the
     // directory's native file ID is unique only within its volume.
     return matches(inode, metadata.ino) &&
-      (process.platform === "linux" || matches(device, metadata.dev))
+      (!requireDevice || matches(device, metadata.dev))
       ? null
       : replaced;
   } catch (error) {

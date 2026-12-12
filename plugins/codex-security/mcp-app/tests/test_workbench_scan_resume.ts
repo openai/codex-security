@@ -543,3 +543,51 @@ test(
     assert.equal(await readFile(join(scanDir, "file"), "utf8"), "old");
   },
 );
+
+test(
+  "resume and completion use the registered file set before the first commit",
+  linux,
+  async (t) => {
+    const { targetWarning } = await importSource(
+      "src/workbench/completion-target.ts",
+    );
+    const {
+      targetPath: repository,
+      git,
+      state,
+      scanRoot,
+      openDatabase,
+    } = await createRepositoryHistory(t);
+    git("checkout", "--quiet", "--orphan", "fresh");
+    await writeFile(join(repository, ".gitignore"), "ignored\n");
+    const scanDir = join(scanRoot, "first");
+    await mkdir(scanDir, { recursive: true, mode: 0o700 });
+    const recipe = {
+      repository,
+      mode: "standard",
+      config: {},
+      target: { kind: "repository", paths: [] },
+    };
+    const { scanId } = await registerCliScan(
+      join(state, "workbench.sqlite3"),
+      { repository, scanDir, registration: JSON.stringify({ recipe }) },
+      pluginRoot,
+    );
+    const db = openDatabase();
+    db.prepare(
+      "UPDATE scans SET continuation_thread_id='owner' WHERE id=?",
+    ).run(scanId);
+    const query = db.prepare("SELECT * FROM scans WHERE id=?");
+    query.setReadBigInts(true);
+    const scan = query.get(scanId)!;
+    await writeFile(join(repository, "ignored"), "transient");
+    assert.equal((await resumeCliScan(db, scanId, true)).scanId, scanId);
+    assert.equal(await targetWarning(db, scan), null);
+    await writeFile(join(repository, "fixture.py"), "modified");
+    assert.match(
+      (await resumeCliScan(db, scanId, true)).unavailable,
+      /contents changed/,
+    );
+    assert.match(await targetWarning(db, scan), /Directory contents changed/);
+  },
+);

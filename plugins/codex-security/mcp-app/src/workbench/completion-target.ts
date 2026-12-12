@@ -1,13 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
-import {
-  checkoutGit,
-  directoryContentDigest,
-  worktreeContentDigest,
-} from "./checkout-digest";
+import { prepareCheckoutSnapshot } from "./remediation-checkout";
 import type { CompletionScan } from "./completion-binding";
 import { databaseDecoder } from "./database";
-import { repositoryScope } from "./repository-scope";
-import { checkoutFailure } from "./scan-target";
 
 const drift = {
   directory:
@@ -32,56 +26,41 @@ export function targetWarnings(warnings: string[]) {
 export async function targetWarning(db: DatabaseSync, scan: CompletionScan) {
   const working = scan.diff_target_kind === "working_tree";
   if (!working && !scan.target_snapshot_digest) return null;
-  const path = String(scan.target_path);
-  const problem = checkoutFailure(path, scan.target_inode, scan.target_device);
-  if (problem === undefined)
-    return unverifiable("Could not inspect the selected checkout.");
-  if (problem) return unverifiable(problem);
-  if (scan.target_revision === "unversioned") {
-    let digest;
-    try {
-      digest = await directoryContentDigest(path, [String(scan.scan_dir)]);
-    } catch (error) {
-      return unverifiable(
-        error instanceof Error ? error.message : String(error),
-      );
-    }
-    if (
-      !digest ||
-      checkoutFailure(path, scan.target_inode, scan.target_device) !== null
-    )
-      return unverifiable("The selected checkout changed during verification.");
-    return digest === scan.target_snapshot_digest ? null : drift.directory;
-  }
-  const scope = repositoryScope(db, path, databaseDecoder(db));
-  if (!scope?.checkout || scope.generation !== scan.repository_generation)
-    return drift.missing;
-  const { git, root } = scope.checkout;
-  const head = checkoutGit(git, root, ["rev-parse", "--verify", "HEAD"]);
-  if (head.status !== 0) return drift.missing;
-  if (
-    head.stdout.toString().trim() !==
-    (working ? scan.diff_head_revision : scan.target_revision)
-  )
-    return drift.head;
+  const revision = String(
+    working ? scan.diff_head_revision : scan.target_revision,
+  );
   const expected = String(
     working ? scan.diff_content_digest : scan.target_snapshot_digest,
   );
-  let actual;
   try {
-    actual = await worktreeContentDigest(
-      git,
-      root,
-      scope.checkout.relative,
+    // Verify the original binding again after hashing. Completion, validation
+    // and remediation must agree on the file selection and HEAD.
+    const capture = prepareCheckoutSnapshot(
+      db,
+      {
+        path: String(scan.target_path),
+        revision,
+        directory: String(scan.scan_dir),
+        generation: scan.repository_generation as string | null,
+        decoder: databaseDecoder(db),
+        inode: scan.target_inode,
+        device: scan.target_device,
+      },
+      revision,
       expected,
+      { headChanged: drift.head, fullCheckout: false },
     );
+    if (!capture)
+      return revision === "unversioned"
+        ? unverifiable("Could not inspect the selected checkout.")
+        : drift.missing;
+    const actual = await capture();
+    if (!actual)
+      return unverifiable("The selected checkout changed during verification.");
+    if (actual.digest === expected) return null;
+    return revision === "unversioned" ? drift.directory : drift.worktree;
   } catch (error) {
-    return unverifiable(error instanceof Error ? error.message : String(error));
+    const message = error instanceof Error ? error.message : String(error);
+    return message === drift.head ? drift.head : unverifiable(message);
   }
-  if (
-    !actual ||
-    checkoutFailure(path, scan.target_inode, scan.target_device) !== null
-  )
-    return unverifiable("The selected checkout changed during verification.");
-  return actual === expected ? null : drift.worktree;
 }

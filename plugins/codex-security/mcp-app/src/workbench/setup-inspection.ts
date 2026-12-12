@@ -9,7 +9,7 @@ import {
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { readFileSync, statSync } from "node:fs";
-import { basename, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, isAbsolute, join, relative } from "node:path";
 import { createInterface } from "node:readline";
 import type { DatabaseSync } from "node:sqlite";
 import defaults from "../../../scripts/deep_scan_defaults.json" with { type: "json" };
@@ -97,6 +97,18 @@ function metadata(path: string, git: ReturnType<typeof gitReader>) {
   };
 }
 
+export function requireDiffHead(target: ReturnType<typeof metadata>) {
+  if (!target.isGit || !target.isWorktree || !target.revision)
+    throw new Error(
+      "Review changes requires a non-bare Git worktree with a resolvable HEAD.",
+    );
+  if (!target.reviewChangesSupported)
+    throw new Error(
+      "Review changes requires the checked-out Git repository root as the target.",
+    );
+  return target.revision;
+}
+
 function scopeFor(path: string, requested: string, deep: boolean) {
   const value = stripScanText(requested) ? requested : ".";
   if (
@@ -175,7 +187,7 @@ async function firstParent(path: string, git: string, head: string) {
 
 async function diffTarget(
   args: Setup,
-  { git, target, tools }: NonNullable<ReturnType<typeof inspectTarget>>,
+  { git, target, tools }: ReturnType<typeof inspectTarget>,
 ) {
   const resolve = commitResolver(git);
   const kind = args.diffTargetKind;
@@ -211,7 +223,7 @@ async function diffTarget(
   return { kind, baseRevision, headRevision };
 }
 
-export function inspectTarget(targetPath: string, database?: DatabaseSync) {
+export function resolveScanTarget(targetPath: string) {
   targetPath = expandHome(targetPath, process.env.HOME);
   if (!isAbsolute(targetPath))
     throw new Error("Scan target must be an absolute local directory path.");
@@ -220,8 +232,13 @@ export function inspectTarget(targetPath: string, database?: DatabaseSync) {
     throw new Error("Scan target must be a Unicode directory path.");
   if (!statSync(path, { throwIfNoEntry: false })?.isDirectory())
     throw new Error(`Scan target is not a readable local directory: ${path}`);
+  return path;
+}
+
+export function inspectTarget(targetPath: string, database?: DatabaseSync) {
+  const path = resolveScanTarget(targetPath);
   const tools = setupTools(path, database);
-  if (!tools && process.env.CODEX_SECURITY_GIT) {
+  if (!tools.git && process.env.CODEX_SECURITY_GIT) {
     if (!isAbsolute(process.env.CODEX_SECURITY_GIT))
       throw new Error(
         "CODEX_SECURITY_GIT must name an absolute trusted executable.",
@@ -230,7 +247,7 @@ export function inspectTarget(targetPath: string, database?: DatabaseSync) {
       "CODEX_SECURITY_GIT must stay outside the protected repository.",
     );
   }
-  const git: ReturnType<typeof gitReader> = tools
+  const git: ReturnType<typeof gitReader> = tools.git
     ? gitReader(path, tools.git)
     : () => null;
   const target = {
@@ -238,31 +255,6 @@ export function inspectTarget(targetPath: string, database?: DatabaseSync) {
     targetPath: path,
     targetMetadata: metadata(path, git),
   };
-  // A missing trusted Git is an unversioned target. Never run a checkout
-  // binary when the host cannot establish a trusted search path.
-  if (!tools) {
-    const row = database
-      ?.prepare(
-        "SELECT id, current_path AS path, repository_identity AS identity, git_checkout_root AS root FROM security_targets WHERE current_path=?",
-      )
-      .get(path);
-    return {
-      target,
-      tools: {
-        git: "",
-        stat: "",
-        target: row as
-          | {
-              id: string;
-              path: string;
-              identity: string | null;
-              root: string | null;
-            }
-          | undefined,
-      },
-      git,
-    };
-  }
   return { target, tools, git };
 }
 
@@ -293,20 +285,8 @@ export async function inspectSetup(args: Setup, database?: DatabaseSync) {
   }
   if (scope !== ".")
     throw new Error("Review changes requires the whole target; use scope '.'.");
-  if (!targetMetadata.hasHead)
-    throw new Error(
-      "Review changes requires a non-bare Git worktree with a resolvable HEAD.",
-    );
-  if (!targetMetadata.reviewChangesSupported)
-    throw new Error(
-      "Review changes requires the checked-out Git repository root as the target.",
-    );
+  const current = requireDiffHead(targetMetadata);
   if (args.diffTargetKind === "working_tree") {
-    if (!targetMetadata.isGit || !targetMetadata.revision)
-      throw new Error(
-        "Review changes requires a non-bare Git worktree with a resolvable HEAD.",
-      );
-    const current = targetMetadata.revision;
     const commit = commitResolver(git);
     const base = commit(args.diffBaseRevision || "HEAD", "Working-tree base");
     const head = commit(args.diffHeadRevision || current, "Working-tree HEAD");

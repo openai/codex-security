@@ -11,9 +11,13 @@ import {
 } from "./checkout-digest";
 import { cleanWorktreeDigest } from "./scan-source";
 import { captureSourceScopes, type SourceScopes } from "./source-scopes";
-import { inspectTarget, commitResolver } from "./setup-inspection";
+import {
+  inspectTarget,
+  commitResolver,
+  requireDiffHead,
+} from "./setup-inspection";
 
-type Inspection = NonNullable<ReturnType<typeof inspectTarget>>;
+type Inspection = ReturnType<typeof inspectTarget>;
 type Diff = {
   kind: "range" | "commit" | "working_tree";
   base: string;
@@ -28,20 +32,12 @@ function selectedDiff(
   target: Record<string, unknown>,
 ): Diff | undefined {
   if (target.kind !== "working_tree" && target.kind !== "refs") return;
-  const metadata = inspected.target.targetMetadata;
-  if (!metadata.isGit || !metadata.hasHead || !metadata.isWorktree)
-    throw new Error(
-      "Review changes requires a non-bare Git worktree with a resolvable HEAD.",
-    );
-  if (!metadata.reviewChangesSupported)
-    throw new Error(
-      "Review changes requires the checked-out Git repository root as the target.",
-    );
+  const current = requireDiffHead(inspected.target.targetMetadata);
   const commit = commitResolver(inspected.git);
   const base = commit(target.base as string, "Base revision");
   const head = commit(target.head as string, "Head revision");
   if (target.kind === "refs") return { kind: "range", base, head };
-  if (head !== metadata.revision)
+  if (head !== current)
     throw new Error("Working-tree HEAD changed before the scan started.");
   return { kind: "working_tree", base, head };
 }
@@ -139,52 +135,58 @@ export function worktreeLocation(inspected: Inspection) {
   return { root, prefix };
 }
 
+// Resume must use the original registration rules, including Git exclusions
+// in a worktree that has an index but no commit yet.
+export function checkoutSnapshot(inspected: Inspection) {
+  const { targetMetadata: metadata, targetPath } = inspected.target;
+  const { git } = inspected.tools;
+  const revision = (metadata.isGit && metadata.revision) || "unversioned";
+  const location =
+    revision === "unversioned" ? undefined : worktreeLocation(inspected);
+  if (revision !== "unversioned" && (!location || !objectId.test(revision)))
+    return;
+  return {
+    revision,
+    root: location?.root,
+    current: () =>
+      (inspected.git("rev-parse", "--verify", "HEAD") ?? "unversioned") ===
+      revision,
+    digest: (expected?: string) =>
+      location
+        ? worktreeContentDigest(git, location.root, location.prefix, expected)
+        : directoryContentDigest(targetPath, [], "checkout", git),
+  };
+}
+
 export async function captureTarget(
   inspected: Inspection,
   paths: string[],
   diff?: Diff,
 ) {
-  const { targetPath: path, targetMetadata: metadata } = inspected.target;
-  const revision =
-    diff?.head ??
-    (metadata.isGit ? metadata.revision : undefined) ??
-    "unversioned";
+  const checkout = checkoutSnapshot(inspected);
+  if (!checkout) return;
+  const { root } = checkout;
+  const { git } = inspected.tools;
+  const revision = diff?.head ?? checkout.revision;
+  const live = !diff || diff.kind === "working_tree";
+  if (diff && (!root || !objectId.test(revision))) return;
+  const digest = live ? (diff?.digest ?? (await checkout.digest())) : null;
+  if (live && !digest) return;
+  if (diff && digest) diff.digest = digest;
   const scopes: SourceScopes = { version: 1, revision, scopes: [] };
-  let snapshot: string | null = null;
-  if (revision === "unversioned") {
-    const digest = await directoryContentDigest(
-      path,
-      [],
-      "checkout",
-      inspected.tools.git,
-    );
-    if (!digest) return;
-    snapshot = digest;
-  } else {
-    const git = inspected.tools.git;
-    const location = worktreeLocation(inspected);
-    if (!location || !objectId.test(revision)) return;
-    const { root, prefix } = location;
-    const live = !diff || diff.kind === "working_tree";
-    if (live) {
-      const digest =
-        diff?.digest ?? (await worktreeContentDigest(git, root, prefix));
-      if (!digest) return;
-      if (diff) diff.digest = digest;
-      else snapshot = digest;
-    }
+  if (root) {
     try {
       if (diff) {
         scopes.diffPaths = diffPaths(git, root, diff);
         if (!scopes.diffPaths) return;
       }
-      if (!live || snapshot === cleanWorktreeDigest) {
+      if (!live || (!diff && digest === cleanWorktreeDigest)) {
         Object.assign(
           scopes,
           captureSourceScopes(
             git,
             root,
-            path,
+            inspected.target.targetPath,
             revision,
             paths.length ? paths : ["."],
           ),
@@ -193,16 +195,14 @@ export async function captureTarget(
     } catch {
       return;
     }
-    if (
-      live &&
-      ((diff &&
-        (await worktreeContentDigest(git, root, prefix, diff.digest)) !==
-          diff.digest) ||
-        inspected.git("rev-parse", "--verify", "HEAD") !== revision)
-    )
-      throw new Error(
-        "The selected scan target changed while the scan was starting. Try again.",
-      );
   }
-  return { diff, revision, snapshot, scopes };
+  if (
+    live &&
+    ((diff && (await checkout.digest(diff.digest)) !== digest) ||
+      !checkout.current())
+  )
+    throw new Error(
+      "The selected scan target changed while the scan was starting. Try again.",
+    );
+  return { diff, revision, snapshot: diff ? null : (digest ?? null), scopes };
 }

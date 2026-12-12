@@ -83,18 +83,15 @@ function verifyAssumedUnchanged(git: string, path: string) {
 
 export function prepareCheckoutSnapshot(
   database: DatabaseSync,
-  scanId: string,
+  source: string | ReturnType<typeof readScan>,
   expectedRevision?: string,
   expectedDigest?: string | null,
   validation?: { headChanged: string; fullCheckout: boolean },
 ) {
-  const scan = readScan(database, scanId);
+  const scan = typeof source === "string" ? readScan(database, source) : source;
   function verified() {
     const reason = checkoutFailure(scan.path, scan.inode, scan.device);
-    if (reason)
-      throw new Error(
-        reason.replace("checkout was replaced", "checkout path was replaced"),
-      );
+    if (reason) throw new Error(reason);
     return reason === null;
   }
   if (!verified()) return;

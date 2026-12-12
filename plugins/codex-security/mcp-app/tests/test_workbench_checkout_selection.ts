@@ -422,3 +422,22 @@ test(
     assert.equal(scope(alias), undefined);
   },
 );
+
+test(
+  "explicit Git cannot be borrowed from a rejected checkout after it loses its Git metadata",
+  linux,
+  async (t) => {
+    const { dir, root } = await checkout(t);
+    const { db, record, scope } = await registration(t);
+    record(root, "first");
+    const rejected = join(dir, "rejected");
+    mkdirSync(rejected);
+    db.prepare("UPDATE workspaces SET rejected_checkout_roots_json=?").run(
+      JSON.stringify([rejected]),
+    );
+    const candidate = join(rejected, "git");
+    cpSync(gitPath, candidate);
+    process.env.CODEX_SECURITY_GIT = candidate;
+    assert.throws(() => scope(root), /outside the protected repository/);
+  },
+);

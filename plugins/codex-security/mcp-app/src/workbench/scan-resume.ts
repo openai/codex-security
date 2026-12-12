@@ -1,6 +1,4 @@
 import { hash } from "node:crypto";
-import { lstatSync } from "node:fs";
-import { resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { parseJson } from "../helpers/json";
 import { SealedContractError } from "../contract-values";
@@ -17,15 +15,10 @@ import {
 import { completionDocument } from "./completion-parent";
 import { finalizedReview } from "./scan-manifest";
 import { resolveScanId } from "./scan-thread";
-import { resolvedPathText } from "../helpers/helper-files";
 import { scanContract } from "./scan-contract";
 import { inspectTarget } from "./setup-inspection";
-import {
-  directoryContentDigest,
-  worktreeContentDigest,
-} from "./checkout-digest";
-import { filesystemId } from "./running-scan";
-import { worktreeLocation } from "./registration-target";
+import { checkoutFailure } from "./scan-target";
+import { checkoutSnapshot } from "./registration-target";
 import { validateRecipe } from "./scan-registration";
 import { verifyResumeIdentity } from "./scan-resume-identity";
 import { requireScanDirectory } from "./scan-archive";
@@ -156,44 +149,16 @@ export async function resumeCliScan(
     return unavailable("Scan lifecycle details are unavailable.");
   const path = String(scan.target_path);
   // Recheck both parts of the original directory identity after each asynchronous read.
-  const alive = () => {
-    try {
-      const info = lstatSync(path, { bigint: true });
-      return (
-        info.isDirectory() &&
-        resolve(path) === path &&
-        resolvedPathText(path) === path &&
-        filesystemId(info.ino) === scan.target_inode &&
-        filesystemId(info.dev) === scan.target_device
-      );
-    } catch {
-      return false;
-    }
-  };
+  const alive = () =>
+    checkoutFailure(path, scan.target_inode, scan.target_device, true) === null;
   if (!alive()) return unavailable(replaced);
-  const inspected = inspectTarget(path, db);
-  if (!inspected) return unavailable(replaced);
-  const { targetMetadata: metadata } = inspected.target;
-  const revision = (metadata.isGit && metadata.revision) || "unversioned";
-  if (revision !== scan.target_revision) return unavailable(changed);
-  let digest: string | undefined;
-  if (revision === "unversioned") digest = await directoryContentDigest(path);
-  else {
-    const location = worktreeLocation(inspected);
-    if (!location) return unavailable(changed);
-    digest = await worktreeContentDigest(
-      inspected.tools.git,
-      location.root,
-      location.prefix,
-      String(scan.target_snapshot_digest),
-    );
-  }
+  const checkout = checkoutSnapshot(inspectTarget(path, db));
+  if (!checkout || checkout.revision !== scan.target_revision)
+    return unavailable(changed);
+  const digest = await checkout.digest(String(scan.target_snapshot_digest));
   if (version() !== before) return unavailable(retry);
   if (!alive()) return unavailable(replaced);
-  if (!digest) return unavailable(changed);
-  const currentRevision = () =>
-    inspected.git("rev-parse", "--verify", "HEAD") ?? "unversioned";
-  if (digest !== scan.target_snapshot_digest || currentRevision() !== revision)
+  if (!digest || digest !== scan.target_snapshot_digest || !checkout.current())
     return unavailable(changed);
   let recipe: unknown;
   try {
@@ -226,7 +191,7 @@ export async function resumeCliScan(
       return unavailable(
         "Cannot resume sealed scan: the original publication or retained checkpoint could not be verified.",
       );
-    if (currentRevision() !== revision) return unavailable(changed);
+    if (!checkout.current()) return unavailable(changed);
   }
   return {
     ...publication,
@@ -239,7 +204,7 @@ export async function resumeCliScan(
       scan.scope_file_count === null ? null : Number(scan.scope_file_count),
     startedAt: scan.started_at,
     targetId: scan.target_id,
-    targetRevision: revision,
+    targetRevision: checkout.revision,
     threadId,
     userContext,
   };

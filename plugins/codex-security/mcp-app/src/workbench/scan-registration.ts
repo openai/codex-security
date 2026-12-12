@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readdirSync, statSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { diffValues, insertRunningScan, saved } from "./running-scan";
 import { normalizedScanRelativePath } from "../contract-values";
@@ -18,7 +18,7 @@ import { expandHome } from "../helpers/resolve-security-md";
 import { registerWorkflowScan } from "./finding-workflow";
 import { registrationTarget } from "./registration-target";
 import { scanContract } from "./scan-contract";
-import { inspectTarget } from "./setup-inspection";
+import { inspectTarget, resolveScanTarget } from "./setup-inspection";
 import { requireUuid } from "./scan-owner";
 import { targetBinding } from "./workspace-setup";
 
@@ -70,19 +70,10 @@ function launchRecipe(args: Registration) {
 export function validateRecipe(repository: string, recipe: unknown) {
   if (!isRecord(recipe))
     throw new Error("Scan launch recipe must be a JSON object.");
-  if (typeof recipe.repository !== "string")
-    throw new Error(
-      "Scan launch recipe repository must match the scanned repository.",
-    );
-  const selectedRepository = expandHome(recipe.repository, process.env.HOME);
-  if (!isAbsolute(selectedRepository))
-    throw new Error("Scan target must be an absolute local directory path.");
-  const requested = resolvedPathText(selectedRepository, false);
-  if (!statSync(requested, { throwIfNoEntry: false })?.isDirectory())
-    throw new Error(
-      `Scan target is not a readable local directory: ${requested}`,
-    );
-  if (requested !== repository)
+  if (
+    typeof recipe.repository !== "string" ||
+    resolveScanTarget(recipe.repository) !== repository
+  )
     throw new Error(
       "Scan launch recipe repository must match the scanned repository.",
     );
