@@ -852,6 +852,14 @@ async function resolvePublicationAssignee(
 
 type LinearAcknowledgment = { file: string; id: string | null };
 
+function linearPublicationDirectory(environment: NodeJS.ProcessEnv) {
+  return join(
+    codexSecurityStateDirectory(environment),
+    "publications",
+    "linear",
+  );
+}
+
 async function linearAcknowledgments(
   {
     scanId,
@@ -860,11 +868,7 @@ async function linearAcknowledgments(
   }: PreparedScanPublication,
   environment: NodeJS.ProcessEnv,
 ) {
-  const directory = join(
-    codexSecurityStateDirectory(environment),
-    "publications",
-    "linear",
-  );
+  const directory = linearPublicationDirectory(environment);
   const pending = new Map<string, LinearAcknowledgment>();
   for (const { findingId, occurrenceId } of issues) {
     const key = createHash("sha256")
@@ -936,7 +940,7 @@ async function publishLinearApiIssues(
             if (!mutationSucceeded)
               throw new CodexSecurityError("Linear did not create an issue.");
             // Accessing response.issue starts a separate network request.
-            if (response.issueId !== undefined) {
+            if (response.issueId != null) {
               acknowledgment.id = response.issueId;
               await writePrivateFile(
                 acknowledgment.file,
@@ -950,11 +954,8 @@ async function publishLinearApiIssues(
             }
             result = await response.issue;
           }
-          if (!result) {
-            if (acknowledgment.id === null)
-              await writePrivateFile(acknowledgment.file, "", "create");
+          if (!result)
             throw new CodexSecurityError("Linear did not create an issue.");
-          }
           if (
             acknowledgment.id !== null &&
             result.id?.toLowerCase() !== acknowledgment.id.toLowerCase()
@@ -964,6 +965,8 @@ async function publishLinearApiIssues(
             );
           outcome = { issueIdentifier: result.identifier, url: result.url };
         } catch (error) {
+          if (mutationSucceeded && acknowledgment.id === null)
+            await writePrivateFile(acknowledgment.file, "", "create");
           outcome = {
             error: errorMessage(error),
             ...(mutationSucceeded ||
@@ -1082,12 +1085,7 @@ async function createPublicationHandoff(
   publication: PreparedScanPublication,
   environment: NodeJS.ProcessEnv,
 ) {
-  const root = join(
-    codexSecurityStateDirectory(environment),
-    "publications",
-    "linear",
-    "handoffs",
-  );
+  const root = join(linearPublicationDirectory(environment), "handoffs");
   await mkdir(root, { recursive: true, mode: 0o700 });
   const digest = createHash("sha256").update(publication.scanId).digest("hex");
   const directory = await mkdtemp(join(root, `${digest}-`));
@@ -1687,11 +1685,7 @@ async function writePublicationReceipt(
   result: PublishScanResult,
   environment: NodeJS.ProcessEnv,
 ): Promise<void> {
-  const directory = join(
-    codexSecurityStateDirectory(environment),
-    "publications",
-    "linear",
-  );
+  const directory = linearPublicationDirectory(environment);
   await mkdir(directory, { mode: 0o700, recursive: true });
   const name = createHash("sha256").update(result.scanId).digest("hex");
   const contents = JSON.stringify(result);

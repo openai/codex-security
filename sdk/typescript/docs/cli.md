@@ -2497,8 +2497,9 @@ creating duplicate issues. The warning also appears in partial receipts
 and when the CLI skips one of those keys on a later attempt. Older history
 does not distinguish handoff-only keys.
 
-By default, publishing the same scan again creates new issues. With
-`--skip-existing`, the CLI skips occurrences with a recorded success for the
+By default, publishing a fully recorded scan again creates new issues.
+Pending acknowledgments always resume verification. With `--skip-existing`,
+the CLI also skips occurrences with a recorded success for the
 same team and project. This includes issues the plugin created or reused.
 The CLI checks local history only. After an interrupted or concurrent run,
 check Linear for an existing issue before retrying. If the publisher reports
