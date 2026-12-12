@@ -498,7 +498,7 @@ def build(model, source, output, error=None):
 
 
 def test_standalone_html_preserves_literal_inputs_and_embeds_styles(model, tmp_path):
-    tokens = "__MODEL_JSON__ __ASSESSMENT_JSON__ __EXPLORER_JS__ __EXPLORER_CSS__"
+    tokens = "/* embed model.json */ /* embed assessment.json */ /* embed explorer.js */"
     assessment = f"\ufeffContext: café\r\n{tokens}\r</script><script>unsafe()</script> & 日本語\n"
     model["title"] = tokens
     model["evidence"][0]["quote"] = assessment

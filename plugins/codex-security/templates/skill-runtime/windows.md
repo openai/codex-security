@@ -2,12 +2,18 @@ Replace placeholders inside single quotes with literal values. Double every Powe
 
 ## build-explorer
 
-Build the standalone explorer using a local Python 3.12+ interpreter. The command honors `PYTHON` and otherwise uses `python` from the current environment.
-
 ```powershell
-$explorerPython = if ($env:PYTHON) { $env:PYTHON } else { 'python' }
-& $explorerPython '<skill-directory>\scripts\build_explorer.py' '<model.json>' --assessment '<threat-model.md>' --output '<explorer.html>'
+$env:explorerPluginRoot = Convert-Path -LiteralPath '<plugin_dir>' -ErrorAction Stop
+$env:explorerModel = Convert-Path -LiteralPath '<model.json>' -ErrorAction Stop
+$env:explorerAssessment = Convert-Path -LiteralPath '<threat-model.md>' -ErrorAction Stop
+$env:explorerOutput = '<explorer.html>'
+if (@($env:explorerPluginRoot, $env:explorerModel, $env:explorerAssessment, $env:explorerOutput) -match '["\r\n]') {
+  throw 'Explorer paths cannot contain double quotes or line breaks.'
+}
+cmd.exe /d /v:off /s /c '""%explorerPluginRoot%\scripts\launch_codex_security_mcp.cmd" --helper build-explorer "%explorerModel%" --assessment "%explorerAssessment%" --output "%explorerOutput%""'
 ```
+
+Supply an absolute path for the output HTML file, which may be new.
 
 ## copy-worklist
 

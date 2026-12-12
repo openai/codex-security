@@ -2,7 +2,7 @@
 
 The model author maps the supplied assessment to JSON, exact evidence and explicit geometry. The shell owns visual roles, selection, inspection, control previews and offline HTML/SVG export. The builder validates references, geometry, exact quotes and some control semantics; it cannot verify security claims or layout.
 
-The builder requires Python 3.12+. Use the selected build command in phase 4 of the skill. Keep the full assessment intact. Optional fields need not be filled solely for completeness.
+The bundled plugin launcher runs the builder with Node.js 22.13.0 or later. Use the selected build command in phase 4 of the skill. Keep the full assessment intact. Optional fields need not be filled solely for completeness.
 
 ## Map
 
@@ -40,6 +40,6 @@ A marker `{at,x,y,w}` supplies the label's initial placement; `0 < at < 1`, widt
 
 ## Evidence and exports
 
-Evidence `{id,label,quote,paths:[string]}` may include paired one-based `startLine,endLine`. The quote must be an exact assessment substring within the stated lines and include each listed path. Use a substantive row or passage that supports the attached claim and qualifications; file paths are assessment references, not inspected code. Unreferenced evidence is not inspectable.
+Evidence `{id,label,quote,paths:[string]}` may include paired one-based line numbers `startLine,endLine`, each encoded as a positive JSON integer. The quote must be an exact assessment substring within the stated lines and include each listed path. Use a substantive row or passage that supports the attached claim and qualifications; file paths are assessment references, not inspected code. Unreferenced evidence is not inspectable.
 
 Optional deep-link keys are `scenario`, `route`, `source`, `step`, `node`, `control`, `preview`, `panel=controls`, and `context=1` for expanded context. HTML embeds the model, assessment and all assets; SVG exports the displayed map, role key, control and source status. Check selected and restored views and export; no output verifies deployment or exploitation.

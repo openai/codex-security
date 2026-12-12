@@ -560,25 +560,16 @@ def main():
             )
         assets = Path(__file__).resolve().parents[1] / "assets"
         template = (assets / "explorer.html").read_text(encoding="utf-8")
-        replacements = {
-            "__MODEL_JSON__": embedded(model),
-            "__ASSESSMENT_JSON__": embedded(assessment),
-        }
-        for placeholder, filename in (
-            ("__CONTROL_EFFECTS_JS__", "control-effects.js"),
-            ("__ROUTE_PATHS_JS__", "route-paths.js"),
-            ("__SOURCE_ROLES_JS__", "source-roles.js"),
-            ("__EXPLORER_CSS__", "explorer.css"),
-            ("__SVG_LAYOUT_JS__", "svg-layout.js"),
-            ("__EXPLORER_JS__", "explorer.js"),
-        ):
-            replacements[placeholder] = (assets / filename).read_text(encoding="utf-8")
+        replacements = {"model.json": embedded(model), "assessment.json": embedded(assessment)}
+
+        def replace(match):
+            filename = match.group(1)
+            if filename in replacements:
+                return replacements[filename]
+            return (assets / filename).read_text(encoding="utf-8")
+
         # Replace only template tokens, never token-like text in inserted source data.
-        result = re.sub(
-            "|".join(map(re.escape, replacements)),
-            lambda match: replacements[match.group()],
-            template,
-        )
+        result = re.sub(r"/\* embed ([a-z0-9-]+\.[a-z]+) \*/", replace, template)
         args.output.write_bytes(result.encode("utf-8"))
         print(
             f"Built {args.output} ({len(model['nodes'])} nodes, {len(model['scenarios'])} scenarios)"
