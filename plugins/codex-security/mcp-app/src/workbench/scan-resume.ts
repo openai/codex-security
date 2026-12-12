@@ -1,6 +1,6 @@
 import { hash } from "node:crypto";
 import { lstatSync } from "node:fs";
-import { relative, resolve } from "node:path";
+import { resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { parseJson } from "../helpers/json";
 import { SealedContractError } from "../contract-values";
@@ -25,6 +25,7 @@ import {
   worktreeContentDigest,
 } from "./checkout-digest";
 import { filesystemId } from "./running-scan";
+import { worktreeLocation } from "./registration-target";
 import { validateRecipe } from "./scan-registration";
 import { verifyResumeIdentity } from "./scan-resume-identity";
 import { requireScanDirectory } from "./scan-archive";
@@ -178,12 +179,12 @@ export async function resumeCliScan(
   let digest: string | undefined;
   if (revision === "unversioned") digest = await directoryContentDigest(path);
   else {
-    const root = inspected.git("rev-parse", "--show-toplevel");
-    if (!root) return unavailable(changed);
+    const location = worktreeLocation(inspected);
+    if (!location) return unavailable(changed);
     digest = await worktreeContentDigest(
       inspected.tools.git,
-      root,
-      relative(root, path) || ".",
+      location.root,
+      location.prefix,
       String(scan.target_snapshot_digest),
     );
   }

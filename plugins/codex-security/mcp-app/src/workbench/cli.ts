@@ -10,7 +10,8 @@ import { isScanStart } from "../workbench-operations";
 import { commands } from "./cli-options";
 import { statePath } from "./state-path";
 import { dispatchWorkbench } from "./commands";
-import { databaseInfo } from "./database";
+import { databaseInfo, readHistory, workbenchDatabasePath } from "./database";
+import { readProgress } from "./scan-progress";
 
 const flags = new Set(
   "user-context-stdin join-only terminal-failure progress-only check-target include-coverage-details prefer-worktree force recipe-json-stdin registration-json-stdin archive-existing previous-scan-absent allow-unavailable require-matches save-if-missing matches-json-stdin model-update refresh-scope-file-count return-context take-over-stale assigned-finding patch-stdin validate-only".split(
@@ -253,25 +254,33 @@ export async function workbenchCli(
       : join(stateDirectory, "scans");
     if (command === "resolve-scan-root") return payload;
   }
-  let operation = command;
-  if (command === "get-scan" && payload.progressOnly) {
-    delete payload.progressOnly;
-    if (Object.keys(payload).length === 1) operation = "get-scan-progress";
-  }
   if (command === "export-findings" && payload.validateOnly && !stdin)
     payload.includeDigest = true;
   if (command === "finalize-scan-usage") payload.turnStatus ??= "completed";
   if (command === "fail-deep-scan") payload.deepStatus ??= "failed";
-  const result = await dispatchWorkbench(operation, stateDirectory, payload);
+  // Progress polling takes precedence over context and remediation options.
+  const progressOnly = command === "get-scan" && payload.progressOnly;
+  const result = progressOnly
+    ? await dispatchWorkbench("get-scan-progress", stateDirectory, {
+        scanId: payload.scanId,
+      })
+    : await dispatchWorkbench(command, stateDirectory, payload);
   if (
     result &&
     typeof result === "object" &&
     "requiresCompatibility" in result &&
     result.requiresCompatibility === true
-  )
+  ) {
+    // The read-only SDK poll defers on older schemas. Upgrade only when needed
+    // and still return the progress projection, even for a legacy scan.
+    if (progressOnly)
+      return readHistory(workbenchDatabasePath(stateDirectory), (db) =>
+        readProgress(db, payload.scanId as string),
+      );
     throw new Error(
       `Cannot complete ${command} with the supplied arguments and saved workbench state.`,
     );
+  }
   return result;
 }
 

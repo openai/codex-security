@@ -8,7 +8,7 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { test } from "node:test";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
 import { apiSurface } from "./scan-draft-fixture.ts";
@@ -27,6 +27,24 @@ const { resumeCliScan } = await importSource("src/workbench/scan-resume.ts", {
 });
 const { restoreArchive } = await importSource("src/workbench/scan-archive.ts");
 const linux = { skip: process.platform !== "linux" };
+
+test("registration and resume use native worktree roots and POSIX Git prefixes", async () => {
+  const { worktreeLocation } = await importSource(
+    "src/workbench/registration-target.ts",
+  );
+  const root = join(import.meta.dirname, "checkout");
+  const location = (targetPath: string) =>
+    worktreeLocation({
+      target: { targetPath },
+      git: () => root.replaceAll(sep, "/"),
+    });
+  assert.deepEqual(location(root), { root, prefix: "." });
+  assert.deepEqual(location(join(root, "apps", "web")), {
+    root,
+    prefix: "apps/web",
+  });
+  assert.equal(location(join(root, "..", "other")), undefined);
+});
 
 test(
   "resume checks the session, Git contents, and original checkout",
@@ -89,6 +107,10 @@ test(
     );
     assert.match((await pending).unavailable, /revision or contents changed/);
     git("checkout", "--quiet", "--detach", "HEAD~1");
+    const extra = join(repository, "new.ts");
+    await writeFile(extra, "export {};");
+    assert.match((await compare()).unavailable, /contents changed/);
+    await unlink(extra);
     await writeFile(join(repository, "fixture.py"), "edited");
     assert.match((await compare()).unavailable, /contents changed/);
     await rename(repository, repository + "-moved");

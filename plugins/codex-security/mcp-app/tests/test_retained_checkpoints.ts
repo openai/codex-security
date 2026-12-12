@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { hash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readdir, readFile, unlink, writeFile, utimes } from "node:fs/promises";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { bundledMcpUrl, importSource } from "./import-module.ts";
 import { assertRetained } from "./retention-reference.ts";
@@ -14,6 +15,113 @@ import {
   writePrivateFile,
   pluginRoot,
 } from "./workbench-command-fixture.ts";
+
+async function stoppedWorker(t: TestContext) {
+  const { command, request, openDatabase } = await createWorkbenchFixture(t);
+  const { deepScan } = await command("begin-deep-scan", request);
+  const { scanId, scanDir } = deepScan;
+  const { id, artifactDir, promptPath } = await createWorkerFixture(
+    deepScan,
+    "one",
+    "discovery",
+  );
+  await command("upsert-deep-scan-worker", {
+    scanId,
+    workerId: id,
+    artifactDir,
+    promptPath,
+    kind: "discovery",
+    status: "running",
+  });
+  const head = join(artifactDir, "checkpoint-head.json");
+  const write = async (...labels: string[]) => {
+    const bytes = JSON.stringify({
+      scanId,
+      complete: false,
+      findings: labels.map((label) => finding(label, "fixture.py")),
+      reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+    });
+    const checkpoint = hash("sha256", bytes) + ".json";
+    await writePrivateFile(join(artifactDir, "checkpoints", checkpoint), bytes);
+    await writePrivateFile(head, JSON.stringify({ checkpoint }));
+    return checkpoint;
+  };
+  const run = async (verb: string) => (await command(verb, { scanId })).scan;
+  await write("first");
+  const { scan } = await command("fail-scan", {
+    scanId,
+    message: "interrupted",
+  });
+  assert.ok(scan.sealManifestDigest);
+  assert.equal(scan.resultsRecoveryNeeded, false);
+  const manifest = () => readFile(join(scanDir, "scan-manifest.json"), "utf8");
+  const original = await manifest();
+  const second = await write("first", "second");
+  return { head, write, run, manifest, original, second, openDatabase };
+}
+
+test("only explicit recovery can extend a stopped worker's selected checkpoints", async (t) => {
+  const { run, manifest, original } = await stoppedWorker(t);
+  assert.equal((await run("get-scan")).resultsRecoveryNeeded, true);
+  assert.equal((await run("preserve-scan-results")).findings.length, 1);
+  assert.equal(await manifest(), original);
+  const recovered = await run("recover-scan-results");
+  assert.deepEqual(
+    recovered.findings.map((item: { title: string }) => item.title).sort(),
+    ["Unsafe request output first", "Unsafe request output second"],
+  );
+  assert.equal(recovered.resultsRecoveryNeeded, false);
+  const published = await manifest();
+  const selected = JSON.parse(published).scan;
+  for (const [path, digest] of Object.entries(
+    JSON.parse(original).scan.preservedSources,
+  ))
+    assert.equal(selected.preservedSources[path], digest);
+  assert.deepEqual(await run("recover-scan-results"), recovered);
+  assert.equal(await manifest(), published);
+});
+
+test("a missing, ambiguous or malformed worker head cannot replace sealed evidence", async (t) => {
+  const { run, head, second, manifest, original } = await stoppedWorker(t);
+  await unlink(head);
+  await assert.rejects(
+    run("recover-scan-results"),
+    /ambiguous|could not be published/i,
+  );
+  for (const selection of [
+    { checkpoint: "missing.json" },
+    { checkpoint: second, extra: true },
+  ]) {
+    await writeFile(head, JSON.stringify(selection));
+    await assert.rejects(
+      run("recover-scan-results"),
+      /checkpoint head is invalid/i,
+    );
+  }
+  assert.equal(await manifest(), original);
+});
+
+test("a failed recovery replays its frozen worker selection before accepting another update", async (t) => {
+  const { openDatabase, run, write, manifest, original } =
+    await stoppedWorker(t);
+  const db = openDatabase();
+  db.exec(
+    "CREATE TRIGGER block_recovery BEFORE INSERT ON scan_artifacts BEGIN SELECT RAISE(ABORT,'failed recovery'); END",
+  );
+  await assert.rejects(run("recover-scan-results"), /failed recovery/);
+  assert.equal(await manifest(), original);
+  db.exec("DROP TRIGGER block_recovery");
+  await write("first", "second", "third");
+  const replay = await run("recover-scan-results");
+  assert.deepEqual(
+    replay.findings.map((item: { title: string }) => item.title).sort(),
+    ["Unsafe request output first", "Unsafe request output second"],
+  );
+  assert.equal(replay.resultsRecoveryNeeded, true);
+  const latest = await run("recover-scan-results");
+  assert.equal(latest.findings.length, 3);
+  assert.equal(latest.resultsRecoveryNeeded, false);
+});
 
 test(
   "typed worker progress retains its model, receipts and generated identities across a stop",

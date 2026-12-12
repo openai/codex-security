@@ -71,48 +71,52 @@ export function seedAliasFindings(
     [join(PLUGIN_ROOT, "scripts", "workbench_db.mjs"), "database-info"],
     { env: { ...process.env, CODEX_SECURITY_STATE_DIR: state } },
   );
-  using db = new DatabaseSync(join(state, "workbench.sqlite3"));
-  const timestamp = "2026-08-01T00:00:00Z";
-  const identity = (value: bigint) =>
-    value < 1n << 63n ? value : "stat:" + value.toString(16);
-  for (const [id, path] of [
-    ["canonical", repository],
-    ["alias", alias],
-  ] as const) {
-    const stat = aliasIdentity(path);
-    db.prepare(
-      "INSERT INTO security_targets(id,current_path,display_name,created_at,updated_at) VALUES(?,?,?,?,?)",
-    ).run(id, path, id, timestamp, timestamp);
-    db.prepare(
-      "INSERT INTO workspaces(id,target_id,created_at,updated_at) VALUES(?,?,?,?)",
-    ).run(id, id, timestamp, timestamp);
-    db.prepare(
-      `INSERT INTO scans(id,workspace_id,target_id,target_path,target_revision,target_device,target_inode,scope,mode,scan_dir,status,phase,started_at,completed_at,created_at,updated_at)
+  // Node 22.13 predates DatabaseSync[Symbol.dispose].
+  const db = new DatabaseSync(join(state, "workbench.sqlite3"));
+  try {
+    const timestamp = "2026-08-01T00:00:00Z";
+    const identity = (value: bigint) =>
+      value < 1n << 63n ? value : "stat:" + value.toString(16);
+    for (const [id, path] of [
+      ["canonical", repository],
+      ["alias", alias],
+    ] as const) {
+      const stat = aliasIdentity(path);
+      db.prepare(
+        "INSERT INTO security_targets(id,current_path,display_name,created_at,updated_at) VALUES(?,?,?,?,?)",
+      ).run(id, path, id, timestamp, timestamp);
+      db.prepare(
+        "INSERT INTO workspaces(id,target_id,created_at,updated_at) VALUES(?,?,?,?)",
+      ).run(id, id, timestamp, timestamp);
+      db.prepare(
+        `INSERT INTO scans(id,workspace_id,target_id,target_path,target_revision,target_device,target_inode,scope,mode,scan_dir,status,phase,started_at,completed_at,created_at,updated_at)
       VALUES(?,?,?,?,'unversioned',?,?,'.','standard',?,'complete','reporting',?,?,?,?)`,
-    ).run(
-      id,
-      id,
-      id,
-      path,
-      identity(stat.dev),
-      identity(stat.ino + (stale && id === "alias" ? 1n : 0n)),
-      join(state, id),
-      timestamp,
-      timestamp,
-      timestamp,
-      timestamp,
-    );
-    db.prepare("INSERT INTO scan_progress(scan_id,updated_at) VALUES(?,?)").run(
-      id,
-      timestamp,
-    );
-    db.prepare(
-      "INSERT INTO findings(id,fingerprint,rule_id,identity_anchor,created_at,updated_at) VALUES(?,?,'synthetic-rule',?,?,?)",
-    ).run(id, id, id, timestamp, timestamp);
-    db.prepare(
-      `INSERT INTO finding_occurrences(id,finding_id,scan_id,title,summary,severity,confidence,remediation,details_json,created_at)
+      ).run(
+        id,
+        id,
+        id,
+        path,
+        identity(stat.dev),
+        identity(stat.ino + (stale && id === "alias" ? 1n : 0n)),
+        join(state, id),
+        timestamp,
+        timestamp,
+        timestamp,
+        timestamp,
+      );
+      db.prepare(
+        "INSERT INTO scan_progress(scan_id,updated_at) VALUES(?,?)",
+      ).run(id, timestamp);
+      db.prepare(
+        "INSERT INTO findings(id,fingerprint,rule_id,identity_anchor,created_at,updated_at) VALUES(?,?,'synthetic-rule',?,?,?)",
+      ).run(id, id, id, timestamp, timestamp);
+      db.prepare(
+        `INSERT INTO finding_occurrences(id,finding_id,scan_id,title,summary,severity,confidence,remediation,details_json,created_at)
       VALUES(?,?,?,?,'Synthetic finding','high','high','Constrain the path','{}',?)`,
-    ).run(id, id, id, id, timestamp);
+      ).run(id, id, id, id, timestamp);
+    }
+  } finally {
+    db.close();
   }
   return workbenchCommand(state);
 }

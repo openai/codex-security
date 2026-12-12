@@ -15,6 +15,8 @@ export interface DiscoveryBoardContext {
  */
 export interface ArtifactContext {
   root: string;
+  /** The owning scan directory when recovering a saved worker layout. */
+  scanRoot?: string;
   repoRoot: string;
   layout: "scan" | "worker";
   discoveryBoard?: DiscoveryBoardContext;

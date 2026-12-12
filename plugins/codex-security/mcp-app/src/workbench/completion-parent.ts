@@ -237,7 +237,7 @@ export function captureParent(
     inputCheckpoint,
     observedAtNs: String(head ?? modified),
   });
-  record("source-order", {
+  const order = record("source-order", {
     scanId,
     parentContext: {
       canonical,
@@ -303,6 +303,7 @@ export function captureParent(
   }
   return {
     documents,
+    order: saved.get(order),
     pendingProgress,
     verify,
     async publishCheckpoint() {

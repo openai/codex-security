@@ -9,7 +9,7 @@ import {
 import { asRecord, isNonEmptyString, isRecord as isObject } from "./record.js";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
-import { basename, dirname, join, posix, sep } from "node:path";
+import { basename, dirname, join, posix, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import * as z from "zod/v4";
 import type { ArtifactContext } from "./artifact-context.js";
@@ -31,6 +31,7 @@ import findingsDocument from "../../schemas/findings.schema.json" with { type: "
 import scanManifestDocument from "../../schemas/scan-manifest.schema.json" with { type: "json" };
 import { requireFiniteNumbers } from "./helpers/json.js";
 import { loadSealedContract } from "./sealed-contract.js";
+import { workerAttemptsPath } from "./workbench/worker-archives.js";
 
 const draftDefinitions = artifactSchemaDocuments["tools/scan-draft"].$defs;
 export const scanDraftInputSchema = projectArtifactToolSchema(
@@ -670,6 +671,24 @@ export async function retainRecordedReceiptOwnership(
   for (const owner of owners) delete owner.scanReceiptRefs;
 }
 
+function workerPaths(context: ArtifactContext) {
+  const scanRoot =
+    context.scanRoot ??
+    dirname(dirname(dirname(dirname(dirname(context.root)))));
+  const output = context.scanRoot
+    ? relative(scanRoot, context.root).split(sep).join("/")
+    : `artifacts/deep_discovery/workers/${basename(dirname(context.root))}/output`;
+  const attempts = workerAttemptsPath(output);
+  return {
+    scanRoot,
+    activePrefix: output + "/",
+    archivePrefix: attempts + "/",
+    workerRoot: context.scanRoot
+      ? dirname(join(scanRoot, attempts))
+      : dirname(context.root),
+  };
+}
+
 export function workerCoverageReceiptLocation(
   context: ArtifactContext,
   surface: JsonObject,
@@ -677,20 +696,20 @@ export function workerCoverageReceiptLocation(
 ): { context: ArtifactContext; components: string[] } {
   const components = coverageReceiptComponents(ref);
   if (context.layout !== "worker") return { context, components };
-  const workerPrefix = `artifacts/deep_discovery/workers/${basename(dirname(context.root))}/`;
+  const { scanRoot, activePrefix, archivePrefix } = workerPaths(context);
   const normalized = components.join("/");
   const shared =
     isObject(surface.provenance) &&
     (surface.provenance.scanReceiptRefs as string[] | undefined)?.includes(ref);
   if (
     shared ||
-    normalized.startsWith(`${workerPrefix}output/`) ||
-    normalized.startsWith(`${workerPrefix}attempts/`)
+    normalized.startsWith(activePrefix) ||
+    normalized.startsWith(archivePrefix)
   ) {
     return {
       context: {
         ...context,
-        root: dirname(dirname(dirname(dirname(dirname(context.root))))),
+        root: scanRoot,
       },
       components,
     };
@@ -730,10 +749,7 @@ async function qualifyWorkerReceipts(
   input: ScanDraftInput,
   retainedSurface?: (surface: JsonObject) => JsonObject | undefined,
 ): Promise<void> {
-  const workerPrefix = `artifacts/deep_discovery/workers/${basename(dirname(context.root))}/`;
-  const activePrefix = `${workerPrefix}output/`;
-  const archivePrefix = `${workerPrefix}attempts/`;
-  const scanRoot = dirname(dirname(dirname(dirname(dirname(context.root)))));
+  const { scanRoot, activePrefix, archivePrefix } = workerPaths(context);
   for (const surface of input.reviewState.surfaces as JsonObject[]) {
     if (!Array.isArray(surface.receiptRefs)) continue;
     const previous = retainedSurface?.(surface);
@@ -769,6 +785,10 @@ async function qualifyWorkerReceipts(
         }
         const retained = previousRefs.find((saved) => {
           if (previousShared.includes(saved)) return false;
+          if (saved.startsWith(archivePrefix)) {
+            const archived = saved.slice(archivePrefix.length);
+            return archived.slice(archived.indexOf("/") + 1) === localRef;
+          }
           if (saved.startsWith(activePrefix)) {
             let original = saved.slice(activePrefix.length);
             while (original.startsWith("artifacts/archived-receipts/")) {
@@ -779,9 +799,7 @@ async function qualifyWorkerReceipts(
             }
             return original === localRef;
           }
-          if (!saved.startsWith(archivePrefix)) return false;
-          const archived = saved.slice(archivePrefix.length);
-          return archived.slice(archived.indexOf("/") + 1) === localRef;
+          return false;
         });
         if (retained !== undefined) return retained;
         if (ref.startsWith(activePrefix)) return ref;
@@ -1068,11 +1086,13 @@ export async function recoverSavedDraft(
   if (!input) return;
   if (input.scanId !== context.scanId)
     throw new Error("Saved draft belongs to a different scan.");
+  const prefix =
+    context.layout === "worker" ? workerPaths(context).activePrefix : "";
   const selected = {
     source: useCheckpoint
-      ? "checkpoints/" + latest.name
+      ? prefix + "checkpoints/" + latest.name
       : context.layout === "worker"
-        ? "result.json"
+        ? (archived?.source ?? prefix + "result.json")
         : undefined,
     canonical:
       context.layout === "scan" && previous.input
@@ -1253,10 +1273,7 @@ async function preserveScanDraft(
     { context: ArtifactContext; components: string[] }
   >();
   const copiedArchiveRefs = new Map<string, string>();
-  const workerPrefix = `artifacts/deep_discovery/workers/${basename(dirname(context.root))}/`;
-  const archivePrefix = `${workerPrefix}attempts/`;
-  const activePrefix = `${workerPrefix}output/`;
-  const scanRoot = dirname(dirname(dirname(dirname(dirname(context.root)))));
+  const { scanRoot, activePrefix, archivePrefix } = workerPaths(context);
   for (const source of archived) {
     for (const row of source.input.reviewState.surfaces as JsonObject[]) {
       if (!Array.isArray(row.receiptRefs)) continue;
@@ -2746,9 +2763,10 @@ async function preserveDeepThreatModel(
 async function readArchivedWorkerCheckpoints(
   context: ArtifactContext,
   frozen?: Map<string, FrozenDraft>,
-): Promise<SavedScanDraft[]> {
+): Promise<(SavedScanDraft & { source: string })[]> {
   if (frozen && !frozen.size) return [];
-  const workerRoot = dirname(context.root);
+  const { workerRoot, scanRoot, activePrefix, archivePrefix } =
+    workerPaths(context);
   const attemptsRoot = join(workerRoot, "attempts");
   const attemptsMetadata = await lstatIfExists(attemptsRoot);
   if (attemptsMetadata === undefined) return [];
@@ -2767,10 +2785,7 @@ async function readArchivedWorkerCheckpoints(
     );
   }
 
-  const archived: SavedScanDraft[] = [];
-  const archivePrefix = `artifacts/deep_discovery/workers/${basename(workerRoot)}/attempts/`;
-  const activePrefix = `artifacts/deep_discovery/workers/${basename(workerRoot)}/output/`;
-  const scanRoot = dirname(dirname(dirname(dirname(canonicalWorkerRoot))));
+  const archived: (SavedScanDraft & { source: string })[] = [];
   const attempts = (
     await fs.readdir(canonicalAttemptsRoot, { withFileTypes: true })
   )
@@ -2939,7 +2954,11 @@ async function readArchivedWorkerCheckpoints(
           }),
         );
       }
-      archived.push({ ...draft, attempt: attempt.name });
+      archived.push({
+        ...draft,
+        attempt: attempt.name,
+        source: `${archivePrefix}${attempt.name}/${draft.result ? "" : "checkpoints/"}${draft.name}`,
+      });
     }
   }
   return archived;

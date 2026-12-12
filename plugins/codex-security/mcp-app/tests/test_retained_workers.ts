@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
-import { mkdir, writeFile, readFile, unlink } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  writeFile,
+  readFile,
+  unlink,
+  utimes,
+} from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -12,6 +19,7 @@ import {
   createWorkbenchFixture,
   createWorkerFixture,
   pluginRoot,
+  writePrivateFile,
 } from "./workbench-command-fixture.ts";
 import { finding } from "./scan-draft-fixture.ts";
 import { assertRetained } from "./retention-reference.ts";
@@ -231,3 +239,80 @@ for (const withParent of [true, false])
       assert.deepEqual(repaired, invoke("recover-scan-results"));
     },
   );
+
+test(
+  "a failed snapshot write cannot admit a later worker head after cancellation",
+  { skip: process.platform === "win32" || process.getuid?.() === 0 },
+  async (t) => {
+    const { command, request } = await createWorkbenchFixture(t);
+    const { deepScan } = await command("begin-deep-scan", request);
+    const { scanId } = deepScan;
+    const { id, artifactDir, promptPath } = await createWorkerFixture(
+      deepScan,
+      "partial",
+      "discovery",
+    );
+    await command("upsert-deep-scan-worker", {
+      scanId,
+      workerId: id,
+      artifactDir,
+      promptPath,
+      kind: "discovery",
+      status: "running",
+    });
+    const head = join(artifactDir, "checkpoint-head.json");
+    const snapshots = join(artifactDir, "checkpoint-heads");
+    const selected = { scanId, threadId: request.threadId };
+    async function select(label: string) {
+      const bytes = JSON.stringify({
+        scanId,
+        complete: false,
+        findings: [finding(label, "fixture.py")],
+        threatModel: {
+          summary: "Original.",
+          scope: { includePaths: ["fixture.py"] },
+          origin: "generated",
+        },
+        reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+      });
+      const checkpoint = hash("sha256", bytes) + ".json";
+      await writePrivateFile(
+        join(artifactDir, "checkpoints", checkpoint),
+        bytes,
+      );
+      await writePrivateFile(head, JSON.stringify({ checkpoint }));
+    }
+    await select("original");
+    const original = await readFile(head);
+    const observed = Math.ceil(Date.now() / 1000);
+    await utimes(head, observed, observed);
+    await mkdir(snapshots, { mode: 0o500 });
+    try {
+      const { results: scan } = await command("cancel-scan", selected);
+      assert.equal(scan.progress.status, "canceled");
+      assert.ok(
+        scan.warnings.some((warning: string) =>
+          warning.includes("publication needs follow-up"),
+        ),
+      );
+    } finally {
+      await chmod(snapshots, 0o700);
+    }
+
+    await select("late");
+    const preserve = () => command("preserve-scan-results", selected);
+    await assert.rejects(
+      preserve,
+      /Frozen stopped-scan checkpoint set is incomplete/,
+    );
+    await writeFile(head, original);
+    await utimes(head, observed, observed);
+    const { scan } = await preserve();
+    assert.deepEqual(
+      scan.findings.map((row: { title: string }) => row.title),
+      [finding("original", "fixture.py").title],
+    );
+    assert.ok(scan.sealManifestDigest);
+    assert.deepEqual((await preserve()).scan.findings, scan.findings);
+  },
+);

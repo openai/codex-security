@@ -126,6 +126,19 @@ export async function registrationTarget(
   return captureTarget(inspected, paths, selectedDiff(inspected, target));
 }
 
+// Git for Windows reports POSIX separators. Open untracked files under
+// the native absolute root, but pass Git a repository-relative POSIX path.
+export function worktreeLocation(inspected: Inspection) {
+  const root = inspected
+    .git("rev-parse", "--show-toplevel")
+    ?.replaceAll("/", sep);
+  if (!root || !isAbsolute(root)) return;
+  const prefix =
+    relative(root, inspected.target.targetPath).split(sep).join("/") || ".";
+  if (isAbsolute(prefix) || prefix === ".." || prefix.startsWith("../")) return;
+  return { root, prefix };
+}
+
 export async function captureTarget(
   inspected: Inspection,
   paths: string[],
@@ -149,15 +162,9 @@ export async function captureTarget(
     snapshot = digest;
   } else {
     const git = inspected.tools.git;
-    // Git for Windows reports POSIX separators, while the scan reader
-    // requires native absolute paths before opening untracked files.
-    const root = inspected
-      .git("rev-parse", "--show-toplevel")
-      ?.replaceAll("/", sep);
-    if (!root || !isAbsolute(root) || !objectId.test(revision)) return;
-    const prefix = relative(root, path).split(sep).join("/") || ".";
-    if (isAbsolute(prefix) || prefix === ".." || prefix.startsWith("../"))
-      return;
+    const location = worktreeLocation(inspected);
+    if (!location || !objectId.test(revision)) return;
+    const { root, prefix } = location;
     const live = !diff || diff.kind === "working_tree";
     if (live) {
       const digest =

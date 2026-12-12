@@ -1,5 +1,5 @@
 import { hash } from "node:crypto";
-import { isAbsolute, posix, relative, sep } from "node:path";
+import { isAbsolute, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
   type FrozenDraft,
@@ -19,6 +19,7 @@ import { coverageReceiptComponents } from "../coverage-publication";
 import { isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
 import { readCompletionArtifact } from "./completion-binding";
+import { workerAttemptsPath } from "./worker-archives";
 import { reviewRows } from "./worker-retention";
 import { selectReducer } from "./reducer-selection";
 import { trustedRoot } from "./finding-artifacts";
@@ -30,6 +31,7 @@ type RecoveryOptions = {
   scanMode?: string;
   frozenSourceDigests?: Record<string, string>;
   checkpointHeads?: Record<string, string | null>;
+  pendingSnapshots?: ReadonlyMap<string, Buffer>;
   selectedModelSource?: string[];
   projectWorkerCoverage?: boolean;
   ignoreInvalidParent?: boolean;
@@ -177,11 +179,17 @@ export function frozenSelection(
   scanId: string,
   sources: Record<string, string>,
   heads: Record<string, string | null>,
+  pendingSnapshots?: ReadonlyMap<string, Buffer>,
 ) {
   const files = new Map<string, { value: Fields; modifiedMs: number }>();
   const orders: Fields[] = [];
   for (const [path, digest] of Object.entries(sources)) {
-    const file = readCompletionArtifact(dir, path);
+    // A new immutable head or order record can be checked before publication.
+    // Never use a pending copy to mask a changed file already on disk.
+    const pending = pendingSnapshots?.get(path);
+    const file =
+      readCompletionArtifact(dir, path) ??
+      (pending && { data: pending, modified: 0n });
     if (!file) throw new Error("Missing saved scan source: " + path);
     const value = parseContractJson(file.data);
     if (!isRecord(value) || hash("sha256", contractJson(value)) !== digest)
@@ -290,7 +298,7 @@ export function frozenSelection(
     const draft = read(owner);
     if (owner) {
       draft.archives = new Map();
-      const base = posix.join(posix.dirname(owner), "attempts") + "/";
+      const base = workerAttemptsPath(owner) + "/";
       for (const name of files.keys()) {
         if (!name.startsWith(base)) continue;
         const attempt = name.slice(base.length).split("/")[0];
@@ -306,6 +314,7 @@ export function observeDrafts(
   dir: string,
   scanId: string,
   locations: string[],
+  strictWorkerHeads = false,
 ) {
   const sources: Record<string, { digest: string; observedAtNs: string }> = {};
   const heads: Record<string, string | null> = {};
@@ -325,7 +334,7 @@ export function observeDrafts(
     const directories = new Set(locations);
     for (const owner of locations) {
       if (!owner) continue;
-      const attempts = posix.join(posix.dirname(owner), "attempts");
+      const attempts = workerAttemptsPath(owner);
       try {
         for (const item of root.readDirectory(attempts)) {
           const name = item.name.toString();
@@ -353,6 +362,8 @@ export function observeDrafts(
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
       const head = readCompletionArtifact(dir, prefix + "checkpoint-head.json");
+      if (strictWorkerHeads && !head && names.length > 1)
+        throw new Error("Saved worker checkpoint selection is ambiguous.");
       if (
         head &&
         (location ||
@@ -362,6 +373,7 @@ export function observeDrafts(
         const value = parseContractJson(head.data);
         if (
           !isRecord(value) ||
+          (strictWorkerHeads && Object.keys(value).length !== 1) ||
           typeof value.checkpoint !== "string" ||
           !names.includes(value.checkpoint) ||
           (value.inputCheckpoint !== undefined &&
@@ -605,12 +617,29 @@ export async function captureSavedResults(
     : [];
   const inputs = savedInputs(dir, workers, options.frozenSourceDigests);
   const locations = inputs.map(({ path }) => path);
-  const { frozenSourceDigests, checkpointHeads = {} } = options;
+  const {
+    frozenSourceDigests,
+    checkpointHeads = {},
+    pendingSnapshots,
+  } = options;
   const replay = frozenSourceDigests
-    ? frozenSelection(dir, scanId, frozenSourceDigests, checkpointHeads)
+    ? frozenSelection(
+        dir,
+        scanId,
+        frozenSourceDigests,
+        checkpointHeads,
+        pendingSnapshots,
+      )
     : undefined;
   const before = observeDrafts(dir, scanId, replay ? [] : locations);
-  if (replay) Object.assign(before.heads, checkpointHeads);
+  if (replay) {
+    Object.assign(before.heads, checkpointHeads);
+    for (const [path, bytes] of pendingSnapshots ?? []) {
+      if (frozenSourceDigests?.[path] !== hash("sha256", bytes))
+        throw new Error("Unverified saved scan snapshot.");
+      before.writes.set(path, bytes);
+    }
+  }
   const original = structuredClone(before.sources);
   let parentContext: ReturnType<typeof recordParent> | undefined;
   const preservedSources: Record<string, string> = {};
@@ -691,6 +720,7 @@ export async function captureSavedResults(
       {
         root,
         repoRoot: dir,
+        scanRoot: dir,
         scanId,
         mode: options.scanMode,
         layout: id ? "worker" : "scan",
@@ -717,9 +747,7 @@ export async function captureSavedResults(
       if (input.scope) scan.scope = { ...input.scope, ...scope };
     }
     if (input.threatModel && !scan.threatModel) {
-      const source = recovered.source
-        ? (path ? path + "/" : "") + recovered.source
-        : parentContext?.canonical;
+      const source = recovered.source ?? parentContext?.canonical;
       const model = recoverThreatModel(
         input.threatModel,
         source ?? "parent",
@@ -845,6 +873,7 @@ export async function captureSavedResults(
       id: "scan-stopped",
       reason: options.reason,
     });
+  let orderBytes: Buffer | undefined;
   if (frozenSourceDigests) Object.assign(preservedSources, frozenSourceDigests);
   else {
     const order = before.snapshot("source-order", {
@@ -854,6 +883,7 @@ export async function captureSavedResults(
     });
     for (const [name, entry] of Object.entries(before.sources))
       preservedSources[name] = entry.digest;
+    orderBytes = before.writes.get(order.name);
     preservedSources[order.name] = order.digest;
   }
   const documents: [Fields, Fields, Fields] = [
@@ -863,18 +893,26 @@ export async function captureSavedResults(
   ];
   return {
     documents,
+    order: orderBytes,
     async publishCheckpoint() {
       if (frozenSourceDigests) {
-        frozenSelection(dir, scanId, frozenSourceDigests, checkpointHeads);
-        return;
+        frozenSelection(
+          dir,
+          scanId,
+          frozenSourceDigests,
+          checkpointHeads,
+          pendingSnapshots,
+        );
+        if (!before.writes.size) return;
+      } else {
+        const after = observeDrafts(dir, scanId, locations);
+        if (
+          !isDeepStrictEqual(original, after.sources) ||
+          !isDeepStrictEqual(before.heads, after.heads) ||
+          !isDeepStrictEqual(before.canonicalFiles, after.canonicalFiles)
+        )
+          throw new Error("Saved scan evidence changed during recovery.");
       }
-      const after = observeDrafts(dir, scanId, locations);
-      if (
-        !isDeepStrictEqual(original, after.sources) ||
-        !isDeepStrictEqual(before.heads, after.heads) ||
-        !isDeepStrictEqual(before.canonicalFiles, after.canonicalFiles)
-      )
-        throw new Error("Saved scan evidence changed during recovery.");
       const root = openScanReadRoot(dir, true);
       try {
         if (!trustedRoot(dir, root))

@@ -2,6 +2,15 @@ import { posix, relative, resolve, sep } from "node:path";
 import type { openScanReadRoot } from "../scan-read-root";
 import type { savedWorkers } from "./worker-observation";
 
+// Legacy workers wrote directly in the worker directory. Newer workers
+// write in its output subdirectory so the host can rename it on retry.
+export function workerAttemptsPath(output: string) {
+  return posix.join(
+    posix.basename(output) === "output" ? posix.dirname(output) : output,
+    "attempts",
+  );
+}
+
 // Retries move the output directory aside before registering the next attempt.
 // Keep each archive's own head namespace, even if the new output is still empty.
 export function getWorkerOutputs(
@@ -21,9 +30,7 @@ export function getWorkerOutputs(
     path.includes("\\")
   )
     return;
-  const attempts =
-    (posix.basename(path) === "output" ? posix.dirname(path) : path) +
-    "/attempts";
+  const attempts = workerAttemptsPath(path);
   const current = { path, attempt: worker.attempt, archived: false };
   const outputs = [current];
   const seen = new Set<number>();

@@ -348,7 +348,8 @@ export function openScanReadRoot(path: string, readable = false) {
               verifyIdentity(parents.at(-1)!, after);
               parents[parents.length - 1] = after;
             }
-            if (ownerReadWrite && !windows) fchmodSync(fd, 0o600);
+            // On Windows this clears the read-only attribute without changing the ACL.
+            if (ownerReadWrite) fchmodSync(fd, 0o600);
             writeFileSync(fd, contents);
             if (observedAtNs !== undefined) {
               const seconds = Number(observedAtNs / 1000n) / 1e6;

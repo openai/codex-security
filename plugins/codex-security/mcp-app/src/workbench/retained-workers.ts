@@ -17,6 +17,7 @@ import {
   retainedTarget,
 } from "./frozen-parent";
 import {
+  captureSavedResults,
   frozenSelection,
   observeDrafts,
   savedInputs,
@@ -32,7 +33,7 @@ import { projectWorkers, type Draft } from "./worker-retention";
 type Fields = Record<string, unknown>;
 type Binding = ReturnType<typeof workbenchCompletionBinding>;
 
-function workerOrder(scan: CompletionScan, { sources, heads }: Observations) {
+function workerOrder(scan: CompletionScan, sources: Observations["sources"]) {
   const data = Buffer.from(contractJson({ scanId: scan.id, sources }));
   const digest = hash("sha256", data),
     name = "source-order/" + digest + ".json";
@@ -40,7 +41,7 @@ function workerOrder(scan: CompletionScan, { sources, heads }: Observations) {
     Object.entries(sources).map(([key, value]) => [key, value.digest]),
   );
   preservedSources[name] = digest;
-  return { name, data, preservedSources, preservedCheckpointHeads: heads };
+  return { name, data, preservedSources };
 }
 
 // A worker-only publication cannot displace an unselected parent head.
@@ -109,7 +110,7 @@ function verifyWorkerSelection(
   );
   if (!Object.keys(known).length || !isDeepStrictEqual(heads, previousHeads))
     return;
-  const previous = workerOrder(scan, { sources: known, heads: previousHeads });
+  const previous = workerOrder(scan, known);
   const orders: Record<string, string> = {};
   for (const [path, digest] of Object.entries(selected)) {
     if (Object.hasOwn(known, path)) {
@@ -183,8 +184,13 @@ export function unchangedSelection(db: DatabaseSync, scan: CompletionScan) {
     frozenSelection(dir, id, sources, heads);
     const locations = savedInputs(dir, workers).map(({ path }) => path);
     const current = observeDrafts(dir, id, locations);
+    // Recovery retains older head snapshots as evidence. Only the selected
+    // head for each worker has a corresponding live observation.
+    const activeHeads = new Set(Object.values(heads));
     const selected = Object.keys(sources).filter(
-      (path) => !path.startsWith("source-order/"),
+      (path) =>
+        !path.startsWith("source-order/") &&
+        (!path.includes("/checkpoint-heads/") || activeHeads.has(path)),
     );
     return (
       Object.keys(current.sources).length === selected.length &&
@@ -196,6 +202,116 @@ export function unchangedSelection(db: DatabaseSync, scan: CompletionScan) {
   } catch {
     return false;
   }
+}
+
+// Reconcile a later selection by an existing discovery worker using the
+// immutable inputs and clocks of the original stopped publication.
+export async function recoverWorkerCheckpoints(
+  db: DatabaseSync,
+  scan: CompletionScan,
+  binding: Binding,
+  retained: {
+    frozenSourceDigests: Record<string, string>;
+    checkpointHeads: Record<string, string | null>;
+    replayingRecovery: boolean;
+  },
+) {
+  const dir = String(scan.scan_dir),
+    id = String(scan.id);
+  const workers = savedWorkers(db, id);
+  const published = publishedSelection(scan);
+  if (
+    !published ||
+    !isRecord(published.preservedSources) ||
+    !noParent(dir) ||
+    workers.some((row) => row.kind !== "setup" && row.kind !== "discovery")
+  )
+    return;
+  const sources = { ...retained.frozenSourceDigests };
+  if (
+    Object.entries(published.preservedSources).some(
+      ([path, digest]) => sources[path] !== digest,
+    )
+  )
+    return;
+  let heads = retained.checkpointHeads;
+  let verify = () => {};
+  const pendingSnapshots = new Map<string, Buffer>();
+  if (!retained.replayingRecovery) {
+    if (
+      !isDeepStrictEqual(published.preservedSources, sources) ||
+      !isDeepStrictEqual(published.preservedCheckpointHeads, heads)
+    )
+      return;
+    const locations = savedInputs(dir, workers)
+      .map((input) => input.path)
+      .filter(Boolean);
+    const observe = () => observeDrafts(dir, id, locations, true);
+    const current = observe();
+    if (
+      isDeepStrictEqual(heads, current.heads) ||
+      Object.keys(heads).some((owner) => !Object.hasOwn(current.heads, owner))
+    )
+      return;
+    heads = current.heads;
+    // Missing or rewritten published inputs cannot be replaced by new files.
+    for (const [path, digest] of Object.entries(sources))
+      if (
+        !path.startsWith("source-order/") &&
+        !path.includes("/checkpoint-heads/") &&
+        current.sources[path]?.digest !== digest
+      )
+        return;
+    const added = Object.fromEntries(
+      Object.entries(current.sources).filter(
+        ([path]) => !Object.hasOwn(sources, path),
+      ),
+    );
+    if (Object.keys(added).length) {
+      const order = workerOrder(scan, added);
+      Object.assign(sources, order.preservedSources);
+      pendingSnapshots.set(order.name, order.data);
+    }
+    for (const [path, bytes] of current.writes)
+      if (Object.hasOwn(added, path)) pendingSnapshots.set(path, bytes);
+    verify = () => {
+      const after = observe();
+      if (
+        !noParent(dir) ||
+        !isDeepStrictEqual(current.sources, after.sources) ||
+        !isDeepStrictEqual(current.heads, after.heads)
+      )
+        throw new Error("Saved worker evidence changed during recovery.");
+    };
+  }
+  const warnings: string[] = [],
+    selectedModelSource: string[] = [];
+  const plan = await captureSavedResults(
+    dir,
+    id,
+    { ...binding, target: retainedTarget(binding) },
+    workers,
+    warnings,
+    {
+      reason: "",
+      stopped: false,
+      scanMode: String(scan.mode),
+      projectWorkerCoverage: true,
+      frozenSourceDigests: sources,
+      checkpointHeads: heads,
+      pendingSnapshots,
+      selectedModelSource,
+    },
+  );
+  return {
+    documents: plan.documents,
+    modelSource: selectedModelSource[0],
+    warnings,
+    async publishCheckpoint() {
+      verify();
+      await plan.publishCheckpoint();
+    },
+  };
 }
 
 function freshDraft(binding: Binding): Draft {
@@ -280,11 +396,19 @@ export function captureWorkers(
       : undefined;
   if (model) body.threatModel = model.value;
   const files = new Map(observed.saved);
+  let order = captured?.order;
   if (preserveReduction && !observed.drafts.length) {
     Object.assign(body, { preservedSources: {}, preservedCheckpointHeads: {} });
   } else if (!captured || preserveReduction) {
-    const { data, name, ...selection } = workerOrder(scan, observations);
-    Object.assign(body, selection);
+    const { data, name, preservedSources } = workerOrder(
+      scan,
+      observations.sources,
+    );
+    order = data;
+    Object.assign(body, {
+      preservedSources,
+      preservedCheckpointHeads: observations.heads,
+    });
     const existing = readCompletionFile(dir, name);
     if (existing && !existing.equals(data)) return;
     if (!existing) files.set(name, data);
@@ -358,6 +482,7 @@ export function captureWorkers(
   const created = new Map<string, string>();
   return {
     documents,
+    order,
     pendingProgress: captured?.pendingProgress,
     modelSource: model?.source,
     workerStart,

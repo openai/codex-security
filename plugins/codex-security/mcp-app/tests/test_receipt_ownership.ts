@@ -141,6 +141,73 @@ async function recoverCoverage(
   return { refs, surfaces: coverage.surfaces, warnings };
 }
 
+for (const layout of ["flat", "output"]) {
+  test(`recovery and replay use only the ${layout} worker's own attempts`, async () => {
+    const { root, prefix } = await fixture();
+    const worker = path.posix.dirname(prefix);
+    const attempt = `${worker}/attempts/attempt-01`;
+    const sibling = `${path.posix.dirname(worker)}/attempts/attempt-01/result.json`;
+    const ref = "artifacts/evidence.txt";
+    await receipt(root, `${attempt}/${ref}`, "Archived evidence");
+    await receipt(
+      root,
+      `${attempt}/result.json`,
+      JSON.stringify({
+        ...draft([ref]),
+        threatModel: { summary: "Archived model" },
+        findings: [finding("saved", "src/route.ts")],
+      }),
+    );
+    await receipt(
+      root,
+      sibling,
+      JSON.stringify(workerDraft([finding("unrelated", "other.ts")])),
+    );
+    const merge = (options = {}) =>
+      mergeSavedResults(
+        root,
+        scanId,
+        {
+          scope: { includePaths: ["."], excludePaths: [] },
+          coverageMode: "deep_repository",
+        },
+        [
+          {
+            id: "worker-1",
+            kind: "discovery",
+            status: "running",
+            artifact_dir: path.join(root, layout === "flat" ? worker : prefix),
+            attempt: 2,
+          },
+        ],
+        [],
+        {
+          stopped: true,
+          reason: "interrupted",
+          scanMode: "deep",
+          projectWorkerCoverage: true,
+          ...options,
+        },
+      );
+    const selectedModelSource: string[] = [];
+    const documents = await merge({ selectedModelSource });
+    const [{ scan }, reports, coverage] = documents;
+    assert.equal(reports.findings.length, 1);
+    assert.equal(reports.findings[0].title, "Unsafe request output saved");
+    assert.deepEqual(coverage.surfaces[0].receiptRefs, [`${attempt}/${ref}`]);
+    assert.deepEqual(selectedModelSource, [`${attempt}/result.json`]);
+    assert.ok(scan.preservedSources[selectedModelSource[0]!]);
+    assert.equal(scan.preservedSources[sibling], undefined);
+    assert.deepEqual(
+      await merge({
+        frozenSourceDigests: scan.preservedSources,
+        checkpointHeads: scan.preservedCheckpointHeads,
+      }),
+      documents,
+    );
+  });
+}
+
 test("a forged shared owner cannot override a local receipt at direct admission", async () => {
   const f = await fixture();
   const ref = "artifacts/evidence.txt";

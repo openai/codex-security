@@ -1,3 +1,5 @@
+import { hash } from "node:crypto";
+import { contractJson, parseContractJson } from "../contract-json";
 import { canPreviewFindings } from "./finding-page";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
@@ -12,6 +14,7 @@ import {
   indexScan,
   publishedManifestDigest,
   readCompletionFile,
+  readCompletionArtifact,
   requestedFindingScope,
   verifyManifestBinding,
   workbenchCompletionBinding,
@@ -31,7 +34,11 @@ import { transaction } from "./transaction";
 import { scanContext } from "./scan-context";
 import { captureSavedResults, frozenSelection } from "./retained-coverage";
 import { savedWorkers } from "./worker-observation";
-import { captureWorkers, unchangedSelection } from "./retained-workers";
+import {
+  captureWorkers,
+  recoverWorkerCheckpoints,
+  unchangedSelection,
+} from "./retained-workers";
 
 export async function stoppedContext(db: DatabaseSync, scanId: string) {
   const render = transaction(db, "BEGIN", () => scanContext(db, scanId));
@@ -42,7 +49,7 @@ type Fields = Record<string, unknown>;
 type Parent = Pick<
   NonNullable<ReturnType<typeof captureParent>>,
   "documents" | "publishCheckpoint"
-> & { modelSource?: string; warnings?: string[] };
+> & { order?: Buffer; modelSource?: string; warnings?: string[] };
 
 // An interrupted publication may already have frozen the source set. Do
 // not let mutable file-authored drafts outrank that selection on retry.
@@ -80,6 +87,46 @@ function frozenDraft(
   };
 }
 
+// A stop must pin its evidence before writing snapshots. A failed write can
+// be retried only with the same head, down to its original observation time.
+// Never read newly added checkpoints into the canceled scan.
+function pendingSnapshots(
+  dir: string,
+  order: string,
+  sources: Fields,
+  heads: Fields,
+) {
+  const writes = new Map<string, Buffer>();
+  const digest = hash("sha256", order);
+  const name = "source-order/" + digest + ".json";
+  if (sources[name] !== digest)
+    throw new Error("Invalid pending source order.");
+  if (!readCompletionFile(dir, name)) writes.set(name, Buffer.from(order));
+  for (const [owner, path] of Object.entries(heads)) {
+    if (typeof path !== "string" || readCompletionFile(dir, path)) continue;
+    const prefix = owner === "." ? "" : owner + "/";
+    const file = readCompletionArtifact(dir, prefix + "checkpoint-head.json");
+    const head = file && parseContractJson(file.data);
+    if (!file || !isRecord(head))
+      throw new Error("Frozen stopped-scan checkpoint set is incomplete.");
+    const bytes = Buffer.from(
+      contractJson({
+        checkpoint: head.checkpoint,
+        inputCheckpoint: head.inputCheckpoint,
+        observedAtNs: String(file.modified),
+      }),
+    );
+    const id = hash("sha256", bytes);
+    if (
+      sources[path] !== id ||
+      path !== prefix + "checkpoint-heads/" + id + ".json"
+    )
+      throw new Error("Frozen stopped-scan checkpoint set is incomplete.");
+    writes.set(path, bytes);
+  }
+  return writes;
+}
+
 function retainedEvidence(scan: CompletionScan) {
   if (scan.retained_source_digests_json === null) return;
   const state: unknown = JSON.parse(String(scan.retained_source_digests_json));
@@ -112,7 +159,10 @@ function retainedEvidence(scan: CompletionScan) {
   return {
     frozenSourceDigests: sources as Record<string, string>,
     checkpointHeads: heads as Record<string, string | null>,
+    replayingRecovery: isRecord(selected?.heads),
     modelSource: state.threatModelSource,
+    pendingOrder:
+      typeof state.pendingOrder === "string" ? state.pendingOrder : undefined,
   };
 }
 
@@ -202,8 +252,8 @@ export async function prepareRetention(
   let parent: Parent | undefined;
   if (hasSeal) {
     if (!isRecord(manifest?.scan) || manifest.scan.status !== outcome) return;
-    if (!unchanged()) {
-      if (!recover || !workers) return;
+    if (retained?.replayingRecovery || !unchanged()) {
+      if ((!recover && !retained?.replayingRecovery) || !workers) return;
       // A fresh worker can extend the selection only after the previous
       // publication has passed the same sealed artifact checks as a replay.
       const existing = await prepareScanFinalization(dir, {
@@ -217,9 +267,12 @@ export async function prepareRetention(
       )
         return;
       verifyManifestBinding(scan, existing.manifest);
-      parent = captureWorkers(db, scan, binding, undefined, {
-        recovering: true,
-      });
+      if (!retained?.replayingRecovery)
+        parent = captureWorkers(db, scan, binding, undefined, {
+          recovering: true,
+        });
+      if (!parent && retained)
+        parent = await recoverWorkerCheckpoints(db, scan, binding, retained);
       if (!parent) return;
     }
   } else {
@@ -260,6 +313,14 @@ export async function prepareRetention(
           projectWorkerCoverage: true,
           ignoreInvalidParent: !!missingParent,
           ...retained,
+          pendingSnapshots: retained?.pendingOrder
+            ? pendingSnapshots(
+                dir,
+                retained.pendingOrder,
+                retained.frozenSourceDigests,
+                retained.checkpointHeads,
+              )
+            : undefined,
         },
       );
       const selected = result.documents[0].scan;
@@ -316,7 +377,7 @@ export async function prepareRetention(
   )
     return;
   const sources =
-    hasSeal && parent
+    parent && (hasSeal || retained?.pendingOrder)
       ? sourceState(body, parent.modelSource)
       : (scan.retained_source_digests_json ??
         sourceState(body, parent?.modelSource));
@@ -336,24 +397,35 @@ export async function prepareRetention(
       prepared,
       async () => {
         if (parent) {
-          await parent.publishCheckpoint();
-          // Keep the selected inputs even when subsequent projection or
-          // indexing fails. A retry must use the same evidence after a crash.
-          const selected = recover
+          const order =
+            workers && !hasSeal && !recover
+              ? (parent.order?.toString() ?? retained?.pendingOrder)
+              : undefined;
+          if (!order) await parent.publishCheckpoint();
+          const frozen = order
             ? JSON.stringify({
-                heads: body.preservedCheckpointHeads,
-                recoveryBaseDigest: scan.seal_manifest_digest,
-                legacyParent: false,
+                sources: body.preservedSources,
+                threatModelSource: parent.modelSource,
+                pendingOrder: order,
               })
-            : heads;
+            : sources;
+          const selected =
+            recover || retained?.replayingRecovery
+              ? JSON.stringify({
+                  heads: body.preservedCheckpointHeads,
+                  recoveryBaseDigest: scan.seal_manifest_digest,
+                  legacyParent: false,
+                })
+              : heads;
           const updated = db
             .prepare(
               `UPDATE scans SET retained_source_digests_json=?,retained_checkpoint_heads_json=?
           WHERE id=? AND status='failed' AND retained_source_digests_json IS ?`,
             )
-            .run(sources, selected, id, scan.retained_source_digests_json);
+            .run(frozen, selected, id, scan.retained_source_digests_json);
           if (!updated.changes)
             throw new Error("Stopped scan sources changed after selection.");
+          if (order) await parent.publishCheckpoint();
         } else if (!unchanged())
           throw new Error(
             "Stopped scan sources changed after terminal publication.",
