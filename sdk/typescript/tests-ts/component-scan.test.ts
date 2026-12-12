@@ -1234,6 +1234,7 @@ test("CLI escapes component names and errors in headless output and preserves th
 
 test("CLI restores the dashboard and reports saved partial results on cancellation", async () => {
   const paths = await fixture();
+  paths.outputDir = join(paths.root, "output $(printf changed)");
   const signals = new FakeSignals();
   const { code, stderr } = await cli(
     paths,
@@ -1253,7 +1254,9 @@ test("CLI restores the dashboard and reports saved partial results on cancellati
     components: [{ name: "apps/web", paths: ["apps/web"] }],
   });
   expect(stderr).toContain("1 complete, 0 failed, 1 not started");
-  expect(stderr).toContain("Retry with --components-file");
+  expect(stderr).toContain(
+    `--components-file '${join(paths.outputDir, "retry-components.json")}'`,
+  );
   expect(stderr).toMatch(/\u001b\[\?1049l[\s\S]*Component scans:/u);
   expect(groups(await json(join(paths.outputDir, "findings.json")))).toEqual([
     ["apps/api"],
@@ -2148,6 +2151,39 @@ test("rejects unsafe or overlapping proposed model scopes", async () => {
     ).rejects.toThrow(error);
   }
 });
+
+test.skipIf(process.platform === "win32")(
+  "CLI reads the physical plan and avoids suggesting an altered command",
+  async () => {
+    const paths = await fixture();
+    const physical = join(paths.root, "physical");
+    const child = join(physical, "child");
+    await mkdir(child, { recursive: true });
+    await symlink(child, join(paths.root, "link"));
+    await writeJson(join(physical, "plan.json"), {
+      components: [{ name: "api", paths: ["apps/api"] }],
+    });
+    await writeJson(join(paths.root, "plan.json"), {
+      components: [{ name: "web", paths: ["apps/web"] }],
+    });
+    const config = join(paths.root, "line\nbreak.json");
+    await writeJson(config, {});
+    const { code, stderr, stdout } = await cli(paths, [
+      "--components-file",
+      join(paths.root, "link") + "/../plan.json",
+      "--plan-only",
+      "--config",
+      config,
+    ]);
+    expect(code, stderr).toBe(0);
+    const result = JSON.parse(stdout);
+    expect(await json(result.planPath)).toMatchObject({
+      components: [{ name: "api" }],
+    });
+    expect(result.nextCommand).toContain(config);
+    expect(stderr).not.toContain("line break.json");
+  },
+);
 
 test("CLI writes a reusable component plan with safe replay options", async () => {
   const paths = await fixture();

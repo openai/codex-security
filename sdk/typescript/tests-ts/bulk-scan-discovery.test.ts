@@ -18,7 +18,6 @@ import { createApiTestFixtures } from "./support/temporary-directories.js";
 
 const { temporaryDirectory, cleanup } = createApiTestFixtures(
   "codex-security-bulk-discovery-",
-  false,
 );
 const NOW = Date.parse("2026-07-22T12:00:00.000Z");
 const REVISION = "0123456789abcdef0123456789abcdef01234567";
@@ -281,6 +280,24 @@ describe("bulk scan repository discovery", () => {
     },
   );
 
+  test("rejects checkout redirects before confirming or saving the inventory", async () => {
+    const root = await temporaryDirectory();
+    const repo = join(root, "source");
+    const destination = join(root, "private");
+    await mkdir(join(repo, ".git"), { recursive: true });
+    await mkdir(destination);
+    await symlink(destination, join(repo, "alias"), "junction");
+    const { dependencies, prompt } = wizard(repo);
+    const confirm = mock(async () => true);
+    prompt.confirm = confirm;
+    prompt.input = async () => "alias/results";
+    await expect(runBulkScanWizard(dependencies)).rejects.toThrow();
+    expect(confirm).not.toHaveBeenCalled();
+    await expect(lstat(join(destination, "results"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  });
+
   test.each(["repositories.csv", "manifest.json", "results.jsonl"])(
     "rejects an existing scan containing %s",
     async (name) => {
@@ -333,4 +350,14 @@ describe("bulk scan repository discovery", () => {
     ).rejects.toThrow();
     expect(createGitHub).not.toHaveBeenCalled();
   });
+});
+
+test("a control-bearing default directory never reaches the interactive prompt", async () => {
+  const { dependencies, prompt } = wizard(await temporaryDirectory());
+  const input = mock(prompt.input);
+  prompt.input = input;
+  await expect(
+    runBulkScanWizard(dependencies, undefined, "output\x1b[2K\nfolder"),
+  ).rejects.toThrow(/control/);
+  expect(input).not.toHaveBeenCalled();
 });

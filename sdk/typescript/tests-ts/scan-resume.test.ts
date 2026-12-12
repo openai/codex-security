@@ -832,7 +832,13 @@ test("Standard resume preserves checkpoints through another disconnect and compl
   );
 });
 
-test("a new default Standard scan remains resumable after a network failure", async () => {
+test("a new default Standard scan remains resumable after a network failure", () =>
+  interruptedStandard(false));
+
+test("a Standard scan fails after a network interruption in a temporary checkout", () =>
+  interruptedStandard(true));
+
+async function interruptedStandard(temporaryCheckout: boolean) {
   const f = await workspace();
   const scanDir = join(f.root, "new-scan");
   let scanId = "";
@@ -864,20 +870,29 @@ test("a new default Standard scan remains resumable after a network failure", as
       }),
     }),
     {},
-    { createOperationTelemetry: (options) => new OperationTelemetry(options) },
+    {
+      createOperationTelemetry: (options) => new OperationTelemetry(options),
+    },
   );
   await using client = deps.createSecurity({});
-  await expect(
-    client.run(f.repository, {
-      maxTimeMinutes: 5,
-      onTelemetry: (event) => {
-        if (event.outcome) outcomes.push(event.outcome);
-      },
-      outputDir: scanDir,
-      target: ["source.py"],
-      ownerSuggestions: false,
-    }),
-  ).rejects.toThrow("codex-security scans resume");
+  const result = client.run(f.repository, {
+    temporaryCheckout,
+    maxTimeMinutes: 5,
+    onTelemetry: (event) => {
+      if (event.outcome) outcomes.push(event.outcome);
+    },
+    outputDir: scanDir,
+    target: ["source.py"],
+    ownerSuggestions: false,
+  });
+  if (temporaryCheckout) {
+    await expect(result).rejects.toThrow();
+    expect(
+      (await f.command(["get-scan", "--scan-id", scanId]))["scan"],
+    ).toMatchObject({ progress: { status: "failed" } });
+    return;
+  }
+  await expect(result).rejects.toThrow("codex-security scans resume");
   expect(outcomes).toEqual(["failed"]);
   const saved = await f.command(["get-cli-scan-resume", "--scan-id", scanId]);
   const start = (saved["recipe"] as { timeBudgetStartedAt: string })
@@ -893,7 +908,7 @@ test("a new default Standard scan remains resumable after a network failure", as
       target: { kind: "paths", paths: ["source.py"] },
     },
   });
-});
+}
 
 test.each(["access", "local"])(
   "a Standard resume %s failure stops the scan",

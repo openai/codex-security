@@ -446,6 +446,8 @@ export type ScanLifecycle = Readonly<z.infer<typeof scanLifecycleSchema>>;
 export interface ScanOptions extends ScanSettings {
   /** @internal A bounded batch omits unmetered model calls after the scan. */
   skipFindingMatching?: boolean;
+  /** @internal Ordinary bulk attempts remove the checkout when the SDK returns. */
+  temporaryCheckout?: boolean;
   /** Explicit policy for the initial scan and its workers. */
   severityRubric?: SeverityRubricSnapshot;
   /** Markdown policy file to capture when starting a new scan. */
@@ -4440,6 +4442,7 @@ export class CodexSecurity {
       if (
         activeScan !== null &&
         localStandardScan &&
+        !options.temporaryCheckout &&
         !signal.aborted &&
         options.validationPrompt === undefined &&
         scanTurnStatus !== null &&

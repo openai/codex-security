@@ -5,8 +5,13 @@ import { stdin } from "node:process";
 import { Writable } from "node:stream";
 import type { Octokit } from "@octokit/core";
 import Papa from "papaparse";
+import { campaignOutputPath } from "./multiscan.js";
 import { createAuthenticatedGitHub } from "./github.js";
-import { resolveInputPath, resolveScanOutputPath } from "./runtime.js";
+import {
+  requireModelSafeOutputDir,
+  resolveInputPath,
+  resolveScanOutputPath,
+} from "./runtime.js";
 
 const GITHUB_REPOSITORIES_QUERY = `
   query($owner: String!, $cursor: String) {
@@ -135,6 +140,7 @@ export async function runBulkScanWizard(
   }
   signal?.throwIfAborted();
 
+  requireModelSafeOutputDir(defaultOutputDir);
   const githubHost = dependencies.githubHost ?? "github.com";
   const github = await dependencies.createGitHub(githubHost, signal);
   const owner = await selectGitHubOwner(github, prompt, signal);
@@ -158,7 +164,7 @@ export async function runBulkScanWizard(
     signal,
   );
 
-  const outputDir = await resolveScanOutputPath(
+  const requested = await resolveScanOutputPath(
     resolveInputPath(
       await prompt.input(
         "Where should scan results be saved?",
@@ -168,6 +174,7 @@ export async function runBulkScanWizard(
       dependencies.currentDirectory(),
     ),
   );
+  const outputDir = await campaignOutputPath(requested, [], signal);
   const inputPath = join(outputDir, "repositories.csv");
   await validateWizardOutput(outputDir);
   prompt.write(

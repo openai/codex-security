@@ -1875,7 +1875,11 @@ Run `gh auth login`, then `codex-security bulk-scan` for interactive GitHub
 selection. It lists repositories pushed in the last 90 days, excluding forks
 and archives, asks where to save results, and saves the selection as `repositories.csv`.
 Pass `--output-dir DIR` to set the initial answer in the wizard.
-Private checkouts use your GitHub CLI login.
+Private checkouts use your GitHub CLI login. Select a campaign directory
+outside Git checkouts and local sources. Both the wizard and CSV mode reject
+paths through repository directory links. If an old `.lock` contains files
+the supervisor does not recognize, inspect them before moving the directory
+or choosing a different output location.
 
 For CI, provide CSV with `id`, `repository`, and a full commit `revision`.
 Optional `scope`, `mode`, and `prompt` customize each row:
@@ -1925,7 +1929,8 @@ from the child PATH if its Git, ripgrep, or Node executable link passes through 
 selected source.
 
 CSV scopes are literal paths relative to each checkout, including names such
-as `~/src`.
+as `~/src`. Spaces at either end of a scope or local repository path are
+part of the name.
 Configured diff or working-tree scopes are rejected unless every affected row
 overrides them with a path scope. `--output-dir` requires CSV input.
 
@@ -1938,6 +1943,11 @@ turn skips the follow-up.
 By default, `bulk-scan` runs up to four repositories concurrently and tries each
 unfinished CSV row once per run. With `--max-attempts 2`, a row that fails
 attempts 1 and 2 gets up to two more attempts (3 and 4) on the next run.
+An ordinary attempt removes its checkout after the scan, so an interrupted
+Standard scan in that checkout is marked failed. Use `--recover` to retry the
+row at the pinned revision. Recovery preserves failed checkouts for eligible
+direct resumptions and checks the saved checkout, revision, mode and scope
+before reusing an interrupted attempt.
 An occupied attempt directory stops that row and prompts for `--recover`.
 If an ordinary attempt finds its checkout path already occupied, it stops before
 fetching. Use `--recover` to scan in a fresh checkout, or inspect and move the

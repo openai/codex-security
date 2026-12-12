@@ -1440,6 +1440,56 @@ describe("multiscan", () => {
     await reseal(scanDir);
   }
 
+  test.each(["checkout", "scope", "scan ID"])(
+    "preserves a sealed replacement with a different %s and starts a fresh attempt",
+    async (different) => {
+      const { paths, source } = await repositoryFixture("custom");
+      await writeFile(
+        paths.input,
+        `id,repository,revision,scope\ncustom,${source.path},${source.revision},src\n`,
+      );
+      const run = mock(completeRun).mockImplementationOnce(
+        async (_, options = {}) => {
+          if (different === "scan ID")
+            options.onScanRegistered?.({
+              scanId: "original",
+              scanDir: options.outputDir!,
+            });
+          throw new Error("Interrupted");
+        },
+      );
+      const bulk = bulkCli(paths, run, ["--max-attempts", "1"], async () => ({
+        scans: [scan],
+      }));
+      await bulk([], 2);
+      const scanDir = join(paths.output, "artifacts", "custom", "attempt-1");
+      const replacement = await completedScan(scanDir, undefined, [
+        different === "scope" ? "other" : "src",
+      ]);
+      const scan = {
+        scanDir,
+        scanId: replacement.manifest.scan.id,
+        mode: "standard",
+        progress: { status: "complete" },
+        targetPath:
+          different === "checkout"
+            ? source.path
+            : join(paths.output, "checkouts", "custom"),
+        targetId: replacement.manifest.scan.target.targetId,
+        targetRevision: source.revision,
+      };
+      const original = await artifactBytes(scanDir);
+      const { summary } = await bulk(["--recover"]);
+      expect(summary.completed).toBe(1);
+      expect(run).toHaveBeenCalledTimes(2);
+      expect((await results(summary.resultsPath)).at(-1)).toMatchObject({
+        attempt: 2,
+        resolvedPaths: ["src"],
+      });
+      expect(await artifactBytes(scanDir)).toEqual(original);
+    },
+  );
+
   test.each(["complete", "running"])(
     "uses the selected Python and plugin to recover a %s scan without a receipt",
     async (status) => {
@@ -1473,7 +1523,18 @@ describe("multiscan", () => {
       const [receipt] = await results(summary.resultsPath);
       const scanDir = receipt!["outputDir"] as string;
       const scanId = receipt!["scanId"] as string;
-      const scan = { scanId, scanDir, mode: "deep", progress: { status } };
+      const { target } = JSON.parse(
+        await readFile(join(scanDir, "scan-manifest.json"), "utf8"),
+      ).scan;
+      const scan = {
+        scanId,
+        scanDir,
+        mode: "deep",
+        progress: { status },
+        targetId: target.targetId,
+        targetRevision: target.revision,
+        targetPath: join(paths.output, "checkouts", "custom"),
+      };
       if (status === "complete") await useCustomCoverage(scanDir);
       await rm(summary.resultsPath);
       expect((await bulk(["--recover"])).summary.completed).toBe(1);

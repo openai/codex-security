@@ -6754,11 +6754,16 @@ export async function main(
             onWarning: (warning) => {
               const message = diagnosticValue(warning);
               if (dashboard !== null) dashboard.note(`Warning: ${message}`);
-              else errorOutput.write(`codex-security: warning: ${message}\n`);
+              else
+                writeOptionalDiagnostic(
+                  errorOutput,
+                  `codex-security: warning: ${message}\n`,
+                );
             },
             onPlan: (components) => {
               if (dashboard === null && options.maxTotalCost !== undefined)
-                errorOutput.write(
+                writeOptionalDiagnostic(
+                  errorOutput,
                   `codex-security: ${formatUsd(options.maxTotalCost)} total limit for this invocation. Model-based finding matching and owner suggestions are skipped.\n`,
                 );
               for (const component of components)
@@ -6788,7 +6793,8 @@ export async function main(
                         options.maxTotalCost !== undefined,
                       settings.auth,
                     );
-                    if (line !== null) errorOutput.write(line);
+                    if (line !== null)
+                      writeOptionalDiagnostic(errorOutput, line);
                   }
                 : (event) =>
                     dashboard?.recordComponentEvent(event, settings.auth),
@@ -6796,7 +6802,8 @@ export async function main(
               if (dashboard !== null)
                 dashboard.showComponents("Combining duplicate findings");
               else
-                errorOutput.write(
+                writeOptionalDiagnostic(
+                  errorOutput,
                   "codex-security: Matching component findings by root cause...\n",
                 );
             },
@@ -6810,7 +6817,8 @@ export async function main(
                   component.maxCostUsd !== undefined
                     ? ` (${formatUsd(component.maxCostUsd)} per component)`
                     : "";
-                errorOutput.write(
+                writeOptionalDiagnostic(
+                  errorOutput,
                   `codex-security: ${diagnosticValue(component.name)} ${component.notStarted ? "not started" : component.status}${budget}${component.error === undefined ? "" : `: ${diagnosticValue(component.error)}`}\n`,
                 );
               }
@@ -6818,13 +6826,19 @@ export async function main(
             onComplete: (result) => {
               dashboard?.finishComponents(result);
               stopDashboard();
-              errorOutput.write(
+              writeOptionalDiagnostic(
+                errorOutput,
                 `Component scans: ${result.completed} complete, ${formatComponentFailures(result.failed, result.notStarted)}.\n${formatComponentSummary(result)}.\nReport: ${errorMessage(result.reportPath)}\n`,
               );
-              if (result.retryPlanPath !== undefined)
-                errorOutput.write(
-                  `Retry with --components-file ${JSON.stringify(errorMessage(result.retryPlanPath))} and a new --output-dir.\n`,
+              if (result.retryPlanPath !== undefined) {
+                const path = quoteCliPath(result.retryPlanPath);
+                writeOptionalDiagnostic(
+                  errorOutput,
+                  path === diagnosticValue(path)
+                    ? `Retry${cliShellLabel(path)} with --components-file ${path} and a new --output-dir.\n`
+                    : "Use the retry plan from the output directory with --components-file and a new --output-dir.\n",
                 );
+              }
             },
           });
           if (options.planOnly) {
@@ -6864,10 +6878,14 @@ export async function main(
               codex.length > 0
                 ? "Reapply your --codex overrides when running this command."
                 : undefined;
-            errorOutput.write(
-              `Run this plan: ${diagnosticValue(nextCommand)}\n`,
+            writeOptionalDiagnostic(
+              errorOutput,
+              nextCommand === diagnosticValue(nextCommand)
+                ? `Run this plan: ${nextCommand}\n`
+                : "An argument contains non-printing characters. Use the saved plan with --components-file, a fresh --output-dir and your original options. JSON output includes the exact nextCommand.\n",
             );
-            if (nextCommandNote) errorOutput.write(`${nextCommandNote}\n`);
+            if (nextCommandNote)
+              writeOptionalDiagnostic(errorOutput, `${nextCommandNote}\n`);
             return {
               ...result,
               nextCommand,
@@ -6992,6 +7010,7 @@ export async function main(
           let outputDir: string;
           let githubHost: string | undefined;
           if (args.input === undefined) {
+            batchScanBudget(options.maxTotalCost, settings);
             const wizard = await runBulkScanWizard(
               dependencies.bulkScan ??
                 createBulkScanDiscoveryDependencies({
@@ -7077,7 +7096,18 @@ export async function main(
                     const scan = (history["scans"] as SavedScan[]).find(
                       (scan) => resolve(scan.scanDir) === scanDir,
                     );
-                    if (scan === undefined) return undefined;
+                    const { expected } = prompts;
+                    if (
+                      scan === undefined ||
+                      (expected.scanId !== undefined &&
+                        scan.scanId !== expected.scanId) ||
+                      scan["targetPath"] !== expected.checkout ||
+                      scan["targetRevision"] !== expected.revision ||
+                      scan["mode"] !== expected.mode ||
+                      (isJsonObject(scan["lifecycle"]) &&
+                        scan["lifecycle"]["mock"] === true)
+                    )
+                      return undefined;
                     const status = (scan["progress"] as JsonObject)["status"];
                     if (status === "complete") {
                       const contract = await loadContract(scanDir, {
@@ -7086,6 +7116,12 @@ export async function main(
                         expectedScanId: scan.scanId,
                         signal: controller.signal,
                       });
+                      if (
+                        contract.manifest.scan.target.targetId !==
+                          scan["targetId"] ||
+                        !expected.matchesContract(contract)
+                      )
+                        return undefined;
                       return {
                         alreadyCompleted: true,
                         manifest: contract.manifest,
@@ -7106,7 +7142,8 @@ export async function main(
                       }),
                     );
                     if (typeof saved["unavailable"] === "string") {
-                      errorOutput.write(
+                      writeOptionalDiagnostic(
+                        errorOutput,
                         `codex-security: ${scan.scanId}: ${saved["unavailable"]} Preserving this attempt and starting a new one.\n`,
                       );
                       return undefined;
@@ -7121,7 +7158,8 @@ export async function main(
                           )
                         : null;
                     if (session?.workingDirectory !== scanDir) {
-                      errorOutput.write(
+                      writeOptionalDiagnostic(
+                        errorOutput,
                         `codex-security: ${scan.scanId}: Original session logs are unavailable. Preserving this attempt and starting a new one.\n`,
                       );
                       return undefined;
@@ -7132,6 +7170,11 @@ export async function main(
                       currentDirectory,
                       dependencies.environment,
                     );
+                    if (
+                      recipe.repository !== expected.checkout ||
+                      !expected.matchesRecipe(recipe)
+                    )
+                      return undefined;
                     const security = dependencies.createSecurity({
                       pluginPath: options.pluginPath,
                       pythonPath: options.python,
@@ -7167,7 +7210,8 @@ export async function main(
             signal: controller.signal,
             onBudget: ({ repositories, attempts, shareUsd }) => {
               if (options.maxTotalCost === undefined) return;
-              errorOutput.write(
+              writeOptionalDiagnostic(
+                errorOutput,
                 `codex-security: ${formatUsd(options.maxTotalCost)} total limit for this invocation. Pending repositories: ${repositories}. Budget per attempt: ${formatUsd(shareUsd)} across ${formatItemCount(attempts, "slot")} before per-scan limits and overruns.\n`,
               );
             },
@@ -7182,7 +7226,8 @@ export async function main(
             }) => {
               if (matchingNoticePending && status === "started") {
                 matchingNoticePending = false;
-                errorOutput.write(
+                writeOptionalDiagnostic(
+                  errorOutput,
                   "Model-based finding matching and owner suggestions are skipped for new and resumed scans. Independent bulk checkouts cannot be matched later by scan ID.\n",
                 );
               }
@@ -7194,17 +7239,20 @@ export async function main(
                 maxCostUsd === undefined
                   ? ""
                   : `, ${formatUsd(maxCostUsd)} per repository attempt`;
-              errorOutput.write(
+              writeOptionalDiagnostic(
+                errorOutput,
                 `codex-security: ${repository} ${status} (attempt ${attempt}${budget}${deferred})${detail === undefined ? "" : `: ${diagnosticValue(detail)}`}\n`,
               );
             },
           });
           if (result.deferred)
-            errorOutput.write(
+            writeOptionalDiagnostic(
+              errorOutput,
               `codex-security: The budget ran out before ${result.deferred} pending ${result.deferred === 1 ? "row" : "rows"} could start in this invocation. Use --recover to retry failed or interrupted scans. Run without --recover to include unstarted rows.\n`,
             );
           if (result.unstarted)
-            errorOutput.write(
+            writeOptionalDiagnostic(
+              errorOutput,
               `codex-security: Repositories skipped because they never started: ${result.unstarted}. Run again without --recover to include them.\n`,
             );
           exitCode =

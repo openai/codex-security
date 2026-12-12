@@ -108,11 +108,14 @@ second,${source.path},${source.revision}
 `,
     );
     const limits: number[] = [];
+    const checkouts = new Set<string>();
     const bothStarted = Promise.withResolvers<void>();
     const summary = await runMultiscan(
       options(
         paths,
-        client(async (_checkout, scan = {}) => {
+        client(async (checkout, scan = {}) => {
+          checkouts.add(checkout);
+          expect(scan.temporaryCheckout).toBe(true);
           limits.push(scan.maxCostUsd!);
           expect(scan.skipFindingMatching).toBe(true);
           expect(scan.ownerSuggestions).toBe(false);
@@ -134,6 +137,7 @@ second,${source.path},${source.revision}
     );
     expect(summary).toMatchObject({ completed: 2, failed: 0 });
     expect(limits).toEqual([2, 2, 2, 2]);
+    expect(checkouts.size).toBe(4);
   });
 
   test.each([
