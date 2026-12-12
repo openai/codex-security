@@ -407,13 +407,17 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
                                 and isinstance(row, dict)
                                 and row.keys() == {"writes", "at"}
                                 and type(row["writes"]) is int
-                                and 0 < row["writes"] < counts[key]["cacheWriteInputTokens"]
+                                and 0 < row["writes"] <= counts[key]["cacheWriteInputTokens"]
                                 and usage_timestamp(row["at"]) is not None
                                 and usage_timestamp(row["at"]) <= usage_timestamp(write_bounds[key])
                                 and (
-                                    write_times[key] is None
+                                    (
+                                        write_times[key] is None
+                                        and row["writes"] < counts[key]["cacheWriteInputTokens"]
+                                    )
                                     or (
-                                        counts[key].get("cacheWriteInputTokensReported")
+                                        write_times[key] is not None
+                                        and counts[key].get("cacheWriteInputTokensReported")
                                         is not False
                                         and usage_timestamp(write_times[key])
                                         < usage_timestamp(row["at"])

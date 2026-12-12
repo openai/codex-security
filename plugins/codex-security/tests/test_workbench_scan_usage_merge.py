@@ -496,6 +496,16 @@ def test_sdk_clock_marker_is_private_to_saved_usage(deep, workbench_api):
             {**complete, "rolloutWriteFloors": mixed["rolloutWriteFloors"]}
         )
 
+    # A later lower bound can equal a complete count after a correction.
+    equal = {**complete, "rolloutWriteFloors": {"thread:worker": {"writes": 12, "at": at}}}
+    encoded = workbench_api["encode_scan_cost"](equal)
+    restored = scan_usage.stored_scan_cost_fields(encoded, for_merge=True)
+    assert merge(restored)["rolloutWriteFloors"] == equal["rolloutWriteFloors"]
+    with pytest.raises(SystemExit, match="invalid measured"):
+        workbench_api["encode_scan_cost"](
+            {**complete, "rolloutWriteFloors": {"thread:worker": {"writes": 13, "at": at}}}
+        )
+
     split = {**promoted, "rolloutWriteCounters": counters}
     assert json.loads(workbench_api["encode_scan_cost"](split)) == split
     assert merge(split)["rolloutWriteCounters"] == counters
@@ -1534,6 +1544,8 @@ def test_rollout_reads_do_not_replace_a_missing_sdk_write_count(
         ("sdk", "writes"),
         ("rollout", "writes"),
         ("both", "more_writes"),
+        ("both", "intermediate_save"),
+        ("both", "without_save"),
         ("sdk", "more_writes"),
         ("both", "sdk_only"),
         ("rollout", "sdk_only"),
@@ -1578,6 +1590,18 @@ def test_sdk_supplement_preserves_the_rollouts_own_writes(
         later = deep.receipt("worker", larger, delay=13, attempt=2)
         assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 15
         later.unlink()
+    if replay in ("intermediate_save", "without_save"):
+        # Saving a correction below the nine confirmed writes shouldn't
+        # hide a later report that adds two more.
+        report(3, 10)
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 10
+        report(4, 0)
+        if replay == "intermediate_save":
+            assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 9
+        report(5, 11)
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 11
+        if correction <= 5:
+            expected = 11
     if replay in ("writes", "more_writes"):
         # Only the extra write is dated by the older complete report.
         complete = 10 if replay == "more_writes" else 9
@@ -2064,11 +2088,11 @@ def test_an_omission_cannot_confirm_a_workers_zero_writes(deep, reject_retry):
         assert usage["cacheWriteInputTokens"] == 12
 
 
-@pytest.mark.parametrize("save_complete", [False, True])
+@pytest.mark.parametrize("complete", [None, 12, 13])
 @pytest.mark.parametrize("correction", [5, 6, 8])
 @pytest.mark.parametrize("parent_writes", [None, 0])
 def test_older_complete_report_cannot_backdate_known_writes(
-    deep, save_complete, correction, parent_writes
+    deep, complete, correction, parent_writes
 ):
     deep.write_parent_rollout([_token_event(deep.at(2), 100, writes=parent_writes)])
     deep.write_rollout(
@@ -2077,14 +2101,14 @@ def test_older_complete_report_cannot_backdate_known_writes(
         parent="scan-parent",
     )
     assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
-    if save_complete:
+    if complete is not None:
         _rollout(
             deep.target.parent,
             "worker",
-            [_token_event(deep.at(4), 150, writes=12)],
+            [_token_event(deep.at(4), 150, writes=complete)],
             parent_thread_id="scan-parent",
         )
-        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == complete
 
     _rollout(
         deep.target.parent,

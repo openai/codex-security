@@ -178,6 +178,10 @@ class RolloutEvent:
             and self.counts["cacheWriteInputTokens"] > 0
         ):
             return replace(self, at=at, sdk_writes=True, writes_at=None)
+        if self.at is not None and self.counts.get("cacheWriteInputTokensReported") is not False:
+            # A complete report can add writes to a later partial count.
+            # Only the reads inherit the later observation time.
+            writes_at = self.writes_at or self.at
         return replace(self, at=at, writes_at=writes_at)
 
     def confirmed(self, at: str | None, saved_write: str | None) -> RolloutEvent:
@@ -596,7 +600,9 @@ def _merge_write_floors(
             if not floor:
                 read = prior.get("rolloutTimes", {}).get(key)
                 floor = _write_floor(previous, prior.get("rolloutWriteTimes", {}).get(key, read))
-            if not floor or floor["writes"] >= current["cacheWriteInputTokens"]:
+            if not floor or floor["writes"] > current["cacheWriteInputTokens"]:
+                continue
+            if at is None and floor["writes"] == current["cacheWriteInputTokens"]:
                 continue
             # An earlier complete report can establish extra writes without
             # changing when the worker confirmed the smaller subtotal.
@@ -667,31 +673,25 @@ def _merge_write_counters(
         event = events[key]
         floor = floors[key]
         complete = write_times.get(key)
-        if (
-            not event.at
-            or event.counts.get("cacheWriteInputTokensReported") is False
-            or _breakdown(event.counts) != _breakdown(saved[key])
-            or _timestamp_ns(event.writes_at or event.at) > _timestamp_ns(floor["at"])
-        ):
+        if not event.supplies_writes(saved[key], complete, sdk_only=complete is None):
             continue
-        # A correction must first supersede the complete report. Between
-        # the two reports it can remove only the extra writes.
-        if complete and _timestamp_ns(event.writes_at or event.at) <= _timestamp_ns(complete):
+        reported = event.writes_at or event.at
+        if _timestamp_ns(reported) > _timestamp_ns(floor["at"]):
             continue
         change = floor["writes"] - event.counts["cacheWriteInputTokens"]
         if change < 0:
             continue
         at = max(times[key], event.at, key=_timestamp_ns)
-        written = floor["at"] if _timestamp_ns(floor["at"]) < _timestamp_ns(at) else None
+        # Keep the correction's own time even when the later subtotal
+        # accounts for every write. A report between them may add writes.
+        written = reported if _timestamp_ns(reported) < _timestamp_ns(at) else None
         if change:
             usage["cacheWriteInputTokens"] += change
             usage["byRole"]["workers"]["cacheWriteInputTokens"] += change
-            counts = {**saved[key], "cacheWriteInputTokens": floor["writes"]}
+            counts = {**event.counts, "cacheWriteInputTokens": floor["writes"]}
             events[key] = RolloutEvent(at, counts, written)
             restored = True
         else:
-            # The report is complete, but the rollout already confirmed
-            # this count later. Keep both facts for the next correction.
             events[key] = replace(event, at=at, writes_at=written)
         matched.add(key)
     for key in (events.keys() & counters.keys() & times.keys()) - parents:
