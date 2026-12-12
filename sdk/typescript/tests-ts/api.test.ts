@@ -3203,6 +3203,7 @@ if __name__ == "__main__":
       let stopped: readonly string[] | undefined;
       await using client = TestClient.withDependencies({
         ...scanRuntimeDependencies(codexHome, scanDir),
+        environment: { CODEX_SECURITY_STATE_DIR: await temporaryDirectory() },
         createOperationTelemetry: (options) =>
           new OperationTelemetry({
             ...options,
