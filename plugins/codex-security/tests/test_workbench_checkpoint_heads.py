@@ -723,23 +723,21 @@ def test_legacy_live_head_sources_convert_their_recorded_observation(
 
 
 @pytest.mark.parametrize(
-    ("evidence", "destination", "head_time"),
+    ("destination", "head_time"),
     [
-        ("reported", "findings.json", 200),
-        ("reported", "findings.json", 100),
-        ("deferred", "findings.json", 50),
-        ("deferred", "findings.json", 100),
-        ("deferred", "scan-manifest.json", 200),
-        ("reported", "scan-manifest.json", 200),
+        ("findings.json", 200),
+        ("findings.json", 50),
+        ("findings.json", 100),
+        ("scan-manifest.json", 200),
     ],
 )
 def test_parent_head_selection_matches_frozen_publication_retry(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    evidence: str,
     head_time: int,
     destination: str,
 ) -> None:
+
     from workbench_test_support import call_workbench
 
     state, codex_home, target, scan_dir, scan_id = deep_scan_fixture(tmp_path)
@@ -752,11 +750,11 @@ def test_parent_head_selection_matches_frozen_publication_retry(
     contract = tmp_path / "contract"
     contract.mkdir()
     initial = write_deep_contract(contract, scan_id, target, relative_path="app.py")
-    if evidence == "reported":
-        finalize_scan_contract._populate_unsealed_finding_identities(
-            initial["manifest"], initial["findings"]
-        )
-        initial["findings"]["findings"][0]["provenance"]["workerId"] = worker_id
+    _, findings, _ = finalize_scan_contract.finalize_scan(contract)
+    (finding,) = findings["findings"]
+    finding["provenance"]["workerId"] = worker_id
+    finding["extensions"] = {"candidateId": "candidate-review"}
+    initial["findings"]["findings"] = [finding]
     initial["manifest"] = {
         "scan": {
             "target": initial["manifest"]["scan"]["target"],
@@ -765,21 +763,10 @@ def test_parent_head_selection_matches_frozen_publication_retry(
         }
     }
     parent_work = {"id": "parent-review", "reason": "Parent review remains."}
-    initial["coverage"].update(surfaces=[], deferred=[])
-    if evidence == "deferred":
-        initial["findings"]["findings"] = []
-        initial["coverage"].update(deferred=[parent_work])
-    else:
-        initial["findings"]["findings"][0]["extensions"] = {"candidateId": "candidate-review"}
-        initial["coverage"]["surfaces"] = [
-            {
-                "id": "candidate-surface",
-                "label": "Candidate review",
-                "disposition": "reported",
-                "candidateId": "candidate-review",
-                "receiptRefs": [],
-            }
-        ]
+    reported = review_surface(
+        "candidate-surface", "Candidate review", "reported", candidate_id="candidate-review"
+    )
+    initial["coverage"].update(surfaces=[reported], deferred=[parent_work])
     staged_dir = scan_dir / "drafts"
     staged_dir.mkdir()
     staged = staged_dir / f"{uuid.uuid4()}.json"
@@ -796,18 +783,8 @@ def test_parent_head_selection_matches_frozen_publication_retry(
     terminal = copy.deepcopy(initial)
     terminal["manifest"]["scan"].pop("complete")
     terminal["findings"]["findings"] = []
-    terminal["coverage"].update(deferred=[], surfaces=[])
-    if evidence == "reported":
-        terminal["coverage"]["surfaces"] = [
-            {
-                "id": "candidate-surface",
-                "label": "Candidate review",
-                "disposition": "rejected",
-                "candidateId": "candidate-review",
-                "receiptRefs": [],
-                "finding": initial["findings"]["findings"][0],
-            }
-        ]
+    rejected = {**reported, "disposition": "rejected", "finding": finding}
+    terminal["coverage"].update(deferred=[], surfaces=[rejected])
     staged.write_text(json.dumps(terminal))
     write_bytes = saved.write_scan_local_bytes
 
@@ -851,169 +828,126 @@ def test_parent_head_selection_matches_frozen_publication_retry(
         "id": f"{worker_id}-attempt-1-deferred-1",
         "provenance": {"workerId": worker_id, "attempt": 1, "sourceId": child_work["id"]},
     }
-    assert replay[0]["findings"] == first[0][0]["findings"]
-    assert replay[1] == first[0][1]
     findings, coverage = replay
-    child_rows = [row for row in coverage["deferred"] if row.get("reason") == child_work["reason"]]
-    assert child_rows == [projected_child_work]
-    if evidence == "deferred":
-        assert (parent_work in coverage["deferred"]) is (head_time <= 100)
+    assert findings["findings"] == first[0][0]["findings"]
+    assert coverage == first[0][1]
+    assert [row for row in coverage["deferred"] if row["reason"] == child_work["reason"]] == [
+        projected_child_work
+    ]
+    assert (parent_work in coverage["deferred"]) is (head_time <= 100)
+    if head_time <= 100:
+        (retained,) = findings["findings"]
+        for field in ("findingId", "occurrenceId", "fingerprints", "identity", "provenance"):
+            assert retained[field] == finding[field]
     else:
-        assert len(findings["findings"]) == (1 if head_time <= 100 else 0)
-        if head_time <= 100:
-            for field in (
-                "findingId",
-                "occurrenceId",
-                "fingerprints",
-                "identity",
-                "provenance",
-            ):
-                assert findings["findings"][0][field] == initial["findings"]["findings"][0][field]
-        if head_time > 100:
-            assert any(
-                row.get("disposition") == "rejected"
-                and row.get("candidateId") == "candidate-review"
-                for row in coverage["surfaces"]
-            )
+        assert findings["findings"] == []
+        assert any(
+            row.get("disposition") == "rejected" and row.get("candidateId") == "candidate-review"
+            for row in coverage["surfaces"]
+        )
 
 
-@pytest.mark.parametrize("head_time", [100, 200, 300])
-def test_terminal_selected_checkpoint_replaces_result_coverage(tmp_path, head_time):
-    scan_id = "selected-terminal"
-    binding = saved_binding("deep_repository", repository="synthetic")
+def test_worker_result_tracks_selected_coverage_within_its_attempt(tmp_path, checkpoint_scan):
+    scan_id, _, _, binding = checkpoint_scan
+    existing = review_surface("existing", "Existing", "no_issue_found")
     before = review_surface("api", "API")
     after = {**before, "disposition": "no_issue_found"}
-    old_question = {"question": "Is the API review complete?"}
-    old_exclusion = {"id": "excluded", "pattern": "vendor/**", "reason": "Awaiting review."}
-    new_exclusion = {**old_exclusion, "reason": "Reviewed dependency scope."}
-    result = saved_draft(scan_id, surfaces=[before], complete=True)
-    result["coverage"].update(openQuestions=[old_question], explicitExclusions=[old_exclusion])
-    selected = copy.deepcopy(result)
-    extra = review_surface("newly-reviewed", "Newly reviewed", "no_issue_found")
-    added_question = {"question": "Should we review dependencies?"}
-    added_exclusion = {"id": "extra", "pattern": "vendor/private", "reason": "External dependency."}
+    added = review_surface("new", "Newly reviewed", "no_issue_found")
+    excluded = {"id": "excluded", "pattern": "vendor/**", "reason": "Awaiting review."}
+    result = saved_draft(scan_id, surfaces=[existing, before], complete=True)
+    result["coverage"].update(
+        openQuestions=[{"question": "Is the API review complete?"}], explicitExclusions=[excluded]
+    )
+    selected = saved_draft(scan_id, surfaces=[existing, after, added], complete=True)
     selected["coverage"].update(
-        surfaces=[after, extra],
-        openQuestions=[added_question],
-        explicitExclusions=[new_exclusion, added_exclusion],
+        openQuestions=[{"question": "Should we review dependencies?"}],
+        explicitExclusions=[
+            {**excluded, "reason": "Reviewed dependency scope."},
+            {"id": "docs", "pattern": "docs/**", "reason": "No code."},
+        ],
     )
     output = tmp_path / "worker"
     output.mkdir()
+    archived = output / "attempts" / "attempt-1"
+    stale = saved_draft(
+        scan_id, surfaces=[review_surface("api", "Previous attempt")], complete=True
+    )
+    write_selected_checkpoint(archived, stale, mtime_ns=200, head_mtime_ns=500)
+    workers = [saved_discovery_worker(output, attempt=2)]
     write_result_draft(output / "result.json", result, mtime_ns=200)
-    write_selected_checkpoint(output, selected, mtime_ns=head_time, head_mtime_ns=head_time)
     write_draft_checkpoint(
         output,
         scan_id,
         complete=True,
-        surfaces=[review_surface("abandoned", "Unselected")],
-        mtime_ns=400,
+        surfaces=[review_surface("other", "Unselected")],
+        mtime_ns=600,
     )
-    workers = [saved_discovery_worker(output)]
-    coverage = replayed(tmp_path, scan_id, binding, workers)[2]
-    expected = selected if head_time >= 200 else result
-    for field in ("surfaces", "openQuestions", "explicitExclusions"):
-        assert coverage[field] == expected["coverage"][field]
+
+    def review():
+        return replayed(tmp_path, scan_id, binding, workers)[2]
+
+    def expect(draft):
+        actual = review()
+        expected = draft["coverage"]
+        assert actual["surfaces"] == expected["surfaces"]
+        assert actual.get("openQuestions", []) == expected.get("openQuestions", [])
+        assert actual["explicitExclusions"] == expected["explicitExclusions"]
+
+    expect(result)
+    checkpoint = write_checkpoint(output / "checkpoints", selected, mtime_ns=100)
+    select_checkpoint(output, checkpoint, mtime_ns=100)
+    expect(result)
+    select_checkpoint(output, checkpoint, mtime_ns=200)
+    expect(selected)
+    select_checkpoint(output, checkpoint, mtime_ns=250)
+    expect(selected)
+    partial = saved_draft(scan_id, surfaces=[after], complete=False)
+    write_selected_checkpoint(output, partial, mtime_ns=200, head_mtime_ns=300)
+    assert review()["openQuestions"] == selected["coverage"]["openQuestions"]
+    completed = saved_draft(scan_id, surfaces=[after], complete=True)
+    write_selected_checkpoint(output, completed, mtime_ns=200, head_mtime_ns=400)
+    expect(completed)
 
 
-@pytest.mark.parametrize("complete", [False, True])
-def test_multiple_selected_terminal_observations(tmp_path, complete):
-    scan_id = "selected-history"
-    binding = saved_binding("deep_repository", repository="synthetic")
-    before = review_surface("api", "API")
-    after = {**before, "disposition": "no_issue_found"}
-    output = tmp_path / "worker"
-    output.mkdir()
-    result = saved_draft(scan_id, surfaces=[before], complete=True)
-    write_result_draft(output / "result.json", result, mtime_ns=200)
-    intermediate = copy.deepcopy(result)
-    intermediate["coverage"]["openQuestions"] = [{"question": "Review question."}]
-    write_selected_checkpoint(output, intermediate, mtime_ns=250, head_mtime_ns=250)
-    workers = [saved_discovery_worker(output)]
-    merge_interrupted(saved, tmp_path, scan_id, binding, workers)
-    terminal = saved_draft(scan_id, surfaces=[after], complete=complete)
-    write_selected_checkpoint(output, terminal, mtime_ns=300, head_mtime_ns=300)
-    result = replayed(tmp_path, scan_id, binding, workers)
-    if complete:
-        assert result[2]["surfaces"] == [after]
-        assert result[2].get("openQuestions", []) == []
-    else:
-        assert result[2].get("openQuestions", []) == [{"question": "Review question."}]
-
-
-def test_older_attempt_selected_head_cannot_supersede_current_result(tmp_path):
-    scan_id = "selected-archive"
-    binding = saved_binding("deep_repository", repository="synthetic")
-    current = review_surface("api", "Current review", "no_issue_found")
-    outdated = {**current, "label": "Old attempt"}
-    output = tmp_path / "worker"
-    output.mkdir()
-    write_result_draft(
-        output / "result.json",
-        saved_draft(scan_id, surfaces=[current], complete=True),
-        mtime_ns=200,
-    )
-    archived = output / "attempts" / "attempt-1"
-    checkpoint = write_draft_checkpoint(
-        archived, scan_id, surfaces=[outdated], complete=True, mtime_ns=300
-    )
-    select_checkpoint(archived, checkpoint, mtime_ns=300)
-    workers = [saved_discovery_worker(output, attempt=2)]
-    result = replayed(tmp_path, scan_id, binding, workers)
-    assert result[2]["surfaces"] == [current]
-
-
-@pytest.mark.parametrize("prior_owner", ["shared", "worker"])
-@pytest.mark.parametrize("collision", [False, True])
-def test_generic_worker_closeout_preserves_receipt_owners(
-    tmp_path: Path, checkpoint_scan, prior_owner: str, collision: bool
-) -> None:
+def test_generic_worker_closeout_preserves_receipt_owners(tmp_path, checkpoint_scan):
     scan_id, _, _, binding = checkpoint_scan
-    output = tmp_path / "artifacts" / "deep_discovery" / "workers" / "worker" / "output"
-    archived = output.parent / "attempts" / "attempt-01"
-    output.mkdir(parents=True)
-    archived.mkdir(parents=True)
-    previous_ref = "artifacts/review.txt" if collision else "artifacts/previous.txt"
-    previous_path = (tmp_path if prior_owner == "shared" else archived) / previous_ref
-    previous_path.parent.mkdir(parents=True, exist_ok=True)
-    previous_path.write_text("Synthetic previous evidence.\n")
-    current_ref = "artifacts/review.txt" if collision else "artifacts/current.txt"
-    current_path = output / current_ref
-    current_path.parent.mkdir(parents=True, exist_ok=True)
-    current_path.write_text("Synthetic current evidence.\n")
-    surface = review_surface("api", "API", receipts=[previous_ref])
+    output = tmp_path / "artifacts/deep_discovery/workers/worker/output"
+    archived = output.parent / "attempts/attempt-01"
+    historical = ["artifacts/common/shared.txt", "artifacts/worker.txt", "artifacts/earlier.txt"]
+    current = ["artifacts/common/shared.txt", "artifacts/worker.txt", "artifacts/new.txt"]
+    receipts = [
+        (tmp_path / historical[0], "Earlier shared"),
+        (archived / historical[1], "Earlier worker"),
+        (archived / historical[2], "Earlier separate"),
+        (output / current[0], "Current shared"),
+        (output / current[1], "Current worker"),
+        (output / current[2], "Current separate"),
+    ]
+    for path, text in receipts:
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_text(text)
     pending = saved_draft(
         scan_id,
-        surfaces=[surface],
+        surfaces=[review_surface("api", "API", receipts=historical)],
         deferred=[pending_review("review", "Review remains.", "api")],
     )
     write_checkpoint(archived / "checkpoints", pending, mtime_ns=100)
     write_result_draft(archived / "result.json", pending, mtime_ns=100)
     closed = saved_draft(
         scan_id,
-        surfaces=[{**surface, "disposition": "no_issue_found", "receiptRefs": [current_ref]}],
+        surfaces=[review_surface("api", "API", "no_issue_found", receipts=current)],
         closures=[{"id": "review", "reason": "Review completed."}],
         complete=True,
     )
     write_selected_checkpoint(output, closed, mtime_ns=200, head_mtime_ns=300)
     write_result_draft(output / "result.json", closed, mtime_ns=200)
-    worker = {
-        **saved_discovery_worker(output, "worker", 2),
-        "status": "succeeded",
-        "result_manifest_path": str(output / "result.json"),
-    }
-    result = replayed(tmp_path, scan_id, binding, [worker])
-    expected = {
-        previous_path.relative_to(tmp_path).as_posix(),
-        current_path.relative_to(tmp_path).as_posix(),
-    }
-    assert result is not None
-    recovered = [row for row in result[2]["surfaces"] if row["label"] == "API"]
-    assert len(recovered) == 1
-    assert recovered[0]["disposition"] == "no_issue_found"
-    assert set(recovered[0]["receiptRefs"]) == expected
-    assert {(tmp_path / ref).read_text() for ref in recovered[0]["receiptRefs"]} == {
-        "Synthetic previous evidence.\n",
-        "Synthetic current evidence.\n",
+    worker = saved_discovery_worker(output, "worker", 2)
+    worker.update(status="succeeded", result_manifest_path=str(output / "result.json"))
+    coverage = replayed(tmp_path, scan_id, binding, [worker])[2]
+    (surface,) = coverage["surfaces"]
+    assert (surface["label"], surface["disposition"]) == ("API", "no_issue_found")
+    assert {ref: (tmp_path / ref).read_text() for ref in surface["receiptRefs"]} == {
+        path.relative_to(tmp_path).as_posix(): text for path, text in receipts
     }
 
 

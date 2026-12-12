@@ -128,34 +128,86 @@ def _semantic_identity_key(finding: dict[str, Any], identity: Any = None) -> byt
     return _encoded([finding.get("ruleId"), identity])
 
 
-def _ensure_finding_identities(findings: list[Any], *, deep: bool = False) -> None:
-    """Use the same candidate, anchor and sibling rules as draft publication."""
-    anchors: dict[int, Any] = {}
+def _preserve_identity(finding: dict[str, Any]) -> None:
+    provenance = finding.setdefault("provenance", {})
+    if "preservedIdentity" not in provenance:
+        provenance["preservedIdentity"] = copy.deepcopy(finding["identity"])
+
+
+class _FindingInstances:
+    """Allocate sibling instances while reserving every identity already in the batch."""
+
+    def __init__(self, reserved: set[bytes]):
+        self.reserved = reserved
+        self.next_suffix: dict[tuple[bytes, str], int] = {}
+
+    def assign_suffix(self, finding: dict[str, Any], key: bytes, *, preserve: bool = True) -> bytes:
+        if preserve:
+            _preserve_identity(finding)
+        identity = finding["identity"]
+        prefix = str(identity.get("instance", "saved"))
+        base = key, prefix
+        suffix = self.next_suffix.get(base, 2)
+        while True:
+            identity["instance"] = f"{prefix}-{suffix}"
+            assigned = _semantic_identity_key(finding)
+            if assigned not in self.reserved:
+                self.reserved.add(assigned)
+                self.next_suffix[base] = suffix + 1
+                return assigned
+            suffix += 1
+
+    def resolve_revisions(self, revisions: Iterator[tuple[dict, dict | None]]) -> None:
+        """Reuse a report's instance for its revisions, allocating siblings for independent reports."""
+        identities: dict[bytes, dict[str, list[tuple[dict[str, Any] | None, str | None]]]] = {}
+        for finding, group in revisions:
+            identity = finding.get("identity")
+            if not isinstance(identity, dict):
+                continue
+            key = _semantic_identity_key(finding)
+            variant = _finding_key(finding)
+            variants = identities.setdefault(key, {})
+            previous = next(
+                (
+                    entry
+                    for entry in variants.get(variant, ())
+                    if not distinct_reports(group, entry[0])
+                ),
+                None,
+            )
+            if previous is None and variants:
+                self.assign_suffix(finding, key)
+            elif previous is not None and identity.get("instance") != previous[1]:
+                _preserve_identity(finding)
+                identity["instance"] = previous[1]
+            variants.setdefault(variant, []).append((group, identity.get("instance")))
+
+
+def _ensure_finding_identities(findings: list[Any], *, deep: bool = False) -> _FindingInstances:
+    """Assign draft identities and retain their reservations for subsequent recovery."""
+    pending = {}
+    authored = set()
+    counts: Counter[bytes] = Counter()
     for index, finding in enumerate(findings):
         if not isinstance(finding, dict):
             continue
-        identity = finding.get("identity")
         if "identity" in finding:
-            anchors[index] = identity.get("anchor") if isinstance(identity, dict) else None
-            continue
-        candidate = _identity_candidate(finding)
-        anchors[index] = _semantic_identifier(
-            candidate or str(finding.get("title") or "finding"), f"finding-{index + 1}"
-        )
-    counts = Counter(
-        _digest([findings[index].get("ruleId"), anchor]) for index, anchor in anchors.items()
-    )
+            authored.add(_semantic_identity_key(finding))
+            identity = finding["identity"]
+            anchor = identity.get("anchor") if isinstance(identity, dict) else None
+        else:
+            title = str(finding.get("title") or "finding")
+            anchor = _semantic_identifier(
+                _identity_candidate(finding) or title, f"finding-{index + 1}"
+            )
+        key = _encoded([finding.get("ruleId"), anchor])
+        counts[key] += 1
+        if "identity" not in finding:
+            pending.setdefault(id(finding), (index, anchor, key))
 
-    authored = {
-        _semantic_identity_key(finding)
-        for finding in findings
-        if isinstance(finding, dict) and "identity" in finding
-    }
     generated = []
-    for index, anchor in anchors.items():
+    for index, anchor, key in pending.values():
         finding = findings[index]
-        if "identity" in finding:
-            continue
         identity = {"anchor": anchor}
         extensions = finding.get("extensions")
         sibling = next(
@@ -167,36 +219,22 @@ def _ensure_finding_identities(findings: list[Any], *, deep: bool = False) -> No
             ),
             None,
         )
-        if sibling or counts[_digest([finding.get("ruleId"), anchor])] > 1:
+        if sibling or counts[key] > 1:
             identity["instance"] = _semantic_identifier(
                 sibling or str(finding.get("title") or "finding"), f"finding-{index + 1}"
             )
         finding["identity"] = identity
         generated.append(finding)
 
-    reserved = {
-        _semantic_identity_key(finding) for finding in findings if isinstance(finding, dict)
-    }
-    used = set() if deep else authored.copy()
-    generated_ids = {id(finding) for finding in generated}
+    instances = _FindingInstances(authored | {_semantic_identity_key(f) for f in generated})
+    used = set()
     for finding in findings if deep else generated:
         key = _semantic_identity_key(finding)
-        if key in used or (id(finding) in generated_ids and key in authored):
-            identity = finding["identity"]
-            if id(finding) not in generated_ids:
-                finding.setdefault("provenance", {}).setdefault(
-                    "preservedIdentity", copy.deepcopy(identity)
-                )
-            base_instance = identity.get("instance", "saved")
-            suffix = 2
-            while True:
-                identity["instance"] = f"{base_instance}-{suffix}"
-                key = _semantic_identity_key(finding)
-                if key not in reserved:
-                    reserved.add(key)
-                    break
-                suffix += 1
+        original = id(finding) not in pending
+        if key in used or (not original and key in authored):
+            key = instances.assign_suffix(finding, key, preserve=original)
         used.add(key)
+    return instances
 
 
 def _retained_findings(finding: dict[str, Any]) -> Iterator[dict[str, Any]]:

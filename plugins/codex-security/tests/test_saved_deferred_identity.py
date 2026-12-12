@@ -133,44 +133,51 @@ def finalize_findings(root, documents, warnings=None):
     return findings["findings"]
 
 
-def test_repeated_colliding_variant_keeps_its_assigned_identity(tmp_path: Path):
+def test_repeated_colliding_variant_keeps_its_assigned_identity(tmp_path):
+    def saved(title, line, *, anchor="shared", instance=None, level="low"):
+        identity = {"anchor": anchor}
+        if instance is not None:
+            identity["instance"] = instance
+        return saved_finding(
+            title,
+            identity=identity,
+            severity={"level": level},
+            locations=[{"path": "src/example.py", "startLine": line}],
+        )
 
-    first = saved_finding(
-        "First independent review",
-        identity={"anchor": "shared-review"},
-        summary="Synthetic evidence at the first location.",
-    )
-    second = {
-        **first,
-        "title": "Second independent review",
-        "locations": [{"path": "src/example.py", "startLine": 2}],
-    }
-    revision = {
-        **second,
-        "title": "Revised second review",
-        "severity": {"level": "high"},
-    }
-    reserved = {
-        **first,
-        "title": "Reserved independent review",
-        "identity": {"anchor": "shared-review", "instance": "saved-2"},
-        "locations": [{"path": "src/example.py", "startLine": 3}],
-    }
-    findings = [first, second, revision, reserved]
+    findings = [
+        saved("First", 1),
+        saved("Second", 2),
+        saved("Third", 3),
+        saved("Revised second", 2, level="high"),
+        saved("Reserved two", 4, instance="saved-2"),
+        saved("Reserved four", 5, instance="saved-4"),
+        saved("Other first", 6, anchor="other"),
+        saved("Other second", 7, anchor="other"),
+    ]
     write_saved_parent(tmp_path, saved_draft("identity-scan", findings=findings), 100)
     documents = recover(tmp_path, [])
-    recovered = documents[1]["findings"]
-    assert recovered[0]["identity"] != recovered[1]["identity"]
-    assert recovered[1]["identity"] == recovered[2]["identity"]
-    finalized = finalize_findings(tmp_path, documents)
-    assert [row["title"] for row in finalized] == [
-        "First independent review",
-        "Revised second review",
-        "Reserved independent review",
-    ]
-    assert documents[1]["findings"][1]["provenance"]["previousFindings"][0]["title"] == (
-        "Second independent review"
-    )
+    expected = {
+        "First": None,
+        "Second": "saved-3",
+        "Third": "saved-5",
+        "Revised second": "saved-3",
+        "Reserved two": "saved-2",
+        "Reserved four": "saved-4",
+        "Other first": None,
+        "Other second": "saved-2",
+    }
+    assert len(documents[1]["findings"]) == len(expected)
+    assert {
+        row["title"]: row["identity"].get("instance") for row in documents[1]["findings"]
+    } == expected
+    rows = finalize_findings(tmp_path, documents)
+    del expected["Second"]
+    assert len(rows) == len(expected)
+    assert {row["title"]: row["identity"].get("instance") for row in rows} == expected
+    assert [row["title"] for row in rows[:3]] == ["First", "Revised second", "Third"]
+    (previous,) = rows[1]["provenance"]["previousFindings"]
+    assert previous["title"] == "Second"
 
 
 @pytest.mark.parametrize("retain_roles", [False, True])

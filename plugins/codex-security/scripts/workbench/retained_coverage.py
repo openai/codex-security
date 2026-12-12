@@ -2071,7 +2071,7 @@ def merge_saved_results(
                 finding_source_order(previous[0], True),
                 _finding_strength(previous[1]),
             ):
-                observations[source_owner] = (source, value)
+                observations[source_owner] = (source, value, index)
                 match["latest"] = max(
                     observations.values(),
                     key=lambda observation: (
@@ -3008,73 +3008,36 @@ def merge_saved_results(
     for finding in generated_worker_findings:
         finding.pop("identity", None)
 
-    def publication_order(item):
-        _, group = item
-        source, value = group["observations"][group["owner"]]
-        index = next(index for index, row in enumerate(source[1]["findings"]) if row is value)
-        return finding_source_order(source, True), -index
+    retained_groups = {
+        position: group for position, group in finding_positions.values() if group is not None
+    }
+    publication_orders = {}
+    for position, group in retained_groups.items():
+        if group["identity"] is None:
+            owner = group["owner"]
+            source, _, index = group["observations"][owner]
+            publication_orders.setdefault(owner, {})[position] = (
+                finding_source_order(source, True),
+                -index,
+            )
 
     identity_order = list(findings)
-    for owner in {group["owner"] for _, group in finding_positions.values() if group is not None}:
-        positions = [
-            (position, group)
-            for position, group in finding_positions.values()
-            if group is not None and group["owner"] == owner and group["identity"] is None
-        ]
-
-        for (position, _), (published_position, _) in zip(
-            positions, sorted(positions, key=publication_order, reverse=True), strict=True
-        ):
+    for order in publication_orders.values():
+        published = sorted(order, key=order.__getitem__, reverse=True)
+        for position, published_position in zip(order, published, strict=True):
             identity_order[position] = findings[published_position]
     identity_order = [
         finding
         for finding in identity_order
         if valid_finding(finding) and ("identity" in finding or id(finding) in generated_worker_ids)
     ]
-    _ensure_finding_identities(identity_order)
+    instances = _ensure_finding_identities(identity_order)
 
-    identities: dict[bytes, list[tuple[str, dict[str, Any] | None, str | None]]] = {}
-    retained_groups = {
-        position: group for position, group in finding_positions.values() if group is not None
-    }
-    reserved_identities = {_semantic_identity_key(finding) for finding in identity_order}
-    for position, finding in enumerate(findings):
-        if not valid_finding(finding):
-            continue
-        identity = finding.get("identity")
-        if not isinstance(identity, dict):
-            continue
-        key = _semantic_identity_key(finding)
-        variant = _finding_key(finding)
-        group = retained_groups.get(position)
-        previous = next(
-            (
-                entry
-                for entry in identities.get(key, [])
-                if entry[0] == variant and not distinct_reports(group, entry[1])
-            ),
-            None,
-        )
-        if previous is not None and previous[2] is not None:
-            if identity.get("instance") != previous[2]:
-                finding.setdefault("provenance", {}).setdefault(
-                    "preservedIdentity", copy.deepcopy(identity)
-                )
-                identity["instance"] = previous[2]
-        elif previous is None and key in identities:
-            finding.setdefault("provenance", {}).setdefault(
-                "preservedIdentity", copy.deepcopy(identity)
-            )
-            base_instance = identity.get("instance", "saved")
-            suffix = 2
-            while True:
-                identity["instance"] = f"{base_instance}-{suffix}"
-                distinct = _semantic_identity_key(finding)
-                if distinct not in reserved_identities:
-                    reserved_identities.add(distinct)
-                    break
-                suffix += 1
-        identities.setdefault(key, []).append((variant, group, identity.get("instance")))
+    instances.resolve_revisions(
+        (finding, retained_groups.get(position))
+        for position, finding in enumerate(findings)
+        if valid_finding(finding)
+    )
     coverage.pop("completeness", None)
     if stopped:
         if not isinstance(coverage.get("deferred"), list):
