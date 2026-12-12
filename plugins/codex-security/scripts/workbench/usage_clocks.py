@@ -436,7 +436,9 @@ def _retain_reported_writes(
                 continue
             # After a reset, a stale total can be higher or lower than
             # the confirmed sum. Restore it before comparing other workers.
-            if difference < 0 and (key not in counters or partial or event.sdk_writes):
+            if difference < 0 and (
+                partial or event.sdk_writes or (key not in counters and not event.counters)
+            ):
                 continue
             # Matching reset rows were reconciled above. A partial report
             # without the same split cannot lower their confirmed sum.
@@ -758,6 +760,51 @@ def _merge_write_counters(
     floors = stored.get("rolloutWriteFloors", {})
     matched = set()
     restored = False
+    # Compare each side of a reset before applying a minimum to the sum.
+    # Applying it to the incoming rows alone can discard a newer saved row.
+    for key in (events.keys() & counters.keys() & times.keys()) - parents:
+        event = events[key]
+        rows, prior = event.counters, counters[key]
+        if not event.at or _breakdown(saved[key]) != _breakdown(event.counts):
+            continue
+        if not rows:
+            # Confirming the total does not change when each side of the
+            # reset was last observed.
+            if event.counts == saved[key]:
+                events[key] = replace(event, counters=prior)
+            continue
+        if len(rows) != len(prior) or any(
+            a["inputTokens"] != b["inputTokens"] or a["cachedInputTokens"] != b["cachedInputTokens"]
+            for a, b in zip(rows, prior)
+        ):
+            continue
+        best = [
+            a if "at" in a and _timestamp_ns(a["at"]) > _timestamp_ns(b["at"]) else b
+            for a, b in zip(rows, prior)
+        ]
+        field = "cacheWriteInputTokens"
+        writes = sum(row[field] for row in best)
+        change = writes - event.counts[field]
+        usage[field] += change
+        usage["byRole"]["workers"][field] += change
+        at = max(event.at, times[key], key=_timestamp_ns)
+        last_write = max((row["at"] for row in best), key=_timestamp_ns)
+        # A later report can confirm the total without dating either row.
+        # Keep that confirmation only while the total still agrees.
+        confirmed = write_times.get(key, times[key])
+        if writes == saved[key][field] and confirmed is not None:
+            last_write = max(last_write, confirmed, key=_timestamp_ns)
+        counts = {**event.counts, field: writes}
+        if counts.pop("cacheWriteInputTokensReported", None) is False:
+            restored = True
+        events[key] = RolloutEvent(
+            at,
+            counts,
+            last_write if _timestamp_ns(last_write) < _timestamp_ns(at) else None,
+            counters=best,
+        )
+        matched.add(key)
+
     for key in (events.keys() & saved.keys() & times.keys()) - parents:
         event = events[key]
         previous = saved[key]
@@ -831,6 +878,7 @@ def _merge_write_counters(
         reported = event.writes_at or event.at
         if (
             promoted
+            and key not in matched
             and reported
             and event.at
             and not event.sdk_writes
@@ -846,7 +894,9 @@ def _merge_write_counters(
             matched.add(key)
             restored = True
             continue
-        if not event.supplies_writes(saved[key], complete, sdk_only=complete is None):
+        if key not in matched and not event.supplies_writes(
+            saved[key], complete, sdk_only=complete is None
+        ):
             continue
         floor = next(
             (
@@ -871,48 +921,6 @@ def _merge_write_counters(
             restored = True
         else:
             events[key] = replace(event, at=at, writes_at=written)
-        matched.add(key)
-    for key in (events.keys() & counters.keys() & times.keys()) - parents:
-        event = events[key]
-        rows, prior = event.counters, counters[key]
-        if not event.at or _breakdown(saved[key]) != _breakdown(event.counts):
-            continue
-        if not rows:
-            # Confirming the total does not change when each side of the
-            # reset was last observed.
-            if event.counts == saved[key]:
-                events[key] = replace(event, counters=prior)
-            continue
-        if len(rows) != len(prior) or any(
-            a["inputTokens"] != b["inputTokens"] or a["cachedInputTokens"] != b["cachedInputTokens"]
-            for a, b in zip(rows, prior)
-        ):
-            continue
-        best = [
-            a if "at" in a and _timestamp_ns(a["at"]) > _timestamp_ns(b["at"]) else b
-            for a, b in zip(rows, prior)
-        ]
-        field = "cacheWriteInputTokens"
-        writes = sum(row[field] for row in best)
-        change = writes - event.counts[field]
-        usage[field] += change
-        usage["byRole"]["workers"][field] += change
-        at = max(event.at, times[key], key=_timestamp_ns)
-        last_write = max((row["at"] for row in best), key=_timestamp_ns)
-        # A later report can confirm the total without dating either row.
-        # Keep that confirmation only while the total still agrees.
-        confirmed = write_times.get(key, times[key])
-        if writes == saved[key][field] and confirmed is not None:
-            last_write = max(last_write, confirmed, key=_timestamp_ns)
-        counts = {**event.counts, field: writes}
-        if counts.pop("cacheWriteInputTokensReported", None) is False:
-            restored = True
-        events[key] = RolloutEvent(
-            at,
-            counts,
-            last_write if _timestamp_ns(last_write) < _timestamp_ns(at) else None,
-            counters=best,
-        )
         matched.add(key)
     if restored:
         _refresh_write_reporting(usage, events, parents)

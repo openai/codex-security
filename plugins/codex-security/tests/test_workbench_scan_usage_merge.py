@@ -2231,9 +2231,27 @@ def test_worker_minimum_stays_partial_when_a_sibling_replays_a_reset(
 
 
 @pytest.mark.parametrize(
-    "at, writes, expected", [(5, 0, 26), (7, 0, 17), (7, 6, 20), (8, 0, 17), (9, 0, 14)]
+    "minimum, before, correction, expected",
+    [
+        (3, None, (5, 0), 26),
+        (3, None, (7, 0), 17),
+        (3, None, (7, 6), 20),
+        (3, None, (8, 0), 17),
+        (3, None, (9, 0), 14),
+        # An older first row leaves the original three writes intact.
+        (3, (1, 0), (7, 1), 18),
+        (3, (1, 0), (7, 0), 17),
+        (3, (1, 0), (9, 1), 18),
+        # Newer rows can lower the sum once the minimum expires.
+        (3, (3, 0), (7, 1), 17),
+        (3, (3, 0), (9, 1), 15),
+        # The stale first row can also overstate the sum on replay.
+        (7, (1, 10), (8, 1), 21),
+    ],
 )
-def test_worker_minimum_survives_a_correction_to_a_reset_total(deep, at, writes, expected):
+def test_worker_minimum_survives_a_correction_to_a_reset_total(
+    deep, minimum, before, correction, expected
+):
     deep.write_parent_rollout([_token_event(deep.at(2), 100, writes=0)])
     deep.write_rollout("worker", _reset_turns(deep, (2, 3), (6, 9)), parent="scan-parent")
     deep.write_rollout("sibling", [_token_event(deep.at(4), 150, writes=9)], parent="scan-parent")
@@ -2242,18 +2260,28 @@ def test_worker_minimum_survives_a_correction_to_a_reset_total(deep, at, writes,
     def update(name, events):
         _rollout(deep.target.parent, name, events, parent_thread_id="scan-parent")
 
-    # The worker confirmed 12 at +6 and at least three at +8.
-    update("worker", _partial_writes(deep, 8, 3))
+    # The worker confirmed 12 at +6 and a smaller minimum at +8.
+    update("worker", _partial_writes(deep, 8, minimum))
     update("sibling", _partial_writes(deep, 8, 13))
     assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 25
 
-    update("worker", [_token_event(deep.at(at), 150, writes=writes)])
+    at, writes = correction
+    retry = (
+        _reset_turns(deep, before, correction)
+        if before is not None
+        else [_token_event(deep.at(at), 150, writes=writes)]
+    )
+    update("worker", retry)
     update("sibling", _partial_writes(deep, 10, 14))
     for _ in range(2):
         usage = deep.fail()["scan"]["usage"]
         assert usage["totalTokens"] == 400
         assert usage["cacheWriteInputTokens"] == expected
         assert usage["cacheWriteInputTokensReported"] is False
+
+    # Replaying the reset cannot block the next update from the sibling.
+    update("sibling", _partial_writes(deep, 12, 15))
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == expected + 1
 
 
 @pytest.mark.parametrize("inputs, expected", [(0, 13), (1, 9)])
