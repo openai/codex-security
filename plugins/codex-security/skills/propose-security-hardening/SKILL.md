@@ -40,7 +40,7 @@ Scale the result to the request. A focused question can receive a concise recomm
 
 For automatic scan final reporting:
 
-- Save the derived analysis at `hardening/hardening.md` through the scan's artifact tools.
+- Before submitting the final scan draft, save and read back the derived analysis at `hardening/hardening.md` through the scan's artifact tools.
 - Explain the recommendation and evidence, or why local remediation is preferable when no structural opportunity qualifies.
 - Return the verified relative path to the orchestrator for `scan.hardening.portfolioPath`. The attachment must be a regular file at that exact path.
 - Keep this derived analysis separate from sealed evidence and do not edit `report.md` directly.
