@@ -88,10 +88,7 @@ def threat_model_fields(db: Any, scan: sqlite3.Row) -> dict[str, Any]:
     scan_dir = Path(scan["scan_dir"])
     fields: dict[str, Any] = {"threatModelAvailable": False}
     try:
-        db.require_recorded_manifest_digest(scan, scan_dir)
-        db.verify_manifest_binding(
-            scan, _read_scan_local_json(scan_dir, db.ARTIFACTS["manifest"], "scan manifest")
-        )
+        db.require_recorded_manifest_binding(scan, scan_dir)
         saved_model = _read_saved_threat_model(scan_dir)
         if saved_model is not None:
             description = saved_model[0]
@@ -115,8 +112,7 @@ def refresh_completed_scan(
 ) -> dict[str, Any]:
     warnings = json.loads(scan["completion_warnings_json"])
     scan_dir = db.require_canonical_scan_directory(Path(scan["scan_dir"]))
-    db.require_recorded_manifest_digest(scan, scan_dir)
-    db.verify_manifest_binding(scan, db.read_json_object(scan_dir / db.ARTIFACTS["manifest"]))
+    db.require_recorded_manifest_binding(scan, scan_dir)
     try:
         manifest, _, _ = finalize_scan(
             scan_dir,

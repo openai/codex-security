@@ -261,14 +261,29 @@ export function hostedRepositoryPath(value: unknown) {
     : null;
 }
 
+/** Check before normalization, which drops a final /. directory component. */
+function isDirectoryPath(path: string): boolean {
+  return path === "." || path.endsWith("/") || path.endsWith("/.");
+}
+
+/** Check the emitted spelling across platforms while retaining literal POSIX backslashes. */
+export function nativeRepositoryPath(value: unknown, directory = false) {
+  const raw = text(value);
+  if (!raw || !relativePath(raw) || (!directory && isDirectoryPath(raw)))
+    return null;
+  const path = posix.normalize(raw);
+  const portable = posix.normalize(path.replaceAll("\\", "/"));
+  return relativePath(portable) ? { raw, path, portable } : null;
+}
+
+// Anchor at the first eligible @ to avoid rescanning long filenames.
+export const SCP_PATH_PREFIX = /^[^/][^/@]*@[^/]+:/u;
+
 export function repositoryFilePath(value: unknown): string | null {
   const relative = relativePath(value);
-  if (!relative) return null;
+  if (!relative || isDirectoryPath(relative)) return null;
   const path = posix.normalize(relative);
-  // Anchor the SCP branch at the first eligible @ to avoid rescanning long filenames.
-  return path === "." ||
-    path.endsWith("/") ||
-    /^(?:[a-z][a-z\d+.-]*:|~[^/]*(?:\/|$)|[^/][^/@]*@[^/]+:)/iu.test(path)
+  return /^(?:[a-z][a-z\d+.-]*:|~)/iu.test(path) || SCP_PATH_PREFIX.test(path)
     ? null
     : path;
 }

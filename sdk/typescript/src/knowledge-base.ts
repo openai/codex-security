@@ -12,9 +12,16 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
-import { unzipSync } from "fflate";
+import { addAbortSignal } from "node:stream";
+import { buffer } from "node:stream/consumers";
+import { crc32 } from "node:zlib";
 import { SaxesParser } from "saxes";
-import { ConfigurationError, errorMessage } from "./errors.js";
+import { fromBufferPromise, type Entry } from "yauzl";
+import {
+  CodexSecurityError,
+  ConfigurationError,
+  errorMessage,
+} from "./errors.js";
 import { checkDocumentPath, type DocumentRootSource } from "./prompt-files.js";
 import { expandHome } from "./runtime.js";
 import {
@@ -23,6 +30,7 @@ import {
   isGitMetadataDirectory,
   nullIfMissingFile,
 } from "./targets.js";
+import { isWindowsUnsafePathComponent } from "./windows-path.js";
 
 const DOCUMENT_EXTENSIONS = new Set([
   ".md",
@@ -122,7 +130,7 @@ export async function readKnowledgeBaseSnapshot(
         extension === ".pdf"
           ? await extractPdf(document, bytes, signal)
           : extension === ".docx"
-            ? extractDocx(document, bytes)
+            ? await extractDocx(document, bytes, signal)
             : decodeText(document, bytes);
       if ((extension === ".pdf" || extension === ".docx") && !text.trim()) {
         throw new Error(
@@ -149,6 +157,21 @@ export async function readKnowledgeBaseSnapshot(
   }
 }
 
+export function checkKnowledgeDocumentName(name: string): void {
+  if (
+    !name ||
+    name === "." ||
+    name === ".." ||
+    basename(name) !== name ||
+    name.includes("\0") ||
+    (process.platform === "win32" && isWindowsUnsafePathComponent(name))
+  ) {
+    throw new CodexSecurityError(
+      "Saved knowledge-base documents must have plain filenames.",
+    );
+  }
+}
+
 export async function prepareKnowledgeBase(
   input: readonly string[] | KnowledgeBaseSnapshot,
   signal?: AbortSignal,
@@ -167,8 +190,10 @@ export async function prepareKnowledgeBase(
     try {
       for (const [filename, text] of Object.entries(snapshot.documents)) {
         signal?.throwIfAborted();
+        checkKnowledgeDocumentName(filename);
         await writeFile(join(path, filename), text, {
           encoding: "utf8",
+          flag: "wx",
           mode: 0o600,
           signal,
         });
@@ -322,27 +347,43 @@ async function extractPdf(
   }
 }
 
-function extractDocx(path: string, bytes: Uint8Array): string {
+async function extractDocx(
+  path: string,
+  bytes: Buffer,
+  signal?: AbortSignal,
+): Promise<string> {
   try {
-    const files = unzipSync(bytes, {
-      filter: (file) => {
-        if (file.name !== "word/document.xml") return false;
-        if (file.originalSize > 25 * 1024 * 1024) {
+    const zip = await fromBufferPromise(bytes);
+    let document: Buffer;
+    try {
+      let part: Entry | undefined;
+      for await (const entry of zip.eachEntry()) {
+        signal?.throwIfAborted();
+        if (entry.fileName !== "word/document.xml") continue;
+        if (part) throw new Error("Duplicate word/document.xml.");
+        if (entry.uncompressedSize > 25 * 1024 * 1024)
           throw new Error("DOCX document text exceeds 25 MB.");
-        }
-        return true;
-      },
-    });
-    const document = files["word/document.xml"];
-    if (document === undefined) throw new Error("Missing word/document.xml.");
+        part = entry;
+      }
+      if (!part) throw new Error("Missing word/document.xml.");
+      // yauzl checks the actual streamed size against the bounded declaration.
+      const stream = await zip.openReadStreamPromise(part);
+      document = await buffer(signal ? addAbortSignal(signal, stream) : stream);
+      if (crc32(document) !== part.crc32)
+        throw new Error("Invalid word/document.xml checksum.");
+    } finally {
+      zip.close();
+    }
+    signal?.throwIfAborted();
     const xml = decodeText(path, document);
-    let text: string[] = [];
+    // Joining arrays at every field or text box copies the nested text at each level.
+    let text = "";
     let fields: {
       instructions: boolean;
-      literal: string[];
-      result: string[];
+      literal: string;
+      result: string;
     }[] = [];
-    const stories: { text: string[]; fields: typeof fields }[] = [];
+    const stories: { text: string; fields: typeof fields }[] = [];
     const parser = new SaxesParser();
     const positions = new Set(["align", "posOffset"]);
     const drawingLayout = new Map([
@@ -375,15 +416,15 @@ function extractDocx(path: string, bytes: Uint8Array): string {
     const append = (value: string) => {
       if (ignoredDepth > 0) return;
       const field = fields.at(-1);
-      if (field === undefined) text.push(value);
-      else if (!field.instructions) field.result.push(value);
-      else if (!instructionText) field.literal.push(value);
+      if (field === undefined) text += value;
+      else if (!field.instructions) field.result += value;
+      else if (!instructionText) field.literal += value;
     };
     const finishField = (closed: boolean) => {
       const field = fields.pop();
       if (field !== undefined) {
         // Unclosed fields retain ordinary runs; completed fields show only results.
-        append((closed ? "" : field.literal.join("")) + field.result.join(""));
+        append((closed ? "" : field.literal) + field.result);
       }
     };
     parser.on("attribute", ({ name, value }) => {
@@ -420,14 +461,14 @@ function extractDocx(path: string, bytes: Uint8Array): string {
       if (localName === "txbxContent") {
         // Text boxes have their own field boundaries.
         stories.push({ text, fields });
-        text = [];
+        text = "";
         fields = [];
       } else if (localName === "document") documentElement = true;
       else if (localName === "instrText") instructionText = true;
       else if (localName === "fldChar") {
         const type = wordAttribute(attributes, "fldCharType");
         if (type === "begin")
-          fields.push({ instructions: true, literal: [], result: [] });
+          fields.push({ instructions: true, literal: "", result: "" });
         else if (type === "separate" && fields.length > 0)
           fields.at(-1)!.instructions = false;
         else if (type === "end") finishField(true);
@@ -451,7 +492,7 @@ function extractDocx(path: string, bytes: Uint8Array): string {
       if (localName === "sdt") placeholders.pop();
       if (localName === "txbxContent") {
         while (fields.length > 0) finishField(false);
-        const content = text.join("");
+        const content = text;
         ({ text, fields } = stories.pop()!);
         append(content);
       }
@@ -471,8 +512,9 @@ function extractDocx(path: string, bytes: Uint8Array): string {
     parser.write(xml.replaceAll("&", "&amp;")).close();
     if (!documentElement) throw new Error("Malformed word/document.xml.");
     while (fields.length > 0) finishField(false);
-    return text.join("");
+    return text;
   } catch (error) {
+    signal?.throwIfAborted();
     throw new Error(`Cannot extract text from knowledge base DOCX: ${path}`, {
       cause: error,
     });

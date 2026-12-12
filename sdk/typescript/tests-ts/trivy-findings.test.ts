@@ -536,6 +536,7 @@ test("conflicting package names or installed versions suppress enrichment even w
 test("unsafe paths survive only in native evidence", () => {
   for (const path of [
     "/work/manifest",
+    "apps/package.json/.",
     "C:\\work\\manifest",
     "\\\\host\\share\\manifest",
     "../manifest",

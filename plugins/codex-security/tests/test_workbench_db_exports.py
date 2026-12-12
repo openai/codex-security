@@ -539,6 +539,13 @@ def test_export_validation_checks_binding_without_writing_or_pinning_legacy_arti
         assert "scan-manifest.json" in rejected["stderr"]
     assert file_contents(scan_dir) == remaining
 
+    saved = tmp_path / manifest_path.name
+    saved.write_bytes(artifacts[manifest_path])
+    manifest_path.symlink_to(saved)
+    rejected = run_workbench(state_dir, *args, check=False)
+    assert rejected["returncode"] != 0
+    assert manifest_path.name in rejected["stderr"]
+
 
 @pytest.mark.cross_platform
 @pytest.mark.parametrize("problem", ["blocked_exports", "non_text_path", "unreadable_report"])

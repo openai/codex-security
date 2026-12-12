@@ -103,6 +103,41 @@ def patch_artifact_preview(
     }
 
 
+_MODE_HEADERS = (b"index ", b"old mode ", b"new mode ", b"new file mode ", b"deleted file mode ")
+_SCORE_HEADERS = (b"similarity index ", b"dissimilarity index ")
+_RENAME_COPY_HEADERS = (*_SCORE_HEADERS, b"rename from ", b"rename to ", b"copy from ", b"copy to ")
+_BINARY_PATCH = (b"GIT binary patch\n", b"GIT binary patch\r\n")
+
+
+def _check_binary_hunk_sizes(source: BinaryIO) -> None:
+    """Older Git inflates even excluded files and both directions of a binary patch."""
+    headers = (*_MODE_HEADERS, *_SCORE_HEADERS, b"rename ", b"copy ", b"--- ", b"+++ ")
+    in_header = False
+    hunks_left = 0
+    for line in source:
+        # Git can skip an incomplete section and resume at the next file.
+        if line.startswith(b"diff --git "):
+            in_header = True
+            hunks_left = 0
+        elif in_header:
+            in_header = line.startswith(headers)
+            if line in _BINARY_PATCH:
+                hunks_left = 2  # Forward hunk and optional reverse hunk.
+        elif hunks_left and b" " in line:  # Base85 payload lines contain no spaces.
+            if not line.startswith((b"literal ", b"delta ")):
+                hunks_left = 0
+                continue
+            hunks_left -= 1
+            size = line.partition(b" ")[2].strip().removeprefix(b"+")
+            if not size.isdigit():
+                raise SystemExit("Invalid binary patch hunk size.")
+            size = size.lstrip(b"0") or b"0"
+            # Match MAX_APPLY_SIZE before Git allocates the advertised length.
+            # https://github.com/git/git/blob/v2.56.1/apply.c#L2074
+            if len(size) > 10 or int(size) >= 1023 * 1024 * 1024:
+                raise SystemExit("Binary patch hunk exceeds Git's size limit.")
+
+
 def reverse_reviewed_patch(
     target: Path,
     checkout: Path,
@@ -114,6 +149,9 @@ def reverse_reviewed_patch(
     pathspec: str | None,
 ) -> tuple[Path | None, Path | None]:
     """Reverse reviewed bytes and select the Git references for subsequent content snapshots."""
+
+    with patch.open("rb") as source:
+        _check_binary_hunk_sizes(source)
 
     arguments = ["--reverse", "--whitespace=nowarn"]
     if pathspec is None:
@@ -319,6 +357,7 @@ def _patch_file_sections(patch: bytes, incomplete: str) -> tuple[bytes, int]:
                         start = summary.start()
             patch = patch[start:]
 
+    max_count_digits = len(str(len(patch)))
     sections = old_lines = new_lines = 0
     git_paths = b""
     pending_paths = None
@@ -374,29 +413,22 @@ def _patch_file_sections(patch: bytes, incomplete: str) -> tuple[bytes, int]:
             git_paths = b""
             continue
         if git_paths:
-            if line.startswith(
-                (b"index ", b"old mode ", b"new mode ", b"new file mode ", b"deleted file mode ")
-            ):
+            if line.startswith(_MODE_HEADERS):
                 if re.search(rb" 0*16[0-7]{4}(?:\s|$)", line):
                     raise SystemExit(_SUBMODULE_ERROR)
                 if not line.startswith(b"index ") and not re.fullmatch(rb".* [0-7]{6}[ \t]*", line):
                     raise SystemExit(incomplete)
                 continue
-            if line.startswith(
-                (
-                    b"similarity index ",
-                    b"dissimilarity index ",
-                    b"rename from ",
-                    b"rename to ",
-                    b"copy from ",
-                    b"copy to ",
-                )
-            ):
+            if line.startswith(_RENAME_COPY_HEADERS):
                 continue
             git_paths = b""
         if hunk:
-            old_lines = int(hunk[1] or b"1")
-            new_lines = int(hunk[2] or b"1")
+            # Git permits leading zeroes. A hunk cannot contain more lines than
+            # the patch has bytes, so skip impossible counts before integer conversion.
+            counts = [(value or b"1").lstrip(b"0") or b"0" for value in hunk.groups()]
+            if any(len(count) > max_count_digits for count in counts):
+                raise SystemExit(incomplete)
+            old_lines, new_lines = map(int, counts)
         elif (
             line.startswith((b"Binary files ", b"Files "))
             and line.endswith(b" differ")
@@ -443,6 +475,7 @@ def require_valid_patch(target: Path, patch: bytes) -> None:
     # Parse every header and hunk, then skip checkout reads and repository clean filters.
     apply = ("apply", "--no-index", "--whitespace=nowarn")
     body, sections = _patch_file_sections(patch, incomplete)
+    _check_binary_hunk_sizes(io.BytesIO(patch))
     git(patch, *apply, "--check", "--exclude=*", "-")
     # Git silently ignores some incomplete sections when another file is valid.
     # NUL termination gives one record per file, even for unusual pathnames.
@@ -456,8 +489,7 @@ def require_valid_patch(target: Path, patch: bytes) -> None:
     ):
         metadata = header.group(1)
         index = re.search(rb"(?m)^index ([^\s.]+)\.\.([^\s.]+)(?: [0-7]+[ \t]*)?\r?$", metadata)
-        binary = body.startswith((b"GIT binary patch\n", b"GIT binary patch\r\n"), header.end())
-        if not binary:
+        if not body.startswith(_BINARY_PATCH, header.end()):
             if index is None or re.compile(rb"(?:--- [^\n]*\n\+\+\+ [^\n]*\n)?@@ ").match(
                 body, header.end()
             ):

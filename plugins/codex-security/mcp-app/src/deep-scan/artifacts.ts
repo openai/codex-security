@@ -1,6 +1,7 @@
 import { promises as fs } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { replaceArtifactJson } from "../artifact-io.js";
+import { decodeUtf8 } from "../helpers/utf8.js";
 import { errorMessage } from "./errors.js";
 export type DeepScanArtifacts = ReturnType<typeof createDeepScanArtifacts>;
 
@@ -53,7 +54,7 @@ export async function readJsonObject(
 ): Promise<Record<string, unknown>> {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(await fs.readFile(path, "utf8"));
+    parsed = JSON.parse(decodeUtf8(await fs.readFile(path)));
   } catch (error) {
     throw new Error(
       `Invalid Deep Scan JSON artifact ${path}: ${errorMessage(error)}`,

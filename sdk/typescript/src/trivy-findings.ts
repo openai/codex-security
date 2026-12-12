@@ -10,12 +10,13 @@ import {
 import { isRecord } from "./record.js";
 import {
   array,
+  nativeRepositoryPath,
   normalizeRecords,
   readScannerJson,
   record,
-  relativePath,
   reportableScannerSeverity,
   requiredText,
+  SCP_PATH_PREFIX,
   stableId,
   strings,
   text,
@@ -215,17 +216,11 @@ export function trivyRepositoryUrl(
 }
 
 function repositoryPath(value: unknown, directory = false): string | null {
-  const raw = text(value);
-  if (!raw || !relativePath(raw)) return null;
-  // Check the emitted spelling across platforms while retaining literal POSIX backslashes.
-  const path = posix.normalize(raw);
-  const portable = posix.normalize(path.replaceAll("\\", "/"));
-  const firstComponent = portable.split("/", 1)[0]!;
-  const at = firstComponent.indexOf("@", 1);
-  const scpStyle = at !== -1 && firstComponent.indexOf(":", at + 2) !== -1;
-  return relativePath(portable) &&
-    (directory || (portable !== "." && !portable.endsWith("/"))) &&
-    !scpStyle &&
+  const candidate = nativeRepositoryPath(value, directory);
+  if (!candidate) return null;
+  const { path, portable } = candidate;
+  return (directory || (portable !== "." && !portable.endsWith("/"))) &&
+    !SCP_PATH_PREFIX.test(portable) &&
     !/^[a-z][a-z\d+.-]*:\//iu.test(portable)
     ? path
     : null;

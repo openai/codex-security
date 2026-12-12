@@ -175,7 +175,7 @@ test.skipIf(process.platform === "win32")(
   },
 );
 
-test("saved knowledge cannot stage documents outside its input directory", async () => {
+test("saved and supplied knowledge cannot stage documents outside the staging directory", async () => {
   const root = await temporaryDirectory();
   const scanDir = join(root, "scan");
   await mkdir(scanDir);
@@ -188,6 +188,12 @@ test("saved knowledge cannot stage documents outside its input directory", async
   await expect(
     restoreScanKnowledge(scanDir, root, scanInputIdentity(undefined, captured)),
   ).rejects.toThrow("plain filenames");
+  const outside = join(root, "outside.txt");
+  await writeFile(outside, "Original document.");
+  await expect(prepareKnowledgeBase(captured, undefined, root)).rejects.toThrow(
+    "plain filenames",
+  );
+  expect(await readFile(outside, "utf8")).toBe("Original document.");
 });
 
 test("prompt files reject directories and links out of the source checkout", async () => {

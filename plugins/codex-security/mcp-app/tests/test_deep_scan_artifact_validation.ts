@@ -161,6 +161,12 @@ test("worker admission rejects incomplete, misbound and malformed reports withou
   }
   await writeFile(w.resultPath, "{invalid JSON");
   await assert.rejects(w.validate(), /Invalid Deep Scan JSON artifact/);
+  const result = draft([{ ...report, summary: "\xff" }]);
+  await writeFile(w.resultPath, JSON.stringify(result), "latin1");
+  await assert.rejects(
+    w.validate(),
+    /Invalid Deep Scan JSON artifact.*utf-8/iu,
+  );
 });
 
 test(

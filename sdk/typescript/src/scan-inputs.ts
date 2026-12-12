@@ -1,11 +1,14 @@
 import { createHash } from "node:crypto";
 import { writeFile } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { z } from "zod";
 import type { JsonObject } from "./config.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import { workflowDigest } from "./finding-workflow.js";
-import type { KnowledgeBaseSnapshot } from "./knowledge-base.js";
+import {
+  checkKnowledgeDocumentName,
+  type KnowledgeBaseSnapshot,
+} from "./knowledge-base.js";
 import { readRegularInputFile } from "./prompt-files.js";
 
 const KNOWLEDGE_SNAPSHOT_FILE = ".scan-knowledge.json";
@@ -95,15 +98,7 @@ export async function restoreScanKnowledge(
       "The saved knowledge-base snapshot changed. Restore the original snapshot or start a new scan.",
     );
   }
-  // Document names become staging filenames; imported state cannot escape that directory.
-  if (
-    Object.keys(snapshot.documents).some(
-      (name) => name === "." || name === ".." || basename(name) !== name,
-    )
-  ) {
-    throw new CodexSecurityError(
-      "Saved knowledge-base documents must have plain filenames.",
-    );
-  }
+  for (const name of Object.keys(snapshot.documents))
+    checkKnowledgeDocumentName(name);
   return snapshot;
 }

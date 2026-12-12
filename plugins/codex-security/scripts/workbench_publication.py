@@ -328,10 +328,7 @@ def export_findings(
                 "Findings can be exported after the scan completes or preserves stopped results."
             )
     scan_dir = db.require_canonical_scan_directory(Path(scan["scan_dir"]))
-    db.require_recorded_manifest_digest(scan, scan_dir)
-    manifest_path = scan_dir / db.ARTIFACTS["manifest"]
-    manifest = db.read_json_object(manifest_path)
-    db.verify_manifest_binding(scan, manifest)
+    manifest = db.require_recorded_manifest_binding(scan, scan_dir)
     saved = {"scanId": scan["id"], "scanDir": str(scan_dir)}
     # Older inline manifests recorded the deferred list only in the workbench.
     saved_count = None

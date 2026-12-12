@@ -1,4 +1,3 @@
-import { posix } from "node:path";
 import {
   type ExternalImportTarget,
   validateExternalEvidenceFields,
@@ -6,8 +5,8 @@ import {
 } from "./external-import-contract.js";
 import { isRecord } from "./record.js";
 import {
+  nativeRepositoryPath,
   record,
-  relativePath,
   requiredText,
   strings,
   text,
@@ -60,23 +59,10 @@ export function position(value: unknown, label: string): number {
   return value;
 }
 
-// Validate both POSIX filenames and Windows separators before a reader emits a path.
-export function nativeResultPath(
-  raw: string,
-  relative = relativePath(raw),
-): string | null {
-  if (relative === null) return null;
-  const path = posix.normalize(raw);
-  return relativePath(posix.normalize(path.replaceAll("\\", "/")))
-    ? path
-    : null;
-}
-
 /** Parse the native code-result fields shared by Semgrep and OpenGrep. */
 export function parseNativeJsonResult(
   value: unknown,
   origin: "Semgrep" | "OpenGrep",
-  projectPath: (raw: string) => string | null,
 ) {
   const result = record(value, `${origin} result`);
   const extra = record(result["extra"], `${origin} extra`);
@@ -100,6 +86,7 @@ export function parseNativeJsonResult(
     );
   const rule = requiredText(result["check_id"], `${origin} check_id`);
   const rawPath = requiredText(result["path"], `${origin} path`);
+  const location = nativeRepositoryPath(rawPath);
   const start = record(result["start"], `${origin} start`);
   const end = record(result["end"], `${origin} end`);
   const line = position(start["line"], "Start line");
@@ -109,12 +96,14 @@ export function parseNativeJsonResult(
   if (endLine < line || (endLine === line && endColumn < column))
     throw new Error(`${origin} source range ends before it starts.`);
   return {
+    origin,
     result,
     extra,
     metadata,
     rule,
     rawPath,
-    path: projectPath(rawPath),
+    // Semgrep retains the scanner's spelling. OpenGrep groups normalized locations.
+    path: (origin === "Semgrep" ? location?.raw : location?.path) ?? null,
     line,
     column,
     endLine,
@@ -125,7 +114,6 @@ export function parseNativeJsonResult(
 export function projectNativeJsonResult(
   parsed: ReturnType<typeof parseNativeJsonResult>,
   options: {
-    origin: string;
     repositoryUrl: string;
     severity: (value: unknown) => string;
     sourceData: (result: Record<string, unknown>) => Record<string, unknown>;
@@ -133,24 +121,24 @@ export function projectNativeJsonResult(
     additionalCloudBytes?: number;
   },
 ) {
-  const { result, extra, metadata, rule, path, line, endLine } = parsed;
+  const { origin, result, extra, metadata, rule, path, line, endLine } = parsed;
   const lines = extra["lines"];
   const evidence = validateExternalEvidenceFields(
     {
       title: rule,
-      description: messageText(extra["message"], options.origin),
+      description: messageText(extra["message"], origin),
       severity: options.severity(extra["severity"]),
       locations: path ? [{ path, line }] : [],
       details: {
         kind: "sast",
         repository: { url: options.repositoryUrl },
-        scanner_origin: options.origin,
+        scanner_origin: origin,
         rule: { id: rule },
         weakness_ids: weaknessIds(metadata["cwe"]),
         code: {
           end_line: path ? endLine : null,
           snippet:
-            options.origin === "OpenGrep" && typeof lines === "string"
+            origin === "OpenGrep" && typeof lines === "string"
               ? lines
               : ungatedText(lines),
         },

@@ -4,7 +4,6 @@
 import argparse
 import hashlib
 import json
-import math
 import os
 import re
 import stat
@@ -59,7 +58,9 @@ def validate(model, assessment_bytes: bytes):
 
     def number(v, label):
         require(
-            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v),
+            isinstance(v, (int, float))
+            and not isinstance(v, bool)
+            and abs(v) <= sys.float_info.max,
             f"{label}: finite number required",
         )
 

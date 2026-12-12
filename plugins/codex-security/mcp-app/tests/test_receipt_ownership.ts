@@ -477,6 +477,21 @@ test("losing a local receipt cannot silently approve a review using unrelated sh
   );
 });
 
+test("retrying a fresh worker draft after a malformed result keeps one follow-up", async () => {
+  const f = await fixture();
+  const ref = "artifacts/api.md";
+  await receipt(f.workerRoot, ref, "Worker evidence");
+  const input = draft([ref], { id: undefined, disposition: "needs_follow_up" });
+  const resultPath = path.join(f.workerRoot, "result.json");
+  await writeFile(resultPath, "{broken");
+  await assert.rejects(f.write(input), /stored JSON is malformed/);
+  await rm(resultPath);
+
+  const { reviewState } = await f.write(input);
+  assert.equal(reviewState.surfaces.length, 1);
+  assert.deepEqual(reviewState.surfaces[0].receiptRefs, [`${f.prefix}/${ref}`]);
+});
+
 test("a draft preserved after a malformed result keeps its local receipt after loss", async () => {
   const f = await fixture();
   const ref = "artifacts/evidence.txt";
@@ -674,3 +689,30 @@ for (const [disposition, archived] of [
     }
   });
 }
+
+test("archiving a worker preserves a generated surface ID and its local receipt", async () => {
+  const f = await fixture();
+  const ref = "artifacts/evidence.txt";
+  const id = "surface-0123456789abcdef";
+  await receipt(f.root, ref, "Unrelated parent");
+  await receipt(f.workerRoot, ref, "Worker");
+  await f.write(draft([ref], { id }));
+  for (const attempt of ["attempt-01", "attempt-02"]) {
+    const archive = path.join(path.dirname(f.workerRoot), "attempts", attempt);
+    await archiveDirectory(f.workerRoot, archive);
+    const retry = draft([ref], { id: undefined });
+    if (attempt === "attempt-02") {
+      const resultPath = path.join(f.workerRoot, "result.json");
+      await writeFile(resultPath, "{broken");
+      await assert.rejects(f.write(retry), /stored JSON is malformed/);
+      await rm(resultPath);
+      await f.write(workerDraft([]));
+    }
+    const saved = await f.write(retry);
+    const rows = saved.reviewState.surfaces;
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].id, id);
+    const owned = path.join(f.root, rows[0].receiptRefs[0]);
+    assert.equal(await readFile(owned, "utf8"), "Worker");
+  }
+});

@@ -73,6 +73,7 @@ test("anchors identity to the rule and source location across reordering, fresh 
   moved.start.line = moved.end.line = 92;
   const rule = { ...result, check_id: "other-rule" };
   const literal = { ...result, path: "src\\example.ts" };
+  const directory = { ...result, path: "src/example.ts/." };
   result.path = "./src/./example.ts";
   result.start.offset = 500;
   result.end.offset = 508;
@@ -80,11 +81,11 @@ test("anchors identity to the rule and source location across reordering, fresh 
   result.extra.fingerprint = "synthetic-fingerprint_2";
   const literalId = normalize({ ...input, results: [literal] }, options)
     .findings[0]!.source_finding_id;
-  input.results = [moved, rule, literal, result];
+  input.results = [moved, rule, literal, directory, result];
   const output = normalize(input, options);
   expect(
     new Set(output.findings.map((row) => row.source_finding_id)).size,
-  ).toBe(4);
+  ).toBe(5);
   const trace = (id: string) =>
     output.findings.find((row) => row.source_finding_id === id)!.evidence;
   expect(trace(original.source_finding_id)).toMatchObject({
@@ -289,6 +290,9 @@ test.each([
 );
 
 test.each([
+  ".",
+  "src/",
+  "src/example.ts/.",
   "/tmp/example.ts",
   "C:\\repo\\example.ts",
   "./C:file.ts",

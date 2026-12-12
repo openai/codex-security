@@ -22,7 +22,6 @@ import {
   array,
   normalizeRecords,
   record,
-  relativePath,
   repositoryFilePath,
   scannerSeverity,
   strings,
@@ -918,10 +917,7 @@ export function semgrepPlatformFindingRepository(
 
 export function platformLocationPath(value: unknown) {
   const path = text(value);
-  const relative = relativePath(path);
-  return relative && !relative.endsWith("/.") && repositoryFilePath(relative)
-    ? path
-    : null;
+  return repositoryFilePath(path) ? path : null;
 }
 
 function platformLocation(

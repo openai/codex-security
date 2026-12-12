@@ -27,6 +27,7 @@ const { archiveDirectory } = await importSource("src/deep-scan/artifacts.ts");
 const {
   recordCodexSecurityScanDraftViaWorkbench,
   recordCodexSecurityWorkerScanDraft,
+  hasScanDraftCheckpoint,
   saveScanDraftCheckpoint,
   getCodexSecurityCompletedScan,
   scanDraftInputSchema,
@@ -326,6 +327,26 @@ test("two worker retries reconcile archived evidence, context and a repeated che
   assert.deepEqual(result.reviewState.deferred, []);
   assert.deepEqual(result.scope, input.scope);
   assert.deepEqual(result.threatModel, input.threatModel);
+});
+
+test("checkpoint retries compare stored bytes including a literal replacement character", async (t) => {
+  const f = await fixture(t, "worker");
+  const initial = { ...workerInput, scope: { summary: "\uFFFD" } };
+  await saveScanDraftCheckpoint(f.context, initial);
+  const head = await readJson(f.root, "checkpoint-head.json");
+  assert.equal(await hasScanDraftCheckpoint(f.context, initial), true);
+  const checkpoint = path.join(f.root, "checkpoints", head.checkpoint);
+  const damaged = Buffer.from(
+    (await readFile(checkpoint, "utf8")).replace("\uFFFD", "\xff"),
+    "latin1",
+  );
+  await writeFile(checkpoint, damaged);
+  assert.equal(await hasScanDraftCheckpoint(f.context, initial), false);
+  await assert.rejects(
+    saveScanDraftCheckpoint(f.context, initial),
+    /existing content does not match its digest/,
+  );
+  assert.deepEqual(await readFile(checkpoint), damaged);
 });
 
 test("a valid checkpoint survives a malformed archived result", async (t) => {

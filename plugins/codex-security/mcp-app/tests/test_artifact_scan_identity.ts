@@ -1094,10 +1094,13 @@ for (const [layout, update] of [
       },
     });
     await write([sources(["origin:0", "origin:1"])], "published");
-    await write(
-      [update === "omitted" ? raw : sources(["origin:2", "origin:0"])],
-      "checkpoint",
-    );
+    const revised = sources(["origin:2", "origin:0"]);
+    // Another writer can serialize the same evidence in a different field order.
+    revised.provenance.originalCandidates[1] = {
+      summary: "origin:0",
+      id: "shared",
+    };
+    await write([update === "omitted" ? raw : revised], "checkpoint");
 
     const row = sameFindings(await finish(true), 1)[0]!;
     const evidence = row.evidenceProvenance!;
