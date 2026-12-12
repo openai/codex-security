@@ -73,7 +73,13 @@ class _CacheLimits:
                     or report.get("cachedInputTokens", min_reads) != min_reads
                 ):
                     return False
-            min_writes = max(min_writes, thread["cacheWriteInputTokens"])
+            thread_writes = thread["cacheWriteInputTokens"]
+            if (
+                thread.get("cacheWriteInputTokensReported") is not False
+                and report.get("cacheWriteInputTokens", thread_writes) != thread_writes
+            ):
+                return False
+            min_writes = max(min_writes, thread_writes)
         reads = report.get("cachedInputTokens", min_reads)
         writes = report.get("cacheWriteInputTokens", min_writes)
         return (
@@ -143,9 +149,15 @@ def _match_thread_snapshot(
         return _with_receipt_details(snapshot, missing, baseline)
     # A parent can have the same totals. Check reasoning separately so a
     # conflicting cache count cannot discard a valid output count, or vice versa.
-    if "reasoningOutputTokens" in thread:
-        # Response totals can lack reasoning even when the thread supplied it.
-        baseline = {**baseline, "reasoningOutputTokens": thread["reasoningOutputTokens"]}
+    # A response can omit details that the thread already confirmed. Keep
+    # those counts when filling a gap or rejecting a replay from the parent.
+    baseline = baseline.copy()
+    for field in ("reasoningOutputTokens", "cachedInputTokens"):
+        if field in thread:
+            baseline[field] = thread[field]
+    if thread.get("cacheWriteInputTokensReported") is not False:
+        baseline["cacheWriteInputTokens"] = thread["cacheWriteInputTokens"]
+        baseline.pop("cacheWriteInputTokensReported", None)
     if not limits.fits_reasoning(snapshot["reasoningOutputTokens"], thread):
         missing = missing | {"reasoningOutputTokens"}
     filled, remaining = _with_receipt_details(snapshot, missing, baseline)

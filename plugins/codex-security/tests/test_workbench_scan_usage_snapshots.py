@@ -2936,6 +2936,79 @@ def test_thread_reasoning_survives_a_replayed_parent_total(scan_usage, tmp_path,
     assert usage.tokens["reasoningOutputTokens"] == 3 - reasoning
 
 
+@pytest.mark.parametrize("parent_reads, parent_writes", [(6, 5), (5, 6), (0, 0)])
+def test_thread_cache_survives_a_replayed_parent_total(
+    scan_usage, tmp_path, parent_reads, parent_writes
+):
+    first, second = _worker_cache_receipts([(60, 0, 0, 0), (20, 0, None, None)])
+    second["payload"]["usage"] = _tokens(20, 2, cached_input_tokens=None, writes=None)
+    del second["payload"]["turn_token_usage"]["cached_input_tokens"]
+    second["payload"]["thread_token_usage"] = _tokens(
+        80, 8, cached_input_tokens=5, writes=5, reasoning=0
+    )
+    parent = _token_event(
+        START, 80, 8, cached_input_tokens=parent_reads, writes=parent_writes, reasoning=3
+    )
+    events = [
+        first,
+        _token_event(
+            START, 140, 14, cached_input_tokens=parent_reads, writes=parent_writes, reasoning=3
+        ),
+        _token_event(START, 60, 6, reasoning=0),
+        second,
+        parent,
+    ]
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        parent,
+        events,
+        turn="next",
+        following=_token_event(START, 110, 11, cached_input_tokens=10, writes=5, reasoning=3),
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 121
+    assert usage.tokens["cachedInputTokens"] == 5
+    assert usage.tokens["cacheWriteInputTokens"] == 0
+    assert usage.tokens["reasoningOutputTokens"] == 3
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_matching_thread_writes_limit_a_replayed_snapshot(scan_usage, tmp_path, position):
+    first, second, third = _worker_cache_receipts(
+        [(60, 60, 0, 0), (60, 50, None, None), (10, 0, 0, None)]
+    )
+    del second["payload"]["thread_token_usage"]
+    del second["payload"]["usage"]["cached_input_tokens"]
+    for receipt in (second, third):
+        del receipt["payload"]["turn_token_usage"]["cached_input_tokens"]
+    third["payload"]["thread_token_usage"] = _tokens(70, 7, cached_input_tokens=None, writes=5)
+    parent = _token_event(START, 70, 7, cached_input_tokens=45, writes=10, reasoning=0)
+    receipts = [second, third]
+    receipts[position:position] = [
+        _token_event(START, 70, 7, cached_input_tokens=50, writes=5),
+        parent,
+    ]
+    events = [
+        first,
+        _token_event(START, 130, 13, cached_input_tokens=105, writes=10, reasoning=0),
+        _token_event(START, 60, 6, cached_input_tokens=50, writes=5),
+        *receipts,
+    ]
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        parent,
+        events,
+        turn="next",
+        following=_token_event(START, 80, 8, cached_input_tokens=50, writes=10),
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 154
+    assert usage.tokens["cachedInputTokens"] == 60
+    assert usage.tokens["cacheWriteInputTokens"] == 5
+
+
 @pytest.mark.parametrize("position", [0, 1, 2])
 @pytest.mark.parametrize(
     "confirmed",
