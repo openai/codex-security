@@ -582,15 +582,15 @@ under `pull_request_target`.
 ## Runtime
 
 The Action installs a pinned CLI release from npm using a committed dependency
-lock. It runs on Linux x64 with Node 24 and Python 3.11 or later.
-GitHub-hosted Ubuntu 24.04 VMs supply Node and Python. Codex uses the system
-Bubblewrap from `PATH`; see [Ubuntu sandbox setup](#ubuntu-sandbox-setup) for VM
-setup and requirements for self-hosted runners and job containers.
+lock. It runs on Linux x64 with the GitHub Actions Node 24 runtime. Codex uses
+the system Bubblewrap from `PATH`. See [Ubuntu sandbox setup](#ubuntu-sandbox-setup)
+for VM setup and requirements for self-hosted runners and job containers.
 
-npm and Python are found on the runner's `PATH`; `actions/setup-node` and `actions/setup-python` can select installations.
-Install runner tools and virtual environments outside the checkout. The Action
-skips search directories inside the checkout and those that link npm or Python
-back into it. Python helpers preserve the selected virtual environment and library settings.
+Install npm outside the checkout. The Action searches the runner's `PATH`,
+skipping checkout directories and symlinks that point npm or Node into the
+checkout. The development lock still pins CLI 0.6.0, which also needs Python
+3.11 or later on the runner. GitHub-hosted Ubuntu 24.04 supplies it. The
+release workflow updates the lock after verifying the published CLI.
 The runner's process tracking marker is retained by the scan coordinator and Deep Scan workers.
 See [inference providers](#inference-providers) for the environment variables
 to pass to the scan step.

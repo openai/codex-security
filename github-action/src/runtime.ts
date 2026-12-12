@@ -65,8 +65,6 @@ export function runtimeEnvironment(paths: Pick<Runtime, 'root' | 'home' | 'codex
     XDG_CONFIG_HOME: join(paths.home, '.config'), XDG_CACHE_HOME: join(paths.home, '.cache'),
     CI: 'true', NO_COLOR: '1', TERM: 'dumb', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8',
     CODEX_SECURITY_NO_UPDATE_NOTICE: '1', NO_UPDATE_NOTIFIER: '1',
-    // The pinned CLI preserves virtualenv launchers when resolving a PATH command.
-    PYTHON: 'python3', PYTHONNOUSERSITE: '1', PYTHONSAFEPATH: '1', PYTHONUTF8: '1',
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0',
     GIT_CONFIG_COUNT: '4',
     GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '',
@@ -101,12 +99,12 @@ async function regularFile(path: string): Promise<string> {
 export function captureRunnerPath(value = process.env.PATH ?? '/usr/bin:/bin', cwd = process.cwd(), repository?: string): string {
   const directories = value.split(delimiter).map(entry => resolve(cwd, entry));
   if (!repository) return directories.join(delimiter);
-  // Keep runner launcher spellings (including virtualenv symlinks) across all children.
+  // Keep runner launcher spellings across all children.
   const prefix = join(repository, sep);
   const inCheckout = (path: string) => path === repository || path.startsWith(prefix);
   const runner = directories.filter(directory => {
     if (inCheckout(directory)) return false;
-    return ![directory, join(directory, 'npm'), join(directory, 'python3')].some(path =>
+    return ![directory, join(directory, 'npm'), join(directory, 'node')].some(path =>
       fs.existsSync(path) && inCheckout(fs.realpathSync.native(path)));
   });
   if (!runner.length) throw new Error('Runner PATH must include tools outside the repository.');
@@ -114,18 +112,12 @@ export function captureRunnerPath(value = process.env.PATH ?? '/usr/bin:/bin', c
 }
 
 /** Discover the same launcher that the captured child PATH will select. */
-export async function resolveTool(name: 'npm' | 'python3', runnerPath = captureRunnerPath()): Promise<string> {
+export async function resolveNpm(runnerPath = captureRunnerPath()): Promise<string> {
   for (const directory of runnerPath.split(delimiter)) {
-    const executable = await which(join(directory, name));
+    const executable = await which(join(directory, 'npm'));
     if (executable) return executable;
   }
-  throw new Error(`Unable to locate ${name} on the runner PATH.`);
-}
-
-export async function checkPython(pythonPath: string, cwd: string, env: NodeJS.ProcessEnv): Promise<void> {
-  const result = await runProcess(pythonPath, ['-I', '-c', 'import sys, sqlite3, tomllib; assert sys.version_info >= (3, 11)'], { cwd, env, timeoutMs: 10_000 });
-  if (result.exitCode !== 0 || result.timedOut || result.interrupted || result.signal)
-    throw new Error('Python 3.11 or later with sqlite3 and tomllib is required. Use actions/setup-python to select a compatible interpreter.');
+  throw new Error('Unable to locate npm on the runner PATH.');
 }
 
 // Carry only the pinned SDK's SandboxUnavailableError across the probe process.
@@ -214,10 +206,10 @@ export async function checkSandbox(nodePath: string, cliPath: string, options: P
   }
 }
 
-/** Restore a captured runner setting after Codex clears an MCP child's environment. */
-export async function writeRuntimeLauncher(path: string, executable: string, name: 'LD_LIBRARY_PATH' | 'RUNNER_TRACKING_ID', value: string): Promise<void> {
+/** Restore runner tracking after Codex clears an MCP child's environment. */
+export async function writeNodeLauncher(path: string, trackingId: string): Promise<void> {
   const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
-  await writeFile(path, `#!/bin/sh\nexport ${name}=${quote(value)}\nexec ${quote(executable)} "$@"\n`, { mode: 0o700, flag: 'wx' });
+  await writeFile(path, `#!/bin/sh\nexport RUNNER_TRACKING_ID=${quote(trackingId)}\nexec ${quote(process.execPath)} "$@"\n`, { mode: 0o700, flag: 'wx' });
 }
 
 export async function setupRuntime(options: RuntimeOptions): Promise<Runtime> {
@@ -229,8 +221,7 @@ export async function setupRuntime(options: RuntimeOptions): Promise<Runtime> {
   const runnerLibraryPath = process.env.LD_LIBRARY_PATH;
   const tempRoot = await realpath(options.tempRoot);
   const actionRoot = await realpath(options.actionRoot);
-  const npmPath = await resolveTool('npm', runnerPath);
-  const pythonPath = await resolveTool('python3', runnerPath);
+  const npmPath = await resolveNpm(runnerPath);
   const nodePath = process.execPath;
   const root = await mkdtemp(join(tempRoot, ROOT_PREFIX));
   await chmod(root, 0o700);
@@ -242,10 +233,8 @@ export async function setupRuntime(options: RuntimeOptions): Promise<Runtime> {
   try {
     for (const dir of [home, codexHome, stateDirectory, join(root, 'tmp'), join(root, 'bin'), join(root, 'install')]) await mkdir(dir, { mode: 0o700 });
     if (runnerTrackingId === undefined) await symlink(nodePath, join(root, 'bin', 'node'));
-    else await writeRuntimeLauncher(join(root, 'bin', 'node'), nodePath, 'RUNNER_TRACKING_ID', runnerTrackingId);
-    if (runnerLibraryPath !== undefined) await writeRuntimeLauncher(join(root, 'bin', 'python3'), pythonPath, 'LD_LIBRARY_PATH', runnerLibraryPath);
+    else await writeNodeLauncher(join(root, 'bin', 'node'), runnerTrackingId);
     const env = runtimeEnvironment(paths);
-    await checkPython(pythonPath, root, env);
     const source = join(actionRoot, 'runtime');
     const lockPath = await regularFile(join(source, 'package-lock.json'));
     const packagePath = await regularFile(join(source, 'package.json'));

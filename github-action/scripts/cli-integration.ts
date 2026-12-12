@@ -11,7 +11,7 @@ import { promisify } from 'node:util';
 import { parse as parseYaml } from 'yaml';
 import { parseInputs, scanArguments } from '../src/inputs.ts';
 import { analyzeResults } from '../src/results.ts';
-import { captureRunnerPath, checkPython, checkSandbox, resolveTool, runtimeEnvironment, scanCredentials, SandboxUnavailableError, writeRuntimeLauncher } from '../src/runtime.ts';
+import { captureRunnerPath, checkSandbox, runtimeEnvironment, scanCredentials, SandboxUnavailableError, writeNodeLauncher } from '../src/runtime.ts';
 import { initGitFixture } from '../tests/fixtures.ts';
 import runtimeManifest from '../runtime/package.json' with { type: 'json' };
 
@@ -29,21 +29,12 @@ const root = await mkdtemp(join(await realpath(tmpdir()), 'codex-action-cli-test
 try {
   const repository = join(root, 'repository');
   const home = join(root, 'home');
-  // Preserve the runner-selected virtualenv through Action preflight and the
-  // pinned CLI's resolver, which otherwise canonicalizes explicit Python paths.
-  const python = await resolveTool('python3');
-  const venv = join(root, 'venv');
-  execFileSync(python, ['-m', 'venv', '--without-pip', venv], {stdio:['ignore','pipe','pipe']});
-  const venvPython = join(venv, 'bin', 'python3');
-  const runnerPath = captureRunnerPath(['venv/bin', '', process.env.PATH ?? '/usr/bin:/bin'].join(delimiter), root);
-  assert.equal(await resolveTool('python3', runnerPath), venvPython);
+  const runnerPath = captureRunnerPath(process.env.PATH, process.cwd(), repository);
   const libraryPath = (process.env.LD_LIBRARY_PATH === undefined ? '' : process.env.LD_LIBRARY_PATH + ':') + join(root, "loader 'quoted' $literal");
   await mkdir(join(root, 'bin'));
   await mkdir(join(root, 'tmp'));
-  const pythonLauncher = join(root, 'bin', 'python3');
-  await writeRuntimeLauncher(pythonLauncher, venvPython, 'LD_LIBRARY_PATH', libraryPath);
   const nodeLauncher = join(root, 'bin', 'node');
-  await writeRuntimeLauncher(nodeLauncher, process.execPath, 'RUNNER_TRACKING_ID', 'synthetic-cli-job');
+  await writeNodeLauncher(nodeLauncher, 'synthetic-cli-job');
   function runtimePaths(home: string) {
     return {root, home, codexHome: join(home, '.codex'), stateDirectory: join(home, 'state'),
       runnerPath, runnerTrackingId: 'synthetic-cli-job', runnerLibraryPath: libraryPath};
@@ -247,14 +238,8 @@ try {
   assert.equal(mcpEnv.CODEX_MCP_NODE_PATH, nodeLauncher);
   const mcpResult = JSON.parse(execFileSync(mcpLauncher, mcpConfig.args, {cwd:repository, env:mcpEnv, encoding:'utf8'}));
   assert.deepEqual(mcpResult, {tracking:'synthetic-cli-job', child:'synthetic-cli-job'});
-  await checkPython(venvPython, root, env);
-  const {resolvePluginPython, resolveCodexCommand} = await import(pathToFileURL(join(cliPackage, 'dist/runtime.js')).href);
+  const {resolveCodexCommand} = await import(pathToFileURL(join(cliPackage, 'dist/runtime.js')).href);
   const {command: codex} = resolveCodexCommand(env);
-  const selectedPython = await resolvePluginPython({environment: env, protectedRoot: repository});
-  assert.equal(selectedPython, pythonLauncher);
-  const inspectPython = 'import json,os,sys; print(json.dumps([sys.prefix, os.environ.get("LD_LIBRARY_PATH")]))';
-  const pythonDetails = execFileSync(selectedPython, ['-I', '-c', inspectPython], {env: stripped, encoding: 'utf8'});
-  assert.deepEqual(JSON.parse(pythonDetails), [venv, libraryPath]);
 
   const nativeProbe = join(root, 'native-probe');
   const nativeEnv = {...probeEnv, CODEX_CLI_PATH:nativeProbe, PROBE_CODEX:codex};
@@ -325,17 +310,20 @@ try {
   assert.equal(deep.maxTimeHours, 0.25);
   assert.equal(deep.maxTimeMinutes, 15);
 
-  // Exercise the inventory generator shipped by this CLI with the paths it selected.
-  const scopesFile = join(root, 'scopes.json');
-  const inventory = join(root, 'source.jsonl');
-  await writeFile(scopesFile, JSON.stringify(deep.target.paths));
-  const legacy = join(cliPackage, '_bundled_plugin/scripts/generate_rank_input.py');
-  const [cmd, script] = existsSync(legacy)
-    ? [selectedPython, legacy]
-    : [nodeLauncher, join(cliPackage, '_bundled_plugin/mcp/helpers.mjs')];
-  execFileSync(cmd, [script, 'make-repo-scope-input', '--repo', repository, '--scopes-file', scopesFile, '--out', inventory],
-    {cwd: repository, env: stripped});
-  const files = (await readFile(inventory, 'utf8')).trim().split('\n').map(row => JSON.parse(row).path);
+  // The locked 0.6.0 release predates the Node inventory command. Verify
+  // its selected paths independently and exercise the shipped helper on every candidate.
+  let files: string[];
+  if (candidatePackage === undefined && installed.version === '0.6.0') {
+    files = git('--literal-pathspecs', 'ls-files', '-z', '-t', '--', ...deep.target.paths).split('\0').filter(Boolean).map(row => row.slice(2));
+  } else {
+    const scopesFile = join(root, 'scopes.json');
+    const inventory = join(root, 'source.jsonl');
+    await writeFile(scopesFile, JSON.stringify(deep.target.paths));
+    const helpers = join(cliPackage, '_bundled_plugin/mcp/helpers.mjs');
+    execFileSync(nodeLauncher, [helpers, 'make-repo-scope-input', '--repo', repository, '--scopes-file', scopesFile, '--out', inventory],
+      {cwd: repository, env: stripped});
+    files = (await readFile(inventory, 'utf8')).trim().split('\n').map(row => JSON.parse(row).path);
+  }
   assert.deepEqual(files.sort(), literalFiles.sort());
 
   // The CLI owns scan validation: an output directory inside the source checkout is forbidden.
@@ -350,7 +338,7 @@ try {
   assert.match(cliError.message, /inside .*protected .*root/i);
   assert.equal(existsSync(resultsDirectory), false);
   assert.deepEqual(result.errors, [cliError.message]);
-  console.log(`${candidatePackage === undefined ? 'Pinned' : 'Candidate'} CLI ${installed.version}: real JSON results, severity exits, SARIF export, Deep Scan, literal-path and virtualenv preflights, sandbox readiness and filesystem enforcement, MCP runner tracking, request attribution and analytics opt-outs, and failures passed without external model calls.`);
+  console.log(`${candidatePackage === undefined ? 'Pinned' : 'Candidate'} CLI ${installed.version}: real JSON results, severity exits, SARIF export, Deep Scan, literal paths, sandbox readiness and filesystem enforcement, MCP runner tracking, request attribution and analytics opt-outs, and failures passed without external model calls.`);
 } finally {
   await rm(root, { recursive: true, force: true });
 }

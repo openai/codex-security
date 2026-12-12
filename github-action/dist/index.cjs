@@ -54744,11 +54744,6 @@ function runtimeEnvironment(paths, credentials) {
     LC_ALL: "C.UTF-8",
     CODEX_SECURITY_NO_UPDATE_NOTICE: "1",
     NO_UPDATE_NOTIFIER: "1",
-    // The pinned CLI preserves virtualenv launchers when resolving a PATH command.
-    PYTHON: "python3",
-    PYTHONNOUSERSITE: "1",
-    PYTHONSAFEPATH: "1",
-    PYTHONUTF8: "1",
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_TERMINAL_PROMPT: "0",
@@ -54790,22 +54785,17 @@ function captureRunnerPath(value = process.env.PATH ?? "/usr/bin:/bin", cwd = pr
   const inCheckout = (path6) => path6 === repository || path6.startsWith(prefix2);
   const runner = directories.filter((directory) => {
     if (inCheckout(directory)) return false;
-    return ![directory, (0, import_node_path4.join)(directory, "npm"), (0, import_node_path4.join)(directory, "python3")].some((path6) => import_node_fs.default.existsSync(path6) && inCheckout(import_node_fs.default.realpathSync.native(path6)));
+    return ![directory, (0, import_node_path4.join)(directory, "npm"), (0, import_node_path4.join)(directory, "node")].some((path6) => import_node_fs.default.existsSync(path6) && inCheckout(import_node_fs.default.realpathSync.native(path6)));
   });
   if (!runner.length) throw new Error("Runner PATH must include tools outside the repository.");
   return runner.join(import_node_path4.delimiter);
 }
-async function resolveTool(name, runnerPath = captureRunnerPath()) {
+async function resolveNpm(runnerPath = captureRunnerPath()) {
   for (const directory of runnerPath.split(import_node_path4.delimiter)) {
-    const executable = await which((0, import_node_path4.join)(directory, name));
+    const executable = await which((0, import_node_path4.join)(directory, "npm"));
     if (executable) return executable;
   }
-  throw new Error(`Unable to locate ${name} on the runner PATH.`);
-}
-async function checkPython(pythonPath, cwd, env) {
-  const result = await runProcess(pythonPath, ["-I", "-c", "import sys, sqlite3, tomllib; assert sys.version_info >= (3, 11)"], { cwd, env, timeoutMs: 1e4 });
-  if (result.exitCode !== 0 || result.timedOut || result.interrupted || result.signal)
-    throw new Error("Python 3.11 or later with sqlite3 and tomllib is required. Use actions/setup-python to select a compatible interpreter.");
+  throw new Error("Unable to locate npm on the runner PATH.");
 }
 var SANDBOX_UNAVAILABLE_EXIT = 75;
 var SandboxUnavailableError = class extends Error {
@@ -54888,11 +54878,11 @@ async function checkSandbox(nodePath, cliPath, options, env) {
     throw new Error(message);
   }
 }
-async function writeRuntimeLauncher(path6, executable, name, value) {
-  const quote = (value2) => "'" + value2.replaceAll("'", "'\\''") + "'";
+async function writeNodeLauncher(path6, trackingId) {
+  const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
   await (0, import_promises3.writeFile)(path6, `#!/bin/sh
-export ${name}=${quote(value)}
-exec ${quote(executable)} "$@"
+export RUNNER_TRACKING_ID=${quote(trackingId)}
+exec ${quote(process.execPath)} "$@"
 `, { mode: 448, flag: "wx" });
 }
 async function setupRuntime(options) {
@@ -54904,8 +54894,7 @@ async function setupRuntime(options) {
   const runnerLibraryPath = process.env.LD_LIBRARY_PATH;
   const tempRoot = await (0, import_promises3.realpath)(options.tempRoot);
   const actionRoot = await (0, import_promises3.realpath)(options.actionRoot);
-  const npmPath = await resolveTool("npm", runnerPath);
-  const pythonPath = await resolveTool("python3", runnerPath);
+  const npmPath = await resolveNpm(runnerPath);
   const nodePath = process.execPath;
   const root = await (0, import_promises3.mkdtemp)((0, import_node_path4.join)(tempRoot, ROOT_PREFIX));
   await (0, import_promises3.chmod)(root, 448);
@@ -54917,10 +54906,8 @@ async function setupRuntime(options) {
   try {
     for (const dir of [home, codexHome, stateDirectory, (0, import_node_path4.join)(root, "tmp"), (0, import_node_path4.join)(root, "bin"), (0, import_node_path4.join)(root, "install")]) await (0, import_promises3.mkdir)(dir, { mode: 448 });
     if (runnerTrackingId === void 0) await (0, import_promises3.symlink)(nodePath, (0, import_node_path4.join)(root, "bin", "node"));
-    else await writeRuntimeLauncher((0, import_node_path4.join)(root, "bin", "node"), nodePath, "RUNNER_TRACKING_ID", runnerTrackingId);
-    if (runnerLibraryPath !== void 0) await writeRuntimeLauncher((0, import_node_path4.join)(root, "bin", "python3"), pythonPath, "LD_LIBRARY_PATH", runnerLibraryPath);
+    else await writeNodeLauncher((0, import_node_path4.join)(root, "bin", "node"), runnerTrackingId);
     const env = runtimeEnvironment(paths);
-    await checkPython(pythonPath, root, env);
     const source = (0, import_node_path4.join)(actionRoot, "runtime");
     const lockPath = await regularFile((0, import_node_path4.join)(source, "package-lock.json"));
     const packagePath = await regularFile((0, import_node_path4.join)(source, "package.json"));
