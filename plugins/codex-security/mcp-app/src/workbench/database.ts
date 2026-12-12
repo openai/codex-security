@@ -55,7 +55,10 @@ function createStateDirectory(path: string): void {
 
 export async function openWorkbenchDatabase(
   databasePath: string,
-  { deferred = false }: { deferred?: boolean } = {},
+  {
+    deferred = false,
+    requireRepository = false,
+  }: { deferred?: boolean; requireRepository?: boolean } = {},
 ): Promise<DatabaseSync> {
   try {
     createStateDirectory(dirname(databasePath));
@@ -63,7 +66,12 @@ export async function openWorkbenchDatabase(
       const database = new DatabaseSync(sqliteFilename(databasePath));
       try {
         database.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
-        applyMigrations(database, undefined, !deferred || attempt > 0);
+        applyMigrations(
+          database,
+          undefined,
+          !deferred || attempt > 0,
+          requireRepository,
+        );
         database.exec("PRAGMA journal_mode = WAL");
         chmodSync(databasePath, 0o600);
         return database;

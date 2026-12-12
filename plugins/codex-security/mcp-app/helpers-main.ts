@@ -112,7 +112,7 @@ function runHelper(): void {
     "list-dedupe-groups":
       "Usage: list-dedupe-groups\nReads a JSON object from stdin with an absolute stateDirectory and payload.findingId.",
     "list-scans":
-      "Usage: list-scans\nReads stateDirectory and scan filters from JSON on stdin. Lists scans across repositories or returns requiresPython for unsupported filters or timestamps.",
+      "Usage: list-scans\nReads stateDirectory and scan filters from JSON on stdin. Lists scans or returns requiresPython for unsupported filters, checkout identities or timestamps.",
     "rename-scan":
       "Usage: rename-scan\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId and name. Changes only the scan's display name.",
     "get-scan-recipe":

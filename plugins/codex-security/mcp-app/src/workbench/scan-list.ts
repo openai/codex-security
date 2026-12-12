@@ -1,6 +1,9 @@
 import { lstatSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
+import { sameFile } from "../helpers/inventory-paths";
+import { DeferredRepositoryRepair } from "./migrations";
+import { repositoryScope } from "./repository-scope";
 import { resolvedPathText } from "../helpers/helper-files";
 import { databaseEncoding, openWorkbenchDatabase } from "./database";
 import { scanStartKey, scanSummary } from "./scan-summary";
@@ -13,6 +16,8 @@ export type ScanList = {
   status?: string;
   sort?: string;
   scanRoot?: string;
+  repository?: string;
+  preferWorktree?: boolean;
   offset?: number;
   limit?: number;
 };
@@ -65,6 +70,18 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
 
   const filters: string[] = [];
   const values: SQLInputValue[] = [];
+  const decoder = new TextDecoder(databaseEncoding(database), {
+    fatal: true,
+    ignoreBOM: true,
+  });
+  const scope = request.repository
+    ? repositoryScope(database, request.repository, decoder)
+    : undefined;
+  if (request.repository && !scope) return { requiresPython: true };
+  if (scope) {
+    filters.push(scope.clause);
+    values.push(...scope.values);
+  }
   if (request.scanRoot) {
     const root = resolvedPathText(request.scanRoot, false);
     if (!root.isWellFormed()) return { requiresPython: true };
@@ -92,15 +109,12 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
     JOIN scan_progress AS progress ON progress.scan_id = scans.id
     JOIN scan_lifecycles AS lifecycle ON lifecycle.scan_id = scans.id
     ${filters.length ? "WHERE " + filters.join(" AND ") : ""}`;
-  const decoder = new TextDecoder(databaseEncoding(database), {
-    fatal: true,
-    ignoreBOM: true,
-  });
   let order = `CASE WHEN scans.status = 'running' AND scans.canceled_at IS NULL THEN 0 ELSE 1 END,
     MAX(julianday(upper(scans.updated_at)), julianday(upper(progress.updated_at))) DESC,
     julianday(upper(scans.started_at)) DESC`;
   let legacySort = false;
-  if (request.sort) {
+  const completed = scope && request.status === "complete" && !request.sort;
+  if (request.sort || completed) {
     // Some SQLite bindings swallow exceptions in callbacks. Remember legacy
     // timestamps even if LIMIT excludes the affected row from the page.
     database.function("scan_start", { deterministic: true }, (value) => {
@@ -110,7 +124,25 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
       return null;
     });
     const direction = request.sort === "started_asc" ? "ASC" : "DESC";
-    order = `scan_start(CAST(scans.started_at AS BLOB)) ${direction} NULLS LAST`;
+    // Remediation changes activity dates. Completed repository scans use
+    // completion sequence, then precise completion time and descending ID.
+    order = completed
+      ? "scans.completion_sequence DESC, scan_start(CAST(COALESCE(scans.completed_at, scans.started_at) AS BLOB)) DESC NULLS LAST"
+      : `scan_start(CAST(scans.started_at AS BLOB)) ${direction} NULLS LAST`;
+  }
+
+  let worktreeColumn = "";
+  if (scope && request.preferWorktree) {
+    const cache = new Map<string, number>();
+    database.function("in_worktree", (value) => {
+      const target = decoder.decode(value as Uint8Array);
+      if (!cache.has(target))
+        cache.set(target, Number(sameFile(scope.path, target)));
+      return cache.get(target)!;
+    });
+    worktreeColumn =
+      ", in_worktree(CAST(scans.target_path AS BLOB)) AS in_current_worktree";
+    order = "in_current_worktree DESC, " + order;
   }
 
   // Count and select from the same snapshot, even if a scan changes status.
@@ -124,7 +156,7 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
         );
   if (limit !== undefined) values.push(limit, offset);
   const select =
-    database.prepare(`SELECT ${columns} ${from} ORDER BY ${order}, scans.id
+    database.prepare(`SELECT ${columns}${worktreeColumn} ${from} ORDER BY ${order}, scans.id ${completed ? "DESC" : "ASC"}
     ${limit === undefined ? "" : "LIMIT ? OFFSET ?"}`);
   select.setReadBigInts(true);
   const scans = [];
@@ -153,7 +185,9 @@ function page(
 
 export async function listScans(path: string, request: ScanList) {
   if (
-    "repository" in request ||
+    (request.repository !== undefined &&
+      (process.platform !== "linux" ||
+        request.repository !== resolve(request.repository))) ||
     ("query" in request && request.query) ||
     (request.sort && !["started_asc", "started_desc"].includes(request.sort)) ||
     (request.scanRoot &&
@@ -172,7 +206,14 @@ export async function listScans(path: string, request: ScanList) {
   // Browsing a fresh profile must not initialize persistent history.
   if (!lstatSync(path, { throwIfNoEntry: false }))
     return page([], 0, limit, offset);
-  const database = await openWorkbenchDatabase(path, { deferred: true });
+  const database = await openWorkbenchDatabase(path, {
+    deferred: true,
+    requireRepository: Boolean(request.repository),
+  }).catch((error: unknown) => {
+    if (error instanceof DeferredRepositoryRepair) return undefined;
+    throw error;
+  });
+  if (!database) return { requiresPython: true };
   try {
     return transaction(database, "BEGIN", () =>
       readPage(database, request, limit),
