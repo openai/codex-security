@@ -1,8 +1,8 @@
 import { lstatSync } from "node:fs";
-import { isAbsolute, resolve, sep } from "node:path";
+import { isAbsolute, sep } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { sameFile } from "../helpers/inventory-paths";
-import { iterateRows } from "./sqlite-rows";
+import { decodedRows } from "./sqlite-rows";
 import { repositoryScope } from "./repository-scope";
 import { resolvedPathText } from "../helpers/helper-files";
 import { databaseDecoder, readHistory } from "./database";
@@ -132,20 +132,12 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
     database.prepare(`SELECT ${scanSummaryColumns}${worktreeColumn} ${from} ORDER BY ${order}, scans.id ${completed ? "DESC" : "ASC"}
     ${limit === undefined ? "" : "LIMIT ? OFFSET ?"}`);
   select.setReadBigInts(true);
-  const scans = [];
-  for (const row of iterateRows(select, values)) {
-    for (const [column, value] of Object.entries(row)) {
-      if (value instanceof Uint8Array) row[column] = decoder.decode(value);
-    }
-    const summary = scanSummary(row);
-    if (!summary) return { requiresCompatibility: true };
-    scans.push(summary);
-  }
+  const scans = Array.from(decodedRows(select, decoder, values), scanSummary);
   return page(scans, total, limit, offset);
 }
 
 function page(
-  scans: NonNullable<ReturnType<typeof scanSummary>>[],
+  scans: ReturnType<typeof scanSummary>[],
   total: number,
   limit?: number,
   offset = 0,

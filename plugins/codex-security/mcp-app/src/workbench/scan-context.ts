@@ -61,13 +61,7 @@ function updatedAt(database: DatabaseSync, scanId: string, ...times: string[]) {
     [scanId, scanId],
   );
   for (const row of management) times.push(JSON.parse(String(row.time)));
-  let latest = "";
-  for (const time of times) {
-    const next = latestActivity(latest, time);
-    if (next === undefined) return;
-    latest = next;
-  }
-  return latest;
+  return times.reduce(latestActivity, "");
 }
 
 export function validationSelection(snapshot: unknown) {
@@ -153,7 +147,6 @@ export function scanResult(
     String(progress.updatedAt),
     reviewUpdatedAt,
   );
-  if (latest === undefined) return;
 
   const recipe =
     scan.recipe_json === null

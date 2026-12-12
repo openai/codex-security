@@ -1,3 +1,4 @@
+import { scanUuid } from "../workbench-arguments";
 import { stripScanText } from "./scan-text";
 import type { DatabaseSync } from "node:sqlite";
 import statement from "../../../shared/workbench-bind-scan-thread.json";
@@ -9,33 +10,23 @@ const binding = z.object({
   timeBudgetStartedAt: z.string().optional(),
 });
 
-export function scanUuid(requested: string): string | undefined {
-  const value = requested.replaceAll("urn:", "").replaceAll("uuid:", "");
-  const compact = /^[{}]*([0-9a-f-]+)[{}]*$/i
-    .exec(value)?.[1]
-    ?.replaceAll("-", "");
-  if (compact?.length === 32)
-    return compact
-      .toLowerCase()
-      .replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
-}
-
 export function resolveScanId(database: DatabaseSync, requested: string) {
-  // Match the workbench's full UUID spellings before looking for a prefix.
   const id = scanUuid(requested);
   if (id) return id;
   const length = Array.from(requested).length;
   if (length < 8)
     throw new Error("Scan ID prefixes must be at least eight characters.");
   const matches = database
-    .prepare("SELECT id FROM scans WHERE substr(id, 1, ?) = ? LIMIT 2")
+    .prepare(
+      "SELECT json_quote(id) AS id FROM scans WHERE substr(id, 1, ?) = ? LIMIT 2",
+    )
     .all(length, requested.toLowerCase());
   if (!matches.length) throw new Error("Codex Security scan not found.");
   if (matches.length > 1)
     throw new Error(
       `Scan ID prefix "${requested}" matches multiple scans; use a longer prefix.`,
     );
-  return String(matches[0].id);
+  return JSON.parse(String(matches[0].id)) as string;
 }
 
 export function bindScanThread(database: DatabaseSync, payload: unknown) {
@@ -84,20 +75,19 @@ export function scanThreads(database: DatabaseSync, scanId: string) {
 }
 
 export function threads(ids: (string | null)[]) {
-  return [
-    ...new Set(
-      ids.filter(
-        (id): id is string =>
-          typeof id === "string" && stripScanText(id) !== "",
-      ),
+  return new Set(
+    ids.filter(
+      (id): id is string => typeof id === "string" && stripScanText(id) !== "",
     ),
-  ];
+  );
 }
 
 export function scanThreadFields(database: DatabaseSync, scanId: string) {
   const { owners, workers, dedicated } = scanThreads(database, scanId);
   return {
-    threadIds: threads([...owners, ...workers]),
-    executionThreadIds: threads(dedicated ? [owners[0], ...workers] : workers),
+    threadIds: [...threads([...owners, ...workers])],
+    executionThreadIds: [
+      ...threads(dedicated ? [owners[0], ...workers] : workers),
+    ],
   };
 }

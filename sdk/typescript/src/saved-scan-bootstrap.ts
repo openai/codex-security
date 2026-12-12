@@ -1,3 +1,4 @@
+import { scanUuid } from "./workbench-arguments.js";
 import { isRecord } from "./record.js";
 import type { JsonValue } from "./config.js";
 import { environmentEntry } from "./auth.js";
@@ -38,14 +39,9 @@ interface SavedCheckout {
 }
 
 interface SavedBoundaries {
-  byTarget: Map<string, string | null>;
+  targets: string[];
   roots: string[];
   complete: boolean;
-}
-
-export interface SavedToolDiscovery {
-  protectedRoots: readonly string[];
-  allowPathLookup: boolean;
 }
 
 /** Read saved checkout boundaries before starting tools. The workbench validates the scan. */
@@ -61,7 +57,6 @@ export async function savedScanWorkbench(
   SavedScanDependencies["runWorkbench"] & {
     environment: ProcessEnvironment;
     readonly protectedRoots: readonly string[];
-    readonly nodeDiscovery: SavedToolDiscovery;
   }
 > {
   options.signal?.throwIfAborted();
@@ -91,6 +86,7 @@ export async function savedScanWorkbench(
     targets.some(
       (target) =>
         typeof target.target_path !== "string" ||
+        target.target_path.includes("\0") ||
         !isAbsolute(target.target_path),
     )
   )
@@ -98,19 +94,7 @@ export async function savedScanWorkbench(
       "Saved scan history has no absolute repository target.",
     );
 
-  const callerRoots = await gitProtectionRoots(
-    options.currentDirectory,
-    options.signal,
-  );
-  const livePaths = targets.flatMap((row) =>
-    row.relation === "unrelated" ? [] : [row.target_path],
-  );
-  const protectedRoots = [
-    ...callerRoots,
-    ...new Set(livePaths.flatMap((path) => checkouts.byTarget.get(path) || [])),
-    ...(await savedDiscoveryRoots(undefined, livePaths, options.signal)),
-  ];
-  const discoveryProtectedRoots = await savedDiscoveryRoots(
+  const protectedRoots = await savedDiscoveryRoots(
     checkouts,
     [options.currentDirectory, ...targets.map((row) => row.target_path)],
     options.signal,
@@ -139,7 +123,7 @@ export async function savedScanWorkbench(
           environment,
           pluginRoot: options.pluginRoot,
           signal,
-          protectedRoot: [...protectedRoots, ...discoveryProtectedRoots],
+          protectedRoot: protectedRoots,
           allowPathLookup: checkouts.complete,
           currentDirectory: options.currentDirectory,
           failureMessage: "Could not read Codex Security scan history",
@@ -211,14 +195,7 @@ export async function savedScanWorkbench(
     }
     return result;
   };
-  return Object.assign(workbench, {
-    environment,
-    protectedRoots: [options.currentDirectory, ...protectedRoots],
-    nodeDiscovery: {
-      protectedRoots: discoveryProtectedRoots,
-      allowPathLookup: checkouts.complete,
-    },
-  });
+  return Object.assign(workbench, { environment, protectedRoots });
 }
 
 async function readTargets(
@@ -280,7 +257,7 @@ export async function savedCheckoutBoundaries(
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
-  return readSnapshot(path, (database) => savedCheckouts(database));
+  return readSnapshot(path, savedCheckouts);
 }
 
 /** @internal Exclude both recorded checkout roots and the currently visible checkouts. */
@@ -352,41 +329,34 @@ function exactTargets(
   database: RuntimeDatabase,
   requestedId: string | { workflowId: string },
 ): ScanTarget[] {
+  // Node 22 truncates raw SQLite text at NUL. Read the full identity
+  // before authorizing tool discovery for this checkout.
+  function select(where: string, ...parameters: (string | number)[]) {
+    return readRows<{ target: string }>(
+      database,
+      `SELECT json_object('id', scans.id, 'target_path', scans.target_path) AS target FROM scans ${where}`,
+      ...parameters,
+    ).map(({ target }) => JSON.parse(target) as ScanTarget);
+  }
   if (typeof requestedId !== "string") {
     const scanId = tableColumns(database, "finding_workflows").has("scan_id")
       ? "workflow.scan_id"
       : "json_extract(workflow.state_json, '$.scanId')";
-    return readRows<ScanTarget>(
-      database,
-      `SELECT scans.id, scans.target_path FROM scans
-        JOIN finding_workflows AS workflow ON scans.id = ${scanId} WHERE workflow.id = ?`,
+    return select(
+      `JOIN finding_workflows AS workflow ON scans.id = ${scanId} WHERE workflow.id = ?`,
       requestedId.workflowId,
     );
   }
-  // Match uuid.UUID's accepted full-ID spellings before considering a prefix.
-  const compact = trimBoundary(
-    requestedId.replaceAll("urn:", "").replaceAll("uuid:", ""),
-    "{",
-    "}",
-  ).replaceAll("-", "");
-  if (/^[0-9a-f]{32}$/i.test(compact)) {
-    const id = compact
-      .toLowerCase()
-      .replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
-    return readRows<ScanTarget>(
-      database,
-      "SELECT id, target_path FROM scans WHERE id = ?",
-      id,
-    );
-  }
-  if (requestedId.length < 8)
+  const id = scanUuid(requestedId);
+  if (id) return select("WHERE scans.id = ?", id);
+  const length = Array.from(requestedId).length;
+  if (length < 8)
     throw new CodexSecurityError(
       "Scan ID prefixes must be at least eight characters.",
     );
-  return readRows<ScanTarget>(
-    database,
-    "SELECT id, target_path FROM scans WHERE substr(id, 1, ?) = ? LIMIT 2",
-    requestedId.length,
+  return select(
+    "WHERE substr(scans.id, 1, ?) = ? LIMIT 2",
+    length,
     requestedId.toLowerCase(),
   );
 }
@@ -440,7 +410,7 @@ function savedCheckouts(database: RuntimeDatabase): SavedBoundaries {
     : [];
   const roots = [...rows.map((row) => row.checkout_root), ...rejected];
   return {
-    byTarget: new Map(rows.map((row) => [row.target_path, row.checkout_root])),
+    targets: rows.map((row) => row.target_path),
     roots: roots.filter((root): root is string => root !== null),
     complete: !roots.includes(null),
   };
@@ -505,7 +475,7 @@ async function selectSavedGit(
   // Resolve metadata with a host Git, never a Git executable from any candidate checkout.
   const protectedRoots = await savedDiscoveryRoots(
     checkouts,
-    [directory, ...checkouts.byTarget.keys()],
+    [directory, ...checkouts.targets],
     signal,
   );
   const configured = environmentEntry(environment, "CODEX_SECURITY_GIT");

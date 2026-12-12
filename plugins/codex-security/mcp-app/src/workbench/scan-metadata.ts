@@ -8,19 +8,20 @@ import {
 import { isRecord } from "../record";
 import { databaseEncoding, requireSqliteText } from "./database";
 import { withScanCompletionLock } from "./completion-lock";
-import { resolveScanId, scanUuid } from "./scan-thread";
+import { scanUuid } from "../workbench-arguments";
+import { resolveScanId } from "./scan-thread";
 import { transaction } from "./transaction";
 
 function savedRecipe(database: DatabaseSync, scanId: string, running = false) {
   // Read bytes so Node 22 cannot truncate malformed SQLite text at a NUL.
   const row = database
     .prepare(
-      `SELECT parent_scan_id, status, typeof(recipe_json) AS kind, CAST(recipe_json AS BLOB) AS recipe
+      `SELECT json_quote(parent_scan_id) AS parent_scan_id, status = 'running' AS running, typeof(recipe_json) AS kind, CAST(recipe_json AS BLOB) AS recipe
        FROM scans WHERE id = ?`,
     )
     .get(scanId);
   if (!row) throw new Error("Codex Security scan not found.");
-  if (running && (row.status !== "running" || row.recipe === null))
+  if (running && (!row.running || row.recipe === null))
     throw new Error("Only a running CLI scan can increase its cost limit.");
   if (row.recipe === null)
     throw new Error("This scan does not have a saved launch recipe.");
@@ -31,7 +32,7 @@ function savedRecipe(database: DatabaseSync, scanId: string, running = false) {
     ignoreBOM: text,
   }).decode(row.recipe as Uint8Array);
   return {
-    parentScanId: row.parent_scan_id,
+    parentScanId: JSON.parse(String(row.parent_scan_id)) as string | null,
     recipe: running ? parseRecipe(saved) : publicRecipe(saved),
     scanId,
   };

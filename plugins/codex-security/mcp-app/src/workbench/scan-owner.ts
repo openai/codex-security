@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import { scanUuid } from "./scan-thread";
+import { scanUuid } from "../workbench-arguments";
 
 export function requireUuid(value: string, label: string) {
   const id = scanUuid(value);

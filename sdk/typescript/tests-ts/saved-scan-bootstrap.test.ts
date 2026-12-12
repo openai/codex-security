@@ -666,9 +666,11 @@ test("bootstrap fails before helper startup for ambiguous, absent, malformed and
     pluginRoot: PLUGIN_ROOT,
     currentDirectory: f.root,
   };
-  await expect(savedScanWorkbench("short", options)).rejects.toThrow(
-    "at least eight",
-  );
+  for (const prefix of ["short", "123456🪲"]) {
+    await expect(savedScanWorkbench(prefix, options)).rejects.toThrow(
+      "at least eight",
+    );
+  }
   await expect(savedScanWorkbench("ffffffff", options)).rejects.toThrow(
     "not found",
   );

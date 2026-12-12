@@ -3,7 +3,7 @@ import { isRecord } from "../record";
 import { withScanCompletionLock } from "./completion-lock";
 import { databaseDecoder, workbenchDatabasePath } from "./database";
 import { getScan } from "./scan-context";
-import { scanUuid } from "./scan-thread";
+import { scanUuid } from "../workbench-arguments";
 import { collectScanUsage } from "./scan-usage";
 import { encodeScanCost, mergeScanUsageFields } from "./usage-merge";
 import { parseUsageJson, UsageError } from "./usage-values";

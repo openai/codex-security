@@ -46,8 +46,8 @@ export function usageScan(
   const data = JSON.parse(String(row.scan));
   const { owners, workers, dedicated } = scanThreads(db, id);
   const [continuation, owner] = owners;
-  const parents = new Set(threads([request.threadId, ...owners]));
-  const roots = new Set([...parents, ...threads(workers)]);
+  const parents = threads([request.threadId, ...owners]);
+  const roots = threads([...parents, ...workers]);
   const warnings = new Set<string>();
   const directories = new Map<string, boolean>();
   if (data.mode === "deep") {

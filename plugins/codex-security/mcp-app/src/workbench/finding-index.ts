@@ -4,7 +4,7 @@ import { expandHome } from "../helpers/resolve-security-md";
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
 import { truncateUtf8 } from "../helpers/source-preview";
-import { iterateRows } from "./sqlite-rows";
+import { decodedRows, iterateRows } from "./sqlite-rows";
 import { databaseDecoder, readHistory, usesScanAdmissions } from "./database";
 import { findingGroups, indexedScans } from "./finding-groups";
 import { repositoryScope, repositoryScopeReader } from "./repository-scope";
@@ -224,7 +224,7 @@ type Repository = {
   targetPath: string;
   displayName: string;
   scanCount: number;
-  latestScan: NonNullable<ReturnType<typeof scanSummary>> | null;
+  latestScan: ReturnType<typeof scanSummary> | null;
   openFindingsCount: number;
   checkoutAvailable?: boolean;
   countsAvailable?: boolean;
@@ -250,9 +250,7 @@ function repositorySummaries(database: DatabaseSync, decoder: TextDecoder) {
   const sequence = new Map<string, bigint>();
   const activity = new Map<string, string>();
   const names = new Map<string, number>();
-  for (const row of iterateRows(rows)) {
-    for (const [column, value] of Object.entries(row))
-      if (value instanceof Uint8Array) row[column] = decoder.decode(value);
+  for (const row of decodedRows(rows, decoder)) {
     const id = String(row.repository_id);
     let repository = repositories.get(id);
     if (!repository) {
@@ -271,7 +269,6 @@ function repositorySummaries(database: DatabaseSync, decoder: TextDecoder) {
     if (row.id === null) continue;
     // Validate stored metadata even when this scan will not be displayed.
     const summary = scanSummary(row);
-    if (!summary) return;
     const updated = scanStartKey(summary.updatedAt) ?? "";
     if (updated > (activity.get(id) ?? "")) activity.set(id, updated);
     repository.scanCount++;
@@ -319,7 +316,6 @@ export async function listRepositories(path: string, request: RepositoryList) {
   const query = caseFold(stripScanText(request.query ?? ""));
   return readIndex(path, (database, decoder) => {
     const rows = repositorySummaries(database, decoder);
-    if (!rows) return defer;
     const counts = new Map<string, number>();
     const scopeFor = repositoryScopeReader(database, decoder);
     function inspect(repository: Repository) {

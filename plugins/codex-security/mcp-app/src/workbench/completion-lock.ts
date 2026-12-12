@@ -6,7 +6,7 @@ import { sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { sqliteFilename } from "../windows-path";
-import { scanUuid } from "./scan-thread";
+import { scanUuid } from "../workbench-arguments";
 
 // Use a separate SQLite file per scan so an asynchronous publication can
 // hold an OS lock without blocking unrelated workbench database writes.

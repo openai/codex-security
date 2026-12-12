@@ -133,6 +133,14 @@ test("thread binding resolves full scan IDs and unambiguous prefixes", async (t)
       .map((row) => row.continuation_thread_id),
     ["first", null],
   );
+
+  // Node 22 truncates raw SQLite text at NUL, including legacy IDs.
+  const legacy = "deadbeef\0legacy";
+  insertScan(database, "/synthetic/repository", legacy, "legacy");
+  assert.deepEqual(bind("deadbeef", "saved"), {
+    scanId: legacy,
+    threadId: "saved",
+  });
 });
 
 test("retains SQLite open errors and recovery guidance", async () => {

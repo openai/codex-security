@@ -55,10 +55,7 @@ export function scanStartKey(timestamp: string): string | null {
   );
 }
 
-export function latestActivity(
-  scan: string,
-  progress: string,
-): string | undefined {
+export function latestActivity(scan: string, progress: string) {
   if (scan === progress) return scan;
   const a = scanStartKey(scan) ?? "";
   const b = scanStartKey(progress) ?? "";
@@ -82,7 +79,6 @@ export function scanSummary(row: Record<string, SQLOutputValue>) {
     String(row.updated_at),
     String(row.progress_updated_at),
   );
-  if (updatedAt === undefined) return;
   const summary = {
     completedAt: row.completed_at,
     logCompletedAt: row.log_completed_at,
