@@ -13,9 +13,13 @@ export function cliOutputFormats(
   json = true,
 ): readonly string[] {
   if (dependencyReport) return [...formats, "html"];
-  const scan = ["scan", "scan import", "scans resume", "scans rerun"].includes(
-    commandPath,
-  );
+  const scan = [
+    "scan",
+    "scan dependencies",
+    "scan import",
+    "scans resume",
+    "scans rerun",
+  ].includes(commandPath);
   return formats.filter(
     (value) => (json || !isJsonFormat(value)) && (!scan || value !== "md"),
   );
