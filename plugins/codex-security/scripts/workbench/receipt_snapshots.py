@@ -66,7 +66,13 @@ class _CacheLimits:
         # and any counts confirmed by the thread at this exact total.
         min_reads, min_writes = self.known_reads, self.known_writes
         if thread is not None:
-            min_reads = max(min_reads, thread["cachedInputTokens"])
+            if "cachedInputTokens" in thread:
+                min_reads = thread["cachedInputTokens"]
+                if (
+                    min_reads < self.known_reads
+                    or report.get("cachedInputTokens", min_reads) != min_reads
+                ):
+                    return False
             min_writes = max(min_writes, thread["cacheWriteInputTokens"])
         reads = report.get("cachedInputTokens", min_reads)
         writes = report.get("cacheWriteInputTokens", min_writes)
@@ -137,6 +143,9 @@ def _match_thread_snapshot(
         return _with_receipt_details(snapshot, missing, baseline)
     # A parent can have the same totals. Check reasoning separately so a
     # conflicting cache count cannot discard a valid output count, or vice versa.
+    if "reasoningOutputTokens" in thread:
+        # Response totals can lack reasoning even when the thread supplied it.
+        baseline = {**baseline, "reasoningOutputTokens": thread["reasoningOutputTokens"]}
     if not limits.fits_reasoning(snapshot["reasoningOutputTokens"], thread):
         missing = missing | {"reasoningOutputTokens"}
     filled, remaining = _with_receipt_details(snapshot, missing, baseline)
@@ -194,8 +203,12 @@ def _reset_thread_usage(
     if "reasoningOutputTokens" in matched:
         receipts = {**receipts, "reasoningOutputTokens": matched["reasoningOutputTokens"]}
         raw = {**raw, "reasoningOutputTokens": matched["reasoningOutputTokens"]}
-    # An earlier read subtotal can rule out the matching writes. Try them
-    # against the thread's own read count before falling back to that subtotal.
+    # Pair a matching subtotal with the other count confirmed by the thread.
+    # An earlier snapshot may belong to the period before the reset.
+    if "cachedInputTokens" in matched and "cacheWriteInputTokens" not in missing:
+        result = fill({**receipts, "cachedInputTokens": matched["cachedInputTokens"]})
+        if result is not None:
+            return result
     if "cacheWriteInputTokens" in matched and "cachedInputTokens" not in missing:
         exact = {**receipts, "cacheWriteInputTokens": matched["cacheWriteInputTokens"]}
         exact.pop("cacheWriteInputTokensReported", None)

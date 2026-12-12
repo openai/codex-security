@@ -2881,8 +2881,73 @@ def test_parent_replay_cannot_replace_the_validated_reset_counts(scan_usage, tmp
 
 
 @pytest.mark.parametrize("position", [0, 1, 2])
+def test_reset_uses_pending_reads_with_the_threads_confirmed_writes(scan_usage, tmp_path, position):
+    first, second, third = _worker_cache_receipts(
+        [(60, 0, 60, 60), (60, 0, None, None), (70, 0, 0, 5)]
+    )
+    del second["payload"]["thread_token_usage"]
+    del second["payload"]["usage"]["cached_input_tokens"]
+    for receipt in (second, third):
+        del receipt["payload"]["turn_token_usage"]["cached_input_tokens"]
+    third["payload"]["thread_token_usage"] = _tokens(130, 13, cached_input_tokens=None, writes=5)
+    receipts = [second, third]
+    receipts.insert(position, _token_event(START, 130, 13, cached_input_tokens=55, writes=None))
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 130, 13),
+        [
+            first,
+            _token_event(START, 190, 19, writes=60),
+            _token_event(START, 60, 6, writes=60),
+            *receipts,
+        ],
+        turn="next",
+        following=_token_event(START, 140, 14, cached_input_tokens=55, writes=5),
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 220
+    assert usage.tokens["cachedInputTokens"] == 0
+    assert usage.tokens["cacheWriteInputTokens"] == 60
+
+
+@pytest.mark.parametrize("reasoning", [0, 2])
+def test_thread_reasoning_survives_a_replayed_parent_total(scan_usage, tmp_path, reasoning):
+    first, second = _worker_cache_receipts([(60, 0, 0, 0), (20, 0, 0, 0)])
+    second["payload"]["thread_token_usage"]["reasoning_output_tokens"] = reasoning
+    parent = _token_event(START, 80, 8, reasoning=3)
+    events = [
+        first,
+        _token_event(START, 140, 14, reasoning=3),
+        _token_event(START, 60, 6, reasoning=0),
+        second,
+        parent,
+    ]
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        parent,
+        events,
+        turn="next",
+        following=_token_event(START, 110, 11, reasoning=3),
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 121
+    assert usage.tokens["reasoningOutputTokens"] == 3 - reasoning
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
 @pytest.mark.parametrize(
-    "confirmed", ["reads", "writes", "reasoning", "reads_only", "higher_reasoning", "explicit_zero"]
+    "confirmed",
+    [
+        "reads",
+        "writes",
+        "reasoning",
+        "reads_only",
+        "higher_reasoning",
+        "explicit_zero",
+        "higher_reads",
+    ],
 )
 def test_replay_keeps_the_cache_count_confirmed_by_the_thread(
     scan_usage, tmp_path, position, confirmed
@@ -2898,12 +2963,19 @@ def test_replay_keeps_the_cache_count_confirmed_by_the_thread(
     parent_reasoning = {"higher_reasoning": 2, "explicit_zero": 1}.get(confirmed, 0)
     next_reasoning = parent_reasoning or reasoning
     if confirmed != "writes":
-        parent_writes = 0 if confirmed == "reads_only" else 5
+        parent_writes = 0 if confirmed in ("reads_only", "higher_reads") else 5
+        parent_reads = 55 if confirmed == "higher_reads" else 45
+        thread_reads = 50 if confirmed == "higher_reads" else 55
         third["payload"]["thread_token_usage"] = _tokens(
-            70, 7, cached_input_tokens=55, writes=None, reasoning=reasoning
+            70, 7, cached_input_tokens=thread_reads, writes=None, reasoning=reasoning
         )
         parent = _token_event(
-            START, 70, 7, cached_input_tokens=45, writes=parent_writes, reasoning=parent_reasoning
+            START,
+            70,
+            7,
+            cached_input_tokens=parent_reads,
+            writes=parent_writes,
+            reasoning=parent_reasoning,
         )
         events = [
             first,
@@ -2911,16 +2983,19 @@ def test_replay_keeps_the_cache_count_confirmed_by_the_thread(
                 START,
                 130,
                 13,
-                cached_input_tokens=105,
+                cached_input_tokens=60 + parent_reads,
                 writes=parent_writes,
                 reasoning=parent_reasoning,
             ),
-            _token_event(START, 60, 6, cached_input_tokens=55, writes=5),
+            _token_event(START, 60, 6, cached_input_tokens=thread_reads, writes=5),
         ]
         reports = [parent]
         if confirmed != "reads_only":
             reports.insert(
-                0, _token_event(START, 70, 7, cached_input_tokens=55, writes=5, reasoning=reasoning)
+                0,
+                _token_event(
+                    START, 70, 7, cached_input_tokens=thread_reads, writes=5, reasoning=reasoning
+                ),
             )
         following = _token_event(
             START, 80, 8, cached_input_tokens=55, writes=5, reasoning=next_reasoning
@@ -2942,7 +3017,7 @@ def test_replay_keeps_the_cache_count_confirmed_by_the_thread(
     )
     assert not usage.warnings
     assert usage.tokens["totalTokens"] == 154
-    assert usage.tokens["cachedInputTokens"] == 60
+    assert usage.tokens["cachedInputTokens"] == (65 if confirmed == "higher_reads" else 60)
     assert usage.tokens["cacheWriteInputTokens"] == 0
     assert usage.tokens["reasoningOutputTokens"] == int(parent_reasoning > 0)
 
