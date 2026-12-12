@@ -80,29 +80,38 @@ function build(assets: string, inputs: [string, string], output: string) {
       flags | (O_NOFOLLOW ?? 0) | (O_NONBLOCK ?? 0),
     );
     descriptors.push(fd);
-    if (expected && !same(identity(fd), expected))
+    // Compare full identities between paths. On Windows a handle can
+    // report a different volume serial width from a path to the same file.
+    const named = checkPath(path, false)!;
+    const opened = identity(fd);
+    if (
+      (expected && !same(expected, named)) ||
+      named.ino !== opened.ino ||
+      (process.platform !== "win32" && named.dev !== opened.dev)
+    )
       throw new Error(`File changed during the build: ${path}`);
-    return fd;
+    return { fd, named, opened };
   }
   try {
-    const paths = inputs.map(normalizePath);
-    const [model, source] = paths.map((path) => readFile(open(path, false)));
+    const sources = inputs
+      .map(normalizePath)
+      .map((path) => ({ path, ...open(path, false) }));
+    const [model, source] = sources.map(({ fd }) => readFile(fd));
     const prepared = prepareExplorer(model, source);
     const html = render(assets, prepared.modelJson, prepared.assessment);
-    const fd = open(output, true);
-    const target = identity(fd);
+    const { fd, named, opened } = open(output, true);
     // Protect both the inputs read and the files currently at those paths.
-    for (const [i, path] of paths.entries()) {
+    for (const source of sources) {
       if (
-        same(target, identity(descriptors[i]!)) ||
-        same(target, checkPath(path, false)!)
+        same(opened, source.opened) ||
+        same(named, checkPath(source.path, false)!)
       )
         throw new Error(
           "output must not overwrite the model or assessment input",
         );
     }
-    const named = checkPath(output, false)!;
-    if (!same(target, named) || named.nlink !== 1n)
+    const current = checkPath(output, false)!;
+    if (!same(named, current) || current.nlink !== 1n)
       throw new Error(`Output changed during the build: ${output}`);
     fs.ftruncateSync(fd, 0);
     fs.writeFileSync(fd, html);
