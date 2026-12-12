@@ -169,6 +169,17 @@ class RolloutEvent:
             write_floor=reading.get("writeFloor"),
         )
 
+    def with_read_time(self, at: str, writes_at: str | None) -> RolloutEvent:
+        """A saved rollout can date reads without confirming a larger SDK estimate."""
+        if self.sdk_writes or (
+            self.at is None
+            and self.sdk_at is not None
+            and self.counts.get("cacheWriteInputTokensReported") is False
+            and self.counts["cacheWriteInputTokens"] > 0
+        ):
+            return replace(self, at=at, sdk_writes=True, writes_at=None)
+        return replace(self, at=at, writes_at=writes_at)
+
     def confirmed(self, at: str | None, saved_write: str | None) -> RolloutEvent:
         """Keep the last actual write report when equal counts confirm a read."""
         if (
@@ -568,13 +579,15 @@ def _merge_rollout_clocks(
 def _merge_write_floors(
     merged: dict[str, Any], observations: tuple[Mapping[str, Any], ...]
 ) -> None:
-    """Keep the rollout's share of a partial SDK count across retries."""
+    """Keep the rollout subtotal when a larger count has no later confirmation."""
     bounds = {**merged["rolloutTimes"], **merged.get("sdkConfirmations", {})}
     floors = {}
     for key, at in merged.get("rolloutWriteTimes", {}).items():
-        if at is not None or key not in bounds:
+        if key not in bounds:
             continue
         current = merged["rolloutCounts"][key]
+        if at is not None and current.get("cacheWriteInputTokensReported") is False:
+            continue
         for prior in observations:
             previous = prior.get("rolloutCounts", {}).get(key)
             if previous is None or _breakdown(previous) != _breakdown(current):
@@ -584,6 +597,10 @@ def _merge_write_floors(
                 read = prior.get("rolloutTimes", {}).get(key)
                 floor = _write_floor(previous, prior.get("rolloutWriteTimes", {}).get(key, read))
             if not floor or floor["writes"] >= current["cacheWriteInputTokens"]:
+                continue
+            # An earlier complete report can establish extra writes without
+            # changing when the worker confirmed the smaller subtotal.
+            if at is not None and _timestamp_ns(at) >= _timestamp_ns(floor["at"]):
                 continue
             # A rejected retry cannot move the clock past the winning read.
             if _timestamp_ns(floor["at"]) > _timestamp_ns(bounds[key]):
@@ -649,6 +666,7 @@ def _merge_write_counters(
     for key in (events.keys() & floors.keys() & times.keys()) - parents:
         event = events[key]
         floor = floors[key]
+        complete = write_times.get(key)
         if (
             not event.at
             or event.counts.get("cacheWriteInputTokensReported") is False
@@ -656,8 +674,10 @@ def _merge_write_counters(
             or _timestamp_ns(event.writes_at or event.at) > _timestamp_ns(floor["at"])
         ):
             continue
-        # A complete report replaces the SDK estimate, but cannot undo a
-        # later rollout count. Keep just the writes the rollout confirmed.
+        # A correction must first supersede the complete report. Between
+        # the two reports it can remove only the extra writes.
+        if complete and _timestamp_ns(event.writes_at or event.at) <= _timestamp_ns(complete):
+            continue
         change = floor["writes"] - event.counts["cacheWriteInputTokens"]
         if change < 0:
             continue

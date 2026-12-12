@@ -482,6 +482,20 @@ def test_sdk_clock_marker_is_private_to_saved_usage(deep, workbench_api):
                 {**mixed, "rolloutWriteFloors": {"thread:worker": {**floor, **change}}}
             )
 
+    # A complete count can predate confirmation of part of that count.
+    complete = {
+        **promoted,
+        "rolloutWriteTimes": write_time,
+        "rolloutWriteFloors": {"thread:worker": {"writes": 9, "at": at}},
+    }
+    encoded = workbench_api["encode_scan_cost"](complete)
+    restored = scan_usage.stored_scan_cost_fields(encoded, for_merge=True)
+    assert merge(restored)["rolloutWriteFloors"] == complete["rolloutWriteFloors"]
+    with pytest.raises(SystemExit, match="invalid measured"):
+        workbench_api["encode_scan_cost"](
+            {**complete, "rolloutWriteFloors": mixed["rolloutWriteFloors"]}
+        )
+
     split = {**promoted, "rolloutWriteCounters": counters}
     assert json.loads(workbench_api["encode_scan_cost"](split)) == split
     assert merge(split)["rolloutWriteCounters"] == counters
@@ -1519,9 +1533,13 @@ def test_rollout_reads_do_not_replace_a_missing_sdk_write_count(
         ("both", "writes"),
         ("sdk", "writes"),
         ("rollout", "writes"),
+        ("both", "more_writes"),
+        ("sdk", "more_writes"),
+        ("both", "sdk_only"),
+        ("rollout", "sdk_only"),
     ],
 )
-@pytest.mark.parametrize("correction, expected", [(5, 9), (6, 9), (7, 0), (8, 0)])
+@pytest.mark.parametrize("correction, expected", [(3, 9), (4, 9), (5, 9), (6, 9), (7, 0), (8, 0)])
 def test_sdk_supplement_preserves_the_rollouts_own_writes(
     deep, first, replay, correction, expected
 ):
@@ -1539,7 +1557,7 @@ def test_sdk_supplement_preserves_the_rollouts_own_writes(
         receipt = deep.receipt("worker", partial, delay=8)
         assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
         receipt.unlink()
-    deep.write_rollout(
+    rollout = deep.write_rollout(
         "worker",
         [_token_event(deep.at(6), 100, writes=9), _token_event(deep.at(7), 150, writes=None)],
         parent="scan-parent",
@@ -1554,15 +1572,24 @@ def test_sdk_supplement_preserves_the_rollouts_own_writes(
     if first != "sdk":
         receipt.unlink()
 
-    if replay == "writes":
-        # Repeating the count can't move its confirmation back in time.
-        report(4, 9)
+    if replay == "sdk_only":
+        rollout.unlink()
+        larger = {**partial, "cache_write_input_tokens": 15}
+        later = deep.receipt("worker", larger, delay=13, attempt=2)
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 15
+        later.unlink()
+    if replay in ("writes", "more_writes"):
+        # Only the extra write is dated by the older complete report.
+        complete = 10 if replay == "more_writes" else 9
+        report(4, complete)
         usage = deep.fail()["scan"]["usage"]
-        assert usage["cacheWriteInputTokens"] == 9
+        assert usage["cacheWriteInputTokens"] == complete
         assert usage.get("cacheWriteInputTokensReported") is not False
 
     # The zero replaces the SDK estimate. It can only replace the nine
     # writes recorded by the rollout if it comes after their own report.
+    if replay == "more_writes" and correction <= 4:
+        expected = 10
     report(correction, 0)
     for _ in range(2):
         usage = deep.fail()["scan"]["usage"]
