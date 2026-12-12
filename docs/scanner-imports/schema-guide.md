@@ -80,9 +80,11 @@ readers also apply the Cloud size limit to the evidence they return.
 
 **Local.** Run `codex-security findings imported PATH` with the repository path
 from the preview. In a terminal, the list shows the source key and finding ID,
-severity and title. It also shows the first reported package and location,
-the primary reference, and a distinct file link when available. Installed,
-affected and fixed package versions appear when the scanner supplied them. If the reported
+severity and title. It also shows reported packages, the first location,
+the primary reference, and a distinct file link when available. Trivy and
+normalized Grype findings are grouped by primary advisory when it can be
+identified. Installed, affected and fixed package versions appear when the
+scanner supplied them. If the reported
 scanner differs from the stored provider, both appear (for example, OpenGrep
 and `semgrep`). A rule-ID title can include a short scanner message. Pass `--format json` for
 all locations and the complete saved evidence. Each record includes

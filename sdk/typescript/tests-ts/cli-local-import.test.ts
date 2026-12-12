@@ -15,6 +15,7 @@ import {
 } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
 import { opengrepJson } from "./support/opengrep-import-fixtures.js";
+import { trivyReport } from "./support/trivy-import-fixtures.js";
 import {
   inspectorReport,
   inspectorRepositoryUrl,
@@ -323,6 +324,61 @@ test("CLI stores OpenGrep evidence as unassessed Semgrep and names the scanner o
   );
 });
 
+test("the terminal groups imported packages only when their primary advisory is known", async () => {
+  const f = await fixture("trivy");
+  await f.write(trivyReport());
+  await f.json([...f.command, "--trivy-scan-root", ".", "--yes"]);
+  const id = "CVE-2099-0001";
+  // Exercise native Trivy readback alongside normalized Grype evidence.
+  f.deps.readLocalExternalFindings = async (...args) => {
+    const result = await readLocalExternalFindings(...args);
+    const trivy = result.findings[0]!;
+    function grype(sourceFindingId: string, ids: string[], primary?: string) {
+      return {
+        ...trivy,
+        provider: "grype",
+        sourceFindingId,
+        evidence: {
+          ...trivy.evidence,
+          advisory_ids: ids,
+          packages: [
+            { name: "example" },
+            { name: "other", fixed_versions: [" "] },
+          ],
+          source_data: primary
+            ? { match: { vulnerability: { id: primary } } }
+            : {},
+        },
+      };
+    }
+    return {
+      ...result,
+      findings: [
+        grype("omitted-primary", ["alias"], id),
+        grype("ambiguous", ["alias", id]),
+        trivy,
+        grype("reordered", ["alias", id], ` ${id} `),
+        grype("single-id", [id]),
+      ],
+    };
+  };
+  const { stdout } = await f.run(readback, 0, true);
+  const [grouped, other] = stdout.split("Other imported findings");
+  expect(grouped).toContain(`${id} · 3 package findings`);
+  expect(grouped).toContain("Source: trivy");
+  expect(grouped).toContain(
+    "Source to confirm: package-lock.json\n  Once confirmed: Generate a patch",
+  );
+  expect(grouped).toContain(
+    "Package: other\n  Next: Identify the consuming repository and build input.\n  Once confirmed: Investigate exposure",
+  );
+  expect(grouped).toContain("Finding ID: reordered");
+  expect(grouped).toContain("Finding ID: single-id");
+  expect(other).toContain("Finding ID: omitted-primary");
+  expect(other).toContain("Finding ID: ambiguous");
+  expect(other).not.toContain("Once confirmed:");
+});
+
 test("the terminal summarizes only known package fields while machine output preserves details", async () => {
   const f = await fixture();
   const reference = "https://github.com/example/project/alerts/42";
@@ -337,6 +393,7 @@ test("the terminal summarizes only known package fields while machine output pre
   const evidence = {
     title: "Dependency\nissue",
     severity: "high",
+    advisory_ids: ["CVE-2099-0001"],
     url: reference,
     details: { kind: "sast", repository: { url }, file_url: reference },
     packages: [pkg],
