@@ -6,6 +6,7 @@ import { DeferredRepositoryRepair } from "./migrations";
 import { repositoryScope } from "./repository-scope";
 import { resolvedPathText } from "../helpers/helper-files";
 import { databaseEncoding, openWorkbenchDatabase } from "./database";
+import { caseFold, folderName, stripScanText } from "./scan-text";
 import { scanStartKey, scanSummary } from "./scan-summary";
 import { transaction } from "./transaction";
 
@@ -15,6 +16,7 @@ export type ScanList = {
   mode?: string;
   status?: string;
   sort?: string;
+  query?: string;
   scanRoot?: string;
   repository?: string;
   preferWorktree?: boolean;
@@ -105,6 +107,33 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
     filters.push("scans.status = ? AND scans.canceled_at IS NULL");
     values.push(request.status);
   }
+  // Some SQLite bindings swallow exceptions in callbacks. Remember
+  // unsupported values even when filtering or LIMIT excludes their row.
+  let requiresPython = false;
+  function fold(value: string) {
+    const folded = caseFold(value);
+    if (folded === undefined) requiresPython = true;
+    return folded ?? "";
+  }
+  const query = fold(stripScanText(request.query ?? ""));
+  if (requiresPython) return { requiresPython: true };
+  if (query) {
+    database.function("scan_matches", { deterministic: true }, (value) =>
+      Number(
+        value !== null &&
+          fold(decoder.decode(value as Uint8Array)).includes(query),
+      ),
+    );
+    const matches = [
+      "id",
+      "target_path",
+      "name",
+      "target_summary",
+      "scope",
+      "mode",
+    ].map((column) => `scan_matches(CAST(scans.${column} AS BLOB))`);
+    filters.push(`(${matches.join(" OR ")})`);
+  }
   const from = `FROM scans
     JOIN scan_progress AS progress ON progress.scan_id = scans.id
     JOIN scan_lifecycles AS lifecycle ON lifecycle.scan_id = scans.id
@@ -112,15 +141,12 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
   let order = `CASE WHEN scans.status = 'running' AND scans.canceled_at IS NULL THEN 0 ELSE 1 END,
     MAX(julianday(upper(scans.updated_at)), julianday(upper(progress.updated_at))) DESC,
     julianday(upper(scans.started_at)) DESC`;
-  let legacySort = false;
   const completed = scope && request.status === "complete" && !request.sort;
   if (request.sort || completed) {
-    // Some SQLite bindings swallow exceptions in callbacks. Remember legacy
-    // timestamps even if LIMIT excludes the affected row from the page.
     database.function("scan_start", { deterministic: true }, (value) => {
       const key = scanStartKey(decoder.decode(value as Uint8Array));
       if (key !== "legacy") return key;
-      legacySort = true;
+      requiresPython = true;
       return null;
     });
     const direction = request.sort === "started_asc" ? "ASC" : "DESC";
@@ -129,6 +155,14 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
     order = completed
       ? "scans.completion_sequence DESC, scan_start(CAST(COALESCE(scans.completed_at, scans.started_at) AS BLOB)) DESC NULLS LAST"
       : `scan_start(CAST(scans.started_at AS BLOB)) ${direction} NULLS LAST`;
+  }
+
+  if (request.sort === "name_asc" || request.sort === "name_desc") {
+    database.function("scan_folder", { deterministic: true }, (value) =>
+      fold(folderName(decoder.decode(value as Uint8Array))),
+    );
+    const direction = request.sort === "name_asc" ? "ASC" : "DESC";
+    order = `scan_folder(CAST(scans.target_path AS BLOB)) ${direction}, ${order}`;
   }
 
   let worktreeColumn = "";
@@ -161,6 +195,7 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
   select.setReadBigInts(true);
   const scans = [];
   for (const row of select.iterate(...values)) {
+    if (requiresPython) return { requiresPython: true };
     for (const [column, value] of Object.entries(row)) {
       if (value instanceof Uint8Array) row[column] = decoder.decode(value);
     }
@@ -168,7 +203,7 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
     if (!summary) return { requiresPython: true };
     scans.push(summary);
   }
-  if (legacySort) return { requiresPython: true };
+  if (requiresPython) return { requiresPython: true };
   return page(scans, total, limit, offset);
 }
 
@@ -188,8 +223,10 @@ export async function listScans(path: string, request: ScanList) {
     (request.repository !== undefined &&
       (process.platform !== "linux" ||
         request.repository !== resolve(request.repository))) ||
-    ("query" in request && request.query) ||
-    (request.sort && !["started_asc", "started_desc"].includes(request.sort)) ||
+    (request.sort &&
+      !["started_asc", "started_desc", "name_asc", "name_desc"].includes(
+        request.sort,
+      )) ||
     (request.scanRoot &&
       (process.platform === "win32" || !isAbsolute(request.scanRoot)))
   )

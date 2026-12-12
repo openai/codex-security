@@ -76,15 +76,8 @@ export async function savedScanCommand(
   command: "rename-scan" | "list-scans",
   fields: WorkbenchFields,
 ): Promise<JsonObject> {
-  // Python handles Unicode case folding in searches and folder-name sorting.
   const stateDirectory = bundledDirectory(process.env.CODEX_SECURITY_STATE_DIR);
-  if (
-    stateDirectory?.isWellFormed() &&
-    isBuiltin("node:sqlite") &&
-    !fields.query &&
-    fields.sort !== "name_asc" &&
-    fields.sort !== "name_desc"
-  ) {
+  if (stateDirectory?.isWellFormed() && isBuiltin("node:sqlite")) {
     // Keep SQLite waits off the MCP event loop. Stdin preserves NUL and
     // matches the Python adapter's Unicode conversion.
     const input = JSON.stringify(

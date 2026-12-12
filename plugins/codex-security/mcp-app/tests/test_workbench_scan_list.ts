@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { bundledMcpUrl } from "./import-module.ts";
+import { fixturePython } from "./support/python.ts";
+import { bundledMcpUrl, importSource } from "./import-module.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 
 const helper = fileURLToPath(bundledMcpUrl("helpers"));
@@ -91,6 +92,29 @@ test("Node and Python list the same unscoped scan history and pages", async (t) 
   await command("database-info", {});
   await compare({ targetId: "target", status: "complete" }, ["done"]);
 
+  // Folder ties use newest start first in both directions, regardless of parent path.
+  const folder = db.prepare("UPDATE scans SET target_path=? WHERE id=?");
+  folder.run(join(targetPath, "a", "Straße"), "active");
+  folder.run(join(targetPath, "b", "STRASSE"), "done");
+  folder.run(join(targetPath, "z", "zzz") + sep, "stopped");
+  db.exec(`UPDATE scans SET name=name || '%' WHERE id='done';
+    UPDATE scans SET scope='ΟΣ' WHERE id='active';
+    UPDATE scans SET target_summary='ος' WHERE id='stopped'`);
+  await compare({ sort: "name_asc" }, ["stopped", "done", "active"]);
+  await compare({ sort: "name_desc" }, ["done", "active", "stopped"]);
+  await compare({ query: "strasse", sort: "name_desc", offset: 1, limit: 1 }, [
+    "active",
+  ]);
+  await compare({ query: "\u0085%\u3000" }, ["done"]); // Literal % after the NUL.
+  await compare({ query: "οσ" }, ["active", "stopped"]);
+  await compare({ query: "STANDARD" }, ["active", "stopped"]);
+  assert.deepEqual(list({ query: "\u1c89" }), { requiresPython: true });
+  folder.run(join(targetPath, "\u1c89"), "stopped");
+  assert.deepEqual(list({ sort: "name_desc", limit: 1 }), {
+    requiresPython: true,
+  });
+  assert.deepEqual(list({ query: "unmatched" }), { requiresPython: true });
+
   db.exec(
     "UPDATE scans SET started_at='2026-01-01T00:00:00+01:00:00.500000' WHERE id='done'",
   );
@@ -99,4 +123,27 @@ test("Node and Python list the same unscoped scan history and pages", async (t) 
   });
   db.exec("UPDATE scans SET updated_at=started_at WHERE id='done'");
   assert.deepEqual(list({ scanId: "done" }), { requiresPython: true });
+});
+
+test("native search folding agrees with Python's Unicode table", async () => {
+  const { caseFold } = (await importSource(
+    "src/workbench/scan-text.ts",
+  )) as typeof import("../src/workbench/scan-text.ts");
+  const mappings = JSON.parse(
+    execFileSync(
+      fixturePython,
+      [
+        "-I",
+        "-c",
+        "import json; print(json.dumps({ord(c): c.casefold() for c in map(chr, range(0x110000)) if c != c.casefold()}))",
+      ],
+      { encoding: "utf8" },
+    ),
+  );
+  for (let point = 0; point <= 0x10ffff; point++) {
+    const value = String.fromCodePoint(point);
+    const folded = caseFold(value);
+    if (folded !== undefined && folded !== (mappings[point] ?? value))
+      assert.fail(`Case folding differs at U+${point.toString(16)}`);
+  }
 });
