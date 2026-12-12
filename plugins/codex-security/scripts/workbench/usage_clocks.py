@@ -437,9 +437,9 @@ def _retain_reported_writes(
             # the confirmed sum. Restore it before comparing other workers.
             if difference < 0 and (key not in counters or partial or event.sdk_writes):
                 continue
-            # A partial zero omits writes. Only a later explicit report
-            # can lower the saved count for the same input and output.
-            if not partial or event.counts["cacheWriteInputTokens"]:
+            # Matching reset rows were reconciled above. A partial report
+            # without the same split cannot lower their confirmed sum.
+            if not partial or (key not in counters and event.counts["cacheWriteInputTokens"]):
                 if _timestamp_ns(reported) > _timestamp_ns(at):
                     continue
                 stale = True
@@ -601,11 +601,13 @@ def _newer_worker_minimum(previous: Mapping[str, Any], events: RolloutEvents | N
     times = previous.get("rolloutTimes", {})
     write_times = previous.get("rolloutWriteTimes", {})
     saved = previous.get("rolloutCounts")
-    if not times or not events or not saved or not saved.keys() <= events.keys():
+    if not times or not events or not saved:
+        return False
+    # Only idle workers can join or leave without changing the token totals.
+    if any(saved[key]["totalTokens"] for key in saved.keys() - events.keys()):
         return False
     increased = False
     for key, event in events.items():
-        # An idle worker adds coverage without changing the token totals.
         if key not in saved:
             if event.counts["totalTokens"]:
                 return False

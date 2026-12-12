@@ -2182,25 +2182,33 @@ def _partial_writes(deep, delay, count, *, gap=1):
     ]
 
 
-@pytest.mark.parametrize("writes", [3, 15])
+@pytest.mark.parametrize("first, second, writes", [(12, 0, 3), (12, 0, 15), (3, 9, None)])
 @pytest.mark.parametrize("idle", [False, True])
-def test_worker_minimum_stays_partial_when_a_sibling_replays_a_reset(deep, writes, idle):
+def test_worker_minimum_stays_partial_when_a_sibling_replays_a_reset(
+    deep, first, second, writes, idle
+):
     deep.write_parent_rollout([_token_event(deep.at(2), 100, writes=0)])
     deep.write_rollout("sibling", [_token_event(deep.at(4), 150, writes=9)], parent="scan-parent")
-    deep.write_rollout("worker", _reset_turns(deep, (2, 12), (6, 0)), parent="scan-parent")
+    deep.write_rollout("worker", _reset_turns(deep, (2, first), (6, second)), parent="scan-parent")
     assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 21
     if idle:
-        deep.write_rollout("idle", [_token_event(deep.at(7), 0)], parent="scan-parent")
+        path = deep.write_rollout("idle", [_token_event(deep.at(7), 0)], parent="scan-parent")
 
-    _rollout(
-        deep.target.parent, "sibling", _partial_writes(deep, 8, 13), parent_thread_id="scan-parent"
+    def update_sibling(at, count):
+        _rollout(
+            deep.target.parent,
+            "sibling",
+            _partial_writes(deep, at, count),
+            parent_thread_id="scan-parent",
+        )
+
+    update_sibling(8, 13)
+    retry = (
+        _partial_writes(deep, 7, first)
+        if writes is None
+        else [_token_event(deep.at(5), 150, writes=writes)]
     )
-    _rollout(
-        deep.target.parent,
-        "worker",
-        [_token_event(deep.at(5), 150, writes=writes)],
-        parent_thread_id="scan-parent",
-    )
+    _rollout(deep.target.parent, "worker", retry, parent_thread_id="scan-parent")
     for _ in range(2):
         usage = deep.fail()["scan"]["usage"]
         assert usage["totalTokens"] == 400
@@ -2209,6 +2217,38 @@ def test_worker_minimum_stays_partial_when_a_sibling_replays_a_reset(deep, write
         workers = usage["byRole"]["workers"]
         assert workers["cacheWriteInputTokens"] == 25
         assert workers["cacheWriteInputTokensReported"] is False
+
+    if idle:
+        path.unlink()
+        update_sibling(10, 14)
+        usage = deep.fail()["scan"]["usage"]
+        assert usage["totalTokens"] == 400
+        assert usage["cacheWriteInputTokens"] == 26
+        assert usage["cacheWriteInputTokensReported"] is False
+        assert usage["coverage"] == "partial"
+        assert usage["missingThreadCount"] == 1
+        assert "rollout_unavailable" in usage["warnings"]
+
+
+@pytest.mark.parametrize("inputs, expected", [(0, 13), (1, 9)])
+def test_worker_minimum_after_losing_a_worker(deep, inputs, expected):
+    deep.write_parent_rollout([_token_event(deep.at(2), 100, writes=0)])
+    deep.write_rollout("worker", [_token_event(deep.at(4), 150, writes=9)], parent="scan-parent")
+    missing = deep.write_rollout(
+        "sibling", [_token_event(deep.at(7), inputs)], parent="scan-parent"
+    )
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 9
+
+    missing.unlink()
+    _rollout(
+        deep.target.parent, "worker", _partial_writes(deep, 8, 13), parent_thread_id="scan-parent"
+    )
+    usage = deep.fail()["scan"]["usage"]
+    assert usage["totalTokens"] == 250 + inputs
+    assert usage["cacheWriteInputTokens"] == expected
+    assert usage["coverage"] == "partial"
+    assert usage["missingThreadCount"] == 1
+    assert "rollout_unavailable" in usage["warnings"]
 
 
 @pytest.mark.parametrize("save_first", [True, False])

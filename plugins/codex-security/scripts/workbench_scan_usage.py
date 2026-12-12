@@ -785,14 +785,14 @@ def collect_retry_usage(
             best = reading if _prefer_usage(reading, counts[key]) else counts[key]
             replace_worker(key, best, confirmed_at)
 
-    # Check every worker even when another one is stale. A more complete
-    # reading can still win on quality and needs the verified clocks.
+    # A missing idle worker changes coverage without invalidating other counts.
     stale = False
     lost_writes = False
     corrected_writes = {key for key in matched if events[key].counts != counts[key]}
     for key, at in surviving.items():
         if key not in events:
-            stale = True
+            if key not in counts or counts[key]["totalTokens"]:
+                stale = True
             continue
         observed, reading = events[key].at, events[key].counts
         if observed is None or _timestamp_ns(observed) < _timestamp_ns(at):
