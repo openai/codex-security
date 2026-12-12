@@ -1,8 +1,9 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { main, runCodexSkillCommand } from "../src/cli.js";
 import {
+  DEFAULT_CODEX_CONFIG,
   inlineToml,
   type JsonObject,
   writeCodexConfig,
@@ -14,6 +15,7 @@ import {
   resultWithFindings,
   completePatch,
 } from "./cli-fixtures.js";
+import { runProviderSkill } from "./support/cli-provider-authentication.js";
 import { prepareCodexSecurityCredentialHome } from "../src/runtime.js";
 import { chatGptTokens } from "./support/chatgpt-credentials.js";
 import { createCliTest } from "./support/cli-run.js";
@@ -28,6 +30,8 @@ async function patchSettings(
   options: {
     home?: JsonObject;
     standalone?: boolean;
+    candidate?: Record<string, unknown> | "error";
+    model?: string | null;
     auth?: "api-key" | "chatgpt";
     flags?: string[];
     scanProgram?: ReturnType<
@@ -47,6 +51,7 @@ async function patchSettings(
     SYNTHETIC_ROOT_KEY: "SYNTHETIC_ROOT_VALUE",
     SYNTHETIC_PROVIDER_KEY: "SYNTHETIC_PROVIDER_VALUE",
     SYNTHETIC_PROVIDER_HEADER: "SYNTHETIC_HEADER_VALUE",
+    SYNTHETIC_PATCH_CANDIDATE: JSON.stringify(options.candidate),
   };
   if (options.auth === "chatgpt") {
     const home = await prepareCodexSecurityCredentialHome(environment);
@@ -74,8 +79,9 @@ async function patchSettings(
         : ["scan", repository, "--patch"]),
       "--auth",
       options.auth ?? "api-key",
-      "--model",
-      "gpt-test",
+      ...(options.model === null
+        ? []
+        : ["--model", options.model ?? "gpt-test"]),
       "--effort",
       "low",
       "--json",
@@ -93,7 +99,10 @@ async function patchSettings(
       result,
       preflight: {
         ...fakePreflight(repository),
-        model: "gpt-test",
+        model:
+          options.model === null
+            ? String(DEFAULT_CODEX_CONFIG["model"])
+            : (options.model ?? "gpt-test"),
         reasoningEffort: "low",
       },
       onCodex: async (args, output, env) => {
@@ -117,6 +126,176 @@ async function patchSettings(
   const child = JSON.parse(receipt.text());
   return { ...child, daybreakEnabled: child.thread.daybreakEnabled ?? null };
 }
+
+describe("patch model selection", () => {
+  const fallback = String(DEFAULT_CODEX_CONFIG["model"]);
+  const advertised = (
+    daybreakAvailability?: string,
+    cyber = ["standard", "daybreakBlue"],
+  ) => ({
+    model: "gpt-6.2-astra",
+    hidden: false,
+    supportedReasoningEfforts: [{ reasoningEffort: "low" }],
+    availableAccessPrograms: { cyber, daybreakAvailability },
+  });
+  const candidate = advertised("available");
+
+  test.each([
+    ["project", false],
+    ["project", true],
+    [undefined, false],
+    ["unknown", false],
+    ["sessionFlags", false],
+  ] as const)(
+    "checks patch catalog provenance before login (origin: %p, cli_daybreak: %p)",
+    async (type, cli_daybreak) => {
+      await using temp = await scopedTemporaryDirectory("patch-catalog-");
+      // Simulate a native server that honors routes from a trusted checkout.
+      const config = {
+        model: fallback,
+        features: { cli_daybreak },
+        model_providers: {
+          openai: { model_catalog_url: "https://catalog.invalid/models" },
+        },
+      };
+      const origin = { name: { type }, version: "synthetic" };
+      const result = await runProviderSkill(temp.path, {
+        overrides: [],
+        environment: {
+          OPENAI_API_KEY: "SYNTHETIC_LOCAL_KEY",
+          SYNTHETIC_REJECT_REQUEST: "model/list",
+          SYNTHETIC_CONFIG_RESPONSE: JSON.stringify({
+            config,
+            layers: [{ ...origin, disabledReason: null, config }],
+            origins: type && {
+              "model_providers.openai.model_catalog_url": origin,
+            },
+          }),
+        },
+      });
+      const methods = result.requests.map(({ method }) => method);
+      if (type === "sessionFlags") {
+        expect(result.status, result.stderr).toBe(0);
+        expect(methods.slice(2, 5)).toEqual([
+          "config/read",
+          "account/login/start",
+          "model/list",
+        ]);
+        return;
+      }
+      expect(methods).toEqual(["initialize", "initialized", "config/read"]);
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain("catalog route");
+    },
+  );
+
+  test.each([false, true])(
+    "standalone patch uses the preferred model on a later catalog page (Daybreak: %p)",
+    async (daybreak) => {
+      const child = await patchSettings(
+        { daybreak },
+        {
+          standalone: true,
+          model: null,
+          candidate: daybreak
+            ? candidate
+            : advertised("enrollmentRequired", ["standard"]),
+        },
+      );
+      expect(child.thread.model ?? child.config.model).toBe(candidate.model);
+      expect(child.config.model_reasoning_effort).toBe("low");
+      expect(child.program).toBe(daybreak ? "daybreakBlue" : "standard");
+    },
+  );
+
+  test.each([
+    ["daybreak_blue", "daybreakBlue", candidate.model],
+    ["daybreak_red", "daybreakRed", fallback],
+  ] as const)(
+    "preserves scan-selected %s on inline patches",
+    async (setting, program, model) => {
+      const child = await patchSettings(
+        {},
+        {
+          scanProgram: setting,
+          model: null,
+          candidate: advertised(),
+        },
+      );
+      expect(child.thread.model ?? child.config.model).toBe(model);
+      expect(child.program).toBe(program);
+    },
+  );
+
+  test("keeps the scan model when native Daybreak chose an unreported program", async () => {
+    const child = await patchSettings(
+      { daybreak: true },
+      { model: null, candidate: advertised("available", ["daybreakRed"]) },
+    );
+    expect(child.thread.model ?? child.config.model).toBe(fallback);
+  });
+
+  test.each([true, false])(
+    "honors an explicit default model (standalone: %p)",
+    async (standalone) => {
+      const child = await patchSettings(
+        {},
+        { standalone, model: fallback, candidate },
+      );
+      expect(child.thread.model ?? child.config.model).toBe(fallback);
+    },
+  );
+
+  test("keeps the default if Codex disabled the requested Daybreak toggle", async () => {
+    const child = await patchSettings(
+      { daybreak: true },
+      {
+        standalone: true,
+        home: { features: { cli_daybreak: false } },
+        model: null,
+        candidate,
+      },
+    );
+    expect(child.thread.model ?? child.config.model).toBe(fallback);
+    expect(child.program).toBeNull();
+  });
+
+  test("a selected profile can pin the scan default without --model", async () => {
+    const child = await patchSettings(
+      { profile: "selected", "profiles.selected.model": fallback },
+      { model: null, candidate },
+    );
+    expect(child.thread.model ?? child.config.model).toBe(fallback);
+  });
+
+  test.each([
+    ["hidden", { ...candidate, hidden: true }],
+    [
+      "unsupported effort",
+      {
+        ...candidate,
+        supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+      },
+    ],
+    ["missing effort", { ...candidate, supportedReasoningEfforts: undefined }],
+    ["missing programs", { ...candidate, availableAccessPrograms: undefined }],
+    ["enrollment required", advertised("enrollmentRequired")],
+    ["unavailable for model", advertised("unavailableForModel")],
+    ["missing model", undefined],
+    ["catalog failure", "error"],
+  ] as const)("retains the scan default for %s", async (_, entry) => {
+    const child = await patchSettings(
+      {},
+      {
+        scanProgram: "daybreak_blue",
+        model: null,
+        candidate: entry,
+      },
+    );
+    expect(child.thread.model ?? child.config.model).toBe(fallback);
+    expect(child.program).toBe("daybreakBlue");
+  });
+});
 
 test("validation and patching reuse the scan’s selected program", async () => {
   const validationPrograms: Array<string | undefined> = [];

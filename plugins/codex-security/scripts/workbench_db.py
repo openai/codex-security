@@ -133,6 +133,7 @@ from workbench_target import (
     require_scan_target_identity,
     require_scan_target_unchanged,
     restore_directory_junctions,
+    saved_target_warnings,
     scan_target_warning,
     scoped_git_discovery,
     worktree_content_digest,
@@ -341,6 +342,9 @@ def requested_scan_file_paths(scan: sqlite3.Row) -> list[str]:
 
 def requested_finding_scope(scan: sqlite3.Row) -> FindingScope:
     """Use the frozen diff inventory when available, or the scan’s original path selection."""
+    if scan["recipe_json"] and json.loads(scan["recipe_json"]).get("mock") is True:
+        # Only a registered mock launch writes fictional mock/*.ts locations.
+        return [("mock", False)]
     if scan["mode"] == "diff" and scan["source_scopes_json"]:
         saved = json.loads(scan["source_scopes_json"])
         if "diffPaths" in saved:
@@ -1249,6 +1253,12 @@ def budget_exhausted_draft(
     saved_results.budget_exhausted_draft(sys.modules[__name__], scan, scan_dir, candidates, warning)
 
 
+def completion_context(connection: sqlite3.Connection, scan_id: str) -> dict[str, Any]:
+    context = scan_context(connection, scan_id)
+    context["targetWarnings"] = saved_target_warnings(context["scan"]["warnings"])
+    return context
+
+
 def complete_scan_locked(
     connection: sqlite3.Connection,
     scan_id: str,
@@ -1275,13 +1285,10 @@ def complete_scan_locked(
         )
     deep_scan.require_deep_scan_ready_for_parent_completion(connection, scan)
     warnings = json.loads(scan["completion_warnings_json"])
-    target_warnings: list[str] = []
 
     def add_warning() -> None:
-        if (warning := scan_target_warning(scan)) is not None:
-            for items in (target_warnings, warnings):
-                if warning not in items:
-                    items.append(warning)
+        if (warning := scan_target_warning(scan)) is not None and warning not in warnings:
+            warnings.append(warning)
 
     add_warning()
     scan_dir = require_canonical_scan_directory(Path(scan["scan_dir"]))
@@ -1431,9 +1438,7 @@ def complete_scan_locked(
                         scan["handoff_claim_token"],
                     ),
                 )
-        context = scan_context(connection, scan["id"])
-        context["targetWarnings"] = target_warnings
-        return context
+        return completion_context(connection, scan["id"])
 
     measured_usage = scan_usage.collect_scan_usage_safely(
         connection,
@@ -1526,9 +1531,7 @@ def complete_scan_locked(
         )
         if updated.rowcount != 1:
             raise SystemExit("Only a running scan can be completed.")
-    context = scan_context(connection, scan["id"])
-    context["targetWarnings"] = target_warnings
-    return context
+    return completion_context(connection, scan["id"])
 
 
 def require_cli_scan_directory(repository: Path, args: argparse.Namespace) -> Path:
@@ -1954,7 +1957,7 @@ def set_finding_triage(connection: sqlite3.Connection, args: argparse.Namespace)
                     timestamp,
                 ),
             )
-    return scan_context(connection, occurrence["scan_id"])
+    return scan_context(connection, occurrence["scan_id"], occurrence["id"])
 
 
 def require_finding_open(connection: sqlite3.Connection, occurrence_id: str) -> None:

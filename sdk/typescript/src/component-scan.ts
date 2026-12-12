@@ -38,6 +38,7 @@ import { findingIdentity } from "./finding-catalogue.js";
 import type { Finding } from "./models.js";
 import { deferredReviewCount, type ScanResult } from "./result.js";
 import type { ScanActivity } from "./scan-activity.js";
+import { explicitlyCanceled } from "./scan-executor.js";
 import {
   formatComponentFailures,
   formatItemCount,
@@ -175,7 +176,7 @@ export async function runComponentScans(
       "--max-total-cost requires --component or --components-file because automatic planning calls an unmetered model.",
     );
   const pool =
-    options.planOnly || options.maxTotalCostUsd === undefined
+    options.maxTotalCostUsd === undefined
       ? undefined
       : new BatchCostPool(
           options.maxTotalCostUsd,
@@ -274,7 +275,6 @@ export async function runComponentScans(
               : {
                   onAuthentication: (value) =>
                     emit({ type: "authentication", value }),
-                  onLifecycle: (value) => emit({ type: "lifecycle", value }),
                   onProgress: (value) => emit({ type: "progress", value }),
                   onDeepProgress: (value) =>
                     emit({ type: "deep-progress", value }),
@@ -301,6 +301,15 @@ export async function runComponentScans(
               ...budget,
               maxCostUsd: receipt.maxCostUsd,
               ...observers,
+              // Older workbenches can store canceled scans as failed to retain cost.
+              onTelemetry: ({ outcome }) => {
+                if (outcome === "failed" || outcome === "canceled")
+                  receipt.outcome ??= outcome;
+              },
+              onLifecycle: (value) => {
+                if (value.status === "canceled") receipt.outcome = value.status;
+                emit({ type: "lifecycle", value });
+              },
               onScanRegistered: ({ scanId }) => {
                 receipt.scanId = scanId;
               },
@@ -340,7 +349,9 @@ export async function runComponentScans(
             }
             if (receipt.status === "pending") receipt.notStarted = true;
             receipt.status = "failed";
-            receipt.outcome = options.signal?.aborted ? "canceled" : "failed";
+            receipt.outcome ??= explicitlyCanceled(options.signal)
+              ? "canceled"
+              : "failed";
             receipt.error = errorMessage(error);
             if (!receipt.notStarted && !options.signal?.aborted) {
               const path = await readThreatModelPath(receipt.outputDir, {
@@ -366,8 +377,9 @@ export async function runComponentScans(
     if (receipt.status === "pending" || receipt.status === "started") {
       if (receipt.status === "pending") receipt.notStarted = true;
       receipt.status = "failed";
-      receipt.outcome = options.signal?.aborted ? "canceled" : "failed";
-      receipt.error = options.signal?.aborted
+      const canceled = explicitlyCanceled(options.signal);
+      receipt.outcome = canceled ? "canceled" : "failed";
+      receipt.error = canceled
         ? "Scan canceled."
         : "Component scan did not finish.";
       notify(() => options.onProgress?.(copyReceipt(receipt)));
@@ -666,6 +678,12 @@ function mergeFindingGroups(
   }));
 }
 
+// Component labels and model output belong to a single line of prose.
+// Preserve the original text in the structured artifacts.
+function reportText(text: string): string {
+  return text.replace(/[\r\n]+/gu, " ").replace(/[\\`*_\[\]<>~&|]/gu, "\\$&");
+}
+
 function renderReport(
   summary: ComponentScanResult,
   receipts: ComponentReceipt[],
@@ -682,7 +700,10 @@ function renderReport(
         ]
       : []),
     ...(summary.deduplication?.status === "failed"
-      ? ["", `Cross-component matching failed: ${summary.deduplication.error}`]
+      ? [
+          "",
+          `Cross-component matching failed: ${reportText(summary.deduplication.error ?? "Unknown error")}`,
+        ]
       : []),
     ...(summary.deduplication?.uncertainPairs
       ? [
@@ -703,7 +724,7 @@ function renderReport(
     "",
     ...receipts.map((receipt) => {
       if (receipt.notStarted)
-        return `- ${JSON.stringify(receipt.name)}: not started — ${receipt.error}`;
+        return `- ${reportText(JSON.stringify(receipt.name))}: not started — ${reportText(receipt.error ?? "Unknown error")}`;
       const modelLink = receipt.threatModelPath
         ? ` · [Threat model](./${receipt.id}/${relative(receipt.outputDir, receipt.threatModelPath).split(sep).join("/")})`
         : "";
@@ -711,14 +732,14 @@ function renderReport(
         receipt.deferredCount === undefined
           ? ""
           : ` ${formatItemCount(receipt.deferredCount, "deferred review item")}.`;
-      return `- ${JSON.stringify(receipt.name)}: ${receipt.status}.${deferred} [Scan files](./${receipt.id}/)${modelLink}${receipt.error ? ` — ${receipt.error}` : ""}`;
+      return `- ${reportText(JSON.stringify(receipt.name))}: ${receipt.status}.${deferred} [Scan files](./${receipt.id}/)${modelLink}${receipt.error ? ` — ${reportText(receipt.error)}` : ""}`;
     }),
     "",
     "## Findings",
     "",
     ...findings.map(
       ({ finding, sources }) =>
-        `- ${finding.severity.level}: ${finding.title} (${sources.map(({ componentId }) => `[${componentId}](./${componentId}/report.md)`).join(", ")})`,
+        `- ${finding.severity.level}: ${reportText(finding.title ?? finding.occurrenceId ?? "Untitled finding")} (${sources.map(({ componentId }) => `[${componentId}](./${componentId}/report.md)`).join(", ")})`,
     ),
     "",
   ].join("\n");
