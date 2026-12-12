@@ -1,3 +1,4 @@
+import type { CoordinatorOptions } from "../src/deep-scan/coordinator.js";
 import { testSharedReceiptSurvivesWorkerRetry } from "./deep_scan_receipt_cases.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import {
@@ -1703,3 +1704,75 @@ test(testCoordinatorHeartbeatsContinueDuringBlockedOwnershipRead);
 test(testStaleMutationObservesReplacement);
 test(testDiscoveryDeadlineWithoutAcceptedWorkersReturnsPartialEvidence);
 test(testTerminalFailureStopsDispatchBeforeWorkerShutdown);
+
+test("resumed worker path aliases preserve coverage", async () => {
+  const { fixture, store } = await coordinatorFixture({
+    workers: 1,
+    maxDiscoveryRuns: 2,
+    stopAfterNoNew: 3,
+  });
+  const executor = new FakeExecutor();
+  const run = executor.run.bind(executor);
+  executor.run = async (request) => {
+    const result = await run(request);
+    const output = request.artifactContext!.root;
+    const resultPath = path.join(output, "result.json");
+    const draft = await readJson(resultPath);
+    draft.reviewState.surfaces[0].receiptRefs = ["artifacts/review.md"];
+    await mkdir(path.join(output, "artifacts"), { recursive: true });
+    await writeFile(
+      path.join(output, "artifacts/review.md"),
+      "Review evidence.\n",
+    );
+    await writeJson(resultPath, draft);
+    return result;
+  };
+  const { drafts, onComplete: capture } = captureDrafts();
+  const paths: (string | null)[] = [];
+  const onComplete: NonNullable<CoordinatorOptions["onComplete"]> = async (
+    draft,
+    _signal,
+    publication,
+  ) => {
+    paths.push(publication.resultPath);
+    await capture(structuredClone(draft));
+  };
+  const original = await runCoordinator(fixture, store, executor, {
+    onComplete,
+  });
+  assert.equal(original?.status, "succeeded", original?.error);
+  assert.equal(store.iterations.length, 2);
+  assert.equal(drafts.length, 1);
+  const expected = drafts[0];
+  const latest = store.iterations.at(-1)!.resultPath;
+  store.run = {
+    ...store.run,
+    status: "running",
+    persistedWorkers: structuredClone([...store.workers.values()]),
+    persistedDedupInputs: store.iterations.flatMap(iterationInputs),
+  };
+  for (const worker of store.run.persistedWorkers!) {
+    worker.artifactDir = path.toNamespacedPath(worker.artifactDir);
+    if (
+      worker.resultManifestPath &&
+      (worker.kind === "discovery" || worker.resultManifestPath === latest)
+    ) {
+      worker.resultManifestPath = path.toNamespacedPath(
+        worker.resultManifestPath,
+      );
+    }
+  }
+  const persisted = structuredClone(store.run.persistedWorkers);
+  const replacement = new FakeExecutor();
+  const terminal = await runCoordinator(fixture, store, replacement, {
+    run: store.run,
+    onComplete,
+  });
+  assert.equal(terminal?.status, "succeeded", terminal?.error);
+  assert.equal(replacement.discoveryCalls, 0);
+  assert.equal(store.iterations.length, 2);
+  assert.equal(drafts.length, 2);
+  assert.equal(paths[1], path.toNamespacedPath(latest));
+  assert.deepEqual(drafts[1], expected);
+  assert.deepEqual(store.run.persistedWorkers, persisted);
+});
