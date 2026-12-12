@@ -306,7 +306,7 @@ async function start(
     if (mode === "deep") {
       const pending = consent();
       if (pending) {
-        const checked = inspectSetup(setup, db);
+        const checked = await inspectSetup(setup, db);
         if (!checked) return defer;
         if (
           !thread ||
