@@ -39,17 +39,40 @@ class _CacheLimits:
     known_writes: int = 0
     known_reasoning: int = 0
     unclassified_outputs: int = 0
+    inputs: int = 0
+    outputs: int = 0
 
     @classmethod
-    def before_receipt(cls, thread: dict[str, int], usage: dict[str, int]) -> _CacheLimits | None:
-        # Only the part before this response is unknown after a gap.
+    def before_receipt(
+        cls,
+        prior: _CacheLimits | None,
+        thread: dict[str, int] | None,
+        usage: dict[str, int],
+        continuous: bool,
+    ) -> _CacheLimits | None:
+        # Keep provisional bounds during a gap. The next thread report
+        # must confirm both totals before we can use those bounds.
+        if thread is None:
+            return prior or cls()
         inputs = thread["inputTokens"] - usage["inputTokens"]
         outputs = thread["outputTokens"] - usage["outputTokens"]
         if inputs < 0 or outputs < 0:
             return None
-        return cls(reads=inputs, writes=inputs, combined=inputs, unclassified_outputs=outputs)
+        if prior and continuous and (inputs, outputs) == (prior.inputs, prior.outputs):
+            return prior
+        # A reset or unmatched prefix tells us nothing about earlier receipts.
+        return cls(
+            inputs=inputs,
+            outputs=outputs,
+            reads=inputs,
+            writes=inputs,
+            combined=inputs,
+            unclassified_outputs=outputs,
+        )
 
     def add(self, usage: dict[str, int], reads_missing: bool, reasoning_missing: bool) -> None:
+        self.inputs += usage["inputTokens"]
+        self.outputs += usage["outputTokens"]
         self.known_reads += usage["cachedInputTokens"]
         self.known_writes += usage["cacheWriteInputTokens"]
         self.known_reasoning += usage["reasoningOutputTokens"]

@@ -1174,24 +1174,17 @@ def _read_rollout_usage(
         thread: dict[str, int] | None,
         reads_missing: bool,
         reasoning_missing: bool,
+        extends_period: bool,
     ) -> None:
         nonlocal cache_limits
-        if thread is None:
-            cache_limits = None
+        cache_limits = _CacheLimits.before_receipt(
+            cache_limits, thread, usage, last_thread_usage is not None or extends_period
+        )
+        if cache_limits is None:
             return
-        if (
-            cache_limits is None
-            or last_thread_usage is None
-            or _same_token_totals(thread, usage)
-            or any(
-                thread[key] != last_thread_usage[key] + usage[key]
-                for key in ("inputTokens", "outputTokens")
-            )
-        ):
-            cache_limits = _CacheLimits.before_receipt(thread, usage)
-            if cache_limits is None:
-                return
         cache_limits.add(usage, reads_missing, reasoning_missing)
+        if thread is None:
+            return
         if cache_limits.exceeded(thread):
             warnings.add("token_breakdown_unavailable")
         else:
@@ -1572,8 +1565,6 @@ def _read_rollout_usage(
                         reported_thread.pop("reasoningOutputTokens")
                 reads_missing = "cached_input_tokens" not in payload["usage"]
                 reasoning_missing = "reasoning_output_tokens" not in payload["usage"]
-                if session.parent_thread_id is not None:
-                    check_worker_cache(usage, reported_thread, reads_missing, reasoning_missing)
                 first_after_resume = (
                     receipt_turn_id == current_turn_id
                     and response_usage["totalTokens"] == 0
@@ -1584,6 +1575,10 @@ def _read_rollout_usage(
                     thread_usage[key] == period_receipts[key] + usage[key]
                     for key in ("inputTokens", "outputTokens")
                 )
+                if session.parent_thread_id is not None:
+                    check_worker_cache(
+                        usage, reported_thread, reads_missing, reasoning_missing, extends_period
+                    )
                 # A leading snapshot can be a restart or the same worker
                 # dropping its parent. Count subsequent receipts separately
                 # until the thread total distinguishes those two histories.
