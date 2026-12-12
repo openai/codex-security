@@ -1,0 +1,95 @@
+import semverValid from "semver/functions/valid.js";
+import { parse as parseToml } from "smol-toml";
+import type { PackagePin } from "./dependency-leads.js";
+import { pythonVersionMatches } from "./exploitability/python-version.js";
+import { asRecord } from "./record.js";
+
+function packageRelease(
+  ecosystem: "npm" | "crates.io",
+  value: unknown,
+): PackagePin[] {
+  const pkg = asRecord(value);
+  const name = pkg?.["name"];
+  const version = pkg?.["version"];
+  const validName =
+    ecosystem === "npm" ? /^(?:@[\w.~-]+\/)?[\w~-][\w.~-]*$/u : /^[\w-]+$/u;
+  if (
+    typeof name !== "string" ||
+    !validName.test(name) ||
+    typeof version !== "string" ||
+    !semverValid(version)
+  )
+    return [];
+  return [{ ecosystem, name, version: version.trim() }];
+}
+
+function distribution(text: string): PackagePin[] {
+  // Core metadata uses email headers. The description can contain examples.
+  const headers = text
+    .split(/\r?\n\r?\n/u, 1)[0]!
+    .replace(/\r?\n[ \t]+/gu, " ");
+  const name = /^Name:(.*)$/imu.exec(headers)?.[1]?.trim();
+  const version = /^Version:(.*)$/imu.exec(headers)?.[1]?.trim();
+  if (
+    !name ||
+    !/^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/iu.test(name) ||
+    !version ||
+    !pythonVersionMatches(version, version)
+  )
+    return [];
+  return [{ ecosystem: "PyPI", name, version }];
+}
+
+function goModule(pair: string): PackagePin | undefined {
+  const match = /^([a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/[\w.~-]+)*)\s+(v\S+)$/u.exec(
+    pair,
+  );
+  if (match && semverValid(match[2]!))
+    return { ecosystem: "Go", name: match[1]!, version: match[2]! };
+}
+
+function goModules(text: string): PackagePin[] {
+  const pins: PackagePin[] = [];
+  let pending: { original: string; pin: PackagePin } | undefined;
+  for (const line of text.split(/\r?\n/u)) {
+    if (line.startsWith("# ")) {
+      pending = undefined;
+      const [left, right, extra] = line.slice(2).trim().split(" => ");
+      const original = goModule(left!);
+      if (!original || extra !== undefined) continue;
+      const pin = right ? goModule(right) : original;
+      if (pin) pending = { original: original.name, pin };
+    } else if (
+      pending &&
+      (line === pending.original || line.startsWith(pending.original + "/"))
+    ) {
+      // Unused requirements have headers too. Vendored imports retain the
+      // original module path even when the installed code is a replacement.
+      pins.push(pending.pin);
+      pending = undefined;
+    }
+  }
+  return pins;
+}
+
+export function installedMetadata(
+  path: string,
+): ((text: string) => PackagePin[]) | undefined {
+  if (
+    /(?:^|\/)(?:node_modules|vendor)\/(?:@[^/]+\/)?[^@./][^/]*\/package\.json$/u.test(
+      path,
+    )
+  )
+    return (text) => packageRelease("npm", JSON.parse(text));
+  if (
+    /(?:^|\/)[^/]+\.(?:dist-info\/METADATA|egg-info\/(?:PKG-INFO|METADATA))$/u.test(
+      path,
+    )
+  )
+    return distribution;
+  if (/(?:^|\/)vendor\/modules\.txt$/u.test(path)) return goModules;
+  if (
+    /(?:^|\/)(?:vendor|registry\/src\/[^/]+)\/[^/]+\/Cargo\.toml$/u.test(path)
+  )
+    return (text) => packageRelease("crates.io", parseToml(text)["package"]);
+}

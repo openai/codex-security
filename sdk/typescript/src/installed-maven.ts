@@ -1,0 +1,134 @@
+import { addAbortSignal } from "node:stream";
+import { buffer } from "node:stream/consumers";
+import { crc32 } from "node:zlib";
+import { SaxesParser } from "saxes";
+import { fromBufferPromise, fromFdPromise } from "yauzl";
+import type { PackagePin } from "./dependency-leads.js";
+import { MAX_ZIP_ENTRY_SIZE, MAX_ZIP_EXPANDED_SIZE } from "./runtime.js";
+
+function coordinates(
+  group: string | undefined,
+  artifact: string | undefined,
+  version: string | undefined,
+): PackagePin[] {
+  if (
+    !group ||
+    !artifact ||
+    !version ||
+    !/^[\w.-]+$/.test(group) ||
+    !/^[\w.-]+$/.test(artifact) ||
+    !/^[\w.+-]+$/.test(version) ||
+    version === "LATEST" ||
+    version === "RELEASE"
+  )
+    return [];
+  return [{ ecosystem: "Maven", name: group + ":" + artifact, version }];
+}
+
+function properties(bytes: Buffer) {
+  const fields = new Map<string, string>();
+  const property =
+    /^[ \t\f]*(groupId|artifactId|version)(?:[ \t\f]*[:=]|[ \t\f])(.*)$/gm;
+  for (const match of bytes.toString("latin1").matchAll(property))
+    fields.set(match[1]!, match[2]!.trim());
+  return coordinates(
+    fields.get("groupId"),
+    fields.get("artifactId"),
+    fields.get("version"),
+  );
+}
+
+function pomXml(bytes: Buffer) {
+  const parser = new SaxesParser({ xmlns: true });
+  const path: string[] = [];
+  const fields = new Map<string, string>();
+  let value: string | undefined;
+  parser.on("opentag", ({ local }) => {
+    path.push(local);
+    value = path.length <= 3 ? "" : undefined;
+  });
+  const append = (text: string) => {
+    if (value !== undefined) value += text;
+  };
+  parser.on("text", append);
+  parser.on("cdata", append);
+  parser.on("closetag", () => {
+    if (value !== undefined) fields.set(path.join("/"), value.trim());
+    path.pop();
+    value = undefined;
+  });
+  // Saxes does not resolve external entities. Never load the parent POM.
+  try {
+    parser.write(bytes.toString("utf8")).close();
+  } catch {
+    return [];
+  }
+  if (fields.get("project/packaging") === "pom") return [];
+  return coordinates(
+    fields.get("project/groupId") ?? fields.get("project/parent/groupId"),
+    fields.get("project/artifactId"),
+    fields.get("project/version") ?? fields.get("project/parent/version"),
+  );
+}
+
+export async function mavenPackages(
+  path: string,
+  bytesOrFd: Buffer | number,
+  signal: AbortSignal,
+): Promise<PackagePin[]> {
+  signal.throwIfAborted();
+  if (Buffer.isBuffer(bytesOrFd)) {
+    if (path.endsWith("pom.xml")) return pomXml(bytesOrFd);
+    if (path.endsWith("pom.properties")) return properties(bytesOrFd);
+  }
+
+  const pins: PackagePin[] = [];
+  const archives = [bytesOrFd];
+  // Share one expansion budget across all embedded libraries in the archive.
+  let remaining = MAX_ZIP_EXPANDED_SIZE;
+  while (archives.length) {
+    try {
+      const archive = archives.pop()!;
+      const ear = archive === bytesOrFd && /\.ear$/i.test(path);
+      // zip.close() would close the caller's validated file descriptor.
+      const zip =
+        typeof archive === "number"
+          ? await fromFdPromise(archive, { autoClose: false })
+          : await fromBufferPromise(archive);
+      for await (const entry of zip.eachEntry()) {
+        signal.throwIfAborted();
+        const metadata =
+          /^META-INF\/maven\/[^/]+\/[^/]+\/pom\.properties$/.test(
+            entry.fileName,
+          );
+        if (
+          !metadata &&
+          !/^(BOOT|WEB)-INF\/lib\/[^/]+\.jar$/i.test(entry.fileName) &&
+          !(ear && /^lib\/[^/]+\.jar$/i.test(entry.fileName))
+        )
+          continue;
+        if (
+          !entry.canDecodeFileData() ||
+          entry.uncompressedSize > MAX_ZIP_ENTRY_SIZE ||
+          entry.uncompressedSize > remaining
+        )
+          continue;
+        remaining -= entry.uncompressedSize;
+        try {
+          const stream = await zip.openReadStreamPromise(entry);
+          const content = await buffer(addAbortSignal(signal, stream));
+          if (crc32(content) !== entry.crc32) continue;
+          if (metadata) pins.push(...properties(content));
+          else archives.push(content);
+        } catch {
+          // A damaged entry does not invalidate its siblings.
+          signal.throwIfAborted();
+        }
+      }
+    } catch {
+      // A malformed archive may be one library among many.
+      signal.throwIfAborted();
+    }
+  }
+  return pins;
+}
