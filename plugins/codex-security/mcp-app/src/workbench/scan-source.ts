@@ -1,6 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { statSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { join, relative } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { resolvedPathText } from "../helpers/helper-files";
 import { offlineGitEnvironment } from "../helpers/inventory-git";
@@ -9,10 +8,11 @@ import { truncateUtf8 } from "../helpers/source-preview";
 import { isRecord } from "../record";
 import { databaseEncoding } from "./database";
 import { repositoryScope } from "./repository-scope";
+import { checkoutFailure } from "./scan-target";
 import { caseFold } from "./scan-text";
 
 // workbench_target.clean_worktree_content_digest(): the v1 empty tracked diff.
-const clean =
+export const cleanWorktreeDigest =
   "codex-security-snapshot/v1:sha256:1d74df0bc5da366ec7aad16a4841552de3d91d1cb5319d4e849096130ccb54eb";
 const objectId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 const maxBytes = 16000;
@@ -277,28 +277,14 @@ export function sourceForScan(database: DatabaseSync, scanId: string) {
     return;
   }
   const requested = requestedPaths(scan);
-  if (!requested || resolve(scan.path) !== scan.path) return;
+  if (!requested) return;
   const unavailable = {
     absolutePath: (_path: string) => undefined,
     excerpt: (_locations: Location[]) => null,
   };
-  if (row.target_inode === null) return unavailable;
-  try {
-    const metadata = statSync(scan.path, {
-      bigint: true,
-      throwIfNoEntry: false,
-    });
-    if (!metadata?.isDirectory() || resolvedPathText(scan.path) !== scan.path)
-      return unavailable;
-    const inode = BigInt.asUintN(64, metadata.ino);
-    if (
-      row.target_inode !==
-      (inode < 1n << 63n ? inode : "stat:" + inode.toString(16))
-    )
-      return unavailable;
-  } catch {
-    return;
-  }
+  const failure = checkoutFailure(scan.path, row.target_inode);
+  if (failure === undefined) return;
+  if (failure !== null) return unavailable;
   let uncertain = false;
   function absolutePath(path: string) {
     if (!parts(path)) return;
@@ -318,7 +304,7 @@ export function sourceForScan(database: DatabaseSync, scanId: string) {
     if (
       !locations.length ||
       scan.revision === "unversioned" ||
-      (scan.snapshot !== null && scan.snapshot !== clean) ||
+      (scan.snapshot !== null && scan.snapshot !== cleanWorktreeDigest) ||
       scan.diff === "working_tree" ||
       (scan.mode === "diff" && scan.diff !== "commit" && scan.diff !== "range")
     )

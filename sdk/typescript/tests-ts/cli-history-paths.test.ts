@@ -74,7 +74,7 @@ test.skipIf(process.platform === "win32")(
 );
 
 test.skipIf(process.platform !== "linux")(
-  "Node lists the current Git checkout and selects its completed scan without Python",
+  "Node lists the current Git checkout and shows its completed scan without Python",
   async () => {
     await using dir = await scopedTemporaryDirectory("scan-history-");
     const root = await realpath(dir.path);
@@ -107,6 +107,15 @@ test.skipIf(process.platform !== "linux")(
     expect(JSON.parse(listed.stdout).scans).toMatchObject([
       { scanId: local!.scanId, targetPath: repository, recipeAvailable: false },
     ]);
+
+    const shown = await history("scans", "show", local!.scanId.slice(0, 12));
+    expect(shown.status, shown.stderr).toBe(0);
+    expect(JSON.parse(shown.stdout)).toMatchObject({
+      scanId: local!.scanId,
+      targetPath: repository,
+      progress: { status: "complete" },
+      findings: [],
+    });
 
     const findings = await history("findings", "list");
     expect(findings.status, findings.stderr).toBe(0);

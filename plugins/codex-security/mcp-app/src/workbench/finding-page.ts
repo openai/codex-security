@@ -1,3 +1,4 @@
+import type { DatabaseSync } from "node:sqlite";
 import { hash } from "node:crypto";
 import { databaseEncoding, readHistory } from "./database";
 import { severityOrder, validPage } from "./finding-index";
@@ -35,9 +36,106 @@ const rank = severityOrder
   .map((level, i) => `WHEN '${level}' THEN ${i}`)
   .join(" ");
 
+export const scanFindingLimit = 20;
+
+function needsPython(
+  database: DatabaseSync,
+  scanId: string,
+  completed: boolean,
+) {
+  // Python checks the seal and may backfill any legacy occurrence before
+  // paging, including occurrences outside the requested filters and offset.
+  return (
+    database
+      .prepare("SELECT 1 FROM sqlite_schema WHERE name = 'scan_admissions'")
+      .get() ||
+    (completed &&
+      database
+        .prepare(
+          "SELECT 1 FROM finding_occurrences WHERE scan_id = ? AND details_json = '{}' LIMIT 1",
+        )
+        .get(scanId))
+  );
+}
+
+function pageRows(
+  database: DatabaseSync,
+  from: string,
+  values: string[],
+  limit: number,
+  offset: number,
+  sort?: string,
+) {
+  return database
+    .prepare(
+      `
+    SELECT json_object(${columns}) AS occurrence ${from}
+    ORDER BY CASE o.severity ${rank} ELSE 5 END ${sort === "severity_asc" ? "DESC" : "ASC"}, o.created_at, o.id
+    LIMIT ? OFFSET ?
+  `,
+    )
+    .all(...values, limit, offset)
+    .map((row) => JSON.parse(String(row.occurrence)) as FindingOccurrence);
+}
+
+export function scanFindings(
+  database: DatabaseSync,
+  scanId: string,
+  completed: boolean,
+  occurrenceId?: string,
+) {
+  if (needsPython(database, scanId, completed)) return;
+  const rows = pageRows(
+    database,
+    "FROM finding_occurrences o WHERE o.scan_id=?",
+    [scanId],
+    scanFindingLimit,
+    0,
+  );
+  if (occurrenceId !== undefined) {
+    const id = stripScanText(occurrenceId);
+    if (!id) throw new Error("occurrence-id is required.");
+    if ([...id].length > 256)
+      throw new Error("Text value must be no longer than 256 characters.");
+    if (!rows.some((row) => row.id === id)) {
+      const selected = database
+        .prepare(
+          `
+        SELECT scan_id, json_object(${columns}) AS occurrence
+        FROM finding_occurrences o WHERE o.id=?
+      `,
+        )
+        .get(id);
+      if (!selected)
+        throw new Error("Codex Security finding occurrence not found.");
+      if (selected.scan_id !== scanId)
+        throw new Error("This finding does not belong to the selected scan.");
+      rows.push(JSON.parse(String(selected.occurrence)) as FindingOccurrence);
+    }
+  }
+  const findings = renderFindings(database, scanId, rows);
+  if (!findings) return;
+  const counts = database
+    .prepare(
+      `
+    SELECT severity,count(*) AS n FROM finding_occurrences WHERE scan_id=? GROUP BY severity
+  `,
+    )
+    .all(scanId);
+  const findingCount = counts.reduce((total, row) => total + Number(row.n), 0);
+  return {
+    findings,
+    findingCount,
+    findingsTruncated: findingCount > findings.length,
+    severityCounts: Object.fromEntries(
+      counts.map((row) => [String(row.severity), row.n]),
+    ),
+  };
+}
+
 export function listFindings(path: string, request: FindingPageRequest) {
   const {
-    limit = 20,
+    limit = scanFindingLimit,
     offset = 0,
     severity,
     sort,
@@ -52,27 +150,12 @@ export function listFindings(path: string, request: FindingPageRequest) {
   )
     return { requiresPython: true };
   return readHistory(path, false, (database) => {
-    if (
-      database
-        .prepare("SELECT 1 FROM sqlite_schema WHERE name = 'scan_admissions'")
-        .get()
-    )
-      return { requiresPython: true };
     const scanId = resolveScanId(database, request.scanId);
     const scan = database
       .prepare("SELECT status FROM scans WHERE id = ?")
       .get(scanId);
     if (!scan) throw new Error("Codex Security scan not found.");
-    // Python checks the seal and may backfill *any* legacy occurrence before
-    // paging, including occurrences outside the requested filters and offset.
-    if (
-      scan.status === "complete" &&
-      database
-        .prepare(
-          "SELECT 1 FROM finding_occurrences WHERE scan_id = ? AND details_json = '{}' LIMIT 1",
-        )
-        .get(scanId)
-    )
+    if (needsPython(database, scanId, scan.status === "complete"))
       return { requiresPython: true };
 
     const decoder = new TextDecoder(databaseEncoding(database), {
@@ -114,23 +197,9 @@ export function listFindings(path: string, request: FindingPageRequest) {
     const total = Number(
       database.prepare("SELECT count(*) AS n " + from).get(...values)!.n,
     );
-    const rows = database
-      .prepare(
-        `
-      SELECT json_object(${columns}) AS occurrence ${from}
-      ORDER BY CASE o.severity ${rank} ELSE 5 END ${sort === "severity_asc" ? "DESC" : "ASC"}, o.created_at, o.id
-      LIMIT ? OFFSET ?
-    `,
-      )
-      .all(...values, limit, offset);
+    const rows = pageRows(database, from, values, limit, offset, sort);
     if (requiresPython) return { requiresPython: true };
-    const findings = renderFindings(
-      database,
-      scanId,
-      rows.map(
-        (row) => JSON.parse(String(row.occurrence)) as FindingOccurrence,
-      ),
-    );
+    const findings = renderFindings(database, scanId, rows);
     if (!findings) return { requiresPython: true };
     const nextOffset = offset + rows.length;
     return {

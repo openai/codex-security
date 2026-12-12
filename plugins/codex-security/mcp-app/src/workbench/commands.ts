@@ -42,6 +42,7 @@ import {
   type RepositoryList,
 } from "./finding-index";
 import { listFindings, type FindingPageRequest } from "./finding-page";
+import { getScan, type ScanContextRequest } from "./scan-context";
 import { scanFeedback } from "./scan-feedback";
 import { listScans, type ScanList } from "./scan-list";
 import { readScanRecipe, renameScan } from "./scan-metadata";
@@ -84,6 +85,7 @@ export async function workbenchCommand(
   }
   const metadata = payload as { scanId: string; name: string };
   if (
+    command === "get-scan" ||
     command === "get-scan-recipe" ||
     command === "get-scan-progress" ||
     command === "rename-scan" ||
@@ -92,6 +94,21 @@ export async function workbenchCommand(
   ) {
     if (typeof metadata?.scanId !== "string")
       throw new Error(`${command} requires payload.scanId.`);
+    if (command === "get-scan") {
+      // Never treat an authenticated model request or a target recheck as
+      // a plain history read. Python owns those authorization checks.
+      if (
+        Object.keys(metadata).some(
+          (key) =>
+            !["scanId", "occurrenceId", "includeCoverageDetails"].includes(key),
+        )
+      )
+        return { requiresPython: true };
+      return getScan(
+        workbenchDatabasePath(stateDirectory),
+        payload as ScanContextRequest,
+      );
+    }
     if (command === "list-findings")
       return listFindings(
         workbenchDatabasePath(stateDirectory),
