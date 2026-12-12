@@ -459,6 +459,7 @@ export async function restoreScanArtifact(
   [directory, device, inode]: readonly [string, string, string],
   relativePath: string,
   contents: Uint8Array,
+  ownerReadWrite = false,
 ) {
   const name = portableRelativePath(relativePath, "scan-local output");
   const reader = openScanReadRoot(directory, true);
@@ -469,13 +470,14 @@ export async function restoreScanArtifact(
         "Scan directory changed after artifact restoration setup.",
       );
     try {
-      if (await reader.matches(name, contents)) return;
+      // An editable projection must also restore the mode of an existing copy.
+      if (!ownerReadWrite && (await reader.matches(name, contents))) return;
     } catch (error) {
       // A follow-up can remove read permission. Replacement still requires
       // a regular file and the same verified parent chain.
       if ((error as NodeJS.ErrnoException).code !== "EACCES") throw error;
     }
-    reader.publishFile(name, Buffer.from(contents));
+    reader.publishFile(name, Buffer.from(contents), ownerReadWrite);
   } finally {
     reader.close();
   }

@@ -343,7 +343,32 @@ export function repositoryScopeReader(
         byPath.has(canonical) && process.env.CODEX_SECURITY_GIT === undefined
           ? (recordedTools ??= historyTools(database, targets, canonical))
           : historyTools(database, targets, canonical);
-      if (!tools) return;
+      if (!tools) {
+        // A plain directory may have become a repository after its scans.
+        // Legacy records without checkout boundaries cannot authorize Git
+        // discovery. Retain only the exact directory's unversioned history.
+        if (!target || target.identity !== null || target.root !== null) return;
+        const owner = statSync(target.path, { bigint: true });
+        if (!owner.isDirectory()) return;
+        const rows = database.prepare(`
+          SELECT target_id, target_revision, repository_generation, target_device, target_inode
+          FROM scans WHERE target_id=? OR target_path=?`);
+        rows.setReadBigInts(true);
+        let found = false;
+        for (const row of iterateRows(rows, [target.id, target.path])) {
+          if (
+            row.target_id !== target.id ||
+            row.target_revision !== "unversioned" ||
+            row.repository_generation !== null ||
+            row.target_device !== filesystemId(owner.dev) ||
+            row.target_inode !== filesystemId(owner.ino)
+          )
+            return;
+          found = true;
+        }
+        if (!found) return;
+        return { path, targetId: target.id, ...scanFilter(null, target.id) };
+      }
       const inspect = (selected: string) =>
         gitGeneration(selected, tools.git, tools.stat);
       let live = inspect(target?.path ?? path);

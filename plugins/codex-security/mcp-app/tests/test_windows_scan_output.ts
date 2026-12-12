@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {
+import fs, {
   mkdirSync,
   lstatSync,
   renameSync,
@@ -7,18 +7,20 @@ import {
   readFileSync,
   readdirSync,
 } from "node:fs";
-import { join } from "node:path";
+import { syncBuiltinESMExports } from "node:module";
+import { basename, join, resolve, win32 } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, test } from "node:test";
 import { importSource } from "./import-module.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { open } from "./workbench-database-fixture.ts";
 
 // Exercise the Windows branches even on POSIX test hosts. Keep the native
 // filesystem and path separators so these tests also run on Windows itself.
 const options = {
   define: { "process.platform": '"win32"', "process.geteuid": "undefined" },
 };
-const { archiveTransaction } = await importSource(
+const { archiveTransaction, restoreArchive } = await importSource(
   "src/workbench/scan-archive.ts",
   options,
 );
@@ -36,6 +38,57 @@ const { scanWriteCommand } = await importSource(
 );
 const tmp = createTemporaryDirectories(true);
 after(() => tmp.cleanup());
+
+test("Windows archives and restores only into vacant destinations", async (t) => {
+  const dir = await tmp.create("windows-archive-");
+  const scanDir = join(dir, "x".repeat(237));
+  mkdirSync(scanDir);
+  fs.writeFileSync(join(scanDir, "original"), "kept");
+  const db = open(t);
+  const rename = fs.renameSync;
+  if (process.platform !== "win32") t.mock.method(win32, "resolve", resolve);
+  t.mock.method(fs, "mkdtempSync", () => {
+    throw new Error("Windows mkdtemp does not accept long archive names");
+  });
+  let collision: string | undefined;
+  t.mock.method(fs, "renameSync", (from: string, to: string) => {
+    assert.equal(
+      fs.existsSync(to),
+      false,
+      "Windows requires an absent destination",
+    );
+    if (!collision) {
+      collision = to;
+      mkdirSync(to);
+      throw Object.assign(new Error("Destination occupied"), { code: "EPERM" });
+    }
+    rename(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  const archive = () =>
+    archiveTransaction(
+      db,
+      { scanDir, archiveExisting: true },
+      "now",
+      (move: () => string) => move(),
+    );
+  assert.throws(archive, /Destination occupied/);
+  assert.ok(collision && fs.existsSync(collision));
+  const archivedScanDir = archive();
+  assert.equal(basename(archivedScanDir).length, 255);
+  assert.equal(readFileSync(join(archivedScanDir, "original"), "utf8"), "kept");
+  const restore = () => restoreArchive(db, { scanDir, archivedScanDir });
+  fs.writeFileSync(join(scanDir, "new"), "retain");
+  assert.throws(restore);
+  assert.equal(readFileSync(join(scanDir, "new"), "utf8"), "retain");
+  fs.unlinkSync(join(scanDir, "new"));
+  assert.equal(restore().disposition, "restored");
+  assert.equal(readFileSync(join(scanDir, "original"), "utf8"), "kept");
+});
 
 test("Windows output registration preserves pre-checkpoint identity and rolls back an uncommitted guard", async (t) => {
   const dir = await tmp.create("scan-identity-");

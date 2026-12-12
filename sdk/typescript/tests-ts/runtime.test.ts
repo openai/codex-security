@@ -1101,6 +1101,10 @@ for await (const line of createInterface({ input: process.stdin })) {
           return JSON.stringify({ installedPath: installed, version: "1.2.3" });
         },
       };
+      // SetAccessControl propagates to existing children. Keep the staged
+      // plugin and manifest readable while new receipts inherit the bad ACL.
+      for (const directory of ["plugins", ".agents"])
+        setWindowsTestDacl(join(marketplace, directory), full);
       setWindowsTestDacl(
         marketplace,
         "D:P" + deny + "(A;;FA;;;" + user + ")" + system,

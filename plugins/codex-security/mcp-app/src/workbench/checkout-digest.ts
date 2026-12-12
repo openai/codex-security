@@ -13,7 +13,7 @@ import {
   readdirSync,
   readlinkSync,
 } from "node:fs";
-import { tmpdir, devNull } from "node:os";
+import { tmpdir } from "node:os";
 import { join, resolve, relative } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { offlineGitEnvironment } from "../helpers/inventory-git";
@@ -465,7 +465,7 @@ export async function worktreeContentDigest(
     ":(top,glob,exclude)**/.svn",
     ":(top,glob,exclude)**/.svn/**",
   ];
-  async function calculate(stable: boolean) {
+  function trackedDiff(stable: boolean) {
     const config = stable
       ? [
           "-c",
@@ -488,15 +488,23 @@ export async function worktreeContentDigest(
           "--find-renames=50%",
           "-l1000",
           "--submodule=short",
-          "-O",
-          devNull,
         ]
       : [];
-    // A private include avoids argv size limits and preserves driver-name bytes.
-    let temporary;
+    const temporary =
+      stable && (process.platform === "win32" || driverNames.length > 0)
+        ? mkdtempSync(join(resolve(tmpdir()), "codex-security-diff-"))
+        : undefined;
     try {
-      if (stable && driverNames.length) {
-        temporary = mkdtempSync(join(tmpdir(), "codex-security-diff-"));
+      // Override diff.orderFile with an empty file. Git for Windows rejects
+      // Node's null device path. Keep the usual POSIX path when no scratch
+      // directory is needed for driver configuration.
+      if (stable) {
+        const order = temporary ? join(temporary, "order") : "/dev/null";
+        if (temporary) writeFileSync(order, "", { mode: 0o600, flag: "wx" });
+        display.push("-O", order);
+      }
+      // A private include avoids argv size limits and preserves driver-name bytes.
+      if (temporary && driverNames.length) {
         const file = join(temporary, "drivers");
         const text = driverNames
           .map((key) => {
@@ -510,7 +518,7 @@ export async function worktreeContentDigest(
         });
         config.push("-c", "include.path=" + file);
       }
-      const diff = run(
+      return run(
         [
           ...config,
           "--no-literal-pathspecs",
@@ -527,18 +535,18 @@ export async function worktreeContentDigest(
         ],
         stable ? { GIT_DIFF_OPTS: "" } : undefined,
       );
-      if (diff.status !== 0) return;
-      const hash = trackedHash(diff.stdout, stable);
-      const names = untrackedNames(git, root, paths, replay);
-      if (
-        !names ||
-        !(await appendUntracked(hash, root, names, git, replayModes))
-      )
-        return;
-      return format + ":sha256:" + hash.digest("hex");
     } finally {
       if (temporary) rmSync(temporary, { recursive: true, force: true });
     }
+  }
+  async function calculate(stable: boolean) {
+    const diff = trackedDiff(stable);
+    if (diff.status !== 0) return;
+    const hash = trackedHash(diff.stdout, stable);
+    const names = untrackedNames(git, root, paths, replay);
+    if (!names || !(await appendUntracked(hash, root, names, git, replayModes)))
+      return;
+    return format + ":sha256:" + hash.digest("hex");
   }
   const current = await calculate(true);
   if (current && expected != null && current !== expected) {

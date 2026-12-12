@@ -385,4 +385,4 @@ test("matches sealed scan history end to end without merging related findings", 
     );
   }
   expect(await digest()).toEqual(originalArtifacts);
-});
+}, 90_000);

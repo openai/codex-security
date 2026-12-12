@@ -17,7 +17,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { devNull, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { mock } from "node:test";
@@ -59,11 +59,6 @@ const root = realpathSync(mkdtempSync(join(tmpdir(), "source-scopes-")));
 const repo = join(root, "repository");
 const state = join(root, "state");
 const scanRoot = join(root, "scans");
-const gitEnvironment = {
-  ...process.env,
-  GIT_CONFIG_GLOBAL: devNull,
-  GIT_CONFIG_NOSYSTEM: "1",
-};
 const git = (...args: string[]) => runGit(args);
 function runGit(args: string[], input?: string) {
   return execFileSync(
@@ -77,7 +72,7 @@ function runGit(args: string[], input?: string) {
       "commit.gpgsign=false",
       ...args,
     ],
-    { cwd: repo, env: gitEnvironment, input, encoding: "utf8", stdio: "pipe" },
+    { cwd: repo, input, encoding: "utf8", stdio: "pipe" },
   ).trim();
 }
 function write(name: string, content: string) {
@@ -321,8 +316,6 @@ function replacementFilters() {
       GIT_CONFIG_KEY_0: "http.extraHeader",
       GIT_CONFIG_VALUE_0: "SYNTHETIC_GIT_CREDENTIAL",
       SYNTHETIC_FILTER_MARKER: marker,
-      GIT_CONFIG_GLOBAL: devNull,
-      GIT_CONFIG_NOSYSTEM: "1",
     },
   );
   assert.equal(existsSync(marker), false);
@@ -340,7 +333,6 @@ function replacementSnapshot() {
   git("reset", "--hard", historical);
   for (const ref of ["refs/replace/", "refs/synthetic-replacements/"]) {
     process.env.GIT_REPLACE_REF_BASE = ref;
-    Object.assign(gitEnvironment, { GIT_REPLACE_REF_BASE: ref });
     git("replace", historical, replacement);
     git("reset", "--hard", historical);
     assert.equal(git("status", "--porcelain"), "");
@@ -717,6 +709,11 @@ const scenarios: Record<string, () => void | Promise<void>> = {
   worktrees,
 };
 try {
+  // Git for Windows cannot use Node's null device as a config file. Isolate
+  // both fixture commands and workbench subprocesses from host configuration.
+  process.env.GIT_CONFIG_GLOBAL = join(root, "global.gitconfig");
+  process.env.GIT_CONFIG_NOSYSTEM = "1";
+  writeFileSync(process.env.GIT_CONFIG_GLOBAL, "", { flag: "wx" });
   mkdirSync(repo);
   git("init", "--quiet");
   if (scenario.startsWith("writer_")) writer(scenario.slice("writer_".length));

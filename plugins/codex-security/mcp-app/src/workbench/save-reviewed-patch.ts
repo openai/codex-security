@@ -230,9 +230,14 @@ export async function prepareReviewedPatch(
               throw new Error(
                 "Patch digest does not match the scan-local patch file.",
               );
+            // Windows FlushFileBuffers requires a handle with write access.
             const fd = openSync(
               destination,
-              constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW,
+              process.platform === "win32"
+                ? constants.O_RDWR
+                : constants.O_RDONLY |
+                    constants.O_NONBLOCK |
+                    constants.O_NOFOLLOW,
             );
             try {
               if (!sameVersion(info, fstatSync(fd, { bigint: true })))

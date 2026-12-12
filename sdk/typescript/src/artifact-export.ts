@@ -204,6 +204,7 @@ export async function writeThreatModel(
       ],
       name,
       model.contents,
+      true,
     );
     return "";
   } catch (error) {

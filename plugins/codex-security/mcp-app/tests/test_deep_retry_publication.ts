@@ -22,11 +22,8 @@ import {
 
 const { archiveDirectory } = await importSource("src/deep-scan/artifacts.ts");
 const { scanWriteCommand } = await importSource("src/workbench/scan-draft.ts");
-const { captureWorkers, unchangedWorkers } = await importSource(
+const { captureWorkers, unchangedSelection } = await importSource(
   "src/workbench/retained-workers.ts",
-);
-const { unchangedParent } = await importSource(
-  "src/workbench/frozen-parent.ts",
 );
 const { deepScanCommand } = await importSource("src/workbench/deep-state.ts");
 const { completionScan, workbenchCompletionBinding } = await importSource(
@@ -213,7 +210,7 @@ for (const retry of [true, false]) {
         (await read("findings.json")).findings.length,
         retry ? 3 : 1,
       );
-      assert.ok(retry ? unchangedWorkers(db, scan()) : unchangedParent(scan()));
+      assert.ok(unchangedSelection(db, scan()));
     },
   );
 }

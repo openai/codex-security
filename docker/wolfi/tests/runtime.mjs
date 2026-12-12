@@ -77,6 +77,12 @@ writeFileSync(source, original);
 const git = (...args) => run("git", ["-C", repo, ...args]);
 git("init", "-q"); git("add", "hello.mjs");
 git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture");
+// A working stat applet alone does not guarantee the evidence needed to
+// bind repository history. Check the exact probes on this scan's filesystem.
+const gitDir = join(repo, ".git");
+const stat = (...args) => run("/usr/bin/stat", [...args, "--", gitDir], {env:{LC_ALL:"C", TZ:"UTC0"}});
+assert.match(stat("--format=%f %i %W %w"), /^[a-f0-9]+ \d+ [1-9]\d* [^.]+\.\d{9} \+0000$/);
+assert.match(stat("--file-system", "--format=%i"), /^[a-f0-9]{1,16}$/);
 // /input is a writable, disposable tmpfs in this test. Use the exact same
 // child in both cases to distinguish Codex confinement from a Docker mount.
 const probe = ["--input-type=module", "-e", `

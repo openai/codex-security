@@ -826,6 +826,7 @@ async function projectSavedModel(scanDir: string, schemaDirectory?: string) {
       ],
       name,
       model.contents,
+      true,
     );
   } catch (error) {
     if (

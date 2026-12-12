@@ -12,6 +12,8 @@ contents:
     - c-ares=1.34.9-r0
     - ca-certificates-bundle=20261020-r0
     - "@LOCAL_PACKAGE@"
+    # Git checkout identities require stat's filesystem ID and nanosecond birth time.
+    - coreutils=9.12-r8
     - cyrus-sasl-heimdal-libs=2.1.28-r58
     - gdbm=1.26-r8
     - git=2.56.1-r4
@@ -24,6 +26,8 @@ contents:
     - krb5-conf=1.0-r10
     - krb5-libs=1.22.2-r5
     - ld-linux-2.44=2.44-r32
+    - libacl1=2.4.0-r6
+    - libattr1=2.6.0-r6
     - libbrotlicommon1=1.2.1-r1
     - libbrotlidec1=1.2.1-r1
     - libbrotlienc1=1.2.1-r1

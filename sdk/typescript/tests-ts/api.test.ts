@@ -1779,7 +1779,7 @@ describe("CodexSecurity orchestration", () => {
       await mkdir(join(pluginRoot, "mcp"), { recursive: true });
       const afterRename = boundary === "commit" || boundary === "rollback";
       const framedArgument = "--fixture-message=出力\0literal\nsecond line";
-      // Gate the real SQLite insertion from a worker so its synchronous
+      // Gate the real SQLite write from a worker so its synchronous
       // transaction can wait for a cancellation without yielding to the event loop.
       const gate = `
         const { workerData } = require("node:worker_threads");
@@ -1812,7 +1812,9 @@ if (request.args?.[0] === "register-cli-scan") {
   if (${afterRename || guardCreated || fresh}) {
     const original = DatabaseSync.prototype.prepare;
     DatabaseSync.prototype.prepare = function(sql, ...args) {
-      if (/INSERT INTO scans\\b/i.test(sql)) {
+      const guardCreated = ${guardCreated};
+      if (guardCreated ? /UPDATE scans SET windows_resume_output_identity/i.test(sql) : /INSERT INTO scans\\b/i.test(sql)) {
+        if (guardCreated) assert.ok(fs.lstatSync(${JSON.stringify(join(scanDir, ".codex-security-resume"))}).isDirectory());
         // A nested BEGIN must fail even on Node 22.13, before isTransaction.
         assert.throws(() => this.exec("BEGIN"), /within a transaction/);
         pause();
@@ -8709,6 +8711,7 @@ await import(pathToFileURL(process.argv[1]));
       {
         ...scanRuntimeDependencies(codexHome, scanDir),
         prepareRuntime: runtimePreparer(codexHome, () => ({
+          environment: { PATH: process.env["PATH"] ?? "" },
           plugin: {
             ...preparedRuntime(codexHome).plugin,
             pluginRoot,

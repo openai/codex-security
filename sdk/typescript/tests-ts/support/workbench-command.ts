@@ -42,6 +42,24 @@ export function scanRegistrationArguments(
   ];
 }
 
+function aliasIdentity(path: string) {
+  if (process.platform !== "win32") return statSync(path, { bigint: true });
+  // Seed the volume and file IDs that the Node workbench reads. Bun can
+  // report different values for a Windows junction and its destination.
+  const [dev, ino] = execFileSync(
+    "node",
+    [
+      "-e",
+      'const {dev, ino} = require("node:fs").statSync(process.argv[1], {bigint: true}); console.log(String(dev), String(ino))',
+      path,
+    ],
+    { encoding: "utf8" },
+  )
+    .trim()
+    .split(" ");
+  return { dev: BigInt(dev!), ino: BigInt(ino!) };
+}
+
 export function seedAliasFindings(
   state: string,
   repository: string,
@@ -61,7 +79,7 @@ export function seedAliasFindings(
     ["canonical", repository],
     ["alias", alias],
   ] as const) {
-    const stat = statSync(path, { bigint: true });
+    const stat = aliasIdentity(path);
     db.prepare(
       "INSERT INTO security_targets(id,current_path,display_name,created_at,updated_at) VALUES(?,?,?,?,?)",
     ).run(id, path, id, timestamp, timestamp);

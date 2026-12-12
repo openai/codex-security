@@ -247,6 +247,13 @@ async function readTargets(
         snapshot.checkouts,
         signal,
       );
+    else if (environmentEntry(environment, "CODEX_SECURITY_GIT"))
+      await selectSavedGit(
+        currentDirectory,
+        environment,
+        snapshot.checkouts,
+        signal,
+      );
     return snapshot;
   } catch (error) {
     signal?.throwIfAborted();
@@ -487,6 +494,35 @@ function completedScans(database: RuntimeDatabase): ScanTarget[] {
     );
 }
 
+// Pin a trusted host Git or disable it for this workflow, including retries
+// after a local deduplication commit whose acknowledgement was lost.
+async function selectSavedGit(
+  directory: string,
+  environment: ProcessEnvironment,
+  checkouts: SavedBoundaries,
+  signal?: AbortSignal,
+) {
+  // Resolve metadata with a host Git, never a Git executable from any candidate checkout.
+  const protectedRoots = await savedDiscoveryRoots(
+    checkouts,
+    [directory, ...checkouts.byTarget.keys()],
+    signal,
+  );
+  const configured = environmentEntry(environment, "CODEX_SECURITY_GIT");
+  const inspected =
+    configured === "" || (!checkouts.complete && !isAbsolute(configured ?? ""))
+      ? { executable: null, environment }
+      : await inspectTrustedExecutable(
+          configured ?? "git",
+          environment,
+          protectedRoots,
+        );
+  for (const key of Object.keys(environment))
+    if (key.toUpperCase() === "CODEX_SECURITY_GIT") delete environment[key];
+  environment["CODEX_SECURITY_GIT"] = inspected.executable ?? "";
+  return inspected;
+}
+
 async function latestTargets(
   scans: ScanTarget[],
   directory: string,
@@ -501,25 +537,12 @@ async function latestTargets(
   let gitMatchingUnavailable = false;
   const caller = await gitMarkerRoot(directory, signal, "outermost");
   if (caller !== null) {
-    // Resolve metadata with a host Git, never a Git executable from any candidate checkout.
-    const protectedRoots = await savedDiscoveryRoots(
+    const inspected = await selectSavedGit(
+      directory,
+      environment,
       checkouts,
-      [directory, ...checkouts.byTarget.keys()],
       signal,
     );
-    const configured = environmentEntry(environment, "CODEX_SECURITY_GIT");
-    const inspected =
-      configured === "" ||
-      (!checkouts.complete && !isAbsolute(configured ?? ""))
-        ? { executable: null, environment }
-        : await inspectTrustedExecutable(
-            configured ?? "git",
-            environment,
-            protectedRoots,
-          );
-    for (const key of Object.keys(environment))
-      if (key.toUpperCase() === "CODEX_SECURITY_GIT") delete environment[key];
-    environment["CODEX_SECURITY_GIT"] = inspected.executable ?? "";
     gitMatchingUnavailable = inspected.executable === null;
     if (inspected.executable !== null) {
       const git = {

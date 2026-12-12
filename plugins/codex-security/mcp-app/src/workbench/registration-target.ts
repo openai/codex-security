@@ -149,8 +149,12 @@ export async function captureTarget(
     snapshot = digest;
   } else {
     const git = inspected.tools.git;
-    const root = inspected.git("rev-parse", "--show-toplevel");
-    if (!root || !objectId.test(revision)) return;
+    // Git for Windows reports POSIX separators, while the scan reader
+    // requires native absolute paths before opening untracked files.
+    const root = inspected
+      .git("rev-parse", "--show-toplevel")
+      ?.replaceAll("/", sep);
+    if (!root || !isAbsolute(root) || !objectId.test(revision)) return;
     const prefix = relative(root, path).split(sep).join("/") || ".";
     if (isAbsolute(prefix) || prefix === ".." || prefix.startsWith("../"))
       return;

@@ -43,11 +43,10 @@ test("scans list retains actual SQLite diagnostics and recovery advice", async (
       }),
     );
     expect(stdout).toBe("");
-    expect(stderr).toContain("Traceback");
     expect(stderr).toContain(
-      "sqlite3.OperationalError: unable to open database file",
+      "Could not run the Codex Security workbench: unable to open database file",
     );
-    expect(stderr).toContain(database);
+    expect(stderr).toContain(`Workbench database: ${database}`);
     expect(stderr).toContain("SQLite journal files are writable");
     expect(stderr.match(/CODEX_SECURITY_STATE_DIR/gu)).toHaveLength(1);
   } finally {

@@ -149,9 +149,16 @@ test(
     writeFileSync(join(root, ".git/info/attributes"), "*.md diff=sample\n");
     const source = join(root, "README.md");
     writeFileSync(source, "new\nline\n");
+    writeFileSync(join(root, "second.md"), "another change\n");
+    git("add", "second.md");
     const snapshot = () => worktreeContentDigest(gitPath, root, ".");
     const original = await snapshot();
     assert.ok(original);
+    const order = join(root, ".git/info/order");
+    writeFileSync(order, "second.md\n");
+    git("config", "diff.orderFile", order);
+    assert.equal(git("diff", "--name-only", "HEAD"), "second.md\nREADME.md\n");
+    assert.equal(await snapshot(), original);
     git("config", "diff.sample.binary", "true");
     git("config", "diff.noprefix", "true");
     git("config", "diff.algorithm", "patience");
@@ -386,5 +393,32 @@ test(
     symlinkSync(gitPath, candidate);
     process.env.CODEX_SECURITY_GIT = candidate;
     assert.throws(() => scope(root), /outside the protected repository/);
+  },
+);
+
+test(
+  "a legacy unversioned directory can be read through an alias without authorizing Git",
+  linux,
+  async (t) => {
+    const { dir, init } = await checkout(t);
+    const { db, record, list, scope } = await registration(t);
+    const path = join(dir, "plain");
+    mkdirSync(path);
+    record(path, "plain-scan");
+    db.exec("UPDATE security_targets SET git_checkout_root=NULL");
+    init("plain");
+    const alias = join(dir, "alias");
+    symlinkSync(path, alias);
+    delete process.env.CODEX_SECURITY_GIT;
+    assert.deepEqual(list(alias), ["plain-scan"]);
+    assert.equal(scope(alias)?.checkout, undefined);
+    db.exec("UPDATE scans SET target_revision='rev'");
+    assert.equal(scope(alias), undefined);
+    db.exec(
+      "UPDATE scans SET target_revision='unversioned',target_device=NULL",
+    );
+    assert.equal(scope(alias), undefined);
+    db.exec("UPDATE scans SET target_inode=NULL");
+    assert.equal(scope(alias), undefined);
   },
 );

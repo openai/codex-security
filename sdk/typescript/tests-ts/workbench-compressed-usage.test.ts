@@ -163,8 +163,10 @@ async function nodeReader({
     `
     import assert from "node:assert/strict";
     import {realpathSync} from "node:fs";
+    import {toNamespacedPath} from "node:path";
     import {fileURLToPath} from "node:url";
-    assert.equal(realpathSync(process.execPath),realpathSync(process.env.EXPECTED_RUNTIME));
+    const canonical = path => toNamespacedPath(realpathSync.native(path));
+    assert.equal(canonical(process.execPath),canonical(process.env.EXPECTED_RUNTIME));
     const helper=${JSON.stringify(pathToFileURL(join(PLUGIN_ROOT, "mcp", "helpers.mjs")).href)};
     process.argv[1]=fileURLToPath(helper);
     await import(helper);
@@ -184,18 +186,23 @@ console.log(JSON.stringify(usage));`;
   const childEnv: NodeJS.ProcessEnv = { ...env, PATH: "" };
   for (const key of Object.keys(childEnv)) {
     if (key.toUpperCase() === "CODEX_MCP_NODE_PATH") delete childEnv[key];
-    if (key.toUpperCase() === "PATH") childEnv[key] = "";
+    if (key.toUpperCase() === "PATH") delete childEnv[key];
   }
   const invoke = ["--input-type=module", "--eval", script];
   return async (
-    mode: "automatic" | "configured" | "bundled",
+    mode: "automatic" | "configured" | "bundled" | "untrusted",
     args = readArgs,
   ) => {
     const plugin = mode === "bundled" ? PLUGIN_ROOT : root;
     const { stdout } = await promisify(execFile)(
       node,
       [...invoke, plugin, mode, ...args],
-      { env: childEnv },
+      {
+        env: {
+          ...childEnv,
+          PATH: mode === "untrusted" ? join(root, "repository") : "",
+        },
+      },
     );
     return JSON.parse(stdout);
   };
@@ -293,6 +300,22 @@ test("reads complete compressed frames without PATH using the current or configu
       expect(usage).not.toHaveProperty("totalTokens");
     }
   }
+}, 30000);
+
+test("the compressed usage reader ignores a repository-provided Node on PATH", async () => {
+  const scan = await setup("compressed");
+  const path = join(scan.root, "compressed.jsonl.zst");
+  indexRollouts(scan.native, [["compressed", path]]);
+  await writeFile(path, firstFrame);
+  const executable = process.platform === "win32" ? "node.exe" : "node";
+  await writeFile(join(scan.root, "repository", executable), "not a runtime", {
+    mode: 0o700,
+  });
+  const readInNode = await nodeReader(scan);
+  expect(await readInNode("untrusted")).toMatchObject({
+    ...complete,
+    ...counts(10, 2),
+  });
 }, 30000);
 
 test.skipIf(process.platform !== "linux")(

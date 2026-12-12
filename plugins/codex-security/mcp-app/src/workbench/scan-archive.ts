@@ -1,4 +1,4 @@
-import { hash } from "node:crypto";
+import { hash, randomBytes } from "node:crypto";
 import {
   chmodSync,
   lstatSync,
@@ -212,12 +212,19 @@ function acknowledge() {
     throw new Error("Scan registration canceled before changing the output.");
 }
 
-function reserve(dir: string) {
+function archiveDestination(dir: string) {
   // Reserve eight suffix bytes to keep legacy archive names compatible.
   const short = Buffer.byteLength(basename(dir) + ".previous-") + 8 > 255;
-  return mkdtempSync(
-    short ? join(dirname(dir), shortPrefix(dir)) : dir + ".previous-",
-  );
+  const prefix = short
+    ? join(dirname(dir), shortPrefix(dir))
+    : dir + ".previous-";
+  if (process.platform !== "win32") return mkdtempSync(prefix);
+  // Windows mkdtemp fails beyond MAX_PATH and Windows directory renames
+  // require an absent destination. The rename itself rejects a racing directory.
+  const candidate = prefix + randomBytes(6).toString("base64url");
+  if (lstatSync(candidate, { throwIfNoEntry: false }))
+    throw new Error("The selected archive destination already exists.");
+  return candidate;
 }
 
 // Keep the writer lock through relocation and rollback. A supplied archive
@@ -277,17 +284,17 @@ export function archiveTransaction<T>(
         );
       confirmChange();
       requireScanDirectory(dir);
-      sibling = reserve(dir);
-      // POSIX rename replaces our empty reservation atomically.
+      sibling = archiveDestination(dir);
       try {
         renameSync(dir, sibling);
       } catch (error) {
-        rmdirSync(sibling);
+        // Only POSIX owns an empty reservation at this path.
+        if (process.platform !== "win32") rmdirSync(sibling);
         throw error;
       }
       moved = sibling;
       mkdirSync(dir, { mode: 0o700 });
-      chmodSync(dir, 0o700);
+      if (process.platform !== "win32") chmodSync(dir, 0o700);
     }
     if (previous) relocate(db, String(previous.id), dir, sibling, now);
     return sibling;
@@ -342,9 +349,11 @@ export function restoreArchive(db: DatabaseSync, args: RestoreArchive) {
     if (scanDir !== args.scanDir || !previousSibling(scanDir, archivedScanDir))
       throw new Error(invalid);
     protectArchivePaths(db, scanDir, archivedScanDir, args.configuredState);
-    if (lstatSync(scanDir, { throwIfNoEntry: false }))
+    if (lstatSync(scanDir, { throwIfNoEntry: false })) {
       requireScanDirectory(scanDir);
-    // POSIX rename leaves nonempty destinations untouched on failure.
+      // Both rmdir and a POSIX directory rename reject nonempty destinations.
+      if (process.platform === "win32") rmdirSync(scanDir);
+    }
     renameSync(archivedScanDir, scanDir);
     return { ...result, disposition: "restored" };
   });
