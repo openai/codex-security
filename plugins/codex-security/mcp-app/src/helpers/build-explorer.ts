@@ -19,7 +19,8 @@ function embed(json: string): string {
 }
 
 function render(assets: string, model: string, assessment: string): string {
-  const asset = (name: string) => decodeUtf8(readFile(join(assets, name)));
+  const asset = (name: string) =>
+    decodeUtf8(readFile(join(assets, name))).replace(/\r\n?/g, "\n");
   const inputs = new Map([
     ["model.json", embed(model)],
     ["assessment.json", embed(JSON.stringify(assessment))],

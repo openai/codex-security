@@ -4,6 +4,8 @@ The model author maps the supplied assessment to JSON, exact evidence and explic
 
 The bundled plugin launcher runs the builder with Node.js 22.13.0 or later. Use the selected build command in phase 4 of the skill. Keep the full assessment intact. Optional fields need not be filled solely for completeness.
 
+Existing integrations can continue to invoke [build_explorer.py](../scripts/build_explorer.py) with Python 3.12 or later and the same model, assessment and output arguments.
+
 ## Map
 
 Top-level `brand`, `title`, `subtitle`, `snapshotLabel`, `mapTitle`, `mapDescription`, `overviewTitle`, `overview`, `evidenceBoundary`, `footer`, and optional `scenarioLabel`, `exportNote` are display text. `canvas:{width,height}` uses positive finite units. `nodes`, `edges`, `scenarios`, and `evidence` are arrays with unique nonempty IDs; `regions` is optional. Optional `metadata` must be an array of objects with string `label` and `value`, for example `[{"label":"Fidelity","value":"standard"}]`; omit it or use `[]` if unnecessary. It is not a key-value object. `assessmentSha256` optionally pins the exact bytes of the supplied UTF-8 assessment, including its original line endings; the builder preserves them without normalization.
