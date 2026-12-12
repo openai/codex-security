@@ -75,6 +75,7 @@ import {
 } from "./scan-settings.js";
 import { workflowDigest } from "./finding-workflow.js";
 import type { ScanResult } from "./result.js";
+import { explicitlyCanceled } from "./scan-executor.js";
 import {
   resolveTrustedExecutable,
   withProtectedExecutableRoots,
@@ -271,6 +272,8 @@ export async function runMultiscan(
           ),
         }),
   };
+  // Reject incompatible shared settings before creating a resumable manifest.
+  batchScanBudget(options.maxTotalCostUsd, resolvedOptions);
   if (
     resolvedOptions.validationPrompt !== undefined &&
     tasks.some((task) => task.mode === "deep")
@@ -635,6 +638,7 @@ async function runCampaign(
         let protectedRoot = join(output, "checkouts", task.id);
         let attemptedResume = false;
         let failure: string | undefined;
+        let failureOutcome: "failed" | "canceled" | undefined;
         let cleanupFailure: string | undefined;
         const runWarnings: string[] = [];
         let attemptPolicyFailed: boolean | undefined;
@@ -652,6 +656,8 @@ async function runCampaign(
           },
           onTelemetry: (event) => {
             operationId = event.operationId;
+            if (event.outcome === "failed" || event.outcome === "canceled")
+              failureOutcome = event.outcome;
           },
         };
         const onWarning = (warning: string) => {
@@ -850,6 +856,9 @@ async function runCampaign(
           // Recovery retains its resumable attempt and checkout; SDK telemetry records cancellation.
           if (options.signal?.aborted && options.recoverScan !== undefined)
             options.signal.throwIfAborted();
+          failureOutcome ??= explicitlyCanceled(options.signal)
+            ? "canceled"
+            : "failed";
           if (error instanceof ScanCostLimitExceededError) {
             // The last measurement may cover every session but price less usage
             // than the estimate that stopped the scan.
@@ -909,7 +918,7 @@ async function runCampaign(
           ...(measurement === null ? {} : { measurement }),
           ...(savedUsage === undefined ? {} : { usage: savedUsage }),
           deferredCount,
-          outcome: options.signal?.aborted ? "canceled" : status,
+          outcome: failureOutcome ?? status,
           ...(reportedError === undefined ? {} : { error: reportedError }),
           ...(recoveryCheckout !== undefined
             ? { cleanupPending: "recovery-checkout" }
