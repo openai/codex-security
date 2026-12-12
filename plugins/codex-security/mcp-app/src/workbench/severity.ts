@@ -1,3 +1,5 @@
+import { renameSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parseJson, stringifyJson } from "../helpers/json";
 import { sqliteFilename } from "../windows-path";
@@ -34,14 +36,23 @@ export type SeverityCheckpoint =
       findingIds: string[];
       assessedAt: string;
       rubricSha256: string | null;
-      rubric?: { sha256: string | null; revision?: number };
+      reprocess?: boolean;
+      rubric?: { sha256: string | null; revision?: number; reviewId?: string };
       knowledgeBaseSha256: string | null;
       classificationRuns?: number;
     }
   | {
+      action: "finish";
+      reviewId: string;
+      scanId: string;
+      temporary: string;
+    }
+  | {
       action: "save";
+      reviewId?: string;
       scanId: string;
       finding: Finding;
+      previousInputSha256?: string | null;
       assessment: Assessment;
     };
 
@@ -93,6 +104,12 @@ export function severityCheckpoint(
         payload.rubricSha256,
         payload.knowledgeBaseSha256,
       ]);
+      const findingIds = stringifyJson(payload.findingIds, 0);
+      // Legacy callers without a review ID have no finish step.
+      const binding =
+        payload.rubric?.reviewId === undefined
+          ? payload.rubric
+          : { ...payload.rubric, pending: true };
       database
         .prepare(
           `INSERT INTO scan_severity_classifications (
@@ -108,14 +125,12 @@ export function severityCheckpoint(
         )
         .run(
           payload.scanId,
-          stringifyJson(payload.findingIds, 0),
+          findingIds,
           payload.assessedAt,
           payload.rubricSha256,
           payload.knowledgeBaseSha256,
           payload.classificationRuns ?? null,
-          payload.rubric === undefined
-            ? null
-            : stringifyJson(payload.rubric, 0),
+          binding === undefined ? null : stringifyJson(binding, 0),
         );
       // Cache hits are not saved again by the classifier. Keep each scan's own assessments.
       database
@@ -127,10 +142,51 @@ export function severityCheckpoint(
            WHERE true
            ON CONFLICT(scan_id, finding_id) DO NOTHING`,
         )
-        .run(payload.scanId, stringifyJson(payload.findingIds, 0));
+        .run(payload.scanId, findingIds);
+      if (payload.reprocess) {
+        // Keep a scan-local row so retries cannot re-seed a stale global vote.
+        // An unrecorded run count is never a cache hit on a new review.
+        database
+          .prepare(
+            `UPDATE scan_severity_assessments SET classification_runs = NULL
+             WHERE scan_id = ? AND finding_id IN (SELECT value FROM json_each(?))`,
+          )
+          .run(payload.scanId, findingIds);
+      }
       return {
         assessments: assessments(database, payload.findingIds, payload.scanId),
       };
+    }
+    const requireCurrentReview = () => {
+      if (
+        !database
+          .prepare(
+            `SELECT 1 FROM scan_severity_classifications
+             WHERE scan_id = ? AND json_extract(rubric_binding_json, '$.reviewId') IS ?`,
+          )
+          .get(payload.scanId, payload.reviewId ?? null)
+      ) {
+        throw new Error(
+          "A newer severity classification superseded this review.",
+        );
+      }
+    };
+    if (payload.action === "finish") {
+      // Hold the same write transaction as begin through the atomic replacement.
+      // Even a cache-only review can be superseded before exporting its result.
+      requireCurrentReview();
+      database
+        .prepare(
+          `UPDATE scan_severity_classifications
+           SET rubric_binding_json = json_remove(rubric_binding_json, '$.pending')
+           WHERE scan_id = ?`,
+        )
+        .run(payload.scanId);
+      renameSync(
+        payload.temporary,
+        join(dirname(payload.temporary), "severity-classification.json"),
+      );
+      return {};
     }
     if (payload.action !== "save")
       throw new Error("Unknown severity checkpoint action.");
@@ -148,6 +204,49 @@ export function severityCheckpoint(
         (value): value is string => typeof value === "string",
       ),
     ]);
+    // Another request can replace the scan settings while votes are in flight.
+    // Compare the same bindings used for cache hits before updating either cache.
+    if (
+      database
+        .prepare(
+          `SELECT 1 FROM scan_severity_classifications
+           WHERE scan_id = ? AND classification_runs IS NOT NULL
+             AND (classification_runs IS NOT ? OR rubric_sha256 IS NOT ?
+                  OR knowledge_base_sha256 IS NOT ?)`,
+        )
+        .get(
+          payload.scanId,
+          assessment.classificationRuns ?? null,
+          assessment.rubricSha256,
+          assessment.knowledgeBaseSha256,
+        )
+    ) {
+      throw new Error(
+        "Severity classification settings changed during review.",
+      );
+    }
+    // A concurrent review may have saved different evidence under the
+    // same settings. Leave both caches intact so a retry can resume.
+    if (
+      payload.previousInputSha256 !== undefined &&
+      database
+        .prepare(
+          `SELECT 1 FROM scan_severity_assessments
+           WHERE scan_id = ? AND finding_id = ?
+             AND input_sha256 IS NOT ? AND input_sha256 IS NOT ?`,
+        )
+        .get(
+          payload.scanId,
+          assessment.findingId,
+          payload.previousInputSha256,
+          assessment.inputSha256,
+        )
+    ) {
+      throw new Error(
+        "Severity evidence changed during review. Retry classification.",
+      );
+    }
+    requireCurrentReview();
     // External scan directories may not have been indexed on this machine.
     if (
       !database

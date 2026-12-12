@@ -28,6 +28,9 @@ The command below selects open alerts on the default branch. For a different
 branch, add `--github-ref refs/heads/BRANCH` to the collector command. To
 include fixed and dismissed alerts, add `--github-state all`. For exact
 alerts across states, repeat `--github-alert NUMBER` and omit `--github-state`.
+The collector stops if alert details have a different number or a listed
+instance does not match the requested ref.
+
 Save the complete array without output filters, token limits or `--full-output`.
 Use a private temporary directory outside the checkout.
 
