@@ -11,7 +11,11 @@ export async function scan(repository: string, file: string) {
       scope: { paths: ["src"] },
       deep: { subagents_per_worker: 0, stop_after_consecutive_errors: 2 },
     },
-    limits: { max_cost_usd_per_scan: 5 },
+    limits: {
+      max_cost_usd_per_scan: 5,
+      max_tokens_per_scan: 100_000,
+      cost_limit_basis: "upper",
+    },
     policy: { fail_on_severity: "high" },
   };
   sdk.resolveProjectConfig(input).options satisfies sdk.ScanSettings;
@@ -49,6 +53,15 @@ export async function scan(repository: string, file: string) {
   sdk.planComponents(repository, { codex: {} });
   // @ts-expect-error The constructor accepting dependencies is internal.
   new sdk.CodexSecurity({}, undefined as never, undefined as never);
+}
+
+export function compareScans(
+  scans: sdk.ScanAnalyticsSnapshot[],
+  attempts: sdk.OperationTelemetryEvent[],
+) {
+  const report = sdk.summarizeScanAnalytics(scans, attempts);
+  report.totals.observedCostUsd.max satisfies number | null;
+  return report;
 }
 
 export async function remediate(

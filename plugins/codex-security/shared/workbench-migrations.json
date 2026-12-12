@@ -608,5 +608,20 @@
     "statements": [
       "ALTER TABLE finding_issue_receipts ADD COLUMN handoff_only INTEGER NOT NULL DEFAULT 0;"
     ]
+  },
+  {
+    "version": 84,
+    "name": "retain scan outcome counts and timing",
+    "statements": [
+      "ALTER TABLE scans ADD COLUMN outcome_counts_json TEXT;",
+      "ALTER TABLE scans ADD COLUMN stop_reason TEXT;",
+      "ALTER TABLE scans ADD COLUMN phase_started_ms_json TEXT;",
+      "ALTER TABLE scans ADD COLUMN first_reportable_ms INTEGER;",
+      "CREATE TRIGGER register_scan_phase_timing\nAFTER INSERT ON scans\nWHEN NEW.launch_kind = 'scan' AND NEW.status = 'running'\nBEGIN\n    UPDATE scans SET phase_started_ms_json = json_object(NEW.phase, 0) WHERE id = NEW.id;\nEND;",
+      "CREATE TRIGGER record_scan_phase_transition\nAFTER UPDATE OF phase ON scans\nWHEN OLD.phase != NEW.phase AND NEW.status = 'running'\n     AND NEW.phase_started_ms_json IS NOT NULL\n     AND julianday(NEW.updated_at) >= julianday(NEW.started_at)\nBEGIN\n    UPDATE scans SET phase_started_ms_json = json_insert(\n        phase_started_ms_json, '$.' || NEW.phase,\n        CAST(round((julianday(NEW.updated_at) - julianday(NEW.started_at)) * 86400000) AS INTEGER)\n    ) WHERE id = NEW.id;\nEND;",
+      "CREATE TRIGGER record_first_reportable_scan_count\nAFTER UPDATE OF reportable_findings_count ON scan_progress\nWHEN NEW.reportable_findings_count > 0\nBEGIN\n    UPDATE scans\n    SET first_reportable_ms = CAST(round((julianday(NEW.updated_at) - julianday(started_at)) * 86400000) AS INTEGER)\n    WHERE id = NEW.scan_id AND first_reportable_ms IS NULL AND status = 'running'\n        AND phase_started_ms_json IS NOT NULL AND julianday(NEW.updated_at) >= julianday(started_at);\nEND;",
+      "DROP VIEW scan_lifecycles;",
+      "CREATE VIEW scan_lifecycles AS\nSELECT scans.id AS scan_id, json_object(\n    'scanId', scans.id,\n    'mode', CASE WHEN launch_kind = 'import' THEN 'import' ELSE scans.mode END,\n    'startedAt', scans.started_at,\n    'status', CASE WHEN canceled_at IS NOT NULL THEN 'canceled'\n                   WHEN scans.status = 'complete' THEN 'completed' ELSE scans.status END,\n    'finishedAt', COALESCE(canceled_at, completed_at),\n    'hasReportableFindings', json(CASE\n        WHEN scans.status = 'complete' AND canceled_at IS NULL\n        THEN (SELECT CASE WHEN reportable_findings_count > 0 THEN 'true' ELSE 'false' END\n              FROM scan_progress WHERE scan_id = scans.id) END),\n    'elapsedMs', CASE WHEN launch_kind IS NOT 'import' AND scans.status <> 'running'\n        AND julianday(COALESCE(canceled_at, completed_at)) >= julianday(scans.started_at)\n        THEN CAST(round((julianday(COALESCE(canceled_at, completed_at)) - julianday(scans.started_at)) * 86400000) AS INTEGER) END,\n    'findingCount', json_extract(scans.outcome_counts_json, '$.findingCount'),\n    'severityCounts', json_extract(scans.outcome_counts_json, '$.severityCounts'),\n    'limitationCount', json_extract(scans.outcome_counts_json, '$.limitationCount'),\n    'deferredCount', json_extract(scans.outcome_counts_json, '$.deferredCount'),\n    'stopReason', CASE WHEN scans.status <> 'running' AND canceled_at IS NULL AND (scans.status = 'complete' OR scans.stop_reason IN ('cost_limit', 'token_limit')) THEN scans.stop_reason END,\n    'phaseStartedMs', json(scans.phase_started_ms_json),\n    'firstReportableMs', scans.first_reportable_ms,\n    'surface', launch_surface,\n    'packageVersion', launch_package_version,\n    'pluginVersion', launch_plugin_version,\n    'mock', json(CASE WHEN launch_kind = 'mock' THEN 'true'\n                      WHEN launch_kind IS NOT NULL THEN 'false' END)\n) AS snapshot\nFROM scans;"
+    ]
   }
 ]

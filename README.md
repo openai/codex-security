@@ -5,6 +5,7 @@ Use its security workflows in Codex, or automate them with the
 `@openai/codex-security` CLI and TypeScript SDK.
 
 - **In Codex:** [choose a security workflow](docs/agent-workflows.md).
+- [Try the experimental container optimization skill](plugins/codex-security/skills/README.md#optimizing-a-container-image).
 - **In a terminal:** [install the CLI and scan your repository](#quick-start).
 - **In automation:** use the [TypeScript SDK](#typescript-sdk) or
   [GitHub Action](#github-actions).
@@ -133,6 +134,12 @@ validation, severity classification, owner suggestions, and result handling.
 Linked Git worktrees share scan history and saved findings when they use the same
 Codex Security state directory. Keep `CODEX_SECURITY_STATE_DIR` stable to retain
 that shared history and sign-in scope. See the [scan history guide](sdk/typescript/docs/cli.md#scan-history-and-reruns).
+
+Run `codex-security scans list --analytics --json` to compare findings by
+severity, elapsed time, tokens, and estimated cost across local plugin, CLI,
+and SDK scans. Omit `--analytics` to see individual scans. See the
+[measurement guide](sdk/typescript/docs/telemetry.md#compare-registered-scans)
+for how to interpret missing data and deferred work.
 
 ## Read existing Cloud findings
 

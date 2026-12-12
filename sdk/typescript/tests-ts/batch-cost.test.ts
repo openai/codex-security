@@ -30,6 +30,16 @@ test("each share fits through the last attempt without funding an extra one", ()
   }
 });
 
+test("upper budget overruns charge the upper estimate against the remaining pool", () => {
+  const pool = new BatchCostPool(1, 2);
+  const estimate = {
+    ...cost(0.4),
+    estimatedUsdRange: { min: 0.4, max: 0.75, context: "unknown" as const },
+  };
+  pool.tryReserve()!.record(estimate, "upper");
+  expect(pool.tryReserve()!.maxCostUsd).toBe(0.25);
+});
+
 test("a rounding remainder after an overrun cannot fund another attempt", () => {
   const pool = new BatchCostPool(1, 100);
   const first = pool.tryReserve()!;

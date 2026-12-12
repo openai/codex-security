@@ -1,4 +1,7 @@
-import { bedrockOssPricing } from "./bedrock-oss-pricing.js";
+import {
+  bedrockOssModelNames,
+  bedrockOssPricing,
+} from "./bedrock-oss-pricing.js";
 
 // AWS Bedrock Standard prices, in USD per million tokens. Each route lists
 // the source regions of the request (not cross-region routing destinations).
@@ -230,6 +233,22 @@ const cards: Readonly<Record<string, ReturnType<typeof card>>> = {
     offer({ global: gpt6Global }, [1, 0.05, 1.25, 5], [2, 0.1, 2.5, 7.5]),
   ),
 };
+
+// Preserve route prefixes in reports because global, regional and GovCloud
+// offers for the same underlying model can have different prices.
+export const bedrockModelNames = [
+  ...bedrockOssModelNames,
+  ...Object.entries(cards).flatMap(([model, card]) =>
+    card.offers.flatMap(({ origins }) =>
+      Object.keys(origins).map((route) =>
+        route === "regional" ? model : `${route}.${model}`,
+      ),
+    ),
+  ),
+  // Published global IDs without a verified price.
+  "global.openai.gpt-5.4",
+  "global.openai.gpt-5.5",
+];
 
 function frontierPricing(model: string, region?: string | null) {
   const match = /^(?:(us|us-gov|in|global)\.)?(openai\.gpt-[\w.-]+)$/.exec(

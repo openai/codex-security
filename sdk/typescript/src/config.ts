@@ -183,16 +183,6 @@ function bedrockPricingRegion(
   provider: JsonValue | undefined,
   environment: Readonly<Record<string, string | undefined>>,
 ): string | null {
-  const baseUrl = isObject(provider) ? provider["base_url"] : undefined;
-  if (typeof baseUrl === "string") {
-    // Codex sends inference to an explicit endpoint even when aws.region differs.
-    const host = URL.parse(baseUrl)?.hostname ?? "";
-    return (
-      /^bedrock-(?:mantle|runtime)(?:-fips)?\.([a-z0-9-]+)\.(?:api\.aws|amazonaws\.com(?:\.cn)?)$/.exec(
-        host,
-      )?.[1] ?? null
-    );
-  }
   const aws = isObject(provider) ? provider["aws"] : undefined;
   const region = isObject(aws) ? aws["region"] : undefined;
   return (
@@ -207,20 +197,14 @@ function bedrockPricingRegion(
 export function scanPricingContext(
   config: Readonly<JsonObject>,
   environment: Readonly<Record<string, string | undefined>>,
-): ScanPricingContext | undefined {
+): ScanPricingContext {
   const selected = scanModelProvider(config) ?? "openai";
-  if (typeof selected !== "string") return undefined;
+  if (typeof selected !== "string") return { provider: "unknown" };
   const resolved = selectedScanProfile(config)
     ? resolveCodexProfile(config)
     : config;
   const providers = resolved["model_providers"];
   const provider = isObject(providers) ? providers[selected] : undefined;
-  if (isBedrockProvider(selected)) {
-    return {
-      provider: "amazon-bedrock",
-      region: bedrockPricingRegion(provider, environment),
-    };
-  }
   // Native Codex only accepts inference routing for the built-in OpenAI
   // provider through the top-level openai_base_url setting.
   const baseUrl =
@@ -229,22 +213,47 @@ export function scanPricingContext(
       : isObject(provider)
         ? provider["base_url"]
         : undefined;
-  if (baseUrl == null)
-    return selected === "gcp" ? { provider: "gcp" } : undefined;
+  if (baseUrl == null) {
+    if (isBedrockProvider(selected))
+      return {
+        provider: "amazon-bedrock",
+        region: bedrockPricingRegion(provider, environment),
+      };
+    return {
+      provider:
+        selected === "openai" || selected === "gcp" ? selected : "unknown",
+    };
+  }
 
   const url = typeof baseUrl === "string" ? URL.parse(baseUrl) : null;
-  const host = url?.hostname.replace(/\.$/, "") ?? "";
+  if (url?.protocol !== "https:" || url.port || url.username || url.password)
+    return { provider: "unknown" };
+  const host = url.hostname.replace(/\.$/, "");
+  // An explicit Bedrock endpoint takes precedence over aws.region.
+  if (isBedrockProvider(selected)) {
+    const region =
+      /^bedrock-(?:mantle|runtime)(?:-fips)?\.([a-z0-9-]+)\.(?:api\.aws|amazonaws\.com(?:\.cn)?)$/.exec(
+        host,
+      )?.[1];
+    return region
+      ? { provider: "amazon-bedrock", region }
+      : { provider: "unknown" };
+  }
+  if (
+    /^(?:[a-z0-9-]+\.)?api\.openai\.com$/.test(host) &&
+    /^\/v1\/?$/.test(url.pathname)
+  )
+    return { provider: "openai" };
   if (host.endsWith(".prediction.vertexai.goog")) {
     return { provider: "gcp", managedEndpoint: false };
   }
   const vertexHost =
-    url &&
     /^(?:[a-z0-9-]+-)?aiplatform(?:\.mtls)?\.googleapis\.com$/.test(host);
-  if (selected !== "gcp" && !vertexHost) return undefined;
+  if (selected !== "gcp" && !vertexHost) return { provider: "unknown" };
   // A dedicated endpoint bills the serving infrastructure. Only publisher and
   // shared OpenAPI endpoints identify the managed token-based service.
   const managedEndpoint =
-    !!vertexHost &&
+    vertexHost &&
     /^\/v1(?:beta1)?\/projects\/[^/]+\/locations\/[^/]+\/(?:publishers\/openai\/v1|endpoints\/openapi)\/?$/.test(
       url.pathname,
     );

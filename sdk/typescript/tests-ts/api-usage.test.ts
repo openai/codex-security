@@ -253,7 +253,7 @@ test.each([false, true])(
   },
 );
 
-test.each([false, true])(
+test.each([false, true, "tokens"] as const)(
   "completes with an unmeasured worker only when no budget was requested (budgeted=%p)",
   async (budgeted) => {
     const root = await temporaryDirectory();
@@ -283,7 +283,14 @@ test.each([false, true])(
     });
     try {
       // The completed parent supplies a receipt; its worker supplies none.
-      const run = client.run(repository, budgeted ? { maxCostUsd: 1 } : {});
+      const run = client.run(
+        repository,
+        budgeted === "tokens"
+          ? { maxTokens: 100 }
+          : budgeted
+            ? { maxCostUsd: 1 }
+            : {},
+      );
       if (budgeted) {
         await expect(run).rejects.toThrow(/cost limit|usage/i);
         expect(commands).not.toContain("prepare-scan-completion");
@@ -300,6 +307,43 @@ test.each([false, true])(
     }
   },
 );
+
+test("token-only budgets can complete exactly at the limit without prices", async () => {
+  const root = await temporaryDirectory();
+  const repository = join(root, "repository");
+  await mkdir(repository);
+  await mkdir(join(root, "home"));
+  await using client = new TestClient(
+    { codexOverrides: { model: "synthetic-unpriced" } },
+    {
+      ...scanRuntimeDependencies(join(root, "home"), join(root, "scan")),
+      createCodex: completedCodex(root),
+    },
+  );
+  const result = await client.run(repository, { maxTokens: 13 });
+  expect(result.toJSON()).toMatchObject({
+    cost: null,
+    turn: { usage: { input_tokens: 10, output_tokens: 3 } },
+  });
+});
+
+test("upper budgets reject unavailable upper rates in preflight", async () => {
+  const root = await temporaryDirectory();
+  const repository = join(root, "repository");
+  await mkdir(repository);
+  await using client = new TestClient(
+    { codexOverrides: { model: "gpt-5.6-cyber" } },
+    scanRuntimeDependencies(join(root, "home"), join(root, "scan")),
+  );
+  await expect(
+    client.preflight(repository, { maxCostUsd: 1, costLimitBasis: "upper" }),
+  ).rejects.toThrow("verified upper estimate");
+  for (const maxTokens of [0, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    await expect(client.preflight(repository, { maxTokens })).rejects.toThrow(
+      "positive safe integer",
+    );
+  }
+});
 
 test("a direct scan needs measured workers in addition to its control thread", async () => {
   let workerCount = 0;

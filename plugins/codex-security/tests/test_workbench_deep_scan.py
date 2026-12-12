@@ -621,7 +621,15 @@ def test_paused_discovery_resumes_after_restart_with_original_handoff_claim(tmp_
     assert finished["status"] == "succeeded"
     assert finished["manifestPath"] == str(manifest)
     parent = progress("validation")["scan"]
-    assert parent["lifecycle"] == paused["lifecycle"]
+    timings = parent["lifecycle"]["phaseStartedMs"]
+    assert timings["validation"] >= timings["discovery"]
+    assert parent["lifecycle"] == {
+        **paused["lifecycle"],
+        "phaseStartedMs": {
+            **paused["lifecycle"]["phaseStartedMs"],
+            "validation": timings["validation"],
+        },
+    }
     assert (parent["progress"]["status"], parent["progress"]["phase"]) == ("running", "validation")
     assert parent["failureMessage"] is None
 

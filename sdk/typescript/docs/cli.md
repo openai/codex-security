@@ -1725,7 +1725,23 @@ models on Bedrock use [AWS pricing for the model, inference route, and region](h
 For managed OpenAI models on Vertex AI, see [Google Cloud Vertex AI cost estimates](#google-cloud-vertex-ai-cost-estimates).
 The short/long-context range estimates usage at published rates. Other service
 tiers, account discounts, and ChatGPT subscription allowance are outside that
-estimate. Models without known prices have no estimate.
+estimate.
+
+A familiar model name can have different prices on different routes. Local
+scans require a known billing route and model price for `--max-cost`.
+Unpriced scans still track tokens. New local estimates save the configured
+provider family in `usage.pricedProvider`.
+
+Two warnings invalidate an estimate and prevent verification of a dollar
+limit, even if conflicting evidence arrives after completion.
+
+- `pricing_route_unknown` means the route is unpriced or observed providers conflict.
+- `pricing_model_mismatch` means model observations conflict with the single
+  model used to price the scan.
+
+These checks use client observations. Backend rerouting and differences
+between deployments labeled `custom` can go undetected.
+
 The component dashboard marks the subtotal as partial if any component lacks
 a price or complete usage. If no component has an estimate, it shows
 `unavailable` once a measurement arrives or a component finishes.
@@ -1738,16 +1754,18 @@ and `context: "unknown"`). A null maximum means no upper estimate is available.
 `cost.pricing` records source, verification date, tier, and rates. Older results
 keep their legacy estimates. When a component total combines legacy estimates
 and ranges, it shows the sum of the baselines and marks the upper estimate
-unavailable. `cost.estimatedUsd` is the short-context baseline
-used for spending limits; use the range for reporting. Missing cache-write usage
-is recorded by `cacheWriteInputTokensReported: false`.
+unavailable. `cacheWriteInputTokensReported: false` marks unknown cache writes.
 
-`--max-cost USD` stops the scan and workers after estimated cost exceeds the
-limit; in-flight requests can finish above it. Bulk limits apply per repository
-attempt. No cost limit is set unless selected by flag or configuration.
+`--max-cost USD` stops work when the estimate exceeds the limit. The default
+basis is `cost.estimatedUsd` (short-context rates). In the project file,
+set `limits.cost_limit_basis: upper` to require and use the upper estimate.
+Use `limits.max_tokens_per_scan` to limit input plus output tokens even
+without a price. See [token and cost limits](https://github.com/openai/codex-security/blob/main/docs/project-configuration.md#token-limits-and-conservative-cost-estimates).
 
-If a provider omits usage for one response, `--max-cost` may see only the
-reported subtotal. Use a provider-side cap for a hard spending limit.
+Neither limit is set by default. Bulk limits apply to each repository
+attempt. Resumes retain cumulative usage. In-flight requests and missing
+provider usage can push actual spending above the estimate. Use a
+provider-side cap for a hard spending limit.
 
 Post-scan prompts run after cost tracking. Run follow-up patching or validation
 separately when a scan has a budget.
@@ -1770,8 +1788,9 @@ is partial.
 A report sealed at the cost limit retains unvalidated candidates as
 follow-up work. The saved report and the manifest's `scan.scope.limitations`
 record that validation was deferred.
-Reaching a configured limit with a valid finalized report returns `0` by default,
-or `1` if findings meet a configured failure threshold.
+This USD recovery path returns `0` by default, or `1` if findings meet a
+configured failure threshold. A token overrun stops the attempt with an error.
+Late accounting can also fail verification after a report has been saved.
 
 When a worker turn fails with a known policy refusal or an
 exhausted usage limit, Deep Scan stops retries and replacements, cancels active
@@ -2744,6 +2763,7 @@ in the workbench, without changing sealed report timestamps.
 | Command                                               | Purpose                                                                          |
 | ----------------------------------------------------- | -------------------------------------------------------------------------------- |
 | `scans list [REPOSITORY]`                             | List scans; `--scan-root DIR` filters artifact roots.                            |
+| `scans list [REPOSITORY] --analytics --json`          | Compare severity, timing, tokens, and cost by configuration.                     |
 | `scans show [SCAN_ID]`                                | Show a scan; defaults to latest completed.                                       |
 | `scans logs [SCAN_ID]`                                | Show session events; defaults to latest, including active.                       |
 | `scans resume SCAN_ID`                                | Continue an interrupted Standard or Deep Scan.                                   |
@@ -2753,6 +2773,9 @@ in the workbench, without changing sealed report timestamps.
 | `findings list [REPOSITORY]`                          | List open findings.                                                              |
 | `findings imported [REPOSITORY]`                      | Read locally imported, unassessed vendor evidence.                               |
 | `findings false-positive OCCURRENCE_ID --reason TEXT` | Dismiss a finding while the reason applies.                                      |
+
+The [measurement guide](telemetry.md#compare-registered-scans) explains how
+`--analytics` counts scans, findings, and incomplete measurements.
 
 In the terminal, `findings list` shows the occurrence ID for each open finding.
 Copy that ID into `findings false-positive` with your reason. Subsequent scans can

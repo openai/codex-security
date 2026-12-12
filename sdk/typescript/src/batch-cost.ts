@@ -1,6 +1,6 @@
 import { ConfigurationError } from "./errors.js";
-import type { ScanCost } from "./cost.js";
-import type { ScanSettings } from "./scan-settings.js";
+import { budgetUsd, type ScanCost } from "./cost-model.js";
+import type { CostLimitBasis, ScanSettings } from "./scan-settings.js";
 import { unitsToUsd, usdUnits } from "./usd.js";
 
 export const BATCH_COST_EXHAUSTED =
@@ -70,10 +70,11 @@ export class BatchCostPool {
     let charged = maxCostUsd;
     return {
       maxCostUsd,
-      record: (cost: Readonly<ScanCost> | null | undefined) => {
-        if (cost && cost.estimatedUsd > charged) {
-          this.#remaining -= usdUnits(cost.estimatedUsd) - usdUnits(charged);
-          charged = cost.estimatedUsd;
+      record: (cost?: Readonly<ScanCost> | null, basis?: CostLimitBasis) => {
+        const amount = cost && budgetUsd(cost, basis);
+        if (amount != null && amount > charged) {
+          this.#remaining -= usdUnits(amount) - usdUnits(charged);
+          charged = amount;
         }
       },
     };

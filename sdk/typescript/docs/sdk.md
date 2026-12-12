@@ -206,7 +206,8 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 | `ownerSuggestions`                          | Write optional owner suggestions after a committed scan (default: `false`).    |
 | `outputDir`                                 | Results directory; omit to use the state directory.                            |
 | `archiveExisting`                           | Move previous results aside before reusing `outputDir`.                        |
-| `maxCostUsd`                                | Stop at an estimated model cost; see [cost limits](#progress-and-cost).        |
+| `maxCostUsd` / `costLimitBasis`             | Enforce a USD budget using the baseline or upper estimate.                     |
+| `maxTokens`                                 | Limit input plus output tokens, even when pricing is unavailable.              |
 | `signal`                                    | An `AbortSignal` to cancel the scan.                                           |
 
 The exported `ScanOptions` type describes all options and callbacks. For full
@@ -449,6 +450,30 @@ reported window. An allowance can arrive before any token measurement. See
 [telemetry and measurement](telemetry.md) for operation receipts, collection
 controls, replay, and reporting definitions.
 
+`onTelemetry` and the local journal expose `event.scanConfiguration`.
+At launch it records the command in `origin`, scope kind, path counts,
+limits, severity threshold, and requested features. `requested` describes root Codex overrides,
+authentication, and the Cyber program. For direct CLI scans, `sources`
+identifies where selected values came from before profile resolution.
+Follow-up flags show intent. They cannot tell you whether validation,
+patching, or PR creation ran.
+
+The terminal receipt adds profile-resolved `runtime` settings and Deep Scan
+limits when available. Read `runtime.programSource` to distinguish an explicit
+program, catalog discovery, a saved selection, and the native default.
+A disabled preference (`disabled`) or unverified access (`fallback`)
+selects Standard. `rejected` indicates a Red-only catalog.
+
+`runtime.advertisedCyberAccessPrograms` lists recognized programs from an
+existing catalog lookup. An absent list means availability is unknown.
+An empty list means no recognized programs were advertised. Explicit
+selections and resumes need no new lookup. These fields do not verify
+entitlement or server treatment.
+
+Configuration snapshots group unfamiliar models, providers, tiers, and efforts under
+`custom`. Codex receives the original settings. Snapshots omit raw arguments,
+profile names, paths, refs, prompt text, endpoints, and credential sources.
+
 Follow scans with `onWorkerEvent` and `onReconnect`. `onWorkerEvent` reports
 persisted worker sessions discovered by the SDK's existing session tracker,
 independently of model-emitted status markers:
@@ -489,20 +514,27 @@ waits for finalization after its coordinator finishes. It is false once the scan
 completes, fails, or is canceled.
 `ScanOptions` lists all callbacks.
 
-Costs estimate API-equivalent model usage, not your bill or ChatGPT subscription
-allowance. Use `cost.estimatedUsdRange` for reporting. `maxCostUsd` uses the
-short-context estimate; in-flight requests can exceed it. Post-scan prompts run
-outside that limit. Matching earlier findings can also make model calls.
+Use `cost.estimatedUsdRange` to report costs at published API rates.
+Discounts and ChatGPT subscription allowances fall outside the estimate.
+Hosted executors own billing. A model-only estimate, including
+`estimateScanCost(model, usage)`, can serve as a benchmark when the route
+is unknown. Pass `{ provider: "unknown" }` as the third argument to return
+`null` for unverified routes.
 
-Verifying the limit requires complete usage for the scan and its workers.
-If a provider omits usage for a response, `maxCostUsd` can underestimate
-spending even when coverage appears complete.
+`maxCostUsd` uses short-context rates by default. Set
+`costLimitBasis: "upper"` to use the upper estimate. You can also set
+`maxTokens`, with or without a dollar budget. Exceeding the token limit
+raises `ScanTokenLimitExceededError` with the limit and observed count.
+In-flight requests can exceed either budget. Post-scan prompts and history
+matching can make separate calls.
 
-After successful Deep discovery, an observed subtotal above the limit can
-still yield a completed report.
-If usage is partial, `cost` and `turnResult.usage` are null. Use `onMeasurement`
-for the subtotal and `onWarning` for the cost stop.
-See [progress and cost](cli.md#progress-and-cost) for accounting and budget callbacks.
+Budget verification requires complete usage from discovered threads. Omitted
+provider receipts can leave spending underestimated even when coverage
+appears complete. After Deep discovery, a dollar overrun can still yield a
+sealed report with deferred validation. When usage is partial, `cost` and
+`turnResult.usage` are null. Use `onMeasurement` for the subtotal and
+`onWarning` for the cost stop. See [progress and cost](cli.md#progress-and-cost)
+for recovery rules and budget callbacks.
 
 ### Validate an existing finding
 

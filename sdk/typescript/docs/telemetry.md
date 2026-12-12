@@ -45,6 +45,93 @@ Retention and remote deletion in a host's collector remain the host's
 responsibility. Existing scan output, diagnostics, and explicit feedback retain
 their existing behavior.
 
+## Compare registered scans
+
+Run the report on the machine that holds the scan history. The first command
+selects the current repository, including its linked worktrees. The second
+selects scans saved under an output directory.
+
+```sh
+codex-security scans list --analytics --json
+codex-security scans list --scan-root /path/to/results --analytics --json
+```
+
+The CLI joins local workbench history to the operation journal by `scanId`.
+The report makes no model calls, uploads nothing, and omits paths, scan IDs,
+and finding text. Omit `--analytics` to inspect individual scans.
+
+`totals` includes one snapshot per registered scan across the CLI, SDK, and
+plugin. `cohorts` groups those scans by launch configuration and observed
+native settings. Reruns create new scan IDs. Resumes and cached returns reuse them.
+The report excludes imports and known mocks. `unknownMock` counts included
+older records without a mock marker.
+
+An invocation that fails before registration can appear only in the journal.
+Launch settings come from the original attempt's terminal receipt. Direct
+plugin scans and interrupted attempts can lack that receipt, so some
+settings stay unknown. `journalParseFailures` covers the whole journal.
+
+### Reading the report
+
+- `features` counts requested options among `configuredScans`.
+  `cliOverrides.samples` counts launches with recorded configuration sources.
+  Parser rejections are excluded.
+- `trustedAccess` uses the last advisory for each scan. `nativeFailures`
+  counts failures by attempt, including attempts followed by a successful resume.
+- `findings` counts occurrences at sealing. A completed scan with no findings
+  contributes zero in each severity category. Unknown counts do not contribute
+  samples. `thresholdMet` counts scans whose last attempt recorded
+  `severityThresholdMet: true`. Later CLI steps can still change the exit code.
+- `findingHistory` groups occurrences using stable identities and saved
+  matches within the selected completed scans. It counts repeated identities,
+  current triage status per identity, and remediation attempts. `unreviewed`
+  means no saved decision. `open` includes reopened findings.
+  `ungroupedOccurrences` counts occurrences without a mapped identity.
+  Matching and review can change these totals.
+- `stopReasons` distinguishes Deep Scan saturation, time and run limits,
+  and budget stops. `capped` means the precise limit is unclear.
+  `withDeferredReview` counts completed scans with unfinished review items.
+  `budgetStops` includes overruns detected after a report was sealed.
+- `observedTokens` includes measured usage from failed and canceled work.
+  `usageCoverage` counts complete, partial, and unavailable measurements.
+  `tokensByRole` requires parent and worker subtotals that sum to the
+  measured total.
+- `observedCostUsd` covers only priced scans. Check `unpricedScans` and
+  `incompletePrices`, which counts estimates with partial usage or an older
+  token subtotal. A missing upper estimate makes the maximum null. Both
+  bounds are null when there are no prices.
+
+Timing distributions report the sample count and nearest-rank p50 and p95.
+
+| Metric               | What the clock measures                                  |
+| -------------------- | -------------------------------------------------------- |
+| `registrationMs`     | Original SDK attempt start to observed registration      |
+| `completedElapsedMs` | Registration to recorded completion, including pauses    |
+| `phaseStartedMs`     | Registration to the first observed entry into each phase |
+| `firstReportableMs`  | Registration to the first positive reportable count      |
+
+The last three distributions use completed scans. Individual lifecycle
+records also report `elapsedMs` for failures and cancellations. Missing
+phase transitions stay absent. A reportable count can be revised or first
+arrive at sealing. These offsets cannot measure active worker time.
+Attempt duration includes setup and work after sealing.
+
+SDK hosts can pass saved list entries and optional journal events to
+`summarizeScanAnalytics(scans, events)`. For a live view, pass
+`{ lifecycle }` entries from `onLifecycle`. The last snapshot for each scan
+wins. The CLI also queries the workbench for `findingHistory`.
+
+### Comparing configurations
+
+Repeat scans in alternating order with the same checkout, scope, rubric,
+and budgets. Compare sample sizes, failures, costs, and timing within each
+release. Check deferred work before interpreting a zero-finding result.
+
+An identity can have earlier matches outside the selection. An open finding
+or recorded remediation state cannot establish accuracy or fix effectiveness.
+For a comparison with labeled outcomes, see the
+[Standard time budget experiment](https://github.com/openai/codex-security/blob/main/evals/standard-time-budget/README.md).
+
 ## Operation receipts
 
 SDK `run`, `patch`, `validate`, and `generatePolicy` capture an `attempt_started`
@@ -69,6 +156,26 @@ occurrence and local observation times, command, surface, package version, and
 resume status. Terminal receipts add duration, outcome, a bounded failure category,
 and available numerical usage and result counts. Plugin version and configured
 provider family are added once the runtime is known.
+
+Scan receipts include [selected configuration fields](sdk.md#progress-and-cost).
+After registration, terminal receipts include `scanId` and `registrationMs`.
+`budgetStop` records the limit, basis and observed amount that first exceeded
+it. Subtract `limit` from `observed` for the overrun at detection. In-flight
+work can increase the final subtotal.
+
+`trustedAccessStatus` records an advisory tool result.
+`nativeFailure` records the last recognized local parent-turn failure,
+including policy refusals. It excludes direct Deep Scan and hosted failures.
+A refusal alone cannot diagnose missing access.
+
+`measurement.observedRuntime` groups client-reported models, providers,
+efforts, and Cyber programs by parent and workers. Request usage records
+take precedence over turn context for the model. The sets cannot establish
+which settings ran together or what treatment the server applied.
+
+Before exporting aggregates or receipts, obtain consent for the host's
+collection. Native analytics consent is separate. Bucket numeric limits
+and omit correlation IDs from metric labels.
 
 The terminal receipt embeds the last SDK measurement with its own `observedAt`
 and available `coverageScope`. Saved workbench accounting may reconcile later

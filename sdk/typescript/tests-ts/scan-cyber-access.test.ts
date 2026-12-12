@@ -12,6 +12,7 @@ import {
   type JsonObject,
 } from "../src/config.js";
 import { restoreProviderProfile } from "../src/provider-profile.js";
+import type { OperationTelemetryEvent } from "../src/operation-telemetry.js";
 import { resolveScanCyberAccessProgram } from "../src/scan-cyber-access.js";
 import * as runtime from "../src/runtime.js";
 import { withProtectedExecutableRoots } from "../src/trusted-executable.js";
@@ -59,6 +60,7 @@ beforeEach(async () => {
       model("red", ["daybreak_red"]),
       { ...model("chatgpt-only", ["daybreak_red"]), supported_in_api: false },
       model("no-metadata"),
+      model("empty", []),
     ],
   });
 });
@@ -144,6 +146,44 @@ test("bundled scans use available model programs even with remote discovery disa
     select("gpt-test", { model_catalog_json: "missing.json" }),
   ).rejects.toThrow(/os error 2|ENOENT/i);
 });
+
+test.each([
+  [
+    "gpt-test",
+    "discovery",
+    ["standard", "daybreak_blue", "daybreak_red"],
+    "daybreak_blue",
+  ],
+  ["standard", "discovery", ["standard", "daybreak_red"], "standard"],
+  ["red", "rejected", ["daybreak_red"], undefined],
+  ["absent", "fallback", undefined, "standard"],
+  ["empty", "fallback", [], "standard"],
+] as const)(
+  "terminal receipt records only the discovered program evidence for %s",
+  async (model, source, programs, selected) => {
+    const repository = await temporaryDirectory();
+    const { root, ...dependencies } = await scanFixture();
+    const events: OperationTelemetryEvent[] = [];
+    await using client = new TestClient(
+      { codexOverrides: { model, model_catalog_json: catalog } },
+      {
+        ...dependencies,
+        createCodex: completedCodex(root),
+        createOperationTelemetry: undefined, // Enable the SDK's default journal.
+      },
+    );
+    const attempt = client.run(repository, {
+      onTelemetry: (event) => events.push(event),
+    });
+    if (source === "rejected")
+      await expect(attempt).rejects.toThrow("requires Daybreak Red");
+    else await attempt;
+    const runtime = events.at(-1)?.scanConfiguration?.runtime;
+    expect(runtime?.programSource).toBe(source);
+    expect(runtime?.advertisedCyberAccessPrograms).toEqual(programs);
+    expect(runtime?.cyberAccessProgram).toBe(selected);
+  },
+);
 
 test("the API-key forwarding gate is scoped to the selected credentials", async () => {
   const disabled = { "features.api_key_cyber_access_programs": false };

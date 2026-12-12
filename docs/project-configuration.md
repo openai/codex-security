@@ -149,7 +149,7 @@ when the project file is explicitly selected.
 
 This integration supports `scan.mode: deep`, `scan.max_time_minutes`,
 `scan.validation`, and all `scan.deep` fields listed below. Other configured fields, including `codex`,
-`auth`, scope, context files, cost limits, output, and exit policy, are rejected
+`auth`, scope, context files, token and cost limits, output, and exit policy, are rejected
 with their names before model work starts. Use CLI/SDK configuration for those
 settings. If both minute and hour limits are present, they must agree.
 
@@ -194,7 +194,9 @@ when `$CODEX_HOME` is unset.
 | `scan.owner_suggestions`       | Generate an owner-suggestions report after a committed Git scan                      | `false`                            |
 | `scan.deep`                    | Deep discovery settings shown below                                                  | Existing deep defaults             |
 | `codex`                        | Native Codex settings and profiles                                                   | Existing isolated configuration    |
-| `limits.max_cost_usd_per_scan` | Estimated USD limit for one scan attempt                                             | No limit                           |
+| `limits.max_tokens_per_scan`   | Input and output token limit per scan                                                | No limit                           |
+| `limits.cost_limit_basis`      | USD estimate used for enforcement (`baseline` or `upper`)                            | `baseline`                         |
+| `limits.max_cost_usd_per_scan` | Estimated USD limit per scan                                                         | No limit                           |
 | `policy.fail_on_severity`      | Exit threshold: `critical`, `high`, `medium`, or `low`                               | Report-only                        |
 | `output.directory`             | Artifact directory outside the scanned Git worktree                                  | Existing private artifact location |
 
@@ -285,6 +287,8 @@ The resolver maps file keys to the existing SDK options:
 | `scan.deep.max_discovery_runs`            | `maxDiscoveryRuns`                    | `--max-discovery-runs`                               |
 | `scan.deep.max_time_hours`                | `maxTimeHours`                        | Legacy `--max-time-hours` (hours)                    |
 | `scan.max_time_minutes`                   | `maxTimeMinutes`                      | `--max-time` (minutes, preferred)                    |
+| `limits.max_tokens_per_scan`              | `maxTokens`                           | Project configuration                                |
+| `limits.cost_limit_basis`                 | `costLimitBasis`                      | Project configuration                                |
 | `limits.max_cost_usd_per_scan`            | `maxCostUsd`                          | `--max-cost`                                         |
 | `policy.fail_on_severity`                 | `failureSeverity`                     | `--fail-on-severity`                                 |
 | `output.directory`                        | `outputDir`                           | `--output-dir`                                       |
@@ -442,11 +446,38 @@ Explicit CLI values override project values across units; project values overrid
 legacy TOML. Only the winning source's duration is used: conflicting minute/hour
 aliases there are errors, while equivalent durations are accepted.
 
-`max_cost_usd_per_scan` has the same meaning as `--max-cost`: an estimated limit for one
-scan attempt. In-flight work may exceed it. It is not a total budget for a batch or
-follow-up actions. There is no built-in cost limit. `fail_on_severity` changes the exit status without filtering the
-retained findings. A bounded scan cannot run `--patch` or `--validate`. Select a
-finding from the saved scan to patch or validate separately.
+`policy.fail_on_severity` changes the exit status without filtering findings.
+
+### Token limits and conservative cost estimates
+
+```yaml
+limits:
+  max_tokens_per_scan: 500000
+  max_cost_usd_per_scan: 10
+  cost_limit_basis: upper
+```
+
+Preview the settings with `codex-security scan . -c codex-security.yaml --dry-run --json`.
+Neither limit is set by default. They apply separately to each scan, including
+bulk and component scans. A resume retains the budget and cumulative usage.
+
+- `max_tokens_per_scan` is a positive integer. It limits input plus output
+  tokens across tracked threads, counting cache and reasoning tokens once.
+  Use this limit alone when pricing is unavailable.
+- `max_cost_usd_per_scan` is equivalent to `--max-cost`. The default
+  `cost_limit_basis` is `baseline` (short-context rates). `upper` uses
+  the maximum of the published range for the model and billing route.
+  Preflight rejects a dollar limit if the required rates are unavailable.
+  The selected basis also applies to budget increase prompts and batch overruns.
+
+Exceeding either limit stops work. In-flight requests can push usage higher.
+A late overrun can fail an attempt after its report is sealed. See
+[progress and cost](../sdk/typescript/docs/cli.md#progress-and-cost) for
+verification and Deep Scan recovery.
+
+Budgeted scans cannot use `--patch` or `--validate`. Run `patch` or
+`validate` separately on a saved finding. Post-scan prompts and history matching can make requests
+outside the scan budget. Use provider-side controls for a hard cap.
 
 ## Batch and component scans
 
@@ -458,7 +489,7 @@ codex-security scan-components . --component src -c codex-security.yaml --output
 `output.directory` can supply the batch output directory; `--output-dir` overrides
 it. In the interactive bulk wizard, it supplies the proposed output directory.
 Both commands use the same config precedence, path anchoring, native settings,
-context, prompts, per-attempt cost and investigation limits, and severity policy
+context, prompts, per-scan token, cost, and investigation limits, and severity policy
 as `scan`. The investigation allowance applies independently to each scan, not
 planning, result matching, or total campaign time.
 

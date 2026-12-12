@@ -158,3 +158,45 @@ def test_unscoped_complete_observation_keeps_known_gap_identity(workbench_api) -
     )
     assert resolved["usage"]["coverage"] == "complete"
     assert not resolved["usage"].get("missingThreadCount")
+
+
+def test_new_model_evidence_invalidates_saved_cost_without_losing_tokens(workbench_api):
+    merge = workbench_api["_WORKBENCH_DB_CONTEXT"].scan_usage.merge_scan_usage_fields
+    old = {
+        "usage": scoped_usage("codex_runtime", ["parent"], 0, 21),
+        "cost": {
+            "model": "gpt-6-sol",
+            "inputTokens": 21,
+            "cachedInputTokens": 0,
+            "cacheWriteInputTokens": 0,
+            "outputTokens": 0,
+            "estimatedUsd": 0.02,
+        },
+    }
+    usage = scoped_usage("codex_rollout", ["parent"], 1, 22)
+    usage["observedRuntime"] = {
+        "parent": {
+            "models": ["gpt-6-luna"],
+            "providers": ["openai"],
+            "efforts": ["unknown"],
+            "cyberAccessPrograms": ["unknown"],
+        }
+    }
+    result = merge(old, {"usage": usage})
+    assert "cost" not in result
+    assert "costObservedAt" not in result
+    assert result["usage"]["totalTokens"] == 22
+    assert result["usage"]["coverage"] == "complete"
+    assert result["usage"]["warnings"] == ["pricing_model_mismatch"]
+    assert merge(result, old) == result
+    assert json.loads(workbench_api["parse_scan_cost"](json.dumps(result))) == result
+
+    old["usage"]["pricedProvider"] = "openai"
+    usage["observedRuntime"]["parent"]["models"] = ["gpt-6-sol"]
+    usage["observedRuntime"]["parent"]["providers"] = ["custom"]
+    result = merge(old, {"usage": usage})
+    assert result["usage"]["coverage"] == "complete"
+    assert result["usage"]["warnings"] == ["pricing_route_unknown"]
+    assert "cost" not in result
+    assert merge(result, old) == result
+    assert json.loads(workbench_api["parse_scan_cost"](json.dumps(result))) == result

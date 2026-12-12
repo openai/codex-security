@@ -93,6 +93,68 @@ def test_history_summaries_only_fetch_recipe_availability(workbench_api, indexed
             assert scan["recipeAvailable"] is (scan["scanId"] == SCAN_IDS[1])
 
 
+def test_scan_analytics_counts_selected_identities_and_decisions(
+    workbench_api, indexed_collections
+):
+    db, targets = indexed_collections
+    db.execute(
+        "UPDATE scans SET target_id = ? WHERE id = ?", (stable_target_id(targets[0]), SCAN_IDS[1])
+    )
+    link(db, "occurrence-0", "occurrence-1")
+    db.execute(
+        "INSERT INTO finding_triage (occurrence_id, status, close_reason, updated_at) "
+        "VALUES ('occurrence-0', 'closed', 'false_positive', ?)",
+        (NOW,),
+    )
+    for i, state in enumerate(("verified", "failed", "generated")):
+        db.execute(
+            "INSERT INTO finding_remediation_attempts "
+            "(request_id, occurrence_id, state, version, base_revision, created_at, updated_at) "
+            "VALUES (?, ?, ?, 1, 'unversioned', ?, ?)",
+            (str(i), f"occurrence-{i}", state, NOW, NOW),
+        )
+    list_scans = workbench_api["native_indexes"].list_scans
+    assert "findingHistory" not in list_scans(db, query_args())
+    history = list_scans(db, query_args(analytics=True))["findingHistory"]
+    assert history == {
+        "scans": 3,
+        "occurrences": 3,
+        "ungroupedOccurrences": 0,
+        "uniqueFindings": 2,
+        "seenInMultipleScans": 1,
+        "triage": {
+            "unreviewed": 1,
+            "open": 0,
+            "false_positive": 1,
+            "already_fixed": 0,
+            "wont_fix": 0,
+        },
+        "remediationAttempts": {"total": 3, "verified": 1, "failed": 1},
+    }
+    # Excluding the linked scan also excludes its triage decision.
+    one = list_scans(db, query_args(analytics=True, scan_id=SCAN_IDS[1]))["findingHistory"]
+    assert one["triage"]["unreviewed"] == one["occurrences"] == 1
+    assert one["triage"]["false_positive"] == one["seenInMultipleScans"] == 0
+    assert one["remediationAttempts"] == {"total": 1, "verified": 0, "failed": 1}
+    # Legacy occurrences without a target still count but cannot join the identity index.
+    db.execute("UPDATE scans SET target_id=NULL WHERE id=?", (SCAN_IDS[2],))
+    legacy = list_scans(db, query_args(analytics=True))["findingHistory"]
+    assert legacy["ungroupedOccurrences"] == 1
+    assert legacy["uniqueFindings"] == 1
+    assert legacy["occurrences"] == 3
+
+
+def test_scan_analytics_omits_imported_mock_and_failed_activity(workbench_api, indexed_collections):
+    db, _ = indexed_collections
+    db.execute("UPDATE scans SET launch_kind='import' WHERE id=?", (SCAN_IDS[0],))
+    db.execute("UPDATE scans SET launch_kind='mock' WHERE id=?", (SCAN_IDS[1],))
+    db.execute("UPDATE scans SET status='failed' WHERE id=?", (SCAN_IDS[2],))
+    result = workbench_api["native_indexes"].list_scans(db, query_args(analytics=True))
+    assert len(result["scans"]) == 3
+    history = result["findingHistory"]
+    assert history["scans"] == history["occurrences"] == history["uniqueFindings"] == 0
+
+
 @pytest.mark.cross_platform
 def test_global_finding_filters_apply_before_pagination(workbench_api, indexed_collections):
     connection, targets = indexed_collections

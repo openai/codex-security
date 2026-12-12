@@ -7,10 +7,24 @@ import {
   formatScanCostTokens,
   formatTokenUsage,
   formatUsd,
+  publicModelLabel,
   sumScanCostRanges,
   tokenUsage,
 } from "../src/cost-model.js";
 import { propertyOptions } from "./support/property.js";
+
+test("model reporting preserves public routes and unpriced aliases without exposing deployment names", () => {
+  for (const model of [
+    "openai.gpt-6-cyber",
+    "openai.gpt-daybreak-blue-6-sol",
+    "gpt-daybreak-red-latest",
+    "global.openai.gpt-6.1-sol",
+    "openai/gpt-oss-20b-maas",
+  ])
+    expect(publicModelLabel(model)).toBe(model);
+  expect(publicModelLabel("team.openai.gpt-6.1-sol")).toBe("custom");
+  expect(publicModelLabel("constructor")).toBe("custom");
+});
 
 const mixedUsage = {
   input_tokens: 1_000_000,
