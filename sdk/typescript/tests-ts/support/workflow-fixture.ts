@@ -2,16 +2,19 @@ import { Database } from "bun:sqlite";
 import { chmod, mkdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { FindingsDocument } from "../../src/models.js";
-import { copyCompletedScanFixture } from "../plugin-root.js";
+import {
+  copyCompletedScanFixture,
+  type CompletedScanExample,
+} from "../plugin-root.js";
 import { temporaryDirectory } from "./temporary-directories.js";
 
-export async function workflowFixture() {
+export async function workflowFixture(example?: CompletedScanExample) {
   const root = await temporaryDirectory("findings-workflow-", true);
   const scanDir = join(root, "scan");
   const repository = join(root, "repository");
   try {
     await mkdir(repository);
-    await copyCompletedScanFixture(scanDir);
+    await copyCompletedScanFixture(scanDir, example);
     if (process.platform !== "win32") await chmod(scanDir, 0o700);
     const environment = {
       PATH: process.env["PATH"],

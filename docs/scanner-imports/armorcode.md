@@ -31,13 +31,16 @@ cs findings import "$report_dir/armorcode-findings.json" \
 
 If any SAST row omits its repository URL, verify the report's repository in
 ArmorCode and add `--source-repository-url URL` to the command. The import
-checks declared repository URLs against the checkout's configured remotes.
-A conflicting repository in the report causes the import to fail.
+checks every nonblank repository URL against the checkout's configured remotes.
+If one finding supplies several repository fields, they must all identify the
+same repository. A conflict causes the import to fail.
 
 The import preserves the complete source record as evidence. It maps severity,
 description, mitigation, finding URLs, CVE identifiers, file path and line
 number, and the last-updated timestamp when present. The evidence URL uses the
-source scanner's `url` when present. For an empty or whitespace-only `url`,
+source scanner's `url` when present. If that field is missing or null,
+`findingUrl` serves as the primary link. A malformed primary link excludes the
+row. For an empty or whitespace-only `url`,
 the import uses a valid ArmorCode `findingUrl` or keeps the finding without a link.
 Findings whose `scanType` contains `SAST` also expose
 their source status, scanner origin and verdict, rule IDs, CWE IDs, and
@@ -56,6 +59,8 @@ names above when an export uses different field names.
 <a id="publish-to-cloud"></a>
 
 ## Upload to Cloud
+
+The command below previews the upload without publishing any findings.
 
 Set `repository_url` to the connected repository’s verified HTTPS clone URL and
 use the same source key you reviewed locally.

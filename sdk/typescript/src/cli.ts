@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { preloadIntegrationClients } from "./integration-clients.js";
 import { DEFAULT_REVIEW_RUNS, reviewRunsOption } from "./severity-review.js";
 import { severityRubricSchema } from "./severity-rubric.js";
 import { explicitlyCanceled } from "./scan-executor.js";
@@ -9,7 +10,10 @@ import {
   listenForSignals,
   type SignalName,
 } from "./cli-signals.js";
-import { appServerCyberAccessProgram } from "./cli-daybreak.js";
+import {
+  appServerCyberAccessProgram,
+  preferredPatchModel,
+} from "./cli-daybreak.js";
 import type {
   DependencyCoordinatorRecovery,
   DependencyCoordinatorEvents,
@@ -17,11 +21,14 @@ import type {
 import type { DependencyAgentRequest } from "./exploitability/cli.js";
 import { investigationSkill } from "./exploitability/instructions.js";
 import {
+  preflightConfigOverrides,
   providerPreflightCommand,
   restoreProviderProfile,
   withCodexPreflightLock,
 } from "./provider-profile.js";
+import { startXaiAdapter } from "./responses-compat-proxy.js";
 import { isNonEmptyString, notify, parseJson } from "./value.js";
+import { contractHelper } from "./bundled-plugin.js";
 import { compareTimestamps } from "./timestamps.js";
 
 import {
@@ -55,6 +62,7 @@ import {
 import { tmpdir } from "node:os";
 import {
   basename,
+  delimiter,
   dirname,
   extname,
   isAbsolute,
@@ -75,7 +83,7 @@ import {
   promisify,
   stripVTControlCharacters,
 } from "node:util";
-import { Cli, Formatter, Mcp, z } from "incur";
+import { Cli, Errors, Formatter, Mcp, z } from "incur";
 import {
   cliOutputFormats,
   completeCli,
@@ -102,9 +110,10 @@ import {
   resolveArtifactFormat,
   artifactSourceProtectionRoots,
   resolveArtifactExportOutput,
-  resolveSavedArtifactDirectory,
+  resolveSavedArtifact,
   runArtifactExport,
   writeArtifactOutput as writeCliOutput,
+  writeOptionalDiagnostic,
   type ArtifactExportArguments,
 } from "./artifact-export.js";
 export { exportEnvironment } from "./artifact-export.js";
@@ -130,6 +139,7 @@ import {
 } from "./api.js";
 import {
   accountStatus,
+  isChatGPTLogin,
   nativeLogoutArgs,
   prepareLoginConfig,
   NO_CREDENTIALS_MESSAGE,
@@ -138,9 +148,11 @@ import {
   readCodexHomeConfig,
   withoutOpenAiApiKeys,
 } from "./auth.js";
+import { definedEnvironment } from "./codex-sdk-environment.js";
 import { loadContract, sha256Text } from "./contract.js";
 import type { DeepScanDiagnostic } from "./deep-scan.js";
 import {
+  formatComponentFailures,
   formatComponentSummary,
   formatDeepScanReviews,
   formatItemCount,
@@ -263,6 +275,8 @@ import {
   resolveCodexProfile,
   selectedScanProfile,
   mergedCodexConfig,
+  PREFERRED_PATCH_MODEL,
+  loadCodexConfig,
   readCodexAuthConfig,
   readCodexFileProfile,
   scanPricingContext,
@@ -356,7 +370,7 @@ import {
   type PublishScanProgress,
   type PublishScanResult,
 } from "./publish.js";
-import type { ScanResult } from "./result.js";
+import { deferredReviewCount, type ScanResult } from "./result.js";
 import { importScan, type ImportScanOptions } from "./import-scan.js";
 import {
   bundledPluginRoot,
@@ -366,8 +380,10 @@ import {
   resolvePluginPath,
   acquireCodexSecurityCredentialHomeLock,
   withCredentialHomeLock,
+  preserveCredentialHomeSettings,
   writeCredentialHomeConfig,
   requireOutputOutsideRepositories,
+  canonicalConfigPath,
   canonicalizeModelSafePath,
   codexSecurityCredentialAllowsAmbientImport,
   codexSecurityCredentialHome,
@@ -465,6 +481,7 @@ import {
 } from "./targets.js";
 import {
   inspectTrustedExecutable,
+  isWithin,
   resolveTrustedExecutable,
 } from "./trusted-executable.js";
 import {
@@ -576,15 +593,13 @@ function runtimeOptions(value: typeof optionValue) {
       .describe(CODEX_OVERRIDE_DESCRIPTION),
   };
 }
-const SCAN_AUTH_OPTION = ScanSettingsSchema.shape.auth.describe(
-  "Select ChatGPT, OPENAI_API_KEY/CODEX_API_KEY, or automatic authentication (default: auto).",
-);
+const AUTH_HELP =
+  "Select ChatGPT, OPENAI_API_KEY/CODEX_API_KEY, or automatic authentication (default: auto). OpenRouter and Fireworks use their provider key even with --auth chatgpt.";
+const SCAN_AUTH_OPTION = ScanSettingsSchema.shape.auth.describe(AUTH_HELP);
 const SKILL_AUTH_OPTION = z
   .enum(SCAN_AUTH_MODES)
   .default("auto")
-  .describe(
-    "Select ChatGPT, OPENAI_API_KEY/CODEX_API_KEY, or automatic authentication.",
-  );
+  .describe(AUTH_HELP);
 const VERIFICATION_MODE_OPTION = VerificationModeSchema.optional().describe(
   "Use static source review or standard verification (default: standard).",
 );
@@ -594,7 +609,9 @@ const PROJECT_CONFIG_OPTION = optionalValue("--config").describe(
 const VALIDATION_PROMPT_OPTION = optionalValue("--validation-prompt-file");
 const POST_SCAN_PROMPT_OPTION = optionalValue(
   "--post-scan-prompt-file",
-).describe("Run FILE after each scan, including failures.");
+).describe(
+  "Send FILE as model instructions after scanning (best effort). Skips setup failures, cancellation, cost exhaustion, and recognized local Standard policy refusals.",
+);
 const EXPORT_DEFAULT_OUTPUTS = ARTIFACT_EXPORT_FILENAMES;
 const PROVIDER_OPTION = z
   .enum(["openai", "openrouter", "fireworks", "amazon-bedrock"])
@@ -1161,7 +1178,7 @@ class FindingProgressPresenter {
       } catch {}
     }
 
-    this.#write(
+    this.note(
       `Verifying ${formatItemCount(this.#total, "finding")} against the current checkout.`,
     );
   }
@@ -1244,7 +1261,7 @@ class FindingProgressPresenter {
         activity.kind === "reasoning" || activity.kind === "message"
           ? "Codex"
           : "Tool";
-      this.#write(`${label}: ${activity.description}`);
+      this.note(`${label}: ${activity.description}`);
     }
   }
 
@@ -1267,7 +1284,7 @@ class FindingProgressPresenter {
     this.#dashboard = null;
   }
 
-  #write(message: string): void {
+  public note(message: string): void {
     try {
       this.#progress.writeAboveTimer(() => {
         this.#stream.write(`${safePatchText(message)}\n`);
@@ -1336,19 +1353,6 @@ interface ScanOutcome {
   data?: Record<string, unknown>;
   error?: string;
 }
-
-const failedScanEnvelopeSchema = z
-  .looseObject({
-    ok: z.literal(false),
-    error: z.object({
-      code: z.literal("SCAN_FAILED"),
-      message: z.string(),
-      fieldErrors: z.array(z.unknown()).optional(),
-    }),
-    data: z.unknown().optional(),
-    meta: z.record(z.string(), z.unknown()),
-  })
-  .describe("Failed full-output JSON or JSONL with available scan results.");
 
 const jsonDocument = z.record(z.string(), z.unknown());
 const scanArtifactFields = {
@@ -1430,6 +1434,8 @@ const scanPreflightOutput = z.looseObject({
   excludePaths: ScanSettingsSchema.shape.excludePaths,
   scanPromptFile: ScanSettingsSchema.shape.scanPromptFile,
   validationPromptFile: ScanSettingsSchema.shape.validationPromptFile,
+  postScanPromptFile: ScanSettingsSchema.shape.postScanPromptFile,
+  cyberAccessProgram: ScanSettingsSchema.shape.cyberAccessProgram,
   failOnSeverity: FailureSeveritySchema.optional(),
   projectConfig: jsonDocument.optional(),
   deepScanSources: jsonDocument.optional(),
@@ -1443,42 +1449,44 @@ function cliFailureSchema(...codes: [string, ...string[]]) {
   });
 }
 
-const scanCommandOutputSchema: z.ZodType<
-  Record<string, unknown> | number | string | undefined
-> = z
-  .union([
-    z
-      .number()
-      .int()
-      .nonnegative()
-      .describe("Token count for the rendered scan output."),
-    completedScanOutput,
-    scanPreflightOutput,
-    cliFailureSchema("SCAN_FAILED").loose(),
-    failedScanEnvelopeSchema,
-    z.looseObject({
-      ok: z.literal(true),
-      data: z.union([
-        completedScanOutput,
-        scanPreflightOutput,
-        z.string().describe("Text from a token-truncated result."),
-      ]),
-      meta: z.record(z.string(), z.unknown()),
-    }),
-    retainedScanOutput,
-    z.string().describe("Token-window excerpt from raw JSON output."),
-  ])
-  .optional();
-
 function scanOutputSchema(
   ...codes: [string, ...string[]]
-): z.ZodType<Record<string, unknown> | undefined> {
+): z.ZodType<Record<string, unknown> | number | string | undefined> {
+  const failure = cliFailureSchema(...codes);
+
   return z
     .union([
+      z
+        .number()
+        .int()
+        .nonnegative()
+        .describe("Token count for the rendered scan output."),
       completedScanOutput,
-      retainedScanOutput,
       scanPreflightOutput,
-      cliFailureSchema(...codes),
+      failure.loose(),
+      z
+        .looseObject({
+          ok: z.literal(false),
+          error: failure.omit({ status: true }).extend({
+            fieldErrors: z.array(z.unknown()).optional(),
+          }),
+          data: z.unknown().optional(),
+          meta: jsonDocument,
+        })
+        .describe(
+          "Failed full-output JSON or JSONL with available scan results.",
+        ),
+      z.looseObject({
+        ok: z.literal(true),
+        data: z.union([
+          completedScanOutput,
+          scanPreflightOutput,
+          z.string().describe("Text from a token-truncated result."),
+        ]),
+        meta: jsonDocument,
+      }),
+      retainedScanOutput,
+      z.string().describe("Token-window excerpt from raw JSON output."),
     ])
     .optional();
 }
@@ -1502,12 +1510,14 @@ interface SkillCommandOutput {
   readonly onExecEvent?: (event: Readonly<Record<string, unknown>>) => void;
   readonly command: "validate" | "patch" | "verify-fix" | "exploitability";
   readonly telemetryCommand?: OperationTelemetryEvent["command"];
+  readonly requestMetadata?: Readonly<Record<string, string>>;
   readonly stdout: Writable;
   readonly stderr: Writable;
   readonly appServer?: {
     readonly directory: string;
     readonly prompt: string;
     readonly threadSource: SkillThreadSource;
+    readonly onAutomaticPatchModel?: (model: string, reason: string) => void;
     readonly linkedEvidence?: DependencyCoordinatorEvents;
     readonly onCoordinatorAnswer?: DependencyAgentRequest["onCoordinatorAnswer"];
     readonly sandbox?: "read-only" | "workspace-write";
@@ -1530,6 +1540,7 @@ const SANDBOX_UNAVAILABLE_MESSAGE =
   "The patch sandbox could not start. Check the runner's sandbox permissions and retry. No patch was applied; 0 files changed.";
 
 interface SkillRunOptions {
+  patchProgress?: FindingProgressPresenter;
   readonly signal?: AbortSignal;
   context?: string;
   contextFile?: string;
@@ -1537,7 +1548,7 @@ interface SkillRunOptions {
   outputSchema?: string;
   externalSandbox?: boolean;
   readonly auth?: ScanAuthMode;
-  serviceTier?: JsonValue;
+  scanOverrides?: JsonObject;
   daybreakFeatures?: JsonObject;
   cyberAccessProgram?: ScanOptions["cyberAccessProgram"];
   safetyIdentifier?: string;
@@ -1577,6 +1588,7 @@ interface PatchRiskRequest {
   base: string;
   head?: string;
   files?: readonly string[];
+  observedFiles?: readonly string[];
   configuration: SkillConfiguration;
 }
 
@@ -1717,7 +1729,7 @@ export async function hasStoredChatGPTSignIn(
       { ...storedEnvironment, CODEX_HOME: home },
       signal,
     );
-    if (dedicated.authenticated) return /\bchatgpt\b/iu.test(dedicated.details);
+    if (dedicated.authenticated) return isChatGPTLogin(dedicated);
     try {
       if (
         !(await codexSecurityCredentialAllowsAmbientImport(home)) ||
@@ -1731,7 +1743,7 @@ export async function hasStoredChatGPTSignIn(
     }
   }
   const ambient = await accountStatus(command, storedEnvironment, signal);
-  return ambient.authenticated && /\bchatgpt\b/iu.test(ambient.details);
+  return isChatGPTLogin(ambient);
 }
 
 const DEFAULT_DEPENDENCIES: CliDependencies = {
@@ -1884,6 +1896,7 @@ export async function runCodexSkillCommand(
 ): Promise<number> {
   let journal: OperationTelemetry | null = null;
   if (output !== undefined) {
+    await preloadIntegrationClients();
     try {
       journal = new OperationTelemetry({
         directory: codexSecurityStateDirectory(processEnvironment),
@@ -1898,6 +1911,7 @@ export async function runCodexSkillCommand(
         },
       });
       await journal.start();
+      if (output.requestMetadata) journal.describe(output.requestMetadata);
       args = [
         ...args,
         ...Object.entries({
@@ -1920,7 +1934,7 @@ export async function runCodexSkillCommand(
       args,
       output,
       command,
-      processEnvironment,
+      definedEnvironment(processEnvironment),
       input,
     );
     const canceled =
@@ -1954,6 +1968,43 @@ export async function runCodexSkillCommand(
   }
 }
 
+// Codex uses ASCII lowercase for Windows project trust keys.
+function untrustedProject(directory: string) {
+  const key =
+    process.platform === "win32"
+      ? directory.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
+      : directory;
+  return { [key]: { trust_level: "untrusted" } };
+}
+
+async function pinValidationHelper(
+  provider: JsonObject,
+  environment: NodeJS.ProcessEnv,
+  roots: string[],
+) {
+  const auth = asRecord(provider["auth"]);
+  if (!auth || typeof auth["command"] !== "string") return environment;
+  const helper = auth["command"];
+  const home = configuredCodexHome(environment);
+  const cwd = auth["cwd"];
+  const base =
+    typeof cwd === "string"
+      ? resolve(home, expandHome(cwd, environment))
+      : home;
+  // Resolve links before ".." in the helper name, just as the host does.
+  const candidate =
+    !isAbsolute(helper) && /[\\/]/u.test(helper)
+      ? `${base}${sep}${helper}`
+      : helper;
+  const trusted = await resolveTrustedExecutable(candidate, environment, roots);
+  if (!trusted)
+    throw new ConfigurationError(
+      "The provider auth command is not available on a trusted PATH.",
+    );
+  auth["command"] = trusted.executable;
+  return trusted.environment;
+}
+
 async function runCodexSkillProcess(
   args: readonly string[],
   output: SkillCommandOutput | undefined,
@@ -1962,17 +2013,49 @@ async function runCodexSkillProcess(
   input?: string,
 ): Promise<number> {
   let releaseCredentialHome: (() => Promise<void>) | undefined;
-  let stackHome: string | undefined;
+  let isolatedHome: string | undefined;
+  let adapter: Awaited<ReturnType<typeof startXaiAdapter>>;
   try {
     let apiKey: string | undefined;
     let authentication: ScanAuthentication | null = null;
     let modelProvider: string | undefined;
     // runSkill selects auth; other process callers supply their own environment.
     if (output?.auth !== undefined) {
-      const ambientConfig =
-        output.appServer === undefined && output.command !== "exploitability"
-          ? {}
-          : resolveCodexProfile(await readCodexHomeConfig(processEnvironment));
+      const directory = await realpath(
+        output.directory ?? output.appServer?.directory ?? process.cwd(),
+      );
+      const protectedRoots = [
+        directory,
+        ...(await enclosingGitWorktreeRoots(directory, output.signal)),
+      ];
+      if (output.stackTarget)
+        protectedRoots.push(
+          ...(await enclosingGitWorktreeRoots(
+            output.stackTarget,
+            output.signal,
+          )),
+        );
+
+      // A checkout must not choose the endpoint for a provider credential.
+      const home = configuredCodexHome(processEnvironment);
+      const configPaths = [
+        home,
+        await canonicalConfigPath(home),
+        await canonicalConfigPath(join(home, "config.toml")),
+      ];
+      if (
+        protectedRoots.some((root) =>
+          configPaths.some((path) => isWithin(root, path)),
+        )
+      )
+        throw new ConfigurationError(
+          "Keep CODEX_HOME and its config.toml outside the target and any enclosing Git worktree.",
+        );
+      const ambientAuthConfig = await readCodexHomeConfig(
+        processEnvironment,
+        output.signal,
+      );
+      const ambientConfig = resolveCodexProfile(ambientAuthConfig);
       const resolved = resolveSkillAuthentication(
         { ...output, auth: output.auth },
         processEnvironment,
@@ -1986,44 +2069,51 @@ async function runCodexSkillProcess(
       } = resolved;
       authentication = resolved.authentication;
       modelProvider = output.modelProvider;
+      // Native exec ignores even a named profile with --ignore-user-config.
+      // Load just the selected provider in a private home, keeping inherited
+      // headers and credentials out of the process arguments.
+      const validationProvider =
+        output.command === "validate" &&
+        typeof provider === "string" &&
+        providerConfiguration !== undefined &&
+        (authentication.method === "command" ||
+          asRecord(ambientConfig["model_providers"])?.[provider] !== undefined);
       let credentialConfig: JsonObject | undefined;
       let selected = resolved.environment;
       args = [
         ...args,
         ...resolved.configOverrides.flatMap((value) => ["--config", value]),
       ];
-      if (
-        authentication.method === "stored_credentials" &&
-        requiresOpenAiAuth
-      ) {
-        const directory = await realpath(
-          output.directory ?? output.appServer?.directory ?? process.cwd(),
-        );
-        const protectedRoots = [
-          directory,
-          ...(await enclosingGitWorktreeRoots(directory, output.signal)),
-        ];
+      const stored =
+        authentication.method === "stored_credentials" && requiresOpenAiAuth;
+      const isolated =
+        !stored &&
+        (validationProvider ||
+          output.stackTarget ||
+          output.appServer?.linkedEvidence);
+      const checkHome = (path: string) =>
+        requireOutputOutsideRepositories(protectedRoots, path, "runtime");
+      if (stored) {
         const codexHome = await prepareCodexSecurityCredentialHome(
           selected,
-          (path) =>
-            requireOutputOutsideRepositories(protectedRoots, path, "runtime"),
+          checkHome,
         );
         releaseCredentialHome = await acquireCodexSecurityCredentialHomeLock(
           codexHome,
           output.signal,
         );
-        let credentialsAvailable: boolean;
-        const ambientAuthConfig = await readCodexHomeConfig(selected);
-        credentialConfig = await readCodexHomeConfig({
-          ...selected,
-          CODEX_HOME: codexHome,
-        });
-        // Let native Codex apply the ambient home's project-trust decisions.
-        for (const key of [
-          ...CODEX_AUTH_CONFIG_KEYS,
-          "projects",
-          "project_root_markers",
-        ]) {
+        // Validation loads this file to resolve the provider. Keep repository
+        // trust and unrelated server definitions out of that launch.
+        credentialConfig = validationProvider
+          ? await preserveCredentialHomeSettings(codexHome, {})
+          : await readCodexHomeConfig({
+              ...selected,
+              CODEX_HOME: codexHome,
+            });
+        const inheritedKeys = validationProvider
+          ? CODEX_AUTH_CONFIG_KEYS
+          : [...CODEX_AUTH_CONFIG_KEYS, "projects", "project_root_markers"];
+        for (const key of inheritedKeys) {
           const value = ambientAuthConfig[key];
           if (value === undefined) delete credentialConfig[key];
           else credentialConfig[key] = value;
@@ -2039,7 +2129,7 @@ async function runCodexSkillProcess(
             [provider]: providerConfiguration,
           };
         await writeCredentialHomeConfig(codexHome, credentialConfig);
-        credentialsAvailable = await initialCredentialsAvailable(
+        const credentialsAvailable = await initialCredentialsAvailable(
           selected,
           configuredCodexHome(selected),
           codexHome,
@@ -2117,22 +2207,40 @@ async function runCodexSkillProcess(
           selected = { ...selected, [providerEnvKey]: providerKey };
         }
       }
-      if (
-        (output.stackTarget || output.appServer?.linkedEvidence) &&
-        releaseCredentialHome === undefined
-      ) {
-        const protectedRoots = [
-          await realpath(output.directory!),
-          ...(await enclosingGitWorktreeRoots(
-            output.stackTarget ?? output.directory!,
-            output.signal,
-          )),
+      if (isolated) {
+        isolatedHome = await createIsolatedHome(undefined, checkHome);
+        if (validationProvider) {
+          selected = await pinValidationHelper(
+            providerConfiguration,
+            selected,
+            protectedRoots,
+          );
+          const config = resolveCommandAuthConfig(
+            {
+              model_provider: provider,
+              model_providers: { [provider]: providerConfiguration },
+            },
+            configuredCodexHome(processEnvironment),
+          );
+          await writeCodexConfig(join(isolatedHome, "config.toml"), config);
+        }
+        selected = { ...selected, CODEX_HOME: isolatedHome };
+      }
+      if (validationProvider) {
+        // Stored account auth already wrote the provider to its locked home.
+        args = [
+          ...args.filter((arg) => arg !== "--ignore-user-config"),
+          "--config",
+          "project_root_markers=[]",
+          "--config",
+          `projects=${inlineToml(untrustedProject(directory))}`,
+          "--config",
+          "mcp_servers={}",
+          "--disable",
+          "plugins",
         ];
-        stackHome = await createIsolatedHome(undefined, (path) =>
-          requireOutputOutsideRepositories(protectedRoots, path, "runtime"),
-        );
+      } else if (isolatedHome) {
         credentialConfig = ambientConfig;
-        selected = { ...selected, CODEX_HOME: stackHome };
         args = [
           ...args,
           "--config",
@@ -2144,15 +2252,24 @@ async function runCodexSkillProcess(
               [
                 configuredCodexHome(processEnvironment),
                 codexSecurityCredentialHome(processEnvironment),
-                stackHome,
+                isolatedHome,
               ],
             ),
           )}`,
         ];
+      } else if (
+        output.command === "validate" &&
+        !output.modelProvider &&
+        typeof provider === "string"
+      ) {
+        args = [
+          ...args,
+          "--config",
+          `model_provider=${quoteTomlString(provider)}`,
+        ];
       }
       if (output.appServer === undefined || output.appServer.linkedEvidence) {
-        const authConfig =
-          credentialConfig ?? (await readCodexHomeConfig(selected));
+        const authConfig = credentialConfig ?? ambientAuthConfig;
         args = [
           ...args,
           ...CODEX_AUTH_CONFIG_KEYS.flatMap((key) =>
@@ -2163,8 +2280,26 @@ async function runCodexSkillProcess(
           ),
         ];
       }
-      if (output.appServer === undefined && !output.stackTarget)
+      if (
+        output.appServer === undefined &&
+        !output.stackTarget &&
+        !validationProvider
+      )
         await releaseCredentialHome?.();
+      adapter = await startXaiAdapter(resolved.config, selected, provider);
+      if (adapter) {
+        const routed = mergeCodexOverrides(resolved.overrides, adapter.config);
+        const overrides = await preflightConfigOverrides({
+          features: adapter.config.features,
+        });
+        args = [
+          ...args,
+          ...overrides
+            .concat(modelProviderConfigOverride(routed))
+            .flatMap((value) => ["--config", value]),
+        ];
+        selected = { ...selected, ...adapter.environment };
+      }
       processEnvironment = selected;
     }
     const configuredHome =
@@ -2433,8 +2568,13 @@ async function runCodexSkillProcess(
       }
     }
   } finally {
-    await releaseCredentialHome?.();
-    if (stackHome) await rm(stackHome, { recursive: true, force: true });
+    try {
+      await adapter?.close();
+    } finally {
+      await releaseCredentialHome?.();
+      if (isolatedHome)
+        await rm(isolatedHome, { recursive: true, force: true });
+    }
   }
 }
 
@@ -2627,26 +2767,6 @@ async function skillStartupConfigOverrides(
   return overrides;
 }
 
-function writeOptionalDiagnostic(stream: Writable, message: string): void {
-  try {
-    if (!(stream instanceof NodeWritable)) {
-      stream.write(message);
-    } else if (stream.writable) {
-      stream.write(message, (error) => {
-        // Node calls the write callback before emitting its error. A stalled
-        // write needs no listener, and other consumers still receive the event.
-        if (
-          error &&
-          !stream.closed &&
-          stream.errored === error &&
-          !stream.listenerCount("error")
-        )
-          stream.once("error", () => {});
-      });
-    }
-  } catch {}
-}
-
 function guardDisconnectedVerificationTerminal(stream: Writable): void {
   if (stream !== process.stderr || !stream.isTTY) return;
   const stderr = process.stderr;
@@ -2812,12 +2932,15 @@ export async function main(
     withTerminalErrorsHandled(errorOutput, () =>
       runScanImport(options, errorOutput, dependencies),
     );
-  function failCommand(error: unknown, status = 2, hint = ""): never {
-    exitCode = status;
+  function writeCommandError(error: unknown, hint = "") {
     writeOptionalDiagnostic(
       errorOutput,
       `codex-security: ${diagnosticLines(error)}\n${hint}`,
     );
+  }
+  function failCommand(error: unknown, status = 2, hint = ""): never {
+    exitCode = status;
+    writeCommandError(error, hint);
     throw error;
   }
   function unsupportedScanFormat(): never {
@@ -2969,6 +3092,7 @@ export async function main(
           options.signal,
         );
       if (matchingCached && !selection.force) return comparison;
+      const { saveIfMissing, expectedReverseHash } = comparison;
       const input = matchingInputs as JsonObject & ScanComparisonInput;
       const matching = await dependencies.matchFindings(input, options);
       options.signal?.throwIfAborted();
@@ -2977,6 +3101,11 @@ export async function main(
           beforeScanId: beforeId,
           afterScanId: afterId,
           matchesJsonStdin: true,
+          saveIfMissing: saveIfMissing === true && !selection.force,
+          expectedReverseHash:
+            !selection.force && typeof expectedReverseHash === "string"
+              ? expectedReverseHash
+              : undefined,
         }),
         JSON.stringify(matching),
         options.signal,
@@ -3637,6 +3766,10 @@ export async function main(
         let scanArguments: ScanArguments;
         try {
           let scanId = args.scanId;
+          if (scanId === "latest")
+            throw new CodexSecurityError(
+              "Omit latest to rerun the latest completed scan in this worktree. Use codex-security scans rerun.",
+            );
           let localScan: WorktreeScan | undefined;
           if (scanId === undefined) {
             localScan = await preferredScan(
@@ -3904,6 +4037,7 @@ export async function main(
       return await withTerminalErrorsHandled(errorOutput, async () => {
         const controller = new AbortController();
         let cloudRequestStarted = false;
+        let csvRetryHint = "";
         let singleCloudScanId: string | undefined;
         const cloudFetch = (
           url: string,
@@ -3917,7 +4051,7 @@ export async function main(
           cloudRequestStarted &&
           controller.signal.aborted &&
           error === controller.signal.reason
-            ? "Any upload already in flight may have been accepted. Check Cloud before retrying."
+            ? `Any upload already in flight may have been accepted. Check Cloud before retrying.${csvRetryHint}`
             : errorMessage(error);
         let presentation: PublicationProgressPresenter | undefined;
         let firstSignalAt = 0;
@@ -4068,6 +4202,9 @@ export async function main(
               dependencies.publishFindingsCsvToCloud ??
               publishFindingsCsvToCloud
             )(csvPath, {
+              onRetryHint: (hint) => {
+                csvRetryHint = hint;
+              },
               environment: dependencies.environment,
               dryRun: options.dryRun,
               signal: controller.signal,
@@ -4090,17 +4227,13 @@ export async function main(
               ),
             ),
           );
-          const selectedScans: { scanDir: string; scanId?: string }[] =
+          let selectedScans: { scanDir: string; scanId?: string }[] =
             directories.map((scanDir) => ({ scanDir }));
           for (const requestedId of new Set(options.scan)) {
             controller.signal.throwIfAborted();
-            const scan = await resolveCompletedScan(
-              requestedId,
-              scanDependencies,
+            selectedScans.push(
+              await resolveCompletedScan(requestedId, scanDependencies),
             );
-            if (!selectedScans.some(({ scanId }) => scanId === scan.scanId)) {
-              selectedScans.push(scan);
-            }
           }
           if (options.workflowId !== undefined && selectedScans.length === 0) {
             selectedScans.push(
@@ -4287,24 +4420,22 @@ export async function main(
           }
 
           if (options.to === "cloud") {
-            const seenDirectories = new Set<string>();
-            for (let index = 0; index < selectedScans.length;) {
-              const selected = selectedScans[index]!;
+            const unique = new Map<string, (typeof selectedScans)[number]>();
+            for (const selected of selectedScans) {
               const canonical = await realpath(selected.scanDir).catch(
                 () => selected.scanDir,
               );
+              // A stale history entry can point at another scan's directory.
+              // Validate each distinct saved ID against the sealed artifacts.
               const identity =
-                process.platform === "win32"
+                selected.scanId ??
+                (process.platform === "win32"
                   ? canonical.toLowerCase()
-                  : canonical;
-              if (seenDirectories.has(identity)) {
-                selectedScans.splice(index, 1);
-                continue;
-              }
-              seenDirectories.add(identity);
-              selected.scanDir = canonical;
-              index++;
+                  : canonical);
+              if (!unique.has(identity))
+                unique.set(identity, { ...selected, scanDir: canonical });
             }
+            selectedScans = [...unique.values()];
             scanDir = selectedScans[0]!.scanDir;
             controller.signal.throwIfAborted();
             if (selectedScans.length > 1) {
@@ -5706,7 +5837,6 @@ export async function main(
     description: "Find, review, and fix security issues in your code.",
     version: VERSION,
     mcp: {
-      command: "npx --yes @openai/codex-security --mcp",
       tools: { discovery: "direct", include: ["info"] },
       instructions:
         "Use info for read-only SDK metadata. Scans and other state-changing commands are CLI-only because the MCP transport cannot cancel active commands.",
@@ -5951,9 +6081,7 @@ export async function main(
           validationPromptFile: VALIDATION_PROMPT_OPTION.describe(
             "Replace final validation with model instructions from FILE; standard mode only.",
           ),
-          postScanPromptFile: POST_SCAN_PROMPT_OPTION.describe(
-            "Send FILE as model instructions after scanning (best effort); skips setup failures, cancellation, and cost exhaustion.",
-          ),
+          postScanPromptFile: POST_SCAN_PROMPT_OPTION,
           diff: optionalValue("--diff").describe(
             "Scan committed changes from this ref to --head; requires a clean, nonsparse checkout, including no untracked files.",
           ),
@@ -5992,7 +6120,7 @@ export async function main(
             "Exit 1 for unresolved findings at or above LEVEL after patching.",
           ),
           patch: optInFlag(
-            "Patch and verify findings after a scan without a cost limit.",
+            `Patch and verify findings after a scan without a cost limit. Unless a model is set, prefer ${PREFERRED_PATCH_MODEL} when compatible.`,
           ),
           validate: optInFlag(
             "Validate after sealing the scan. Uses the configured provider, or the existing Codex validator. --validate=NAME overrides the provider.",
@@ -6045,7 +6173,7 @@ export async function main(
               "--mock cannot be combined with --dry-run, --patch, or --validate.",
           },
         ),
-      output: scanCommandOutputSchema,
+      output: scanOutputSchema("SCAN_FAILED"),
       async run({ args, error: incurError, format, options }) {
         if (options.host)
           throw new CodexSecurityError("Use scan --host [--diff REF].");
@@ -6179,7 +6307,7 @@ export async function main(
         { args: { file: "findings.csv" } },
         { args: { file: "report" }, options: { inputFormat: "json" } },
       ],
-      hint: "Each input row is retained, including duplicates. Use FILE --json for JSON output. Legacy --csv FILE and --json FILE still select the input format.",
+      hint: "Finding IDs may repeat. Each occurrence ID must be unique within the file. Use FILE --json for JSON output. Legacy --csv FILE and --json FILE still select the input format.",
       output: z.record(z.string(), z.unknown()).optional(),
       async run({ args, options, format, error: incurError }) {
         const directory = dependencies.currentDirectory();
@@ -6283,13 +6411,17 @@ export async function main(
             { encoding: "utf8", env: git.environment },
           ).replace(/\r?\n$/u, "");
           const hook = join(hooksDirectory, "pre-commit");
-          const command = [
-            realpathSync(process.execPath),
-            realpathSync(fileURLToPath(import.meta.url)),
-          ]
-            .map((path) => `'${path.replaceAll("'", `'"'"'`)}'`)
-            .join(" ");
-          await installManagedHook(hook, command, options.failOnSeverity);
+          const cli = realpathSync(fileURLToPath(import.meta.url));
+          const command = (entry: string) =>
+            [realpathSync(process.execPath), entry]
+              .map((path) => `'${path.replaceAll("'", `'"'"'`)}'`)
+              .join(" ");
+          await installManagedHook(
+            hook,
+            command(join(dirname(cli), `cli-pre-commit${extname(cli)}`)),
+            command(cli),
+            options.failOnSeverity,
+          );
           return {
             hook,
             failOnSeverity: options.failOnSeverity,
@@ -6487,7 +6619,7 @@ export async function main(
         { suffix: "--records" },
       ],
       examples: [{ options: { scan: "latest" } }],
-      hint: "Service-backed deduplication can save duplicate groups to the selected findings service. Use --records alone for host-provided reviews over JSON-RPC.",
+      hint: "Set CODEX_SECURITY_EMBEDDINGS_MODEL and CODEX_SECURITY_EMBEDDINGS_DIMENSIONS together. Only text-embedding-3-small and text-embedding-3-large default to OpenAI. Other models require CODEX_SECURITY_EMBEDDINGS_URL. Use CODEX_SECURITY_EMBEDDINGS_API_KEY for a separate token. A URL-only override can forward OPENAI_API_KEY or CODEX_API_KEY. Even with local embeddings, Codex may review findings remotely. Service-backed deduplication can save duplicate groups to the selected findings service. Use --records alone for host-provided reviews over JSON-RPC.",
       destructive: true,
       options: z.object({
         concurrency: positiveInteger
@@ -6753,6 +6885,7 @@ export async function main(
         const controller = new AbortController();
         let dashboard: ScanDashboard | null = null;
         const componentNames = new Map<string, string>();
+        const measuredComponents = new Set<string>();
         const stopDashboard = (): void => {
           try {
             dashboard?.stop();
@@ -6879,6 +7012,14 @@ export async function main(
             onScanEvent:
               dashboard === null
                 ? (event) => {
+                    // Measurements precede legacy totals, which omit incomplete readings.
+                    if (event.type === "measurement")
+                      measuredComponents.add(event.componentId);
+                    else if (
+                      (event.type === "usage" || event.type === "cost") &&
+                      measuredComponents.has(event.componentId)
+                    )
+                      return;
                     const componentName = diagnosticValue(
                       componentNames.get(event.componentId) ??
                         event.componentId,
@@ -6914,7 +7055,7 @@ export async function main(
                     ? ` (${formatUsd(component.maxCostUsd)} per component)`
                     : "";
                 errorOutput.write(
-                  `codex-security: ${diagnosticValue(component.name)} ${component.status}${budget}${component.error === undefined ? "" : `: ${diagnosticValue(component.error)}`}\n`,
+                  `codex-security: ${diagnosticValue(component.name)} ${component.notStarted ? "not started" : component.status}${budget}${component.error === undefined ? "" : `: ${diagnosticValue(component.error)}`}\n`,
                 );
               }
             },
@@ -6922,7 +7063,7 @@ export async function main(
               dashboard?.finishComponents(result);
               stopDashboard();
               errorOutput.write(
-                `Component scans: ${result.completed} complete, ${result.failed} failed.\n${formatComponentSummary(result)}.\nReport: ${errorMessage(result.reportPath)}\n`,
+                `Component scans: ${result.completed} complete, ${formatComponentFailures(result.failed, result.notStarted)}.\n${formatComponentSummary(result)}.\nReport: ${errorMessage(result.reportPath)}\n`,
               );
               if (result.retryPlanPath !== undefined)
                 errorOutput.write(
@@ -7131,10 +7272,7 @@ export async function main(
                     ).options,
                   ]),
                 );
-          if (options.maxTotalCost !== undefined)
-            errorOutput.write(
-              `codex-security: ${formatUsd(options.maxTotalCost)} total limit for this invocation. Model-based finding matching and owner suggestions are skipped.\n`,
-            );
+          let matchingNoticePending = options.maxTotalCost !== undefined;
           const result = await runMultiscan({
             inputPath,
             outputDir,
@@ -7167,10 +7305,18 @@ export async function main(
             ...(options.recover
               ? {
                   recoverScan: async (scanDir, prompts) => {
-                    const history = await dependencies.runWorkbench(
+                    const readHistory = (args: string[]) =>
+                      dependencies.runWorkbench(
+                        args,
+                        undefined,
+                        controller.signal,
+                        options.python,
+                        undefined,
+                        undefined,
+                        prompts.pluginRoot,
+                      );
+                    const history = await readHistory(
                       workbenchArgs("list-scans", { scanRoot: scanDir }),
-                      undefined,
-                      controller.signal,
                     );
                     const scan = (history["scans"] as SavedScan[]).find(
                       (scan) => resolve(scan.scanDir) === scanDir,
@@ -7179,13 +7325,15 @@ export async function main(
                     const status = (scan["progress"] as JsonObject)["status"];
                     if (status === "complete") {
                       const contract = await loadContract(scanDir, {
-                        pluginRoot: await bundledPluginRoot(),
+                        pluginRoot:
+                          prompts.pluginRoot ?? (await bundledPluginRoot()),
                         expectedScanId: scan.scanId,
                         signal: controller.signal,
                       });
                       return {
                         alreadyCompleted: true,
                         manifest: contract.manifest,
+                        review: contract.review,
                         findings: contract.findings,
                         cost:
                           (scan["cost"] as unknown as ScanCost | undefined) ??
@@ -7195,13 +7343,11 @@ export async function main(
                     }
                     if (status !== "running" || scan["mode"] !== "deep")
                       return undefined;
-                    const saved = await dependencies.runWorkbench(
+                    const saved = await readHistory(
                       workbenchArgs("get-cli-scan-resume", {
                         scanId: scan.scanId,
                         allowUnavailable: true,
                       }),
-                      undefined,
-                      controller.signal,
                     );
                     if (typeof saved["unavailable"] === "string") {
                       errorOutput.write(
@@ -7263,27 +7409,55 @@ export async function main(
                 }
               : {}),
             signal: controller.signal,
+            onBudget: ({ repositories, attempts, shareUsd }) => {
+              if (options.maxTotalCost === undefined) return;
+              errorOutput.write(
+                `codex-security: ${formatUsd(options.maxTotalCost)} total limit for this invocation. Pending repositories: ${repositories}. Budget per attempt: ${formatUsd(shareUsd)} across ${formatItemCount(attempts, "slot")} before per-scan limits and overruns.\n`,
+              );
+            },
             onProgress: ({
               repository,
               status,
               attempt,
               maxCostUsd,
+              deferredCount,
               error,
               warning,
             }) => {
+              if (matchingNoticePending && status === "started") {
+                matchingNoticePending = false;
+                errorOutput.write(
+                  "Model-based finding matching and owner suggestions are skipped for new and resumed scans. Independent bulk checkouts cannot be matched later by scan ID.\n",
+                );
+              }
               const detail = error ?? warning;
+              const deferred = deferredCount
+                ? `, ${formatItemCount(deferredCount, "review item")} deferred`
+                : "";
               const budget =
                 maxCostUsd === undefined
                   ? ""
                   : `, ${formatUsd(maxCostUsd)} per repository attempt`;
               errorOutput.write(
-                `codex-security: ${repository} ${status} (attempt ${attempt}${budget})${detail === undefined ? "" : `: ${diagnosticValue(detail)}`}\n`,
+                `codex-security: ${repository} ${status} (attempt ${attempt}${budget}${deferred})${detail === undefined ? "" : `: ${diagnosticValue(detail)}`}\n`,
               );
             },
           });
+          if (result.deferred)
+            errorOutput.write(
+              `codex-security: The budget ran out before ${result.deferred} pending ${result.deferred === 1 ? "row" : "rows"} could start in this invocation. Use --recover to retry failed or interrupted scans. Run without --recover to include unstarted rows.\n`,
+            );
+          if (result.unstarted)
+            errorOutput.write(
+              `codex-security: Repositories skipped because they never started: ${result.unstarted}. Run again without --recover to include them.\n`,
+            );
           exitCode =
             interruptedExitCode(controller.signal) ??
-            (result.failed > 0 ? 2 : result.policyFailed ? 1 : 0);
+            (result.failed > 0 || result.deferred
+              ? 2
+              : result.policyFailed
+                ? 1
+                : 0);
           return { ...result };
         } catch (error) {
           exitCode =
@@ -7401,8 +7575,12 @@ export async function main(
             sourceRoot,
             currentDirectory,
           );
-          let scanDir = args.scanDir;
-          if (scanDir === undefined) {
+          let source;
+          if (args.scanDir !== undefined) {
+            source = {
+              scanDir: resolveInputPath(args.scanDir, currentDirectory),
+            };
+          } else {
             let scanId = options.scan;
             if (!scanId || scanId === "latest") {
               const scans = await latestScans(1, "complete", {
@@ -7412,7 +7590,7 @@ export async function main(
               scanId = scans?.[0]?.scanId;
             }
             if (scanId === undefined) return;
-            scanDir = await resolveSavedArtifactDirectory(
+            source = await resolveSavedArtifact(
               scanId,
               options.artifact,
               (args) =>
@@ -7432,7 +7610,7 @@ export async function main(
               : resolveCliPath(currentDirectory, destination);
           const prepared = await resolveArtifactExportOutput(
             {
-              scanDir: resolveInputPath(scanDir, currentDirectory),
+              ...source,
               artifact: options.artifact,
               format,
               output: outputPath,
@@ -7453,7 +7631,10 @@ export async function main(
               await writeCliOutput(output, Buffer.from(contents));
             }
           } else {
-            errorOutput.write(`${format.toUpperCase()}: ${outputPath}\n`);
+            writeOptionalDiagnostic(
+              errorOutput,
+              `${format.toUpperCase()}: ${outputPath}\n`,
+            );
           }
           exitCode = 0;
         } catch (error) {
@@ -7948,7 +8129,9 @@ export async function main(
         ),
         verificationMode: VERIFICATION_MODE_OPTION,
         auth: SKILL_AUTH_OPTION,
-        ...MODEL_OPTIONS.shape,
+        ...modelOptions(
+          `Pin the patch model. On OpenAI, prefer ${PREFERRED_PATCH_MODEL} when compatible with your effort and access settings. Otherwise use ${DEFAULT_SCAN_MODEL_CONFIGURATION.model}.`,
+        ).shape,
         externalSandbox: optInFlag(
           "Use the container's isolation instead of the Codex sandbox (default: false).",
         ),
@@ -7983,7 +8166,9 @@ export async function main(
           filesChanged: 0,
           files: [],
         };
+        const snapshots = patchSnapshots(dependencies, options.createPr);
         try {
+          const { dependencies } = snapshots;
           if (options.host)
             throw new CodexSecurityError("Use patch --host alone.");
           if (options.resumePr !== undefined) {
@@ -8029,6 +8214,8 @@ export async function main(
               "WARNING: --external-sandbox disables Codex sandbox enforcement for patching. The container must provide isolation.\n",
             );
           }
+          // Pin the first automatic selection for all findings and the risk review.
+          const patchConfiguration: SkillConfiguration = { ...options };
           if (savedFindings) {
             const selected = await selectSavedFindings(
               positionals,
@@ -8055,7 +8242,7 @@ export async function main(
                 : await snapshotPatchState(selected.repository, dependencies));
             const patches = await runFindingPatches(
               selected,
-              options,
+              patchConfiguration,
               errorOutput,
               dependencies,
               {
@@ -8071,7 +8258,7 @@ export async function main(
               selected.repository,
               patchBase,
               dependencies,
-              publication !== undefined,
+              publication ? ["--ignore-submodules=none"] : [],
             );
             patchResult = {
               scanId: selected.scanId,
@@ -8092,17 +8279,19 @@ export async function main(
             );
             let patchRisk: PatchRiskAssessment | undefined;
             if (options.assessPatchRisk && typeof patchBase === "string") {
-              const files = publication
+              const verified = publication
                 ? undefined
                 : verifiedPatchFiles(selected, patches);
-              if (publication ? publication.hasChanges : files?.length) {
+              if (publication ? publication.hasChanges : verified?.length) {
                 patchRisk = await runPatchRiskAssessment(
                   {
                     repository: selected.repository,
+                    environment: snapshots.assessmentEnvironment(),
                     base: publication?.parent ?? patchBase,
                     head: publication?.tree,
-                    files,
-                    configuration: options,
+                    files: verified,
+                    observedFiles: files,
+                    configuration: patchConfiguration,
                     auth: options.auth,
                   },
                   errorOutput,
@@ -8176,7 +8365,7 @@ export async function main(
           exitCode = await runSkill(
             "fix-finding",
             [...positionals, ...imports],
-            options,
+            patchConfiguration,
             report.stream,
             errorOutput,
             dependencies,
@@ -8217,10 +8406,10 @@ export async function main(
             ? await runPatchRiskAssessment(
                 {
                   repository,
-                  environment,
+                  environment: snapshots.assessmentEnvironment(environment),
                   base: patchGitBase!,
                   files,
-                  configuration: options,
+                  configuration: patchConfiguration,
                   auth: options.auth,
                 },
                 errorOutput,
@@ -8268,6 +8457,8 @@ export async function main(
               }) + "\n";
           }
           return commandError({ ...failure, exitCode });
+        } finally {
+          await snapshots.close();
         }
       },
     })
@@ -8348,7 +8539,7 @@ export async function main(
           }
         },
       }).command("status", {
-        description: "Check effective scan authentication.",
+        description: "Check authentication in the default CLI environment.",
         hint: "Use codex-security login status --json for automation. With stored credentials, the first check can import an existing Codex sign-in.",
         output: z
           .object({
@@ -8998,7 +9189,7 @@ export async function main(
     code?: string,
     fieldErrors?: unknown[],
   ) => {
-    errorOutput.write(`codex-security: ${diagnosticLines(message)}\n`);
+    writeCommandError(message);
     if (jsonFormat && (envelopeFormat || (scanCommand && !inspection))) {
       const envelope = argumentEnvelope(message, code, fieldErrors);
       const failure = envelopeFormat
@@ -9018,7 +9209,7 @@ export async function main(
             : rendered,
         );
       } catch (error) {
-        errorOutput.write(`codex-security: ${diagnosticValue(error)}\n`);
+        writeCommandError(diagnosticValue(error));
       }
     }
     return 2;
@@ -9081,16 +9272,40 @@ export async function main(
     if (output === process.stdout) process.exit(exitCode);
     return exitCode;
   }
+  // Incur applies token controls to errors too. Keep the parser diagnostic
+  // before the formatter replaces it with a token count or an excerpt.
+  let scanDiagnostic: string | undefined;
+  if (scanCommand && !inspection && !jsonFormat) {
+    cli.use(async (_, next) => {
+      try {
+        await next();
+      } catch (error) {
+        if (error instanceof Errors.ParseError) scanDiagnostic = error.message;
+        if (error instanceof Errors.ValidationError) {
+          scanDiagnostic = error.fieldErrors
+            .map(({ path, message }) => {
+              const [name] = path.split(".");
+              if (!name) return message;
+              const label = name === "repository" ? name : cliOptionFlag(name);
+              return `${label}: ${message}`;
+            })
+            .join("\n");
+        }
+        throw error;
+      }
+    });
+  }
   const updateController = new AbortController();
   const pendingUpdate =
     errorOutput.isTTY === true &&
     argv.length > 0 &&
     command !== "completions" &&
+    command !== "init" &&
     command !== "update" &&
     !process.env["COMPLETE"] &&
-    !argv.some((argument) =>
-      [...INSPECTION_FLAGS, "--dry-run", "--mcp"].includes(argument),
-    ) &&
+    !inspection &&
+    !argv.includes("--mcp") &&
+    !argv.some((arg) => /^--dry(?:-run|Run)(?:=true)?$/u.test(arg)) &&
     updateNoticeEnabled(dependencies.environment)
       ? dependencies
           .checkForUpdate(updateController.signal)
@@ -9169,6 +9384,7 @@ export async function main(
   };
   if (deferredVerificationDiagnostic === undefined) writeUpdateNotice();
   if (frameworkExit !== undefined) {
+    if (scanDiagnostic !== undefined) return reportError(scanDiagnostic);
     // A canceled command can deliberately finish without a result.
     if (
       !structuredError &&
@@ -9221,8 +9437,7 @@ export async function main(
         );
       }
       // Handlers that set an exit code have already reported the execution error.
-      if (exitCode === 0)
-        errorOutput.write(`codex-security: ${diagnosticLines(message)}\n`);
+      if (exitCode === 0) writeCommandError(message);
       if (!structuredFailure) return 2;
       if (exitCode === 0) exitCode = 2;
       // Incur parses its built-in flags before selecting a format.
@@ -9320,7 +9535,7 @@ export async function main(
     await writeCliOutput(output, logOutput ?? response);
     return exitCode;
   } catch (error) {
-    errorOutput.write(`codex-security: ${diagnosticLines(error)}\n`);
+    writeCommandError(error);
     return 2;
   } finally {
     if (deferredVerificationDiagnostic !== undefined) {
@@ -10276,7 +10491,7 @@ async function readSavedFindings(
   workbench: CliDependencies["runWorkbench"],
   expectedManifestDigest?: string,
 ): Promise<readonly Finding[]> {
-  const directory = await resolveSavedArtifactDirectory(
+  const { scanDir: directory } = await resolveSavedArtifact(
     scanId,
     "findings",
     workbench,
@@ -10676,7 +10891,7 @@ async function changedPatchFiles(
   repository: string,
   base: string | Map<string, string>,
   dependencies: CliDependencies,
-  includeSubmodules = false,
+  diffOptions: readonly string[] = [],
 ): Promise<string[]> {
   if (base instanceof Map) {
     const head = await snapshotPatchDirectory(repository);
@@ -10690,7 +10905,7 @@ async function changedPatchFiles(
     [
       "--literal-pathspecs",
       "diff",
-      ...(includeSubmodules ? ["--ignore-submodules=none"] : []),
+      ...diffOptions,
       "--name-only",
       "-z",
       base,
@@ -10767,7 +10982,9 @@ function safePatchReport(value: string): string {
   return value.split(/\r?\n/gu).map(safePatchText).join("\n").trim();
 }
 
-function parsePatchRiskReport(report: string): PatchRiskAssessment {
+async function parsePatchRiskReport(
+  report: string,
+): Promise<PatchRiskAssessment> {
   const start = report.indexOf(PATCH_RISK_SUMMARY_START);
   const end = report.indexOf(
     PATCH_RISK_SUMMARY_END,
@@ -10786,10 +11003,21 @@ function parsePatchRiskReport(report: string): PatchRiskAssessment {
       "Patch risk assessment returned an empty marked summary.",
     );
   }
+  const receipt = report.slice(end + PATCH_RISK_SUMMARY_END.length).trim();
+  const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n```$/iu.exec(receipt);
+  const helper = await contractHelper();
+  const errors = await helper.validatePatchRiskAssessment(
+    parseJson(() => fenced?.[1] ?? receipt),
+  );
+  if (errors.length) {
+    throw new CodexSecurityError(
+      `Invalid patch risk assessment: ${errors.join("\n")}`,
+    );
+  }
   const cleanReport = [
     report.slice(0, start).trim(),
     report.slice(start + PATCH_RISK_SUMMARY_START.length, end).trim(),
-    report.slice(end + PATCH_RISK_SUMMARY_END.length).trim(),
+    receipt,
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -10809,7 +11037,7 @@ async function runPatchRiskAssessment(
   if (!result.report.trim()) {
     throw new CodexSecurityError("Patch risk assessment returned no report.");
   }
-  const assessment = parsePatchRiskReport(result.report);
+  const assessment = await parsePatchRiskReport(result.report);
   stderr.write(
     `Patch risk assessment:\n${safePatchReport(assessment.report)}\n`,
   );
@@ -10892,10 +11120,72 @@ async function assessPatchRisk(
         `Patch risk assessment exited with status ${status}.`,
       );
     }
-    return { report: report.text().trim() };
+    const text = report.text().trim();
+    const assessed = new Set(changedFiles);
+    const omitted = request.observedFiles?.filter(
+      (file) => !assessed.has(file),
+    ).length;
+    if (!text || !omitted) return { report: text };
+    return {
+      report: `Review ${formatItemCount(omitted, "changed file")} outside this assessment separately.\n\n${text}`,
+    };
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+}
+
+// A private index still writes staged blobs into the checkout by default.
+// Keep local snapshots readable through assessment, then discard them together.
+function patchSnapshots(dependencies: CliDependencies, publish = false) {
+  const local = { ...dependencies };
+  let directory: string | undefined;
+  const inherited =
+    dependencies.environment["GIT_ALTERNATE_OBJECT_DIRECTORIES"];
+  const alternate = (path: string) =>
+    [JSON.stringify(path), inherited].filter(Boolean).join(delimiter);
+  let alternates: string | undefined;
+  if (!publish) {
+    local.runRepositoryCommand = async (command, args, repository, options) => {
+      const run = dependencies.runRepositoryCommand;
+      if (command !== "git") return run(command, args, repository, options);
+      // Non-Git directories skip the private index and never need a store.
+      if (!directory && options?.environment?.["GIT_INDEX_FILE"]) {
+        const objects = await run(
+          "git",
+          ["rev-parse", "--path-format=absolute", "--git-path", "objects"],
+          repository,
+        );
+        alternates = alternate(objects);
+        directory = await mkdtemp(
+          join(await realpath(tmpdir()), "codex-security-patch-objects-"),
+        );
+      }
+      if (directory)
+        options = {
+          ...options,
+          environment: {
+            ...options?.environment,
+            GIT_OBJECT_DIRECTORY: directory,
+            GIT_ALTERNATE_OBJECT_DIRECTORIES: alternates,
+          },
+        };
+      return run(command, args, repository, options);
+    };
+  }
+  return {
+    dependencies: local,
+    assessmentEnvironment(environment?: NodeJS.ProcessEnv) {
+      // Only the read-only assessor needs to resolve the supplied tree IDs.
+      if (!directory) return environment;
+      return {
+        ...(environment ?? dependencies.environment),
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: alternate(directory),
+      };
+    },
+    async close() {
+      if (directory) await rm(directory, { recursive: true, force: true });
+    },
+  };
 }
 
 async function withPatchIndex<T>(
@@ -11014,6 +11304,7 @@ async function runFindingPatches(
   stderr.write(
     `\nPatching ${formatItemCount(selected.findings.length, "confirmed finding")}...\n`,
   );
+  const { repository } = selected;
   const patches: FindingPatch[] = [];
   for (const finding of await remediationFindings(selected, dependencies)) {
     const response = captureOutput();
@@ -11021,7 +11312,7 @@ async function runFindingPatches(
     const progress = new FindingProgressPresenter(
       stderr,
       dependencies,
-      selected.repository,
+      repository,
       selected.findings.length,
       interactive,
     );
@@ -11033,11 +11324,9 @@ async function runFindingPatches(
       },
     });
     let status: number;
-    let changed: boolean;
-    let observedTree: string | undefined;
-    let base: string | Map<string, string>;
+    let changes: Set<string> | { before: string; after: string };
     try {
-      base = await snapshotPatchState(selected.repository, dependencies);
+      const base = await snapshotPatchState(repository, dependencies);
       status = await runSkill(
         "fix-finding",
         [],
@@ -11047,8 +11336,9 @@ async function runFindingPatches(
         dependencies,
         {
           ...options,
-          directory: selected.repository,
+          directory: repository,
           findings: [finding],
+          patchProgress: progress,
           findingInstructions: instruction?.trim()
             ? { [finding.occurrenceId]: instruction }
             : undefined,
@@ -11059,20 +11349,26 @@ async function runFindingPatches(
         throw new CodexSecurityError("Patch operation was interrupted.");
       }
       if (publication && typeof base === "string") {
-        observedTree = await snapshotPatchTree(
-          selected.repository,
-          dependencies,
-        );
-        changed = base !== observedTree;
+        changes = {
+          before: base,
+          after: await snapshotPatchTree(repository, dependencies),
+        };
       } else {
-        changed =
-          (await changedPatchFiles(selected.repository, base, dependencies))
-            .length > 0;
+        // Compare against this turn only, including both sides of a rename.
+        const files = await changedPatchFiles(repository, base, dependencies, [
+          "--relative",
+          "--no-renames",
+        ]);
+        changes = new Set(files.map((file) => resolve(repository, file)));
       }
     } finally {
       progress.stop();
     }
 
+    const changed =
+      changes instanceof Set
+        ? changes.size > 0
+        : changes.before !== changes.after;
     const failed = (reason: string, files: string[] = []): FindingPatch => ({
       occurrenceId: finding.occurrenceId,
       status: "failed",
@@ -11110,6 +11406,15 @@ async function runFindingPatches(
           );
         } else if (parsed.data.status === "verified" && !changed) {
           patch = failed("No patch was applied; 0 files changed.");
+        } else if (parsed.data.status === "no_change" && changed) {
+          patch = failed("The patch reported no change, but files changed.");
+        } else if (
+          parsed.data.status === "verified" &&
+          parsed.data.files.length === 0
+        ) {
+          patch = failed(
+            "The verified patch did not identify any changed files.",
+          );
         } else {
           patch = parsed.data;
         }
@@ -11119,18 +11424,24 @@ async function runFindingPatches(
       }
     }
 
-    if (
-      publication &&
-      typeof base === "string" &&
-      observedTree !== undefined &&
-      patch.status === "verified"
-    ) {
-      const reason = await publication.record(
-        verifiedPatchFiles(selected, [patch]),
-        base,
-        observedTree,
-      );
-      if (reason) patch = failed(reason);
+    if (patch.status === "verified") {
+      if (changes instanceof Set) {
+        if (
+          patch.files.some((file) => !changes.has(resolve(repository, file)))
+        ) {
+          patch = failed(
+            "The patch reported files that did not change for this finding.",
+            patch.files,
+          );
+        }
+      } else if (publication) {
+        const reason = await publication.record(
+          verifiedPatchFiles(selected, [patch]),
+          changes.before,
+          changes.after,
+        );
+        if (reason) patch = failed(reason);
+      }
     }
     const title = safePatchText(finding.title);
     stderr.write(
@@ -11399,19 +11710,16 @@ async function executeDependencyAgent(
       default_tools_approval_mode: "approve",
     };
   }
-  const trustKey =
-    process.platform === "win32"
-      ? request.directory.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
-      : request.directory;
   const command = "exploitability";
+  const { metadata } = codexSecurityRequestContext(overrides, {
+    surface: "cli",
+    command,
+    providerResolved: provider !== undefined || !linkedEvidence,
+  });
   const settings: JsonObject = {
     ...overrides,
     developer_instructions: investigationSkill("Search the checkout"),
-    responses_api_metadata: codexSecurityRequestContext(overrides, {
-      surface: "cli",
-      command,
-      providerResolved: false,
-    }).metadata,
+    responses_api_metadata: metadata,
     model: model.model,
     model_reasoning_effort: request.coordinator
       ? "high"
@@ -11427,7 +11735,7 @@ async function executeDependencyAgent(
     },
     project_doc_max_bytes: 0,
     project_root_markers: [],
-    projects: { [trustKey]: { trust_level: "untrusted" } },
+    projects: untrustedProject(request.directory),
     mcp_servers: servers,
     features: {
       // App tools are discovered independently of the native MCP server table.
@@ -11491,6 +11799,7 @@ async function executeDependencyAgent(
       auth: "auto",
       modelProvider: provider,
       codexOverrides: overrides,
+      requestMetadata: metadata,
       investigationServers: servers,
       ...(linkedEvidence && {
         appServer: {
@@ -11567,8 +11876,7 @@ async function runSkill(
       "Skill commands only support model, model_reasoning_effort, model_provider, model_providers, daybreak, and analytics.enabled overrides.",
     );
   }
-  if (options.serviceTier !== undefined)
-    overrides["service_tier"] = options.serviceTier;
+  Object.assign(overrides, options.scanOverrides);
   const { model, reasoningEffort } = scanModelConfiguration(
     await mergedCodexConfig({ codexOverrides: overrides }),
   );
@@ -11744,8 +12052,8 @@ async function runSkill(
       const configure = (value: string) => args.push("--config", value);
       configure(`model=${quoteTomlString(model)}`);
       configure(`model_reasoning_effort=${quoteTomlString(reasoningEffort)}`);
-      if (overrides["service_tier"] !== undefined)
-        configure(`service_tier=${JSON.stringify(overrides["service_tier"])}`);
+      for (const [key, value] of Object.entries(options.scanOverrides ?? {}))
+        configure(`${key}=${inlineToml(value)}`);
       if (overrides["daybreak"] !== undefined)
         configure(`daybreak=${inlineToml(overrides["daybreak"])}`);
       for (const [key, value] of Object.entries(options.daybreakFeatures ?? {}))
@@ -11789,6 +12097,7 @@ async function runSkill(
       {
         command: verify ? "verify-fix" : patch || assess ? "patch" : "validate",
         ...(assess ? { telemetryCommand: "assess-patch-risk" as const } : {}),
+        requestMetadata: requestContext.metadata,
         signal: options.signal,
         auth: options.auth ?? "auto",
         directory,
@@ -11803,6 +12112,19 @@ async function runSkill(
                 directory,
                 prompt,
                 threadSource,
+                onAutomaticPatchModel:
+                  patch && overrides["model"] === undefined
+                    ? (selected, reason) => {
+                        configuration.model = selected;
+                        const message = `Patch model: ${selected} (${reasoningEffort}) · ${reason}.`;
+                        if (options.patchProgress)
+                          options.patchProgress.note(message);
+                        else
+                          notify(() =>
+                            stderr.write(`${safePatchText(message)}\n`),
+                          );
+                      }
+                    : undefined,
                 ...(options.externalSandbox ? { externalSandbox: true } : {}),
                 ...(options.cyberAccessProgram === undefined
                   ? {}
@@ -11823,6 +12145,41 @@ async function runSkill(
   }
 }
 
+// Both patch model selection and Daybreak fallback can request an authenticated
+// catalog. Check the effective route, even when a project disables Daybreak.
+function trustedPatchCatalog(config: JsonObject, origins: unknown): boolean {
+  const provider = asRecord(asRecord(config["model_providers"])?.["openai"]);
+  const routes = {
+    "model_providers.openai.model_catalog_url": provider?.["model_catalog_url"],
+    "model_providers.openai.base_url": provider?.["base_url"],
+    openai_base_url: config["openai_base_url"],
+    chatgpt_base_url: config["chatgpt_base_url"],
+  };
+  return Object.entries(routes).every(([key, url]) => {
+    if (
+      url == null ||
+      (key === "chatgpt_base_url" && url === "https://chatgpt.com/backend-api/")
+    )
+      return true;
+    const origin = asRecord(asRecord(origins)?.[key]);
+    const source = asRecord(origin?.["name"])?.["type"];
+    return (
+      typeof origin?.["version"] === "string" &&
+      typeof source === "string" &&
+      [
+        "sessionFlags",
+        "user",
+        "system",
+        "mdm",
+        "enterpriseManaged",
+        "packagedDefaults",
+        "legacyManagedConfigTomlFromFile",
+        "legacyManagedConfigTomlFromMdm",
+      ].includes(source)
+    );
+  });
+}
+
 export async function readSkillCommandOutput(
   stream: AsyncIterable<Buffer | string>,
   appServer?: {
@@ -11832,6 +12189,7 @@ export async function readSkillCommandOutput(
     readonly directory?: string;
     readonly prompt: string;
     readonly threadSource: SkillThreadSource;
+    readonly onAutomaticPatchModel?: (model: string, reason: string) => void;
     readonly linkedEvidence?: DependencyCoordinatorEvents;
     readonly onCoordinatorAnswer?: DependencyAgentRequest["onCoordinatorAnswer"];
     readonly recovery?: DependencyCoordinatorRecovery;
@@ -11871,6 +12229,14 @@ export async function readSkillCommandOutput(
   const send = (request: JsonObject): void => {
     appServer?.input.write(`${JSON.stringify(request)}\n`);
   };
+  const patch =
+    appServer?.threadSource === CODEX_SECURITY_THREAD_SOURCES.remediation;
+  const login = (apiKey: string) =>
+    send({
+      id: patch ? "patch-login" : "login",
+      method: "account/login/start",
+      params: { type: "apiKey", apiKey },
+    });
   const recovery = appServer?.recovery;
   const resumeId = recovery?.threadId;
   const coordinator = appServer?.linkedEvidence
@@ -11885,33 +12251,38 @@ export async function readSkillCommandOutput(
   let connectionClosed = false;
   let settling: Promise<void> | undefined;
   let callbackFailure: { cause: unknown } | undefined;
+  const request = (method: string, params: JsonObject) =>
+    new Promise<JsonObject>((resolve, reject) => {
+      const id = `daybreak-${daybreakRequestId++}`;
+      daybreakRequest = { id, resolve, reject };
+      send({ id, method, params });
+    });
+  const selected = appServer?.cyberAccessProgram;
+  const explicitProgram =
+    selected === "daybreak_blue"
+      ? "daybreakBlue"
+      : selected === "daybreak_red"
+        ? "daybreakRed"
+        : selected;
+  let patchChoice: Awaited<ReturnType<typeof preferredPatchModel>> | undefined;
   const startTurn = (prompt = appServer!.prompt): void => {
     if (connectionClosed) return;
-    const selected = appServer?.cyberAccessProgram;
     const program =
-      selected === undefined
+      explicitProgram === undefined
         ? appServerCyberAccessProgram(
             config,
             model,
             provider,
             threadId!,
-            (method, params) =>
-              new Promise<JsonObject>((resolve, reject) => {
-                const id = `daybreak-${daybreakRequestId++}`;
-                daybreakRequest = { id, resolve, reject };
-                send({ id, method, params });
-              }),
+            request,
+            patchChoice?.entry,
           )
-        : Promise.resolve(
-            selected === "daybreak_blue"
-              ? "daybreakBlue"
-              : selected === "daybreak_red"
-                ? "daybreakRed"
-                : selected,
-          );
+        : Promise.resolve(explicitProgram);
     void program.then(
       (cyberAccessProgram) => {
         if (connectionClosed) return;
+        if (patchChoice)
+          appServer?.onAutomaticPatchModel?.(model, patchChoice.reason);
         if (recovery) recovery.sent = true;
         send({
           id: 3,
@@ -11977,6 +12348,7 @@ export async function readSkillCommandOutput(
         ...(resumeId
           ? { threadId: resumeId, excludeTurns: false }
           : { threadSource: appServer.threadSource }),
+        ...(patchChoice?.entry ? { model: PREFERRED_PATCH_MODEL } : {}),
         ...(appServer.modelProvider === undefined
           ? {}
           : { modelProvider: appServer.modelProvider }),
@@ -12062,12 +12434,8 @@ export async function readSkillCommandOutput(
         } else if (value["id"] === 1 || value["id"] === "login") {
           if (value["id"] === 1) {
             send({ method: "initialized" });
-            if (appServer.apiKey !== undefined) {
-              send({
-                id: "login",
-                method: "account/login/start",
-                params: { type: "apiKey", apiKey: appServer.apiKey },
-              });
+            if (!patch && appServer.apiKey !== undefined) {
+              login(appServer.apiKey);
               continue;
             }
           }
@@ -12091,20 +12459,47 @@ export async function readSkillCommandOutput(
                 Boolean(coordinator) || appServer.sandbox === "read-only",
             },
           });
-        } else if (value["id"] === 4) {
-          const result = value["result"];
-          config =
-            isJsonObject(result) && isJsonObject(result["config"])
-              ? (result["config"] as JsonObject)
-              : {};
+        } else if (value["id"] === 4 || value["id"] === "patch-login") {
+          const result = asRecord(value["result"]);
+          if (value["id"] === 4) {
+            const settings = asRecord(result?.["config"]);
+            config = (settings as JsonObject | undefined) ?? {};
+            if (patch) {
+              if (
+                !settings ||
+                !trustedPatchCatalog(config, result?.["origins"])
+              ) {
+                error =
+                  "Codex could not verify a trusted patch catalog route. Remove repository endpoint overrides and retry.";
+                appServer.input.end();
+                continue;
+              }
+              if (appServer.apiKey !== undefined) {
+                login(appServer.apiKey);
+                continue;
+              }
+            }
+          }
           if (!coordinator && appServer.sandbox !== "read-only") {
-            startThread();
+            if (
+              appServer.onAutomaticPatchModel &&
+              config["model"] === DEFAULT_SCAN_MODEL_CONFIGURATION.model &&
+              (appServer.modelProvider ??
+                config["model_provider"] ??
+                "openai") === "openai"
+            ) {
+              // Keep consuming responses while discovery uses this authenticated connection.
+              void preferredPatchModel(config, explicitProgram, request).then(
+                (choice) => {
+                  if (connectionClosed) return;
+                  patchChoice = choice;
+                  startThread();
+                },
+              );
+            } else startThread();
             continue;
           }
-          const layers =
-            typeof result === "object" && result !== null && "layers" in result
-              ? result.layers
-              : undefined;
+          const layers = result?.["layers"];
           if (!Array.isArray(layers)) {
             error = coordinator
               ? "Codex did not provide the configuration layers required for the investigation."
@@ -12194,8 +12589,15 @@ export async function readSkillCommandOutput(
           model = result.model;
           provider = result.modelProvider;
           if (
-            appServer.threadSource === CODEX_SECURITY_THREAD_SOURCES.remediation
+            patchChoice?.entry &&
+            (model !== PREFERRED_PATCH_MODEL || provider !== "openai")
           ) {
+            error =
+              "Codex did not start the patch with the requested model and provider.";
+            appServer.input.end();
+            continue;
+          }
+          if (patch) {
             send({
               id: 5,
               method: "command/exec",
@@ -12412,7 +12814,6 @@ async function incurErrorMessage(
   const error = asRecord(parsed?.["error"]) ?? parsed;
   let message =
     typeof error?.["message"] === "string" ? error["message"] : undefined;
-  let validation = error?.["code"] === "VALIDATION_ERROR";
   if (message === undefined) {
     message = output
       .split("\n")
@@ -12421,27 +12822,6 @@ async function incurErrorMessage(
     if (message === undefined) return output.trim();
     const parsed = parseJson(() => message!);
     if (typeof parsed === "string") message = parsed;
-    validation = /^code: VALIDATION_ERROR$/mu.test(output);
-  }
-  if (scanArguments && validation) {
-    const details = message.indexOf("\n\nDetails: ");
-    if (details >= 0) {
-      // Incur includes the Zod issues in its validation message in every format.
-      const issues = JSON.parse(
-        message.slice(details + "\n\nDetails: ".length),
-      ) as {
-        path: (string | number)[];
-        message: string;
-      }[];
-      return issues
-        .map(({ path, message }) => {
-          const name = path[0];
-          if (typeof name !== "string") return message;
-          const label = name === "repository" ? name : cliOptionFlag(name);
-          return `${label}: ${message}`;
-        })
-        .join("\n");
-    }
   }
   return message;
 }
@@ -12485,18 +12865,16 @@ async function chooseInteractiveAuthentication(
 ): Promise<ScanAuthMode | undefined> {
   const { auth, config, signal } = options;
   if (errorOutput.isTTY !== true) return auth;
-  const { modelProvider, commandAuth, providerEnvKey } =
-    scanProviderAuth(config);
+  const provider = scanProviderAuth(config);
   if (
-    commandAuth ||
-    providerEnvKey !== undefined ||
+    provider.providerEnvKey !== undefined ||
     (auth !== undefined && auth !== "auto")
   )
     return auth;
   const authentication = scanAuthentication(
     dependencies.environment,
     auth,
-    modelProvider,
+    provider,
   );
   if (authentication.method !== "api_key") return auth;
   const prompt =
@@ -12658,6 +13036,7 @@ async function executeScan(
   let security: ReturnType<CliDependencies["createSecurity"]> | null = null;
   let result: ScanResult | null = null;
   let preflight: ScanPreflight | null = null;
+  let explicitScanModel = false;
   let effectiveModel = DEFAULT_SCAN_MODEL_CONFIGURATION;
   let providerOptions: SkillRunOptions = { provider: "openai" };
   let patchOtel: JsonObject | undefined;
@@ -12698,23 +13077,24 @@ async function executeScan(
     const inlineProfiles = config.codexOverrides?.["profiles"];
     // Saved recipes keep their existing validation path; file profiles need
     // an early merge so CLI reporting reflects the selected file.
-    const effectiveConfiguration =
+    const { config: effectiveConfiguration, overrides } =
       typeof selectedProfileName === "string" &&
       (inlineProfiles === undefined ||
         !isJsonObject(inlineProfiles) ||
         !isJsonObject(inlineProfiles[selectedProfileName] ?? null))
-        ? await mergedCodexConfig(
-            config,
-            scanCodexHome(dependencies.environment),
-          )
-        : { ...DEFAULT_CODEX_CONFIG, ...config.codexOverrides };
+        ? await loadCodexConfig(config, scanCodexHome(dependencies.environment))
+        : {
+            config: { ...DEFAULT_CODEX_CONFIG, ...config.codexOverrides },
+            overrides: config.codexOverrides ?? {},
+          };
+    explicitScanModel = scanModel(overrides) !== undefined;
     effectiveModel = scanModelConfiguration(effectiveConfiguration);
     resolvedConfiguration = resolveCodexProfile(effectiveConfiguration);
-    const {
-      modelProvider: provider,
-      commandAuth,
-      providerEnvKey,
-    } = scanProviderAuth(effectiveConfiguration, resolvedConfiguration);
+    const providerAuth = scanProviderAuth(
+      effectiveConfiguration,
+      resolvedConfiguration,
+    );
+    const { modelProvider: provider } = providerAuth;
     const otel = resolvedConfiguration["otel"];
     if (isJsonObject(otel)) patchOtel = otel;
     auth =
@@ -12750,10 +13130,8 @@ async function executeScan(
       : scanAuthentication(
           dependencies.environment,
           auth,
-          provider,
-          commandAuth,
+          providerAuth,
           arguments_.dryRun,
-          providerEnvKey,
         );
     diagnostic("scan.configuration", {
       cli_version: VERSION,
@@ -13068,7 +13446,9 @@ async function executeScan(
                 ? `Using AWS credentials from ${authentication.source}`
                 : authentication.method === "command"
                   ? "Using native Codex command authentication"
-                  : "Using stored Codex credentials",
+                  : authentication.method === "host"
+                    ? "Using native provider configuration"
+                    : "Using stored Codex credentials",
           );
           if (bedrock) {
             dashboard.note(
@@ -13082,15 +13462,18 @@ async function executeScan(
           progress?.stage(
             `Authentication: API key from ${authentication.source}.`,
           );
-          progress?.stage(
-            "To use your ChatGPT sign-in, retry with --auth chatgpt.",
-          );
+          if (providerAuth.providerEnvKey === undefined)
+            progress?.stage(
+              "To use your ChatGPT sign-in, retry with --auth chatgpt.",
+            );
         } else if (authentication.method === "aws_credentials") {
           progress?.stage(
             `Authentication: AWS credentials from ${authentication.source}.`,
           );
         } else if (authentication.method === "command") {
           progress?.stage("Authentication: native Codex command.");
+        } else if (authentication.method === "host") {
+          progress?.stage("Authentication: native provider configuration.");
         } else {
           progress?.stage("Authentication: stored Codex credentials.");
         }
@@ -13632,20 +14015,20 @@ async function executeScan(
               ? "Deep Scan stops discovery at the deadline. Merging completed results and writing the report can continue afterward."
               : "The Standard scan budget is advisory. Scans may finish early and should stop opening investigations at the deadline. Reporting can continue afterward.",
         }),
-        ...(arguments_.projectConfig === undefined
-          ? {}
-          : {
-              projectConfig: {
-                ...arguments_.projectConfig,
-                sources: configurationSources(
-                  arguments_.projectConfig.sources,
-                  preflight.deepScanSources,
-                ),
-              },
-              scanPromptFile: arguments_.scanPromptFile,
-              validationPromptFile: arguments_.validationPromptFile,
-              failOnSeverity: arguments_.failureSeverity,
-            }),
+        scanPromptFile: arguments_.scanPromptFile,
+        validationPromptFile: arguments_.validationPromptFile,
+        postScanPromptFile: arguments_.postScanPromptFile,
+        failOnSeverity: arguments_.failureSeverity,
+        cyberAccessProgram: arguments_.cyberAccessProgram,
+        ...(arguments_.projectConfig && {
+          projectConfig: {
+            ...arguments_.projectConfig,
+            sources: configurationSources(
+              arguments_.projectConfig.sources,
+              preflight.deepScanSources,
+            ),
+          },
+        }),
       },
     };
   }
@@ -13674,6 +14057,7 @@ async function executeScan(
     deepScanStop = (await readDeepScanStop(
       result,
       maxCostUsd,
+      latestMeasurement,
       dependencies.runWorkbench,
     ).catch(() => undefined)) ?? {
       reason: "Stop reason unavailable. See the report for details.",
@@ -13777,6 +14161,19 @@ async function executeScan(
 
   let patches: FindingPatch[] = [];
   if (patchThreshold !== undefined) {
+    const { service_tier, openai_base_url, chatgpt_base_url } =
+      resolvedConfiguration;
+    const scanOverrides: JsonObject = {
+      service_tier: service_tier ?? "default",
+    };
+    if (providerOptions.provider === "openai" && openai_base_url != null)
+      scanOverrides["openai_base_url"] = openai_base_url;
+    // A project API key must leave workspace routing to the saved login.
+    if (
+      selectedAuthentication?.method !== "api_key" &&
+      chatgpt_base_url != null
+    )
+      scanOverrides["chatgpt_base_url"] = chatgpt_base_url;
     const analytics = resolvedConfiguration["analytics"];
     const features = resolvedConfiguration["features"];
     const featureSettings = isJsonObject(features) ? features : {};
@@ -13793,6 +14190,10 @@ async function executeScan(
             patchSelection.occurrenceIds.includes(finding.occurrenceId)),
       ),
     };
+    const snapshots = patchSnapshots(
+      dependencies,
+      arguments_.createPr || patchSelection?.createPullRequest,
+    );
     try {
       const publication =
         (arguments_.createPr || patchSelection?.createPullRequest) &&
@@ -13802,11 +14203,26 @@ async function executeScan(
               dependencies,
             )
           : undefined;
+      const cyberAccessProgram =
+        arguments_.cyberAccessProgram ?? result.requestedCyberAccessProgram;
+      // Native Daybreak can select different programs for different models.
+      const implicitDaybreak =
+        resolvedConfiguration["daybreak"] === true && !cyberAccessProgram;
+      if (implicitDaybreak && !explicitScanModel && selected.findings.length)
+        notify(() =>
+          errorOutput.write(
+            safePatchText(
+              `Patch model: ${effectiveModel.model} (${effectiveModel.reasoningEffort}) · the scan did not report its Daybreak program.`,
+            ) + "\n",
+          ),
+        );
       patches = await runFindingPatches(
         selected,
         {
           codex: [
-            `model=${quoteTomlString(effectiveModel.model)}`,
+            ...(explicitScanModel || implicitDaybreak
+              ? [`model=${quoteTomlString(effectiveModel.model)}`]
+              : []),
             `model_reasoning_effort=${quoteTomlString(effectiveModel.reasoningEffort)}`,
             `daybreak=${inlineToml(resolvedConfiguration["daybreak"] ?? false)}`,
             ...(isJsonObject(analytics) && analytics["enabled"] !== undefined
@@ -13815,10 +14231,10 @@ async function executeScan(
           ],
         },
         errorOutput,
-        dependencies,
+        snapshots.dependencies,
         {
           ...providerOptions,
-          serviceTier: resolvedConfiguration["service_tier"] ?? "default",
+          scanOverrides,
           requestMetadata: codexSecurityRequestContext(resolvedConfiguration, {
             surface: "cli",
             command: "scan",
@@ -13826,8 +14242,7 @@ async function executeScan(
           }).metadata,
           otel: patchOtel,
           daybreakFeatures: patchDaybreakFeatures,
-          cyberAccessProgram:
-            arguments_.cyberAccessProgram ?? result.requestedCyberAccessProgram,
+          cyberAccessProgram,
           safetyIdentifier: arguments_.safetyIdentifier,
           auth,
           findingInstructions: patchSelection?.instructions,
@@ -13852,6 +14267,8 @@ async function executeScan(
       errorOutput.write(`codex-security: ${diagnosticValue(error)}\n`);
       scanData = { ...scanData, patches };
       return finishResult(2, errorMessage(error));
+    } finally {
+      await snapshots.close();
     }
   }
 
@@ -13933,6 +14350,7 @@ function classifyScanFailure(error: unknown) {
 
 function authenticationFailureMessage(
   authentication: ScanAuthentication | null,
+  provider = "openai",
 ): string {
   if (authentication?.method === "command") {
     return "Native Codex command authentication failed. Check the configured provider auth command.";
@@ -13955,8 +14373,9 @@ function authenticationFailureMessage(
   if (authentication?.method === "api_key") {
     return (
       `Authentication failed using ${authentication.source}. ` +
+      (provider === "openai" &&
       (authentication.source === "OPENAI_API_KEY" ||
-      authentication.source === "CODEX_API_KEY"
+        authentication.source === "CODEX_API_KEY")
         ? "Retry with '--auth chatgpt' or provide a valid API key."
         : `Provide a valid ${authentication.source} for the selected provider.`)
     );
@@ -13975,7 +14394,7 @@ function scanFailureMessage(
   error: unknown,
   classification: ReturnType<typeof classifyScanFailure>,
   authentication: ScanAuthentication | null,
-  provider?: string,
+  provider = "openai",
 ): string {
   // A local failure keeps its own message. Classification matches bare words
   // such as "permission denied" anywhere in the text, so an EACCES from a
@@ -14043,7 +14462,7 @@ function scanFailureMessage(
   }
   switch (classification) {
     case "unauthorized":
-      return detail + authenticationFailureMessage(authentication);
+      return detail + authenticationFailureMessage(authentication, provider);
     case "forbidden":
       if (authentication?.method === "command") {
         return `${detail}The configured Codex provider denied access. Check the command credentials and provider permissions.`;
@@ -14055,7 +14474,9 @@ function scanFailureMessage(
         return `${detail}The stored API key cannot access the configured model. Use an API key with model access.`;
       return authentication?.method === "api_key"
         ? `${detail}The API key from ${authentication.source} cannot access the configured model. ` +
-            "Retry with '--auth chatgpt' or use an API key with model access."
+            (provider === "openai"
+              ? "Retry with '--auth chatgpt' or use an API key with model access."
+              : "Use a provider key with model access.")
         : `${detail}The stored ChatGPT credentials cannot access the configured model. ` +
             "Use an account or API key with model access.";
     case "rate_limited":
@@ -14100,13 +14521,11 @@ interface DeepScanStop {
 async function readDeepScanStop(
   result: ScanResult,
   maxCostUsd: number | undefined,
+  measurement: Readonly<ScanUsageMeasurement> | null,
   runWorkbench: CliDependencies["runWorkbench"],
 ): Promise<DeepScanStop | undefined> {
-  if (
-    maxCostUsd !== undefined &&
-    result.cost !== null &&
-    result.cost.estimatedUsd > maxCostUsd
-  ) {
+  const cost = result.cost ?? measurement?.cost;
+  if (maxCostUsd !== undefined && cost && cost.estimatedUsd > maxCostUsd) {
     return {
       reason: `Reached the ${formatUsd(maxCostUsd)} cost limit. More issues may remain.`,
       nextStep: "To scan further, rerun with a higher --max-cost.",
@@ -14283,6 +14702,7 @@ function printScanSummary(
         : severities.has("medium")
           ? 33
           : 36;
+  const deferred = deferredReviewCount(result.review);
   const threatModelPath = result.threatModelPath;
   errorOutput.write(
     `\n  ${paint("REPORT", "1;36")}    ${paint(errorMessage(result.reportPath), 4)}\n` +
@@ -14291,6 +14711,9 @@ function printScanSummary(
         : `  ${paint("THREAT MODEL", "1;36")}  ${paint(errorMessage(threatModelPath), 4)}\n`) +
       `\n  ${paint("FINDINGS", 1)}  ${paint(`${findingCount}${findingSummary === "" ? "" : ` (${findingSummary})`}`, findingColor)}\n` +
       `  ${paint("SCOPE", 1)}     ${formatCoverageScope({ mode: result.mode, ...result.manifest.scan.scope, explicitExclusions: result.review.excludedPaths.map((pattern) => ({ pattern, reason: "Excluded from review" })) })}\n` +
+      (deferred !== undefined
+        ? `  ${paint("DEFERRED", 1)}  ${formatItemCount(deferred, "review item")}\n`
+        : "") +
       (deepScanStop === undefined
         ? ""
         : `  ${paint("STOPPED", 1)}   ${deepScanStop.reason}\n`) +
@@ -14363,6 +14786,18 @@ function componentScanEventLine(
       ? "consolidating results"
       : "discovery";
     return `codex-security: ${componentName} ${phase} | ${formatDeepScanReviews(event.value)}\n`;
+  }
+  if (event.type === "measurement") {
+    const { usage, cost, coverage } = event.value;
+    const partial = coverage === "partial" ? " (partial)" : "";
+    const tokens = formatTokenUsage(usage);
+    const prefix = `codex-security: ${componentName} | `;
+    return (
+      `${prefix}Tokens: ${tokens === null ? "unavailable" : tokens + partial}\n` +
+      (showCost
+        ? `${prefix}Cost: ${cost === null ? "unavailable" : formatScanCost(cost) + partial}\n`
+        : "")
+    );
   }
   if (event.type === "usage") {
     const tokens = formatTokenUsage(event.value);
@@ -14756,12 +15191,15 @@ function requireExternalProviderModel(
   if (isExternalModelProvider(provider) || isBedrockProvider(provider)) {
     const selectedModel = scanModel(config);
     if (typeof selectedModel !== "string" || !selectedModel.trim()) {
+      const selection = PROVIDER_OPTION.safeParse(provider).success
+        ? `--provider ${provider}`
+        : `the ${provider} provider`;
       throw new CodexSecurityError(
         command === "info"
           ? `Set codex.model or the model in the selected profile to a nonempty string for provider ${provider}.`
           : selectedModel === undefined
-            ? `--model is required when using --provider ${provider}`
-            : `--model must be a nonempty string when using --provider ${provider}`,
+            ? `--model is required when using ${selection}`
+            : `--model must be a nonempty string when using ${selection}`,
       );
     }
   }

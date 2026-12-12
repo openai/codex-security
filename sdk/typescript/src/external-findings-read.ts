@@ -174,7 +174,13 @@ export async function readExternalFindings(
   const { provider } = options;
   const url = options.sourceRepositoryUrl ?? "";
   if (provider === "tenable") {
-    return { findings: await readTenableFindings(path, url, target) };
+    return {
+      findings: await readTenableFindings(
+        path,
+        url,
+        target === "local" ? references : target,
+      ),
+    };
   }
   if (provider === "tenzai") {
     return { findings: await readTenzaiFindings(path, url, target) };
