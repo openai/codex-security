@@ -39,6 +39,7 @@ import {
   type ComponentScanEvent,
   type ComponentScanOptions,
 } from "../src/component-scan.js";
+import { formatUsd } from "../src/cost-model.js";
 import * as deepScan from "../src/deep-scan.js";
 import { ScanCostLimitExceededError } from "../src/errors.js";
 import type { Finding, SeverityLevel } from "../src/models.js";
@@ -451,8 +452,12 @@ test("omits a failed component's stale model link while retaining its model", as
 test.each([
   [9, 2],
   [3, 1],
+  [0.0024, 0.0008],
+  [2.4e-9, 8e-10],
+  // A limit just below 27 nanodollars must not allow three 9-nanodollar scans.
+  [2.6999999999999997e-8, 8.999999999999998e-9],
 ])(
-  "divides a $%i budget across concurrent components",
+  "divides a $%p budget across concurrent components",
   async (total, expected) => {
     const paths = await fixture();
     const config = join(paths.root, "settings.yaml");
@@ -487,7 +492,7 @@ test.each([
       findingCount: 3,
       deduplication: { status: "skipped" },
     });
-    expect(stderr).toContain(`$${expected}.00 per component`);
+    expect(stderr).toContain(`${formatUsd(expected)} per component`);
     expect(matchFindings).not.toHaveBeenCalled();
   },
 );
@@ -663,12 +668,38 @@ test("rejects unmetered planning and post-scan prompts under a total limit", asy
   expect(result.code).toBe(2);
   expect(result.stderr).toContain("--component or --components-file");
   expect(planComponents).not.toHaveBeenCalled();
-  await expect(
-    scan(paths, {
-      maxTotalCostUsd: 2,
-      scanOptions: { postScanPrompt: "Extra turn" },
+  for (const planOnly of [true, false])
+    await expect(
+      scan(paths, {
+        planOnly,
+        maxTotalCostUsd: 2,
+        scanOptions: { postScanPrompt: "Extra turn" },
+      }),
+    ).rejects.toThrow("post-scan prompt");
+});
+
+test("component Markdown keeps untrusted names, titles and errors as inline text", async () => {
+  const paths = await fixture();
+  const name = "![component](https://example.invalid/test)";
+  const title = "<h1>Forged</h1>\n\n# Heading [link](https://example.invalid)";
+  const summary = await scan(paths, {
+    components: [
+      { name, paths: ["apps/api"] },
+      { name: "Web", paths: ["apps/web"] },
+    ],
+    createSecurity: client(async (repository, options) => {
+      if (scope(repository, options) === "apps/web") throw new Error(name);
+      return completed(repository, options, [{ ...finding("f1"), title }]);
     }),
-  ).rejects.toThrow("post-scan prompt");
+  });
+  const report = await readFile(summary.reportPath!, "utf8");
+  expect(report).not.toContain("![component]");
+  expect(report).not.toContain("<h1>");
+  expect(report).not.toContain("\n# Heading");
+  expect(report).not.toContain("[link](");
+  expect(report).toContain("./component-1/report.md");
+  const saved = await json(summary.findingsPath!);
+  expect(saved.findings[0].finding.title).toBe(title);
 });
 
 test.each([
@@ -862,6 +893,7 @@ test("records the same scan ID before and after the registered client aborts", a
   });
   const [receipt] = (await json(summary.summaryPath!)).components;
   expect(receipt.status).toBe("failed");
+  expect(receipt.outcome).toBe("canceled");
   expect(typeof receipt.scanId).toBe("string");
   expect(events.filter((event) => event.type === "lifecycle")).toMatchObject(
     ["running", "canceled"].map((status) => ({
@@ -869,6 +901,27 @@ test("records the same scan ID before and after the registered client aborts", a
       value: { status, scanId: receipt.scanId },
     })),
   );
+});
+
+test("a deadline fails both running and pending components", async () => {
+  const paths = await fixture();
+  const controller = new AbortController();
+  const reason = new DOMException("Timed out", "TimeoutError");
+  await expect(
+    scan(paths, {
+      components: pair,
+      signal: controller.signal,
+      createSecurity: client(async () => {
+        controller.abort(reason);
+        throw reason;
+      }),
+    }),
+  ).rejects.toBe(reason);
+  const summary = await json(join(paths.outputDir, "summary.json"));
+  expect(summary.components).toMatchObject([
+    { outcome: "failed" },
+    { outcome: "failed" },
+  ]);
 });
 
 test("forwards scan events with their component identity without letting observers stop scans", async () => {

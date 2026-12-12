@@ -1,6 +1,7 @@
 import { requestMetadata } from "./support/request-metadata.js";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
+import * as filesystem from "node:fs/promises";
 import {
   chmod,
   cp,
@@ -1003,7 +1004,10 @@ describe("CodexSecurity policy API", () => {
     const result = await f.generate({
       maxCostUsd: 0.0024,
       onStage: (stage) => observed.push(stage),
-      onCost: (cost) => costs.push(cost.estimatedUsd),
+      onCost: (cost) => {
+        costs.push(cost.estimatedUsd);
+        cost.estimatedUsdRange!.max = 0;
+      },
       answerQuestions: async () => "Authenticated clients only.",
     });
     expect(observed).toEqual(["architecture", "threat_model", "policy"]);
@@ -1054,6 +1058,7 @@ describe("CodexSecurity policy API", () => {
     expect(result.cost?.pricing?.longContextUsdPerMillionTokens?.input).toBe(
       10,
     );
+    expect(result.cost?.estimatedUsd).toBe(0.0024);
     expect(costs).toEqual([0.0008, 0.0016, result.cost!.estimatedUsd]);
     expect(await readFile(result.draftPath, "utf8")).toBe(POLICY);
     expect(await readFile(result.targetPath, "utf8")).toContain(
@@ -1357,7 +1362,33 @@ describe("CodexSecurity policy API", () => {
     expect(saved.events.at(-1)).toEqual(observed.at(-1));
   });
 
-  test("stops a policy stage at its measured budget while worker usage is missing", async () => {
+  test("a reasoning-only update preserves usage without repeating cost", async () => {
+    const firstCost = Promise.withResolvers<void>();
+    const onCost = mock(() => firstCost.resolve());
+    await using f = await setup({
+      stream: async function* (stage) {
+        for await (const event of policyEvents(stage)) {
+          if (stage === "architecture" && event.type === "turn.completed") {
+            await firstCost.promise;
+            event.usage.reasoning_output_tokens = 4;
+          }
+          yield event;
+        }
+      },
+    });
+    await writeSession(f.runtime.codexHome, "policy-architecture", {
+      ...basicUsage(100, 10),
+      cache_write_input_tokens: 0,
+    });
+    const onTelemetry = mock();
+    await f.generate({ onCost, onTelemetry });
+    expect(onCost).toHaveBeenCalledTimes(3);
+    expect(
+      onTelemetry.mock.lastCall?.[0].measurement.usage.reasoning_output_tokens,
+    ).toBe(4);
+  });
+
+  test.each([false, true])("policy budget, read denied %p", async (deny) => {
     let interruptedStage: SecurityPolicyStage | undefined;
     await using f = await setup({
       stream: async function* (stage, signal) {
@@ -1373,11 +1404,22 @@ describe("CodexSecurity policy API", () => {
       "policy-architecture",
       basicUsage(3_000, 0),
     );
-    await writeSession(
+    const worker = await writeSession(
       f.runtime.codexHome,
       "policy-worker",
       {},
-      { parent: "policy-architecture" },
+      { parent: "policy-architecture", archived: true },
+    );
+    const open = filesystem.open;
+    using _opening = spyOn(filesystem, "open").mockImplementation(
+      async (...args: Parameters<typeof open>) => {
+        if (deny && args[0] === worker)
+          throw Object.assign(new Error("Worker read denied"), {
+            code: "EACCES",
+            syscall: "open",
+          });
+        return open(...args);
+      },
     );
     const costs = mock();
     const observed: OperationTelemetryEvent[] = [];
@@ -1394,14 +1436,17 @@ describe("CodexSecurity policy API", () => {
           onCost: costs,
           onTelemetry: (event) => observed.push(event),
         }),
-      ).rejects.toThrow("exceeded its $0.004 cost limit");
+      ).rejects.toThrow(
+        deny ? "Worker read denied" : "exceeded its $0.004 cost limit",
+      );
       expect(interruptedStage).toBe("architecture");
       expect(f.threads).toHaveLength(1);
       expect(costs).not.toHaveBeenCalled();
       expect(observed.at(-1)).toMatchObject({
         command: "policy",
         outcome: "failed",
-        failureCategory: "budget",
+        failureCategory: deny ? "execution" : "budget",
+        measurement: { coverage: "partial", usage: { input_tokens: 3_000 } },
       });
       await expect(
         readFile(join(f.outputDir, "project-spec.md")),
