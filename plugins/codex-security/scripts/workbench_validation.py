@@ -159,6 +159,7 @@ def _valid_measured_scan_usage(usage: object) -> bool:
         "byRole",
         "window",
         "observedAt",
+        "tokensObservedAt",
         "tokensUpdatedAt",
         "accountRateLimits",
         "cacheWriteInputTokensReported",
@@ -190,7 +191,7 @@ def _valid_measured_scan_usage(usage: object) -> bool:
         return False
     if coverage == "partial" and not (warnings or missing):
         return False
-    for field in ("observedAt", "tokensUpdatedAt"):
+    for field in ("observedAt", "tokensObservedAt", "tokensUpdatedAt"):
         if field in usage and usage_timestamp(usage[field]) is None:
             return False
     if "window" in usage:
@@ -232,9 +233,17 @@ def parse_scan_cost(value: str | None) -> str | None:
         cost = json.loads(value, parse_constant=reject_nonstandard_json_number)
     except (TypeError, UnicodeError, ValueError) as exc:
         raise SystemExit("Scan cost must be a valid JSON object.") from exc
+    return encode_scan_cost(cost, stored=False)
+
+
+def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
+    """Validate and encode a receipt. Only stored receipts carry a separate price timestamp."""
     if isinstance(cost, dict) and "usage" in cost:
+        allowed = {"usage", "cost"}
+        if stored and "cost" in cost and usage_timestamp(cost.get("costObservedAt")) is not None:
+            allowed.add("costObservedAt")
         if (
-            not set(cost).issubset({"usage", "cost"})
+            not set(cost).issubset(allowed)
             or not _valid_measured_scan_usage(cost["usage"])
             or "cost" in cost
             and not _valid_legacy_scan_cost(cost["cost"])
