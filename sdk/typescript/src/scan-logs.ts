@@ -2,6 +2,7 @@ import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
   firstNativeSessionLine,
+  type HeaderDamage,
   parseSessionLine,
   sessionLines,
 } from "./session-lines.js";
@@ -86,8 +87,6 @@ export function readSavedScanLogs(
 
 type SessionLog = NonNullable<Awaited<ReturnType<typeof findScanSession>>>;
 
-type HeaderDamage = { error?: unknown };
-
 async function* scanSessions(directory: string, damage: HeaderDamage) {
   for await (const path of sessionFiles(directory)) {
     const first = await firstSessionEvent(path, damage);
@@ -168,12 +167,15 @@ export async function readScanLogs(options: ScanLogOptions) {
   );
   // Comparisons have no spawn edge. The saved scan window also works for a
   // shared Desktop owner, whose unrelated child threads must stay excluded.
-  const recordedStart = sessionStartedAt(options.startedAt);
   const startedAt =
     options.startedAt === undefined && root && traversed.has(root.threadId)
-      ? root.startedAt
-      : recordedStart;
-  if (options.scanDirectory && startedAt !== null) {
+      ? root.timestamp
+      : options.startedAt;
+  if (
+    options.scanDirectory &&
+    typeof startedAt === "string" &&
+    sessionStartedAt(startedAt) !== null
+  ) {
     const directories = [options.scanDirectory];
     const name = basename(options.scanDirectory);
     const parent = dirname(options.scanDirectory);
@@ -250,36 +252,74 @@ export async function readScanLogs(options: ScanLogOptions) {
   const logStart =
     options.completedAt === null ||
     sessionStartedAt(options.logCompletedAt) !== null
-      ? recordedStart
-      : null;
-  // A scan can begin and finish inside a turn. Keep both boundary turns.
+      ? options.startedAt
+      : undefined;
+  // Keep the preamble and both boundary turns, even if a scan starts or
+  // finishes mid-turn. Another start ends an interrupted turn.
   for (const session of sessions) {
-    let firstTurn: number | undefined;
+    let pendingTurn:
+      { index: number; start: number; beforeScan: boolean } | undefined;
     let replaying = false;
+    let inTurn = false;
     for await (const event of sessionEvents(session.path)) {
       const payload = asRecord(event["payload"]);
       if (event["type"] === "session_meta" && payload)
         replaying = payload["id"] !== session.threadId;
       const message = event["type"] === "event_msg" ? payload : undefined;
       const taskStarted = message?.["type"] === "task_started";
+      const timestamp = event["timestamp"];
       if (taskStarted) {
         if (replaying && !sessionOwnsTurn(session, message)) continue;
-        if (startsAfterCompletion(event["timestamp"])) break;
+        if (startsAfterCompletion(timestamp)) break;
         replaying = false;
-        firstTurn ??= events.length;
+        // Another start ends an interrupted turn. Keep the preamble.
+        if (pendingTurn?.beforeScan) events.length = pendingTurn.index;
+        pendingTurn = {
+          index: pendingTurn?.index ?? events.length,
+          start: events.length,
+          beforeScan: false,
+        };
       }
-      if (replaying) continue;
-      // A later start also ends an interrupted turn. Retain the session preamble.
+      // Bound orphaned messages by their own time.
+      inTurn ||= taskStarted;
       if (
-        logStart !== null &&
-        firstTurn !== undefined &&
-        (taskStarted ||
-          message?.["type"] === "task_complete" ||
-          message?.["type"] === "turn_aborted") &&
-        (sessionStartedAt(event["timestamp"]) ?? Infinity) < logStart
+        !inTurn &&
+        (message || event["type"] === "response_item") &&
+        typeof timestamp === "string" &&
+        (startsAfterCompletion(timestamp) ||
+          (logStart !== undefined &&
+            compareTimestamps(timestamp, logStart) < 0))
+      )
+        continue;
+      if (
+        message?.["type"] === "task_complete" ||
+        message?.["type"] === "turn_aborted"
+      )
+        inTurn = false;
+      if (replaying) continue;
+      if (
+        pendingTurn &&
+        logStart !== undefined &&
+        typeof timestamp === "string"
       ) {
-        events.length = firstTurn;
-        if (!taskStarted) continue;
+        // A later event can place a turn even when its start has no timestamp.
+        const order = compareTimestamps(timestamp, logStart);
+        if (order >= 0) pendingTurn = undefined;
+        else if (order < 0) {
+          if (
+            message?.["type"] === "task_complete" ||
+            message?.["type"] === "turn_aborted"
+          ) {
+            events.length = pendingTurn.index;
+            pendingTurn = undefined;
+            continue;
+          }
+          // Earlier undated turns ended before the scan. The current turn
+          // may still cross the boundary, so keep it from its start.
+          const { index, start, beforeScan } = pendingTurn;
+          if (!beforeScan && index < start) events.splice(index, start - index);
+          pendingTurn.beforeScan = true;
+        }
       }
       events.push({ threadId: session.threadId, event });
     }
@@ -300,22 +340,23 @@ export async function readScanLogs(options: ScanLogOptions) {
 function belongsToScan(
   session: SessionLog,
   directories: string[],
-  startedAt: number,
+  startedAt: string,
   options: ScanLogOptions,
 ): boolean {
-  const cwd = session.workingDirectory;
+  const { workingDirectory: cwd, timestamp } = session;
   if (
     cwd === null ||
+    timestamp === null ||
     session.startedAt === null ||
-    session.startedAt < startedAt
+    compareTimestamps(timestamp, startedAt) < 0
   ) {
     return false;
   }
   const beforeCompletion =
-    typeof options.logCompletedAt === "string" && session.timestamp !== null
-      ? compareTimestamps(session.timestamp, options.logCompletedAt) < 0
+    typeof options.logCompletedAt === "string"
+      ? compareTimestamps(timestamp, options.logCompletedAt) < 0
       : options.completedAt == null ||
-        session.startedAt < Date.parse(options.completedAt);
+        compareTimestamps(timestamp, options.completedAt) < 0;
   return (
     beforeCompletion &&
     directories.some((root) => isScanArtifactDirectory(root, cwd))
@@ -349,16 +390,11 @@ async function firstSessionEvent(path: string, damage: HeaderDamage) {
 
 async function* sessionEvents(path: string, damage?: HeaderDamage) {
   try {
-    for await (const line of sessionLines(path)) {
+    for await (const line of sessionLines(path, damage)) {
       const event = parseSessionLine(line);
       if (event) yield event;
     }
   } catch (error) {
-    const code = asRecord(error)?.["code"];
-    if (code === "ENOENT") return;
-    // Only header lookup can defer an fzstd decoder error (numeric code).
-    if (!damage || !path.endsWith(".zst") || typeof code !== "number")
-      throw error;
-    damage.error ??= error;
+    if (asRecord(error)?.["code"] !== "ENOENT") throw error;
   }
 }
