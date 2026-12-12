@@ -133,6 +133,8 @@ function runHelper(): void {
       "Usage: get-scan-recipe\nReads a JSON object from stdin with an absolute stateDirectory and payload.scanId. Returns the saved public launch recipe.",
     "set-scan-thread":
       "Usage: set-scan-thread\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId, threadId and optional timeBudgetStartedAt. Use the full scanId exactly as returned by scan registration, including case.",
+    "set-scan-cost-limit":
+      "Usage: set-scan-cost-limit\nReads a JSON object from stdin with an absolute stateDirectory and payload containing a full scanId and a higher maxCostUsd. Requires Linux and /usr/bin/flock.",
     "severity-classification":
       "Usage: severity-classification\nReads a JSON object from stdin with an absolute stateDirectory and payload describing the begin, save, or finish action.",
     "read-severity-classification":

@@ -340,6 +340,7 @@ import {
   resolvePluginPython,
   resolveScanOutputPath,
   runWorkbench,
+  setScanCostLimit,
   setScanThread,
   setCodexSecurityCredentialLogout,
   type CodexCommand,
@@ -3320,12 +3321,10 @@ export class CodexSecurity {
                         "The new cost limit must exceed the current limit and estimated cost.",
                       );
                     }
-                    await workbench(
+                    await setScanCostLimit(
+                      workbench,
                       { ...activeScan.options, signal: budgetSignal },
-                      workbenchArgs("set-scan-cost-limit", {
-                        scanId: activeScan.id,
-                        maxCostUsd: String(next),
-                      }),
+                      { scanId: activeScan.id, maxCostUsd: next },
                     );
                     if (budgetSignal.aborted) return;
                     maxCostUsd = next;

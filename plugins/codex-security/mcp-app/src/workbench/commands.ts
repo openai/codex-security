@@ -45,8 +45,8 @@ import { listFindings, type FindingPageRequest } from "./finding-page";
 import { getScan, type ScanContextRequest } from "./scan-context";
 import { scanFeedback } from "./scan-feedback";
 import { listScans, type ScanList } from "./scan-list";
-import { readScanRecipe, renameScan } from "./scan-metadata";
 import { readProgress, updateProgress } from "./scan-progress";
+import { readScanRecipe, renameScan, setScanCostLimit } from "./scan-metadata";
 import { bindScanThread } from "./scan-thread";
 
 export async function workbenchCommand(
@@ -179,6 +179,7 @@ export async function workbenchCommand(
         command !== "store-dedupe-groups" &&
         command !== "rename-scan" &&
         command !== "set-scan-thread" &&
+        command !== "set-scan-cost-limit" &&
         command !== "severity-classification",
     },
   );
@@ -248,6 +249,8 @@ export async function workbenchCommand(
     if (command === "rename-scan")
       return renameScan(database, metadata.scanId, metadata.name);
     if (command === "set-scan-thread") return bindScanThread(database, payload);
+    if (command === "set-scan-cost-limit")
+      return await setScanCostLimit(database, stateDirectory, payload);
     if (command === "find-potential-duplicates")
       return findPotentialDuplicates(
         database,
