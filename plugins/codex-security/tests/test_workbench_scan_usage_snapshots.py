@@ -21,6 +21,20 @@ from test_workbench_scan_usage import (
 from workbench_test_support import usage_counts as _counts
 
 
+def test_replayed_response_still_suppresses_legacy_duplicate_on_same_turn_resume(measure):
+    first = _response_event(START, "scan-parent", "response", 100, 10, turn_id="first")
+    result = measure(
+        _task(START, "task_started", "first"),
+        first,
+        _task(START, "task_started", "first"),
+        first,
+        _token_event(START, 100, 10),
+        _task(START, "task_complete", "first"),
+    )
+    assert result.tokens == _counts(100, 0, 10)
+    assert result.warnings == set()
+
+
 @pytest.mark.parametrize("snapshot", [(150, 15, 30), (50, 5, 10)])
 @pytest.mark.parametrize("first_snapshot", [False, True])
 @pytest.mark.parametrize("replay", [False, True])

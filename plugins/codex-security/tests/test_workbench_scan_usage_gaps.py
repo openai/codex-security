@@ -116,9 +116,14 @@ def _next_turn(
     *,
     copied_tail=(),
     parent_reads=0,
+    parent_reasoning=None,
 ):
     parent = _token_event(
-        START, parent_inputs, parent_inputs // 10, cached_input_tokens=parent_reads
+        START,
+        parent_inputs,
+        parent_inputs // 10,
+        cached_input_tokens=parent_reads,
+        reasoning=parent_reasoning,
     )
     events = [
         _task(START, "task_started", "first"),
@@ -129,6 +134,7 @@ def _next_turn(
             parent_inputs // 10 + 6,
             writes=writes,
             cached_input_tokens=parent_reads,
+            reasoning=parent_reasoning,
         ),
         _token_event(START, 60, 6, writes=writes),
         _task(START, "task_complete", "first"),
@@ -225,23 +231,42 @@ def test_late_response_after_a_missing_thread_report(
 
 
 @pytest.mark.parametrize("late_position", [0, 1, 2, 3])
-@pytest.mark.parametrize("repeat, parent_reads", [(False, 0), (True, 0), (True, 90)])
+@pytest.mark.parametrize(
+    "repeat, parent_reads, reasoning",
+    [(False, 0, None), (True, 0, None), (True, 90, None), (True, 0, 1), (True, 90, 1)],
+)
 @pytest.mark.parametrize("writes", [0, 4, 10])
 def test_parent_replay_cannot_lower_writes_after_a_missing_report(
-    scan_usage, tmp_path, late_position, repeat, writes, parent_reads
+    scan_usage, tmp_path, late_position, repeat, writes, parent_reads, reasoning
 ):
     first, late, current, extra = _gap_receipts(10, writes)
-    responses = [current, extra, _token_event(START, 90, 9, writes=writes)]
+    parent_reasoning = None
+    if reasoning is not None:
+        parent_reasoning = 0
+        for name in ("usage", "turn_token_usage"):
+            extra["payload"][name]["reasoning_output_tokens"] = reasoning
+    responses = [current, extra, _token_event(START, 90, 9, writes=writes, reasoning=reasoning)]
     responses.insert(late_position, late)
     if repeat:
-        responses.append(_token_event(START, 90, 9, cached_input_tokens=parent_reads))
-    following = _token_event(START, 100, 10, writes=writes)
+        responses.append(
+            _token_event(START, 90, 9, cached_input_tokens=parent_reads, reasoning=parent_reasoning)
+        )
+    following = _token_event(START, 100, 10, writes=writes, reasoning=reasoning)
     tokens = _next_turn(
-        scan_usage, tmp_path, first, responses, 90, 0, following, parent_reads=parent_reads
+        scan_usage,
+        tmp_path,
+        first,
+        responses,
+        90,
+        0,
+        following,
+        parent_reads=parent_reads,
+        parent_reasoning=parent_reasoning,
     )
     assert tokens["totalTokens"] == 110
     assert tokens["cachedInputTokens"] == 0
     assert tokens["cacheWriteInputTokens"] == writes
+    assert tokens["reasoningOutputTokens"] == (reasoning or 0)
 
 
 def _gap_receipts(size, writes):
@@ -279,21 +304,24 @@ def test_missing_response_details_preserve_confirmed_thread_counts(
 
 @pytest.mark.parametrize("late_position", [0, 1, 2, 3])
 @pytest.mark.parametrize("reads", [0, 6, 10])
+@pytest.mark.parametrize("writes, thread_reads", [(0, 0), (20, None)])
 def test_later_missing_reads_cannot_validate_a_parent_replay(
-    scan_usage, tmp_path, late_position, reads
+    scan_usage, tmp_path, late_position, reads, writes, thread_reads
 ):
-    first, late, current, extra = _gap_receipts(20, 0)
+    first, late, current, extra = _gap_receipts(20, writes)
+    current["payload"]["thread_token_usage"] = _tokens(80, 8, cached_input_tokens=thread_reads)
     for name in ("usage", "turn_token_usage"):
         del extra["payload"][name]["cached_input_tokens"]
     responses = [current, _token_event(START, 80, 8, cached_input_tokens=reads), extra]
     responses.insert(late_position, late)
-    responses.append(_token_event(START, 100, 10, cached_input_tokens=None))
-    following = _token_event(START, 110, 11, cached_input_tokens=reads)
+    responses.append(_token_event(START, 100, 10, cached_input_tokens=None, writes=writes))
+    following = _token_event(START, 110, 11, cached_input_tokens=reads, writes=writes)
     tokens = _next_turn(
         scan_usage, tmp_path, first, responses, 80, 0, following, parent_reads=reads
     )
     assert tokens["totalTokens"] == 121
     assert tokens["cachedInputTokens"] == reads
+    assert tokens["cacheWriteInputTokens"] == writes
 
 
 @pytest.mark.parametrize("late_position", [0, 1, 2, 3])

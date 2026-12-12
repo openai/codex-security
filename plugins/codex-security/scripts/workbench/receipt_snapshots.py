@@ -174,7 +174,7 @@ class _CacheLimits:
         if self.read_limit is not None:
             inputs, outputs, limit = self.read_limit
             if previous["inputTokens"] <= inputs and previous["outputTokens"] <= outputs:
-                return previous["cachedInputTokens"] <= limit
+                return previous["cachedInputTokens"] <= min(limit, self.reads)
         return previous["cachedInputTokens"] <= self.reads
 
     def fits_reasoning(self, count: int, thread: dict[str, int] | None) -> bool:
@@ -335,15 +335,11 @@ class _LateResponses:
         # A matching report can precede the delayed receipt. Use the worker's
         # latest breakdown, including any corrections made while waiting.
         counts = {
-            **baseline,
-            "inputTokens": baseline["inputTokens"] + delta.inputs,
-            "outputTokens": baseline["outputTokens"] + delta.outputs,
-            "totalTokens": baseline["totalTokens"] + delta.inputs + delta.outputs,
             "cachedInputTokens": baseline["cachedInputTokens"] + delta.known_reads,
             "cacheWriteInputTokens": baseline["cacheWriteInputTokens"] + delta.known_writes,
             "reasoningOutputTokens": baseline["reasoningOutputTokens"] + delta.known_reasoning,
         }
-        if self.partial:
+        if self.partial or baseline.get("cacheWriteInputTokensReported") is False:
             counts["cacheWriteInputTokensReported"] = False
         # Only thread limits span turns. Keep the active turn's bounds intact.
         if limits is not None:
@@ -479,11 +475,9 @@ def _match_thread_snapshot(
         baseline["cacheWriteInputTokens"] = max(
             baseline["cacheWriteInputTokens"], limits.known_writes
         )
-        return _match_cache_snapshot(snapshot, missing, baseline, None, limits)
+        return _match_snapshot_details(snapshot, missing, baseline, None, limits)
     if limits is None or thread is None or not _same_token_totals(thread, snapshot):
         return _with_receipt_details(snapshot, missing, baseline)
-    # A parent can have the same totals. Check reasoning separately so a
-    # conflicting cache count cannot discard a valid output count, or vice versa.
     # A response can omit details that the thread already confirmed. Keep
     # those counts when filling a gap or rejecting a replay from the parent.
     baseline = baseline.copy()
@@ -506,20 +500,21 @@ def _match_thread_snapshot(
             baseline["cachedInputTokens"] = limits.known_reads
         if partial:
             baseline["cacheWriteInputTokens"] = minimum
-    if not limits.fits_reasoning(baseline["reasoningOutputTokens"], thread):
-        baseline["reasoningOutputTokens"] = limits.known_reasoning
-    if not limits.fits_reasoning(snapshot["reasoningOutputTokens"], thread):
-        missing = missing | {"reasoningOutputTokens"}
-    return _match_cache_snapshot(snapshot, missing, baseline, thread, limits)
+    return _match_snapshot_details(snapshot, missing, baseline, thread, limits)
 
 
-def _match_cache_snapshot(
+def _match_snapshot_details(
     snapshot: dict[str, int],
     missing: set[str],
     baseline: dict[str, int],
     thread: dict[str, int] | None,
     limits: _CacheLimits,
 ) -> tuple[dict[str, int] | None, set[str]]:
+    # Check reasoning independently even when the thread total was omitted.
+    if not limits.fits_reasoning(baseline["reasoningOutputTokens"], thread):
+        baseline["reasoningOutputTokens"] = limits.known_reasoning
+    if not limits.fits_reasoning(snapshot["reasoningOutputTokens"], thread):
+        missing = missing | {"reasoningOutputTokens"}
     # Reads and writes share the same input tokens. If the pair cannot fit,
     # use the worker's counts for both fields.
     filled, remaining = _with_receipt_details(snapshot, missing, baseline)
