@@ -99,18 +99,19 @@ function unambiguous<T>(rows: T[], id: (row: T) => number): T[] {
 
 // Keep the normal streaming batch size. A smaller retry still carries every
 // field for each pair and source, even when one pair cannot be graded.
-async function* gradeInContext<T, R>(
+export async function* gradeInContext<T, Result>(
   rows: T[],
-  request: (part: T[]) => Promise<R>,
-  oversized: (row: T, error: unknown) => void,
-): AsyncGenerator<[T[], R]> {
-  let response: R;
+  request: (part: T[]) => Promise<Result>,
+  oversized?: (row: T, error: unknown) => void,
+): AsyncGenerator<[T[], Result]> {
+  if (!rows.length) return;
+  let response: Result;
   try {
     response = await request(rows);
   } catch (error) {
     if (!exceedsContext(error)) throw error;
     if (rows.length === 1) {
-      oversized(rows[0]!, error);
+      oversized?.(rows[0]!, error);
       return;
     }
     const mid = Math.ceil(rows.length / 2);
@@ -198,6 +199,17 @@ export function sharesSource(a: ComparisonReport, b: ComparisonReport) {
   );
 }
 
+export function repairsOverlap(
+  left: ComparisonReport,
+  right: ComparisonReport,
+  leftRepairs: number[] | undefined,
+  rightRepairs: number[] | undefined,
+) {
+  return leftRepairs && rightRepairs
+    ? leftRepairs.some((key) => rightRepairs.includes(key))
+    : sharesSource(left, right);
+}
+
 export async function checkSameFix(
   groups: { id: number; worker: number }[],
   priorTargets: number[],
@@ -228,9 +240,7 @@ export async function checkSameFix(
           prior === undefined &&
           !(
             fallbackOverlap?.(left, right) ??
-            (a && b
-              ? a.some((key) => b.includes(key))
-              : sharesSource(records[left]!, records[right]!))
+            repairsOverlap(records[left]!, records[right]!, a, b)
           )
         )
           continue;
