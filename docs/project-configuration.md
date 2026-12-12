@@ -1,6 +1,7 @@
 # Project configuration
 
 Use a YAML or JSON file to reuse a scan scope, cost limit, or findings threshold.
+Save it as UTF-8. The CLI and SDK reject invalid UTF-8 before applying settings.
 Select the file with `-c FILE` (or `--config FILE`) on `scan`, `bulk-scan`,
 `scan-components`, or `info`. The repository is a separate command argument.
 
