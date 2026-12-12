@@ -1170,16 +1170,22 @@ def finalize_scan_usage(connection: sqlite3.Connection, args: argparse.Namespace
         if completion["threadId"] != args.thread_id or completion["turnId"] != args.turn_id:
             raise SystemExit("The scan usage belongs to a different completion turn.")
         if not completion["finalized"]:
-            usage = scan_usage.collect_scan_usage_safely(
+            rollout_events = {}
+            stored, usage, coverage_only = scan_usage.collect_retry_usage(
                 connection,
                 scan,
+                stored,
+                rollout_events=rollout_events,
                 thread_id=args.thread_id,
                 completed_turn_id=args.turn_id,
             )
             if usage["coverage"] == "unavailable":
                 if not usage.get("accountRateLimits"):
                     return scan_context(connection, scan_id)
-                usage = {**stored["usage"], "accountRateLimits": usage["accountRateLimits"]}
+                # The new observation contributes limits only. Copying the saved
+                # counts here would give them a second reading without their timestamps.
+                usage["completion"] = completion
+                fields = scan_usage.merge_scan_usage_fields(stored, {"usage": usage})
             else:
                 if args.turn_status != "completed":
                     if usage["coverage"] == "complete":
@@ -1189,7 +1195,12 @@ def finalize_scan_usage(connection: sqlite3.Connection, args: argparse.Namespace
                         f"scan_turn_{args.turn_status}",
                     ]
                 usage["completion"] = {**completion, "finalized": True}
-            fields = scan_usage.merge_scan_usage_fields(stored, {"usage": usage})
+                fields = scan_usage.merge_scan_usage_fields(
+                    stored,
+                    collected=usage,
+                    rollout_events=rollout_events,
+                    coverage_only=coverage_only,
+                )
             fields["usage"]["completion"] = usage["completion"]
             cost_json = encode_scan_cost(fields)
             with connection:
@@ -1454,14 +1465,18 @@ def complete_scan_locked(
                 )
         return completion_context(connection, scan["id"])
 
+    rollout_events = {}
     measured_usage = scan_usage.collect_scan_usage_safely(
         connection,
         scan,
+        rollout_events=rollout_events,
         thread_id=thread_id,
         completed_at=completion_timestamp,
     )
     cost_fields = scan_usage.merge_scan_usage_fields(
-        scan_usage.stored_scan_cost_fields(cost_json), {"usage": measured_usage}
+        scan_usage.stored_scan_cost_fields(cost_json),
+        collected=measured_usage,
+        rollout_events=rollout_events,
     )
     measured_usage = cost_fields["usage"]
     if thread_id is not None and turn_id is not None:

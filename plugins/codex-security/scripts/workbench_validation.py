@@ -16,12 +16,14 @@ from typing import Any
 # Some plugin hosts launch Python with safe-path isolation enabled.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import finalize_scan_contract as finalizer
+from workbench.usage_clocks import _CACHE_FIELDS, _counter_totals_match
 from workbench_constants import optional_text as optional_text
 from workbench_scan_usage import TOKEN_FIELDS, valid_account_rate_limit
 from workbench_scan_usage import (
     _reject_nonstandard_json_number as reject_nonstandard_json_number,
 )
 from workbench_scan_usage import _timestamp as usage_timestamp
+from workbench_target_state import _timestamp_ns
 
 reject_non_finite_json = finalizer._reject_non_finite_json
 
@@ -191,7 +193,10 @@ def _valid_measured_scan_usage(usage: object) -> bool:
         return False
     if coverage == "partial" and not (warnings or missing):
         return False
-    for field in ("observedAt", "tokensObservedAt", "tokensUpdatedAt"):
+    # Stored event times can have finer precision than Python 3.10 can parse.
+    if "tokensUpdatedAt" in usage and _timestamp_ns(usage["tokensUpdatedAt"]) is None:
+        return False
+    for field in ("observedAt", "tokensObservedAt"):
         if field in usage and usage_timestamp(usage[field]) is None:
             return False
     if "window" in usage:
@@ -202,23 +207,57 @@ def _valid_measured_scan_usage(usage: object) -> bool:
         if start is None or end is None or start > end:
             return False
     if "byRole" in usage:
-        roles = usage["byRole"]
-        keys = {*SCAN_USAGE_TOKEN_KEYS, "threadCount"}
-        if not isinstance(roles, dict) or set(roles) != {"parent", "workers"}:
-            return False
-        if any(
-            not isinstance(role, dict)
-            or not keys.issubset(role)
-            or not set(role).issubset({*keys, "cacheWriteInputTokensReported"})
-            or any(type(role[key]) is not int or role[key] < 0 for key in keys)
-            or "cacheWriteInputTokensReported" in role
-            and type(role["cacheWriteInputTokensReported"]) is not bool
-            for role in roles.values()
-        ):
-            return False
-        if any(sum(role[key] for role in roles.values()) != usage[key] for key in keys):
+        totals = _role_totals(usage["byRole"])
+        if totals is None or any(usage[key] != total for key, total in totals.items()):
             return False
     return True
+
+
+def _valid_write_counters(rows: Any, counts: dict[str, int], at: str) -> bool:
+    return (
+        isinstance(rows, list)
+        and len(rows) > 1
+        and all(
+            isinstance(row, dict)
+            and row.keys() == {*_CACHE_FIELDS, "at"}
+            and all(type(row[field]) is int and row[field] >= 0 for field in _CACHE_FIELDS)
+            and row["inputTokens"] > 0
+            and row["cachedInputTokens"] + row["cacheWriteInputTokens"] <= row["inputTokens"]
+            and usage_timestamp(row["at"]) is not None
+            and usage_timestamp(row["at"]) <= usage_timestamp(at)
+            for row in rows
+        )
+        and _counter_totals_match(rows, counts)
+    )
+
+
+def _valid_rollout_counts(row: Any) -> bool:
+    fields = set(TOKEN_FIELDS.values())
+    return (
+        isinstance(row, dict)
+        and fields <= row.keys() <= fields | {"cacheWriteInputTokensReported"}
+        and all(type(row[key]) is int and row[key] >= 0 for key in fields)
+        and row.get("cacheWriteInputTokensReported", False) is False
+        and row["inputTokens"] + row["outputTokens"] == row["totalTokens"]
+        and row["cachedInputTokens"] + row["cacheWriteInputTokens"] <= row["inputTokens"]
+    )
+
+
+def _role_totals(roles: Any) -> dict[str, int] | None:
+    keys = {*SCAN_USAGE_TOKEN_KEYS, "threadCount"}
+    if not isinstance(roles, dict) or set(roles) != {"parent", "workers"}:
+        return None
+    if any(
+        not isinstance(role, dict)
+        or not keys.issubset(role)
+        or not set(role).issubset({*keys, "cacheWriteInputTokensReported"})
+        or any(type(role[key]) is not int or role[key] < 0 for key in keys)
+        or "cacheWriteInputTokensReported" in role
+        and type(role["cacheWriteInputTokensReported"]) is not bool
+        for role in roles.values()
+    ):
+        return None
+    return {key: sum(role[key] for role in roles.values()) for key in keys}
 
 
 def parse_scan_cost(value: str | None) -> str | None:
@@ -237,11 +276,280 @@ def parse_scan_cost(value: str | None) -> str | None:
 
 
 def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
-    """Validate and encode a receipt. Only stored receipts carry a separate price timestamp."""
+    """Validate and encode a receipt. Only stored receipts carry merge metadata."""
     if isinstance(cost, dict) and "usage" in cost:
         allowed = {"usage", "cost"}
         if stored and "cost" in cost and usage_timestamp(cost.get("costObservedAt")) is not None:
             allowed.add("costObservedAt")
+        if (
+            stored
+            and cost.get("tokenTimeMissing") is True
+            and isinstance(cost["usage"], dict)
+            and "observedAt" in cost["usage"]
+            and "tokensObservedAt" not in cost["usage"]
+        ):
+            allowed.add("tokenTimeMissing")
+        if (
+            stored
+            and cost.get("rolloutTokenTime") is True
+            and isinstance(cost["usage"], dict)
+            and cost["usage"].get("source") == "codex_runtime"
+            and "tokensUpdatedAt" in cost["usage"]
+        ):
+            allowed.add("rolloutTokenTime")
+        if stored and isinstance(cost["usage"], dict):
+            usage = cost["usage"]
+            keys = cost.get("tokenScope", usage.get("coverageScope"))
+            scope = (
+                {key for key in keys if isinstance(key, str)} if isinstance(keys, list) else set()
+            )
+            times = cost.get("rolloutTimes")
+            if (
+                isinstance(times, dict)
+                and times
+                and all(
+                    isinstance(key, str)
+                    and key.startswith("thread:")
+                    and key in scope
+                    and usage_timestamp(at) is not None
+                    for key, at in times.items()
+                )
+                and max(times.values(), key=usage_timestamp) == usage.get("tokensUpdatedAt")
+            ):
+                allowed.add("rolloutTimes")
+                counts = cost.get("rolloutCounts")
+                if (
+                    isinstance(counts, dict)
+                    and times.keys() <= counts.keys()
+                    and all(key in scope and key.startswith("thread:") for key in counts)
+                    and all(_valid_rollout_counts(row) for row in counts.values())
+                ):
+                    allowed.add("rolloutCounts")
+                    observed = cost.get("sdkObservedAt")
+                    if (
+                        isinstance(observed, dict)
+                        and observed
+                        and observed.keys() <= counts.keys()
+                        and all(_timestamp_ns(at) is not None for at in observed.values())
+                    ):
+                        allowed.add("sdkObservedAt")
+                        written = cost.get("sdkWriteObservedAt")
+                        if (
+                            isinstance(written, dict)
+                            and written
+                            and written.keys() <= observed.keys()
+                            and all(
+                                counts[key].get("cacheWriteInputTokensReported") is False
+                                and counts[key]["cacheWriteInputTokens"] > 0
+                                and _timestamp_ns(at) is not None
+                                and _timestamp_ns(at) < _timestamp_ns(observed[key])
+                                for key, at in written.items()
+                            )
+                        ):
+                            allowed.add("sdkWriteObservedAt")
+                    counters = cost.get("rolloutWriteCounters")
+                    if (
+                        isinstance(counters, dict)
+                        and counters
+                        and counters.keys() <= times.keys()
+                        and all(
+                            _valid_write_counters(rows, counts[key], times[key])
+                            for key, rows in counters.items()
+                        )
+                    ):
+                        allowed.add("rolloutWriteCounters")
+                    write_bounds = times
+                    confirmations = cost.get("sdkConfirmations")
+                    if (
+                        isinstance(confirmations, dict)
+                        and confirmations
+                        and confirmations.keys() <= counts.keys()
+                        and all(
+                            usage_timestamp(at) is not None and times.get(key, at) == at
+                            for key, at in confirmations.items()
+                        )
+                    ):
+                        allowed.add("sdkConfirmations")
+                        # A matching rollout can date a worker's writes even
+                        # while a later parent time prevents read promotion.
+                        write_bounds = {**times, **confirmations}
+                    write_times = cost.get("rolloutWriteTimes")
+                    if (
+                        isinstance(write_times, dict)
+                        and write_times
+                        and write_times.keys() <= write_bounds.keys()
+                        and all(
+                            (
+                                at is None
+                                and counts[key].get("cacheWriteInputTokensReported") is False
+                                and counts[key]["cacheWriteInputTokens"] > 0
+                                and "sdkObservedAt" in allowed
+                                and key in observed
+                            )
+                            or (
+                                usage_timestamp(at) is not None
+                                and usage_timestamp(at) < usage_timestamp(write_bounds[key])
+                                and (
+                                    counts[key].get("cacheWriteInputTokensReported") is not False
+                                    or counts[key]["cacheWriteInputTokens"] > 0
+                                )
+                            )
+                            for key, at in write_times.items()
+                        )
+                    ):
+                        allowed.add("rolloutWriteTimes")
+
+                        def valid_floor(key, row):
+                            if key not in write_times or not isinstance(row, dict):
+                                return False
+                            later = row.get("later", [])
+                            if not isinstance(later, list) or ("later" in row and not later):
+                                return False
+                            limit = counts[key]["cacheWriteInputTokens"]
+                            upper = usage_timestamp(write_bounds[key])
+                            lower = None
+                            if write_times[key] is not None:
+                                lower = usage_timestamp(write_times[key])
+                                limit += 1
+                            for item in [{k: v for k, v in row.items() if k != "later"}, *later]:
+                                if (
+                                    not isinstance(item, dict)
+                                    or item.keys() != {"writes", "at"}
+                                    or type(item["writes"]) is not int
+                                    or not 0 < item["writes"] < limit
+                                ):
+                                    return False
+                                at = usage_timestamp(item["at"])
+                                if at is None or (lower is not None and at <= lower) or at > upper:
+                                    return False
+                                limit, lower = item["writes"], at
+                            return True
+
+                        floors = cost.get("rolloutWriteFloors")
+                        if (
+                            isinstance(floors, dict)
+                            and floors
+                            and all(valid_floor(key, row) for key, row in floors.items())
+                        ):
+                            allowed.add("rolloutWriteFloors")
+                    cutoffs = cost.get("sdkCutoffs")
+                    if (
+                        isinstance(cutoffs, dict)
+                        and cutoffs
+                        and cutoffs.keys() <= counts.keys() - times.keys()
+                        and all(
+                            usage_timestamp(clocks) is not None
+                            if isinstance(clocks, str)
+                            else (
+                                isinstance(clocks, dict)
+                                and all(owner == worker or owner in times for owner in clocks)
+                                and all(usage_timestamp(at) is not None for at in clocks.values())
+                            )
+                            for worker, clocks in cutoffs.items()
+                        )
+                    ):
+                        allowed.add("sdkCutoffs")
+            attempts = cost.get("tokenAttempts")
+            if (
+                isinstance(attempts, list)
+                and attempts
+                and usage.get("source") == "codex_runtime"
+                and "tokensUpdatedAt" in usage
+                and all(
+                    isinstance(key, str) and key.startswith("worker-attempt:") and key in scope
+                    for key in attempts
+                )
+                and len(set(attempts)) == len(attempts)
+            ):
+                allowed.add("tokenAttempts")
+            if (
+                "tokenScope" in cost
+                and ("rolloutTimes" in allowed or "tokenAttempts" in allowed)
+                and isinstance(keys, list)
+                and len(keys) == len(scope)
+                and all(keys)
+            ):
+                allowed.add("tokenScope")
+        token_threads = cost.get("tokenThreadCount")
+        if stored and type(token_threads) is int and token_threads > 0:
+            allowed.add("tokenThreadCount")
+        token_writes = cost.get("tokenWrites")
+        if (
+            stored
+            and type(token_writes) is int
+            and isinstance(cost["usage"], dict)
+            and cost["usage"].get("cacheWriteInputTokensReported") is False
+            and type(cost["usage"].get("cacheWriteInputTokens")) is int
+            and 0 <= token_writes < cost["usage"]["cacheWriteInputTokens"]
+        ):
+            allowed.add("tokenWrites")
+        if stored and "tokenRoles" in cost and isinstance(cost["usage"], dict):
+            original = {**cost["usage"], "byRole": cost["tokenRoles"]}
+            if "tokenWrites" in allowed:
+                original["cacheWriteInputTokens"] = token_writes
+            if token_threads is not None:
+                original["threadCount"] = token_threads
+            if _valid_measured_scan_usage(original):
+                allowed.add("tokenRoles")
+        if stored and "coverageRoles" in cost and isinstance(cost["usage"], dict):
+            usage = cost["usage"]
+            totals = _role_totals(cost["coverageRoles"])
+            if (
+                totals is not None
+                and usage.get("cacheWriteInputTokensReported") is False
+                and totals["threadCount"] == usage.get("threadCount")
+                and totals["totalTokens"] == usage.get("totalTokens")
+                and _valid_measured_scan_usage({**usage, **totals})
+            ):
+                allowed.add("coverageRoles")
+        prices = cost.get("partialPrices")
+        if (
+            stored
+            and isinstance(prices, list)
+            and all(
+                isinstance(row, dict)
+                and set(row).issubset({"cost", "costObservedAt"})
+                and _valid_legacy_scan_cost(row.get("cost"))
+                and (
+                    "costObservedAt" not in row
+                    or usage_timestamp(row["costObservedAt"]) is not None
+                )
+                for row in prices
+            )
+        ):
+            allowed.add("partialPrices")
+        partial = cost.get("partialWrites")
+        if (
+            stored
+            and isinstance(partial, list)
+            and all(
+                isinstance(row, dict)
+                and set(row).issubset({*SCAN_USAGE_TOKEN_KEYS, "cost", "costObservedAt"})
+                and all(
+                    type(row.get(key)) is int and row[key] >= 0 for key in SCAN_USAGE_TOKEN_KEYS
+                )
+                and ("cost" not in row or _valid_legacy_scan_cost(row["cost"]))
+                and (
+                    "costObservedAt" not in row
+                    or ("cost" in row and usage_timestamp(row["costObservedAt"]) is not None)
+                )
+                and row["cachedInputTokens"] + row["cacheWriteInputTokens"] <= row["inputTokens"]
+                for row in partial
+            )
+        ):
+            allowed.add("partialWrites")
+        if stored and _valid_measured_scan_usage(cost.get("alternateUsage")):
+            allowed.add("alternateUsage")
+        if (
+            stored
+            and isinstance(cost["usage"], dict)
+            and cost["usage"].get("cacheWriteInputTokensReported") is False
+            and (
+                cost.get("multiThreadAt") is None
+                or _timestamp_ns(cost["multiThreadAt"]) is not None
+            )
+        ):
+            allowed.add("multiThreadAt")
         if (
             not set(cost).issubset(allowed)
             or not _valid_measured_scan_usage(cost["usage"])

@@ -145,6 +145,9 @@ class ScanFixture:
     def receipts(self):
         return self.state_dir / "codex-home" / "worker-usage" / self.scan_id
 
+    def at(self, offset: int) -> datetime:
+        return self.started_at + timedelta(microseconds=offset)
+
     def receipt(self, thread, tokens, *, attempt=1, delay=0, directory=None, scan_id=None):
         attempt_id = str(uuid.UUID(int=attempt))
         path = (directory or self.receipts) / f"{attempt_id}.json"
@@ -160,7 +163,7 @@ class ScanFixture:
                     "attemptId": attempt_id,
                     "threadId": thread,
                     "startedAt": self.started_at.isoformat(),
-                    "observedAt": (self.started_at + timedelta(microseconds=delay)).isoformat(),
+                    "observedAt": self.at(delay).isoformat(),
                     "usage": tokens,
                 }
             ),
@@ -1565,7 +1568,8 @@ def test_cli_completion_refresh_preserves_native_detail_and_sdk_subtotal(tmp_pat
     assert finalized["accountRateLimits"] == initial["accountRateLimits"]
 
 
-def test_finalized_completion_identity_survives_unknown_usage_scope(scan) -> None:
+@pytest.mark.parametrize("with_worker", [False, True])
+def test_finalized_completion_identity_survives_unknown_usage_scope(scan, with_worker) -> None:
     counted = scan.started_at
     turn_id = "completion-turn"
     scan.write_parent_rollout(
@@ -1575,6 +1579,8 @@ def test_finalized_completion_identity_survives_unknown_usage_scope(scan) -> Non
             _task(counted, "task_complete", turn_id),
         ]
     )
+    if with_worker:
+        scan.write_rollout("worker", [_token_event(counted, 30)], parent="scan-parent")
     supplied = {
         "source": "codex_runtime",
         "coverage": "partial",
@@ -1587,7 +1593,7 @@ def test_finalized_completion_identity_survives_unknown_usage_scope(scan) -> Non
     arguments = ["--thread-id", "scan-parent", "--turn-id", turn_id]
     scan.complete(*arguments, "--cost-json", json.dumps({"usage": supplied}))
     finalized = scan.finalize(*arguments)
-    assert finalized["totalTokens"] == 46
+    assert finalized["totalTokens"] == (51 if with_worker else 46)
     assert finalized["coverage"] == "partial"
     assert finalized["missingThreadCount"] == 1
     assert "worker_usage_unavailable" in finalized["warnings"]
@@ -1943,7 +1949,18 @@ def test_receipt_replay_preserves_submicrosecond_corrections(scan_usage, cached)
     later = receipt("2026-01-01T10:00:00.123456999Z", cached, 0.009, 20)
     merge = scan_usage.merge_scan_usage_fields
     corrected = merge(earlier, later, earlier)
-    assert corrected == {**later, "costObservedAt": later["usage"]["observedAt"]}
+    # Save both arrival positions for future corrections. Only the newer
+    # estimate and its original timestamp should be visible on replay.
+    prices = [
+        {"cost": row["cost"], "costObservedAt": row["usage"]["observedAt"]}
+        for row in (later, earlier)
+    ]
+    assert corrected == {
+        **later,
+        "costObservedAt": later["usage"]["observedAt"],
+        "partialPrices": prices,
+    }
+    assert scan_usage.stored_scan_cost_fields(json.dumps(corrected)) == later
     # A later coverage observation does not change the time of the stored price.
     coverage = {"usage": {**later["usage"], "observedAt": "2026-01-01T10:00:01Z"}}
     stored = scan_usage.stored_scan_cost_fields(
@@ -1953,7 +1970,7 @@ def test_receipt_replay_preserves_submicrosecond_corrections(scan_usage, cached)
     repriced = merge(stored, later)
     assert repriced["cost"] == later["cost"]
     assert repriced["costObservedAt"] == later["usage"]["observedAt"]
-    assert merge(repriced, earlier) == repriced
+    assert merge(repriced, earlier) == {**repriced, "partialPrices": prices}
     # A new observation of the earlier event cannot undo a newer cache breakdown.
     earlier["usage"]["observedAt"] = "2026-01-01T10:00:01Z"
     assert merge(later, earlier)["usage"]["cachedInputTokens"] == cached
@@ -2001,6 +2018,8 @@ def test_price_correction_respects_only_reported_cache_writes(scan, writes) -> N
     corrected = {**original, "cacheWriteInputTokens": 10, "estimatedUsd": 0.012}
     updated = scan.fail("--cost-json", json.dumps(corrected))["scan"]
     assert updated["cost"] == (corrected if writes is None else original)
+    for _ in range(2):
+        assert scan.fail()["scan"]["cost"] == updated["cost"]
 
 
 @pytest.mark.parametrize("priced_writes", [10, 12])
@@ -2388,6 +2407,33 @@ def test_native_receipt_supersedes_equal_cumulative_sdk_measurement(deep):
         "complete",
         160,
     )
+
+
+@pytest.mark.parametrize("attempts", list(permutations([1, 2, 3])))
+@pytest.mark.parametrize("save_before_retry", [False, True])
+def test_worker_receipts_use_observation_order_for_partial_writes(
+    deep, attempts, save_before_retry
+):
+    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
+    for delay, (attempt, (reads, writes)) in enumerate(
+        zip(attempts, [(0, 12), (140, 0), (0, 0)], strict=True)
+    ):
+        tokens = _tokens(150, cached_input_tokens=reads, writes=writes)
+        deep.receipt(
+            "worker",
+            {**tokens, "cache_write_input_tokens_reported": False},
+            attempt=attempt,
+            delay=delay,
+        )
+        if save_before_retry and delay == 1:
+            saved = deep.fail()["scan"]["usage"]
+            assert saved["cachedInputTokens"] == 140
+            assert saved["cacheWriteInputTokens"] == 0
+    usage = deep.fail()["scan"]["usage"]
+    assert usage["totalTokens"] == 150
+    assert usage["cachedInputTokens"] == 0
+    assert usage["cacheWriteInputTokens"] == 12
+    assert usage["cacheWriteInputTokensReported"] is False
 
 
 @pytest.mark.parametrize("native_workers", [True, False])
@@ -2897,3 +2943,687 @@ def test_empty_later_worker_turn_does_not_mask_an_earlier_receipt(scan):
     assert usage["warnings"] == ["token_record_missing"]
     assert usage["totalTokens"] == 40
     assert usage["byRole"]["workers"]["totalTokens"] == 25
+
+
+@pytest.mark.parametrize("native_worker", [True, False])
+@pytest.mark.parametrize(
+    ("reads", "output", "expected_writes"), [(0, 0, 12), (140, 0, 0), (0, 30, 0)]
+)
+def test_replayed_worker_subtotal_preserves_known_cache_writes(
+    deep, native_worker, reads, output, expected_writes
+):
+    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
+    first = _tokens(150, writes=12)
+    second = _tokens(150 - output, output, cached_input_tokens=reads, writes=0)
+    for attempt, tokens in enumerate((first, second), start=1):
+        deep.receipt(
+            "worker",
+            {**tokens, "cache_write_input_tokens_reported": False},
+            attempt=attempt,
+            delay=attempt,
+        )
+    if native_worker:
+        event = _token_event(
+            deep.started_at, 150 - output, output, cached_input_tokens=reads, writes=None
+        )
+        deep.write_rollout("worker", [event], parent="scan-parent")
+
+    usage = deep.fail()["scan"]["usage"]
+    assert usage["totalTokens"] == 150
+    assert usage["cachedInputTokens"] == reads
+    assert usage["outputTokens"] == output
+    assert usage["cacheWriteInputTokens"] == expected_writes
+    assert usage["cacheWriteInputTokensReported"] is False
+    assert usage["byRole"]["workers"]["cacheWriteInputTokens"] == expected_writes
+    assert usage["coverage"] == ("complete" if native_worker else "partial")
+
+
+def test_saved_partial_writes_only_break_ties_within_the_latest_breakdown(scan_usage):
+    earlier = {
+        **_counts(150, 0, 0, cache_write_input_tokens=12),
+        "cacheWriteInputTokensReported": False,
+        "observedAt": START.isoformat(),
+    }
+    later = {
+        **earlier,
+        "cacheWriteInputTokens": 0,
+        "observedAt": (START + timedelta(seconds=1)).isoformat(),
+    }
+    merge = scan_usage.merge_scan_usage_fields
+    assert merge({"usage": earlier}, {"usage": later})["usage"] == {
+        **later,
+        "cacheWriteInputTokens": 12,
+    }
+    corrected = {**later, "cachedInputTokens": 140}
+    assert merge({"usage": earlier}, {"usage": corrected})["usage"] == corrected
+
+
+@pytest.mark.parametrize("saved", [False, True])
+def test_delayed_reading_cannot_replace_a_newer_breakdown_with_carried_writes(scan_usage, saved):
+    def receipt(second, reads, writes):
+        return {
+            "usage": {
+                **_counts(100, reads, 0, cache_write_input_tokens=writes),
+                "cacheWriteInputTokensReported": False,
+                "coverage": "complete",
+                "observedAt": (START + timedelta(seconds=second)).isoformat(),
+            }
+        }
+
+    first = receipt(1, 10, 8)
+    delayed = receipt(2, 20, 1)
+    latest = receipt(3, 10, 2)
+    merge = scan_usage.merge_scan_usage_fields
+    batch = merge(first, delayed, latest)
+    assert batch["usage"]["cachedInputTokens"] == 10
+    assert batch["usage"]["cacheWriteInputTokens"] == 8
+    if saved:
+        # A prior coverage refresh kept an explicit timestamp for the old counts.
+        first["usage"]["tokensObservedAt"] = START.isoformat()
+    assert merge(merge(first, latest), delayed) == batch
+
+
+def _partial_usage_receipt(observed, cached, subtotal, updated=None, *, inputs=100):
+    usage = {
+        **_counts(inputs, cached, 0, cache_write_input_tokens=subtotal),
+        "cacheWriteInputTokensReported": False,
+        "coverage": "complete",
+        "threadCount": 1,
+        "source": "codex_runtime" if updated is None else "codex_rollout",
+        "observedAt": (START + timedelta(seconds=observed)).isoformat(),
+    }
+    if updated is not None:
+        usage["tokensUpdatedAt"] = (START + timedelta(seconds=updated)).isoformat()
+        usage["window"] = {"startedAt": START.isoformat(), "endedAt": usage["observedAt"]}
+    return {"usage": usage}
+
+
+@pytest.mark.parametrize(("reads", "writes"), [(20, 0), (10, 8)])
+def test_saved_rollout_keeps_event_time_when_it_borrows_runtime_writes(scan_usage, reads, writes):
+    runtime = _partial_usage_receipt(1, 10, 8)
+    rollout = _partial_usage_receipt(4, 10, 0, updated=2)
+    delayed = _partial_usage_receipt(3, reads, 0, updated=3)
+    merge = scan_usage.merge_scan_usage_fields
+    saved = merge(runtime, rollout)
+    result = merge(saved, delayed)
+    assert result["usage"]["cachedInputTokens"] == reads
+    assert result["usage"]["cacheWriteInputTokens"] == writes
+    assert result["usage"]["tokensUpdatedAt"] == delayed["usage"]["tokensUpdatedAt"]
+    assert saved["usage"]["tokensUpdatedAt"] == rollout["usage"]["tokensUpdatedAt"]
+    assert result == merge(runtime, rollout, delayed)
+
+
+def test_saved_runtime_survives_a_delayed_rollout_correction(scan_usage, workbench_api):
+    runtime = _partial_usage_receipt(3, 10, 8)
+    rollout = _partial_usage_receipt(4, 10, 0, updated=1)
+    delayed = _partial_usage_receipt(2, 20, 0, updated=2)
+    merge = scan_usage.merge_scan_usage_fields
+    stored = workbench_api["encode_scan_cost"](merge(runtime, rollout))
+    saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+    result = merge(saved, delayed)
+    assert result["usage"]["cachedInputTokens"] == 10
+    assert result["usage"]["cacheWriteInputTokens"] == 8
+    assert result == merge(runtime, rollout, delayed)
+    assert scan_usage.stored_scan_cost_fields(stored) == {"usage": saved["usage"]}
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["parse_scan_cost"](stored)
+
+
+def test_saved_alternate_keeps_compatible_writes_after_a_correction(scan_usage, workbench_api):
+    first = _partial_usage_receipt(1, 10, 8)
+    runtime = _partial_usage_receipt(3, 10, 0)
+    runtime["usage"]["byRole"] = {
+        "parent": {**_counts(100, 10, 0), "threadCount": 1},
+        "workers": {**_counts(0, 0, 0), "threadCount": 0},
+    }
+    rollout = _partial_usage_receipt(4, 20, 0, updated=1)
+    delayed = _partial_usage_receipt(2, 30, 0, updated=2)
+    merge = scan_usage.merge_scan_usage_fields
+    stored = workbench_api["encode_scan_cost"](merge(first, runtime, rollout))
+    saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+    result = merge(saved, delayed)
+    assert result["usage"]["cacheWriteInputTokens"] == 8
+    assert result["usage"]["tokensObservedAt"] == runtime["usage"]["observedAt"]
+    assert saved["alternateUsage"] == runtime["usage"]
+    assert "byRole" not in result["usage"]
+    assert "byRole" in runtime["usage"]
+    assert result == merge(first, runtime, rollout, delayed)
+
+
+def test_partial_writes_do_not_replace_the_newer_rollout_window(scan_usage):
+    first = _partial_usage_receipt(2, 10, 8, updated=1)
+    latest = _partial_usage_receipt(4, 10, 0, updated=3)
+    usage = scan_usage.merge_scan_usage_fields(first, latest)["usage"]
+    assert usage["cacheWriteInputTokens"] == 8
+    assert usage["window"] == latest["usage"]["window"]
+    assert usage["window"]["startedAt"] <= usage["tokensUpdatedAt"] <= usage["window"]["endedAt"]
+
+
+@pytest.mark.parametrize("pairs", [((0, 12), (140, 0), (0, 0)), ((10, 8), (20, 1), (10, 2))])
+def test_partial_writes_survive_intervening_breakdowns(scan_usage, workbench_api, pairs):
+    readings = [
+        _partial_usage_receipt(index, reads, writes, inputs=150)
+        for index, (reads, writes) in enumerate(pairs, start=1)
+    ]
+    merge = scan_usage.merge_scan_usage_fields
+    for first, second, last in permutations(readings):
+        stored = workbench_api["encode_scan_cost"](merge(first, second))
+        saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+        result = merge(saved, last)
+        assert result == merge(first, second, last)
+        assert result["usage"]["cacheWriteInputTokens"] == pairs[0][1]
+        assert result["usage"]["cachedInputTokens"] == pairs[2][0]
+        assert result["usage"]["observedAt"] == readings[2]["usage"]["observedAt"]
+
+
+def test_stored_partial_writes_are_private_and_expire_with_the_token_total(
+    scan_usage, workbench_api
+):
+    merge = scan_usage.merge_scan_usage_fields
+    first = _partial_usage_receipt(1, 10, 8)
+    other = _partial_usage_receipt(2, 20, 1)
+    fields = merge(first, other)
+    stored = workbench_api["encode_scan_cost"](fields)
+    assert scan_usage.stored_scan_cost_fields(stored) == {"usage": fields["usage"]}
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["parse_scan_cost"](stored)
+    assert "partialWrites" not in merge(fields, _partial_usage_receipt(3, 10, 0, inputs=110))
+    fields["partialWrites"][0]["cacheWriteInputTokens"] = 100
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["encode_scan_cost"](fields)
+
+
+@pytest.mark.parametrize("short_rollout", [False, True])
+def test_saved_worker_writes_require_the_same_thread_breakdown(deep, short_rollout):
+    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
+    if short_rollout:
+        deep.write_rollout("worker-a", [_token_event(deep.started_at, 100)], parent="scan-parent")
+
+    def receipt(attempt, thread, reads, writes):
+        tokens = _tokens(150, cached_input_tokens=reads, writes=writes)
+        tokens["cache_write_input_tokens_reported"] = thread == "worker-b"
+        deep.receipt(thread, tokens, attempt=attempt, delay=attempt)
+
+    receipt(1, "worker-a", 0, 12)
+    receipt(2, "worker-b", 140, 0)
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
+    receipt(3, "worker-a", 140, 0)
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 0
+    receipt(4, "worker-b", 0, 0)
+    saved = deep.fail()["scan"]["usage"]
+    fresh = deep.read_usage()
+    assert saved["cachedInputTokens"] == fresh["cachedInputTokens"] == 140
+    assert saved["cacheWriteInputTokens"] == fresh["cacheWriteInputTokens"] == 0
+    assert saved["byRole"] == fresh["byRole"]
+
+    # When the same worker returns to its original breakdown, its own
+    # previous receipt still establishes the 12 writes.
+    receipt(5, "worker-a", 0, 0)
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
+
+
+@pytest.mark.parametrize("middle_rollout", [False, True])
+def test_recurring_partial_write_count_keeps_its_matching_price(
+    scan_usage, workbench_api, middle_rollout
+):
+    readings = []
+    for second, (reads, writes) in enumerate(((10, 8), (20, 1), (10, 2)), start=1):
+        receipt = _partial_usage_receipt(
+            second, reads, writes, updated=second if middle_rollout and second == 2 else None
+        )
+        receipt["cost"] = scan_cost(
+            "fixture-model",
+            input_tokens=100,
+            output_tokens=0,
+            cached=reads,
+            cache_write=writes,
+            usd=second / 100,
+        )
+        readings.append(receipt)
+
+    merge = scan_usage.merge_scan_usage_fields
+    for first, second, last in permutations(readings):
+        stored = workbench_api["encode_scan_cost"](merge(first, second))
+        saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+        result = merge(saved, last)
+        assert result["cost"] == readings[0]["cost"]
+        assert result["costObservedAt"] == readings[0]["usage"]["observedAt"]
+        assert not result["usage"].get("warnings")
+        assert result == merge(first, second, last)
+
+
+def _priced_reading(second, reads, writes):
+    item = _partial_usage_receipt(second, reads, writes)
+    item["cost"] = scan_cost(
+        "fixture-model",
+        input_tokens=100,
+        output_tokens=0,
+        cached=reads,
+        cache_write=writes,
+        usd=second / 100,
+    )
+    return item
+
+
+def test_saved_write_price_requires_a_valid_estimate_and_timestamp(scan_usage, workbench_api):
+    original = _priced_reading(1, 10, 8)
+    fields = scan_usage.merge_scan_usage_fields(original, _priced_reading(2, 20, 1))
+    subtotal = fields["partialPrices"][0]
+    assert subtotal["costObservedAt"] == original["usage"]["observedAt"]
+    subtotal["costObservedAt"] = "invalid"
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["encode_scan_cost"](fields)
+    subtotal.pop("costObservedAt")
+    subtotal["cost"] = {**original["cost"], "estimatedUsd": -1}
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["encode_scan_cost"](fields)
+
+
+def _worker_limited_receipt(updated=None):
+    latest = _partial_usage_receipt(3, 10, 0, updated=updated)
+    latest["usage"].update(
+        threadCount=2,
+        byRole={
+            "parent": {**_counts(95, 10, 0), "threadCount": 1},
+            "workers": {
+                **_counts(5, 0, 0),
+                "threadCount": 1,
+                "cacheWriteInputTokensReported": False,
+            },
+        },
+    )
+    return latest
+
+
+@pytest.mark.parametrize(("priced", "matches"), [(5, True), (6, False), (8, False)])
+def test_saved_price_cannot_exceed_possible_writes_across_roles(
+    scan_usage, workbench_api, priced, matches
+):
+    first = _priced_reading(1, 10, priced)
+    second = _priced_reading(2, 20, 1)
+    latest = _worker_limited_receipt()
+    merge = scan_usage.merge_scan_usage_fields
+    stored = workbench_api["encode_scan_cost"](merge(first, second))
+    saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+    result = merge(saved, latest)
+    assert result["cost"] == (first if matches else second)["cost"]
+    assert result["usage"].get("warnings", []) == (
+        [] if matches else ["cost_estimate_covers_earlier_usage"]
+    )
+    assert result == merge(first, second, latest)
+
+
+@pytest.mark.parametrize(("threads", "coverage_threads", "expected"), [(1, 2, 8), (2, 1, 2)])
+def test_partial_writes_follow_token_threads_when_newer_coverage_is_smaller(
+    scan_usage, workbench_api, threads, coverage_threads, expected
+):
+    first = _partial_usage_receipt(1, 10, 8)
+    delayed = _partial_usage_receipt(2, 10, 2)
+    smaller = _partial_usage_receipt(3, 10, 0, inputs=80)
+    first["usage"]["threadCount"] = threads
+    smaller["usage"]["threadCount"] = coverage_threads
+    merge = scan_usage.merge_scan_usage_fields
+    stored = workbench_api["encode_scan_cost"](merge(first, smaller))
+    saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+    result = merge(saved, delayed)
+    assert result["usage"]["cacheWriteInputTokens"] == expected
+    assert result["usage"]["threadCount"] == coverage_threads
+    assert result == merge(first, smaller, delayed)
+    assert scan_usage.stored_scan_cost_fields(stored) == {"usage": saved["usage"]}
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["parse_scan_cost"](stored)
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["encode_scan_cost"]({**saved, "tokenThreadCount": False})
+
+
+def test_restored_token_threads_allow_another_save(scan_usage, workbench_api):
+    merge = scan_usage.merge_scan_usage_fields
+    original = _partial_usage_receipt(2, 10, 0, updated=2)
+    coverage = _worker_limited_receipt(updated=1)
+    saved = workbench_api["encode_scan_cost"](merge(original, coverage))
+    restored = scan_usage.stored_scan_cost_fields(saved, for_merge=True)
+    result = merge(restored, _partial_usage_receipt(4, 20, 0))
+    assert workbench_api["encode_scan_cost"](result)
+    assert result["alternateUsage"]["threadCount"] == 1
+    assert "byRole" not in result["alternateUsage"]
+
+
+@pytest.mark.parametrize(("single_update", "worker_update"), [(2, 1), (1, 2)])
+def test_stale_worker_reading_cannot_prevent_reusing_single_thread_writes(
+    scan_usage, workbench_api, single_update, worker_update
+):
+    merge = scan_usage.merge_scan_usage_fields
+    original = _partial_usage_receipt(2, 10, 8, updated=single_update)
+    stale = _partial_usage_receipt(3, 10, 9, updated=worker_update)
+    stale["usage"]["threadCount"] = 2
+    latest = _partial_usage_receipt(4, 10, 2, updated=3)
+    saved = workbench_api["encode_scan_cost"](merge(original, stale))
+    restored = scan_usage.stored_scan_cost_fields(saved, for_merge=True)
+    result = merge(original, stale, latest)
+    assert result["usage"]["cacheWriteInputTokens"] == 8
+    assert result == merge(restored, latest)
+
+
+def test_smaller_coverage_preserves_the_worker_write_limit(scan_usage, workbench_api):
+    merge = scan_usage.merge_scan_usage_fields
+    original = _priced_reading(1, 10, 8)
+    second = _priced_reading(2, 20, 1)
+    saved = merge(original, second)
+    latest = _worker_limited_receipt()
+    smaller = _partial_usage_receipt(4, 10, 0, inputs=80)
+    stored = workbench_api["encode_scan_cost"](merge(latest, smaller))
+    restored = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+    result = merge(saved, restored)
+    assert result["cost"] == second["cost"]
+    assert result["usage"]["warnings"] == ["cost_estimate_covers_earlier_usage"]
+    assert result == merge(saved, latest, smaller)
+    assert scan_usage.stored_scan_cost_fields(stored) == {"usage": restored["usage"]}
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["parse_scan_cost"](stored)
+
+
+def test_new_worker_limit_can_select_an_earlier_price_for_the_same_reads(scan_usage, workbench_api):
+    merge = scan_usage.merge_scan_usage_fields
+    first = _priced_reading(1, 10, 5)
+    second = _priced_reading(2, 10, 6)
+    latest = _worker_limited_receipt()
+    stored = workbench_api["encode_scan_cost"](merge(first, second))
+    saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+    result = merge(saved, latest)
+    assert result["cost"] == first["cost"]
+    assert result["costObservedAt"] == first["usage"]["observedAt"]
+    assert not result["usage"].get("warnings")
+    assert result == merge(first, second, latest)
+
+    assert "partialPrices" not in scan_usage.stored_scan_cost_fields(stored)
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["parse_scan_cost"](stored)
+    assert "partialPrices" not in merge(saved, _partial_usage_receipt(5, 10, 0, inputs=110))
+
+
+def test_same_rollout_update_preserves_the_worker_restriction_across_retries(
+    scan_usage, workbench_api
+):
+    merge = scan_usage.merge_scan_usage_fields
+    first = _partial_usage_receipt(2, 10, 8, updated=1)
+    worker = _partial_usage_receipt(3, 10, 9, updated=2)
+    worker["usage"]["threadCount"] = 2
+    latest = _partial_usage_receipt(4, 10, 2, updated=2)
+    result = merge(first, worker, latest)
+    for _ in range(2):
+        assert result["usage"]["cacheWriteInputTokens"] == 2
+        stored = workbench_api["encode_scan_cost"](result)
+        assert scan_usage.stored_scan_cost_fields(stored) == {"usage": result["usage"]}
+        saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+        result = merge(saved, latest)
+        assert result == merge(first, worker, latest, latest)
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["parse_scan_cost"](stored)
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["encode_scan_cost"]({**saved, "multiThreadAt": "invalid"})
+    newer = _partial_usage_receipt(5, 10, 3, updated=3)
+    updated = merge(result, newer)
+    assert updated == merge(first, worker, latest, newer)
+    assert updated["usage"]["cacheWriteInputTokens"] == 8
+
+
+@pytest.mark.parametrize("order", [(5, 8), (8, 5), (5, 8, 6), (8, 5, 8)])
+def test_untimed_prices_keep_their_order_when_the_worker_limit_changes(
+    scan_usage, workbench_api, order
+):
+    merge = scan_usage.merge_scan_usage_fields
+    limited = _worker_limited_receipt()
+    estimates = [
+        {"cost": _priced_reading(index, 10, writes)["cost"]}
+        for index, writes in enumerate(order, start=1)
+    ]
+    result = merge(limited, *estimates)
+    assert result["cost"]["cacheWriteInputTokens"] == 5
+    for _ in range(2):
+        stored = workbench_api["encode_scan_cost"](result)
+        saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+        result = merge(saved, limited)
+        assert result["cost"]["cacheWriteInputTokens"] == 5
+    relaxed = _partial_usage_receipt(4, 10, 0)
+    replay = merge(result, relaxed)
+    assert replay["cost"] == estimates[-1]["cost"]
+    assert replay == merge(limited, *estimates, relaxed)
+
+
+@pytest.mark.parametrize("alternate", [False, True])
+def test_delayed_worker_recovers_the_original_write_count(scan_usage, workbench_api, alternate):
+    merge = scan_usage.merge_scan_usage_fields
+    first = _partial_usage_receipt(2, 10, 8, updated=1)
+    latest = _partial_usage_receipt(4, 10, 2, updated=None if alternate else 2)
+    worker = _partial_usage_receipt(3, 10, 9, updated=2)
+    worker["usage"]["threadCount"] = 2
+    # An older rollout can temporarily outrank the runtime reading.
+    readings = [first, latest]
+    if alternate:
+        readings.append(_partial_usage_receipt(5, 20, 1, updated=1))
+    earlier = merge(*readings)
+    if not alternate:
+        assert earlier["usage"]["cacheWriteInputTokens"] == 8
+    stored = workbench_api["encode_scan_cost"](earlier)
+    saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+    result = merge(saved, worker)
+    assert result["usage"]["cacheWriteInputTokens"] == 2
+    assert result == merge(*readings, worker)
+    newer = _partial_usage_receipt(6, 10, 3, updated=3)
+    retry = merge(result, newer)
+    assert retry["usage"]["cacheWriteInputTokens"] == 8
+    assert retry == merge(*readings, worker, newer)
+
+
+def test_saved_price_retains_the_last_timed_arrival(scan_usage, workbench_api):
+    merge = scan_usage.merge_scan_usage_fields
+    newest = _priced_reading(3, 10, 5)
+    untimed = {"cost": _priced_reading(2, 10, 8)["cost"]}
+    last = _priced_reading(1, 10, 5)
+    unpriced = _partial_usage_receipt(4, 10, 5)
+    result = merge(newest, untimed, last)
+    for _ in range(2):
+        assert result["cost"] == newest["cost"]
+        stored = workbench_api["encode_scan_cost"](result)
+        saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+        result = merge(saved, unpriced)
+        assert result["cost"] == newest["cost"]
+        assert result == merge(newest, untimed, last, unpriced)
+
+
+def test_saved_write_subtotal_restores_the_original_roles(scan_usage, workbench_api):
+    merge = scan_usage.merge_scan_usage_fields
+    first = _partial_usage_receipt(2, 10, 8, updated=1)
+    latest = _partial_usage_receipt(4, 10, 2, updated=2)
+    latest["usage"]["byRole"] = {
+        "parent": {**_counts(100, 10, 0, cache_write_input_tokens=2), "threadCount": 1},
+        "workers": {**_counts(0, 0, 0), "threadCount": 0},
+    }
+    fields = merge(first, latest)
+    assert fields["usage"]["cacheWriteInputTokens"] == 8
+    assert "byRole" not in fields["usage"]
+    stored = workbench_api["encode_scan_cost"](fields)
+    saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+    assert saved["tokenWrites"] == 2
+    assert scan_usage.stored_scan_cost_fields(stored) == {"usage": fields["usage"]}
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["parse_scan_cost"](stored)
+    for invalid in (-1, True, 9):
+        with pytest.raises(SystemExit, match="invalid measured token usage"):
+            workbench_api["encode_scan_cost"]({**saved, "tokenWrites": invalid})
+    worker = _partial_usage_receipt(3, 10, 9, updated=2)
+    worker["usage"]["threadCount"] = 2
+    restored = merge(saved, worker)
+    assert restored["usage"]["byRole"] == latest["usage"]["byRole"]
+    assert restored == merge(first, latest, worker)
+
+
+def test_saved_worker_limit_returns_when_borrowed_writes_are_removed(scan_usage, workbench_api):
+    merge = scan_usage.merge_scan_usage_fields
+    first = _partial_usage_receipt(1, 10, 8, updated=1)
+    latest = _partial_usage_receipt(2, 10, 0, updated=2)
+    coverage = _worker_limited_receipt(updated=1)
+    worker = _partial_usage_receipt(1, 10, 9)
+    worker["usage"]["threadCount"] = 2
+    price = {"cost": _priced_reading(1, 10, 6)["cost"]}
+    expected = merge(first, latest, coverage, worker, price)
+    assert expected["usage"]["warnings"] == ["cost_estimate_covers_earlier_usage"]
+
+    result = merge(first, latest, coverage)
+    for _ in range(2):
+        assert result["usage"]["cacheWriteInputTokens"] == 8
+        assert "byRole" not in result["usage"]
+        stored = workbench_api["encode_scan_cost"](result)
+        saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+        result = merge(saved, latest)
+    restored = merge(saved, worker, price)
+    assert restored["usage"]["cacheWriteInputTokens"] == 0
+    assert restored == expected
+    assert scan_usage.stored_scan_cost_fields(stored) == {"usage": saved["usage"]}
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["parse_scan_cost"](stored)
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["encode_scan_cost"]({**saved, "coverageRoles": {"workers": {}}})
+
+
+def test_matching_thread_counts_do_not_transfer_a_coverage_limit(scan_usage, workbench_api):
+    merge = scan_usage.merge_scan_usage_fields
+    latest = _partial_usage_receipt(2, 10, 0, updated=2)
+    latest["usage"]["threadCount"] = 2
+    coverage = _worker_limited_receipt(updated=1)
+    smaller = _partial_usage_receipt(4, 10, 0, inputs=80)
+    low, high = ({"cost": _priced_reading(1, 10, writes)["cost"]} for writes in (5, 8))
+    expected = merge(latest, coverage, smaller, low, high)
+    assert expected["cost"] == high["cost"]
+    result = merge(latest, coverage)
+    for _ in range(2):
+        stored = workbench_api["encode_scan_cost"](result)
+        saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+        result = merge(saved, latest)
+    assert merge(saved, smaller, low, high) == expected
+
+
+def test_native_worker_can_use_an_earlier_compatible_subtotal(deep):
+    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
+    deep.write_rollout(
+        "worker", [_token_event(deep.started_at, 150, writes=None)], parent="scan-parent"
+    )
+    for attempt, (reads, writes) in enumerate(((0, 12), (140, 0)), 1):
+        tokens = _tokens(150, cached_input_tokens=reads, writes=writes)
+        tokens["cache_write_input_tokens_reported"] = False
+        deep.receipt("worker", tokens, attempt=attempt, delay=attempt)
+        saved = deep.fail()["scan"]["usage"]
+    fresh = deep.read_usage()
+    assert saved["cachedInputTokens"] == fresh["cachedInputTokens"] == 0
+    assert saved["cacheWriteInputTokens"] == fresh["cacheWriteInputTokens"] == 12
+    assert saved["byRole"] == fresh["byRole"]
+
+
+def test_sdk_subtotal_does_not_advance_a_native_worker_event(deep):
+    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
+    worker = deep.write_rollout(
+        "worker", [_token_event(deep.started_at, 150, writes=None)], parent="scan-parent"
+    )
+    for attempt, (reads, writes) in enumerate(((0, 12), (140, 0)), 1):
+        tokens = _tokens(150, cached_input_tokens=reads, writes=writes)
+        tokens["cache_write_input_tokens_reported"] = False
+        deep.receipt("worker", tokens, attempt=attempt, delay=attempt + 1)
+    saved = deep.fail()["scan"]["usage"]
+    assert saved["cacheWriteInputTokens"] == 12
+
+    # The correction predates both SDK observations but follows the rollout.
+    at = deep.started_at + timedelta(microseconds=1)
+    _append(worker, _token_event(at, 150, cached_input_tokens=140, writes=None))
+    fresh = deep.read_usage()
+    retried = deep.fail()["scan"]["usage"]
+    assert fresh["cachedInputTokens"] == retried["cachedInputTokens"] == 140
+    assert fresh["cacheWriteInputTokens"] == retried["cacheWriteInputTokens"] == 0
+    assert datetime.fromisoformat(saved["tokensUpdatedAt"]) == deep.started_at
+    assert datetime.fromisoformat(retried["tokensUpdatedAt"]) == at
+
+
+def test_complete_alternate_keeps_its_matching_price(scan_usage, workbench_api):
+    merge = scan_usage.merge_scan_usage_fields
+    runtime = _priced_reading(3, 10, 8)
+    rollout = _priced_reading(4, 10, 0)
+    delayed = _priced_reading(2, 20, 0)
+    for row, event in ((runtime, None), (rollout, 1), (delayed, 2)):
+        row["usage"]["cacheWriteInputTokensReported"] = True
+        if event:
+            row["usage"]["tokensUpdatedAt"] = (START + timedelta(seconds=event)).isoformat()
+    stored = workbench_api["encode_scan_cost"](merge(runtime, rollout))
+    saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+    result = merge(saved, delayed)
+    assert result["cost"] == runtime["cost"]
+    assert not result["usage"].get("warnings")
+    assert result == merge(runtime, rollout, delayed)
+
+
+def test_price_ahead_of_usage_survives_a_delayed_correction(scan_usage, workbench_api):
+    merge = scan_usage.merge_scan_usage_fields
+    runtime = _priced_reading(3, 10, 8)
+    rollout = _priced_reading(4, 10, 0)
+    rollout["usage"]["tokensUpdatedAt"] = (START + timedelta(seconds=1)).isoformat()
+    delayed = _partial_usage_receipt(2, 20, 0, updated=2)
+    for row in (runtime, rollout, delayed):
+        row["usage"]["cacheWriteInputTokensReported"] = True
+    ahead = {
+        "cost": scan_cost(
+            "fixture-model", input_tokens=110, output_tokens=0, cached=10, cache_write=0, usd=0.05
+        )
+    }
+    next_reading = _partial_usage_receipt(6, 10, 0, inputs=110)
+
+    def reload_receipt(fields):
+        stored = workbench_api["encode_scan_cost"](fields)
+        return scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+
+    saved = reload_receipt(merge(runtime, rollout))
+    corrected = reload_receipt(merge(saved, delayed, ahead))
+    assert corrected["cost"] == runtime["cost"]
+    result = merge(corrected, next_reading)
+    assert result["cost"] == ahead["cost"]
+    assert not result["usage"].get("warnings")
+    assert result == merge(runtime, rollout, delayed, ahead, next_reading)
+
+
+def test_same_total_prices_survive_complete_write_corrections(scan_usage, workbench_api):
+    merge = scan_usage.merge_scan_usage_fields
+    first = _priced_reading(1, 10, 8)
+    second = _priced_reading(2, 10, 2)
+    result = merge(first, second)
+    history = [first, second]
+    for observed, priced in enumerate((first, second), 3):
+        stored = workbench_api["encode_scan_cost"](result)
+        saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+        current = _partial_usage_receipt(observed, 10, priced["cost"]["cacheWriteInputTokens"])
+        current["usage"]["cacheWriteInputTokensReported"] = True
+        history.append(current)
+        result = merge(saved, current)
+        assert result["cost"] == priced["cost"]
+        assert not result["usage"].get("warnings")
+        assert result == merge(*history)
+    assert "partialPrices" not in merge(result, _partial_usage_receipt(5, 10, 0, inputs=110))
+
+
+def test_undated_token_reading_does_not_borrow_the_coverage_timestamp(scan_usage, workbench_api):
+    merge = scan_usage.merge_scan_usage_fields
+    latest = _partial_usage_receipt(2, 10, 0, updated=2)
+    latest["usage"]["threadCount"] = 2
+    coverage = _worker_limited_receipt(updated=1)
+    delayed = _worker_limited_receipt()
+    delayed["usage"]["observedAt"] = latest["usage"].pop("observedAt")
+    smaller = _partial_usage_receipt(4, 10, 0, inputs=80)
+    low, high = ({"cost": _priced_reading(1, 10, writes)["cost"]} for writes in (5, 8))
+    expected = merge(latest, coverage, delayed, smaller, low, high)
+    assert expected["cost"] == low["cost"]
+    stored = workbench_api["encode_scan_cost"](merge(latest, coverage))
+    saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+    assert merge(saved, delayed, smaller, low, high) == expected
+    assert scan_usage.stored_scan_cost_fields(stored) == {"usage": saved["usage"]}
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["parse_scan_cost"](
+            json.dumps({"usage": saved["usage"], "tokenTimeMissing": True})
+        )
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["encode_scan_cost"]({**saved, "tokenTimeMissing": 1})

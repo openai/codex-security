@@ -1,0 +1,1015 @@
+"""Track worker token counts and the times that confirmed them across retries."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+from datetime import datetime
+from typing import Any, Iterator, Mapping
+
+from workbench_target_state import _timestamp_ns
+
+TOKEN_FIELDS = {
+    "input_tokens": "inputTokens",
+    "cached_input_tokens": "cachedInputTokens",
+    "cache_write_input_tokens": "cacheWriteInputTokens",
+    "output_tokens": "outputTokens",
+    "reasoning_output_tokens": "reasoningOutputTokens",
+    "total_tokens": "totalTokens",
+}
+
+_CACHE_FIELDS = ("inputTokens", "cachedInputTokens", "cacheWriteInputTokens")
+WriteCounters = list[dict[str, Any]]
+
+
+def _counter_totals_match(
+    counters: WriteCounters, tokens: Mapping[str, int], *, allow_missing: bool = False
+) -> bool:
+    if tokens.get("cacheWriteInputTokensReported") is False:
+        if not allow_missing or all("at" in row for row in counters):
+            return False
+    return all(sum(row[key] for row in counters) == tokens[key] for key in _CACHE_FIELDS)
+
+
+@dataclass
+class RolloutUsage:
+    """Collect token counts, their update time, warnings, and account rate-limit observations for a rollout."""
+
+    tokens: dict[str, int]
+    warnings: set[str]
+    tokens_updated_at: datetime | None
+    rate_limits: dict[str, dict[str, Any]]
+    writes_updated_at: datetime | None = None
+    snapshot_writes_at: datetime | None = None
+    response_writes_at: datetime | None = None
+    zero_inputs: int | None = None
+    inputs_before_reset: int = 0
+    partial_response: bool = False
+    counters: WriteCounters = field(default_factory=list)
+    has_responses: bool = False
+
+    def write_counters(self) -> WriteCounters | None:
+        # Keep missing write reports only long enough to compare the input
+        # ranges with a complete set of saved counters.
+        if self.has_responses or len(self.counters) < 2 or not all(self.counters):
+            return None
+        if _counter_totals_match(self.counters, self.tokens, allow_missing=True):
+            return self.counters
+        return None
+
+    def record_snapshot(
+        self,
+        timestamp: datetime,
+        snapshot: dict[str, int],
+        legacy: dict[str, int],
+        delta: dict[str, int],
+        *,
+        reset: bool,
+    ) -> None:
+        # A cumulative zero can cover several turns, but a reset cannot
+        # account for inputs that preceded the new counter.
+        self.tokens_updated_at = max(self.tokens_updated_at or timestamp, timestamp)
+        flag = "cacheWriteInputTokensReported"
+        before = self.tokens["inputTokens"] + legacy["inputTokens"]
+        if reset:
+            self.inputs_before_reset = before
+        if reset or not self.counters:
+            self.counters.append({})
+        if not snapshot["cacheWriteInputTokens"]:
+            if snapshot.get(flag) is False:
+                if "at" not in self.counters[-1] and snapshot["inputTokens"]:
+                    self.counters[-1] = {key: snapshot[key] for key in _CACHE_FIELDS}
+                return
+            # A zero can date the current counter even when earlier counters
+            # recorded writes. It only fills omissions on inputs it covers.
+            if snapshot["inputTokens"] != before + delta["inputTokens"] - self.inputs_before_reset:
+                return
+            if not self.inputs_before_reset and not self.tokens["cacheWriteInputTokens"]:
+                self.zero_inputs = snapshot["inputTokens"]
+            if (
+                self.inputs_before_reset <= self.tokens["inputTokens"]
+                and not legacy["cacheWriteInputTokens"]
+            ):
+                legacy.pop(flag, None)
+            delta.pop(flag, None)
+        if snapshot["inputTokens"] and snapshot.get(flag) is not False:
+            self.counters[-1] = {
+                **{key: snapshot[key] for key in _CACHE_FIELDS},
+                "at": timestamp.isoformat(),
+            }
+        self.snapshot_writes_at = max(self.snapshot_writes_at or timestamp, timestamp)
+
+    def record_response(self, timestamp: datetime, usage: Mapping[str, int]) -> None:
+        self.tokens_updated_at = max(self.tokens_updated_at or timestamp, timestamp)
+        if (
+            usage["cacheWriteInputTokens"]
+            or usage.get("cacheWriteInputTokensReported") is not False
+        ):
+            self.response_writes_at = max(self.response_writes_at or timestamp, timestamp)
+
+    def finish_turn(self, responses: dict[str, int] | None) -> None:
+        # Only the source counted for this turn can date its writes.
+        at = self.response_writes_at if responses is not None else self.snapshot_writes_at
+        if at is not None:
+            self.writes_updated_at = max(self.writes_updated_at or at, at)
+        # An explicit cumulative zero can fill a previous turn's omission
+        # only when these snapshots accounted for all the missing inputs.
+        flag = "cacheWriteInputTokensReported"
+        if responses is not None:
+            self.has_responses = True
+            self.partial_response |= responses.get(flag) is False
+        elif (
+            not self.partial_response
+            and self.zero_inputs == self.tokens["inputTokens"]
+            and not self.tokens["cacheWriteInputTokens"]
+        ):
+            self.tokens.pop(flag, None)
+        self.zero_inputs = None
+        self.response_writes_at = self.snapshot_writes_at = None
+
+
+@dataclass(frozen=True)
+class RolloutEvent:
+    """A thread's final count can include writes reported before its latest reads."""
+
+    at: str | None
+    counts: dict[str, int]
+    writes_at: str | None = None
+    sdk_at: str | None = None
+    # A null write time means the rollout confirmed only the reads.
+    # An absent time means writes and reads were reported together.
+    sdk_writes: bool = False
+    counters: WriteCounters | None = None
+    sdk_write_at: str | None = None
+    write_floor: dict[str, Any] | None = None
+
+    @classmethod
+    def from_reading(
+        cls,
+        reading: Mapping[str, Any],
+        at: datetime | None,
+        writes_at: str | None,
+        counters: WriteCounters | None,
+    ) -> RolloutEvent:
+        """Keep the times of the contributing reports separate from the token counts."""
+        counts = {key: reading[key] for key in TOKEN_FIELDS.values()}
+        partial = reading.get("cacheWriteInputTokensReported") is False
+        if partial:
+            counts["cacheWriteInputTokensReported"] = False
+        return cls(
+            at.isoformat() if at else None,
+            counts,
+            writes_at,
+            sdk_at=reading.get("observedAt"),
+            sdk_writes=at is not None
+            and "observedAt" in reading
+            and partial
+            and counts["cacheWriteInputTokens"] > 0,
+            counters=counters,
+            sdk_write_at=reading.get("sdkWriteAt"),
+            write_floor=reading.get("writeFloor"),
+        )
+
+    def with_read_time(self, at: str, writes_at: str | None) -> RolloutEvent:
+        """A saved rollout can date reads without confirming a larger SDK estimate."""
+        if self.sdk_writes or (
+            self.at is None
+            and self.sdk_at is not None
+            and self.counts.get("cacheWriteInputTokensReported") is False
+            and self.counts["cacheWriteInputTokens"] > 0
+        ):
+            return replace(self, at=at, sdk_writes=True, writes_at=None)
+        if self.at is not None and self.counts.get("cacheWriteInputTokensReported") is not False:
+            # A complete report can add writes to a later partial count.
+            # Only the reads inherit the later observation time.
+            writes_at = self.writes_at or self.at
+        return replace(self, at=at, writes_at=writes_at)
+
+    def confirmed(self, at: str | None, saved_write: str | None) -> RolloutEvent:
+        """Keep the last actual write report when equal counts confirm a read."""
+        if (
+            not self.counts["cacheWriteInputTokens"]
+            and self.counts.get("cacheWriteInputTokensReported") is False
+        ):
+            return RolloutEvent(at, self.counts, sdk_at=self.sdk_at)
+        if self.sdk_writes and saved_write is None:
+            return replace(self, at=at)
+        reported = self.writes_at or (None if self.sdk_writes else self.at)
+        if saved_write is not None and (
+            reported is None or _timestamp_ns(saved_write) > _timestamp_ns(reported)
+        ):
+            reported = saved_write
+        if at is None or reported is None or _timestamp_ns(reported) >= _timestamp_ns(at):
+            reported = None
+        return replace(self, at=at, writes_at=reported, sdk_writes=False)
+
+    def supplies_writes(
+        self, saved: Mapping[str, int], writes_at: str | None, sdk_only: bool
+    ) -> bool:
+        """A replay can fill missing writes or correct an earlier write report."""
+        if self.at is None or self.counts.get("cacheWriteInputTokensReported") is False:
+            return False
+        if _breakdown(self.counts) != _breakdown(saved):
+            return False
+        if writes_at is not None:
+            return _timestamp_ns(self.writes_at or self.at) > _timestamp_ns(writes_at)
+        # An older saved count may have known writes without a separate timestamp.
+        return saved.get("cacheWriteInputTokensReported") is False and (
+            sdk_only or not saved["cacheWriteInputTokens"]
+        )
+
+
+RolloutEvents = dict[str, RolloutEvent]
+
+
+def _breakdown(usage: Mapping[str, Any]) -> tuple[int, ...]:
+    return tuple(
+        usage[key]
+        for key in ("inputTokens", "cachedInputTokens", "outputTokens", "reasoningOutputTokens")
+    )
+
+
+def _same_sdk_count(current: Mapping[str, Any], saved: Mapping[str, Any]) -> bool:
+    """Partial writes can supplement a rollout without changing the breakdown it confirms."""
+    return current == saved or (
+        current.get("cacheWriteInputTokensReported") is False
+        and saved.get("cacheWriteInputTokensReported") is False
+        and _breakdown(current) == _breakdown(saved)
+    )
+
+
+def _preserves_sdk_count(current: Mapping[str, Any], saved: Mapping[str, Any]) -> bool:
+    """A complete count can replace a partial one without losing any known writes."""
+    return current == saved or (
+        saved.get("cacheWriteInputTokensReported") is False
+        and _breakdown(current) == _breakdown(saved)
+        and current["cacheWriteInputTokens"] >= saved["cacheWriteInputTokens"]
+    )
+
+
+def _stale_replay(
+    events: RolloutEvents,
+    saved: Mapping[str, dict[str, int]],
+    retired: set[str],
+    newer: set[str],
+    corrected_writes: set[str],
+    stale_writes: bool,
+) -> bool:
+    """Check a replacement only after dating each worker’s own corrections."""
+    if stale_writes and retired:
+        # Keep the cutoff on a flag-only retry, but allow an independent
+        # correction to take effect when the replacement preserves the count.
+        if (
+            not newer
+            and not corrected_writes
+            and not any(
+                key in saved
+                and events[key].counts["cacheWriteInputTokens"]
+                > saved[key]["cacheWriteInputTokens"]
+                for key in retired
+            )
+        ):
+            return True
+    elif any(key not in saved or events[key].counts != saved[key] for key in retired):
+        return False
+    # An independently dated correction may change that worker's breakdown.
+    # Every other worker must keep its counts. Idle workers can add coverage.
+    return any(
+        not _preserves_sdk_count(event.counts, saved[key])
+        if key in saved
+        else event.counts["totalTokens"] != 0
+        for key, event in events.items()
+        if key not in newer and key not in corrected_writes
+    )
+
+
+def _sdk_confirmations(stored: Mapping[str, Any]) -> dict[str, str]:
+    """Read confirmation times from both current and older saved counts."""
+    confirmations = dict(stored.get("sdkConfirmations", {}))
+    for key, clocks in stored.get("sdkCutoffs", {}).items():
+        # Earlier records kept the worker's own time among its contributors.
+        if not isinstance(clocks, str) and key in clocks:
+            confirmations.setdefault(key, clocks[key])
+    return confirmations
+
+
+def _sdk_clocks(
+    stored: Mapping[str, Any], counts: Mapping[str, Any], times: Mapping[str, str]
+) -> dict[str, str | Mapping[str, str]]:
+    """Keep the contributors that dated each SDK count, even across identical repeats."""
+    originals = {}
+    for key in counts.keys() - times.keys():
+        clocks = stored.get("sdkCutoffs", {}).get(key, times)
+        # A saved timestamp alone doesn't identify the worker. Keep it
+        # when its original contributors can no longer be determined.
+        if isinstance(clocks, str) and clocks in times.values():
+            clocks = {
+                owner: at
+                for owner, at in times.items()
+                if _timestamp_ns(at) <= _timestamp_ns(clocks)
+            }
+        originals[key] = clocks
+    return originals
+
+
+def _sdk_cutoff(clocks: str | Mapping[str, str], surviving: Mapping[str, str]) -> str | None:
+    if isinstance(clocks, str):
+        return clocks
+    # An empty set means all contributors were replaced. A later
+    # repeat by another worker must not supply a new cutoff.
+    return max(
+        (at for owner, at in clocks.items() if owner in surviving),
+        key=_timestamp_ns,
+        default=None,
+    )
+
+
+def _sdk_cutoffs(
+    originals: Mapping[str, str | Mapping[str, str]],
+    times: Mapping[str, str],
+    surviving: Mapping[str, str],
+) -> dict[str, str | None]:
+    # Workers without overrides all share the same set of contributors.
+    default = _sdk_cutoff(times, surviving) if originals else None
+    return {
+        key: default if clocks is times else _sdk_cutoff(clocks, surviving)
+        for key, clocks in originals.items()
+    }
+
+
+def _retain_reported_writes(
+    usage: dict[str, Any],
+    events: RolloutEvents,
+    saved: Mapping[str, dict[str, int]],
+    times: Mapping[str, str],
+    stored: Mapping[str, Any],
+    parents: set[str],
+    matched: set[str],
+) -> bool:
+    """Restore stale writes and keep all workers in the reporting check."""
+    write_times = stored.get("rolloutWriteTimes", {})
+    sdk_times = stored.get("sdkObservedAt", {})
+    counters = stored.get("rolloutWriteCounters", {})
+    restored = False
+    stale = False
+    workers = usage["byRole"]["workers"]
+    for key, event in events.items():
+        if key in matched:
+            continue
+        previous = saved.get(key)
+        if key in parents or previous is None or _breakdown(event.counts) != _breakdown(previous):
+            continue
+        at = write_times.get(key, times.get(key))
+        if (
+            key in write_times
+            and at is None
+            and event.sdk_at is not None
+            and previous == event.counts
+        ):
+            # An exact SDK fallback still has no rollout write report.
+            events[key] = replace(event, sdk_writes=True)
+            continue
+        partial = event.counts.get("cacheWriteInputTokensReported") is False
+        difference = previous["cacheWriteInputTokens"] - event.counts["cacheWriteInputTokens"]
+        if (
+            partial
+            and previous.get("cacheWriteInputTokensReported") is False
+            and key not in times
+            and event.at is None
+            and event.sdk_at is not None
+            and key in sdk_times
+        ):
+            # As in _best_usage, keep the largest partial count for this
+            # breakdown, even if a later receipt reports fewer writes.
+            read = max(event.sdk_at, sdk_times[key], key=_timestamp_ns)
+            prior = stored.get("sdkWriteObservedAt", {}).get(key, sdk_times[key])
+            written = event.sdk_write_at or event.sdk_at
+            if difference > 0:
+                # Check an older receipt alongside the other workers before
+                # restoring its count, so it cannot hide a sibling replay.
+                if _timestamp_ns(event.sdk_at) < _timestamp_ns(sdk_times[key]):
+                    continue
+                usage["cacheWriteInputTokens"] += difference
+                workers["cacheWriteInputTokens"] += difference
+                event = replace(event, counts=previous)
+                written = prior
+            elif not difference:
+                written = max(prior, written, key=_timestamp_ns)
+            events[key] = replace(
+                event,
+                sdk_at=read,
+                sdk_write_at=written if event.counts["cacheWriteInputTokens"] else None,
+            )
+            continue
+        reported = event.writes_at or event.at
+        if previous == event.counts and (event.writes_at is not None or event.sdk_writes):
+            # Repeating the subtotal in an SDK receipt doesn't erase the
+            # time when the rollout last reported it.
+            events[key] = event.confirmed(event.at, at)
+            continue
+        if difference:
+            if (
+                difference > 0
+                and partial
+                and at is None
+                and key in sdk_times
+                and (key in write_times or event.at is not None)
+                and previous.get("cacheWriteInputTokensReported") is False
+            ):
+                # The rollout dates the reads. A newer partial SDK receipt
+                # cannot lower the known writes for that same breakdown.
+                usage["source"] = "codex_runtime"
+                usage["cacheWriteInputTokens"] += difference
+                workers["cacheWriteInputTokens"] += difference
+                events[key] = RolloutEvent(
+                    event.at,
+                    previous,
+                    sdk_at=sdk_times[key],
+                    sdk_writes=True,
+                    sdk_write_at=stored.get("sdkWriteObservedAt", {}).get(key),
+                    write_floor=event.write_floor
+                    if event.sdk_writes
+                    else _write_floor(event.counts, event.writes_at or event.at),
+                )
+                continue
+            if at is None or event.at is None:
+                continue
+            # After a reset, a stale total can be higher or lower than
+            # the confirmed sum. Restore it before comparing other workers.
+            if difference < 0 and (key not in counters or partial or event.sdk_writes):
+                continue
+            # A partial zero omits writes. Only a later explicit report
+            # can lower the saved count for the same input and output.
+            if not partial or event.counts["cacheWriteInputTokens"]:
+                if _timestamp_ns(reported) > _timestamp_ns(at):
+                    continue
+                stale = True
+            usage["cacheWriteInputTokens"] += difference
+            workers["cacheWriteInputTokens"] += difference
+        else:
+            if not partial or previous.get("cacheWriteInputTokensReported") is False:
+                continue
+            if event.counts["cacheWriteInputTokens"] and reported is not None:
+                if at is None or _timestamp_ns(reported) > _timestamp_ns(at):
+                    at = reported
+        # Leave the read time intact. The caller needs the original time
+        # both to detect a replay and to recognize a later confirmation.
+        if event.at is None or at is None or _timestamp_ns(at) >= _timestamp_ns(event.at):
+            at = None
+        events[key] = RolloutEvent(event.at, previous, at, counters=counters.get(key))
+        restored = True
+    if restored:
+        _refresh_write_reporting(usage, events, parents)
+    return stale
+
+
+def _refresh_write_reporting(
+    usage: dict[str, Any], events: RolloutEvents, parents: set[str]
+) -> None:
+    workers = usage["byRole"]["workers"]
+    flag = "cacheWriteInputTokensReported"
+    if any(e.counts.get(flag) is False for k, e in events.items() if k not in parents):
+        workers[flag] = usage[flag] = False
+    else:
+        workers.pop(flag, None)
+        if usage["byRole"]["parent"].get(flag) is not False:
+            usage.pop(flag, None)
+
+
+def _confirmed_write_times(
+    write_times: Mapping[str, str | None],
+    times: Mapping[str, str],
+    events: RolloutEvents,
+    counts: Mapping[str, dict[str, int]],
+    counter_times: Mapping[str, str],
+) -> dict[str, str | None]:
+    """A rejected retry can confirm reads and writes at different times."""
+    updated = dict(write_times)
+    for key, event in events.items():
+        if key in counter_times:
+            # A retry can confirm one counter without confirming the sum.
+            # A single report can confirm the sum without dating either row.
+            written = counter_times[key]
+            reported = event.writes_at or event.at
+            if (
+                reported is not None
+                and not event.sdk_writes
+                and event.counts.get("cacheWriteInputTokensReported") is not False
+                and event.counts == counts.get(key)
+            ):
+                written = max(written, reported, key=_timestamp_ns)
+            if _timestamp_ns(written) < _timestamp_ns(times[key]):
+                updated[key] = written
+            else:
+                updated.pop(key, None)
+            continue
+        if key not in times or event.counts != counts.get(key):
+            continue
+        if event.writes_at is not None or event.sdk_writes:
+            updated[key] = event.writes_at
+        elif event.at == times[key]:
+            updated.pop(key, None)
+    return updated
+
+
+def _token_quality(usage: Mapping[str, Any]) -> tuple[int, bool]:
+    return usage.get("totalTokens", -1), usage.get("cacheWriteInputTokensReported") is not False
+
+
+def _prefer_usage(candidate: Mapping[str, Any], previous: Mapping[str, Any]) -> bool:
+    current = _token_quality(candidate)
+    prior = _token_quality(previous)
+    if current != prior:
+        return current > prior
+    # Partial write counts are comparable only for the same token breakdown.
+    if not current[1] and _breakdown(candidate) == _breakdown(previous):
+        if candidate["cacheWriteInputTokens"] != previous["cacheWriteInputTokens"]:
+            return candidate["cacheWriteInputTokens"] > previous["cacheWriteInputTokens"]
+    return False
+
+
+def _merge_rollout_clocks(
+    merged: dict[str, Any], source: Mapping[str, Any], observations: tuple[Mapping[str, Any], ...]
+) -> None:
+    """Keep timing evidence for the winning counts, independently of coverage."""
+    merged["rolloutTimes"] = source["rolloutTimes"]
+    if source.get("rolloutWriteTimes"):
+        merged["rolloutWriteTimes"] = source["rolloutWriteTimes"]
+    if source.get("rolloutWriteCounters"):
+        merged["rolloutWriteCounters"] = source["rolloutWriteCounters"]
+    counts = source.get("rolloutCounts")
+    if not counts:
+        return
+    merged["rolloutCounts"] = counts
+    # An SDK observation orders receipts for one worker. It never dates
+    # the rollout or advances another worker's cutoff.
+    observed = {}
+    writes = {}
+    for prior in observations:
+        for key, at in prior.get("sdkObservedAt", {}).items():
+            if key in counts and counts[key] == prior.get("rolloutCounts", {}).get(key):
+                if key not in observed or _timestamp_ns(at) > _timestamp_ns(observed[key]):
+                    observed[key] = at
+                written = prior.get("sdkWriteObservedAt", {}).get(key, at)
+                if key not in writes or _timestamp_ns(written) > _timestamp_ns(writes[key]):
+                    writes[key] = written
+    if observed:
+        merged["sdkObservedAt"] = observed
+        earlier = {
+            key: at
+            for key, at in writes.items()
+            if _timestamp_ns(at) < _timestamp_ns(observed[key])
+        }
+        if earlier:
+            merged["sdkWriteObservedAt"] = earlier
+    # Retire a clock only when its replacement wins. A
+    # rejected retry still uses the original contributors.
+    cutoffs = {}
+    confirmations = {}
+    times = source["rolloutTimes"]
+    for prior in observations:
+        prior_counts = prior.get("rolloutCounts", {})
+        confirmed = _sdk_confirmations(prior)
+        prior_cutoffs = prior.get("sdkCutoffs", {})
+        for key in dict.fromkeys((*confirmed, *prior_cutoffs)):
+            old = prior_counts.get(key)
+            if key not in counts or old is None:
+                continue
+            if not _same_sdk_count(counts[key], old):
+                continue
+            # The confirmation dates the breakdown, even when
+            # a partial reading supplies more known writes.
+            if key in confirmed and (key not in times or times[key] == confirmed[key]):
+                confirmations[key] = confirmed[key]
+            if key in times or key not in prior_cutoffs:
+                continue
+            clocks = prior_cutoffs[key]
+            if isinstance(clocks, str):
+                cutoffs[key] = clocks
+            elif clocks != times:
+                kept = {owner: at for owner, at in clocks.items() if owner in times}
+                if kept != times:
+                    cutoffs[key] = kept
+    if cutoffs:
+        merged["sdkCutoffs"] = cutoffs
+    if confirmations:
+        merged["sdkConfirmations"] = confirmations
+    _merge_write_floors(merged, observations)
+
+
+def _newer_worker_minimum(previous: Mapping[str, Any], events: RolloutEvents | None) -> bool:
+    """A newer native minimum can disprove an older complete write count."""
+    times = previous.get("rolloutTimes", {})
+    write_times = previous.get("rolloutWriteTimes", {})
+    saved = previous.get("rolloutCounts")
+    if not times or not events or not saved or not saved.keys() <= events.keys():
+        return False
+    increased = False
+    for key, event in events.items():
+        # An idle worker adds coverage without changing the token totals.
+        if key not in saved:
+            if event.counts["totalTokens"]:
+                return False
+            continue
+        prior = saved[key]
+        if event.counts == prior:
+            continue
+        if not event.at or key not in times or event.sdk_writes:
+            return False
+        if (
+            prior.get("cacheWriteInputTokensReported") is not False
+            and event.counts.get("cacheWriteInputTokensReported") is False
+            and _breakdown(event.counts) == _breakdown(prior)
+            and event.counts["cacheWriteInputTokens"] > prior["cacheWriteInputTokens"]
+            and key not in previous.get("rolloutWriteCounters", {})
+            and (confirmed := write_times.get(key, times[key]))
+            and event.write_floor
+            and _timestamp_ns(event.write_floor["at"]) > _timestamp_ns(confirmed)
+        ):
+            increased = True
+        elif _timestamp_ns(event.at) <= _timestamp_ns(times[key]):
+            # A sibling can correct writes without moving its read clock.
+            if event.at != times[key] or not event.supplies_writes(
+                prior, write_times.get(key, times[key]), sdk_only=False
+            ):
+                return False
+    return increased
+
+
+def _write_minima(
+    counts: Mapping[str, int], at: str | None, floor: dict[str, Any] | None
+) -> Iterator[dict[str, Any]]:
+    """Read the primary count before smaller, later minimums without copying the history."""
+    if not floor or (
+        counts.get("cacheWriteInputTokensReported") is False
+        and floor["writes"] < counts["cacheWriteInputTokens"]
+    ):
+        if primary := _write_floor(counts, at):
+            yield primary
+    if floor:
+        yield {"at": floor["at"], "writes": floor["writes"]}
+        yield from floor.get("later", ())
+
+
+def _dated_minima(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Keep a minimum only if no later report confirms at least that many writes."""
+    kept = []
+    for row in sorted(rows, key=lambda r: (_timestamp_ns(r["at"]), r["writes"]), reverse=True):
+        if not kept or row["writes"] > kept[-1]["writes"]:
+            kept.append(row)
+    if len(kept) < 2:
+        return kept[0] if kept else None
+    return {**kept[-1], "later": kept[-2::-1]}
+
+
+def _merge_write_floors(
+    merged: dict[str, Any], observations: tuple[Mapping[str, Any], ...]
+) -> None:
+    """Keep the rollout subtotal when a larger count has no later confirmation."""
+    bounds = {**merged["rolloutTimes"], **merged.get("sdkConfirmations", {})}
+    floors = {}
+    for key, at in merged.get("rolloutWriteTimes", {}).items():
+        if key not in bounds:
+            continue
+        current = merged["rolloutCounts"][key]
+        rows = []
+        for prior in observations:
+            previous = prior.get("rolloutCounts", {}).get(key)
+            if previous is None or _breakdown(previous) != _breakdown(current):
+                continue
+            read = prior.get("rolloutTimes", {}).get(key)
+            for row in _write_minima(
+                previous,
+                prior.get("rolloutWriteTimes", {}).get(key, read),
+                prior.get("rolloutWriteFloors", {}).get(key),
+            ):
+                if row["writes"] > current["cacheWriteInputTokens"]:
+                    continue
+                if at is None and row["writes"] == current["cacheWriteInputTokens"]:
+                    continue
+                if at is not None and _timestamp_ns(at) >= _timestamp_ns(row["at"]):
+                    continue
+                # A rejected retry cannot move the clock past the winning read.
+                if _timestamp_ns(row["at"]) <= _timestamp_ns(bounds[key]):
+                    rows.append(row)
+        if minimum := _dated_minima(rows):
+            floors[key] = minimum
+    if floors:
+        merged["rolloutWriteFloors"] = floors
+
+
+def _rollout_fields(rollout_events: RolloutEvents) -> dict[str, Any]:
+    source: dict[str, Any] = {}
+    # Failed and losing attempts belong in coverage only.
+    source["tokenScope"] = sorted(rollout_events)
+    source["rolloutTimes"] = {
+        key: event.at for key, event in rollout_events.items() if event.at is not None
+    }
+    source["sdkObservedAt"] = {
+        key: event.sdk_at for key, event in rollout_events.items() if event.sdk_at is not None
+    }
+    source["sdkWriteObservedAt"] = {
+        key: event.sdk_write_at
+        for key, event in rollout_events.items()
+        if event.sdk_write_at is not None
+    }
+    source["rolloutWriteFloors"] = {
+        key: event.write_floor
+        for key, event in rollout_events.items()
+        if event.write_floor and (event.sdk_writes or event.writes_at)
+    }
+    source["rolloutWriteTimes"] = {
+        key: event.writes_at
+        for key, event in rollout_events.items()
+        if event.writes_at is not None or event.sdk_writes
+    }
+    # A first rollout can confirm or correct a saved SDK reading.
+    # Keep the counts even for threads that have no rollout time yet.
+    source["rolloutCounts"] = {key: event.counts for key, event in rollout_events.items()}
+    source["rolloutWriteCounters"] = {
+        key: event.counters
+        for key, event in rollout_events.items()
+        if event.counters is not None
+        and event.at is not None
+        and all("at" in row for row in event.counters)
+    }
+    return source
+
+
+def _merge_write_counters(
+    usage: dict[str, Any],
+    events: RolloutEvents,
+    saved: Mapping[str, dict[str, int]],
+    times: Mapping[str, str],
+    stored: Mapping[str, Any],
+    parents: set[str],
+) -> set[str]:
+    """Reconcile separately dated write counts for matching input ranges."""
+    write_times = stored.get("rolloutWriteTimes", {})
+    counters = stored.get("rolloutWriteCounters", {})
+    floors = stored.get("rolloutWriteFloors", {})
+    matched = set()
+    restored = False
+    for key in (events.keys() & saved.keys() & times.keys()) - parents:
+        event = events[key]
+        previous = saved[key]
+        floor = floors.get(key)
+        prior_at = None
+        complete = write_times.get(key)
+        partial = (
+            event.at is not None
+            and not event.sdk_writes
+            and key not in counters
+            and event.counts.get("cacheWriteInputTokensReported") is False
+            and _breakdown(event.counts) == _breakdown(previous)
+        )
+        # When a minimum overtakes a complete report, the earlier
+        # timestamp still rules out replays of older complete reports.
+        promoted = floor and complete and floor["writes"] == previous["cacheWriteInputTokens"]
+        if previous.get("cacheWriteInputTokensReported") is False and not promoted:
+            prior_at = write_times.get(key, times[key])
+            if partial and prior_at and event.at:
+                # Keep the larger count with its own timestamp. A later
+                # partial report confirms only the writes it contains.
+                prior = _write_floor(previous, prior_at)
+                now = _write_floor(event.counts, event.writes_at or event.at)
+                if prior and now and prior["writes"] != now["writes"]:
+                    lower, higher = sorted((prior, now), key=lambda row: row["writes"])
+                    if _timestamp_ns(lower["at"]) > _timestamp_ns(higher["at"]):
+                        extra = higher["writes"] - now["writes"]
+                        usage["cacheWriteInputTokens"] += extra
+                        usage["byRole"]["workers"]["cacheWriteInputTokens"] += extra
+                        events[key] = RolloutEvent(
+                            max(times[key], event.at, key=_timestamp_ns),
+                            previous if extra else event.counts,
+                            higher["at"],
+                            write_floor=lower,
+                        )
+                        matched.add(key)
+                        continue
+            complete = None
+        elif partial and event.at:
+            # A partial report can disprove an earlier total only if the
+            # worker has since confirmed more writes. Otherwise preserve
+            # the complete count and date the partial subtotal separately.
+            complete = complete or times[key]
+            reported = event.writes_at or event.at
+            newer = _timestamp_ns(reported) > _timestamp_ns(complete)
+            extra = previous["cacheWriteInputTokens"] - event.counts["cacheWriteInputTokens"]
+            if newer and extra < 0:
+                events[key] = replace(
+                    event,
+                    at=max(times[key], event.at, key=_timestamp_ns),
+                    writes_at=complete,
+                    write_floor=_write_floor(event.counts, reported),
+                )
+                matched.add(key)
+                continue
+            usage["cacheWriteInputTokens"] += extra
+            usage["byRole"]["workers"]["cacheWriteInputTokens"] += extra
+            at = max(times[key], event.at, key=_timestamp_ns)
+            events[key] = RolloutEvent(
+                at,
+                previous,
+                complete if _timestamp_ns(complete) < _timestamp_ns(at) else None,
+                write_floor=_write_floor(event.counts, reported) if newer else None,
+            )
+            restored = True
+            matched.add(key)
+            continue
+        # The write time can still precede the read after the last minimum expires.
+        if not (floor or prior_at or complete):
+            continue
+        reported = event.writes_at or event.at
+        if (
+            promoted
+            and reported
+            and event.at
+            and not event.sdk_writes
+            and _breakdown(event.counts) == _breakdown(previous)
+            and _timestamp_ns(reported) <= _timestamp_ns(complete)
+        ):
+            extra = previous["cacheWriteInputTokens"] - event.counts["cacheWriteInputTokens"]
+            usage["cacheWriteInputTokens"] += extra
+            usage["byRole"]["workers"]["cacheWriteInputTokens"] += extra
+            events[key] = RolloutEvent(
+                max(times[key], event.at, key=_timestamp_ns), previous, complete, write_floor=floor
+            )
+            matched.add(key)
+            restored = True
+            continue
+        if not event.supplies_writes(saved[key], complete, sdk_only=complete is None):
+            continue
+        floor = next(
+            (
+                row
+                for row in _write_minima(previous, prior_at, floor)
+                if _timestamp_ns(reported) <= _timestamp_ns(row["at"])
+            ),
+            None,
+        )
+        # A correction can exceed the minimum or arrive after it expires.
+        # Keep the later read time in both cases when saving sibling updates.
+        if floor is None and _timestamp_ns(event.at) >= _timestamp_ns(times[key]):
+            continue
+        change = floor["writes"] - event.counts["cacheWriteInputTokens"] if floor else 0
+        at = max(times[key], event.at, key=_timestamp_ns)
+        written = reported if _timestamp_ns(reported) < _timestamp_ns(at) else None
+        if change > 0:
+            usage["cacheWriteInputTokens"] += change
+            usage["byRole"]["workers"]["cacheWriteInputTokens"] += change
+            counts = {**event.counts, "cacheWriteInputTokens": floor["writes"]}
+            events[key] = RolloutEvent(at, counts, written)
+            restored = True
+        else:
+            events[key] = replace(event, at=at, writes_at=written)
+        matched.add(key)
+    for key in (events.keys() & counters.keys() & times.keys()) - parents:
+        event = events[key]
+        rows, prior = event.counters, counters[key]
+        if not event.at or _breakdown(saved[key]) != _breakdown(event.counts):
+            continue
+        if not rows:
+            # Confirming the total does not change when each side of the
+            # reset was last observed.
+            if event.counts == saved[key]:
+                events[key] = replace(event, counters=prior)
+            continue
+        if len(rows) != len(prior) or any(
+            a["inputTokens"] != b["inputTokens"] or a["cachedInputTokens"] != b["cachedInputTokens"]
+            for a, b in zip(rows, prior)
+        ):
+            continue
+        best = [
+            a if "at" in a and _timestamp_ns(a["at"]) > _timestamp_ns(b["at"]) else b
+            for a, b in zip(rows, prior)
+        ]
+        field = "cacheWriteInputTokens"
+        writes = sum(row[field] for row in best)
+        change = writes - event.counts[field]
+        usage[field] += change
+        usage["byRole"]["workers"][field] += change
+        at = max(event.at, times[key], key=_timestamp_ns)
+        last_write = max((row["at"] for row in best), key=_timestamp_ns)
+        # A later report can confirm the total without dating either row.
+        # Keep that confirmation only while the total still agrees.
+        confirmed = write_times.get(key, times[key])
+        if writes == saved[key][field] and confirmed is not None:
+            last_write = max(last_write, confirmed, key=_timestamp_ns)
+        counts = {**event.counts, field: writes}
+        if counts.pop("cacheWriteInputTokensReported", None) is False:
+            restored = True
+        events[key] = RolloutEvent(
+            at,
+            counts,
+            last_write if _timestamp_ns(last_write) < _timestamp_ns(at) else None,
+            counters=best,
+        )
+        matched.add(key)
+    if restored:
+        _refresh_write_reporting(usage, events, parents)
+    return matched
+
+
+def _saved_rollout_counts(
+    stored: Mapping[str, Any], scope: set[str], workers: Mapping[str, Any], parents: set[str]
+) -> dict[str, dict[str, int]]:
+    """Recover an omitted SDK subtotal only when one worker accounts for the difference."""
+    counts = stored.get("rolloutCounts", {})
+    threads = {key for key in scope if key.startswith("thread:")} - parents
+    missing = threads - counts.keys()
+    if (
+        not stored.get("rolloutTimes")
+        or len(missing) != 1
+        or len(threads) != workers["threadCount"]
+    ):
+        return counts
+    # Older records stored only timed counts. The parent can also omit
+    # writes, so subtract known workers from their own role's subtotal.
+    known = [counts[key] for key in threads & counts.keys()]
+    remainder = {
+        field: workers[field] - sum(row[field] for row in known) for field in TOKEN_FIELDS.values()
+    }
+    if (
+        min(remainder.values()) < 0
+        or remainder["cachedInputTokens"] + remainder["cacheWriteInputTokens"]
+        > remainder["inputTokens"]
+    ):
+        return counts
+    if workers.get("cacheWriteInputTokensReported") is False and all(
+        row.get("cacheWriteInputTokensReported") is not False for row in known
+    ):
+        remainder["cacheWriteInputTokensReported"] = False
+    return {**counts, missing.pop(): remainder}
+
+
+def _corrects_count(current: Mapping[str, Any], saved: Mapping[str, Any]) -> bool:
+    # Gaining or losing the reporting flag cannot date a sibling's correction.
+    if all(current[key] == saved[key] for key in TOKEN_FIELDS.values()):
+        return False
+    return not (_same_sdk_count(current, saved) or _preserves_sdk_count(current, saved))
+
+
+def _confirmed_counters(
+    counters: Mapping[str, WriteCounters],
+    events: RolloutEvents,
+    matched: set[str],
+    times: Mapping[str, str],
+    write_times: Mapping[str, str | None],
+    confirmed: dict[str, str],
+) -> tuple[dict[str, WriteCounters], dict[str, str]]:
+    """A rejected retry can confirm one counter without confirming its siblings."""
+    updated = dict(counters)
+    counter_times = {}
+    for key in matched & counters.keys():
+        rows = events[key].counters
+        if rows and key in times:
+            updated[key] = [
+                new if new["cacheWriteInputTokens"] == old["cacheWriteInputTokens"] else old
+                for new, old in zip(rows, counters[key])
+            ]
+            # The worker clock bounds its saved rows. Only matching counters
+            # can move that bound on a rejected retry.
+            last = max((row["at"] for row in updated[key]), key=_timestamp_ns)
+            # A single report may have confirmed the total more recently
+            # than any individual row, before this retry advances the clock.
+            prior = write_times.get(key, times[key])
+            counter_times[key] = max(last, prior, key=_timestamp_ns) if prior else last
+            if _timestamp_ns(last) > _timestamp_ns(confirmed.get(key, times[key])):
+                confirmed[key] = last
+    return updated, counter_times
+
+
+def _write_observation(readings: list[dict[str, Any]], best: dict[str, Any]) -> str:
+    """Date a borrowed SDK subtotal with the receipt that supplied the writes."""
+    return max(
+        (
+            row["observedAt"]
+            for row in readings
+            if row["cacheWriteInputTokens"] == best["cacheWriteInputTokens"]
+            and _breakdown(row) == _breakdown(best)
+        ),
+        key=_timestamp_ns,
+    )
+
+
+def _write_floor(counts: Mapping[str, int], at: str | None) -> dict[str, Any] | None:
+    if at and counts["cacheWriteInputTokens"]:
+        return {"writes": counts["cacheWriteInputTokens"], "at": at}
+    return None
+
+
+def _sdk_reading(
+    best: dict[str, Any],
+    selected: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    native: dict[str, Any] | None,
+    at: datetime | None,
+    written: str | None,
+) -> dict[str, Any]:
+    # A rollout dates its own reads. Otherwise retain both SDK times.
+    if best is not selected:
+        field = "observedAt" if at else "sdkWriteAt"
+        best = {**best, field: _write_observation(candidates, best)}
+    if native and at and native["cacheWriteInputTokens"]:
+        best = {**best, "writeFloor": _write_floor(native, written or at.isoformat())}
+    return best
