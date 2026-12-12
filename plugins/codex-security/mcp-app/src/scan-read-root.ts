@@ -36,6 +36,10 @@ const readChunk = promisify(read);
 function heldFile(descriptor: number) {
   let fd: number | undefined = descriptor;
   return {
+    metadata() {
+      if (fd === undefined) throw new Error("Scan file is closed");
+      return identity(fd);
+    },
     read(buffer: Buffer) {
       if (fd === undefined) throw new Error("Scan file is closed");
       const size = buffer.length;

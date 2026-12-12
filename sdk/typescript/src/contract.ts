@@ -108,6 +108,7 @@ export async function loadContract(
 }
 
 export interface SealedFindingsExport extends LoadedContract {
+  scanIdentity: { dev: bigint; ino: bigint };
   findingsBytes: Buffer;
   decimalFields: ReadonlyMap<object, ReadonlySet<string>>;
   deferredCount: number | undefined;
@@ -120,12 +121,17 @@ export async function readSealedFindingsExport(
   findingsFormat: "json" | "csv" | "servicenow-avit" | "sarif" = "json",
 ): Promise<SealedFindingsExport> {
   return translateContractError(signal, async (helper) => {
-    const { findingsBytes, decimalFields, deferredReasons, contract } =
-      await helper.loadSealedContract(scanDirectory, {
-        profile: "findings-export",
-        findingsFormat,
-        signal,
-      });
+    const {
+      findingsBytes,
+      decimalFields,
+      deferredReasons,
+      contract,
+      scanIdentity,
+    } = await helper.loadSealedContract(scanDirectory, {
+      profile: "findings-export",
+      findingsFormat,
+      signal,
+    });
     const { manifest, review } = contract as LoadedContract;
     // Legacy SARIF lists each reason. Other legacy exports print the count.
     // For inline reviews a missing count can be supplied by saved history.
@@ -136,6 +142,7 @@ export async function readSealedFindingsExport(
       : manifest.scan.review?.deferredCount;
     return {
       ...(contract as LoadedContract),
+      scanIdentity,
       findingsBytes,
       decimalFields,
       deferredCount,

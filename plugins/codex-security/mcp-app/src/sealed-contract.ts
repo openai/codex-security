@@ -121,6 +121,7 @@ export async function loadSealedContract(
   contract: LoadedSealedContract;
   threatModelPath: string | null;
   scanDirectory: string;
+  scanIdentity?: { dev: bigint; ino: bigint };
   fileDigests: ReadonlyMap<string, string>;
   findingsBytes: Buffer | undefined;
   decimalFields: Map<object, Set<string>>;
@@ -315,6 +316,7 @@ export async function loadSealedContract(
           ? await readThreatModelPath(scanRoot, manifest.scan, options.signal)
           : null,
       scanDirectory: scanRoot.path,
+      ...(exporting ? { scanIdentity: scanRoot.reader.verify() } : {}),
       fileDigests,
       findingsBytes,
       decimalFields,
@@ -749,6 +751,45 @@ async function withVerifiedScanRoot<T>(
   } finally {
     root.reader.close();
   }
+}
+
+/** Recheck the artifact index before publishing into the scan directory. */
+export async function isSealedExport(
+  scanDirectory: string,
+  relativeOutput: string,
+  output: { dev: bigint; ino: bigint } | undefined,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  return withVerifiedScanRoot(
+    scanDirectory,
+    signal,
+    async (root) => {
+      const name = "scan-manifest.json";
+      const bytes = await readHeldFile(root, name, name, signal);
+      const manifest = parseJson(
+        name,
+        bytes,
+        "findings-export",
+      ) as ScanManifest;
+      for (const { path } of manifest.scan.artifacts) {
+        const context = `sealed artifact ${path}`;
+        if (
+          portableContractPath(path, context, root.profile) === relativeOutput
+        )
+          return true;
+        if (!output) continue;
+        const file = openHeldFile(root, path, context, signal);
+        try {
+          const { dev, ino } = file.metadata();
+          if (output.dev === dev && output.ino === ino) return true;
+        } finally {
+          file.close();
+        }
+      }
+      return false;
+    },
+    "tracking",
+  );
 }
 
 export async function requireSealedScanFile(

@@ -686,9 +686,11 @@ await exportArtifact({
 
 On Linux and macOS the same call also accepts `format: "csv"`, `format: "sarif"`,
 or `format: "servicenow-avit"` with `avitTemplate` without invoking Python.
-Selecting a scan by ID, writing to a file, exporting a threat model, or
-providing `sourceRoot` for SARIF requires Python. Setting `pythonPath` uses
-that interpreter.
+SARIF accepts `sourceRoot` on both systems. On Linux, Node.js can also
+write findings to a file and uses Python if a path aliases the scan
+directory. Other platforms use Python for file output. Selecting a scan by
+ID and exporting a threat model still require Python. Setting `pythonPath`
+uses that interpreter.
 
 See [exports and CI](cli.md#exports-and-ci) for source fingerprints, other
 formats, threat models, and the `exportArtifact()` SDK method. For repository or
