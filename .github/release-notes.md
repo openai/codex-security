@@ -20,6 +20,7 @@
 - match draft reviews and respect patch output controls ([#3630](https://github.com/openai/codex-security/pull/3630))
 - validate login options and honor account preferences ([#3632](https://github.com/openai/codex-security/pull/3632))
 - keep pending ratings out of completed scan reviews ([#3633](https://github.com/openai/codex-security/pull/3633))
+- refresh the Wolfi scanner and builder package locks ([#3384](https://github.com/openai/codex-security/pull/3384))
 
 </details>
 
