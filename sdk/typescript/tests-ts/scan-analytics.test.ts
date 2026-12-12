@@ -121,6 +121,35 @@ test("measures the first report across resumes, including failures in its cost",
     ...expected,
     estimatedUsdPerReadyReport: { min: 2, max: null },
   });
+  // Older terminals omit the start time, but the original launch can still
+  // be timed when both receipts are present, in either replay order.
+  const oldTerminal = {
+    ...attempt(clean, 50),
+    attemptStartedAt: undefined,
+    reportReadyMs: undefined,
+  };
+  const start: OperationTelemetryEvent = {
+    ...oldTerminal,
+    type: "attempt_started",
+    eventId: randomUUID(),
+    occurredAt: initial.occurredAt,
+    scanId: undefined,
+    outcome: undefined,
+    reusedResult: undefined,
+  };
+  const replay = [start, oldTerminal, resumed];
+  for (const receipts of [replay, replay.toReversed()]) {
+    expect(
+      summarizeOperationTelemetry(receipts).scans.reports.elapsedMs,
+    ).toEqual(expected.reports.elapsedMs);
+    expect(
+      summarizeScanAnalytics(scans, receipts).totals.reports.elapsedMs,
+    ).toEqual(expected.reports.elapsedMs);
+  }
+  expect(
+    summarizeOperationTelemetry([oldTerminal, resumed]).scans.reports.elapsedMs
+      .samples,
+  ).toBe(0);
   expect(summarizeScanAnalytics(scans, [resumed]).totals).toMatchObject({
     reports: {
       ready: 1,

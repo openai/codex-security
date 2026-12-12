@@ -566,6 +566,7 @@ export async function readOperationTelemetry(stateDirectory: string): Promise<{
 export function collectAttempts(events: readonly OperationTelemetryEvent[]) {
   const seen = new Set<string>();
   const attempts = new Map<string, OperationTelemetryEvent>();
+  const starts = new Map<string, string>();
   let duplicates = 0;
   for (const event of events) {
     if (!validReceipt(event)) continue;
@@ -574,12 +575,21 @@ export function collectAttempts(events: readonly OperationTelemetryEvent[]) {
       continue;
     }
     seen.add(event.eventId);
+    if (event.command === "scan" && event.type === "attempt_started")
+      starts.set(event.attemptId, event.occurredAt);
     const previous = attempts.get(event.attemptId);
     if (
       previous?.type !== "attempt_finished" ||
       event.type === "attempt_finished"
     )
       attempts.set(event.attemptId, event);
+  }
+  // A scan can start before an SDK upgrade and resume afterward. Older
+  // terminal receipts omit the start time, so pair them after replay.
+  for (const [id, attemptStartedAt] of starts) {
+    const attempt = attempts.get(id)!;
+    if (attempt.type === "attempt_finished" && !attempt.attemptStartedAt)
+      attempts.set(id, { ...attempt, attemptStartedAt });
   }
   return { attempts, duplicates };
 }

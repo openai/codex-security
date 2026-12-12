@@ -372,14 +372,16 @@ export function summarizeScanAnalytics(
   const { attempts } = collectAttempts(
     events.filter(
       (event) =>
-        event.type === "attempt_finished" &&
         event.command === "scan" &&
         !event.reusedResult &&
-        event.scanId &&
-        latest.has(event.scanId),
+        (event.type === "attempt_started" ||
+          (event.scanId && latest.has(event.scanId))),
     ),
   );
-  const byScan = Map.groupBy(attempts.values(), (event) => event.scanId);
+  const byScan = Map.groupBy(
+    attempts.values().filter((event) => event.type === "attempt_finished"),
+    (event) => event.scanId,
+  );
   const samples: Sample[] = [];
   let imports = 0,
     mocks = 0,
