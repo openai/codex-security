@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readdir, stat, writeFile } from "node:fs/promises";
+import { readdir, rm, stat, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { test } from "node:test";
 import { importSource } from "./import-module.ts";
 import {
   createWorkbenchFixture,
   pluginRoot,
+  writePrivateFile,
 } from "./workbench-command-fixture.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 
@@ -116,5 +117,68 @@ test(
     assert.deepEqual(created.validationProviderConfiguration, validation);
     assert.deepEqual(await start(), created);
     assert.deepEqual(await command("start-scan", args), created);
+  },
+);
+
+test(
+  "concurrent Deep admission binds consent to saved setup and live coordinator activity",
+  linux,
+  async (t) => {
+    const { state, request, command, targetPath, scanRoot, openDatabase } =
+      await createWorkbenchFixture(t);
+    const {
+      deepScan: { scanId, scanDir },
+    } = await command("begin-deep-scan", request);
+    const fields = {
+      workspaceId: randomUUID(),
+      targetPath,
+      scope: ".",
+      mode: "deep",
+    };
+    await command("create-workspace", { ...fields, threadId: "second" });
+    await command("save-workspace", { ...fields, userContext: "é 🏠" });
+    const db = openDatabase();
+    db.exec(`UPDATE scans SET updated_at='2000-01-01T00:00:00Z';
+   UPDATE deep_scan_runs SET updated_at='2000-01-01T00:00:00Z',coordinator_generation=2`);
+    const heartbeat = join(
+      scanDir,
+      "artifacts/deep_discovery/coordinator-heartbeat-2.json",
+    );
+    await writePrivateFile(
+      heartbeat,
+      JSON.stringify({
+        coordinatorGeneration: 2,
+        updatedAt: "2099-01-01T00:00:00Z",
+      }),
+    );
+    const args = { workspaceId: fields.workspaceId, scanRoot };
+    const start = (more: Record<string, unknown> = {}) =>
+      startScan(
+        join(state, "workbench.sqlite3"),
+        "start-scan",
+        { ...args, ...more },
+        pluginRoot,
+      );
+    const pending = await start();
+    assert.equal(pending.confirmationRequired, true);
+    assert.deepEqual(pending, await command("start-scan", args));
+    const consent = {
+      confirmedConcurrentScanId: [scanId],
+      workspaceVersion: pending.workspaceVersion,
+    };
+    await command("save-workspace", { ...fields, userContext: "updated" });
+    await assert.rejects(start(consent), /current workspace setup/);
+    consent.workspaceVersion = (await start()).workspaceVersion;
+    const launched = await start(consent);
+    assert.ok(launched.results.scanId);
+    assert.deepEqual(
+      await start(consent),
+      await command("start-scan", { ...args, ...consent }),
+    );
+    await rm(heartbeat);
+    const { otherRunningDeepScans } = await importSource(
+      "src/workbench/deep-admission.ts",
+    );
+    assert.deepEqual(otherRunningDeepScans(db, launched.results.scanId), []);
   },
 );

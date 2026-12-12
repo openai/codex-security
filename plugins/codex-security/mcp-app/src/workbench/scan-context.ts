@@ -1,4 +1,5 @@
 import { prepareTargetCheck } from "./checked-target";
+import { otherRunningDeepScans } from "./deep-admission";
 import { authorizeContext } from "./scan-owner";
 import { lstatSync } from "node:fs";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
@@ -10,7 +11,7 @@ import { scanContract, storedDiffTarget } from "./scan-contract";
 import { scanFiles } from "./scan-files";
 import { publicRecipe } from "./scan-metadata";
 import { scanProgressResult } from "./scan-progress";
-import { latestActivity, scanStartKey, storedCost } from "./scan-summary";
+import { latestActivity, storedCost } from "./scan-summary";
 import { resolveScanId, scanThreadFields } from "./scan-thread";
 
 type Row = Record<string, SQLOutputValue>;
@@ -64,36 +65,6 @@ function updatedAt(database: DatabaseSync, scanId: string, ...times: string[]) {
     latest = next;
   }
   return latest;
-}
-
-export function otherRunningDeepScans(
-  database: DatabaseSync,
-  scanId: string | null,
-) {
-  const cutoff = scanStartKey(
-    new Date(Date.now() - 96 * 3600000).toISOString(),
-  )!;
-  const rows = database
-    .prepare(
-      `
-    SELECT json_object('scanId',id,'startedAt',started_at,'updatedAt',updated_at,
-      'phase',phase,'targetPath',target_path) AS data
-    FROM scans WHERE mode='deep' AND status='running' AND id IS NOT ?
-    ORDER BY updated_at DESC, started_at DESC, id
-  `,
-    )
-    .all(scanId);
-  const scans = [];
-  for (const row of rows) {
-    const scan = JSON.parse(String(row.data)) as Record<string, string>;
-    if (scan.phase === "preflight") {
-      const updated = scanStartKey(scan.updatedAt);
-      // Python checks the coordinator lease before dropping old preflights.
-      if (!updated || updated === "legacy" || updated < cutoff) return;
-    }
-    scans.push(scan);
-  }
-  return scans;
 }
 
 export function validationSelection(snapshot: unknown) {

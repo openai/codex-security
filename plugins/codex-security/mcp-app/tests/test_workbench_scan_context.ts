@@ -104,7 +104,8 @@ test(
     db.prepare(
       "UPDATE scans SET updated_at='2000-01-01T00:00:00Z' WHERE id=?",
     ).run(other.scanId);
-    assert.deepEqual(get({}), { requiresPython: true });
+    // The coordinator still has a recent update even though its parent is idle.
+    await compare();
     db.prepare("UPDATE scans SET status='failed' WHERE id=?").run(other.scanId);
     db.exec("UPDATE finding_occurrences SET details_json='{}' WHERE id='20'");
     assert.deepEqual(get({}), { requiresPython: true });

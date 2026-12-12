@@ -142,8 +142,20 @@ export function runPythonWithInput(
   label: string,
   signal?: AbortSignal,
 ): Promise<string> {
+  return runHelperWithInput(python, ["-B", ...args], input, label, signal);
+}
+
+export function runHelperWithInput(
+  executable: string,
+  args: string[],
+  input: string | Buffer,
+  label: string,
+  signal?: AbortSignal,
+  env?: NodeJS.ProcessEnv,
+): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn(python, ["-B", ...args], {
+    const child = spawn(executable, args, {
+      env,
       signal,
       killSignal: "SIGKILL",
       stdio: ["pipe", "pipe", "pipe"],

@@ -1,4 +1,5 @@
 import { scanOwner, requireModelOwner, requireClaim } from "./scan-owner";
+import { scopeCount } from "./scope-count";
 import { requireGeneration } from "./deep-coordinator";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
@@ -29,6 +30,8 @@ const count = z.int().nonnegative().optional();
 const update = z.strictObject({
   scanId: z.guid().toLowerCase(),
   modelUpdate: z.literal(true).optional(),
+  ackOnly: z.literal(true).optional(),
+  refreshScopeFileCount: z.literal(true).optional(),
   coordinatorGeneration: z.int().positive().optional(),
   deepReviewPass: z.int().positive().optional(),
   modelThreadId: z.string().optional(),
@@ -79,6 +82,55 @@ export function readProgress(database: DatabaseSync, requested: string) {
 }
 
 const ownershipError = "Scan updates are owned by another continuation.";
+
+// Inventory refresh is optional. Never wait behind a scan writer or
+// apply a count if the scan stopped or moved after reading its receipt.
+function refreshScopeFileCount(
+  db: DatabaseSync,
+  scanId: string,
+  token?: string,
+) {
+  if (process.platform !== "linux") return { requiresPython: true };
+  const empty = { scopeFileCount: null };
+  const directory = () => {
+    const scan = scanOwner(db, scanId);
+    if (scan.row.status !== "running") return;
+    const path = String(
+      db
+        .prepare("SELECT json_quote(scan_dir) AS path FROM scans WHERE id=?")
+        .get(scanId)!.path,
+    );
+    return { scan, dir: JSON.parse(path) as string };
+  };
+  const original = directory();
+  if (!original) return empty;
+  requireClaim(original.scan, token, ownershipError);
+  const count = scopeCount(db, scanId, original.dir);
+  if (count === null) return empty;
+  const timeout = db.prepare("PRAGMA busy_timeout").get()!.timeout;
+  db.exec("PRAGMA busy_timeout = 0");
+  try {
+    return transaction(db, "BEGIN IMMEDIATE", () => {
+      const current = directory();
+      if (current?.dir !== original.dir) return empty;
+      requireClaim(current.scan, token, ownershipError);
+      db.prepare(
+        "UPDATE scan_progress SET scope_file_count=?,updated_at=? WHERE scan_id=?",
+      ).run(count, new Date().toISOString(), scanId);
+      return { scopeFileCount: count };
+    });
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      "errcode" in error &&
+      [5, 6].includes(Number(error.errcode) & 0xff)
+    )
+      return { ...empty, retry: true };
+    throw error;
+  } finally {
+    db.exec(`PRAGMA busy_timeout = ${timeout}`);
+  }
+}
 
 function modelProgress(database: DatabaseSync, scanId: string) {
   const row = database
@@ -147,6 +199,10 @@ export function updateProgress(database: DatabaseSync, payload: unknown) {
   if (!parsed.success) return { requiresPython: true };
   const args = parsed.data;
   const { scanId } = args;
+  if (args.refreshScopeFileCount)
+    return refreshScopeFileCount(database, scanId, args.claimToken);
+  // Non-model callers expect a full context unless they explicitly opt out.
+  if (!args.modelUpdate && !args.ackOnly) return { requiresPython: true };
   const model = stripScanText(args.model ?? "");
   if (Array.from(model).length > 200)
     throw new Error("Text value must be no longer than 200 characters.");
