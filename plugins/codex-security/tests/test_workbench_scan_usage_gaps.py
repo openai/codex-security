@@ -166,8 +166,9 @@ def test_reset_after_missing_thread_report(scan_usage, tmp_path, writes, replay)
 
 @pytest.mark.parametrize("report, expected", [((80, 8), 99), ((79, 9), 110), (None, 110)])
 @pytest.mark.parametrize("copies", [1, 2])
+@pytest.mark.parametrize("late_first", [True, False])
 def test_late_response_needs_confirmation_to_advance_a_thread(
-    scan_usage, tmp_path, report, expected, copies
+    scan_usage, tmp_path, report, expected, copies, late_first
 ):
     first, late, current = _worker_cache_receipts([(60, 0, 0, 0), (10, 0, 0, 0), (10, 0, 0, 0)])
     first["payload"]["turn_id"] = late["payload"]["turn_id"] = "first"
@@ -178,8 +179,44 @@ def test_late_response_needs_confirmation_to_advance_a_thread(
     else:
         current["payload"]["thread_token_usage"] = _tokens(*report)
     following = _token_event(START, 90, 9)
-    tokens = _next_turn(scan_usage, tmp_path, first, [late] * copies + [current], 20, 0, following)
+    responses = [late] * copies
+    responses.insert(len(responses) if late_first else 0, current)
+    tokens = _next_turn(scan_usage, tmp_path, first, responses, 20, 0, following)
     assert tokens["totalTokens"] == expected
+
+
+@pytest.mark.parametrize("late_first", [True, False])
+def test_parent_replay_cannot_erase_a_confirmed_late_write(scan_usage, tmp_path, late_first):
+    first, late, current = _worker_cache_receipts(
+        [(60, 0, 0, 0), (10, 0, 10, 10), (10, 0, 0, None)]
+    )
+    first["payload"]["turn_id"] = late["payload"]["turn_id"] = "first"
+    del late["payload"]["turn_token_usage"]
+    current["payload"]["turn_token_usage"] = _tokens(10, 1)
+    responses = [late, current] if late_first else [current, late]
+    responses.append(_token_event(START, 80, 8))
+    following = _token_event(START, 90, 9, writes=10)
+    tokens = _next_turn(scan_usage, tmp_path, first, responses, 80, 0, following)
+    assert tokens["totalTokens"] == 99
+    assert tokens["cacheWriteInputTokens"] == 10
+
+
+@pytest.mark.parametrize("late_first", [True, False])
+def test_late_response_keeps_the_workers_corrected_cache_count(scan_usage, tmp_path, late_first):
+    first, current, late, last = _worker_cache_receipts(
+        [(60, 0, 0, 0), (10, 0, None, None), (10, 0, 0, None), (10, 0, 0, None)]
+    )
+    first["payload"]["turn_id"] = late["payload"]["turn_id"] = "first"
+    del late["payload"]["turn_token_usage"], late["payload"]["thread_token_usage"]
+    current["payload"]["turn_token_usage"] = _tokens(10, 1, writes=None)
+    last["payload"]["turn_token_usage"] = _tokens(20, 2, writes=None)
+    corrected = _token_event(START, 70, 7, writes=6)
+    middle = [late, corrected] if late_first else [corrected, late]
+    following = _token_event(START, 100, 10, cached_input_tokens=10, writes=6)
+    tokens = _next_turn(scan_usage, tmp_path, first, [current, *middle, last], 20, 0, following)
+    assert tokens["totalTokens"] == 110
+    assert tokens["cachedInputTokens"] == 10
+    assert tokens["cacheWriteInputTokens"] == 0
 
 
 @pytest.mark.parametrize("late", [None, "before", "after"])

@@ -118,6 +118,24 @@ class _CacheLimits:
         # Reads and writes can draw on the same missing input only once.
         self.combined += usage["inputTokens"] - (0 if reads_missing or writes_missing else free)
 
+    def include_late(self, turn: _CacheLimits, delta: _CacheLimits) -> None:
+        """Replace an unknown prefix with the bounds from confirmed receipts."""
+        inputs = self.inputs - turn.inputs - delta.inputs
+        outputs = self.outputs - turn.outputs - delta.outputs
+        if inputs >= 0 and outputs >= 0:
+            self.known_reads = max(self.known_reads, turn.known_reads + delta.known_reads)
+            self.known_writes = max(self.known_writes, turn.known_writes + delta.known_writes)
+            self.known_reasoning = max(
+                self.known_reasoning, turn.known_reasoning + delta.known_reasoning
+            )
+            self.reads = min(self.reads, inputs + turn.reads + delta.reads)
+            self.writes = min(self.writes, inputs + turn.writes + delta.writes)
+            self.combined = min(self.combined, inputs + turn.combined + delta.combined)
+            self.unclassified_outputs = min(
+                self.unclassified_outputs,
+                outputs + turn.unclassified_outputs + delta.unclassified_outputs,
+            )
+
     def confirm(self, thread: dict[str, int]) -> None:
         # A complete subtotal closes earlier gaps. Only later responses
         # can add capacity. A partial write report sets just a lower bound.
@@ -251,30 +269,87 @@ def _reported_thread(
     return reported
 
 
-def _thread_baseline(
-    baseline: dict[str, int],
-    continuation: dict[str, int] | None,
-    thread: dict[str, int],
-    reported: dict[str, int],
-    *,
-    fill_gaps: bool,
-    reads_missing: bool,
-) -> dict[str, int]:
-    """Use late responses only if the active thread confirms both counters."""
-    if continuation is not None and _same_token_totals(continuation, thread):
-        missing = {"cachedInputTokens", "reasoningOutputTokens"} - reported.keys()
-        if thread.get("cacheWriteInputTokensReported") is False:
+class _LateResponses:
+    """Keep a completed turn's responses separate until the current turn confirms them."""
+
+    def __init__(self) -> None:
+        self.pending = _CacheLimits()
+        self.report: dict[str, int] | None = None
+        self.partial = False
+
+    def add(self, usage: dict[str, int], payload: Mapping[str, Any]) -> None:
+        fields = payload["usage"]
+        self.pending.add(
+            usage, "cached_input_tokens" not in fields, "reasoning_output_tokens" not in fields
+        )
+        self.partial |= usage.get("cacheWriteInputTokensReported") is False
+
+    def reconcile(
+        self,
+        baseline: dict[str, int],
+        limits: _CacheLimits | None,
+        turn: _CacheLimits,
+    ) -> dict[str, int]:
+        report, delta = self.report, self.pending
+        if not report or not (delta.inputs or delta.outputs):
+            return baseline
+        if (
+            baseline["inputTokens"] + delta.inputs != report["inputTokens"]
+            or baseline["outputTokens"] + delta.outputs != report["outputTokens"]
+        ):
+            return baseline
+
+        # A matching report can precede the delayed receipt. Use the worker's
+        # latest breakdown, including any corrections made while waiting.
+        counts = {
+            **baseline,
+            "inputTokens": report["inputTokens"],
+            "outputTokens": report["outputTokens"],
+            "totalTokens": report["totalTokens"],
+            "cachedInputTokens": baseline["cachedInputTokens"] + delta.known_reads,
+            "cacheWriteInputTokens": baseline["cacheWriteInputTokens"] + delta.known_writes,
+            "reasoningOutputTokens": baseline["reasoningOutputTokens"] + delta.known_reasoning,
+        }
+        if self.partial:
+            counts["cacheWriteInputTokensReported"] = False
+        missing = {"cachedInputTokens", "reasoningOutputTokens"} - report.keys()
+        if report.get("cacheWriteInputTokensReported") is False:
             missing.add("cacheWriteInputTokens")
-        filled, _ = _with_receipt_details(thread, missing, continuation)
-        return filled or thread.copy()
-    # Fill gaps in the comparison only. Receipts still determine the bill.
-    if fill_gaps and _same_token_totals(baseline, thread):
-        if reads_missing and "cachedInputTokens" in reported:
-            baseline["cachedInputTokens"] = reported["cachedInputTokens"]
-        if thread.get("cacheWriteInputTokensReported") is not False:
-            baseline["cacheWriteInputTokens"] = thread["cacheWriteInputTokens"]
-            baseline.pop("cacheWriteInputTokensReported", None)
-    return baseline
+        thread = {"cachedInputTokens": 0, "reasoningOutputTokens": 0, **report}
+        filled, _ = _with_receipt_details(thread, missing, counts)
+
+        # Only thread limits span turns. Keep the active turn's bounds intact.
+        if limits is not None:
+            limits.include_late(turn, delta)
+        self.pending = _CacheLimits()
+        self.partial = False
+        return filled or thread
+
+    def advance(
+        self,
+        baseline: dict[str, int],
+        report: dict[str, int] | None,
+        limits: _CacheLimits | None,
+        turn: _CacheLimits,
+        fill_gaps: bool,
+        reads_missing: bool,
+    ) -> dict[str, int]:
+        self.report = report
+        if report is None:
+            return baseline
+        baseline = self.reconcile(baseline, limits, turn)
+        if not _same_token_totals(baseline, report):
+            return baseline
+        if self.pending.inputs or self.pending.outputs:
+            self.pending = _CacheLimits()
+            self.partial = False
+        if fill_gaps:
+            if reads_missing and "cachedInputTokens" in report:
+                baseline["cachedInputTokens"] = report["cachedInputTokens"]
+            if report.get("cacheWriteInputTokensReported") is not False:
+                baseline["cacheWriteInputTokens"] = report["cacheWriteInputTokens"]
+                baseline.pop("cacheWriteInputTokensReported", None)
+        return baseline
 
 
 def _updated_reset(

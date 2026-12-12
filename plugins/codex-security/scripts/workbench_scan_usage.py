@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from snapshot_sqlite import readonly_sqlite_uri
 from workbench.receipt_snapshots import (
     _CacheLimits,
+    _LateResponses,
     _match_reset_snapshot,
     _match_thread_snapshot,
     _missing_cache_fields,
@@ -35,7 +36,6 @@ from workbench.receipt_snapshots import (
     _reset_thread_usage,
     _retain_cache_baseline,
     _same_token_totals,
-    _thread_baseline,
     _uncached_input,
     _updated_reset,
     _with_receipt_details,
@@ -1019,7 +1019,8 @@ def _read_rollout_usage(
     missing_since: dict[str, int] = {}
     cache_limits: _CacheLimits | None = None
     turn_limits = _CacheLimits()
-    parent_report = reset_report = late_baseline = None
+    parent_report = reset_report = None
+    delayed = _LateResponses()
     unmatched_parent = False
     reset_limits = _CacheLimits()
     snapshot_missing: set[str] = set()
@@ -1463,7 +1464,7 @@ def _read_rollout_usage(
                 ambiguous_legacy_cache = False
                 legacy_usage = _empty_token_usage()
                 if new_turn:
-                    late_baseline = None
+                    delayed = _LateResponses()
                     turn_limits = _CacheLimits()
                     if period_receipts["totalTokens"]:
                         pre_scan_baseline = False
@@ -1567,9 +1568,8 @@ def _read_rollout_usage(
                 )
                 thread_usage = None if late else _usage_counts(payload.get("thread_token_usage"))
                 if late:
-                    if late_baseline is None:
-                        late_baseline = native_baseline.copy()
-                    _add_token_usage(late_baseline, usage)
+                    delayed.add(usage, payload)
+                    native_baseline = delayed.reconcile(native_baseline, cache_limits, turn_limits)
                 else:
                     reported_thread = _reported_thread(thread_usage, payload)
                 reads_missing = "cached_input_tokens" not in payload["usage"]
@@ -1652,7 +1652,7 @@ def _read_rollout_usage(
                         missing_since["cacheWriteInputTokens"] = period_receipts["totalTokens"]
                         worker_reports.pop("cacheWriteInputTokens", None)
                 if thread_reset:
-                    late_baseline = None
+                    delayed = _LateResponses()
                     leading_snapshots.clear()
                     check_pending_conflicts(reset=delayed_reset)
                     # When receipts cover the reset period, fill only omitted
@@ -1871,18 +1871,15 @@ def _read_rollout_usage(
                     _add_token_usage(native_baseline, comparison)
                     if continued_baseline is not None:
                         _add_token_usage(continued_baseline, comparison)
-                    if late_baseline is not None:
-                        _add_token_usage(late_baseline, comparison)
-                    if thread_usage is not None:
-                        native_baseline = _thread_baseline(
+                    if same_turn:
+                        native_baseline = delayed.advance(
                             native_baseline,
-                            late_baseline if same_turn else None,
-                            thread_usage,
                             reported_thread,
-                            fill_gaps=restore or bool(pending_conflicts),
-                            reads_missing=period_reads_missing,
+                            cache_limits,
+                            turn_limits,
+                            restore or bool(pending_conflicts),
+                            period_reads_missing,
                         )
-                        late_baseline = None
                     if pending_conflicts:
                         check_pending_conflicts(native_baseline)
                     if leading is not None:
@@ -2170,7 +2167,7 @@ def _read_rollout_usage(
                     pair = baseline["inputTokens"], baseline["outputTokens"]
                     worker_totals[pair] = period_receipts.copy()
             if reset:
-                late_baseline = None
+                delayed = _LateResponses()
                 # A worker can drop the parent from a counter that already
                 # matches the preceding snapshot. Its receipts still count.
                 worker_reset = (
