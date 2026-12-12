@@ -275,7 +275,7 @@ describe("scan history renderer", () => {
       ...plain,
       columns: 60,
     });
-    expect(list).toContain("1 scan  ·  first complete: 1 finding\n");
+    expect(list).toContain("1 scan  ·  first completed: 1 finding\n");
     expect(list).toContain("1 finding  ·  ✓ COMPLETE");
     const details = show({
       ...scans[0],
@@ -477,7 +477,7 @@ test("narrow mock history wraps long names and keeps the full scan ID", () => {
     ...plain,
     repository: "/demo/service",
   });
-  expect(header).toContain("first complete (mock): 5 findings");
+  expect(header).toContain("first completed (mock): 5 findings");
   for (const columns of [24, 32, 37, 40]) {
     const list = renderScanHistory({ scans }, "list", { columns });
     for (const line of list.split("\n"))

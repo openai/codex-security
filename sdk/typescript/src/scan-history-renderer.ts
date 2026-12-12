@@ -235,7 +235,7 @@ export function renderScanHistory(
     };
     const repositoriesByLabel = Map.groupBy(repositoryPaths, repositoryLabel);
     lines.push(
-      `  ${strong(clean(basename(root)))}  ${accent("·")}  ${scans.length} ${scans.length === 1 ? "scan" : "scans"}${latest === undefined ? "" : `  ${accent("·")}  first complete${last && isMockScan(last) ? " (mock)" : ""}: ${clean(latest)} finding${latest === 1 ? "" : "s"}`}`,
+      `  ${strong(clean(basename(root)))}  ${accent("·")}  ${scans.length} ${scans.length === 1 ? "scan" : "scans"}${latest === undefined ? "" : `  ${accent("·")}  first completed${last && isMockScan(last) ? " (mock)" : ""}: ${clean(latest)} finding${latest === 1 ? "" : "s"}`}`,
     );
     if (!multipleRepositories && target && target !== root) wrap([target], 4);
     lines.push("");

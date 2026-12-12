@@ -1371,7 +1371,9 @@ CodexSecurity.prototype.run = async (repository, options) => {
     expect(stdout).toContain("SCAN HISTORY");
     expect(stdout).toMatch(/recent\n.*local.*RUNNING/);
     expect(stdout).toMatch(/completed\n.*sibling.*COMPLETE/);
-    expect(stdout).toContain("local  ·  9 scans  ·  first complete: 8 findings");
+    expect(stdout).toContain(
+      "local  ·  9 scans  ·  first completed: 8 findings",
+    );
     expect(stdout).toMatch(/failed\n.*local.*FAILED/);
     for (const { scanId } of inactive)
       expect(stdout).toMatch(
