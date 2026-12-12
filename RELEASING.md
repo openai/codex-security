@@ -511,7 +511,10 @@ lockfiles against the reviewed source and CLI release identity before installing
 dependencies or running package scripts. It then reuses that distribution commit.
 Do not move that tag or regenerate the release from newer Action source.
 The workflow verifies existing Action release assets and can finish a partial
-draft before publishing it. It does not replace assets on a published release.
+draft before publishing it. It stops if the release is marked as a prerelease
+and never replaces assets on a published release. If only the **Latest** update
+failed, rerun the workflow for the same tag. It checks for newer versions again
+before promoting the Action.
 
 For example, if `npm-v0.4.0` is already immutable and its Action publication
 failed, rerun `node-github-release` from `main` with `tag: npm-v0.4.0`. The retry

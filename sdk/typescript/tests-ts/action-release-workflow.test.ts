@@ -456,6 +456,15 @@ test("resumes the draft after losing the response to each committed upload", () 
   expect(release.writes()).toBe("upload\nupload\nedit\n");
 });
 
+test("stops before completing a draft marked as a prerelease", () => {
+  const release = recovery();
+  writeFileSync(join(release.dir, "prerelease"), "");
+  const result = release.publish();
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toContain("prerelease");
+  expect(release.writes()).toBe("");
+});
+
 test.each([
   [true, manifest, "different", "metadata differs"],
   [false, sbom, "different", "metadata differs"],

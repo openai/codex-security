@@ -41,8 +41,8 @@ const existing = release(tag, {
   body: existingNotes,
   assets: [{ name, digest }],
 });
+// Latest may have changed since the paginated list was read.
 const history = [
-  ...(latestStatus === 200 ? [release(latestTag)] : []),
   release("npm-v0.3.0", { draft: true }),
   release("npm-v0.2.0", { prerelease: true }),
   release("npm-v0.1.1"), // Tagged on a different commit.

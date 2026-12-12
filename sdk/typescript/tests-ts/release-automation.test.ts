@@ -710,6 +710,7 @@ describe("published GitHub and npm release history", () => {
   test.each([
     { registryVersions: ["0.1.1", "0.1.3"], githubReleaseTags: [] },
     { registryVersions: ["0.1.1"], githubReleaseTags: ["npm-v0.1.3"] },
+    { registryVersions: ["0.1.1"], githubReleaseTags: ["action-v0.1.3"] },
   ] satisfies { registryVersions: string[]; githubReleaseTags: string[] }[])(
     "keeps a backfill off Latest if either registry has a newer release %j",
     (published) => {
@@ -2099,11 +2100,21 @@ ${verify}`,
     expect(retry.writes).toEqual([]);
   });
 
+  test("a CLI backfill respects a newer Latest missing from the release list", async () => {
+    const result = await runPublisher({
+      registryVersions: ["0.1.2"],
+      latestTag: "action-v0.1.10",
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.writes).toEqual([]);
+  });
+
   test.each([
     ["action-v0.1.1", ["0.1.2"], true],
     ["npm-v0.1.2", ["0.1.2"], true],
     ["action-v0.1.2", ["0.1.2"], false],
     ["action-v0.1.10", ["0.1.2"], false],
+    ["npm-v0.1.10", ["0.1.2"], false],
     ["action-v0.1.1", ["0.1.2", "0.1.10"], false],
   ] as const)(
     "promotes the verified Action only when needed (Latest %s, published %j)",
