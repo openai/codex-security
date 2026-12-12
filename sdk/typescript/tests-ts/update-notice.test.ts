@@ -60,6 +60,26 @@ test("interactive update checks read the latest tag from the selected registry a
   }
 });
 
+test("update notices honor mixed-case npm registry names after explicit overrides", async () => {
+  const environment: NodeJS.ProcessEnv = {};
+  for (const key of [
+    "Npm_Config_Registry",
+    "NPM_CONFIG_REGISTRY",
+    "npm_config_registry",
+    "CODEX_SECURITY_NPM_REGISTRY",
+  ]) {
+    const registry = `https://registry.example.test/${key}/`;
+    environment[key] = registry;
+    const fetch = mock(async (_url: unknown) =>
+      Response.json({ version: "0.2.0" }),
+    );
+    await checkForUpdate({ environment, currentVersion, fetch });
+    expect(fetch.mock.lastCall?.[0]?.toString()).toBe(
+      registry + "%40openai%2Fcodex-security/latest",
+    );
+  }
+});
+
 test("finishing the command aborts the registry request without waiting for it to settle", async () => {
   let requestSignal: AbortSignal | undefined;
   const cli = createCliTest(main, { stderr: true });
