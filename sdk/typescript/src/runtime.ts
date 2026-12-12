@@ -1155,7 +1155,9 @@ export async function runWorkbench(
         "severity-classification",
         "read-severity-classification",
       ].includes(arguments_[0] ?? "") ||
-      (arguments_[0] === "set-scan-thread" &&
+      ((arguments_[0] === "set-scan-thread" ||
+        (arguments_[0] === "get-scan-recipe" &&
+          options.python === undefined)) &&
         arguments_.length === 1 &&
         input !== undefined);
     const node =
@@ -1186,7 +1188,13 @@ export async function runWorkbench(
     const result = await runCodexCommand(
       { command },
       native
-        ? [join(options.pluginRoot, "mcp", "helpers.mjs"), ...arguments_]
+        ? [
+            ...(arguments_[0] === "get-scan-recipe"
+              ? ["--disable-warning=ExperimentalWarning"]
+              : []),
+            join(options.pluginRoot, "mcp", "helpers.mjs"),
+            ...arguments_,
+          ]
         : [
             "-I",
             "-X",
@@ -1312,6 +1320,30 @@ export async function runWorkbench(
     );
   }
   return result as JsonObject;
+}
+
+export async function tryBundledScanRecipe(
+  options: Omit<WorkbenchCommandOptions, "python">,
+  args: readonly string[],
+): Promise<JsonObject | undefined> {
+  if (process.versions["bun"] || args[0] !== "get-scan-recipe") return;
+  const scanId =
+    args.length === 3 && args[1] === "--scan-id" && !args[2]?.startsWith("-")
+      ? args[2]
+      : args.length === 2 && args[1]?.startsWith("--scan-id=")
+        ? args[1].slice("--scan-id=".length)
+        : undefined;
+  if (scanId === undefined) return;
+  const stateDirectory = await bundledWorkbenchStateDirectory(
+    options,
+    "create",
+  );
+  if (stateDirectory === undefined) return;
+  return runWorkbench(
+    { ...options, stateDirectory },
+    ["get-scan-recipe"],
+    JSON.stringify({ scanId: scanId.toWellFormed() }),
+  );
 }
 
 export async function setScanThread(

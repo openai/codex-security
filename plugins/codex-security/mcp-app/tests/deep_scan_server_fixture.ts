@@ -34,6 +34,7 @@ export const {
           export const PLUGIN_ROOT = ${JSON.stringify(pluginRoot)};
           export const workbench = {};
           export const runWorkbench = (...args) => workbench.run(...args);
+          export const renameSavedScan = (input) => workbench.renameSavedScan(input);
           export const scanRoot = () => workbench.root;
         `,
         }));

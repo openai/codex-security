@@ -8,7 +8,7 @@ const binding = z.object({
   timeBudgetStartedAt: z.string().optional(),
 });
 
-function resolveScanId(database: DatabaseSync, requested: string) {
+export function resolveScanId(database: DatabaseSync, requested: string) {
   // Match the workbench's full UUID spellings before looking for a prefix.
   const value = requested.replaceAll("urn:", "").replaceAll("uuid:", "");
   const compact = /^[{}]*([0-9a-f-]+)[{}]*$/i
@@ -18,11 +18,12 @@ function resolveScanId(database: DatabaseSync, requested: string) {
     return compact
       .toLowerCase()
       .replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
-  if (requested.length < 8)
+  const length = Array.from(requested).length;
+  if (length < 8)
     throw new Error("Scan ID prefixes must be at least eight characters.");
   const matches = database
     .prepare("SELECT id FROM scans WHERE substr(id, 1, ?) = ? LIMIT 2")
-    .all(requested.length, requested.toLowerCase());
+    .all(length, requested.toLowerCase());
   if (!matches.length) throw new Error("Codex Security scan not found.");
   if (matches.length > 1)
     throw new Error(
