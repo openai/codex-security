@@ -3138,7 +3138,7 @@ export async function main(
     useDefaultOutput(format) && output.isTTY === true;
   // Transformed reports travel through Incur as JSON. Escape Markdown fields
   // before a filter drops their names or a token window measures their text.
-  const historyData = <T,>(result: T): T =>
+  const historyData = <T>(result: T): T =>
     frameworkFlags.reportFormat === "md"
       ? (markdownHistory(result) as T)
       : result;
