@@ -1,3 +1,4 @@
+import { preloadIntegrationClients } from "./integration-clients.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { errorMessage } from "./errors.js";
@@ -172,6 +173,8 @@ export async function runHostedRemediation(
       .catch(() => {});
   };
   try {
+    if (request.sandbox === "workspace-write")
+      await preloadIntegrationClients();
     signal.throwIfAborted();
     execution = await options.executor.run(request, { signal, onEvent });
     ScanExecutionResultSchema.parse(execution);
