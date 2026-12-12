@@ -391,7 +391,7 @@ test("hosted assessments cite their own observations even when submitted in reve
     location: "job",
     version: null,
     verdict: "unknown",
-    reason: "The injected plugin chooses the decoder and the input.",
+    reason: handler.reason,
     evidence: [{ path, startLine: 3, endLine: 3, supports: ["context"] }],
     proof: { conditions: [] },
     observations: [],
@@ -459,6 +459,7 @@ test("hosted assessments cite their own observations even when submitted in reve
     noMatch: 0,
     noCoverage: 0,
   });
+  expect(issue!.result!.reason.split(handler.reason)).toHaveLength(2);
   for (const use of [handler, job]) {
     const finding = issue!.findings.find(
       (f) => f.observationId === observed(use.location).id,

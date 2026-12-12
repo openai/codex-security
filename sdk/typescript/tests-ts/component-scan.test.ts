@@ -668,12 +668,38 @@ test("rejects unmetered planning and post-scan prompts under a total limit", asy
   expect(result.code).toBe(2);
   expect(result.stderr).toContain("--component or --components-file");
   expect(planComponents).not.toHaveBeenCalled();
-  await expect(
-    scan(paths, {
-      maxTotalCostUsd: 2,
-      scanOptions: { postScanPrompt: "Extra turn" },
+  for (const planOnly of [true, false])
+    await expect(
+      scan(paths, {
+        planOnly,
+        maxTotalCostUsd: 2,
+        scanOptions: { postScanPrompt: "Extra turn" },
+      }),
+    ).rejects.toThrow("post-scan prompt");
+});
+
+test("component Markdown keeps untrusted names, titles and errors as inline text", async () => {
+  const paths = await fixture();
+  const name = "![component](https://example.invalid/test)";
+  const title = "<h1>Forged</h1>\n\n# Heading [link](https://example.invalid)";
+  const summary = await scan(paths, {
+    components: [
+      { name, paths: ["apps/api"] },
+      { name: "Web", paths: ["apps/web"] },
+    ],
+    createSecurity: client(async (repository, options) => {
+      if (scope(repository, options) === "apps/web") throw new Error(name);
+      return completed(repository, options, [{ ...finding("f1"), title }]);
     }),
-  ).rejects.toThrow("post-scan prompt");
+  });
+  const report = await readFile(summary.reportPath!, "utf8");
+  expect(report).not.toContain("![component]");
+  expect(report).not.toContain("<h1>");
+  expect(report).not.toContain("\n# Heading");
+  expect(report).not.toContain("[link](");
+  expect(report).toContain("./component-1/report.md");
+  const saved = await json(summary.findingsPath!);
+  expect(saved.findings[0].finding.title).toBe(title);
 });
 
 test.each([

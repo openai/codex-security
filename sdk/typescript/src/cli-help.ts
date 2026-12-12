@@ -245,14 +245,8 @@ function globalRows(
     );
   });
   const formats = visible.find((row) => rowName(row) === "format");
-  if (
-    formats &&
-    (scan || command === "scans rerun" || command === "scans resume")
-  ) {
-    formats.label = formats.label.replace("|md", "");
-  }
-  if (formats && dependencyReport)
-    formats.label = `--format <${cliOutputFormats(dependencyReport).join("|")}>`;
+  if (formats)
+    formats.label = `--format <${cliOutputFormats(dependencyReport, command).join("|")}>`;
   return visible.map((row) =>
     optionRow(
       row.label === "--help" ? { ...row, label: "-h, --help" } : row,
