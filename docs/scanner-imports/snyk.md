@@ -59,7 +59,7 @@ stops import. Use separate reports and keys for independent scan roots.
 **Preview the report.**
 
 ```sh
-codex-security publish findings "$snyk_report" --to local --repository "$snyk_repository" \
+cs findings import "$snyk_report" --repository "$snyk_repository" \
   --provider snyk --source-key "$snyk_source_key" \
   --dry-run --format json
 ```
@@ -67,7 +67,7 @@ codex-security publish findings "$snyk_report" --to local --repository "$snyk_re
 Check the expected advisories, package versions and excluded records,
 especially license findings. If the report lacks a Git URL, confirm the
 destination checkout yourself.
-[Save locally or publish to Cloud and verify the result](README.md#save-or-publish-and-verify).
+[Save locally or upload to Cloud and verify the result](README.md#save-or-publish-and-verify).
 
 ## Native CLI JSON
 
@@ -124,21 +124,21 @@ report=$(mktemp ./snyk-issues.XXXXXX) &&
   codex-security import snyk PROJECT_ID --org ORG_ID \
     --source-repository-url https://github.com/example/project \
     --format json > "$report" &&
-  codex-security publish findings "$report" --to local --provider snyk \
+  cs findings import "$report" --provider snyk \
     --source-key ORG_ID/PROJECT_ID --repository ./project --dry-run --format json
 ```
 
 Check the repository, issue keys and exclusions. To save locally, repeat the
-publish command without `--dry-run` and confirm.
+import command without `--dry-run` and confirm.
 
 To preview the saved issues in Cloud, use the same source key and an authorized repository:
 
 ```sh
-codex-security publish findings "$report" --to cloud --provider snyk \
+cs findings upload "$report" --provider snyk \
   --source-key ORG_ID/PROJECT_ID --repository https://github.com/example/project --dry-run --format json
 ```
 
-Review the preview and repeat without `--dry-run` to publish. The original Snyk
+Review the preview and repeat without `--dry-run` to upload. The original Snyk
 project must match the selected Cloud repository. If Cloud accepted a request
 but the response was lost, repeat the same command to resume the saved request.
 
@@ -173,7 +173,7 @@ array. Keep the report’s `snykRestContext` and each selected finding’s
 the native issue and its generated ID. The verified report context can supply
 the monitored project for a row that retains only its original issue. The Cloud
 preview includes the verified project and any captured target in the evidence it
-will publish.
+will upload.
 
 The local workbench stores the verified project and target with that issue,
 so the stored row can be imported again. All selected issues must share the

@@ -6,7 +6,7 @@ The importer reads JSON, normalized JSONL, and the repository package-vulnerabil
 
 Keep raw source records unchanged in `source_data`. Use the vendor occurrence ID, not a rule, CVE, title, or location. Missing IDs, severity, revisions, and locations must not be invented.
 
-For Cloud preview, approval, upload, and recovery, follow the [Cloud publication workflow](../SKILL.md#publish-to-cloud).
+Preview a saved report from the checkout with `cs findings import FILE --provider wiz --source-key TENANT_ID/vulnerability-finding --dry-run --format json`. Use the stable key for the selected tenant and finding family. For Cloud preview, approval, upload, and recovery, follow the [Cloud upload workflow](../SKILL.md#publish-to-cloud).
 
 ### Package vulnerabilities
 
@@ -28,7 +28,7 @@ Retain the named collection; bare arrays cannot identify these finding families.
 
 Supply a verified `repository.url` in the source repository metadata or matching `repository.id` and `repository.url` in `data.versionControlResources.nodes`. For secrets, the repository is `resource.typedProperties.repository` and the resource type must be `REPOSITORY_BRANCH`. Keep inventory `platform`: explicit `GITHUB` enables case-insensitive matching on custom GitHub Enterprise hosts.
 
-Resolve conflicting platform or URL metadata for a repository ID before publishing. Names, inventory node IDs, `providerID`, and Wiz UUIDs are not Cloud repository IDs. The importer checks source URLs against the selected destination; fix missing or conflicting mappings before upload.
+Resolve conflicting platform or URL metadata for a repository ID before uploading. Names, inventory node IDs, `providerID`, and Wiz UUIDs are not Cloud repository IDs. The importer checks source URLs against the selected destination; fix missing or conflicting mappings before upload.
 
 ### Normalized JSONL and CSV conversion
 

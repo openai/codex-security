@@ -69,11 +69,9 @@ async function fixture(provider = "wiz", destination = "local") {
     cloudFetch: rejecting("Unexpected Cloud request"),
   };
   const command = [
-    "publish",
     "findings",
+    destination === "local" ? "import" : "upload",
     "selected.json",
-    "--to",
-    destination,
     "--repository",
     destination === "local" ? "example project" : "example/project",
     "--provider",
@@ -213,7 +211,7 @@ test("a partial local import stores only accepted findings and updates their exi
   const repeated = await f.run(command, 0, true);
   expect(repeated.stdout).toContain("Created: 0  Updated: 0  Unchanged: 1");
   expect(repeated.stdout).toContain(
-    `Stored evidence${process.platform === "win32" ? " (PowerShell)" : ""}: codex-security findings imported '${f.repository}'`,
+    `Stored evidence${process.platform === "win32" ? " (PowerShell)" : ""}: codex-security findings list '${f.repository}'`,
   );
   await f.write([{ ...f.record, vendorSeverity: "CRITICAL" }]);
   expect((await f.json(command)).counts).toEqual({
@@ -319,7 +317,7 @@ test("CLI stores OpenGrep evidence as unassessed Semgrep and names the scanner o
   expect(stdout).not.toContain("Additional scanner detail");
   expect(stdout).toContain("Scanner: OpenGrep");
   expect(stdout).toContain(
-    `Source: semgrep (tenant-example/findings)  Finding ID: ${findings[0].sourceFindingId}`,
+    `Source: semgrep (tenant-example/findings)  Vendor ID: ${findings[0].sourceFindingId}`,
   );
 });
 
@@ -361,7 +359,7 @@ test("the terminal summarizes only known package fields while machine output pre
   const { stdout } = await f.run(readback, 0, true);
   expect(stdout).toContain("[high] Dependency issue");
   expect(stdout).toContain(
-    "Source: wiz (tenant-example/findings)  Finding ID: 42\n  Package: example-package  Affected: <2.0.0\n  Reference: " +
+    "Source: wiz (tenant-example/findings)  Vendor ID: 42\n  Package: example-package  Affected: <2.0.0\n  Reference: " +
       reference,
   );
   expect(stdout).not.toContain("File: " + reference);

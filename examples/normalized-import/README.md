@@ -9,8 +9,8 @@ git -C "$demo/checkout" remote add origin https://github.com/example/project
 export CODEX_SECURITY_STATE_DIR="$demo/state" DEMO_REPOSITORY="$demo/checkout"
 cd sdk/typescript
 
-node bin/codex-security.mjs publish findings ../../examples/normalized-import/trivy-report.json \
-  --to local --repository "$DEMO_REPOSITORY" --provider trivy \
+node bin/codex-security.mjs findings import ../../examples/normalized-import/trivy-report.json \
+  --repository "$DEMO_REPOSITORY" --provider trivy \
   --source-key example/project/main --trivy-scan-root . --yes --format json
 
 node --input-type=module <<'JS'

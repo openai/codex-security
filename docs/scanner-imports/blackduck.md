@@ -26,7 +26,7 @@ repository. Replace the source key with one for your deployment, project and
 version.
 
 ```sh
-codex-security publish findings "$report" --to local --repository . \
+cs findings import "$report" \
   --provider blackduck --source-repository-url https://github.com/example/project \
   --source-key blackduck/deployment-alias/project-id/version-id \
   --dry-run --format json
@@ -35,7 +35,7 @@ codex-security publish findings "$report" --to local --repository . \
 In each finding's `evidence`, check `source_data.projectVersionUrl`,
 `packages` and `advisory_ids`. Review any excluded rows. Reuse this key for
 later exports of the same project version.
-[Save locally or publish to Cloud and verify the result](README.md#save-or-publish-and-verify).
+[Save locally or upload to Cloud and verify the result](README.md#save-or-publish-and-verify).
 
 ## Identity and evidence
 

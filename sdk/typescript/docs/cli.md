@@ -2099,39 +2099,50 @@ Supply the validation prompt again when rerunning.
 
 ## Import vendor findings locally
 
+To update scripts that use `cs publish findings`, remove `--to` and choose
+the command by destination. Keep the file’s reader options and source key.
+
+- Replace `cs publish findings FILE --to local` with `cs findings import FILE`.
+  Here `--repository` selects a local checkout.
+- Replace `cs publish findings FILE --to cloud` with `cs findings upload FILE`.
+  Here `--repository` selects a connected Cloud repository by URL or ID.
+
+To upload a saved batch, run `cs findings imports` from the original checkout.
+Preview it with `cs findings upload --import-id ID --repository REPO --dry-run`.
+The batch supplies its own reader and source key. `cs publish scan` is unchanged.
+
 Choose the command by what you want to keep. [Scanner guides](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md) list the accepted vendor formats.
 
 | Input and goal                                               | Command                                                                                            | Service contacted                 | Where to find the result                                                                                       |
 | ------------------------------------------------------------ | -------------------------------------------------------------------------------------------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| Save vendor evidence for a checkout                          | `publish findings FILE --to local`                                                                 | None                              | `findings imported PATH` lists unassessed local findings.                                                      |
-| Publish a supported vendor report                            | [`publish findings FILE --to cloud`](#publish-findings-to-cloud)                                   | Codex Security Cloud              | The receipt identifies the private inbox job or repository records.                                            |
-| Collect upstream records to a file                           | `import continuum`, `import github`, `import github-advisories`, `import semgrep` or `import snyk` | Selected vendor                   | Redirect the complete `--format json` output to a private file, then preview it with `publish findings`.       |
+| Save vendor evidence for a checkout                          | `findings import FILE`                                                                             | None                              | `findings imported PATH` lists unassessed local findings.                                                      |
+| Upload a supported vendor report                             | [`findings upload FILE`](#publish-findings-to-cloud)                                               | Codex Security Cloud              | The receipt identifies the private inbox job or repository records.                                            |
+| Collect upstream records to a file                           | `import continuum`, `import github`, `import github-advisories`, `import semgrep` or `import snyk` | Selected vendor                   | Redirect the complete `--format json` output to a private file, then preview it with `findings import`.        |
 | Collect live Sonar issues                                    | [`import sonar --dry-run`](#import-sonarqube-cloud-issues)                                         | SonarQube Cloud during collection | The `capture` field gives a private file path. Replay it to save locally or save locally and publish to Cloud. |
 | Save Codex Security findings CSV or JSON as a completed scan | [`scan import`](#import-findings-as-a-saved-scan)                                                  | None                              | `scans list --scan-root DIR --json` shows imports under the artifact root.                                     |
 
-For `publish findings`, `--to` is required. With `--to local`, `--repository`
-takes a checkout path. Select the reader with `--provider` and give the source a stable `--source-key`.
+For `findings import`, `--repository` defaults to the current directory. Select the reader with `--provider` and give the source a stable `--source-key`.
 The reader detects the file format. `--format json` selects the output format. A local preview checks the file offline without
 saving findings or calling a model. For example, preview a complete Endor
 Finding export from the matching checkout, replacing the namespace, project
 and branch in the source key.
 
 ```sh
-codex-security publish findings /private/path/endor-findings.json --provider endor \
-  --to local --repository . --source-key NAMESPACE/PROJECT/main --dry-run --format json
+codex-security findings import /private/path/endor-findings.json --provider endor \
+  --source-key NAMESPACE/PROJECT/main --dry-run --format json
 ```
 
 After reviewing the findings and exclusions, rerun the command without
 `--dry-run` and confirm. [Save or publish and verify](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md#save-or-publish-and-verify).
 
-When you pass `--source-repository-url` to `publish findings`, the command warns
+When you pass `--source-repository-url` to `findings import`, the command warns
 on stderr to verify that every finding belongs to the repository you specify.
 
 For Tenable One Code Repository findings, use `--provider tenable` and set `--source-repository-url` to the verified HTTPS clone URL. It must match the local checkout or connected Cloud repository. [Tenable export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenable.md)
 
 For Tenzai Test findings, export all pages with `tenzai --output json finding list --test-id UUID --paginate`, then use `--provider tenzai` and `--source-repository-url` for the verified source repository. The URL must match a Git fetch remote for local imports or the selected repository for Cloud imports. Native code references and runtime evidence are retained without guessing checkout locations. [Tenzai export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenzai.md)
 
-For CrowdStrike FCS CLI 4.x IaC reports, use `--provider crowdstrike --to local` and select the directory where FCS ran with `--repository`. It does not need to be a Git checkout, but each scanned file must be unchanged since the scan. Add `--source-repository-url` to record the repository; it must match a fetch remote when the directory is a Git checkout. For Cloud, run from the scanned Git checkout, use `--to cloud --repository CONNECTED_REPOSITORY --source-repository-url CLONE_URL`, and preview with `--dry-run`. Each detection must still match the checked-out file, and the checkout and Cloud destination must identify the same repository. [CrowdStrike import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/crowdstrike.md)
+For CrowdStrike FCS CLI 4.x IaC reports, use `--provider crowdstrike` and select the directory where FCS ran with `--repository`. It does not need to be a Git checkout, but each scanned file must be unchanged since the scan. Add `--source-repository-url` to record the repository; it must match a fetch remote when the directory is a Git checkout. For Cloud, run from the scanned Git checkout, use `findings upload FILE --provider crowdstrike --source-key KEY --repository CONNECTED_REPOSITORY --source-repository-url CLONE_URL`, and preview with `--dry-run`. Each detection must still match the checked-out file, and the checkout and Cloud destination must identify the same repository. [CrowdStrike import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/crowdstrike.md)
 
 For Endor and Snyk file imports, an explicit `--source-repository-url` must
 agree with the selected Cloud repository or the checkout’s comparable Git
@@ -2154,6 +2165,32 @@ no findings.
 Preview the same file and source key again for the intended destination before
 publishing. Semgrep Guardian selections, Web API SAST selections and full
 project collections support both destinations. Choose the [Semgrep import method](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/semgrep.md) that matches your source.
+
+### Review saved scanner findings and uploads
+
+Run these commands in the original checkout. They work offline.
+
+```sh
+cs findings list
+cs findings show FINDING_ID --json
+cs findings imports
+cs findings export --import-id IMPORT_ID > saved-evidence.json
+```
+
+- **List** keeps open scan occurrences in `findings` and adds `importedFindings`
+  when this checkout has unassessed scanner evidence. Use the local ID from
+  that list with `show`, or pass a scan occurrence ID.
+- **Imports** lists saved batches and counts the exact finding versions
+  acknowledged by each Cloud destination. Repeated uploads of one version
+  count once per destination. Unchanged imports can share those receipts.
+  A superseded batch contains an older version and can no longer be uploaded.
+  This history only includes receipts recorded locally for saved evidence.
+  It does not contact Cloud to list other uploads or refresh jobs.
+- **Export** writes JSON to stdout. Choose a current batch with `--import-id`
+  or omit it for all current scanner records. Keep the output private because
+  it includes the original vendor evidence. This archive is for inspection.
+  To send the saved batch to Cloud, use `cs findings upload --import-id IMPORT_ID`.
+  Use `cs export` for a completed scan.
 
 ## Import Trivy dependency findings
 
@@ -2180,7 +2217,7 @@ Collection covers the whole environment. Pass the short
 Continuum environment ID. Optional
 `--aws-profile PROFILE` and `--aws-region REGION` override the AWS CLI's
 credential and Region selection. Preview and import the report separately
-with `publish findings FILE --provider continuum`. Pass
+with `findings import FILE --provider continuum`. Pass
 `--source-repository-url URL` when the report has no saved repository URL.
 
 For one finding, its matching validation evidence, and its generated patches, add `--finding-id FINDING_ID` and
@@ -2191,7 +2228,7 @@ and no S3 sources before including unnamed patches. Pass
 with that exact AWS source name. Validation is matched by AWS finding ID. When a
 validation artifact has no per-finding breakdown, the CLI uses `GetCodeIssue` to
 check that the issue covers just the selected finding. This mode accepts the same AWS profile and
-Region overrides and writes the finding-based JSON format for `publish findings`.
+Region overrides and writes the finding-based JSON format for `findings import`.
 [Continuum import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/continuum.md)
 
 ## Import SonarQube Cloud issues
@@ -2234,14 +2271,35 @@ The collector reads alerts, including third-party SARIF uploads. It does not
 start a scan. For filters, ref selection and SDK validation, see the
 [code scanning guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/github-code-scanning.md).
 
-## Publish findings to Cloud
+<a id="publish-findings-to-cloud"></a>
 
-Use `publish findings FILE` for a [saved scanner report](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md).
+## Upload findings to Cloud
+
+Use `findings upload FILE` for a [saved scanner report](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md).
 If you're collecting live issues with `import sonar`, [publish from the Sonar preview's saved capture](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/sonar.md#import-and-verify).
 
-### Preview and publish
+### Upload a saved workbench import
 
-Set `--to cloud`. For `--repository`, use the connected GitHub or GitHub
+Run these commands from the checkout where you saved the report. Use the
+`importId` from the local import receipt or look it up by source and time.
+
+```sh
+cs findings imports --format json
+cs findings upload --import-id IMPORT_ID \
+  --repository https://github.com/example/project --dry-run --format json
+```
+
+Review the destination, evidence and exclusions. Remove `--dry-run` and
+confirm to upload. The CLI uses the saved provider, source key and finding
+versions, even if the original report is gone. Omit the file and reader flags.
+If a later import changed any selected finding, choose a current import ID
+and review it again. Custom providers remain local.
+
+<a id="preview-and-publish"></a>
+
+### Preview and upload
+
+For `--repository`, use the connected GitHub or GitHub
 Enterprise repository URL or its Cloud ID. Either works for retries. If
 several connectors share the URL, use the ID. You can import before the
 repository's first native scan.
@@ -2273,12 +2331,12 @@ Run the command with `--dry-run --format json`. Check `accountId`,
   default.
 
 To import, run the same command without `--dry-run` and confirm. The terminal
-shows the file, exclusions, severities and up to five finding IDs and titles.
+shows the file or import ID, exclusions, severities and up to five finding IDs and titles.
 The prompt defaults to No. For a noninteractive import, add `--yes` after
 reviewing the full JSON preview. For new Continuum inbox jobs with a
 `privateImport.sourceCheckpoint`, `--yes` checks the upload, destination and
 source revision against a digest saved by the latest dry run for the same
-file path and state directory. Use separate paths for independent reviews.
+file path or workbench import ID in the same state directory.
 If the revision changes, compare the current inbox evidence with a fresh
 preview before approving an update.
 

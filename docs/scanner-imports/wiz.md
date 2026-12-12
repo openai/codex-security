@@ -25,8 +25,8 @@ finding family across exports and project filters.
 
 ```sh
 report=../reports/wiz-packages.json
-codex-security publish findings "$report" \
-  --to local --repository . --provider wiz \
+cs findings import "$report" \
+  --provider wiz \
   --source-key TENANT_ID/vulnerability-finding --dry-run --format json
 ```
 
@@ -35,7 +35,7 @@ Check the assets, builds and exclusions. For selected IDs, verify that
 others, and that `excluded` is empty. Compare the exact IDs. A package uses
 the bare Wiz finding ID. SAST, repository secrets and IaC use the prefixes in
 the [format table](#finding-formats-and-ids).
-[Save locally or publish to Cloud and verify the result](README.md#save-or-publish-and-verify)
+[Save locally or upload to Cloud and verify the result](README.md#save-or-publish-and-verify)
 
 ## Finding formats and IDs
 

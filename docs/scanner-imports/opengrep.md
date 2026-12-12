@@ -30,7 +30,7 @@ credential-free HTTP(S) URL. Choose a distinct OpenGrep source key for your
 organization, project and branch.
 
 ```sh
-codex-security publish findings "$opengrep_report" --to local --repository . \
+cs findings import "$opengrep_report" \
   --provider opengrep --source-repository-url https://github.com/example/project \
   --source-key opengrep/example/project/main --dry-run --format json
 ```
@@ -42,7 +42,7 @@ An oversized trace can be excluded while other traces for the same occurrence
 are retained. If the remaining group still exceeds 256 KiB, the reader
 excludes the whole occurrence.
 Keep `--provider opengrep` for both destinations.
-[Save or publish and verify](README.md#save-or-publish-and-verify).
+[Save or upload and verify](README.md#save-or-publish-and-verify).
 
 ## Provider identity and evidence
 

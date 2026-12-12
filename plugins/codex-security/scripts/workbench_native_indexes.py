@@ -45,7 +45,12 @@ def list_global_findings(
             requested = identities.for_row(target)
     findings = (
         row
-        for row in _indexed_findings(connection, identities=identities, scan_scope=scan_scope)
+        for row in _indexed_findings(
+            connection,
+            identities=identities,
+            scan_scope=scan_scope,
+            occurrence_id=getattr(args, "occurrence_id", None),
+        )
         if (args.severity is None or row["severity"] == args.severity)
         and (args.status is None or row["status"] == args.status)
         and (
@@ -117,6 +122,7 @@ def _indexed_findings(
     *,
     identities: RepositoryIdentityCache | None = None,
     scan_scope: RepositoryScanScope | None = None,
+    occurrence_id: str | None = None,
     legacy_generations: dict[str, str] | None = None,
     status_only: bool = False,
 ) -> Iterator[dict[str, Any]]:
@@ -270,10 +276,20 @@ def _indexed_findings(
     parse_time = cache(timestamp_key)
     findings = []
     for occurrences in finding_groups:
+        # Keep triage and history group-wide even when inspecting an older occurrence.
+        selected = None
+        if occurrence_id is not None:
+            selected = next(
+                (row for row in occurrences if row["occurrence_id"] == occurrence_id), None
+            )
+            if selected is None:
+                continue
         latest = max(
             occurrences,
             key=lambda row: (parse_time(row["created_at"]), row["occurrence_id"]),
         )
+        if selected is None:
+            selected = latest
         decision = max(
             (row for row in occurrences if row["decision_status"] is not None),
             key=lambda row: (parse_time(row["decision_updated_at"]), row["occurrence_id"]),
@@ -311,7 +327,7 @@ def _indexed_findings(
             latest_scan_id = completed_scans[latest_rank]["id"] if latest_rank is not None else None
         findings.append(
             {
-                **dict(latest),
+                **dict(selected),
                 "close_reason": decision["close_reason"] if decision is not None else None,
                 "confirmed_in_latest_scan": any(
                     row["scan_id"] == latest_scan_id for row in occurrences
@@ -324,15 +340,17 @@ def _indexed_findings(
                 "status": status,
                 "updated_at": (
                     max(
-                        latest["updated_at"],
+                        selected["updated_at"],
                         decision["decision_updated_at"],
                         key=lambda value: (parse_time(value), value),
                     )
                     if decision is not None
-                    else latest["updated_at"]
+                    else selected["updated_at"]
                 ),
             }
         )
+        if occurrence_id is not None:
+            break
 
     findings.sort(key=lambda finding: finding["occurrence_id"])
     findings.sort(

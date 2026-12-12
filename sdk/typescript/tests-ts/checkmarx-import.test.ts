@@ -73,11 +73,9 @@ test("previews gzipped CxSAST XML in the CLI without storing a finding", async (
   const cli = createCliTest(main);
   const code = await cli.runCli(
     [
-      "publish",
       "findings",
+      "import",
       fixture.file,
-      "--to",
-      "local",
       "--repository",
       fixture.repository,
       "--provider",

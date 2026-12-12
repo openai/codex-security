@@ -40,10 +40,9 @@ export async function localPreview(
   const cli = createCliTest(main);
   const code = await cli.runCli(
     [
-      "publish",
       "findings",
+      "import",
       file,
-      "--to=local",
       "--dry-run",
       "--format=json",
       `--provider=${provider}`,

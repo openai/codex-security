@@ -321,12 +321,12 @@ export function formatCliHelp(
               {
                 label: "Workbench findings",
                 description:
-                  "Ask Codex to publish a stored import or selected finding versions.",
+                  "Use findings upload --import-id ID --repository REPO to upload a stored import.",
               },
               {
                 label: "Saved vendor report",
                 description:
-                  "See codex-security publish findings --help for local storage and publication.",
+                  "See findings import --help to save locally or findings upload --help to send to Cloud.",
               },
               {
                 label: "Codex Security CSV or JSON",

@@ -24,8 +24,8 @@ curl --fail-with-body -X POST "https://$HOST_URL/api/findings" \
 Preview the same file against the selected checkout.
 
 ```sh
-codex-security publish findings "$report_dir/armorcode-findings.json" \
-  --to local --repository . --provider armorcode \
+cs findings import "$report_dir/armorcode-findings.json" \
+  --provider armorcode \
   --source-key ORG_ID/APP_ID --dry-run --format json
 ```
 
@@ -52,11 +52,13 @@ the same provider, source key and finding ID update the existing observation.
 
 Review the preview's findings, exclusions, repository and source key. Remove
 `--dry-run` to save the findings, then run
-`codex-security findings imported . --format json` to read them back.
+`cs findings imported . --format json` to read them back.
 Records omitted from a later import remain stored. Use the normalized field
 names above when an export uses different field names.
 
-## Publish to Cloud
+<a id="publish-to-cloud"></a>
+
+## Upload to Cloud
 
 The command below previews the upload without publishing any findings.
 
@@ -65,10 +67,10 @@ use the same source key you reviewed locally.
 
 ```sh
 repository_url=https://github.com/example/project
-codex-security publish findings "$report_dir/armorcode-findings.json" \
-  --to cloud --repository "$repository_url" --provider armorcode \
+cs findings upload "$report_dir/armorcode-findings.json" \
+  --repository "$repository_url" --provider armorcode \
   --source-repository-url "$repository_url" --source-key ORG_ID/APP_ID \
   --dry-run --format json
 ```
 
-Review the destination, findings and exclusions. [Publish and verify the reviewed selection](README.md#save-or-publish-and-verify).
+Review the destination, findings and exclusions. [Upload and verify the reviewed selection](README.md#save-or-publish-and-verify).

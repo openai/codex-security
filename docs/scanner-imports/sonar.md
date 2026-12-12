@@ -94,8 +94,8 @@ Run this preview from the checkout root with the verified repository URL.
 The example starts a new source key.
 
 ```sh
-codex-security publish findings ../reports/sonar-pages.json --provider sonar \
-  --to local --repository . --source-repository-url https://github.com/example/project \
+cs findings import ../reports/sonar-pages.json --provider sonar \
+  --source-repository-url https://github.com/example/project \
   --source-key sonarcloud.io/example/example_project/branch/main --dry-run --format json
 ```
 
@@ -105,4 +105,4 @@ Check `source.source_key` in the file preview or `sourceKey` on a stored
 record. Native pages replace matching evidence and can omit issue URLs and
 repository-relative locations. Replay the capture to retain those fields,
 or use another key to keep both versions.
-[Save or publish the native report and verify the result](README.md#save-or-publish-and-verify)
+[Save or upload the native report and verify the result](README.md#save-or-publish-and-verify)
