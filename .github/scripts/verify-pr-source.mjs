@@ -1,9 +1,9 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
-import { pathToFileURL } from "node:url";
+import { isMain } from "../../sdk/typescript/scripts/is-main.mjs";
+import { readRepositoryApi } from "./repository-api.mjs";
 
-const utf8 = { encoding: "utf8" };
 const successful = (job) =>
   job.status === "completed" && job.conclusion === "success";
 
@@ -61,30 +61,27 @@ async function confirmTarget({ pr, sha, base, api }) {
 }
 
 export function realSource(page, run) {
-  const required = ["ci", "classify changes"];
-  const jobs = page.jobs.filter((job) => required.includes(job.name));
-  if (
-    page.total_count !== page.jobs.length ||
-    jobs.length !== required.length ||
-    new Set(jobs.map((j) => j.name)).size !== required.length ||
-    !jobs.every(
-      (job) =>
-        job.run_id === run.id && job.run_attempt === 1 && successful(job),
-    )
-  )
-    return false;
-  return jobs
-    .find((job) => job.name === "classify changes")
-    .steps.some(
-      (step) => step.name === "Select required checks" && successful(step),
+  if (page.total_count !== page.jobs.length) return false;
+  return ["ci", "classify changes"].every((name) => {
+    const matches = page.jobs.filter((job) => job.name === name);
+    if (matches.length !== 1) return false;
+    const [job] = matches;
+    if (job.run_id !== run.id || job.run_attempt !== 1 || !successful(job))
+      return false;
+    return (
+      name === "ci" ||
+      job.steps.some(
+        (step) => step.name === "Select required checks" && successful(step),
+      )
     );
+  });
 }
 
 function sourceCandidate(runs, { pr, sha, base }) {
   const target = `PR #${pr.number} → ${pr.base.ref}`;
   const source = `Source CI · ${target}`;
   const edit = `PR edit CI · ${target}`;
-  function identified(run) {
+  function identified(run, index) {
     const refs = run.referenced_workflows;
     return (
       run.event === "pull_request" &&
@@ -95,16 +92,11 @@ function sourceCandidate(runs, { pr, sha, base }) {
       refs.every(
         (ref) => ref.sha === sha && ref.ref === `refs/pull/${pr.number}/merge`,
       ) &&
-      [source, edit].includes(run.display_title)
+      run.display_title === (index === 0 ? source : edit)
     );
   }
   if (!runs.length || !runs.every(identified)) return "full";
   const [first, ...later] = runs; // Oldest first.
-  if (
-    first.display_title !== source ||
-    later.some((r) => r.display_title !== edit)
-  )
-    return "full";
   if (runs.some((r) => r.status !== "completed")) return "pending";
   if (runs.every(successful)) return first;
   if (
@@ -183,26 +175,19 @@ export async function confirmEdit(input, expectedId, classifierAttempt) {
   await confirmTarget(input);
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
-) {
+if (isMain(import.meta.url)) {
   const env = process.env;
   const { pull_request: pr } = JSON.parse(
     readFileSync(env.GITHUB_EVENT_PATH, "utf8"),
   );
   const sha = env.GITHUB_SHA;
-  function api(path) {
-    const endpoint = `repos/${env.GITHUB_REPOSITORY}/${path}`;
-    return JSON.parse(execFileSync("gh", ["api", endpoint], utf8));
-  }
   const input = {
     pr,
     sha,
     base: checkoutBase(pr, sha),
     runId: Number(env.GITHUB_RUN_ID),
     runAttempt: Number(env.GITHUB_RUN_ATTEMPT),
-    api,
+    api: readRepositoryApi,
   };
   if (process.argv[2] === "confirm-target")
     await confirmEdit(

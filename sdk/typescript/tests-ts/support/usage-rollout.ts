@@ -280,40 +280,70 @@ export async function writeRollout(
   home: string,
   threadId: string,
   rows: readonly unknown[],
+  archived = false,
 ) {
-  const directory = join(home, "sessions", "2026", "07", "26");
+  const directory = join(
+    home,
+    archived ? "archived_sessions" : "sessions",
+    "2026",
+    "07",
+    "26",
+  );
   await mkdir(directory, { recursive: true });
   const path = join(directory, `rollout-${threadId}.jsonl`);
   await writeFile(path, jsonLines(rows) + "\n");
   return path;
 }
 
-export function writeSession(
+type SessionMetadata = {
+  parent?: string;
+  cwd?: string;
+  timestamp?: string;
+  parentField?: SessionParentField;
+  archived?: boolean;
+};
+
+export function writeSessionEvents(
   home: string,
   threadId: string,
-  usage: Record<string, number>,
+  events: readonly unknown[] = [],
   {
     parent,
     cwd,
     timestamp,
     parentField = "source",
-  }: {
-    parent?: string;
-    cwd?: string;
-    timestamp?: string;
-    parentField?: SessionParentField;
-  } = {},
+    archived,
+  }: SessionMetadata = {},
 ): Promise<string> {
-  return writeRollout(home, threadId, [
-    {
-      type: "session_meta",
-      payload: {
-        id: threadId,
-        cwd,
-        timestamp,
-        ...(parent === undefined ? {} : parentMetadata(parent, parentField)),
+  return writeRollout(
+    home,
+    threadId,
+    [
+      {
+        type: "session_meta",
+        payload: {
+          id: threadId,
+          cwd,
+          timestamp,
+          ...(parent === undefined ? {} : parentMetadata(parent, parentField)),
+        },
       },
-    },
-    legacyUsageRecord(usage),
-  ]);
+      ...events,
+    ],
+    archived,
+  );
+}
+
+export function writeSession(
+  home: string,
+  threadId: string,
+  usage: Record<string, number>,
+  metadata?: SessionMetadata,
+): Promise<string> {
+  return writeSessionEvents(
+    home,
+    threadId,
+    [legacyUsageRecord(usage)],
+    metadata,
+  );
 }

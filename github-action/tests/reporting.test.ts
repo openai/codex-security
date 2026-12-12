@@ -10,9 +10,11 @@ function summarize(fields: Partial<ScanResults>, inputs: Record<string, string> 
     findings:[], errors:[], paths:{resultsDirectory:'', manifestPath:'', jsonPath:'', coveragePath:'', sarifPath:''},
     ...fields,
   };
-  return resultSummary(result, parseInputs(name => inputs[name] ?? '', '/checkout'), {
+  const summary = resultSummary(result, parseInputs(name => inputs[name] ?? '', '/checkout'), {
     repository:'/checkout', scannedSha:'a'.repeat(40), analysisRef:'refs/heads/main', publishable:true, emptyDiff:false,
   });
+  assert.ok(Buffer.byteLength(summary) <= 58_000);
+  return summary;
 }
 
 test('normalization removes controls while preserving the full diagnostic', () => {
@@ -30,35 +32,71 @@ test('truncation drops only the first half of a split surrogate pair', () => {
   assert.equal(plain(unpaired, 200), unpaired);
   assert.equal(plain(unpaired + 'x', 200), unpaired);
 });
-test('the summary counts findings past its display limit', () => {
-  const finding = {severity:'low', title:'Finding', summary:'Summary'} as const;
-  assert.match(summarize({findings:Array(31).fill(finding)}), /1 additional finding is/);
-  assert.match(summarize({findings:Array(32).fill(finding)}), /2 additional findings are/);
+
+test('an exact byte fit keeps the whole scope note, and a larger one is counted as omitted', () => {
+  const limitations = Array<string>(14).fill('x'.repeat(4000));
+  const render = (last: string) => summarize({scopeLimitations: [...limitations, last]});
+  const fill = 'x'.repeat(58_000 - Buffer.byteLength(render('😀')));
+  const exact = render(fill + '😀');
+  assert.equal(Buffer.byteLength(exact), 58_000);
+  assert.ok(exact.includes(fill + '😀'));
+  assert.doesNotMatch(exact, /Omitted from this summary/);
+  const larger = render(fill + '😀x');
+  assert.doesNotMatch(larger, /😀/);
+  assert.match(larger, /Omitted from this summary:.*scope limitations: 1/);
+  assert.ok(larger.includes('Use the action outputs'));
+  const full = [...limitations, fill + '😀'];
+  const failure = summarize({scopeLimitations: full, scanStatus:'failed', reportStatus:'partial'});
+  assert.match(failure, /Scope limitations.*SARIF report is unavailable.*Scan execution failed/s);
+  assert.match(failure, /Omitted from this summary:.*scope limitations: 1/);
+  const crowded = summarize({scopeLimitations: [...full, 'one more']});
+  assert.match(crowded, /Omitted from this summary:.*scope limitations: 2/);
 });
 
-test('multiline finding text cannot introduce Markdown, raw HTML or mentions', () => {
-  const title = 'Title\n\n![preview](url)\r\n\r\n<img> @someone';
-  const summary = summarize({findings:[{severity:'high', title, summary:'</pre>\n\n<script>'}]});
-  assert.ok(summary.includes('Title&#10;&#10;!&#91;preview&#93;(url)&#13;&#10;&#13;&#10;&lt;img&gt; &#64;someone'));
-  assert.ok(summary.includes('&lt;/pre&gt;&#10;&#10;&lt;script&gt;'));
-  const lower = summary.toLowerCase();
-  for (const fragment of ['<img', '<script', '@someone']) {
-    assert.ok(!lower.includes(fragment), fragment);
-  }
+test('long multibyte findings keep complete blocks and count every omission', () => {
+  const finding = {severity:'high', title:'Finding', summary:'&😀'.repeat(360)} as const;
+  const summary = summarize({findings:Array(31).fill(finding), deferredCount:2});
+  const shown = summary.split('<h3>').length - 1;
+  assert.ok(shown > 0 && shown < 30);
+  assert.equal(summary.split('</pre>').length - 1, shown);
+  assert.ok(summary.includes('**Deferred review items:** 2'));
+  assert.ok(summary.includes(`Omitted from this summary:** findings: ${31 - shown}`));
+  assert.ok(summary.includes('Use the action outputs'));
 });
 
-test('model, scope, source locations and diagnostics keep Markdown punctuation literal', () => {
-  const text = '_name_ *bold* [link](url) `code` ~~text~~';
+test('crowded summaries retain scope, diagnostics and the highest-severity findings in order', () => {
+  const note = 'n'.repeat(4000);
+  const finding = {severity:'high', title:'Finding', summary:'x'.repeat(1200)} as const;
   const summary = summarize({
-    errors:['error: ' + text],
-    findings:[{severity:'high', title:'finding: ' + text, summary:'detail: ' + text, path:'pkg/__init__.py', startLine:12}],
-  }, {model:'model: ' + text, paths:'src/__main__.py'});
-  const escaped = '&#95;name&#95; &#42;bold&#42; &#91;link&#93;(url) &#96;code&#96; &#126;&#126;text&#126;&#126;';
-  for (const prefix of ['error', 'finding', 'detail', 'model']) {
-    assert.ok(summary.includes(prefix + ': ' + escaped), prefix);
-  }
-  assert.ok(summary.includes('src/&#95;&#95;main&#95;&#95;.py'));
-  assert.ok(summary.includes('pkg/&#95;&#95;init&#95;&#95;.py:12'));
+    scopeLimitations:Array(13).fill(note), errors:['Diagnostic'],
+    findings:[...Array(29).fill(finding), {severity:'low', title:'Short', summary:'Fits'}],
+  });
+  assert.equal(summary.split(note).length - 1, 13);
+  assert.match(summary, /Deferred review items.*Scope limitations.*<pre>Diagnostic<\/pre>.*<h3>HIGH: Finding/s);
+  assert.doesNotMatch(summary, /LOW: Short/);
+  assert.match(summary, /Omitted from this summary:\*\* findings: [1-9]/);
+});
+
+test('the summary counts findings and diagnostics past their display limits', () => {
+  const finding = {severity:'low', title:'Finding', summary:'Summary'} as const;
+  const summary = summarize({findings:Array(32).fill(finding), errors:Array(11).fill('Warning')});
+  assert.match(summary, /Omitted from this summary:.*diagnostics: 1.*findings: 2/);
+});
+
+test('HTML and multiline Markdown stay literal in each report field', () => {
+  const title = '<img src="x"> @me\n\n![image](https://example.invalid)\r\n\r\n[link](url)';
+  const summary = "line one\n\n</pre><script>_a_ *b* `c` ~~d~~ & 'x' \\";
+  const report = summarize({
+    findings: [{severity: 'high', title, summary, path: 'pkg/__init__.py', startLine: 1}],
+    errors: ['*error*'], scopeLimitations: ['<limit>'],
+  }, {paths: 'pkg/_entry_.py', model: 'model_name'});
+  for (const literal of [
+    '<h3>HIGH: &lt;img src=&quot;x&quot;&gt; &#64;me&#10;&#10;!&#91;image&#93;(https://example.invalid)&#13;&#10;&#13;&#10;&#91;link&#93;(url)</h3>',
+    '<pre>line one&#10;&#10;&lt;/pre&gt;&lt;script&gt;&#95;a&#95; &#42;b&#42; &#96;c&#96; &#126;&#126;d&#126;&#126; &amp; &#39;x&#39; &#92;</pre>',
+    '<code>pkg/&#95;&#95;init&#95;&#95;.py:1</code>',
+    '<code>pkg/&#95;entry&#95;.py</code>', '<code>model&#95;name</code>', '<pre>&#42;error&#42;</pre>', '- &lt;limit&gt;',
+  ]) assert.ok(report.includes(literal), literal);
+  assert.doesNotMatch(report, /<img|<script/);
 });
 
 test('summary shows configured provider, measured tokens and available cost estimates', () => {

@@ -1,8 +1,10 @@
-import { stat } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { realpath, stat } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { basename, dirname, resolve } from "node:path";
 
-export async function resolveNpm() {
-  const nodeDirectory = dirname(process.execPath);
+export async function resolveNpm(nodePath = process.execPath) {
+  const nodeDirectory = dirname(nodePath);
   const candidates = [
     process.env.npm_execpath,
     resolve(nodeDirectory, "../lib/node_modules/npm/bin/npm-cli.js"),
@@ -20,7 +22,7 @@ export async function resolveNpm() {
 
     try {
       if ((await stat(candidate)).isFile()) {
-        return { command: process.execPath, args: [candidate] };
+        return { command: nodePath, args: [candidate] };
       }
     } catch (error) {
       if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
@@ -32,4 +34,28 @@ export async function resolveNpm() {
   }
 
   return { command: "npm", args: [] };
+}
+
+export async function resolveNpmTar() {
+  const node = await realpath(
+    globalThis.Bun?.which("node") ?? process.execPath,
+  );
+  const npm = await resolveNpm(node);
+  // A Unix npm on PATH may be a shim for a separate Node installation.
+  const cli =
+    npm.args[0] ??
+    execFileSync(
+      npm.command,
+      [
+        "exec",
+        "--offline",
+        "--ignore-scripts",
+        "--call",
+        'printf %s "$npm_execpath"',
+      ],
+      { cwd: dirname(node), encoding: "utf8", stdio: "pipe" },
+    );
+  // Pacote extracts npm packages with its own resolved version of tar.
+  const pacote = createRequire(await realpath(cli)).resolve("pacote");
+  return createRequire(pacote)("tar");
 }

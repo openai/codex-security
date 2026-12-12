@@ -9,7 +9,7 @@ import { DefaultArtifactClient } from '@actions/artifact';
 import { BlobClient } from '@azure/storage-blob';
 import { runAction } from '../src/main.ts';
 import { parse } from 'yaml';
-import { runtimeEnvironment, type Runtime } from '../src/runtime.ts';
+import { SUPPORTED_CLI_VERSION, type Runtime } from '../src/runtime.ts';
 import type { ProcessResult } from '../src/process.ts';
 import { initGitFixture, outputValues, testDirectory, preserveEnvironment, copyCompletedScan } from './fixtures.ts';
 
@@ -19,12 +19,18 @@ type Scenario = 'schedule' | 'pr' | 'policy-pr' | 'empty-pr';
 const inputNames = Object.keys(parse(await readFile(new URL('../../action.yml', import.meta.url), 'utf8')).inputs);
 const inputKey = (name: string): string => `INPUT_${name.toUpperCase()}`;
 
-function assertAttribution(args: readonly string[], provider: string): void {
-  assert.deepEqual(args.flatMap((arg, index) => arg === '--codex' ? [args[index + 1]] : []), [
+function assertFlag(args: readonly string[], flag: string, ...values: string[]) {
+  assert.deepEqual(args.flatMap((arg, index) => arg === flag ? [args[index + 1]] : []), values, flag);
+}
+
+function assertProvider(args: readonly string[], provider: string, auth: string) {
+  assertFlag(args, '--provider', provider);
+  assertFlag(args, '--auth', auth);
+  assertFlag(args, '--codex',
     'analytics.enabled=false',
     'responses_api_metadata.codex_security_integration="github_action"',
     `responses_api_metadata.codex_security_provider="${provider}"`,
-  ]);
+  );
 }
 
 async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUrl = 'https://github.com') {
@@ -65,13 +71,11 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
     root: join(root, 'runtime'), home: join(root, 'runtime/home'), codexHome: join(root, 'runtime/codex'),
     stateDirectory: join(root, 'runtime/state'), resultsDirectory: join(root, 'results'),
     nodePath: '/never-executed/node', cliPath: '/never-executed/cli.js',
-    env: (credentials) => runtimeEnvironment(runtime, credentials),
   };
   let setups = 0;
   let processes = 0;
   let cleanups = 0;
   const configuration: { exitCode?: number; missingSarif?: boolean; mutateCheckout?: boolean; cleanupFails?: boolean; cliFailure?: boolean; scanProcess?: Partial<ProcessResult>; scanResult?: (value: any) => void; missingReport?: string; prepare?: () => void | Promise<void> } = {};
-  let scanOutput = '';
   let summary = '';
   t.mock.method(core.summary, 'write', async () => {
     summary = core.summary.stringify();
@@ -80,7 +84,7 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
   });
   let capturedArgs: readonly string[] = [];
   let capturedEnvironment: NodeJS.ProcessEnv = {};
-  async function reports(): Promise<void> {
+  async function reports(): Promise<string> {
     const scanSha = git('rev-parse', 'HEAD');
     const fixture = await copyCompletedScan(runtime.resultsDirectory, scanSha);
     const {manifest, coverage, sarifPath} = fixture;
@@ -97,13 +101,14 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
     if (configuration.missingSarif) await rm(sarifPath);
     const value = {...fixture, sarifPath: configuration.missingSarif ? null : sarifPath, cost: {estimatedUsd: 0.125}};
     configuration.scanResult?.(value);
+    await writeFile(join(runtime.resultsDirectory, 'findings.json'), JSON.stringify(value.findings));
     await writeFile(join(runtime.resultsDirectory, 'coverage.json'), JSON.stringify(coverage));
     await writeFile(join(runtime.resultsDirectory, 'scan-manifest.json'), JSON.stringify(manifest));
-    scanOutput = JSON.stringify(value);
     if (configuration.missingReport) await rm(join(runtime.resultsDirectory, configuration.missingReport));
+    return JSON.stringify(value);
   }
   return {
-    repository, sha, git,
+    repository, base, sha, git,
     setInput: (name: string, value: string) => { process.env[inputKey(name)] = value; },
     configure: (options: typeof configuration) => Object.assign(configuration, options),
     run: async () => {
@@ -120,13 +125,14 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
       try {
         process.exitCode = 0;
         await runAction(root, {
-          setupRuntime: async (options) => { setups++; options.log?.('Synthetic provisioning output.'); await configuration.prepare?.(); await reports(); return runtime; },
+          setupRuntime: async (options) => { setups++; options.log?.('Synthetic provisioning output.'); await configuration.prepare?.(); return runtime; },
           cleanupRuntime: async () => { cleanups++; if (configuration.cleanupFails) throw new Error('Synthetic cleanup failure'); },
           runProcess: async (_executable, args, options): Promise<ProcessResult> => {
             processes++; capturedArgs = args; capturedEnvironment = options.env;
             options.log?.('[codex-security] Synthetic live CLI progress.');
+            const scanOutput = await reports();
             if (configuration.mutateCheckout) await writeFile(join(repository, 'app.txt'), 'modified while scanning\n');
-            return { exitCode: configuration.exitCode ?? (process.env['INPUT_FAIL-ON-SEVERITY'] === 'high' ? 1 : 0), signal: null,
+            return { exitCode: configuration.exitCode ?? 0, signal: null,
               stdout: configuration.cliFailure ? JSON.stringify({status: 'failed', code: 'SCAN_FAILED', message: 'Synthetic API authentication failure.'}) : scanOutput,
               stderr: '', interrupted: false, timedOut: false, ...configuration.scanProcess };
           },
@@ -139,21 +145,37 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
   };
 }
 
-test('enterprise PR severity failure retains SARIF and annotations despite unrelated scope notes', async (t) => {
-  const app = await harness(t, 'pr', enterprise); app.setInput('fail-on-severity', 'high'); app.configure({ exitCode: 1, scanResult: value => {
-    value.coverage.completeness = 'partial';
-    value.coverage.deferred = [{reason: 'Dependency validation remains unavailable.'}];
-  }});
-  app.setInput('model', 'gpt-5.6-luna'); app.setInput('effort', 'medium');
+test('enterprise Bedrock PR forwards the captured session and threshold and retains SARIF on policy failure', async (t) => {
+  const app = await harness(t, 'pr', enterprise);
+  app.setInput('fail-on-severity', 'high');
+  app.setInput('provider', 'amazon-bedrock');
+  app.setInput('model', 'openai.synthetic-model');
+  app.setInput('effort', 'medium');
+  delete process.env.OPENAI_API_KEY;
+  process.env.AWS_SESSION_TOKEN = 'synthetic-session-token';
+  app.configure({
+    exitCode: 1,
+    prepare: () => { process.env.AWS_SESSION_TOKEN = 'changed-during-setup'; },
+    scanResult: value => {
+      value.coverage.completeness = 'partial';
+      value.coverage.deferred = [{reason: 'Dependency validation remains unavailable.'}];
+    },
+  });
   app.setInput('annotations', ''); // Use the default, as in the README's PR workflow.
   const result = await app.run();
   assert.equal(result.exitCode, 1); assert.equal(result.setups, 1); assert.equal(result.cleanups, 1);
   assert.equal(result.outputs['scan-status'], 'completed'); assert.equal(result.outputs['policy-status'], 'failed');
   assert.equal(result.outputs['sarif-upload-ready'], 'true'); assert.equal(result.outputs['analysis-ref'], 'refs/pull/4/head');
   assert.equal(result.outputs['scanned-sha'], app.sha); assert.equal(result.outputs['high-count'], '1');
+  assert.equal(result.outputs['deferred-count'], '1');
   const sarif = JSON.parse(await readFile(result.outputs['sarif-path'], 'utf8'));
   assert.equal(sarif.runs[0].versionControlProvenance[0].repositoryUri, `${enterprise}/example/repo`);
-  assert.ok(result.args.includes('--model=gpt-5.6-luna'));
+  assertFlag(result.args, '--diff', app.base);
+  assertFlag(result.args, '--head', app.sha);
+  assertFlag(result.args, '--fail-on-severity', 'high');
+  assertProvider(result.args, 'amazon-bedrock', 'auto');
+  assert.equal(result.environment.AWS_SESSION_TOKEN, 'synthetic-session-token');
+  assert.ok(result.args.includes('--model=openai.synthetic-model'));
   assert.ok(result.args.includes('--effort=medium'));
   assert.ok(!result.args.includes('--max-cost'));
   assert.match(result.logs, /::error::Scan completed\. Findings meet the configured failure threshold\./);
@@ -173,7 +195,7 @@ test('a Critical finding after 50 Low findings leads the PR summary and annotati
   const app = await harness(t, 'pr');
   app.setInput('fail-on-severity', 'high');
   app.setInput('annotations', 'true');
-  app.configure({ scanResult: value => {
+  app.configure({ exitCode: 1, scanResult: value => {
     const [finding] = value.findings.findings;
     const lowFindings = Array.from({ length: 50 }, (_, i) => ({
       ...finding, title: `Low finding ${i + 1}`, severity: { level: 'low' },
@@ -192,17 +214,26 @@ test('a Critical finding after 50 Low findings leads the PR summary and annotati
   assert.match(annotations[1], /title=LOW%3A Low finding 1/);
 });
 
+test('a failed runtime setup leaves the installed CLI version empty', async (t) => {
+  const app = await harness(t);
+  app.configure({prepare: () => { throw new Error('Synthetic setup failure'); }});
+  const result = await app.run();
+  assert.match(result.logs, /Synthetic setup failure/);
+  assert.equal(result.outputs['cli-version'], '');
+});
+
 test('scheduled complete report-only scan succeeds', async (t) => {
   const app = await harness(t);
   process.env.INPUT_FOO = 'unrelated workflow value';
   app.setInput('effort', 'medium');
   app.configure({scanResult: value => {
-    value.turn = {usage: {input_tokens: 1200, output_tokens: 50}};
+    value.turn = {usage: {input_tokens: 1200, cached_input_tokens: 0, output_tokens: 50}};
   }});
   const result = await app.run();
-  assertAttribution(result.args, 'openai');
+  assertProvider(result.args, 'openai', 'api-key');
   assert.ok(result.args.includes('--effort=medium'));
   assert.equal(result.exitCode, 0); assert.equal(result.outputs['scan-status'], 'completed');
+  assert.equal(result.outputs['cli-version'], SUPPORTED_CLI_VERSION);
   assert.equal(result.outputs['policy-status'], 'passed'); assert.equal(result.outputs['sarif-upload-ready'], 'true');
   assert.equal(result.outputs['report-status'], 'ready'); assert.equal(result.cleanups, 1);
   assert.equal(result.outputs['analysis-ref'], 'refs/heads/main');
@@ -219,27 +250,34 @@ test('scheduled complete report-only scan succeeds', async (t) => {
   assert.match(result.summary, /\*\*Scan completed\. Findings are reported without failing the job\.\*\*/);
 });
 
-test('findings below the threshold pass with an explicit outcome', async (t) => {
+for (const [max, expected] of [
+  [0.125001, '$0.1250'],
+  [undefined, '$0.1250'],
+  [0.25, '$0.1250–$0.2500'],
+  [null, '$0.1250 (upper estimate unavailable)'],
+] as const) {
+  test(`scan log and summary agree on estimated cost with max ${max}`, async (t) => {
+    const app = await harness(t);
+    app.configure({scanResult: value => {
+      value.cost.estimatedUsdRange = {min: 0.125, max};
+    }});
+    const result = await app.run();
+    assert.equal(result.exitCode, 0);
+    assert.ok(result.summary.includes(`**Estimated cost:** ${expected}`));
+    assert.ok(result.logs.includes(`Estimated cost: ${expected}.`));
+    assert.equal(result.outputs['estimated-cost'], '0.125');
+  });
+}
+
+test('Bedrock findings below the threshold pass with an explicit outcome', async (t) => {
   const app = await harness(t); app.setInput('fail-on-severity', 'critical');
+  app.setInput('provider', 'amazon-bedrock'); app.setInput('model', 'openai.synthetic-model');
+  delete process.env.OPENAI_API_KEY;
   const result = await app.run();
   assert.equal(result.exitCode, 0);
   assert.equal(result.outputs['high-count'], '1');
   assert.match(result.logs, /Scan completed\. No findings meet the failure threshold\./);
   assert.match(result.summary, /\*\*Scan completed\. No findings meet the failure threshold\.\*\*/);
-});
-
-test('Bedrock uses the AWS session captured before setup without requiring an OpenAI key', async t => {
-  const app = await harness(t, 'pr');
-  app.setInput('provider', 'amazon-bedrock');
-  app.setInput('model', 'openai.synthetic-model');
-  delete process.env.OPENAI_API_KEY;
-  process.env.AWS_SESSION_TOKEN = 'synthetic-session-token';
-  app.configure({prepare: () => { process.env.AWS_SESSION_TOKEN = 'changed-during-setup'; }});
-  const result = await app.run();
-  assert.equal(result.exitCode, 0);
-  assertAttribution(result.args, 'amazon-bedrock');
-  assert.equal(result.args[result.args.indexOf('--auth') + 1], 'auto');
-  assert.equal(result.environment.AWS_SESSION_TOKEN, 'synthetic-session-token');
 });
 
 for (const [provider, key, mode] of [['openrouter', 'OPENROUTER_API_KEY', 'standard'], ['fireworks', 'FIREWORKS_API_KEY', 'deep']]) {
@@ -252,9 +290,7 @@ for (const [provider, key, mode] of [['openrouter', 'OPENROUTER_API_KEY', 'stand
     app.configure({prepare: () => { process.env[key] = 'changed-during-setup'; }});
     const result = await app.run();
     assert.equal(result.exitCode, 0); assert.equal(result.outputs['scan-status'], 'completed');
-    assert.equal(result.args[result.args.indexOf('--provider') + 1], provider);
-    assertAttribution(result.args, provider);
-    assert.equal(result.args[result.args.indexOf('--auth') + 1], 'api-key');
+    assertProvider(result.args, provider, 'api-key');
     assert.equal(result.environment[key], expectedKey);
     for (const other of ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENROUTER_API_KEY', 'FIREWORKS_API_KEY', 'AWS_SESSION_TOKEN', 'GITHUB_TOKEN'])
       if (other !== key) assert.equal(result.environment[other], undefined);
@@ -317,17 +353,18 @@ test('cleanup failure fails the job and appears in the summary and final error',
   assert.match(result.summary, /Runtime cleanup failed\.\*\*/);
 });
 
-for (const threshold of ['none', 'high']) {
+for (const [threshold, exitCode, policy] of [['none', 0, 'passed'], ['high', 1, 'failed']] as const) {
   test(`summary write failure preserves the scan result with severity threshold ${threshold}`, async (t) => {
     const app = await harness(t);
     app.setInput('summary', 'true'); app.setInput('fail-on-severity', threshold);
+    app.configure({exitCode});
     app.setInput('upload-artifacts', 'true');
     const upload = t.mock.method(DefaultArtifactClient.prototype, 'uploadArtifact', async () => ({id: 2468, size: 1}));
     t.mock.method(core.summary, 'write', async () => { throw new Error('Synthetic summary write failure'); });
     const result = await app.run();
-    assert.equal(result.exitCode, threshold === 'none' ? 0 : 1);
+    assert.equal(result.exitCode, exitCode);
     assert.equal(result.outputs['scan-status'], 'completed');
-    assert.equal(result.outputs['policy-status'], threshold === 'none' ? 'passed' : 'failed');
+    assert.equal(result.outputs['policy-status'], policy);
     assert.equal(result.outputs['report-status'], 'ready');
     assert.equal(result.outputs['sarif-upload-ready'], 'true');
     assert.ok(result.outputs['sarif-path']);
@@ -340,10 +377,15 @@ for (const threshold of ['none', 'high']) {
 test('configuration diagnostics preserve values and cannot inject runner commands', async (t) => {
   const app = await harness(t);
   app.setInput('model', 'synthetic-offline-test-key\u2028::error::injected');
+  const effort = 'custom_effort\n::notice::example';
+  app.setInput('effort', effort);
   const result = await app.run();
   const logs = result.logs;
   assert.match(logs, /synthetic-offline-test-key/);
   assert.doesNotMatch(logs, /^::error::injected/m);
+  assert.match(logs, /^\[codex-security\] ::notice::example/m);
+  assert.match(result.summary, /<code>custom&#95;effort&#10;::notice::example<\/code>/);
+  assert.ok(result.args.includes('--effort=' + effort));
   assert.doesNotMatch(logs, /\[REDACTED\]/);
 });
 
@@ -368,6 +410,9 @@ test('scope exclusions and deferred notes do not fail completed scans or make fi
   assert.match(result.logs, /Findings:.*high: 1/);
   assert.doesNotMatch(result.logs, /Provisional|Scan coverage is partial|::error::/);
   assert.doesNotMatch(result.summary, /provisional|not evaluated|not-evaluated/i);
+  assert.ok(result.summary.includes('**Deferred review items:** 1'));
+  assert.match(result.logs, /Deferred review items: 1\./);
+  assert.doesNotMatch(result.summary, /Dependency/);
   const coverage = JSON.parse(await readFile(result.outputs['coverage-path'], 'utf8'));
   assert.equal(coverage.deferred[0].reason, 'Dependency <example> unavailable; validation deferred.');
 });
@@ -419,6 +464,20 @@ for (const missingReport of ['scan-manifest.json', 'findings.json', 'coverage.js
     assert.equal(result.exitCode, 1); assert.equal(result.outputs['report-status'], 'failed');
     assert.equal(result.outputs['json-path'], ''); assert.equal(result.outputs['sarif-upload-ready'], 'false');
     assert.match(result.logs, /required reporting failed/);
+  });
+}
+
+for (const kind of ['git_revision', 'git_diff']) {
+  test(`PR scans reject a mismatched ${kind} target even with a matching head`, async (t) => {
+    const app = await harness(t, 'pr');
+    app.configure({scanResult: value => {
+      value.manifest.scan.target = {kind, revision: app.sha, headRevision: app.sha, baseRevision: app.sha};
+    }});
+    const result = await app.run();
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.outputs['scan-status'], 'failed');
+    assert.equal(result.outputs['json-path'], '');
+    assert.equal(result.outputs['sarif-upload-ready'], 'false');
   });
 }
 
@@ -507,6 +566,7 @@ test('verified empty PR diff satisfies enforcement without credentials or a scan
   assert.equal(result.processes, 0);
   assert.equal(result.outputs['scan-status'], 'skipped');
   assert.equal(result.outputs['skip-reason'], 'empty-diff');
+  assert.equal(result.outputs['cli-version'], '');
   assert.equal(result.outputs['policy-status'], 'not-evaluated');
   assert.equal(result.outputs['high-count'], '');
   assert.equal(result.outputs['sarif-upload-ready'], 'false');
@@ -530,8 +590,8 @@ test('enterprise Deep scan forwards its budget and links all uploaded reports on
   const result = await app.run();
   assert.equal(result.exitCode, 0, result.logs);
   assert.equal(result.cleanups, 1);
-  assert.equal(result.args[result.args.indexOf('--mode') + 1], 'deep');
-  assert.equal(result.args[result.args.indexOf('--max-time') + 1], '90');
+  assertFlag(result.args, '--mode', 'deep');
+  assertFlag(result.args, '--max-time', '90');
   assert.equal(result.outputs['analysis-ref'], 'refs/heads/main');
   assert.equal(result.outputs['sarif-upload-ready'], 'true');
   assert.equal(upload.mock.callCount(), 1);
@@ -555,6 +615,7 @@ test('disabled summary leaves requested artifact upload and scan outcome intact'
   const upload = t.mock.method(DefaultArtifactClient.prototype, 'uploadArtifact', async () => ({id: 2468, size: 1}));
   const result = await app.run();
   assert.equal(result.exitCode, 0); assert.equal(upload.mock.callCount(), 1); assert.equal(result.summary, '');
+  assert.equal(result.outputs['deferred-count'], '0');
   assert.equal(result.outputs['report-status'], 'ready');
 });
 
@@ -613,7 +674,7 @@ test('missing optional CLI SARIF preserves a successful scan and uploads the rem
 
 test('missing SARIF does not mask a findings threshold failure', async (t) => {
   const app = await harness(t); app.setInput('fail-on-severity', 'high');
-  app.configure({missingSarif: true});
+  app.configure({exitCode: 1, missingSarif: true});
   const result = await app.run();
   assert.equal(result.exitCode, 1); assert.equal(result.outputs['scan-status'], 'completed');
   assert.equal(result.outputs['policy-status'], 'failed'); assert.equal(result.outputs['report-status'], 'partial');
@@ -730,6 +791,24 @@ test('valid empty findings publish zero counts', async (t) => {
   assert.doesNotMatch(result.summary, /Scope limitations/);
 });
 
+for (const deferredCount of [0, 2, undefined]) {
+  test(`the summary distinguishes ${deferredCount ?? 'unknown'} deferred items from zero findings`, async t => {
+    const app = await harness(t);
+    app.configure({scanResult: value => {
+      value.findings.findings = [];
+      delete value.coverage;
+      delete value.manifest.scan.coverageRef;
+      value.review = value.manifest.scan.review = {excludedPaths: [], deferredCount};
+    }});
+    const result = await app.run();
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.outputs['policy-status'], 'passed');
+    assert.equal(result.outputs['sarif-upload-ready'], 'true');
+    assert.equal(result.outputs['deferred-count'], String(deferredCount ?? ''));
+    assert.ok(result.summary.includes(`**Deferred review items:** ${deferredCount ?? 'unavailable'}`));
+  });
+}
+
 test('the job summary shows scope limitations from a completed scan with zero findings', async t => {
   const app = await harness(t);
   app.setInput('fail-on-severity', 'high');
@@ -758,4 +837,16 @@ test('changed checkout during a committed diff scan fails', async (t) => {
   assert.equal(result.outputs['scan-status'], 'failed');
   assert.equal(result.outputs['sarif-upload-ready'], 'false');
   assert.match(result.summary, /source checkout changed/);
+});
+
+test('missing output tokens leave findings and estimated cost available', async (t) => {
+  const app = await harness(t);
+  app.configure({scanResult: value => {
+    value.turn = {usage: {input_tokens: 1200, cached_input_tokens: 0}};
+  }});
+  const result = await app.run();
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.outputs['sarif-upload-ready'], 'true');
+  assert.ok(result.summary.includes('**Tokens:** unavailable · **Estimated cost:** $0.1250'));
+  assert.equal(result.outputs['high-count'], '1');
 });
