@@ -1008,22 +1008,31 @@ export class ScanDashboard {
       "Progress".length,
       ...visible.map(({ progress }) => progress.length),
     );
-    const costs = this.#showCost
+    const remaining = width - 17 - progressWidth;
+    const minimumNameWidth = 10;
+    const fullStatusWidth = Math.max(
+      "Status".length,
+      ...visible.map(({ status }) => stringWidth(status)),
+    );
+    let costs = this.#showCost
       ? this.#components.map(({ dashboard }) => dashboard.#componentCostLabel())
       : [];
+    // Keep the current statuses readable before adding pricing assumptions.
+    // Worker and total details still include those assumptions.
+    const availableForCost = remaining - minimumNameWidth - fullStatusWidth - 1;
+    if (costs.some((label) => label.length > availableForCost))
+      costs = costs.map((label) => label.split(" (")[0]!);
     const costWidth = Math.max(8, ...costs.map((label) => label.length));
-    const nameAndStatusWidth =
-      width - 17 - progressWidth - (this.#showCost ? costWidth + 1 : 0);
-    // When space is tight, share the original 35 status and progress columns
-    // so adding the unit doesn't push the cost amount offscreen.
+    const nameAndStatusWidth = remaining - (this.#showCost ? costWidth + 1 : 0);
+    // Reserve the price and finding count before allocating label columns.
     const statusWidth = Math.min(
-      Math.max(
-        "Status".length,
-        ...visible.map(({ status }) => stringWidth(status)),
-      ),
-      Math.max("Status".length, 35 - progressWidth, nameAndStatusWidth - 10),
+      fullStatusWidth,
+      Math.max("Status".length, nameAndStatusWidth - minimumNameWidth),
     );
-    const nameWidth = Math.max(10, nameAndStatusWidth - statusWidth);
+    const nameWidth = Math.max(
+      minimumNameWidth,
+      nameAndStatusWidth - statusWidth,
+    );
     const row = (
       marker: string,
       name: string,
@@ -1062,19 +1071,24 @@ export class ScanDashboard {
           0,
         ),
       );
-    if (this.#compactComponents(costLines)) {
+    if (
+      this.#compactComponents(costLines) ||
+      nameAndStatusWidth < minimumNameWidth + "Status".length
+    ) {
       const height = Math.max(1, this.#stream.rows ?? 24);
-      const item = visible[0];
+      const item = visible[this.#selectedComponent - first];
       const heading = [
         `COMPONENTS  ${count("completed")} done · ${count("started")} running`,
         `${count("pending")} queued · ${formatComponentFailures(count("failed"), notStarted)}`,
         ...(item === undefined
           ? [this.#stage]
           : [
-              `› ${first + 1}/${this.#components.length} ${item.receipt.name}`,
+              `› ${this.#selectedComponent + 1}/${this.#components.length} ${item.receipt.name}`,
               `${item.status} · ${item.progress}`,
               `Findings: ${item.receipt.findingCount ?? "—"}`,
-              ...(this.#showCost ? [`Cost: ${costs[first]}`] : []),
+              ...(this.#showCost
+                ? wrapActivity("Cost: ", costs[this.#selectedComponent]!, width)
+                : []),
               ...(item.receipt.error ? [item.receipt.error] : []),
             ]),
       ];

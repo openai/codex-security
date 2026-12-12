@@ -1506,3 +1506,18 @@ test.each(["yaml", "toon", "json"])(
     expect(message).toContain(missing);
   },
 );
+
+test("init escapes line separators in Markdown and creates the literal path", async () => {
+  const { root } = await fixture({});
+  const name = "first\u2028second.yaml";
+  const cli = captureCli(main, "stdout");
+  expect(
+    await cli.run(
+      ["init", name, "--format=md"],
+      dependencies({ currentDirectory: root }),
+    ),
+  ).toBe(0);
+  expect(cli.text()).not.toContain(name);
+  expect(cli.text()).toContain("u2028second.yaml");
+  expect(await readFile(join(root, name), "utf8")).toBeTruthy();
+});

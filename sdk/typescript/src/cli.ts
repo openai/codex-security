@@ -438,6 +438,7 @@ import {
 } from "./scan-logs.js";
 import { sendFeedback } from "./feedback.js";
 import {
+  isMockScan,
   renderScanHistory,
   savedScanTimestamps,
   type HistoryCommand,
@@ -3135,6 +3136,12 @@ export async function main(
     }, selection);
   const useInteractiveHistory = (format: string) =>
     useDefaultOutput(format) && output.isTTY === true;
+  // Transformed reports travel through Incur as JSON. Escape Markdown fields
+  // before a filter drops their names or a token window measures their text.
+  const historyData = <T>(result: T): T =>
+    frameworkFlags.reportFormat === "md"
+      ? (markdownHistory(result) as T)
+      : result;
   const presentHistory = <T extends JsonObject | undefined>(
     result: T,
     command: HistoryCommand,
@@ -3147,7 +3154,7 @@ export async function main(
     } = {},
   ): T => {
     if (result === undefined || !useInteractiveHistory(format)) {
-      return result;
+      return historyData(result);
     }
     renderedOutput = renderScanHistory(result, command, {
       columns: output.columns,
@@ -3323,7 +3330,7 @@ export async function main(
             result.findings,
             output.columns || 96,
           );
-        return result;
+        return historyData(result);
       } catch (error) {
         if (controller.signal.aborted) {
           exitCode = controller.signal.reason === "SIGINT" ? 130 : 143;
@@ -3484,6 +3491,7 @@ export async function main(
       ],
       output: z.record(z.string(), z.unknown()).optional(),
       async run({ args: { scanId: requestedId = "latest" }, format }) {
+        setTerminalOutputFormat(format);
         const scanId = await resolveHistoryId(requestedId, "any");
         if (scanId === undefined) return;
         const result = await history(
@@ -3808,6 +3816,7 @@ export async function main(
       },
     });
   const reportPublicationError = (error: unknown, signal: unknown): void => {
+    signal ??= promptSignal(error);
     if (signal === "SIGINT" || signal === "SIGTERM") {
       const reason =
         signal === "SIGINT"
@@ -3949,7 +3958,7 @@ export async function main(
           controller.abort(signal);
         };
         const finishCancellation = (error?: unknown): boolean => {
-          const signal = controller.signal.reason;
+          const signal = controller.signal.reason ?? promptSignal(error);
           if (signal !== "SIGINT" && signal !== "SIGTERM") return false;
           const reason =
             signal === "SIGINT"
@@ -4199,7 +4208,11 @@ export async function main(
               return [
                 {
                   repository,
-                  findings,
+                  path:
+                    typeof targetPath === "string"
+                      ? escapeTerminalText(targetPath)
+                      : repository,
+                  findings: isMockScan(scan) ? `MOCK ${findings}` : findings,
                   age: publicationScanAge(timestamp, now),
                   scanId: shortScanId,
                   value: scanId,
@@ -4233,9 +4246,28 @@ export async function main(
             const ageWidth = columnWidth("AGE", "age");
             const remaining = width - findingsWidth - ageWidth - idWidth - 6;
             const stacked = remaining < "REPOSITORY".length;
+            const maximum = stacked
+              ? Math.max(1, width - idWidth - 2)
+              : remaining;
+            // Show the shortest distinguishing path suffix when labels collide.
+            for (const group of Map.groupBy(rows, (row) =>
+              fitLine(row.repository, maximum),
+            ).values()) {
+              const paths = [...new Set(group.map((row) => row.path))];
+              if (paths.length < 2) continue;
+              const suffix = (path: string, depth: number) =>
+                path.split(sep).slice(-depth).join(sep);
+              let depth = 1;
+              while (
+                new Set(paths.map((path) => suffix(path, depth))).size <
+                paths.length
+              )
+                depth++;
+              for (const row of group) row.repository = suffix(row.path, depth);
+            }
             const repositoryWidth = Math.min(
               columnWidth("REPOSITORY", "repository"),
-              stacked ? Math.max(1, width - idWidth - 2) : remaining,
+              maximum,
             );
             const header = stacked
               ? fitCell("REPOSITORY", repositoryWidth) + "  SCAN ID"
@@ -4258,7 +4290,10 @@ export async function main(
                     "  " +
                     row.scanId +
                     "\n  " +
-                    fitLine(row.findings + " · " + row.age, width)
+                    fitLine(
+                      row.findings + " · " + row.age,
+                      Math.max(1, width - 2),
+                    )
                   : [
                       fitCell(repository, repositoryWidth),
                       fitCell(row.findings, findingsWidth),
@@ -4266,6 +4301,7 @@ export async function main(
                       row.scanId,
                     ].join("  "),
                 short: `${repository} · ${row.scanId}`,
+                description: `${row.path} · ${escapeTerminalText(row.value)} · ${row.age}`,
                 value: row.value,
               };
             });
@@ -4845,7 +4881,7 @@ export async function main(
               };
             reportPublicationError(
               message,
-              controller.signal.aborted ? controller.signal.reason : undefined,
+              controller.signal.reason ?? promptSignal(error),
             );
             if (error instanceof ExternalPublicationError) {
               if (humanSummary)
@@ -8492,7 +8528,7 @@ export async function main(
               renderedOutput = `Created ${escapeTerminalText(path)}\n${preview}`;
             else writeOptionalDiagnostic(errorOutput, preview);
           }
-          return { path };
+          return { path: format === "md" ? escapeTerminalText(path) : path };
         } catch (error) {
           const exists = (error as NodeJS.ErrnoException).code === "EEXIST";
           failCommand(error, 2, exists ? preview : "");
@@ -13728,8 +13764,7 @@ async function executeScan(
       }
     }
   } catch (error) {
-    if (error instanceof Error && error.name === "ExitPromptError")
-      requestedSignal ??= "SIGINT";
+    if (promptSignal(error)) requestedSignal ??= "SIGINT";
     failed = true;
     failure = error;
   } finally {
@@ -14036,8 +14071,7 @@ async function executeScan(
       }
     }
   } catch (error) {
-    if (!(error instanceof Error && error.name === "ExitPromptError"))
-      throw error;
+    if (!promptSignal(error)) throw error;
     const message =
       "Patch review canceled by Ctrl-C. Saved scan results were kept.";
     errorOutput.write(`codex-security: ${message}\n`);
@@ -14468,6 +14502,22 @@ async function readDeepScanStop(
   };
 }
 
+// Escape single-line fields before Markdown adds its own line breaks.
+function markdownHistory(value: unknown, key = ""): unknown {
+  if (typeof value === "string" && /(?:title|path|targetSummary)$/iu.test(key))
+    return escapeTerminalText(value);
+  if (Array.isArray(value))
+    return value.map((entry) => markdownHistory(entry, key));
+  if (isJsonObject(value))
+    return Object.fromEntries(
+      Object.entries(value).map(([field, entry]) => [
+        field,
+        markdownHistory(entry, field),
+      ]),
+    );
+  return value;
+}
+
 function printScanReference(
   scan: JsonObject,
   output: Writable,
@@ -14479,6 +14529,7 @@ function printScanReference(
   const progress = scan["progress"] as JsonObject | undefined;
   const detail = [
     `Scan ${diagnosticValue(scanId)}`,
+    ...(isMockScan(scan) ? ["MOCK · synthetic results"] : []),
     ...(typeof progress?.["status"] === "string"
       ? [diagnosticValue(progress["status"])]
       : []),
@@ -14546,7 +14597,8 @@ function printScanSummary(
 ): void {
   const paint = (value: string, code: number | string): string =>
     color ? `\u001B[${code}m${value}\u001B[0m` : value;
-  const repositoryFindings = result.repositoryFindings;
+  const mock = result.manifest.scan.scope.runtimeStatus === "mock";
+  const repositoryFindings = mock ? undefined : result.repositoryFindings;
   const findings = repositoryFindings ?? result.findings.findings;
   const severities = new Map<SeverityLevel, number>();
   for (const finding of findings) {
@@ -14593,7 +14645,7 @@ function printScanSummary(
       (threatModelPath === null
         ? ""
         : `  ${paint("THREAT MODEL", "1;36")}  ${paint(errorMessage(threatModelPath), 4)}\n`) +
-      `\n  ${paint(result.manifest.scan.scope.runtimeStatus === "mock" ? "MOCK FINDINGS" : "FINDINGS", 1)}  ${paint(`${findingCount}${findingSummary === "" ? "" : ` (${findingSummary})`}`, findingColor)}\n` +
+      `\n  ${paint(mock ? "MOCK FINDINGS" : "FINDINGS", 1)}  ${paint(`${findingCount}${findingSummary === "" ? "" : ` (${findingSummary})`}`, findingColor)}\n` +
       `  ${paint("SCOPE", 1)}     ${formatCoverageScope({ mode: result.mode, ...result.manifest.scan.scope, explicitExclusions: result.review.excludedPaths.map((pattern) => ({ pattern, reason: "Excluded from review" })) })}\n` +
       (deferred !== undefined
         ? `  ${paint("DEFERRED", 1)}  ${formatItemCount(deferred, "review item")}\n`

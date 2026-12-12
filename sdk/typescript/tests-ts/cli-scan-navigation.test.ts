@@ -336,7 +336,18 @@ describe("scan navigation", () => {
   });
 
   test("mock scan completion points to its saved result without offering session logs", async () => {
-    const result = new ScanResult({ ...fakeResult(), threadId: "" });
+    const sample = fakeResult(["high"]);
+    const result = new ScanResult({
+      ...sample,
+      threadId: "",
+      repositoryFindings: sample.findings.findings.map((finding) => ({
+        ...finding,
+        scanId: sample.manifest.scan.id,
+        targetId: "target",
+        status: "open",
+        confirmedInLatestScan: true,
+      })),
+    });
     result.manifest.scan.scope.runtimeStatus = "mock";
     const cli = createCliTest(main, { stderr: true });
     expect(await cli.runCli(["scan", "--mock"], dependencies({ result }))).toBe(
@@ -346,6 +357,7 @@ describe("scan navigation", () => {
       `scans show ${result.manifest.scan.id}`,
     );
     expect(cli.stderr.text()).toContain("MOCK FINDINGS");
+    expect(cli.stderr.text()).not.toContain("confirmed in latest");
     const warning = cli.stderr.text().indexOf("Mock scan");
     expect(warning).toBeGreaterThanOrEqual(0);
     expect(cli.stderr.text().indexOf("\u001B[?1049h")).toBeGreaterThan(warning);

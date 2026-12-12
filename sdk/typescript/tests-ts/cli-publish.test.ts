@@ -835,6 +835,51 @@ describe("publish scan", () => {
     expect(select).not.toHaveBeenCalled();
   });
 
+  test.each([80, 32])(
+    "picker distinguishes checkouts and identifies mock findings at %d columns",
+    async (columns) => {
+      const dirs = await publicationScanDirectories(3);
+      const paths = [join("east", "app"), join("west", "app"), "X".repeat(120)];
+      const deps = dependencies({
+        onWorkbench: () => ({
+          scans: dirs.map((scanDir, i) => ({
+            scanId: "scan-00000" + i,
+            scanDir,
+            targetPath: paths[i]!,
+            findingCount: 120,
+            completedAt: "2030-01-01T12:00:00Z",
+            lifecycle: { mock: i === 1 },
+            progress: { status: "complete" },
+          })),
+        }),
+      });
+      deps.now = () => Date.parse("2030-01-01T12:00:30Z");
+      deps.publishPrompt = selectionPrompt(async (_, choices) => {
+        expect(choices[0]!.label).toContain(paths[0]!);
+        expect(choices[1]!.label).toContain(paths[1]!);
+        expect(choices[1]!.label).toContain("MOCK");
+        for (const choice of choices) {
+          for (const line of choice.label.split("\n"))
+            expect(stringWidth(line)).toBeLessThanOrEqual(columns - 3);
+          expect(choice.description).toContain(choice.value);
+        }
+        throw Object.assign(new Error("User canceled"), {
+          name: "ExitPromptError",
+        });
+      });
+      const stderr = captureCli(main, "stderr", true);
+      Object.assign(stderr.stream, { columns });
+      expect(
+        await stderr.run(
+          ["publish", "scan", ...DESTINATION_OPTIONS, "--dry-run"],
+          deps,
+        ),
+        stderr.text(),
+      ).toBe(130);
+      expect(stderr.text()).toContain("Publication canceled");
+    },
+  );
+
   test("aligns Unicode repository names and relative ages by terminal width with color disabled", async () => {
     const now = Date.parse("2030-01-01T12:00:00Z");
     const day = 86400;

@@ -259,6 +259,7 @@ test("mock scans preserve output protection and archive existing completed resul
       original,
     );
     expect(second.manifest.scan.id).not.toBe(first.manifest.scan.id);
+    expect(first.findings.findings).toHaveLength(12);
     expect(first.manifest.scan.mode).toBe("scoped_path");
     expect(first.manifest.scan.scope.includePaths).toEqual(["example.ts"]);
     const resumed = await client.run(repository, firstOptions);
@@ -371,6 +372,7 @@ test("mock scans bind clean Git, committed diff, and working-tree snapshots", as
     ]);
     expect(diff.findings.findings).toHaveLength(12);
     expect(diff.manifest.scan.target.kind).toBe("git_diff");
+    expect(diff.findings.findings).toHaveLength(12);
     expect(diff.manifest.scan.mode).toBe("branch_diff");
     await writeFile(
       join(repository, "example.ts"),
@@ -382,6 +384,7 @@ test("mock scans bind clean Git, committed diff, and working-tree snapshots", as
     });
     expect(workingTree.findings.findings).toHaveLength(12);
     expect(workingTree.manifest.scan.target.kind).toBe("git_diff");
+    expect(workingTree.findings.findings).toHaveLength(12);
     expect(workingTree.manifest.scan.mode).toBe("working_tree");
   } finally {
     await client.close();

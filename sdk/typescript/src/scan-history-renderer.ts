@@ -1,7 +1,8 @@
 import { basename, relative } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import stringWidth from "string-width";
 import { cliShellLabel, quoteCliPath } from "./cli-argument.js";
-import { fitCell, graphemes } from "./terminal-columns.js";
+import { fitCell, graphemes, wrapLine } from "./terminal-columns.js";
 import { asRecord } from "./record.js";
 import type { JsonObject } from "./config.js";
 import {
@@ -61,6 +62,10 @@ function findingSeverity(finding: JsonObject): string {
   ).toUpperCase();
 }
 
+export function isMockScan(scan: JsonObject): boolean {
+  return asRecord(scan["lifecycle"])?.["mock"] === true;
+}
+
 export function savedScanTimestamps(scan: JsonObject) {
   const { startedAt, finishedAt: finish } = asRecord(scan["lifecycle"]) ?? {};
   const start = typeof startedAt === "string" ? startedAt : scan["startedAt"];
@@ -79,7 +84,7 @@ export function renderScanHistory(
   options: RendererOptions = {},
 ): string {
   const color = options.color ?? true;
-  const width = Math.max(48, Math.min(options.columns ?? 96, 120));
+  const width = Math.max(24, Math.min(options.columns ?? 96, 120));
   const paint = (value: string, code: number): string =>
     color ? `\u001B[${code}m${value}\u001B[0m` : value;
   const dim = (value: string): string => paint(value, 90);
@@ -210,9 +215,10 @@ export function renderScanHistory(
 
   if (command === "list") {
     const scans = result["scans"] as JsonObject[];
-    const latest = scans.find(
+    const last = scans.find(
       (scan) => (scan["progress"] as JsonObject)["status"] === "complete",
-    )?.["findingCount"];
+    );
+    const latest = last?.["findingCount"];
     const repositoryPaths = new Set(
       scans.map((scan) => String(scan["targetPath"])),
     );
@@ -228,7 +234,7 @@ export function renderScanHistory(
     };
     const repositoriesByLabel = Map.groupBy(repositoryPaths, repositoryLabel);
     lines.push(
-      `  ${strong(clean(basename(root)))}  ${accent("·")}  ${scans.length} ${scans.length === 1 ? "scan" : "scans"}${latest === undefined ? "" : `  ${accent("·")}  latest: ${clean(latest)} finding${latest === 1 ? "" : "s"}`}`,
+      `  ${strong(clean(basename(root)))}  ${accent("·")}  ${scans.length} ${scans.length === 1 ? "scan" : "scans"}${latest === undefined ? "" : `  ${accent("·")}  latest${last && isMockScan(last) ? " (mock)" : ""}: ${clean(latest)} finding${latest === 1 ? "" : "s"}`}`,
     );
     if (!multipleRepositories && target && target !== root) wrap([target], 4);
     lines.push("");
@@ -269,6 +275,8 @@ export function renderScanHistory(
           lines.push(line);
         }
       }
+      if (isMockScan(scan))
+        lines.push(`    ${strong("MOCK")} · Synthetic results`);
       const updatedAt = scan["updatedAt"];
       if (
         status === "running" &&
@@ -319,6 +327,8 @@ export function renderScanHistory(
       `  ${strong(clean(basename(result["targetPath"] as string)))}  ${accent("·")}  ${clean(result["scanId"])}`,
       `  ${paint(`${status === "complete" ? "✓" : "●"} ${status.toUpperCase()}`, statusColor)}  ${accent("·")}  ${clean(result["mode"])}`,
     );
+    if (isMockScan(result))
+      lines.push(`  ${strong("MOCK")} · Synthetic results`);
     for (const [label, time] of savedScanTimestamps(result))
       lines.push(`  ${strong(label.toUpperCase())}  ${clean(time)}`);
     const canonicalCoverage = result["coverage"] as
@@ -594,5 +604,16 @@ export function renderScanHistory(
     }
   }
 
-  return `${lines.join("\n")}\n\n`;
+  // Keep copyable navigation commands intact. Other long list rows can
+  // wrap at word boundaries, with no ANSI sequences inside the folded text.
+  const displayed = lines.flatMap((line, index) => {
+    if (
+      (command !== "list" && index > 3) ||
+      line.startsWith("    If interrupted") ||
+      stringWidth(line) <= width
+    )
+      return [line];
+    return wrapLine(stripVTControlCharacters(line), width);
+  });
+  return `${displayed.join("\n")}\n\n`;
 }

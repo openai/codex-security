@@ -982,6 +982,7 @@ test("cost columns align across wide names, file counts, review counts and missi
       expect(column(row, "$1.00")).toBe(costColumn);
     }
     expect(column(rows.at(-1)!, "—")).toBe(costColumn);
+    if (width === 160) expect(rows[0]).toContain("context unknown");
   }
 });
 
@@ -1553,3 +1554,51 @@ test.each(["complete", "partial", "missing"] as const)(
     expect(cost?.includes("(partial)")).toBe(coverage !== "complete");
   },
 );
+
+test("small component screens retain the selected count, cost and actions", () => {
+  using t = terminal(
+    { presentation: "components", showCost: true, maxTotalCostUsd: 100 },
+    40,
+    10,
+  );
+  const receipts = components(["Checkout – fulfillment", "Shipments"]);
+  t.dashboard.setComponents(receipts);
+  t.dashboard.updateComponent({
+    ...receipts[0]!,
+    status: "completed",
+    findingCount: 3,
+    cost: {
+      ...fakeCost(),
+      estimatedUsd: 1.123456789,
+      estimatedUsdRange: {
+        min: 1.123456789,
+        max: 12.987654321,
+        context: "unknown",
+      },
+    },
+  });
+  const screen = t.frame();
+  expect(screen).toContain("$12.987654321");
+  expect(screen.split("\n").length).toBeLessThanOrEqual(10);
+  expect(screen).toContain("Checkout – fulfillment");
+  expect(screen).toContain("Findings: 3");
+  expect(screen).toContain("Cost:");
+  expect(screen).toContain("Enter view");
+  // At 60 columns a table would normally fit, but this range needs more room.
+  t.stream.columns = 60;
+  t.stream.rows = 24;
+  t.dashboard.showComponents("Reviewing components");
+  expect(t.frame()).toContain("$12.987654321");
+  t.send("\x1b[B");
+  expect(t.frame()).toContain("Shipments");
+});
+
+test("the narrow budget prompt shows both the current input and minimum", async () => {
+  using t = terminal({ maxCostUsd: 20 }, 40, 24);
+  const answer = t.dashboard.requestBudgetIncrease(budgetRequest());
+  t.send("19.123456\r");
+  expect(t.frame()).toContain("19.123456_");
+  expect(t.frame()).toContain("above $20.00");
+  t.send("\x1530\r");
+  expect(await answer).toBe(30);
+});

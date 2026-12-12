@@ -1165,7 +1165,8 @@ The SDK equivalent is `security.run(repository, { mock: true })`. Mock scans
 save synthetic results through the normal reporting and history flow without
 model calls or authentication. Each contains 12 findings: eight stable across
 runs, four with new identities, and two duplicate pairs for testing deduplication.
-Paths and snippets are fictional; repository files remain unchanged.
+Paths and snippets are fictional. Mock findings can appear outside the
+selected paths or diff. Repository files remain unchanged.
 
 Use a separate `CODEX_SECURITY_STATE_DIR` for disposable data. Output, exports,
 archiving, and severity thresholds work normally. Use `scans show` to inspect a

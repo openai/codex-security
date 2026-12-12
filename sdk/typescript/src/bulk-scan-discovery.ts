@@ -69,13 +69,19 @@ export interface BulkScanPrompt {
       value: Value;
       short?: string;
       searchText?: string;
+      description?: string;
     }[],
     presentation?: { header?: string },
     signal?: AbortSignal,
   ): Promise<Value>;
   checkbox<Value extends string>(
     question: string,
-    options: readonly { label: string; value: Value; short?: string }[],
+    options: readonly {
+      label: string;
+      value: Value;
+      short?: string;
+      description?: string;
+    }[],
     presentation?: { header?: string; required?: boolean },
     signal?: AbortSignal,
   ): Promise<Value[]>;
@@ -374,8 +380,9 @@ export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
             ...(presentation?.header === undefined
               ? []
               : [new Separator(presentation.header)]),
-            ...options.map(({ label, value, short }) => ({
+            ...options.map(({ label, value, short, description }) => ({
               name: label,
+              description,
               value,
               ...(short === undefined ? {} : { short }),
             })),
@@ -404,12 +411,14 @@ export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
             const query = term?.toLowerCase() ?? "";
             return options
               .filter(
-                ({ label, searchText }) =>
+                ({ label, description, searchText }) =>
                   label.toLowerCase().includes(query) ||
+                  description?.toLowerCase().includes(query) ||
                   searchText?.toLowerCase().includes(query),
               )
-              .map(({ label, value, short }) => ({
+              .map(({ label, value, short, description }) => ({
                 name: label,
+                description,
                 value,
                 ...(short === undefined ? {} : { short }),
               }));

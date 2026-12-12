@@ -1,3 +1,4 @@
+import stringWidth from "string-width";
 import { join, sep } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { describe, expect, test } from "bun:test";
@@ -454,4 +455,20 @@ describe("scan history renderer", () => {
       /RELATED SCAN 87654321\s+↳ Reader\s+Independent fixes/,
     );
   });
+});
+
+test("narrow mock history wraps long names and keeps the full scan ID", () => {
+  const saved = {
+    ...scan,
+    targetPath: "界".repeat(100),
+    lifecycle: { mock: true },
+    findingCount: 5,
+    startedAt: "2026-07-24",
+  };
+  const list = renderScanHistory({ scans: [saved] }, "list", { columns: 40 });
+  for (const line of list.split("\n"))
+    expect(stringWidth(line)).toBeLessThanOrEqual(40);
+  expect(list).toContain(scan.scanId);
+  expect(stripVTControlCharacters(list)).toContain("MOCK");
+  expect(show(saved)).toContain("Synthetic results");
 });
