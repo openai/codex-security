@@ -825,8 +825,13 @@ test("the packaged launcher starts without a system runtime and finds Python ins
     { mode: 0o755 },
   );
   await server.reject(
-    "inspect_codex_security_target",
-    { targetPath: emptyPath },
+    "inspect_codex_security_setup",
+    {
+      targetPath: emptyPath,
+      scope: ".",
+      mode: "diff",
+      diffTarget: { kind: "working_tree" },
+    },
     /late-managed-python/,
   );
 });
@@ -922,8 +927,13 @@ test("Python spawn errors distinguish missing and inaccessible executables and a
   });
   const inspect = async (pattern: RegExp) => {
     const result = await server.reject(
-      "inspect_codex_security_target",
-      { targetPath: root },
+      "inspect_codex_security_setup",
+      {
+        targetPath: root,
+        scope: ".",
+        mode: "diff",
+        diffTarget: { kind: "working_tree" },
+      },
       pattern,
     );
     return result.content[0].text;
@@ -950,6 +960,53 @@ test("Python spawn errors distinguish missing and inaccessible executables and a
     await server.listTools();
   }
 });
+
+test(
+  "the bundled app inspects and submits setup without Python",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { root, stateDir, repository, connect } = await fixture(t);
+    const targetPath = await repository();
+    const server = await connect({
+      env: {
+        CODEX_SECURITY_GIT: "/usr/bin/git",
+        CODEX_SECURITY_PYTHON_COMMAND: path.join(root, "absent-python"),
+        CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: path.join(root, "absent.toml"),
+      },
+    });
+    const { target } = await server.read("inspect_codex_security_target", {
+      targetPath,
+    });
+    assert.equal(target.targetPath, targetPath);
+    const setup = { targetPath, mode: "deep", scope: "." };
+    const inspected = await server.read("inspect_codex_security_setup", setup);
+    assert.equal(inspected.setup.deepScanConfig.sources.workers, "default");
+    await assert.rejects(readFile(path.join(stateDir, "workbench.sqlite3")), {
+      code: "ENOENT",
+    });
+    const userContext = "--data\nprivate context";
+    const { workspace } = await server.read(
+      openWorkspace,
+      { targetPath, userContext },
+      owner,
+    );
+    assert.equal(workspace.userContext, userContext);
+    const session = { sessionId: workspace.id };
+    const saved = await server.read(submitSetup, {
+      ...setup,
+      ...session,
+      userContext,
+    });
+    assert.deepEqual(
+      saved.workspace.deepScanConfig,
+      inspected.setup.deepScanConfig,
+    );
+    assert.deepEqual(
+      (await server.read(openWorkspace, session, owner)).workspace,
+      saved.workspace,
+    );
+  },
+);
 
 test("workspace setup, prompt launch and inventory preserve literal scope and target paths", async (t) => {
   const { root, connect } = await fixture(t);

@@ -2420,6 +2420,13 @@ function workbench(
   if (
     command === "list-scans" ||
     command === "rename-scan" ||
+    (process.platform === "linux" &&
+      fields.diffTargetKind !== "working_tree" &&
+      (command === "inspect-target" ||
+        command === "inspect-setup" ||
+        command === "get-workspace" ||
+        command === "create-workspace" ||
+        command === "save-workspace")) ||
     (command === "get-scan" &&
       fields.modelThreadId === undefined &&
       fields.contextClaimToken === undefined &&
@@ -2434,7 +2441,7 @@ function workbench(
       fields.coordinatorGeneration === undefined &&
       fields.deepReviewPass === undefined)
   )
-    return savedScanCommand(command, fields);
+    return savedScanCommand(command, fields, undefined, input);
   return runWorkbench(workbenchArgs(command, fields), input);
 }
 

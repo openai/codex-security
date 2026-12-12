@@ -7,6 +7,7 @@ import {
   toolHeader,
 } from "../helpers/inventory-git";
 import { ancestors, sameFile } from "../helpers/inventory-paths";
+import { databaseEncoding } from "./database";
 import { linuxGitGeneration } from "./git-generation";
 
 type Target = {
@@ -20,13 +21,13 @@ type Target = {
 // live ancestors from Git discovery. If the recorded boundaries are incomplete,
 // leave discovery to Python instead of searching a potentially unsafe PATH.
 function historyTools(
-  database: DatabaseSync,
+  database: DatabaseSync | undefined,
   targets: Target[],
   requested: string,
 ) {
   if (
     database
-      .prepare(
+      ?.prepare(
         `SELECT 1 FROM workspaces
          WHERE target_path_unvalidated = 1 OR rejected_checkout_roots_json IS NOT NULL
             OR target_path NOT IN (SELECT current_path FROM security_targets)
@@ -108,10 +109,7 @@ export function repositoryScope(
   return repositoryScopeReader(database, decoder)(requested);
 }
 
-export function repositoryScopeReader(
-  database: DatabaseSync,
-  decoder: TextDecoder,
-) {
+function recordedTargets(database: DatabaseSync, decoder: TextDecoder) {
   const targets: Target[] = [];
   for (const row of database
     .prepare(
@@ -129,6 +127,58 @@ export function repositoryScopeReader(
     });
   }
 
+  return targets;
+}
+
+// Standalone inspection has no database. Workspace operations must also
+// exclude checkout boundaries recorded by every earlier scan.
+export function setupTools(requested: string, database?: DatabaseSync) {
+  const targets = database
+    ? recordedTargets(
+        database,
+        new TextDecoder(databaseEncoding(database), {
+          fatal: true,
+          ignoreBOM: true,
+        }),
+      )
+    : [];
+  try {
+    const tools = historyTools(database, targets, requested);
+    return (
+      tools && {
+        ...tools,
+        target: targets.find(({ path }) => path === requested),
+      }
+    );
+  } catch (error) {
+    if (error instanceof Error && "syscall" in error) return;
+    throw error;
+  }
+}
+
+export function matchesScanOwners(
+  database: DatabaseSync,
+  targetId: string,
+  path: string,
+  generation: string | null,
+) {
+  const owner = statSync(path, { bigint: true });
+  if (owner.dev >= 1n << 63n || owner.ino >= 1n << 63n) return false;
+  return !database
+    .prepare(
+      `SELECT 1 FROM scans
+     WHERE (target_id = ? OR target_path = ?)
+       AND (target_device IS NOT ? OR target_inode IS NOT ? OR repository_generation IS NOT ?)
+     LIMIT 1`,
+    )
+    .get(targetId, path, owner.dev, owner.ino, generation);
+}
+
+export function repositoryScopeReader(
+  database: DatabaseSync,
+  decoder: TextDecoder,
+) {
+  const targets = recordedTargets(database, decoder);
   const byPath = new Map(targets.map((target) => [target.path, target]));
   function targetAt(path: string) {
     const canonical = resolvedPathText(path, false);
@@ -178,23 +228,15 @@ export function repositoryScopeReader(
       }
 
       if (target && target.identity !== live.generation) return;
-      const owner = statSync(target?.path ?? path, { bigint: true });
-      if (owner.dev >= 1n << 63n || owner.ino >= 1n << 63n) return;
-      const stale = database
-        .prepare(
-          `SELECT 1 FROM scans
-         WHERE (target_id = ? OR target_path = ?)
-           AND (target_device IS NOT ? OR target_inode IS NOT ? OR repository_generation IS NOT ?)
-         LIMIT 1`,
-        )
-        .get(
+      if (
+        !matchesScanOwners(
+          database,
           target?.id ?? "",
           target?.path ?? path,
-          owner.dev,
-          owner.ino,
           live.generation,
-        );
-      if (stale) return;
+        )
+      )
+        return;
       return {
         path,
         generation: live.generation,
