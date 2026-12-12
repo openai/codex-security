@@ -211,6 +211,36 @@ def _with_receipt_details(
     return completed, missing - available
 
 
+def _repeat_worker_snapshot(
+    snapshot: dict[str, int],
+    missing: set[str],
+    previous: dict[str, int],
+    previous_missing: set[str],
+) -> None:
+    """Fill sparse repeats only with fields reported at this exact worker total."""
+    if not _same_token_totals(snapshot, previous):
+        return
+    reported = missing - previous_missing
+    for key in reported:
+        snapshot[key] = previous[key]
+    if "cacheWriteInputTokens" in reported:
+        snapshot.pop("cacheWriteInputTokensReported", None)
+    missing -= reported
+
+
+def _replayed_reset(
+    reset: tuple[dict[str, int], set[str]] | None,
+    parent: dict[str, int] | None,
+    snapshot: dict[str, int] | None,
+    receipts: dict[str, int],
+) -> tuple[dict[str, int], set[str]] | None:
+    # A copy of the parent can match the worker's totals and still erase
+    # known writes. Check the reset against the worker's own receipts.
+    if reset is None or snapshot is None or snapshot != parent:
+        return None
+    return reset if _same_token_totals(reset[0], receipts) else None
+
+
 def _match_thread_snapshot(
     snapshot: dict[str, int],
     missing: set[str],

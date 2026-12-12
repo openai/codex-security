@@ -159,3 +159,42 @@ def test_reset_after_missing_thread_report(scan_usage, tmp_path, writes, replay)
     tokens = _next_turn(scan_usage, tmp_path, first, receipts, 20 if replay else 80, 0, following)
     assert tokens["totalTokens"] == (99 if replay else 110)
     assert tokens["cacheWriteInputTokens"] == writes
+
+
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize("reads, repeats", [(0, 1), (10, 1), (10, 2)])
+@pytest.mark.parametrize(
+    "writes, confirmed", [(None, None), (None, 0), (0, None), (6, None), (10, None)]
+)
+def test_parent_replay_after_a_reset(scan_usage, tmp_path, late, writes, confirmed, reads, repeats):
+    first, second, third, delayed = _worker_cache_receipts(
+        [(60, 0, 0, 0), (10, 0, writes, None), (10, 0, 0, None), (10, 0, 0, None)]
+    )
+    first["payload"]["turn_id"] = "first"
+    del second["payload"]["thread_token_usage"]
+    third["payload"]["thread_token_usage"] = _tokens(20, 2, writes=confirmed)
+    second["payload"]["turn_token_usage"] = _tokens(10, 1, writes=None)
+    third["payload"]["turn_token_usage"] = _tokens(20, 2, writes=None)
+
+    reported = 10 if writes is None else writes
+    receipts = [second, _token_event(START, 20, 2, writes=reported), third]
+    receipts.extend(_token_event(START, 20, 2) for _ in range(repeats))
+    if late:
+        # This response is billable, but belongs to the previous turn.
+        delayed["payload"]["turn_id"] = "first"
+        del delayed["payload"]["thread_token_usage"]
+        del delayed["payload"]["turn_token_usage"]
+        receipts.insert(0, delayed)
+
+    # A worker correction takes precedence over a matching parent report.
+    following = _token_event(
+        START,
+        30,
+        3,
+        cached_input_tokens=reads,
+        writes=reported if confirmed is None else confirmed,
+    )
+    tokens = _next_turn(scan_usage, tmp_path, first, receipts, 20, 0, following)
+    assert tokens["totalTokens"] == (110 if late else 99)
+    assert tokens["cachedInputTokens"] == reads
+    assert tokens["cacheWriteInputTokens"] == (writes or 0)
