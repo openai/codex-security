@@ -391,6 +391,28 @@ def test_sdk_clock_marker_is_private_to_saved_usage(deep, workbench_api):
         workbench_api["parse_scan_cost"](
             json.dumps({"usage": stored["usage"], "sdkObservedAt": observations})
         )
+    partial = {**counts["thread:worker"], "cacheWriteInputTokensReported": False}
+    borrowed = {
+        **dated,
+        "rolloutCounts": {**counts, "thread:worker": partial},
+        "sdkWriteObservedAt": {"thread:worker": deep.at(0).isoformat()},
+    }
+    encoded = workbench_api["encode_scan_cost"](borrowed)
+    assert json.loads(encoded) == borrowed
+    scan_usage = workbench_api["_WORKBENCH_DB_CONTEXT"].scan_usage
+    assert "sdkWriteObservedAt" not in scan_usage.stored_scan_cost_fields(encoded)
+    saved = scan_usage.stored_scan_cost_fields(encoded, for_merge=True)
+    assert (
+        scan_usage.merge_scan_usage_fields(saved)["sdkWriteObservedAt"]
+        == borrowed["sdkWriteObservedAt"]
+    )
+    for invalid in [{"thread:worker": at}, {"thread:other": at}, {"thread:worker": "bad"}]:
+        with pytest.raises(SystemExit, match="invalid measured"):
+            workbench_api["encode_scan_cost"]({**borrowed, "sdkWriteObservedAt": invalid})
+    with pytest.raises(SystemExit, match="invalid measured"):
+        workbench_api["parse_scan_cost"](
+            json.dumps({"usage": stored["usage"], "sdkWriteObservedAt": observations})
+        )
     cutoffs = {"thread:worker": {"thread:scan-parent": at}}
     saved = {**record, "sdkCutoffs": cutoffs}
     assert json.loads(workbench_api["encode_scan_cost"](saved)) == saved
@@ -1360,6 +1382,34 @@ def test_stale_writes_allow_an_sdk_receipt_to_fill_missing_writes(
         assert saved["cacheWriteInputTokens"] == 12 + writes
 
 
+@pytest.mark.parametrize("keep_latest", [False, True])
+@pytest.mark.parametrize("writes, expected", [(15, 15), (9, 12)])
+def test_sdk_write_update_keeps_the_later_read_time(deep, keep_latest, writes, expected):
+    deep.write_parent_rollout([_token_event(deep.at(2), 100)])
+
+    def receipt(writes, delay, attempt, reads=0):
+        tokens = _tokens(150, cached_input_tokens=reads, writes=writes)
+        tokens["cache_write_input_tokens_reported"] = False
+        return deep.receipt("worker", tokens, delay=delay, attempt=attempt)
+
+    receipt(12, 8, 1)
+    latest = receipt(0, 12, 2)
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
+    if not keep_latest:
+        latest.unlink()
+    update = receipt(writes, 11, 3)
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == expected
+
+    # A write increase does not move the read time back from 12 to 11.
+    update.unlink()
+    receipt(0, 11, 4, reads=140)
+    usage = deep.fail()["scan"]["usage"]
+    assert usage["cachedInputTokens"] == 0
+    assert usage["cacheWriteInputTokens"] == expected
+    receipt(0, 13, 5, reads=140)
+    assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 140
+
+
 @pytest.mark.parametrize("retry", ["older", "missing", "partial"])
 def test_rollout_reads_do_not_replace_a_missing_sdk_write_count(deep, retry):
     deep.write_parent_rollout([_token_event(deep.at(2), 100)])
@@ -1638,8 +1688,10 @@ def test_rejected_retry_can_confirm_one_side_of_a_reset(deep, rejected_rows, nex
 
 
 @pytest.mark.parametrize("partial", [None, 7, 11])
-@pytest.mark.parametrize("correction, expected", [(8, 12), (10, 3)])
-def test_rejected_retry_dates_the_saved_write_total(deep, partial, correction, expected):
+@pytest.mark.parametrize(
+    "confirm, correction, expected", [(False, 8, 12), (False, 10, 3), (True, 10, 12), (True, 12, 3)]
+)
+def test_rejected_retry_dates_the_saved_write_total(deep, partial, confirm, correction, expected):
     deep.write_parent_rollout([_token_event(deep.at(1), 100)])
     deep.write_rollout("worker", _reset_turns(deep, (2, 12), (6, 0)), parent="scan-parent")
     deep.write_rollout(
@@ -1661,10 +1713,15 @@ def test_rejected_retry_dates_the_saved_write_total(deep, partial, correction, e
     if partial is not None:
         saved = save(_reset_turns(deep, (2, 12), (partial, None)))
         assert saved["cacheWriteInputTokens"] == 12
+    if confirm:
+        # A single report confirms the total without dating the individual rows.
+        confirmed = save([_token_event(deep.at(11), 150, writes=12)], sibling=1)
+        assert confirmed["cachedInputTokens"] == 140
+        assert confirmed["cacheWriteInputTokens"] == 12
     rejected = save(_reset_turns(deep, (4, 4), (9, 0)), sibling=1)
     assert rejected["cachedInputTokens"] == 140
     assert rejected["cacheWriteInputTokens"] == 12
-    saved = save([_token_event(deep.at(correction), 150, writes=3)], sibling=10)
+    saved = save([_token_event(deep.at(correction), 150, writes=3)], sibling=12)
     assert saved["cachedInputTokens"] == 0
     assert saved["cacheWriteInputTokens"] == expected
 

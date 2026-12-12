@@ -86,6 +86,7 @@ def stored_scan_cost_fields(value: str | None, *, for_merge: bool = False) -> di
             ("sdkCutoffs", dict),
             ("sdkConfirmations", dict),
             ("sdkObservedAt", dict),
+            ("sdkWriteObservedAt", dict),
             ("tokenScope", list),
             ("tokenAttempts", list),
             ("tokenWrites", int),
@@ -855,7 +856,9 @@ def collect_retry_usage(
         }
         counter_times = {}
         if matched:
-            rows, counter_times = _confirmed_counters(counters, events, matched, times, confirmed)
+            rows, counter_times = _confirmed_counters(
+                counters, events, matched, times, write_times, confirmed
+            )
             stored = {**stored, "rolloutWriteCounters": rows}
         if confirmed:
             times = {**times, **confirmed}
@@ -1100,10 +1103,10 @@ def collect_scan_usage(
                 replaced_at = rollout_times.pop(receipt_thread_id, None)
                 if replaced_at is not None and replaced_rollouts is not None:
                     replaced_rollouts[f"thread:{receipt_thread_id}"] = replaced_at.isoformat()
-            # A rollout dates its own reads. Only then does the SDK time
-            # describe just the writes. Otherwise keep the latest SDK read.
-            if best is not selected and receipt_thread_id in rollout_times:
-                best = {**best, "observedAt": _write_observation(candidates, best)}
+            # A rollout dates its own reads. Otherwise retain both SDK times.
+            if best is not selected:
+                field = "observedAt" if receipt_thread_id in rollout_times else "sdkWriteAt"
+                best = {**best, field: _write_observation(candidates, best)}
             measured_threads[receipt_thread_id] = best
             if extends_native:
                 complete_native_thread_ids.discard(receipt_thread_id)
@@ -1148,20 +1151,11 @@ def collect_scan_usage(
     # worker's event to distinguish a correction from a replay.
     if rollout_events is not None:
         for identity, reading in measured_threads.items():
-            at = rollout_times.get(identity)
-            counts = {key: reading[key] for key in TOKEN_FIELDS.values()}
-            if reading.get("cacheWriteInputTokensReported") is False:
-                counts["cacheWriteInputTokensReported"] = False
-            rollout_events[f"thread:{identity}"] = RolloutEvent(
-                at.isoformat() if at else None,
-                counts,
+            rollout_events[f"thread:{identity}"] = RolloutEvent.from_reading(
+                reading,
+                rollout_times.get(identity),
                 write_times.get(identity),
-                reading.get("observedAt"),
-                sdk_writes=at is not None
-                and "observedAt" in reading
-                and counts.get("cacheWriteInputTokensReported") is False
-                and counts["cacheWriteInputTokens"] > 0,
-                counters=counters.get(identity),
+                counters.get(identity),
             )
     tokens_updated_at = max(rollout_times.values(), default=None)
     if (completed_turn_id is not None or runtime_receipts_used) and tokens_updated_at is not None:

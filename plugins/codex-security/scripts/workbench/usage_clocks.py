@@ -139,6 +139,33 @@ class RolloutEvent:
     # An absent time means writes and reads were reported together.
     sdk_writes: bool = False
     counters: WriteCounters | None = None
+    sdk_write_at: str | None = None
+
+    @classmethod
+    def from_reading(
+        cls,
+        reading: Mapping[str, Any],
+        at: datetime | None,
+        writes_at: str | None,
+        counters: WriteCounters | None,
+    ) -> RolloutEvent:
+        """Keep the times of the contributing reports separate from the token counts."""
+        counts = {key: reading[key] for key in TOKEN_FIELDS.values()}
+        partial = reading.get("cacheWriteInputTokensReported") is False
+        if partial:
+            counts["cacheWriteInputTokensReported"] = False
+        return cls(
+            at.isoformat() if at else None,
+            counts,
+            writes_at,
+            sdk_at=reading.get("observedAt"),
+            sdk_writes=at is not None
+            and "observedAt" in reading
+            and partial
+            and counts["cacheWriteInputTokens"] > 0,
+            counters=counters,
+            sdk_write_at=reading.get("sdkWriteAt"),
+        )
 
     def confirmed(self, at: str | None, saved_write: str | None) -> RolloutEvent:
         """Keep the last actual write report when equal counts confirm a read."""
@@ -322,13 +349,44 @@ def _retain_reported_writes(
             events[key] = replace(event, sdk_writes=True)
             continue
         partial = event.counts.get("cacheWriteInputTokensReported") is False
+        difference = previous["cacheWriteInputTokens"] - event.counts["cacheWriteInputTokens"]
+        if (
+            partial
+            and previous.get("cacheWriteInputTokensReported") is False
+            and key not in times
+            and event.at is None
+            and event.sdk_at is not None
+            and key in sdk_times
+        ):
+            # A receipt can advance the read time without reporting writes.
+            # Compare the two write reports only for this same breakdown.
+            read = max(event.sdk_at, sdk_times[key], key=_timestamp_ns)
+            prior = stored.get("sdkWriteObservedAt", {}).get(key, sdk_times[key])
+            written = event.sdk_write_at or event.sdk_at
+            if previous["cacheWriteInputTokens"] and (
+                not event.counts["cacheWriteInputTokens"]
+                or _timestamp_ns(written) < _timestamp_ns(prior)
+            ):
+                # If both reports are older, let the caller check the replay
+                # alongside the other workers before restoring this count.
+                if _timestamp_ns(event.sdk_at) < _timestamp_ns(sdk_times[key]):
+                    continue
+                usage["cacheWriteInputTokens"] += difference
+                workers["cacheWriteInputTokens"] += difference
+                event = replace(event, counts=previous)
+                written = prior
+            events[key] = replace(
+                event,
+                sdk_at=read,
+                sdk_write_at=written if event.counts["cacheWriteInputTokens"] else None,
+            )
+            continue
         reported = event.writes_at or event.at
         if previous == event.counts and (event.writes_at is not None or event.sdk_writes):
             # Repeating the subtotal in an SDK receipt doesn't erase the
             # time when the rollout last reported it.
             events[key] = event.confirmed(event.at, at)
             continue
-        difference = previous["cacheWriteInputTokens"] - event.counts["cacheWriteInputTokens"]
         if difference:
             if (
                 difference > 0
@@ -449,13 +507,24 @@ def _merge_rollout_clocks(
     # An SDK observation orders receipts for one worker. It never dates
     # the rollout or advances another worker's cutoff.
     observed = {}
+    writes = {}
     for prior in observations:
         for key, at in prior.get("sdkObservedAt", {}).items():
             if key in counts and counts[key] == prior.get("rolloutCounts", {}).get(key):
                 if key not in observed or _timestamp_ns(at) > _timestamp_ns(observed[key]):
                     observed[key] = at
+                written = prior.get("sdkWriteObservedAt", {}).get(key, at)
+                if key not in writes or _timestamp_ns(written) > _timestamp_ns(writes[key]):
+                    writes[key] = written
     if observed:
         merged["sdkObservedAt"] = observed
+        earlier = {
+            key: at
+            for key, at in writes.items()
+            if _timestamp_ns(at) < _timestamp_ns(observed[key])
+        }
+        if earlier:
+            merged["sdkWriteObservedAt"] = earlier
     # Retire a clock only when its replacement wins. A
     # rejected retry still uses the original contributors.
     cutoffs = {}
@@ -499,6 +568,11 @@ def _rollout_fields(rollout_events: RolloutEvents) -> dict[str, Any]:
     }
     source["sdkObservedAt"] = {
         key: event.sdk_at for key, event in rollout_events.items() if event.sdk_at is not None
+    }
+    source["sdkWriteObservedAt"] = {
+        key: event.sdk_write_at
+        for key, event in rollout_events.items()
+        if event.sdk_write_at is not None
     }
     source["rolloutWriteTimes"] = {
         key: event.writes_at
@@ -609,6 +683,7 @@ def _confirmed_counters(
     events: RolloutEvents,
     matched: set[str],
     times: Mapping[str, str],
+    write_times: Mapping[str, str | None],
     confirmed: dict[str, str],
 ) -> tuple[dict[str, WriteCounters], dict[str, str]]:
     """A rejected retry can confirm one counter without confirming its siblings."""
@@ -624,7 +699,10 @@ def _confirmed_counters(
             # The worker clock bounds its saved rows. Only matching counters
             # can move that bound on a rejected retry.
             last = max((row["at"] for row in updated[key]), key=_timestamp_ns)
-            counter_times[key] = last
+            # A single report may have confirmed the total more recently
+            # than any individual row, before this retry advances the clock.
+            prior = write_times.get(key, times[key])
+            counter_times[key] = max(last, prior, key=_timestamp_ns) if prior else last
             if _timestamp_ns(last) > _timestamp_ns(confirmed.get(key, times[key])):
                 confirmed[key] = last
     return updated, counter_times
