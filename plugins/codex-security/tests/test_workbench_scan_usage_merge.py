@@ -2230,21 +2230,57 @@ def test_worker_minimum_stays_partial_when_a_sibling_replays_a_reset(
         assert "rollout_unavailable" in usage["warnings"]
 
 
+@pytest.mark.parametrize(
+    "at, writes, expected", [(5, 0, 26), (7, 0, 17), (7, 6, 20), (8, 0, 17), (9, 0, 14)]
+)
+def test_worker_minimum_survives_a_correction_to_a_reset_total(deep, at, writes, expected):
+    deep.write_parent_rollout([_token_event(deep.at(2), 100, writes=0)])
+    deep.write_rollout("worker", _reset_turns(deep, (2, 3), (6, 9)), parent="scan-parent")
+    deep.write_rollout("sibling", [_token_event(deep.at(4), 150, writes=9)], parent="scan-parent")
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 21
+
+    def update(name, events):
+        _rollout(deep.target.parent, name, events, parent_thread_id="scan-parent")
+
+    # The worker confirmed 12 at +6 and at least three at +8.
+    update("worker", _partial_writes(deep, 8, 3))
+    update("sibling", _partial_writes(deep, 8, 13))
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 25
+
+    update("worker", [_token_event(deep.at(at), 150, writes=writes)])
+    update("sibling", _partial_writes(deep, 10, 14))
+    for _ in range(2):
+        usage = deep.fail()["scan"]["usage"]
+        assert usage["totalTokens"] == 400
+        assert usage["cacheWriteInputTokens"] == expected
+        assert usage["cacheWriteInputTokensReported"] is False
+
+
 @pytest.mark.parametrize("inputs, expected", [(0, 13), (1, 9)])
 def test_worker_minimum_after_losing_a_worker(deep, inputs, expected):
     deep.write_parent_rollout([_token_event(deep.at(2), 100, writes=0)])
     deep.write_rollout("worker", [_token_event(deep.at(4), 150, writes=9)], parent="scan-parent")
+    deep.write_rollout("other", [_token_event(deep.at(3), 100, writes=0)], parent="scan-parent")
     missing = deep.write_rollout(
         "sibling", [_token_event(deep.at(7), inputs)], parent="scan-parent"
     )
-    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 9
+    initial = deep.fail()["scan"]["usage"]
+    assert initial["cacheWriteInputTokens"] == 9
+    assert initial["totalTokens"] == 350 + inputs
 
     missing.unlink()
+    # Keep the scan total fixed so only the missing worker's own count matters.
+    _rollout(
+        deep.target.parent,
+        "other",
+        [_token_event(deep.at(10), 100 + inputs, writes=0)],
+        parent_thread_id="scan-parent",
+    )
     _rollout(
         deep.target.parent, "worker", _partial_writes(deep, 8, 13), parent_thread_id="scan-parent"
     )
     usage = deep.fail()["scan"]["usage"]
-    assert usage["totalTokens"] == 250 + inputs
+    assert usage["totalTokens"] == initial["totalTokens"]
     assert usage["cacheWriteInputTokens"] == expected
     assert usage["coverage"] == "partial"
     assert usage["missingThreadCount"] == 1

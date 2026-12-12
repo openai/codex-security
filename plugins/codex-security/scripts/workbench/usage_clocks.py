@@ -406,6 +406,7 @@ def _retain_reported_writes(
             # time when the rollout last reported it.
             events[key] = event.confirmed(event.at, at)
             continue
+        floor = None
         if difference:
             if (
                 difference > 0
@@ -443,6 +444,10 @@ def _retain_reported_writes(
                 if _timestamp_ns(reported) > _timestamp_ns(at):
                     continue
                 stale = True
+            elif not event.sdk_writes and _timestamp_ns(reported) > _timestamp_ns(at):
+                # A correction between the reset and the partial report can
+                # replace the sum, but not the writes confirmed after it.
+                floor = _write_floor(event.counts, reported)
             usage["cacheWriteInputTokens"] += difference
             workers["cacheWriteInputTokens"] += difference
         else:
@@ -455,7 +460,9 @@ def _retain_reported_writes(
         # both to detect a replay and to recognize a later confirmation.
         if event.at is None or at is None or _timestamp_ns(at) >= _timestamp_ns(event.at):
             at = None
-        events[key] = RolloutEvent(event.at, previous, at, counters=counters.get(key))
+        events[key] = RolloutEvent(
+            event.at, previous, at, counters=counters.get(key), write_floor=floor
+        )
         restored = True
     if restored:
         _refresh_write_reporting(usage, events, parents)
