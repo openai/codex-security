@@ -28,6 +28,7 @@ from workbench.usage_clocks import (
     RolloutUsage,
     WriteCounters,
     _breakdown,
+    _confirmed_counters,
     _confirmed_write_times,
     _corrects_count,
     _merge_rollout_clocks,
@@ -660,11 +661,10 @@ def collect_retry_usage(
     confirmations = _sdk_confirmations(stored)
     # Without a separate write time, a matching rollout confirmed both
     # counters together, even if a later parent kept it out of rolloutTimes.
-    matched = _merge_write_counters(
-        current, events, counts, surviving, stored.get("rolloutWriteCounters", {}), parents
-    )
+    counters = stored.get("rolloutWriteCounters", {})
+    matched = _merge_write_counters(current, events, counts, surviving, counters, parents)
     stale_writes = _retain_reported_writes(
-        current, events, counts, {**confirmations, **surviving}, write_times, parents | matched
+        current, events, counts, {**confirmations, **surviving}, stored, parents | matched
     )
     if _token_quality(current) < _token_quality(previous):
         return stored, current, False
@@ -859,6 +859,11 @@ def collect_retry_usage(
         updated = _confirmed_write_times(write_times, {**confirmations, **times}, events, counts)
         if updated != write_times:
             stored = {**stored, "rolloutWriteTimes": updated}
+        if matched:
+            stored = {
+                **stored,
+                "rolloutWriteCounters": _confirmed_counters(counters, events, matched, times),
+            }
         return stored, current, True
     # A worker's confirmation can outlive every original contributor.
     if times:

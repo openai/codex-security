@@ -291,10 +291,13 @@ def _retain_reported_writes(
     events: RolloutEvents,
     saved: Mapping[str, dict[str, int]],
     times: Mapping[str, str],
-    write_times: Mapping[str, str | None],
+    stored: Mapping[str, Any],
     parents: set[str],
 ) -> bool:
     """Retain confirmed writes and report any stale reductions to the caller."""
+    write_times = stored.get("rolloutWriteTimes", {})
+    sdk_times = stored.get("sdkObservedAt", {})
+    counters = stored.get("rolloutWriteCounters", {})
     restored = False
     stale = False
     workers = usage["byRole"]["workers"]
@@ -314,11 +317,32 @@ def _retain_reported_writes(
             continue
         partial = event.counts.get("cacheWriteInputTokensReported") is False
         reported = event.writes_at or event.at
-        if previous == event.counts and event.writes_at is not None:
+        if previous == event.counts and (event.writes_at is not None or event.sdk_writes):
+            # Repeating the subtotal in an SDK receipt doesn't erase the
+            # time when the rollout last reported it.
             events[key] = event.confirmed(event.at, at)
             continue
         difference = previous["cacheWriteInputTokens"] - event.counts["cacheWriteInputTokens"]
         if difference:
+            if (
+                difference > 0
+                and partial
+                and key in write_times
+                and at is None
+                and key in sdk_times
+                and (
+                    event.sdk_at is None
+                    or _timestamp_ns(event.sdk_at) <= _timestamp_ns(sdk_times[key])
+                )
+            ):
+                # The rollout dates the reads. Losing an SDK receipt doesn't
+                # lower the write subtotal, even if the reads are current.
+                usage["cacheWriteInputTokens"] += difference
+                workers["cacheWriteInputTokens"] += difference
+                events[key] = RolloutEvent(
+                    event.at, previous, sdk_at=sdk_times[key], sdk_writes=True
+                )
+                continue
             if difference < 0 or at is None or event.at is None:
                 continue
             # A partial zero omits writes. Only a later explicit report
@@ -339,7 +363,7 @@ def _retain_reported_writes(
         # both to detect a replay and to recognize a later confirmation.
         if event.at is None or at is None or _timestamp_ns(at) >= _timestamp_ns(event.at):
             at = None
-        events[key] = RolloutEvent(event.at, previous, at)
+        events[key] = RolloutEvent(event.at, previous, at, counters=counters.get(key))
         restored = True
     if restored:
         flag = "cacheWriteInputTokensReported"
@@ -546,3 +570,24 @@ def _corrects_count(current: Mapping[str, Any], saved: Mapping[str, Any]) -> boo
     if all(current[key] == saved[key] for key in TOKEN_FIELDS.values()):
         return False
     return not (_same_sdk_count(current, saved) or _preserves_sdk_count(current, saved))
+
+
+def _confirmed_counters(
+    counters: Mapping[str, WriteCounters],
+    events: RolloutEvents,
+    matched: set[str],
+    times: Mapping[str, str],
+) -> dict[str, WriteCounters]:
+    """A rejected retry can confirm one counter without confirming its siblings."""
+    updated = dict(counters)
+    for key in matched:
+        rows = events[key].counters
+        if rows and key in times:
+            updated[key] = [
+                new
+                if new["cacheWriteInputTokens"] == old["cacheWriteInputTokens"]
+                and _timestamp_ns(new["at"]) <= _timestamp_ns(times[key])
+                else old
+                for new, old in zip(rows, counters[key])
+            ]
+    return updated
