@@ -334,6 +334,19 @@ test("disabled notices, noninteractive output and metadata skip registry calls",
   expect(check).not.toHaveBeenCalled();
 });
 
+test.each(["NPM_CONFIG_UPDATE_NOTIFIER", "Npm_Config_Update_Notifier"])(
+  "honors %s before contacting the update registry",
+  async (key) => {
+    const fetch = mock(async () => Response.json({ version: "0.2.0" }));
+    const check = (value: string) =>
+      checkForUpdate({ environment: { [key]: value }, currentVersion, fetch });
+    expect(await check("false")).toBeUndefined();
+    expect(fetch).not.toHaveBeenCalled();
+    expect((await check("true"))?.latestVersion).toBe("0.2.0");
+    expect(fetch).toHaveBeenCalledTimes(1);
+  },
+);
+
 test("a failed registry lookup or banner write preserves command results and cancellation", async () => {
   const cli = createCliTest(main, { stderr: true });
   const offline = dependencies({ onUpdateCheck: rejecting("offline") });

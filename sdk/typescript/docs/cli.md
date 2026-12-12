@@ -75,8 +75,9 @@ use `npx @openai/codex-security@latest` on the next run. For a standalone
 release, download and extract the latest release.
 
 Interactive update notices use the same installation detection. Set
-`CODEX_SECURITY_NO_UPDATE_NOTICE=1` to disable these notices. Explicit updates
-are available with notifications disabled.
+`CODEX_SECURITY_NO_UPDATE_NOTICE=1` to disable these notices. The CLI also
+honors npm’s `npm_config_update_notifier=false` regardless of the variable name’s
+case. Explicit updates are available with notifications disabled.
 
 ## Authentication
 
