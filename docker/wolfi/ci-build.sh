@@ -24,20 +24,7 @@ trap cleanup EXIT
 bash "$recipe/../../github-action/scripts/setup-ubuntu-sandbox.sh"
 bwrap --unshare-user --unshare-net --uid 1000 --gid 1000 --ro-bind / / --dev /dev --proc /proc -- /usr/bin/true
 
-# SHA-256 pins from each tagged upstream release's checksums.txt. Extract only
-# the binary after verification; no installer or downloaded source is executed.
-install_tool() {
-  local name=$1 version=$2 sha=$3 base
-  base="${name}_${version}_linux_amd64"
-  curl --proto '=https' --proto-redir '=https' --fail --location --silent --show-error --retry 3 \
-    "https://github.com/chainguard-dev/$name/releases/download/v$version/$base.tar.gz" \
-    --output "$tools/$base.tar.gz"
-  printf '%s  %s\n' "$sha" "$tools/$base.tar.gz" | sha256sum --check --strict
-  tar -xOzf "$tools/$base.tar.gz" "$base/$name" > "$tools/$name"
-  chmod 0755 "$tools/$name"
-}
-install_tool apko 1.4.13 2377cd4a2efed58905da580f835fbdf2a6ed4ad0f10ff541827153a42d491cee
-install_tool melange 0.61.1 4f2d104f1149e4bcf63c7f7a71deeae385d453c3bdf0f987c9c2d16a2efdd7da
+bash "$recipe/install-tools.sh" "$tools" apko melange
 
 # Stage and resolve the public inputs normally. For the guest build alone,
 # unshare needs CAP_SYS_ADMIN: create its network namespace, then drop back

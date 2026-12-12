@@ -19,6 +19,7 @@ const optionalJobs = [
   "workflow-quality",
   "action-ci",
   "eval-contracts",
+  "wolfi-build",
 ];
 
 function required(...selected) {
@@ -66,7 +67,7 @@ const regularSource = {
   "python-matrix": matrix(ubuntuPython("3.12"), ...nativePython),
 };
 const fullQualification = {
-  required: required(...optionalJobs),
+  required: { ...required(...optionalJobs), "wolfi-build": false },
   "compatibility-matrix": matrix(
     ...baselineNode,
     ubuntuNode("26"),
@@ -79,6 +80,34 @@ const fullQualification = {
     ...nativePython,
   ),
 };
+
+const withWolfi = {
+  ...fullQualification,
+  required: { ...fullQualification.required, "wolfi-build": true },
+};
+
+test("Wolfi and shared release inputs require the PR image smoke test", () => {
+  for (const path of [
+    "Dockerfile",
+    "docker/wolfi/builder.yaml",
+    "docker/wolfi/tools.json",
+    "docker/wolfi/payload/package-lock.json",
+    ".github/workflows/wolfi-update.yml",
+    "docker/entrypoint.sh",
+    "docker/verify-container-compose.sh",
+    "sdk/typescript/scripts/package-provenance.mjs",
+  ]) {
+    assert.deepEqual(select([path]), withWolfi, path);
+    assert.deepEqual(select([path], { event: "push" }), fullQualification);
+  }
+  assert.equal(
+    select(["sdk/typescript/src/record.ts"]).required["wolfi-build"],
+    true,
+  );
+  const needs = resultsFor(select(["docker/wolfi/build-inputs.json"]));
+  delete needs["wolfi-build"];
+  assert.deepEqual(failedChecks(needs), ["wolfi-build"]);
+});
 
 const docs = { ...regularSource, required: required() };
 
@@ -298,10 +327,10 @@ test("SDK test-only PRs skip independent suites and retain any changed eval inpu
     { event: "push" },
     { event: "schedule" },
     { event: "workflow_dispatch" },
-    { baseChanged: true },
   ]) {
     assert.deepEqual(select(paths, options), fullQualification);
   }
+  assert.deepEqual(select(paths, { baseChanged: true }), withWolfi);
 });
 
 test("unknown paths and dependency configuration receive full qualification", () => {
@@ -348,7 +377,6 @@ test("unknown paths and dependency configuration receive full qualification", ()
 
 test("tooling and plugin runtime inputs require full qualification", () => {
   for (const path of [
-    "Dockerfile",
     ".github/workflows/node-ci.yml",
     ".github/actions/setup-tools/action.yml",
     "sdk/typescript/scripts/release-pr.mjs",
@@ -368,11 +396,11 @@ test("main, scheduled, manual, empty and retargeted changes receive full qualifi
     { event: "push" },
     { event: "schedule" },
     { event: "workflow_dispatch" },
-    { baseChanged: true },
   ]) {
     assert.deepEqual(select(["README.md"], options), fullQualification);
   }
-  assert.deepEqual(select([]), fullQualification);
+  assert.deepEqual(select(["README.md"], { baseChanged: true }), withWolfi);
+  assert.deepEqual(select([]), withWolfi);
 });
 
 test("the final gate rejects every missing or unsuccessful selected check", () => {

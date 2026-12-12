@@ -88,10 +88,10 @@ using refreshed OS pins, follow the [container backfill instructions](../README.
 
 ### Wolfi-only OS updates
 
-Choose an existing `X.Y.Z-wolfi-amd64` release. Update the OS pins and increment
-`image_revision` in [build-inputs.json](build-inputs.json) in the same PR. After
-it merges, run the following on protected `main`, substituting the scanner version
-for `X.Y.Z`.
+Choose an existing `X.Y.Z-wolfi-amd64` release. The [OS update PR](#automated-updates)
+increments `image_revision` in [build-inputs.json](build-inputs.json). For a manual
+update, increment it in the same PR as the pins. After merge, run the following
+on protected `main`, substituting the scanner version for `X.Y.Z`.
 
 ```sh
 gh workflow run publish-wolfi.yml --repo openai/codex-security --ref main -f release-version=X.Y.Z
@@ -126,9 +126,36 @@ The original npm lock is retained, including optional packages for other
 platforms; the inventory lists only packages installed in the image.
 Components keep their upstream licenses.
 
-If the public Wolfi index moves past a pinned version, refresh the affected
-package pins and review the resulting apko locks and component inventory before
-updating the lock digests. Review native source and notice pins when scanner
-dependencies change. Coordinated builds take the scanner version, source commit,
-and integrity from the verified release. Run the native smoke test after
-changing either the scanner payload or OS packages.
+### Automated updates
+
+[Update Wolfi dependencies](../../.github/workflows/wolfi-update.yml) runs daily
+or on demand on protected `main`. It keeps two separate PRs up to date.
+
+- **OS packages.** Verify both lock hashes against the signed x86_64 index.
+  Select higher `-rN` revisions built and uploaded at least seven days ago.
+  Resolve the changed recipes, refresh their hashes and increment `image_revision`.
+  Review other upstream versions and new dependencies in the run summary.
+  Missing pins or changed package identities require manual review.
+- **Build tools.** Update [tools.json](tools.json) from immutable, same-major
+  apko and melange releases. The release and assets must be seven days old.
+  Archive checksums must match GitHub's asset digests.
+
+The [release PR token settings](../../RELEASING.md#rolling-release-prs) apply.
+Approve CI if prompted and complete the disclosure review. The required `ci`
+check runs the [image smoke tests](../../.github/workflows/wolfi-build.yml).
+[Publication](#wolfi-only-os-updates) needs separate approval. Review scanner
+sources, notices and signing keys independently of OS updates.
+
+Run `python3 docker/wolfi/update.py tools` for a local tool proposal.
+For an OS proposal on Linux amd64 with Python, jq, curl and tar, run
+
+```sh
+tools=$(mktemp -d)
+bash docker/wolfi/install-tools.sh "$tools" apko
+APKO="$tools/apko" python3 docker/wolfi/update.py packages
+git diff -- docker/wolfi
+```
+
+For a confirmed security fix, pass `--security-fix NAME=VERSION` once per APK.
+This local exception selects only those revisions and waives the cooldown.
+Cite the public advisory in a separate PR.
