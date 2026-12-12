@@ -27,6 +27,12 @@ With the plugin enabled, you can ask Codex to "check my uncommitted changes for 
 - [validation](validation/SKILL.md) checks whether a suspected bug is real by tracing the code or trying to reproduce it.
 - [attack-path-analysis](attack-path-analysis/SKILL.md) traces how an attacker could trigger the bug and what they'd gain.
 
+## Reviewing encryption and PQC readiness
+
+Use [Encryption and PQC Audit](encryption-pqc-audit/SKILL.md) for a focused review of selected code, configuration or saved evidence. It separates confirmed weaknesses, migration work, key-management unknowns and applicable policy decisions. It does not connect to targets or change them.
+
+> Use $codex-security:encryption-pqc-audit to review this application's encryption and key-management evidence. Identify supported misconfigurations and post-quantum migration needs, then give leadership a prioritized plan with evidence gaps.
+
 ## Optimizing a container image
 
 Select [Optimize Container Image](optimize-container/SKILL.md) explicitly.

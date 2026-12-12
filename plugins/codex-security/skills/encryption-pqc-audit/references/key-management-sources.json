@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "checked_at": "2026-12-11",
+  "verification": "Official NIST publication metadata read with approved web tools; no PDF byte hash asserted.",
+  "sources": [
+    {
+      "id": "nist-sp-800-130",
+      "url": "https://csrc.nist.gov/pubs/sp/800/130/final",
+      "revision": "SP 800-130",
+      "published_at": "2013-08-15",
+      "publication_status": "final",
+      "authority_type": "framework",
+      "retrieval_status": "publisher-metadata-reviewed",
+      "scope": "Cryptographic key-management-system design",
+      "applicability": "Use where selected by the applicable system or organizational baseline."
+    },
+    {
+      "id": "nist-sp-800-152",
+      "url": "https://csrc.nist.gov/pubs/sp/800/152/final",
+      "revision": "SP 800-152",
+      "published_at": "2015-10-28",
+      "publication_status": "final",
+      "authority_type": "federal-profile",
+      "retrieval_status": "publisher-metadata-reviewed",
+      "scope": "Federal key-management-system requirements",
+      "applicability": "Establish the applicable federal system, authority, implementation profile and exceptions before treating a requirement as binding."
+    }
+  ],
+  "limitations": [
+    "Publication metadata is not a complete requirement extraction.",
+    "Applicability and current revision require owner review; these entries do not certify a key-management system."
+  ]
+}

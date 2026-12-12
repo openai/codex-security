@@ -1,0 +1,94 @@
+{
+  "schema_version": 1,
+  "reviewed_at": "2026-12-11T01:30:00+00:00",
+  "cklb_schema_source": "https://dl.dod.cyber.mil/wp-content/uploads/stigs/zip/SV3_CKLB_1_0_JSON_SCHEMA.zip",
+  "cklb_schema_sha256": "8b88205de07662006e1660b1decad677d344828d6687b1dd26bca15105b7bb37",
+  "benchmarks": [
+    {
+      "benchmark_id": "Microsoft_Windows_11_STIG",
+      "version": "2",
+      "release": "Release: 11 Benchmark Date: 30 Sep 2026",
+      "source_url": "https://dl.dod.cyber.mil/wp-content/uploads/stigs/zip/U_MS_Windows_11_V2R11_STIG.zip",
+      "archive_sha256": "5a1337e899f113a2482debd3ef240a867fdd205423cbf134e8961de249260d54",
+      "member": "U_MS_Windows_11_V2R11_Manual_STIG/U_MS_Windows_11_STIG_V2R11_Manual-xccdf.xml",
+      "xccdf_sha256": "97680465c4cf44a9be234292f8414f0fe8f4ca8ee8915a2e3f23d840684afde6",
+      "selected_encryption_rule_ids": [
+        "SV-253259r1210282_rule",
+        "SV-253260r1210283_rule",
+        "SV-253261r1210284_rule",
+        "SV-253305r1051046_rule",
+        "SV-253406r1268222_rule",
+        "SV-253417r958848_rule",
+        "SV-253419r958850_rule",
+        "SV-253450r987796_rule",
+        "SV-253460r1268232_rule",
+        "SV-253466r1210303_rule"
+      ],
+      "selection_limit": "Reviewed initial encryption-related subset; not exhaustive STIG or encryption coverage.",
+      "mappings": [
+        {
+          "rule_id": "SV-253259r1210282_rule",
+          "rule_version": "WN11-00-000030",
+          "enterprise_rule": "device-disk-encrypted",
+          "expected": true,
+          "evidence_level": "configuration",
+          "relationship": "partial",
+          "rationale": "A device-management encryption flag supports only part of this requirement. It does not identify every volume, prove the required mechanism or mode, or independently verify current device state."
+        }
+      ],
+      "publisher": "Defense Information Systems Agency",
+      "publication_status": "final",
+      "authority_type": "binding-when-applicable",
+      "published_at": "2026-09-30",
+      "scope": "Exact named Windows product and benchmark revision",
+      "applicability": "The authorized system owner selects the governing product baseline, exceptions and effective revision.",
+      "status": "reviewed-exact-publisher-bytes"
+    },
+    {
+      "benchmark_id": "MS_Windows_Server_2025_STIG",
+      "version": "1",
+      "release": "Release: 4 Benchmark Date: 30 Sep 2026",
+      "source_url": "https://dl.dod.cyber.mil/wp-content/uploads/stigs/zip/U_MS_Windows_Server_2025_V1R4_STIG.zip",
+      "archive_sha256": "0b83a3d42789577e5850d1bc60474af2e4c28b28b155f21f7b6a486ee0c1d84e",
+      "member": "U_MS_Windows_Server_2025_V1R4_Manual_STIG/U_MS_Windows_Server_2025_STIG_V1R4_Manual-xccdf.xml",
+      "xccdf_sha256": "23e379d975502fb1b54ee93110dbeacdae2991f6004a9644bacf1df61273e897",
+      "selected_encryption_rule_ids": [
+        "SV-278009r1211149_rule",
+        "SV-278010r1180736_rule",
+        "SV-278040r1180826_rule",
+        "SV-278116r1268222_rule",
+        "SV-278126r1181084_rule",
+        "SV-278129r1181093_rule",
+        "SV-278145r1182096_rule",
+        "SV-278212r1181342_rule",
+        "SV-278223r1268232_rule",
+        "SV-278227r1268251_rule",
+        "SV-278228r1268251_rule",
+        "SV-278230r1181396_rule"
+      ],
+      "selection_limit": "Reviewed initial encryption-related subset; not exhaustive STIG or encryption coverage.",
+      "mappings": [
+        {
+          "rule_id": "SV-278009r1211149_rule",
+          "rule_version": "WN25-00-000250",
+          "enterprise_rule": "device-disk-encrypted",
+          "expected": true,
+          "evidence_level": "configuration",
+          "relationship": "partial",
+          "rationale": "A device-management encryption flag supports only part of this requirement. It does not identify every volume, prove the required mechanism or mode, or independently verify current device state."
+        }
+      ],
+      "publisher": "Defense Information Systems Agency",
+      "publication_status": "final",
+      "authority_type": "binding-when-applicable",
+      "published_at": "2026-09-30",
+      "scope": "Exact named Windows product and benchmark revision",
+      "applicability": "The authorized system owner selects the governing product baseline, exceptions and effective revision.",
+      "status": "reviewed-exact-publisher-bytes"
+    }
+  ],
+  "cklb_schema_revision": "STIG Viewer 3 CKLB 1.0",
+  "cklb_schema_status": "published-format",
+  "cklb_schema_scope": "Offline validation of supplied CKLB 1.0 files; no external schema resolution",
+  "cklb_schema_limit": "This reviewed official schema has a duplicate check_content property; its final declaration is used as published."
+}

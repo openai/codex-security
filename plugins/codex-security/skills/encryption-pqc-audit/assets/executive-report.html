@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; base-uri 'none'; form-action 'none'">
+<title>{{TITLE_TEXT}} — Encryption review</title>
+<style>{{INLINE_CSS}}</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to report</a>
+<div class="topbar"><div class="shell"><div class="identity"><span class="identity-mark" aria-hidden="true">↗</span>Encryption review</div><div class="top-meta"><span>{{REVIEW_DATE_TEXT}}</span><span>No changes applied</span></div></div></div>
+<main class="shell" id="main">
+<section class="hero"><div class="lead-grid"><div><h1>{{TITLE_TEXT}}</h1><p class="hero-sub">{{CONCLUSION_TEXT}}</p><div class="hero-meta">{{SCOPE_TAGS_HTML}}</div></div><aside class="decision-box"><h2>{{DECISION_TEXT}}</h2><p>{{DECISION_CONTEXT_TEXT}}</p><a class="button primary" href="#decisions">Review decisions ↗</a></aside></div></section>
+<div class="stats">{{EVIDENCE_COUNTS_HTML}}</div><p class="muted coverage-line">{{COUNT_LIMITS_TEXT}}</p>
+<nav class="section-nav" aria-label="Report sections"><a href="#decisions">Decisions</a><a href="#architecture">Architecture</a><a href="#findings">Evidence register</a><a href="#key-management">Key management</a><a href="#coverage">Coverage</a><a href="#record">Review record</a></nav>
+<section id="decisions"><div class="section-head"><div><h2>Decisions and next actions</h2><p class="muted">{{ACTION_CONTEXT_TEXT}}</p></div></div><div class="panel brief-actions">{{DECISIONS_HTML}}</div></section>
+<section id="architecture"><div class="section-head"><div><h2>Architecture and migration</h2><p class="muted">{{ARCHITECTURE_LIMITS_TEXT}}</p></div></div>{{ARCHITECTURE_HTML}}{{MIGRATION_PLAN_HTML}}</section>
+<section id="findings"><div class="section-head"><div><h2>Evidence register</h2><p class="muted">{{FINDING_LIMITS_TEXT}}</p></div></div><div class="detail-stack brief-register">{{FINDINGS_HTML}}</div></section>
+<section id="key-management"><div class="section-head"><div><h2>Key management and operations</h2><p class="muted">Evidence state is separate from security posture.</p></div></div><div class="detail-stack brief-register">{{KEY_MANAGEMENT_HTML}}</div></section>
+<section id="coverage"><div class="section-head"><div><h2>Coverage and open decisions</h2><p class="muted">{{COVERAGE_CONTEXT_TEXT}}</p></div></div>{{COVERAGE_HTML}}{{STANDARDS_HTML}}</section>
+<section id="record"><div class="section-head"><div><h2>Review record</h2><p class="muted">{{WORKFLOW_TEXT}}</p></div></div><div class="detail-stack brief-register">{{PROVENANCE_HTML}}</div><p class="muted coverage-line">No changes applied. {{NEXT_OWNER_ACTION_TEXT}}</p></section>
+</main>
+</body>
+</html>

@@ -1,0 +1,2104 @@
+{
+  "sources": [
+    {
+      "id": "nist-pqc-index",
+      "publisher": "NIST",
+      "title": "Post-Quantum Cryptography",
+      "url": "https://csrc.nist.gov/projects/post-quantum-cryptography/publications",
+      "retrieval_urls": [
+        "https://csrc.nist.gov/projects/post-quantum-cryptography/publications"
+      ],
+      "revision": "publication index",
+      "published_at": null,
+      "updated_at": null,
+      "publication_status": "living",
+      "authority_type": "source-index",
+      "topics": [
+        "baseline",
+        "pqc",
+        "inventory"
+      ],
+      "scope": "NIST PQC publication status and successor discovery",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-11T01:00:00.302291+00:00",
+      "reviewed_fingerprint": "95b24fa9f92e26fd205766ed8a35f182c461e6a69d518f20cc5812a11307cc75",
+      "reviewed_guidance": "Use the index to identify new final standards, drafts and transition documents; newly discovered links need review.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "Post-Quantum Cryptography"
+      ],
+      "max_age_seconds": 604800,
+      "discover_links": true,
+      "discovery_hosts": [
+        "csrc.nist.gov",
+        "nvlpubs.nist.gov"
+      ]
+    },
+    {
+      "id": "nist-fips-203",
+      "publisher": "NIST",
+      "title": "Module-Lattice-Based Key-Encapsulation Mechanism Standard",
+      "url": "https://csrc.nist.gov/pubs/fips/203/final",
+      "retrieval_urls": [
+        "https://csrc.nist.gov/pubs/fips/203/final"
+      ],
+      "revision": "FIPS 203",
+      "published_at": "2024-08-13",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "technical-standard",
+      "topics": [
+        "pqc",
+        "keys",
+        "signing"
+      ],
+      "scope": "Specified post-quantum algorithm and parameter sets",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "f917bfd6b734a8e7ed33cc6daefbd46516525e66f7cf852d81ead041223f7808",
+      "reviewed_guidance": "Check the exact algorithm, parameter set, purpose and implementation for key establishment with ML-KEM. Algorithm conformance alone does not establish FIPS module validation. Consult the publication page for published errata and planned corrections.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "Module-Lattice-Based Key-Encapsulation Mechanism Standard"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "nist-fips-204",
+      "publisher": "NIST",
+      "title": "Module-Lattice-Based Digital Signature Standard",
+      "url": "https://csrc.nist.gov/pubs/fips/204/final",
+      "retrieval_urls": [
+        "https://csrc.nist.gov/pubs/fips/204/final"
+      ],
+      "revision": "FIPS 204",
+      "published_at": "2024-08-13",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "technical-standard",
+      "topics": [
+        "pqc",
+        "keys",
+        "signing"
+      ],
+      "scope": "Specified post-quantum algorithm and parameter sets",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "25bb857283faa3228f32116c7d33d92ae90fb017105651414a316f5a163b4965",
+      "reviewed_guidance": "Check the exact algorithm, parameter set, purpose and implementation for ML-DSA signatures. Algorithm conformance alone does not establish FIPS module validation. Consult the publication page for published errata and planned corrections.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "Module-Lattice-Based Digital Signature Standard"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "nist-fips-205",
+      "publisher": "NIST",
+      "title": "Stateless Hash-Based Digital Signature Standard",
+      "url": "https://csrc.nist.gov/pubs/fips/205/final",
+      "retrieval_urls": [
+        "https://csrc.nist.gov/pubs/fips/205/final"
+      ],
+      "revision": "FIPS 205",
+      "published_at": "2024-08-13",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "technical-standard",
+      "topics": [
+        "pqc",
+        "keys",
+        "signing"
+      ],
+      "scope": "Specified post-quantum algorithm and parameter sets",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "74fb7c931aff4da4a42f77a4f2697b2aa2533e2aea695d54619c11d24ad5214b",
+      "reviewed_guidance": "Check the exact algorithm, parameter set, purpose and implementation for SLH-DSA signatures. Algorithm conformance alone does not establish FIPS module validation.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "Stateless Hash-Based Digital Signature Standard"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "nist-ir-8547",
+      "publisher": "NIST",
+      "title": "Transition to Post-Quantum Cryptography Standards",
+      "url": "https://csrc.nist.gov/pubs/ir/8547/final",
+      "retrieval_urls": [
+        "https://csrc.nist.gov/pubs/ir/8547/final"
+      ],
+      "revision": "IR 8547",
+      "published_at": "2026-10-27",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "recommendation",
+      "topics": [
+        "baseline",
+        "pqc",
+        "inventory",
+        "signing",
+        "keys"
+      ],
+      "scope": "Transition from quantum-vulnerable public-key algorithms",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "852424ac9b1ce9806c4ce3c259c09882d289f1a791523084a17b3a18c5cb682f",
+      "reviewed_guidance": "Use the final transition roadmap to identify affected uses and migration timing. Apply agency mandates and organization-specific plans separately.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "Transition to Post-Quantum Cryptography Standards"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "nist-sp-800-227",
+      "publisher": "NIST",
+      "title": "Recommendations for Key-Encapsulation Mechanisms",
+      "url": "https://csrc.nist.gov/pubs/sp/800/227/final",
+      "retrieval_urls": [
+        "https://csrc.nist.gov/pubs/sp/800/227/final"
+      ],
+      "revision": "SP 800-227",
+      "published_at": "2025-09-18",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "recommendation",
+      "topics": [
+        "pqc",
+        "keys"
+      ],
+      "scope": "Implementation and use of KEMs",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "f13df800a2b9761b2daf66f86c4509e9005dee8eed963e6ae756bf22302a7444",
+      "reviewed_guidance": "Check how the selected KEM establishes a shared secret and how the application derives and uses keys; distinguish KEM protection from authentication and module validation.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "Recommendations for Key-Encapsulation Mechanisms"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "nist-crypto-agility",
+      "publisher": "NIST",
+      "title": "Considerations for Achieving Crypto Agility",
+      "url": "https://csrc.nist.gov/pubs/cswp/39/upd1/considerations-for-achieving-crypto-agility/final",
+      "retrieval_urls": [
+        "https://csrc.nist.gov/pubs/cswp/39/upd1/considerations-for-achieving-crypto-agility/final"
+      ],
+      "revision": "CSWP 39upd1",
+      "published_at": "2025-12-19",
+      "updated_at": "2026-06-29",
+      "publication_status": "final",
+      "authority_type": "recommendation",
+      "topics": [
+        "baseline",
+        "pqc",
+        "inventory",
+        "firmware",
+        "keys"
+      ],
+      "scope": "Cryptographic replacement across software, protocols, hardware and operations",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "a424567912ee5de31637b49e5c9345d57e7e46ff1d375387021e5ab423bb1894",
+      "reviewed_guidance": "Assess update mechanisms, interoperability, dependencies and rollback risks before migration.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "Crypto Agility",
+        "Strategies and Practices"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "nist-sp-800-52r2",
+      "publisher": "NIST",
+      "title": "Guidelines for the Selection, Configuration, and Use of Transport Layer Security",
+      "url": "https://csrc.nist.gov/pubs/sp/800/52/r2/final",
+      "retrieval_urls": [
+        "https://csrc.nist.gov/pubs/sp/800/52/r2/final"
+      ],
+      "revision": "SP 800-52 Rev. 2",
+      "published_at": "2019-08-29",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "binding-when-applicable",
+      "topics": [
+        "baseline",
+        "tls",
+        "config",
+        "identity"
+      ],
+      "scope": "Federal TLS implementations",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "277ee0810980e621042337a4f76f695dbc601141b4e52eb18897307142904f29",
+      "reviewed_guidance": "Compare the approved TLS versions, cipher suites, certificates and extensions with authenticated deployment evidence. The November 2026 revision plans are prospective until adopted.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "SP 800-52 Rev. 2",
+        "Transport Layer Security"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "nist-sp-800-131ar2",
+      "publisher": "NIST",
+      "title": "Transitioning the Use of Cryptographic Algorithms and Key Lengths",
+      "url": "https://csrc.nist.gov/pubs/sp/800/131/a/r2/final",
+      "retrieval_urls": [
+        "https://csrc.nist.gov/pubs/sp/800/131/a/r2/final"
+      ],
+      "revision": "SP 800-131A Rev. 2",
+      "published_at": "2019-03-21",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "binding-when-applicable",
+      "topics": [
+        "baseline",
+        "rsa",
+        "keys",
+        "signing",
+        "tls"
+      ],
+      "scope": "Algorithm uses, key strengths and transition categories",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "74fd18b7a4e5c69caf6eee05a33809b8a260868beb54a2a84b78f449f41c64bc",
+      "reviewed_guidance": "Measure actual parameters and distinguish new protection or signing from permitted legacy verification. Apply each algorithm rule to its actual use.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "SP 800-131A Rev. 2"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "nist-sp-800-131ar3-draft",
+      "publisher": "NIST",
+      "title": "Transitioning the Use of Cryptographic Algorithms and Key Lengths",
+      "url": "https://csrc.nist.gov/pubs/sp/800/131/a/r3/ipd",
+      "retrieval_urls": [
+        "https://csrc.nist.gov/pubs/sp/800/131/a/r3/ipd"
+      ],
+      "revision": "SP 800-131A Rev. 3 initial public draft",
+      "published_at": "2024-10-21",
+      "updated_at": null,
+      "publication_status": "draft",
+      "authority_type": "recommendation",
+      "topics": [
+        "baseline",
+        "rsa",
+        "keys",
+        "pqc"
+      ],
+      "scope": "Proposed algorithm-transition changes",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "f8494f59e73f14864b143ce1d69731605045503240cf15ed5e4b9f52fe7d3877",
+      "reviewed_guidance": "Track proposed changes as planning information. Do not use a draft as an enacted customer obligation.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "800-131A",
+        "Draft"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "nist-sp-800-57pt1r5",
+      "publisher": "NIST",
+      "title": "Recommendation for Key Management",
+      "url": "https://csrc.nist.gov/pubs/sp/800/57/pt1/r5/final",
+      "retrieval_urls": [
+        "https://csrc.nist.gov/pubs/sp/800/57/pt1/r5/final"
+      ],
+      "revision": "SP 800-57 Part 1 Rev. 5",
+      "published_at": "2020-05-04",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "recommendation",
+      "topics": [
+        "baseline",
+        "keys",
+        "storage",
+        "signing"
+      ],
+      "scope": "Key lifecycle, cryptoperiods, protection and recovery",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "24cb451cea873a7c580401634ab84fc93fc7705bb4b26ee2f93d3207f0635f03",
+      "reviewed_guidance": "Establish key purpose, ownership, custody, cryptoperiod, rotation, recovery and retirement. Rotation does not by itself prove migration of old ciphertext.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "SP 800-57 Part 1 Rev. 5"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "nist-sp-800-57pt1r6-draft",
+      "publisher": "NIST",
+      "title": "Recommendation for Key Management",
+      "url": "https://csrc.nist.gov/pubs/sp/800/57/pt1/r6/ipd",
+      "retrieval_urls": [
+        "https://csrc.nist.gov/pubs/sp/800/57/pt1/r6/ipd"
+      ],
+      "revision": "SP 800-57 Part 1 Rev. 6 initial public draft",
+      "published_at": "2025-12-05",
+      "updated_at": null,
+      "publication_status": "draft",
+      "authority_type": "recommendation",
+      "topics": [
+        "keys",
+        "pqc"
+      ],
+      "scope": "Proposed key-management updates",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "1759dae4893937f7a5cefd5b4ea1b672e79a1aa7b32bb11d4b475fd2cdda0fa3",
+      "reviewed_guidance": "Track proposed PQC and key-storage changes separately from the approved baseline.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "800-57",
+        "Revision 6"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "nist-fips-140-3",
+      "publisher": "NIST",
+      "title": "Security Requirements for Cryptographic Modules",
+      "url": "https://csrc.nist.gov/pubs/fips/140-3/final",
+      "retrieval_urls": [
+        "https://csrc.nist.gov/pubs/fips/140-3/final"
+      ],
+      "revision": "FIPS 140-3",
+      "published_at": "2019-03-22",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "binding-when-applicable",
+      "topics": [
+        "baseline",
+        "fips",
+        "config"
+      ],
+      "scope": "Cryptographic module security",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "35c32027392a5e98b244a8fd06a91fabf369d900fcf2ce016376c62fdd60ef09",
+      "reviewed_guidance": "Identify the exact module and operational environment. A protocol or algorithm name is not evidence of module validation.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "Security Requirements for Cryptographic Modules"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "nist-cmvp",
+      "publisher": "NIST",
+      "title": "Cryptographic Module Validation Program",
+      "url": "https://csrc.nist.gov/projects/cryptographic-module-validation-program/validated-modules",
+      "retrieval_urls": [
+        "https://csrc.nist.gov/projects/cryptographic-module-validation-program/validated-modules"
+      ],
+      "revision": "validated-module registry",
+      "published_at": null,
+      "updated_at": null,
+      "publication_status": "living",
+      "authority_type": "source-index",
+      "topics": [
+        "baseline",
+        "fips",
+        "inventory"
+      ],
+      "scope": "Specific cryptographic module validations",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "b566ae09b0da1970cb6dd5b734a6d23ab98c53cd04517a420dccf006766fda1d",
+      "reviewed_guidance": "Check the exact certificate, module version, operational environment, security policy, caveats and current validation status.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "Cryptographic Module Validation Program"
+      ],
+      "max_age_seconds": 604800,
+      "discover_links": true,
+      "discovery_hosts": [
+        "csrc.nist.gov"
+      ]
+    },
+    {
+      "id": "nist-sp-800-53r5",
+      "publisher": "NIST",
+      "title": "Security and Privacy Controls for Information Systems and Organizations",
+      "url": "https://csrc.nist.gov/pubs/sp/800/53/r5/upd1/final",
+      "retrieval_urls": [
+        "https://csrc.nist.gov/pubs/sp/800/53/r5/upd1/final"
+      ],
+      "revision": "SP 800-53 Rev. 5, updated catalog; release 5.2.0",
+      "published_at": "2020-12-10",
+      "updated_at": "2025-08-27",
+      "publication_status": "final",
+      "authority_type": "binding-when-applicable",
+      "topics": [
+        "baseline",
+        "risk",
+        "keys",
+        "tls",
+        "storage"
+      ],
+      "scope": "Organization-selected control baseline",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "00690fcd35f42d5999d4c25a92b11c16ddc2786878e81a40ded3a3393b852fef",
+      "reviewed_guidance": "Map evidence to the selected encryption-related controls, including SC-8, SC-12, SC-13 and SC-28. Do not infer satisfaction of an entire control from one technical setting.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "Security and Privacy Controls for Information Systems and Organizations"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "nist-sp-800-53ar5",
+      "publisher": "NIST",
+      "title": "Assessing Security and Privacy Controls in Information Systems and Organizations",
+      "url": "https://csrc.nist.gov/pubs/sp/800/53/a/r5/final",
+      "retrieval_urls": [
+        "https://csrc.nist.gov/pubs/sp/800/53/a/r5/final"
+      ],
+      "revision": "SP 800-53A Rev. 5; release 5.2.0",
+      "published_at": "2022-01-25",
+      "updated_at": "2025-08-27",
+      "publication_status": "final",
+      "authority_type": "recommendation",
+      "topics": [
+        "baseline",
+        "risk"
+      ],
+      "scope": "Assessment procedures for selected controls",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "c8aca85077c46f6b2e5d34dfa02d458f6f55ee91cc94024e48c51bb76383bac2",
+      "reviewed_guidance": "Separate examination, interviews and testing, preserve the assessed scope, and identify objectives that still require human review.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "Assessing Security and Privacy Controls in Information Systems and Organizations"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "nist-sp-800-171r3",
+      "publisher": "NIST",
+      "title": "Protecting Controlled Unclassified Information in Nonfederal Systems and Organizations",
+      "url": "https://csrc.nist.gov/pubs/sp/800/171/r3/final",
+      "retrieval_urls": [
+        "https://csrc.nist.gov/pubs/sp/800/171/r3/final"
+      ],
+      "revision": "SP 800-171 Rev. 3",
+      "published_at": "2024-05-14",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "binding-when-applicable",
+      "topics": [
+        "baseline",
+        "fips",
+        "storage",
+        "tls"
+      ],
+      "scope": "Nonfederal systems protecting CUI",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "3338c0ab26244784ea600590b2d2f40acf555b648c8ae88dc2c461c10842b9d2",
+      "reviewed_guidance": "Use the revision and organization-defined parameters actually incorporated into the engagement. Confirm the cryptography types required by the applicable contract or agency.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "Protecting Controlled Unclassified Information in Nonfederal Systems and Organizations"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "nist-sp-800-30r1",
+      "publisher": "NIST",
+      "title": "Guide for Conducting Risk Assessments",
+      "url": "https://csrc.nist.gov/pubs/sp/800/30/r1/final",
+      "retrieval_urls": [
+        "https://csrc.nist.gov/pubs/sp/800/30/r1/final"
+      ],
+      "revision": "SP 800-30 Rev. 1",
+      "published_at": "2012-09-17",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "recommendation",
+      "topics": [
+        "baseline",
+        "risk"
+      ],
+      "scope": "Evidence-backed risk assessment",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "b242715c843f31f50247ed6f34a6aa272c76b581499fa55daf19cafa01114606",
+      "reviewed_guidance": "Use supported initiation likelihood, adverse-impact likelihood and mission impact. Missing inputs leave risk inconclusive.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "Guide for Conducting Risk Assessments"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "nist-sp-1800-16",
+      "publisher": "NIST NCCoE",
+      "title": "Securing Web Transactions",
+      "url": "https://www.nccoe.nist.gov/publication/1800-16/VolB/index.html",
+      "retrieval_urls": [
+        "https://www.nccoe.nist.gov/publication/1800-16/VolB/index.html",
+        "https://csrc.nist.gov/pubs/sp/1800/16/final"
+      ],
+      "revision": "SP 1800-16 Volume B",
+      "published_at": "2020-06-16",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "recommendation",
+      "topics": [
+        "tls",
+        "identity",
+        "inventory",
+        "keys"
+      ],
+      "scope": "TLS server certificate management",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T23:22:39.747055+00:00",
+      "reviewed_fingerprint": null,
+      "reviewed_guidance": "Maintain certificate inventory, ownership, renewal and deployment verification, including all known backends.",
+      "limitations": "The fallback is the official publication-status record; the separate nist-sp-1800-16-document record tracks the full publication. Neither establishes completeness of a customer certificate inventory.",
+      "media": "html",
+      "identity_terms": [
+        "Securing Web Transactions",
+        "TLS"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": [],
+      "retrieval_mirrors": [
+        {
+          "url": "https://csrc.nist.gov/pubs/sp/1800/16/final",
+          "kind": "publisher",
+          "basis": "The NIST CSRC final publication record identifies all volumes, including Volume B, and the June 2020 final revision.",
+          "reviewed_fingerprint": "54ef38235d31eeed5ee7d6d6f2c95b30a059b75c9853264af1997b08d0e9ff24"
+        }
+      ]
+    },
+    {
+      "id": "nsa-pqc-hub",
+      "publisher": "National Security Agency",
+      "title": "Post-Quantum Cryptography Resource Hub",
+      "url": "https://www.nsa.gov/Cybersecurity/Post-Quantum-Cryptography-Resource-Hub/",
+      "retrieval_urls": [
+        "https://www.nsa.gov/Cybersecurity/Post-Quantum-Cryptography-Resource-Hub/",
+        "https://www.nsa.gov/cybersecurity/post-quantum-cryptography-resource-hub/",
+        "https://www.nsa.gov/Cybersecurity/Post-Quantum-Cryptography-Resource-Hub/smdsort21676/publicationdate/"
+      ],
+      "revision": "resource hub",
+      "published_at": null,
+      "updated_at": null,
+      "publication_status": "living",
+      "authority_type": "source-index",
+      "topics": [
+        "baseline",
+        "pqc",
+        "firmware",
+        "inventory"
+      ],
+      "scope": "NSS, defense and defense-industrial-base PQC resources",
+      "applicability": "Confirm whether the system is an NSS and which CNSS/agency policy applies.",
+      "reviewed_at": "2026-12-11T01:40:33.644332+00:00",
+      "reviewed_fingerprint": "82bb7c3516c7779a3df5e4591242ed414c34c13576659388107a84afb90b6e5c",
+      "reviewed_guidance": "Monitor current CNSA guidance, vendor questions and migration publications.",
+      "limitations": "The public hub was reviewed through the normal publisher browser flow. Its saved HTML is pinned separately from normalized content. Index links are discovery aids; linked publications and their applicability require individual review. Automatic retrieval may still fail.",
+      "media": "html",
+      "identity_terms": [
+        "Post-Quantum Cryptography Resource Hub"
+      ],
+      "max_age_seconds": 604800,
+      "discover_links": true,
+      "discovery_hosts": [
+        "www.nsa.gov",
+        "media.defense.gov",
+        "www.whitehouse.gov"
+      ],
+      "retrieval_mirrors": [
+        {
+          "url": "https://www.nsa.gov/cybersecurity/post-quantum-cryptography-resource-hub/",
+          "kind": "publisher",
+          "basis": "The National Security Agency publishes this lowercase form of the same public resource-hub URL.",
+          "reviewed_fingerprint": null
+        },
+        {
+          "url": "https://www.nsa.gov/Cybersecurity/Post-Quantum-Cryptography-Resource-Hub/smdsort21676/publicationdate/",
+          "kind": "publisher",
+          "basis": "The official resource hub exposes this public publication-date ordering of the same resource list.",
+          "reviewed_fingerprint": null
+        }
+      ],
+      "reviewed_local_copy": {
+        "raw_sha256": "f181bde9c47de40838b20fead1f1852647ccee2bf557d077b257529ce86ad98a",
+        "fingerprint": "82bb7c3516c7779a3df5e4591242ed414c34c13576659388107a84afb90b6e5c",
+        "bytes": 104534,
+        "url": "https://www.nsa.gov/Cybersecurity/Post-Quantum-Cryptography-Resource-Hub/"
+      }
+    },
+    {
+      "id": "nsa-december-2026",
+      "publisher": "National Security Agency",
+      "title": "NSA Advises Immediate Transition to Post-Quantum Cryptography",
+      "url": "https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/",
+      "retrieval_urls": [
+        "https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/"
+      ],
+      "revision": "December 2, 2026 advisory announcement",
+      "published_at": "2026-12-02",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "recommendation",
+      "topics": [
+        "baseline",
+        "pqc",
+        "firmware",
+        "inventory"
+      ],
+      "scope": "NSS owners, operators and vendors",
+      "applicability": "NSS-specific direction; wider organizations should assess the relevance of its recommendations.",
+      "reviewed_at": "2026-12-11T01:44:41.936343+00:00",
+      "reviewed_fingerprint": "11e01ad9376e5692da9db52850741ca3a4f11ac3c53be136ae895f003f8d8f6f",
+      "reviewed_guidance": "Inventory vulnerable dependencies, address firmware and hardware trust roots, validate vendor readiness, and plan updates or replacement.",
+      "limitations": "Exact publisher webpage saved and reviewed through the normal browser download flow. Automatic retrieval may still fail. The separately tracked substantive guidance document and applicable system policy control the technical assessment.",
+      "media": "html",
+      "identity_terms": [
+        "Immediate Transition",
+        "Post-Quantum Cryptography"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": [],
+      "reviewed_local_copy": {
+        "raw_sha256": "386a1051b9cfa5688f4bace5774846c4229b13839c876cc7edbf4291d85c0db4",
+        "fingerprint": "11e01ad9376e5692da9db52850741ca3a4f11ac3c53be136ae895f003f8d8f6f",
+        "bytes": 100214,
+        "url": "https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/"
+      }
+    },
+    {
+      "id": "nsa-immediate-actions",
+      "publisher": "National Security Agency",
+      "title": "Immediate Actions to Push Toward Post-Quantum",
+      "url": "https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF",
+      "retrieval_urls": [
+        "https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF",
+        "https://www.aha.org/system/files/media/file/2026/12/national-security-agency-cybersecurity-advisory-immediate-actions-to-push-toward-post-quantum-december-2026.pdf"
+      ],
+      "revision": "PP-26-4956, December 2026 version 1.0",
+      "published_at": "2026-12-02",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "recommendation",
+      "topics": [
+        "baseline",
+        "pqc",
+        "firmware",
+        "inventory",
+        "tls",
+        "identity",
+        "signing",
+        "risk",
+        "keys"
+      ],
+      "scope": "Immediate NSS modernization actions",
+      "applicability": "Confirm NSS applicability and current CNSSP/agency requirements.",
+      "reviewed_at": "2026-12-11T01:13:48.528285+00:00",
+      "reviewed_fingerprint": "5a77407358a0a585ac3821895e3aeba12503cc3f55a0ee152f4c0d1ebbce786a",
+      "reviewed_guidance": "For applicable NSS, inventory deployed products and cryptographic roles; verify TLS protocol, key exchange and authentication separately; plan certificate, trust-anchor and signing transitions; test vendor updates; and track isolation, monitoring and replacement plans for systems that cannot migrate. Compare evidence with the current governing profile before assigning obligations.",
+      "limitations": "The exact National Security Agency publisher PDF is byte-identical to the previously reviewed public republication. Automatic origin failures remain visible. Confirm controlling CNSS/agency policy, approved algorithms and exceptions; audit observations do not certify compliance.",
+      "media": "pdf",
+      "identity_terms": [
+        "Immediate Actions to Push Toward Post-Quantum"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": [],
+      "retrieval_mirrors": [
+        {
+          "url": "https://www.aha.org/system/files/media/file/2026/12/national-security-agency-cybersecurity-advisory-immediate-actions-to-push-toward-post-quantum-december-2026.pdf",
+          "kind": "reviewed-republication",
+          "basis": "The American Hospital Association republishes advisory PP-26-4956, December 2026 version 1.0. Its bytes were matched to the exact National Security Agency publisher download; automatic origin availability is tracked separately.",
+          "reviewed_fingerprint": "5a77407358a0a585ac3821895e3aeba12503cc3f55a0ee152f4c0d1ebbce786a"
+        }
+      ]
+    },
+    {
+      "id": "nsa-cnsa-faq",
+      "publisher": "National Security Agency",
+      "title": "Commercial National Security Algorithm Suite 2.0 and Quantum Computing FAQ",
+      "url": "https://www.nsa.gov/Press-Room/Digital-Media-Center/Document-Gallery/igphoto/2003071836/",
+      "retrieval_urls": [
+        "https://www.nsa.gov/Press-Room/Digital-Media-Center/Document-Gallery/igphoto/2003071836/"
+      ],
+      "revision": "October 2026 FAQ update",
+      "published_at": "2026-10-13",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "recommendation",
+      "topics": [
+        "baseline",
+        "pqc",
+        "firmware",
+        "signing",
+        "keys"
+      ],
+      "scope": "CNSA 2.0 interpretation for NSS",
+      "applicability": "The governing requirement comes from applicable CNSS and agency policy; this FAQ explains it.",
+      "reviewed_at": "2026-12-11T01:44:41.956463+00:00",
+      "reviewed_fingerprint": "5d07df4d2ec613aa6d8301061b97d1e1699db185ad765c73c16f7712f2f40da5",
+      "reviewed_guidance": "Use the current FAQ to establish the exact algorithm, parameter, product category and transition schedule; commercial hybrid interoperability alone is not a CNSA result.",
+      "limitations": "Exact publisher webpage saved and reviewed through the normal browser download flow. Automatic retrieval may still fail. The separately tracked substantive guidance document and applicable system policy control the technical assessment.",
+      "media": "html",
+      "identity_terms": [
+        "CNSA",
+        "October 2026"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": [],
+      "reviewed_local_copy": {
+        "raw_sha256": "a3f6bf9cbbe3ff5f2b525f4414f1c1ab8be7bb0e7a00320e9b824407efcbd356",
+        "fingerprint": "5d07df4d2ec613aa6d8301061b97d1e1699db185ad765c73c16f7712f2f40da5",
+        "bytes": 108288,
+        "url": "https://www.nsa.gov/Press-Room/Digital-Media-Center/Document-Gallery/igphoto/2003071836/"
+      }
+    },
+    {
+      "id": "nsa-vendor-questions",
+      "publisher": "Australian Signals Directorate, Cybersecurity and Infrastructure Security Agency, and National Security Agency",
+      "title": "Post-quantum questions to ask your vendors",
+      "url": "https://media.defense.gov/2026/Nov/04/2004022835/-1/-1/0/POST_QUANTUM_QUESTIONS_TO_ASK_YOUR_VENDORS.PDF",
+      "retrieval_urls": [
+        "https://media.defense.gov/2026/Nov/04/2004022835/-1/-1/0/POST_QUANTUM_QUESTIONS_TO_ASK_YOUR_VENDORS.PDF",
+        "https://www.cyber.gov.au/sites/default/files/2026-11/Post-quantum%20questions%20to%20ask%20your%20vendors%20%28November-2026%29.pdf",
+        "https://www.cyber.gov.au/publication/post-quantum-questions-to-ask-your-vendors"
+      ],
+      "revision": "November 2026 information sheet",
+      "published_at": "2026-11-04",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "recommendation",
+      "topics": [
+        "pqc",
+        "inventory",
+        "firmware"
+      ],
+      "scope": "Vendor PQC readiness and acquisition",
+      "applicability": "Apply the questions to the products and procurement requirements in scope.",
+      "reviewed_at": "2026-12-11T01:13:48.528285+00:00",
+      "reviewed_fingerprint": "f055137e821455af7cd18af62065e9633ebe5df3b86b584438eac9f22a6e400c",
+      "reviewed_guidance": "Request product-specific inventories, cryptographic roles and data lifetimes; documented migration milestones, ownership, hardware or architecture changes and supported release dates; standards-based implementations and validation evidence; performance, key and certificate lifecycle testing; rollback constraints; customer transition instructions and deprecation plans. Treat broad vendor assurances and missing answers as review gaps, not proof of unacceptable risk.",
+      "limitations": "The complete November 2026 joint publisher PDF was reviewed. The 2030 planning milestone is contextual to the cited Australian guidance; apply the dates and obligations governing the actual jurisdiction, sector and system. Browser acquisition does not establish automated refresher availability or vendor compliance.",
+      "media": "pdf",
+      "identity_terms": [
+        "Post-quantum questions to ask your vendors"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": [],
+      "retrieval_mirrors": [
+        {
+          "url": "https://www.cyber.gov.au/sites/default/files/2026-11/Post-quantum%20questions%20to%20ask%20your%20vendors%20%28November-2026%29.pdf",
+          "kind": "co-publisher",
+          "basis": "The Australian Signals Directorate co-authored the November 2026 publication with CISA and the National Security Agency and publishes this public PDF.",
+          "reviewed_fingerprint": null
+        },
+        {
+          "url": "https://www.cyber.gov.au/publication/post-quantum-questions-to-ask-your-vendors",
+          "kind": "co-publisher",
+          "basis": "The Australian Signals Directorate publishes the jointly authored guidance as accessible HTML; verify the publication date and scope separately from the PDF.",
+          "reviewed_fingerprint": null,
+          "media": "html",
+          "identity_terms": [
+            "Post-quantum questions to ask your vendors",
+            "National Security Agency"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cisa-discovery",
+      "publisher": "Cybersecurity and Infrastructure Security Agency",
+      "title": "Strategy for Migrating to Automated Post-Quantum Cryptography Discovery and Inventory Tools",
+      "url": "https://www.cisa.gov/sites/default/files/2024-09/Strategy-for-Migrating-to-Automated-PQC-Discovery-and-Inventory-Tools.pdf",
+      "retrieval_urls": [
+        "https://www.cisa.gov/sites/default/files/2024-09/Strategy-for-Migrating-to-Automated-PQC-Discovery-and-Inventory-Tools.pdf"
+      ],
+      "revision": "August 2024 strategy",
+      "published_at": "2024-08-15",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "recommendation",
+      "topics": [
+        "baseline",
+        "pqc",
+        "inventory"
+      ],
+      "scope": "Automated cryptographic discovery and inventory",
+      "applicability": "Select tools and coverage based on the organization and approved environment.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "b43d5fbf8378149c43e20a563f096894bb280d301f0dd7ef84f024ec01feb1cc",
+      "reviewed_guidance": "Combine cryptographic discovery with existing asset records and manual/vendor evidence; identify blind spots instead of claiming complete discovery.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "pdf",
+      "identity_terms": [
+        "Strategy for Migrating to Automated Post-Quantum Cryptography Discovery and Inventory Tools"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "cisa-nsa-nist-readiness",
+      "publisher": "CISA, National Security Agency and NIST",
+      "title": "Quantum-Readiness: Migration to Post-Quantum Cryptography",
+      "url": "https://www.cisa.gov/sites/default/files/2023-08/Quantum-Readiness%20-%20Migration%20to%20Post-Quantum%20Cryptography_508c.pdf",
+      "retrieval_urls": [
+        "https://www.cisa.gov/sites/default/files/2023-08/Quantum-Readiness%20-%20Migration%20to%20Post-Quantum%20Cryptography_508c.pdf"
+      ],
+      "revision": "August 2023 joint fact sheet",
+      "published_at": "2023-08-21",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "recommendation",
+      "topics": [
+        "baseline",
+        "pqc",
+        "inventory",
+        "risk"
+      ],
+      "scope": "Organizational PQC planning",
+      "applicability": "General readiness guidance; actual deadlines come from applicable policy.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "8bbfe395c12eee92f8d95c753775e4ad436261360676ede88bfd53e6b3b556c8",
+      "reviewed_guidance": "Inventory quantum-vulnerable uses and data confidentiality lifetimes, prioritize risk, and obtain supplier information for embedded cryptography.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "pdf",
+      "identity_terms": [
+        "Quantum-Readiness: Migration to Post-Quantum Cryptography"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "white-house-eo-14412",
+      "publisher": "Executive Office of the President",
+      "title": "Securing the Nation Against Advanced Cryptographic Attacks",
+      "url": "https://www.whitehouse.gov/presidential-actions/2026/06/securing-the-nation-against-advanced-cryptographic-attacks/",
+      "retrieval_urls": [
+        "https://www.whitehouse.gov/presidential-actions/2026/06/securing-the-nation-against-advanced-cryptographic-attacks/"
+      ],
+      "revision": "Executive Order 14412",
+      "published_at": "2026-06-22",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "binding-when-applicable",
+      "topics": [
+        "baseline",
+        "pqc",
+        "inventory",
+        "firmware"
+      ],
+      "scope": "Federal cryptographic-modernization direction",
+      "applicability": "Confirm the covered entity, system category, implementing memoranda and effective requirements.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "95e2be683431c5524f8808ebcd2110305c638100190add86d5d90eeb3fafd577",
+      "reviewed_guidance": "Identify the implementing federal or NSS migration direction before assigning obligations and dates.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "Securing the Nation Against Advanced Cryptographic Attacks"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "omb-m-26-15",
+      "publisher": "Office of Management and Budget",
+      "title": "Execution of the Migration to Post-Quantum Cryptography",
+      "url": "https://www.whitehouse.gov/wp-content/uploads/2026/06/m-26-15-execution-of-the-migration-to-post-quantum-cryptography.pdf",
+      "retrieval_urls": [
+        "https://www.whitehouse.gov/wp-content/uploads/2026/06/m-26-15-execution-of-the-migration-to-post-quantum-cryptography.pdf",
+        "https://www.whitehouse.gov/wp-content/uploads/2026/06/M-26-15-Execution-of-the-Migration-to-Post-Quantum-Cryptography.pdf"
+      ],
+      "revision": "OMB M-26-15",
+      "published_at": "2026-06-24",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "binding-when-applicable",
+      "topics": [
+        "baseline",
+        "pqc",
+        "inventory"
+      ],
+      "scope": "Federal executive departments and agencies, excluding NSS",
+      "applicability": "Verify the agency/system scope and controlling implementation plan.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "515af70472d3a4a2107c61a1bc5f8014523d99feab9b2cf92a95e4bcc790da2c",
+      "reviewed_guidance": "Use the memorandum to establish applicable federal prioritization, planning and migration requirements. NSS follows its separate authority path.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "pdf",
+      "identity_terms": [
+        "Execution of the Migration to Post-Quantum Cryptography"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "omb-memoranda",
+      "publisher": "Office of Management and Budget",
+      "title": "Memoranda",
+      "url": "https://www.whitehouse.gov/omb/information-resources/guidance/memoranda/",
+      "retrieval_urls": [
+        "https://www.whitehouse.gov/omb/information-resources/guidance/memoranda/"
+      ],
+      "revision": "official memorandum index",
+      "published_at": null,
+      "updated_at": null,
+      "publication_status": "living",
+      "authority_type": "source-index",
+      "topics": [
+        "baseline",
+        "pqc"
+      ],
+      "scope": "Federal memorandum updates",
+      "applicability": "An index is a discovery source; inspect each controlling memorandum.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "de124045c8735b4419d50c5a1b0a7eeadfe0b73314ba636f9e0ce927aabe54ce",
+      "reviewed_guidance": "Watch for new or superseding cryptographic migration directions.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "M-26-15"
+      ],
+      "max_age_seconds": 604800,
+      "discover_links": true,
+      "discovery_hosts": [
+        "www.whitehouse.gov"
+      ]
+    },
+    {
+      "id": "disa-stigs",
+      "publisher": "Defense Information Systems Agency",
+      "title": "Security Technical Implementation Guides",
+      "url": "https://public.cyber.mil/stigs/",
+      "retrieval_urls": [
+        "https://public.cyber.mil/stigs/",
+        "https://www.cyber.mil/stigs/",
+        "https://www.cyber.mil/stigs"
+      ],
+      "revision": "public STIG index",
+      "published_at": null,
+      "updated_at": null,
+      "publication_status": "living",
+      "authority_type": "source-index",
+      "topics": [
+        "baseline",
+        "config",
+        "tls",
+        "ssh",
+        "fips"
+      ],
+      "scope": "Product-specific DoD security configuration guides",
+      "applicability": "The system owner must select the exact applicable STIG and version.",
+      "reviewed_at": "2026-12-11T02:23:39.847566+00:00",
+      "reviewed_fingerprint": null,
+      "reviewed_guidance": "Obtain the approved product-specific benchmark and evaluate its individual encryption controls; no blanket STIG compliance result is supported.",
+      "limitations": "The normal publisher complete-page save was reviewed as an index only; it does not establish the current revision or applicability of every linked benchmark. Automatic HTML retrieval can still return an application shell. The exact public CKLB 1.0 schema and Windows 11 V2R11 / Windows Server 2025 V1R4 benchmark packages are separately reviewed in references/standards/reviewed-stig-mappings.json. Other benchmarks and organizational overlays require separate review.",
+      "media": "html",
+      "identity_terms": [
+        "STIG"
+      ],
+      "max_age_seconds": 604800,
+      "discover_links": true,
+      "discovery_hosts": [
+        "public.cyber.mil",
+        "dl.dod.cyber.mil"
+      ],
+      "retrieval_mirrors": [
+        {
+          "url": "https://www.cyber.mil/stigs",
+          "kind": "publisher",
+          "basis": "The current public DISA Cyber Exchange identifies this URL as the STIG index.",
+          "reviewed_fingerprint": "daab3cf1442ece511d17ba70ca7ec9c0a5fed1b9436da9666fe13f345b63b635"
+        }
+      ],
+      "reviewed_local_copy": {
+        "url": "https://www.cyber.mil/stigs",
+        "raw_sha256": "d148302f5d44836541326ef0a836a530b4450fba9330959848a3ee9385afc54d",
+        "fingerprint": "daab3cf1442ece511d17ba70ca7ec9c0a5fed1b9436da9666fe13f345b63b635",
+        "bytes": 733918
+      }
+    },
+    {
+      "id": "ietf-tls",
+      "publisher": "IETF / RFC Editor",
+      "title": "The Transport Layer Security (TLS) Protocol Version 1.3",
+      "url": "https://www.rfc-editor.org/rfc/rfc9846.html",
+      "retrieval_urls": [
+        "https://www.rfc-editor.org/rfc/rfc9846.html"
+      ],
+      "revision": "RFC 9846",
+      "published_at": "2026-07",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "technical-standard",
+      "topics": [
+        "tls",
+        "pqc",
+        "config"
+      ],
+      "scope": "Protocol or data-format semantics",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "8812a2572ed0242d614a50c1e955a3f8934933d3361b2ec1b9524fc06d463d6e",
+      "reviewed_guidance": "Keep handshake authentication, certificate signatures, key establishment and record protection separate.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "RFC 9846"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "ietf-rsa",
+      "publisher": "IETF / RFC Editor",
+      "title": "PKCS #1: RSA Cryptography Specifications Version 2.2",
+      "url": "https://www.rfc-editor.org/rfc/rfc8017.html",
+      "retrieval_urls": [
+        "https://www.rfc-editor.org/rfc/rfc8017.html"
+      ],
+      "revision": "RFC 8017",
+      "published_at": "2016-11",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "technical-standard",
+      "topics": [
+        "rsa",
+        "signing",
+        "keys"
+      ],
+      "scope": "Protocol or data-format semantics",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "7407ba4b47aac52d34a6e54133642f7f16d272971dea7fdf69b6309dafb665b8",
+      "reviewed_guidance": "Use the encoded RSA key and signature-scheme definitions to measure actual parameters and preserve RSA-PSS restrictions.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "RFC 8017"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "ietf-service-identity",
+      "publisher": "IETF / RFC Editor",
+      "title": "Service Identity in TLS",
+      "url": "https://www.rfc-editor.org/rfc/rfc9525.html",
+      "retrieval_urls": [
+        "https://www.rfc-editor.org/rfc/rfc9525.html"
+      ],
+      "revision": "RFC 9525",
+      "published_at": "2023-11",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "technical-standard",
+      "topics": [
+        "tls",
+        "identity"
+      ],
+      "scope": "Protocol or data-format semantics",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "39595dfe15dd332b3345c6e713ff8bc2be56c8a8eff3a323606b432360cf2628",
+      "reviewed_guidance": "Evaluate the intended service identity independently from SNI routing and general chain trust.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "RFC 9525"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "ietf-pkix",
+      "publisher": "IETF / RFC Editor",
+      "title": "Internet X.509 Public Key Infrastructure Certificate and Certificate Revocation List (CRL) Profile",
+      "url": "https://www.rfc-editor.org/rfc/rfc5280.html",
+      "retrieval_urls": [
+        "https://www.rfc-editor.org/rfc/rfc5280.html"
+      ],
+      "revision": "RFC 5280",
+      "published_at": "2008-05",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "technical-standard",
+      "topics": [
+        "tls",
+        "identity",
+        "signing"
+      ],
+      "scope": "Protocol or data-format semantics",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "ba20fb7556fbbb55b2c984a054cdbb375a4accf9cf7105afb983012e904faeeb",
+      "reviewed_guidance": "Apply certificate-path, name, validity and revocation semantics to the actually selected path.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "RFC 5280"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "ietf-jwt",
+      "publisher": "IETF / RFC Editor",
+      "title": "JSON Web Token Best Current Practices",
+      "url": "https://www.rfc-editor.org/rfc/rfc8725.html",
+      "retrieval_urls": [
+        "https://www.rfc-editor.org/rfc/rfc8725.html"
+      ],
+      "revision": "RFC 8725",
+      "published_at": "2020-02",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "technical-standard",
+      "topics": [
+        "identity",
+        "signing"
+      ],
+      "scope": "Protocol or data-format semantics",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "e6517c27beccf562d4ff644778f359c49ca5c9f391938395857bc939dcb992ff",
+      "reviewed_guidance": "Check relying-party algorithm, issuer, audience and signature validation; metadata publication alone does not establish deployed rejection.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "RFC 8725"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "rsa-company-pqc",
+      "publisher": "RSA",
+      "title": "RSA Statement on the Transition to Post-Quantum Cryptography",
+      "url": "https://www.rsa.com/news/statements/rsa-statement-on-the-transition-to-post-quantum-cryptography/",
+      "retrieval_urls": [
+        "https://www.rsa.com/news/statements/rsa-statement-on-the-transition-to-post-quantum-cryptography/"
+      ],
+      "revision": "public statement",
+      "published_at": null,
+      "updated_at": null,
+      "publication_status": "living",
+      "authority_type": "vendor-guidance",
+      "topics": [
+        "pqc",
+        "rsa",
+        "identity"
+      ],
+      "scope": "RSA company/customer migration context",
+      "applicability": "Vendor guidance applies only to the named product, version, region and configuration; verify deployed behavior independently.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "21dd6e6ebb0587bc42a884e33707af71497aed2c4b503cf51d2a9081cc418424",
+      "reviewed_guidance": "Use RSA support and the account team to confirm the affected product and migration plan. The company statement does not set the RSA algorithm standard.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "RSA Statement on the Transition to Post-Quantum Cryptography"
+      ],
+      "max_age_seconds": 604800,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "rsa-company-nist",
+      "publisher": "RSA",
+      "title": "RSA Cryptography and NIST Guidance",
+      "url": "https://community.rsa.com/s/article/RSA-cryptography-and-NIST-guidance",
+      "retrieval_urls": [
+        "https://community.rsa.com/s/article/RSA-cryptography-and-NIST-guidance"
+      ],
+      "revision": "support article 000073094",
+      "published_at": "2024-12-11",
+      "updated_at": "2024-12-11",
+      "publication_status": "historical",
+      "authority_type": "vendor-guidance",
+      "topics": [
+        "pqc",
+        "rsa",
+        "identity"
+      ],
+      "scope": "RSA product guidance referring to the 2024 NIST draft",
+      "applicability": "Vendor guidance applies only to the named product, version, region and configuration; verify deployed behavior independently.",
+      "reviewed_at": "2026-12-11T02:23:39.847566+00:00",
+      "reviewed_fingerprint": "cff377fe37fe36642562836c79a4a1d00064efa4fb361c2d40cc0c9145990fb8",
+      "reviewed_guidance": "Treat the article as dated vendor context. Consult the final NIST transition publication and current RSA product guidance before using any timeline.",
+      "limitations": "Historical support article 000073094, last modified December 11, 2024, refers to the then-draft NIST IR 8547. Its dated vendor statement is not a current product attestation or a governing transition deadline. Use the separately tracked current RSA transition statement, current NIST publication and exact deployed-product evidence. Automatic HTML retrieval can still return an application shell.",
+      "media": "html",
+      "identity_terms": [
+        "RSA Cryptography and NIST Guidance"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": [],
+      "reviewed_local_copy": {
+        "url": "https://community.rsa.com/s/article/RSA-cryptography-and-NIST-guidance",
+        "raw_sha256": "5470fcbaa81f1febab84145eef19dc87bf62e85165d29c7aac3069f412e843e8",
+        "fingerprint": "cff377fe37fe36642562836c79a4a1d00064efa4fb361c2d40cc0c9145990fb8",
+        "bytes": 403296
+      }
+    },
+    {
+      "id": "aws-kms-rotation",
+      "publisher": "Amazon Web Services",
+      "title": "Rotate AWS KMS keys",
+      "url": "https://docs.aws.amazon.com/kms/latest/developerguide/rotate-keys.html",
+      "retrieval_urls": [
+        "https://docs.aws.amazon.com/kms/latest/developerguide/rotate-keys.html",
+        "https://docs.aws.amazon.com/kms/latest/developerguide/rotating-keys.html"
+      ],
+      "revision": "current AWS KMS documentation",
+      "published_at": null,
+      "updated_at": null,
+      "publication_status": "living",
+      "authority_type": "vendor-guidance",
+      "topics": [
+        "cloud",
+        "keys",
+        "storage"
+      ],
+      "scope": "AWS KMS key-material rotation",
+      "applicability": "Vendor guidance applies only to the named product, version, region and configuration; verify deployed behavior independently.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "6f294b0c38e461c58402a356751b6e41d9520466b4e8b6f150480aa896dc6032",
+      "reviewed_guidance": "Check rotation state/history and exact resource key references. Rotation changes key material and does not itself re-encrypt existing application data.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "Rotate AWS KMS keys"
+      ],
+      "max_age_seconds": 604800,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "aws-kms-pqtls",
+      "publisher": "Amazon Web Services",
+      "title": "Using hybrid post-quantum TLS with AWS KMS",
+      "url": "https://docs.aws.amazon.com/kms/latest/developerguide/pqtls.html",
+      "retrieval_urls": [
+        "https://docs.aws.amazon.com/kms/latest/developerguide/pqtls.html"
+      ],
+      "revision": "current AWS KMS documentation",
+      "published_at": null,
+      "updated_at": null,
+      "publication_status": "living",
+      "authority_type": "vendor-guidance",
+      "topics": [
+        "cloud",
+        "pqc",
+        "tls"
+      ],
+      "scope": "Client-to-KMS transport",
+      "applicability": "Vendor guidance applies only to the named product, version, region and configuration; verify deployed behavior independently.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "0ad9bcf9974b3bc2b079df46cc055f1b8eb58b9e37e80316848e138e8540033e",
+      "reviewed_guidance": "Verify the actual client, endpoint and region; use available per-call key-exchange evidence. Vendor support claims do not establish the customer call negotiated PQC.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "Using hybrid post-quantum TLS with AWS KMS"
+      ],
+      "max_age_seconds": 604800,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "azure-key-rotation",
+      "publisher": "Microsoft",
+      "title": "Configure cryptographic key auto-rotation in Azure Key Vault",
+      "url": "https://learn.microsoft.com/en-us/azure/key-vault/keys/how-to-configure-key-rotation",
+      "retrieval_urls": [
+        "https://learn.microsoft.com/en-us/azure/key-vault/keys/how-to-configure-key-rotation"
+      ],
+      "revision": "current Key Vault documentation",
+      "published_at": null,
+      "updated_at": null,
+      "publication_status": "living",
+      "authority_type": "vendor-guidance",
+      "topics": [
+        "cloud",
+        "keys",
+        "storage"
+      ],
+      "scope": "Azure Key Vault rotation",
+      "applicability": "Vendor guidance applies only to the named product, version, region and configuration; verify deployed behavior independently.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "0e2f67193043732094109dee1f0a77a7ffcb64055238d5bb4f8aaa5691041609",
+      "reviewed_guidance": "Check the rotation policy and resource key-version references; verify how dependent services adopt new key versions.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "Key Vault",
+        "rotation"
+      ],
+      "max_age_seconds": 604800,
+      "discover_links": false,
+      "discovery_hosts": [],
+      "reference_urls": [
+        "https://learn.microsoft.com/azure/key-vault/keys/how-to-configure-key-rotation"
+      ]
+    },
+    {
+      "id": "microsoft-windows-crypto",
+      "publisher": "Microsoft",
+      "title": "Cryptography and certificate management",
+      "url": "https://learn.microsoft.com/en-us/windows/security/operating-system-security/system-security/cryptography-certificate-mgmt",
+      "retrieval_urls": [
+        "https://learn.microsoft.com/en-us/windows/security/operating-system-security/system-security/cryptography-certificate-mgmt"
+      ],
+      "revision": "current Windows documentation",
+      "published_at": null,
+      "updated_at": null,
+      "publication_status": "living",
+      "authority_type": "vendor-guidance",
+      "topics": [
+        "pqc",
+        "fips",
+        "config",
+        "identity"
+      ],
+      "scope": "Windows cryptographic APIs and certificate management",
+      "applicability": "Vendor guidance applies only to the named product, version, region and configuration; verify deployed behavior independently.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "d0393aefaa0dac78a9b81368be119b1107d5f790bb83c71dc93d7208101c12b2",
+      "reviewed_guidance": "Confirm OS build, provider, algorithm support and actual application use; API availability is not proof of deployed PQC or validated module operation.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "Cryptography and certificate management"
+      ],
+      "max_age_seconds": 604800,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "google-cloud-pqc",
+      "publisher": "Google Cloud",
+      "title": "Moving to post-quantum cryptography: How enterprises can prepare now",
+      "url": "https://cloud.google.com/blog/products/identity-security/moving-to-post-quantum-cryptography-how-enterprises-can-prepare-now",
+      "retrieval_urls": [
+        "https://cloud.google.com/blog/products/identity-security/moving-to-post-quantum-cryptography-how-enterprises-can-prepare-now"
+      ],
+      "revision": "December 2026 migration guidance",
+      "published_at": "2026-12-04",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "vendor-guidance",
+      "topics": [
+        "cloud",
+        "pqc",
+        "inventory",
+        "keys"
+      ],
+      "scope": "Google Cloud PQC products and migration planning",
+      "applicability": "Vendor guidance applies only to the named product, version, region and configuration; verify deployed behavior independently.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "d21c442cc94a9900b4ae5429beebac206229d92a928a76a8b18b22ab50dda5fa",
+      "reviewed_guidance": "Use the published capabilities and roadmap to ask product-specific questions and plan tests. Independently verify the customer path and any stricter NSS profile.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "Moving to post-quantum cryptography"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "openssl-3-5-fips",
+      "publisher": "OpenSSL Project",
+      "title": "OSSL_PROVIDER-FIPS",
+      "url": "https://docs.openssl.org/3.5/man7/OSSL_PROVIDER-FIPS/",
+      "retrieval_urls": [
+        "https://docs.openssl.org/3.5/man7/OSSL_PROVIDER-FIPS/"
+      ],
+      "revision": "OpenSSL 3.5 documentation",
+      "published_at": null,
+      "updated_at": null,
+      "publication_status": "living",
+      "authority_type": "vendor-guidance",
+      "topics": [
+        "fips",
+        "pqc",
+        "config"
+      ],
+      "scope": "OpenSSL 3.5 FIPS provider",
+      "applicability": "Vendor guidance applies only to the named product, version, region and configuration; verify deployed behavior independently.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "440af1dca6d358d5f66ddd2337413a0f3459adc075186d5ae51fc803fb69a584",
+      "reviewed_guidance": "Check the loaded provider, configuration, security policy and validation certificate. Provider or algorithm availability alone does not establish approved-mode use.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "OSSL_PROVIDER-FIPS",
+        "FIPS"
+      ],
+      "max_age_seconds": 604800,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "openssl-3-5-client",
+      "publisher": "OpenSSL Project",
+      "title": "openssl-s_client",
+      "url": "https://docs.openssl.org/3.5/man1/openssl-s_client/",
+      "retrieval_urls": [
+        "https://docs.openssl.org/3.5/man1/openssl-s_client/"
+      ],
+      "revision": "OpenSSL 3.5 documentation",
+      "published_at": null,
+      "updated_at": null,
+      "publication_status": "living",
+      "authority_type": "vendor-guidance",
+      "topics": [
+        "tls",
+        "config",
+        "pqc"
+      ],
+      "scope": "OpenSSL TLS client diagnostics",
+      "applicability": "Vendor guidance applies only to the named product, version, region and configuration; verify deployed behavior independently.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "f2f9ee98e356e24ad9603b980444701072c6e0da9bb3497529c3f005cd68996e",
+      "reviewed_guidance": "Interpret selected protocol, group, certificate verification and session reuse for the exact approved build.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "openssl-s_client"
+      ],
+      "max_age_seconds": 604800,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "openssh-pq",
+      "publisher": "OpenSSH Project",
+      "title": "Post-Quantum Cryptography",
+      "url": "https://www.openssh.com/pq.html",
+      "retrieval_urls": [
+        "https://www.openssh.com/pq.html",
+        "https://www.openssh.org/pq.html"
+      ],
+      "revision": "current OpenSSH guidance",
+      "published_at": null,
+      "updated_at": null,
+      "publication_status": "living",
+      "authority_type": "vendor-guidance",
+      "topics": [
+        "ssh",
+        "pqc"
+      ],
+      "scope": "OpenSSH key-exchange migration",
+      "applicability": "Vendor guidance applies only to the named product, version, region and configuration; verify deployed behavior independently.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "5c1c17158488bb5ea0ce0c00e141412db7ad1a63ca471943dda7f5839bf0da1f",
+      "reviewed_guidance": "Confirm client and server capabilities, actual selected exchange and host authentication rather than inferring protection from version alone.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "post-quantum"
+      ],
+      "max_age_seconds": 604800,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "postgresql-libpq",
+      "publisher": "PostgreSQL Global Development Group",
+      "title": "SSL Support",
+      "url": "https://www.postgresql.org/docs/17/libpq-ssl.html",
+      "retrieval_urls": [
+        "https://www.postgresql.org/docs/17/libpq-ssl.html"
+      ],
+      "revision": "PostgreSQL 17 documentation",
+      "published_at": null,
+      "updated_at": null,
+      "publication_status": "living",
+      "authority_type": "vendor-guidance",
+      "topics": [
+        "config",
+        "tls",
+        "identity"
+      ],
+      "scope": "libpq connection encryption and verification",
+      "applicability": "Vendor guidance applies only to the named product, version, region and configuration; verify deployed behavior independently.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "29cde8b75f8c0d810cba9561e62bbddfaf06a0f9f33f0c1658d2e10d08e033d4",
+      "reviewed_guidance": "Use the exact client settings, trust, hostname and GSS-encryption behavior; verify an actual deployed database session.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "libpq",
+        "verify-full"
+      ],
+      "max_age_seconds": 604800,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "kubernetes-storage",
+      "publisher": "Kubernetes Project",
+      "title": "Encrypting Confidential Data at Rest",
+      "url": "https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/",
+      "retrieval_urls": [
+        "https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/"
+      ],
+      "revision": "current Kubernetes documentation",
+      "published_at": null,
+      "updated_at": null,
+      "publication_status": "living",
+      "authority_type": "vendor-guidance",
+      "topics": [
+        "config",
+        "keys",
+        "storage"
+      ],
+      "scope": "API-server storage encryption",
+      "applicability": "Vendor guidance applies only to the named product, version, region and configuration; verify deployed behavior independently.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "4e7dfd319a07875e99b9b009dc10a8aa4c355d9792363fb5b99b78001a80b9fc",
+      "reviewed_guidance": "Evaluate provider ordering and key rollout; existing stored objects require separate migration evidence.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "EncryptionConfiguration"
+      ],
+      "max_age_seconds": 604800,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "istio-destination-rule",
+      "publisher": "Istio Project",
+      "title": "Destination Rule",
+      "url": "https://istio.io/latest/docs/reference/config/networking/destination-rule/",
+      "retrieval_urls": [
+        "https://istio.io/latest/docs/reference/config/networking/destination-rule/"
+      ],
+      "revision": "current Istio documentation",
+      "published_at": null,
+      "updated_at": null,
+      "publication_status": "living",
+      "authority_type": "vendor-guidance",
+      "topics": [
+        "config",
+        "tls",
+        "identity"
+      ],
+      "scope": "Istio upstream traffic policy",
+      "applicability": "Vendor guidance applies only to the named product, version, region and configuration; verify deployed behavior independently.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "b57f61b1834d747962d4347f3cc1d714e0d46bd1410803d8cd9920a9f2510dc5",
+      "reviewed_guidance": "Preserve policy inheritance, port overrides, validation bypasses and actual workload scope.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "DestinationRule"
+      ],
+      "max_age_seconds": 604800,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "cyclonedx-1-6",
+      "publisher": "OWASP CycloneDX",
+      "title": "CycloneDX JSON Reference",
+      "url": "https://cyclonedx.org/docs/1.6/json/",
+      "retrieval_urls": [
+        "https://cyclonedx.org/docs/1.6/json/"
+      ],
+      "revision": "CycloneDX 1.6",
+      "published_at": null,
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "technical-standard",
+      "topics": [
+        "inventory",
+        "pqc"
+      ],
+      "scope": "Software and cryptographic inventory representation",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "2b4d964f0279171feb7e901d7490a6c117441ed0a148eb24d1d16c975d450121",
+      "reviewed_guidance": "Represent declared cryptographic assets and provenance; declarations are not proof of runtime use or complete discovery.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "html",
+      "identity_terms": [
+        "CycloneDX",
+        "1.6"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "us-pqc-preparedness-act",
+      "publisher": "United States Congress / Government Publishing Office",
+      "title": "Quantum Computing Cybersecurity Preparedness Act",
+      "url": "https://www.govinfo.gov/content/pkg/PLAW-117publ260/pdf/PLAW-117publ260.pdf",
+      "retrieval_urls": [
+        "https://www.govinfo.gov/content/pkg/PLAW-117publ260/pdf/PLAW-117publ260.pdf"
+      ],
+      "revision": "Public Law 117-260",
+      "published_at": "2022-12-21",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "binding-when-applicable",
+      "topics": [
+        "baseline",
+        "pqc",
+        "inventory"
+      ],
+      "scope": "Federal agency inventory and PQC migration",
+      "applicability": "Confirm statutory scope and current implementing guidance.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "e02c4a7f703e17156fe92f8219ffea09715b3fcc4cff21065eaab093b6320d17",
+      "reviewed_guidance": "Use the law and current OMB direction to establish covered agency inventory, prioritization and migration responsibilities.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "pdf",
+      "identity_terms": [
+        "Quantum Computing Cybersecurity Preparedness Act"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "cnss-policy-index",
+      "publisher": "Committee on National Security Systems",
+      "title": "CNSS Policies",
+      "url": "https://www.cnss.gov/CNSS/issuances/Policies.cfm",
+      "retrieval_urls": [
+        "https://www.cnss.gov/CNSS/issuances/Policies.cfm"
+      ],
+      "revision": "official policy index",
+      "published_at": null,
+      "updated_at": null,
+      "publication_status": "living",
+      "authority_type": "source-index",
+      "topics": [
+        "baseline",
+        "pqc",
+        "firmware",
+        "signing"
+      ],
+      "scope": "NSS policy, including CNSSP 15",
+      "applicability": "Obtain the applicable current policy and agency implementation; availability of this index does not establish its complete contents.",
+      "reviewed_at": "2026-12-07T23:22:39.747055+00:00",
+      "reviewed_fingerprint": "d35c9c5f865e1e768d6cb3aefdadacdb1c6af9a1536442e958053b06f3c94cb2",
+      "reviewed_guidance": "Locate the controlling CNSSP 15 revision before assigning CNSA obligations or dates.",
+      "limitations": "The current complete CNSSP 15 text and agency overlays remain an owner-supplied coverage requirement.",
+      "media": "html",
+      "identity_terms": [
+        "Policy"
+      ],
+      "max_age_seconds": 604800,
+      "discover_links": true,
+      "discovery_hosts": [
+        "www.cnss.gov"
+      ],
+      "tls_trust": "dod-root-ca-6"
+    },
+    {
+      "id": "nsa-cnsa-faq-document",
+      "publisher": "National Security Agency",
+      "title": "Commercial National Security Algorithm Suite 2.0 and Quantum Computing FAQ",
+      "url": "https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0__FAQ_v2.2.PDF",
+      "retrieval_urls": [
+        "https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0__FAQ_v2.2.PDF",
+        "https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0_FAQ_.PDF",
+        "https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/1/CSI_CNSA_2.0_FAQ_.PDF"
+      ],
+      "revision": "PP-26-3194, October 2026 version 2.2",
+      "published_at": "2026-10-13",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "recommendation",
+      "topics": [
+        "baseline",
+        "pqc",
+        "firmware",
+        "signing",
+        "keys"
+      ],
+      "scope": "CNSA 2.0 interpretation for NSS",
+      "applicability": "Confirm the controlling CNSSP 15 revision and agency policy.",
+      "reviewed_at": "2026-12-11T01:13:48.528285+00:00",
+      "reviewed_fingerprint": "bc430341c4ae2ca9af723dc4425a05f2d6dfc8e401bf36c3827e17b01362c60d",
+      "reviewed_guidance": "For NSS, confirm the controlling CNSSP 15 and agency rules, algorithm role and parameters, product category, applicable transition milestone, validation status and any approved exception. Review fielded equipment, firmware trust roots, signing, key establishment and authentication separately. Hybrid interoperability does not by itself establish a CNSA result.",
+      "limitations": "The exact publisher PDF was reviewed after an ordinary browser download. Automated publisher retrieval may still fail and remains separately reported. The FAQ explains NSS requirements; it is not a universal commercial mandate, an automatic compliance rule, or a substitute for the controlling policy.",
+      "media": "pdf",
+      "identity_terms": [
+        "Commercial National Security Algorithm Suite 2.0 and Quantum Computing FAQ"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": [],
+      "retrieval_mirrors": [
+        {
+          "url": "https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0_FAQ_.PDF",
+          "kind": "publisher",
+          "basis": "The official NIST NCCoE migration FAQ links this publisher URL as the October 2026 CNSA FAQ update; retrieved content still requires revision review.",
+          "reviewed_fingerprint": null
+        },
+        {
+          "url": "https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/1/CSI_CNSA_2.0_FAQ_.PDF",
+          "kind": "publisher",
+          "basis": "The official Defense media publisher also exposes this exact public FAQ asset. Public source research identifies PP-26-3194, October 2026 version 2.2 in the document; the bytes still require independent retrieval and review.",
+          "reviewed_fingerprint": null
+        }
+      ],
+      "parent_source_id": "nsa-cnsa-faq"
+    },
+    {
+      "id": "omb-m-23-02",
+      "publisher": "Office of Management and Budget / National Archives",
+      "title": "Migrating to Post-Quantum Cryptography",
+      "url": "https://bidenwhitehouse.archives.gov/wp-content/uploads/2022/11/M-23-02-M-Memo-on-Migrating-to-Post-Quantum-Cryptography.pdf",
+      "retrieval_urls": [
+        "https://bidenwhitehouse.archives.gov/wp-content/uploads/2022/11/M-23-02-M-Memo-on-Migrating-to-Post-Quantum-Cryptography.pdf"
+      ],
+      "revision": "OMB M-23-02, corrected appendix",
+      "published_at": "2022-11-18",
+      "updated_at": "2024-01-08",
+      "publication_status": "historical",
+      "authority_type": "binding-when-applicable",
+      "topics": [
+        "baseline",
+        "pqc",
+        "inventory"
+      ],
+      "scope": "Earlier federal non-NSS cryptographic inventory direction",
+      "applicability": "Reconcile this earlier memorandum with current OMB and agency instructions before assigning obligations.",
+      "reviewed_at": "2026-12-07T22:55:10.356002+00:00",
+      "reviewed_fingerprint": "02e7a4ee3289e3dfcc81bdb43d2e21645b68e6f364a9889dda222b785ecfe6e6",
+      "reviewed_guidance": "Preserve the inventory history and the distinction between active cryptographic uses and merely installed code.",
+      "limitations": "Source guidance does not establish the state or completeness of a customer deployment.",
+      "media": "pdf",
+      "identity_terms": [
+        "Migrating to Post-Quantum Cryptography"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": []
+    },
+    {
+      "id": "nist-fips-203-document",
+      "publisher": "NIST",
+      "title": "Module-Lattice-Based Key-Encapsulation Mechanism Standard — full publication",
+      "url": "https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.203.pdf",
+      "retrieval_urls": [
+        "https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.203.pdf"
+      ],
+      "revision": "FIPS 203",
+      "published_at": "2024-08-13",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "technical-standard",
+      "topics": [
+        "pqc",
+        "keys",
+        "signing"
+      ],
+      "scope": "Specified post-quantum algorithm and parameter sets",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T23:02:33.028358+00:00",
+      "reviewed_fingerprint": "fe1f12f32a7e44ec9fdebbf400cda843a40b506dee676725234dc6f7923b6cac",
+      "reviewed_guidance": "Check the exact algorithm, parameter set, purpose and implementation for key establishment with ML-KEM. Algorithm conformance alone does not establish FIPS module validation. Consult the publication page for published errata and planned corrections.",
+      "limitations": "The complete publisher PDF is retrieved and hashed. Automated PDF text and requirement extraction are unsupported; use the linked publication and its status page for substantive review.",
+      "media": "pdf",
+      "identity_terms": [
+        "FIPS 203"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": [],
+      "parent_source_id": "nist-fips-203"
+    },
+    {
+      "id": "nist-fips-204-document",
+      "publisher": "NIST",
+      "title": "Module-Lattice-Based Digital Signature Standard — full publication",
+      "url": "https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.204.pdf",
+      "retrieval_urls": [
+        "https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.204.pdf"
+      ],
+      "revision": "FIPS 204",
+      "published_at": "2024-08-13",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "technical-standard",
+      "topics": [
+        "pqc",
+        "keys",
+        "signing"
+      ],
+      "scope": "Specified post-quantum algorithm and parameter sets",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T23:02:33.028358+00:00",
+      "reviewed_fingerprint": "57239b9f84c03227eda3ca0991204dc7764c79af9ce2e6824eda774918d46b6b",
+      "reviewed_guidance": "Check the exact algorithm, parameter set, purpose and implementation for ML-DSA signatures. Algorithm conformance alone does not establish FIPS module validation. Consult the publication page for published errata and planned corrections.",
+      "limitations": "The complete publisher PDF is retrieved and hashed. Automated PDF text and requirement extraction are unsupported; use the linked publication and its status page for substantive review.",
+      "media": "pdf",
+      "identity_terms": [
+        "FIPS 204"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": [],
+      "parent_source_id": "nist-fips-204"
+    },
+    {
+      "id": "nist-fips-205-document",
+      "publisher": "NIST",
+      "title": "Stateless Hash-Based Digital Signature Standard — full publication",
+      "url": "https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.205.pdf",
+      "retrieval_urls": [
+        "https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.205.pdf"
+      ],
+      "revision": "FIPS 205",
+      "published_at": "2024-08-13",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "technical-standard",
+      "topics": [
+        "pqc",
+        "keys",
+        "signing"
+      ],
+      "scope": "Specified post-quantum algorithm and parameter sets",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T23:02:33.028358+00:00",
+      "reviewed_fingerprint": "8ef34228276f3386d23cb0da8c14592b8cfb0db3358016bba64df7a004f8d13d",
+      "reviewed_guidance": "Check the exact algorithm, parameter set, purpose and implementation for SLH-DSA signatures. Algorithm conformance alone does not establish FIPS module validation.",
+      "limitations": "The complete publisher PDF is retrieved and hashed. Automated PDF text and requirement extraction are unsupported; use the linked publication and its status page for substantive review.",
+      "media": "pdf",
+      "identity_terms": [
+        "FIPS 205"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": [],
+      "parent_source_id": "nist-fips-205"
+    },
+    {
+      "id": "nist-ir-8547-document",
+      "publisher": "NIST",
+      "title": "Transition to Post-Quantum Cryptography Standards — full publication",
+      "url": "https://nvlpubs.nist.gov/nistpubs/ir/2026/NIST.IR.8547.pdf",
+      "retrieval_urls": [
+        "https://nvlpubs.nist.gov/nistpubs/ir/2026/NIST.IR.8547.pdf"
+      ],
+      "revision": "IR 8547",
+      "published_at": "2026-10-27",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "recommendation",
+      "topics": [
+        "baseline",
+        "pqc",
+        "inventory",
+        "signing",
+        "keys"
+      ],
+      "scope": "Transition from quantum-vulnerable public-key algorithms",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T23:02:33.028358+00:00",
+      "reviewed_fingerprint": "3049cdfdd7c20417cf588a3d55ace6e8813982d1499502b7ef69e9593b2dc280",
+      "reviewed_guidance": "Use the final transition roadmap to identify affected uses and migration timing. Apply agency mandates and organization-specific plans separately.",
+      "limitations": "The complete publisher PDF is retrieved and hashed. Automated PDF text and requirement extraction are unsupported; use the linked publication and its status page for substantive review.",
+      "media": "pdf",
+      "identity_terms": [
+        "IR 8547"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": [],
+      "parent_source_id": "nist-ir-8547"
+    },
+    {
+      "id": "nist-sp-800-227-document",
+      "publisher": "NIST",
+      "title": "Recommendations for Key-Encapsulation Mechanisms — full publication",
+      "url": "https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-227.pdf",
+      "retrieval_urls": [
+        "https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-227.pdf"
+      ],
+      "revision": "SP 800-227",
+      "published_at": "2025-09-18",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "recommendation",
+      "topics": [
+        "pqc",
+        "keys"
+      ],
+      "scope": "Implementation and use of KEMs",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T23:02:33.028358+00:00",
+      "reviewed_fingerprint": "41e427a461c1ae0ceed2a68dc29507400983d1d495c35631306d0f4803ca4614",
+      "reviewed_guidance": "Check how the selected KEM establishes a shared secret and how the application derives and uses keys; distinguish KEM protection from authentication and module validation.",
+      "limitations": "The complete publisher PDF is retrieved and hashed. Automated PDF text and requirement extraction are unsupported; use the linked publication and its status page for substantive review.",
+      "media": "pdf",
+      "identity_terms": [
+        "SP 800-227"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": [],
+      "parent_source_id": "nist-sp-800-227"
+    },
+    {
+      "id": "nist-crypto-agility-document",
+      "publisher": "NIST",
+      "title": "Considerations for Achieving Crypto Agility — full publication",
+      "url": "https://nvlpubs.nist.gov/nistpubs/CSWP/NIST.CSWP.39-upd1.pdf",
+      "retrieval_urls": [
+        "https://nvlpubs.nist.gov/nistpubs/CSWP/NIST.CSWP.39-upd1.pdf"
+      ],
+      "revision": "CSWP 39upd1",
+      "published_at": "2025-12-19",
+      "updated_at": "2026-06-29",
+      "publication_status": "final",
+      "authority_type": "recommendation",
+      "topics": [
+        "baseline",
+        "pqc",
+        "inventory",
+        "firmware",
+        "keys"
+      ],
+      "scope": "Cryptographic replacement across software, protocols, hardware and operations",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T23:02:33.028358+00:00",
+      "reviewed_fingerprint": "e6b147d23eba193653f2abb3abe03fc25e63a9a91df918440b5445f9f58e9ac6",
+      "reviewed_guidance": "Assess update mechanisms, interoperability, dependencies and rollback risks before migration.",
+      "limitations": "The complete publisher PDF is retrieved and hashed. Automated PDF text and requirement extraction are unsupported; use the linked publication and its status page for substantive review.",
+      "media": "pdf",
+      "identity_terms": [
+        "CSWP 39upd1"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": [],
+      "parent_source_id": "nist-crypto-agility"
+    },
+    {
+      "id": "nist-sp-800-52r2-document",
+      "publisher": "NIST",
+      "title": "Guidelines for the Selection, Configuration, and Use of Transport Layer Security — full publication",
+      "url": "https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-52r2.pdf",
+      "retrieval_urls": [
+        "https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-52r2.pdf"
+      ],
+      "revision": "SP 800-52 Rev. 2",
+      "published_at": "2019-08-29",
+      "updated_at": null,
+      "publication_status": "final",
+      "authority_type": "binding-when-applicable",
+      "topics": [
+        "baseline",
+        "tls",
+        "config",
+        "identity"
+      ],
+      "scope": "Federal TLS implementations",
+      "applicability": "Confirm the selected agency, contractual or organizational baseline and its effective revision; do not infer applicability from the publication alone.",
+      "reviewed_at": "2026-12-07T23:02:33.028358+00:00",
+      "reviewed_fingerprint": "f9a4dbb9cc6ac6778bb9f4e6be9272c2f14d113f3ad241a295684ac6bd71f257",
+      "reviewed_guidance": "Compare the approved TLS versions, cipher suites, certificates and extensions with authenticated deployment evidence. The November 2026 revision plans are prospective until adopted.",
+      "limitations": "The complete publisher PDF is retrieved and hashed. Automated PDF text and requirement extraction are unsupported; use the linked publication and its status page for substantive review.",
+      "media": "pdf",
+      "identity_terms": [
+        "SP 800-52 Rev. 2"
+      ],
+      "max_age_seconds": 2592000,
+      "discover_links": false,
+      "discovery_hosts": [],
+      "parent_source_id": "nist-sp-800-52r2"
+    }
+  ]
+}

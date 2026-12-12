@@ -1,0 +1,113 @@
+{
+  "publication": "NIST SP 800-30 Rev. 1",
+  "status": "final",
+  "published": "2012-09-17",
+  "source": "https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-30r1.pdf#page=86",
+  "section": "Appendix I, Table I-2",
+  "provenance": "Transcribed from the official NIST publication as retrieved by web on 2026-12-03. Direct local PDF retrieval returned HTTP 403; no PDF-byte hash is asserted.",
+  "likelihood_order": [
+    "Very Low",
+    "Low",
+    "Moderate",
+    "High",
+    "Very High"
+  ],
+  "impact_order": [
+    "Very Low",
+    "Low",
+    "Moderate",
+    "High",
+    "Very High"
+  ],
+  "cells": [
+    [
+      "Very Low",
+      "Very Low",
+      "Very Low",
+      "Low",
+      "Low"
+    ],
+    [
+      "Very Low",
+      "Low",
+      "Low",
+      "Low",
+      "Moderate"
+    ],
+    [
+      "Very Low",
+      "Low",
+      "Moderate",
+      "Moderate",
+      "High"
+    ],
+    [
+      "Very Low",
+      "Low",
+      "Moderate",
+      "High",
+      "Very High"
+    ],
+    [
+      "Very Low",
+      "Low",
+      "Moderate",
+      "High",
+      "Very High"
+    ]
+  ],
+  "overall_likelihood_table": {
+    "section": "Appendix G, Table G-5",
+    "row_order": [
+      "Very Low",
+      "Low",
+      "Moderate",
+      "High",
+      "Very High"
+    ],
+    "column_order": [
+      "Very Low",
+      "Low",
+      "Moderate",
+      "High",
+      "Very High"
+    ],
+    "cells": [
+      [
+        "Very Low",
+        "Very Low",
+        "Low",
+        "Low",
+        "Low"
+      ],
+      [
+        "Very Low",
+        "Low",
+        "Low",
+        "Moderate",
+        "Moderate"
+      ],
+      [
+        "Low",
+        "Low",
+        "Moderate",
+        "Moderate",
+        "High"
+      ],
+      [
+        "Low",
+        "Moderate",
+        "Moderate",
+        "High",
+        "Very High"
+      ],
+      [
+        "Low",
+        "Moderate",
+        "High",
+        "Very High",
+        "Very High"
+      ]
+    ]
+  }
+}
