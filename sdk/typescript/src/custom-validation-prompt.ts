@@ -27,6 +27,7 @@ const SOURCES = {
     "06a52530840184f9cb93120b73d724d54b97ab622a4ed35c4d11c603dcd4d6ee",
   ],
   "skills/security-diff-scan/SKILL.md": [
+    "c1fac922cafa9e1878f3726e832c688973925f60a3a3bc6cded93d445176c0f7",
     "b2f26d94a1baa6e023eb59b1609563bf15c4ddfc4786a6318e9deaa4c2c54551",
     "fab9c451897babe2f1adee1b9e4ae6a3db6e7fb8562f0831be8cbb767a3370be",
     "f57dc821c85c6d9077c41c362cc65c4007a0895483f41021c26400ad316cacad",
