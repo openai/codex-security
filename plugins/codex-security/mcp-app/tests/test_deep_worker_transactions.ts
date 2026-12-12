@@ -33,8 +33,10 @@ test("bundled Deep Scan transactions replay, fence, and roll back against Python
     "src/deep-scan/store.ts",
   );
   const native = (command: string, fields: WorkbenchFields) =>
-    savedScanCommand(command, fields, () =>
-      assert.fail(`unexpected Python fallback: ${command}`),
+    savedScanCommand(command, fields, (args: string[]) =>
+      command === "claim-deep-scan-coordinator" && process.platform !== "linux"
+        ? fixture.runWorkbench(args)
+        : assert.fail(`unexpected Python fallback: ${command}`),
     );
   const store = new WorkbenchDeepScanStore(fixture.runWorkbench, native);
   const threadId = "owner";

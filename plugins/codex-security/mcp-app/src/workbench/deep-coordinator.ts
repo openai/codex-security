@@ -1,0 +1,367 @@
+import { readdirSync } from "node:fs";
+import { basename, dirname, join, relative, resolve } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import * as z from "zod/v4";
+import { openScanReadRoot } from "../scan-read-root";
+import { canonicalRoot, timestamp, upsert, type Worker } from "./deep-workers";
+import { microsecondKey } from "./finding-groups";
+import { scanStartKey } from "./scan-summary";
+import { stripScanText } from "./scan-text";
+import { scanUuid } from "./scan-thread";
+
+export class DeepRequiresPython extends Error {}
+
+const identity = {
+  scanId: upsert.shape.scanId,
+  coordinatorGeneration: upsert.shape.coordinatorGeneration,
+};
+export const claim = z.strictObject({
+  ...identity,
+  threadId: z.string(),
+  claimToken: z.string().optional(),
+});
+export const publicationFailure = z.strictObject({
+  ...identity,
+  message: z.string(),
+});
+export const failure = publicationFailure.extend({
+  deepStatus: z.enum(["failed", "interrupted"]).default("failed"),
+});
+
+export function requireContinuation(
+  status: unknown,
+  token: string | null,
+  supplied?: string,
+) {
+  if (status === "delivered" && token === null && supplied === undefined)
+    return;
+  if (supplied !== undefined) {
+    const prefix = supplied.startsWith("recovery_") ? "recovery_" : "";
+    const id = scanUuid(supplied.slice(prefix.length));
+    if (!id) throw new Error("claim-token must be a UUID.");
+    if (token === prefix + id) return;
+  }
+  throw new Error("Deep Scan orchestration is owned by another continuation.");
+}
+
+export function requireGeneration(generation: number, requested?: number) {
+  if (generation === 1) {
+    if (requested !== undefined)
+      throw new Error("Deep Scan coordinator lease has not been claimed.");
+  } else if (requested === undefined) {
+    throw new Error(
+      "Deep Scan mutation requires the current coordinator lease.",
+    );
+  } else if (generation !== requested) {
+    throw new Error(
+      "Deep Scan coordinator lease belongs to a newer generation.",
+    );
+  }
+}
+
+type Reader = ReturnType<typeof openScanReadRoot>;
+function inspect<T>(dir: string, action: (root: Reader) => T) {
+  try {
+    canonicalRoot(dir);
+    const root = openScanReadRoot(dir, true);
+    try {
+      return action(root);
+    } finally {
+      root.close();
+    }
+  } catch {
+    // A failed native read must not expire a lease or skip publication.
+    throw new DeepRequiresPython();
+  }
+}
+
+function entries(root: Reader, directory: string) {
+  try {
+    return root.readDirectory(directory).map((entry) => entry.name.toString());
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+function heartbeat(dir: string, generation: number): string | undefined {
+  return inspect(dir, (root) => {
+    const file = root.openFile(
+      `artifacts/deep_discovery/coordinator-heartbeat-${generation}.json`,
+    );
+    if (!file) return;
+    try {
+      const chunks: Buffer[] = [];
+      for (;;) {
+        const bytes = file.read(Buffer.allocUnsafe(64 * 1024));
+        if (!bytes.length) break;
+        chunks.push(bytes);
+      }
+      const value = JSON.parse(
+        new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)),
+      );
+      if (value?.coordinatorGeneration !== generation) return;
+      if (
+        typeof value.updatedAt !== "string" ||
+        Object.keys(value).length !== 2
+      )
+        throw new DeepRequiresPython();
+      return value.updatedAt;
+    } finally {
+      file.close();
+    }
+  });
+}
+
+function live(value: string, now: string, grace: number) {
+  const key = scanStartKey(value);
+  if (!key || key === "legacy") throw new DeepRequiresPython();
+  // Python datetime truncates the fractional seconds to microseconds.
+  const cutoff = new Date(Date.parse(now) - 1000 * grace).toISOString();
+  return microsecondKey(key) > microsecondKey(scanStartKey(cutoff)!);
+}
+
+export function cancelActiveWorkers(
+  db: DatabaseSync,
+  scanId: string,
+  now: string,
+) {
+  db.prepare(
+    `UPDATE deep_scan_workers SET status='canceled', completed_at=?, updated_at=?
+    WHERE scan_id=? AND status IN ('queued','running')`,
+  ).run(now, now, scanId);
+}
+
+function recover(
+  db: DatabaseSync,
+  scanId: string,
+  dir: string,
+  legacy: boolean,
+  now: string,
+) {
+  inspect(dir, (root) => {
+    const files = entries(root, "artifacts/02_discovery");
+    if (
+      files.some(
+        (name) =>
+          name === "candidate_ledger.jsonl" ||
+          (name.startsWith(".candidate_ledger.jsonl.") &&
+            name.endsWith(".backup")),
+      )
+    )
+      throw new DeepRequiresPython();
+  });
+  const stopped = `(status='canceled' AND (error_message LIKE 'coordinator_shutdown:%'
+    OR (?=1 AND error_message IS NULL)))`;
+  const interrupted = db
+    .prepare(
+      `SELECT COUNT(*) AS count FROM deep_scan_workers
+    WHERE scan_id=? AND kind='discovery' AND (status IN ('queued','running') OR ${stopped})`,
+    )
+    .get(scanId, Number(legacy))!.count;
+  db.prepare(
+    `UPDATE deep_scan_workers SET merge_state='buffered', updated_at=?
+    WHERE scan_id=? AND merge_state='merging' AND id IN (
+      SELECT discovery_worker_id FROM deep_scan_dedup_inputs i
+      JOIN deep_scan_workers r ON r.id=i.dedup_worker_id
+      WHERE r.scan_id=? AND kind='dedup' AND (status IN ('queued','running','failed') OR ${stopped}))`,
+  ).run(now, scanId, scanId, Number(legacy));
+  cancelActiveWorkers(db, scanId, now);
+  db.prepare(
+    `UPDATE deep_scan_workers SET error_message='coordinator_shutdown_recovered: replacement attempt required',
+    updated_at=? WHERE scan_id=? AND ${stopped}`,
+  ).run(now, scanId, Number(legacy));
+  db.prepare(
+    `UPDATE deep_scan_runs SET discovery_runs_dispatched=discovery_runs_dispatched-?,
+    phase=CASE WHEN phase='setup' THEN 'setup' ELSE 'discovery' END WHERE scan_id=?`,
+  ).run(interrupted, scanId);
+}
+
+export function claimCoordinator(
+  db: DatabaseSync,
+  dir: string,
+  request: z.infer<typeof claim>,
+  state: { coordinatorGeneration: number; updatedAt: string; phase: string },
+) {
+  const { scanId, coordinatorGeneration: requested } = request;
+  const generation = state.coordinatorGeneration;
+  const now = timestamp();
+  let disposition = "claimed";
+  if (requested !== undefined) requireGeneration(generation, requested);
+  else {
+    const legacy = generation === 1;
+    if (legacy) {
+      const active = db
+        .prepare(
+          "SELECT 1 FROM deep_scan_workers WHERE scan_id=? AND status IN ('queued','running') LIMIT 1",
+        )
+        .get(scanId);
+      if (active && live(state.updatedAt, now, 120)) return "observing";
+    } else {
+      if (live(state.updatedAt, now, 30)) return "observing";
+      const pulse = heartbeat(dir, generation);
+      if (pulse && live(pulse, now, 30)) return "observing";
+    }
+    if (!legacy || state.phase !== "setup") {
+      recover(db, scanId, dir, legacy, now);
+      disposition = "adopted";
+    }
+  }
+  db.prepare(
+    `UPDATE deep_scan_runs SET coordinator_generation=coordinator_generation+?,updated_at=?
+    WHERE scan_id=? AND status='running'`,
+  ).run(Number(requested === undefined), now, scanId);
+  return disposition;
+}
+
+export function markRunningScanFailed(
+  db: DatabaseSync,
+  scanId: string,
+  message: string | null,
+  now: string,
+) {
+  return (
+    db
+      .prepare(
+        `UPDATE scans SET status='failed',failure_message=?,completed_at=?,updated_at=?,log_completed_at=?
+    WHERE id=? AND status='running'`,
+      )
+      .run(message, now, now, now, scanId).changes === 1
+  );
+}
+
+// Publishing saved drafts needs the full parent and worker recovery path.
+// Defer before the terminal transition whenever any saved input is present.
+export function requireEmptyDrafts(
+  db: DatabaseSync,
+  scanId: string,
+  dir: string,
+  workers: Pick<Worker, "artifactDir" | "resultManifestPath">[],
+) {
+  if (
+    db
+      .prepare(
+        `SELECT 1 FROM scans WHERE id=? AND
+    (retained_checkpoint_heads_json IS NOT NULL OR retained_source_digests_json IS NOT NULL OR seal_manifest_digest IS NOT NULL)`,
+      )
+      .get(scanId)
+  )
+    throw new DeepRequiresPython();
+  inspect(dir, (root) => {
+    const sources = new Set([
+      "scan-manifest.json",
+      "findings.json",
+      "checkpoint-head.json",
+      "checkpoint-heads",
+      "checkpoints",
+      "result.json",
+      "attempts",
+    ]);
+    function empty(path: string) {
+      const names = path === "." ? readdirSync(dir) : entries(root, path);
+      root.verify();
+      if (names.some((name) => sources.has(name)))
+        throw new DeepRequiresPython();
+    }
+    empty(".");
+    for (const worker of workers) {
+      const path = relative(dir, worker.artifactDir);
+      if (
+        resolve(worker.artifactDir) !== worker.artifactDir ||
+        path === ".." ||
+        path.startsWith("../") ||
+        worker.resultManifestPath !== null
+      )
+        throw new DeepRequiresPython();
+      empty(path || ".");
+      if (
+        basename(path) === "output" &&
+        dirname(path) !== "." &&
+        entries(root, dirname(path)).includes("attempts")
+      )
+        throw new DeepRequiresPython();
+    }
+  });
+}
+
+export function failDeepScan(
+  db: DatabaseSync,
+  dir: string,
+  request: z.infer<typeof failure> | z.infer<typeof publicationFailure>,
+  state: {
+    coordinatorGeneration: number;
+    status: string;
+    manifestPath: string | null;
+    terminalReason: string | null;
+  },
+  workers: () => Worker[],
+) {
+  const { scanId } = request;
+  const message = stripScanText(request.message);
+  if (!message) throw new Error("message is required.");
+  requireGeneration(state.coordinatorGeneration, request.coordinatorGeneration);
+  const scan = db
+    .prepare(
+      `SELECT s.status, s.seal_manifest_digest, json_quote(s.failure_message) AS failure,
+    json_quote(r.error_message) AS original FROM scans s JOIN deep_scan_runs r ON r.scan_id=s.id WHERE s.id=?`,
+    )
+    .get(scanId)!;
+  const now = timestamp();
+  if (!("deepStatus" in request)) {
+    if (
+      !["failed", "interrupted", "canceled"].includes(state.status) ||
+      scan.status !== "failed"
+    )
+      throw new Error(
+        "Saved result publication failures can only update a stopped Deep Scan.",
+      );
+    if (scan.seal_manifest_digest === null)
+      db.prepare(
+        `UPDATE deep_scan_runs SET publication_error_message=?,updated_at=?
+        WHERE scan_id=? AND publication_error_message IS NOT ?`,
+      ).run(message, now, scanId, message);
+    return;
+  }
+  const original = JSON.parse(String(scan.original)) as string | null;
+  if (
+    state.status === "failed" ||
+    state.status === "interrupted" ||
+    scan.status === "failed"
+  ) {
+    if (
+      state.status === request.deepStatus &&
+      scan.status === "failed" &&
+      original === message &&
+      JSON.parse(String(scan.failure)) === message &&
+      (state.manifestPath === null ||
+        state.manifestPath === join(dir, "scan-manifest.json"))
+    )
+      return;
+    throw new Error(
+      "Deep Scan terminal failure state is immutable; failure status, message, manifest path, and parent failure must exactly match.",
+    );
+  }
+  const pending =
+    state.status === "succeeded" &&
+    state.manifestPath === null &&
+    (state.terminalReason === "capped" || state.terminalReason === "saturated");
+  if ((state.status !== "running" && !pending) || scan.status !== "running")
+    throw new Error("Only a running Deep Scan can be failed or interrupted.");
+  if (state.manifestPath !== null) throw new DeepRequiresPython();
+  requireEmptyDrafts(db, scanId, dir, workers());
+  // Cleanup must not overwrite a terminal cause saved by a worker.
+  const cause = state.status === "running" ? (original ?? message) : message;
+  db.prepare(
+    `UPDATE deep_scan_runs SET status=?, phase='terminal', cancel_requested=1,
+    error_message=?,completed_at=?,updated_at=? WHERE scan_id=?`,
+  ).run(request.deepStatus, cause, now, now, scanId);
+  cancelActiveWorkers(db, scanId, now);
+  if (!markRunningScanFailed(db, scanId, cause, now))
+    throw new Error(
+      "Deep Scan failure could not be persisted to its parent scan.",
+    );
+  db.prepare("UPDATE scan_progress SET updated_at=? WHERE scan_id=?").run(
+    now,
+    scanId,
+  );
+}

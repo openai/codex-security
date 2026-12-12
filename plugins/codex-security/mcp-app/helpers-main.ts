@@ -132,6 +132,14 @@ function runHelper(): void {
       "Usage: save-scan-comparison\nReads stateDirectory, payload.beforeScanId, afterScanId, matchesJson and optional write guards from JSON on stdin.",
     "list-scans":
       "Usage: list-scans\nReads stateDirectory and scan filters from JSON on stdin. Lists scans or returns requiresPython for unsupported filters, checkout identities or timestamps.",
+    "begin-deep-scan":
+      "Usage: begin-deep-scan\nReads stateDirectory and a registered Deep Scan request from JSON on stdin. Unsupported registrations require Python.",
+    "claim-deep-scan-coordinator":
+      "Usage: claim-deep-scan-coordinator\nReads stateDirectory and a coordinator claim from JSON on stdin. Unsupported requests require Python.",
+    "fail-deep-scan":
+      "Usage: fail-deep-scan\nReads stateDirectory and a Deep Scan failure from JSON on stdin. Unsupported requests require Python.",
+    "record-deep-scan-publication-failure":
+      "Usage: record-deep-scan-publication-failure\nReads stateDirectory and a stopped publication error from JSON on stdin. Unsupported requests require Python.",
     "get-deep-scan":
       "Usage: get-deep-scan\nReads stateDirectory and payload.scanId and payload.threadId from JSON on stdin. Returns requiresPython for unsupported requests.",
     "upsert-deep-scan-worker":
