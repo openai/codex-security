@@ -2,8 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { hash } from "node:crypto";
 import { cp, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { readSealedFindingsExport } from "../src/contract.js";
-import { findingsSarif } from "../src/findings-sarif.js";
+import { runArtifactExport } from "../src/artifact-export.js";
 import type {
   CoverageDocument,
   FindingsDocument,
@@ -34,8 +33,12 @@ async function compareProjection(
   sha256: string,
 ) {
   await reseal(dir, manifest);
-  const sealed = await readSealedFindingsExport(dir, undefined, "sarif");
-  const output = findingsSarif(sealed, 3).toString();
+  const output = (await runArtifactExport({
+    scanDir: dir,
+    output: "-",
+    format: "sarif",
+    savedDeferredCount: 3,
+  }))!;
   expect(hash("sha256", output)).toBe(sha256);
   return output;
 }

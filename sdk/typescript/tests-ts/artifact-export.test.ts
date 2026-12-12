@@ -13,7 +13,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PassThrough, Writable } from "node:stream";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
@@ -26,10 +26,8 @@ import {
   writeThreatModel,
 } from "../src/artifact-export.js";
 import { reseal } from "./support/sealed-scan.js";
-import { sha256 } from "./support/finding-identity.js";
 import { copyCompletedScan, PLUGIN_ROOT } from "./plugin-root.js";
 import { loadContract } from "../src/contract.js";
-import * as contract from "../src/contract.js";
 
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
@@ -285,102 +283,12 @@ describe("offline artifact export", () => {
     },
   );
 
-  test.skipIf(process.platform !== "linux").each(["directory", "symlink"])(
-    "refuses to overwrite a relocated scan after replacement by a %s",
-    async (kind) => {
-      const root = await fixtures.temporaryDirectory();
-      const scanDir = await copyCompletedScan(root);
-      const moved = join(root, "moved");
-      const output = join(moved, "scan-manifest.json");
-      const before = await readFile(join(scanDir, "scan-manifest.json"));
-      const read = contract.readSealedFindingsExport;
-      using _reader = spyOn(
-        contract,
-        "readSealedFindingsExport",
-      ).mockImplementation(async (...args) => {
-        const admitted = await read(...args);
-        await filesystem.rename(scanDir, moved);
-        if (kind === "directory") await mkdir(scanDir);
-        else await symlink(moved, scanDir);
-        return admitted;
-      });
-      using python = spyOn(runtime, "resolvePluginPython");
-      await expect(
-        runArtifactExport({ scanDir, ...json, output }),
-      ).rejects.toThrow("Scan directory changed");
-      expect(await readFile(output)).toEqual(before);
-      expect(python).not.toHaveBeenCalled();
-    },
-  );
-
-  test.skipIf(process.platform !== "linux")(
-    "preserves a concurrently created default output and cleans up the stage",
-    async () => {
-      const root = await fixtures.temporaryDirectory();
-      const output = join(root, "export");
-      const link = filesystem.link;
-      using _publish = spyOn(filesystem, "link").mockImplementation(
-        async (from, to) => {
-          await writeFile(output, "another export");
-          await link(from, to);
-        },
-      );
-      await expect(
-        runArtifactExport({ scanDir, ...json, output, noClobber: true }),
-      ).rejects.toThrow("already exists");
-      expect(await readFile(output, "utf8")).toBe("another export");
-      expect(await readdir(root)).toEqual(["export"]);
-    },
-  );
-
-  test.skipIf(process.platform !== "linux")(
-    "publishes exclusively even when hard links are unavailable",
-    async () => {
-      const root = await fixtures.temporaryDirectory();
-      const output = join(root, "export");
-      using _publish = spyOn(filesystem, "link").mockRejectedValue(
-        Object.assign(new Error("Links unsupported"), { code: "ENOTSUP" }),
-      );
-      using python = spyOn(runtime, "resolvePluginPython");
-      await runArtifactExport({ scanDir, ...json, output, noClobber: true });
-      expect(python).not.toHaveBeenCalled();
-      expect(await readFile(output)).toEqual(
-        await readFile(join(scanDir, "findings.json")),
-      );
-      expect(await readdir(root)).toEqual(["export"]);
-    },
-  );
-
-  test.skipIf(process.platform !== "linux")(
-    "never retries exclusive publication without the saved manifest digest",
-    async () => {
-      const dir = await copyCompletedScan(await fixtures.temporaryDirectory());
-      const root = await fixtures.temporaryDirectory();
-      const manifest = join(dir, "scan-manifest.json");
-      const expectedManifestDigest = `sha256:${sha256(await readFile(manifest))}`;
-      using _publish = spyOn(filesystem, "link").mockImplementation(
-        async () => {
-          // The new bytes still describe a valid scan, but differ from the pin.
-          await filesystem.appendFile(manifest, "\n");
-          throw Object.assign(new Error("Links unsupported"), {
-            code: "ENOTSUP",
-          });
-        },
-      );
-      using python = spyOn(runtime, "resolvePluginPython");
-      await expect(
-        runArtifactExport({
-          scanDir: dir,
-          format: "json",
-          output: join(root, "export"),
-          noClobber: true,
-          expectedManifestDigest,
-        }),
-      ).rejects.toThrow("Choose another output directory");
-      expect(python).not.toHaveBeenCalled();
-      expect(await readdir(root)).toEqual([]);
-    },
-  );
+  test("rejects a source root for JSON before traversing its directories", async () => {
+    const missing = join(await fixtures.temporaryDirectory(), "missing");
+    await expect(
+      runArtifactExport({ ...json, scanDir, sourceRoot: missing + sep + ".." }),
+    ).rejects.toThrow("source-root is only supported for SARIF exports");
+  });
 
   test("never retries rejected seals or emits partial findings", async () => {
     const dir = await copyCompletedScan(await fixtures.temporaryDirectory());

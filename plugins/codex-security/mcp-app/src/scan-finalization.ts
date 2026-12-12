@@ -18,6 +18,7 @@ import {
   safeRelativePath,
   SealedContractError,
 } from "./contract-values";
+import { exportScanArtifact } from "./artifact-export";
 import { findingsSarif } from "./findings-sarif";
 import { compareCodePoints, escapeControls } from "./helpers/json";
 import type {
@@ -682,6 +683,10 @@ async function publishProjections(
   publishScanModel(root, manifest, warnings);
 }
 
+function threatModelWarning(error: unknown) {
+  return `Automatic threat model save failed: ${error instanceof Error ? error.message : String(error)}. Saved canonical content can be exported with \`codex-security export <result-dir> --artifact threat-model\`.`;
+}
+
 export function publishScanModel(
   root: Reader,
   { scan }: ScanManifest,
@@ -703,9 +708,7 @@ export function publishScanModel(
     });
     root.publishFile("threatmodel.md", Buffer.from(markdown), true);
   } catch (error) {
-    const warning =
-      `Automatic threat model save failed: ${error instanceof Error ? error.message : error}. ` +
-      "Saved canonical content can be exported with `codex-security export <result-dir> --artifact threat-model`.";
+    const warning = threatModelWarning(error);
     warn(warning);
     if (warnings && !warnings.includes(warning)) warnings.push(warning);
   }
@@ -801,11 +804,16 @@ export async function writePreparedScanFinalization(
   }
 }
 
-async function projectSavedModel(scanDir: string, schemaDirectory?: string) {
+export async function projectSavedModel(
+  scanDir: string,
+  signal?: AbortSignal,
+  schemaDirectory?: string,
+): Promise<string> {
   try {
+    signal?.throwIfAborted();
     const model = await readThreatModelExport(
       scanDir,
-      undefined,
+      signal,
       undefined,
       undefined,
       schemaDirectory,
@@ -815,12 +823,13 @@ async function projectSavedModel(scanDir: string, schemaDirectory?: string) {
       bigint: true,
       throwIfNoEntry: false,
     });
-    if (await isSealedExport(scanDir, name, output, undefined, model.unsealed))
-      return;
+    if (await isSealedExport(scanDir, name, output, signal, model.unsealed))
+      return "";
+    signal?.throwIfAborted();
     const { dev, ino } = model.scanIdentity;
     await restoreScanArtifact(
       [
-        scanDir,
+        resolve(scanDir),
         String(BigInt.asUintN(64, dev)),
         String(BigInt.asUintN(64, ino)),
       ],
@@ -828,16 +837,15 @@ async function projectSavedModel(scanDir: string, schemaDirectory?: string) {
       model.contents,
       true,
     );
+    return "";
   } catch (error) {
+    signal?.throwIfAborted();
     if (
       error instanceof Error &&
       error.message === "No saved threat model is available for this result."
     )
-      return;
-    warn(
-      `Automatic threat model save failed: ${error instanceof Error ? error.message : error}. Saved canonical content can be exported with ` +
-        "`codex-security export <result-dir> --artifact threat-model`.",
-    );
+      return "";
+    return threatModelWarning(error);
   }
 }
 
@@ -888,8 +896,15 @@ export async function finalizeScanCommand(args: string[]) {
     );
     return;
   }
-  if (values["write-threat-model"])
-    return projectSavedModel(scanDir, schemaDirectory);
+  if (values["write-threat-model"]) {
+    const warning = await projectSavedModel(
+      scanDir,
+      undefined,
+      schemaDirectory,
+    );
+    if (warning) warn(warning);
+    return;
+  }
 
   const artifact = values["export-artifact"] ?? "findings";
   const format =
@@ -900,38 +915,37 @@ export async function finalizeScanCommand(args: string[]) {
     throw new Error(
       "--export-metadata requires a threat-model export with --export-output",
     );
-  if (sarif && format)
+  if (sarif && format !== undefined)
     throw new Error("--sarif-only cannot be combined with --export-format");
-  if (output && !format)
+  if (output !== undefined && format === undefined)
     throw new Error("--export-output requires --export-format");
-  if (values["sarif-output"] && !sarif)
+  if (values["sarif-output"] !== undefined && !sarif)
     throw new Error("--sarif-output requires --sarif-only");
-  if (values["avit-template"] && format !== "servicenow-avit")
+  if (values["avit-template"] !== undefined && format !== "servicenow-avit")
     throw new Error(
       "--avit-template is only supported with --export-format servicenow-avit",
     );
   if (artifact !== "threat-model" && artifact !== "findings")
     throw new Error("--export-artifact must be findings or threat-model.");
-  if (sarif || format) {
+  const selected = sarif ? "sarif" : format;
+  if (selected !== undefined) {
     const saved = values["saved-deferred-count"];
     if (saved !== undefined && !/^-?\d+$/u.test(saved))
       throw new Error("--saved-deferred-count must be an integer");
-    const { runArtifactExport } = await import("#artifact-export-runtime");
-    const metadata = await runArtifactExport(
-      {
-        scanDir,
-        schemaDirectory,
-        artifact,
-        format: sarif ? "sarif" : format,
-        output: (sarif ? values["sarif-output"] : output) ?? "-",
-        savedDeferredCount: saved === undefined ? undefined : Number(saved),
-        avitTemplate: values["avit-template"],
-        sourceRoot: values["source-root"],
-        noClobber: values["no-clobber"],
-        includeMetadata: values["export-metadata"],
-      },
-      process.stdout,
-    );
+    const { contents, metadata, stderr } = await exportScanArtifact({
+      scanDir,
+      schemaDirectory,
+      artifact,
+      format: selected,
+      output: (sarif ? values["sarif-output"] : output) ?? "-",
+      savedDeferredCount: saved === undefined ? undefined : Number(saved),
+      avitTemplate: values["avit-template"],
+      sourceRoot: values["source-root"],
+      noClobber: values["no-clobber"],
+      includeMetadata: values["export-metadata"],
+    });
+    if (stderr) console.error(stderr.trimEnd());
+    if (contents) process.stdout.write(contents);
     if (metadata)
       process.stdout.write(canonicalManifestBytes(JSON.parse(metadata)));
     return;

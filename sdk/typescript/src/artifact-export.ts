@@ -1,29 +1,31 @@
 import { normalizedScanRelativePath } from "./contract-values.js";
-import type { FindingLocation, ScanManifest } from "./models.js";
+import type { ScanManifest } from "./models.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import { isUtf8 } from "node:buffer";
 import { realpath as callbackRealpath } from "node:fs";
-import { lstat, readFile, realpath } from "node:fs/promises";
+import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { finished as watchFinished, Writable } from "node:stream";
 import { finished, pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import type { JsonObject } from "./config.js";
 import { resolveConfigPath } from "./config-path.js";
-import {
-  readCompletedThreatModelPath,
-  readSealedFindingsExport,
-  readThreatModelExport,
-  type SealedFindingsExport,
-} from "./contract.js";
-import { checkTemplateOutput, writeExportFile } from "./artifact-output.js";
+import { readCompletedThreatModelPath, contractError } from "./contract.js";
 import { contractHelper } from "./bundled-plugin.js";
 import {
-  primaryLocation,
-  renderFindingsCsv,
-  renderServiceNowAvit,
-} from "./findings-csv.js";
-import { findingsSarif } from "./findings-sarif.js";
+  ARTIFACT_EXPORT_FILENAMES,
+  resolveArtifactFormat as selectFormat,
+  type ArtifactProjection,
+  type ArtifactExportArguments,
+  type ExportFormat,
+  type ExportArtifactKind,
+} from "./artifact-format.js";
+export {
+  ARTIFACT_EXPORT_FILENAMES,
+  type ArtifactExportArguments,
+  type ExportFormat,
+  type ExportArtifactKind,
+};
 import { CodexSecurityError } from "./errors.js";
 import {
   abortable,
@@ -44,34 +46,6 @@ import {
 const nativeRealpath = promisify(callbackRealpath.native);
 
 export type ArtifactOutput = Pick<NodeJS.WriteStream, "write">;
-
-export const ARTIFACT_EXPORT_FILENAMES = {
-  csv: "findings.csv",
-  "servicenow-avit": "servicenow-avit.csv",
-  json: "findings.json",
-  sarif: "results.sarif",
-  md: "threatmodel.md",
-} as const;
-export type ExportFormat = keyof typeof ARTIFACT_EXPORT_FILENAMES;
-export type ExportArtifactKind = "findings" | "threat-model";
-
-export interface ArtifactExportArguments {
-  scanDir: string;
-  savedDeferredCount?: number;
-  expectedManifestDigest?: string;
-  /** @internal Plugin schema override for finalize-scan-contract. */
-  schemaDirectory?: string;
-  artifact?: ExportArtifactKind;
-  format: ExportFormat;
-  output: string;
-  sourceRoot?: string;
-  avitTemplate?: string;
-  /** @deprecated Ignored by the Node.js exporter. */
-  pythonPath?: string;
-  signal?: AbortSignal;
-  includeMetadata?: boolean;
-  noClobber?: boolean;
-}
 
 export type ExportArtifactOptions = {
   source:
@@ -118,21 +92,9 @@ export async function artifactSourceProtectionRoots(
   sourceRoot: string | undefined,
   directory = process.cwd(),
 ): Promise<string[] | undefined> {
-  return (await resolveArtifactSource(sourceRoot, directory))?.protectedRoots;
-}
-
-async function resolveArtifactSource(
-  sourceRoot: string | undefined,
-  directory = process.cwd(),
-) {
   if (sourceRoot === undefined) return;
   const path = await resolveParentTraversal(sourceRoot);
-  return {
-    path,
-    protectedRoots: [
-      ...new Set([directory, resolve(directory, sourceRoot), path]),
-    ],
-  };
+  return [...new Set([directory, resolve(directory, sourceRoot), path])];
 }
 
 export function resolveArtifactFormat(
@@ -140,82 +102,16 @@ export function resolveArtifactFormat(
   format?: ExportFormat,
   avitTemplate?: string,
 ): ExportFormat {
-  const selected = format ?? (artifact === "threat-model" ? "md" : "sarif");
-  if (artifact !== "threat-model" && artifact !== "findings")
-    throw new CodexSecurityError(
-      "--export-artifact must be findings or threat-model.",
-    );
-  if (
-    !Object.hasOwn(ARTIFACT_EXPORT_FILENAMES, selected) ||
-    (artifact === "threat-model") !== (selected === "md")
-  ) {
-    throw new CodexSecurityError(
-      artifact === "threat-model"
-        ? "Threat-model exports only support --export-format md."
-        : "Findings exports support --export-format csv, json, sarif, or servicenow-avit.",
-    );
-  }
-  if (selected === "servicenow-avit" && !avitTemplate) {
-    throw new CodexSecurityError(
-      "--export-format servicenow-avit requires --avit-template.",
-    );
-  }
-  if (selected !== "servicenow-avit" && avitTemplate !== undefined) {
-    throw new CodexSecurityError(
-      "--avit-template is only supported with --export-format servicenow-avit.",
-    );
-  }
-  return selected;
+  return selectFormat(artifact, format, avitTemplate, CodexSecurityError);
 }
 
 export async function writeThreatModel(
   directory: string,
   options: HelperOptions = {},
 ): Promise<string> {
-  const { signal } = options;
-  try {
-    signal?.throwIfAborted();
-    const helper = await contractHelper();
-    const model = await readThreatModelExport(directory, signal);
-    const name = "threatmodel.md";
-    const existing = await lstat(join(directory, name), { bigint: true }).catch(
-      (error: NodeJS.ErrnoException) => {
-        if (error.code !== "ENOENT") throw error;
-        return undefined;
-      },
-    );
-    if (
-      await helper.isSealedExport(
-        directory,
-        name,
-        existing,
-        signal,
-        model.unsealed,
-      )
-    )
-      return "";
-    const { dev, ino } = model.scanIdentity;
-    signal?.throwIfAborted();
-    await helper.restoreScanArtifact(
-      [
-        resolve(directory),
-        String(BigInt.asUintN(64, dev)),
-        String(BigInt.asUintN(64, ino)),
-      ],
-      name,
-      model.contents,
-      true,
-    );
-    return "";
-  } catch (error) {
-    signal?.throwIfAborted();
-    if (
-      error instanceof Error &&
-      error.message === "No saved threat model is available for this result."
-    )
-      return "";
-    return `Automatic threat model save failed: ${error instanceof Error ? error.message : String(error)}. Saved canonical content can be exported with \`codex-security export <result-dir> --artifact threat-model\`.`;
-  }
+  options.signal?.throwIfAborted();
+  const helper = await contractHelper();
+  return helper.projectSavedModel(directory, options.signal);
 }
 
 /** Read the current document path without making an optional projection required. */
@@ -243,7 +139,8 @@ export async function readThreatModelPath(
         pluginRoot,
       );
     }
-    return (await readThreatModelExport(directory, signal)).path;
+    const helper = await contractHelper();
+    return (await helper.readThreatModelExport(directory, signal)).path;
   } catch {
     options.signal?.throwIfAborted();
     return null;
@@ -265,81 +162,15 @@ function exportFailure(cause: unknown): never {
     if (code <= 65535) return "\\u" + hex.padStart(4, "0");
     return "\\U" + hex.padStart(8, "0");
   });
-  if (message === cause.message) throw cause;
+  if (message === cause.message) {
+    if (cause instanceof CodexSecurityError) throw cause;
+    if (
+      cause.name === "SealedContractError" ||
+      cause.name === "SealedContractSchemaError"
+    )
+      throw contractError(cause);
+  }
   throw new CodexSecurityError(message, { cause });
-}
-
-async function projectFindings(
-  format: Exclude<ExportFormat, "md">,
-  options: ArtifactExportArguments,
-) {
-  const { scanDir, sourceRoot, signal } = options;
-  const source = await resolveArtifactSource(sourceRoot);
-  let root;
-  if (source) {
-    root = await realpath(source.path, { encoding: "buffer" }).catch(
-      () => undefined,
-    );
-    if (!root || !(await lstat(root).catch(() => undefined))?.isDirectory())
-      throw new CodexSecurityError(
-        "source root: expected an existing directory",
-      );
-  }
-  const scan = await readSealedFindingsExport(
-    scanDir,
-    signal,
-    format,
-    options.expectedManifestDigest,
-    options.schemaDirectory,
-  );
-  return {
-    scanIdentity: scan.scanIdentity,
-    ...(await renderFindings(scan, format, options, root)),
-  };
-}
-
-async function renderFindings(
-  scan: SealedFindingsExport,
-  format: Exclude<ExportFormat, "md">,
-  { savedDeferredCount, avitTemplate, signal }: ArtifactExportArguments,
-  root?: Buffer,
-) {
-  // SARIF carries review notifications inside the report.
-  if (format === "sarif") {
-    const hashes: Map<FindingLocation, string> | undefined = root
-      ? await (
-          await contractHelper()
-        ).sarifSourceHashes(
-          root,
-          scan.findings.findings.map(primaryLocation),
-          signal,
-        )
-      : undefined;
-    return {
-      contents: findingsSarif(scan, savedDeferredCount, hashes),
-      stderr: "",
-    };
-  }
-
-  const count = scan.deferredCount ?? savedDeferredCount;
-  const stderr = count
-    ? `codex-security: warning: Deferred review items: ${count}\n`
-    : "";
-  if (format === "json") return { contents: scan.findingsBytes, stderr };
-  const rows = scan.findings.findings;
-  if (format === "csv")
-    return { contents: renderFindingsCsv(rows, scan.mode), stderr };
-
-  const path = avitTemplate!; // Required by resolveArtifactFormat.
-  const template = await readFile(path, { signal }).catch((error: Error) => {
-    signal?.throwIfAborted();
-    throw new CodexSecurityError(
-      `Could not read AVIT template ${path}: ${error.message}`,
-      { cause: error },
-    );
-  });
-  const avit = renderServiceNowAvit(rows, template, path);
-  return { contents: avit.contents, stderr: stderr + avit.stderr };
 }
 
 export async function runArtifactExport(
@@ -347,37 +178,24 @@ export async function runArtifactExport(
   output?: ArtifactOutput,
   diagnostics: ArtifactOutput = process.stderr,
 ): Promise<string | undefined> {
-  const artifact = arguments_.artifact ?? "findings";
-  const { format, signal } = arguments_;
-  resolveArtifactFormat(artifact, format, arguments_.avitTemplate);
-  if (
-    arguments_.includeMetadata &&
-    (format !== "md" || arguments_.output === "-")
-  )
-    throw new CodexSecurityError(
-      "--export-metadata requires a threat-model export with --export-output",
-    );
-  if (arguments_.sourceRoot !== undefined && format !== "sarif") {
-    throw new CodexSecurityError(
-      "source-root is only supported for SARIF exports",
-    );
-  }
-  if (arguments_.avitTemplate && arguments_.output !== "-")
-    await checkTemplateOutput(arguments_.avitTemplate, arguments_.output).catch(
-      exportFailure,
-    );
-  const projection =
-    format === "md"
-      ? readThreatModelExport(
-          arguments_.scanDir,
-          signal,
-          arguments_.expectedManifestDigest,
-          arguments_.schemaDirectory,
-        )
-      : projectFindings(format, arguments_);
-  const result = await projection.catch((error: Error) => {
+  const { signal, sourceRoot } = arguments_;
+  signal?.throwIfAborted();
+  let result: ArtifactProjection;
+  try {
+    const helper = await contractHelper();
+    result = await helper.exportScanArtifact({
+      ...arguments_,
+      sourceRoot:
+        arguments_.format === "sarif" && sourceRoot !== undefined
+          ? await resolveParentTraversal(sourceRoot)
+          : sourceRoot,
+    });
+  } catch (error) {
     signal?.throwIfAborted();
-    const missing = error.cause as NodeJS.ErrnoException | undefined;
+    const missing =
+      error instanceof Error
+        ? (error.cause as NodeJS.ErrnoException | undefined)
+        : undefined;
     const path = resolve(arguments_.scanDir);
     if (missing?.code === "ENOENT" && missing.path?.toString() === path)
       exportFailure(
@@ -387,34 +205,17 @@ export async function runArtifactExport(
         ),
       );
     exportFailure(error);
-  });
-  const { contents: bytes, scanIdentity } = result;
-  const stderr = "stderr" in result ? result.stderr : "";
-  signal?.throwIfAborted();
-  if (arguments_.output === "-") {
-    if (stderr) writeOptionalDiagnostic(diagnostics, stderr);
-    if (output === undefined) return bytes.toString("utf8");
-    // Let the writer handle its pending callback and any late stream error.
-    await abortable(
-      () => writeArtifactOutput(output, artifactChunks(bytes, signal)),
-      signal,
-    );
-    return;
   }
-  await writeExportFile(
-    arguments_,
-    ARTIFACT_EXPORT_FILENAMES[format],
-    bytes,
-    scanIdentity,
-    "unsealed" in result && result.unsealed,
-  ).catch(exportFailure);
-  if (stderr) writeOptionalDiagnostic(diagnostics, stderr);
-  if (arguments_.includeMetadata && "threatModel" in result)
-    return JSON.stringify({
-      path: resolve(arguments_.output),
-      provenance: result.provenance,
-      threatModel: result.threatModel,
-    });
+  // File publication has already committed. Only stdout is still pending.
+  if (result.contents) signal?.throwIfAborted();
+  if (result.stderr) writeOptionalDiagnostic(diagnostics, result.stderr);
+  const bytes = result.contents;
+  if (!bytes) return result.metadata;
+  if (output === undefined) return bytes.toString("utf8");
+  await abortable(
+    () => writeArtifactOutput(output, artifactChunks(bytes, signal)),
+    signal,
+  );
 }
 
 // Reject lossy replacement-character spellings of undecodable POSIX paths.

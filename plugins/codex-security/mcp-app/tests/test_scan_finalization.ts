@@ -461,6 +461,16 @@ test("packaged exports validate the seal, respect custom schemas and preserve ex
   const { root, directory } = await fixture(t);
   const run = (...args: string[]) =>
     runHelper("finalize-scan-contract", "--scan-dir", directory, ...args);
+  const draft = await snapshot(directory);
+  for (const flag of [
+    "--export-format=",
+    "--export-output=",
+    "--sarif-output=",
+    "--avit-template=",
+  ]) {
+    await assert.rejects(run(flag));
+    assert.deepEqual(await snapshot(directory), draft);
+  }
   await assert.rejects(run("--export-format", "json"));
   await run();
   const sealed = await snapshot(directory);

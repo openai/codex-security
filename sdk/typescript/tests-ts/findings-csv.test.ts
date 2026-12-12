@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import {
   renderFindingsCsv,
   renderServiceNowAvit,
-} from "../src/findings-csv.js";
+} from "../../../plugins/codex-security/mcp-app/src/findings-csv.js";
 import type { Finding, FindingsDocument } from "../src/models.js";
 
 const plugin = fileURLToPath(

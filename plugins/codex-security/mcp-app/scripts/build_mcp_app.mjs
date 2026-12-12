@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { realpathSync, statSync } from "node:fs";
 import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { brotliCompressSync, constants as zlibConstants } from "node:zlib";
 import { execFileSync, execSync } from "node:child_process";
@@ -62,15 +63,30 @@ export async function buildMcpApp({ output }) {
     statSync(join(sdk, "node_modules"), {
       throwIfNoEntry: false,
     })?.isDirectory()
-      ? {
-          "#validation-runtime": validation,
-          "#artifact-export-runtime": join(sdk, "src/artifact-export.ts"),
-        }
+      ? { "#validation-runtime": validation }
       : {};
 
   await writeRuntime("server", "main.ts");
   await writeRuntime("helpers", "helpers-main.ts");
   await writeRuntime("collect-checkmarx", "src/helpers/checkmarx/collect.ts");
+  // The standalone collector bundles both parsers and their dependencies.
+  // saxes 6.0.0 omits its ISC license from npm, so keep the upstream copy.
+  const require = createRequire(join(root, "package.json"));
+  const licenses = {
+    saxes: join(root, "scripts/SAXES-LICENSE"),
+    xmlchars: createRequire(require.resolve("saxes")).resolve(
+      "xmlchars/LICENSE",
+    ),
+    yauzl: require.resolve("yauzl/LICENSE"),
+    pend: createRequire(require.resolve("yauzl")).resolve("pend/LICENSE"),
+  };
+  const notices = [];
+  for (const [name, file] of Object.entries(licenses))
+    notices.push(`${name}\n\n${await readFile(file, "utf8")}`);
+  await writeFile(
+    join(mcpDir, "collect-checkmarx-LICENSE.txt"),
+    notices.join("\n"),
+  );
   await build({
     bundle: true,
     entryPoints: [join(root, "src/session-decompression.ts")],

@@ -11,6 +11,7 @@
     "examples/legacy-completed-scan/findings.json",
     "examples/legacy-completed-scan/report.md",
     "examples/legacy-completed-scan/scan-manifest.json",
+    "mcp/collect-checkmarx-LICENSE.txt",
     "mcp/collect-checkmarx.mjs",
     "mcp/collect-checkmarx.mjs.br",
     "mcp/fzstd-LICENSE.txt",

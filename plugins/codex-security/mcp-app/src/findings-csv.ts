@@ -1,15 +1,12 @@
 import { csvCell, row, findingCsvColumns } from "./finding-csv-rows.js";
-export { decodeExportedCsvCell } from "./finding-csv-rows.js";
 import { isUtf8 } from "node:buffer";
 import { EOL } from "node:os";
-export { primaryLocation, explicitCandidateId } from "./contract-values.js";
 import {
   hasRequiredFindingText as hasText,
   usesDeepPresentation,
   primaryLocation,
   explicitCandidateIds,
 } from "./contract-values.js";
-import { CodexSecurityError } from "./errors.js";
 import type { Finding } from "./models.js";
 
 function hasIdentity(value: unknown): value is string {
@@ -91,7 +88,7 @@ function tooLong(value: string, limit: number): boolean {
 // mixed record endings but rejects even whitespace after the closing quote.
 function* templateRows(source: string, path: string): Generator<string[]> {
   const error = (detail: string) =>
-    new CodexSecurityError(`Could not read AVIT template ${path}: ${detail}`);
+    new Error(`Could not read AVIT template ${path}: ${detail}`);
   const delimiter = /[,\r\n]/g;
   let i = 0;
   let fields: string[] = [];
@@ -141,9 +138,7 @@ function headerKey(header: string): string {
 
 function readTemplate(template: Buffer, path: string) {
   if (!isUtf8(template))
-    throw new CodexSecurityError(
-      `Could not read AVIT template ${path}: invalid UTF-8`,
-    );
+    throw new Error(`Could not read AVIT template ${path}: invalid UTF-8`);
   const rows = templateRows(
     template.toString("utf8").replace(/^\uFEFF/u, ""),
     path,
@@ -151,24 +146,20 @@ function readTemplate(template: Buffer, path: string) {
   const headers: string[] = rows.next().value ?? [];
   const defaults: string[] = rows.next().value ?? [];
   if (headers.length !== defaults.length || !rows.next().done)
-    throw new CodexSecurityError(
-      "AVIT template must have a header and one application row",
-    );
+    throw new Error("AVIT template must have a header and one application row");
   const values = new Map(
     headers.map((header, index) => [headerKey(header), defaults[index]!]),
   );
   if (values.size !== headers.length)
-    throw new CodexSecurityError("AVIT template has duplicate column names");
+    throw new Error("AVIT template has duplicate column names");
   for (const field of [...Object.keys(APP_FIELDS), ...FINDING_FIELDS]) {
     if (!values.has(field.toLowerCase()))
-      throw new CodexSecurityError(
-        `AVIT template is missing column '${field}'`,
-      );
+      throw new Error(`AVIT template is missing column '${field}'`);
   }
   for (const [field, limit] of Object.entries(APP_FIELDS)) {
     const value = values.get(field.toLowerCase())!;
     if (!hasText(value) || tooLong(value, limit))
-      throw new CodexSecurityError(
+      throw new Error(
         `AVIT template '${field}' requires a value of at most ${limit} characters`,
       );
   }

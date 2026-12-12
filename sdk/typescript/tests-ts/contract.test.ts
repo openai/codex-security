@@ -15,11 +15,11 @@ import {
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, test, mock, spyOn } from "bun:test";
+import { runArtifactExport } from "../src/artifact-export.js";
 import { ContractValidationError, loadContract } from "../src/index.js";
 import {
   loadContractWithScanDirectory,
   readScanFile,
-  readSealedFindingsExport,
   sameCheckedFileDevice,
   validatedFileDigests,
 } from "../src/contract.js";
@@ -84,9 +84,14 @@ function finalize(scanDir: string) {
   expect(result.status, result.stderr).toBe(0);
 }
 
+async function exportBytes(scanDir: string) {
+  return Buffer.from(
+    (await runArtifactExport({ scanDir, output: "-", format: "json" }))!,
+  );
+}
+
 async function exportedFindings(scanDir: string) {
-  const { findingsBytes } = await readSealedFindingsExport(scanDir);
-  return JSON.parse(new TextDecoder().decode(findingsBytes));
+  return JSON.parse(new TextDecoder().decode(await exportBytes(scanDir)));
 }
 async function bothReject(
   scanDir: string,
@@ -94,7 +99,7 @@ async function bothReject(
   exportReason = reason,
 ) {
   await expect(load(scanDir)).rejects.toThrow(reason);
-  await expect(readSealedFindingsExport(scanDir)).rejects.toThrow(exportReason);
+  await expect(exportBytes(scanDir)).rejects.toThrow(exportReason);
 }
 const evidence = {
   id: "source",
@@ -482,9 +487,7 @@ describe("canonical scan contract", () => {
       await writeFile(path, bytes);
       saved.set(path, bytes);
     }
-    expect((await readSealedFindingsExport(scanDir)).findingsBytes).toEqual(
-      saved.get(findingsPath)!,
-    );
+    expect(await exportBytes(scanDir)).toEqual(saved.get(findingsPath)!);
     const exported = await exportedFindings(scanDir);
     const result = await runEvents(scanDir, completedEvents());
     expect(result.manifest.scan.id).toBe("scan_example_001");

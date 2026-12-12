@@ -1,4 +1,4 @@
-import { renderFindingsCsv } from "../src/findings-csv.js";
+import { renderFindingsCsv } from "../../../plugins/codex-security/mcp-app/src/findings-csv.js";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "bun:test";

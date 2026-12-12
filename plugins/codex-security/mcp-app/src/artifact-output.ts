@@ -1,7 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { constants, type BigIntStats } from "node:fs";
-import {
-  link,
+import fs, {
   lstat,
   mkdir,
   open,
@@ -13,11 +12,20 @@ import {
   unlink,
   type FileHandle,
 } from "node:fs/promises";
-import { basename, dirname, join, relative, resolve } from "node:path";
-import type { ArtifactExportArguments } from "./artifact-export.js";
-import { contractHelper } from "./bundled-plugin.js";
-import { CodexSecurityError } from "./errors.js";
-import { pathAncestors, relativePathIsOutside } from "./targets.js";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
+import type { ArtifactExportArguments } from "./artifact-format";
+import { ancestors } from "./helpers/inventory-paths";
+import { isSealedExport } from "./sealed-contract";
+
+class ExportError extends Error {}
 
 const metadata = { bigint: true } as const;
 const needsExclusiveRename = new Set([
@@ -46,13 +54,13 @@ function missing(error: NodeJS.ErrnoException) {
 export async function checkTemplateOutput(template: string, output: string) {
   const target = await stat(output, metadata).catch(missing);
   if (target && same(target, await stat(template, metadata).catch(missing)))
-    throw new CodexSecurityError(
+    throw new ExportError(
       "AVIT export output cannot overwrite the reusable template",
     );
 }
 
 function exists(output: string) {
-  return new CodexSecurityError(
+  return new ExportError(
     `${output} already exists. Use --output FILE to choose or replace a file.`,
   );
 }
@@ -83,9 +91,7 @@ async function bindDirectory(
           Buffer.from(canonical),
         ))
     )
-      throw new CodexSecurityError(
-        `${context}: changed while it was being opened`,
-      );
+      throw new ExportError(`${context}: changed while it was being opened`);
   }
   try {
     await verify();
@@ -145,16 +151,15 @@ export async function writeExportFile(
   const scan = resolve(scanDir);
   const path = resolve(output);
   const local = relative(scan, path);
-  const inside = !relativePathIsOutside(local);
+  const inside =
+    local !== ".." && !local.startsWith(`..${sep}`) && !isAbsolute(local);
   if (inside && local !== join("exports", localName))
-    throw new CodexSecurityError(
+    throw new ExportError(
       `${format.toUpperCase()} output path cannot overwrite a scan artifact`,
     );
   const name = basename(path);
   if (!name || name.includes("\0"))
-    throw new CodexSecurityError(
-      "external output path: expected a safe file name",
-    );
+    throw new ExportError("external output path: expected a safe file name");
   const label = inside ? local : name;
   const base = inside ? scan : dirname(path);
   async function verifyScan() {
@@ -165,18 +170,16 @@ export async function writeExportFile(
       !same(scanIdentity, info) ||
       !(await realpath(scan, { encoding: "buffer" })).equals(Buffer.from(scan))
     )
-      throw new CodexSecurityError(
-        "Scan directory changed during artifact export.",
-      );
+      throw new ExportError("Scan directory changed during artifact export.");
     return info;
   }
   const scanInfo = await verifyScan();
   if (!inside) {
     // Case-folded paths and bind mounts can alias the scan without sharing
     // its spelling. Reject ambiguous locations before creating anything.
-    for (const ancestor of pathAncestors(base))
+    for (const ancestor of ancestors(base))
       if (same(scanInfo, await stat(ancestor, metadata).catch(missing))) {
-        throw new CodexSecurityError(
+        throw new ExportError(
           "The export output path cannot overwrite a scan artifact.",
         );
       }
@@ -184,14 +187,14 @@ export async function writeExportFile(
   const expected = inside ? scanInfo : await lstat(base, metadata);
   const context = inside ? "scan directory" : "export output directory";
   if (!expected.isDirectory())
-    throw new CodexSecurityError(
+    throw new ExportError(
       `${context}: expected an existing non-symlink directory`,
     );
   if (
     !inside &&
     !(await realpath(base, { encoding: "buffer" })).equals(Buffer.from(base))
   )
-    throw new CodexSecurityError(
+    throw new ExportError(
       `${context}: expected a canonical non-symlink directory`,
     );
   const root = await bindDirectory(base, base, expected, context);
@@ -213,7 +216,7 @@ export async function writeExportFile(
           ((await lstat(exports)).mode & 0o700) !== 0o700
         ) {
           await rmdir(exports);
-          throw new CodexSecurityError(
+          throw new ExportError(
             "exports: process umask prevents owner access to the new directory",
           );
         }
@@ -224,8 +227,8 @@ export async function writeExportFile(
           label,
         );
       } catch (cause) {
-        if (cause instanceof CodexSecurityError) throw cause;
-        throw new CodexSecurityError(
+        if (cause instanceof ExportError) throw cause;
+        throw new ExportError(
           `${label}: expected a path inside the scan directory`,
           { cause },
         );
@@ -234,25 +237,14 @@ export async function writeExportFile(
     const destination = join(parent.path, name);
     const existing = await lstat(destination, metadata).catch(missing);
     if (inside) {
-      const helper = await contractHelper();
-      if (
-        await helper.isSealedExport(
-          scan,
-          local,
-          existing,
-          signal,
-          unsealedModel,
-        )
-      )
-        throw new CodexSecurityError(
+      if (await isSealedExport(scan, local, existing, signal, unsealedModel))
+        throw new ExportError(
           `${format.toUpperCase()} output path cannot overwrite a sealed scan artifact`,
         );
     }
     if (existing && noClobber) throw exists(output);
     if (existing && !existing.isFile())
-      throw new CodexSecurityError(
-        `${label}: expected a regular non-symlink file`,
-      );
+      throw new ExportError(`${label}: expected a regular non-symlink file`);
     signal?.throwIfAborted();
 
     const stage = join(parent.path, `.${randomBytes(16).toString("hex")}.tmp`);
@@ -267,20 +259,18 @@ export async function writeExportFile(
       if (!noClobber) {
         const current = await lstat(destination, metadata).catch(missing);
         if (current && !same(current, existing))
-          throw new CodexSecurityError(
-            `${label}: changed while it was being opened`,
-          );
+          throw new ExportError(`${label}: changed while it was being opened`);
       }
       const staged = await file.stat(metadata);
       const named = await lstat(stage, metadata);
       if (!same(staged, named) || staged.ctimeNs !== named.ctimeNs)
-        throw new CodexSecurityError(
+        throw new ExportError(
           `${label}: staged file changed before publication`,
         );
       signal?.throwIfAborted();
       if (noClobber) {
         try {
-          await link(stage, destination);
+          await fs.link(stage, destination);
         } catch (error) {
           const code = (error as NodeJS.ErrnoException).code;
           if (code === "EEXIST") throw exists(output);
@@ -288,7 +278,7 @@ export async function writeExportFile(
             await verifyScan();
             // Never retry a saved export after an exclusive publication failure.
             if (expectedManifestDigest !== undefined)
-              throw new CodexSecurityError(
+              throw new ExportError(
                 `Exclusive write failed on this filesystem (${code}). Retrying could export a different version of the saved scan. Choose another output directory.`,
                 { cause: error },
               );
@@ -302,7 +292,7 @@ export async function writeExportFile(
           staged.size !== published.size ||
           staged.mtimeNs !== published.mtimeNs
         )
-          throw new CodexSecurityError(
+          throw new ExportError(
             `${label}: staged contents changed during publication`,
           );
       } else await rename(stage, destination);

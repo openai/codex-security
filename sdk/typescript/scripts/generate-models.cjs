@@ -96,7 +96,7 @@ generate().then((models) => {
     "git-worktree",
     "contract-json",
     "finding-csv-rows",
-    "findings-sarif",
+    "artifact-format",
     "token-usage",
     "windows-path",
   ].map((name) => [
