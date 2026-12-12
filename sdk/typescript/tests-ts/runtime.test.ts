@@ -1359,6 +1359,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         signal: restorationSignal.signal,
       },
       scanDir,
+      "publish",
     );
     await writeFile(join(scanDir, artifact), Buffer.from([9, 0, 8]));
     restorationSignal.abort();
@@ -2236,6 +2237,7 @@ print(json.dumps({"args": sys.argv[1:], "payload": payload, "details": "x" * 500
       PATH: process.env["PATH"],
       OPENAI_API_KEY: "synthetic-secret",
       CODEX_API_KEY: "synthetic-secret",
+      CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-secret",
       OPENROUTER_API_KEY: "synthetic-secret",
       FIREWORKS_API_KEY: "synthetic-secret",
       CHEAPER_INFERENCE_API_KEY: "synthetic-secret",
