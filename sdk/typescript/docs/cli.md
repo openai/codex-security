@@ -2826,8 +2826,8 @@ If only a related checkout has a completed scan, rerun shows its ID, path, and
 revision. Pass that ID to run the saved recipe using the files currently at its
 saved checkout and context paths. Reruns do not reload project files.
 With the bundled plugin on Node.js, the CLI can read the recipe for an explicit
-scan ID without Python. Loading full scan details and launching a new scan
-still require Python.
+scan ID without Python. On Linux it can also load verified scan details and
+[launch supported fresh scans](../README.md#install).
 
 The readable scan recipe records your authentication choice. A separate private
 replay profile stores explicit `openai_base_url`, `chatgpt_base_url`, and custom
@@ -3036,9 +3036,10 @@ On Linux, Node.js also writes these formats and JSON to files. It falls
 back to Python if a path aliases the scan directory or the filesystem
 cannot use hard links to preserve an existing default output.
 
-Other platforms use Python for file output. Selecting a saved scan by ID
-or latest still requires Python. Supplying
-`--python` uses that interpreter.
+Other platforms use Python for file output. On Linux the bundled CLI can
+export by ID when it can verify the saved artifacts. Selecting the latest
+scan also requires a supported repository lookup. Supplying `--python`
+uses that interpreter.
 
 To select a saved scan by its ID and export JSON, run:
 
@@ -3133,8 +3134,9 @@ codex-security export /path/to/scan-results --artifact threat-model --output -
 ```
 
 On Linux, model files use the same atomic publication and Python fallbacks
-as findings. Other platforms use Python for file output. Saved-scan lookup
-and Windows model exports require Python. An explicit `--python` or SDK
+as findings, including lookup by ID for verified scans. Other platforms
+use Python for lookup by ID and file output. Windows model exports
+require Python. An explicit `--python` or SDK
 `pythonPath` also selects Python.
 
 To print a policy workflow's saved threat model, pass its results directory and

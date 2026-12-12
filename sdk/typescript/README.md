@@ -8,7 +8,15 @@ and security plugin.
 ## Install
 
 Use Node.js 22.x (22.13.0 or later), 24.x, or 26.x on macOS, Linux, or Windows.
-Scans also require Python 3.10 or later. On Python 3.10, install `tomli`.
+Install Python 3.10 or later for full feature and platform support. On Python
+3.10, install `tomli`.
+
+On Linux, the bundled Node.js plugin can run fresh scans and imports without
+Python when Node SQLite, `/usr/bin/flock` and `/proc/self/fd` are available.
+Some operations still need Python, including scan resume, archive replacement
+and recovery of complex worker histories. If a required helper cannot run,
+install Python and use the saved scan's recovery instructions. An explicit
+interpreter must be usable. External plugins keep their own requirements.
 
 ### Install the CLI
 
