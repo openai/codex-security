@@ -3606,9 +3606,12 @@ Use `--llms` for the command manifest, `--llms-full` for argument details, and `
 For commands that support filtering, select fields by name and use a dot
 for nested fields. `findings[0].title` selects the first row.
 `findings[0,3].title,findings[0,3].severity` selects both columns from the
-first three rows. An unmatched field or malformed selection fails. A valid
-empty slice returns an empty list. A failed bulk scan, component scan or
-issue publication retains its failure totals even when a filter is supplied.
+first three rows. A valid empty slice returns an empty list. Malformed
+selections fail before execution. Export does not support filters. For Linear
+publication, select `issues` only with `--dry-run`. Unmatched fields fail on
+read-only commands. If an optional field is missing after a write, check stderr
+for the warning before retrying. Failed bulk scans, component scans and issue
+publications retain their failure totals even when a filter is supplied.
 
 `--token-limit` and `--token-offset` take nonnegative integers and select a
 text view of the formatted result. Truncated JSON and JSONL views are returned

@@ -1,4 +1,8 @@
-import { filterCommands } from "./cli-output-filter.js";
+import {
+  filterCommands,
+  parseOutputFilter,
+  selectOutput,
+} from "./cli-output-filter.js";
 import { Cli, Completions, Help, SyncSkills, z } from "incur";
 import { statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -637,7 +641,25 @@ export async function serveIntegration(
   }
   args.splice(groupToken.index, 1);
   captureArgumentErrors?.(section);
-  if (filter) filterCommands(Cli.toCommands.get(section)!, filter, () => false);
+  if (filter) {
+    // These results have a fixed shape. Validate before modifying any client files.
+    if (verb === "add") {
+      const result =
+        group === "mcp"
+          ? { name: "", command: "", agents: [""] }
+          : {
+              skills: [""],
+              ...(full && { agents: [{ agent: "", path: "", mode: "copy" }] }),
+            };
+      const paths = parseOutputFilter(filter);
+      // Check the element type even if the requested slice would be empty here.
+      for (const path of paths)
+        for (const segment of path)
+          if ("start" in segment) Object.assign(segment, { start: 0, end: 1 });
+      selectOutput(result, paths);
+    }
+    filterCommands(Cli.toCommands.get(section)!, filter, () => false);
+  }
   await section.serve(args, output);
   return true;
 }
