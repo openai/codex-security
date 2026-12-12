@@ -199,10 +199,10 @@ function workbenchExitMessage(error: unknown, command: string) {
     return `${operation} exited with code ${error.code}.`;
 }
 
-function workbenchTimeout(args: string[]): number {
+function workbenchTimeout(args: string[], native: boolean): number {
   const contextHandoff =
     args[0] === "mark-handoff-delivered" &&
-    (args.length === 1 || args.includes("--return-context"));
+    (native || args.includes("--return-context"));
   const longRunningCommand = [
     "begin-deep-scan",
     "cancel-scan",
@@ -239,7 +239,7 @@ async function executeWorkbench(
   options: WorkbenchOptions = {},
   pythonCommand?: string,
 ): Promise<JsonObject> {
-  const timeout = workbenchTimeout(args);
+  const timeout = workbenchTimeout(args, pythonCommand === undefined);
   const execution = execFileAsync(
     pythonCommand ?? process.execPath,
     pythonCommand === undefined
