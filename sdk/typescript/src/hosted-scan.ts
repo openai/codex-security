@@ -17,7 +17,7 @@ import {
 } from "./scan-executor.js";
 export type { ScanExecutor, ScanExecutionRequest } from "./scan-executor.js";
 import { realpath } from "node:fs/promises";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { isAbsolute, posix, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import { CodexSecurity, type CodexSecuritySurface } from "./api.js";
 import { severityRubricSnapshotSchema } from "./classify-severity-records.js";
@@ -25,8 +25,11 @@ import { errorMessage, ScanInterruptedError } from "./errors.js";
 import {
   abortable,
   DiffTarget,
+  gitOutput,
+  validateCommittedDiffCheckout,
   normalizeExcludedPaths,
   normalizeRepository,
+  nullIfMissingPath,
   repositoryRevision,
   resolveGitRef,
 } from "./targets.js";
@@ -141,6 +144,37 @@ function normalizeHostedExclusions(
   }
 }
 
+function missingScope(path: string) {
+  return new HostedScanPreparationError(
+    "scope_missing",
+    `${path} does not exist at the selected revision. Update the paths and start a new scan.`,
+  );
+}
+
+// Leave room for Git, the checkout and quoting within Windows' 32K command line.
+function* scopeBatches(paths: readonly string[]) {
+  // A tracked child proves its parents exist. Asking ls-tree for both
+  // would also return unrelated siblings.
+  const leaves = new Set(paths);
+  for (const path of paths) {
+    for (let dir = posix.dirname(path); dir !== "."; dir = posix.dirname(dir))
+      leaves.delete(dir);
+  }
+  let batch: string[] = [];
+  let size = 0;
+  for (const path of leaves) {
+    const cost = path.length + 3;
+    if (batch.length && size + cost > 16_000) {
+      yield batch;
+      batch = [];
+      size = 0;
+    }
+    batch.push(path);
+    size += cost;
+  }
+  if (batch.length) yield batch;
+}
+
 /** Validate every path at the frozen commit before registering a scan/executing. */
 async function prepareHostedRepository(
   input: Pick<ScanExecutionRequest, "repository" | "revision" | "scope">,
@@ -154,22 +188,11 @@ async function prepareHostedRepository(
     );
   for (const path of input.scope.paths) {
     const selected = resolve(repository, path);
-    let target: string;
-    try {
-      target = await abortable(() => realpath(selected), signal);
-    } catch (error) {
-      if (
-        (signal?.aborted && error === signal.reason) ||
-        !(error instanceof Error) ||
-        !("code" in error) ||
-        error.code !== "ENOENT"
-      )
-        throw error;
-      throw new HostedScanPreparationError(
-        "scope_missing",
-        `${path} does not exist at the selected revision. Update the paths and start a new scan.`,
-      );
-    }
+    const target = await abortable(
+      () => realpath(selected).catch(nullIfMissingPath),
+      signal,
+    );
+    if (target === null) throw missingScope(path);
     if (!isWithin(repository, target))
       throw new HostedScanPreparationError(
         "scope_outside_repository",
@@ -183,6 +206,24 @@ async function prepareHostedRepository(
         `${path} resolves to ${canonical}. Use the canonical repository path and start a new scan.`,
       );
     }
+  }
+  if (input.scope.paths[0] === ".") return repository;
+  for (const paths of scopeBatches(input.scope.paths)) {
+    const listing = await gitOutput(
+      repository,
+      [
+        "--literal-pathspecs",
+        "ls-tree",
+        "--name-only",
+        "-z",
+        input.revision,
+        "--",
+        ...paths,
+      ],
+      signal,
+    );
+    const tracked = new Set(listing.split("\0"));
+    for (const path of paths) if (!tracked.has(path)) throw missingScope(path);
   }
   return repository;
 }
@@ -345,7 +386,11 @@ export async function runHostedScanInternal(
   );
   try {
     const { baseRevision, revision } = context;
+    let targetWarning: string | undefined;
     const result = await client.run(context.repository, {
+      onWarning(warning, details) {
+        if (details?.kind === "target_changed") targetWarning ??= warning;
+      },
       target: baseRevision
         ? DiffTarget.refs({ base: baseRevision, head: revision })
         : context.scope.paths[0] === "."
@@ -378,7 +423,17 @@ export async function runHostedScanInternal(
         onEvent({ type: "activity", activity });
       },
     });
+    if (targetWarning !== undefined) throw new Error(targetWarning);
     const { target } = result.manifest.scan;
+    if (target.kind === "git_worktree")
+      throw new Error("Checkout contents differ from the frozen revision.");
+    if (baseRevision)
+      await validateCommittedDiffCheckout(context.repository, {
+        kind: "refs",
+        paths: [],
+        base: baseRevision,
+        head: revision,
+      });
     if (
       (baseRevision ? target.headRevision : target.revision) !== revision ||
       // Owner cancellation cannot invalidate an already sealed base scan.
