@@ -110,6 +110,8 @@ function runHelper(): void {
       "Usage: store-findings\nReads a JSON object from stdin with an absolute stateDirectory and payload.entries containing finding and embedding records; payload.repositoryId is optional.",
     "list-stored-findings":
       "Usage: list-stored-findings\nReads a JSON object from stdin with an absolute stateDirectory, positive payload.limit and non-negative payload.offset.",
+    "finding-workflow-state":
+      "Usage: finding-workflow-state\nReads stateDirectory and a workflow request as payload from JSON on stdin.",
     "finding-workflow-review":
       "Usage: finding-workflow-review\nReads a JSON object from stdin with an absolute stateDirectory and a get-review or save-review payload.",
     "store-external-findings":

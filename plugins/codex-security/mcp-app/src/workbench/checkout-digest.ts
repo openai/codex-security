@@ -65,11 +65,12 @@ function plainDirectory(target: string): boolean {
 export async function directoryContentDigest(
   target: string,
   excluded: readonly string[] = [],
+  mode: "checkout" | "source" | "evidence" = "checkout",
 ): Promise<string | undefined> {
   if (
     process.platform !== "linux" ||
     resolve(target) !== target ||
-    !plainDirectory(target)
+    (mode === "checkout" && !plainDirectory(target))
   )
     return;
   const hash = createHash("sha256");
@@ -100,8 +101,7 @@ export async function directoryContentDigest(
         const name = bytes.toString();
         const relative = join(prefix, name);
         if (
-          name === ".git" ||
-          name === ".svn" ||
+          (mode !== "evidence" && (name === ".git" || name === ".svn")) ||
           excluded.includes(join(target, relative))
         )
           continue;

@@ -164,9 +164,10 @@ test(
         register({ recipe: { ...recipe, ...edit } }),
         message,
       );
-    assert.deepEqual(await register({ recipe, workflowId: "workflow" }), {
-      requiresPython: true,
-    });
+    await assert.rejects(
+      register({ recipe, workflowId: "workflow" }),
+      /workflow must be started/,
+    );
     const db = openDatabase();
     const count = () => db.prepare("SELECT count(*) AS n FROM scans").get()!.n;
     assert.equal(count(), 0);

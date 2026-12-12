@@ -1,4 +1,5 @@
 import { startScan, type ScanStart } from "./scan-start";
+import { findingWorkflow } from "./finding-workflow";
 import { handoffCommand } from "./scan-handoff";
 import {
   isHandoffCommand,
@@ -322,6 +323,8 @@ export async function workbenchCommand(
         payload as ExternalFindingsImport,
         new Date().toISOString(),
       );
+    if (command === "finding-workflow-state")
+      return await findingWorkflow(database, payload);
     if (command === "finding-workflow-review")
       return workflowReview(database, payload as ReviewRequest);
     if (command === "read-external-findings")

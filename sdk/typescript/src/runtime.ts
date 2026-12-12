@@ -1262,6 +1262,7 @@ export async function runWorkbench(
         "list-dedupe-groups",
         "dashboard",
         "finding-workflow-review",
+        "finding-workflow-state",
         "severity-classification",
         "read-severity-classification",
       ].includes(arguments_[0] ?? "") ||
@@ -1363,7 +1364,10 @@ export async function runWorkbench(
     }
     return result.stdout;
   };
-  let preserveJson = nativeLocalDedupe || args[0] === "finding-workflow-review";
+  let preserveJson =
+    nativeLocalDedupe ||
+    args[0] === "finding-workflow-review" ||
+    args[0] === "finding-workflow-state";
   let stdout: string;
   try {
     // Validate one JSON document before framing its unchanged source as payload.
@@ -1372,13 +1376,23 @@ export async function runWorkbench(
       args[0] === "finding-workflow" &&
       !process.versions["bun"] &&
       input !== undefined &&
-      ["get-review", "save-review"].includes(JSON.parse(input)?.action)
+      !options.skipBundledHistory
     ) {
       const stateDirectory = await bundledWorkbenchStateDirectory(options);
       if (stateDirectory !== undefined) {
-        options = { ...options, stateDirectory };
-        args = ["finding-workflow-review"];
-        preserveJson = true;
+        if (["get-review", "save-review"].includes(JSON.parse(input)?.action)) {
+          options = { ...options, stateDirectory };
+          args = ["finding-workflow-review"];
+          preserveJson = true;
+        } else if (process.platform === "linux" && isBuiltin("node:sqlite")) {
+          const result = await runWorkbench(
+            { ...options, stateDirectory },
+            ["finding-workflow-state"],
+            input,
+          );
+          if (result["requiresPython"] !== true) return result;
+          signal?.throwIfAborted();
+        }
       }
     }
     const registrationHandshake =
