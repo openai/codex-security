@@ -334,3 +334,20 @@ test("reports the malformed JSON diagnostic with the original syntax error", asy
   expect(cause).toBeInstanceOf(SyntaxError);
   expect(message).toContain((cause as Error).message);
 });
+
+test("import rejects numbers that the seal cannot represent, including nested extensions", async () => {
+  const document = await sourceDocument();
+  const findings = [
+    { ...document.findings[0], extensions: { externalId: "9007199254740993" } },
+  ];
+  const raw = JSON.stringify({ ...document, findings });
+  expect(await parseImportedFindings(raw, "json", PLUGIN_ROOT)).toHaveLength(1);
+  for (const value of ["9007199254740993", "1e400"])
+    await expect(
+      parseImportedFindings(
+        raw.replace('"9007199254740993"', value),
+        "json",
+        PLUGIN_ROOT,
+      ),
+    ).rejects.toThrow(/safe integer|finite JSON numbers/u);
+});

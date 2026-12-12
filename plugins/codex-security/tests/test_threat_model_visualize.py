@@ -524,6 +524,16 @@ def test_failed_build_preserves_previous_explorer(model, tmp_path):
     assert output.read_bytes() == b"previous"
 
 
+def test_invalid_unicode_does_not_truncate_previous_output(model, tmp_path):
+    base, source = inputs(tmp_path, model)
+    model["title"] = "invalid \ud800"
+    output = tmp_path / "explorer.html"
+    output.write_bytes(b"previous")
+    base.write_text(json.dumps(model), encoding="utf-8")
+    build(base, source, output, "surrogates")
+    assert output.read_bytes() == b"previous"
+
+
 def test_invalid_utf8_fails_before_quote_validation(model, tmp_path):
     output = tmp_path / "explorer.html"
     build(*inputs(tmp_path, model, b"x" * 8192 + b"\xff"), output, "byte 0xff in position 8192")
