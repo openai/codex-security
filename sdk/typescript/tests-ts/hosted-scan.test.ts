@@ -1911,3 +1911,38 @@ test("a disconnected host waits for local execution cleanup", async () => {
   expect(cleaned).toBe(true);
   output.destroy();
 });
+
+test.each(["joined", "split"])(
+  "keeps a receipt before malformed UTF-8 in %s reads",
+  async (variant) => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const started = Promise.withResolvers<void>();
+    let receipt: unknown;
+    const finished = runHostProtocol(input, output, {
+      label: "Scan",
+      requestMethod: "execution.run",
+      async run(_params, execute) {
+        started.resolve();
+        receipt = await execute("worker", {});
+        return { status: "failed" };
+      },
+    });
+    send(input, { id: "run", method: "run", params: {} });
+    await started.promise;
+    const result = { status: "failed", usage: { tokens: 27 } };
+    const reply = Buffer.from(
+      JSON.stringify({ jsonrpc: "2.0", id: "worker", result }) + "\r\n",
+    );
+    const invalid = Buffer.from([0xff]);
+    if (variant === "joined") input.write(Buffer.concat([reply, invalid]));
+    else {
+      input.write(reply);
+      input.write(invalid);
+    }
+    expect(await finished).toBe(2);
+    expect(receipt).toEqual(result);
+    input.destroy();
+    output.destroy();
+  },
+);

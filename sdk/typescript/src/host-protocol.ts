@@ -118,7 +118,17 @@ export async function runHostProtocol(
     }
   };
   const decoded = new Transform({
-    transform: (chunk, _encoding, done) => done(null, decode(chunk)),
+    transform(chunk: Buffer, _encoding, done) {
+      // Deliver each complete record before decoding the next. An invalid
+      // suffix must not discard a receipt that arrived in the same read.
+      let start = 0;
+      for (let i = 0; i < chunk.length; i++) {
+        if (chunk[i] !== 10 && chunk[i] !== 13) continue;
+        this.push(decode(chunk.subarray(start, i + 1)));
+        start = i + 1;
+      }
+      done(null, decode(chunk.subarray(start)));
+    },
     flush: (done) => done(null, decode()),
   });
   let activeRun: Promise<void> | undefined;
