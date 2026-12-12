@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sqlite3
+from pathlib import Path
 from typing import Any
 
 from workbench_validation import optional_text, require_uuid
@@ -52,15 +54,16 @@ def set_scan_thread(
     """Save a started thread without replacing a hosted draft's existing owner."""
     # A hosted execution receipt identifies the session, which may differ from
     # the model thread that already owns the draft.
+    statement = Path(__file__).resolve().parents[2] / "shared" / "workbench-bind-scan-thread.json"
     with connection:
         connection.execute(
-            """UPDATE scans SET continuation_thread_id = CASE
-                   WHEN mode = 'standard' AND json_extract(recipe_json, '$._codexSecurityHostedScanId') = id
-                   THEN coalesce(continuation_thread_id, ?1) ELSE ?1 END, updated_at = ?2,
-               recipe_json = CASE WHEN ?3 IS NULL THEN recipe_json
-                   ELSE json_insert(recipe_json, '$.timeBudgetStartedAt', ?3) END
-               WHERE id = ?4""",
-            (args.thread_id, timestamp, getattr(args, "time_budget_started_at", None), scan["id"]),
+            "\n".join(json.loads(statement.read_text(encoding="utf-8"))),
+            {
+                "threadId": args.thread_id,
+                "timestamp": timestamp,
+                "timeBudgetStartedAt": getattr(args, "time_budget_started_at", None),
+                "scanId": scan["id"],
+            },
         )
         thread_id = connection.execute(
             "SELECT continuation_thread_id FROM scans WHERE id = ?", (scan["id"],)
