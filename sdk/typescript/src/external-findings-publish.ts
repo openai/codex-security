@@ -45,6 +45,7 @@ import {
 } from "./runtime.js";
 import {
   EXTERNAL_FINDINGS_PROVIDERS,
+  fileSourceDeclaration,
   readExternalFindings,
   semgrepSarifRepositories,
   snykFileRepositories,
@@ -1015,6 +1016,11 @@ async function preparePublicationInput(
   declaredUrl?: string,
   fileRepositories?: () => readonly ExternalSourceRepository[],
 ): Promise<PreparedExternalPublication> {
+  const fileSource = fileSourceDeclaration(
+    options.provider,
+    declaredUrl,
+    "cloud",
+  );
   const stored = workbench === "preview" ? undefined : workbench;
   const record = stored?.record;
   function withReceipts(
@@ -1635,6 +1641,7 @@ async function preparePublicationInput(
       );
     if (provider === "armorcode")
       requireDestination("ArmorCode source", declaredUrl);
+    requireDestination("Declared source", fileSource);
     if (report?.["format"] === guardianSelectionFormat)
       requireDestination(
         "Guardian source",

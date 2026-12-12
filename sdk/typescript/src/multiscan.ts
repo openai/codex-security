@@ -258,6 +258,8 @@ export async function runMultiscan(
           ),
         }),
   };
+  // Reject incompatible shared settings before creating a resumable manifest.
+  batchScanBudget(options.maxTotalCostUsd, resolvedOptions);
   if (
     resolvedOptions.validationPrompt !== undefined &&
     tasks.some((task) => task.mode === "deep")
