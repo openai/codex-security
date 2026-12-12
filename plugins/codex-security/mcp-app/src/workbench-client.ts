@@ -1,4 +1,7 @@
-import { type FindingActionName } from "./workbench-operations.js";
+import type {
+  HandoffCommand,
+  FindingActionName,
+} from "./workbench-operations.js";
 import { existsSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { isBuiltin } from "node:module";
@@ -76,6 +79,7 @@ async function resolveScanRoot(): Promise<string> {
 
 export async function savedScanCommand(
   command:
+    | HandoffCommand
     | FindingActionName
     | "get-scan"
     | "inspect-target"
@@ -157,7 +161,8 @@ function workbenchExitMessage(error: unknown, command: string) {
 
 function workbenchTimeout(args: string[]): number {
   const contextHandoff =
-    args[0] === "mark-handoff-delivered" && args.includes("--return-context");
+    args[0] === "mark-handoff-delivered" &&
+    (args.length === 1 || args.includes("--return-context"));
   const longRunningCommand = [
     "begin-deep-scan",
     "cancel-scan",

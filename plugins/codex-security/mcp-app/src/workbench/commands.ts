@@ -1,4 +1,5 @@
-import { isFindingAction } from "../workbench-operations";
+import { handoffCommand } from "./scan-handoff";
+import { isHandoffCommand, isFindingAction } from "../workbench-operations";
 import { assignedRemediation, findingAction } from "./finding-actions";
 import { lstatSync } from "node:fs";
 import { deepScanCommand } from "./deep-state";
@@ -130,6 +131,12 @@ export async function workbenchCommand(
       throw new Error("Invalid save-scan-comparison request.");
     return saveScanComparison(workbenchDatabasePath(stateDirectory), request);
   }
+  if (isHandoffCommand(command))
+    return handoffCommand(
+      workbenchDatabasePath(stateDirectory),
+      command,
+      payload,
+    );
   if (isFindingAction(command))
     return findingAction(
       workbenchDatabasePath(stateDirectory),
@@ -188,12 +195,17 @@ export async function workbenchCommand(
           workbenchDatabasePath(stateDirectory),
           payload,
         );
-      // Never treat an authenticated model request or a target recheck as
-      // a plain history read. Python owns those authorization checks.
+      // Do not silently drop target rechecks or unknown authorization fields.
       if (
         Object.keys(metadata).some(
           (key) =>
-            !["scanId", "occurrenceId", "includeCoverageDetails"].includes(key),
+            ![
+              "scanId",
+              "occurrenceId",
+              "includeCoverageDetails",
+              "modelThreadId",
+              "contextClaimToken",
+            ].includes(key),
         )
       )
         return { requiresPython: true };

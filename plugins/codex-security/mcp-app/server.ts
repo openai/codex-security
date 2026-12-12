@@ -1,4 +1,7 @@
-import { isFindingAction } from "./src/workbench-operations.js";
+import {
+  isHandoffCommand,
+  isFindingAction,
+} from "./src/workbench-operations.js";
 import {
   workbenchArgs,
   type WorkbenchFields,
@@ -1407,7 +1410,7 @@ export function createCodexSecurityServer(): McpServer {
     ),
   );
 
-  registerScanHandoffTools(server, { appMeta, runWorkbench, workspaceResult });
+  registerScanHandoffTools(server, { appMeta, workbench, workspaceResult });
 
   server.registerTool(
     "get_codex_security_scan",
@@ -1936,6 +1939,7 @@ export function createCodexSecurityServer(): McpServer {
   registerFindingIssueTools(server, runWorkbench);
   registerCompactArtifactTools(server, {
     runWorkbench,
+    savedScanCommand,
     threadIdFromExtra,
     pluginRoot: PLUGIN_ROOT,
     resolveScanRoot: scanRoot,
@@ -2429,9 +2433,8 @@ function workbench(
         command === "get-workspace" ||
         command === "create-workspace" ||
         command === "save-workspace")) ||
-    (command === "get-scan" &&
-      fields.modelThreadId === undefined &&
-      fields.contextClaimToken === undefined) ||
+    command === "get-scan" ||
+    isHandoffCommand(command) ||
     command === "list-findings" ||
     command === "acknowledge-deep-scan-result" ||
     command === "list-global-findings" ||

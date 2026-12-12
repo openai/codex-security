@@ -1,4 +1,7 @@
-import { findingActionNames } from "./src/workbench-operations";
+import {
+  handoffCommands,
+  findingActionNames,
+} from "./src/workbench-operations";
 export { startDependencyToolServer } from "./src/dependency-trace/host-server.js";
 import { closeSync, readFileSync, existsSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -162,6 +165,12 @@ function runHelper(): void {
       "Usage: get-workspace\nReads stateDirectory and workspaceId and threadId in the payload from JSON on stdin.",
     "save-workspace":
       "Usage: save-workspace\nReads stateDirectory and a workspace setup payload from JSON on stdin.",
+    ...Object.fromEntries(
+      handoffCommands.map((command) => [
+        command,
+        `Usage: ${command}\nReads stateDirectory and the scan ownership fields in payload from JSON on stdin.`,
+      ]),
+    ),
     "get-scan":
       "Usage: get-scan\nReads stateDirectory and payload.scanId from JSON on stdin. Plain reads accept occurrenceId and includeCoverageDetails. Remediation assignments require occurrenceId, requestId and actionToken. Unsupported reads return requiresPython.",
     "get-scan-progress":

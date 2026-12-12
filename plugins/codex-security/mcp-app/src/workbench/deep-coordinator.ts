@@ -7,7 +7,7 @@ import { canonicalRoot, timestamp, upsert, type Worker } from "./deep-workers";
 import { microsecondKey } from "./finding-groups";
 import { scanStartKey } from "./scan-summary";
 import { stripScanText } from "./scan-text";
-import { scanUuid } from "./scan-thread";
+import { claimToken } from "./scan-owner";
 
 export class DeepRequiresPython extends Error {}
 
@@ -35,12 +35,7 @@ export function requireContinuation(
 ) {
   if (status === "delivered" && token === null && supplied === undefined)
     return;
-  if (supplied !== undefined) {
-    const prefix = supplied.startsWith("recovery_") ? "recovery_" : "";
-    const id = scanUuid(supplied.slice(prefix.length));
-    if (!id) throw new Error("claim-token must be a UUID.");
-    if (token === prefix + id) return;
-  }
+  if (supplied !== undefined && token === claimToken(supplied)) return;
   throw new Error("Deep Scan orchestration is owned by another continuation.");
 }
 
