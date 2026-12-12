@@ -95,7 +95,7 @@ export async function resumeCliScan(
   else {
     const root = inspected.git("rev-parse", "--show-toplevel");
     if (!root) return defer;
-    digest = worktreeContentDigest(
+    digest = await worktreeContentDigest(
       inspected.tools.git,
       root,
       relative(root, path) || ".",

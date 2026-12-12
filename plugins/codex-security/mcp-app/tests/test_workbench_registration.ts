@@ -55,8 +55,10 @@ test(
       },
     ];
     for (const [index, entry] of cases.entries()) {
-      if (entry.target?.kind === "working_tree")
+      if (entry.target?.kind === "working_tree") {
         await writeFile(join(repository, "renamed.py"), "local changes");
+        await writeFile(join(repository, "new-λ.py"), "untracked");
+      }
       const registration = {
         recipe: {
           repository,

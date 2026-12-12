@@ -1,3 +1,4 @@
+import { prepareTargetCheck } from "./checked-target";
 import { authorizeContext } from "./scan-owner";
 import { lstatSync } from "node:fs";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
@@ -140,6 +141,7 @@ export function workspaceState(database: DatabaseSync, workspaceId: string) {
 }
 
 export type ScanContextRequest = {
+  checkTarget?: boolean;
   scanId: string;
   occurrenceId?: string;
   includeCoverageDetails?: boolean;
@@ -243,13 +245,17 @@ export async function getScan(
   const render = await readHistory(path, false, (database) => {
     const id = resolveScanId(database, request.scanId);
     authorizeContext(database, id, request);
-    return scanContext(
+    const load = scanContext(
       database,
       id,
       request.occurrenceId,
       pluginRoot,
       request.includeCoverageDetails ?? false,
     );
+    if (!request.checkTarget || !load) return load;
+    const check = prepareTargetCheck(database, id);
+    if (!check) return;
+    return async () => ((await check()) ? load() : undefined);
   });
   const result = typeof render === "function" ? await render() : undefined;
   return result ?? { requiresPython: true };

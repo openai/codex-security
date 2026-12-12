@@ -112,6 +112,7 @@ export async function savedScanCommand(
   fields: WorkbenchFields,
   fallback?: (args: string[]) => Promise<JsonObject>,
   stdin?: string | Buffer,
+  signal?: AbortSignal,
 ): Promise<JsonObject> {
   const stateDirectory = bundledDirectory(process.env.CODEX_SECURITY_STATE_DIR);
   if (
@@ -136,12 +137,12 @@ export async function savedScanCommand(
       (_key, value) =>
         typeof value === "string" ? value.toWellFormed() : value,
     );
-    const result = await executeWorkbench([command], input);
+    const result = await executeWorkbench([command], input, { signal });
     if (command === "rename-scan" || result.requiresPython !== true)
       return result;
   }
   const args = workbenchArgs(command, fields);
-  return fallback ? fallback(args) : runWorkbench(args, stdin);
+  return fallback ? fallback(args) : runWorkbench(args, stdin, { signal });
 }
 
 interface WorkbenchOptions {

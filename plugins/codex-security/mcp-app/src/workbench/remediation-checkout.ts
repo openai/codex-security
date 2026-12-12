@@ -43,12 +43,13 @@ export function readScan(database: DatabaseSync, scanId: string) {
   };
 }
 
-export async function remediationCheckoutSnapshot(
+export function prepareCheckoutSnapshot(
   database: DatabaseSync,
   scanId: string,
   expectedRevision?: string,
   expectedDigest?: string | null,
-): Promise<{ revision: string; digest: string } | undefined> {
+  validation?: { headChanged: string; fullCheckout: boolean },
+) {
   if (process.platform !== "linux" || !existsSync("/proc/self/fd")) return;
   const scan = readScan(database, scanId);
   function verified() {
@@ -61,31 +62,70 @@ export async function remediationCheckoutSnapshot(
   }
   if (!verified()) return;
   const revision = expectedRevision || scan.revision;
-  let digest;
-  if (revision === "unversioned") {
-    digest = await directoryContentDigest(scan.path, [scan.directory]);
-  } else {
-    const scope = repositoryScope(database, scan.path, scan.decoder);
-    if (
-      !scope?.checkout ||
+  const scope =
+    revision === "unversioned"
+      ? undefined
+      : repositoryScope(database, scan.path, scan.decoder);
+  if (
+    revision !== "unversioned" &&
+    (!scope?.checkout ||
       !scan.generation ||
-      scope.generation !== scan.generation
-    )
-      return;
-    const { git, root } = scope.checkout;
-    const head = checkoutGit(git, scan.path, ["rev-parse", "HEAD"]);
-    if (head.status !== 0) return;
-    if (head.stdout.toString().replace(/\n$/u, "") !== revision)
-      throw new Error(changed);
-    digest = worktreeContentDigest(
-      git,
-      root,
-      relative(root, scan.path) || ".",
-      expectedDigest,
-    );
-  }
-  if (!digest) return;
-  if (!verified()) return;
+      scope.generation !== scan.generation)
+  )
+    return;
+  return async () => {
+    if (!verified()) return;
+    let digest;
+    if (!scope?.checkout)
+      digest = await directoryContentDigest(scan.path, [scan.directory]);
+    else {
+      const { git, root } = scope.checkout;
+      const checkHead = () => {
+        const head = checkoutGit(git, scan.path, ["rev-parse", "HEAD"]);
+        if (head.status !== 0) return false;
+        if (head.stdout.toString().replace(/\n$/u, "") !== revision)
+          throw new Error(validation?.headChanged ?? changed);
+        return true;
+      };
+      if (!checkHead()) return;
+      digest = await worktreeContentDigest(
+        git,
+        root,
+        relative(root, scan.path) || ".",
+        expectedDigest,
+      );
+      if (!digest || !checkHead()) return;
+      if (validation?.fullCheckout) {
+        const tracked = checkoutGit(git, scan.path, ["ls-files", "-v", "-z"]);
+        if (tracked.status !== 0) return;
+        const entries = tracked.stdout.toString("latin1");
+        if (/(?:^|\0)[Ss] /u.test(entries))
+          throw new Error(
+            "Committed-diff scans require a full repository checkout. Sparse checkouts are not supported; materialize skipped tracked files and retry.",
+          );
+        // Python verifies assume-unchanged files against a private index.
+        if (/(?:^|\0)h /u.test(entries)) return;
+      }
+    }
+    if (!digest || !verified()) return;
+    return { revision, digest };
+  };
+}
+
+export async function remediationCheckoutSnapshot(
+  database: DatabaseSync,
+  scanId: string,
+  expectedRevision?: string,
+  expectedDigest?: string | null,
+): Promise<{ revision: string; digest: string } | undefined> {
+  const snapshot = await prepareCheckoutSnapshot(
+    database,
+    scanId,
+    expectedRevision,
+    expectedDigest,
+  )?.();
+  if (!snapshot) return;
+  const { revision, digest } = snapshot;
   if (expectedDigest != null && digest !== expectedDigest)
     throw new Error(
       "Working-tree contents changed. Regenerate the remediation patch against the current checkout.",

@@ -61,7 +61,7 @@ export async function targetWarning(db: DatabaseSync, scan: CompletionScan) {
   const expected = String(
     working ? scan.diff_content_digest : scan.target_snapshot_digest,
   );
-  const actual = worktreeContentDigest(
+  const actual = await worktreeContentDigest(
     git,
     root,
     relative(root, path) || ".",
