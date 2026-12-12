@@ -76,6 +76,7 @@ import {
 import { cwd } from "node:process";
 import { createInterface } from "node:readline";
 import { Readable, Writable as NodeWritable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   isDeepStrictEqual,
@@ -101,7 +102,11 @@ import {
 import stringWidth from "string-width";
 import Ajv2020, { type ValidateFunction } from "ajv/dist/2020.js";
 import { formatCliHelp } from "./cli-help.js";
-import { formatJsonTokenView, type TokenView } from "./cli-token-view.js";
+import {
+  escapeReportOutput,
+  formatOutputView,
+  type TokenView,
+} from "./cli-token-view.js";
 import {
   formatCoverageScope,
   formatScopePath,
@@ -7426,6 +7431,15 @@ export async function main(
         ),
       }),
       async run({ options, format }) {
+        const validationResult = (data: Record<string, unknown>) => {
+          if (exitCode !== 0 && includeFailureResults(format))
+            failedResultOutput = {
+              format,
+              code: "VALIDATION_FAILED",
+              message: `Validation exited with status ${exitCode}.`,
+            };
+          return data;
+        };
         let knowledgeBase: PreparedKnowledgeBase | undefined;
         try {
           if (options.records)
@@ -7521,13 +7535,13 @@ export async function main(
                 project.path,
                 results,
               );
-              if (isJsonFormat(format)) {
-                return {
+              if (!useDefaultOutput(format)) {
+                return validationResult({
                   schemaVersion: 1,
                   scanId: selected.scanId,
                   status,
                   items,
-                };
+                });
               }
               await writeCliOutput(
                 output,
@@ -7568,11 +7582,12 @@ export async function main(
             );
             knowledgeBase = await prepareKnowledgeBase(snapshot);
           }
+          const report = captureOutput();
           exitCode = await runSkill(
             "validation",
             positionals,
             options,
-            output,
+            report.stream,
             errorOutput,
             dependencies,
             {
@@ -7582,7 +7597,17 @@ export async function main(
               knowledgeBasePath: knowledgeBase?.path,
               outputSchema: options.outputSchema,
             },
-          );
+          ).catch((error: unknown) => {
+            // Cleanup may fail after the skill emitted its response.
+            if (!report.text()) throw error;
+            writeCommandError(error);
+            return 2;
+          });
+          const text = report.text();
+          if (frameworkFlags.transformFlag && (text || exitCode === 0))
+            return validationResult({ report: text });
+          if (text)
+            await writeCliOutput(output, escapeTerminalText(text, true));
         } catch (error) {
           failCommand(error);
         } finally {
@@ -8888,6 +8913,19 @@ export async function main(
   const frameworkFlags = parseFrameworkArguments(argv, {
     scan: command === "scan",
     dependencyReport,
+    report:
+      !inspection &&
+      [
+        "validate",
+        "patch",
+        "scan import",
+        "scans list",
+        "scans show",
+        "scans match",
+        "scans compare",
+        "findings list",
+        "findings imported",
+      ].includes(commandPath),
   });
   const frameworkArgv = frameworkFlags.args;
   const { jsonFormat, fullOutput } = frameworkFlags;
@@ -8926,7 +8964,7 @@ export async function main(
         await writeCliOutput(
           output,
           scanCommand && frameworkFlags.tokenView
-            ? formatJsonTokenView(
+            ? formatOutputView(
                 rendered,
                 jsonFormat,
                 fullOutput,
@@ -9134,7 +9172,10 @@ export async function main(
       let message =
         structuredFailure && typeof error?.["message"] === "string"
           ? error["message"]
-          : await incurErrorMessage(frameworkOutput, scanArgumentError);
+          : await incurErrorMessage(
+              frameworkOutput,
+              !!jsonFormat && !scanArgumentError,
+            );
       if (validationError && Array.isArray(error["fieldErrors"])) {
         const messages = error["fieldErrors"].map((field) => {
           if (!isJsonObject(field) || typeof field["path"] !== "string")
@@ -9251,13 +9292,29 @@ export async function main(
     }
     if (jsonFormat && unfilteredFailure && !failedResultOutput)
       response = Formatter.format(unfilteredFailure, jsonFormat) + "\n";
-    if (jsonFormat && frameworkFlags.tokenView && !inspection)
-      response = formatJsonTokenView(
-        response,
-        jsonFormat,
+    const { reportFormat, transformFlag, tokenView } = frameworkFlags;
+    if (reportFormat && !jsonFormat && transformFlag) {
+      // The internal envelope must not turn a diagnostic into raw JSON.
+      if (structuredError && !fullOutput) return exitCode;
+      response = formatOutputView(
+        frameworkOutput,
+        reportFormat,
         fullOutput,
-        frameworkFlags.tokenView,
+        tokenView,
+        true,
       );
+    } else {
+      if (reportFormat && (jsonFormat || renderedOutput === undefined))
+        response = escapeReportOutput(response, reportFormat);
+      if (jsonFormat && tokenView && !inspection)
+        response = formatOutputView(
+          response,
+          jsonFormat,
+          fullOutput,
+          tokenView,
+          !!reportFormat,
+        );
+    }
     await writeCliOutput(output, logOutput ?? response);
     return exitCode;
   } catch (error) {
@@ -9587,7 +9644,11 @@ function normalizeImportArguments(
 
 function parseFrameworkArguments(
   argv: readonly string[],
-  { scan, dependencyReport }: { scan: boolean; dependencyReport: boolean },
+  {
+    scan,
+    dependencyReport,
+    report,
+  }: { scan: boolean; dependencyReport: boolean; report: boolean },
 ) {
   if (scan) {
     for (const flag of OUTPUT_SWITCHES) {
@@ -9688,10 +9749,19 @@ function parseFrameworkArguments(
     : fullOutput
       ? "--full-output"
       : tokenArguments[0];
-  if (!jsonFormat) args.push(...tokenArguments);
+  // Incur applies token controls before terminal escaping. Let it carry
+  // filtered report values and metadata in JSON, then render the requested
+  // format and apply the window at the output boundary.
+  const reportFormat: Formatter.Format | undefined = report
+    ? (jsonFormat ?? (format === "md" || format === "yaml" ? format : "toon"))
+    : undefined;
+  if (!jsonFormat && reportFormat && transformFlag)
+    args.push("--json", "--full-output");
+  else if (!jsonFormat) args.push(...tokenArguments);
   return {
     args,
     formats,
+    reportFormat,
     htmlReport,
     jsonFormat,
     fullOutput,
@@ -11148,15 +11218,19 @@ async function runFindingPatches(
 }
 
 function captureOutput() {
+  const decoder = new StringDecoder();
   let text = "";
   return {
     stream: {
       write(value: string | Uint8Array): boolean {
-        text += value.toString();
+        text +=
+          typeof value === "string"
+            ? decoder.end() + value
+            : decoder.write(value);
         return true;
       },
     },
-    text: () => text,
+    text: () => (text += decoder.end()),
   };
 }
 
@@ -12493,9 +12567,9 @@ export function skillCommandFailure(
 
 async function incurErrorMessage(
   output: string,
-  scanArguments = false,
+  preserveJson: boolean,
 ): Promise<string> {
-  if (!scanArguments && output.startsWith("{")) return output.trim();
+  if (preserveJson && output.startsWith("{")) return output.trim();
   let parsed = asRecord(parseJson(() => output));
   // YAML folds long strings across lines; parse it before extracting diagnostics.
   if (!parsed && !output.startsWith("{")) {
