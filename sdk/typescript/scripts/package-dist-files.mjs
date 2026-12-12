@@ -127,6 +127,7 @@ const distModules = [
   "tenable-findings",
   "tenzai-findings",
   "crowdstrike-findings",
+  "promptfoo-findings",
   "wiz-findings",
   "codex-prompt",
   "codex-sdk-environment",

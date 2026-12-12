@@ -1,3 +1,4 @@
+import { promptfooReportFormat } from "./promptfoo-findings.js";
 import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -870,13 +871,54 @@ export async function prepareNormalizedLocalImport(
       dependencies,
     );
 
-  const references = snapshotSourceRepositories(
-    dependencies.sourceRepositories,
+  return prepareUnboundLocalImport(
+    input,
+    settings,
+    dependencies,
+    snapshotSourceRepositories(dependencies.sourceRepositories),
   );
+}
+
+// These sources have no native SCM binding. Check any operator-supplied URL against the checkout.
+async function prepareUnboundLocalImport(
+  input: ExternalFindings,
+  settings: NormalizedLocalImportOptions,
+  dependencies: LocalExternalImportDependencies,
+  references: readonly ExternalSourceRepository[],
+) {
   requireIdentity(settings.provider, "Provider");
   requireIdentity(settings.sourceKey, "Source key");
   const current = snapshotNormalizedFindings(input, checkStoredNumber);
   validateLocalFindings(current, settings.provider);
+  // Custom adapters could use the promptfoo provider before the native reader existed.
+  if (current.report?.["format"] === promptfooReportFormat) {
+    const evalId = current.report["evalId"];
+    requireIdentity(evalId, "Promptfoo evaluation ID");
+    for (const { source_finding_id, evidence } of current.findings) {
+      const data = evidence.source_data;
+      const result = data?.["result"];
+      if (
+        data?.["format"] !== promptfooReportFormat ||
+        !isRecord(result) ||
+        result["id"] !== source_finding_id
+      )
+        throw new CodexSecurityError(
+          "Promptfoo evidence must retain its native result ID.",
+        );
+      if (evidence.source_scan_id !== evalId)
+        throw new CodexSecurityError(
+          "Promptfoo evidence must belong to the selected evaluation.",
+        );
+    }
+  } else if (
+    current.findings.some(
+      ({ evidence }) =>
+        evidence.source_data?.["format"] === promptfooReportFormat,
+    )
+  )
+    throw new CodexSecurityError(
+      "Native Promptfoo results require a red-team evaluation report.",
+    );
   if (current.report !== undefined && !isRecord(current.report))
     throw new CodexSecurityError("Report metadata must be an object.");
   validateSourceRecords(current, "custom");
@@ -966,6 +1008,11 @@ export async function prepareLocalImport(
   requireIdentity(options.sourceKey, "Source key");
   const parsedSources = distinctSourceRepositories(parsedInput ?? []);
   const { provider, sourceRepositoryUrl } = options;
+  if (provider === "promptfoo")
+    return prepareUnboundLocalImport(input, options, dependencies, [
+      ...readerSources,
+      ...parsedSources,
+    ]);
   // Snyk REST binds declarations with its own SCM rules below.
   const normalizedSource =
     sourceRepositoryUrl !== undefined &&

@@ -1,3 +1,7 @@
+import {
+  readPromptfooFindings,
+  promptfooReportFormat,
+} from "./promptfoo-findings.js";
 import type {
   ExternalFinding,
   ExternalFindings,
@@ -53,6 +57,11 @@ import { readWizSelection, wizFindingRepository } from "./wiz-findings.js";
 import { normalizeArmorCodeFindings } from "./armorcode-findings.js";
 
 export const LOCAL_ONLY_PROVIDERS = {
+  promptfoo: {
+    name: "Promptfoo",
+    format: promptfooReportFormat,
+    read: readPromptfooFindings,
+  },
   tenable: {
     name: "Tenable",
     format: tenableReportFormat,
@@ -108,6 +117,7 @@ export const EXTERNAL_FINDINGS_PROVIDERS = {
   tenable: "tenable",
   crowdstrike: "crowdstrike",
   tenzai: "tenzai",
+  promptfoo: "promptfoo",
 } as const satisfies Record<string, LocalFindingProvider>;
 
 export type ExternalFindingsReader = keyof typeof EXTERNAL_FINDINGS_PROVIDERS;
