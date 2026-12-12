@@ -129,10 +129,11 @@ export function completePatches(
 
 export function patchArtifactFromPrompt(prompt: string): {
   path: string;
+  repository: string;
   sourceType: string;
   base: string;
   head: string;
-  changedFiles: string[];
+  changedFiles: readonly string[];
   sha256: string;
 } {
   return JSON.parse(
@@ -151,11 +152,26 @@ export function patchRiskSummary() {
   ].join("\n");
 }
 
-const receipt = "\n\n```json\n" + JSON.stringify(riskReceipt()) + "\n```";
+export function patchRiskReceipt(
+  artifact?: ReturnType<typeof patchArtifactFromPrompt>,
+) {
+  const report = riskReceipt();
+  const { path: _path, ...patch } = artifact ?? { path: "", ...report.patch };
+  return "\n\n```json\n" + JSON.stringify({ ...report, patch }) + "\n```";
+}
+
+export function patchRiskReportForPrompt(
+  prompt: string | ReturnType<typeof patchArtifactFromPrompt>,
+  summary?: string,
+) {
+  const artifact =
+    typeof prompt === "string" ? patchArtifactFromPrompt(prompt) : prompt;
+  return patchRiskAssessment(summary, patchRiskReceipt(artifact)).report;
+}
 
 export function patchRiskAssessment(
   summary = patchRiskSummary(),
-  suffix = receipt,
+  suffix = patchRiskReceipt(),
 ) {
   return {
     report: `<!-- codex-security:patch-risk-summary:start -->\n${summary}\n<!-- codex-security:patch-risk-summary:end -->${suffix}`,
@@ -163,7 +179,7 @@ export function patchRiskAssessment(
 }
 
 export function patchRiskReport(summary = patchRiskSummary()) {
-  return summary + receipt;
+  return summary + patchRiskReceipt();
 }
 
 export function patchDependencies(

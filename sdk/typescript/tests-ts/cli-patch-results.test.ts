@@ -250,17 +250,21 @@ describe("patch outcomes", () => {
 
   test("reports actual changed files in full output", async () => {
     await using f = await repositoryFixture();
+    const report = "One\u009ftwo.";
     const result = await f.patch(["issue", "--full-output"], {
-      onCodex: async () => {
+      onCodex: async (_args, output) => {
+        output!.stdout.write(report);
         await f.write("app.ts");
         await f.write("regression.test.ts");
         return 0;
       },
     });
     expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).not.toContain("\u009f");
     expect(result.result).toMatchObject({
       ok: true,
       data: {
+        report,
         applied: true,
         filesChanged: 2,
         files: ["app.ts", "regression.test.ts"],

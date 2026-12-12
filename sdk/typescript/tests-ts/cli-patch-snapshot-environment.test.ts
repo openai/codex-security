@@ -15,6 +15,7 @@ import {
   PATCH_GIT_ENVIRONMENT_RUNNER as runner,
   runRepositoryCommand,
 } from "../src/cli.js";
+import { patchCredentialKind } from "../src/patch-publication-hooks.js";
 import {
   patchSnapshotEnvironment,
   patchSnapshotWindowsConfig,
@@ -25,7 +26,7 @@ import {
   runIssuePatch,
   completePatches,
   patchArtifactFromPrompt,
-  patchRiskAssessment,
+  patchRiskReportForPrompt,
   repositoryGit,
   resultWithFindings,
   runWorkflow,
@@ -163,6 +164,13 @@ for (const platform of ["win32", "linux"] as const) {
   }
 }
 
+test("password suffixes leave working directory variables intact", () => {
+  expect(patchCredentialKind("db_pwd")).toBe("value");
+  expect(patchCredentialKind("DB_PWD_V2_FILE")).toBe("file");
+  for (const name of ["PWD", "OLDPWD", "DB_PWD_HINT"])
+    expect(patchCredentialKind(name)).toBeUndefined();
+});
+
 test("snapshot Git keeps credentials out of checkout-filtered blobs and preserves ordinary settings", async () => {
   const cwd = await fixtures.create("patch-snapshot-credentials-");
   const credentials = {
@@ -178,6 +186,7 @@ test("snapshot Git keeps credentials out of checkout-filtered blobs and preserve
     REDISCLI_AUTH: "synthetic-cache-password",
     NATS_URL: "nats://synthetic@queue.example.test",
     MYSQL_PWD: "synthetic-database-password",
+    SNOWSQL_PWD: "synthetic-snowsql-password",
     RABBITMQ_ERLANG_COOKIE: "synthetic-erlang-cookie",
     RELEASE_COOKIE: "synthetic-release-cookie",
     SQLCMDPASSWORD: "synthetic-sqlcmd-password",
@@ -756,7 +765,7 @@ for (const selector of ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"]) {
                 expect(
                   await readFile(join(verification, "nested/app.txt"), "utf8"),
                 ).toBe(edit === "nested" ? "FIXED\n" : "ORIGINAL\n");
-                output!.stdout.write(patchRiskAssessment().report);
+                output!.stdout.write(patchRiskReportForPrompt(artifact));
               } else {
                 patches++;
                 expect(childEnvironment?.[selector]).toBe(
@@ -876,7 +885,7 @@ test.each(["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"])(
             expect(patch).toContain("-component");
             expect(patch).toContain("+fixed");
             expect(patch).not.toContain("nested/app.txt");
-            output!.stdout.write(patchRiskAssessment().report);
+            output!.stdout.write(patchRiskReportForPrompt(artifact));
           } else {
             patches++;
             expect(childEnvironment?.[selector]).toBe("../settings");
@@ -932,7 +941,7 @@ test("saved findings rebaseline with the same nested filter configuration", asyn
           expect(patch).toContain("-unchanged");
           expect(patch).toContain("-second");
           expect(patch).not.toContain("nested/app.txt");
-          output!.stdout.write(patchRiskAssessment().report);
+          output!.stdout.write(patchRiskReportForPrompt(artifact));
         } else {
           expect(childEnvironment?.["GIT_CONFIG_GLOBAL"]).toBe("settings");
           const findings = completePatches(args, output);

@@ -13,7 +13,7 @@ import {
   patchDirectories,
   patchRiskSummary,
   patchArtifactFromPrompt,
-  patchRiskAssessment,
+  patchRiskReportForPrompt,
   runWorkflow,
   repositoryGit,
   initializePatchGit,
@@ -307,14 +307,14 @@ describe("patch change tracking", () => {
               assessments++;
               const artifact = patchArtifactFromPrompt(output.appServer.prompt);
               const patch = await readFile(artifact.path, "utf8");
-              expect(artifact.changedFiles.sort()).toEqual([
+              expect(artifact.changedFiles.toSorted()).toEqual([
                 "nested/app.ts",
                 "src/finding-1.ts",
               ]);
               expect(patch).toContain("-nested-original");
               expect(patch).toContain("+nested-fixed");
               expect(patch).toContain("+parent-fixed");
-              output.stdout.write(patchRiskAssessment().report);
+              output.stdout.write(patchRiskReportForPrompt(artifact));
               return 0;
             }
             await writeFile(
@@ -867,7 +867,7 @@ describe("patch change tracking", () => {
               expect(
                 await readAppliedText(join(verification, "src/finding-1.ts")),
               ).toBe("fixed\n");
-              output.stdout.write(patchRiskAssessment().report);
+              output.stdout.write(patchRiskReportForPrompt(artifact));
               return 0;
             }
             await writeFile(
@@ -962,7 +962,7 @@ describe("patch publication integrity", () => {
     "relative provider configuration",
     "nested Git metadata after patch",
     "nested Git metadata with worktree environment",
-    "staged component changes",
+    "component changes staged during assessment",
     "removed component",
     "removed component replaced by a file",
     "removed component with relative Git environment",
@@ -1123,17 +1123,12 @@ describe("patch publication integrity", () => {
       }
       for (const file of ["sub/app.ts", "shared.ts", ...extraFiles])
         await writeFile(join(repository, file), "original\n");
-      if (kind === "staged component changes")
+      if (kind === "component changes staged during assessment")
         await writeFile(join(subdirectory, "shared.ts"), "original\n");
       if (kind === "HEAD filename")
         await writeFile(join(repository, "HEAD"), "ordinary source file\n");
       git("add", ".");
       git("commit", "-m", "Initial synthetic checkout");
-      if (kind === "staged component changes") {
-        await writeFile(join(subdirectory, "shared.ts"), "staged component\n");
-        git("add", "sub/shared.ts");
-        await writeFile(join(subdirectory, "shared.ts"), "original\n");
-      }
       const originalIndex = kind.includes("relative index")
         ? await readFile(join(repository, ".git/index"))
         : undefined;
@@ -1175,6 +1170,14 @@ describe("patch publication integrity", () => {
             ).toContain("synthetic-component-server");
           if (output?.appServer?.prompt.includes(patchRiskSkill)) {
             assessmentCalls++;
+            if (kind === "component changes staged during assessment") {
+              await writeFile(
+                join(subdirectory, "shared.ts"),
+                "staged component\n",
+              );
+              git("add", "sub/shared.ts");
+              await writeFile(join(subdirectory, "shared.ts"), "original\n");
+            }
             expect(
               resolve(
                 execFileSync("git", ["rev-parse", "--show-toplevel"], {
@@ -1196,7 +1199,7 @@ describe("patch publication integrity", () => {
             const patch = await readFile(artifact.path, "utf8");
             expect(patch).toContain("a/sub/app.ts");
             expect(patch).toContain("a/shared.ts");
-            output.stdout.write(patchRiskAssessment().report);
+            output.stdout.write(patchRiskReportForPrompt(artifact));
           } else {
             patchCalls++;
             if (nestedMetadata) selectedBeforePatch = git("rev-parse", "HEAD");
@@ -1362,7 +1365,7 @@ describe("patch publication integrity", () => {
         expect(result.filesChanged).toBe(changedFiles.length);
       }
       const reportedFiles = linkedComponent ? [] : changedFiles;
-      if (kind === "staged component changes")
+      if (kind === "component changes staged during assessment")
         expect(git("show", ":sub/shared.ts")).toBe("staged component");
       expect(result.files).toEqual(
         reportedFiles.map((file) =>
@@ -1412,7 +1415,9 @@ describe("patch publication integrity", () => {
         ).toBe("");
       } else if (!linkedComponent)
         expect(git("status", "--porcelain")).toBe(
-          kind === "staged component changes" ? "MM sub/shared.ts" : "",
+          kind === "component changes staged during assessment"
+            ? "MM sub/shared.ts"
+            : "",
         );
     },
   );
@@ -1489,7 +1494,7 @@ describe("patch publication integrity", () => {
             if (output?.appServer?.prompt.includes(patchRiskSkill)) {
               const artifact = patchArtifactFromPrompt(output.appServer.prompt);
               expect(artifact.changedFiles).toEqual(["app.ts"]);
-              output.stdout.write(patchRiskAssessment().report);
+              output.stdout.write(patchRiskReportForPrompt(artifact));
             } else {
               await writeFile(join(worktree, "app.ts"), "fixed\n");
               output?.stdout.write("Patch complete.");
@@ -2000,7 +2005,7 @@ process.exitCode = await main(["patch", "Synthetic issue", "--create-pr"], proce
     },
   );
 
-  test("keeps a staged edit when a supplied patch overlaps a component file", async () => {
+  test("rejects a staged component edit before patching a supplied issue", async () => {
     const directory = await fixtures.create("patch-staged-component-overlap-");
     const repository = join(directory, "repository");
     const component = join(repository, "component");
@@ -2028,12 +2033,12 @@ process.exitCode = await main(["patch", "Synthetic issue", "--create-pr"], proce
           : Promise.resolve(args[1] === "list" ? "[]" : ""),
     });
     expect(outcome.exitCode, outcome.stderr).toBe(2);
-    expect(outcome.stderr).toContain(
-      "Cannot publish files with uncommitted changes before patching",
-    );
+    expect(outcome.stderr).toContain("clean working tree and index");
     expect(git("show", ":component/app.ts")).toBe("staged edit");
     expect(git("branch", "--show-current")).toBe("main");
-    expect(await readFile(join(component, "app.ts"), "utf8")).toBe("fixed\n");
+    expect(await readFile(join(component, "app.ts"), "utf8")).toBe(
+      "original\n",
+    );
   });
 
   for (const publish of [false, true]) {
@@ -2128,7 +2133,7 @@ process.exitCode = await main(["patch", "Synthetic issue", "--create-pr"], proce
                   "+fixed",
                 );
                 assessments += 1;
-                output.stdout.write(patchRiskAssessment().report);
+                output.stdout.write(patchRiskReportForPrompt(artifact));
               } else {
                 await writeFile(join(component, "src/extract.py"), "fixed\n");
                 completePatches(args, output);
@@ -2770,7 +2775,7 @@ test.each([
           const artifact = patchArtifactFromPrompt(output.appServer.prompt);
           expect(artifact.changedFiles).toEqual(["app.ts"]);
           if (timing === "during assessment") await editNotes();
-          output.stdout.write(patchRiskAssessment().report);
+          output.stdout.write(patchRiskReportForPrompt(artifact));
         } else {
           await writeFile(join(repository, "app.ts"), "fixed\n");
           editAfterDiff = timing === "after patch capture";

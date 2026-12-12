@@ -16,7 +16,7 @@ import {
 import { dirname, join, resolve, delimiter, relative, sep } from "node:path";
 import { capturePatchGitControls } from "../src/patch-git-controls.js";
 import {
-  patchRiskAssessment,
+  patchRiskReportForPrompt,
   repositoryGit,
   runGitRepositoryCommand,
   runWorkflow,
@@ -688,7 +688,9 @@ test.each(
         },
         onCodex: async (_args, output) => {
           if (modelCalls++ > 0) {
-            output?.stdout.write(patchRiskAssessment().report);
+            output?.stdout.write(
+              patchRiskReportForPrompt(output!.appServer!.prompt),
+            );
             return 0;
           }
           await rm(replacement);

@@ -7,14 +7,14 @@ import {
   patchRiskSkill,
   patchDirectories,
   patchArtifactFromPrompt,
-  patchRiskAssessment,
+  patchRiskReportForPrompt,
   runWorkflow,
   repositoryGit,
   initializePatchGit,
   gitWithEnvironment,
   runIssuePatch,
   runGitRepositoryCommand,
-  runPublicationWorkflow,
+  runSavedPublication,
 } from "./cli-patch-fixtures.js";
 import { gitText } from "./support/shell.js";
 import { afterEach, describe, expect, test } from "bun:test";
@@ -144,7 +144,9 @@ test.each([
                 ? repository
                 : disposable,
             );
-            output.stdout.write(patchRiskAssessment().report);
+            output.stdout.write(
+              patchRiskReportForPrompt(output.appServer.prompt),
+            );
           } else {
             if (kind.startsWith("removed component"))
               await rm(component, { recursive: true });
@@ -258,7 +260,7 @@ describe("patch publication integrity", () => {
               expect(patch).toContain(`-Subproject commit ${original}`);
               expect(patch).toContain(`+Subproject commit ${fixed}`);
               expect(patch).toContain("-original\n+fixed\n");
-              output.stdout.write(patchRiskAssessment().report);
+              output.stdout.write(patchRiskReportForPrompt(artifact));
               return 0;
             }
             if (committed) inner("checkout", fixed);
@@ -670,9 +672,9 @@ describe("patch publication integrity", () => {
       },
       {
         configure: (current) => {
-          current.assessPatchRisk = async () => {
+          current.assessPatchRisk = async (_request, artifact) => {
             assessments++;
-            return patchRiskAssessment();
+            return { report: patchRiskReportForPrompt(artifact) };
           };
         },
       },
@@ -947,7 +949,7 @@ describe("patch publication integrity", () => {
                 "diff --git a/component/nested/app.ts b/component/nested/app.ts",
               );
               expect(patch.toString()).toContain("-unsafe\n+fixed");
-              output.stdout.write(patchRiskAssessment().report);
+              output.stdout.write(patchRiskReportForPrompt(artifact));
               return 0;
             }
             expect(output?.appServer?.directory).toBe(directory);
@@ -999,13 +1001,12 @@ describe("patch publication integrity", () => {
       const index = git("write-tree");
       await addPublicationOrigin(repositories, git);
       let modelCalls = 0;
-      const outcome = await runPublicationWorkflow("issue", {
-        currentDirectory: scanned,
+      const outcome = await runSavedPublication(scanned, {
         onRepositoryCommand: runPublicationCommand,
-        onCodex: async (_args, output) => {
+        onCodex: async (args, output) => {
           modelCalls++;
           await rename(source, join(scanned, "new.ts"));
-          output?.stdout.write("Synthetic rename complete.");
+          completePatches(args, output, "verified", ["new.ts"]);
           return 0;
         },
       });
@@ -1162,7 +1163,9 @@ test.skipIf(process.platform !== "win32")(
         onCodex: async (_args, output) => {
           calls++;
           if (output?.appServer?.prompt.includes(patchRiskSkill)) {
-            output.stdout.write(patchRiskAssessment().report);
+            output.stdout.write(
+              patchRiskReportForPrompt(output.appServer.prompt),
+            );
           } else {
             await writeFile(join(repository, "app.ts"), "fixed\n");
             output?.stdout.write("Fixed and checked.");
@@ -1346,7 +1349,7 @@ describe("ordinary patch snapshot context", () => {
                 },
               );
               expect(artifact.changedFiles).toEqual(["package/keep.ts"]);
-              output.stdout.write(patchRiskAssessment().report);
+              output.stdout.write(patchRiskReportForPrompt(artifact));
               return 0;
             }
             modelCalls++;
@@ -1387,11 +1390,11 @@ describe("ordinary patch snapshot context", () => {
         {
           configure: (current) => {
             if (route !== "ordinary") return;
-            current.assessPatchRisk = async (request) => {
+            current.assessPatchRisk = async (request, artifact) => {
               assessmentCalls++;
               expect(request.repository).toBe(root);
               expect(request.files).toBeUndefined();
-              return patchRiskAssessment();
+              return { report: patchRiskReportForPrompt(artifact) };
             };
           },
         },
@@ -1565,7 +1568,7 @@ test.each(
               },
             );
             expect(artifact.changedFiles).toEqual(["app.ts"]);
-            output.stdout.write(patchRiskAssessment().report);
+            output.stdout.write(patchRiskReportForPrompt(artifact));
           } else {
             await writeFile(join(worktree, "app.ts"), "fixed\n");
             if (redirect) rawGit("config", "core.worktree", replacement);
@@ -1830,7 +1833,7 @@ describe("verified patch caller identity", () => {
             const artifact = patchArtifactFromPrompt(output.appServer.prompt);
             expect(artifact.changedFiles).toEqual(["component/app.ts"]);
             assessments++;
-            output.stdout.write(patchRiskAssessment().report);
+            output.stdout.write(patchRiskReportForPrompt(artifact));
           } else {
             modelCalls++;
             if (redirected) {
@@ -2007,7 +2010,9 @@ test.each([
         onCodex: async (_args, output) => {
           calls++;
           if (output?.appServer?.prompt.includes(patchRiskSkill)) {
-            output.stdout.write(patchRiskAssessment().report);
+            output.stdout.write(
+              patchRiskReportForPrompt(output.appServer.prompt),
+            );
           } else {
             await writeFile(join(repository, "app.ts"), "fixed\n");
             await writeFile(join(nested, "app.ts"), "fixed\n");

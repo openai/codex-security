@@ -3,7 +3,7 @@ import { mkdir, readFile, symlink, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   verifiedPatchResponse,
-  patchRiskAssessment,
+  patchRiskReportForPrompt,
   publicationRepository,
   repositoryGit,
   resultWithFindings,
@@ -484,7 +484,9 @@ for (const kind of [
                     join(directory, "selected.txt"),
                     "Synthetic scrubbed working copy\n",
                   );
-                output!.stdout.write(patchRiskAssessment().report);
+                output!.stdout.write(
+                  patchRiskReportForPrompt(output!.appServer!.prompt),
+                );
                 return 0;
               }
               index = await readFile(join(directory, ".git", "index"));

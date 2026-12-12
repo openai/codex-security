@@ -22,7 +22,7 @@ import {
   observeIssuePatch,
   gitWithEnvironment,
   completePatches,
-  patchRiskAssessment,
+  patchRiskReportForPrompt,
   publicationRepository,
   resultWithFindings,
   runWorkflow,
@@ -656,7 +656,9 @@ for (const linked of [false, true]) {
           turns++;
           if (output!.appServer!.prompt.includes("immutable patch artifact")) {
             expect(output!.appServer!.directory).toBe(directory);
-            output!.stdout.write(patchRiskAssessment().report);
+            output!.stdout.write(
+              patchRiskReportForPrompt(output!.appServer!.prompt),
+            );
           } else {
             expect(output!.appServer!.snapshotStoragePaths).toEqual([
               join(administration, "lfs"),

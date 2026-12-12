@@ -13,7 +13,7 @@ import { stringify as stringifyToml } from "smol-toml";
 import { runRepositoryCommand } from "../src/cli.js";
 import {
   verifiedPatchResponse,
-  patchRiskAssessment,
+  patchRiskReportForPrompt,
   publicationRepository,
   repositoryGit,
   resultWithFindings,
@@ -216,7 +216,7 @@ process.stdout.write(input+(process.env.SNAPSHOT_STYLE??"unset")+"\\n"+(input.st
               expect(patch).toContain("+new 1\n");
               expect(patch).toContain("+fixed");
               expect(patch).not.toContain("diff --git a/data");
-              output.stdout.write(patchRiskAssessment().report);
+              output.stdout.write(patchRiskReportForPrompt(artifact));
               return 0;
             }
             output!.appServer!.onPermissions!({
@@ -509,7 +509,7 @@ test.each([
             expect(
               await readFile(join(verification, "component/app.ts"), "utf8"),
             ).toBe(siblingOnly ? "ORIGINAL\n" : "FIXED\n");
-            output!.stdout.write(patchRiskAssessment().report);
+            output!.stdout.write(patchRiskReportForPrompt(artifact));
           } else {
             expect(output!.appServer!.directory).toBe(caller);
             await writeFile(
@@ -632,7 +632,7 @@ test.each(
             expect(
               await readFile(join(verification, "unrelated.txt"), "utf8"),
             ).toBe(explicit ? "UNCHANGED\n" : "unchanged\n");
-            output!.stdout.write(patchRiskAssessment().report);
+            output!.stdout.write(patchRiskReportForPrompt(artifact));
           } else {
             await writeFile(join(directory, "app.ts"), "fixed\n");
             output!.stdout.write(
@@ -821,7 +821,7 @@ for (const raw of [false, true]) {
               expect(
                 await readFile(join(verification, "src/finding-1.ts"), "utf8"),
               ).toBe(mixed ? "other fix\n" : "original\n");
-              output!.stdout.write(patchRiskAssessment().report);
+              output!.stdout.write(patchRiskReportForPrompt(artifact));
             } else {
               expect(output!.appServer!.directory).toBe(component);
               await writeFile(path, "fixed\n");

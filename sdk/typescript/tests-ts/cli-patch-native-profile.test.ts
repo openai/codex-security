@@ -1058,6 +1058,7 @@ test("patch model and clean filters cannot read selected authentication files", 
     AWS_LOGIN_CACHE_DIRECTORY: "~/${LOGIN_CACHE_NAME}",
     BOTO_CONFIG: "${HOME}/selected boto.cfg",
     MYSQL_PWD: "synthetic mysql password",
+    SNOWSQL_PWD: "synthetic snowsql password",
     PGPASSFILE: at("selected pgpass"),
     PGSERVICEFILE: at("selected pg service"),
     PGSSLKEY: at("selected pg key"),
@@ -1083,7 +1084,8 @@ test("patch model and clean filters cannot read selected authentication files", 
     GIT_SSH_COMMAND: `ssh -o 'IdentityFile="${policyIdentity}" # comment'`,
     KUBECONFIG: clusterList([...clusterFiles, policyCluster]),
     FILTER_FIXTURE_SETTING: "from shell policy",
-    NODE_OPTIONS: "--require ./preload.cjs",
+    // Like the filter entry point, the preload must avoid probing the private Windows test root.
+    NODE_OPTIONS: "--preserve-symlinks --require ./preload.cjs",
     SQLCMDPASSWORD: "synthetic sqlcmd password",
   };
   const environment = {

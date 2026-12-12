@@ -22,7 +22,7 @@ import {
   runWorkflow,
   repositoryGit,
   publicationRepository,
-  patchRiskAssessment,
+  patchRiskReportForPrompt,
   patchDirectories,
   initializePatchGit,
   runIssuePatch,
@@ -303,7 +303,9 @@ test.each([false, true])(
               "$codex-security:assess-patch-risk",
             )
           )
-            output.stdout.write(patchRiskAssessment().report);
+            output.stdout.write(
+              patchRiskReportForPrompt(output.appServer.prompt),
+            );
           else {
             await writeFile(join(directory, "src", "finding-1.ts"), "fixed\n");
             output?.stdout.write("Synthetic patch complete.");
@@ -1517,7 +1519,9 @@ test("assessment and publication protect the outside caller after rebinding Git"
       environment,
       onCodex: async (_args, output) => {
         if (output?.appServer?.prompt.includes("immutable patch artifact")) {
-          output.stdout.write(patchRiskAssessment().report);
+          output.stdout.write(
+            patchRiskReportForPrompt(output.appServer.prompt),
+          );
         } else {
           await writeFile(join(directory, "src", "finding-1.ts"), "fixed\n");
           patched = true;

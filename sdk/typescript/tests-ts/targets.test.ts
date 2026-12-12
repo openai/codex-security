@@ -27,6 +27,7 @@ import {
 import {
   abortable,
   enclosingGitWorktreeRoot,
+  enclosingGitWorktreeRoots,
   gitMarkerRoot,
   isGitMetadataDirectory,
   gitProtectionRoots,
@@ -372,6 +373,20 @@ describe("scan target normalization", () => {
       await expect(normalizeTarget(repo, [stream])).rejects.toThrow(
         "unsupported colon component",
       );
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "rejects target names that the manifest cannot represent",
+    async () => {
+      const repo = await repository();
+      for (const name of ["a:b.ts", "a\\b.ts", "a\tb.ts", "a\nb.ts"]) {
+        const path = join(repo, name);
+        await writeFile(path, "fixture");
+        await expect(normalizeTarget(repo, [path])).rejects.toThrow(
+          "cannot be stored in a scan manifest",
+        );
+      }
     },
   );
 
@@ -988,3 +1003,16 @@ test.each(["common-disabled", "enabled-correct", "enabled-rebound"])(
     else expect(await result).toBe(await realpath(linked));
   },
 );
+
+test("nested checkouts include outer worktrees past an empty Git marker", async () => {
+  const outer = await realpath(await temporaryDirectory());
+  const middle = join(outer, "placeholder");
+  const inner = join(middle, "inner");
+  execFileSync("git", ["init", "-q", outer]);
+  await mkdir(join(middle, ".git"), { recursive: true });
+  execFileSync("git", ["init", "-q", inner]);
+  expect((await enclosingGitWorktreeRoots(inner)).slice(0, 2)).toEqual([
+    inner,
+    outer,
+  ]);
+});

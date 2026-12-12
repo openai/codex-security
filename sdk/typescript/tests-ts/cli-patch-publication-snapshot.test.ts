@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { runRepositoryCommand } from "../src/cli.js";
 import {
   completePatches,
-  patchRiskAssessment,
+  patchRiskReportForPrompt,
   resultWithFindings,
   savedScan,
   publicationRepository,
@@ -47,7 +47,13 @@ test("streams captured blob bytes through the selected Git context", async () =>
   );
 });
 
-test.each(["scrubbed copy", "filtered copy", "transform", "independent"])(
+test.each([
+  "copy",
+  "scrubbed copy",
+  "filtered copy",
+  "transform",
+  "independent",
+])(
   "checks ignored content in the assessed publication snapshot: %s",
   async (mode) => {
     const { directory, git } = await publicationRepository(fixtures);
@@ -92,6 +98,8 @@ test.each(["scrubbed copy", "filtered copy", "transform", "independent"])(
     await writeFile(join(directory, ".env"), ignored);
     const head = git("rev-parse", "HEAD");
     const index = await readFile(join(directory, ".git", "index"));
+    const input = filtered ? "Synthetic filter input\n" : captured;
+    const scrubbed = "Synthetic scrubbed working copy\n";
     let assessments = 0;
     let pushes = 0;
     const outcome = await runWorkflow(
@@ -122,16 +130,13 @@ test.each(["scrubbed copy", "filtered copy", "transform", "independent"])(
         onCodex: async (_args, output) => {
           if (output!.appServer!.prompt.includes("immutable patch artifact")) {
             assessments++;
-            await writeFile(
-              join(directory, file),
-              "Synthetic scrubbed working copy\n",
+            if (mode === "scrubbed copy")
+              await writeFile(join(directory, file), scrubbed);
+            output!.stdout.write(
+              patchRiskReportForPrompt(output!.appServer!.prompt),
             );
-            output!.stdout.write(patchRiskAssessment().report);
           } else {
-            await writeFile(
-              join(directory, file),
-              filtered ? "Synthetic filter input\n" : captured,
-            );
+            await writeFile(join(directory, file), input);
             output!.stdout.write("Synthetic patch complete.\n");
           }
           return 0;
@@ -155,13 +160,17 @@ test.each(["scrubbed copy", "filtered copy", "transform", "independent"])(
       expect(pushes).toBe(1);
       expect(git("show", `HEAD:${file}`)).toBe(captured.trim());
     } else {
-      expect(outcome.stderr).toContain("matches pre-existing ignored content");
+      expect(outcome.stderr).toContain(
+        mode === "scrubbed copy"
+          ? "working tree differs from the verified changes"
+          : "matches pre-existing ignored content",
+      );
       expect(pushes).toBe(0);
       expect(git("rev-parse", "HEAD")).toBe(head);
       expect(await readFile(join(directory, ".git", "index"))).toEqual(index);
     }
     expect(await readFile(join(directory, file), "utf8")).toBe(
-      "Synthetic scrubbed working copy\n",
+      mode === "scrubbed copy" ? scrubbed : input,
     );
   },
 );
