@@ -1,5 +1,9 @@
 import { isRecord } from "./record.js";
-import { parseGitRemote } from "./git-remote.js";
+import {
+  isGitHubSshOverHttps,
+  isGitSsh,
+  parseGitRemote,
+} from "./git-remote.js";
 
 export interface PatchReviewRequest {
   branch: string;
@@ -36,7 +40,7 @@ export async function publishPatchReview({
   return publisher.createDraft(request);
 }
 
-/** Preserve the CLI's default routing, including native gh repository selection. */
+/** Resolve both provider operations from the same push destination. */
 export function resolvePatchReviewPublisher(
   remote: string,
   environment: NodeJS.ProcessEnv,
@@ -55,9 +59,29 @@ export function resolvePatchReviewPublisher(
         remoteHost(
           gitlabHost.includes("://") ? gitlabHost : `https://${gitlabHost}`,
         ));
-  return gitlab
-    ? createGitLabPatchPublisher({ project: remote, run })
-    : createGitHubPatchPublisher(run);
+  if (gitlab) return createGitLabPatchPublisher({ project: remote, run });
+  const parsed = parseGitRemote(remote);
+  const project = parsed?.path.replace(/\/?$/u, "").replace(/\.git$/iu, "");
+  if (
+    !parsed ||
+    !host ||
+    !project ||
+    !/^[\w-]+\/[\w.-]+$/u.test(project) ||
+    parsed.url.search ||
+    parsed.url.hash ||
+    !(isGitSsh(parsed.url.protocol) || parsed.url.protocol === "https:")
+  )
+    throw new Error("Expected a single GitHub or GitLab push URL for origin.");
+  const githubHost = isGitHubSshOverHttps(parsed.url) ? "github.com" : host;
+  const repository = githubHost + "/" + project;
+  const override = environment["GH_REPO"]?.toLowerCase();
+  if (
+    override &&
+    override !== repository.toLowerCase() &&
+    override !== project.toLowerCase()
+  )
+    throw new Error("GH_REPO conflicts with the origin push destination.");
+  return createGitHubPatchPublisher(run, repository);
 }
 
 // A branch name can outlive a review. Recover a lost create response only
@@ -88,8 +112,9 @@ function existingReview(raw: string, commit: string, gitlab: boolean): string {
   return "";
 }
 
-export function createGitHubPatchPublisher(
+function createGitHubPatchPublisher(
   run: RunPatchReviewCommand,
+  repository: string,
 ): PatchReviewPublisher {
   return {
     label: "Pull request",
@@ -104,6 +129,8 @@ export function createGitHubPatchPublisher(
           "all",
           "--json",
           "url,headRefOid,isCrossRepository,state",
+          "--repo",
+          repository,
         ]),
         commit,
         false,
@@ -119,6 +146,8 @@ export function createGitHubPatchPublisher(
         title,
         "--body",
         body,
+        "--repo",
+        repository,
       ]),
   };
 }

@@ -373,6 +373,7 @@ describe("scan and patch workflow", () => {
       result,
       onWorkbench: () => savedScan(result),
       onCodex: (_args, output) => {
+        if (output?.command === "verify-fix") return rechecked(output);
         index += 1;
         const title = index === 1 ? "Finding 1" : wide;
         const label = `Patching ${index}/2 · ${index === 1 ? title : "界"}`;
@@ -945,6 +946,7 @@ describe("scan and patch workflow", () => {
         result,
         currentDirectory: root,
         onCodex: (childArgs, output) => {
+          if (output?.command === "verify-fix") return rechecked(output);
           expect(output?.appServer?.directory).toBe(repository);
           expect(childArgs).not.toContain("features.goals=false");
           expect(childArgs).toContain('model="synthetic-bedrock-model"');
@@ -995,6 +997,7 @@ describe("scan and patch workflow", () => {
         const [finding] = JSON.parse(
           output!.appServer!.prompt.split("\n").at(-1)!,
         ) as Finding[];
+        if (output?.command === "verify-fix") return rechecked(output);
         tasks.push(finding!.occurrenceId);
         if (finding!.occurrenceId === "occ_2") return 1;
         writeSource(repository, "src/finding-1.ts", finding!.occurrenceId);
@@ -1391,6 +1394,8 @@ describe("scan and patch workflow", () => {
         "fix: patch verified security findings",
         "--body",
         expectedPullRequestBody,
+        "--repo",
+        "github.example.test/example/repository",
       ]);
       expect(
         git(
@@ -1428,6 +1433,7 @@ describe("scan and patch workflow", () => {
           {
             ...fixtures,
             onCodex: async (_args, output) => {
+              if (output?.command === "verify-fix") return rechecked(output);
               const finding = completePatch(output, { files: reported });
               if (finding!.occurrenceId === "occ_1") {
                 reported = [from, to];
@@ -1943,6 +1949,7 @@ describe("scan and patch workflow", () => {
       {
         result,
         onCodex: (_args, output) => {
+          if (output?.command === "verify-fix") return rechecked(output);
           prompts.push(output!.appServer!.prompt);
           patched.push(completePatch(output));
           return 0;
@@ -2291,6 +2298,13 @@ const runGitRepositoryCommand: typeof runRepositoryCommand = (
   ...args
 ) => {
   expect(command).toBe("git");
+  if (args[0][0] === "remote" && args[0].includes("--push")) {
+    return runRepositoryCommand(command, ...args).then((remote) =>
+      remote.endsWith("/remote.git") || remote.endsWith("\\remote.git")
+        ? "git@github.example.test:example/repository.git"
+        : remote,
+    );
+  }
   return runRepositoryCommand(command, ...args);
 };
 
@@ -2313,6 +2327,51 @@ const fixSuppliedIssue =
   };
 describe("supplied patch integrity", () => {
   const publish = ["patch", "text:Synthetic issue", "--create-pr", "--json"];
+  test("rejects sibling edits from a nested supplied patch", async () => {
+    const f = await publicationFixtures({
+      "src/app.ts": "unsafe",
+      "schema.ts": "old",
+    });
+    const outcome = await runWorkflow(publish, {
+      ...f,
+      currentDirectory: join(f.currentDirectory, "src"),
+      onRepositoryCommand: runGitRepositoryCommand,
+      onCodex: (_, out) => {
+        writeSource(f.currentDirectory, "src/app.ts", "fixed");
+        writeSource(f.currentDirectory, "schema.ts", "updated");
+        out!.stdout.write(JSON.stringify({ patches: [suppliedPatch] }));
+        return 0;
+      },
+    });
+    expect(outcome.exitCode).toBe(2);
+    expect(JSON.parse(outcome.stdout)).toMatchObject({
+      applied: true,
+      filesChanged: 2,
+      error: { message: expect.stringContaining("outside") },
+    });
+    expect(f.git("branch", "--show-current")).toBe("main");
+  });
+  test("keeps earlier results and actual edits on a bad reported path", async () => {
+    const f = await publicationFixtures(initialPatchFiles, ["high", "high"]);
+    let turn = 0;
+    const outcome = await runWorkflow([...savedPatch, "--create-pr"], {
+      ...f,
+      onRepositoryCommand: runGitRepositoryCommand,
+      onCodex: (...args) => {
+        if (turn++ === 0) return f.onCodex(...args);
+        writeSource(f.currentDirectory, "other.ts", "edited");
+        completePatch(args[1], { files: ["../outside.ts"] });
+        return 0;
+      },
+    });
+    expect(outcome.exitCode).toBe(2);
+    expect(JSON.parse(outcome.stdout)).toMatchObject({
+      applied: true,
+      filesChanged: 2,
+      patches: [{ status: "verified" }, { status: "failed" }],
+    });
+    expect(f.git("branch", "--show-current")).toBe("main");
+  });
   test("requires a clean index before patching a supplied issue for publication", async () => {
     const f = await publicationFixtures(initialPatchFiles);
     const path = join(f.currentDirectory, "unrelated.ts");
@@ -2608,38 +2667,58 @@ test.each(
   },
 );
 
-test.each([true, false])(
-  "later edits to verified files must be reported (explicit %s)",
-  async (explicit) => {
-    const f = await publicationFixtures(initialPatchFiles, ["high", "high"]);
-    let turn = 0;
-    const outcome = await runWorkflow(
-      ["scan", "--patch", "--fail-on-severity", "high", "--json"],
-      {
-        ...f,
-        onRepositoryCommand: runGitRepositoryCommand,
-        onCodex: (...args) => {
-          if (++turn === 1) return f.onCodex(...args);
-          writeSource(
-            f.currentDirectory,
-            "src/finding-1.ts",
-            explicit ? "second fix\n" : "unsafe\n",
+function rechecked(
+  output: NonNullable<Parameters<OnCodex>[1]>,
+  status = "fixed",
+) {
+  output.stdout.write(
+    JSON.stringify({
+      results: [{ id: "occ_1", status, evidence: "Checked the final source." }],
+    }),
+  );
+  return 0;
+}
+test.each([
+  "verified overlap",
+  "reported reversion",
+  "unreported reversion",
+  "unsafe overlap",
+])("rechecks earlier edits on %s", async (kind) => {
+  const explicit = kind !== "unreported reversion";
+  const fixed = kind === "verified overlap";
+  const f = await publicationFixtures(initialPatchFiles, ["high", "high"]);
+  let turn = 0;
+  const outcome = await runWorkflow(
+    ["scan", "--patch", "--fail-on-severity", "high", "--json"],
+    {
+      ...f,
+      onRepositoryCommand: runGitRepositoryCommand,
+      onCodex: (...args) => {
+        if (args[1]?.command === "verify-fix")
+          return rechecked(
+            args[1],
+            kind === "unsafe overlap" ? "still_vulnerable" : "fixed",
           );
-          writeSource(f.currentDirectory, "other.ts", "fixed\n");
-          completePatch(args[1], {
-            files: explicit ? ["other.ts", "src/finding-1.ts"] : ["other.ts"],
-          });
-          return 0;
-        },
+        if (++turn === 1) return f.onCodex(...args);
+        writeSource(
+          f.currentDirectory,
+          "src/finding-1.ts",
+          kind.endsWith("overlap") ? "second edit\n" : "unsafe\n",
+        );
+        writeSource(f.currentDirectory, "other.ts", "fixed\n");
+        completePatch(args[1], {
+          files: explicit ? ["other.ts", "src/finding-1.ts"] : ["other.ts"],
+        });
+        return 0;
       },
-    );
-    expect(outcome.exitCode, outcome.stderr).toBe(explicit ? 0 : 2);
-    const data = JSON.parse(outcome.stdout);
-    expect((data.data ?? data).patches[0].status).toBe(
-      explicit ? "verified" : "failed",
-    );
-  },
-);
+    },
+  );
+  expect(outcome.exitCode, outcome.stderr).toBe(fixed ? 0 : 2);
+  const data = JSON.parse(outcome.stdout);
+  expect((data.data ?? data).patches[0].status).toBe(
+    fixed ? "verified" : "failed",
+  );
+});
 
 test.each(["verify-fix", "patch"])(
   "rejects saved IDs mixed with supplied issues in %s",

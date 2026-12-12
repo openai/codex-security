@@ -127,8 +127,19 @@ test.each([
   },
 );
 
+test("rejects a conflicting GH_REPO before review lookup", () => {
+  const run = mock(async () => "");
+  expect(() =>
+    resolvePatchReviewPublisher(
+      "git@github.com:team/project.git",
+      { GH_REPO: "other/project" },
+      run,
+    ),
+  ).toThrow("GH_REPO");
+  expect(run).not.toHaveBeenCalled();
+});
 test.each([{}, { GITLAB_HOST: "other.example.test" }])(
-  "keeps native gh repository resolution for an unrecognized remote host with %j",
+  "binds gh commands to the origin push host and repository with %j",
   async (environment) => {
     const url = "https://forge.example.test/team/project/pull/42";
     const calls: Array<readonly string[]> = [];
@@ -152,7 +163,10 @@ test.each([{}, { GITLAB_HOST: "other.example.test" }])(
       ["pr", "list"],
       ["pr", "create"],
     ]);
-    for (const args of calls) expect(args).not.toContain("--repo");
+    for (const args of calls)
+      expect(args[args.indexOf("--repo") + 1]).toBe(
+        "gitlab.example.test/team/project",
+      );
     const create = calls[1]!;
     expect(create[create.indexOf("--body") + 1]).toBe(request.body);
   },

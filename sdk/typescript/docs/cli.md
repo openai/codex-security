@@ -3523,6 +3523,8 @@ Use `-- false` to pass a literal input named `false`.
 
 `--create-pr` commits generated patch files and opens a draft GitHub PR with `gh`
 or a GitLab merge request with `glab`. Authenticate the appropriate CLI first.
+Use one push URL for `origin`. GitHub lookup and draft creation use its host
+and repository. A conflicting `GH_REPO` stops publication.
 The `origin` push URL selects GitLab.com, including SSH and subgroup projects.
 For self-hosted GitLab, set `GITLAB_HOST` to that host and authenticate with
 `glab auth login --hostname HOST`. `GITLAB_URI` and `GL_HOST` are fallback aliases.
@@ -3542,6 +3544,9 @@ use the same Git tree. If a selected file changes during assessment, the CLI
 stops publication and keeps the edits for review. If staging changed
 during the run and Git cannot update the index, the CLI reports it and keeps
 the existing staging.
+When verified patches overlap, the CLI checks affected earlier findings again
+against the final checkout. An unreported edit or a restored pre-patch file
+invalidates the earlier verification and stops publication.
 The CLI refuses to push to an open review for a different commit.
 Drafts for supplied issues require a clean working tree and index, a result with
 verification evidence for each issue, and verified file lists covering all
