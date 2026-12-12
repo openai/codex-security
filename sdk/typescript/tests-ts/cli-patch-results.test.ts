@@ -227,6 +227,31 @@ describe("patch outcomes", () => {
     },
   );
 
+  test("full output retains pending retirement on an unchanged saved patch", async () => {
+    await using f = await repositoryFixture();
+    const result = resultWithFindings(["high"]);
+    const patch = {
+      status: "no_change" as const,
+      files: [],
+      credentialRevocationPending: true as const,
+      verification: "Source is clean. Ask the issuer to retire the old token.",
+    };
+    const outcome = await f.patch(["--scan", "scan-1", "--full-output"], {
+      result,
+      onWorkbench: () => savedScan(result, "scan-1", f.directory),
+      onCodex: (_args, output) => {
+        completePatch(output, patch);
+        return 0;
+      },
+    });
+    expect(outcome.status).toBe(2);
+    expect(outcome.result).toMatchObject({
+      ok: false,
+      error: { code: "NO_PATCH_APPLIED" },
+      data: { applied: false, files: [], patches: [patch] },
+    });
+  });
+
   test("reports actual changed files in full output", async () => {
     await using f = await repositoryFixture();
     const report = "One\u009ftwo.";

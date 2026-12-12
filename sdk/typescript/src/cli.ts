@@ -8237,12 +8237,13 @@ export async function main(
               error instanceof PatchCommandError ? error.code : "PATCH_FAILED",
             message,
           };
-          if (directReport) {
-            patchResult["report"] = directReport;
-            if (includeFailureResults(format)) {
-              failedResultOutput = { format, ...failure };
-              return patchResult;
-            }
+          if (directReport) patchResult["report"] = directReport;
+          if (
+            (directReport || "patches" in patchResult) &&
+            includeFailureResults(format)
+          ) {
+            failedResultOutput = { format, ...failure };
+            return patchResult;
           }
           if (jsonOutput && !fullOutput) {
             renderedOutput =
