@@ -26,6 +26,8 @@
 - keep Standard scans resumable after DNS and socket failures ([#3687](https://github.com/openai/codex-security/pull/3687))
 - use the server clock for absolute Retry-After dates ([#3690](https://github.com/openai/codex-security/pull/3690))
 - read UTF-16 XML in DOCX files ([#3688](https://github.com/openai/codex-security/pull/3688))
+- honor npm update opt-outs with mixed-case variable names ([#3692](https://github.com/openai/codex-security/pull/3692))
+- share the host output close listener across progress writes ([#3691](https://github.com/openai/codex-security/pull/3691))
 
 </details>
 
