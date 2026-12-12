@@ -30,6 +30,7 @@ import {
   writeThreatModel,
 } from "../src/artifact-export.js";
 import { reseal } from "./support/sealed-scan.js";
+import { sha256 } from "./support/finding-identity.js";
 import { copyCompletedScan, PLUGIN_ROOT } from "./plugin-root.js";
 import { loadContract } from "../src/contract.js";
 import * as contract from "../src/contract.js";
@@ -382,6 +383,37 @@ describe("offline artifact export", () => {
         await readFile(join(scanDir, "findings.json")),
       );
       expect(await readdir(root)).toEqual(["export"]);
+    },
+  );
+
+  test.skipIf(process.platform !== "linux")(
+    "never retries exclusive publication without the saved manifest digest",
+    async () => {
+      const dir = await copyCompletedScan(await fixtures.temporaryDirectory());
+      const root = await fixtures.temporaryDirectory();
+      const manifest = join(dir, "scan-manifest.json");
+      const expectedManifestDigest = `sha256:${sha256(await readFile(manifest))}`;
+      using _publish = spyOn(filesystem, "link").mockImplementation(
+        async () => {
+          // The new bytes still describe a valid scan, but differ from the pin.
+          await filesystem.appendFile(manifest, "\n");
+          throw Object.assign(new Error("Links unsupported"), {
+            code: "ENOTSUP",
+          });
+        },
+      );
+      using python = spyOn(runtime, "resolvePluginPython");
+      await expect(
+        runArtifactExport({
+          scanDir: dir,
+          format: "json",
+          output: join(root, "export"),
+          noClobber: true,
+          expectedManifestDigest,
+        }),
+      ).rejects.toThrow("Choose another output directory");
+      expect(python).not.toHaveBeenCalled();
+      expect(await readdir(root)).toEqual([]);
     },
   );
 
