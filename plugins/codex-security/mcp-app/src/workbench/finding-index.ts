@@ -23,7 +23,13 @@ export type GlobalFindings = Filters & {
 export type RepositoryList = Filters & { sort?: string };
 
 const defer = { requiresPython: true };
-const severityOrder = ["critical", "high", "medium", "low", "informational"];
+export const severityOrder = [
+  "critical",
+  "high",
+  "medium",
+  "low",
+  "informational",
+];
 const rank = (level: string) =>
   severityOrder.includes(level) ? severityOrder.indexOf(level) : 5;
 
@@ -49,7 +55,7 @@ function readIndex<T>(
   });
 }
 
-function validPage({ limit = 20, offset = 0 }: Filters) {
+export function validPage({ limit = 20, offset = 0 }: Filters) {
   return (
     Number.isSafeInteger(limit) &&
     limit > 0 &&

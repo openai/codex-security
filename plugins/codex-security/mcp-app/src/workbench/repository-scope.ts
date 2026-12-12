@@ -95,6 +95,7 @@ function historyTools(
 export type RepositoryScope = {
   path: string;
   generation?: string;
+  checkout?: { root: string; git: string };
   clause: string;
   values: string[];
 };
@@ -197,6 +198,7 @@ export function repositoryScopeReader(
       return {
         path,
         generation: live.generation,
+        checkout: { root: live.root, git: tools.git },
         clause: "scans.repository_generation = ?",
         values: [live.generation],
       };

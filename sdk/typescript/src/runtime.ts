@@ -1147,6 +1147,7 @@ export async function runWorkbench(
     const scanHistory =
       (arguments_[0] === "get-scan-recipe" ||
         arguments_[0] === "get-scan-feedback" ||
+        arguments_[0] === "list-findings" ||
         arguments_[0] === "list-global-findings" ||
         arguments_[0] === "list-scans") &&
       arguments_.length === 1 &&
@@ -1370,16 +1371,17 @@ function scanListPayload(args: readonly string[]): JsonObject | undefined {
     return payload;
 }
 
-// The CLI and SDK page global findings by repository or saved target.
-function globalFindingsPayload(
-  args: readonly string[],
-): JsonObject | undefined {
+// The CLI and SDK page findings by scan, repository or saved target.
+function findingsPayload(args: readonly string[]): JsonObject | undefined {
   const payload: JsonObject = {};
   for (let i = 1; i < args.length; i += 2) {
     const flag = args[i],
       value = args[i + 1];
     if (value === undefined || value.startsWith("-")) return;
-    if (flag === "--repository" || flag === "--target-id") {
+    if (flag === "--scan-id" && args[0] === "list-findings") {
+      payload["scanId"] = value.toWellFormed();
+    } else if (flag === "--repository" || flag === "--target-id") {
+      if (args[0] !== "list-global-findings") return;
       if (
         process.platform !== "linux" ||
         "repository" in payload ||
@@ -1400,6 +1402,7 @@ function globalFindingsPayload(
       payload[flag.slice(2)] = n;
     } else return;
   }
+  if (args[0] === "list-findings" && !("scanId" in payload)) return;
   return payload;
 }
 
@@ -1422,11 +1425,13 @@ export async function tryBundledScanHistory(
           : undefined;
     if (scanId === undefined) return;
     payload = { scanId: scanId.toWellFormed() };
-  } else if (command === "list-scans" || command === "list-global-findings") {
+  } else if (
+    command === "list-scans" ||
+    command === "list-findings" ||
+    command === "list-global-findings"
+  ) {
     payload =
-      command === "list-scans"
-        ? scanListPayload(args)
-        : globalFindingsPayload(args);
+      command === "list-scans" ? scanListPayload(args) : findingsPayload(args);
     if (payload === undefined) return;
   } else return;
   const bundled = {

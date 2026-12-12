@@ -874,6 +874,10 @@ test("the bundled app lists and renames a saved scan without Python", async (t) 
   const page = await server.read(listScans, { sort: "started_desc", limit: 1 });
   assert.equal(page.total, 1);
   assert.equal(page.scans[0].name, name);
+  assert.deepEqual(
+    (await server.read(listFindings, { scanId })).findingsPage.findings,
+    [],
+  );
   const matches = await server.read(listScans, {
     query: "--AUDIT=Λ",
     sort: "name_asc",

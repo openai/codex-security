@@ -1794,6 +1794,7 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
     if (
       (args[0] === "get-scan-recipe" ||
         args[0] === "list-scans" ||
+        args[0] === "list-findings" ||
         args[0] === "list-global-findings") &&
       input === undefined &&
       pythonPath === undefined &&

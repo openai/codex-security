@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { isBuiltin } from "node:module";
 import { join, resolve } from "node:path";
@@ -74,11 +75,19 @@ async function resolveScanRoot(): Promise<string> {
 
 export async function savedScanCommand(
   command:
-    "rename-scan" | "list-scans" | "list-global-findings" | "list-repositories",
+    | "rename-scan"
+    | "list-scans"
+    | "list-findings"
+    | "list-global-findings"
+    | "list-repositories",
   fields: WorkbenchFields,
 ): Promise<JsonObject> {
   const stateDirectory = bundledDirectory(process.env.CODEX_SECURITY_STATE_DIR);
-  if (stateDirectory?.isWellFormed() && isBuiltin("node:sqlite")) {
+  if (
+    stateDirectory?.isWellFormed() &&
+    isBuiltin("node:sqlite") &&
+    existsSync(join(__dirname, "helpers.mjs"))
+  ) {
     // Keep SQLite waits off the MCP event loop. Stdin preserves NUL and
     // matches the Python adapter's Unicode conversion.
     const input = JSON.stringify(
