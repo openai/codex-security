@@ -1028,6 +1028,15 @@ for (const mode of ["revisions", "local-patch"]) {
   });
 }
 
+test("local patch includes materialized changes hidden by index flags", () => {
+  const f = fixture();
+  const file = f.write("rule.conf", "original\n");
+  const base = f.commit();
+  git(f.repo, "update-index", "--assume-unchanged", "rule.conf");
+  writeFileSync(file, "revised\n");
+  f.diff(base, "local-patch", { "rule.conf": "revised" });
+});
+
 testPosix(
   "local patch follows the working tree after staging a type change",
   () => {

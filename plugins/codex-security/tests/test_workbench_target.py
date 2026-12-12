@@ -2575,6 +2575,9 @@ def test_snapshot_binds_materialized_hidden_edits_without_changing_index(tmp_pat
     file.write_text("edited behind index flag")
     edited = workbench_target.worktree_content_digest(target, expected_digest=clean)
     assert edited != clean
+    assert workbench_target.git_changed_paths(target, "HEAD", "HEAD", "local-patch") == [
+        (file, "M")
+    ]
     assert (target / ".git" / "index").read_bytes() == index
     if flag == "--skip-worktree":
         file.unlink()
