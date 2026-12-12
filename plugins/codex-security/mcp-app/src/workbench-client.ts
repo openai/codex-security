@@ -107,6 +107,7 @@ export async function savedScanCommand(
     | "rename-scan"
     | "update-progress"
     | "list-scans"
+    | "export-findings"
     | "list-findings"
     | "begin-deep-scan"
     | "claim-deep-scan-coordinator"

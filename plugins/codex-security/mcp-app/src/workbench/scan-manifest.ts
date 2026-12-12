@@ -97,7 +97,8 @@ export function manifestBound(scan: Row, saved: ObjectValue) {
   );
 }
 
-function finalizedReview(scan: Row) {
+export function finalizedReview(scan: Row) {
+  if (scan.seal_manifest_digest === null) return;
   try {
     const state = parseJson(String(scan.finalized_review_json));
     if (isRecord(state) && state.manifestDigest === scan.seal_manifest_digest)

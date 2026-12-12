@@ -1,3 +1,5 @@
+import { csvCell, row, findingCsvColumns } from "./finding-csv-rows.js";
+export { decodeExportedCsvCell } from "./finding-csv-rows.js";
 import { isUtf8 } from "node:buffer";
 import { EOL } from "node:os";
 export { primaryLocation, explicitCandidateId } from "./contract-values.js";
@@ -28,32 +30,6 @@ function csvCandidateId(finding: Finding): string {
   return values.find(hasIdentity) ?? values.find(hasText) ?? "";
 }
 
-// Match the producer's str.lstrip(), including its extra C0 separators.
-const ESCAPED_CELL =
-  /^(?:['\t\r\n]|[\p{White_Space}\u001c-\u001f]*[=+\-@＝＋－＠])/u;
-
-function csvCell(value: string): string {
-  return ESCAPED_CELL.test(value) ? "'" + value : value;
-}
-
-export function decodeExportedCsvCell(value: string): string {
-  return value.startsWith("'") && ESCAPED_CELL.test(value.slice(1))
-    ? value.slice(1)
-    : value;
-}
-
-function row(fields: string[]): string {
-  return (
-    fields
-      .map((value) =>
-        /[,"\r\n]/u.test(value)
-          ? '"' + value.replaceAll('"', '""') + '"'
-          : value,
-      )
-      .join(",") + "\r\n"
-  );
-}
-
 export function renderFindingsCsv(
   findings: readonly Finding[],
   mode: string,
@@ -65,24 +41,7 @@ export function renderFindingsCsv(
         ({ extensions }) =>
           hasText(extensions?.candidateId) || hasText(extensions?.reportId),
       ));
-  const lines = [
-    row([
-      "occurrence_id",
-      "finding_id",
-      ...(deep ? ["candidate_id"] : []),
-      "title",
-      "summary",
-      "severity",
-      "confidence",
-      "status",
-      "close_reason",
-      "note",
-      "remediation",
-      "path",
-      "start_line",
-      "end_line",
-    ]),
-  ];
+  const lines = [row(findingCsvColumns(deep))];
   for (const finding of findings) {
     const { path, startLine, endLine = startLine } = primaryLocation(finding);
     lines.push(

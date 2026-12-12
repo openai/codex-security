@@ -136,6 +136,8 @@ function runHelper(): void {
       "Usage: store-dedupe-groups\nReads a JSON object from stdin with an absolute stateDirectory and payload.groups containing arrays of finding IDs.",
     "list-dedupe-groups":
       "Usage: list-dedupe-groups\nReads a JSON object from stdin with an absolute stateDirectory and payload.findingId.",
+    "export-findings":
+      "Usage: export-findings\nReads stateDirectory and payload with scanId, optional artifact, format and validateOnly from JSON on stdin.",
     "list-findings":
       "Usage: list-findings\nReads stateDirectory, payload.scanId and page filters from JSON on stdin. Lists finding previews or returns requiresPython for unsupported history.",
     "list-global-findings":
