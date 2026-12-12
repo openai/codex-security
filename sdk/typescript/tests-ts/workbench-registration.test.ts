@@ -9,7 +9,7 @@ import { buildNodeModule } from "./support/test-subprocess.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
 test.skipIf(process.platform !== "linux")(
-  "bundled Node registers and seals fresh SDK scans with a pinned but unavailable Python",
+  "bundled Node registers, resumes, seals and archives SDK scans with a pinned but unavailable Python",
   async () => {
     const fixtures = createApiTestFixtures();
     const bundle = await mkdtemp(join(import.meta.dir, "..", ".registration-"));
@@ -29,6 +29,8 @@ test.skipIf(process.platform !== "linux")(
 import {runWorkbench} from ${JSON.stringify(pathToFileURL(module).href)};
 import {DatabaseSync} from "node:sqlite";
 import {writeFile} from "node:fs/promises";
+import {writeFileSync,readFileSync} from "node:fs";
+import {randomUUID} from "node:crypto";
 import {join} from "node:path";
 const [pluginRoot, repository, scanDir, scanId, state] = process.argv.slice(1);
 const environment = {...process.env, CODEX_SECURITY_STATE_DIR:state};
@@ -38,6 +40,8 @@ const input = JSON.stringify({scanId, recipe:{repository,config:{},target:{kind:
 const registration = await runWorkbench(options,args,input);
 const db = new DatabaseSync(join(state,"workbench.sqlite3"));
 const version = db.prepare("SELECT launch_plugin_version AS version FROM scans WHERE id=?").get(scanId).version;
+db.prepare("UPDATE scans SET continuation_thread_id='owner' WHERE id=?").run(scanId);
+const resume=await runWorkbench(options,["get-cli-scan-resume","--scan-id",scanId]);
 await writeFile(join(scanDir,"findings.json"),JSON.stringify({findings:[]}));
 await writeFile(join(scanDir,"scan-manifest.json"), JSON.stringify({scan:{
   target:{kind:registration.contract.target.allowedKinds[0]},scope:{includePaths:["."],excludePaths:[]},
@@ -46,26 +50,53 @@ await writeFile(join(scanDir,"scan-manifest.json"), JSON.stringify({scan:{
 const prepared = await runWorkbench(options,["prepare-scan-completion","--scan-id",scanId]);
 const cost = {model:"test",inputTokens:1,cachedInputTokens:0,cacheWriteInputTokens:0,outputTokens:1,estimatedUsd:0.05};
 const completed = await runWorkbench(options,["complete-scan","--scan-id",scanId,"--cost-json",JSON.stringify(cost)]);
-console.log(JSON.stringify({registration,version,prepared:prepared.scan.progress.status,completed:completed.scan.progress.status,cost:completed.scan.cost}));
+writeFileSync(join(scanDir,"output"),"retained");
+const archiveArgs=[...args,"--archive-existing","--parent-scan-id",scanId];
+const nextInput=JSON.stringify({...JSON.parse(input),scanId:randomUUID()});
+try {
+  await runWorkbench({...options,signal:AbortSignal.abort()},archiveArgs,nextInput);
+  throw new Error("cancellation was ignored");
+} catch (error) {
+  if (error.name !== "AbortError") throw error;
+}
+if(readFileSync(join(scanDir,"output"),"utf8")!=="retained")throw new Error("output changed");
+const archived=await runWorkbench({...options, signal:new AbortController().signal},archiveArgs,nextInput);
+const retained=readFileSync(join(archived.archivedScanDir,"output"),"utf8");
+const restored=await runWorkbench(options,["restore-cli-scan-archive","--scan-dir",scanDir,"--archived-scan-dir",archived.archivedScanDir,"--previous-scan-id",scanId]);
+console.log(JSON.stringify({registration,version,resume,retained,restored,prepared:prepared.scan.progress.status,completed:completed.scan.progress.status,cost:completed.scan.cost}));
 db.close();
 `;
-      const result = await runCommand("node", [
-        "--input-type=module",
-        "--eval",
-        program,
-        PLUGIN_ROOT,
-        repository,
-        scanDir,
-        scanId,
-        join(root, "state"),
-      ]);
-      expect(result.status, result.stderr).toBe(0);
-      const { registration, version, prepared, completed, cost } = JSON.parse(
-        result.stdout,
+      const result = await runCommand(
+        "node",
+        [
+          "--input-type=module",
+          "--eval",
+          program,
+          PLUGIN_ROOT,
+          repository,
+          scanDir,
+          scanId,
+          join(root, "state"),
+        ],
+        { timeout: 60000 },
       );
+      expect(result.status, result.stderr).toBe(0);
+      const {
+        registration,
+        version,
+        prepared,
+        completed,
+        cost,
+        resume,
+        retained,
+        restored,
+      } = JSON.parse(result.stdout);
       expect(prepared).toBe("running");
       expect(completed).toBe("complete");
       expect(cost.estimatedUsd).toBe(0.05);
+      expect(resume).toMatchObject({ scanId, scanDir, threadId: "owner" });
+      expect(retained).toBe("retained");
+      expect(restored.disposition).toBe("already-recorded");
       expect(registration).toMatchObject({
         scanId,
         scanDir,
@@ -84,5 +115,5 @@ db.close();
       await rm(bundle, { recursive: true, force: true });
     }
   },
-  60000,
+  70000,
 );

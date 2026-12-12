@@ -1797,6 +1797,7 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
         args[0] === "set-finding-triage" ||
         args[0] === "get-scan" ||
         args[0] === "get-scan-recipe" ||
+        args[0] === "get-cli-scan-resume" ||
         args[0] === "list-scans" ||
         args[0] === "list-findings" ||
         args[0] === "list-global-findings") &&

@@ -1,0 +1,198 @@
+import assert from "node:assert/strict";
+import {
+  mkdir,
+  readFile,
+  readdir,
+  rename,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { join } from "node:path";
+import { test } from "node:test";
+import { importSource } from "./import-module.ts";
+import {
+  createWorkbenchFixture,
+  pluginRoot,
+} from "./workbench-command-fixture.ts";
+import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
+
+const { registerCliScan } = await importSource(
+  "src/workbench/scan-registration.ts",
+);
+const { resumeCliScan } = await importSource("src/workbench/scan-resume.ts");
+const { restoreArchive } = await importSource("src/workbench/scan-archive.ts");
+const linux = { skip: process.platform !== "linux" };
+
+test(
+  "resume checks the session, Git contents, and original checkout like Python",
+  linux,
+  async (t) => {
+    const {
+      command,
+      state,
+      openDatabase,
+      scanRoot,
+      targetPath: repository,
+    } = await createRepositoryHistory(t);
+    const scanDir = join(scanRoot, "output");
+    await mkdir(scanDir, { recursive: true, mode: 0o700 });
+    const recipe = {
+      repository,
+      mode: "standard",
+      config: {},
+      target: { kind: "paths", paths: ["fixture.py"] },
+    };
+    const registration = JSON.stringify({
+      recipe,
+      userContext: "scan\0context",
+      hosted: true,
+    });
+    const { scanId } = await registerCliScan(
+      join(state, "workbench.sqlite3"),
+      { repository, scanDir, registration },
+      pluginRoot,
+    );
+    const db = openDatabase();
+    const compare = async () => {
+      const actual = await resumeCliScan(db, scanId.slice(0, 8), true);
+      const expected = await command("get-cli-scan-resume", {
+        scanId,
+        allowUnavailable: true,
+      });
+      assert.deepEqual(actual, expected);
+      return actual;
+    };
+    assert.match((await compare()).unavailable, /original owning/);
+    db.prepare(
+      "UPDATE scans SET continuation_thread_id='owner' WHERE id=?",
+    ).run(scanId);
+    assert.equal((await compare()).recipe._codexSecurityHostedScanId, scanId);
+    await writeFile(join(repository, "fixture.py"), "edited");
+    assert.match((await compare()).unavailable, /contents changed/);
+    await rename(repository, repository + "-moved");
+    await symlink(repository + "-moved", repository);
+    assert.match((await compare()).unavailable, /replaced/);
+    db.prepare("UPDATE scans SET status='failed' WHERE id=?").run(scanId);
+    await assert.rejects(resumeCliScan(db, scanId), /requires a running scan/);
+  },
+);
+
+test(
+  "archive registration moves the artifact index and rolls back failed replacement",
+  linux,
+  async (t) => {
+    const {
+      state,
+      openDatabase,
+      scanRoot,
+      targetPath: repository,
+    } = await createWorkbenchFixture(t);
+    const scanDir = join(scanRoot, "output");
+    await mkdir(scanDir, { recursive: true, mode: 0o700 });
+    const registration = JSON.stringify({
+      recipe: {
+        repository,
+        mode: "deep",
+        config: {},
+        target: { kind: "repository", paths: [] },
+      },
+    });
+    const register = (flags: object = {}) =>
+      registerCliScan(
+        join(state, "workbench.sqlite3"),
+        { repository, scanDir, registration, ...flags },
+        pluginRoot,
+      );
+    const { scanId } = await register();
+    const db = openDatabase(),
+      artifact = join(scanDir, "report.md");
+    const flags = { archiveExisting: true, parentScanId: scanId };
+    await writeFile(artifact, "private report");
+    await assert.rejects(register(flags), /running scan/);
+    db.prepare("UPDATE scans SET status='failed' WHERE id=?").run(scanId);
+    db.prepare(
+      "INSERT INTO scan_artifacts(scan_id,kind,path,created_at) VALUES (?,'markdownReport',?,'now')",
+    ).run(scanId, artifact);
+    const path = () =>
+      db.prepare("SELECT path FROM scan_artifacts WHERE scan_id=?").get(scanId)!
+        .path;
+    db.exec(
+      "CREATE TRIGGER fail_insert BEFORE INSERT ON scans BEGIN SELECT RAISE(ABORT,'stop'); END",
+    );
+    await assert.rejects(register(flags), /stop/);
+    assert.equal(path(), artifact);
+    assert.equal(await readFile(artifact, "utf8"), "private report");
+    assert.deepEqual(await readdir(scanRoot), ["output"]);
+    db.exec("DROP TRIGGER fail_insert");
+    const next = await register(flags);
+    assert.equal(path(), join(next.archivedScanDir, "report.md"));
+    assert.equal(await readFile(String(path()), "utf8"), "private report");
+    assert.deepEqual(await readdir(scanDir), []);
+    assert.equal(
+      db
+        .prepare("SELECT parent_scan_id FROM scans WHERE id=?")
+        .get(next.scanId)!.parent_scan_id,
+      scanId,
+    );
+    assert.equal(
+      restoreArchive(db, { scanDir, archivedScanDir: next.archivedScanDir })
+        .disposition,
+      "already-recorded",
+    );
+    await assert.rejects(
+      register({ ...flags, scanDir: state }),
+      /workbench state/,
+    );
+  },
+);
+
+test(
+  "restore only touches a matching unrecorded previous sibling",
+  linux,
+  async (t) => {
+    const {
+      state,
+      openDatabase,
+      scanRoot,
+      targetPath: repository,
+    } = await createWorkbenchFixture(t);
+    const scanDir = join(scanRoot, "output"),
+      archivedScanDir = scanDir + ".previous-one";
+    await mkdir(scanDir, { recursive: true, mode: 0o700 });
+    const registration = JSON.stringify({
+      recipe: {
+        repository,
+        mode: "standard",
+        config: {},
+        target: { kind: "repository", paths: [] },
+      },
+    });
+    const { scanId } = await registerCliScan(
+      join(state, "workbench.sqlite3"),
+      { repository, scanDir, registration },
+      pluginRoot,
+    );
+    const db = openDatabase();
+    await mkdir(archivedScanDir, { mode: 0o700 });
+    await writeFile(join(archivedScanDir, "file"), "old");
+    assert.equal(
+      restoreArchive(db, { scanDir, archivedScanDir }).disposition,
+      "ownership-changed",
+    );
+    assert.throws(
+      () =>
+        restoreArchive(db, {
+          scanDir,
+          archivedScanDir: repository,
+          previousScanId: scanId,
+        }),
+      /previous sibling/,
+    );
+    assert.equal(
+      restoreArchive(db, { scanDir, archivedScanDir, previousScanId: scanId })
+        .disposition,
+      "restored",
+    );
+    assert.equal(await readFile(join(scanDir, "file"), "utf8"), "old");
+  },
+);

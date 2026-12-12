@@ -200,6 +200,10 @@ function runHelper(): void {
       "Usage: complete-budget-exhausted-scan\nReads stateDirectory and payload.scanId, costJson and optional message from JSON on stdin.",
     "register-cli-scan":
       "Usage: register-cli-scan\nReads a fresh scan registration from JSON on stdin.",
+    "get-cli-scan-resume":
+      "Usage: get-cli-scan-resume\nChecks the owning session and original checkout.",
+    "restore-cli-scan-archive":
+      "Usage: restore-cli-scan-archive\nRestores an unregistered sibling archive.",
     "get-scan-recipe":
       "Usage: get-scan-recipe\nReads a JSON object from stdin with an absolute stateDirectory and payload.scanId. Returns the saved public launch recipe.",
     "set-scan-thread":
