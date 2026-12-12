@@ -2,13 +2,11 @@ import { lstatSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { sameFile } from "../helpers/inventory-paths";
-import { DeferredRepositoryRepair } from "./migrations";
 import { repositoryScope } from "./repository-scope";
 import { resolvedPathText } from "../helpers/helper-files";
-import { databaseEncoding, openWorkbenchDatabase } from "./database";
+import { databaseEncoding, readHistory } from "./database";
 import { caseFold, folderName, stripScanText } from "./scan-text";
 import { scanStartKey, scanSummary } from "./scan-summary";
-import { transaction } from "./transaction";
 
 export type ScanList = {
   scanId?: string;
@@ -61,15 +59,6 @@ const columns = `${textColumns},
   (SELECT COUNT(*) FROM finding_occurrences WHERE scan_id = scans.id) AS finding_count`;
 
 function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
-  // Unscanned checkouts can defer target backfill to Python. Filtering before
-  // that repair would silently hide older scans in the same history.
-  if (
-    database
-      .prepare("SELECT 1 FROM scans WHERE target_id IS NULL LIMIT 1")
-      .get()
-  )
-    return { requiresPython: true };
-
   const filters: string[] = [];
   const values: SQLInputValue[] = [];
   const decoder = new TextDecoder(databaseEncoding(database), {
@@ -243,19 +232,7 @@ export async function listScans(path: string, request: ScanList) {
   // Browsing a fresh profile must not initialize persistent history.
   if (!lstatSync(path, { throwIfNoEntry: false }))
     return page([], 0, limit, offset);
-  const database = await openWorkbenchDatabase(path, {
-    deferred: true,
-    requireRepository: Boolean(request.repository),
-  }).catch((error: unknown) => {
-    if (error instanceof DeferredRepositoryRepair) return undefined;
-    throw error;
-  });
-  if (!database) return { requiresPython: true };
-  try {
-    return transaction(database, "BEGIN", () =>
-      readPage(database, request, limit),
-    );
-  } finally {
-    database.close();
-  }
+  return readHistory(path, Boolean(request.repository), (database) =>
+    readPage(database, request, limit),
+  );
 }
