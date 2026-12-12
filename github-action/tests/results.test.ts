@@ -39,6 +39,23 @@ test('usage and estimated cost are independent measurements', async t => {
   }
 });
 
+test('unusable token counts do not replace an independent estimate', async t => {
+  const {value, analyze} = await fixture(t);
+  for (const usage of [
+    {output_tokens: 2, cached_input_tokens: 0},
+    {input_tokens: 4, output_tokens: -1, cached_input_tokens: 0},
+    {input_tokens: 4, output_tokens: 2},
+    {input_tokens: 4, output_tokens: 2, cached_input_tokens: null},
+    {input_tokens: 4, output_tokens: 2, cached_input_tokens: 5},
+    {input_tokens: 4, output_tokens: 2, cached_input_tokens: '1'},
+  ]) {
+    Object.assign(value, {turn: {usage}, cost: {estimatedUsd: 0.125}});
+    const result = await analyze();
+    assert.equal(result.usage, undefined);
+    assert.equal(result.estimatedCost, 0.125);
+  }
+});
+
 test('annotations use the CLI finding and prefer its root control over an earlier entry point', async t => {
   const {value, analyze} = await fixture(t);
   const finding = value.findings.findings[0];
@@ -56,15 +73,40 @@ test('annotations use the CLI finding and prefer its root control over an earlie
 
 test('a diff report must match the requested head even if its revision matches', async t => {
   const {value, analyze} = await fixture(t);
-  value.manifest.scan.target = {kind: 'git_diff', revision: scannedSha, headRevision: 'b'.repeat(40)};
-  const result = await analyze();
+  const diffBase = 'c'.repeat(40);
+  value.manifest.scan.target = {kind: 'git_diff', revision: scannedSha, headRevision: 'b'.repeat(40), baseRevision: diffBase};
+  const result = await analyze({diffBase});
   assert.equal(result.scanStatus, 'failed');
   assert.equal(result.paths.jsonPath, '');
   assert.equal(result.sarifUploadReady, false);
   assert.match(result.errors.join('\n'), /revision does not match/);
 
-  value.manifest.scan.target = {kind: 'git_diff', headRevision: scannedSha};
-  assert.equal((await analyze()).scanStatus, 'completed');
+  value.manifest.scan.target.headRevision = scannedSha;
+  assert.equal((await analyze({diffBase})).scanStatus, 'completed');
+  assert.equal((await analyze()).scanStatus, 'failed');
+  assert.equal((await analyze({diffBase: 'd'.repeat(40)})).scanStatus, 'failed');
+});
+
+test('required reports must match the CLI scan and parse as JSON', async t => {
+  const {root, value, analyze} = await fixture(t);
+  const {scan} = value.manifest;
+  const result = await analyze();
+  for (const [name, contents] of [
+    ['findings.json', '{"findings":['],
+    ['findings.json', JSON.stringify({...value.findings, scanId: 'different'})],
+    ['findings.json', JSON.stringify({...value.findings, findings: []})],
+    ['coverage.json', JSON.stringify({...value.coverage, scanId: 'different'})],
+    ['scan-manifest.json', JSON.stringify({scan: {...scan, status: 'failed'}})],
+    ['scan-manifest.json', JSON.stringify({scan: {...scan, target: {...scan.target, revision: 'different'}}})],
+    ['coverage.json', Buffer.from(JSON.stringify({...value.coverage, includePaths: ['café']}), 'latin1')],
+    ['scan-manifest.json', '{}'],
+  ] as const) {
+    const file = join(root, name);
+    const original = await readFile(file);
+    await writeFile(file, contents);
+    await assert.rejects(collectReports(result), new RegExp(name));
+    await writeFile(file, original);
+  }
 });
 
 test('report collection preserves credential-shaped diagnostic bytes', async t => {
@@ -99,13 +141,29 @@ test('a failure envelope takes precedence over retained fields even at exit zero
   assert.deepEqual(result.errors, ['Synthetic runtime failure.']);
 });
 
-test('missing advertised SARIF leaves a completed scan with partial reports', async t => {
+test('Missing or mismatched SARIF is omitted without changing the scan or policy outcome', async t => {
   const {value, analyze} = await fixture(t);
-  await rm(value.sarifPath);
-  const result = await analyze();
-  assert.equal(result.scanStatus, 'completed');
-  assert.equal(result.reportStatus, 'partial');
-  assert.equal(result.sarifUploadReady, false);
+  const sarif = JSON.parse(await readFile(value.sarifPath, 'utf8'));
+  const [run] = sarif.runs;
+  for (const other of [
+    undefined,
+    {...run, automationDetails: {id: 'another-scan'}},
+    {...run, automationDetails: undefined, properties: {codexSecurityScanId: 'another-scan'}, results: []},
+  ]) {
+    const input = other && JSON.stringify({...sarif, runs: [run, other]});
+    if (input) await writeFile(value.sarifPath, input);
+    else await rm(value.sarifPath);
+    const result = await analyze({exitCode: input ? 1 : 0});
+    assert.equal(result.scanStatus, 'completed');
+    assert.equal(result.policyStatus, input ? 'failed' : 'passed');
+    assert.equal(result.reportStatus, 'partial');
+    assert.equal(result.sarifUploadReady, false);
+    assert.equal(result.paths.sarifPath, '');
+    const reports = await collectReports(result);
+    assert.ok(reports.has('findings.json'));
+    assert.ok(!reports.has('exports/results.sarif'));
+    if (input) assert.equal(await readFile(value.sarifPath, 'utf8'), input);
+  }
 });
 
 test('non-publishable checkouts retain reports without enabling upload', async t => {
@@ -117,15 +175,19 @@ test('non-publishable checkouts retain reports without enabling upload', async t
 
 test('unusable CLI output cannot publish counts from leftover reports', async t => {
   const {value, analyze} = await fixture(t);
-  for (const stdout of [
-    '', 'null',
-    JSON.stringify({...value, findings: {findings: null}}),
-    JSON.stringify({...value, findings: {findings: [{locations: [], severity: null}]}}),
-    JSON.stringify({...value, coverage: null}),
-    JSON.stringify({...value, manifest: {scan: null}}),
-    JSON.stringify({...value, scanDir: join(value.scanDir, '..')}),
+  const {findings, coverage, manifest: {scan}} = value;
+  for (const output of [
+    '', null,
+    {...value, findings: {...findings, scanId: 'different'}},
+    {...value, coverage: {...coverage, scanId: 'different'}},
+    {...value, manifest: {scan: {...scan, id: ''}}, findings: {...findings, scanId: ''}, coverage: {...coverage, scanId: ''}},
+    {...value, findings: {findings: null}},
+    {...value, findings: {...findings, findings: [{locations: [], severity: null}]}},
+    {...value, coverage: null},
+    {...value, manifest: {scan: null}},
+    {...value, scanDir: join(value.scanDir, '..')},
   ]) {
-    const result = await analyze({stdout});
+    const result = await analyze({stdout: output === '' ? '' : JSON.stringify(output)});
     assert.equal(result.scanStatus, 'failed');
     assert.equal(result.policyStatus, 'not-evaluated');
     assert.equal(result.sarifUploadReady, false);
@@ -181,30 +243,44 @@ function location(uri: string) {
   return {physicalLocation: {artifactLocation: {uri}}};
 }
 
-test('SARIF publication rejects external references and encoded traversal paths', async t => {
+test('invalid SARIF is omitted without changing a completed scan', async t => {
   const {value, analyze} = await fixture(t);
-  for (const run of [
-    {results: [{relatedLocations: [location('%2e%2e/secret')]}]},
-    {results: [{locations: [location('https://example.invalid/source')]}]},
-    {results: [{locations: [location('file:/etc/passwd')]}]},
-    {results: [{locations: [location('C%3A/source.ts')]}]},
-    {externalPropertyFileReferences: {}},
+  const sarif = JSON.parse(await readFile(value.sarifPath, 'utf8'));
+  const [run] = sarif.runs;
+  delete run.automationDetails;
+  const current = JSON.stringify(sarif);
+  const invalid = Buffer.from(current);
+  invalid[invalid.indexOf('src/extract.py')] = 0xff;
+  const withRun = (fields: object) => JSON.stringify({...sarif, runs: [{...run, ...fields}]});
+  for (const report of [
+    'null', '{}', '{"version":"2.1.0","runs":[]}', '{"version":"2.1.0","runs":[null]}',
+    '{"version":"2.1.0","runs":[{}]}', invalid,
+    JSON.stringify({...sarif, version: '1.0.0'}), withRun({tool: {driver: {name: ''}}}),
+    current.replace('"uri":', '"uri":"first.py","uri":'),
+    current.replace('"uri":', String.raw`"u\u0072i":"first.py","uri":`),
+    withRun({externalPropertyFileReferences: {}}),
+    withRun({results: [{relatedLocations: [location('%2e%2e/secret')]}]}),
+    ...['https://example.invalid/source', 'file:/etc/passwd', 'C%3A/source.ts'].map(uri =>
+      withRun({results: [{locations: [location(uri)]}]})),
   ]) {
-    await writeFile(value.sarifPath, JSON.stringify({runs: [run]}));
+    await writeFile(value.sarifPath, report);
     const result = await analyze();
     assert.equal(result.scanStatus, 'completed');
     assert.equal(result.reportStatus, 'partial');
     assert.equal(result.paths.sarifPath, '');
     assert.equal(result.sarifUploadReady, false);
+    assert.equal((await collectReports(result)).has('exports/results.sarif'), false);
   }
 });
 
 test('accepted relative path spellings preserve findings and SARIF', async t => {
   const {value, analyze} = await fixture(t);
+  const sarif = JSON.parse(await readFile(value.sarifPath, 'utf8'));
   for (const path of ['./src/extract.py', 'src//extract.py', 'module:handler.ts']) {
     value.findings.findings[0].locations[0].path = path;
     const locations = [location(path.replaceAll(':', '%3A'))];
-    await writeFile(value.sarifPath, JSON.stringify({runs: [{results: [{locations}]}]}));
+    sarif.runs[0].results[0].locations = locations;
+    await writeFile(value.sarifPath, JSON.stringify(sarif));
     const result = await analyze();
     assert.equal(result.findings[0]?.path, path);
     assert.equal(result.sarifUploadReady, true);
@@ -223,7 +299,7 @@ test('SARIF preparation migrates legacy scan IDs and preserves current exports',
   const bytes = await readFile(result.paths.sarifPath);
   assert.deepEqual(JSON.parse(bytes.toString()), expected);
   assert.deepEqual((await collectReports(result)).get('exports/results.sarif'), bytes);
-  const current = JSON.stringify(expected, null, 2);
+  const current = JSON.stringify({...expected, properties: {note: String.raw`"one": "two": \\ \"`}}, null, 2);
   // Reprocessing a categorized export must preserve the original scan ID.
   expected.runs[0].automationDetails = {id: 'workflow-category/'};
   await writeFile(value.sarifPath, JSON.stringify(expected));
@@ -264,5 +340,18 @@ test('review-based reports preserve manifest status and findings without a cover
     assert.equal(result.scanStatus, status === 'completed' ? 'completed' : 'failed');
     assert.equal(result.policyStatus, status === 'completed' ? 'passed' : 'not-evaluated');
     assert.equal(result.sarifUploadReady, status === 'completed');
+  }
+});
+
+test('invalid deferred counts stay unavailable without changing the severity policy', async t => {
+  const {value, analyze} = await fixture(t);
+  delete value.coverage;
+  delete value.manifest.scan.coverageRef;
+  for (const deferredCount of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, '2', '<b>0</b>']) {
+    Object.assign(value, {review: {excludedPaths: [], deferredCount}});
+    const result = await analyze({exitCode: 1});
+    assert.equal(result.deferredCount, undefined);
+    assert.equal(result.policyStatus, 'failed');
+    assert.equal(result.scanStatus, 'completed');
   }
 });

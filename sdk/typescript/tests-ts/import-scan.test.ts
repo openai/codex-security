@@ -303,7 +303,7 @@ test.each(["csv", "json"] as const)(
       scope: { runtimeStatus: "imported" },
       extensions: { import: { format, sourceRef, findingCount: 2 } },
     });
-    expect(review).toEqual({ excludedPaths: [] });
+    expect(review).toEqual({ excludedPaths: [], deferredCount: 0 });
     const artifacts = manifest.scan.artifacts.map((a) => a.path);
     expect(artifacts).not.toContain("coverage.json");
     expect(artifacts.filter((p) => p === sourceRef)).toHaveLength(1);
@@ -409,7 +409,7 @@ test("an empty import claims no analyzed surface and requires its unchanged seal
     extensions: { import: { sourceRef, findingCount: 0 } },
   });
   expect(findings.findings).toEqual([]);
-  expect(review).toEqual({ excludedPaths: [] });
+  expect(review).toEqual({ excludedPaths: [], deferredCount: 0 });
   expect(storedScans(context)).toMatchObject([
     { status: "complete", occurrence_count: 0 },
   ]);
@@ -649,7 +649,9 @@ test("registration rejects a missing parent and active scan without moving the p
   }
   await expect(context.run(options)).rejects.toThrow("running scan");
   expect(await readFile(first.manifestPath, "utf8")).toBe(manifest);
-  expect(storedScans(context)).toMatchObject([{ scan_dir: first.scanDir }]);
+  expect(storedScans(context)).toMatchObject([
+    { scan_dir: first.scanDir, status: "running" },
+  ]);
 });
 
 test.each([false, true])(
@@ -681,6 +683,11 @@ test.each([false, true])(
     const scans = storedScans(context);
     expect(scans).toHaveLength(2);
     const archived = scans.find((s) => s.id === first.manifest.scan.id)!;
+    expect(archived.status).toBe("complete");
+    if (lost)
+      expect(scans.find((s) => s.scan_dir === outputDir)?.status).toBe(
+        "failed",
+      );
     expect(archived.scan_dir).not.toBe(first.scanDir);
     expect(archived.occurrence_count).toBe(2);
     expect(
