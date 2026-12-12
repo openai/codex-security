@@ -3473,6 +3473,7 @@ export class CodexSecurity {
           read: async (progressSignal) => {
             const progressOptions = {
               ...workbenchOptions,
+              protectedRoot: session.toolRoots,
               signal: AbortSignal.any([signal, progressSignal]),
             };
             if (trackScopedInventory) {

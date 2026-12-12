@@ -1,9 +1,9 @@
 import { renameSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import { parseJson, stringifyJson } from "../helpers/json";
-import { sqliteFilename } from "../windows-path";
 import { requireSqliteText } from "./database";
+import { withReadOnlyDatabase } from "./database-reader";
 import { findingTable, type Finding } from "./findings";
 import { transaction } from "./transaction";
 
@@ -290,12 +290,8 @@ export function readSeverityClassification(
   scanId: string,
 ): unknown {
   requireSqliteText([scanId]);
-  const database = new DatabaseSync(sqliteFilename(databasePath), {
-    readOnly: true,
-  });
-  try {
-    database.exec("PRAGMA busy_timeout = 5000");
-    return transaction(database, "BEGIN", () => {
+  return withReadOnlyDatabase(databasePath, (database) =>
+    transaction(database, "BEGIN", () => {
       const tables = database
         .prepare(
           `SELECT name FROM sqlite_master WHERE type = 'table'
@@ -331,8 +327,6 @@ export function readSeverityClassification(
           tables.includes("scan_severity_assessments") ? scanId : undefined,
         ),
       };
-    });
-  } finally {
-    database.close();
-  }
+    }),
+  );
 }

@@ -1120,6 +1120,31 @@ else:
     runpy.run_path(sys.argv[0], run_name="__main__")
 `;
 
+async function progressReaderLaunch(
+  options: Omit<WorkbenchCommandOptions, "python">,
+  args: readonly string[],
+  input?: string,
+) {
+  if (
+    input !== undefined ||
+    args.length !== 4 ||
+    args[0] !== "get-scan" ||
+    args[1] !== "--scan-id" ||
+    !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(args[2]!) ||
+    args[3] !== "--progress-only"
+  )
+    return undefined;
+  const stateDirectory = await bundledWorkbenchStateDirectory(
+    options,
+    "existing",
+  );
+  if (stateDirectory === undefined) return undefined;
+  return {
+    stateDirectory,
+    args: [join(options.pluginRoot, "mcp", "scan-progress.mjs"), args[2]!],
+  };
+}
+
 export async function runWorkbench(
   options: Omit<WorkbenchCommandOptions, "python"> & { python?: string },
   args: readonly string[],
@@ -1136,7 +1161,9 @@ export async function runWorkbench(
     input?: string,
     registrationHandshake = false,
   ): Promise<string> => {
+    const reader = await progressReaderLaunch(options, arguments_, input);
     const native =
+      reader !== undefined ||
       nativeLocalDedupe ||
       [
         "database-info",
@@ -1180,13 +1207,17 @@ export async function runWorkbench(
           signal: options.signal,
         }));
     const stateDirectory = native
-      ? (options.stateDirectory ??
+      ? (reader?.stateDirectory ??
+        options.stateDirectory ??
         codexSecurityStateDirectory(options.environment))
       : undefined;
     const result = await runCodexCommand(
       { command },
       native
-        ? [join(options.pluginRoot, "mcp", "helpers.mjs"), ...arguments_]
+        ? (reader?.args ?? [
+            join(options.pluginRoot, "mcp", "helpers.mjs"),
+            ...arguments_,
+          ])
         : [
             "-I",
             "-X",
