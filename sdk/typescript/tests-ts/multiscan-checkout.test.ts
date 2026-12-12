@@ -20,6 +20,11 @@ import * as filesystem from "node:fs/promises";
 import { hostname } from "node:os";
 import { delimiter, join } from "node:path";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
+import {
+  resolveTrustedExecutable,
+  withProtectedExecutableRoots,
+} from "../src/trusted-executable.js";
+import { localFetchProtectionRoots } from "../src/local-git-metadata.js";
 import { buildGitHubCredentialArgs, runMultiscan } from "../src/multiscan.js";
 import { gitOutput, normalizeTarget } from "../src/targets.js";
 import { probeCodexSandbox, runCodexCommand } from "../src/runtime.js";
@@ -72,6 +77,73 @@ const expire = (path: string) => {
 };
 
 describe("multiscan", () => {
+  async function expectProtectedSource(
+    source: string,
+    { path, revision }: Awaited<ReturnType<typeof repository>>,
+  ) {
+    expect(git(path, "ls-remote", source, "HEAD")).toBe(`${revision}\tHEAD`);
+    await executable(join(path, "git"), "#!/bin/sh\nexit 1\n");
+    const roots = await localFetchProtectionRoots(source);
+    await withProtectedExecutableRoots(roots, async () => {
+      expect(
+        await resolveTrustedExecutable("git", { PATH: path }, []),
+      ).toBeNull();
+    });
+  }
+
+  testPosix(
+    "refuses a linked gitfile during local source discovery",
+    async () => {
+      const root = await temporaryDirectory();
+      const source = join(root, "source");
+      const pointer = join(root, "pointer");
+      await writeFile(pointer, "gitdir: storage\n");
+      await symlink(pointer, `${source}.git`);
+      await expect(localFetchProtectionRoots(source)).rejects.toThrow(
+        "Unexpected symbolic link in Git metadata",
+      );
+    },
+  );
+
+  testPosix.each([".", "objects/.."])(
+    "protects a gitfile source traversing a symlinked .git/%s",
+    async (suffix) => {
+      const root = await temporaryDirectory();
+      const selected = await repository(root, "checkout");
+      const marker = join(selected.path, ".git");
+      const storage =
+        suffix === "." && process.platform === "linux"
+          ? Buffer.concat([Buffer.from(`${root}/`), Buffer.of(0xff)])
+          : join(root, "storage");
+      await rename(marker, storage);
+      await symlink(storage, marker);
+      const outer = await repository(root, "outer");
+      const alias = join(outer.path, "via");
+      await symlink(selected.path, alias);
+      const source = join(root, "alias");
+      await writeFile(`${source}.git`, `gitdir: ${alias}/.git/${suffix}\n`);
+      await expectProtectedSource(source, selected);
+    },
+  );
+
+  test.skipIf(process.platform !== "linux")(
+    "protects the suffixed source when the literal objects lookup exceeds Git's symlink limit",
+    async () => {
+      const root = await temporaryDirectory();
+      const early = await repository(root, "source");
+      const selected = await repository(root, "source.git");
+      const objects = join(early.path, ".git", "objects");
+      await rename(objects, join(root, "objects"));
+      await symlink(join(root, "objects"), objects);
+      // Linux follows 40 links. Only the unsuffixed objects path needs a 41st.
+      await symlink(".", join(root, "hop"));
+      await expectProtectedSource(
+        join(root, "hop/".repeat(40), "source"),
+        selected,
+      );
+    },
+  );
+
   test("requires a bare host when selecting GitHub credentials", () => {
     expect(buildGitHubCredentialArgs(undefined)).toEqual([]);
     for (const host of [
@@ -589,11 +661,41 @@ describe("multiscan", () => {
     const paths = await fixture();
     const first = await repository(paths.root, "first");
     const second = await repository(paths.root, "second");
+    const linked = join(paths.root, "linked");
+    git(second.path, "worktree", "add", "--detach", linked, second.revision);
+    // Fetch skips the malformed checkout and follows the suffixed gitfile.
+    const alias = await repository(paths.root, "alias");
+    await writeFile(join(alias.path, ".git", "HEAD"), "invalid\n");
+    const metadata = git(linked, "rev-parse", "--absolute-git-dir");
+    const gitfile = `${alias.path}.git`;
+    if (process.platform === "linux") {
+      // Git follows raw POSIX bytes in a gitfile before resolving symlinks.
+      const raw = Buffer.concat([
+        Buffer.from(`${paths.root}/`),
+        Buffer.from([0xff]),
+      ]);
+      const admin = Buffer.concat([Buffer.from(metadata), Buffer.of(0xff)]);
+      await rename(metadata, admin);
+      // Keep gitdir a regular file. Its relative target uses all 40 Linux
+      // symlink hops, so it must resolve from the actual admin directory.
+      const backlink = Buffer.concat([admin, Buffer.from("/gitdir")]);
+      await symlink(".", join(paths.root, "hop"));
+      await writeFile(
+        backlink,
+        `../../../../${"hop/".repeat(40)}linked/.git\n`,
+      );
+      await symlink(admin, metadata);
+      await mkdir(raw);
+      await symlink(admin, Buffer.concat([raw, Buffer.from("/link")]));
+      await writeFile(gitfile, "gitdir: \xff/link\n", "latin1");
+    } else {
+      await writeFile(gitfile, `gitdir: ${metadata}\n`);
+    }
     await writeFile(
       paths.input,
-      `id,repository,revision\nfirst,${first.path},${first.revision}\nsecond,${join(second.path, ".git")},${second.revision}\n`,
+      `id,repository,revision\nfirst,${first.path},${first.revision}\nsecond,${join(second.path, ".git")},${second.revision}\nlinked,alias,${second.revision}\n`,
     );
-    const shimDirectories = [first.path, second.path].map((root) =>
+    const shimDirectories = [first.path, second.path, linked].map((root) =>
       join(root, "node_modules", ".bin"),
     );
     const shimMarker = join(paths.root, "shim-ran");
@@ -607,8 +709,13 @@ describe("multiscan", () => {
       );
     }
     if (process.platform !== "win32") {
-      const operatorBin = join(paths.root, "operator-bin");
-      await mkdir(operatorBin);
+      // The fully specified first source takes precedence over this sibling.
+      const { path: operatorBin } = await repository(paths.root, "first.git");
+      // Git skips this shared storage because the alias has an invalid HEAD.
+      await writeFile(
+        join(alias.path, ".git", "commondir"),
+        join(operatorBin, ".git"),
+      );
       await executable(
         join(second.path, "sh"),
         '#!/bin/sh\n: > "$SHIM_MARKER"\nexec /bin/sh "$@"\n',
@@ -666,7 +773,7 @@ describe("multiscan", () => {
         await expect(access(interpreterMarker)).rejects.toThrow();
         await access(gitMarker);
       }
-      expect(summary).toMatchObject({ completed: 2, failed: 0 });
+      expect(summary).toMatchObject({ completed: 3, failed: 0 });
     } finally {
       process.chdir(previousDirectory);
     }

@@ -29,7 +29,7 @@ from finalize_scan_contract import (
     scan_root_identity,
     stage_scan_local_bytes,
 )
-from posix_scan_local_files import managed_fd
+from posix_scan_local_files import ManagedFd
 from workbench_constants import (
     CLAIM_LEASE_SECONDS,
     DELIVERED_ACTION_LEASE_SECONDS,
@@ -619,8 +619,8 @@ def save_patch(
                 # Persist the file and every directory entry before SQLite commits its path.
                 os.fsync(named.fileno())
                 with (
-                    managed_fd(_open_verified_scan_directory(directory, identity)) as root,
-                    managed_fd(
+                    ManagedFd(_open_verified_scan_directory(directory, identity)) as root,
+                    ManagedFd(
                         _open_scan_local_directory(
                             root, Path(path).parts[:-1], create=False, sync_parents=True
                         )

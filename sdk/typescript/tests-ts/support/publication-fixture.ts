@@ -49,15 +49,28 @@ export async function publicationFailure(
 type Cleanup = () => Promise<void>;
 
 export function createPublicationFixture(cleanups: Cleanup[] = []) {
+  const failures: unknown[] = [];
   afterEach(async () => {
-    for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+    for (const cleanup of cleanups.splice(0).reverse()) {
+      try {
+        await cleanup();
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    if (failures.length)
+      throw new AggregateError(
+        failures.splice(0),
+        "Publication fixture failed",
+      );
   });
   return (records?: unknown, repositoryUrl?: string, connector?: string) =>
-    fixture(cleanups, records, repositoryUrl, connector);
+    fixture(cleanups, failures, records, repositoryUrl, connector);
 }
 
 async function fixture(
   cleanups: Cleanup[],
+  failures: unknown[],
   records: unknown = [normalized()],
   repositoryUrl = "https://github.com/example/project",
   repoConnectorId = "github",
@@ -309,7 +322,8 @@ async function fixture(
       }
       json(response, { error: { message: "Unexpected fixture route" } }, 404);
     } catch (error) {
-      json(response, { error: { message: String(error) } }, 500);
+      failures.push(error);
+      json(response, { error: { message: "Publication fixture failed" } }, 500);
     }
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));

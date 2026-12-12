@@ -565,7 +565,8 @@ def test_failure_after_writing_evidence_removes_only_this_publications_files(
     with pytest.raises(RuntimeError, match="Interrupted deadline publication"):
         scan.finish(terminal_reason="capped")
     after = versioned_files(scan.scan_dir)
-    assert after.pop(unrelated)[0] == b"Concurrent review evidence."
+    unrelated_file = after.pop(unrelated)
+    assert unrelated_file[0] == b"Concurrent review evidence."
     assert after == before
 
 

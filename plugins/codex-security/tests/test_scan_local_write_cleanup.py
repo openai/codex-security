@@ -139,14 +139,10 @@ def test_new_patch_on_a_filesystem_without_hardlinks(tmp_path, monkeypatch, outc
     with ExitStack() as files:
         staged = None
 
-        def unavailable(source, _destination, *, src_dir_fd, **_kwargs):
+        def unavailable(source, _destination, **_kwargs):
             nonlocal staged
             # Hold the flushed inode so a direct copy cannot reuse its inode number.
-            staged = files.enter_context(
-                open(
-                    source, "rb", opener=lambda name, flags: os.open(name, flags, dir_fd=src_dir_fd)
-                )
-            )
+            staged = files.enter_context((tmp_path / source).open("rb"))
             if outcome == "link-out-of-space":
                 raise OSError(errno.ENOSPC, "hardlink failed for a storage error")
             if outcome == "collision":

@@ -1385,19 +1385,24 @@ testPosix(
       spawnSync(
         "/bin/sh",
         [
-          "-c",
-          [
-            `repository=$(printf '%b.' '${octal(rawRoot)}'); repository=\${repository%.}`,
-            `scope=$(printf '%b.' '${octal(rawScope)}'); scope=\${scope%.}`,
-            `exec "$1" --helper "$2" --repo "$repository" --out "$3" ${scoped ? '--scope "$scope"' : '--base "$4" --head HEAD'}`,
-          ].join("\n"),
-          "inventory-fixture",
+          "-s",
+          "--",
           launcher,
           command,
           f.out,
           base,
+          octal(rawRoot),
+          octal(rawScope),
         ],
-        { encoding: "utf8", env: f.toolEnvironment },
+        {
+          encoding: "utf8",
+          env: f.toolEnvironment,
+          input: [
+            'repository=$(printf "%b." "$5"); repository=${repository%.}',
+            'scope=$(printf "%b." "$6"); scope=${scope%.}',
+            `exec "$1" --helper "$2" --repo "$repository" --out "$3" ${scoped ? '--scope "$scope"' : '--base "$4" --head HEAD'}`,
+          ].join("\n"),
+        },
       );
     const diff = run("make-diff-rank-input", false);
     expect(diff.status, diff.stderr).toBe(0);
@@ -1516,10 +1521,7 @@ for (const tool of ["rg", "git"]) {
               "GIT_CONFIG_VALUE_0",
             ]
           : [];
-      const config =
-        "config=$(printf '%b.' '" +
-        octal(Buffer.concat([raw, Buffer.from("' $literal\n")])) +
-        "'); config=${config%.}";
+      const config = `config="$HOME' \\$literal\n"`;
       writeFileSync(
         bin,
         [
@@ -1548,7 +1550,7 @@ for (const tool of ["rg", "git"]) {
       const command = tool === "git" ? scoped : inventory;
       const args = tool === "git" ? f.scopeArgs() : ["--scope", "."];
       const shell = [
-        "directory=$(printf '%b' '" + octal(raw) + "')",
+        'directory=$(printf "%b" "$1"); shift',
         'export HOME="$directory" PATH="$directory"',
         config,
         ...["LD_LIBRARY_PATH", "LD_PROFILE_OUTPUT", ...keys].map(
@@ -1562,9 +1564,9 @@ for (const tool of ["rg", "git"]) {
       const result = spawnSync(
         "/bin/sh",
         [
-          "-c",
-          shell,
-          "raw-environment",
+          "-s",
+          "--",
+          octal(raw),
           node,
           helper,
           command,
@@ -1575,6 +1577,7 @@ for (const tool of ["rg", "git"]) {
           ...args,
         ],
         {
+          input: shell,
           encoding: "utf8",
           env: {
             ...f.toolEnvironment,

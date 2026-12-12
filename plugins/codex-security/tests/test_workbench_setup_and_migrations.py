@@ -502,8 +502,13 @@ def test_windows_completion_lock_retries_contention_and_unlocks_on_exception(
     monkeypatch.setattr(os, "write", contended_write)
     monkeypatch.setitem(lock.__wrapped__.__globals__, "posix_file_lock", None)
     monkeypatch.setitem(lock.__wrapped__.__globals__, "windows_file_lock", windows)
-    with pytest.raises(KeyboardInterrupt), lock(str(uuid.uuid4())):
-        raise KeyboardInterrupt
+
+    def interrupted_completion():
+        with lock(str(uuid.uuid4())):
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        interrupted_completion()
     assert calls == [("lock", 1, 0), ("lock", 1, 0), ("unlock", 1, 0)]
 
 

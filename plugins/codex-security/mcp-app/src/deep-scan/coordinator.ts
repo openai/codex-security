@@ -620,13 +620,11 @@ export class DeepScanCoordinator {
     }
     this.scheduleHeartbeat();
     if (this.terminal || this.ownershipCheck) return;
-    const ownershipCheck = this.stopAfterOwnershipChange(threadId);
-    this.ownershipCheck = ownershipCheck;
+    this.ownershipCheck = this.stopAfterOwnershipChange(threadId);
     try {
-      if (!(await ownershipCheck)) await this.checkParentRefusal();
+      if (!(await this.ownershipCheck)) await this.checkParentRefusal();
     } finally {
-      if (this.ownershipCheck === ownershipCheck)
-        this.ownershipCheck = undefined;
+      this.ownershipCheck = undefined;
     }
   }
 
