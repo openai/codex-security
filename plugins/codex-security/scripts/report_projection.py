@@ -297,6 +297,51 @@ def _bullet_section(heading: str, items: list[str]) -> list[str]:
     return ["", heading, *(f"- {_escape_block_marker(item)}" for item in items)] if items else []
 
 
+def _merged_code_evidence(finding: dict[str, Any]) -> list[dict[str, Any]]:
+    catalog: dict[str, dict[str, Any]] = {}
+    for evidence_key in ("codeEvidence", "code_evidence"):
+        code_evidence = finding.get(evidence_key)
+        if not isinstance(code_evidence, list):
+            continue
+        for evidence in code_evidence:
+            if not isinstance(evidence, dict):
+                continue
+            evidence_id = evidence.get("id")
+            if isinstance(evidence_id, str) and evidence_id:
+                catalog.setdefault(evidence_id, evidence)
+    return list(catalog.values())
+
+
+def _root_cause_sections(finding: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    for key in ("rootCause", "root_cause"):
+        if isinstance(section := finding.get(key), dict):
+            yield section
+
+
+def _finding_evidence_strength(finding: dict[str, Any]) -> int:
+    evidence = _merged_code_evidence(finding)
+    seen_ids = {item["id"] for item in evidence}
+    seen_codes = {item["code"] for item in code_evidence_rows(evidence)}
+    strength = len(evidence)
+    for section in _root_cause_sections(finding):
+        for item in embedded_code_evidence(section):
+            code = item["code"]
+            if code in seen_codes:
+                continue
+            evidence_id = item.get("id")
+            if isinstance(evidence_id, str) and evidence_id.strip():
+                if evidence_id in seen_ids:
+                    continue
+                seen_ids.add(evidence_id)
+            seen_codes.add(code)
+            strength += 1
+        code = section.get("code")
+        if isinstance(code, str) and code.strip() and code not in seen_codes:
+            seen_codes.add(code)
+            strength += 1
+    return strength
+
+
 def code_evidence_rows(*catalogs: Any) -> Iterator[dict[str, Any]]:
     """Yield evidence objects with nonblank code in their original order."""
     for items in catalogs:

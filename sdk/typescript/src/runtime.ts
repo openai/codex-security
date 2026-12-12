@@ -23,6 +23,7 @@ import {
 import { resolveBundledCodexExecutable } from "./codex-sdk-environment.js";
 import {
   abortable,
+  gitMarkerRoot,
   gitProtectionRoots,
   nullIfMissingPath,
   pathAncestors,
@@ -1338,7 +1339,7 @@ export async function setScanThread(
 
 export async function resolveScanOutputPath(
   outputDirectory: string,
-  validateTraversalLink?: (path: string) => void,
+  validateTraversalLink?: (path: string) => void | Promise<void>,
 ): Promise<string> {
   try {
     const requested = resolveInputPath(outputDirectory);
@@ -1349,9 +1350,10 @@ export async function resolveScanOutputPath(
       allowMissing: true,
     });
     requireModelSafeOutputDir(path);
-    if (validateTraversalLink && path !== resolve(requested)) {
-      await validateDirectoryLinks(requested, validateTraversalLink);
-    }
+    await validateDirectoryLinks(requested, async (location) => {
+      await validateTraversalLink?.(location);
+      await rejectCheckoutOutputLink(location);
+    });
     return path;
   } catch (error) {
     throw outputInspectionError(outputDirectory, error);
@@ -1361,7 +1363,7 @@ export async function resolveScanOutputPath(
 export async function validateOutputDir(
   outputDirectory?: string,
   archiveExisting = false,
-  validateTraversalLink?: (path: string) => void,
+  validateTraversalLink?: (path: string) => void | Promise<void>,
 ): Promise<string | null> {
   if (outputDirectory === undefined) {
     return null;
@@ -1428,10 +1430,20 @@ function outputInspectionError(
       );
 }
 
+export async function rejectCheckoutOutputLink(
+  location: string,
+): Promise<void> {
+  if (await gitMarkerRoot(dirname(location), undefined, "nearest")) {
+    throw new OutputDirectoryError(
+      "The output path cannot traverse a repository symlink.",
+    );
+  }
+}
+
 /** Check each traversed directory link at its physical location, including linked targets. */
 export async function validateDirectoryLinks(
   requested: string,
-  validateLocation: (path: string) => void,
+  validateLocation: (path: string) => void | Promise<void>,
 ): Promise<void> {
   const directories = [dirname(requested)];
   const visited = new Set<string>();
@@ -1439,14 +1451,15 @@ export async function validateDirectoryLinks(
     let directory = directories.pop()!;
     while (dirname(directory) !== directory && !visited.has(directory)) {
       visited.add(directory);
-      if (
-        (await lstat(directory).catch(nullIfMissingFileError))?.isSymbolicLink()
-      ) {
-        const parent = await realpath(
-          await resolveParentTraversal(dirname(directory)),
-        );
-        validateLocation(join(parent, basename(directory)));
-        directories.push(resolveTargetPath(await readlink(directory), parent));
+      // A missing/.. prefix can hide a subsequent link from lstat. Inspect
+      // each resolved prefix, then continue through the original spelling.
+      const path = await resolveParentTraversal(directory, {
+        allowMissing: true,
+      });
+      if ((await lstat(path).catch(nullIfMissingPath))?.isSymbolicLink()) {
+        const parent = await realpath(dirname(path));
+        await validateLocation(join(parent, basename(path)));
+        directories.push(resolveTargetPath(await readlink(path), parent));
       }
       directory = dirname(directory);
     }

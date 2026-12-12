@@ -32,6 +32,7 @@ import {
   nullIfMissingPath,
   repositoryRevision,
   resolveGitRef,
+  resolveTargetPath,
 } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
 
@@ -302,7 +303,7 @@ export async function runHostedScanInternal(
   let request: ScanExecutionRequest | undefined;
   let scanId: string | undefined;
   let stoppedStatus: "canceled" | "failed" | undefined;
-  let outputDirectory = resolve(input.outputDirectory);
+  let outputDirectory = resolveTargetPath(input.outputDirectory);
   const base = () => ({
     version: 2 as const,
     ...context,

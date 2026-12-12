@@ -255,3 +255,24 @@ describe("CLI scan prompts", () => {
     ]);
   });
 });
+
+test("nested document reads protect the entire selected checkout", async () => {
+  const { readRegularInputFile } = await import("../src/prompt-files.js");
+  await using temp = await scopedTemporaryDirectory("nested-prompt-");
+  const root = join(temp.path, "repo");
+  const nested = join(root, "sub");
+  const external = join(temp.path, "external");
+  await mkdir(nested, { recursive: true });
+  await mkdir(join(root, ".git"));
+  await mkdir(external);
+  await writeFile(join(external, "report"), "outside");
+  await writeFile(join(nested, "report"), "inside");
+  const type = process.platform === "win32" ? "junction" : "dir";
+  await symlink(external, join(root, "escape"), type);
+  await symlink(nested, join(root, "safe"), type);
+  const read = (dir: string) =>
+    readRegularInputFile(join(dir, "report"), nested);
+  await expect(read(join(root, "escape"))).rejects.toThrow("outside");
+  expect(await read(join(root, "safe"))).toBe("inside");
+  expect(await read(external)).toBe("outside");
+});

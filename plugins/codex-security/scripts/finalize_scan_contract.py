@@ -40,7 +40,12 @@ from posix_scan_local_files import (
     descriptor_relative_writes_available as _descriptor_relative_writes_available,
 )
 from posix_scan_local_files import managed_fd, stage_write
-from report_projection import _has_identity_text
+from report_projection import (
+    _finding_evidence_strength,
+    _has_identity_text,
+    _merged_code_evidence,
+    _root_cause_sections,
+)
 from review_state import checkpoint_review_state, review_state, review_summary
 from scan_schema_values import (
     matches_sealed_path_exclusion,
@@ -223,19 +228,24 @@ def _sealed_artifact_paths(scan: dict[str, Any]) -> set[str]:
 
 
 def _read_saved_threat_model(
-    scan_dir: Path, *, validate_seal: bool = True, schema_dir: Path | None = None
+    scan_dir: Path,
+    *,
+    validate_seal: bool = True,
+    schema_dir: Path | None = None,
+    manifest: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bytes] | None:
     """Read canonical content first; old documents are a read-only compatibility path."""
     scan_dir = _require_scan_directory(scan_dir)
     provenance: dict[str, Any] | None = None
     sealed_artifact_paths: set[str] | None = None
     manifest_path = scan_dir / "scan-manifest.json"
-    is_scan = manifest_path.exists() or manifest_path.is_symlink()
+    is_scan = manifest is not None or manifest_path.exists() or manifest_path.is_symlink()
     if not is_scan:
         manifest_path = scan_dir / "policy-draft.json"
     if is_scan or manifest_path.exists() or manifest_path.is_symlink():
         filename = manifest_path.name
-        manifest = _read_scan_local_json(scan_dir, filename, filename)
+        if manifest is None:
+            manifest = _read_scan_local_json(scan_dir, filename, filename)
         scan = _require_dict(manifest, "scan", "manifest") if is_scan else manifest
         if validate_seal and is_scan and manifest_is_sealed(scan):
             if "threatModel" not in scan:
@@ -247,7 +257,9 @@ def _read_saved_threat_model(
                         / "scan-manifest.schema.json",
                     )
                     return None
-            manifest, _, _, _ = _read_sealed_scan(scan_dir, schema_dir, "threat model export")
+            manifest, _, _, _ = _read_sealed_scan(
+                scan_dir, schema_dir, "threat model export", manifest
+            )
             scan = manifest["scan"]
             sealed_artifact_paths = _sealed_artifact_paths(scan)
         provenance = threat_model_provenance(manifest)
@@ -308,6 +320,15 @@ def _read_saved_threat_model(
         path = scan_dir / filename
         with os.fdopen(descriptor, "rb") as handle:
             contents = handle.read()
+        if sealed_artifact_paths is not None:
+            expected = next(
+                artifact["sha256"]
+                for artifact in scan["artifacts"]
+                if _require_portable_relative_path(artifact["path"], "sealed artifact path")
+                == filename
+            )
+            if hashlib.sha256(contents).hexdigest() != expected:
+                raise ContractError(f"{filename}: saved threat model changed during export")
         try:
             body = contents.decode("utf-8")
         except UnicodeDecodeError as exc:
@@ -323,9 +344,9 @@ def _read_saved_threat_model(
 
 
 def _require_saved_threat_model(
-    scan_dir: Path, schema_dir: Path | None
+    scan_dir: Path, schema_dir: Path | None, manifest: dict[str, Any] | None = None
 ) -> tuple[dict[str, Any], bytes]:
-    saved = _read_saved_threat_model(scan_dir, schema_dir=schema_dir)
+    saved = _read_saved_threat_model(scan_dir, schema_dir=schema_dir, manifest=manifest)
     if saved is None:
         raise ContractError("No saved threat model is available for this result.")
     return saved
@@ -2447,51 +2468,6 @@ def _sarif_primary_location(finding: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def _merged_code_evidence(finding: dict[str, Any]) -> list[dict[str, Any]]:
-    catalog: dict[str, dict[str, Any]] = {}
-    for evidence_key in ("codeEvidence", "code_evidence"):
-        code_evidence = finding.get(evidence_key)
-        if not isinstance(code_evidence, list):
-            continue
-        for evidence in code_evidence:
-            if not isinstance(evidence, dict):
-                continue
-            evidence_id = evidence.get("id")
-            if isinstance(evidence_id, str) and evidence_id:
-                catalog.setdefault(evidence_id, evidence)
-    return list(catalog.values())
-
-
-def _root_cause_sections(finding: dict[str, Any]) -> Iterator[dict[str, Any]]:
-    for key in ("rootCause", "root_cause"):
-        if isinstance(section := finding.get(key), dict):
-            yield section
-
-
-def _finding_evidence_strength(finding: dict[str, Any]) -> int:
-    evidence = _merged_code_evidence(finding)
-    seen_ids = {item["id"] for item in evidence}
-    seen_codes = {item["code"] for item in report_projection.code_evidence_rows(evidence)}
-    strength = len(evidence)
-    for section in _root_cause_sections(finding):
-        for item in report_projection.embedded_code_evidence(section):
-            code = item["code"]
-            if code in seen_codes:
-                continue
-            evidence_id = item.get("id")
-            if isinstance(evidence_id, str) and evidence_id.strip():
-                if evidence_id in seen_ids:
-                    continue
-                seen_ids.add(evidence_id)
-            seen_codes.add(code)
-            strength += 1
-        code = section.get("code")
-        if isinstance(code, str) and code.strip() and code not in seen_codes:
-            seen_codes.add(code)
-            strength += 1
-    return strength
-
-
 def _sarif_locations(finding: dict[str, Any]) -> list[dict[str, Any]]:
     primary = _sarif_primary_location(finding)
     locations = [
@@ -2774,11 +2750,15 @@ def _read_sealed_artifacts(
 
 
 def _read_sealed_scan(
-    scan_dir: Path, schema_dir: Path | None, required_for: str
+    scan_dir: Path,
+    schema_dir: Path | None,
+    required_for: str,
+    manifest: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], bytes]:
     scan_dir = _require_scan_directory(scan_dir)
     schema_dir = schema_dir or Path(__file__).resolve().parent.parent / "schemas"
-    manifest = _read_scan_local_json(scan_dir, "scan-manifest.json", "scan-manifest.json")
+    if manifest is None:
+        manifest = _read_scan_local_json(scan_dir, "scan-manifest.json", "scan-manifest.json")
     scan = _require_dict(manifest, "scan", "manifest")
     _validate_contract_refs(scan)
     if not manifest_is_sealed(scan):
@@ -2802,6 +2782,7 @@ def build_sarif_projection(
     schema_dir: Path | None = None,
     *,
     saved_count: int | None = None,
+    manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build SARIF for a sealed scan, using the optional source directory to resolve locations."""
     if source_root is not None:
@@ -2812,7 +2793,9 @@ def build_sarif_projection(
             source_root_is_directory = False
         if not source_root_is_directory:
             raise ContractError("source root: expected an existing directory")
-    manifest, findings, coverage, _ = _read_sealed_scan(scan_dir, schema_dir, "SARIF projection")
+    manifest, findings, coverage, _ = _read_sealed_scan(
+        scan_dir, schema_dir, "SARIF projection", manifest
+    )
     sarif = build_sarif(manifest, findings, source_root, coverage_mode=coverage["mode"])
     execution_successful = manifest["scan"]["status"] == "completed"
     messages = [item["reason"] for item in coverage.get("deferred", [])]
@@ -2946,6 +2929,7 @@ def build_findings_export(
     avit_template: Path | None = None,
     *,
     saved_count: int | None = None,
+    manifest: dict[str, Any] | None = None,
 ) -> bytes:
     """Return bytes for the requested export of a sealed scan.
 
@@ -2956,12 +2940,14 @@ def build_findings_export(
         raise ContractError(f"unsupported export format: {export_format}")
     if export_format == "sarif":
         return _json_bytes(
-            build_sarif_projection(scan_dir, source_root, schema_dir, saved_count=saved_count)
+            build_sarif_projection(
+                scan_dir, source_root, schema_dir, saved_count=saved_count, manifest=manifest
+            )
         )
     if source_root is not None:
         raise ContractError("source-root is only supported for SARIF exports")
     manifest, findings, coverage, findings_bytes = _read_sealed_scan(
-        scan_dir, schema_dir, f"{export_format.upper()} export"
+        scan_dir, schema_dir, f"{export_format.upper()} export", manifest
     )
     if note := report_projection.deferred_review_note(
         manifest["scan"], coverage, saved_count=saved_count
@@ -3036,6 +3022,8 @@ def write_export_output(
                 relative_output = output.relative_to(ancestor).as_posix()
                 break
         else:
+            if any((parent / "scan-manifest.json").is_file() for parent in output.parents):
+                raise ContractError("The export output path belongs to another scan.")
             write_scan_local_bytes(
                 output.parent,
                 output.name,
@@ -3412,6 +3400,8 @@ def main() -> int:
     parser.add_argument("--export-format", choices=[*sorted(EXPORT_PATHS), "md"])
     parser.add_argument("--avit-template", type=Path)
     parser.add_argument("--export-output", type=Path)
+    parser.add_argument("--saved-scan-id", help=argparse.SUPPRESS)
+    parser.add_argument("--saved-manifest-digest", help=argparse.SUPPRESS)
     parser.add_argument("--saved-deferred-count", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--no-clobber", action="store_true")
     parser.add_argument("--export-metadata", action="store_true")
@@ -3455,12 +3445,25 @@ def main() -> int:
         if args.sarif_only:
             args.export_format, args.export_output = "sarif", args.sarif_output
         if args.export_format is not None:
+            manifest = None
+            if args.saved_scan_id is not None:
+                manifest, raw = _read_scan_local_json_bytes(
+                    args.scan_dir, "scan-manifest.json", "scan-manifest.json"
+                )
+                if _require_dict(manifest, "scan", "manifest").get("id") != args.saved_scan_id:
+                    raise ContractError("The saved scan ID changed before export.")
+                if args.saved_manifest_digest is not None and (
+                    f"sha256:{hashlib.sha256(raw).hexdigest()}" != args.saved_manifest_digest
+                ):
+                    raise ContractError("The sealed scan manifest changed after completion.")
             if args.export_artifact == "threat-model":
                 if args.export_format != "md":
                     parser.error("threat-model exports require --export-format md")
                 if args.source_root is not None:
                     parser.error("source-root is only supported for SARIF exports")
-                description, contents = _require_saved_threat_model(args.scan_dir, args.schema_dir)
+                description, contents = _require_saved_threat_model(
+                    args.scan_dir, args.schema_dir, manifest
+                )
             else:
                 contents = build_findings_export(
                     args.scan_dir,
@@ -3469,6 +3472,7 @@ def main() -> int:
                     args.schema_dir,
                     avit_template=args.avit_template,
                     saved_count=args.saved_deferred_count,
+                    manifest=manifest,
                 )
             if args.export_output is None:
                 sys.stdout.buffer.write(contents)

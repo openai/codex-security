@@ -696,3 +696,46 @@ test.each([false, true])(
     expect((await reload(archived.scan_dir)).findings).toEqual(first.findings);
   },
 );
+
+test("a checkout link cannot archive an external import directory", async () => {
+  const f = await fixture();
+  const repo = join(f.root, "repo");
+  const external = join(f.root, "external");
+  await mkdir(join(repo, ".git"), { recursive: true });
+  await mkdir(join(external, "scan"), { recursive: true });
+  await writeFile(join(external, "scan", "marker"), "saved");
+  const link = join(repo, "reports");
+  await symlink(external, link, "junction");
+  for (const archiveExisting of [false, true]) {
+    await expect(
+      f.run({ outputDir: join(link, "scan"), archiveExisting }),
+    ).rejects.toThrow("repository symlink");
+  }
+  expect(await readFile(join(external, "scan", "marker"), "utf8")).toBe(
+    "saved",
+  );
+  if (process.platform !== "win32") {
+    await expect(
+      f.run({ outputDir: repo + "/missing/../reports/../new", dryRun: true }),
+    ).rejects.toThrow("repository symlink");
+    await writeFile(join(repo, "findings.csv"), f.source);
+    await expect(
+      f.run({ sourcePath: link + "/../findings.csv", dryRun: true }),
+    ).rejects.toThrow("directory links");
+  }
+});
+
+test("archival cannot move a registered child or its sealed artifacts", async () => {
+  const f = await fixture();
+  const parent = join(f.root, "scans");
+  const child = join(parent, "child");
+  const scan = await f.save({ outputDir: child });
+  for (const outputDir of [parent, join(child, "artifacts")]) {
+    await expect(f.save({ outputDir, archiveExisting: true })).rejects.toThrow(
+      "overlapping",
+    );
+  }
+  expect(await f.saved(scan.manifest.scan.id)).toMatchObject({
+    scanDir: child,
+  });
+});

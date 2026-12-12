@@ -342,6 +342,8 @@ def export_findings(
             saved["savedDeferredCount"] = saved_count
     if getattr(args, "validate_only", False):
         # SDK/CLI exports use their requested destination without modifying saved artifacts.
+        if scan["seal_manifest_digest"]:
+            saved["manifestDigest"] = scan["seal_manifest_digest"]
         return {"scan": saved}
     if artifact == "threat-model":
         path = scan_dir / "exports" / "threatmodel.md"

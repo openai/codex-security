@@ -11,12 +11,12 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, extname, join, resolve } from "node:path";
+import { basename, extname, join } from "node:path";
 import { unzipSync } from "fflate";
 import { SaxesParser } from "saxes";
 import { ConfigurationError, errorMessage } from "./errors.js";
 import { checkDocumentPath, type DocumentRootSource } from "./prompt-files.js";
-import { expandHome } from "./runtime.js";
+import { resolveInputPath, resolveParentTraversal } from "./runtime.js";
 import {
   documentSourceRoot,
   gitMarkerRoot,
@@ -72,7 +72,7 @@ export async function readKnowledgeBaseSnapshot(
       signal?.throwIfAborted();
       if (!requested.trim())
         throw new Error("Knowledge base paths cannot be empty.");
-      const path = resolve(expandHome(requested));
+      const path = resolveInputPath(requested);
       const metadata = await lstat(path);
       if (metadata.isSymbolicLink()) {
         throw new Error(
@@ -85,7 +85,7 @@ export async function readKnowledgeBaseSnapshot(
         );
       }
 
-      const source = await realpath(path);
+      const source = await realpath(await resolveParentTraversal(path));
       if (path !== source) {
         if (typeof roots === "string")
           roots = [await documentSourceRoot(roots, signal)];
