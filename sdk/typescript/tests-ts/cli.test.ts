@@ -526,6 +526,8 @@ describe("CLI", () => {
       "verify-fix [findings...]",
       "patch [issues...]",
       "findings false-positive <occurrenceId>",
+      "findings list",
+      "findings show <occurrenceId>",
       "scans list [repository]",
       "scans show [scanId]",
       "scans rerun [scanId]",
@@ -1396,7 +1398,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
       title: "Login",
       severity: { level: "critical" },
       findingId: "internal-id",
-      occurrenceId: "internal-occ",
+      occurrenceId: "occ_saved",
       locations: [{ path: "auth.ts", startLine: 34 }],
       knownSince: "2026-06-14T22:00:00-02:00",
       knownScanIds: [first, "abcdefgh-middle", last],
@@ -1474,6 +1476,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
       );
       expect(text.match(/Known since/g)).toHaveLength(1);
       expect(text).toContain("Basket! WARNING FORGED ROW");
+      expect(text).toContain("ID occ_saved");
       expect(text).not.toMatch(/internal-|\x1b/);
     }
     expect(compact).toContain("↔ 1 related finding, kept separate");

@@ -118,6 +118,9 @@ def test_feedback_is_scoped_to_explained_false_positives(workspace, tmp_path):
 
     with sqlite3.connect(state / "workbench.sqlite3") as db:
         db.execute("UPDATE scans SET status='failed' WHERE id=?", (previous["scanId"],))
+    assert feedback(state, current["scanId"]) == [row]
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
+        db.execute("UPDATE scans SET seal_manifest_digest=NULL WHERE id=?", (previous["scanId"],))
     assert feedback(state, current["scanId"]) == []
 
 
@@ -245,6 +248,9 @@ def test_later_offset_completion_supersedes_false_positive_feedback(tmp_path):
     assert feedback(state, current) == []
     with sqlite3.connect(state / "workbench.sqlite3") as db:
         db.execute("UPDATE finding_triage SET updated_at='2025-02-01T11:00:00.0001Z'")
+    # A clock edit cannot reverse rediscovery. A subsequent decision can.
+    assert feedback(state, current) == []
+    close_finding(state, occurrence, "false_positive", "Reviewed again")
     assert feedback(state, current)[0]["sourceScanId"] == earlier["scanId"]
     assert [s["scanId"] for s in run_workbench(state, "list-scans")["scans"]] == [
         current,

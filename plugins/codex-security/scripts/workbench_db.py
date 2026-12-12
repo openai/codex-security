@@ -35,6 +35,7 @@ except ModuleNotFoundError:  # pragma: no cover
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import deep_scan_workbench as deep_scan
+import workbench_finding_results as finding_results
 import workbench_native_indexes as native_indexes
 import workbench_progress as progress
 import workbench_publication as publication
@@ -48,14 +49,11 @@ from finalize_scan_contract import (
     FindingScope,
     RecoverableContractError,
     _prepare_scan_finalization,
-    _require_scan_directory,
     _write_prepared_scan_finalization,
     finalize_scan,
     manifest_is_sealed,
     open_scan_local_file_descriptor,
 )
-from finding_preview import bounded_finding_details
-from report_projection import WRITEUP_REPORT_PATH_RE
 from windows_scan_local_files import pin_replay_metadata
 from workbench import handoff
 from workbench.storage import (
@@ -68,21 +66,13 @@ from workbench_cli import parse_args
 from workbench_constants import (
     ARTIFACTS,
     CLAIM_LEASE_SECONDS,
-    FINDING_ABSOLUTE_PATH_BYTES,
-    FINDING_LEVEL_BYTES,
-    FINDING_LOCATION_ORDER_SQL,
-    FINDING_LOCATION_PATH_BYTES,
-    FINDING_LOCATION_ROLE_BYTES,
-    FINDING_LOCATIONS_LIMIT,
-    FINDING_REMEDIATION_BYTES,
-    FINDING_SUMMARY_BYTES,
-    FINDING_TITLE_BYTES,
     FINDINGS_RESULT_LIMIT,
     SQLITE_RETRY_ATTEMPTS,
 )
 from workbench_feedback import FALSE_POSITIVE_FEEDBACK_PATH, get_scan_feedback
 from workbench_finding_index import index_findings
 from workbench_finding_workflows import finding_workflow, register_workflow_scan
+from workbench_native_indexes import indexed_scan_findings
 from workbench_scan_start import (
     archive_scan,
     insert_running_scan,
@@ -118,14 +108,12 @@ from workbench_setup import (
     resolve_git_commit,
     validation_selection,
 )
-from workbench_source_excerpt import finding_source_excerpt
 from workbench_source_scopes import (
     capture_source_scopes,
     expected_target_kinds,
     public_scan_recipe,
     requested_exclude_paths,
     requested_scan_paths,
-    safe_source_path,
 )
 from workbench_target import (
     checked_scan_target,
@@ -152,14 +140,15 @@ from workbench_target import (
     worktree_content_digest_for_context,
 )
 from workbench_target_state import (
+    RepositoryIdentityCache,
     RepositoryScanScope,
     backfill_security_targets,
     ensure_security_target,
     register_security_target,
     require_scan_checkout_owner,
+    saved_checkout_available,
 )
 from workbench_validation import (
-    bounded_output_text,
     encode_scan_cost,
     optional_text,
     parse_scan_cost,
@@ -172,9 +161,6 @@ from workbench_validation import (
     sqlite_busy,
     user_context_argument,
 )
-
-FINDING_ARTIFACT_DIRECTORIES_LIMIT = 80
-FINDING_ARTIFACTS_LIMIT = 40
 
 
 def now() -> str:
@@ -1860,74 +1846,130 @@ def set_finding_triage(connection: sqlite3.Connection, args: argparse.Namespace)
     with connection:
         timestamp = now()
         occurrence = require_occurrence(connection, args.occurrence_id)
+        scan = require_scan(connection, occurrence["scan_id"])
+        scan_history.require_finding_checkout_owner(connection, scan)
+        indexed_finding = indexed_scan_findings(connection, scan).get(occurrence["id"])
+        triaged_occurrences = finding_results.triage_occurrences(
+            connection, occurrence, indexed_finding
+        )
+        verification_ids = None
         if args.status == "closed":
-            remediation = remediation_state.latest_attempt(connection, occurrence["id"])
-            if (
-                remediation is not None
-                and remediation["pending_action"] is not None
-                and not (
-                    remediation["state"] == "failed"
-                    and not remediation_state.remediation_claim_is_active(remediation)
+            for checked_occurrence in triaged_occurrences:
+                remediation = remediation_state.latest_attempt(connection, checked_occurrence["id"])
+                if (
+                    remediation is not None
+                    and remediation["pending_action"] is not None
+                    and not (
+                        remediation["state"] == "failed"
+                        and not remediation_state.remediation_claim_is_active(remediation)
+                    )
+                ):
+                    raise SystemExit(
+                        "Wait for the pending remediation operation to finish before closing this finding."
+                    )
+                if (
+                    close_reason == "already_fixed"
+                    and remediation is not None
+                    and remediation["state"] == "verified"
+                ):
+                    if checked_occurrence["id"] != occurrence["id"]:
+                        if verification_ids is None:
+                            verification_ids = native_indexes.verification_occurrence_ids(
+                                connection, indexed_finding, coverage_for_comparison
+                            )
+                        if checked_occurrence["id"] not in verification_ids:
+                            continue
+                    checked_scan = require_scan(connection, checked_occurrence["scan_id"])
+                    require_remediation_checkout_unchanged(
+                        checked_scan, remediation, require_applied_content=True
+                    )
+        admission_sequence = connection.execute(
+            "SELECT COALESCE(MAX(sequence), 0) FROM scan_admissions"
+        ).fetchone()[0]
+        # The latest decision supplies feedback evidence. Append the reviewed occurrence last.
+        decision_source = (
+            indexed_finding["decision_occurrence_id"] if indexed_finding else occurrence["id"]
+        )
+        for triaged_occurrence in triaged_occurrences:
+            previous_triage = connection.execute(
+                "SELECT status, close_reason, note, "
+                "(SELECT admission_sequence FROM finding_decisions "
+                "WHERE occurrence_id = finding_triage.occurrence_id "
+                "ORDER BY decision_sequence DESC LIMIT 1) AS admission_sequence "
+                "FROM finding_triage WHERE occurrence_id = ?",
+                (triaged_occurrence["id"],),
+            ).fetchone()
+            changed = (
+                previous_triage is None
+                or (
+                    triaged_occurrence["id"] == occurrence["id"]
+                    and decision_source != occurrence["id"]
                 )
-            ):
-                raise SystemExit(
-                    "Wait for the pending remediation operation to finish before closing this finding."
+                or (indexed_finding is not None and indexed_finding["status"] != args.status)
+                or (
+                    args.status == "open"
+                    and previous_triage["admission_sequence"] != admission_sequence
                 )
-            if (
-                close_reason == "already_fixed"
-                and remediation is not None
-                and remediation["state"] == "verified"
-            ):
-                scan = require_scan(connection, occurrence["scan_id"])
-                require_remediation_checkout_unchanged(
-                    scan,
-                    remediation,
-                    require_applied_content=True,
+                or (
+                    previous_triage["status"],
+                    previous_triage["close_reason"],
+                    previous_triage["note"],
                 )
-        previous_triage = connection.execute(
-            "SELECT status, close_reason, note FROM finding_triage WHERE occurrence_id = ?",
-            (occurrence["id"],),
-        ).fetchone()
-        if previous_triage is None or (
-            previous_triage["status"],
-            previous_triage["close_reason"],
-            previous_triage["note"],
-        ) != (args.status, close_reason, note):
+                != (args.status, close_reason, note)
+            )
+            if not changed:
+                continue
+            decision_source = triaged_occurrence["id"]
             connection.execute(
                 """
                 INSERT INTO finding_decisions (
-                    id, occurrence_id, status, close_reason, note, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    id, occurrence_id, status, close_reason, note, created_at,
+                    decision_sequence, scan_sequence, admission_sequence
+                ) VALUES (?, ?, ?, ?, ?, ?,
+                    (SELECT COALESCE(MAX(decision_sequence), 0) + 1 FROM finding_decisions),
+                    (SELECT COALESCE(MAX(rowid), 0) FROM scans), ?)
                 """,
                 (
                     str(uuid.uuid4()),
-                    occurrence["id"],
+                    triaged_occurrence["id"],
+                    args.status,
+                    close_reason,
+                    note,
+                    timestamp,
+                    admission_sequence,
+                ),
+            )
+            connection.execute(
+                """
+                INSERT INTO finding_triage (occurrence_id, status, close_reason, note, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(occurrence_id) DO UPDATE SET
+                    status = excluded.status,
+                    close_reason = excluded.close_reason,
+                    note = excluded.note,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    triaged_occurrence["id"],
                     args.status,
                     close_reason,
                     note,
                     timestamp,
                 ),
             )
-        connection.execute(
-            """
-            INSERT INTO finding_triage (occurrence_id, status, close_reason, note, updated_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(occurrence_id) DO UPDATE SET
-                status = excluded.status,
-                close_reason = excluded.close_reason,
-                note = excluded.note,
-                updated_at = excluded.updated_at
-            """,
-            (occurrence["id"], args.status, close_reason, note, timestamp),
-        )
     return scan_context(connection, occurrence["scan_id"], occurrence["id"])
 
 
 def require_finding_open(connection: sqlite3.Connection, occurrence_id: str) -> None:
-    triage = connection.execute(
-        "SELECT status FROM finding_triage WHERE occurrence_id = ?",
-        (occurrence_id,),
-    ).fetchone()
+    occurrence = require_occurrence(connection, occurrence_id)
+    scan = require_scan(connection, occurrence["scan_id"])
+    scan_history.require_finding_checkout_owner(connection, scan)
+    triage = indexed_scan_findings(connection, scan).get(occurrence_id)
+    if triage is None:
+        triage = connection.execute(
+            "SELECT status FROM finding_triage WHERE occurrence_id = ?",
+            (occurrence_id,),
+        ).fetchone()
     if triage is not None and triage["status"] == "closed":
         raise SystemExit("Reopen this finding before requesting remediation.")
 
@@ -2141,8 +2183,8 @@ def set_finding_remediation(
     summary = optional_text(args.summary, maximum=2400)
     verification_summary = optional_text(args.verification_summary, maximum=2400)
     with connection:
+        # An owned attempt may finish after a saved match inherits a triage closure.
         occurrence = require_occurrence(connection, args.occurrence_id)
-        require_finding_open(connection, occurrence["id"])
         scan = require_scan(connection, occurrence["scan_id"])
         current = remediation_state.require_request(connection, request_id, occurrence)
         if current["version"] != args.expected_version:
@@ -2187,7 +2229,6 @@ def set_finding_remediation(
             connection.execute("BEGIN IMMEDIATE")
             timestamp = now()
             occurrence = require_occurrence(connection, args.occurrence_id)
-            require_finding_open(connection, occurrence["id"])
             replace_failure_summary = current["state"] == "failed" and args.state != "failed"
             # Verification retains the owned claim. Failure retains the action for a retry.
             updated = connection.execute(
@@ -2292,7 +2333,7 @@ def assigned_remediation_context(
         return {"occurrenceId": occurrence_id, "requestId": request_id, "version": written_version}
     if state.get("pendingAction") in ("generate", "verify"):
         # List previews may abbreviate criteria. Assigned workers need every original test.
-        details = read_finding_details(occurrence["details_json"])
+        details = finding_results.read_finding_details(occurrence["details_json"])
         if "remediationTests" in details:
             finding["remediationTests"] = details["remediationTests"]
     return {
@@ -2570,7 +2611,7 @@ def scan_context(
     if (
         scan["status"] == "running"
         and scan["mode"] != "deep"
-        and scan_local_regular_file(scan_dir, FALSE_POSITIVE_FEEDBACK_PATH)
+        and finding_results.scan_local_regular_file(scan_dir, FALSE_POSITIVE_FEEDBACK_PATH)
     ):
         context["reviewerFeedbackPath"] = str(scan_dir / FALSE_POSITIVE_FEEDBACK_PATH)
     if (
@@ -2585,7 +2626,35 @@ def scan_context(
     return context
 
 
+def scan_finding_triage(
+    connection: sqlite3.Connection, scan: sqlite3.Row, through_scan: sqlite3.Row | None = None
+) -> dict[str, dict[str, Any]]:
+    return finding_results.scan_finding_triage(
+        connection, scan, indexed_scan_findings(connection, scan, through_scan=through_scan)
+    )
+
+
 def get_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[str, Any]:
+    scan = require_scan(connection, args.scan_id)
+    if getattr(args, "check_target", False):
+        require_scan_target_unchanged(scan)
+    if getattr(args, "metadata_only", False):
+        owner = scan_history.scan_has_current_owner(
+            connection, scan, RepositoryIdentityCache(connection)
+        )
+        return {
+            "scan": {
+                "scanId": scan["id"],
+                "scanDir": scan["scan_dir"],
+                "targetPath": scan["target_path"],
+                "progress": {"status": "canceled" if scan["canceled_at"] else scan["status"]},
+                "checkoutAvailable": saved_checkout_available(connection, scan, owner),
+                "remediationAvailable": owner and remediation_availability(scan)[0],
+            }
+        }
+    context_claim = getattr(args, "context_claim_token", None)
+    if args.occurrence_id is not None:
+        scan_history.require_finding_checkout_owner(connection, scan)
     if getattr(args, "progress_only", False):
         scan = connection.execute(
             """
@@ -2622,7 +2691,6 @@ def get_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[s
         return assigned_remediation_context(
             connection, scan_id, args.occurrence_id, request_id, action_token
         )
-    context_claim = getattr(args, "context_claim_token", None)
     model_thread = getattr(args, "model_thread_id", None)
     if context_claim is not None:
         scan = require_scan(connection, args.scan_id)
@@ -2661,6 +2729,8 @@ def get_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[s
         model_thread_id=model_thread,
         include_investigation_policy=True,
     )
+    if args.occurrence_id is None and result["scan"]["findings"]:
+        scan_history.require_finding_checkout_owner(connection, scan)
     if result["scan"]["progress"]["status"] != "running":
         scan = require_scan(connection, args.scan_id)
         include_details = (
@@ -2687,6 +2757,7 @@ def get_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[s
 
 def list_findings(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[str, Any]:
     scan = require_scan(connection, args.scan_id)
+    scan_history.require_finding_checkout_owner(connection, scan)
     backfill_legacy_finding_details(connection, scan)
     # Keep the rows, total and related findings on one snapshot after any legacy writes.
     if connection.in_transaction:
@@ -2699,6 +2770,13 @@ def list_findings(connection: sqlite3.Connection, args: argparse.Namespace) -> d
 def _finding_page(
     connection: sqlite3.Connection, scan: sqlite3.Row, args: argparse.Namespace
 ) -> dict[str, Any]:
+    indexed = indexed_scan_findings(connection, scan)
+    connection.create_function(
+        "codex_security_aggregate_status",
+        2,
+        lambda occurrence_id, status: indexed.get(occurrence_id, {}).get("status", status),
+        deterministic=True,
+    )
     limit = args.limit
     occurrence_hash = getattr(args, "occurrence_hash", None)
     rows = scan_history.finding_occurrence_rows(
@@ -2711,12 +2789,14 @@ def _finding_page(
         severity=args.severity,
         sort=getattr(args, "sort", None),
         status=args.status,
+        aggregate_status=True,
     )
     conditions, values = scan_history.finding_occurrence_conditions(
         scan["id"],
         query=args.query,
         severity=args.severity,
         status=args.status,
+        aggregate_status=True,
         occurrence_hash=occurrence_hash,
     )
     total = connection.execute(
@@ -2733,7 +2813,13 @@ def _finding_page(
     return {
         "findingsPage": {
             "findings": [
-                finding_result(connection, scan, row, related=relations.get(row["id"], []))
+                finding_result(
+                    connection,
+                    scan,
+                    row,
+                    indexed_finding=indexed.get(row["id"]),
+                    related=relations.get(row["id"], []),
+                )
                 for row in rows
             ],
             "limit": limit,
@@ -2800,6 +2886,15 @@ def _scan_result(
             raise SystemExit("This finding does not belong to the selected scan.")
         if all(row["id"] != occurrence["id"] for row in occurrence_rows):
             occurrence_rows.append(occurrence)
+    indexed_findings = (
+        indexed_scan_findings(connection, scan)
+        if occurrence_rows
+        and (
+            scan["status"] == "complete"
+            or (scan["status"] == "failed" and scan["seal_manifest_digest"] is not None)
+        )
+        else {}
+    )
     severity_counts = {
         row["severity"]: row["count"]
         for row in connection.execute(
@@ -2815,6 +2910,9 @@ def _scan_result(
     finding_count = sum(severity_counts.values())
     remediation_available, remediation_unavailable_reason = remediation_availability(scan)
     progress_result, review_updated_at = progress.scan_progress_result(connection, scan)
+    current_target = connection.execute(
+        "SELECT current_path FROM security_targets WHERE id = ?", (scan["target_id"],)
+    ).fetchone()
     relations = scan_history.finding_relations(
         connection, scan["id"], (row["id"] for row in occurrence_rows)
     )
@@ -2830,7 +2928,13 @@ def _scan_result(
         "failureMessage": scan["failure_message"],
         "lifecycle": json.loads(scan["lifecycle_json"]),
         "findings": [
-            finding_result(connection, scan, row, related=relations.get(row["id"], []))
+            finding_result(
+                connection,
+                scan,
+                row,
+                indexed_finding=indexed_findings.get(row["id"]),
+                related=relations.get(row["id"], []),
+            )
             for row in occurrence_rows
         ],
         "findingCount": finding_count,
@@ -2856,13 +2960,18 @@ def _scan_result(
         "scanId": scan["id"],
         "scope": scan["scope"],
         "targetPath": scan["target_path"],
+        **(
+            {"currentTargetPath": current_target["current_path"]}
+            if current_target is not None and current_target["current_path"] != scan["target_path"]
+            else {}
+        ),
         "targetRevision": scan["target_revision"],
         "targetSummary": scan["target_summary"],
         "updatedAt": max(
             scan["updated_at"],
             scan["progress_updated_at"],
             review_updated_at,
-            finding_management_updated_at(connection, scan["id"]) or "",
+            scan_history.finding_management_updated_at(connection, scan["id"]) or "",
             key=scan_history.activity_timestamp_key,
         ),
         "userContext": scan["user_context"],
@@ -2921,7 +3030,7 @@ def backfill_legacy_finding_details(connection: sqlite3.Connection, scan: sqlite
     updates = []
     for row in legacy_rows:
         finding = by_occurrence.get(row["id"])
-        if not legacy_finding_matches(row, finding):
+        if not finding_results.legacy_finding_matches(row, finding):
             continue
         updates.append(
             (
@@ -2954,211 +3063,37 @@ def backfill_legacy_finding_details(connection: sqlite3.Connection, scan: sqlite
             )
 
 
-def legacy_finding_matches(row: sqlite3.Row, finding: Any) -> bool:
-    if not isinstance(finding, dict):
-        return False
-    return (
-        finding.get("findingId") == row["finding_id"]
-        and finding.get("title") == row["title"]
-        and finding.get("summary") == row["summary"]
-        and finding.get("remediation") == row["remediation"]
-        and finding["severity"]["level"] == row["severity"]
-        and finding["confidence"]["level"] == row["confidence"]
-    )
-
-
 def finding_result(
     connection: sqlite3.Connection,
     scan: sqlite3.Row,
     occurrence: sqlite3.Row,
     *,
-    related: list[dict[str, Any]] | None,
+    full_details: bool = False,
+    indexed_finding: dict[str, Any] | None = None,
+    related: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    details = bounded_finding_details(read_finding_details(occurrence["details_json"]))
-    confidence = details.get("confidence")
-    confidence = confidence if isinstance(confidence, dict) else {}
-    severity = details.get("severity")
-    severity = severity if isinstance(severity, dict) else {}
-    locations = []
-    excerpt_locations = []
-    try:
-        target = require_scan_target_identity(scan)
-    except SystemExit:
-        target = None
-    for row in connection.execute(
-        f"""
-        SELECT relative_path, start_line, end_line, role
-        FROM finding_locations
-        WHERE occurrence_id = ?
-        ORDER BY {FINDING_LOCATION_ORDER_SQL}
-        LIMIT ?
-        """,
-        (occurrence["id"], FINDING_LOCATIONS_LIMIT),
-    ):
-        display_path = bounded_output_text(row["relative_path"], FINDING_LOCATION_PATH_BYTES)
-        if display_path == row["relative_path"]:
-            excerpt_locations.append(
-                {
-                    "endLine": row["end_line"],
-                    "path": row["relative_path"],
-                    "role": row["role"],
-                    "startLine": row["start_line"],
-                }
+    if full_details:
+        indexed_finding = indexed_scan_findings(connection, scan).get(occurrence["id"])
+    return finding_results.finding_result(
+        connection,
+        scan,
+        occurrence,
+        full_details=full_details,
+        indexed_finding=indexed_finding,
+        remediation_state=finding_remediation_result(connection, occurrence["id"]),
+        related=(
+            related
+            if related is not None
+            else scan_history.finding_relations(connection, scan["id"], (occurrence["id"],)).get(
+                occurrence["id"], []
             )
-        absolute_path = safe_source_path(target, row["relative_path"]) if target else None
-        location = {
-            "endLine": row["end_line"],
-            "path": display_path,
-            "role": (
-                bounded_output_text(row["role"], FINDING_LOCATION_ROLE_BYTES)
-                if row["role"] is not None
-                else None
-            ),
-            "startLine": row["start_line"],
-        }
-        if absolute_path is not None:
-            location["absolutePath"] = bounded_output_text(
-                absolute_path, FINDING_ABSOLUTE_PATH_BYTES
-            )
-        locations.append(location)
-    result = {
-        **details,
-        "confidence": {
-            **confidence,
-            "level": bounded_output_text(occurrence["confidence"], FINDING_LEVEL_BYTES),
-        },
-        "createdAt": occurrence["created_at"],
-        "findingId": occurrence["finding_id"],
-        "locations": locations,
-        "occurrenceId": occurrence["id"],
-        "remediationState": finding_remediation_result(connection, occurrence["id"]),
-        "remediation": bounded_output_text(occurrence["remediation"], FINDING_REMEDIATION_BYTES),
-        "severity": {
-            **severity,
-            "level": bounded_output_text(occurrence["severity"], FINDING_LEVEL_BYTES),
-        },
-        "summary": bounded_output_text(occurrence["summary"], FINDING_SUMMARY_BYTES),
-        "title": bounded_output_text(occurrence["title"], FINDING_TITLE_BYTES),
-        "triage": finding_triage_result(connection, occurrence["id"]),
-    }
-    if related is not None:
-        matches, known_since, known_scan_ids = scan_history.finding_matches(
-            connection, occurrence["id"], scan["id"], scan["started_at"]
-        )
-        if matches:
-            result["matches"] = matches
-            result["knownSince"] = known_since
-            result["knownScanIds"] = known_scan_ids
-        if related:
-            result["related"] = related
-    source_excerpt = finding_source_excerpt(
-        scan, target, excerpt_locations, requested_scan_paths(scan)
+        ),
     )
-    if source_excerpt:
-        result["sourceExcerpt"] = source_excerpt
-    artifact_paths = finding_artifact_paths(Path(scan["scan_dir"]), details)
-    result["artifactPaths"] = artifact_paths
-    return result
 
 
-def finding_artifact_paths(scan_dir: Path, details: dict[str, Any]) -> list[str]:
-    writeup = details.get("writeup")
-    report_path = writeup.get("reportPath") if isinstance(writeup, dict) else None
-    if not isinstance(report_path, str) or not WRITEUP_REPORT_PATH_RE.fullmatch(report_path):
-        return []
-    artifacts = [report_path] if scan_local_regular_file(scan_dir, report_path) else []
-
-    # Appending to the bounded list visits siblings before their descendants.
-    directories = [PurePosixPath(report_path).parent / "poc"]
-    visited = 0
-    while visited < len(directories):
-        directory = directories[visited]
-        visited += 1
-        try:
-            root = _require_scan_directory(scan_dir / directory)
-        except (ContractError, RuntimeError):
-            continue
-        _, children, files = next(os.walk(root), (None, [], []))
-        for name in sorted(files):
-            path = (directory / name).as_posix()
-            if scan_local_regular_file(scan_dir, path):
-                artifacts.append(path)
-                if len(artifacts) >= FINDING_ARTIFACTS_LIMIT:
-                    return artifacts
-        for name in sorted(children):
-            if len(directories) >= FINDING_ARTIFACT_DIRECTORIES_LIMIT:
-                break
-            if not os.path.islink(root / name):
-                directories.append(directory / name)
-    return artifacts
-
-
-def scan_local_regular_file(scan_dir: Path, relative_path: str) -> bool:
-    try:
-        if len(relative_path.encode("utf-8")) > FINDING_LOCATION_PATH_BYTES:
-            return False
-        os.close(open_scan_local_file_descriptor(scan_dir, relative_path, "scan artifact"))
-        return True
-    except (OSError, ValueError):
-        return False
-
-
-def read_finding_details(value: str) -> dict[str, Any]:
-    try:
-        details = json.loads(value, parse_constant=reject_non_finite_json)
-    except (TypeError, ValueError):
-        return {}
-    return details if isinstance(details, dict) else {}
-
-
-finding_management_updated_at = scan_history.finding_management_updated_at
-
-
-finding_triage_result = scan_history.finding_triage_result
-
-
-def finding_remediation_result(
-    connection: sqlite3.Connection, occurrence_id: str
-) -> dict[str, Any]:
-    row = connection.execute(
-        """
-        SELECT remediation.request_id, remediation.state, remediation.version,
-            remediation.base_revision, remediation.pending_action,
-            remediation.pending_action_claimed_at, remediation.pending_action_claim_token,
-            remediation.pending_action_delivered_at,
-            remediation.patch_path, remediation.patch_digest, remediation.summary,
-            remediation.verification_summary, remediation.updated_at, scans.scan_dir
-        FROM finding_remediation_attempts AS remediation
-        JOIN finding_occurrences AS occurrences ON occurrences.id = remediation.occurrence_id
-        JOIN scans ON scans.id = occurrences.scan_id
-        WHERE remediation.occurrence_id = ?
-        ORDER BY remediation.created_at DESC, remediation.rowid DESC
-        LIMIT 1
-        """,
-        (occurrence_id,),
-    ).fetchone()
-    if row is None:
-        return {"state": "idle"}
-    patch, patch_stats = patch_artifact_preview(
-        Path(row["scan_dir"]), row["patch_path"], row["patch_digest"]
-    )
-    return {
-        "baseRevision": row["base_revision"],
-        "actionClaimedAt": row["pending_action_claimed_at"],
-        "actionClaimToken": row["pending_action_claim_token"],
-        "actionDeliveredAt": row["pending_action_delivered_at"],
-        "pendingAction": row["pending_action"],
-        "patchDigest": row["patch_digest"],
-        "patchPath": row["patch_path"],
-        "patch": patch,
-        "patchStats": patch_stats,
-        "requestId": row["request_id"],
-        "state": row["state"],
-        "summary": row["summary"],
-        "updatedAt": row["updated_at"],
-        "verificationSummary": row["verification_summary"],
-        "version": row["version"],
-    }
+finding_remediation_result = partial(
+    remediation_state.finding_remediation_result, open_scan_file=open_scan_local_file
+)
 
 
 def patch_artifact_preview(
@@ -3175,7 +3110,7 @@ def available_artifact_path(scan_dir: Path, candidate: Path) -> Path | None:
         relative = candidate.relative_to(scan_dir).as_posix()
     except (SystemExit, ValueError):
         return None
-    return candidate if scan_local_regular_file(scan_dir, relative) else None
+    return candidate if finding_results.scan_local_regular_file(scan_dir, relative) else None
 
 
 def artifact_path(scan_dir: Path, file_name: str, *, required: bool) -> Path | None:
@@ -3242,7 +3177,10 @@ def require_canonical_scan_directory(scan_dir: Path) -> Path:
     return scan_dir
 
 
-_WORKBENCH_PUBLICATION_CONTEXT = _WORKBENCH_DB_CONTEXT = SimpleNamespace(**globals())
+_WORKBENCH_PUBLICATION_CONTEXT = SimpleNamespace(**globals(), finding_triage=scan_finding_triage)
+
+
+_WORKBENCH_DB_CONTEXT = SimpleNamespace(**globals())
 
 
 def main(*, before_archive: Callable[[], None] | None = None) -> None:
@@ -3278,7 +3216,9 @@ def main(*, before_archive: Callable[[], None] | None = None) -> None:
     command_targets = tuple(
         Path(value).expanduser()
         for field in ("target_path", "repository")
-        if (value := getattr(args, field, None))
+        for raw in (getattr(args, field, None),)
+        for value in (raw if isinstance(raw, list) else [raw])
+        if value
     )
     with (
         closing(
@@ -3286,6 +3226,7 @@ def main(*, before_archive: Callable[[], None] | None = None) -> None:
                 deferred=args.command
                 in {
                     "get-scan",
+                    "get-finding",
                     "read-scan-usage",
                     "list-scans",
                     "database-info",
@@ -3368,9 +3309,27 @@ def main(*, before_archive: Callable[[], None] | None = None) -> None:
         elif args.command == "start-headless-standard-scan":
             result = _start_prompt_driven_scan(connection, args, headless_standard=True)
         elif args.command == "get-scan":
-            if args.check_target:
-                require_scan_target_unchanged(require_scan(connection, args.scan_id))
             result = get_scan(connection, args)
+        elif args.command == "get-finding":
+            occurrence = require_occurrence(connection, args.occurrence_id)
+            scan = require_scan(connection, occurrence["scan_id"])
+            current_target = scan_history.require_finding_checkout_owner(connection, scan)
+            backfill_legacy_finding_details(connection, scan)
+            occurrence = require_occurrence(connection, occurrence["id"])
+            result = {
+                "scan": {
+                    "findings": [finding_result(connection, scan, occurrence, full_details=True)],
+                    "scanDir": scan["scan_dir"],
+                    "scanId": scan["id"],
+                    "targetPath": scan["target_path"],
+                    **(
+                        {"currentTargetPath": current_target["target_path"]}
+                        if current_target is not None
+                        and current_target["target_path"] != scan["target_path"]
+                        else {}
+                    ),
+                }
+            }
         elif args.command == "rename-scan":
             result = scan_history.rename_scan(
                 connection, require_scan(connection, args.scan_id), args.name
@@ -3405,6 +3364,7 @@ def main(*, before_archive: Callable[[], None] | None = None) -> None:
                 args,
                 require_scan=require_scan,
                 read_coverage=coverage_for_comparison,
+                finding_triage=scan_finding_triage,
                 backfill_finding_details=backfill_legacy_finding_details,
                 include_matching_inputs=args.include_matching_inputs,
                 require_matches=args.require_matches,
@@ -3416,6 +3376,7 @@ def main(*, before_archive: Callable[[], None] | None = None) -> None:
                 now=now,
                 require_scan=require_scan,
                 read_coverage=coverage_for_comparison,
+                finding_triage=scan_finding_triage,
             )
         elif args.command in {"prepare-scan-completion", "complete-scan"}:
             result = complete_scan(

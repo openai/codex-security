@@ -95,6 +95,41 @@ function insertScan(
     .run(id, workspace, target, id);
 }
 
+test("migration records first admission through both terminal publication routes", (t) => {
+  const database = memory(t, 65);
+  insertScan(database);
+  database.exec("UPDATE scans SET status = 'complete'");
+  applyMigrations(database);
+  const admitted = database
+    .prepare("SELECT sequence FROM scan_admissions WHERE scan_id = 'scan'")
+    .get()!.sequence;
+  database.exec("UPDATE scans SET seal_manifest_digest = 'synthetic-seal'");
+  assert.equal(
+    database
+      .prepare("SELECT sequence FROM scan_admissions WHERE scan_id = 'scan'")
+      .get()!.sequence,
+    admitted,
+  );
+  database.exec("DELETE FROM scans WHERE id = 'scan'; DELETE FROM workspaces;");
+  insertScan(database);
+  database.exec("UPDATE scans SET status = 'failed'");
+  assert.equal(
+    database.prepare("SELECT COUNT(*) AS total FROM scan_admissions").get()!
+      .total,
+    0,
+  );
+  database.exec(
+    "UPDATE scans SET seal_manifest_digest = 'synthetic-retained-seal'",
+  );
+  assert.ok(
+    Number(
+      database
+        .prepare("SELECT sequence FROM scan_admissions WHERE scan_id = 'scan'")
+        .get()!.sequence,
+    ) > Number(admitted),
+  );
+});
+
 test("thread binding resolves full scan IDs and unambiguous prefixes", async (t) => {
   const { bindScanThread } = (await importSource(
     "src/workbench/scan-thread.ts",

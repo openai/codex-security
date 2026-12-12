@@ -166,6 +166,10 @@ See [saved scan files](cli.md#understand-scan-scope-and-follow-up-work)
 for the current and legacy layouts. Reports and logs can include source code,
 vulnerability details and credentials. Review them before sharing.
 
+The TypeScript SDK exposes `ScanResult.repositoryFindings` as an optional
+post-scan summary. Scripts can browse saved history through the CLI’s paginated
+`--json` output.
+
 Saved-history excerpts use scanned Git objects without fetching missing data.
 Working-tree diff scans omit excerpts, as do historical scans whose source or
 scope cannot be established. Unambiguous older scans remain readable. An omitted
@@ -313,6 +317,17 @@ on the scan to choose a program explicitly. When discovery cannot verify the
 model's programs, the scan reports the Standard fallback through `onWarning`.
 Resuming with a different program raises a configuration error. Custom
 launchers keep their native defaults. See [Cyber access programs](cli.md#select-a-cyber-access-program).
+
+The SDK refreshes its `sdk-marketplace` directory before installing. Custom
+sources inside it are rejected to avoid deleting the source, except for the
+staged `plugins/codex-security` directory itself.
+
+To enable Daybreak on Codex 0.163.0 or later, set `codexOverrides.daybreak: true`.
+The toggle defaults off; an explicit `false` keeps it off. The setting reaches
+Deep Scan discovery workers, including resumed workers. Scans use
+isolated configuration, so a desktop toggle or personal Codex configuration does
+not configure an SDK scan. See [Daybreak opt-in](cli.md#daybreak-opt-in) for
+CLI, project-file, and direct plugin configuration.
 
 Deep Scan workers, including resumed workers, inherit per-scan provider,
 authentication, environment, and executable settings with read-only permissions.

@@ -62,7 +62,7 @@ export async function resolveCompletedScan(
 ): Promise<SavedScan> {
   if (scanId === "latest") scanId = await latestCompletedScanId(dependencies);
   const context = await dependencies.runWorkbench(
-    workbenchArgs("get-scan", { scanId }),
+    workbenchArgs("get-scan", { scanId, metadataOnly: true }),
   );
   const scan = context["scan"];
   if (!isJsonObject(scan) || typeof scan["scanId"] !== "string") {

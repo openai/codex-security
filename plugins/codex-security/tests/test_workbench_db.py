@@ -26,6 +26,7 @@ from workbench_test_support import (
     empty_target_paths,
     empty_target_scan,
     fail_scan,
+    finding_detail,
     get_scan,
     git_head,
     git_in,
@@ -797,6 +798,7 @@ def test_filesystem_identity_reads_saved_windows_hex_and_legacy_integer_values()
 
 def test_completed_scan_disables_remediation_after_checkout_revision_changes(
     tmp_path: Path,
+    workbench_api,
 ) -> None:
     state_dir = tmp_path / "state"
     target = tmp_path / "target"
@@ -850,6 +852,11 @@ def test_completed_scan_disables_remediation_after_checkout_path_is_replaced(
         target.symlink_to(original, target_is_directory=True)
     else:
         shutil.copytree(original, target)
+        reject("checkout owner", get_scan, state_dir, scan_id)
+        reject(
+            "checkout owner", RemediationRequest(state_dir, occurrence_id).start, str(uuid.uuid4())
+        )
+        return
 
     refreshed = get_scan(state_dir, scan_id)["scan"]
     assert refreshed["remediationAvailable"] is False
@@ -1701,17 +1708,24 @@ def test_writeup_and_poc_projection_keeps_safe_artifacts_and_omits_escaped_sourc
         f"findings/{slug}/poc/README.md",
         f"findings/{slug}/poc/scripts/reproduce.py",
         *(f"findings/{slug}/poc/fixtures/samples/{index:02}.txt" for index in range(40)),
-    ][:40]
-    assert finding["artifactPaths"] == expected
+    ]
+    assert finding_detail(state, finding["occurrenceId"])["artifactPaths"] == expected
+    assert finding["artifactPaths"] == expected[:40]
     if os.name != "nt" and sys.platform != "darwin":
         # A supplemental file with a non-UTF-8 name cannot be served through JSON.
         (poc / os.fsdecode(b"caf\xe9.txt")).write_text("Supplemental fixture.\n")
-        assert get_scan(state, scan_id)["scan"]["findings"][0]["artifactPaths"] == expected
+        assert get_scan(state, scan_id)["scan"]["findings"][0]["artifactPaths"] == expected[:40]
 
     moved = report.parent.rename(outside / "review")
     report.parent.symlink_to(moved, target_is_directory=True)
     monkeypatch.setattr(os, "walk", lambda root: pytest.fail(f"Unexpected directory walk: {root}"))
-    assert workbench_api["finding_artifact_paths"](scan_dir, findings["findings"][0]) == []
+    for full_details in (False, True):
+        assert (
+            workbench_api["finding_results"].finding_artifact_paths(
+                scan_dir, findings["findings"][0], full_details=full_details
+            )
+            == []
+        )
 
 
 # The 2048-byte display limit cuts through the first multibyte character,
@@ -1816,7 +1830,9 @@ def test_source_excerpt_at_last_source_line(tmp_path, workbench_api, source, exp
     target = tmp_path / "target"
     revision = commit_source_fixture(target, source.encode() if isinstance(source, str) else source)
     scan = {"target_revision": revision, "target_snapshot_digest": None, "diff_target_kind": None}
-    excerpt = partial(workbench_api["finding_source_excerpt"], scan, target, scopes=["."])
+    excerpt = partial(
+        workbench_api["finding_results"].finding_source_excerpt, scan, target, scopes=["."]
+    )
     assert excerpt([{"path": "README.md", "startLine": last}]) == expected
     assert excerpt([{"path": "README.md", "startLine": last + 1}]) is None
 
