@@ -642,6 +642,93 @@ testPosix(
   },
 );
 
+test("preserves Unicode names in directories and explicit external files", async () => {
+  const root = await temporaryDirectory();
+  const name = "\uFEFF文\uFFFD.md";
+  await source(root, join("\uFEFFnested", name), "guide");
+  const external = await document("guide-\uFFFD.md", "external");
+  const snapshot = await readKnowledgeBaseSnapshot([root, external]);
+  expect(snapshot.documents).toEqual({
+    [`0-${name}.txt`]: "guide",
+    "1-guide-\uFFFD.md.txt": "external",
+  });
+  // Bun's path.join converts a lone surrogate to the replacement character.
+  const malformed = `${dirname(external)}${sep}guide-\uD800.md`;
+  await expect(documents(malformed)).rejects.toThrow("UTF-8");
+});
+
+function malformedPath(prefix: string): Buffer {
+  return Buffer.concat([Buffer.from(prefix), Buffer.from([0xff])]);
+}
+
+test.skipIf(process.platform !== "linux").each(["directory", "file"])(
+  "rejects a malformed %s name before opening a sibling link",
+  async (kind) => {
+    const root = await temporaryDirectory();
+    const outside = await temporaryDirectory();
+    const file = await source(outside, "private.md", "external sentinel");
+    await source(root, "nested/guide.md", "guide");
+    const prefix = join(root, "nested/context-");
+    await symlink(kind === "directory" ? outside : file, prefix + "\uFFFD");
+    const raw = malformedPath(prefix);
+    if (kind === "directory") await mkdir(raw);
+    else await writeFile(raw, "context");
+    try {
+      await expect(readKnowledgeBaseSnapshot([root])).rejects.toThrow(
+        `Invalid UTF-8 entry under ${join(root, "nested")}`,
+      );
+    } finally {
+      await filesystem.rm(raw, { recursive: true });
+    }
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "rejects a malformed canonical path through a selected parent alias",
+  async () => {
+    const root = await temporaryDirectory();
+    const prefix = join(root, "docs-");
+    const raw = malformedPath(prefix);
+    const alias = join(root, "selected");
+    await source(prefix + "\uFFFD", "guide.md", "wrong sibling");
+    await mkdir(raw);
+    try {
+      await writeFile(Buffer.concat([raw, Buffer.from("/guide.md")]), "guide");
+      await symlink(raw, alias);
+      await expect(documents(join(alias, "guide.md"))).rejects.toThrow("UTF-8");
+    } finally {
+      await filesystem.rm(raw, { recursive: true });
+    }
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "an external alias cannot hide a checkout link behind a malformed target",
+  async () => {
+    const repository = await temporaryDirectory();
+    await mkdir(join(repository, ".git"));
+    const outside = await temporaryDirectory();
+    await source(outside, "docs/private.md", "external sentinel");
+    const prefix = join(repository, "link-");
+    await mkdir(prefix + "\uFFFD");
+    const raw = malformedPath(prefix);
+    const alias = join(outside, "alias");
+    await symlink(outside, raw);
+    try {
+      await symlink(raw, alias);
+      for (const path of ["docs", "docs/private.md"]) {
+        const selected = join(alias, path);
+        expect(await filesystem.realpath(selected)).toBe(join(outside, path));
+        await expect(
+          readKnowledgeBaseSnapshot([selected], undefined, repository),
+        ).rejects.toThrow("UTF-8");
+      }
+    } finally {
+      await filesystem.unlink(raw);
+    }
+  },
+);
+
 testPosix("does not follow symbolic links", async () => {
   const root = await temporaryDirectory();
   const source = join(root, "scope.md");

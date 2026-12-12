@@ -1,4 +1,4 @@
-import { lstat, readdir } from "node:fs/promises";
+import { lstat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, posix } from "node:path";
 import { z } from "zod";
@@ -15,7 +15,9 @@ import {
   gitOutput,
   normalizeRepository,
   normalizeTarget,
+  readDirectoryEntries,
   resolveTargetPath,
+  utf8EntryName,
   validatedGitEnvironment,
 } from "./targets.js";
 
@@ -331,24 +333,12 @@ async function inventoryFiles(
     signal?.throwIfAborted();
     const directory = pending.pop()!;
     const directoryPath = join(repository, directory);
-    // Bun's buffer encoding omits Dirent metadata even with withFileTypes.
-    const entries = process.versions["bun"]
-      ? await readdir(directoryPath, {
-          withFileTypes: true,
-          encoding: process.platform === "win32" ? "utf8" : "latin1",
-        })
-      : await readdir(directoryPath, {
-          withFileTypes: true,
-          encoding: "buffer",
-        });
+    const entries = await readDirectoryEntries(directoryPath);
     for (const entry of entries) {
       if (!entry.isDirectory() && !entry.isFile()) continue;
-      const name =
-        typeof entry.name === "string"
-          ? process.platform === "win32"
-            ? entry.name
-            : utf8.decode(Buffer.from(entry.name, "latin1"))
-          : utf8.decode(entry.name);
+      const name = utf8EntryName(entry.name);
+      if (name === null)
+        throw new TypeError(`Invalid UTF-8 entry under ${directoryPath}.`);
       if (name === ".git") continue;
       const path = directory ? `${directory}/${name}` : name;
       if (entry.isDirectory()) pending.push(path);

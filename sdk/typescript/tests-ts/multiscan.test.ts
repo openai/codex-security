@@ -1523,6 +1523,38 @@ second,${source.path},${source.revision}
     expect(await readFile(manifest, "utf8")).toBe(before);
   });
 
+  test.skipIf(process.platform !== "linux")(
+    "rejects a non-UTF-8 source behind an alias before starting another row",
+    async () => {
+      const { paths } = await repositoryFixture("ordinary");
+      const second = await repository(paths.root, "second");
+      const alias = join(paths.root, "alias");
+      const raw = Buffer.concat([
+        Buffer.from(second.path),
+        Buffer.from([0xff]),
+      ]);
+      await rename(second.path, raw);
+      try {
+        await symlink(raw, alias);
+        await filesystem.appendFile(
+          paths.input,
+          `second,${alias},${second.revision}\n`,
+        );
+        const run = mock(completeRun);
+        await expect(runMultiscan(options(paths, client(run)))).rejects.toThrow(
+          `UTF-8: ${alias}`,
+        );
+        expect(run).not.toHaveBeenCalled();
+        await expect(access(paths.output)).rejects.toHaveProperty(
+          "code",
+          "ENOENT",
+        );
+      } finally {
+        await rename(raw, second.path);
+      }
+    },
+  );
+
   test("rejects malformed inventory and unsafe paths before creating a campaign", async () => {
     const paths = await fixture();
     const run = mock(completeRun);

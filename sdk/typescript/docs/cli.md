@@ -793,8 +793,10 @@ model call. Missing hints abstain; invalid hints produce per-finding owner error
 Use the separate `suggest-owners` command for explicit owner-only jobs.
 
 Repeat `--knowledge-base PATH` for context: UTF-8 text files (including JSON and
-SARIF), PDF, DOCX, or directories. Directory traversal skips other binary files;
-explicit unsupported binary files are rejected. Supplying `--knowledge-base`
+SARIF), PDF, DOCX, or directories. Use valid UTF-8 paths, including file and
+directory names within the selected directories and link targets used to check
+checkout boundaries. Directory traversal skips other binary files. Explicit
+unsupported binary files are rejected. Supplying `--knowledge-base`
 replaces the configured context list. CLI context, prompt, and output paths resolve
 from the invocation directory. Bulk scans share this context with every repository.
 Select external documents directly. Links in a checkout
@@ -1907,8 +1909,14 @@ and includes prior recorded usage in its cost estimate.
 
 Bulk scans use clean shallow checkouts and support repository/path scopes.
 Bulk checkout, scan, and recovery processes select host tools outside every local
-source and campaign checkout. Inventory uses an external ripgrep executable or
-the copy shipped with the selected Codex installation.
+source and campaign checkout. Because all rows share these tool restrictions,
+each local repository path must resolve to a valid UTF-8 path, including through
+directory links. A malformed path stops the campaign before any row starts,
+even without a prompt file or knowledge base. Rename the affected directory
+or remove its row from the inventory before retrying.
+
+Inventory uses an external ripgrep executable or the copy shipped with the
+selected Codex installation.
 
 On POSIX, campaign processes and script-based inventory tools search readable
 tool directories. Launchers must be readable so their shebang interpreters can

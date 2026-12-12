@@ -61,6 +61,7 @@ import {
   gitProtectionRoots,
   normalizeExcludedPaths,
   nullIfMissingPath,
+  realpathUtf8,
   UNSUPPORTED_GIT_ENVIRONMENT,
   resolveTargetPath,
   type ScanMode,
@@ -229,6 +230,8 @@ export async function runMultiscan(
   const localSources = [
     ...new Set(tasks.map((task) => task.repository).filter(isAbsolute)),
   ];
+  // All rows share tool lookup, so even a skipped row's enclosing checkout
+  // must be protected before the first row can start.
   const worktrees = await Promise.all(
     localSources.map((source) => gitProtectionRoots(source, options.signal)),
   );
@@ -321,7 +324,7 @@ async function bulkDocumentRoots(
   const roots: string[] = [];
   for (const repository of new Set(tasks.map((task) => task.repository))) {
     if (!isAbsolute(repository)) continue;
-    const source = await realpath(repository).catch(nullIfMissingPath);
+    const source = await realpathUtf8(repository).catch(nullIfMissingPath);
     if (source === null) {
       // Git also accepts an omitted .git suffix; wholly missing rows fail at checkout.
       if (await lstat(repository + ".git").catch(nullIfMissingPath))

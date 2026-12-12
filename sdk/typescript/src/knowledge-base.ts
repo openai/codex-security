@@ -4,7 +4,6 @@ import {
   mkdtemp,
   open,
   readFile,
-  readdir,
   realpath,
   rm,
   stat,
@@ -22,6 +21,10 @@ import {
   gitMarkerRoot,
   isGitMetadataDirectory,
   nullIfMissingFile,
+  readDirectoryEntries,
+  realpathUtf8,
+  requireUtf8Path,
+  utf8EntryName,
 } from "./targets.js";
 
 const DOCUMENT_EXTENSIONS = new Set([
@@ -72,6 +75,7 @@ export async function readKnowledgeBaseSnapshot(
       signal?.throwIfAborted();
       if (!requested.trim())
         throw new Error("Knowledge base paths cannot be empty.");
+      requireUtf8Path("Document path", requested);
       const path = resolve(expandHome(requested));
       const metadata = await lstat(path);
       if (metadata.isSymbolicLink()) {
@@ -85,7 +89,7 @@ export async function readKnowledgeBaseSnapshot(
         );
       }
 
-      const source = await realpath(path);
+      const source = await realpathUtf8(path);
       if (path !== source) {
         if (typeof roots === "string")
           roots = [await documentSourceRoot(roots, signal)];
@@ -195,17 +199,18 @@ async function discover(
 ): Promise<string[]> {
   signal?.throwIfAborted();
   const documents: string[] = [];
-  const entries = await readdir(directory, { withFileTypes: true });
+  const entries = await readDirectoryEntries(directory);
   signal?.throwIfAborted();
   for (const entry of entries) {
     signal?.throwIfAborted();
-    if (
-      (process.platform === "win32" ? entry.name.toLowerCase() : entry.name) ===
-      ".git"
-    )
+    if (!entry.isDirectory() && !entry.isFile()) continue;
+    const name = utf8EntryName(entry.name);
+    if (name === null)
+      throw new Error(`Invalid UTF-8 entry under ${directory}.`);
+    if ((process.platform === "win32" ? name.toLowerCase() : name) === ".git")
       continue;
-    const path = join(directory, entry.name);
-    if (entry.name.toLowerCase() === ".git") {
+    const path = join(directory, name);
+    if (name.toLowerCase() === ".git") {
       const marker = await stat(join(directory, ".git"), {
         bigint: true,
       }).catch(nullIfMissingFile);
@@ -223,12 +228,12 @@ async function discover(
       for (const document of await discover(path, signal)) {
         documents.push(document);
       }
-    } else if (entry.isFile()) {
+    } else {
       // Office keeps a "~$" owner file next to each open document.
-      if (entry.name.startsWith("~$")) continue;
-      if (entry.name.startsWith("._") && (await isAppleDouble(path))) continue;
+      if (name.startsWith("~$")) continue;
+      if (name.startsWith("._") && (await isAppleDouble(path))) continue;
       // LibreOffice keeps a ".~lock.<name>#" file next to each open document.
-      if (/^\.~lock\..+#$/s.test(entry.name)) continue;
+      if (/^\.~lock\..+#$/s.test(name)) continue;
       if (!DOCUMENT_EXTENSIONS.has(extname(path).toLowerCase())) {
         const bytes = await readFile(path, {
           flag: constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
