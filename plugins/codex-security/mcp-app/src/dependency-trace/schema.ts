@@ -1,6 +1,7 @@
 import * as z from "zod/v4";
 
 const text = z.string().trim().min(1);
+const path = z.string().regex(/\S/u, "Expected a nonblank path.");
 
 export const traceInputSchema = z
   .strictObject({
@@ -15,7 +16,7 @@ export const traceInputSchema = z
         "Known bare name of a local input-producing call; with symbol, check candidate flow to that sink within one file.",
       ),
     paths: z
-      .array(text)
+      .array(path)
       .min(1)
       .optional()
       .describe(
@@ -30,7 +31,7 @@ export const traceInputSchema = z
         "Literal source import or wrapper names. Search directories for any term and the operation, then pass those files to OpenGrep in batches. This is initial source discovery even at zero hops.",
       ),
     files: z
-      .array(text)
+      .array(path)
       .min(1)
       .optional()
       .describe(
