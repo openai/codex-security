@@ -48,6 +48,7 @@ class _CacheLimits:
     unclassified_outputs: int = 0
     inputs: int = 0
     outputs: int = 0
+    read_limit: tuple[int, int, int] | None = None
 
     def for_receipt(
         self,
@@ -164,6 +165,17 @@ class _CacheLimits:
         self.reads = min(self.reads, self.combined - self.known_writes)
         self.writes = min(self.writes, self.combined - self.known_reads)
         self.combined = min(self.combined, self.reads + self.writes)
+
+        self.read_limit = (self.inputs, self.outputs, self.reads)
+
+    def fits_earlier_reads(self, previous: dict[str, int]) -> bool:
+        # A later response that omits reads cannot explain reads already
+        # present in a copy of the parent at the earlier thread total.
+        if self.read_limit is not None:
+            inputs, outputs, limit = self.read_limit
+            if previous["inputTokens"] <= inputs and previous["outputTokens"] <= outputs:
+                return previous["cachedInputTokens"] <= limit
+        return previous["cachedInputTokens"] <= self.reads
 
     def fits_reasoning(self, count: int, thread: dict[str, int] | None) -> bool:
         # Only an omitted thread count can be filled from a snapshot.
@@ -336,6 +348,12 @@ class _LateResponses:
         # Only thread limits span turns. Keep the active turn's bounds intact.
         if limits is not None:
             limits.include_late(turn, delta, self.prior)
+            # Missing fields in a later response leave earlier confirmed
+            # counts in place. An explicit correction still takes precedence.
+            counts["cachedInputTokens"] = max(counts["cachedInputTokens"], limits.known_reads)
+            counts["reasoningOutputTokens"] = max(
+                counts["reasoningOutputTokens"], limits.known_reasoning
+            )
         self.pending = _CacheLimits()
         self.partial = False
         self.gap = None
@@ -452,18 +470,16 @@ def _match_thread_snapshot(
             and limits.reads_missing
             and previous["inputTokens"] <= snapshot["inputTokens"]
             and previous["outputTokens"] <= snapshot["outputTokens"]
-            and previous["cachedInputTokens"] <= limits.reads
+            and limits.fits_earlier_reads(previous)
         ):
             baseline["cachedInputTokens"] = max(
                 baseline["cachedInputTokens"], previous["cachedInputTokens"]
             )
-        for field, minimum in (
-            ("cachedInputTokens", limits.known_reads),
-            ("cacheWriteInputTokens", limits.known_writes),
-        ):
-            if snapshot[field] < minimum:
-                missing = missing | {field}
-                baseline[field] = max(baseline[field], minimum)
+        baseline["cachedInputTokens"] = max(baseline["cachedInputTokens"], limits.known_reads)
+        baseline["cacheWriteInputTokens"] = max(
+            baseline["cacheWriteInputTokens"], limits.known_writes
+        )
+        return _match_cache_snapshot(snapshot, missing, baseline, None, limits)
     if limits is None or thread is None or not _same_token_totals(thread, snapshot):
         return _with_receipt_details(snapshot, missing, baseline)
     # A parent can have the same totals. Check reasoning separately so a
@@ -494,6 +510,18 @@ def _match_thread_snapshot(
         baseline["reasoningOutputTokens"] = limits.known_reasoning
     if not limits.fits_reasoning(snapshot["reasoningOutputTokens"], thread):
         missing = missing | {"reasoningOutputTokens"}
+    return _match_cache_snapshot(snapshot, missing, baseline, thread, limits)
+
+
+def _match_cache_snapshot(
+    snapshot: dict[str, int],
+    missing: set[str],
+    baseline: dict[str, int],
+    thread: dict[str, int] | None,
+    limits: _CacheLimits,
+) -> tuple[dict[str, int] | None, set[str]]:
+    # Reads and writes share the same input tokens. If the pair cannot fit,
+    # use the worker's counts for both fields.
     filled, remaining = _with_receipt_details(snapshot, missing, baseline)
     if filled is None or not limits.fits_cache(filled, thread):
         missing = missing | {"cachedInputTokens", "cacheWriteInputTokens"}
