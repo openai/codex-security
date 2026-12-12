@@ -1,6 +1,6 @@
 /// <reference lib="esnext.disposable" preserve="true" />
 import { preloadIntegrationClients } from "./integration-clients.js";
-import { pricingWarning } from "./observed-runtime.js";
+import { isPricingWarning, pricingWarning } from "./observed-runtime.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 
 import { isSafeNonNegativeInteger as safeInteger } from "./value.js";
@@ -78,11 +78,13 @@ import {
   accountStatus,
   isChatGPTLogin,
   configuredCodexHome,
+  configuredEnvironmentEntry,
   environmentEntry,
   CodexLoginHandle,
   loginApiKey as persistApiKey,
   prepareLoginConfig,
   logout as codexLogout,
+  OPENAI_KEY_VARIABLES,
   withoutOpenAiApiKeys,
   type AccountStatus,
 } from "./auth.js";
@@ -235,11 +237,7 @@ import {
   type KnowledgeBaseSnapshot,
 } from "./knowledge-base.js";
 import { scanInputIdentity, saveScanKnowledge } from "./scan-inputs.js";
-import {
-  FindingWorkflow,
-  scanArtifactDigest,
-  workflowDigest,
-} from "./finding-workflow.js";
+import { FindingWorkflow, workflowDigest } from "./finding-workflow.js";
 import { reviewSqliteHome } from "./deduplication/codex-review.js";
 import {
   ScanResult,
@@ -1034,8 +1032,13 @@ export class CodexSecurity {
     if (state.scanId && state.scanDir) {
       let metadata = state.stages.scan.result as ScanMetadata | undefined;
       let completed = state.stages.scan.status === "completed";
+      let expectedManifestDigest: string | undefined;
       if (!completed) {
         const { scan, recipe } = await workflow.registeredScan(state.scanId);
+        // Sealing can finish before the workflow has bound an artifact digest.
+        // Authenticate recovery against the seal of the original registered scan.
+        if (typeof scan["sealManifestDigest"] === "string")
+          expectedManifestDigest = scan["sealManifestDigest"];
         notifyScanLifecycle(options, scan, true);
         completed =
           (scan["progress"] as JsonObject | undefined)?.["status"] ===
@@ -1052,13 +1055,25 @@ export class CodexSecurity {
         const contract = await loadContract(state.scanDir, {
           pluginRoot: await bundledPluginRoot(),
           expectedScanId: state.scanId,
+          expectedManifestDigest,
           signal,
         });
-        const verified = await workflow.bind({
-          artifactDigest: scanArtifactDigest(contract),
-        });
+        const target = contract.manifest.scan.target;
+        if (
+          local.target.base !== undefined &&
+          (local.target.base !== target.baseRevision ||
+            local.target.head !== target.headRevision)
+        )
+          throw new CodexSecurityError(
+            "The diff revisions changed. Use a new workflow ID.",
+          );
         metadata ??= { threadId: "", turnResult: { status: "completed" } };
-        await workflow.complete("scan", metadata);
+        const verified = await workflow.completeScan(
+          contract,
+          state.scanDir,
+          metadata,
+          "replay",
+        );
         const result = new ScanResult({
           ...contract,
           scanDir: state.scanDir,
@@ -1089,12 +1104,7 @@ export class CodexSecurity {
         ownerSuggestionsError: result.ownerSuggestionsError,
       };
       await workflow.protectArtifacts(result.scanDir);
-      await workflow.bind({
-        scanId: result.manifest.scan.id,
-        scanDir: result.scanDir,
-        artifactDigest: scanArtifactDigest(result),
-      });
-      await workflow.complete("scan", metadata);
+      await workflow.completeScan(result, result.scanDir, metadata, "fresh");
       return result;
     } catch (error) {
       await workflow.fail("scan", error, metadata);
@@ -2363,7 +2373,7 @@ export class CodexSecurity {
       pricingContext?: ScanPricingContext;
       threadId: string | null;
     } | null = null;
-    let preparedTargetWarnings: string[] = [];
+    let preparedTargetWarnings: unknown;
     let runPostScan: (() => ReturnType<CodexThreadLike["runStreamed"]>) | null =
       null;
     let activeScan: RegisteredScan | null = null;
@@ -2490,20 +2500,26 @@ export class CodexSecurity {
       // and token limits against any additional usage discovered at sealing.
       const { usage, complete, missingThreadCount, coverageScope, warnings } =
         savedScanMeasurement(saved ?? {});
-      // An absent legacy snapshot says nothing about live coverage. A newly
-      // discovered, unmeasured thread disproves a previously complete total.
+      // Partial accounting can invalidate the live total even within one
+      // thread. Older workbenches also marked price-only gaps as partial.
+      const priceOnly =
+        usage !== null &&
+        !missingThreadCount &&
+        warnings?.every(
+          (code) =>
+            code === "cost_estimate_covers_earlier_usage" ||
+            isPricingWarning(code),
+        );
+      const incomplete = saved?.["coverage"] === "partial" && !priceOnly;
       const prior = latestMeasurement;
-      const newGap =
-        prior?.coverage === "complete" &&
-        saved?.["coverage"] === "partial" &&
-        missingThreadCount &&
-        (warnings?.includes("usage_scope_incomplete") ||
-          coverageScope?.some((id) => !prior.coverageScope?.includes(id)));
-      if (newGap)
+      if (incomplete && prior?.coverage === "complete")
         recordMeasurement({
           ...prior,
           coverage: "partial",
-          missingThreadCount,
+          missingThreadCount: missingThreadCount ?? prior.missingThreadCount,
+          ...(warnings && {
+            warnings: [...new Set([...(prior.warnings ?? []), ...warnings])],
+          }),
           coverageScope: [
             ...new Set([
               ...(prior.coverageScope ?? []),
@@ -2520,25 +2536,12 @@ export class CodexSecurity {
       const verifyCoverage = maxTokens !== undefined || price !== undefined;
       const error =
         budgetError(usage?.total_tokens, cost, complete) ??
-        (newGap && verifyCoverage ? incompleteBudget() : undefined);
+        (incomplete && verifyCoverage ? incompleteBudget() : undefined);
       if (error) {
         runPostScan = null;
         throw error;
       }
       return latestMeasurement;
-    };
-    const reportWarnings = (completion: JsonObject, fallback?: string) => {
-      const targets = new Set([
-        ...preparedTargetWarnings,
-        ...scanWarnings(completion["targetWarnings"]),
-      ]);
-      const warnings = scanWarnings(asRecord(completion["scan"])?.["warnings"]);
-      if (!warnings.length && fallback) warnings.push(fallback);
-      for (const warning of warnings)
-        warn(
-          warning,
-          targets.has(warning) ? { kind: "target_changed" } : undefined,
-        );
     };
     try {
       const checkOpen = (): void => {
@@ -4215,7 +4218,7 @@ export class CodexSecurity {
             }
             throw error;
           }
-          preparedTargetWarnings = scanWarnings(preparation["targetWarnings"]);
+          preparedTargetWarnings = preparation["targetWarnings"];
           return snapshot.usage;
         },
         onScanStarted: options.onScanStarted,
@@ -4272,7 +4275,7 @@ export class CodexSecurity {
           },
         });
       }
-      reportWarnings(completion);
+      notifyCompletionWarnings(options, completion, preparedTargetWarnings);
       scanProgressTracker?.stop();
       if (runPostScan !== null) {
         const followUp = runPostScan;
@@ -4559,7 +4562,12 @@ export class CodexSecurity {
           ).catch(() => null);
           if (result) {
             result.requestedCyberAccessProgram = cyberAccessProgram;
-            reportWarnings(completion, failure.message);
+            notifyCompletionWarnings(
+              options,
+              completion,
+              preparedTargetWarnings,
+              failure.message,
+            );
             return result;
           }
         }
@@ -5933,7 +5941,7 @@ export class CodexSecurity {
         output_tokens: 0,
       };
       const cost = estimateScanCost(model, usage, pricingContext);
-      await workbench(
+      const preparation = await workbench(
         workbenchOptions,
         workbenchArgs("prepare-scan-completion", { scanId }),
       );
@@ -5946,18 +5954,11 @@ export class CodexSecurity {
       activeScan = undefined;
       const completedScan = completion["scan"];
       notifyScanLifecycle(options, completedScan);
-      if (isRecord(completedScan) && Array.isArray(completedScan["warnings"])) {
-        for (const warning of completedScan["warnings"]) {
-          if (typeof warning === "string")
-            notifyObserver(options, "onWarning")(
-              warning,
-              Array.isArray(completion["targetWarnings"]) &&
-                completion["targetWarnings"].includes(warning)
-                ? { kind: "target_changed" }
-                : undefined,
-            );
-        }
-      }
+      notifyCompletionWarnings(
+        options,
+        completion,
+        preparation["targetWarnings"],
+      );
       const result = await collectResult(
         {
           status: "completed",
@@ -6298,10 +6299,7 @@ export function createSecurity(
 
 // Scan settings accept case-insensitive environment keys on every platform.
 export function scanCodexHome(environment: ProcessEnvironment): string {
-  return configuredCodexHome({
-    ...environment,
-    CODEX_HOME: environmentValue(environment, "CODEX_HOME"),
-  });
+  return configuredCodexHome(environment);
 }
 
 export async function initialCredentialsAvailable(
@@ -6713,8 +6711,7 @@ function trustedAccessWarning(
 ): string {
   const apiOrganization =
     (authentication?.method === "api_key" &&
-      (authentication.source === "OPENAI_API_KEY" ||
-        authentication.source === "CODEX_API_KEY")) ||
+      OPENAI_KEY_VARIABLES.includes(authentication.source.toUpperCase())) ||
     (authentication?.method === "stored_credentials" &&
       authentication.credentialType === "api_key");
   const applicationUrl = apiOrganization
@@ -7362,10 +7359,29 @@ export function selectedScanEnvironment(
   return selected;
 }
 
-function scanWarnings(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter((item): item is string => typeof item === "string")
-    : [];
+function notifyCompletionWarnings(
+  options: ScanOptions,
+  completion: JsonObject,
+  preparedTargetWarnings: unknown,
+  fallback?: string,
+): void {
+  const messages = (value: unknown): string[] =>
+    Array.isArray(value)
+      ? value.filter((item): item is string => typeof item === "string")
+      : [];
+  const scan = completion["scan"];
+  const warnings = isRecord(scan) ? messages(scan["warnings"]) : [];
+  if (!warnings.length && fallback !== undefined) warnings.push(fallback);
+  // Older workbenches may only classify a restored target during preparation.
+  const targetWarnings = new Set([
+    ...messages(preparedTargetWarnings),
+    ...messages(completion["targetWarnings"]),
+  ]);
+  for (const warning of warnings)
+    notifyObserver(options, "onWarning")(
+      warning,
+      targetWarnings.has(warning) ? { kind: "target_changed" } : undefined,
+    );
 }
 
 function notifyScanLifecycle(
@@ -7496,12 +7512,10 @@ function environmentApiKeyEntry(
     return value?.trim() ? { source: providerEnvKey, value } : null;
   }
   const keys =
-    providerEnvKey === undefined
-      ? ["OPENAI_API_KEY", "CODEX_API_KEY"]
-      : [providerEnvKey];
+    providerEnvKey === undefined ? OPENAI_KEY_VARIABLES : [providerEnvKey];
   for (const requested of keys) {
-    const value = environmentValue(environment, requested)?.trim();
-    if (value) return { source: requested, value };
+    const entry = configuredEnvironmentEntry(environment, requested);
+    if (entry) return { source: entry.source, value: entry.value.trim() };
   }
   return null;
 }
@@ -8199,17 +8213,5 @@ export function environmentValue(
   environment: ProcessEnvironment,
   requested: string,
 ): string | undefined {
-  const exact = environment[requested];
-  if (exact !== undefined && exact.trim() !== "") return exact;
-  const upper = requested.toUpperCase();
-  for (const [name, value] of Object.entries(environment)) {
-    if (
-      name.toUpperCase() === upper &&
-      value !== undefined &&
-      value.trim() !== ""
-    ) {
-      return value;
-    }
-  }
-  return undefined;
+  return configuredEnvironmentEntry(environment, requested)?.value;
 }
