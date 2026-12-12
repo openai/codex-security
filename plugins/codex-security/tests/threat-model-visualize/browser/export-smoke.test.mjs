@@ -145,6 +145,12 @@ test('inspector keyboard navigation preserves the selected route and detection b
   assert.equal(await visibleFocus(), 'close-inspector');
   await press(' ');
   assert.equal(await visibleFocus(), 'gateway');
+  await press('Enter');
+  await evaluate(`new Promise(resolve => {
+    window.addEventListener('hashchange', () => resolve(), {once: true});
+    location.hash = '#scenario=H1';
+  })`);
+  assert.equal(await evaluate('document.activeElement.dataset.scenario'), 'H1');
   await click('[data-scenario="H1"]');
   assert.equal(await evaluate(`['.workspace', '.rail button.active', '.detail-panel'].every(selector => {
     const element = document.querySelector(selector);

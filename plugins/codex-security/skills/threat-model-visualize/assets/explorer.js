@@ -190,7 +190,7 @@ function render(active = document.activeElement) {
 function renderInspector({scenario:s, roles}) {
   const n = M.nodes.find(n => n.id === state.node);
   $('inspector').classList.toggle('hidden', !n);
-  if (!n) return;
+  if (!n) { $('inspector').innerHTML = ''; return; }
   const role = roles.nodes.get(n.id);
   $('inspector').innerHTML = `<button class="close" id="close-inspector">Close</button><div class="eyebrow">COMPONENT</div><h2>${esc(n.title)}</h2>${n.subtitle ? `<p>${esc(n.subtitle)}</p>` : ''}${role ? `<p class="source-inspect" style="--source-fill:${role.fill};--source-ink:${role.ink}"><strong>${esc(role.label)}</strong>${role.items.map(item => `<br>${esc(item.label)}${item.authority ? `: ${esc(item.authority)}` : ''}`).join('')}</p>${refs([...new Set(role.items.flatMap(item => item.evidence))])}` : ''}<p>${esc(n.description)}</p>${s ? `<p><strong>${esc(s.id)} remains selected.</strong> ${esc(s.prerequisites)}</p>` : ''}${refs(n.evidence)}`;
 }
