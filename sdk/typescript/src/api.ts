@@ -395,6 +395,7 @@ interface PreparedSession {
   scanEnvironment: ProcessEnvironment;
   authentication: ScanAuthentication;
   nativeChatGptLogin?: boolean;
+  approvalPolicy: "never" | "on-request";
   python: string;
 }
 
@@ -1770,18 +1771,17 @@ export class CodexSecurity {
         ? basename(inputs.repository)
         : undefined,
     );
-    return await this.#preflightInputs(inputs, options, "scan");
-  }
-
-  #scanApprovalPolicy(config: JsonObject, options: ScanOptions) {
-    if (this.#dependencies.hostedScan !== undefined) return "never";
-    return scanApprovalPolicy(config, notifyObserver(options, "onWarning"));
+    return await this.#preflightInputs(
+      inputs,
+      options,
+      notifyObserver(options, "onWarning"),
+    );
   }
 
   async #preflightInputs(
     inputs: LocalScanInputs,
     options: ScanOptions,
-    command: "scan" | "policy",
+    onApprovalWarning?: ScanOptions["onWarning"],
   ): Promise<ScanPreflight> {
     requireOutputOutsideRepositories(
       inputs.protectedRoots,
@@ -1813,7 +1813,8 @@ export class CodexSecurity {
       this.config,
       scanCodexHome(this.#dependencies.environment),
     );
-    if (command === "scan") this.#scanApprovalPolicy(configuration, options);
+    if (onApprovalWarning && this.#dependencies.hostedScan === undefined)
+      scanApprovalPolicy(configuration, onApprovalWarning);
     const model = scanModelConfiguration(configuration);
     validateScanCostLimit(
       options.maxCostUsd,
@@ -1888,7 +1889,7 @@ export class CodexSecurity {
       options.signal,
       inputs.gitMetadataPaths,
     );
-    const preflight = await this.#preflightInputs(inputs, options, "policy");
+    const preflight = await this.#preflightInputs(inputs, options);
     return {
       ...target,
       outputDir: preflight.outputDir,
@@ -2426,6 +2427,7 @@ export class CodexSecurity {
         signal,
         temporaryRoot,
         mode === "deep",
+        notifyObserver(options, "onWarning"),
       );
       const {
         runtime,
@@ -2435,9 +2437,9 @@ export class CodexSecurity {
         modelProvider,
         pricingContext,
         authentication,
+        approvalPolicy,
         python,
       } = session;
-      const approvalPolicy = this.#scanApprovalPolicy(effectiveConfig, options);
       let git: InspectedExecutable = {
         executable: null,
         environment: withoutProviderKey(
@@ -5106,6 +5108,7 @@ export class CodexSecurity {
     signal: AbortSignal,
     temporaryRoot?: string,
     deepScan = false,
+    onApprovalWarning?: ScanOptions["onWarning"],
   ): Promise<PreparedSession> {
     if (this.#activeOperation?.journalStarted)
       await this.#activeOperation.journalStarted;
@@ -5158,6 +5161,7 @@ export class CodexSecurity {
         apiKey: null,
         scanEnvironment: environment,
         authentication: { method: "host", verified: false },
+        approvalPolicy: "never",
         python,
       };
     }
@@ -5249,6 +5253,10 @@ export class CodexSecurity {
         scanCyberAccessConfig(requestedConfig, options.cyberAccessProgram),
         runtime.plugin,
         runtime.codexHome,
+      );
+      const approvalPolicy = scanApprovalPolicy(
+        effectiveConfig,
+        onApprovalWarning,
       );
       const resolvedConfig = resolveCodexProfile(effectiveConfig);
       const preflightConfig = scanPreflightCodexConfig(
@@ -5395,6 +5403,7 @@ export class CodexSecurity {
         scanEnvironment: helperEnvironment,
         authentication,
         nativeChatGptLogin,
+        approvalPolicy,
         python,
       };
     } catch (error) {

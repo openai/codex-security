@@ -432,15 +432,16 @@ describe("CodexSecurity orchestration", () => {
   });
 
   test.each([
-    ["never", undefined, "never"],
-    ["on-request", "never", "never"],
-    ["never", "on-request", "on-request"],
-    ["nevre", undefined, "on-request"],
-    ["nevre", "never", "never"],
-    [Infinity, undefined, "on-request"],
+    ["never", undefined, "never", null],
+    ["on-request", "never", "never", null],
+    ["never", "on-request", "on-request", null],
+    ["nevre", "never", "never", null],
+    ["nevre", undefined, "on-request", "nevre"],
+    ["never", "nevre", "on-request", "nevre"],
+    [Infinity, undefined, "on-request", "Infinity"],
   ] as const)(
     "preserves approvals from root %s and profile %s in the thread and recipe",
-    async (root, selected, expected) => {
+    async (root, selected, expected, ignored) => {
       const codexOverrides: JsonObject = { approval_policy: root };
       if (selected) {
         codexOverrides["profile"] = "review";
@@ -458,9 +459,9 @@ describe("CodexSecurity orchestration", () => {
       expect(thread.approvalPolicy).toBe(expected);
       expect(codex.config?.["approval_policy"]).toBe(expected);
       expect(recipe?.["config"]).toMatchObject({ approval_policy: expected });
-      expect(warnings).toHaveLength((selected ?? root) === expected ? 0 : 1);
-      if (warnings.length)
-        expect(warnings[0]).toContain(String(selected ?? root));
+      expect(warnings).toEqual(
+        ignored ? [expect.stringContaining(ignored)] : [],
+      );
       expect(preview).toEqual(warnings);
     },
   );

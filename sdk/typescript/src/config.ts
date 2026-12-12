@@ -340,7 +340,7 @@ export function scanApprovalPolicy(
     const profile = config["profile"];
     const context = profile == null ? "" : ` with profile ${inspect(profile)}`;
     onWarning(
-      `Ignoring approval_policy=${inspect(configured)}${context}. Local scans use ${policy} unless you select never.`,
+      `Ignoring approval_policy=${inspect(configured)}${context}. Local scans will use ${policy}.`,
     );
   }
   return policy;

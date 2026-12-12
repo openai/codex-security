@@ -224,15 +224,16 @@ test.each(["yaml", "json"])(
 
 test("info warns on stderr when scans override a selected approval policy", async () => {
   const profile = "review\u009b2J";
+  const granular = {
+    sandbox_approval: false,
+    rules: false,
+    mcp_elicitations: false,
+  };
   const input = await fixture({
     codex: {
       approval_policy: "never",
       profile,
-      profiles: {
-        [profile]: {
-          approval_policy: { granular: { sandbox_approval: false } },
-        },
-      },
+      profiles: { [profile]: { approval_policy: { granular } } },
     },
   });
   const { runCli, stdout, stderr } = createCliTest(main);
