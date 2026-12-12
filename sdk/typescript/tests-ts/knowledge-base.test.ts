@@ -53,12 +53,13 @@ async function document(name: string, contents: string | Uint8Array) {
   return source(await temporaryDirectory(), name, contents);
 }
 
-function docxBody(body: string): Uint8Array {
-  return zipSync({
-    "word/document.xml": strToU8(
-      `<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}</w:body></w:document>`,
-    ),
-  });
+function docxBody(body: string, utf16Order?: "LE" | "BE"): Uint8Array {
+  const xml = `<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}</w:body></w:document>`;
+  const bytes = utf16Order
+    ? Buffer.from("\uFEFF" + xml, "utf16le")
+    : Buffer.from(xml);
+  if (utf16Order === "BE") bytes.swap16();
+  return zipSync({ "word/document.xml": bytes });
 }
 
 function pdfContent(operators: string, form?: string): Uint8Array {
@@ -294,6 +295,17 @@ test("preserves PDF line breaks and separates words in a form", async () => {
     "Policy guide\nRequire authentication",
   ]);
 });
+
+test.each(["LE", "BE"] as const)(
+  "reads UTF-16%s DOCX document XML",
+  async (order) => {
+    const path = await document(
+      "guide.docx",
+      docxBody("<w:p><w:r><w:t>Résumé &amp; 東京 📘</w:t></w:r></w:p>", order),
+    );
+    expect(await documents(path)).toEqual(["Résumé & 東京 📘\n"]);
+  },
+);
 
 test.each([
   [
@@ -604,6 +616,11 @@ test.each([
   [
     "incomplete.docx",
     zipSync({ "README.md": strToU8("not DOCX") }),
+    "Cannot extract text from knowledge base DOCX",
+  ],
+  [
+    "invalid-utf16.docx",
+    docxBody("<w:p><w:r><w:t>\uD800</w:t></w:r></w:p>", "LE"),
     "Cannot extract text from knowledge base DOCX",
   ],
   [
