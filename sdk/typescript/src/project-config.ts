@@ -296,6 +296,18 @@ function outputPath(value: string, directory: string): AbsolutePath {
   return resolve(requested) as AbsolutePath;
 }
 
+const PROVIDER_ROUTING_AND_AUTH = [
+  "base_url",
+  "env_key",
+  "auth",
+  "requires_openai_auth",
+  "experimental_bearer_token",
+  "aws",
+  "http_headers",
+  "env_http_headers",
+  "query_params",
+];
+
 export function resolveNativeConfig(project?: JsonObject, cli?: JsonObject) {
   type Table = Record<string, unknown>;
   type Layer = "default" | "project" | "cli";
@@ -333,7 +345,7 @@ export function resolveNativeConfig(project?: JsonObject, cli?: JsonObject) {
 
   const projectLayer = providerOverrideLayer(project);
   const cliLayer = providerOverrideLayer(cli);
-  // Check project credentials before the merge loses their origin.
+  // Check routing and credentials before the merge loses their origin.
   const provider = cliLayer["model_provider"];
   if (isExternalModelProvider(provider)) {
     const { profile = projectLayer["profile"] ?? null } = cliLayer;
@@ -341,9 +353,13 @@ export function resolveNativeConfig(project?: JsonObject, cli?: JsonObject) {
     for (const config of [projectLayer, selected]) {
       if (!config) continue;
       const settings = asRecord(table(config, "model_providers")?.[provider]);
-      if (settings?.["auth"] != null) {
+      if (!settings) continue;
+      const field = PROVIDER_ROUTING_AND_AUTH.find((key) =>
+        Object.hasOwn(settings, key),
+      );
+      if (field) {
         throw new ConfigurationError(
-          `Project configuration cannot set model_providers.${provider}.auth for a CLI-selected provider. Configure command authentication in a native Codex profile.`,
+          `Project configuration cannot set model_providers.${provider}.${field} for a CLI-selected provider. Use a native Codex profile or --codex.`,
         );
       }
     }

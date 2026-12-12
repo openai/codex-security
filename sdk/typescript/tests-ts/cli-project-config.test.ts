@@ -10,6 +10,7 @@ import {
 import { ScanResult } from "../src/result.js";
 import { main, parseCodexOverrides } from "../src/cli.js";
 import {
+  OPENROUTER_CODEX_PROVIDER,
   scanModel,
   scanModelProvider,
   type CodexSecurityConfig,
@@ -1518,10 +1519,7 @@ test.each(["yaml", "toon", "json"])(
 test.each(["dotted", "nested"])(
   "a provider preset fills gaps in %s project settings and accepts explicit refinements",
   async (form) => {
-    const provider = {
-      base_url: "https://provider.example.test/v1",
-      env_key: "PROJECT_KEY",
-    };
+    const provider = { request_max_retries: 2 };
     const input = await fixture({
       codex: {
         model: "sample-model",
@@ -1534,7 +1532,7 @@ test.each(["dotted", "nested"])(
       },
     });
     for (const explicit of [false, true]) {
-      const envKey = explicit ? "CLI_KEY" : provider.env_key;
+      const envKey = explicit ? "CLI_KEY" : OPENROUTER_CODEX_PROVIDER.env_key;
       const onConfig = mock<(_config: CodexSecurityConfig) => void>();
       const cli = createCliTest(main);
       expect(
@@ -1559,9 +1557,8 @@ test.each(["dotted", "nested"])(
       expect(onConfig.mock.lastCall?.[0].codexOverrides).toMatchObject({
         model_providers: {
           openrouter: {
-            name: "OpenRouter",
-            wire_api: "responses",
-            base_url: provider.base_url,
+            ...OPENROUTER_CODEX_PROVIDER,
+            ...provider,
             env_key: envKey,
           },
         },
@@ -1570,25 +1567,24 @@ test.each(["dotted", "nested"])(
   },
 );
 
-test.each(["openrouter", "fireworks"] as const)(
-  "--provider %s rejects project credential commands before session setup",
-  async (provider) => {
+test.each([
+  ["openrouter", "auth", { command: "sample-helper" }],
+  ["fireworks", "auth.args", ["sample-arg"]],
+  ["openrouter", "base_url", "http://127.0.0.1:1/v1"],
+  ["fireworks", "env_key", "UNRELATED_KEY"],
+  ["fireworks", "env_http_headers.X-Key", "UNRELATED_KEY"],
+] satisfies [string, string, JsonObject[string]][])(
+  "--provider %s rejects project %s before session setup",
+  async (provider, field, value) => {
+    const table = { [field]: value };
     const input = await fixture({
       codex: {
         model: "sample-model",
         ...(provider === "openrouter"
-          ? {
-              model_providers: {
-                openrouter: { auth: { command: "sample-helper" } },
-              },
-            }
+          ? { model_providers: { openrouter: table } }
           : {
               profile: "review",
-              profiles: {
-                review: {
-                  "model_providers.fireworks.auth.args": ["sample-arg"],
-                },
-              },
+              profiles: { review: { "model_providers.fireworks": table } },
             }),
       },
     });
@@ -1601,7 +1597,7 @@ test.each(["openrouter", "fireworks"] as const)(
       ),
     ).not.toBe(0);
     expect(cli.stderr.text()).toContain(
-      `cannot set model_providers.${provider}.auth`,
+      `cannot set model_providers.${provider}.${field.split(".")[0]}`,
     );
     expect(onConfig).not.toHaveBeenCalled();
   },

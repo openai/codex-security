@@ -399,6 +399,11 @@ configured provider. When project or CLI settings select an external provider,
 supply a model. Providers selected only in a native Codex profile file can
 inherit the scan default.
 
+When the CLI selects OpenRouter or Fireworks, configure the preset's endpoint,
+headers, query parameters, and authentication in a native Codex profile or with
+`--codex`. The CLI rejects these fields in the project's root provider table and
+selected profile. Other project settings, such as retry limits, still apply.
+
 ## Deep settings and limits
 
 ```yaml
