@@ -123,15 +123,14 @@ export function recoveryNeeded(database: DatabaseSync, scan: Row) {
     resolvedPathText(dir) !== dir
   )
     return false;
-  const workers = savedWorkers(database, String(scan.id));
   if (
     scan.seal_manifest_digest === null &&
     recoverableParent(dir, String(scan.id))
   )
     return true;
-  if (scan.retained_source_digests_json !== null) {
+  if (scan.retained_source_digests_json !== null)
     return !unchangedSelection(database, scan);
-  }
+  const workers = savedWorkers(database, String(scan.id));
   if (workers.length && observeWorkers(database, scan)?.drafts.length)
     return true;
   // A live checkpoint head may survive an interrupted publication.

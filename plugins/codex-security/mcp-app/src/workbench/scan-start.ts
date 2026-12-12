@@ -77,14 +77,31 @@ export async function retryScanStart<T>(
 const changed =
   "The selected scan target changed while the scan was starting. Try again.";
 
-async function inspect(db: DatabaseSync, args: Setup) {
+export function launchBinding(
+  db: DatabaseSync,
+  inspected: Awaited<ReturnType<typeof inspectSetup>>,
+  checkCurrent: () => void,
+) {
+  // A concurrent first launch can register a checkout after setup saw no
+  // target. Read ownership from the same database version as that lookup.
+  return transaction(db, "BEGIN", () => {
+    checkCurrent();
+    return targetBinding(db, inspected.setup.target, inspected.tools);
+  });
+}
+
+async function inspect(
+  db: DatabaseSync,
+  args: Setup,
+  checkCurrent: () => void,
+) {
   const inspected = await inspectSetup(args, db);
   const {
     setup: { target, scope, diffTarget },
     tools,
     git,
   } = inspected;
-  const binding = targetBinding(db, target, tools);
+  const binding = launchBinding(db, inspected, checkCurrent);
   const diff = diffTarget
     ? {
         kind: diffTarget.kind,
@@ -299,6 +316,18 @@ async function start(
         "SELECT id,target_id,repository_generation FROM scans WHERE workspace_id=? AND status='running' AND canceled_at IS NULL",
       )
       .get(workspaceId);
+  const checkCurrent = () => {
+    if (version() === before) return;
+    if (
+      workspace &&
+      !active() &&
+      selectedWorkspace(db, workspaceId).updatedAt !== workspace.updatedAt
+    )
+      throw new Error(
+        "Codex Security setup changed while the scan was starting. Try again.",
+      );
+    throw new RetryStart(changed);
+  };
   const consent = () => {
     const pending = concurrentConfirmation(db, args.confirmedConcurrentScanId);
     return (
@@ -355,7 +384,7 @@ async function start(
       newScanTarget: inspectTarget(setup.targetPath, db).target.targetPath,
     };
   }
-  const selected = await inspect(db, setup);
+  const selected = await inspect(db, setup, checkCurrent);
   const { binding, scope, identity } = selected;
   if (workspace && workspace.targetId !== binding.id)
     throw new Error(
@@ -370,24 +399,14 @@ async function start(
     // Recheck the checkout after waiting for writers. Never hold the write
     // lock while hashing or wait on it after the final snapshot.
     transaction(db, "BEGIN IMMEDIATE", () => {});
-    const current = await inspect(db, setup);
+    const current = await inspect(db, setup, checkCurrent);
     if (!sameTarget(selected, current)) throw new Error(changed);
     db.exec("PRAGMA busy_timeout=0");
   }
   let scanDir: string | undefined;
   try {
     return transaction(db, "BEGIN IMMEDIATE", () => {
-      if (version() !== before) {
-        if (
-          workspace &&
-          !active() &&
-          selectedWorkspace(db, workspaceId).updatedAt !== workspace.updatedAt
-        )
-          throw new Error(
-            "Codex Security setup changed while the scan was starting. Try again.",
-          );
-        throw new RetryStart(changed);
-      }
+      checkCurrent();
       if (!workspace) {
         const existing = joinedScan(
           db,

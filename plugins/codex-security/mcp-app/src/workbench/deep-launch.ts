@@ -5,6 +5,7 @@ import * as z from "zod/v4";
 import { begin, beginRegistered, insertDeepRun } from "./deep-begin";
 import {
   discardEmptyScanDirectory,
+  launchBinding,
   RetryStart,
   retryScanStart,
 } from "./scan-start";
@@ -19,7 +20,6 @@ import {
 import { existingDeepScan, concurrentConfirmation } from "./deep-admission";
 import { deepSetup, inspectSetup, optionalText } from "./setup-inspection";
 import { transaction } from "./transaction";
-import { targetBinding } from "./workspace-setup";
 
 export const launch = begin.omit({ scanId: true }).extend({
   targetPath: z.string(),
@@ -63,14 +63,16 @@ async function attemptLaunch<T>(
   result: (scanId: string, extra: Record<string, unknown>) => T,
   pluginRoot?: string,
 ) {
-  const retry = () =>
-    new RetryStart(
-      "The selected scan target changed while the scan was starting. Try again.",
-    );
   const threadId = optionalText(args.threadId, 512);
   if (!threadId) throw new Error("thread-id is required.");
   const version = () => db.prepare("PRAGMA data_version").get()!.data_version;
   const before = version();
+  const checkCurrent = () => {
+    if (before !== version())
+      throw new RetryStart(
+        "The selected scan target changed while the scan was starting. Try again.",
+      );
+  };
   const inspected = await inspectSetup({ ...args, mode: "deep" }, db);
   const {
     setup: { target, scope },
@@ -81,7 +83,7 @@ async function attemptLaunch<T>(
   const existing = existingDeepScan(db, threadId, repository, scope);
   if (existing) {
     return transaction(db, "BEGIN IMMEDIATE", () => {
-      if (version() !== before) throw retry();
+      checkCurrent();
       const scanId = String(existing.id);
       const extra = beginRegistered(db, decode, {
         scanId,
@@ -108,7 +110,7 @@ async function attemptLaunch<T>(
   if (admission && !db.prepare(`SELECT 1 ${terminal} LIMIT 1`).get(...match))
     return admission;
 
-  const binding = targetBinding(db, target, tools);
+  const binding = launchBinding(db, inspected, checkCurrent);
   const identity = await registrationTarget(
     { target, tools, git },
     { kind: "repository" },
@@ -132,7 +134,7 @@ async function attemptLaunch<T>(
         );
       // A concurrent launch or checkout repair invalidates the admission and
       // owner checks. Retry through the workbench before publishing any state.
-      if (before !== version()) throw retry();
+      checkCurrent();
       const previous = db
         .prepare(
           `SELECT s.id,s.target_id,w.deep_scan_config_json ${terminal}

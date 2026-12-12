@@ -147,7 +147,9 @@ function verifyWorkerSelection(
 export function unchangedSelection(db: DatabaseSync, scan: CompletionScan) {
   const body = publishedSelection(scan);
   if (!body || !isRecord(body.preservedSources)) return false;
-  const observed = observeWorkers(db, scan);
+  const workers = savedWorkers(db, String(scan.id));
+  if (!workers.length && frozenParent(scan, body)) return true;
+  const observed = workers.length ? observeWorkers(db, scan) : undefined;
   if (observed && !observed.saved.size) {
     const model = observed.drafts.find((draft) => draft.model)?.model;
     if (
@@ -179,9 +181,7 @@ export function unchangedSelection(db: DatabaseSync, scan: CompletionScan) {
     )
       return false;
     frozenSelection(dir, id, sources, heads);
-    const locations = savedInputs(dir, savedWorkers(db, id)).map(
-      ({ path }) => path,
-    );
+    const locations = savedInputs(dir, workers).map(({ path }) => path);
     const current = observeDrafts(dir, id, locations);
     const selected = Object.keys(sources).filter(
       (path) => !path.startsWith("source-order/"),
