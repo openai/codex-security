@@ -91,9 +91,13 @@ printenv OPENAI_API_KEY | codex-security login --with-api-key
 ```
 
 `OPENAI_API_KEY` and `CODEX_API_KEY` also work without saving a login.
-Environment keys apply to the current command; only `login --with-api-key`
-saves them. `login --with-access-token` accepts a Codex access token on stdin.
-Access-token environment variables are not scan API keys.
+Status reports the configured spelling of the selected variable. Environment
+keys apply to the current command. Only `login --with-api-key` saves them.
+`login --with-access-token` accepts a Codex access token on stdin.
+Choose one sign-in mode. Pipe the credential on stdin for either credential
+option. Saved API keys must contain only visible ASCII characters. If a pasted
+key fails this check, copy the original again. Access-token environment
+variables are not scan API keys.
 
 On remote or headless machines, use `login --device-auth` if your workspace
 allows it. If device auth is disabled, use SSH forwarding below.
@@ -2732,8 +2736,10 @@ versions, and selected scan/session IDs. `--json` returns structured output.
 
 Logs are off by default. `--include-logs` sends Codex diagnostics and saved scan/
 worker activity, potentially including source, prompts, findings, and tool output.
-Include only logs you can share with OpenAI. `feedback.enabled = false` disables
-the service.
+Include only logs you can share with OpenAI. Use `--no-include-logs` or
+`--include-logs=false` to cancel an earlier request for logs.
+`feedback.enabled = false` in the same Codex home used for sign-in disables
+the service. The setting must be a TOML boolean.
 
 For Desktop-plugin scans, run on the machine where the scan ran with the same
 Codex home and state directory. The command searches active/archived sessions and

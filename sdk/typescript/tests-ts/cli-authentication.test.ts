@@ -420,7 +420,7 @@ describe("CLI authentication", () => {
       [
         ["login", "--device-auth"],
         { CODEX_API_KEY: "", Codex_Api_Key: "sk-proj-SYNTHETIC_SECRET_456" },
-        "CODEX_API_KEY",
+        "Codex_Api_Key",
         /remove Codex_Api_Key from the environment/,
       ],
       [
@@ -674,6 +674,12 @@ describe("CLI authentication", () => {
       const deps = dependencies({
         environment: { OPENAI_API_KEY: "synthetic-environment-key" },
       });
+      if (source === "ambient ChatGPT") {
+        const { CODEX_HOME, ...rest } = deps.environment;
+        expect(
+          await hasStoredChatGPTSignIn({ ...rest, Codex_Home: CODEX_HOME }),
+        ).toBe(true);
+      }
       deps.hasStoredChatGPTSignIn = (signal) =>
         hasStoredChatGPTSignIn(deps.environment, signal);
       deps.scanAuthenticationPrompt = selectionPrompt(
@@ -788,7 +794,7 @@ describe("CLI authentication", () => {
   });
 
   test.each([
-    [0, { Codex_Api_Key: "synthetic-key" }, 0, "CODEX_API_KEY"],
+    [0, { Codex_Api_Key: "synthetic-key" }, 0, "Codex_Api_Key"],
     [
       1,
       { OPENAI_API_KEY: "synthetic-primary", CODEX_API_KEY: "synthetic-other" },
@@ -809,7 +815,7 @@ describe("CLI authentication", () => {
         );
       if (nativeStatus === 0) {
         expect(stderr.text()).toContain(
-          "To use a ChatGPT sign-in, remove OPENAI_API_KEY and CODEX_API_KEY from the environment.",
+          "To use a ChatGPT sign-in, remove Codex_Api_Key from the environment.",
         );
       }
       expect(stderr.text()).not.toContain("synthetic-");
@@ -1002,7 +1008,7 @@ describe("CLI authentication", () => {
       ],
       [
         { Codex_Api_Key: "sk-proj-SYNTHETIC_SECRET_456" },
-        "CODEX_API_KEY",
+        "Codex_Api_Key",
         "403 model access denied for org-private",
       ],
     ] as const) {
@@ -1857,7 +1863,7 @@ describe("skill authentication", () => {
         expect(result.stderr).toContain(
           stored
             ? "Authentication failed using a stored API key"
-            : "Authentication failed using OPENAI_API_KEY",
+            : "Authentication failed using OpenAI_API_KEY",
         );
       }
       expect(await readFile(join(credentialHome, "auth.json"), "utf8")).toBe(
@@ -2131,4 +2137,57 @@ if (status && process.env.TEST_STORED) {
       expect(stderr.text()).toContain("outside");
     }
   });
+});
+
+test("login requires a single sign-in mode", async () => {
+  const deps = dependencies();
+  const run = mock<typeof deps.runCodex>(resolving(0));
+  deps.runCodex = run;
+  const { runCli, stderr } = createCliTest(main);
+  for (const flags of [
+    ["--with-api-key", "--device-auth"],
+    ["--device-auth", "--with-access-token"],
+    ["--with-api-key", "--with-access-token"],
+  ]) {
+    expect(await runCli(["login", ...flags], deps)).toBe(2);
+  }
+  expect(stderr.text()).toContain("Choose only one");
+  expect(run).not.toHaveBeenCalled();
+  expect(
+    await runCli(
+      ["login", "--device-auth", "--device-auth=false", "--with-api-key"],
+      deps,
+    ),
+  ).toBe(0);
+  expect(run.mock.lastCall?.[0]).toEqual(["login", "--with-api-key"]);
+});
+
+test("invalid sign-in options point to stdin", async () => {
+  const deps = dependencies();
+  for (const flag of [
+    "--with-api-key",
+    "--with-access-token",
+    "--withApiKey",
+    "--no-with-api-key",
+    "--no-with-access-token",
+  ]) {
+    for (const args of [[flag + "=invalid"], [flag, "invalid"]]) {
+      const { runCli, stderr } = createCliTest(main);
+      expect(await runCli(["login", ...args], deps)).toBe(2);
+      expect(stderr.text()).toContain("stdin");
+    }
+  }
+});
+
+test("login explains the supported API key format", async () => {
+  const key = "café";
+  await expect(
+    runCodexSkillCommand(
+      ["login", "--with-api-key"],
+      undefined,
+      { command: "must-not-run" },
+      {},
+      key,
+    ),
+  ).rejects.toThrow("visible ASCII");
 });

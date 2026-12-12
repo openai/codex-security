@@ -77,11 +77,13 @@ import {
   accountStatus,
   isChatGPTLogin,
   configuredCodexHome,
+  configuredEnvironmentEntry,
   environmentEntry,
   CodexLoginHandle,
   loginApiKey as persistApiKey,
   prepareLoginConfig,
   logout as codexLogout,
+  OPENAI_KEY_VARIABLES,
   withoutOpenAiApiKeys,
   type AccountStatus,
 } from "./auth.js";
@@ -6099,10 +6101,7 @@ export function createSecurity(
 
 // Scan settings accept case-insensitive environment keys on every platform.
 export function scanCodexHome(environment: ProcessEnvironment): string {
-  return configuredCodexHome({
-    ...environment,
-    CODEX_HOME: environmentValue(environment, "CODEX_HOME"),
-  });
+  return configuredCodexHome(environment);
 }
 
 export async function initialCredentialsAvailable(
@@ -6514,8 +6513,7 @@ function trustedAccessWarning(
 ): string {
   const apiOrganization =
     (authentication?.method === "api_key" &&
-      (authentication.source === "OPENAI_API_KEY" ||
-        authentication.source === "CODEX_API_KEY")) ||
+      OPENAI_KEY_VARIABLES.includes(authentication.source.toUpperCase())) ||
     (authentication?.method === "stored_credentials" &&
       authentication.credentialType === "api_key");
   const applicationUrl = apiOrganization
@@ -7284,12 +7282,10 @@ function environmentApiKeyEntry(
     return value?.trim() ? { source: providerEnvKey, value } : null;
   }
   const keys =
-    providerEnvKey === undefined
-      ? ["OPENAI_API_KEY", "CODEX_API_KEY"]
-      : [providerEnvKey];
+    providerEnvKey === undefined ? OPENAI_KEY_VARIABLES : [providerEnvKey];
   for (const requested of keys) {
-    const value = environmentValue(environment, requested)?.trim();
-    if (value) return { source: requested, value };
+    const entry = configuredEnvironmentEntry(environment, requested);
+    if (entry) return { source: entry.source, value: entry.value.trim() };
   }
   return null;
 }
@@ -7987,17 +7983,5 @@ export function environmentValue(
   environment: ProcessEnvironment,
   requested: string,
 ): string | undefined {
-  const exact = environment[requested];
-  if (exact !== undefined && exact.trim() !== "") return exact;
-  const upper = requested.toUpperCase();
-  for (const [name, value] of Object.entries(environment)) {
-    if (
-      name.toUpperCase() === upper &&
-      value !== undefined &&
-      value.trim() !== ""
-    ) {
-      return value;
-    }
-  }
-  return undefined;
+  return configuredEnvironmentEntry(environment, requested)?.value;
 }

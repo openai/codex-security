@@ -663,6 +663,18 @@ describe("CodexSecurity orchestration", () => {
     }
   });
 
+  test("API key diagnostics use the configured name on case-insensitive systems", () => {
+    const environment = new Proxy(
+      { openai_api_key: "synthetic" },
+      {
+        get: (values, name) => Reflect.get(values, String(name).toLowerCase()),
+      },
+    );
+    expect(scanAuthentication(environment)).toMatchObject({
+      source: "openai_api_key",
+    });
+  });
+
   test("preflights key priority, case folding and explicit stored authentication", async () => {
     const { repository } = await repositoryDirectories();
     const environment = {
@@ -681,7 +693,7 @@ describe("CodexSecurity orchestration", () => {
       verified: false,
     };
     const preview = await client.preflight(repository);
-    expect(preview.authentication).toEqual(key("OPENAI_API_KEY"));
+    expect(preview.authentication).toEqual(key("openai_api_key"));
     expect(JSON.stringify(preview)).not.toContain("synthetic-");
     expect(
       (await client.preflight(repository, { auth: "chatgpt" })).authentication,
@@ -689,7 +701,7 @@ describe("CodexSecurity orchestration", () => {
     environment.openai_api_key = " ";
     expect(
       (await client.preflight(repository, { auth: "api-key" })).authentication,
-    ).toEqual(key("CODEX_API_KEY"));
+    ).toEqual(key("Codex_Api_Key"));
     environment.Codex_Api_Key = "";
     expect((await client.preflight(repository)).authentication).toEqual(stored);
     for (const operation of ["preflight", "run"] as const)

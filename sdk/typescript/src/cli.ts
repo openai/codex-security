@@ -151,10 +151,12 @@ import {
   isChatGPTLogin,
   nativeLogoutArgs,
   prepareLoginConfig,
+  parseApiKey,
   NO_CREDENTIALS_MESSAGE,
   configuredCodexHome,
   environmentEntry,
   readCodexHomeConfig,
+  OPENAI_KEY_VARIABLES,
   withoutOpenAiApiKeys,
 } from "./auth.js";
 import { definedEnvironment } from "./codex-sdk-environment.js";
@@ -1725,6 +1727,8 @@ export async function hasStoredChatGPTSignIn(
       return false;
     }
   }
+  if (environmentValue(storedEnvironment, "CODEX_HOME") !== undefined)
+    storedEnvironment["CODEX_HOME"] = configuredCodexHome(storedEnvironment);
   const ambient = await accountStatus(command, storedEnvironment, signal);
   return isChatGPTLogin(ambient);
 }
@@ -1877,6 +1881,13 @@ export async function runCodexSkillCommand(
   processEnvironment: NodeJS.ProcessEnv = process.env,
   input?: string,
 ): Promise<number> {
+  if (args[0] === "login" && args.includes("--with-api-key")) {
+    if (input === undefined && !process.stdin.isTTY) {
+      const { text } = await import("node:stream/consumers");
+      input = await text(process.stdin);
+    }
+    if (input !== undefined) input = parseApiKey(input);
+  }
   let journal: OperationTelemetry | null = null;
   if (output !== undefined) {
     await preloadIntegrationClients();
@@ -5539,6 +5550,13 @@ export async function main(
         });
       },
     });
+  const configuredApiKeyVariables = () =>
+    Object.keys(dependencies.environment).filter(
+      (name) =>
+        OPENAI_KEY_VARIABLES.includes(name.toUpperCase()) &&
+        dependencies.environment[name]?.trim(),
+    );
+
   const withLoginEnvironment = async (
     run: (
       environment: NodeJS.ProcessEnv & { CODEX_HOME: string },
@@ -8231,12 +8249,13 @@ export async function main(
     })
     .command(
       Cli.create("login", {
-        description: "Sign in with ChatGPT or store credentials.",
+        description:
+          "Sign in with ChatGPT or store credentials. Choose one sign-in mode.",
         hint: "Check the effective sign-in with codex-security login status. For a remote machine use --device-auth if your workspace permits it. For SSH, on your local machine run:\n    ssh -L 1455:localhost:1455 user@remote\nThen, in that SSH session:\n    codex-security login\nOpen the sign-in URL locally and keep SSH connected until login finishes.\nhttps://learn.chatgpt.com/docs/auth?surface=cli#cli-fallback-forward-the-localhost-callback-over-ssh",
         destructive: true,
         options: z.object({
           deviceAuth: optInFlag("Use device auth if your workspace allows it."),
-          withApiKey: optInFlag("Read an API key from stdin."),
+          withApiKey: optInFlag("Read a visible ASCII API key from stdin."),
           withAccessToken: optInFlag("Read an access token from stdin."),
         }),
         examples: [
@@ -8252,6 +8271,15 @@ export async function main(
           },
         ],
         async run({ options }) {
+          const modes = [
+            ...(options.deviceAuth ? ["--device-auth"] : []),
+            ...(options.withApiKey ? ["--with-api-key"] : []),
+            ...(options.withAccessToken ? ["--with-access-token"] : []),
+          ];
+          if (modes.length > 1)
+            throw new CodexSecurityError(
+              "Choose only one of --device-auth, --with-api-key or --with-access-token.",
+            );
           const authentication = scanAuthentication(dependencies.environment);
           exitCode = await withLoginEnvironment(async (environment) => {
             await prepareLoginConfig(
@@ -8262,12 +8290,7 @@ export async function main(
               ),
             );
             const status = await dependencies.runCodex(
-              [
-                "login",
-                ...(options.deviceAuth ? ["--device-auth"] : []),
-                ...(options.withApiKey ? ["--with-api-key"] : []),
-                ...(options.withAccessToken ? ["--with-access-token"] : []),
-              ],
+              ["login", ...modes],
               undefined,
               environment,
             );
@@ -8283,14 +8306,6 @@ export async function main(
             !options.withApiKey &&
             authentication.method === "api_key"
           ) {
-            const configuredApiKeyVariables = Object.keys(
-              dependencies.environment,
-            ).filter(
-              (name) =>
-                ["OPENAI_API_KEY", "CODEX_API_KEY"].includes(
-                  name.toUpperCase(),
-                ) && dependencies.environment[name]?.trim(),
-            );
             const loginWarning = options.withAccessToken
               ? `Access-token login succeeded, but noninteractive scans will use ${authentication.source}.\n`
               : "ChatGPT login succeeded. Interactive scans will ask which account to use; " +
@@ -8301,7 +8316,7 @@ export async function main(
             errorOutput.write(
               loginWarning +
                 `To use ${storedCredentials}, pass '--auth chatgpt' or ` +
-                `${formatEnvironmentVariableRemovalGuidance(configuredApiKeyVariables)}.\n`,
+                `${formatEnvironmentVariableRemovalGuidance(configuredApiKeyVariables())}.\n`,
             );
           }
         },
@@ -8357,7 +8372,7 @@ export async function main(
           ) {
             exitCode = 0;
             errorOutput.write(
-              `To use a ChatGPT sign-in, ${formatEnvironmentVariableRemovalGuidance(["OPENAI_API_KEY", "CODEX_API_KEY"])}.\n`,
+              `To use a ChatGPT sign-in, ${formatEnvironmentVariableRemovalGuidance(configuredApiKeyVariables())}.\n`,
             );
           }
           if (structured)
@@ -8851,16 +8866,20 @@ export async function main(
         /[A-Z]/g,
         (letter) => `-${letter.toLowerCase()}`,
       );
-      if (equals >= 0 && optionFields) {
+      if (equals >= 0 && !["true", "false"].includes(value.slice(equals + 1))) {
+        const positiveOption = canonicalOption.replace(/^--no-/, "--");
+        if (
+          command === "login" &&
+          ["--with-api-key", "--with-access-token"].includes(positiveOption)
+        )
+          return `Pipe the credential on stdin and use ${positiveOption} without a value.`;
         const name = option
           .slice(2)
           .replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase());
-        const field = Object.hasOwn(optionFields, name)
-          ? optionFields[name]
-          : undefined;
         if (
-          isBooleanOption(field) &&
-          !["true", "false"].includes(value.slice(equals + 1))
+          optionFields &&
+          Object.hasOwn(optionFields, name) &&
+          isBooleanOption(optionFields[name])
         ) {
           return `Invalid boolean value for ${option}: ${diagnosticValue(value.slice(equals + 1))}. Use ${option}, ${option}=true, or ${option}=false.`;
         }
@@ -8885,7 +8904,7 @@ export async function main(
     const beforeDelimiter = positionals.length;
     positionals.push(...literalArgs);
     if (command === "login" && !subcommand && positionals.length)
-      return "Use login to sign in or login status to inspect authentication.";
+      return "Use login to sign in or login status to inspect authentication. Pipe credentials on stdin with --with-api-key or --with-access-token.";
     // Incur's global flag extractor doesn't recognize --. Supply literal
     // arguments to the positional schema as inputs so its normal validation
     // still applies and no layer can reinterpret a value as a framework flag.
@@ -14142,8 +14161,7 @@ function authenticationFailureMessage(
     return (
       `Authentication failed using ${authentication.source}. ` +
       (provider === "openai" &&
-      (authentication.source === "OPENAI_API_KEY" ||
-        authentication.source === "CODEX_API_KEY")
+      OPENAI_KEY_VARIABLES.includes(authentication.source.toUpperCase())
         ? "Retry with '--auth chatgpt' or provide a valid API key."
         : `Provide a valid ${authentication.source} for the selected provider.`)
     );
