@@ -126,7 +126,8 @@ def _children(scan_dir: Path, relative: str) -> list[str]:
 
 def _saved_workers(connection: Any, scan: Any) -> list[dict[str, Any]]:
     rows = connection.execute(
-        "SELECT worker.*, attempt.accepted_result_path FROM deep_scan_workers AS worker "
+        "SELECT worker.*, attempt.accepted_result_path, attempt.accepted_result_sha256 "
+        "FROM deep_scan_workers AS worker "
         "LEFT JOIN deep_scan_attempts AS attempt "
         "ON attempt.worker_id = worker.id AND attempt.attempt = worker.attempt "
         "WHERE worker.scan_id = ? ORDER BY worker.created_at, worker.id",

@@ -123,12 +123,15 @@ def refresh_completed_scan(
     connection: sqlite3.Connection,
     scan: sqlite3.Row,
     cost_json: str | None,
+    *,
+    prepare_only: bool = False,
 ) -> dict[str, Any]:
     warnings = json.loads(scan["completion_warnings_json"])
     scan_dir = db.require_canonical_scan_directory(Path(scan["scan_dir"]))
     db.require_recorded_manifest_digest(scan, scan_dir)
     db.verify_manifest_binding(scan, db.read_json_object(scan_dir / db.ARTIFACTS["manifest"]))
     try:
+        accepted = prepare_only and has_verified_selected_result(db, connection, scan)
         manifest, _, _ = finalize_scan(
             scan_dir,
             expected_coverage_mode=db.expected_coverage_mode(scan),
@@ -147,7 +150,10 @@ def refresh_completed_scan(
                 "UPDATE scans SET completion_warnings_json = ? WHERE id = ?",
                 (json.dumps(warnings), scan["id"]),
             )
-    return db.completion_context(connection, scan["id"])
+    context = db.completion_context(connection, scan["id"])
+    if prepare_only:
+        context["acceptedFindings"] = accepted
+    return context
 
 
 def validate_sealed_budget_draft(
@@ -473,6 +479,7 @@ def preserve_deep_deadline_draft(
     warnings = json.loads(scan["completion_warnings_json"])
     binding = db.workbench_completion_binding(scan, db.now())
     workers = saved_deep_workers(connection, scan)
+    accepted = False
     if preserve_reduction:
         # Completed reviews already went through reduction. Only add evidence
         # from unfinished reviews; raw accepted drafts must not undo that result.
@@ -483,8 +490,10 @@ def preserve_deep_deadline_draft(
         ]
         if not workers:
             return None
+        accepted = has_verified_selected_result(db, connection, scan)
         _prepare_scan_finalization(
             scan_dir,
+            accepted_findings=accepted,
             expected_coverage_mode=db.expected_coverage_mode(scan),
             completion_binding=binding,
             allow_missing_writeups=True,
@@ -562,6 +571,7 @@ def preserve_deep_deadline_draft(
             completion_binding=binding,
             recover_unsealed=not preserve_reduction,
             allow_missing_writeups=preserve_reduction,
+            accepted_findings=accepted,
             draft_documents=documents,
             finding_scope=db.requested_finding_scope(scan),
         )
@@ -1044,18 +1054,75 @@ def _selected_publication_digest(prepared: Any, *, warnings: list[str] | None = 
     return _digest([manifest, prepared.findings, coverage])
 
 
-def _require_selected_result(scan: Any, selection: dict[str, Any]) -> None:
+def _require_selected_result(scan: Any, selection: dict[str, Any]) -> bool:
+    if not isinstance(selection, dict) or "resultPath" not in selection:
+        raise ContractError("Invalid Deep Scan result selection.")
     relative = selection["resultPath"]
-    if relative is not None:
-        _read_saved_result(
-            Path(scan["scan_dir"]),
-            relative,
-            scan["id"],
-            kind="dedup",
-            accepted_source_digests={
-                str(Path(scan["scan_dir"]) / relative): selection["resultSha256"]
-            },
-        )
+    digest = selection.get("resultSha256")
+    if relative is None and digest is None:
+        return False
+    if not isinstance(relative, str) or not isinstance(digest, str) or not digest:
+        raise ContractError("Selected Deep Scan result requires a path and digest.")
+    scan_dir = Path(scan["scan_dir"])
+    _read_saved_result(
+        scan_dir,
+        relative,
+        scan["id"],
+        kind="dedup",
+        accepted_source_digests={str(scan_dir / relative): digest},
+    )
+    return True
+
+
+def _latest_publication_reference(connection: Any, scan: Any) -> tuple[str | None, bool]:
+    # Publication follows the coordinator's durable reducer sequence. Stopped
+    # legacy recovery separately retains its completion-time source ordering.
+    def reducer_order(worker: Any) -> tuple[int, str]:
+        directory = Path(worker["prompt_path"]).parent
+        label = directory.parent.name if directory.name == "output" else directory.name
+        match = re.fullmatch(r"dedup-([0-9]+)", label)
+        return (int(match[1]) if match else 0, worker["id"])
+
+    reducer = max(
+        (
+            worker
+            for worker in _saved_workers(connection, scan)
+            if worker["kind"] == "dedup"
+            and worker["status"] == "succeeded"
+            and worker["result_manifest_path"]
+        ),
+        key=reducer_order,
+        default=None,
+    )
+    if reducer is None:
+        return None, False
+    path = reducer["result_manifest_path"]
+    digest = reducer["accepted_result_sha256"]
+    if not reducer["accepted_result_path"] or not digest:
+        return path, False
+    try:
+        relative = Path(path).relative_to(scan["scan_dir"]).as_posix()
+    except ValueError as exc:
+        raise ContractError("Accepted Deep Scan result is outside its scan directory.") from exc
+    return path, _require_selected_result(scan, {"resultPath": relative, "resultSha256": digest})
+
+
+def has_verified_selected_result(db: Any, connection: Any, scan: Any) -> bool:
+    if scan["mode"] != "deep":
+        return False
+    run = db.deep_scan.find_supported_deep_scan_run(connection, scan["id"])
+    if run is None:
+        return False
+    try:
+        selection = db.deep_scan.deep_scan_finalization_input(run)
+        if selection is not None:
+            return _require_selected_result(scan, selection)
+        if run["workflow_version"] not in {"deep-scan-mcp/v1", "deep-security-scan/v1"}:
+            return False
+        _, accepted = _latest_publication_reference(connection, scan)
+        return accepted
+    except (ContractError, ValueError) as exc:
+        raise RecoverableContractError(str(exc)) from exc
 
 
 def record_selected_publication(db: Any, connection: Any, scan: Any, documents: Any) -> None:
@@ -1063,12 +1130,13 @@ def record_selected_publication(db: Any, connection: Any, scan: Any, documents: 
     selection = db.deep_scan.deep_scan_finalization_input(run)
     if selection is None:
         return
-    _require_selected_result(scan, selection)
+    accepted = _require_selected_result(scan, selection)
     prepared = _prepare_scan_finalization(
         Path(scan["scan_dir"]),
         expected_coverage_mode=db.expected_coverage_mode(scan),
         completion_binding=db.workbench_completion_binding(scan, db.now(), documents[0]),
         draft_documents=documents,
+        accepted_findings=accepted,
     )
     selection["publicationSha256"] = _selected_publication_digest(prepared)
     selection.pop("sealedPublicationSha256", None)
@@ -1235,12 +1303,15 @@ def retain_unmerged_budget_coverage(
     )
 
 
-def _require_budget_publication(db: Any, connection: Any, scan: Any, documents: Any) -> None:
+def _require_budget_publication(
+    db: Any, connection: Any, scan: Any, documents: Any, *, accepted: bool
+) -> None:
     prepared = _prepare_scan_finalization(
         Path(scan["scan_dir"]),
         expected_coverage_mode=db.expected_coverage_mode(scan),
         completion_binding=db.workbench_completion_binding(scan, db.now(), documents[0]),
         draft_documents=documents,
+        accepted_findings=accepted,
     )
     manifest = copy.deepcopy(documents[0])
     manifest["scan"].setdefault("id", scan["id"])
@@ -1288,17 +1359,18 @@ def prepare_budget_draft(db: Any, connection: Any, scan: Any, warning: str) -> N
         else db.deep_scan.budget_exhausted_candidates(scan, scan_dir)
     )
     try:
+        accepted = has_verified_selected_result(db, connection, scan)
         if has_publication:
             snapshot = f"drafts/{selection['publicationSha256']}.json"
             try:
                 documents = _read_budget_documents(scan_dir)
-                _require_budget_publication(db, connection, scan, documents)
+                _require_budget_publication(db, connection, scan, documents, accepted=accepted)
             except (ContractError, OSError):
                 # Canonical files can outlive a failed digest commit. Replay only
                 # the saved projection bound to the still-committed selection.
                 saved = _read_scan_local_json(scan_dir, snapshot, "Saved budget publication")
                 documents = (saved["manifest"], saved["findings"], saved["coverage"])
-                _require_budget_publication(db, connection, scan, documents)
+                _require_budget_publication(db, connection, scan, documents, accepted=accepted)
                 _write_budget_documents(scan_dir, documents)
             write_scan_local_bytes(
                 scan_dir,
@@ -1315,7 +1387,6 @@ def prepare_budget_draft(db: Any, connection: Any, scan: Any, warning: str) -> N
         if documents is None:
             return
         if selection is not None and not has_publication:
-            _require_selected_result(scan, selection)
             unmerged = connection.execute(
                 "SELECT workers.*, attempts.accepted_result_path, attempts.accepted_result_sha256 "
                 "FROM deep_scan_workers AS workers JOIN deep_scan_attempts AS attempts "
@@ -1339,6 +1410,7 @@ def prepare_budget_draft(db: Any, connection: Any, scan: Any, warning: str) -> N
             expected_coverage_mode=db.expected_coverage_mode(scan),
             completion_binding=db.workbench_completion_binding(scan, db.now(), documents[0]),
             draft_documents=documents,
+            accepted_findings=accepted,
         )
         manifest = copy.deepcopy(documents[0])
         manifest["scan"].setdefault("id", scan["id"])
@@ -1436,12 +1508,18 @@ def _require_current_deep_publication(
         if publication is None:
             raise SystemExit("Deep Scan publication requires its committed selection.")
         scan = db.require_scan(connection, scan_id)
+        accepted = _require_selected_result(scan, selection)
         if "publicationSha256" in selection:
             prepared = _prepare_scan_finalization(
                 Path(scan["scan_dir"]),
                 expected_coverage_mode=db.expected_coverage_mode(scan),
                 completion_binding=db.workbench_completion_binding(scan, db.now()),
-                draft_documents=(draft["manifest"], draft["findings"], draft["coverage"]),
+                draft_documents=(
+                    draft["manifest"],
+                    draft["findings"],
+                    draft["reviewState"] if "reviewState" in draft else draft["coverage"],
+                ),
+                accepted_findings=accepted,
             )
             require_selected_publication(db, connection, scan, prepared)
         selected_result = (
@@ -1459,26 +1537,7 @@ def _require_current_deep_publication(
                 raise SystemExit("Deep Scan is terminal; drafts cannot replace its publication.")
             return
 
-        # Publication follows the coordinator's durable reducer sequence. Stopped
-        # legacy recovery separately retains its completion-time source ordering.
-        def reducer_order(worker: Any) -> tuple[int, str]:
-            directory = Path(worker["prompt_path"]).parent
-            label = directory.parent.name if directory.name == "output" else directory.name
-            match = re.fullmatch(r"dedup-([0-9]+)", label)
-            return (int(match[1]) if match else 0, worker["id"])
-
-        reducer = max(
-            (
-                worker
-                for worker in _saved_workers(connection, scan)
-                if worker["kind"] == "dedup"
-                and worker["status"] == "succeeded"
-                and worker["result_manifest_path"]
-            ),
-            key=reducer_order,
-            default=None,
-        )
-        selected_result = reducer["result_manifest_path"] if reducer is not None else None
+        selected_result, _ = _latest_publication_reference(connection, scan)
     if publication["resultPath"] != selected_result:
         raise SystemExit("Deep Scan aggregate belongs to a superseded publication selection.")
 

@@ -21,9 +21,13 @@ import {
   readArtifactTextWithMetadata,
   replaceArtifactJson,
 } from "./artifact-io.js";
-import { artifactSchemaDocuments } from "./artifact-contracts.js";
+import {
+  acceptedDeepScanDraftInputSchema,
+  artifactSchemaDocuments,
+} from "./artifact-contracts.js";
 import { projectArtifactToolSchema } from "./artifact-schema-loader.js";
 import { saveThreatModelDocument } from "./threat-model-document.js";
+import { normalizePersistedFindingDetails } from "./finding-normalization.js";
 import { requireRegularFile } from "./deep-scan/artifacts.js";
 import coverageDocument from "../../schemas/coverage.schema.json" with { type: "json" };
 import findingsDocument from "../../schemas/findings.schema.json" with { type: "json" };
@@ -40,7 +44,8 @@ const fileScanDraftInputSchema = scanDraftInputSchema.extend({
   scanId: z.string().min(1),
 });
 export const completedScanInputSchema = draftDefinitions.completedScanInput;
-export type ScanDraftInput = z.infer<typeof scanDraftInputSchema>;
+// Host drafts include accepted historical findings as well as current inputs.
+export type ScanDraftInput = z.infer<typeof acceptedDeepScanDraftInputSchema>;
 type DraftCoverage = ScanDraftInput["reviewState"];
 export type CompletedScanInput = z.infer<typeof completedScanInputSchema>;
 
@@ -66,9 +71,20 @@ function provisionalPaths(schema: Record<string, unknown>) {
 }
 
 // Canonical files can retain fields that the compact tool input does not accept.
-const canonicalScanDraftInputSchema = z.lazy(
-  () =>
-    fileScanDraftInputSchema.extend({
+function canonicalDraftSchema(
+  acceptedFindings?: boolean,
+): z.ZodType<ScanDraftInput> {
+  return z.lazy(() => {
+    const canonicalFindings = canonicalFieldSchema({
+      ...findingsDocument.properties.findings,
+      $defs: findingsDocument.$defs,
+      items: {
+        ...findingsDocument.properties.findings.items,
+        required: z.toJSONSchema(draftDefinitions.finding, { io: "input" })
+          .required,
+      },
+    });
+    return fileScanDraftInputSchema.extend({
       scope: canonicalFieldSchema({
         ...scanManifestDocument.properties.scan.properties.scope,
         $defs: scanManifestDocument.$defs,
@@ -80,15 +96,14 @@ const canonicalScanDraftInputSchema = z.lazy(
         ...scanManifestDocument.properties.scan.properties.threatModel,
         $defs: scanManifestDocument.$defs,
       }).optional(),
-      findings: canonicalFieldSchema({
-        ...findingsDocument.properties.findings,
-        $defs: findingsDocument.$defs,
-        items: {
-          ...findingsDocument.properties.findings.items,
-          required: z.toJSONSchema(draftDefinitions.finding, { io: "input" })
-            .required,
-        },
-      }),
+      findings:
+        acceptedFindings === undefined
+          ? canonicalFindings
+          : acceptedFindings
+            ? canonicalFindings.or(
+                acceptedDeepScanDraftInputSchema.shape.findings,
+              )
+            : draftDefinitions.finding.array(),
       reviewState: draftDefinitions.reviewState.extend({
         surfaces: canonicalFieldSchema({
           ...coverageDocument.properties.surfaces,
@@ -123,8 +138,12 @@ const canonicalScanDraftInputSchema = z.lazy(
           )
           .optional(),
       }),
-    }) as z.ZodType<ScanDraftInput>,
-);
+    }) as z.ZodType<ScanDraftInput>;
+  });
+}
+const canonicalScanDraftInputSchema = canonicalDraftSchema();
+const currentCanonicalFileScanDraftInputSchema = canonicalDraftSchema(false);
+const acceptedCanonicalFileScanDraftInputSchema = canonicalDraftSchema(true);
 
 export interface ScanDraftResult {
   scanId: string;
@@ -231,7 +250,10 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
   signal?: AbortSignal,
   publication?: DeepScanPublication,
 ): Promise<ScanDraftResult> {
-  const parsed = parseScanDraft(input);
+  const parsed =
+    publication?.resultPath && context.mode === "deep"
+      ? normalizeParsedScanDraft(parseAcceptedDeepScanDraft(input))
+      : parseScanDraft(input);
   requireBoundScan(context, parsed, true);
   const finalDeepDraft = context.mode === "deep" && parsed.complete !== false;
   if (
@@ -2268,10 +2290,12 @@ async function preserveDeepThreatModel(
     input:
       previous?.threatModel === undefined
         ? input
-        : scanDraftInputSchema.parse({
+        : {
             ...input,
-            threatModel: previous.threatModel,
-          }),
+            ...scanDraftInputSchema.pick({ threatModel: true }).parse({
+              threatModel: previous.threatModel,
+            }),
+          },
     previousDigest: digest,
   };
 }
@@ -2844,13 +2868,19 @@ export async function getCodexSecurityCompletedScan(
 }
 
 /** Project canonical documents through the same semantic parser as worker drafts. */
-export async function readScanAuditDraft(input: {
-  root: string;
-  scanId?: string;
-  manifest: JsonObject;
-  findings: JsonObject;
-  reviewState: JsonObject;
-}): Promise<ScanDraftInput> {
+export async function readScanAuditDraft(
+  input: {
+    root: string;
+    scanId?: string;
+    manifest: JsonObject;
+    findings: JsonObject;
+    reviewState: JsonObject;
+  },
+  acceptedFindings?: boolean,
+): Promise<ScanDraftInput> {
+  // The workbench verified canonical findings only. A newer mutable checkpoint
+  // cannot inherit that approval.
+  if (acceptedFindings) return parseCanonicalScanDraft(input, true);
   const context: ArtifactContext = {
     root: input.root,
     repoRoot: input.root,
@@ -2890,16 +2920,19 @@ export async function readScanAuditDraft(input: {
       return draft;
     }
   }
-  return parseCanonicalScanDraft(input);
+  return parseCanonicalScanDraft(input, acceptedFindings);
 }
 
 /** Admit file-authored drafts through the current contract after removing host fields. */
-export function parseCanonicalScanDraft(input: {
-  scanId?: string;
-  manifest: JsonObject;
-  findings: JsonObject;
-  reviewState: JsonObject;
-}): ScanDraftInput {
+export function parseCanonicalScanDraft(
+  input: {
+    scanId?: string;
+    manifest: JsonObject;
+    findings: JsonObject;
+    reviewState: JsonObject;
+  },
+  acceptedFindings?: boolean,
+): ScanDraftInput {
   const scan = requireObject(input.manifest.scan, "scan draft manifest.scan");
   for (const scanId of [
     scan.id,
@@ -2912,22 +2945,31 @@ export function parseCanonicalScanDraft(input: {
       );
     }
   }
-  return parseCanonicalCheckpoint({
-    scanId: input.scanId,
-    ...(scan.complete === undefined ? {} : { complete: scan.complete }),
-    ...(scan.scope === undefined ? {} : { scope: scan.scope }),
-    ...(scan.threatModel === undefined
-      ? {}
-      : { threatModel: scan.threatModel }),
-    findings: input.findings.findings,
-    reviewState: input.reviewState,
-  });
+  return parseCanonicalCheckpoint(
+    {
+      scanId: input.scanId,
+      ...(scan.complete === undefined ? {} : { complete: scan.complete }),
+      ...(scan.scope === undefined ? {} : { scope: scan.scope }),
+      ...(scan.threatModel === undefined
+        ? {}
+        : { threatModel: scan.threatModel }),
+      findings: input.findings.findings,
+      reviewState: input.reviewState,
+    },
+    acceptedFindings,
+  );
 }
 
 function parseCanonicalCheckpoint(
   input: Record<string, unknown>,
+  acceptedFindings?: boolean,
 ): ScanDraftInput {
-  const parsed = parsePersistedCheckpoint(input, canonicalScanDraftInputSchema);
+  let schema = canonicalScanDraftInputSchema;
+  if (acceptedFindings === true)
+    schema = acceptedCanonicalFileScanDraftInputSchema;
+  if (acceptedFindings === false)
+    schema = currentCanonicalFileScanDraftInputSchema;
+  const parsed = parsePersistedCheckpoint(input, schema, acceptedFindings);
   for (const [index, finding] of parsed.findings.entries()) {
     for (const field of ["locations", "codeEvidence"] as const) {
       for (const [locationIndex, location] of (
@@ -2944,7 +2986,10 @@ function parseCanonicalCheckpoint(
 }
 
 export function parseScanDraft(input: unknown): ScanDraftInput {
-  const parsed = parsePersistedScanDraft(input);
+  return normalizeParsedScanDraft(parsePersistedScanDraft(input));
+}
+
+function normalizeParsedScanDraft(parsed: ScanDraftInput): ScanDraftInput {
   const deferredIds = new Set<string>();
   const ambiguousIds = ambiguousGenericDeferredIds([parsed]);
   for (const row of parsed.reviewState.deferred) {
@@ -2978,6 +3023,14 @@ export function parsePersistedScanDraft(
   input: unknown,
   schema: z.ZodType<ScanDraftInput> = scanDraftInputSchema,
 ): ScanDraftInput {
+  return parseSavedDraft(input, schema, false);
+}
+
+function parseSavedDraft(
+  input: unknown,
+  schema: z.ZodType<ScanDraftInput>,
+  accepted: boolean,
+): ScanDraftInput {
   if (
     isObject(input) &&
     input.reviewState === undefined &&
@@ -2987,14 +3040,35 @@ export function parsePersistedScanDraft(
     input = { ...rest, reviewState: coverage };
   }
   const parsed = schema.parse(input);
-  validateFindingSemantics(parsed.findings);
+  validateFindingSemantics(parsed.findings, accepted);
   delete parsed.reviewState.completeness;
   return parsed;
+}
+
+/** Replay host-accepted Deep findings while preserving their original details. */
+export function parseAcceptedDeepScanDraft(
+  input: unknown,
+  schema: z.ZodType<ScanDraftInput> = acceptedDeepScanDraftInputSchema,
+): ScanDraftInput {
+  return parseSavedDraft(input, schema, true);
+}
+
+/** Replay the read contract used when the raw discovery bytes were accepted. */
+export function parseAcceptedDiscoveryDraft(input: unknown): ScanDraftInput {
+  const compatible = structuredClone(input);
+  if (isObject(compatible) && Array.isArray(compatible.findings)) {
+    for (const finding of compatible.findings) {
+      if (isObject(finding))
+        normalizePersistedFindingDetails(finding, "accepted-discovery");
+    }
+  }
+  return parseAcceptedDeepScanDraft(compatible);
 }
 
 function parsePersistedCheckpoint(
   input: Record<string, unknown>,
   schema: z.ZodType<ScanDraftInput> = fileScanDraftInputSchema,
+  acceptedFindings = false,
 ): ScanDraftInput {
   const compatible = structuredClone(input);
   delete compatible.previousParentCheckpoints;
@@ -3027,7 +3101,9 @@ function parsePersistedCheckpoint(
       delete finding.fingerprints;
     }
   }
-  return parsePersistedScanDraft(compatible, schema);
+  return acceptedFindings
+    ? parseAcceptedDeepScanDraft(compatible, schema)
+    : parsePersistedScanDraft(compatible, schema);
 }
 
 function requireBoundScan(
@@ -3393,7 +3469,10 @@ function inventoryStrategy(
   return "repository";
 }
 
-export function validateFindingSemantics(findings: JsonObject[]): void {
+export function validateFindingSemantics(
+  findings: JsonObject[],
+  accepted = false,
+): void {
   for (const [findingIndex, finding] of findings.entries()) {
     const severity = finding.severity as JsonObject;
     if (
@@ -3419,25 +3498,30 @@ export function validateFindingSemantics(findings: JsonObject[]): void {
     }
 
     const evidenceIds = new Set<string>();
-    for (const [evidenceIndex, evidence] of (
-      (finding.codeEvidence as JsonObject[] | undefined) ?? []
-    ).entries()) {
-      const id = evidence.id as string;
-      if (evidenceIds.has(id)) {
-        throw new Error(
-          `scan draft: findings[${findingIndex}].codeEvidence[${evidenceIndex}].id ` +
-            `duplicates ${id}.`,
-        );
-      }
-      evidenceIds.add(id);
-      if (
-        typeof evidence.endLine === "number" &&
-        evidence.endLine < (evidence.startLine as number)
-      ) {
-        throw new Error(
-          `scan draft: findings[${findingIndex}].codeEvidence[${evidenceIndex}].endLine ` +
-            "must not precede startLine.",
-        );
+    const catalogs = accepted
+      ? ["codeEvidence", "code_evidence"]
+      : ["codeEvidence"];
+    for (const catalog of catalogs) {
+      for (const [evidenceIndex, evidence] of (
+        (finding[catalog] as JsonObject[] | undefined) ?? []
+      ).entries()) {
+        const id = evidence.id as string;
+        if (evidenceIds.has(id)) {
+          throw new Error(
+            `scan draft: findings[${findingIndex}].${catalog}[${evidenceIndex}].id ` +
+              `duplicates ${id}.`,
+          );
+        }
+        evidenceIds.add(id);
+        if (
+          typeof evidence.endLine === "number" &&
+          evidence.endLine < (evidence.startLine as number)
+        ) {
+          throw new Error(
+            `scan draft: findings[${findingIndex}].${catalog}[${evidenceIndex}].endLine ` +
+              "must not precede startLine.",
+          );
+        }
       }
     }
 
@@ -3446,8 +3530,12 @@ export function validateFindingSemantics(findings: JsonObject[]): void {
       ["validation", finding.validation],
       ["attackPath", finding.attackPath],
     ];
+    if (accepted) referencedSections.push(["root_cause", finding.root_cause]);
     if (isObject(finding.attackPath)) {
-      for (const sectionName of ["dataflow", "reachability"]) {
+      const names = accepted
+        ? ["dataflow", "dataFlow", "data_flow", "reachability"]
+        : ["dataflow", "reachability"];
+      for (const sectionName of names) {
         referencedSections.push([
           `attackPath.${sectionName}`,
           finding.attackPath[sectionName],
@@ -3456,16 +3544,21 @@ export function validateFindingSemantics(findings: JsonObject[]): void {
     }
     for (const [sectionName, section] of referencedSections) {
       if (!isObject(section)) continue;
-      const references = section.evidenceRefs;
-      if (references === undefined) continue;
-      if (
-        !Array.isArray(references) ||
-        references.some((reference) => !evidenceIds.has(reference))
-      ) {
-        throw new Error(
-          `scan draft: findings[${findingIndex}].${sectionName}.evidenceRefs ` +
-            "must refer to that finding's existing code-evidence IDs.",
-        );
+      const fields = accepted
+        ? ["evidenceRefs", "evidence_refs"]
+        : ["evidenceRefs"];
+      for (const field of fields) {
+        const references = section[field];
+        if (references === undefined) continue;
+        if (
+          !Array.isArray(references) ||
+          references.some((reference) => !evidenceIds.has(reference))
+        ) {
+          throw new Error(
+            `scan draft: findings[${findingIndex}].${sectionName}.${field} ` +
+              "must refer to that finding's existing code-evidence IDs.",
+          );
+        }
       }
     }
   }

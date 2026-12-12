@@ -1049,16 +1049,14 @@ export class DeepScanCoordinator {
     const path =
       checkpoint?.acceptedResultPath ?? claim?.previousResultPath ?? resultPath;
     await requireRegularFile(path, this.artifacts.dedupRoot);
+    const digest = checkpoint?.acceptedResultPath
+      ? checkpoint.acceptedResultSha256
+      : claim?.previousResultSha256;
     const result = parseStoredScanDraft(
-      await readJsonObject(
-        path,
-        checkpoint?.acceptedResultPath
-          ? checkpoint.acceptedResultSha256
-          : claim?.previousResultSha256,
-      ),
+      await readJsonObject(path, digest),
       "Saved Deep Scan iteration",
       this.state.scanId,
-      parseScanUnion,
+      (input) => parseScanUnion(input, digest !== undefined),
     );
     if (!result.sourceCoverage)
       for (const worker of merged)

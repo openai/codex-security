@@ -405,6 +405,52 @@ test("a generic closure leaves independent tasks active and cannot close candida
   assert.deepEqual(await snapshotFiles(f.root), before);
 });
 
+test("only a selected Deep result can publish historical finding fields", async (t) => {
+  const f = await fixture(t, "deep");
+  const previous = { scan: { threatModel: input.threatModel } };
+  await writeFile(
+    path.join(f.root, "scan-manifest.json"),
+    JSON.stringify(previous),
+  );
+  const historical = {
+    ...finding,
+    root_cause: { summary: "Original finding.", evidence_refs: ["proof"] },
+    code_evidence: [{ id: "proof", code: "write(destination)" }],
+  };
+  const draft = f.findingsDraft([historical], { complete: true });
+  const publish = t.mock.fn(async (args: string[]) => {
+    const staged = await readJson(args[args.indexOf("--draft-path") + 1]);
+    const saved = await readJson(args[args.indexOf("--checkpoint-path") + 1]);
+    assert.deepEqual(staged.manifest.scan.threatModel, input.threatModel);
+    assert.deepEqual(
+      staged.findings.findings[0].root_cause,
+      historical.root_cause,
+    );
+    assert.deepEqual(saved.findings, [historical]);
+  });
+  for (const publication of [undefined, { resultPath: null }])
+    await assert.rejects(
+      recordCodexSecurityScanDraftViaWorkbench(
+        f.context,
+        draft,
+        publish,
+        undefined,
+        publication,
+      ),
+      /code_evidence/,
+    );
+  await recordCodexSecurityScanDraftViaWorkbench(
+    f.context,
+    draft,
+    publish,
+    undefined,
+    {
+      resultPath: path.join(f.root, "reducer/result.json"),
+    },
+  );
+  assert.equal(publish.mock.callCount(), 1);
+});
+
 test("terminal Deep publication replaces obsolete history and stages coordinator ownership separately", async (t) => {
   const f = await fixture(t, "deep");
   const scope = { includePaths: ["src", "lib"], excludePaths: ["vendor"] };

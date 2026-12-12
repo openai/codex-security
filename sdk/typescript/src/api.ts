@@ -3158,6 +3158,10 @@ export class CodexSecurity {
         options.resumeScanId === undefined
           ? undefined
           : registration["threadId"];
+      const publicationOnly =
+        options.resumeScanId !== undefined &&
+        mode === "deep" &&
+        registration["finalizationSelected"] === true;
       if (options.resumeScanId !== undefined) {
         const savedRecipe = registration["recipe"];
         if (
@@ -3179,7 +3183,7 @@ export class CodexSecurity {
           savedRecipe["timeBudgetStartedAt"] ?? registration["startedAt"];
         if (typeof originalStart === "string")
           timeBudgetStartedAt = originalStart;
-        if (registration["finalizationSelected"] !== true) {
+        if (!publicationOnly) {
           const savedSession = await findScanSession(
             runtime.codexHome,
             resumeThreadId,
@@ -3412,6 +3416,7 @@ export class CodexSecurity {
       costTracker = tracker;
       const targetRevision =
         registeredRevision === "unversioned" ? null : registeredRevision;
+      if (publicationOnly) expectation.repositoryRevision = targetRevision;
       const targetBindings = [
         ["targetId", "CODEX_SECURITY_TARGET_ID", targetId],
         ["displayName", "CODEX_SECURITY_TARGET_DISPLAY_NAME", basename(repo)],
@@ -3817,7 +3822,10 @@ export class CodexSecurity {
       checkOpen();
       let parentCodex = codex;
       const pluginServers =
-        mode === "deep" && !directDeepScan && !this.#dependencies.hostedScan
+        mode === "deep" &&
+        !publicationOnly &&
+        !directDeepScan &&
+        !this.#dependencies.hostedScan
           ? await readInstalledDeepScanPluginServers(
               runtime.plugin.installedRoot,
             )
@@ -3873,9 +3881,13 @@ export class CodexSecurity {
         runPostScan = null;
       }
       checkOpen();
-      const thread = openThread(parentCodex, resumeThreadId);
+      // A committed selection can be published without opening a model session.
+      const thread =
+        publicationOnly && typeof resumeThreadId === "string"
+          ? { id: resumeThreadId }
+          : openThread(parentCodex, resumeThreadId);
       let scanThreadId = thread.id;
-      if (postScanPrompt?.trim()) {
+      if ("runStreamed" in thread && postScanPrompt?.trim()) {
         runPostScan = () => {
           if (
             (parentCodex !== codex || directDeepScan) &&
@@ -3943,28 +3955,38 @@ export class CodexSecurity {
         : null;
       tracker.beginParentTurn(resumeThreadId !== undefined);
       if (!directDeepScan && thread.id !== null) tracker.start(thread.id);
-      const events = savedCompletion
-        ? (async function* () {})()
-        : directDeepScan
-          ? (this.#dependencies.runDeepScan ?? runDeepScan)({
-              onDiagnostic: this.#onDeepScanDiagnostic,
-              codexOptions,
-              preflightCommand:
-                await this.#providerPreflightCommand(effectiveConfig),
-              // Host imports must use the stable install URL. The engine receives
-              // the scan's shell-visible plugin through codexOptions.env.
-              pluginRoot: runtime.plugin.pluginRoot,
-              repository: repo,
-              scanDir,
-              scanId,
-              prompt,
-              signal,
-            })
-          : (await thread.runStreamed(prompt, turnOptions)).events;
+      let events: AsyncGenerator<ScanEvent>;
+      if (savedCompletion) {
+        events = (async function* () {})();
+      } else if (!("runStreamed" in thread)) {
+        signal.throwIfAborted();
+        throw new CodexSecurityError(
+          "Could not verify the selected Deep Scan result. Retry the resume command to finish publication.",
+        );
+      } else if (directDeepScan) {
+        events = (this.#dependencies.runDeepScan ?? runDeepScan)({
+          onDiagnostic: this.#onDeepScanDiagnostic,
+          codexOptions,
+          preflightCommand:
+            await this.#providerPreflightCommand(effectiveConfig),
+          // Host imports must use the stable install URL. The engine receives
+          // the scan's shell-visible plugin through codexOptions.env.
+          pluginRoot: runtime.plugin.pluginRoot,
+          repository: repo,
+          scanDir,
+          scanId,
+          prompt,
+          signal,
+        });
+      } else {
+        events = (await thread.runStreamed(prompt, turnOptions)).events;
+      }
       scanTurnStatus = savedCompletion ? "completed" : "in_progress";
       checkOpen();
 
+      let preparedAcceptedFindings = false;
       let result = await runScanEvents({
+        acceptedFindings: () => preparedAcceptedFindings,
         savedCompletion: savedCompletion ?? undefined,
         recoverCompletion: recoverSelectedCompletion,
         thread,
@@ -4161,6 +4183,7 @@ export class CodexSecurity {
             throw error;
           }
           preparedTargetWarnings = preparation["targetWarnings"];
+          preparedAcceptedFindings = preparation["acceptedFindings"] === true;
           return snapshot.usage;
         },
         onScanStarted: options.onScanStarted,
@@ -4202,7 +4225,7 @@ export class CodexSecurity {
         completedScan,
         "completed",
       );
-      if (directDeepScan) {
+      if (directDeepScan || publicationOnly) {
         result = new ScanResult({
           ...result,
           turnResult: {
@@ -4215,6 +4238,30 @@ export class CodexSecurity {
       }
       notifyCompletionWarnings(options, completion, preparedTargetWarnings);
       scanProgressTracker?.stop();
+      if (
+        publicationOnly &&
+        typeof resumeThreadId === "string" &&
+        postScanPrompt?.trim()
+      ) {
+        const session = await findScanSession(
+          runtime.codexHome,
+          resumeThreadId,
+        ).catch(() => null);
+        if (session?.workingDirectory === scanDir) {
+          runPostScan = () =>
+            openThread(codex, resumeThreadId).runStreamed(
+              postScanPrompt,
+              turnOptions,
+            );
+        } else {
+          notifyObserver(
+            options,
+            "onWarning",
+          )(
+            "Could not run post-scan instructions: the original scan session is unavailable.",
+          );
+        }
+      }
       if (runPostScan !== null) {
         // Error cleanup must not refresh scan usage with follow-up events.
         costTracker = null;
@@ -4226,6 +4273,7 @@ export class CodexSecurity {
               "scan-manifest.json",
               "findings.json",
               "report.md",
+              ...(result.manifest.scan.coverageRef ? ["coverage.json"] : []),
               ...(result.threatModelPath === null
                 ? []
                 : [
@@ -4248,7 +4296,28 @@ export class CodexSecurity {
             { ...workbenchOptions, signal: undefined },
             scanDir,
           );
+          const savedDocument = (name: string) =>
+            JSON.parse(
+              completedArtifacts
+                .find((artifact) => artifact.name === name)!
+                .contents.toString("utf8"),
+            );
+          const acceptedDocuments = preparedAcceptedFindings
+            ? {
+                manifest: savedDocument("scan-manifest.json"),
+                findings: savedDocument("findings.json"),
+                reviewState:
+                  result.manifest.scan.reviewState ??
+                  (result.manifest.scan.coverageRef
+                    ? savedDocument("coverage.json")
+                    : { surfaces: [], explicitExclusions: [], deferred: [] }),
+              }
+            : undefined;
           const followUpResult = await runScanEvents({
+            // A new model edit cannot inherit the saved publication's authority.
+            acceptedFindings: (documents) =>
+              preparedAcceptedFindings &&
+              isDeepStrictEqual(documents, acceptedDocuments),
             thread,
             events: (await followUp()).events,
             signal,
@@ -6371,6 +6440,12 @@ async function removeTargetPathsFile(path: string | null): Promise<void> {
   }
 }
 
+interface CanonicalScanDraftDocuments {
+  manifest: JsonObject;
+  findings: JsonObject;
+  reviewState: JsonObject;
+}
+
 interface ScanEventRunOptions extends Pick<ScanOptions, "onReconnect"> {
   scanId?: string;
   savedCompletion?: Awaited<ReturnType<typeof readCodexTurn>>;
@@ -6388,6 +6463,7 @@ interface ScanEventRunOptions extends Pick<ScanOptions, "onReconnect"> {
   authentication?: ScanAuthentication;
   modelProvider?: unknown;
   workbenchValidated?: boolean;
+  acceptedFindings?: (documents: CanonicalScanDraftDocuments) => boolean;
   model?: string;
   pricingContext?: ScanPricingContext;
   onFinalize?: (usage: unknown) => Promise<unknown>;
@@ -6533,13 +6609,15 @@ export async function runScanEvents(
           ? await readDocument("coverage.json")
           : { surfaces: [], explicitExclusions: [], deferred: [] });
       const helper = await contractHelper();
-      const draft = await helper.readScanAuditDraft({
-        root: options.scanDir,
-        scanId: options.scanId ?? manifest.scan.id,
-        manifest,
-        findings,
-        reviewState,
-      });
+      const documents = { manifest, findings, reviewState };
+      const draft = await helper.readScanAuditDraft(
+        {
+          root: options.scanDir,
+          scanId: options.scanId ?? manifest.scan.id,
+          ...documents,
+        },
+        options.acceptedFindings?.(documents),
+      );
       return draft.complete !== false;
     };
     let turn: Awaited<ReturnType<typeof execute>> | undefined;

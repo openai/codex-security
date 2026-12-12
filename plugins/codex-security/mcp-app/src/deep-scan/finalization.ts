@@ -105,7 +105,8 @@ export async function readSelectedDeepScanDraft(
     );
   }
   const stored = JSON.parse(contents.toString("utf8"));
-  const draft = scanUnionToDraft(parseScanUnion(stored));
+  // Only the digest-verified selection can use the historical finding contract.
+  const draft = scanUnionToDraft(parseScanUnion(stored, true));
   if (draft.scanId !== scanId || draft.complete === false) {
     throw new Error(
       "Deep Scan finalization requires the selected complete result for this scan.",

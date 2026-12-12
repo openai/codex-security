@@ -1,3 +1,4 @@
+import { git } from "./git-fixture.js";
 import { readReviewState } from "./support/review-state.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { useTestPython } from "./support/python.js";
@@ -158,6 +159,10 @@ const outcomes = [
   "completed",
   "completed-after-mcp-rejoin",
   "restart",
+  "restart-changed-target",
+  "restart-selection-unavailable",
+  "restart-historical",
+  "restart-historical-edited",
   "restart-without-session",
   "restart-archived-session",
   "canceled-before-publication",
@@ -276,6 +281,10 @@ for (const {
 } of cases) {
   const resumedStop = outcome.includes("-resumed-");
   const restart = outcome.startsWith("restart") || resumedStop;
+  const historical = outcome.startsWith("restart-historical");
+  const drift =
+    outcome === "restart-changed-target" ||
+    outcome === "restart-selection-unavailable";
   const localRecovery =
     outcome === "restart-without-session" ||
     outcome === "restart-archived-session";
@@ -308,6 +317,13 @@ for (const {
       CODEX_HOME: codexHome,
       CODEX_SECURITY_STATE_DIR: stateDir,
     };
+    let revision: string | undefined;
+    if (drift) {
+      git(repository, "init", "-q");
+      git(repository, "add", ".");
+      git(repository, "commit", "-qm", "original");
+      revision = git(repository, "rev-parse", "HEAD");
+    }
     const cancellation = new AbortController();
     const parentError = new Error(
       "Parent turn ended before its final completion tool call",
@@ -327,6 +343,7 @@ for (const {
     let rejoinedResult: unknown;
     let selectedBytes: Buffer<ArrayBuffer>;
     let originalResumeSignal: AbortSignal | undefined;
+    let openedResumeSessions = 0;
     function expectBudgetStop(error: unknown) {
       const interrupted = originalResumeSignal?.reason;
       expect(interrupted).toBeInstanceOf(ScanCostLimitExceededError);
@@ -461,6 +478,12 @@ for (const {
               originalResumeSignal = options.signal;
             commands.push(args[0]!);
             if (
+              outcome === "restart-selection-unavailable" &&
+              originalResumeSignal &&
+              args[0] === "get-deep-scan"
+            )
+              throw new Error("Synthetic failure reading the frozen selection");
+            if (
               args[0] === "get-scan" &&
               cancellation.signal.aborted &&
               cancellationFault === "status-read"
@@ -589,6 +612,13 @@ for (const {
               async runStreamed(input: string) {
                 modelInputs.push(input);
                 if (input === followUp) {
+                  if (outcome === "restart-historical-edited") {
+                    const file = join(scanDir, "findings.json");
+                    const findings = JSON.parse(await readFile(file, "utf8"));
+                    findings.findings[0].root_cause.summary =
+                      "Unaccepted follow-up edit.";
+                    await writeFile(file, JSON.stringify(findings));
+                  }
                   if (canceledFollowUp) {
                     const reportPath = join(scanDir, "report.md");
                     acceptedReport = await readFile(reportPath, "utf8");
@@ -634,6 +664,20 @@ for (const {
                           cwe: ["CWE-22"],
                         },
                         locations: [{ path: "extract.py", startLine: 1 }],
+                        ...(historical
+                          ? {
+                              root_cause: {
+                                summary: "Unchecked destination.",
+                                evidence_refs: ["legacy-proof"],
+                              },
+                              code_evidence: [
+                                {
+                                  id: "legacy-proof",
+                                  code: "write(destination)",
+                                },
+                              ],
+                            }
+                          : {}),
                         remediation:
                           "Validate the resolved destination before writing.",
                         provenance: {
@@ -768,6 +812,7 @@ for (const {
               startThread: () => thread,
               resumeThread: (id: string) => {
                 expect(id).toBe(threadId);
+                if (originalResumeSignal) openedResumeSessions++;
                 return thread;
               },
             };
@@ -800,6 +845,10 @@ for (const {
         });
         expect(commands).not.toContain("fail-scan");
         await client.close();
+        if (drift) {
+          await writeFile(join(repository, "extract.py"), "# New checkout\n");
+          git(repository, "commit", "-qam", "changed");
+        }
         client = makeClient();
         if (archivedWorkerUsage) {
           const archive = join(workerHome, "archived_sessions");
@@ -1332,13 +1381,28 @@ for (const {
         });
         return;
       }
+      if (outcome === "restart-selection-unavailable") {
+        const beforeResume = modelInputs.length;
+        await expect(
+          client.run(repository, {
+            mode: "deep",
+            resumeScanId: scanId,
+            outputDir: scanDir,
+            postScanPrompt: followUp,
+          }),
+        ).rejects.toThrow("Could not verify the selected Deep Scan result");
+        expect(modelInputs).toHaveLength(beforeResume);
+        expect(openedResumeSessions).toBe(0);
+        expect(commands).not.toContain("fail-scan");
+        expect(await readFile(selectedPath)).toEqual(selectedBytes!);
+        return;
+      }
       const result = await client.run(repository, {
         mode: "deep",
         signal: cancellation.signal,
+        onWarning: (message) => reportedWarnings.push(message),
         postScanPrompt:
-          outcome === "published-before-cancellation" || localRecovery
-            ? undefined
-            : followUp,
+          outcome === "published-before-cancellation" ? undefined : followUp,
         ...(restart ? { resumeScanId: scanId, outputDir: scanDir } : {}),
       });
       expect(result.threadId).toBe(threadId);
@@ -1368,7 +1432,41 @@ for (const {
       expect(result.findings.findings[0]?.remediation).toBe(
         "Validate the resolved destination before writing.",
       );
-      // postScanPrompt retains its existing behavior on each caller invocation.
+      if (drift) {
+        expect(result.manifest.scan.target.revision).toBe(revision);
+        expect(
+          reportedWarnings.some((warning) => /changed|revision/.test(warning)),
+        ).toBe(true);
+      }
+      if (historical) {
+        const published = JSON.parse(
+          await readFile(join(scanDir, "findings.json"), "utf8"),
+        );
+        expect(published.findings[0]).toMatchObject({
+          root_cause: {
+            summary: "Unchecked destination.",
+            evidence_refs: ["legacy-proof"],
+          },
+          code_evidence: [{ id: "legacy-proof", code: "write(destination)" }],
+        });
+        expect(await readFile(selectedPath)).toEqual(selectedBytes!);
+        expect(
+          reportedWarnings.some((message) =>
+            message.startsWith("Could not run post-scan instructions:"),
+          ),
+        ).toBe(outcome === "restart-historical-edited");
+      }
+      if (localRecovery) {
+        expect(openedResumeSessions).toBe(0);
+        expect(result.turnResult.finalResponse).toContain(
+          "Validate the resolved destination",
+        );
+        expect(
+          reportedWarnings.some((message) =>
+            message.startsWith("Could not run post-scan instructions:"),
+          ),
+        ).toBe(true);
+      }
       expect(modelInputs.filter((input) => input !== followUp).length).toBe(1);
       expect(modelInputs.filter((input) => input === followUp).length).toBe(
         outcome === "published-before-cancellation"

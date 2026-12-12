@@ -1,8 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
-import {
-  scanDraftInputSchema,
-  type ScanDraftInput,
-} from "../artifact-scan-draft.js";
+import type { ScanDraftInput } from "../artifact-scan-draft.js";
+import { acceptedDeepScanDraftInputSchema } from "../artifact-contracts.js";
 import { z } from "zod";
 import { asRecord, canonicalJson } from "../record.js";
 import { addScanCoverage, type ScanUnion } from "./artifact-validation.js";
@@ -52,6 +50,9 @@ const duplicateResponseSchema = {
   },
 } as const;
 
+const acceptedFindingSchema =
+  acceptedDeepScanDraftInputSchema.shape.findings.element;
+
 function report(finding: Finding, retained: boolean) {
   // The union collects every citation. Compare the original report's own locations.
   const first = retained
@@ -59,9 +60,7 @@ function report(finding: Finding, retained: boolean) {
     : undefined;
   const locations =
     first?.title === finding.title
-      ? scanDraftInputSchema.shape.findings.element.shape.locations.safeParse(
-          first.locations,
-        ).data
+      ? acceptedFindingSchema.shape.locations.safeParse(first.locations).data
       : undefined;
   const cause =
     typeof finding.rootCause === "string"
@@ -361,7 +360,7 @@ function addLocations(finding: Finding, source: Pick<Finding, "locations">) {
 const repairGroupSchema = z.strictObject({
   order: z.number().int().nonnegative(),
   sources: z.array(z.string()),
-  representative: scanDraftInputSchema.shape.findings.element.optional(),
+  representative: acceptedFindingSchema.optional(),
 });
 const repairGroupsSchema = z.array(repairGroupSchema).min(1);
 type RepairGroup = z.infer<typeof repairGroupSchema>;
@@ -386,8 +385,7 @@ function hasCompleteSources(finding: Finding) {
     known.size === ids.length &&
     ids.every((id) => known.has(id)) &&
     sources.every(
-      ({ finding }) =>
-        scanDraftInputSchema.shape.findings.element.safeParse(finding).success,
+      ({ finding }) => acceptedFindingSchema.safeParse(finding).success,
     )
   );
 }
@@ -408,7 +406,7 @@ function savedRepresentative(finding: Finding) {
   const members = finding.provenance.sourceFindings;
   if (!members?.length) return;
   const accepted = withoutSourceHistory(finding);
-  const schema = scanDraftInputSchema.shape.findings.element;
+  const schema = acceptedFindingSchema;
   const primary = schema.safeParse(members[0]!.finding).data;
   if (!primary) return accepted;
   for (const member of members.slice(1)) {
@@ -480,7 +478,7 @@ function restoreRepairGroups(findings: Finding[]): RestoredGroup[] {
         originals.delete(id);
         members.push(source);
       }
-      const finding = scanDraftInputSchema.shape.findings.element.safeParse(
+      const finding = acceptedFindingSchema.safeParse(
         representative ?? members[0]!.finding,
       ).data;
       if (!finding) return visibleGroups();
@@ -488,10 +486,9 @@ function restoreRepairGroups(findings: Finding[]): RestoredGroup[] {
       finding.provenance.sourceFindingIds = sources;
       finding.provenance.sourceFindings = members;
       for (const member of members.slice(1)) {
-        const locations =
-          scanDraftInputSchema.shape.findings.element.shape.locations.safeParse(
-            member.finding.locations,
-          ).data;
+        const locations = acceptedFindingSchema.shape.locations.safeParse(
+          member.finding.locations,
+        ).data;
         if (!locations) return visibleGroups();
         addLocations(finding, { locations });
       }

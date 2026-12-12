@@ -11,7 +11,9 @@ from argparse import Namespace
 from pathlib import Path
 
 import pytest
+from test_accepted_publication_references import accept_reducer
 from test_deep_scan_publication_authority import stage_publication
+from test_publication_stop_interleavings import saved_selection
 from test_workbench_standard_deep_results import committed_standard_reducer, deep_scan_fixture
 from workbench_test_support import (
     finish_deep_scan,
@@ -51,6 +53,7 @@ def selected_publication(api, connection, scan, *, reason="saturated", digest_bo
         scan.scan_dir,
         expected_coverage_mode=api["expected_coverage_mode"](row),
         completion_binding=api["workbench_completion_binding"](row, api["now"]()),
+        accepted_findings=True,
     )
     selection = {
         "version": 1,
@@ -73,12 +76,92 @@ def selected_publication(api, connection, scan, *, reason="saturated", digest_bo
     return result
 
 
+def historical_finding(scan):
+    finding = scan.findings[0]
+    finding.pop("rootCause", None)
+    legacy = {
+        "root_cause": {"summary": "Accepted root cause.", "evidence_refs": ["source"]},
+        "code_evidence": [{"id": "source", "code": "return synthetic_input;"}],
+    }
+    finding.update(legacy)
+    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": scan.findings}))
+    return legacy
+
+
+@pytest.mark.parametrize("receipt", ["selected", "attempt", "changed", "unsigned", "fresh"])
+def test_reader_only_replays_verified_historical_findings(
+    workbench_api, workbench_db, publication_scan, receipt
+):
+    scan = publication_scan()
+    legacy = historical_finding(scan)
+    args = Namespace(scan_id=scan.scan_id, claim_token=None, cost_json=None)
+    complete = workbench_api["complete_scan"]
+    if receipt == "fresh":
+        with pytest.raises(SystemExit, match="invalid findings"):
+            complete(workbench_db, args)
+        return
+    _, accepted, _ = accept_reducer(workbench_db, scan)
+    if receipt != "attempt":
+        selection = saved_selection(workbench_db, scan, accepted)
+        if receipt == "unsigned":
+            selection["resultSha256"] = None
+            with workbench_db:
+                workbench_db.execute(
+                    "UPDATE deep_scan_runs SET finalization_input_json = ?",
+                    (json.dumps(selection),),
+                )
+    if receipt == "changed":
+        accepted.write_bytes(accepted.read_bytes() + b" ")
+    if receipt in {"changed", "unsigned"}:
+        with pytest.raises(SystemExit, match="changed after acceptance|digest"):
+            complete(workbench_db, args, prepare_only=True)
+        assert scan.run_row()["status"] == "succeeded"
+        return
+
+    staged = stage_publication(
+        scan, generation=3, result_path=accepted, title=scan.findings[0]["title"]
+    )
+    workbench_api["saved_results"].write_scan_draft(
+        workbench_api["_WORKBENCH_DB_CONTEXT"], workbench_db, staged
+    )
+    original = accepted.read_bytes()
+    for _ in range(2):
+        assert complete(workbench_db, args, prepare_only=True)["acceptedFindings"] is True
+        assert "acceptedFindings" not in complete(workbench_db, args)
+        published = json.loads((scan.scan_dir / "findings.json").read_bytes())["findings"][0]
+        assert {field: published[field] for field in legacy} == legacy
+        report = (scan.scan_dir / "report.md").read_text()
+        assert "Accepted root cause." in report and "return synthetic_input;" in report
+        assert accepted.read_bytes() == original
+
+
+def test_reader_rejects_changed_legacy_attempt_before_publishing(
+    workbench_api, workbench_db, publication_scan
+):
+    scan = publication_scan()
+    historical_finding(scan)
+    _, accepted, _ = accept_reducer(workbench_db, scan)
+    staged = stage_publication(
+        scan, generation=3, result_path=accepted, title=scan.findings[0]["title"]
+    )
+    accepted.write_bytes(accepted.read_bytes() + b" ")
+    before = {p: p.read_bytes() for p in scan.scan_dir.rglob("*.json")}
+    with pytest.raises(workbench_api["ContractError"], match="changed after acceptance"):
+        workbench_api["saved_results"].write_scan_draft(
+            workbench_api["_WORKBENCH_DB_CONTEXT"], workbench_db, staged
+        )
+    assert {p: p.read_bytes() for p in scan.scan_dir.rglob("*.json")} == before
+
+
+@pytest.mark.parametrize("historical", [True, False])
 @pytest.mark.parametrize("digest_bound", [False, True], ids=["earlier-selection", "published"])
 def test_capped_deadline_replays_selected_publication(
-    workbench_api, workbench_db, deadline_scan, digest_bound
+    workbench_api, workbench_db, deadline_scan, digest_bound, historical
 ):
     scan = deadline_scan
     scan.canceled_discovery_output(workbench_db)
+    if historical:
+        historical_finding(scan)
     accepted = selected_publication(
         workbench_api, workbench_db, scan, reason="capped", digest_bound=digest_bound
     )
@@ -100,6 +183,8 @@ def test_capped_deadline_replays_selected_publication(
     assert any(row["id"] == "scan-deadline" for row in coverage["deferred"]) is not digest_bound
     scan.complete(prepare_only=True)
     assert scan.complete()["progress"]["status"] == "complete"
+    if historical:
+        assert "Accepted root cause." in (scan.scan_dir / "report.md").read_text()
     assert accepted.read_bytes() == original
 
 
@@ -193,6 +278,29 @@ def test_prepared_selection_replays_its_sealed_warnings(
             assert manifest_path.read_bytes() == sealed
 
 
+def test_reader_republishes_accepted_inline_review(workbench_api, workbench_db, publication_scan):
+    scan = publication_scan()
+    historical_finding(scan)
+    path = scan.scan_dir / "scan-manifest.json"
+    manifest = json.loads(path.read_bytes())
+    manifest["scan"].pop("coverageRef", None)
+    manifest["scan"].update(mode="deep_repository", reviewState=scan.coverage)
+    path.write_text(json.dumps(manifest))
+    (scan.scan_dir / "coverage.json").unlink()
+    result = selected_publication(workbench_api, workbench_db, scan)
+    staged = stage_publication(
+        scan, generation=2, result_path=result, title=scan.findings[0]["title"]
+    )
+    draft = json.loads(Path(staged.draft_path).read_bytes())
+    draft["reviewState"] = draft.pop("coverage")
+    Path(staged.draft_path).write_text(json.dumps(draft))
+    workbench_api["saved_results"].write_scan_draft(
+        workbench_api["_WORKBENCH_DB_CONTEXT"], workbench_db, staged
+    )
+    assert scan.complete()["progress"]["status"] == "complete"
+    assert "Accepted root cause." in (scan.scan_dir / "report.md").read_text()
+
+
 @pytest.mark.parametrize("damage", ["draft", "selected"])
 def test_reader_republication_checks_identity_before_writing_checkpoints(
     workbench_api, workbench_db, publication_scan, damage
@@ -217,6 +325,28 @@ def test_reader_republication_checks_identity_before_writing_checkpoints(
         )
     assert {p: p.read_bytes() for p in scan.scan_dir.rglob("*.json")} == before
     assert "\n".join(workbench_db.iterdump()) == state
+
+
+def test_reader_budget_replays_historical_findings(workbench_api, workbench_db, publication_scan):
+    from test_workbench_db import BUDGET_COST, BUDGET_WARNING
+
+    scan = publication_scan()
+    historical_finding(scan)
+    result = selected_publication(workbench_api, workbench_db, scan)
+    original = result.read_bytes()
+    recipe = json.loads(workbench_api["require_scan"](workbench_db, scan.scan_id)["recipe_json"])
+    recipe["maxCostUsd"] = 0.005
+    with workbench_db:
+        workbench_db.execute(
+            "UPDATE scans SET recipe_json = ? WHERE id = ?", (json.dumps(recipe), scan.scan_id)
+        )
+    args = Namespace(
+        scan_id=scan.scan_id, cost_json=json.dumps(BUDGET_COST), message=BUDGET_WARNING
+    )
+    completed = workbench_api["complete_budget_exhausted_scan"](workbench_db, args)["scan"]
+    assert completed["progress"]["status"] == "complete"
+    assert "Accepted root cause." in (scan.scan_dir / "report.md").read_text()
+    assert result.read_bytes() == original
 
 
 @pytest.mark.parametrize(

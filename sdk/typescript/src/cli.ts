@@ -7121,20 +7121,22 @@ export async function main(
                       );
                       return undefined;
                     }
-                    const session =
-                      typeof saved["threadId"] === "string"
-                        ? await findScanSession(
-                            codexSecurityCredentialHome(
-                              dependencies.environment,
-                            ),
-                            saved["threadId"],
-                          )
-                        : null;
-                    if (session?.workingDirectory !== scanDir) {
-                      errorOutput.write(
-                        `codex-security: ${scan.scanId}: Original session logs are unavailable. Preserving this attempt and starting a new one.\n`,
-                      );
-                      return undefined;
+                    if (saved["finalizationSelected"] !== true) {
+                      const session =
+                        typeof saved["threadId"] === "string"
+                          ? await findScanSession(
+                              codexSecurityCredentialHome(
+                                dependencies.environment,
+                              ),
+                              saved["threadId"],
+                            )
+                          : null;
+                      if (session?.workingDirectory !== scanDir) {
+                        errorOutput.write(
+                          `codex-security: ${scan.scanId}: Original session logs are unavailable. Preserving this attempt and starting a new one.\n`,
+                        );
+                        return undefined;
+                      }
                     }
                     const recipe = await prepareScanArgumentsFromRecipe(
                       saved,

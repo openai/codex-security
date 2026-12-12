@@ -1,4 +1,9 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import {
+  legacyAcceptedFinding,
+  legacyRawDiscoveryFinding,
+} from "./legacy-accepted-finding.ts";
 import {
   mkdir,
   readFile,
@@ -91,6 +96,27 @@ async function worker(t: TestContext) {
     },
   };
 }
+
+test("only verified accepted discovery bytes can replay historical finding aliases", async (t) => {
+  const w = await worker(t);
+  await w.write(draft([legacyRawDiscoveryFinding()]));
+  const bytes = await readFile(w.resultPath);
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  const replay = (resultSha256?: string) =>
+    validateDiscoveryArtifacts(
+      { workersRoot: path.resolve(w.output, "../..") },
+      w.resultPath,
+      scanId,
+      { resultSha256 },
+      "previously-accepted",
+    );
+  await assert.rejects(w.validate(), /code_evidence/);
+  await assert.rejects(replay(), /code_evidence/);
+  assert.deepEqual((await replay(digest)).findings, [legacyAcceptedFinding()]);
+  assert.deepEqual(await readFile(w.resultPath), bytes);
+  await w.write(draft([legacyAcceptedFinding()]));
+  await assert.rejects(replay(digest), /changed after acceptance/);
+});
 
 test("a legacy completed worker can publish findings alongside unfinished optional reviews", async (t) => {
   const w = await worker(t);

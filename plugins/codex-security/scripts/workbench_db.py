@@ -1289,7 +1289,7 @@ def complete_scan_locked(
     if scan["status"] == "complete":
         deep_scan.find_supported_deep_scan_run(connection, scan_id)
         return saved_results.refresh_completed_scan(
-            _WORKBENCH_DB_CONTEXT, connection, scan, cost_json
+            _WORKBENCH_DB_CONTEXT, connection, scan, cost_json, prepare_only=prepare_only
         )
     deep_scan.require_deep_scan_ready_for_parent_completion(connection, scan)
     warnings = json.loads(scan["completion_warnings_json"])
@@ -1357,6 +1357,9 @@ def complete_scan_locked(
                 raise RecoverableContractError(
                     "The latest saved scan draft is incomplete; continue the scan before completing it."
                 )
+            accepted = saved_results.has_verified_selected_result(
+                _WORKBENCH_DB_CONTEXT, connection, scan
+            )
             prepared = _prepare_scan_finalization(
                 scan_dir,
                 expected_coverage_mode=expected_coverage_mode(scan),
@@ -1365,6 +1368,7 @@ def complete_scan_locked(
                 allow_missing_writeups=True,
                 draft_documents=draft_documents,
                 finding_scope=requested_finding_scope(scan),
+                accepted_findings=accepted,
             )
         warnings.extend(warning for warning in prepared.warnings if warning not in warnings)
         add_warning()
@@ -1453,7 +1457,9 @@ def complete_scan_locked(
                         scan["handoff_claim_token"],
                     ),
                 )
-        return completion_context(connection, scan["id"])
+        context = completion_context(connection, scan["id"])
+        context["acceptedFindings"] = accepted
+        return context
 
     measured_usage = scan_usage.collect_scan_usage_safely(
         connection,

@@ -1164,7 +1164,8 @@ def test_late_receipt_reconciles_only_later_counters_before_a_restart(
 
 @pytest.mark.parametrize("counter", [50, 150])
 @pytest.mark.parametrize("index", [1, 3, 4])
-def test_counter_after_receipt_only_reconnect(tmp_path, workbench_api, counter, index):
+@pytest.mark.parametrize("prior", [0, 40])
+def test_counter_after_reconnect(tmp_path, workbench_api, counter, index, prior):
     reader = sys.modules["workbench_scan_usage"]
     start = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
     events = [
@@ -1176,6 +1177,8 @@ def test_counter_after_receipt_only_reconnect(tmp_path, workbench_api, counter, 
     receipt = _counted_receipt(start, "a", 100, 100)
     receipt["payload"]["turn_id"] = "first"
     events.insert(index, receipt)
+    if prior:
+        events.insert(1, _token_event(start, prior, 0))
     if index == 4:
         events.append(_token_event(start, counter + 10, 0))
     models = {}

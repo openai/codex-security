@@ -1755,9 +1755,7 @@ test("unsealed drafts use the current plugin after an upgrade", async () => {
   expect(sealed.scan.artifacts.length).toBeGreaterThan(0);
 });
 
-test("reader resumes a saved budget selection without model work", async () => {
-  const f = await interruptedScan();
-  await finishDiscovery(f);
+function saveBudgetSelection(f: Scan) {
   const selection = JSON.stringify({
     version: 1,
     resultPath: null,
@@ -1767,20 +1765,39 @@ test("reader resumes a saved budget selection without model work", async () => {
     selectedAt: "2000-01-01T00:00:00Z",
   });
   // These committed facts came from the later writer before process loss.
-  const prepared = Bun.spawnSync(
-    [
-      f.python,
-      "-I",
-      "-B",
-      "-c",
-      "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute(\"UPDATE deep_scan_runs SET workflow_version='deep-security-scan/v2', cancel_requested=1, finalization_input_json=? WHERE scan_id=?\", (sys.argv[3],sys.argv[2])); c.commit()",
-      join(f.environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
-      f.scanId,
-      selection,
-    ],
-    { stdout: "pipe", stderr: "pipe" },
+  using db = new Database(
+    join(f.environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
   );
-  expect(prepared.exitCode, new TextDecoder().decode(prepared.stderr)).toBe(0);
+  db.query(
+    "UPDATE deep_scan_runs SET workflow_version='deep-security-scan/v2', cancel_requested=1, finalization_input_json=? WHERE scan_id=?",
+  ).run(selection, f.scanId);
+  return selection;
+}
+
+test("bulk recovery keeps the selected attempt when session logs are missing", async () => {
+  const f = await interruptedScan({ bulk: true });
+  await finishDiscovery(f);
+  saveBudgetSelection(f);
+  await rm(f.sessionPath);
+  const attempts: ScanOptions[] = [];
+  const { code, error } = await f.resume({
+    ...dependencies({
+      environment: f.environment,
+      currentDirectory: f.root,
+      onTurn: (_repo, options) => attempts.push(options),
+    }),
+    runWorkbench: f.command,
+  });
+  expect(code, error).toBe(0);
+  expect(attempts).toMatchObject([
+    { resumeScanId: f.scanId, outputDir: f.scanDir },
+  ]);
+});
+
+test("reader resumes a saved budget selection without model work", async () => {
+  const f = await interruptedScan();
+  await finishDiscovery(f);
+  const selection = saveBudgetSelection(f);
   const stdout = capture();
   const stderr = capture();
   const code = await main(

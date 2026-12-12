@@ -1359,7 +1359,7 @@ def _read_rollout_usage(
     turn_balances: dict[str | None, dict[str, int]] = {}
     before_restart: dict[str | None, dict[str | None, dict[str, int]]] = {}
     receipts_at_boundary = _empty_token_usage()
-    first_counters: dict[str | None, int] = {}
+    first_counters: dict[str | None, tuple[int, str | None, dict[str, int]]] = {}
     receipt_counters: dict[str | None, int] = {}
     receipt_total = boundary_total = 0
     boundary_turn = None
@@ -1409,10 +1409,20 @@ def _read_rollout_usage(
         prior_receipt = 0
         for turn, balance in turn_balances.items():
             # A delayed receipt may establish a restart after the counter arrived.
-            if turn in first_counters and first_counters[turn] < prior_receipt:
+            first = first_counters.get(turn)
+            if first and first[0] < prior_receipt:
                 unmatched = _empty_token_usage()
                 regressed_turns.add(turn)
-            prior_receipt = receipt_counters.get(turn, 0) if turn not in first_counters else 0
+                # Restore the partial baseline subtracted before we knew this
+                # turn started with a fresh counter.
+                _, model, baseline = first
+                if final:
+                    _add_token_usage(counter_total, baseline)
+                if turn not in exact_turns:
+                    yield model, baseline
+                elif turn not in before_restart:
+                    balance = {key: balance[key] - baseline[key] for key in TOKEN_FIELDS.values()}
+            prior_receipt = receipt_counters.get(turn, 0)
             if turn in exact_turns:
                 if turn in before_restart:
                     unmatched = _empty_token_usage()
@@ -1910,7 +1920,12 @@ def _read_rollout_usage(
                 if legacy
                 else None
             )
-            first_counters.setdefault(current_turn_id, snapshot["totalTokens"])
+            if current_turn_id not in first_counters:
+                first_counters[current_turn_id] = (
+                    snapshot["totalTokens"],
+                    current_model,
+                    {key: snapshot[key] - delta[key] for key in TOKEN_FIELDS.values()},
+                )
             balance = turn_balances.setdefault(current_turn_id, _empty_token_usage())
             if delta["totalTokens"] <= 0 and not refines_classification:
                 continue

@@ -182,7 +182,16 @@ def cli_scan_resume(
         )
     ):
         raise SystemExit("This Deep Scan has stopped and cannot resume.")
-    if os.name == "nt":
+    selected = (
+        scan["mode"] == "deep"
+        and owner == thread_id
+        and run is not None
+        and run["finalization_input_json"] is not None
+    )
+    if selected:
+        # Publication uses the saved target and reports drift at completion.
+        repository = Path(scan["target_path"])
+    elif os.name == "nt":
         try:
             repository = _windows_resume_checkout(scan)
         except OSError as exc:
@@ -205,7 +214,9 @@ def cli_scan_resume(
             scan["target_inode"],
         ):
             raise SystemExit("Cannot resume: the original checkout revision or contents changed.")
-    recipe = wb.parse_scan_recipe(scan["recipe_json"], repository)
+    recipe = wb.parse_scan_recipe(
+        scan["recipe_json"], repository, validate_current_target=not selected
+    )
     scan_dir = wb.require_canonical_scan_directory(Path(scan["scan_dir"]))
     if os.name == "nt":
         from windows_scan_local_files import DEEP_RESUME_DIRECTORY, deep_resume_output_identity
@@ -240,7 +251,7 @@ def cli_scan_resume(
         "threadId": thread_id,
         "userContext": scan["user_context"],
     }
-    if owner == thread_id and run is not None and run["finalization_input_json"] is not None:
+    if selected:
         result["finalizationSelected"] = True
     # Active coordinators may still be writing drafts. Validate sealed results
     # before attaching to a coordinator that has finished.

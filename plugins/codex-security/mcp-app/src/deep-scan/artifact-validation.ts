@@ -9,6 +9,7 @@ import {
   validateWorkerReport,
 } from "../coverage-publication.js";
 import {
+  parseAcceptedDiscoveryDraft,
   parsePersistedScanDraft,
   scanDraftInputSchema,
   workerResultMatchesCurrentCheckpoint,
@@ -17,6 +18,7 @@ import {
   validateFindingSemantics,
   type ScanDraftInput,
 } from "../artifact-scan-draft.js";
+import { acceptedDeepScanDraftInputSchema } from "../artifact-contracts.js";
 import { readJsonObject, requireRegularFile } from "./artifacts.js";
 import type { DeepScanArtifacts } from "./artifacts.js";
 import { errorMessage } from "./errors.js";
@@ -26,7 +28,14 @@ export type ScanUnion = Omit<ScanDraftInput, "reviewState"> & {
   /** Host-owned accepted coverage, omitted from the legacy persisted reducer format. */
   sourceCoverage?: ScanDraftInput["reviewState"];
 };
-const aggregateSchema = scanDraftInputSchema.omit({ reviewState: true });
+const aggregateSchema = scanDraftInputSchema
+  .omit({ reviewState: true })
+  .extend({
+    sourceCoverage: scanDraftInputSchema.shape.reviewState.optional(),
+  });
+const acceptedAggregateSchema = aggregateSchema.extend({
+  findings: acceptedDeepScanDraftInputSchema.shape.findings,
+});
 
 export function scanUnionToDraft(result: ScanUnion): ScanDraftInput {
   const { sourceCoverage, ...draft } = structuredClone(result);
@@ -50,20 +59,14 @@ export function persistedScanUnion(
   return persisted;
 }
 
-export function parseScanUnion(input: unknown): ScanUnion {
-  const { sourceCoverage, ...stored } = asRecord(input) ?? {};
-  const parsed = aggregateSchema.parse(stored);
-  validateFindingSemantics(parsed.findings);
+export function parseScanUnion(input: unknown, accepted = false): ScanUnion {
+  const schema = accepted ? acceptedAggregateSchema : aggregateSchema;
+  const parsed = schema.parse(input);
+  validateFindingSemantics(parsed.findings, accepted);
   if (parsed.complete === false)
     throw new Error("Saved Deep Scan iteration is incomplete.");
-  if (sourceCoverage === undefined) return parsed;
-  return {
-    ...parsed,
-    sourceCoverage: parsePersistedScanDraft({
-      ...stored,
-      reviewState: sourceCoverage,
-    }).reviewState,
-  };
+  if (parsed.sourceCoverage) delete parsed.sourceCoverage.completeness;
+  return parsed;
 }
 
 type DiscoveryArtifactOptions = Pick<
@@ -110,7 +113,9 @@ export async function validateDiscoveryArtifacts(
     saved,
     "Standard scan worker",
     expectedScanId,
-    parsePersistedScanDraft,
+    admission === "previously-accepted" && options.resultSha256 !== undefined
+      ? parseAcceptedDiscoveryDraft
+      : parsePersistedScanDraft,
   );
   if (result.complete === false)
     throw new Error(

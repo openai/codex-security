@@ -5,12 +5,14 @@ import path from "node:path";
 import { afterEach, test } from "node:test";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import { importModule } from "./import-module.ts";
+import { legacyAcceptedFinding } from "./legacy-accepted-finding.ts";
 
 const module = await importModule({
   stdin: {
     contents: `export { DeepScanCoordinator } from "./src/deep-scan/coordinator.ts";
       export * from "./src/deep-scan/finalization.ts";
       export * from "./src/deep-scan/artifacts.ts";
+      export { parseScanUnion } from "./src/deep-scan/artifact-validation.ts";
       export * from "./src/artifact-scan-draft.ts";`,
     resolveDir: path.resolve(import.meta.dirname, ".."),
   },
@@ -23,6 +25,10 @@ const {
   readSelectedDeepScanDraft,
   createDeepScanArtifacts,
   saveScanDraftCheckpoint,
+  parseScanUnion,
+  parseScanDraft,
+  readScanAuditDraft,
+  parseCanonicalScanDraft,
 } = module;
 const scanId = "4e7b4acb-ac80-4d68-98cd-3d5ac5581cd1";
 
@@ -56,6 +62,69 @@ function draftFixture() {
     draft: { ...findingSet, reviewState },
     reduction: { ...findingSet, sourceCoverage: reviewState },
   };
+}
+
+for (const rootCause of ["object", "text"]) {
+  test(`replays accepted legacy finding details with ${rootCause} root cause`, async () => {
+    const scanDir = await directories.create("selected-legacy-finding-");
+    const finding = legacyAcceptedFinding();
+    if (rootCause === "text") finding.root_cause = "Synthetic root cause";
+    const saved = {
+      scanId,
+      findings: [finding],
+      sourceCoverage: { surfaces: [], explicitExclusions: [], deferred: [] },
+    };
+    const contents = JSON.stringify(saved);
+    const selected = path.join(scanDir, "selected.json");
+    await writeFile(selected, contents);
+    const draft = await readSelectedDeepScanDraft(
+      createDeepScanArtifacts(scanDir),
+      scanId,
+      finalizationInput({
+        resultPath: "selected.json",
+        resultSha256: sha256(contents),
+        selectedAt: "2030-01-01T00:00:00Z",
+      }),
+    );
+    assert.deepEqual(draft.findings, saved.findings);
+    assert.equal(await readFile(selected, "utf8"), contents);
+    assert.throws(() => parseScanDraft(draft), /code_evidence/);
+    assert.throws(() => parseScanUnion(saved), /code_evidence/);
+    const canonical = {
+      root: scanDir,
+      scanId,
+      manifest: { scan: { id: scanId } },
+      findings: { scanId, findings: saved.findings },
+      reviewState: draft.reviewState,
+    };
+    assert.throws(
+      () => parseCanonicalScanDraft(canonical, false),
+      /code_evidence/,
+    );
+    assert.deepEqual(
+      (await readScanAuditDraft(canonical, true)).findings,
+      saved.findings,
+    );
+
+    const invalid = structuredClone(saved);
+    invalid.findings[0].attackPath.dataFlow.evidence_refs = ["missing"];
+    assert.throws(
+      () => parseScanUnion(invalid, true),
+      /attackPath\.dataFlow\.evidence_refs.*existing code-evidence IDs/,
+    );
+    await writeFile(selected, JSON.stringify(invalid));
+    await assert.rejects(
+      readSelectedDeepScanDraft(
+        createDeepScanArtifacts(scanDir),
+        scanId,
+        finalizationInput({
+          resultPath: "selected.json",
+          resultSha256: sha256(contents),
+        }),
+      ),
+      /changed after acceptance/,
+    );
+  });
 }
 
 for (const terminalReason of ["capped", "saturated"]) {
