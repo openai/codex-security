@@ -7,6 +7,8 @@ import {
   sessionLines,
 } from "./session-lines.js";
 import { asRecord, isRecord } from "./record.js";
+import { observedEventKey, readActivityPaths } from "./observed-activities.js";
+import { isSessionToolCall } from "./scan-activity.js";
 import { sessionFiles } from "./cost.js";
 import { CodexSecurityError } from "./errors.js";
 import type { JsonObject } from "./config.js";
@@ -248,6 +250,11 @@ export async function readScanLogs(options: ScanLogOptions) {
     }
     sessions.push(session);
   }
+  const { observedPaths, live } = await readActivityPaths(
+    homes,
+    options.scanId,
+    { includeLive: true },
+  );
   const events: Record<string, unknown>[] = [];
   const logStart =
     options.completedAt === null ||
@@ -321,18 +328,34 @@ export async function readScanLogs(options: ScanLogOptions) {
           pendingTurn.beforeScan = true;
         }
       }
-      events.push({ threadId: session.threadId, event });
+      const eventKey =
+        observedPaths.size > 0 &&
+        event["type"] === "response_item" &&
+        isSessionToolCall(payload?.["type"])
+          ? observedEventKey(session.threadId, event)
+          : undefined;
+      const paths =
+        eventKey === undefined ? undefined : observedPaths.get(eventKey);
+      events.push({
+        threadId: session.threadId,
+        event,
+        ...(paths && { paths }),
+      });
     }
   }
 
   return {
     scanId: options.scanId,
     threadId: options.threadId ?? null,
-    sessions: sessions.map(({ threadId, parentThreadId, path }) => ({
-      threadId,
-      parentThreadId,
-      path,
-    })),
+    sessions: sessions.map(({ threadId, parentThreadId, path }) => {
+      const observed = live.get(threadId);
+      return {
+        threadId,
+        parentThreadId,
+        path,
+        ...(observed && { observedActivities: [...observed.values()] }),
+      };
+    }),
     events,
   };
 }
