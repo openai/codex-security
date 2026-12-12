@@ -241,6 +241,12 @@ export function strings(value: unknown): string[] {
     : [];
 }
 
+export function locationLine(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0
+    ? value
+    : null;
+}
+
 /** Paths that cannot be attributed to a repository stay in original evidence. */
 export function relativePath(value: unknown): string | null {
   const path = text(value)?.replaceAll("\\", "/");

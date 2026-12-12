@@ -117,8 +117,10 @@ test("rejects other Snyk products and externalized SARIF", () => {
       externalPropertyFileReferences: { results: [{ guid: "external" }] },
     }),
   ).toThrow("self-contained");
-  run.tool.driver.name = "Snyk Code";
-  expect(() => sarif(run)).toThrow("Only Snyk Open Source");
+  for (const producer of ["Snyk Code", "Unrelated scanner"]) {
+    run.tool.driver.name = producer;
+    expect(() => sarif(run)).toThrow("Only Snyk Open Source");
+  }
 });
 
 test("rejects missing, duplicate, or inconsistent SARIF rule references", () => {
@@ -177,6 +179,33 @@ test("resolves adjacent advisories by their original descriptor indexes, includi
   expect(input).toEqual(original);
 });
 
+test("all 500 Snyk advisories keep their own rule and identity when results and descriptors reorder", () => {
+  const input = snykSarif();
+  const run = input.runs[0]!;
+  const rules = Array.from({ length: 500 }, (_, i) => ({
+    ...run.tool.driver.rules[0]!,
+    id: `SNYK-EXAMPLE-${i}`,
+    shortDescription: {
+      text:
+        i === 0
+          ? "Critical severity - first advisory"
+          : `Low severity - advisory ${i}`,
+    },
+  }));
+  run.tool.driver.rules = rules.toReversed();
+  run.results = rules.map(({ id }) => ({ ...run.results[0]!, ruleId: id }));
+  const before = normalizeSnykSarif(input).findings;
+  expect(before).toHaveLength(500);
+  expect(before[0]!.evidence.severity).toBe("critical");
+  expect(before.at(-1)!.evidence.severity).toBe("low");
+  expect(before.map((f) => f.evidence.title)).toEqual(
+    rules.map((rule) => rule.shortDescription.text),
+  );
+  run.tool.driver.rules.reverse();
+  run.results.reverse();
+  expect(normalizeSnykSarif(input).findings).toEqual(before.reverse());
+});
+
 test("a malformed second copy still makes the original occurrence ambiguous", () => {
   const run = snykSarif().runs[0]!;
   const malformed = {
@@ -197,8 +226,10 @@ test("malformed UTF-8 cannot silently change the Snyk manifest identity", async 
   const path = join(root.path, "report");
   const contents = Buffer.from(JSON.stringify(snykSarif()));
   contents[contents.indexOf("package.json")] = 0xff;
-  await writeFile(path, contents);
-  await expect(readSnykFindings(path)).rejects.toThrow("UTF-8");
+  for (const bytes of [contents, gzipSync(contents)]) {
+    await writeFile(path, bytes);
+    await expect(readSnykFindings(path)).rejects.toThrow("UTF-8");
+  }
 });
 
 test("a dirty plugin rescan retains identity and omits its exact revision", () => {

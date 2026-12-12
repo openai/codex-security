@@ -1,3 +1,4 @@
+import { projectPersistedFinding } from "./support/stored-finding.js";
 import { expect, test } from "bun:test";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -197,10 +198,13 @@ test("a long rule ID drops Cloud enrichment and survives locally", () => {
   const native = codeFinding();
   const id = "a".repeat(513);
   native.codeVulnerabilityDetails.detectorId = id;
-  const cloud = evidence(native);
-  expect(cloud.details ?? null).toBeNull();
-  expect(cloud.source_data?.["finding"]).toEqual(native);
-  expect(evidence(native, "local").details?.rule?.id).toBe(id);
+  const cloud = normalize([native], inspectorRepositoryUrl).findings[0]!;
+  const local = normalize([native], inspectorRepositoryUrl, "local")
+    .findings[0]!;
+  expect(local.evidence.details?.rule?.id).toBe(id);
+  expect(cloud.evidence.details).toBeUndefined();
+  expect(cloud.evidence.source_data?.["finding"]).toEqual(native);
+  expect(projectPersistedFinding("inspector", local).findings).toEqual([cloud]);
 });
 
 test("SAST details do not displace native evidence at the Cloud byte limit", () => {

@@ -25,6 +25,10 @@ function idText(value: unknown) {
   return typeof value === "number" ? String(value) : text(value);
 }
 
+export function checkmarxScanner(format: CheckmarxReport["format"]) {
+  return format === "checkmarx-one-json" ? "Checkmarx One SAST" : "CxSAST";
+}
+
 export function checkmarxEvidence(
   report: CheckmarxReport,
   row: CheckmarxOccurrence,
@@ -46,10 +50,7 @@ export function checkmarxEvidence(
       details: {
         kind: "sast",
         repository: { url: report.sourceRepositoryUrl },
-        scanner_origin:
-          report.format === "checkmarx-one-json"
-            ? "Checkmarx One SAST"
-            : "CxSAST",
+        scanner_origin: checkmarxScanner(report.format),
         rule: { id: idText(row.ruleId), name: row.title },
         source_status: text(row.status),
         scanner_verdict: text(row.verdict),

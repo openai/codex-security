@@ -2,11 +2,11 @@ import { requireJsonNumber } from "./external-import-contract.js";
 import { isRecord } from "./record.js";
 import {
   deriveFindingIdentity,
+  findingFingerprints,
   hasRequiredFindingText,
-  sha256Text as sha256,
-} from "./contract.js";
+} from "./contract-values.js";
 import { readFile } from "node:fs/promises";
-import { isAbsolute, join, posix } from "node:path";
+import { join } from "node:path";
 import Ajv2020 from "ajv/dist/2020.js";
 import { z } from "zod";
 import Papa from "papaparse";
@@ -19,6 +19,11 @@ export type FindingsImportFormat = "csv" | "json";
 // Match the Python exporter's str.lstrip(), including its extra C0 separators.
 const EXPORTED_CSV_ESCAPE =
   /^'(?:['\t\r\n]|[\p{White_Space}\u001c-\u001f]*[=+\-@＝＋－＠])/u;
+const literalCsvText = z
+  .string()
+  .transform((value) =>
+    value.trim() === "" && !value.includes("\uFEFF") ? undefined : value,
+  );
 const csvFindingRowSchema = z
   .object({
     occurrence_id: z.string().regex(/^occ_[a-f0-9]{24}$/u, {
@@ -27,15 +32,7 @@ const csvFindingRowSchema = z
     finding_id: z.string().regex(/^csf_[a-f0-9]{24}$/u, {
       error: "has an invalid finding_id",
     }),
-    candidate_id: z
-      .string()
-      .optional()
-      .transform((value) =>
-        value === undefined ||
-        (value.trim() === "" && !value.includes("\uFEFF"))
-          ? undefined
-          : value,
-      ),
+    candidate_id: literalCsvText.optional(),
     title: requiredCsvText("title"),
     summary: requiredCsvText("summary"),
     severity: z.enum(["critical", "high", "medium", "low", "informational"], {
@@ -56,11 +53,7 @@ const csvFindingRowSchema = z
         { error: "has an invalid close_reason" },
       )
       .transform((value) => (value === "" ? undefined : value)),
-    note: z
-      .string()
-      .transform((value) =>
-        value.trim() === "" && !value.includes("\uFEFF") ? undefined : value,
-      ),
+    note: literalCsvText,
     remediation: requiredCsvText("remediation"),
     path: z.string().refine(safeFindingPath, {
       error: "has an invalid path",
@@ -290,19 +283,13 @@ function decodeExportedCsvCell(value: string): string {
 
 export function csvRowFinding(row: CsvFindingRow): Finding {
   const ruleId = "import.csv";
-  const anchor = row.occurrence_id;
-  const fingerprint = `codex-security/v1:sha256:${sha256(
-    ["codex-security/v1", CSV_TARGET_ID, ruleId, anchor, ""].join("\0"),
-  )}`;
+  const identity = { anchor: row.occurrence_id };
   return {
     findingId: row.finding_id,
     occurrenceId: row.occurrence_id,
     ruleId,
-    identity: { anchor },
-    fingerprints: {
-      algorithm: "codex-security/v1",
-      primary: fingerprint,
-    },
+    identity,
+    fingerprints: findingFingerprints(CSV_TARGET_ID, ruleId, identity),
     title: row.title,
     summary: row.summary,
     severity: { level: row.severity },
@@ -354,18 +341,16 @@ function validCsvLine(value: string): boolean {
 
 function safeFindingPath(value: string): boolean {
   if (
-    value.length === 0 ||
-    value === "." ||
-    isAbsolute(value) ||
+    value.startsWith("/") ||
     /^[A-Za-z]:/u.test(value) ||
-    value.includes("\\") ||
-    /[\u0000-\u001F]/u.test(value) ||
-    value.split("/").includes("..")
-  ) {
+    /[\\\u0000-\u001F]/u.test(value)
+  )
     return false;
-  }
-  const normalized = posix.normalize(value).replace(/\/+$/u, "");
-  return normalized !== "." && !normalized.startsWith("../");
+  const parts = value.split("/");
+  return (
+    !parts.includes("..") &&
+    parts.some((component) => component !== "" && component !== ".")
+  );
 }
 
 function csvRowError(rowNumber: number, detail: string): CodexSecurityError {

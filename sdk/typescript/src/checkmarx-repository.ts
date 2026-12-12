@@ -4,6 +4,7 @@ import type { Provider } from "./external-import-models.js";
 import { isRecord } from "./record.js";
 import { requiredText, text } from "./scanner-import.js";
 import { checkmarxOneId } from "./checkmarx-one.js";
+import { checkmarxScanner } from "./checkmarx-evidence.js";
 import {
   checkmarxResultViewer,
   checkmarxXmlId,
@@ -78,11 +79,7 @@ function checkBatchScope(
   }
 
   for (const format of [report?.["format"], ...formats])
-    if (checkmarxFormat(format))
-      claim(
-        "scanner",
-        format === "cxsast-xml" ? "CxSAST" : "Checkmarx One SAST",
-      );
+    if (checkmarxFormat(format)) claim("scanner", checkmarxScanner(format));
   const sources = [report];
   for (const { evidence } of findings) {
     claim("scanner", evidence.details?.scanner_origin);

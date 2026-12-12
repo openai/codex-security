@@ -18,6 +18,7 @@ import { isRecord } from "./record.js";
 import {
   awsTimestampSeconds,
   concreteVersion,
+  locationLine,
   normalizeRecords,
   readScannerJson,
   record,
@@ -562,20 +563,10 @@ function evidence(
     const { fileName, filePath, startLine, endLine: end } = code.filePath;
     const path = repositoryFilePath(filePath);
     if (path && posix.basename(path) === fileName) {
-      const line =
-        typeof startLine === "number" &&
-        Number.isSafeInteger(startLine) &&
-        startLine > 0
-          ? startLine
-          : null;
+      const line = locationLine(startLine);
+      const last = locationLine(end);
       locations.push({ path, line });
-      if (
-        line !== null &&
-        typeof end === "number" &&
-        Number.isSafeInteger(end) &&
-        end >= line
-      )
-        endLine = end;
+      if (line !== null && last !== null && last >= line) endLine = last;
     }
   }
   const advisoryIds = pkg ? [pkg.vulnerabilityId] : [];

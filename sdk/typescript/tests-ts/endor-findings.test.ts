@@ -1,3 +1,4 @@
+import { projectPersistedFinding } from "./support/stored-finding.js";
 import { expect, test } from "bun:test";
 import {
   normalizeEndorFindings,
@@ -70,6 +71,20 @@ test("projects the fallback package and distinct malware IDs when they both fit"
     normalizeEndorObjects([{ ...finding, spec }], "native-upload");
   expect(nativeUpload()).toEqual(output);
   spec.target_dependency_package_name = "x".repeat(513);
+  const local = normalizeEndorFindings({ ...finding, spec }, "local")
+    .findings[0]!;
+  expect(local.evidence.packages?.[0]?.name).toBe(
+    spec.target_dependency_package_name,
+  );
+  expect(projectPersistedFinding("endor", local).findings).toEqual(
+    normalizeEndorFindings({ ...finding, spec }).findings,
+  );
+  local.evidence.description = "Operator reviewed and edited this finding.";
+  const edited = projectPersistedFinding("endor", local);
+  expect(edited.findings).toEqual([]);
+  expect(edited.excluded).toMatchObject([
+    { source_finding_id: finding.uuid, reason: expect.stringContaining("512") },
+  ]);
   spec.finding_metadata.malware.spec.aliases = Array.from(
     { length: 100 },
     (_, i) => "alias" + i,
