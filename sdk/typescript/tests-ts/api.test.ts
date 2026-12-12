@@ -664,6 +664,18 @@ describe("CodexSecurity orchestration", () => {
     }
   });
 
+  test("API key diagnostics use the configured name on case-insensitive systems", () => {
+    const environment = new Proxy(
+      { openai_api_key: "synthetic" },
+      {
+        get: (values, name) => Reflect.get(values, String(name).toLowerCase()),
+      },
+    );
+    expect(scanAuthentication(environment)).toMatchObject({
+      source: "openai_api_key",
+    });
+  });
+
   test("preflights key priority, case folding and explicit stored authentication", async () => {
     const { repository } = await repositoryDirectories();
     const environment = {
@@ -682,7 +694,7 @@ describe("CodexSecurity orchestration", () => {
       verified: false,
     };
     const preview = await client.preflight(repository);
-    expect(preview.authentication).toEqual(key("OPENAI_API_KEY"));
+    expect(preview.authentication).toEqual(key("openai_api_key"));
     expect(JSON.stringify(preview)).not.toContain("synthetic-");
     expect(
       (await client.preflight(repository, { auth: "chatgpt" })).authentication,
@@ -690,7 +702,7 @@ describe("CodexSecurity orchestration", () => {
     environment.openai_api_key = " ";
     expect(
       (await client.preflight(repository, { auth: "api-key" })).authentication,
-    ).toEqual(key("CODEX_API_KEY"));
+    ).toEqual(key("Codex_Api_Key"));
     environment.Codex_Api_Key = "";
     expect((await client.preflight(repository)).authentication).toEqual(stored);
     for (const operation of ["preflight", "run"] as const)
@@ -7864,7 +7876,8 @@ if __name__ == "__main__":
         const completed =
           outcome === "completed" || missingWorker || lateWorker;
         using f = await overrun(missingWorker);
-        const warnings: string[] = [];
+        const drift = "Synthetic target change";
+        const onWarning = mock();
         const statuses: string[] = [];
         const lifecycle = {
           scanId: "scan_example_001",
@@ -7933,9 +7946,10 @@ if __name__ == "__main__":
             return {
               scan: {
                 lifecycle: terminal,
-                warnings: [message],
+                warnings: missingWorker ? [] : [message, drift],
                 ...(completed ? { usage: { completion } } : {}),
               },
+              targetWarnings: missingWorker ? [] : [drift],
             };
           },
         });
@@ -7944,7 +7958,7 @@ if __name__ == "__main__":
           maxCostUsd,
           postScanPrompt,
           onLifecycle: (value) => statuses.push(value.status),
-          onWarning: (warning) => warnings.push(warning),
+          onWarning,
         });
         if (completed) {
           const result = await scan;
@@ -7952,7 +7966,10 @@ if __name__ == "__main__":
           expect(result.findings.findings).toHaveLength(1);
           if (missingWorker || lateWorker) expect(result.cost).toBeNull();
           else expect(result.cost).toMatchObject(cost);
-          expect(warnings).toEqual([expect.stringMatching(overrunMessage)]);
+          expect(onWarning.mock.calls).toEqual([
+            [expect.stringMatching(overrunMessage), undefined],
+            ...(missingWorker ? [] : [[drift, { kind: "target_changed" }]]),
+          ]);
           const finalize = f.commands.find(
             (args) => args[0] === "finalize-scan-usage",
           )!;
@@ -8729,7 +8746,7 @@ if __name__ == "__main__":
     const paths = [
       "src, v2.ts",
       `${policyDirectory}/entry.ts`,
-      ...(windows ? [] : [`audit${injected}.ts`]),
+      ...(windows ? [] : [`audit${injected.trimStart()}.ts`]),
       ...Array.from(
         { length: 1024 },
         (_, i) =>
@@ -8744,6 +8761,8 @@ if __name__ == "__main__":
       join(repository, policyDirectory, "SECURITY.md"),
       "Report verified risks",
     );
+    const state = join(root, "state");
+    await mkdir(join(state, "codex-home"), { recursive: true, mode: 0o700 });
     await mkdir(codexHome);
     await mkdir(scanDir, { mode: 0o700 });
     await Promise.all(
@@ -8772,6 +8791,7 @@ if __name__ == "__main__":
       },
       {
         ...scanRuntimeDependencies(codexHome, scanDir),
+        environment: { CODEX_SECURITY_STATE_DIR: state },
         prepareRuntime: runtimePreparer(codexHome, () => ({
           environment: { PATH: process.env["PATH"] ?? "" },
         })),
