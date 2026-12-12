@@ -2439,6 +2439,7 @@ function workbench(
     (command === "complete-scan" && process.platform === "linux") ||
     isHandoffCommand(command) ||
     command === "cancel-scan" ||
+    command === "recover-scan-results" ||
     command === "fail-scan" ||
     command === "list-findings" ||
     command === "acknowledge-deep-scan-result" ||

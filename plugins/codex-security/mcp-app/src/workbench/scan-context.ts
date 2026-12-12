@@ -31,7 +31,7 @@ const scanColumns = selectRow(`
   canceled_at log_completed_at cost_json continuation_thread_id failure_message seal_manifest_digest
   handoff_claimed_at handoff_claim_token handoff_status model name reasoning_effort user_context
   investigation_policy completion_warnings_json recipe_json completed_scope_file_count
-  finalized_review_json retained_source_digests_json
+  finalized_review_json retained_source_digests_json retained_checkpoint_heads_json
 `);
 
 const workspaceColumns = selectRow(`

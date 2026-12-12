@@ -2,7 +2,6 @@ import { join } from "node:path";
 import { createScanArtifactContext } from "../artifact-context.js";
 import { recordCodexSecurityScanDraftViaWorkbench } from "../artifact-scan-draft.js";
 import { runPythonWithInput } from "../python_command.js";
-import { workbenchArgs } from "../workbench-arguments.js";
 import { CodexSdkWorkerExecutor } from "./executor.js";
 import type { DeepWorkerParentSandbox } from "./parent-sandbox.js";
 import type { DeepScanParentTurn } from "./permission-profile-preflight.js";
@@ -86,14 +85,12 @@ export function startDeepScanEngine(options: {
         );
       },
       onStopped: async (stopped) => {
-        await runWorkbench(
-          workbenchArgs("preserve-scan-results", {
-            scanId: stopped.scanId,
-            threadId,
-            claimToken: handoffClaimToken,
-            coordinatorGeneration: stopped.coordinatorGeneration,
-          }),
-        );
+        await options.store.preserveResults({
+          scanId: stopped.scanId,
+          threadId,
+          claimToken: handoffClaimToken,
+          coordinatorGeneration: stopped.coordinatorGeneration,
+        });
       },
     },
   });

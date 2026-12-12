@@ -9,6 +9,7 @@ import {
 } from "../helpers/inventory-git";
 import { ancestors } from "../helpers/inventory-paths";
 import { databaseEncoding } from "./database";
+import { unchangedParent, publicationWarning } from "./frozen-parent";
 import { repositoryScope } from "./repository-scope";
 import { checkoutFailure } from "./scan-target";
 
@@ -94,10 +95,7 @@ export function recoveryNeeded(database: DatabaseSync, scan: Row) {
   if (
     warnings.some(
       (warning) =>
-        typeof warning === "string" &&
-        warning.startsWith(
-          "Saved scan evidence remains on disk; result publication needs follow-up:",
-        ),
+        typeof warning === "string" && warning.startsWith(publicationWarning),
     )
   )
     return true;
@@ -119,12 +117,13 @@ export function recoveryNeeded(database: DatabaseSync, scan: Row) {
   )
     return false;
   if (
-    scan.retained_source_digests_json !== null ||
     database
       .prepare("SELECT 1 FROM deep_scan_workers WHERE scan_id=? LIMIT 1")
       .get(scan.id)
   )
     return;
+  if (scan.retained_source_digests_json !== null)
+    return unchangedParent(scan) ? false : undefined;
   for (const name of [
     "scan-manifest.json",
     "checkpoint-head.json",
