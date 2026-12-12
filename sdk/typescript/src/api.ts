@@ -1771,11 +1771,11 @@ export class CodexSecurity {
         ? basename(inputs.repository)
         : undefined,
     );
-    return await this.#preflightInputs(
-      inputs,
-      options,
-      notifyObserver(options, "onWarning"),
-    );
+    const warn =
+      options.mock || this.#dependencies.hostedScan
+        ? undefined
+        : notifyObserver(options, "onWarning");
+    return await this.#preflightInputs(inputs, options, warn);
   }
 
   async #preflightInputs(
@@ -1813,8 +1813,7 @@ export class CodexSecurity {
       this.config,
       scanCodexHome(this.#dependencies.environment),
     );
-    if (onApprovalWarning && this.#dependencies.hostedScan === undefined)
-      scanApprovalPolicy(configuration, onApprovalWarning);
+    if (onApprovalWarning) scanApprovalPolicy(configuration, onApprovalWarning);
     const model = scanModelConfiguration(configuration);
     validateScanCostLimit(
       options.maxCostUsd,
@@ -2426,8 +2425,7 @@ export class CodexSecurity {
         options,
         signal,
         temporaryRoot,
-        mode === "deep",
-        notifyObserver(options, "onWarning"),
+        mode,
       );
       const {
         runtime,
@@ -5107,8 +5105,7 @@ export class CodexSecurity {
     >,
     signal: AbortSignal,
     temporaryRoot?: string,
-    deepScan = false,
-    onApprovalWarning?: ScanOptions["onWarning"],
+    scanMode?: ScanMode,
   ): Promise<PreparedSession> {
     if (this.#activeOperation?.journalStarted)
       await this.#activeOperation.journalStarted;
@@ -5248,7 +5245,7 @@ export class CodexSecurity {
         );
       }
       const runtime = this.#runtime;
-      if (deepScan) await requireCurrentDeepScanPlugin(runtime);
+      if (scanMode === "deep") await requireCurrentDeepScanPlugin(runtime);
       const effectiveConfig = await scanSkillConfig(
         scanCyberAccessConfig(requestedConfig, options.cyberAccessProgram),
         runtime.plugin,
@@ -5256,7 +5253,7 @@ export class CodexSecurity {
       );
       const approvalPolicy = scanApprovalPolicy(
         effectiveConfig,
-        onApprovalWarning,
+        scanMode && notifyObserver(options, "onWarning"),
       );
       const resolvedConfig = resolveCodexProfile(effectiveConfig);
       const preflightConfig = scanPreflightCodexConfig(
