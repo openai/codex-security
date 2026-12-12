@@ -19,6 +19,7 @@ export function renderFindings(
   database: DatabaseSync,
   scanId: string,
   rows: FindingOccurrence[],
+  assignedAction?: string,
 ) {
   if (!rows.length) return [];
   const scan = database
@@ -30,13 +31,15 @@ export function renderFindings(
     string,
     string,
   ];
-  const related = findingRelations(
-    database,
-    scanId,
-    startedAt,
-    rows.map((row) => row.id),
-  );
-  if (!related) return;
+  const related = assignedAction
+    ? undefined
+    : findingRelations(
+        database,
+        scanId,
+        startedAt,
+        rows.map((row) => row.id),
+      );
+  if (!related && !assignedAction) return;
   const source = sourceForScan(database, scanId);
   if (!source) return;
 
@@ -59,7 +62,10 @@ export function renderFindings(
 
   const findings = [];
   for (const row of rows) {
-    const details = boundedFindingDetails(row.details_json);
+    const details = boundedFindingDetails(
+      row.details_json,
+      assignedAction === "generate" || assignedAction === "verify",
+    );
     const locations = [];
     const citations: Location[] = [];
     for (const site of sites.iterate(row.id)) {
@@ -107,7 +113,7 @@ export function renderFindings(
       triage: decision
         ? parseJson(String(decision.decision))
         : { status: "open" },
-      ...related.get(row.id),
+      ...related?.get(row.id),
       ...(sourceExcerpt ? { sourceExcerpt } : {}),
       artifactPaths: paths,
     });

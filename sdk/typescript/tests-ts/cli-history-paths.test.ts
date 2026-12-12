@@ -79,7 +79,7 @@ test.skipIf(process.platform === "win32")(
 );
 
 test.skipIf(process.platform !== "linux")(
-  "Node lists the current Git checkout and shows its completed scan without Python",
+  "Node shows and triages findings for the current Git checkout without Python",
   async () => {
     await using dir = await scopedTemporaryDirectory("scan-history-");
     const root = await realpath(dir.path);
@@ -127,6 +127,35 @@ test.skipIf(process.platform !== "linux")(
     expect(JSON.parse(findings.stdout)).toMatchObject({
       repository,
       findings: [],
+    });
+
+    const evidence = new Database(join(state, "workbench.sqlite3"));
+    try {
+      evidence.exec(`INSERT INTO findings(id,fingerprint,rule_id,identity_anchor,created_at,updated_at)
+        VALUES('finding','key','rule','anchor','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`);
+      evidence
+        .prepare(
+          `INSERT INTO finding_occurrences
+        (id,finding_id,scan_id,title,summary,severity,confidence,remediation,details_json,created_at)
+        VALUES ('review','finding',?,'title','summary','high','high','fix',
+          '{"rootCause":{"summary":"test"}}','2026-01-01T00:00:00Z')`,
+        )
+        .run(local!.scanId);
+    } finally {
+      evidence.close();
+    }
+    const decision = await history(
+      "findings",
+      "false-positive",
+      "review",
+      "--reason",
+      "Unreachable code",
+    );
+    expect(decision.status, decision.stderr).toBe(0);
+    expect(JSON.parse(decision.stdout).scan.findings[0].triage).toMatchObject({
+      status: "closed",
+      closeReason: "false_positive",
+      note: "Unreachable code",
     });
 
     const rerun = await history("scans", "rerun");

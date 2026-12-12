@@ -58,10 +58,7 @@ export function scanFiles(
       }
     }
     const showFeedback =
-      present &&
-      includeDetails !== undefined &&
-      scan.status === "running" &&
-      scan.mode !== "deep"
+      present && scan.status === "running" && scan.mode !== "deep"
         ? scanLocalRegularFile(dir, feedback)
         : false;
     if (showFeedback === undefined) return;

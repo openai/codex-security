@@ -1794,6 +1794,7 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
     const failureMessage = "Could not read Codex Security scan history";
     if (
       (isScanComparison(args[0]) ||
+        args[0] === "set-finding-triage" ||
         args[0] === "get-scan" ||
         args[0] === "get-scan-recipe" ||
         args[0] === "list-scans" ||

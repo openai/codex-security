@@ -1,3 +1,4 @@
+import { type FindingActionName } from "./workbench-operations.js";
 import { existsSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { isBuiltin } from "node:module";
@@ -75,6 +76,7 @@ async function resolveScanRoot(): Promise<string> {
 
 export async function savedScanCommand(
   command:
+    | FindingActionName
     | "get-scan"
     | "inspect-target"
     | "inspect-setup"

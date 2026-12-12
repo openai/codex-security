@@ -31,7 +31,9 @@ const fields = [
 export type FindingOccurrence = Record<(typeof fields)[number], string>;
 
 // SQLite JSON quoting preserves NULs even on Node 22.
-const columns = fields.map((field) => `'${field}', o.${field}`).join(", ");
+export const occurrenceColumns = fields
+  .map((field) => `'${field}', o.${field}`)
+  .join(", ");
 const rank = severityOrder
   .map((level, i) => `WHEN '${level}' THEN ${i}`)
   .join(" ");
@@ -69,7 +71,7 @@ function pageRows(
   return database
     .prepare(
       `
-    SELECT json_object(${columns}) AS occurrence ${from}
+    SELECT json_object(${occurrenceColumns}) AS occurrence ${from}
     ORDER BY CASE o.severity ${rank} ELSE 5 END ${sort === "severity_asc" ? "DESC" : "ASC"}, o.created_at, o.id
     LIMIT ? OFFSET ?
   `,
@@ -101,7 +103,7 @@ export function scanFindings(
       const selected = database
         .prepare(
           `
-        SELECT scan_id, json_object(${columns}) AS occurrence
+        SELECT scan_id, json_object(${occurrenceColumns}) AS occurrence
         FROM finding_occurrences o WHERE o.id=?
       `,
         )
