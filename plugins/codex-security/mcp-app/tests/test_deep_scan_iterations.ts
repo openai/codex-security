@@ -10,6 +10,7 @@ import {
   fakeComparison,
   promptContext,
   runCoordinator,
+  startCoordinator,
   standardScanDraft,
   temporaryDirectories,
 } from "./deep_scan_coordinator_fixture.ts";
@@ -246,7 +247,7 @@ test("only dispatched comparisons create receipts and rejected reports retain us
   const pairs: string[][] = [];
   const { fixture, store } = await coordinatorFixture({ maxDiscoveryRuns: 1 });
   const { drafts, onComplete } = captureDrafts();
-  const terminal = await runCoordinator(
+  const terminal = await startCoordinator(
     fixture,
     store,
     {
@@ -276,7 +277,7 @@ test("only dispatched comparisons create receipts and rejected reports retain us
       },
     },
     { onComplete },
-  );
+  ).wait(undefined, 60_000);
   assert.equal(terminal?.status, "succeeded", terminal?.error);
   assert.deepEqual(pairs.sort(), [
     ["A", "B"],
