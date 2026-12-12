@@ -3507,6 +3507,8 @@ their existing model settings.
 
 `--create-pr` commits generated patch files and opens a draft GitHub PR with `gh`
 or a GitLab merge request with `glab`. Authenticate the appropriate CLI first.
+Publication requires exactly one effective `origin` push URL, including when
+Git falls back to fetch URLs. Git URL rewrites remain supported.
 The `origin` push URL selects GitLab.com, including SSH and subgroup projects.
 For self-hosted GitLab, set `GITLAB_HOST` to that host and authenticate with
 `glab auth login --hostname HOST`. `GITLAB_URI` and `GL_HOST` are fallback aliases.
@@ -3531,7 +3533,15 @@ Existing reviews are reused only for the same commit in the same project.
 For supplied issues, `--create-pr` requires a clean working tree and index.
 If publication fails, run the printed
 `patch --resume-pr BRANCH` command in the same repository. It reuses the saved
-commit and refuses changed branches. Retain the GitLab host setting on resume.
+commit and refuses changed branches. Once Git reports exactly one push URL,
+the CLI saves a digest of that URL for the branch before looking up the review.
+For a local destination, the digest also covers the canonical path. Git resolves
+relative paths from the worktree root. The CLI rechecks the destination before
+pushing and stops if it changed.
+
+Branches saved by older versions acquire this binding on the first retry that
+resolves a single destination. A retry with multiple push URLs saves no binding.
+Retain the GitLab host setting on resume.
 
 ### Patch Linear issues
 
