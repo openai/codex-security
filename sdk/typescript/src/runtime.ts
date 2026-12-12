@@ -1163,6 +1163,8 @@ export async function runWorkbench(
       (args[0] === "list-global-findings" && args[1] === "--target-id") ||
       args[0] === "get-scan" ||
       args[0] === "read-scan-usage" ||
+      args[0] === "cancel-scan" ||
+      args[0] === "fail-scan" ||
       args[0] === "finalize-scan-usage" ||
       (args[0] === "update-progress" && args.includes("--model-update")))
   ) {
@@ -1194,6 +1196,8 @@ export async function runWorkbench(
         arguments_[0] === "get-scan" ||
         arguments_[0] === "get-scan-progress" ||
         arguments_[0] === "read-scan-usage" ||
+        arguments_[0] === "cancel-scan" ||
+        arguments_[0] === "fail-scan" ||
         arguments_[0] === "finalize-scan-usage" ||
         arguments_[0] === "update-progress" ||
         arguments_[0] === "list-scans") &&
@@ -1574,7 +1578,31 @@ export async function tryBundledScanHistory(
     if (payload === undefined) return;
   } else if (flag === "--scan-id" && value && !value.startsWith("-")) {
     const scanId = value.toWellFormed();
-    if (command === "read-scan-usage" || command === "finalize-scan-usage") {
+    if (command === "cancel-scan" || command === "fail-scan") {
+      if (
+        process.platform !== "linux" ||
+        !isBuiltin("node:sqlite") ||
+        !isExecutableFile("/usr/bin/flock")
+      )
+        return;
+      payload = { scanId };
+      let next = 3;
+      if (command === "fail-scan") {
+        const message = args[next++];
+        if (!message?.startsWith("--message=")) return;
+        payload["message"] = message.slice("--message=".length).toWellFormed();
+      }
+      if (
+        args.length === next + 2 &&
+        args[next] === "--cost-json" &&
+        !args[next + 1]!.startsWith("-")
+      )
+        payload["costJson"] = args[next + 1]!.toWellFormed();
+      else if (args.length !== next) return;
+    } else if (
+      command === "read-scan-usage" ||
+      command === "finalize-scan-usage"
+    ) {
       if (
         process.platform !== "linux" ||
         !isBuiltin("node:sqlite") ||

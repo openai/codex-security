@@ -143,6 +143,7 @@ export async function collectScanUsage(
   env: NodeJS.ProcessEnv,
   observed: bigint,
   completedTurnId?: string,
+  completedAt?: string,
 ) {
   const scan = transaction(db, "BEGIN", () => usageScan(db, request));
   const { warnings } = scan;
@@ -151,9 +152,11 @@ export async function collectScanUsage(
   // Live reads include validation after completion. Finalization admits only
   // the bound completion turn beyond the stored window.
   let ended =
-    completedTurnId === undefined
-      ? observed
-      : (timestamp(scan.completedAt) ?? observed);
+    completedAt !== undefined
+      ? (timestamp(completedAt) ?? observed)
+      : completedTurnId === undefined
+        ? observed
+        : (timestamp(scan.completedAt) ?? observed);
   const runtime = await workerReceipts(state, scan, started, ended);
   const graph = stateDatabase(env);
   let sessions = new Map<string, Session>();
