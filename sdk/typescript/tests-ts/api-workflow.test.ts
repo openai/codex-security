@@ -1,4 +1,4 @@
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { Database } from "bun:sqlite";
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
@@ -21,7 +21,7 @@ import {
   preparedRuntime,
 } from "./support/api-events.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
-import { writePublicationFindings } from "./support/sealed-scan.js";
+import { reseal, writePublicationFindings } from "./support/sealed-scan.js";
 import {
   scanRegistrationArguments,
   workbenchCommand,
@@ -53,6 +53,9 @@ test.each(["model interruption", "lost receipt"] as const)(
       TMP: process.env["TMP"],
       CODEX_SECURITY_STATE_DIR: join(root, "state"),
     };
+    const config = lostReceipt
+      ? { pythonPath: await runtime.resolvePluginPython({ environment }) }
+      : {};
     const workflowId = "durable-scan";
     const scanPrompt = "Review synthetic authentication boundaries.";
     const document = join(root, "guidance.md");
@@ -86,7 +89,7 @@ test.each(["model interruption", "lost receipt"] as const)(
     ) {
       const promptFile = join(root, phase + ".md");
       await writeFile(promptFile, scanPrompt);
-      await using client = TestClient.withDependencies({
+      await using client = new TestClient(config, {
         environment,
         prepareRuntime: async () => prepared,
         resolveScanCyberAccessProgram: resolveProgram,
@@ -142,6 +145,11 @@ test.each(["model interruption", "lost receipt"] as const)(
     let original;
     if (lostReceipt) {
       await expect(run("scan")).rejects.toBe(lostReply);
+      const interrupted = await new FindingWorkflow(
+        workflowId,
+        environment,
+      ).get();
+      expect(interrupted?.artifactDigest).toBeUndefined();
     } else {
       await expect(run("interrupt")).rejects.toThrow(modelFailure.message);
       original = (await run("scan")).toJSON();
@@ -151,9 +159,10 @@ test.each(["model interruption", "lost receipt"] as const)(
     const result = await run("reload");
     expect(resolveProgram).toHaveBeenCalledTimes(1);
     expect(result.requestedCyberAccessProgram).toBe(program);
-    expect(python).toHaveBeenCalledWith(
-      expect.objectContaining({ protectedRoot: repository }),
-    );
+    expect(result.threatModelPath).toBeNull();
+    const lookup = expect.objectContaining({ protectedRoot: repository });
+    if (config.pythonPath) expect(python).toHaveBeenCalledWith(lookup);
+    else expect(python).not.toHaveBeenCalledWith(lookup);
     const scanId = registrations.at(-1)!;
     expect(result.manifest.scan.id).toBe(scanId);
     if (original) expect(result.toJSON()).toEqual(original);
@@ -201,6 +210,21 @@ test.each(["model interruption", "lost receipt"] as const)(
     ).rejects.toThrow("Use another --workflow-id.");
     expect(modelCalls).toBe(lostReceipt ? 1 : 2);
     expect(new Set(registrations).size).toBe(modelCalls);
+    await writeFile(join(repository, "changed.ts"), "changed after completion");
+    await expect(run("reload")).rejects.toThrow("new workflow ID");
+    await rm(join(repository, "changed.ts"));
+    // A checkout restored after a drift failure still cannot vouch for the
+    // source used while the original run was in progress.
+    using database = new Database(
+      join(environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
+    );
+    database.run("UPDATE scans SET completion_warnings_json=? WHERE id=?", [
+      JSON.stringify([
+        "Directory contents changed while the scan was running; results were saved for the original snapshot.",
+      ]),
+      scanId,
+    ]);
+    await expect(run("reload")).rejects.toThrow("new workflow ID");
   },
 );
 
@@ -238,6 +262,47 @@ async function registeredWorkflow(differentDirectory = false) {
     workbench,
   };
 }
+
+test("lost artifact binding cannot admit a re-sealed scan with fewer findings", async () => {
+  const {
+    root,
+    repository,
+    scanDir,
+    scanId,
+    environment,
+    workflow,
+    workbench,
+  } = await registeredWorkflow();
+  await copyCompletedScan(root);
+  const manifest = join(scanDir, "scan-manifest.json");
+  const { scan } = await readJson<{
+    scan: { scope: unknown; coverageRef: string };
+  }>(manifest);
+  await writeJson(manifest, {
+    scan: { scope: scan.scope, coverageRef: scan.coverageRef },
+  });
+  await workbench(["complete-scan", "--scan-id", scanId]);
+  expect((await workflow.get())?.artifactDigest).toBeUndefined();
+
+  const findings = join(scanDir, "findings.json");
+  const original = await readFile(findings);
+  const seal = await readFile(manifest);
+  await writeJson(findings, {
+    ...JSON.parse(original.toString()),
+    findings: [],
+  });
+  await reseal(scanDir);
+  await using client = TestClient.withDependencies({
+    environment,
+    runWorkbench,
+  });
+  const retry = () => client.run(repository, { workflowId: workflow.id });
+  await expect(retry()).rejects.toThrow("manifest changed");
+  expect((await workflow.get())?.artifactDigest).toBeUndefined();
+  await writeFile(findings, original);
+  await writeFile(manifest, seal);
+  expect((await retry()).findings.findings).toHaveLength(1);
+});
 
 const historicalRange = { min: 0.001, max: 0.002, context: "unknown" } as const;
 const historicalCost = {
