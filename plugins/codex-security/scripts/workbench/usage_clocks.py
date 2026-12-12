@@ -659,17 +659,21 @@ def _merge_write_counters(
         # A complete report replaces the SDK estimate, but cannot undo a
         # later rollout count. Keep just the writes the rollout confirmed.
         change = floor["writes"] - event.counts["cacheWriteInputTokens"]
-        if change > 0:
+        if change < 0:
+            continue
+        at = max(times[key], event.at, key=_timestamp_ns)
+        written = floor["at"] if _timestamp_ns(floor["at"]) < _timestamp_ns(at) else None
+        if change:
             usage["cacheWriteInputTokens"] += change
             usage["byRole"]["workers"]["cacheWriteInputTokens"] += change
-            at = max(times[key], event.at, key=_timestamp_ns)
-            events[key] = RolloutEvent(
-                at,
-                {**saved[key], "cacheWriteInputTokens": floor["writes"]},
-                floor["at"] if _timestamp_ns(floor["at"]) < _timestamp_ns(at) else None,
-            )
-            matched.add(key)
+            counts = {**saved[key], "cacheWriteInputTokens": floor["writes"]}
+            events[key] = RolloutEvent(at, counts, written)
             restored = True
+        else:
+            # The report is complete, but the rollout already confirmed
+            # this count later. Keep both facts for the next correction.
+            events[key] = replace(event, at=at, writes_at=written)
+        matched.add(key)
     for key in (events.keys() & counters.keys() & times.keys()) - parents:
         event = events[key]
         rows, prior = event.counters, counters[key]
@@ -767,7 +771,7 @@ def _confirmed_counters(
     """A rejected retry can confirm one counter without confirming its siblings."""
     updated = dict(counters)
     counter_times = {}
-    for key in matched:
+    for key in matched & counters.keys():
         rows = events[key].counters
         if rows and key in times:
             updated[key] = [

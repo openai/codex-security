@@ -809,7 +809,9 @@ def collect_retry_usage(
             events[key] = (
                 events[key].confirmed(at, writes_at if sdk_only else writes_at or at)
                 if reading == saved
-                else replace(events[key], at=at, writes_at=writes_at)
+                else replace(
+                    events[key], at=at, writes_at=None if events[key].sdk_writes else writes_at
+                )
             )
             if observed is not None or reading != saved:
                 replayed = True

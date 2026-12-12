@@ -1509,9 +1509,30 @@ def test_rollout_reads_do_not_replace_a_missing_sdk_write_count(
     assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 0
 
 
-@pytest.mark.parametrize("first", ["sdk", "rollout", "both"])
+@pytest.mark.parametrize(
+    "first, replay",
+    [
+        ("sdk", None),
+        ("rollout", None),
+        ("both", None),
+        ("rollout", "reads"),
+        ("both", "writes"),
+        ("sdk", "writes"),
+        ("rollout", "writes"),
+    ],
+)
 @pytest.mark.parametrize("correction, expected", [(5, 9), (6, 9), (7, 0), (8, 0)])
-def test_sdk_supplement_preserves_the_rollouts_own_writes(deep, first, correction, expected):
+def test_sdk_supplement_preserves_the_rollouts_own_writes(
+    deep, first, replay, correction, expected
+):
+    def report(at, writes):
+        _rollout(
+            deep.target.parent,
+            "worker",
+            [_token_event(deep.at(at), 150, writes=writes)],
+            parent_thread_id="scan-parent",
+        )
+
     deep.write_parent_rollout([_token_event(deep.at(2), 100)])
     partial = {**_tokens(150, writes=12), "cache_write_input_tokens_reported": False}
     if first == "sdk":
@@ -1525,20 +1546,24 @@ def test_sdk_supplement_preserves_the_rollouts_own_writes(deep, first, correctio
     )
     if first == "rollout":
         assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 9
+    if replay == "reads":
+        report(4, None)
     if first != "sdk":
         receipt = deep.receipt("worker", partial, delay=8)
     assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
     if first != "sdk":
         receipt.unlink()
 
+    if replay == "writes":
+        # Repeating the count can't move its confirmation back in time.
+        report(4, 9)
+        usage = deep.fail()["scan"]["usage"]
+        assert usage["cacheWriteInputTokens"] == 9
+        assert usage.get("cacheWriteInputTokensReported") is not False
+
     # The zero replaces the SDK estimate. It can only replace the nine
     # writes recorded by the rollout if it comes after their own report.
-    _rollout(
-        deep.target.parent,
-        "worker",
-        [_token_event(deep.at(correction), 150, writes=0)],
-        parent_thread_id="scan-parent",
-    )
+    report(correction, 0)
     for _ in range(2):
         usage = deep.fail()["scan"]["usage"]
         assert usage["cacheWriteInputTokens"] == expected
