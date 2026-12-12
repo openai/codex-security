@@ -4,9 +4,18 @@ import type { Finding, FindingLocation } from "./models.js";
 import { isWindowsUnsafePathComponent } from "./windows-path.js";
 
 export class SealedContractError extends Error {
-  constructor(message: string, options?: ErrorOptions) {
+  readonly #rejection?: { reason: string; location?: string };
+  get rejection() {
+    return this.#rejection;
+  }
+  constructor(
+    message: string,
+    options?: ErrorOptions & { reason?: string; location?: string },
+  ) {
     super(message, options);
     this.name = new.target.name;
+    if (options?.reason)
+      this.#rejection = { reason: options.reason, location: options.location };
   }
 }
 

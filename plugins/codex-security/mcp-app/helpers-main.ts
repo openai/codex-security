@@ -51,6 +51,7 @@ import {
   normalizeCandidateBatch,
   normalizeCandidatesCommand,
 } from "./src/helpers/normalize-candidates";
+import { validateScanContractCommand } from "./src/helpers/validate-scan-contract.js";
 import { validateTrackingSourceCommand } from "./src/helpers/validate-tracking-source.js";
 import { deepReviewInputCommand } from "./src/helpers/deep-review-input";
 import { inventoryCommand } from "./src/helpers/generate-inventory";
@@ -271,6 +272,10 @@ function runHelper(): void {
         );
         process.exitCode = 1;
       });
+  } else if (command === "validate-scan-contract") {
+    void validateScanContractCommand(args, posixHome).then((status) => {
+      process.exitCode = status;
+    });
   } else if (command === "validate-tracking-source") {
     void validateTrackingSourceCommand(args, posixHome).then((status) => {
       process.exitCode = status;
@@ -333,7 +338,7 @@ function runHelper(): void {
     });
   } else {
     console.error(
-      `Usage: launch_codex_security_mcp[.cmd] --helper <generate-in-scope-files | make-repo-scope-input | make-diff-rank-input | resolve-security-md | normalize-candidates | validate-patch-risk-assessment | finalize-scan-contract | validate-tracking-source | copy-deep-review-input | bind-repo-scopes | ${Object.keys(workbenchUsage).join(" | ")}> [options]`,
+      `Usage: launch_codex_security_mcp[.cmd] --helper <generate-in-scope-files | make-repo-scope-input | make-diff-rank-input | resolve-security-md | normalize-candidates | validate-patch-risk-assessment | finalize-scan-contract | validate-scan-contract | validate-tracking-source | copy-deep-review-input | bind-repo-scopes | ${Object.keys(workbenchUsage).join(" | ")}> [options]`,
     );
     process.exitCode = 2;
   }

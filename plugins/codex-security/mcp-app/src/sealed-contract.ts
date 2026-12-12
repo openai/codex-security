@@ -280,7 +280,11 @@ export async function loadSealedContract(
     expectedManifestDigest?: string;
     signal?: AbortSignal;
     // Preserve the existing readers' admission rules without changing public SDK options.
-    profile?: ContractProfile | "findings-export" | "threat-model-export";
+    profile?:
+      | ContractProfile
+      | "validation"
+      | "findings-export"
+      | "threat-model-export";
     findingsFormat?: "json" | "csv" | "servicenow-avit" | "sarif";
   } = {},
 ): Promise<{
@@ -294,6 +298,65 @@ export async function loadSealedContract(
   deferredReasons: string[];
 }> {
   return readSealedContract(scanDirectory, options);
+}
+
+// Give the standalone validator's public completion and artifact receipts
+// before loading documents that the manifest has not bound.
+function validateReceiptFields(manifest: Record<string, unknown>) {
+  if (
+    manifest.documentType !== "codex-security.scan-manifest" ||
+    manifest.schemaVersion !== "1.0"
+  )
+    return;
+  function required(value: unknown, location: string, expected: string): never {
+    throw new ContractValidationError(location + ": expected " + expected, {
+      reason:
+        value == null ? "missing_required_field" : "invalid_required_field",
+      location,
+    });
+  }
+  const scan = manifest.scan;
+  if (!isRecord(scan)) required(scan, "manifest.scan", "an object");
+  for (const key of ["id", "startedAt", "completedAt"]) {
+    const value = scan[key];
+    if (typeof value !== "string" || !hasRequiredFindingText(value))
+      required(value, "manifest.scan." + key, "a non-empty string");
+  }
+  if (
+    !["completed", "failed", "canceled", "interrupted"].includes(
+      scan.status as string,
+    )
+  )
+    required(scan.status, "manifest.scan.status", "a terminal scan outcome");
+  if (!Array.isArray(scan.artifacts))
+    required(scan.artifacts, "manifest.scan.artifacts", "an array");
+  if (scan.artifacts.length) {
+    const paths = new Set(
+      scan.artifacts.map((item: unknown) =>
+        isRecord(item) && typeof item.path === "string"
+          ? trackingPortableRelativePath(item.path, "manifest.scan.artifacts")
+          : undefined,
+      ),
+    );
+    for (const name of [
+      "findings.json",
+      ...("coverageRef" in scan ? ["coverage.json"] : []),
+    ])
+      if (!paths.has(name))
+        throw new ContractValidationError(
+          "manifest.scan.artifacts: missing required artifact " + name,
+          { reason: "missing_artifact_record", location: name },
+        );
+  }
+  if (!("coverageRef" in scan)) {
+    for (const key of ["mode", "review"])
+      if (!(key in scan))
+        required(
+          undefined,
+          "scan-manifest.schema.scan." + key,
+          "a required schema property",
+        );
+  }
 }
 
 type ComparisonCache = {
@@ -326,7 +389,8 @@ async function readSealedContract(
   options: NonNullable<Parameters<typeof loadSealedContract>[1]>,
   comparison?: ComparisonCache,
 ) {
-  const operation = options.profile ?? "sdk";
+  const operation =
+    options.profile === "validation" ? "tracking" : (options.profile ?? "sdk");
   // Saved models share tracking's file checks, but follow the current
   // projection rules for Markdown content and integral line numbers.
   const exporting = operation === "findings-export";
@@ -377,6 +441,7 @@ async function readSealedContract(
       );
     }
     const rawManifest = await readScanJson(manifestFile);
+    if (options.profile === "validation") validateReceiptFields(rawManifest);
     if (
       options.expectedManifestDigest !== undefined &&
       options.expectedManifestDigest !==
@@ -409,6 +474,7 @@ async function readSealedContract(
       ? (payloads["findings.json"] as FindingsDocument)
       : undefined;
     if (original) payloads["findings.json"] = structuredClone(original);
+    let verified: Set<string> | undefined;
     for (const { filename, schemaName, validate } of validators) {
       if (filename === "coverage.json" && !hasCoverage) {
         if (profile === "sdk") continue;
@@ -446,6 +512,15 @@ async function readSealedContract(
       if (!valid) {
         throw schemaError(filename, validate.errors ?? []);
       }
+      // The standalone validator reports tampered bytes before inspecting
+      // the schema or semantics of the findings and coverage they encode.
+      if (options.profile === "validation" && filename === manifestFile)
+        verified = await verifyArtifactDigests(
+          scanRoot,
+          payload as ScanManifest,
+          fileDigests,
+          options.signal,
+        );
       throwIfAborted(options.signal);
     }
     const manifest = payloads["scan-manifest.json"] as ScanManifest;
@@ -478,7 +553,13 @@ async function readSealedContract(
       manifest,
       findings,
       coverage,
-      fileDigests,
+      verified ??
+        (await verifyArtifactDigests(
+          scanRoot,
+          manifest,
+          fileDigests,
+          options.signal,
+        )),
       options.signal,
       Boolean(comparison),
     );
@@ -874,15 +955,12 @@ function portableContractPath(
     : portableRelativePath(value, context);
 }
 
-async function validateSeal(
+async function verifyArtifactDigests(
   root: ScanRoot,
   manifest: ScanManifest,
-  findings: FindingsDocument,
-  coverage: CoverageDocument | undefined,
   fileDigests: Map<string, string>,
   signal?: AbortSignal,
-  requireDerivedFiles = false,
-): Promise<void> {
+) {
   const scan = manifest.scan;
   if (scan.status === "completed" && scan["complete"] === false) {
     throw new ContractValidationError(
@@ -914,11 +992,25 @@ async function validateSeal(
     if (digest !== artifact.sha256) {
       throw new ContractValidationError(
         `${context}: sealed artifact changed or is missing.`,
+        { reason: "artifact_digest_mismatch", location: normalized },
       );
     }
     fileDigests.set(artifact.path, digest);
   }
 
+  return artifactPaths;
+}
+
+async function validateSeal(
+  root: ScanRoot,
+  manifest: ScanManifest,
+  findings: FindingsDocument,
+  coverage: CoverageDocument | undefined,
+  artifactPaths: Set<string>,
+  signal?: AbortSignal,
+  requireDerivedFiles = false,
+): Promise<void> {
+  const scan = manifest.scan;
   const requireSealedReference = (reference: unknown, context: string) => {
     throwIfAborted(signal);
     if (typeof reference !== "string") {
@@ -1171,7 +1263,12 @@ function openHeldFile(
       );
     throw new ContractValidationError(
       `${context}: expected a file inside the scan directory. ${filesystemErrorMessage(error)}`,
-      { cause: error },
+      {
+        cause: error,
+        ...(nodeErrorCode(error) === "ENOENT"
+          ? { reason: "missing_artifact", location: normalized }
+          : {}),
+      },
     );
   }
 }
@@ -1285,6 +1382,8 @@ function parseJson(
   } catch (error) {
     throw new ContractValidationError(`${path}: unreadable JSON document.`, {
       cause: error,
+      reason: "invalid_json",
+      location: path,
     });
   }
   let payload: unknown;
@@ -1320,7 +1419,7 @@ function parseJson(
       profile !== "sdk" && error instanceof SyntaxError
         ? escapeControls(message)
         : message,
-      { cause: error },
+      { cause: error, reason: "invalid_json", location: path },
     );
   }
   if (!isRecord(payload)) {
@@ -1503,6 +1602,7 @@ function schemaError(
   const count = errors.length;
   return new ContractValidationError(
     `${filename}:${location}: schema validation failed (${keyword}${keyword === "format" && first?.params["format"] === "date-time" ? "; date-time" : ""}; ${count} ${count === 1 ? "error" : "errors"})${first?.message ? `: ${first.message}` : ""}.`,
+    keyword === "required" ? { reason: "missing_required_field" } : undefined,
   );
 }
 
