@@ -343,8 +343,9 @@ def _retain_reported_writes(
     times: Mapping[str, str],
     stored: Mapping[str, Any],
     parents: set[str],
+    matched: set[str],
 ) -> bool:
-    """Retain confirmed writes and report any stale reductions to the caller."""
+    """Restore stale writes and keep all workers in the reporting check."""
     write_times = stored.get("rolloutWriteTimes", {})
     sdk_times = stored.get("sdkObservedAt", {})
     counters = stored.get("rolloutWriteCounters", {})
@@ -352,6 +353,8 @@ def _retain_reported_writes(
     stale = False
     workers = usage["byRole"]["workers"]
     for key, event in events.items():
+        if key in matched:
+            continue
         previous = saved.get(key)
         if key in parents or previous is None or _breakdown(event.counts) != _breakdown(previous):
             continue
@@ -486,8 +489,14 @@ def _confirmed_write_times(
             # A retry can confirm one counter without confirming the sum.
             # A single report can confirm the sum without dating either row.
             written = counter_times[key]
-            if event.writes_at is not None and event.counts == counts.get(key):
-                written = max(written, event.writes_at, key=_timestamp_ns)
+            reported = event.writes_at or event.at
+            if (
+                reported is not None
+                and not event.sdk_writes
+                and event.counts.get("cacheWriteInputTokensReported") is not False
+                and event.counts == counts.get(key)
+            ):
+                written = max(written, reported, key=_timestamp_ns)
             if _timestamp_ns(written) < _timestamp_ns(times[key]):
                 updated[key] = written
             else:

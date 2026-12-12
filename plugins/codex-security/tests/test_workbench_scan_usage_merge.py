@@ -1893,7 +1893,14 @@ def test_rejected_retry_can_confirm_one_side_of_a_reset(deep, rejected_rows, nex
 @pytest.mark.parametrize("partial", [None, 7, 11])
 @pytest.mark.parametrize(
     "retry, confirm",
-    [("accept", None), ("reject", None), ("accept", 11), ("reject", 11), (None, 9)],
+    [
+        ("accept", None),
+        ("reject", None),
+        ("redistribute", None),
+        ("accept", 11),
+        ("reject", 11),
+        (None, 9),
+    ],
 )
 @pytest.mark.parametrize("offset", [-1, 1], ids=["older", "newer"])
 @pytest.mark.parametrize("writes", [3, 15])
@@ -1926,8 +1933,12 @@ def test_rejected_retry_dates_the_saved_write_total(deep, partial, retry, confir
         assert confirmed["cacheWriteInputTokens"] == 12
     if retry is not None:
         accepted = retry == "accept"
-        first = (2, 12) if accepted else (4, 4)
-        retried = save(_reset_turns(deep, first, (9, 0)), sibling=12 if accepted else 1)
+        if retry == "redistribute":
+            # The total still matches, but neither counter does.
+            rows = ((4, 9), (9, 3))
+        else:
+            rows = ((2, 12) if accepted else (4, 4), (9, 0))
+        retried = save(_reset_turns(deep, *rows), sibling=12 if accepted else 1)
         assert retried["cachedInputTokens"] == (0 if accepted else 140)
         assert retried["cacheWriteInputTokens"] == 12
 
@@ -2169,6 +2180,29 @@ def _partial_writes(deep, delay, count, *, gap=1):
         _token_event(deep.at(delay), 100, writes=count),
         _token_event(deep.at(delay + gap), 150, writes=None),
     ]
+
+
+@pytest.mark.parametrize("writes", [3, 15])
+def test_worker_minimum_stays_partial_when_a_sibling_replays_a_reset(deep, writes):
+    deep.write_parent_rollout([_token_event(deep.at(2), 100, writes=0)])
+    deep.write_rollout("sibling", [_token_event(deep.at(4), 150, writes=9)], parent="scan-parent")
+    deep.write_rollout("worker", _reset_turns(deep, (2, 12), (6, 0)), parent="scan-parent")
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 21
+
+    _rollout(
+        deep.target.parent, "sibling", _partial_writes(deep, 8, 13), parent_thread_id="scan-parent"
+    )
+    _rollout(
+        deep.target.parent,
+        "worker",
+        [_token_event(deep.at(5), 150, writes=writes)],
+        parent_thread_id="scan-parent",
+    )
+    for _ in range(2):
+        usage = deep.fail()["scan"]["usage"]
+        for counts in (usage, usage["byRole"]["workers"]):
+            assert counts["cacheWriteInputTokens"] == 25
+            assert counts["cacheWriteInputTokensReported"] is False
 
 
 @pytest.mark.parametrize("save_first", [True, False])

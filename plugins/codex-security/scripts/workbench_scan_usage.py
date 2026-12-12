@@ -674,7 +674,7 @@ def collect_retry_usage(
         current, events, counts, {**confirmations, **surviving}, stored, parents
     )
     stale_writes = _retain_reported_writes(
-        current, events, counts, {**confirmations, **surviving}, stored, parents | matched
+        current, events, counts, {**confirmations, **surviving}, stored, parents, matched
     )
     if _token_quality(current) < _token_quality(previous) and not (
         current.get("totalTokens") == previous.get("totalTokens")
