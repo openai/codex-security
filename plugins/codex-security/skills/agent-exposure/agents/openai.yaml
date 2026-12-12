@@ -1,0 +1,4 @@
+interface:
+  display_name: "Agent Exposure"
+  short_description: "Check agent tools for private data exposure"
+  default_prompt: "Use $agent-exposure to check this repository's Python agents for the lethal trifecta and report the paths, controls and coverage gaps."

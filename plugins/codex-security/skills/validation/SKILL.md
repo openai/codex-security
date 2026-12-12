@@ -18,6 +18,8 @@ Do not access the network or execute a PoC beyond the user's authorization and t
 
 ## Output
 
+For [agent data exposure](../agent-exposure/SKILL.md), separate co-present capabilities, reachable operations, attempted transmission, independent delivery and injection-specific evidence. Retain the linked binding and exposure ID. Check the snapshot, receiver, driver, substitutions and clean/control outcomes. Forced calls, errors and incomplete coverage cannot establish injection susceptibility or a verified fix. Only run an explicitly authorized, isolated lab with synthetic data and trusted instrumentation.
+
 Submit the assessments through the caller's result contract. For a retained phase report and receipts, follow the [validation artifact contract](../../references/scan-artifacts.md#validation-phase-3-paths). A standalone request without a supplied contract receives a concise assessment per candidate. Include:
 
 - identifier and title, plus supplied instance and ledger identities;

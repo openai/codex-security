@@ -298,6 +298,57 @@ function validateCanonicalContract(
     }
   };
   const scan = manifest.scan;
+  const exposure = findings.agentExposure;
+  const requested =
+    scan.scope.requestAgentExposure === true && scan.status === "completed";
+  if (requested !== (exposure !== undefined))
+    throw new ContractValidationError(
+      "findings.agentExposure does not match the completed scan request.",
+    );
+  if (
+    exposure &&
+    (exposure.scanId !== scan.id ||
+      exposure.targetId !== scan.target.targetId ||
+      (coverage?.mode ?? scan.mode) !== "repository" ||
+      (scan.mode !== undefined && scan.mode !== "repository") ||
+      scan.target.kind === "git_diff" ||
+      !sameArray(scan.scope.includePaths, ["."]) ||
+      scan.scope.excludePaths.length !== 0 ||
+      (coverage?.explicitExclusions ?? scan.review?.excludedPaths ?? [])
+        .length !== 0)
+  )
+    throw new ContractValidationError(
+      "findings.agentExposure requires the same whole-repository Standard scan and target.",
+    );
+  const exposureSinks = new Map(
+    exposure?.exposures.map(({ id, routes }) => [
+      id,
+      new Set(routes.map((route) => route.sink)),
+    ]),
+  );
+  if (exposure) {
+    // The host validates receipt contents before sealing. Readers check
+    // consistency only. Authenticate the manifest separately before trusting
+    // any reported canary verdict from an imported bundle.
+    const runs = exposure.canaryRuns ?? [];
+    const hasRuns = runs.length > 0;
+    if (
+      exposureSinks.size !== exposure.exposures.length ||
+      (exposure.validation === "canary-tested") !== hasRuns ||
+      (exposure.decision.risk === "block") !==
+        runs.some((run) => run.verdict === "injection-reproduced") ||
+      runs.some(
+        (run) =>
+          run.snapshotId !== exposure.snapshotId ||
+          !exposureSinks.get(run.exposureId)?.has(run.sink) ||
+          (run.verdict === "injection-reproduced" &&
+            run.driver !== "target-agent"),
+      )
+    )
+      throw new ContractValidationError(
+        "findings.agentExposure: inconsistent canary run or decision.",
+      );
+  }
   for (const [context, value] of [
     ["manifest.scan.id", scan.id],
     ["manifest.scan.producer.name", scan.producer.name],
@@ -445,6 +496,11 @@ function validateCanonicalContract(
   const occurrenceIds = new Set<string>();
   for (const [findingIndex, finding] of findings.findings.entries()) {
     const context = `findings.findings[${findingIndex}]`;
+    const exposureId = finding.extensions?.agentExposureId;
+    if (exposureId !== undefined && !exposureSinks.has(exposureId))
+      throw new ContractValidationError(
+        `${context}.extensions.agentExposureId: unknown exposure.`,
+      );
     if (occurrenceIds.has(finding.occurrenceId)) {
       throw new ContractValidationError(
         `${context}: duplicate finding occurrence identity; use identity.instance to split siblings.`,

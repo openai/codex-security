@@ -989,6 +989,14 @@ async function preserveScanDraft(
   if (result.scope === undefined && retainedScope !== undefined) {
     result.scope = retainedScope;
   }
+  // Updating the scope narrative must not silently discard a requested host assessment.
+  if (
+    result.scope &&
+    result.scope.requestAgentExposure === undefined &&
+    retainedScope?.requestAgentExposure !== undefined
+  ) {
+    result.scope.requestAgentExposure = retainedScope.requestAgentExposure;
+  }
   const retainedThreatModel = sources.find(
     (source) => source.threatModel !== undefined,
   )?.threatModel;

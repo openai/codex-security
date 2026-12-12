@@ -474,7 +474,11 @@
         },
         "extensions": {
           "type": "object",
-          "properties": {},
+          "properties": {
+            "agentExposureId": {
+              "$ref": "codex-security://schemas/definitions/artifact-common.schema.json#/$defs/nonEmptyText"
+            }
+          },
           "additionalProperties": true
         }
       },
@@ -496,6 +500,10 @@
       "properties": {
         "includePaths": false,
         "excludePaths": false,
+        "requestAgentExposure": {
+          "description": "Opt in to host-generated agent exposure analysis only when requested for a whole-target Standard scan. This never runs target code.",
+          "type": "boolean"
+        },
         "summary": {
           "$ref": "codex-security://schemas/definitions/artifact-common.schema.json#/$defs/nonEmptyText"
         },

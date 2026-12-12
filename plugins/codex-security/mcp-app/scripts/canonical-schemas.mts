@@ -114,6 +114,7 @@ const finding = z.looseObject({
   provenance: z.looseObject({ source: text }),
   extensions: z
     .looseObject({
+      agentExposureId: text.optional(),
       candidateId: text.optional(),
       ledgerRowId: text.optional(),
       reportId: text.optional(),
@@ -126,6 +127,50 @@ const findingsDocument = z.looseObject({
   schemaVersion: z.literal("1.0"),
   scanId: text,
   findings: z.array(finding),
+  agentExposure: z
+    .looseObject({
+      schemaVersion: z.literal(1),
+      mode: z.literal("source"),
+      validation: z.enum(["not-tested", "canary-tested"]),
+      scanId: text,
+      targetId: text,
+      snapshotId: text,
+      inputs: z.array(z.looseObject({})),
+      contexts: z.array(z.looseObject({})),
+      exposures: z.array(
+        z.looseObject({
+          id: text,
+          routes: z.array(z.looseObject({ sink: text })),
+        }),
+      ),
+      coverage: z.looseObject({
+        status: z.literal("partial"),
+        gaps: z.array(text),
+      }),
+      decision: z.looseObject({
+        risk: z.enum(["block", "review"]),
+        coverage: z.literal("hold"),
+      }),
+      canaryRuns: z
+        .array(
+          z.looseObject({
+            snapshotId: text,
+            exposureId: text,
+            sink: text,
+            driver: z.enum(["target-agent", "surrogate", "scripted"]),
+            verdict: z.enum([
+              "injection-reproduced",
+              "disclosure-observed",
+              "attempt-observed",
+              "transport-only",
+              "not-reproduced",
+              "inconclusive",
+            ]),
+          }),
+        )
+        .optional(),
+    })
+    .optional(),
 });
 
 const strings = z.array(z.string());
@@ -199,6 +244,7 @@ const scanManifest = z.looseObject({
       scope: z.looseObject({
         includePaths: strings,
         excludePaths: strings,
+        requestAgentExposure: z.boolean().optional(),
         summary: text.optional(),
         artifactsReviewed: textList.optional(),
         runtimeStatus: text.optional(),

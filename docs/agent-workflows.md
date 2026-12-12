@@ -39,6 +39,7 @@ Codex plugin session.
 | Prepare a fix                                           | Ask [`$fix-finding`](../plugins/codex-security/skills/fix-finding/SKILL.md) to patch a specific finding in the affected repository.                                                                                                        | [`cs patch --scan SCAN_ID`](../sdk/typescript/docs/cli.md#patch-existing-findings)                                    |
 | Check an existing fix                                   | Give [`$verify-fix`](../plugins/codex-security/skills/verify-fix/SKILL.md) the finding and current checkout.                                                                                                                               | [`cs verify-fix --scan SCAN_ID`](../sdk/typescript/docs/cli.md#verify-fixes)                                          |
 | Track a validated finding                               | Give [`$track-findings`](../plugins/codex-security/skills/track-findings/SKILL.md) the finding and destination. See [plugin connectors](plugin-connectors.md).                                                                             | For completed scans, see [publishing to Linear](../sdk/typescript/docs/cli.md#publish-completed-scans-to-linear).     |
+| Check agent tools for data exposure                     | Ask [`$agent-exposure`](../plugins/codex-security/skills/agent-exposure/SKILL.md) to check Python source or an explicitly selected capability snapshot for the lethal trifecta.                                                            | See [agent exposure](agent-exposure.md) for the standalone helper and its reports.                                    |
 | Inspect a downloaded skill                              | [Review the skill before installation](#review-a-skill-before-installation) in a trusted Codex chat.                                                                                                                                       | Use the interactive Codex CLI with the plugin enabled.                                                                |
 
 **Read a saved dependency alert.** Run `cs findings imported ./project --format json`
@@ -78,6 +79,10 @@ only that file. Supply the folder to include helpers and references. The review
 does not install the target or require the plugin MCP server.
 
 ## Read the result
+
+For [agent exposure](agent-exposure.md), explicitly request inclusion in a full
+Standard scan without exclusions, or use the standalone inventory. Read both
+risk and coverage recommendations. Neither sets the severity exit code.
 
 Open the report at the path in the completion summary. Read the source
 locations and validation evidence for each finding. Check the

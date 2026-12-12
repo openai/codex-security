@@ -2662,6 +2662,10 @@ def build_sarif(
             "codexSecurityTargetKind": target["kind"],
         },
     }
+    if "agentExposure" in findings:
+        from agent_exposure_report import add_sarif
+
+        add_sarif(run, findings["agentExposure"], ordered_findings)
     if target["kind"] == "git_revision" and target.get("remote") and target.get("revision"):
         run["versionControlProvenance"] = [
             {
@@ -2780,6 +2784,15 @@ def _read_sealed_artifacts(
     return findings, coverage, contents[scan["findingsRef"]]
 
 
+def _agent_exposure(manifest, findings, coverage, **options):
+    import agent_exposure_contract
+
+    try:
+        agent_exposure_contract.apply(manifest, findings, coverage, **options)
+    except (ValueError, OSError) as exc:
+        raise ContractError(f"findings.agentExposure: {exc}") from exc
+
+
 def _read_sealed_scan(
     scan_dir: Path, schema_dir: Path | None, required_for: str
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], bytes]:
@@ -2800,6 +2813,7 @@ def _read_sealed_scan(
     validate_against_schema(findings_for_validation, schema_dir / "findings.schema.json")
     validate_against_schema(coverage, schema_dir / "coverage.schema.json")
     _validate_derived_finding_identities(manifest, findings)
+    _agent_exposure(manifest, findings, coverage)
     return manifest, findings, coverage, findings_bytes
 
 
@@ -3122,6 +3136,8 @@ def _prepare_scan_finalization(
     allow_missing_writeups: bool = False,
     draft_documents: tuple[dict[str, Any], dict[str, Any], dict[str, Any]] | None = None,
     finding_scope: list[tuple[str, bool]] | None = None,
+    target_path: Path | None = None,
+    canary_runs: list[dict[str, Any]] | None = None,
 ) -> PreparedScanFinalization:
     """Prepare validated documents and warnings without writing any output files."""
 
@@ -3261,6 +3277,17 @@ def _prepare_scan_finalization(
             allow_missing=allow_missing_writeups and not was_sealed,
         )
     )
+    _agent_exposure(
+        manifest,
+        findings,
+        coverage,
+        sealed=was_sealed,
+        target_path=target_path if not was_sealed or completion_binding is not None else None,
+        canary_runs=canary_runs,
+    )
+    if not was_sealed and "agentExposure" in findings:
+        _require_safe_json_value(findings["agentExposure"], "findings.agentExposure")
+        validate_against_schema(findings, schema_dir / "findings.schema.json")
     if was_sealed:
         _validate_sealed_coverage_receipts(scan, coverage)
         _validate_manifest(manifest)
@@ -3380,12 +3407,15 @@ def finalize_scan(
     expected_coverage_mode: str | None = None,
     completion_binding: dict[str, Any] | None = None,
     projection_warnings: list[str] | None = None,
+    canary_runs: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     prepared = _prepare_scan_finalization(
         scan_dir,
         schema_dir,
         expected_coverage_mode=expected_coverage_mode,
         completion_binding=completion_binding,
+        target_path=source_root,
+        canary_runs=canary_runs,
     )
     return _write_prepared_scan_finalization(
         prepared, source_root, projection_warnings=projection_warnings

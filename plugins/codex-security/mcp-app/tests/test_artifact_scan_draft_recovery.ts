@@ -305,6 +305,27 @@ for (const layout of ["standard", "diff", "worker"] as const) {
   });
 }
 
+test("standard drafts retain an exposure request without accepting authored reports", async (t) => {
+  const f = await fixture(t, "standard");
+  const draft = { ...f.draft(), scope: { requestAgentExposure: true } };
+  assert.equal(
+    draftApi.scanDraftInputSchema.safeParse({ ...draft, agentExposure: {} })
+      .success,
+    false,
+  );
+  assert.equal(
+    draftApi.scanDraftInputSchema.safeParse({
+      ...draft,
+      scope: { requestAgentExposure: "true" },
+    }).success,
+    false,
+  );
+  await f.write(draft);
+  await f.write({ ...f.draft(), scope: { summary: "Updated assessment" } });
+  const saved = await readJson(f.root, "scan-manifest.json");
+  assert.equal(saved.scan.scope.requestAgentExposure, true);
+});
+
 for (const layout of ["standard", "diff", "deep"] as const) {
   test(`${layout}: parent checkpoint updates retain semantic scope metadata`, async (t) => {
     const f = await fixture(t, layout);

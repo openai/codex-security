@@ -73,6 +73,7 @@
           "properties": {
             "includePaths": { "type": "array", "items": { "type": "string" } },
             "excludePaths": { "type": "array", "items": { "type": "string" } },
+            "requestAgentExposure": { "type": "boolean" },
             "summary": { "type": "string", "minLength": 1 },
             "artifactsReviewed": { "$ref": "#/$defs/stringList" },
             "runtimeStatus": { "type": "string", "minLength": 1 },

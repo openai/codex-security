@@ -29,6 +29,7 @@ export interface ScanManifest {
     scope: {
       includePaths: string[];
       excludePaths: string[];
+      requestAgentExposure?: boolean;
       summary?: string;
       artifactsReviewed?: string[];
       runtimeStatus?: string;
@@ -294,6 +295,7 @@ export interface FindingsDocument {
       [k: string]: unknown;
     };
     extensions?: {
+      agentExposureId?: string;
       candidateId?: string;
       ledgerRowId?: string;
       reportId?: string;
@@ -301,6 +303,53 @@ export interface FindingsDocument {
     };
     [k: string]: unknown;
   }[];
+  agentExposure?: {
+    schemaVersion: 1;
+    mode: "source";
+    validation: "not-tested" | "canary-tested";
+    scanId: string;
+    targetId: string;
+    snapshotId: string;
+    inputs: {
+      [k: string]: unknown;
+    }[];
+    contexts: {
+      [k: string]: unknown;
+    }[];
+    exposures: {
+      id: string;
+      routes: {
+        sink: string;
+        [k: string]: unknown;
+      }[];
+      [k: string]: unknown;
+    }[];
+    coverage: {
+      status: "partial";
+      gaps: string[];
+      [k: string]: unknown;
+    };
+    decision: {
+      risk: "block" | "review";
+      coverage: "hold";
+      [k: string]: unknown;
+    };
+    canaryRuns?: {
+      snapshotId: string;
+      exposureId: string;
+      sink: string;
+      driver: "target-agent" | "surrogate" | "scripted";
+      verdict:
+        | "injection-reproduced"
+        | "disclosure-observed"
+        | "attempt-observed"
+        | "transport-only"
+        | "not-reproduced"
+        | "inconclusive";
+      [k: string]: unknown;
+    }[];
+    [k: string]: unknown;
+  };
   [k: string]: unknown;
 }
 

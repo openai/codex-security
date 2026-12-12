@@ -220,6 +220,7 @@
           "extensions": {
             "type": "object",
             "properties": {
+              "agentExposureId": { "type": "string", "minLength": 1 },
               "candidateId": { "type": "string", "minLength": 1 },
               "ledgerRowId": { "type": "string", "minLength": 1 },
               "reportId": { "type": "string", "minLength": 1 }
@@ -242,6 +243,106 @@
           "provenance"
         ]
       }
+    },
+    "agentExposure": {
+      "type": "object",
+      "properties": {
+        "schemaVersion": { "const": 1 },
+        "mode": { "const": "source" },
+        "validation": { "enum": ["not-tested", "canary-tested"] },
+        "scanId": { "type": "string", "minLength": 1 },
+        "targetId": { "type": "string", "minLength": 1 },
+        "snapshotId": { "type": "string", "minLength": 1 },
+        "inputs": {
+          "type": "array",
+          "items": { "type": "object", "properties": {} }
+        },
+        "contexts": {
+          "type": "array",
+          "items": { "type": "object", "properties": {} }
+        },
+        "exposures": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "routes": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "sink": { "type": "string", "minLength": 1 }
+                  },
+                  "required": ["sink"]
+                }
+              }
+            },
+            "required": ["id", "routes"]
+          }
+        },
+        "coverage": {
+          "type": "object",
+          "properties": {
+            "status": { "const": "partial" },
+            "gaps": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          },
+          "required": ["status", "gaps"]
+        },
+        "decision": {
+          "type": "object",
+          "properties": {
+            "risk": { "enum": ["block", "review"] },
+            "coverage": { "const": "hold" }
+          },
+          "required": ["risk", "coverage"]
+        },
+        "canaryRuns": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "snapshotId": { "type": "string", "minLength": 1 },
+              "exposureId": { "type": "string", "minLength": 1 },
+              "sink": { "type": "string", "minLength": 1 },
+              "driver": { "enum": ["target-agent", "surrogate", "scripted"] },
+              "verdict": {
+                "enum": [
+                  "injection-reproduced",
+                  "disclosure-observed",
+                  "attempt-observed",
+                  "transport-only",
+                  "not-reproduced",
+                  "inconclusive"
+                ]
+              }
+            },
+            "required": [
+              "snapshotId",
+              "exposureId",
+              "sink",
+              "driver",
+              "verdict"
+            ]
+          }
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "mode",
+        "validation",
+        "scanId",
+        "targetId",
+        "snapshotId",
+        "inputs",
+        "contexts",
+        "exposures",
+        "coverage",
+        "decision"
+      ]
     }
   },
   "required": ["documentType", "schemaVersion", "scanId", "findings"],

@@ -7,6 +7,7 @@ With the plugin enabled, you can ask Codex to "check my uncommitted changes for 
 - [security-scan](security-scan/SKILL.md) audits a repo or folder in one pass. Start here for a general review.
 - [security-diff-scan](security-diff-scan/SKILL.md) looks for vulnerabilities introduced or exposed by a PR, commit, branch diff, or local edits.
 - [deep-security-scan](deep-security-scan/SKILL.md) makes several passes over the same code and combines the findings in one report.
+- [agent-exposure](agent-exposure/SKILL.md) checks whether an agent can encounter untrusted input, read private data and send it outside the trust boundary. It reviews Python source or a selected capability snapshot offline and reports exposure and coverage separately.
 
 ## Before you merge or install something
 

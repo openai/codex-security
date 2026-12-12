@@ -1375,6 +1375,7 @@ def complete_scan_locked(
                 recover_unsealed=scan["mode"] != "deep",
                 allow_missing_writeups=True,
                 draft_documents=draft_documents,
+                target_path=Path(scan["target_path"]) if scan["mode"] == "standard" else None,
                 finding_scope=requested_finding_scope(scan) if scan["mode"] == "deep" else None,
             )
         warnings.extend(warning for warning in prepared.warnings if warning not in warnings)

@@ -49,6 +49,7 @@ def validate_contract(scan_dir: Path) -> dict[str, Any]:
     FINALIZER._validate_sealed_coverage_receipts(scan, coverage)
     FINALIZER.validate_against_schema(findings_for_validation, schema_dir / "findings.schema.json")
     FINALIZER.validate_against_schema(coverage, schema_dir / "coverage.schema.json")
+    FINALIZER._agent_exposure(manifest, findings, coverage)
     FINALIZER._require_scan_local_file(scan_dir, "report.md", "report.md")
     return {
         "scanDir": str(scan_dir),

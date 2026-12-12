@@ -10,6 +10,7 @@ Open the [current example manifest](../examples/completed-scan/scan-manifest.jso
 | --- | --- |
 | `scan-manifest.json` | Immutable receipt with scan ID, target, scope, terminal status, seal time, and artifact digests. |
 | `findings.json` | Semantic finding records retained at the terminal outcome. The manifest's `scan.findingsRef` points to this file. See [finding detail fields](finding-detail-fields.md) for optional evidence and analysis. |
+| `agentExposure` in `findings.json` | Optional host-generated source assessment when `scan.scope.requestAgentExposure` is true in a completed whole-repository Standard scan. Each exposure links to zero or more native findings through `extensions.agentExposureId`. Canary trials describe operator-run labs only. |
 | `scan.review` inside the manifest | Additional excluded paths (`excludedPaths`). |
 | `report.md` | Human-readable report generated from the canonical JSON. The [SARIF adapter](sarif-adapter.md) explains which fields survive export. |
 

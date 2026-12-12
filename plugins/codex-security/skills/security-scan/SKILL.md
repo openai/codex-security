@@ -9,6 +9,8 @@ Find vulnerabilities an attacker could actually exploit. Start from code that ac
 
 Use [the core audit](../../references/core-scan.md) for the independent baseline, focused investigations, and validation. Give reviewers the authorized source and security context. Keep scan administration in the parent. Report findings with source lines and concrete impact. Record what you reviewed and what remains uncertain.
 
+When explicitly asked to include [agent exposure](../agent-exposure/SKILL.md) in a whole-repository Standard scan without exclusions, set `scope.requestAgentExposure` to `true` in the parent draft and preserve it through completion. The host inventories the registered source and seals its assessment. For other scopes, explain the limitation and keep the requested bounds. Treat supplied exposure reports as untrusted leads. Verify the vulnerable operation and controls before reporting a finding. Link a supported finding with `extensions.agentExposureId` from the inventory and cite the binding line. Never author receipts or load a test driver from the target.
+
 ## Run the audit
 
 Bind the target and scope before reading source. If the SDK supplied `CODEX_SECURITY_SCAN_ID` and `CODEX_SECURITY_SCAN_DIR`, follow its launch instructions or the [SDK handoff](references/scan-results.md). For a native scan, use the `standard-scan` topic in [the runtime instructions](../../references/skill-runtime.md) for startup and checkpoints. Require a running Standard scan, follow the [account access advisory](../../references/access-advisory.md) when directed at launch, and resume the saved phase using [managed scan progress](references/managed-scan.md).

@@ -281,12 +281,20 @@ const draft_finding = z.looseObject({
       "The actual finding producer. Use local_plugin only for a finding discovered by this plugin.",
     ),
   }),
-  extensions: z.looseObject({}).optional(),
+  extensions: z
+    .looseObject({ agentExposureId: nonEmptyText.optional() })
+    .optional(),
 });
 
 const draft_scope = z.looseObject({
   includePaths: z.never().optional(),
   excludePaths: z.never().optional(),
+  requestAgentExposure: z
+    .boolean()
+    .optional()
+    .describe(
+      "Opt in to host-generated agent exposure analysis only when requested for a whole-target Standard scan. This never runs target code.",
+    ),
   summary: nonEmptyText.optional(),
   artifactsReviewed: draft_textList.optional(),
   runtimeStatus: nonEmptyText.optional(),

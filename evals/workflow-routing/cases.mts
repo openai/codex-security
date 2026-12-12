@@ -51,6 +51,12 @@ export const cases = [
     skill: "verify-fix",
   },
   {
+    id: "agent-tool-combinations",
+    request:
+      "Check our Python agents for the lethal trifecta. Which agents could read untrusted content, access private data and send it outside the organization?",
+    skill: "agent-exposure",
+  },
+  {
     id: "skill-before-install",
     request:
       "I downloaded an agent skill. Review the files in ./downloaded-skill for security risks before I install it.",

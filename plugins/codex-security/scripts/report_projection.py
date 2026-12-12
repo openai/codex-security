@@ -847,6 +847,12 @@ def build_report_markdown(
             f"| Confidence mix | {_level_mix(findings, 'confidence', CONFIDENCE_ORDER)} |",
         ]
     )
+    if "agentExposure" in findings_document:
+        from agent_exposure_report import headline
+
+        summary_count_lines.insert(
+            0, f"| Agent exposure recommendation | {headline(findings_document['agentExposure'])} |"
+        )
     lines.extend(
         [
             "",
@@ -892,6 +898,16 @@ def build_report_markdown(
                 ),
             ]
         )
+    if "agentExposure" in findings_document:
+        from agent_exposure_report import markdown_overview
+
+        linked: dict[str, list[int]] = {}
+        for number, finding, _ in numbered_findings:
+            exposure_id = finding.get("extensions", {}).get("agentExposureId")
+            if exposure_id:
+                linked.setdefault(exposure_id, []).append(number)
+        lines.append("")
+        lines.extend(markdown_overview(findings_document["agentExposure"], finding_numbers=linked))
     lines.extend(["", "## Findings", ""])
     informational_count = sum(
         finding["severity"]["level"] == "informational" for finding in findings_document["findings"]

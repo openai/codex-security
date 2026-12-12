@@ -100,6 +100,70 @@ function expectation(
 }
 
 describe("canonical scan contract", () => {
+  test("SDK retains the host's sealed agent assessment and checks its target and routes", async () => {
+    const { scanDir, manifest, findings, findingsPath } =
+      await editableContract();
+    const source = await temporaryDirectory();
+    await writeFile(
+      join(source, "agent.py"),
+      "worker = Agent(tools=[read_inbox, send_email])",
+    );
+    delete manifest["scan"].sealedAt;
+    delete manifest["scan"].artifacts;
+    manifest["scan"].scope.requestAgentExposure = true;
+    findings["findings"] = [];
+    await writeJson(join(scanDir, "scan-manifest.json"), manifest);
+    await writeJson(findingsPath, findings);
+    const result = runPython(pythonExecutable() ?? "python", [
+      "-c",
+      `import json, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+from workbench_target import directory_content_digest
+from finalize_scan_contract import finalize_scan
+scan, source = map(pathlib.Path, sys.argv[2:])
+path = scan / "scan-manifest.json"
+data = json.loads(path.read_bytes())
+data["scan"]["target"] = dict(kind="directory_snapshot", targetId="fixture",
+    displayName="Agent", snapshotDigest=directory_content_digest(source))
+path.write_text(json.dumps(data))
+finalize_scan(scan, source_root=source)`,
+      join(PLUGIN_ROOT, "scripts"),
+      scanDir,
+      source,
+    ]);
+    expect(result.exitCode, new TextDecoder().decode(result.stderr)).toBe(0);
+    const saved = await loadContract(scanDir, { pluginRoot: PLUGIN_ROOT });
+    expect(saved.findings.findings).toHaveLength(0);
+    expect(saved.findings.agentExposure?.exposures).toHaveLength(1);
+    expect(saved.findings.agentExposure?.decision.coverage).toBe("hold");
+    const assessment = saved.findings.agentExposure!;
+    for (const invalid of [
+      { ...assessment, targetId: "other" },
+      {
+        ...assessment,
+        validation: "canary-tested",
+        canaryRuns: [
+          {
+            snapshotId: assessment.snapshotId,
+            exposureId: assessment.exposures[0]!.id,
+            sink: "unknown",
+            verdict: "transport-only",
+            driver: "scripted",
+          },
+        ],
+      },
+    ]) {
+      await writeJson(findingsPath, {
+        ...saved.findings,
+        agentExposure: invalid,
+      });
+      await reseal(scanDir);
+      await expect(
+        loadContract(scanDir, { pluginRoot: PLUGIN_ROOT }),
+      ).rejects.toThrow(/agentExposure/);
+    }
+  });
+
   test("re-finalizing an imported bundle preserves its sealed projections", async () => {
     const scanDir = await copyExample();
     const manifestPath = join(scanDir, "scan-manifest.json");
