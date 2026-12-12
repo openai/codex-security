@@ -92,7 +92,7 @@ test('inspector keyboard navigation preserves the selected route and detection b
   });
   const input = fixture();
   input.model.nodes[0].description = 'Trace \x1b 🧪';
-  input.model.scenarios[0].title += ' ' + 'com.example.gateway.'.repeat(4);
+  input.model.scenarios[0].title += ' ' + 'com.example.gateway.'.repeat(4) + '\x1b'.repeat(45);
   const htmlPath = buildExplorer(work, input, process.env.BROWSER_SMOKE_SKILL_DIR || undefined);
   const downloadPath = join(work, 'downloads');
   await mkdir(downloadPath);
@@ -234,7 +234,15 @@ test('inspector keyboard navigation preserves the selected route and detection b
   }
   const exported = await evaluate(`(() => {
     const doc = new DOMParser().parseFromString(${JSON.stringify(svg)}, 'image/svg+xml');
-    return {error: doc.querySelector('parsererror')?.textContent, root: doc.documentElement.localName,
+    const map = document.importNode(doc.documentElement, true);
+    document.body.appendChild(map);
+    const width = map.viewBox.baseVal.width;
+    const overflow = [...map.querySelectorAll(':scope > text')].some(node => {
+      const box = node.getBBox();
+      return box.x + box.width > width;
+    });
+    map.remove();
+    return {overflow, error: doc.querySelector('parsererror')?.textContent, root: doc.documentElement.localName,
       viewport: !!doc.querySelector('#viewport'), transform: doc.querySelector('#viewport')?.getAttribute('transform'),
       interactive: doc.querySelectorAll('[role="button"], [tabindex]').length,
       gatewayName: doc.querySelector('[data-node="gateway"]')?.getAttribute('aria-label'),
@@ -243,6 +251,7 @@ test('inspector keyboard navigation preserves the selected route and detection b
       text: [...doc.querySelectorAll('text')].map(node => node.textContent).join(' ')};
   })()`);
   assert.equal(exported.error, undefined);
+  assert.equal(exported.overflow, false, 'Exported footer text must fit the map');
   assert.equal(exported.root, 'svg');
   assert.equal(exported.viewport, true);
   assert.equal(exported.transform, null, 'Downloaded map must remove the live zoom transform');
