@@ -3059,25 +3059,63 @@ def test_worker_keeps_the_last_confirmed_reads_across_a_sparse_report(
     assert usage.tokens["cacheWriteInputTokens"] == 0
 
 
+@pytest.mark.parametrize("position", [0, 1, 2])
+@pytest.mark.parametrize("reads, writes, reasoning", [(10, 0, 0), (0, 10, 0), (0, 0, 1)])
+def test_parent_replay_cannot_replace_a_thread_total_after_a_gap(
+    scan_usage, tmp_path, reads, writes, reasoning, position
+):
+    first, second, third = _worker_cache_receipts(
+        [(60, 0, 0, 0), (10, 0, 0, 0), (10, reads, writes, writes)]
+    )
+    del second["payload"]["thread_token_usage"]
+    third["payload"]["thread_token_usage"]["reasoning_output_tokens"] = reasoning
+    parent = _token_event(START, 80, 8, reasoning=0)
+    details = dict(cached_input_tokens=reads, writes=writes, reasoning=reasoning)
+    receipts = [second, third]
+    receipts[position:position] = [_token_event(START, 80, 8, **details), parent]
+    events = [
+        first,
+        _token_event(START, 140, 14, reasoning=0),
+        _token_event(START, 60, 6),
+        *receipts,
+    ]
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        parent,
+        events,
+        turn="next",
+        following=_token_event(START, 90, 9, **details),
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 99
+    assert usage.tokens["cachedInputTokens"] == reads
+    assert usage.tokens["cacheWriteInputTokens"] == writes
+    assert usage.tokens["reasoningOutputTokens"] == 0
+
+
+@pytest.mark.parametrize("reasoning", [None, 2])
 @pytest.mark.parametrize("parent_reads", [0, 50, 60])
 @pytest.mark.parametrize("extra", [0, 10])
-def test_delayed_reset_keeps_confirmed_reads_when_the_next_report_omits_them(
-    scan_usage, tmp_path, parent_reads, extra
+def test_delayed_reset_keeps_counts_when_the_next_report_omits_them(
+    scan_usage, tmp_path, parent_reads, extra, reasoning
 ):
     first, second, third = _receipts_with_missing_cache_counts()
-    third["payload"]["thread_token_usage"] = _tokens(70, 7, cached_input_tokens=50)
+    third["payload"]["thread_token_usage"] = _tokens(
+        70, 7, cached_input_tokens=50, reasoning=reasoning
+    )
     fourth = _response_event(START, "scan-worker", "fourth", 10, 1)
     fourth["payload"]["thread_token_usage"] = _tokens(80, 8, cached_input_tokens=None)
     fourth["payload"]["turn_token_usage"] = _tokens(140, 14, cached_input_tokens=None)
-    parent = _token_event(START, 80, 8, cached_input_tokens=parent_reads)
+    parent = _token_event(START, 80, 8, cached_input_tokens=parent_reads, reasoning=0)
     events = [
         first,
-        _token_event(START, 140, 14, cached_input_tokens=60 + parent_reads),
+        _token_event(START, 140, 14, cached_input_tokens=60 + parent_reads, reasoning=0),
         _token_event(START, 60, 6, cached_input_tokens=50),
         second,
         third,
         fourth,
-        _token_event(START, 80, 8, cached_input_tokens=50),
+        _token_event(START, 80, 8, cached_input_tokens=50, reasoning=reasoning),
         parent,
     ]
     usage = _read_worker_snapshots(
@@ -3086,11 +3124,12 @@ def test_delayed_reset_keeps_confirmed_reads_when_the_next_report_omits_them(
         parent,
         events,
         turn="next",
-        following=_token_event(START, 90, 9, cached_input_tokens=50 + extra),
+        following=_token_event(START, 90, 9, cached_input_tokens=50 + extra, reasoning=reasoning),
     )
     assert not usage.warnings
     assert usage.tokens["totalTokens"] == 165
     assert usage.tokens["cachedInputTokens"] == 60 + extra
+    assert usage.tokens["reasoningOutputTokens"] == 0
 
 
 @pytest.mark.parametrize("partial", [False, True])

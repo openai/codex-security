@@ -40,6 +40,22 @@ class _CacheLimits:
     known_reasoning: int = 0
     unclassified_outputs: int = 0
 
+    @classmethod
+    def after_gap(cls, thread: dict[str, int] | None) -> _CacheLimits | None:
+        # The receipts no longer cover the whole thread. Start with the
+        # reported totals and leave unclassified tokens available.
+        if thread is None:
+            return None
+        inputs = thread["inputTokens"]
+        limits = cls(
+            reads=inputs,
+            writes=inputs,
+            combined=inputs,
+            unclassified_outputs=thread["outputTokens"],
+        )
+        limits.confirm(thread)
+        return limits
+
     def add(self, usage: dict[str, int], reads_missing: bool, reasoning_missing: bool) -> None:
         self.known_reads += usage["cachedInputTokens"]
         self.known_writes += usage["cacheWriteInputTokens"]
@@ -58,6 +74,9 @@ class _CacheLimits:
     def confirm(self, thread: dict[str, int]) -> None:
         # A complete subtotal closes earlier gaps. Only later responses
         # can add capacity. A partial write report sets just a lower bound.
+        if "reasoningOutputTokens" in thread:
+            self.known_reasoning = max(self.known_reasoning, thread["reasoningOutputTokens"])
+            self.unclassified_outputs = 0
         if "cachedInputTokens" in thread:
             self.known_reads = max(self.known_reads, thread["cachedInputTokens"])
             self.reads = self.known_reads
@@ -185,6 +204,8 @@ def _match_thread_snapshot(
             baseline["cachedInputTokens"] = limits.known_reads
         if partial:
             baseline["cacheWriteInputTokens"] = minimum
+    if not limits.fits_reasoning(baseline["reasoningOutputTokens"], thread):
+        baseline["reasoningOutputTokens"] = limits.known_reasoning
     if not limits.fits_reasoning(snapshot["reasoningOutputTokens"], thread):
         missing = missing | {"reasoningOutputTokens"}
     filled, remaining = _with_receipt_details(snapshot, missing, baseline)

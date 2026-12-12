@@ -1176,8 +1176,7 @@ def _read_rollout_usage(
         reasoning_missing: bool,
     ) -> None:
         nonlocal cache_limits
-        # Snapshot order can change while the same thread keeps growing.
-        # Only compare a continuous sequence of responses from its start.
+        # Accumulate receipts only while the worker's totals are continuous.
         if thread is not None and _same_token_totals(thread, usage):
             cache_limits = _CacheLimits()
         elif (
@@ -1189,7 +1188,7 @@ def _read_rollout_usage(
                 for key in ("inputTokens", "outputTokens")
             )
         ):
-            cache_limits = None
+            cache_limits = _CacheLimits.after_gap(thread)
             return
         cache_limits.add(usage, reads_missing, reasoning_missing)
         if cache_limits.exceeded(thread):
