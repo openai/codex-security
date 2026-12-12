@@ -983,3 +983,39 @@ def test_selected_resume_retains_saved_scope_when_checkout_changes(
     assert resumed["recipe"]["repository"] == str(repository)
     assert resumed["recipe"]["target"] == {"kind": "paths", "paths": ["subdir"]}
     assert resumed["targetRevision"] == saved_scan["target_revision"]
+
+
+@pytest.mark.parametrize("state", ["normal-seal", "partial-seal", "capped-with-buffered-output"])
+def test_ineligible_budget_replay_preserves_records_and_outputs(
+    workbench_api, workbench_db, publication_scan, state
+):
+    scan = publication_scan()
+    with workbench_db:
+        recipe = json.loads(workbench_db.execute("SELECT recipe_json FROM scans").fetchone()[0])
+        recipe["maxCostUsd"] = 0.005
+        workbench_db.execute("UPDATE scans SET recipe_json = ?", (json.dumps(recipe),))
+    if state == "partial-seal":
+        scan.coverage.update(
+            completeness="partial",
+            deferred=[{"id": "remaining", "reason": "The review is unfinished."}],
+        )
+        (scan.scan_dir / "coverage.json").write_text(json.dumps(scan.coverage))
+    if state in {"normal-seal", "partial-seal"}:
+        workbench_api["complete_scan"](
+            workbench_db,
+            Namespace(scan_id=scan.scan_id, claim_token=None, cost_json=None),
+            prepare_only=True,
+        )
+    else:
+        accept_unmerged(workbench_db, scan)
+        with workbench_db:
+            workbench_db.execute("UPDATE deep_scan_runs SET terminal_reason = 'capped'")
+    files = published_bytes(scan)
+    records = list(workbench_db.iterdump())
+    with pytest.raises(SystemExit, match="cost-limit|buffered"):
+        workbench_api["complete_budget_exhausted_scan"](
+            workbench_db,
+            Namespace(scan_id=scan.scan_id, cost_json=json.dumps(BUDGET_COST), message=None),
+        )
+    assert published_bytes(scan) == files
+    assert list(workbench_db.iterdump()) == records

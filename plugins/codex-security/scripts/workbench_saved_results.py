@@ -419,6 +419,18 @@ def discard_rejected_checkpoints(scan_dir: Path) -> Iterator[set[str]]:
         raise
 
 
+_COST_LIMIT = "Validation was deferred because the scan reached its cost limit"
+
+
+def has_budget_deferral(coverage: dict[str, Any]) -> bool:
+    return any(
+        isinstance(item, dict)
+        and isinstance(reason := item.get("reason"), str)
+        and (reason == _COST_LIMIT + "." or reason.startswith(_COST_LIMIT + ": "))
+        for item in coverage.get("deferred", [])
+    )
+
+
 def budget_exhausted_draft(
     db: Any,
     scan: sqlite3.Row,
@@ -589,35 +601,17 @@ def budget_exhausted_draft(
             {
                 "id": candidate_id,
                 "candidateId": candidate_id,
-                "reason": (
-                    "Validation was deferred because the scan reached its cost limit: "
-                    f"{candidate['summary']}. Evidence: {candidate['evidence']}"
-                ),
+                "reason": f"{_COST_LIMIT}: {candidate['summary']}. Evidence: {candidate['evidence']}",
                 "paths": paths,
                 "surfaceIds": [surface_id],
             }
         )
-    deferred_reason = "Validation was deferred because the scan reached its cost limit."
+    deferred_reason = _COST_LIMIT + "."
     limitations = manifest["scan"].setdefault("scope", {}).setdefault("limitations", [])
     if deferred_reason not in limitations:
         limitations.append(deferred_reason)
-    if not any(
-        isinstance(item, dict)
-        and isinstance(reason := item.get("reason"), str)
-        and (
-            reason == deferred_reason
-            or reason.startswith(
-                "Validation was deferred because the scan reached its cost limit: "
-            )
-        )
-        for item in coverage["deferred"]
-    ):
-        coverage["deferred"].append(
-            {
-                "id": "scan-cost-limit",
-                "reason": "Validation was deferred because the scan reached its cost limit.",
-            }
-        )
+    if not has_budget_deferral(coverage):
+        coverage["deferred"].append({"id": "scan-cost-limit", "reason": deferred_reason})
     coverage.pop("completeness", None)
     manifest["scan"].pop("coverageRef", None)
     manifest["scan"]["mode"] = db.expected_coverage_mode(scan)

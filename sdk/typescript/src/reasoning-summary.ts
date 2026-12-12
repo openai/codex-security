@@ -23,7 +23,7 @@ export async function captureOriginalReasoningSummary(options: {
 }): Promise<string | undefined> {
   // Keep explicit selections and invalid values with their existing native validator.
   if (
-    options.config["model_reasoning_summary"] !== undefined ||
+    options.config["model_reasoning_summary"] != null ||
     scanPreflightCodexConfig(options.config)["model_reasoning_summary"] !==
       undefined ||
     resolveCodexProfile(options.config)["model_reasoning_summary"] !== undefined
@@ -33,11 +33,11 @@ export async function captureOriginalReasoningSummary(options: {
   // The same per-session overrides protect the lookup from concurrent home edits.
   const config = structuredCodexConfig(options.config);
   const args = [
-    "debug",
-    "models",
     ...(options.nativeProfile === undefined
       ? []
       : ["--profile", options.nativeProfile]),
+    "debug",
+    "models",
     ...Object.entries(config).flatMap(([key, value]) => [
       "--config",
       `${key}=${inlineToml(value)}`,

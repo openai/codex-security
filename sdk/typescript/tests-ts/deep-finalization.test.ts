@@ -18,6 +18,7 @@ import {
 } from "../src/errors.js";
 import { prepareScanArtifactRestorer, runWorkbench } from "../src/runtime.js";
 import { resumeSelectedDeepScan } from "../src/deep-scan-finalization.js";
+import { OperationTelemetry } from "../src/operation-telemetry.js";
 import { git } from "./git-fixture.js";
 import { TestClient } from "./support/api-client.js";
 import { completedEvents, preparedRuntime } from "./support/api-events.js";
@@ -771,6 +772,8 @@ for (const {
           resolvePluginPython: async () => "python3",
           prepareOutputDir: async () => scanDir,
           runWorkbench: workbenchWithFaults,
+          createOperationTelemetry: (options) =>
+            closed ? new OperationTelemetry(options) : null,
           createCodex: () => {
             const thread = {
               id: threadId,
@@ -1055,6 +1058,8 @@ for (const {
           reportAvailable: true,
         });
         if (budgetCompletionFault === "lost-and-canceled") {
+          expect(commands).not.toContain("cancel-scan");
+          expect(commands).not.toContain("fail-scan");
           expect(await readReportAndManifest()).toEqual(completedArtifacts);
         }
         return;
@@ -1096,7 +1101,11 @@ for (const {
     }
 
     async function closeDuringPublication() {
+      let outcome: string | undefined;
       const running = client.run(repository, {
+        onTelemetry: (event) => {
+          outcome = event.outcome;
+        },
         mode: "deep",
         signal: cancellation.signal,
         ...(resumedStop ? { resumeScanId: scanId, outputDir: scanDir } : {}),
@@ -1104,6 +1113,7 @@ for (const {
       });
       await expect(running).rejects.toThrow(/closed/);
       await closePromise;
+      expect(outcome).toBe("failed");
       const stopped = await readScan(withoutSignal());
       const deep = await readDeepScan(withoutSignal());
       expect(stopped["scan"]).toMatchObject({

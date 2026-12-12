@@ -4601,10 +4601,13 @@ export class CodexSecurity {
         : undefined;
       let failure =
         aborted && callerCancellation === undefined ? signal.reason : error;
+      // Closing the client during local publication fails the pending scan.
+      // The caller can separately cancel publication of the partial report.
       const failureStatus =
-        priorTurnFailure === undefined
-          ? hostedScanFailureStatus(failure, callerCancellation)
-          : "failed";
+        priorTurnFailure !== undefined ||
+        (selectedDeepFinalization && this.#closed && !options.signal?.aborted)
+          ? "failed"
+          : hostedScanFailureStatus(failure, callerCancellation);
       this.#activeOperation!.failureStatus = failureStatus;
       // Hosted terminal failures can carry the only receipt for consumed tokens.
       const measuredExecution =

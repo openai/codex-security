@@ -9,7 +9,6 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { expect, test } from "bun:test";
 import { captureOriginalReasoningSummary } from "../src/reasoning-summary.js";
 import type { JsonObject } from "../src/config.js";
@@ -18,7 +17,6 @@ import { createProviderProfile } from "../src/provider-profile.js";
 test.each([
   { model_reasoning_summary: "none" },
   { model_reasoning_summary: "concise" },
-  { model_reasoning_summary: null },
   { model_reasoning_summary: "" },
   {
     profile: "selected",
@@ -62,12 +60,9 @@ test.each(["unknown-model", "unsupported-command", "missing-metadata"])(
       }).trim();
       const value = await captureOriginalReasoningSummary({
         config: { model: "selected-model", model_reasoning_effort: "high" },
-        command: { command },
+        command: { command, args: [script] },
         cwd,
-        environment: {
-          CODEX_HOME: root,
-          NODE_OPTIONS: `--import=${pathToFileURL(script).href}`,
-        },
+        environment: { CODEX_HOME: root },
         signal: new AbortController().signal,
       });
       expect(value).toBeUndefined();
@@ -96,6 +91,7 @@ test.each(["literal", "selected", "default"])(
         http_headers: { Authorization: "synthetic-summary-header" },
       };
       const config: JsonObject = {
+        ...(scenario === "literal" ? { model_reasoning_summary: null } : {}),
         model: "selected-model",
         model_reasoning_effort: "high",
         ...(scenario === "default"
@@ -139,12 +135,9 @@ test.each(["literal", "selected", "default"])(
       }).trim();
       const value = await captureOriginalReasoningSummary({
         config,
-        command: { command },
+        command: { command, args: [script] },
         cwd: root,
-        environment: {
-          CODEX_HOME: root,
-          NODE_OPTIONS: `--import=${pathToFileURL(script).href}`,
-        },
+        environment: { CODEX_HOME: root },
         signal: new AbortController().signal,
         ...(profile === undefined ? {} : { nativeProfile: profile.name }),
       });
@@ -155,7 +148,12 @@ test.each(["literal", "selected", "default"])(
       expect(value).toBe("none");
       expect(args).toContain('model="selected-model"');
       if (profile !== undefined)
-        expect(args[args.indexOf("--profile") + 1]).toBe(profile.name);
+        expect(args.slice(2, 6)).toEqual([
+          "--profile",
+          profile.name,
+          "debug",
+          "models",
+        ]);
     } finally {
       await profile?.cleanup();
       await rm(root, { recursive: true, force: true });

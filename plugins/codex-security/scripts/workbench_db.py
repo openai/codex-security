@@ -1143,6 +1143,8 @@ def complete_budget_exhausted_scan(
                     ),
                 )
             else:
+                # Check settled workers before the budget draft can replace saved outputs.
+                deep_scan.require_deep_scan_ready_for_parent_completion(connection, scan)
                 prepared = budget_exhausted_draft(
                     scan,
                     scan_dir,
@@ -1152,6 +1154,15 @@ def complete_budget_exhausted_scan(
                     draft_documents=draft_documents,
                     accepted_findings=accepted_findings,
                 )
+                if prepared.was_sealed:
+                    # A partial review alone does not establish why validation stopped.
+                    review = deep_scan.saved_parent_review(
+                        scan_dir, scan_id, prepared.manifest["scan"]
+                    )
+                    if not saved_results.has_budget_deferral(review):
+                        raise ContractError(
+                            "Budget-exhausted completion requires saved cost-limit coverage."
+                        )
                 if selection is not None:
                     if sealed_replay:
                         # Bind replay to the validated snapshot, even if disk lost its seal.
