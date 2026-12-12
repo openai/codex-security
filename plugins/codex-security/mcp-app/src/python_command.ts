@@ -52,11 +52,16 @@ export async function resolvePythonCommand(
           : `${options.workingDirectory ?? process.cwd()}/${value}`,
       ),
   );
-  if (configuredPython) return configuredPython;
-
-  const pathImplementation = platform === "win32" ? path.win32 : path.posix;
-  const systemPython = platform === "win32" ? "python" : "python3";
   const target = options.targetPath;
+  const pathImplementation = platform === "win32" ? path.win32 : path.posix;
+  if (
+    configuredPython &&
+    (!target ||
+      pathImplementation.basename(configuredPython) !== configuredPython)
+  )
+    return configuredPython;
+  const systemPython =
+    configuredPython || (platform === "win32" ? "python" : "python3");
   const root =
     target &&
     enclosingToolRoot(
@@ -72,6 +77,7 @@ export async function resolvePythonCommand(
     if (!host) throw new Error(MISSING_PYTHON_HELPER_MESSAGE);
     return host.executable;
   };
+  if (configuredPython) return fallback();
   let cacheDirectory = options.cacheDirectory ?? process.env.XDG_CACHE_HOME;
   if (!cacheDirectory) {
     try {

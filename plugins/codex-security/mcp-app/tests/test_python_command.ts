@@ -179,16 +179,17 @@ try {
         path.join(alias, "python3"),
       );
       process.env.PATH = [alias, checkout, trusted].join(path.delimiter);
-      const implicit = await resolvePythonCommand({
-        targetPath,
-        configuredPython: "",
-        cacheDirectory: executableFixtureRoot,
-      });
-      assert.equal(
-        await runPythonWithInput(implicit, [], "", "fixture"),
-        "trusted",
-      );
-
+      for (const configuredPython of ["", "python3 "]) {
+        const implicit = await resolvePythonCommand({
+          targetPath,
+          configuredPython,
+          cacheDirectory: executableFixtureRoot,
+        });
+        assert.equal(
+          await runPythonWithInput(implicit, [], "", "fixture"),
+          "trusted",
+        );
+      }
       process.env.PATH = [trusted, executableFixtureRoot].join(path.delimiter);
       const command = await resolvePythonCommand({
         configuredPython: "python3 ",

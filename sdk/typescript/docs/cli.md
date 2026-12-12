@@ -2825,7 +2825,7 @@ If only a related checkout has a completed scan, rerun shows its ID, path, and
 revision. Pass that ID to run the saved recipe using the files currently at its
 saved checkout and context paths. Reruns do not reload project files.
 The readable scan recipe records your authentication choice. A separate private
-replay profile stores explicit endpoints, telemetry, MCP settings and custom
+replay profile stores explicit endpoints, telemetry, shell and MCP settings, and custom
 `model_providers` settings, including any credentials written directly in
 `http_headers`. If you use `env_key` or `env_http_headers`, the profile stores
 the variable names. Set those variables when you rerun or resume. Settings

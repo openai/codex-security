@@ -305,6 +305,8 @@ describe("CodexSecurity credentials", () => {
     };
     let path!: string;
     let profilePath!: string;
+    let recipe!: JsonObject;
+    const environment = { CODEX_HOME: home };
     {
       let captured!: CodexOptions & { nativeProfile?: string };
       await using client = new TestClient(
@@ -318,7 +320,12 @@ describe("CodexSecurity credentials", () => {
         },
         {
           ...dependencies,
-          environment: { CODEX_HOME: home },
+          environment,
+          runWorkbench: async (_options, args, input) => {
+            if (args[0] === "register-cli-scan")
+              recipe = JSON.parse(input!).recipe;
+            return mockWorkbench(args, input);
+          },
           createCodex: (options) => {
             captured = options;
             throw new Error(stopped);
@@ -341,6 +348,14 @@ describe("CodexSecurity credentials", () => {
       ).not.toMatch(/private-(shell|mcp)-secret/u);
       profilePath = join(managed, `${captured.nativeProfile}.config.toml`);
       expect(await toml(profilePath)).toMatchObject(privateSettings);
+      expect(JSON.stringify(recipe)).not.toContain("private-shell-secret");
+      expect(
+        await restoreProviderProfile(
+          {},
+          recipe["providerProfile"],
+          environment,
+        ),
+      ).toMatchObject(privateSettings);
       if (process.platform !== "win32")
         expect((await stat(profilePath)).mode & 0o777).toBe(0o600);
       expect(captured.config).not.toHaveProperty("projects");

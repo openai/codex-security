@@ -2858,6 +2858,7 @@ export class CodexSecurity {
           "model_providers",
           "otel",
           "mcp_servers",
+          "shell_environment_policy",
         ]) {
           const value = workerRuntimeConfig[key];
           if (
@@ -7848,9 +7849,8 @@ function selectedWorkerRuntimeConfig(
 ): JsonObject {
   const provider =
     typeof selectedProvider === "string" ? selectedProvider : undefined;
-  const { resolved, structured, privateConfig } = splitCodexConfig(config);
-  Object.assign(structured, privateConfig);
-  const providers = resolved["model_providers"];
+  const { projects, permissions, ...structured } = resolveCodexProfile(config);
+  const providers = structured["model_providers"];
   resolveNestedConfigPaths(structured, workingDirectory);
   const providerEnvironment = {
     ...(nativeProviderEnvironment ??
@@ -7873,7 +7873,6 @@ function selectedWorkerRuntimeConfig(
     ...(Object.keys(providerEnvironment).length === 0
       ? {}
       : { environment: providerEnvironment }),
-    ...(isRecord(providers) ? { model_providers: providers } : {}),
   };
 }
 

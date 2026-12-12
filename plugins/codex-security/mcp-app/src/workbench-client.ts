@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { JsonObject } from "./types.js";
 import { isRecord } from "./record.js";
@@ -83,7 +83,9 @@ export async function runWorkbench(
           ?.slice("--target-path=".length);
   const pythonCommand = await resolvePythonCommand({
     targetPath: target
-      ? resolve(PLUGIN_ROOT, target)
+      ? isAbsolute(target)
+        ? target
+        : `${PLUGIN_ROOT}/${target}`
       : process.env.CODEX_SECURITY_REPOSITORY,
     workingDirectory: PLUGIN_ROOT,
   });
