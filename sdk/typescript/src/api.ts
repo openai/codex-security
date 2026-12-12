@@ -43,6 +43,7 @@ import {
 } from "node:path";
 import {
   Codex,
+  Thread,
   type CodexOptions,
   type ModelReasoningEffort,
   type ThreadOptions,
@@ -76,11 +77,13 @@ import {
   accountStatus,
   isChatGPTLogin,
   configuredCodexHome,
+  configuredEnvironmentEntry,
   environmentEntry,
   CodexLoginHandle,
   loginApiKey as persistApiKey,
   prepareLoginConfig,
   logout as codexLogout,
+  OPENAI_KEY_VARIABLES,
   withoutOpenAiApiKeys,
   type AccountStatus,
 } from "./auth.js";
@@ -132,6 +135,7 @@ import {
   type ScanPricingContext,
   type ScanTokenUsage,
 } from "./cost-model.js";
+import { normalizeTokenUsage } from "./token-usage.js";
 import {
   addScanCosts,
   measuredScanCost,
@@ -226,11 +230,7 @@ import {
   type KnowledgeBaseSnapshot,
 } from "./knowledge-base.js";
 import { scanInputIdentity, saveScanKnowledge } from "./scan-inputs.js";
-import {
-  FindingWorkflow,
-  scanArtifactDigest,
-  workflowDigest,
-} from "./finding-workflow.js";
+import { FindingWorkflow, workflowDigest } from "./finding-workflow.js";
 import { reviewSqliteHome } from "./deduplication/codex-review.js";
 import {
   deferredReviewCount,
@@ -882,6 +882,7 @@ export class CodexSecurity {
     done: Promise<void>;
     journal?: OperationTelemetry | null;
     journalStarted?: Promise<void>;
+    failureStatus?: ReturnType<typeof hostedScanFailureStatus>;
   } | null = null;
   #runtime: PreparedRuntime | null = null;
   #closed: Promise<void> | null = null;
@@ -1003,8 +1004,13 @@ export class CodexSecurity {
     if (state.scanId && state.scanDir) {
       let metadata = state.stages.scan.result as ScanMetadata | undefined;
       let completed = state.stages.scan.status === "completed";
+      let expectedManifestDigest: string | undefined;
       if (!completed) {
         const { scan, recipe } = await workflow.registeredScan(state.scanId);
+        // Sealing can finish before the workflow has bound an artifact digest.
+        // Authenticate recovery against the seal of the original registered scan.
+        if (typeof scan["sealManifestDigest"] === "string")
+          expectedManifestDigest = scan["sealManifestDigest"];
         notifyScanLifecycle(options, scan, true);
         completed =
           (scan["progress"] as JsonObject | undefined)?.["status"] ===
@@ -1021,13 +1027,25 @@ export class CodexSecurity {
         const contract = await loadContract(state.scanDir, {
           pluginRoot: await bundledPluginRoot(),
           expectedScanId: state.scanId,
+          expectedManifestDigest,
           signal,
         });
-        const verified = await workflow.bind({
-          artifactDigest: scanArtifactDigest(contract),
-        });
+        const target = contract.manifest.scan.target;
+        if (
+          local.target.base !== undefined &&
+          (local.target.base !== target.baseRevision ||
+            local.target.head !== target.headRevision)
+        )
+          throw new CodexSecurityError(
+            "The diff revisions changed. Use a new workflow ID.",
+          );
         metadata ??= { threadId: "", turnResult: { status: "completed" } };
-        await workflow.complete("scan", metadata);
+        const verified = await workflow.completeScan(
+          contract,
+          state.scanDir,
+          metadata,
+          "replay",
+        );
         const result = new ScanResult({
           ...contract,
           scanDir: state.scanDir,
@@ -1059,12 +1077,7 @@ export class CodexSecurity {
         ownerSuggestionsError: result.ownerSuggestionsError,
       };
       await workflow.protectArtifacts(result.scanDir);
-      await workflow.bind({
-        scanId: result.manifest.scan.id,
-        scanDir: result.scanDir,
-        artifactDigest: scanArtifactDigest(result),
-      });
-      await workflow.complete("scan", metadata);
+      await workflow.completeScan(result, result.scanDir, metadata, "fresh");
       return result;
     } catch (error) {
       await workflow.fail("scan", error, metadata);
@@ -1506,12 +1519,11 @@ export class CodexSecurity {
         cyberAccessProgram: options.cyberAccessProgram,
         outputSchema,
       });
-      const { status, finalResponse, threadId, usage } = await readCodexTurn({
+      const { status, finalResponse, threadId } = await readCodexTurn({
         thread,
         events,
+        onTurnUsage: (usage) => (finalUsage = usage),
         onEvent: (event) => {
-          if (event.type === "turn.completed")
-            finalUsage = event["usage"] ?? null;
           if (
             event.type === "thread.started" &&
             typeof event["thread_id"] === "string"
@@ -1521,7 +1533,6 @@ export class CodexSecurity {
           throwIfAborted(signal, outputDir);
         },
       });
-      finalUsage = usage;
       throwIfAborted(signal, outputDir);
       if (status !== "completed") {
         throw new CodexSecurityError("Finding validation did not complete.");
@@ -1729,9 +1740,8 @@ export class CodexSecurity {
       const turn = await readCodexTurn({
         thread,
         events,
+        onTurnUsage: (usage) => (finalUsage = usage),
         onEvent: (event) => {
-          if (event.type === "turn.completed")
-            finalUsage = event["usage"] ?? null;
           throwIfPatchAborted(signal, repository);
           if (
             event.type === "thread.started" &&
@@ -1749,7 +1759,6 @@ export class CodexSecurity {
             reconnectDetails(message),
           ),
       });
-      finalUsage = turn.usage;
       throwIfPatchAborted(signal, repository);
       if (turn.status !== "completed") {
         throw new CodexSecurityError("Finding patch did not complete.");
@@ -2125,7 +2134,8 @@ export class CodexSecurity {
         complete = true,
       ): void => {
         const total = addScanCosts(accumulatedCost, current);
-        if (completeCost && complete) notifyObserver(options, "onCost")(total);
+        if (completeCost && complete && options.onCost !== undefined)
+          notifyObserver(options, "onCost")(structuredClone(total));
         if (
           options.maxCostUsd !== undefined &&
           total.estimatedUsd > options.maxCostUsd
@@ -2187,10 +2197,8 @@ export class CodexSecurity {
           const turn = await readCodexTurn({
             thread,
             events,
+            onTurnUsage: (value) => (usage = value),
             onEvent: (event) => {
-              // The stream can fail after reporting the stage's usage.
-              if (event.type === "turn.completed")
-                usage = event["usage"] ?? null;
               if (
                 event.type === "thread.started" &&
                 typeof event["thread_id"] === "string"
@@ -2333,7 +2341,7 @@ export class CodexSecurity {
       pricingContext?: ScanPricingContext;
       threadId: string | null;
     } | null = null;
-    let preparedTargetWarnings: string[] = [];
+    let preparedTargetWarnings: unknown;
     let runPostScan: (() => ReturnType<CodexThreadLike["runStreamed"]>) | null =
       null;
     let activeScan: RegisteredScan | null = null;
@@ -2567,6 +2575,7 @@ export class CodexSecurity {
           surface: this.#surface,
           command: "scan",
           pluginVersion: runtime.plugin.version,
+          providerResolved: !hosted,
           mode,
         }).metadata;
       if (deepScanConfiguration !== undefined) {
@@ -3867,8 +3876,6 @@ export class CodexSecurity {
           ) {
             if (refused && mode === "standard") runPostScan = null;
             nativeTurnFailure = message;
-            if (this.#operationTelemetry !== null)
-              this.#operationTelemetry.nativeTurnFailed = true;
           }
         },
         onThreadStarted: async (threadId) => {
@@ -3902,7 +3909,6 @@ export class CodexSecurity {
         },
         onFinalize: async (usage) => {
           if (options.validationPrompt !== undefined) {
-            tracker.recordUsage(usage);
             await tracker.refresh().catch(reportTrackingError);
             checkOpen();
             await runCustomValidation({
@@ -3943,6 +3949,11 @@ export class CodexSecurity {
                       outputSchema,
                     })
                   ).events,
+                  onTurnUsage: (usage) =>
+                    tracker.recordUsage(
+                      usage,
+                      validationThreadId ?? validationThread.id,
+                    ),
                   onEvent: (event) => {
                     if (
                       event.type === "thread.started" &&
@@ -3951,11 +3962,6 @@ export class CodexSecurity {
                       validationThreadId = event["thread_id"];
                       // Keep validation in scope even if its stream ends before turn.completed.
                       tracker.recordUsage(null, validationThreadId);
-                    } else if (
-                      event.type === "turn.completed" &&
-                      validationThreadId !== undefined
-                    ) {
-                      tracker.recordUsage(event["usage"], validationThreadId);
                     }
                   },
                   onReconnect: (message, attempts) =>
@@ -3978,7 +3984,6 @@ export class CodexSecurity {
                   );
                 }
                 validationThreadId = turn.threadId ?? undefined;
-                tracker.recordUsage(turn.usage, turn.threadId);
                 await tracker.refresh().catch(reportTrackingError);
                 checkOpen();
                 return turn.finalResponse;
@@ -4034,11 +4039,7 @@ export class CodexSecurity {
             }
             throw error;
           }
-          preparedTargetWarnings = Array.isArray(preparation["targetWarnings"])
-            ? preparation["targetWarnings"].filter(
-                (warning): warning is string => typeof warning === "string",
-              )
-            : [];
+          preparedTargetWarnings = preparation["targetWarnings"];
           return snapshot.usage;
         },
         onScanStarted: options.onScanStarted,
@@ -4085,28 +4086,11 @@ export class CodexSecurity {
           },
         });
       }
-      if (isRecord(completedScan) && Array.isArray(completedScan["warnings"])) {
-        const targetWarnings = new Set([
-          ...preparedTargetWarnings,
-          ...(Array.isArray(completion["targetWarnings"])
-            ? completion["targetWarnings"].filter(
-                (warning): warning is string => typeof warning === "string",
-              )
-            : []),
-        ]);
-        for (const warning of completedScan["warnings"]) {
-          if (typeof warning === "string") {
-            notifyObserver(options, "onWarning")(
-              warning,
-              targetWarnings.has(warning)
-                ? { kind: "target_changed" }
-                : undefined,
-            );
-          }
-        }
-      }
+      notifyCompletionWarnings(options, completion, preparedTargetWarnings);
       scanProgressTracker?.stop();
       if (runPostScan !== null) {
+        // Error cleanup must not refresh scan usage with follow-up events.
+        costTracker = null;
         const followUp = runPostScan;
         runPostScan = null;
         const completedArtifacts = await Promise.all(
@@ -4290,6 +4274,7 @@ export class CodexSecurity {
       return result;
     } catch (error) {
       // Capture who stopped the scan before cleanup can fire another signal.
+      const aborted = signal.aborted;
       const callerCancellation =
         callerSignal.aborted && Object.is(signal.reason, callerSignal.reason)
           ? callerSignal
@@ -4298,9 +4283,12 @@ export class CodexSecurity {
         ? nativeTurnFailure
         : undefined;
       let failure =
-        signal.aborted && callerCancellation === undefined
-          ? signal.reason
-          : error;
+        aborted && callerCancellation === undefined ? signal.reason : error;
+      const failureStatus =
+        priorTurnFailure === undefined
+          ? hostedScanFailureStatus(failure, callerCancellation)
+          : "failed";
+      this.#activeOperation!.failureStatus = failureStatus;
       // Hosted terminal failures can carry the only receipt for consumed tokens.
       const measuredExecution =
         error instanceof ScanExecutionError && error.receiptMatchesRequest
@@ -4391,30 +4379,12 @@ export class CodexSecurity {
             budgetRecovery.modelPathOptions,
           );
           result.requestedCyberAccessProgram = cyberAccessProgram;
-          const completedScan = completion["scan"];
-          const targetWarnings = new Set(
-            Array.isArray(completion["targetWarnings"])
-              ? completion["targetWarnings"].filter(
-                  (warning): warning is string => typeof warning === "string",
-                )
-              : [],
+          notifyCompletionWarnings(
+            options,
+            completion,
+            preparedTargetWarnings,
+            failure.message,
           );
-          const warnings =
-            isRecord(completedScan) && Array.isArray(completedScan["warnings"])
-              ? completedScan["warnings"].filter(
-                  (warning): warning is string => typeof warning === "string",
-                )
-              : [];
-          for (const warning of warnings.length > 0
-            ? warnings
-            : [failure.message]) {
-            notifyObserver(options, "onWarning")(
-              warning,
-              targetWarnings.has(warning)
-                ? { kind: "target_changed" }
-                : undefined,
-            );
-          }
           await attachFindingSummary(
             result,
             options,
@@ -4506,11 +4476,7 @@ export class CodexSecurity {
             workbench,
             activeScan,
             options,
-            this.#dependencies.hostedScan
-              ? hostedScanFailureStatus(failure, callerCancellation) ===
-                  "canceled"
-              : priorTurnFailure === undefined &&
-                  explicitlyCanceled(callerCancellation),
+            failureStatus === "canceled",
             priorTurnFailure ?? failure,
             measured ??
               (failure instanceof ScanCostLimitExceededError
@@ -4540,11 +4506,11 @@ export class CodexSecurity {
       }
       if (this.#closed) this.#requireOpen();
       if (
-        signal.aborted &&
         !(failure instanceof ScanInterruptedError) &&
         !(failure instanceof ScanExecutionError)
       ) {
-        throwIfAborted(signal, scanDir);
+        // Final usage can still trigger a budget stop during cleanup.
+        throwIfAborted(aborted ? signal : costAbortController.signal, scanDir);
       }
       throw failure;
     } finally {
@@ -4897,9 +4863,8 @@ export class CodexSecurity {
       );
       return result;
     } catch (error) {
-      const status = active.journal?.nativeTurnFailed
-        ? "failed"
-        : hostedScanFailureStatus(error, callerSignal);
+      const status =
+        active.failureStatus ?? hostedScanFailureStatus(error, callerSignal);
       const canceled = status === "canceled";
       if (pending === undefined) release();
       await active.journalStarted;
@@ -4952,20 +4917,19 @@ export class CodexSecurity {
     environment: ProcessEnvironment;
     codexOptions: CodexOptions & { nativeProfile?: string };
   }> {
+    const hosted = this.#dependencies.hostedScan;
     const requestContext = codexSecurityRequestContext(
       config ?? session.sessionConfig,
       {
         surface: this.#surface,
         command,
         pluginVersion: session.runtime.plugin.version,
+        providerResolved: hosted === undefined,
         mode,
         ...this.#operationTelemetry?.context,
       },
     );
-    this.#operationTelemetry?.describe({
-      pluginVersion: session.runtime.plugin.version,
-      providerFamily: requestContext.metadata["codex_security_provider"],
-    });
+    this.#operationTelemetry?.describe(requestContext.metadata);
     const pluginPaths = {
       ...runtimePaths,
       [SDK_NODE_SEARCH_PATH]:
@@ -4973,7 +4937,6 @@ export class CodexSecurity {
           ? undefined
           : await sdkNodeSearchPath(session.toolRoots),
     };
-    const hosted = this.#dependencies.hostedScan;
     if (hosted !== undefined) {
       const workbench = this.#dependencies.runWorkbench ?? runWorkbench;
       const environment = bindRuntimeEnvironment(
@@ -5810,7 +5773,7 @@ export class CodexSecurity {
         output_tokens: 0,
       };
       const cost = estimateScanCost(model, usage, pricingContext);
-      await workbench(
+      const preparation = await workbench(
         workbenchOptions,
         workbenchArgs("prepare-scan-completion", { scanId }),
       );
@@ -5823,18 +5786,11 @@ export class CodexSecurity {
       activeScan = undefined;
       const completedScan = completion["scan"];
       notifyScanLifecycle(options, completedScan);
-      if (isRecord(completedScan) && Array.isArray(completedScan["warnings"])) {
-        for (const warning of completedScan["warnings"]) {
-          if (typeof warning === "string")
-            notifyObserver(options, "onWarning")(
-              warning,
-              Array.isArray(completion["targetWarnings"]) &&
-                completion["targetWarnings"].includes(warning)
-                ? { kind: "target_changed" }
-                : undefined,
-            );
-        }
-      }
+      notifyCompletionWarnings(
+        options,
+        completion,
+        preparation["targetWarnings"],
+      );
       const result = await collectResult(
         {
           status: "completed",
@@ -6182,10 +6138,7 @@ export function createSecurity(
 
 // Scan settings accept case-insensitive environment keys on every platform.
 export function scanCodexHome(environment: ProcessEnvironment): string {
-  return configuredCodexHome({
-    ...environment,
-    CODEX_HOME: environmentValue(environment, "CODEX_HOME"),
-  });
+  return configuredCodexHome(environment);
 }
 
 export async function initialCredentialsAvailable(
@@ -6284,11 +6237,9 @@ export async function runScanEvents(
     const turn = await readCodexTurn({
       thread: options.thread,
       events: options.events,
+      onTurnUsage: options.onTurnUsage,
       onTurnStatus: options.onTurnStatus,
       onEvent: async (event) => {
-        // A stream error can prevent onFinalize from receiving the completed turn.
-        if (event.type === "turn.completed" && event["usage"] != null)
-          options.onTurnUsage?.(event["usage"]);
         if (
           !tacStatusReported &&
           !isBedrockProvider(options.modelProvider) &&
@@ -6469,6 +6420,7 @@ function codexTurnError(error: unknown): CodexSecurityError {
 async function readCodexTurn(options: {
   thread: Pick<CodexThreadLike, "id">;
   events: AsyncGenerator<ScanEvent>;
+  onTurnUsage?: (usage: unknown) => void;
   onTurnStatus?: ScanEventRunOptions["onTurnStatus"];
   onEvent?: (event: ScanEvent) => Promise<void> | void;
   onReconnect?: (message: string, attempts: [number, number]) => void;
@@ -6498,8 +6450,19 @@ async function readCodexTurn(options: {
     events: transportEvents(),
     onEvent: async (event: ScanEvent) => {
       let message: string | undefined;
-      if (event.type === "turn.completed") options.onTurnStatus?.("completed");
-      else if (event.type === "turn.failed")
+      if (event.type === "turn.completed") {
+        const usage = event["usage"];
+        if (
+          options.thread instanceof Thread &&
+          isRecord(usage) &&
+          normalizeTokenUsage(usage, true)
+            ?.cache_write_input_tokens_reported === false
+        )
+          usage["cache_write_input_tokens_reported"] = false;
+        // Stream cleanup or cancellation can still fail after this receipt.
+        options.onTurnUsage?.(usage ?? null);
+        options.onTurnStatus?.("completed");
+      } else if (event.type === "turn.failed")
         message = turnFailureMessage(event["error"]);
       else if (event.type === "error" && typeof event["message"] === "string")
         message = event["message"];
@@ -6587,8 +6550,7 @@ function trustedAccessWarning(
 ): string {
   const apiOrganization =
     (authentication?.method === "api_key" &&
-      (authentication.source === "OPENAI_API_KEY" ||
-        authentication.source === "CODEX_API_KEY")) ||
+      OPENAI_KEY_VARIABLES.includes(authentication.source.toUpperCase())) ||
     (authentication?.method === "stored_credentials" &&
       authentication.credentialType === "api_key");
   const applicationUrl = apiOrganization
@@ -7224,6 +7186,31 @@ export function selectedScanEnvironment(
   return selected;
 }
 
+function notifyCompletionWarnings(
+  options: ScanOptions,
+  completion: JsonObject,
+  preparedTargetWarnings: unknown,
+  fallback?: string,
+): void {
+  const messages = (value: unknown): string[] =>
+    Array.isArray(value)
+      ? value.filter((item): item is string => typeof item === "string")
+      : [];
+  const scan = completion["scan"];
+  const warnings = isRecord(scan) ? messages(scan["warnings"]) : [];
+  if (!warnings.length && fallback !== undefined) warnings.push(fallback);
+  // Older workbenches may only classify a restored target during preparation.
+  const targetWarnings = new Set([
+    ...messages(preparedTargetWarnings),
+    ...messages(completion["targetWarnings"]),
+  ]);
+  for (const warning of warnings)
+    notifyObserver(options, "onWarning")(
+      warning,
+      targetWarnings.has(warning) ? { kind: "target_changed" } : undefined,
+    );
+}
+
 function notifyScanLifecycle(
   options: ScanOptions,
   saved: unknown,
@@ -7332,12 +7319,10 @@ function environmentApiKeyEntry(
     return value?.trim() ? { source: providerEnvKey, value } : null;
   }
   const keys =
-    providerEnvKey === undefined
-      ? ["OPENAI_API_KEY", "CODEX_API_KEY"]
-      : [providerEnvKey];
+    providerEnvKey === undefined ? OPENAI_KEY_VARIABLES : [providerEnvKey];
   for (const requested of keys) {
-    const value = environmentValue(environment, requested)?.trim();
-    if (value) return { source: requested, value };
+    const entry = configuredEnvironmentEntry(environment, requested);
+    if (entry) return { source: entry.source, value: entry.value.trim() };
   }
   return null;
 }
@@ -8035,17 +8020,5 @@ export function environmentValue(
   environment: ProcessEnvironment,
   requested: string,
 ): string | undefined {
-  const exact = environment[requested];
-  if (exact !== undefined && exact.trim() !== "") return exact;
-  const upper = requested.toUpperCase();
-  for (const [name, value] of Object.entries(environment)) {
-    if (
-      name.toUpperCase() === upper &&
-      value !== undefined &&
-      value.trim() !== ""
-    ) {
-      return value;
-    }
-  }
-  return undefined;
+  return configuredEnvironmentEntry(environment, requested)?.value;
 }

@@ -8,6 +8,7 @@ import os
 import sqlite3
 import sys
 from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from fractions import Fraction
 from functools import cache
 from itertools import chain
@@ -43,6 +44,19 @@ from workbench_target_state import (
     scan_repository_generation,
 )
 from workbench_validation import timestamp_key
+
+
+@contextmanager
+def read_snapshot(connection: sqlite3.Connection) -> Iterator[None]:
+    """Keep related reads consistent without ending the caller's transaction."""
+    owns_snapshot = not connection.in_transaction
+    if owns_snapshot:
+        connection.execute("BEGIN")
+    try:
+        yield
+    finally:
+        if owns_snapshot:
+            connection.rollback()
 
 
 def reads_missing_history(args: argparse.Namespace, path: Path) -> bool:

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { explicitlyCanceled } from "./scan-executor.js";
 
 /** Content-free publication accounting, also stored on existing publication receipts. */
 export interface PublicationTelemetry {
@@ -68,9 +69,9 @@ export class PublicationTelemetryRecorder {
 
   notifyFailure(options: { signal?: AbortSignal }): void {
     const outcome =
-      this.outcome === "indeterminate"
-        ? "indeterminate"
-        : options.signal?.aborted
+      this.outcome === "indeterminate" || this.outcome === "canceled"
+        ? this.outcome
+        : !this.attempted && explicitlyCanceled(options.signal)
           ? "canceled"
           : "failed";
     this.notify(this.snapshot(outcome));
