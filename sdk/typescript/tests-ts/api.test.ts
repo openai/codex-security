@@ -7710,7 +7710,8 @@ if __name__ == "__main__":
         const missingWorker = outcome === "missing worker";
         const completed = outcome === "completed" || missingWorker;
         using f = await overrun(missingWorker);
-        const warnings: string[] = [];
+        const drift = "Synthetic target change";
+        const onWarning = mock();
         const statuses: string[] = [];
         const lifecycle = {
           scanId: "scan_example_001",
@@ -7769,9 +7770,10 @@ if __name__ == "__main__":
             return {
               scan: {
                 lifecycle: terminal,
-                warnings: [message],
+                warnings: missingWorker ? [] : [message, drift],
                 ...(completed ? { usage: { completion } } : {}),
               },
+              targetWarnings: missingWorker ? [] : [drift],
             };
           },
         });
@@ -7780,7 +7782,7 @@ if __name__ == "__main__":
           maxCostUsd,
           postScanPrompt,
           onLifecycle: (value) => statuses.push(value.status),
-          onWarning: (warning) => warnings.push(warning),
+          onWarning,
         });
         if (completed) {
           const result = await scan;
@@ -7788,7 +7790,10 @@ if __name__ == "__main__":
           expect(result.findings.findings).toHaveLength(1);
           if (missingWorker) expect(result.cost).toBeNull();
           else expect(result.cost).toMatchObject(cost);
-          expect(warnings).toEqual([expect.stringMatching(overrunMessage)]);
+          expect(onWarning.mock.calls).toEqual([
+            [expect.stringMatching(overrunMessage), undefined],
+            ...(missingWorker ? [] : [[drift, { kind: "target_changed" }]]),
+          ]);
           const finalize = f.commands.find(
             (args) => args[0] === "finalize-scan-usage",
           )!;
@@ -8565,7 +8570,7 @@ if __name__ == "__main__":
     const paths = [
       "src, v2.ts",
       `${policyDirectory}/entry.ts`,
-      ...(windows ? [] : [`audit${injected}.ts`]),
+      ...(windows ? [] : [`audit${injected.trimStart()}.ts`]),
       ...Array.from(
         { length: 1024 },
         (_, i) =>
@@ -8580,6 +8585,8 @@ if __name__ == "__main__":
       join(repository, policyDirectory, "SECURITY.md"),
       "Report verified risks",
     );
+    const state = join(root, "state");
+    await mkdir(join(state, "codex-home"), { recursive: true, mode: 0o700 });
     await mkdir(codexHome);
     await mkdir(scanDir, { mode: 0o700 });
     await Promise.all(
@@ -8608,6 +8615,7 @@ if __name__ == "__main__":
       },
       {
         ...scanRuntimeDependencies(codexHome, scanDir),
+        environment: { CODEX_SECURITY_STATE_DIR: state },
         prepareRuntime: runtimePreparer(codexHome, () => ({
           environment: { PATH: process.env["PATH"] ?? "" },
         })),

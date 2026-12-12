@@ -376,6 +376,20 @@ describe("scan target normalization", () => {
   );
 
   test.skipIf(process.platform === "win32")(
+    "rejects target names that the manifest cannot represent",
+    async () => {
+      const repo = await repository();
+      for (const name of ["a:b.ts", "a\\b.ts", "a\tb.ts", "a\nb.ts"]) {
+        const path = join(repo, name);
+        await writeFile(path, "fixture");
+        await expect(normalizeTarget(repo, [path])).rejects.toThrow(
+          "cannot be stored in a scan manifest",
+        );
+      }
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
     "allows colons in POSIX path components",
     async () => {
       const repo = await repository();

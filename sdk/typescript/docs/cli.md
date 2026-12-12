@@ -720,6 +720,9 @@ validates their findings. Deep scans support repository and path targets.
 in the selected scope. For a diff, include a location in a changed file, even
 when the finding also covers unchanged supporting code.
 
+Preflight rejects path targets the saved manifest cannot represent, including
+a drive-like prefix, a literal backslash on POSIX or an ASCII control character.
+
 Repeat `--exclude-path` to exclude literal
 repository-relative files or directories, including all descendants of a directory.
 Exclusions take precedence over `--path`, also apply to diff and Deep scans, and
@@ -760,8 +763,9 @@ are mutually exclusive.
 Working-tree scans read the files on disk. If you edit a file after staging
 it, the scan reviews the latest contents and skips the earlier staged version.
 A staged addition removed from disk has no content to review. Scans use the
-base for deleted files and skip files replaced by symbolic links or binary
-content.
+base for deleted files, including the old name of a renamed regular file.
+A regular file replaced by a symbolic link or gitlink is reviewed as a
+removal. Scans skip link targets and binary content.
 
 Working-tree snapshots and review inventories include untracked nested Git
 repositories. Each nested repository contributes its tracked files and any
@@ -909,6 +913,9 @@ failed or interrupted runs retain the partial report. JSON scan output includes
 the execution status, completed assessment count, and report path. Completion means the assessments finished,
 not that every finding was confirmed. A scan with no findings needs no second
 pass.
+
+A workflow retry checks the saved scan against the checkout. Use a new
+workflow ID if the source changed or the original scan recorded target drift.
 
 With `--workflow-id`, retries reuse completed assessments for unchanged findings,
 source, validation settings, and saved evidence. Missing or changed evidence
@@ -1160,7 +1167,9 @@ archiving, and severity thresholds work normally. Use `scans show` to inspect a
 mock scan. Mock scans have no Codex session logs. Reruns preserve mock mode.
 Separate matching or deduplication commands still make their usual model calls.
 
-Mock mode supports Standard repository, path, and diff scans. It cannot combine
+Mock mode supports Standard repository, path, and diff scans. The synthetic
+findings retain their fictional `mock/*.ts` locations across targets. Exclusions
+matching these locations still apply. Mock mode cannot combine
 with `--dry-run`, `--patch`, Deep mode, custom validation, or post-scan prompts.
 Scan prompts and knowledge bases do not change the fixtures.
 
