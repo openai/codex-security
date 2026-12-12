@@ -16,7 +16,7 @@ import {
   isPublicGitHost as publicGitHost,
   gitServiceHostname,
 } from "./hosted-git-repository.js";
-import { isGitHubCloudHost } from "./git-remote.js";
+import { isGitHubCloudHost, qualifiedBranch } from "./git-remote.js";
 import { position, weaknessIds } from "./native-json-findings.js";
 import {
   array,
@@ -947,10 +947,6 @@ function platformSeverity(
   return scannerSeverity(
     selectable && severity === "informational" ? null : severity,
   );
-}
-
-function qualifiedBranch(ref: string) {
-  return ref.startsWith("refs/") ? ref : `refs/heads/${ref}`;
 }
 
 function checkProjectedProduct(

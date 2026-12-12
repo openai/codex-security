@@ -68,6 +68,15 @@ export interface OwnerSuggestions extends ScanModelConfiguration {
   results: OwnerSuggestion[];
 }
 
+function citation({
+  content: _content,
+  identityIndex: _index,
+  blameCommit: _blameCommit,
+  ...publicEvidence
+}: OwnerEvidence) {
+  return publicEvidence;
+}
+
 const decisionSchema = z.strictObject({
   identityIndex: z.number().int().min(-1),
   reason: text,
@@ -132,14 +141,7 @@ export async function suggestOwnersInternal(
         result.owner = context.codeowner;
         result.status = "identified";
         result.reason = "Declared owner of an affected file in CODEOWNERS.";
-        result.evidence = context.evidence.map(
-          ({
-            content: _content,
-            identityIndex: _index,
-            blameCommit: _blameCommit,
-            ...citation
-          }) => citation,
-        );
+        result.evidence = context.evidence.map(citation);
         continue;
       }
       if (
@@ -194,14 +196,7 @@ export async function suggestOwnersInternal(
       result.owner = owner;
       result.status = owner === null ? "abstained" : "identified";
       result.reason = decision.reason;
-      result.evidence = cited.map(
-        ({
-          content: _content,
-          identityIndex: _index,
-          blameCommit: _blameCommit,
-          ...citation
-        }) => citation,
-      );
+      result.evidence = cited.map(citation);
     } catch (error) {
       options.signal?.throwIfAborted();
       result.status = "error";
@@ -234,30 +229,26 @@ export async function suggestOwnersFromScan(
       const hint = z
         .object({ email: text, commit: text, reason: text })
         .parse(value);
-      const supports = (item: OwnerEvidence) =>
-        item.kind === "blame"
-          ? item.blameCommit === hint.commit
-          : item.commit === hint.commit;
+      const email = hint.email.toLowerCase();
       // Git keeps emails that differ only in case as separate identities.
-      const identityIndex = context.identities.findIndex(
-        (identity, index) =>
-          identity.email.toLowerCase() === hint.email.toLowerCase() &&
-          context.evidence.some(
-            (item) => item.identityIndex === index && supports(item),
-          ),
-      );
-      const cited = context.evidence.filter(
-        (item) => item.identityIndex === identityIndex && supports(item),
-      );
-      if (identityIndex < 0 || cited.length === 0)
-        throw new CodexSecurityError(
-          "The scan owner is not supported by the finding's Git evidence.",
+      for (const [identityIndex, identity] of context.identities.entries()) {
+        if (identity.email.toLowerCase() !== email) continue;
+        const cited = context.evidence.filter(
+          (item) =>
+            item.identityIndex === identityIndex &&
+            (item.kind === "blame" ? item.blameCommit : item.commit) ===
+              hint.commit,
         );
-      return {
-        identityIndex,
-        reason: hint.reason,
-        evidenceIds: cited.map((item) => item.id),
-      };
+        if (cited.length > 0)
+          return {
+            identityIndex,
+            reason: hint.reason,
+            evidenceIds: cited.map((item) => item.id),
+          };
+      }
+      throw new CodexSecurityError(
+        "The scan owner is not supported by the finding's Git evidence.",
+      );
     },
   );
 }

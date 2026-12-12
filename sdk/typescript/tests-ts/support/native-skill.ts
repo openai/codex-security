@@ -1,0 +1,79 @@
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { runCodexSkillCommand } from "../../src/cli.js";
+import { capture } from "../cli-fixtures.js";
+import { inlineToml, type JsonObject } from "../../src/config.js";
+import { resolveCodexCommand } from "../../src/runtime.js";
+
+export const modelCatalog = fileURLToPath(
+  new URL("../fixtures/native-skill-model-catalog.json", import.meta.url),
+);
+export const skillProxy = fileURLToPath(
+  new URL("../fixtures/skill-native-config.mjs", import.meta.url),
+);
+export const nativeSkillArgs = [
+  skillProxy,
+  "--config",
+  'openai_base_url="http://127.0.0.1:9/v1"',
+  "--disable",
+  "plugins",
+  "--config",
+  `model_catalog_json=${inlineToml(modelCatalog)}`,
+];
+
+export function nativeSkillEnvironment(root: string) {
+  return {
+    ...Object.fromEntries(
+      Object.entries(process.env).filter(([name]) =>
+        /^(path|systemroot|comspec|temp|tmp|tmpdir)$/iu.test(name),
+      ),
+    ),
+    CODEX_HOME: join(root, "ambient"),
+    CODEX_SECURITY_STATE_DIR: join(root, "state"),
+    SYNTHETIC_NATIVE_CODEX: resolveCodexCommand({}).command,
+  };
+}
+
+export async function runNativeSkill(
+  command: "patch" | "verify-fix",
+  directory: string,
+  environment: NodeJS.ProcessEnv,
+  overrides: JsonObject = {},
+  options: {
+    auth?: "auto" | "api-key" | "chatgpt";
+    modelProvider?: string;
+  } = {},
+) {
+  const stdout = capture();
+  const stderr = capture();
+  const status = await runCodexSkillCommand(
+    [
+      ...nativeSkillArgs,
+      "app-server",
+      ...Object.entries(overrides).flatMap(([key, value]) => [
+        "--config",
+        `${key}=${inlineToml(value)}`,
+      ]),
+    ],
+    {
+      command,
+      auth: options.auth ?? "auto",
+      modelProvider: options.modelProvider,
+      codexOverrides: overrides,
+      directory,
+      stdout: stdout.stream,
+      stderr: stderr.stream,
+      appServer: {
+        directory,
+        prompt: "Synthetic finding",
+        threadSource:
+          command === "patch" ? "security_remediation" : "security_validation",
+        ...(command === "verify-fix" ? { sandbox: "read-only" as const } : {}),
+      },
+    },
+    { command: process.execPath },
+    environment,
+  );
+  if (status !== 0) throw Error(stderr.text());
+  return JSON.parse(stdout.text());
+}

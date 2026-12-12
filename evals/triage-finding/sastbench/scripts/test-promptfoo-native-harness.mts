@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import fs from "node:fs";
 import path from "node:path";
 import { parse } from "yaml";
+import { answer, scannerFinding } from "./sastbench-fixture.mts";
 
 const sastbenchRoot = path.resolve(import.meta.dirname, "..");
 const evalRoot = path.resolve(sastbenchRoot, "..");
@@ -33,6 +34,16 @@ assert.deepEqual(
     (assertion: { metric: string }) => assertion.metric,
   ),
   ["schema_valid", "strict_case_correct"],
+);
+assert.ok(
+  config.extensions.includes(
+    "file://./assertions/sastbench-metrics.mts:afterEach",
+  ),
+);
+assert.ok(
+  config.extensions.includes(
+    "file://./assertions/sastbench-metrics.mts:beforeAll",
+  ),
 );
 assert.equal(sampleConfig.$ref, entryConfig.$ref);
 assert.equal(
@@ -98,6 +109,14 @@ try {
   // Promptfoo aggregates metrics after running the configured assertion and hook.
   // The local provider emits all six label/verdict combinations plus two distinct failures.
   Object.assign(process.env, env);
+  const { beforeAll } = await import("../assertions/sastbench-metrics.mts");
+  const mcc = beforeAll({ suite: config }).suite.derivedMetrics.find(
+    ({ name }) => name === "strict_mcc",
+  );
+  assert.equal(
+    mcc?.value({ strict_tp: 0, strict_tn: 0, strict_fp: 0, strict_fn: 0 }),
+    0,
+  );
   const { evaluate } = await import("promptfoo");
   const local = (ref: string) =>
     ref.replace("file://./", "file://" + sastbenchRoot + "/");
@@ -120,17 +139,30 @@ try {
         {
           id: () => "synthetic",
           async callApi(id: string) {
-            if (id === "unavailable") return { error: "worker offline" };
             if (id === "malformed") return { output: "invalid output" };
-            const finding = {
+            const verdict =
+              id === "unavailable" ? "confirmed" : id.split("-")[1];
+            const json = answer({
+              ...scannerFinding,
               input_id: id,
-              source_type: "scanner_ticket",
-              verdict: id.split("-")[1],
-            };
-            const json = JSON.stringify({
-              schema_version: "triage-finding/v0",
-              findings: [finding],
+              verdict,
+              boundary_assessment: {
+                ...scannerFinding.boundary_assessment,
+                boundary_crossed: verdict === "confirmed",
+              },
+              exploitability_stack_rank: {
+                ...scannerFinding.exploitability_stack_rank,
+                drivers: [],
+                rank_queue: verdict === "not_actionable" ? null : verdict,
+                rank: verdict === "not_actionable" ? null : 1,
+              },
+              fix_finding_handoff:
+                verdict === "confirmed"
+                  ? scannerFinding.fix_finding_handoff
+                  : null,
             });
+            if (id === "unavailable")
+              return { error: "worker offline", output: json };
             return { output: "```json\n" + json + "\n```" };
           },
         },
@@ -201,6 +233,52 @@ try {
     execution_or_parse_error_rate: 2.5 / 18,
     model_error: 1.5,
     invalid_output: 1,
+  });
+
+  // Promptfoo reports a thrown JavaScript grader as a failed assertion,
+  // even when the provider supplied a complete verdict.
+  const grader = path.join(dispatchRoot, "grader.mjs");
+  fs.writeFileSync(
+    grader,
+    'export default () => { throw new Error("grading aborted"); };',
+  );
+  const failedGrade = await evaluate(
+    {
+      writeLatestResults: false,
+      extensions: config.extensions.map(local),
+      prompts: ["{{case_id}}"],
+      providers: [
+        {
+          id: () => "synthetic",
+          async callApi() {
+            return {
+              output: results.find((r) => r.vars.case_id === "n-confirmed")!
+                .response!.output,
+            };
+          },
+        },
+      ],
+      tests: [
+        {
+          ...row(neg, "n-confirmed", 2.5),
+          assert: [
+            { ...verdict, value: local(verdict.value) },
+            { type: "javascript", value: "file://" + grader },
+          ],
+        },
+      ],
+    },
+    { cache: false },
+  );
+  const [failure] = (await failedGrade.toEvaluateSummary()).results;
+  assert.partialDeepStrictEqual(failure.metadata, {
+    sastbench: { status: "evaluation_error", verdict: null },
+  });
+  assert.partialDeepStrictEqual(failure.namedScores, {
+    evaluation_error: 2.5,
+    strict_fp: 2.5,
+    decided_cases: 0,
+    confirmed_total: 0,
   });
 } finally {
   fs.rmSync(dispatchRoot, { recursive: true, force: true });

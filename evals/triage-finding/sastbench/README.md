@@ -53,7 +53,7 @@ pnpm --dir evals/triage-finding run eval:sastbench:sample \
   --output ./artifacts/sastbench-results/representative-sample.promptfoo.jsonl
 ```
 
-`eval:sastbench:sample` always passes `--no-cache --no-share` and defaults to 32 concurrent cases, so check your provider’s capacity and budget before starting. If capacity errors occur, use Promptfoo's `--retry-errors` mode at lower concurrency so successful rows stay in the same evaluation.
+`eval:sastbench:sample` always passes `--no-cache --no-share` and defaults to 32 concurrent cases, so check your provider’s capacity and budget before starting. If capacity errors occur, use Promptfoo's `--retry-errors` mode at lower concurrency so successful rows stay in the same evaluation. After retry, Promptfoo retains the weighted counters but drops derived rates from the saved summary. Use the [formulas below](#aggregate-metric-definitions) with those counters.
 
 The `representative-100-v1` selection retains its established `en-US` collation for paired baseline comparisons. It allocates each class proportionally across scanner evidence-size buckets (`1`, `2-3`, `4-10`, and `11+` locations), then uses seeded systematic sampling ordered by repository, CWE, language, and original case index. It preserves the original opaque case IDs so baseline and candidate skill runs compare the same findings.
 
@@ -74,11 +74,29 @@ pnpm --dir evals/triage-finding run eval:sastbench \
 
 Both evaluation scripts pass `--no-cache --no-share`. Keep the checkout, skill, prompt, configuration, dataset and Promptfoo version fixed when resuming an evaluation. Interpret the results using the [verdict mapping](#verdict-mapping) and [aggregate metric definitions](#aggregate-metric-definitions).
 
+### Runs saved with Promptfoo 0.125.1
+
+Finish or retry these runs **before upgrading**. Promptfoo 0.126.0 rejects the
+old saved formulas (for example, `Invalid formula for derived metric
+"strict_precision"`). `--resume`, `--retry-errors` and the viewer's **Edit and
+re-run** use that saved configuration, not the updated YAML on disk.
+
+If you have already upgraded, use the original checkout and lockfile at the
+original path, run `pnpm --dir evals/triage-finding run setup`, and use the same
+Promptfoo state directory to finish the run. To run the benchmark on 0.126.0,
+start a **new** evaluation with `eval:sastbench` or `eval:sastbench:sample`
+instead. This reruns cases and may incur model costs. Do not delete the old
+evaluation or edit its database.
+
 ## Inspect native metrics
 
-Promptfoo computes the SastBench confusion matrix, strict and decided-only metrics, abstention rates, workflow rates, and error rates while the evaluation runs. The `afterEach` extension adds counters to every row, including provider errors, and weights representative-sample counters back to the full benchmark population. The `derivedMetrics` section in `promptfooconfig.sastbench.yaml` calculates the aggregate results.
+Promptfoo computes the SastBench confusion matrix, strict and decided-only metrics, abstention rates, workflow rates, and error rates while the evaluation runs. The `afterEach` extension adds counters to every row, including provider errors, and weights representative-sample counters back to the full benchmark population. The `beforeAll` hook in `assertions/sastbench-metrics.mts` registers aggregate formulas on every run, including retries and resumes.
+
+A provider error counts as `model_error` even if the response includes a verdict. If Promptfoo reports an execution error with output and no provider error, the row counts as `evaluation_error`. Both contribute to `execution_or_parse_error_rate` and neither earns a decision. A failed assertion on a valid but incorrect verdict still counts as a decision. These counters describe how triage evaluated supplied alerts. They cannot measure failures in the original scans.
 
 ### Verdict mapping
+
+Each case has one finding. A `confirmed` or `needs_review` finding must rank first in its own queue. A `not_actionable` finding must have a null rank and queue and an empty list of ranking drivers. A mismatch counts as invalid output and earns no decision or abstention credit.
 
 SastBench's `false_positive` label is the benchmark's negative class: it means the supplied scanner alert is expected to be benign. The eval maps `triage-finding` verdicts to SastBench predictions as follows:
 
@@ -86,6 +104,8 @@ SastBench's `false_positive` label is the benchmark's negative class: it means t
 | ---------------------- | -------------- | ---------------- | --------------------------------------------------------- | --------------------------------------------------------- |
 | `true_positive`        | True positive  | False negative   | Strict false negative; excluded from decided-only metrics | Strict false negative; excluded from decided-only metrics |
 | `false_positive`       | False positive | True negative    | Strict false positive; excluded from decided-only metrics | Strict false positive; excluded from decided-only metrics |
+
+A `confirmed` verdict requires `boundary_assessment.boundary_crossed` to be `true`. SastBench counts a confirmation with a negative or unresolved boundary assessment as invalid output.
 
 Strict metrics count every benchmark row. They count `needs_review` and execution or parse errors as incorrect. Decided-only metrics include only valid `confirmed` and `not_actionable` verdicts.
 
@@ -131,7 +151,7 @@ Every denominator uses `max(denominator, 1)`. An empty denominator therefore pro
 | Workflow     | `confirmed_precision`           | `(positive cases marked confirmed) / max(all confirmed cases, 1)`                               | Among alerts placed in the confirmed queue, the fraction that are genuine. Under the current verdict mapping, this is numerically equal to `decided_precision`.                                                          |
 | Workflow     | `abstention_rate`               | `(valid needs_review verdicts) / max(W, 1)`                                                     | Fraction of the represented population where the skill explicitly declines to decide. Execution and parsing errors are not abstentions.                                                                                  |
 | Workflow     | `remaining_analyst_workload`    | `(confirmed + needs_review + execution or parse errors) / max(W, 1)`                            | Fraction of the represented alert queue still requiring human handling. Only a valid `not_actionable` verdict removes an alert from this workload, even when that closure is unsafe.                                     |
-| Reliability  | `execution_or_parse_error_rate` | `(model errors + invalid outputs) / max(W, 1)`                                                  | Fraction of the represented population without a usable triage verdict because execution failed or the output could not be parsed as the required contract.                                                              |
+| Reliability  | `execution_or_parse_error_rate` | `(model errors + evaluation errors + invalid outputs) / max(W, 1)`                              | Fraction of the represented population without a usable triage verdict because execution failed or the output could not be parsed as the required contract.                                                              |
 
 `schema_valid` and `strict_case_correct` are per-row assertions rather than derived aggregate metrics. `schema_valid` checks the complete `triage-finding/v0` schema. `strict_case_correct` checks the verdict against the binary SastBench label and fails for `needs_review`, malformed output, and provider errors.
 

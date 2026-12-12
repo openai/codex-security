@@ -350,8 +350,8 @@ def git_command(
         return subprocess.CompletedProcess(full_command, 127, empty_output, empty_output)
 
 
-def run_git_changed_paths(repo: Path, diff_args: list[str]) -> list[tuple[str, str, str | None]]:
-    """Return changed regular files from the selected side of each change."""
+def run_git_changed_paths(repo: Path, diff_args: list[str]) -> list[tuple[str, str]]:
+    """Include removed regular paths independently of Git rename detection."""
     result = git_command(
         repo,
         "diff",
@@ -369,20 +369,23 @@ def run_git_changed_paths(repo: Path, diff_args: list[str]) -> list[tuple[str, s
     if fields and not fields[-1]:
         fields.pop()
 
-    changed: list[tuple[str, str, str | None]] = []
+    changed: list[tuple[str, str]] = []
     index = 0
     while index < len(fields):
         metadata = fields[index].split()
         status = chr(metadata[-1][0])
         index += 1
-        rename_source = os.fsdecode(fields[index]) if status == "R" else None
+        was_file = metadata[0].startswith(b":100")
+        if status == "R" and was_file:
+            changed.append((os.fsdecode(fields[index]), "D"))
         if status in {"C", "R"}:
             index += 1
         path = os.fsdecode(fields[index])
         index += 1
-        selected_mode = metadata[0].removeprefix(b":") if status == "D" else metadata[1]
-        if selected_mode.startswith(b"100"):
-            changed.append((path, status, rename_source))
+        if metadata[1].startswith(b"100"):
+            changed.append((path, status))
+        elif was_file and status in {"D", "T"}:
+            changed.append((path, "D"))
     return changed
 
 
@@ -390,11 +393,14 @@ def git_changed_paths(repo: Path, base: str, head: str, mode: str) -> list[tuple
     if mode == "revisions":
         return [
             (repo / name, status)
-            for name, status, _ in run_git_changed_paths(repo, [f"{base}..{head}"])
+            for name, status in run_git_changed_paths(repo, [f"{base}..{head}"])
         ]
     if mode == "local-patch":
-        unstaged = run_git_changed_paths(repo, [base])
         staged = run_git_changed_paths(repo, ["--cached", base])
+        # A staged removal may have been undone. Take removals only from the
+        # diff between the baseline and the working tree.
+        combined = {name: status for name, status in staged if status != "D"}
+        combined.update(run_git_changed_paths(repo, [base]))
         untracked = git_command(
             repo,
             "ls-files",
@@ -405,7 +411,6 @@ def git_changed_paths(repo: Path, base: str, head: str, mode: str) -> list[tuple
             offline=True,
         )
         untracked.check_returncode()
-        combined = {name: (status, source) for name, status, source in [*staged, *unstaged]}
         selected: dict[str, str] = {}
         linked_prefixes: dict[str, bool] = {}
 
@@ -425,16 +430,34 @@ def git_changed_paths(repo: Path, base: str, head: str, mode: str) -> list[tuple
             except (FileNotFoundError, NotADirectoryError):
                 return None
 
-        for name, (status, source) in combined.items():
+        for name, status in combined.items():
             if chosen := local_status(name, status):
                 selected[name] = chosen
-            elif source is not None and local_status(source, "D"):
-                selected.setdefault(source, "D")
         for relative in untracked.stdout.split(b"\0"):
-            if relative and not relative.endswith(b"/"):
-                name = os.fsdecode(relative)
+            if not relative:
+                continue
+            name = os.fsdecode(relative)
+            if not relative.endswith(b"/"):
                 if local_status(name, "A"):
                     selected[name] = "A"
+                continue
+            # Match the nested working-tree files selected by the review inventory.
+            directory = repo / name
+            if (
+                not SOURCE_METADATA_DIRECTORIES.isdisjoint(PurePosixPath(name).parts)
+                or _directory_link_boundary(repo, directory, linked_prefixes) != directory
+            ):
+                continue
+            metadata = directory.lstat()
+            if not stat.S_ISDIR(metadata.st_mode) or _is_directory_link(metadata):
+                continue
+            files = git_directory_snapshot_paths(directory)
+            if files is None:
+                raise SystemExit(f"Could not inspect untracked directory: {name}")
+            for child in files:
+                path = child.relative_to(repo).as_posix()
+                if local_status(path, "A"):
+                    selected[path] = "A"
         return sorted((repo / name, status) for name, status in selected.items())
     raise SystemExit(f"Unknown diff mode: {mode}")
 
@@ -937,14 +960,20 @@ def git_submodule_entries(target: Path) -> tuple[tuple[Path, str], ...]:
 
 
 def require_clean_submodule_worktrees(target: Path) -> None:
+    linked_prefixes: dict[str, bool] = {}
     for submodule, expected_revision in git_submodule_entries(target):
-        relative_path = str(submodule.relative_to(target))
-        if not submodule.exists():
-            continue
         try:
-            (submodule / ".git").lstat()
-        except FileNotFoundError:
+            if _directory_link_boundary(target, submodule, linked_prefixes) != submodule:
+                continue
+            if _is_directory_link(submodule.lstat()):
+                continue
+            with os.scandir(submodule) as children:
+                if next(children, None) is None:
+                    continue
+        except (FileNotFoundError, NotADirectoryError):
             continue
+        # The outer file listing omits everything under a populated gitlink.
+        relative_path = str(submodule.relative_to(target))
         root = git_output(submodule, "rev-parse", "--show-toplevel")
         try:
             is_initialized = root is not None and Path(root).samefile(submodule)
@@ -983,6 +1012,12 @@ def clean_worktree_content_digest() -> str:
     return f"codex-security-snapshot/v1:sha256:{digest.hexdigest()}"
 
 
+def _is_directory_link(metadata: os.stat_result) -> bool:
+    return stat.S_ISLNK(metadata.st_mode) or bool(
+        getattr(metadata, "st_reparse_tag", 0) & 0x20000000
+    )
+
+
 def _directory_link_boundary(target: Path, path: Path, linked_prefixes: dict[str, bool]) -> Path:
     # The index can retain descendants of a directory replaced by a link.
     # Keep the link's identity in snapshots without following its contents.
@@ -991,11 +1026,7 @@ def _directory_link_boundary(target: Path, path: Path, linked_prefixes: dict[str
         prefix /= component
         key = str(prefix)
         if key not in linked_prefixes:
-            metadata = prefix.lstat()
-            linked_prefixes[key] = bool(
-                stat.S_ISLNK(metadata.st_mode)
-                or getattr(metadata, "st_reparse_tag", 0) & 0x20000000
-            )
+            linked_prefixes[key] = _is_directory_link(prefix.lstat())
         if linked_prefixes[key]:
             return prefix
     return path
@@ -1361,7 +1392,11 @@ def restore_directory_junctions(source: Path, destination: Path, junctions: list
 
 
 def copy_git_worktree_files(
-    source: Path, destination: Path, excluded: tuple[Path, ...]
+    source: Path,
+    destination: Path,
+    excluded: tuple[Path, ...],
+    *,
+    deinitialize_gitlinks: bool = False,
 ) -> tuple[Path, list[Path]]:
     repository, pathspec = git_worktree_context(source)
     listed = git_bytes(
@@ -1391,6 +1426,7 @@ def copy_git_worktree_files(
     nested_worktrees: list[Path] = []
     linked_prefixes: dict[str, bool] = {}
     copied: set[Path] = set()
+    indexed_gitlinks: set[Path] | None = None if deinitialize_gitlinks else set()
     for raw_path in sorted(path for path in listed.split(b"\0") if path):
         relative = Path(os.fsdecode(raw_path))
         if any(relative.is_relative_to(path) for path in excluded_relative):
@@ -1420,13 +1456,31 @@ def copy_git_worktree_files(
         elif stat.S_ISREG(metadata.st_mode):
             shutil.copy2(source_path, destination_path, follow_symlinks=False)
         elif stat.S_ISDIR(metadata.st_mode):
-            nested_git_dir = git_output(source_path, "rev-parse", "--absolute-git-dir")
-            if nested_git_dir is None:
+            if indexed_gitlinks is None:
+                indexed_gitlinks = {
+                    path for path, _ in git_submodule_entries(repository / pathspec)
+                }
+            if source_path in indexed_gitlinks:
+                # Git treats an empty directory as a deinitialized submodule,
+                # and a missing directory as a deleted gitlink.
+                destination_path.mkdir()
+                nested_worktrees.append(relative)
+                continue
+            nested_root = git_output(source_path, "rev-parse", "--show-toplevel")
+            if nested_root is None:
+                raise SystemExit(f"Could not inspect nested Git working tree: {relative}")
+            if not Path(nested_root).samefile(source_path):
+                if raw_path.endswith(b"/") or os.path.lexists(source_path / ".git"):
+                    raise SystemExit(f"Unexpected root for nested Git working tree: {relative}")
+                # The outer listing already includes children of a replaced index path.
+                continue
+            nested_git_dir = git_bytes(source_path, "rev-parse", "--absolute-git-dir")
+            if not nested_git_dir:
                 raise SystemExit(f"Could not inspect nested Git working tree: {relative}")
             _, nested_junctions = copy_git_worktree_files(source_path, destination_path, excluded)
             junctions.update(relative / path for path in nested_junctions)
             nested_worktrees.append(relative)
-            (destination_path / ".git").write_text(f"gitdir: {nested_git_dir}\n", encoding="utf-8")
+            (destination_path / ".git").write_bytes(b"gitdir: " + nested_git_dir)
         else:
             raise SystemExit(f"Unsupported Git working-tree file type: {relative}")
     if _WINDOWS:
@@ -1618,6 +1672,24 @@ def require_git_worktree_head(target: Path) -> str:
     return str(metadata["revision"])
 
 
+_TARGET_DRIFT_WARNINGS = {
+    "directory": "Directory contents changed while the scan was running; results were saved for the original snapshot.",
+    "missing_git": "The scanned Git repository became unavailable while the scan was running; results were saved for the original revision.",
+    "head": "Repository HEAD changed while the scan was running; results were saved for the original revision.",
+    "worktree": "Working-tree contents changed while the scan was running; results were saved for the original snapshot.",
+}
+_TARGET_UNVERIFIABLE = "Could not verify the scan target after scanning: "
+
+
+def saved_target_warnings(warnings: list[str]) -> list[str]:
+    """Completion warnings, including those in older records, are stored as text."""
+    return [
+        warning
+        for warning in warnings
+        if warning in _TARGET_DRIFT_WARNINGS.values() or warning.startswith(_TARGET_UNVERIFIABLE)
+    ]
+
+
 def scan_target_warning(scan: sqlite3.Row) -> str | None:
     if scan["diff_target_kind"] != "working_tree" and not scan["target_snapshot_digest"]:
         return None
@@ -1628,34 +1700,22 @@ def scan_target_warning(scan: sqlite3.Row) -> str | None:
                     directory_content_digest(target, excluded=(Path(scan["scan_dir"]),))
                     != scan["target_snapshot_digest"]
                 ):
-                    return (
-                        "Directory contents changed while the scan was running; "
-                        "results were saved for the original snapshot."
-                    )
+                    return _TARGET_DRIFT_WARNINGS["directory"]
                 return None
             if git_revision(target) == "unversioned":
-                return (
-                    "The scanned Git repository became unavailable while the scan was running; "
-                    "results were saved for the original revision."
-                )
+                return _TARGET_DRIFT_WARNINGS["missing_git"]
             working_tree = scan["diff_target_kind"] == "working_tree"
             expected_head = scan["diff_head_revision"] if working_tree else scan["target_revision"]
             if require_git_worktree_head(target) != expected_head:
-                return (
-                    "Repository HEAD changed while the scan was running; "
-                    "results were saved for the original revision."
-                )
+                return _TARGET_DRIFT_WARNINGS["head"]
             expected_digest = (
                 scan["diff_content_digest"] if working_tree else scan["target_snapshot_digest"]
             )
             if worktree_content_digest(target, expected_digest=expected_digest) != expected_digest:
-                return (
-                    "Working-tree contents changed while the scan was running; "
-                    "results were saved for the original snapshot."
-                )
+                return _TARGET_DRIFT_WARNINGS["worktree"]
     except (OSError, SystemExit) as error:
         return (
-            f"Could not verify the scan target after scanning: {error}; "
+            f"{_TARGET_UNVERIFIABLE}{error}; "
             "results were saved for the original revision or snapshot."
         )
     return None

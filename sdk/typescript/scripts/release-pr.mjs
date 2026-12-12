@@ -287,8 +287,11 @@ export function createReleasePlan(history, previous = null) {
 }
 
 export function createGitRepository(directory, env = process.env) {
-  const git = (...args) =>
-    gitText(args, { cwd: directory, env, stdio: ["pipe", "pipe", "pipe"] });
+  const git = (...args) => {
+    // A release log includes the combined bodies of every commit in its window.
+    const maxBuffer = args[0] === "log" ? Infinity : undefined;
+    return gitText(args, { cwd: directory, env, stdio: "pipe", maxBuffer });
+  };
   return {
     git,
     ensureCommit(sha) {
@@ -322,23 +325,46 @@ export function readVersionHistory(repo, mainSha) {
   return { baseVersion, baseCommit, packageText };
 }
 
+async function recentMergedPulls(github, commits) {
+  const found = new Map();
+  if (commits.size < 2 || !github.pages) return found;
+  const path =
+    "pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100";
+  for await (const pulls of github.pages(path)) {
+    const previousCount = found.size;
+    for (const pull of pulls) {
+      const sha = pull.merge_commit_sha;
+      if (pull.merged_at && commits.has(sha))
+        found.set(sha, found.has(sha) ? null : pull);
+    }
+    if (found.size === previousCount || commits.size - found.size < 2) break;
+  }
+  return found;
+}
+
 export async function readReleaseHistory(repo, mainSha, github) {
   const { baseVersion, baseCommit, packageText } = readVersionHistory(
     repo,
     mainSha,
   );
-  const commits = repo
-    .git("rev-list", "--first-parent", "--reverse", `${baseCommit}..${mainSha}`)
-    .trim()
-    .split("\n")
-    .filter(Boolean);
+  // NUL delimits both fields and records, keeping multiline commit bodies intact.
+  const format = ["--no-show-signature", "-z", "--format=%H%x00%B"];
+  const range = `${baseCommit}..${mainSha}`;
+  const fields = repo
+    .git("log", "--first-parent", "--reverse", ...format, range)
+    .split("\0");
+  const commits = new Map();
+  for (let i = 0; i + 1 < fields.length; i += 2)
+    commits.set(fields[i], fields[i + 1]);
   const changes = new Map();
-  for (const sha of commits) {
-    const body = repo.git("show", "-s", "--format=%B", sha);
-    const pulls = await github.list(`commits/${sha}/pulls?per_page=100`);
-    const pull = pulls.find(
-      (candidate) => candidate.merged_at && candidate.base.ref === "main",
-    );
+  const recent = await recentMergedPulls(github, commits);
+  for (const [sha, body] of commits) {
+    // Resolve ambiguous merges, earlier commits in a rebase, and direct pushes individually.
+    const pull =
+      recent.get(sha) ??
+      (await github.list(`commits/${sha}/pulls?per_page=100`)).find(
+        (candidate) => candidate.merged_at && candidate.base.ref === "main",
+      );
     const change = {
       sha,
       number: pull?.number ?? null,
@@ -876,12 +902,14 @@ export function createGitHubClient(
   sleep = delay,
 ) {
   const apiRoot = `https://api.github.com/repos/${repository}/`;
+  const [owner, name] = repository.split("/");
   async function responseFor(method, path, body, reviewQuery = false) {
     const read = method === "GET" || reviewQuery;
     const url = reviewQuery
       ? "https://api.github.com/graphql"
       : `${apiRoot}${path}`;
     for (let retry = 0; ; retry += 1) {
+      const canRetry = read && retry < 2;
       const retryDelay = 1000 * 2 ** retry;
       let response;
       try {
@@ -899,7 +927,7 @@ export function createGitHubClient(
           return { data: await response.json(), headers: response.headers };
         }
       } catch (error) {
-        if (!read || retry >= 2 || error instanceof SyntaxError) throw error;
+        if (!canRetry || error instanceof SyntaxError) throw error;
         await sleep(retryDelay);
         continue;
       }
@@ -908,8 +936,7 @@ export function createGitHubClient(
         ? Number(retryAfter) * 1000
         : Date.parse(retryAfter ?? "") - Date.now() || 0;
       if (
-        read &&
-        retry < 2 &&
+        canRetry &&
         [500, 502, 503, 504].includes(response.status) &&
         minimumDelay <= retryDelay
       ) {
@@ -925,15 +952,22 @@ export function createGitHubClient(
       throw error;
     }
   }
+  async function* pages(path) {
+    const prefix = `${path}${path.includes("?") ? "&" : "?"}page=`;
+    for (let page = 1; ; page++) {
+      const { data, headers } = await responseFor("GET", prefix + page);
+      yield data;
+      if (!headers.get("link")?.includes('rel="next"')) return;
+    }
+  }
   return {
     repository,
-    owner: repository.split("/")[0],
+    owner,
     repositoryUrl: `https://github.com/${repository}`,
     async request(method, path, body) {
       return (await responseFor(method, path, body)).data;
     },
     async releaseReviewPage(number, branch, after, openAfter) {
-      const [owner, name] = repository.split("/");
       const { data: result } = await responseFor(
         "POST",
         "graphql",
@@ -956,16 +990,11 @@ export function createGitHubClient(
         );
       return result.data.repository;
     },
+    pages,
     async list(path) {
       const items = [];
-      for (let page = 1; ; page += 1) {
-        const response = await responseFor(
-          "GET",
-          `${path}${path.includes("?") ? "&" : "?"}page=${page}`,
-        );
-        items.push(...response.data);
-        if (!response.headers.get("link")?.includes('rel="next"')) return items;
-      }
+      for await (const page of pages(path)) items.push(...page);
+      return items;
     },
   };
 }

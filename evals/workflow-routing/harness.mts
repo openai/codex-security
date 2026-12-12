@@ -71,7 +71,8 @@ export function routingSettings(
 }
 
 function unnumbered(text: string) {
-  return text.replace(/\r\n/gu, "\n").replace(/^\s*\d+\t/gmu, "");
+  // Strip numbered prefixes. Otherwise consume and keep the whitespace run.
+  return text.replace(/\r\n/gu, "\n").replace(/^(?:\s*\d+\t|(\s+))/gmu, "$1");
 }
 
 /** Recognize returned production content, not a filename or a claimed choice. */

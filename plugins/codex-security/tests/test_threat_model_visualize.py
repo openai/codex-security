@@ -304,6 +304,28 @@ def alternatives(scenario, path):
     return other
 
 
+def test_control_ids_are_unique_nonempty_strings(model, scenario, control):
+    scenario["controls"] = [None]
+    reject(model, "controls must be a list of objects")
+    scenario["controls"] = [control]
+    for invalid in (None, "", 7, []):
+        control["id"] = invalid
+        reject(model, "controls: nonempty string IDs")
+    control["id"] = "7"
+    validate(model)
+    scenario["controls"].append(control.copy())
+    reject(model, "controls: duplicate IDs")
+
+
+def test_control_must_apply_to_at_least_one_route(model, alternatives, control):
+    control.update(sourceIds=["second"], routeIds=["r"])
+    reject(model, "sourceIds and routeIds must share a route")
+    del control["effect"]
+    reject(model, "sourceIds and routeIds must share a route")
+    control["routeIds"].append("other")
+    validate(model)
+
+
 def test_arrival_check_applies_only_to_reachable_decisions(model, alternatives, control):
     model["edges"].append(edge("bd"))
     alternatives["branches"] = [{"edges": ["bd"], "evidence": ["ev"], "beforeStep": 1}]
@@ -311,7 +333,7 @@ def test_arrival_check_applies_only_to_reachable_decisions(model, alternatives, 
     validate(model)
     control["sourceIds"] = ["second"]
     reject(model, "destination requires arrival:true")
-    control["routeIds"] = ["r"]
+    control.update(sourceIds=["first", "second"], routeIds=["r"])
     validate(model)
 
 
@@ -446,9 +468,10 @@ def test_assessment_citations_use_exact_byte_lines_and_digest(model):
     citation["endLine"] = 3
     with pytest.raises(ValueError, match="quotation outside stated range"):
         builder.validate(model, data)
-    citation.update(startLine=10, endLine=12)
-    with pytest.raises(ValueError, match="invalid assessment line range"):
-        builder.validate(model, data)
+    for start, end in ((10, 12), (True, 4), (1, True)):
+        citation.update(startLine=start, endLine=end)
+        with pytest.raises(ValueError, match="invalid assessment line range"):
+            builder.validate(model, data)
 
 
 def inputs(tmp_path, model, assessment=None):
@@ -501,10 +524,27 @@ def test_failed_build_preserves_previous_explorer(model, tmp_path):
     assert output.read_bytes() == b"previous"
 
 
+def test_invalid_unicode_does_not_truncate_previous_output(model, tmp_path):
+    base, source = inputs(tmp_path, model)
+    model["title"] = "invalid \ud800"
+    output = tmp_path / "explorer.html"
+    output.write_bytes(b"previous")
+    base.write_text(json.dumps(model), encoding="utf-8")
+    build(base, source, output, "surrogates")
+    assert output.read_bytes() == b"previous"
+
+
 def test_invalid_utf8_fails_before_quote_validation(model, tmp_path):
     output = tmp_path / "explorer.html"
     build(*inputs(tmp_path, model, b"x" * 8192 + b"\xff"), output, "byte 0xff in position 8192")
     assert not output.exists()
+
+
+def symlink(link, source):
+    try:
+        link.symlink_to(source, target_is_directory=source.is_dir())
+    except OSError as exc:
+        pytest.skip(f"creating a symbolic link requires host support: {exc}")
 
 
 @pytest.mark.parametrize("alias", ["direct", "symlink", "hardlink"])
@@ -514,10 +554,53 @@ def test_build_does_not_overwrite_inputs(model, tmp_path, alias):
     if alias == "direct":
         output = base
     elif alias == "symlink":
-        try:
-            output.symlink_to(source)
-        except OSError as exc:
-            pytest.skip(f"creating a symbolic link requires host support: {exc}")
+        symlink(output, source)
     else:
         output.hardlink_to(source)
-    build(base, source, output, "output must not overwrite")
+    build(base, source, output, "output must not overwrite" if alias == "direct" else "links")
+
+
+def test_build_can_rebuild_from_hard_linked_inputs(model, tmp_path):
+    base, source = inputs(tmp_path, model)
+    (tmp_path / "other.md").hardlink_to(source)
+    output = tmp_path / "new" / "explorer.html"
+    build(base, source, output)
+    output.write_bytes(b"previous")
+    build(base, source, output)
+    assert QUOTE in output.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("link", ["symlink", "hardlink", "dangling"])
+def test_build_leaves_linked_output_alone(model, tmp_path, link):
+    base, source = inputs(tmp_path, model)
+    output = tmp_path / "explorer.html"
+    previous = tmp_path / "previous.html"
+    if link != "dangling":
+        previous.write_bytes(b"previous")
+    if link == "hardlink":
+        output.hardlink_to(previous)
+    else:
+        symlink(output, previous)
+    build(base, source, output, "links")
+    if link == "dangling":
+        assert not previous.exists()
+    else:
+        assert previous.read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize("path", ["model", "assessment", "directory"])
+def test_build_rejects_linked_paths(model, tmp_path, path):
+    base, source = inputs(tmp_path, model)
+    output = tmp_path / "new" / "explorer.html"
+    link = tmp_path / "link"
+    if path == "directory":
+        symlink(link, tmp_path)
+        output = link / "new" / "explorer.html"
+    elif path == "model":
+        symlink(link, base)
+        base = link
+    else:
+        symlink(link, source)
+        source = link
+    build(base, source, output, "link")
+    assert not output.parent.exists()

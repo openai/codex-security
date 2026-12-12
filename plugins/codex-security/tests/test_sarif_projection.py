@@ -68,6 +68,34 @@ class SarifProjectionTest(TestCase):
             )
 
     @pytest.mark.cross_platform
+    def test_sarif_uses_the_same_evidence_coordinates_as_markdown(self) -> None:
+        span = {"path": "proof.py", "startLine": 17, "endLine": 19}
+        line = {"path": "proof.py", "startLine": 24}
+        self.finding["rootCause"] = {
+            "summary": "Read before checking the input.",
+            "codeEvidence": [
+                {"path": "proof.py", "location": span, "code": "read()"},
+                {"path": "other.py", "startLine": 39, "location": line, "code": "check()"},
+                {"path": "proof.py", "startLine": 32, "location": {}, "code": "close()"},
+            ],
+        }
+        coverage = json.loads((EXAMPLE_DIR / "coverage.json").read_text())
+        markdown = FINALIZER.report_projection.build_report_markdown(
+            self.manifest, self.findings, coverage
+        )
+        self.assertIn("proof.py:17-19", markdown)
+        self.assertIn("proof.py:24", markdown)
+        self.assertIn("proof.py:32", markdown)
+
+        run = FINALIZER.build_sarif(self.manifest, self.findings)["runs"][0]
+        locations = run["results"][0]["locations"][1:]
+        expected = [(17, 19), (24, 24), (32, 32)]
+        for location, (start, end) in zip(locations, expected, strict=True):
+            physical = location["physicalLocation"]
+            self.assertEqual(physical["artifactLocation"]["uri"], "proof.py")
+            self.assertEqual(physical["region"], {"startLine": start, "endLine": end})
+
+    @pytest.mark.cross_platform
     def test_sarif_merges_shared_rule_metadata_without_mixing_results(self) -> None:
         first = copy.deepcopy(self.finding)
         first["severity"] = {"level": "low"}
@@ -265,7 +293,11 @@ def test_sealed_sarif_protected_from_replacement_but_exportable(sealed_scan, art
     sarif_path = sealed_scan / "exports/results.sarif"
     sarif_path.parent.mkdir()
     sarif = FINALIZER.build_sarif_projection(sealed_scan)
-    compact = json.dumps(sarif, separators=(",", ":")).encode()
+    # A previously sealed export carries the scan ID in GitHub's category field.
+    legacy = copy.deepcopy(sarif)
+    run = legacy["runs"][0]
+    run["automationDetails"] = {"id": run["properties"].pop("codexSecurityScanId")}
+    compact = json.dumps(legacy, separators=(",", ":")).encode()
     sarif_path.write_bytes(compact)
     artifact = sealed_scan / artifact_path
     if artifact != sarif_path:
@@ -291,4 +323,6 @@ def test_sealed_sarif_protected_from_replacement_but_exportable(sealed_scan, art
     assert stderr.getvalue() == ""
     assert sarif_path.read_bytes() == compact
     assert sarif_path.samefile(artifact)
+    assert sarif["runs"][0]["properties"]["codexSecurityScanId"] == manifest["scan"]["id"]
+    assert "automationDetails" not in sarif["runs"][0]
     assert json.loads(FINALIZER.build_findings_export(sealed_scan, "sarif")) == sarif

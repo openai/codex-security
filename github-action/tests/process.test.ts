@@ -119,14 +119,19 @@ test('timeout remains unsuccessful when the process handles termination with exi
   assert.equal(result.timedOut, true);
 });
 
-test('AbortSignal stops a running child and paths must be absolute', async () => {
+test('AbortSignal stops a running child', async () => {
   const controller = new AbortController();
   const running = runProcess(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { cwd: tmpdir(), env: {}, signal: controller.signal });
   controller.abort();
   const result = await running;
   assert.notEqual(result.exitCode, 0);
   assert.equal(result.interrupted, true);
-  await assert.rejects(runProcess('node', [], { cwd: tmpdir(), env: {} }), /absolute/);
+});
+
+test('process launch rejects relative and missing executables', async t => {
+  const cwd = await testDirectory(t);
+  await assert.rejects(runProcess('node', [], { cwd, env: {} }), /absolute/);
+  await assert.rejects(runProcess(join(cwd, 'missing'), [], { cwd, env: {} }), {code: 'ENOENT'});
 });
 
 test('long diagnostics stay intact and inert in both live logs and captured output', async () => {
