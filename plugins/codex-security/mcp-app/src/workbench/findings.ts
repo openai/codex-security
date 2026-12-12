@@ -6,6 +6,7 @@ import {
   requireFiniteNumbers,
   stringifyJson,
 } from "../helpers/json";
+import type { FindingsDocument } from "../models";
 import { requireSqliteText } from "./database";
 import { transaction } from "./transaction";
 
@@ -151,6 +152,86 @@ export function storeFindings(
     }
     return { findingIds: entries.map(({ finding }) => finding.findingId) };
   });
+}
+
+/** Index validated occurrences in the publication or recovery transaction. */
+export function indexFindings(
+  database: DatabaseSync,
+  scanId: string,
+  document: FindingsDocument,
+  timestamp: string,
+) {
+  const target = database
+    .prepare("SELECT target_id FROM scans WHERE id=?")
+    .get(scanId)!.target_id;
+  const current = database.prepare(
+    "SELECT details_json FROM findings WHERE id=?",
+  );
+  const upsert = database.prepare(
+    findingTable.upsert +
+      `,
+    fingerprint=excluded.fingerprint, rule_id=excluded.rule_id,
+    identity_anchor=excluded.identity_anchor, identity_instance=excluded.identity_instance`,
+  );
+  const repository = database.prepare(findingTable.linkRepository);
+  const occurrence = database.prepare(`
+    INSERT INTO finding_occurrences (id,finding_id,scan_id,title,summary,severity,confidence,remediation,details_json,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?)
+    ON CONFLICT(id) DO UPDATE SET finding_id=excluded.finding_id, scan_id=excluded.scan_id,
+      title=excluded.title, summary=excluded.summary, severity=excluded.severity,
+      confidence=excluded.confidence, remediation=excluded.remediation, details_json=excluded.details_json
+  `);
+  const clear = database.prepare(
+    "DELETE FROM finding_locations WHERE occurrence_id=?",
+  );
+  const location = database.prepare(`
+    INSERT INTO finding_locations (occurrence_id,relative_path,start_line,end_line,role,sort_order)
+    VALUES (?,?,?,?,?,?)`);
+  for (const finding of document.findings) {
+    const {
+      findingId,
+      occurrenceId,
+      title,
+      summary,
+      severity,
+      confidence,
+      remediation,
+    } = finding;
+    const details = stringifyJson(finding, 0);
+    const stored = current.get(findingId)?.details_json;
+    upsert.run(
+      findingId,
+      ...findingTable.identity(finding),
+      typeof stored === "string" && storedFindingJsonMatches(stored, details)
+        ? stored
+        : details,
+      timestamp,
+      timestamp,
+    );
+    if (target !== null) repository.run(target, findingId);
+    occurrence.run(
+      occurrenceId,
+      findingId,
+      scanId,
+      title,
+      summary,
+      severity.level,
+      confidence.level,
+      remediation,
+      details,
+      timestamp,
+    );
+    clear.run(occurrenceId);
+    for (const [index, site] of finding.locations.entries())
+      location.run(
+        occurrenceId,
+        site.path,
+        site.startLine,
+        site.endLine ?? site.startLine,
+        site.role ?? null,
+        index,
+      );
+  }
 }
 
 export function listStoredFindings(

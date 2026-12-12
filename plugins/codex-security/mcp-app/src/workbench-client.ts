@@ -80,6 +80,7 @@ async function resolveScanRoot(): Promise<string> {
 
 export async function savedScanCommand(
   command:
+    | "complete-scan"
     | HandoffCommand
     | FindingActionName
     | ScanStartName

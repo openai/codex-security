@@ -1159,6 +1159,7 @@ export async function runWorkbench(
     !options.skipBundledHistory &&
     ((args.length > 1 && isScanComparison(args[0])) ||
       args[0] === "set-finding-triage" ||
+      isScanCompletion(args[0]) ||
       args[0] === "get-scan-feedback" ||
       (args[0] === "list-global-findings" && args[1] === "--target-id") ||
       args[0] === "get-scan" ||
@@ -1187,6 +1188,7 @@ export async function runWorkbench(
   ): Promise<string> => {
     const scanHistory =
       (isScanComparison(arguments_[0]) ||
+        isScanCompletion(arguments_[0]) ||
         arguments_[0] === "set-finding-triage" ||
         arguments_[0] === "register-cli-scan" ||
         arguments_[0] === "get-scan-recipe" ||
@@ -1460,6 +1462,14 @@ function findingsPayload(args: readonly string[]): JsonObject | undefined {
   return payload;
 }
 
+function isScanCompletion(command: string | undefined) {
+  return (
+    command === "complete-scan" ||
+    command === "prepare-scan-completion" ||
+    command === "complete-budget-exhausted-scan"
+  );
+}
+
 export function isScanComparison(command: string | undefined) {
   return (
     command === "compare-scans" ||
@@ -1534,7 +1544,31 @@ export async function tryBundledScanHistory(
   let [command, flag, value] = args;
   let payload: JsonObject | undefined;
   if (input !== undefined && command !== "save-scan-comparison") return;
-  if (isScanComparison(command)) {
+  if (isScanCompletion(command)) {
+    // Keep unsupported argv and future protocol extensions with the selected plugin.
+    if (
+      process.platform !== "linux" ||
+      flag !== "--scan-id" ||
+      !value ||
+      value.startsWith("-")
+    )
+      return;
+    payload = { scanId: value };
+    const budget = command === "complete-budget-exhausted-scan";
+    if (args.length !== 3 || budget) {
+      if (
+        command === "prepare-scan-completion" ||
+        args[3] !== "--cost-json" ||
+        !args[4] ||
+        args[4].startsWith("-")
+      )
+        return;
+      payload["costJson"] = args[4];
+      if (budget && args.length === 6 && args[5]?.startsWith("--message="))
+        payload["message"] = args[5].slice("--message=".length).toWellFormed();
+      else if (args.length !== 5) return;
+    }
+  } else if (isScanComparison(command)) {
     payload = comparisonPayload(args, input);
     if (!payload) return;
   } else if (command === "set-finding-triage") {

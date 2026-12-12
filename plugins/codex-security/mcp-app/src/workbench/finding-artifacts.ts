@@ -35,7 +35,7 @@ function withRoot<T>(scanDir: string, read: (root: Root) => T): T | undefined {
 
 // Remediation patches and top-level artifact paths require a trusted scan
 // directory. The writeup and feedback lists check only local file identity.
-function trustedRoot(scanDir: string, root: Root) {
+export function trustedRoot(scanDir: string, root: Root) {
   const uid = process.geteuid!();
   if (root.verify().uid !== BigInt(uid)) return false;
   for (const parent of ancestors(dirname(scanDir))) {
