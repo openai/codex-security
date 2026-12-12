@@ -3,7 +3,7 @@ import { mkdir, readdir, rename, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { matchDependencies, type PackagePin } from "../src/dependency-leads.js";
 import { resolveDependencies } from "../src/dependency-tools.js";
-import { writeJson } from "./support/json.js";
+import { readJson, writeJson } from "./support/json.js";
 import { osvArchive, toolServer } from "./support/lead-tools.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
@@ -113,7 +113,8 @@ test("an inventory directory swap cannot redirect the OSV output", async () => {
   await mkdir(scanDir);
   await mkdir(repository);
 
-  const inventory = async () => join(scanDir, (await readdir(scanDir))[0]!);
+  const moved = join(scanDir, "moved");
+  let directory: string;
   await resolveDependencies({
     scanDir,
     repository,
@@ -122,16 +123,27 @@ test("an inventory directory swap cannot redirect the OSV output", async () => {
     signal: new AbortController().signal,
     onSources() {},
     async run(_, overrides) {
-      await writeJson(join(await inventory(), "packages.json"), [
+      directory = join(scanDir, (await readdir(scanDir))[0]!);
+      await writeJson(join(directory, "packages.json"), [
         { ecosystem: "npm", name: "example", version: "1.0.0" },
       ]);
       expect(await toolServer(overrides)!("match_dependencies")).toBe(true);
+      const output = join(directory, "matches.json");
+      expect(await readJson(output)).toEqual([]);
     },
     async request() {
-      const directory = await inventory();
-      await rename(directory, directory + "-original");
+      const response = osvArchive({ id: "TEST-1", affected: [] });
+      try {
+        await rename(directory, moved);
+      } catch (error) {
+        // Windows can block the swap while matches.json is open.
+        if (process.platform !== "win32") throw error;
+        expect(error).toMatchObject({ code: "EPERM", syscall: "rename" });
+        return response;
+      }
       await symlink(repository, directory, "junction");
-      return osvArchive({ id: "TEST-1", affected: [] });
+      directory = moved;
+      return response;
     },
   });
   expect(await readdir(repository)).toEqual([]);
