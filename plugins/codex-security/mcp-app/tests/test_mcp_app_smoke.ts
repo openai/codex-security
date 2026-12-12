@@ -923,7 +923,12 @@ test("Python spawn errors distinguish missing and inaccessible executables and a
   const { root, connect } = await fixture(t);
   const python = path.join(root, "python");
   const server = await connect({
-    env: { PYTHON: python, CODEX_SECURITY_PYTHON_COMMAND: undefined },
+    // An external plugin deliberately uses the Python protocol for every action.
+    env: {
+      PYTHON: python,
+      CODEX_SECURITY_PYTHON_COMMAND: undefined,
+      CODEX_SECURITY_PLUGIN_ROOT: root,
+    },
   });
   const inspect = async (pattern: RegExp) => {
     const result = await server.reject(
