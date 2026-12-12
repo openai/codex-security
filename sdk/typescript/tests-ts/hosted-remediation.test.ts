@@ -193,6 +193,8 @@ test("static verification keeps the CLI verdict and rejects contradictory well-f
 
 test.each([
   { status: "verified", verification: undefined },
+  { status: "verified", verification: "Checked" },
+  { status: "no_change", verification: "Checked", files: ["guard.ts"] },
   { status: "no_change", verification: " " },
   { status: "blocked", reason: undefined },
   { status: "failed", reason: " " },

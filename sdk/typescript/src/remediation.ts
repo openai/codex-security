@@ -195,20 +195,23 @@ export async function remediationPrompt(
   return prompt.join("\n");
 }
 
+function parseResults(response: string, kind: string): unknown {
+  try {
+    const result: unknown = JSON.parse(response);
+    assertUniqueJsonKeys(response);
+    return result;
+  } catch {
+    throw new CodexSecurityError(`${kind} results were not valid JSON.`);
+  }
+}
+
 export function parseFindingVerifications(
   response: string,
   identifiers: readonly string[],
 ): FindingVerification[] {
-  let reported: unknown;
-  try {
-    reported = JSON.parse(response);
-    assertUniqueJsonKeys(response);
-  } catch {
-    throw new CodexSecurityError("Verification results were not valid JSON.");
-  }
   const parsed = z
     .object({ results: z.array(FindingVerificationSchema) })
-    .safeParse(reported);
+    .safeParse(parseResults(response, "Verification"));
   if (
     !parsed.success ||
     parsed.data.results.length !== identifiers.length ||
@@ -232,16 +235,9 @@ export function parseFindingPatches(
   response: string,
   identifiers: readonly string[],
 ): FindingPatch[] {
-  let reported: unknown;
-  try {
-    reported = JSON.parse(response);
-    assertUniqueJsonKeys(response);
-  } catch {
-    throw new CodexSecurityError("Patch results were not valid JSON.");
-  }
   const parsed = z
     .object({ patches: z.array(FindingPatchSchema) })
-    .safeParse(reported);
+    .safeParse(parseResults(response, "Patch"));
   if (
     !parsed.success ||
     parsed.data.patches.length !== identifiers.length ||
@@ -260,6 +256,14 @@ export function parseFindingPatches(
     ) {
       throw new CodexSecurityError("Patch verification was not reported.");
     }
+    if (patch.status === "verified" && !patch.files.length)
+      throw new CodexSecurityError(
+        "The verified patch did not identify any changed files.",
+      );
+    if (patch.status === "no_change" && patch.files.length)
+      throw new CodexSecurityError(
+        "A no-change patch must not list changed files.",
+      );
     if (
       (patch.status === "blocked" || patch.status === "failed") &&
       !patch.reason?.trim()

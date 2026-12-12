@@ -8182,14 +8182,6 @@ export async function main(
                   .map((p) => p.reason)
                   .join("\n"),
               );
-            if (
-              patches.some((p) =>
-                p.status === "verified" ? !p.files.length : p.files.length > 0,
-              )
-            )
-              throw new CodexSecurityError(
-                "Verified results must identify changed files and no-change results must list none.",
-              );
             verified = verifiedPatchFiles(repository, patches);
             if (verified.length !== files.length)
               throw new CodexSecurityError(
@@ -11289,15 +11281,8 @@ async function runFindingPatches(
         patch = parseFindingPatch(response.text(), finding.occurrenceId);
         if (patch.status === "verified" && !changes.size)
           patch = failed("No patch was applied; 0 files changed.");
-        else if (
-          patch.status === "no_change" &&
-          (changes.size || patch.files.length)
-        )
+        else if (patch.status === "no_change" && changes.size)
           patch = failed("The patch reported no change, but files changed.");
-        else if (patch.status === "verified" && !patch.files.length)
-          patch = failed(
-            "The verified patch did not identify any changed files.",
-          );
       } catch (error) {
         patch = failed(errorMessage(error));
       }
