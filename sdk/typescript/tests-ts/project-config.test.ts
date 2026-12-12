@@ -149,12 +149,15 @@ describe("project configuration input contract", () => {
     const yaml = join(root, "scan.yaml");
     const json = join(root, "scan.json");
     const input = {
-      scan: { deep: { subagents_per_worker: 0 } },
+      scan: {
+        deep: { subagents_per_worker: 0 },
+        exclude_paths: ["café", "caf\uFFFD"],
+      },
       codex: { synthetic_setting: "${LITERAL_VALUE}" },
     } satisfies ProjectConfigInput;
     await writeFile(
       yaml,
-      "scan:\n  deep:\n    subagents_per_worker: 0\ncodex:\n  synthetic_setting: ${LITERAL_VALUE}\n",
+      "scan:\n  deep:\n    subagents_per_worker: 0\n  exclude_paths: [café, caf\uFFFD]\ncodex:\n  synthetic_setting: ${LITERAL_VALUE}\n",
     );
     await writeFile(json, JSON.stringify(input));
     expect((await readProjectConfig(yaml)).input).toEqual(input);
@@ -164,23 +167,6 @@ describe("project configuration input contract", () => {
     await writeFile(json, `\uFEFF${JSON.stringify(marked)}`);
     expect((await readProjectConfig(json)).input).toEqual(marked);
   });
-
-  test.each(["json", "yaml"])(
-    "rejects invalid UTF-8 in %s exclusions without rejecting a literal replacement character",
-    async (extension) => {
-      const path = join(await temporaryDirectory(), `scan.${extension}`);
-      const source = (name: string) =>
-        extension === "json"
-          ? JSON.stringify({ scan: { exclude_paths: [name] } })
-          : `scan:\n  exclude_paths: ["${name}"]\n`;
-      await writeFile(path, Buffer.from(source("café"), "latin1"));
-      await expect(readProjectConfig(path)).rejects.toThrow("UTF-8");
-      await writeFile(path, source("caf\uFFFD"));
-      expect((await readProjectConfig(path)).input.scan?.exclude_paths).toEqual(
-        ["caf\uFFFD"],
-      );
-    },
-  );
 
   test("loads 500 YAML profiles reusing a 20-field table", async () => {
     const root = await temporaryDirectory();
@@ -229,11 +215,21 @@ describe("project configuration input contract", () => {
   });
 
   test.each([
+    [
+      "latin1.yaml",
+      Buffer.from("scan:\n  exclude_paths: [café]\n", "latin1"),
+      /latin1\.yaml.*UTF-8/,
+    ],
+    [
+      "latin1.json",
+      Buffer.from('{"scan":{"exclude_paths":["café"]}}', "latin1"),
+      /latin1\.json.*UTF-8/,
+    ],
     ["duplicate.yaml", "scan: {}\nscan: {}\n", "Map keys must be unique"],
     ["stream.yaml", "scan: {}\n---\nscan: {}\n", "multiple documents"],
     ["invalid.ts", "{}", "must be a .yaml, .yml, or .json"],
     ["unknown.yaml", "scan:\n  workres: 2\n", "Unknown key workres"],
-  ])(
+  ] as const)(
     "rejects an invalid selected file: %s",
     async (name, contents, message) => {
       const root = await temporaryDirectory();
