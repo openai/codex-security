@@ -272,7 +272,7 @@ test("CLI analytics joins registered attempts without exposing paths or charging
     ),
   );
   await first.start();
-  await first.bindScan(scan.scanId);
+  await first.bindOperation(scan.scanId);
   first.trustedAccessStatus = "unknown";
   first.policyRefusalObserved = true;
   await first.finish("failed");
@@ -281,7 +281,7 @@ test("CLI analytics joins registered attempts without exposing paths or charging
     resumeScanId: scan.scanId,
   });
   await resume.start();
-  await resume.bindScan(scan.scanId);
+  await resume.bindOperation(scan.scanId);
   resume.configure(scanConfigurationTelemetry({ failureSeverity: "high" }));
   const result = new ScanResult({
     scanDir: fixture.scanDir,
