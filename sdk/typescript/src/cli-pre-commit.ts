@@ -1,10 +1,7 @@
-import { copyFile, mkdtemp, realpath, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { runCli } from "./cli.js";
 import { errorMessage } from "./errors.js";
 import { formatSecurityPolicyText as escapeTerminalText } from "./security-policy.js";
-import { gitOutput } from "./targets.js";
+import { gitOutput, withPrivateGitIndex } from "./targets.js";
 
 // Working-tree inventories read files from disk. A scan of the checkout
 // cannot vouch for a different version staged at the same path.
@@ -14,13 +11,7 @@ async function checkStagedChanges(): Promise<void> {
   const index = process.env["GIT_INDEX_FILE"];
   delete process.env["GIT_INDEX_FILE"];
   const repository = process.cwd();
-  const git = (args: string[]) =>
-    gitOutput(
-      repository,
-      args,
-      undefined,
-      index === undefined ? {} : { GIT_INDEX_FILE: index },
-    );
+  const environment = index === undefined ? {} : { GIT_INDEX_FILE: index };
   const status = [
     "--no-optional-locks",
     "status",
@@ -29,10 +20,21 @@ async function checkStagedChanges(): Promise<void> {
     "--untracked-files=all",
     "-z",
   ];
-  const staged = verifyStatus(await git(status));
+  const staged = verifyStatus(
+    await gitOutput(repository, status, undefined, environment),
+  );
   if (staged.size === 0) return;
 
-  const hidden = (await git(["ls-files", "-v", "--stage", "-z"]))
+  const entries = await gitOutput(
+    repository,
+    ["ls-files", "-v", "--stage", "-z"],
+    undefined,
+    environment,
+    undefined,
+    "buffer",
+  );
+  const hidden = new TextDecoder("utf-8", { fatal: true })
+    .decode(entries)
     .split("\0")
     .flatMap((entry) => {
       const match = /^[hSs] (\d+) ([0-9a-f]+) 0\t(.+)$/su.exec(entry);
@@ -42,39 +44,16 @@ async function checkStagedChanges(): Promise<void> {
 
   // Restore the staged entries in a private copy to clear skip-worktree,
   // assume-unchanged and the cached stat data. Leave the real index intact.
-  const source = await git([
-    "rev-parse",
-    "--path-format=absolute",
-    "--git-path",
-    "index",
-  ]);
-  const directory = await mkdtemp(
-    join(await realpath(tmpdir()), "codex-security-git-index-"),
+  await withPrivateGitIndex(
+    repository,
+    async (git) => {
+      for (const entry of hidden)
+        await git(["update-index", "--cacheinfo", entry]);
+      verifyStatus(await git(status));
+    },
+    undefined,
+    environment,
   );
-  const copy = join(directory, "index");
-  const check = (args: string[]) =>
-    gitOutput(
-      repository,
-      [
-        "-c",
-        `core.hooksPath=${directory}`,
-        "-c",
-        "core.splitIndex=false",
-        "-c",
-        "core.ignoreStat=false",
-        ...args,
-      ],
-      undefined,
-      { GIT_INDEX_FILE: copy },
-    );
-  try {
-    await copyFile(source, copy);
-    for (const entry of hidden)
-      await check(["update-index", "--cacheinfo", entry]);
-    verifyStatus(await check(status));
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
 }
 
 function verifyStatus(status: string): Set<string> {

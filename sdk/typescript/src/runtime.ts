@@ -1341,23 +1341,22 @@ export async function resolveScanOutputPath(
   outputDirectory: string,
   validateTraversalLink?: (path: string) => void | Promise<void>,
 ): Promise<string> {
+  const requested = resolveInputPath(outputDirectory);
+  let path: string;
   try {
-    const requested = resolveInputPath(outputDirectory);
     // Inspect links before collapsing a missing parent followed by "..".
     if (requested.split(sep).includes(".."))
       await nearestOutputParent(requested);
-    const path = await resolveParentTraversal(requested, {
-      allowMissing: true,
-    });
+    path = await resolveParentTraversal(requested, { allowMissing: true });
     requireModelSafeOutputDir(path);
-    await validateDirectoryLinks(requested, async (location) => {
-      await validateTraversalLink?.(location);
-      await rejectCheckoutOutputLink(location);
-    });
-    return path;
   } catch (error) {
     throw outputInspectionError(outputDirectory, error);
   }
+  await validateDirectoryLinks(requested, async (location) => {
+    await validateTraversalLink?.(location);
+    await rejectCheckoutOutputLink(location);
+  });
+  return path;
 }
 
 export async function validateOutputDir(
@@ -1365,14 +1364,12 @@ export async function validateOutputDir(
   archiveExisting = false,
   validateTraversalLink?: (path: string) => void | Promise<void>,
 ): Promise<string | null> {
-  if (outputDirectory === undefined) {
-    return null;
-  }
+  if (outputDirectory === undefined) return null;
+  const path = await resolveScanOutputPath(
+    outputDirectory,
+    validateTraversalLink,
+  );
   try {
-    const path = await resolveScanOutputPath(
-      outputDirectory,
-      validateTraversalLink,
-    );
     const metadata = await lstat(path).catch(nullIfMissingPath);
     if (metadata !== null) {
       if (!metadata.isDirectory()) {
