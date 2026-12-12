@@ -1,52 +1,41 @@
 import { randomUUID } from "node:crypto";
-import { lstatSync, readdirSync, statSync } from "node:fs";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { readdirSync, statSync } from "node:fs";
+import { isAbsolute, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { diffValues, insertRunningScan, saved } from "./running-scan";
 import { normalizedScanRelativePath } from "../contract-values";
 import { resolvedPathText } from "../helpers/helper-files";
-import { ancestors } from "../helpers/inventory-paths";
+import {
+  contains,
+  requireScanDirectory,
+  archiveTransaction,
+  type ArchiveOptions,
+} from "./scan-archive";
 import { parseJsonNumbers } from "../helpers/json";
 import { isRecord } from "../record";
-import { scanParentProblem } from "../scan-read-root";
 import { openWorkbenchDatabase } from "./database";
 import { DeferredRepositoryRepair } from "./migrations";
 import { registrationTarget } from "./registration-target";
 import { scanContract } from "./scan-contract";
 import { inspectTarget } from "./setup-inspection";
-import { transaction } from "./transaction";
+import { requireUuid } from "./scan-owner";
 import { targetBinding } from "./workspace-setup";
 
-export type Registration = {
+export type Registration = ArchiveOptions & {
+  parentScanId?: string;
   repository: string;
   scanDir: string;
   registration: string;
 };
 const defer = { requiresPython: true } as const;
 
-function contains(parent: string, child: string) {
-  const path = relative(parent, child);
-  return path !== ".." && !path.startsWith("../");
-}
-
-function requireOutput(repository: string, dir: string) {
-  const info = lstatSync(dir, { throwIfNoEntry: false });
-  if (!info?.isDirectory() || resolvedPathText(dir) !== dir)
-    throw new Error(
-      "Scan directory must be an existing canonical non-symlink directory.",
-    );
-  const uid = process.geteuid!();
-  if (info.uid !== uid)
-    throw new Error("Scan directory must be owned by the current user.");
-  for (const parent of ancestors(dirname(dir))) {
-    const reason = scanParentProblem(lstatSync(parent), uid);
-    if (reason) throw new Error(`Scan output parent ${reason}.`);
-  }
+function requireOutput(repository: string, dir: string, overwrite = false) {
+  requireScanDirectory(dir);
   if (contains(repository, dir) || contains(dir, repository))
     throw new Error(
       "The scan artifact directory must be outside and not contain the selected target.",
     );
-  if (readdirSync(dir).length)
+  if (!overwrite && readdirSync(dir).length)
     throw new Error(
       "The scan artifact directory must be empty before the scan starts.",
     );
@@ -70,6 +59,16 @@ function launchRecipe(args: Registration) {
   const registration = data;
   if (registration.workflowId != null) return;
   const recipe = registration.recipe;
+  const checked = validateRecipe(repository, recipe);
+  if (!checked) return;
+  delete checked.recipe._codexSecurityFileScopes;
+  delete checked.recipe._codexSecurityHostedScanId;
+  delete checked.recipe.scopeFilePaths;
+  if (checked.files.length) checked.recipe.scopeFilePaths = checked.files;
+  return { ...checked, registration };
+}
+
+export function validateRecipe(repository: string, recipe: unknown) {
   if (!isRecord(recipe))
     throw new Error("Scan launch recipe must be a JSON object.");
   if (typeof recipe.repository !== "string")
@@ -152,12 +151,8 @@ function launchRecipe(args: Registration) {
     throw new Error(
       "Diff scan launch recipes require resolved base and head revisions.",
     );
-  delete recipe._codexSecurityFileScopes;
-  delete recipe._codexSecurityHostedScanId;
-  delete recipe.scopeFilePaths;
-  if (files.length) recipe.scopeFilePaths = files;
   return {
-    registration,
+    files,
     recipe,
     target,
     paths,
@@ -179,7 +174,17 @@ export async function registerCliScan(
     process.platform !== "linux" ||
     resolve(args.scanDir) !== args.scanDir ||
     Object.keys(args).some(
-      (k) => !["repository", "scanDir", "registration"].includes(k),
+      (k) =>
+        ![
+          "repository",
+          "scanDir",
+          "registration",
+          "archiveExisting",
+          "archivedScanDir",
+          "configuredState",
+          "confirmOutput",
+          "parentScanId",
+        ].includes(k),
     ) ||
     typeof args.registration !== "string"
   )
@@ -214,7 +219,8 @@ async function register(
     throw new Error(
       "Codex Security requires a checked-out worktree, not a bare Git repository.",
     );
-  requireOutput(repository, scanDir);
+  if (!args.archiveExisting || args.archivedScanDir)
+    requireOutput(repository, scanDir);
   const launch = launchRecipe(args);
   if (!launch) return defer;
   const { registration, recipe, paths } = launch;
@@ -268,13 +274,28 @@ async function register(
   const standard = kind === "scan" && mode === "standard";
   const hosted = registration.hosted === true;
   if (standard && hosted) recipe._codexSecurityHostedScanId = scanId;
-  return transaction(db, "BEGIN IMMEDIATE", () => {
+  const parent = args.parentScanId
+    ? requireUuid(args.parentScanId, "parent-scan-id")
+    : null;
+  return archiveTransaction(db, args, now, (archive) => {
     if (dataVersion() !== before) return defer;
-    requireOutput(repository, scanDir);
-    if (db.prepare("SELECT 1 FROM scans WHERE scan_dir=?").get(scanDir))
-      throw new Error(
-        "The scan artifact directory belongs to an existing scan. Use --archive-existing to preserve that scan and start a new one.",
-      );
+    if (parent) {
+      const previous = db
+        .prepare("SELECT target_id,repository_generation FROM scans WHERE id=?")
+        .get(parent);
+      if (!previous) throw new Error("Codex Security scan not found.");
+      if (
+        previous.target_id !== binding.id ||
+        previous.repository_generation !== binding.generation
+      )
+        return defer;
+    }
+    requireOutput(
+      repository,
+      scanDir,
+      !!args.archiveExisting && !args.archivedScanDir,
+    );
+    const archivedScanDir = archive();
     binding.register(now);
     db.prepare(
       `
@@ -308,17 +329,16 @@ async function register(
       pluginRoot,
       cli: { kind, surface, packageVersion, hosted },
     });
-    db.prepare("UPDATE scans SET recipe_json=?,user_context=? WHERE id=?").run(
-      saved(recipe),
-      userContext,
-      scanId,
-    );
+    db.prepare(
+      "UPDATE scans SET recipe_json=?,user_context=?,parent_scan_id=? WHERE id=?",
+    ).run(saved(recipe), userContext, parent, scanId);
     const query = db.prepare(
       "SELECT scans.*,snapshot AS lifecycle FROM scans JOIN scan_lifecycles ON scan_id=scans.id WHERE scans.id=?",
     );
     query.setReadBigInts(true);
     const scan = query.get(scanId)!;
     return {
+      ...(archivedScanDir ? { archivedScanDir } : {}),
       contract: scanContract(scan),
       lifecycle: JSON.parse(String(scan.lifecycle)),
       ...(mode === "standard" ? { phase: scan.phase } : {}),

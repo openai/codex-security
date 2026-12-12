@@ -64,6 +64,8 @@ import { scanFeedback } from "./scan-feedback";
 import { listScans, type ScanList } from "./scan-list";
 import { readProgress, updateProgress } from "./scan-progress";
 import { readScanRecipe, renameScan, setScanCostLimit } from "./scan-metadata";
+import { restoreArchive, type RestoreArchive } from "./scan-archive";
+import { resumeCliScan } from "./scan-resume";
 import { registerCliScan, type Registration } from "./scan-registration";
 import { bindScanThread } from "./scan-thread";
 import type { Setup } from "./setup-inspection";
@@ -196,6 +198,7 @@ export async function workbenchCommand(
   if (
     command === "get-scan" ||
     command === "get-scan-recipe" ||
+    command === "get-cli-scan-resume" ||
     command === "get-scan-progress" ||
     command === "rename-scan" ||
     command === "get-scan-feedback" ||
@@ -366,6 +369,14 @@ export async function workbenchCommand(
       );
     if (command === "list-dedupe-groups")
       return listDedupeGroups(database, selection.findingId);
+    if (command === "restore-cli-scan-archive")
+      return restoreArchive(database, payload as RestoreArchive);
+    if (command === "get-cli-scan-resume")
+      return await resumeCliScan(
+        database,
+        metadata.scanId,
+        (payload as { allowUnavailable?: boolean }).allowUnavailable,
+      );
     if (command === "get-scan-recipe")
       return readScanRecipe(database, metadata.scanId);
     if (command === "update-progress") return updateProgress(database, payload);

@@ -1118,6 +1118,31 @@ else:
     runpy.run_path(sys.argv[0], run_name="__main__")
 `;
 
+// Recognize the SDK's registration envelope. Let external plugins and
+// unknown command switches use the existing workbench protocol.
+function registrationFlags(args: readonly string[]) {
+  const flags: {
+    archiveExisting?: true;
+    parentScanId?: string;
+    archivedScanDir?: string;
+  } = {};
+  for (let i = 6; i < args.length; i++) {
+    const flag = args[i];
+    if (flag === "--archive-existing" && !flags.archiveExisting) {
+      flags.archiveExisting = true;
+      continue;
+    }
+    const value = args[++i];
+    if (!value || value.startsWith("-")) return;
+    if (flag === "--parent-scan-id" && !flags.parentScanId)
+      flags.parentScanId = value;
+    else if (flag === "--archived-scan-dir" && !flags.archivedScanDir)
+      flags.archivedScanDir = value;
+    else return;
+  }
+  return flags;
+}
+
 export async function runWorkbench(
   options: Omit<WorkbenchCommandOptions, "python"> & {
     python?: string;
@@ -1126,11 +1151,9 @@ export async function runWorkbench(
   args: readonly string[],
   input?: string,
 ): Promise<JsonObject> {
-  // Only the fresh SDK launch shape is eligible. Archives keep their
-  // cancellation handshake and external plugins keep their own protocol.
   if (
     args[0] === "register-cli-scan" &&
-    args.length === 6 &&
+    args.length >= 6 &&
     args[1] === "--repository" &&
     args[3] === "--scan-dir" &&
     args[5] === "--registration-json-stdin" &&
@@ -1139,8 +1162,10 @@ export async function runWorkbench(
     !process.versions["bun"] &&
     !options.skipBundledHistory
   ) {
-    const stateDirectory = await bundledWorkbenchStateDirectory(options);
-    if (stateDirectory !== undefined) {
+    const flags = registrationFlags(args);
+    const stateDirectory =
+      flags && (await bundledWorkbenchStateDirectory(options));
+    if (flags && stateDirectory !== undefined) {
       const result = await runWorkbench(
         { ...options, python: undefined, stateDirectory },
         ["register-cli-scan"],
@@ -1148,6 +1173,14 @@ export async function runWorkbench(
           repository: args[2],
           scanDir: args[4],
           registration: input,
+          ...flags,
+          configuredState:
+            options.stateDirectory ??
+            codexSecurityStateDirectory(options.environment),
+          confirmOutput:
+            flags.archiveExisting &&
+            !flags.archivedScanDir &&
+            options.signal !== undefined,
         }),
       );
       if (result["requiresPython"] !== true) return result;
@@ -1160,6 +1193,8 @@ export async function runWorkbench(
     ((args.length > 1 && isScanComparison(args[0])) ||
       args[0] === "set-finding-triage" ||
       isScanCompletion(args[0]) ||
+      args[0] === "get-cli-scan-resume" ||
+      args[0] === "restore-cli-scan-archive" ||
       args[0] === "get-scan-feedback" ||
       (args[0] === "list-global-findings" && args[1] === "--target-id") ||
       args[0] === "get-scan" ||
@@ -1190,6 +1225,8 @@ export async function runWorkbench(
       (isScanComparison(arguments_[0]) ||
         isScanCompletion(arguments_[0]) ||
         arguments_[0] === "set-finding-triage" ||
+        arguments_[0] === "get-cli-scan-resume" ||
+        arguments_[0] === "restore-cli-scan-archive" ||
         arguments_[0] === "register-cli-scan" ||
         arguments_[0] === "get-scan-recipe" ||
         arguments_[0] === "get-scan-feedback" ||
@@ -1348,6 +1385,7 @@ export async function runWorkbench(
       signal !== undefined &&
       args[0] === "register-cli-scan" &&
       (process.platform === "win32" ||
+        args.length === 1 ||
         (args.includes("--archive-existing") &&
           !args.includes("--archived-scan-dir")));
     try {
@@ -1592,7 +1630,30 @@ export async function tryBundledScanHistory(
       closeReason: "false_positive",
       note: args[7].slice("--note=".length).toWellFormed(),
     };
-  } else if (command === "get-scan-recipe" || command === "get-scan-feedback") {
+  } else if (command === "restore-cli-scan-archive") {
+    if (
+      process.platform !== "linux" ||
+      flag !== "--scan-dir" ||
+      !value ||
+      args[3] !== "--archived-scan-dir" ||
+      !args[4]
+    )
+      return;
+    payload = { scanDir: value, archivedScanDir: args[4] };
+    if (args[5] === "--previous-scan-id" && args.length === 7)
+      payload["previousScanId"] = args[6]!;
+    else if (args[5] !== "--previous-scan-absent" || args.length !== 6) return;
+  } else if (
+    command === "get-scan-recipe" ||
+    command === "get-scan-feedback" ||
+    command === "get-cli-scan-resume"
+  ) {
+    if (command === "get-cli-scan-resume" && process.platform !== "linux")
+      return;
+    const allowUnavailable =
+      command === "get-cli-scan-resume" &&
+      args.at(-1) === "--allow-unavailable";
+    if (allowUnavailable) args = args.slice(0, -1);
     if (command === "get-scan-feedback" && process.platform !== "linux") return;
     const scanId =
       args.length === 3 && flag === "--scan-id" && !value?.startsWith("-")
@@ -1601,7 +1662,10 @@ export async function tryBundledScanHistory(
           ? flag.slice("--scan-id=".length)
           : undefined;
     if (scanId === undefined) return;
-    payload = { scanId: scanId.toWellFormed() };
+    payload = {
+      scanId: scanId.toWellFormed(),
+      ...(allowUnavailable ? { allowUnavailable } : {}),
+    };
   } else if (
     command === "list-scans" ||
     command === "list-findings" ||
