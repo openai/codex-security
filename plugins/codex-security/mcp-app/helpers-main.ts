@@ -170,6 +170,8 @@ function runHelper(): void {
       "Usage: acknowledge-deep-scan-result\nReads stateDirectory and payload.scanId from JSON on stdin. Returns requiresPython for unsupported requests.",
     "rename-scan":
       "Usage: rename-scan\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId and name. Changes only the scan's display name.",
+    "finding-issues":
+      "Usage: finding-issues\nReads stateDirectory and payload from JSON on stdin. Inspects or records issue receipts for a sealed scan. Set requireHistory to bind publication to a completed local scan.",
     "get-scan-feedback":
       "Usage: get-scan-feedback\nReads stateDirectory and payload.scanId from JSON on stdin. Returns reviewed false positives or requiresPython for unsupported history.",
     "inspect-target":
@@ -319,7 +321,13 @@ function runHelper(): void {
       console.error(
         escapeControls(error instanceof Error ? error.message : String(error)),
       );
-      process.exitCode = 1;
+      process.exitCode =
+        command === "finding-issues" &&
+        error instanceof Error &&
+        "exitCode" in error &&
+        error.exitCode === 73
+          ? 73
+          : 1;
     });
   } else {
     console.error(

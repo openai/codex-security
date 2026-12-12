@@ -82,6 +82,16 @@ async function resolveScanRoot(): Promise<string> {
   return result.scanRoot;
 }
 
+function bundledWorkbenchStateDirectory() {
+  const directory = bundledDirectory(process.env.CODEX_SECURITY_STATE_DIR);
+  if (
+    directory?.isWellFormed() &&
+    isBuiltin("node:sqlite") &&
+    existsSync(join(__dirname, "helpers.mjs"))
+  )
+    return directory;
+}
+
 export async function savedScanCommand(
   command:
     | "complete-scan"
@@ -118,12 +128,8 @@ export async function savedScanCommand(
   stdin?: string | Buffer,
   signal?: AbortSignal,
 ): Promise<JsonObject> {
-  const stateDirectory = bundledDirectory(process.env.CODEX_SECURITY_STATE_DIR);
-  if (
-    stateDirectory?.isWellFormed() &&
-    isBuiltin("node:sqlite") &&
-    existsSync(join(__dirname, "helpers.mjs"))
-  ) {
+  const stateDirectory = bundledWorkbenchStateDirectory();
+  if (stateDirectory !== undefined) {
     // Keep SQLite waits off the MCP event loop. Stdin preserves NUL and
     // matches the Python adapter's Unicode conversion.
     const input = JSON.stringify(
@@ -179,6 +185,26 @@ export async function runWorkbench(
         if (result.requiresPython !== true) return result;
         options.signal?.throwIfAborted();
       }
+    }
+  }
+  if (
+    process.platform === "linux" &&
+    args.length === 1 &&
+    args[0] === "finding-issues" &&
+    input !== undefined
+  ) {
+    const stateDirectory = bundledWorkbenchStateDirectory();
+    if (stateDirectory !== undefined) {
+      const result = await executeWorkbench(
+        args,
+        JSON.stringify({
+          stateDirectory,
+          payload: JSON.parse(input.toString()),
+        }),
+        options,
+      );
+      if (result.requiresPython !== true) return result;
+      options.signal?.throwIfAborted();
     }
   }
   const pythonCommand = await resolvePythonCommand({

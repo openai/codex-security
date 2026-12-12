@@ -10,6 +10,7 @@ import {
   codexSecurityStateDirectory,
   resolveWorkbenchRuntime,
   runWorkbench,
+  tryBundledScanHistory,
 } from "./runtime.js";
 
 type StoredIssue = PublishedScanIssue & {
@@ -112,38 +113,39 @@ async function findingIssues(
       "Cannot publish findings because the local Codex Security scan-history database is not a regular file.",
     );
   }
-  const [python, pluginRoot] = await resolveWorkbenchRuntime({
+  const options = {
     environment,
     protectedRoot: publication.scanDirectory,
     signal,
+    failureMessage:
+      action === "record"
+        ? "Could not persist created Linear issues in the local Codex Security scan history"
+        : "Cannot publish findings without their existing local Codex Security scan history",
+  };
+  const args = ["finding-issues"];
+  const input = JSON.stringify({
+    action,
+    scanDirectory: publication.scanDirectory,
+    expectedScanId: publication.scanId,
+    destination: publication.destination,
+    findingIds: publication.issues.map(({ findingId }) => findingId),
+    requireHistory: true,
+    receipts: issues?.map((issue) => ({
+      ...issue,
+      operation: "create",
+      handoffOnly: handoffKeys?.has(issue.issueIdentifier),
+    })),
   });
-  signal?.throwIfAborted();
-  const result = await runWorkbench(
-    {
-      python,
-      pluginRoot,
-      environment,
-      signal,
-      failureMessage:
-        action === "record"
-          ? "Could not persist created Linear issues in the local Codex Security scan history"
-          : "Cannot publish findings without their existing local Codex Security scan history",
-    },
-    ["finding-issues"],
-    JSON.stringify({
-      action,
-      scanDirectory: publication.scanDirectory,
-      expectedScanId: publication.scanId,
-      destination: publication.destination,
-      findingIds: publication.issues.map(({ findingId }) => findingId),
-      requireHistory: true,
-      receipts: issues?.map((issue) => ({
-        ...issue,
-        operation: "create",
-        handoffOnly: handoffKeys?.has(issue.issueIdentifier),
-      })),
-    }),
-  );
+  let result = await tryBundledScanHistory(options, args, input);
+  if (result === undefined) {
+    const [python, pluginRoot] = await resolveWorkbenchRuntime(options);
+    signal?.throwIfAborted();
+    result = await runWorkbench(
+      { ...options, python, pluginRoot },
+      args,
+      input,
+    );
+  }
   const receipts = publicationRecordsSchema.safeParse(result["receipts"]);
   if (
     !matchesPublication(result, publication) ||

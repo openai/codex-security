@@ -46,7 +46,7 @@ function privateDirectory(info: BigIntStats) {
     );
 }
 
-function verifySeal(reader: Reader, expected: string) {
+export function verifySeal(reader: Reader, expected: string) {
   const file = reader.openFile(manifest);
   if (!file) throw new Error(manifestChanged);
   try {

@@ -22,14 +22,18 @@ const runtimePluginRoot = process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT
 const root = await temporaryDirectory("codex-security-finding-issues-mcp-");
 const scanDirectory = path.join(root, "scan");
 const stateDirectory = path.join(root, "state");
-const bundle = path.join(root, "server.cjs");
+const native =
+  process.platform === "linux" && !process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT;
+const bundle = native
+  ? path.join(runtimePluginRoot, "mcp", "server.mjs")
+  : path.join(root, "server.cjs");
 const client = new Client({ name: "finding-issues-test", version: "1.0.0" });
 
 try {
   await cp(path.join(pluginRoot, "examples", "completed-scan"), scanDirectory, {
     recursive: true,
   });
-  await buildServer(bundle, { target: "node20" });
+  if (!native) await buildServer(bundle, { target: "node20" });
   await client.connect(
     new StdioClientTransport({
       command: process.execPath,
@@ -37,6 +41,7 @@ try {
       cwd: applicationRoot,
       env: {
         ...process.env,
+        ...(native && { PYTHON: path.join(root, "missing-python"), PATH: "" }),
         CODEX_SECURITY_PLUGIN_ROOT: runtimePluginRoot,
         CODEX_SECURITY_STATE_DIR: stateDirectory,
       } as Record<string, string>,
@@ -97,6 +102,15 @@ try {
     }
   }
 
+  const unselected = await client.callTool({
+    name: record,
+    arguments: { ...destination, findingIds: [], receipts: [receipt] },
+  });
+  assert.equal(unselected.isError, true);
+  await assert.rejects(stat(path.join(stateDirectory, "workbench.sqlite3")), {
+    code: "ENOENT",
+  });
+
   const accepted = await call(record, {
     ...destination,
     receipts: [receipt],
@@ -146,6 +160,35 @@ try {
     manifestBytes,
   );
   assert.equal(await readFile(findingsPath, "utf8"), findingsBytes);
+
+  const github = {
+    type: "github-issue",
+    hostname: "github.com",
+    repository: "org/例",
+  };
+  const githubReceipt = {
+    ...receipt,
+    operation: "update",
+    issueIdentifier: "7\0suffix",
+  };
+  const updated = await call(record, {
+    ...source,
+    destination: github,
+    receipts: [githubReceipt],
+  });
+  assert.equal(
+    updated.receipts[0].issueIdentifier,
+    githubReceipt.issueIdentifier,
+  );
+  assert.deepEqual(
+    (
+      await call(get, {
+        ...source,
+        destination: { ...github, type: "github-advisory" },
+      })
+    ).receipts,
+    [],
+  );
 
   await writeFile(findingsPath, findingsBytes + "\n");
   for (const [name, input] of [
