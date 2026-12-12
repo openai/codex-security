@@ -136,13 +136,18 @@ function readAssessment(path: string): unknown {
     // Syntax is already checked. A later member must not hide a failed
     // check or change the identity of the assessed patch.
     const objects: Set<string>[] = [];
-    for (const [token, colon] of text.matchAll(
-      /"(?:[^"\\]|\\.)*"(\s*:)?|[{}]/gu,
-    )) {
-      if (token === "{") objects.push(new Set());
-      else if (token === "}") objects.pop();
-      else if (colon) {
-        const key: string = JSON.parse(token.slice(0, -colon.length));
+    for (let i = 0; i < text.length; i++) {
+      if (text[i] === "{") objects.push(new Set());
+      else if (text[i] === "}") objects.pop();
+      else if (text[i] === '"') {
+        const start = i;
+        while (++i < text.length && text[i] !== '"') {
+          if (text[i] === "\\") i++;
+        }
+        const end = i + 1;
+        while (i + 1 < text.length && /\s/u.test(text[i + 1]!)) i++;
+        if (text[i + 1] !== ":") continue;
+        const key: string = JSON.parse(text.slice(start, end));
         const keys = objects.at(-1)!;
         if (keys.has(key))
           throw new SyntaxError("duplicate assessment property");
