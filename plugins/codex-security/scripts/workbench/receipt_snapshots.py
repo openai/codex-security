@@ -43,12 +43,32 @@ class _CacheLimits:
     outputs: int = 0
 
     @classmethod
+    def for_receipt(
+        cls,
+        prior: _CacheLimits | None,
+        thread: dict[str, int] | None,
+        usage: dict[str, int],
+        reads_missing: bool,
+        reasoning_missing: bool,
+        warnings: set[str],
+    ) -> _CacheLimits | None:
+        limits = cls.before_receipt(prior, thread, usage)
+        if limits is None:
+            return None
+        limits.add(usage, reads_missing, reasoning_missing)
+        if thread is not None:
+            if limits.exceeded(thread):
+                warnings.add("token_breakdown_unavailable")
+            else:
+                limits.confirm(thread)
+        return limits
+
+    @classmethod
     def before_receipt(
         cls,
         prior: _CacheLimits | None,
         thread: dict[str, int] | None,
         usage: dict[str, int],
-        continuous: bool,
     ) -> _CacheLimits | None:
         # Keep provisional bounds during a gap. The next thread report
         # must confirm both totals before we can use those bounds.
@@ -58,7 +78,9 @@ class _CacheLimits:
         outputs = thread["outputTokens"] - usage["outputTokens"]
         if inputs < 0 or outputs < 0:
             return None
-        if prior and continuous and (inputs, outputs) == (prior.inputs, prior.outputs):
+        # A new turn resets the turn totals, but the worker thread can
+        # continue. Compare its own counters across the gap.
+        if prior and (inputs, outputs) == (prior.inputs, prior.outputs):
             return prior
         # A reset or unmatched prefix tells us nothing about earlier receipts.
         return cls(
@@ -230,6 +252,26 @@ def _match_thread_snapshot(
         snapshot = {**snapshot, "cachedInputTokens": 0, "cacheWriteInputTokens": 0}
         return _with_receipt_details(snapshot, missing, baseline)
     return filled, remaining
+
+
+def _refines_classification(
+    baseline: dict[str, int],
+    previous: dict[str, int],
+    missing: set[str],
+    previous_missing: set[str],
+) -> bool:
+    """A repeated total can fill missing cache counts without adding tokens."""
+    return (
+        baseline["inputTokens"] >= previous["inputTokens"]
+        and baseline["outputTokens"] >= previous["outputTokens"]
+        and baseline["cachedInputTokens"] >= previous["cachedInputTokens"]
+        and baseline["cacheWriteInputTokens"] >= previous["cacheWriteInputTokens"]
+        and (
+            ("cacheWriteInputTokens" in previous_missing and "cacheWriteInputTokens" not in missing)
+            or baseline["cachedInputTokens"] > previous["cachedInputTokens"]
+            or baseline["cacheWriteInputTokens"] > previous["cacheWriteInputTokens"]
+        )
+    )
 
 
 def _retain_cache_baseline(

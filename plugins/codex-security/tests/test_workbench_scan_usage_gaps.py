@@ -1,9 +1,33 @@
 """Reconcile worker responses across gaps in cumulative thread reports."""
 
 import pytest
-from test_workbench_scan_usage import START, _token_event
+from test_workbench_scan_usage import START, _task, _token_event, _tokens
 from test_workbench_scan_usage import scan_usage as scan_usage
 from test_workbench_scan_usage_snapshots import _read_worker_snapshots, _worker_cache_receipts
+
+
+def _replay(scan_usage, tmp_path, first, receipts, position, copied, details):
+    parent = _token_event(START, 80, 8, **copied)
+    receipts[position:position] = [_token_event(START, 80, 8, **details), parent]
+    events = [
+        first,
+        _token_event(START, 140, 14, **copied),
+        _token_event(START, 60, 6),
+        *receipts,
+    ]
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        parent,
+        events,
+        turn="next",
+        following=_token_event(START, 90, 9, **details),
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 99
+    assert usage.tokens["cachedInputTokens"] == details["cached_input_tokens"]
+    assert usage.tokens["cacheWriteInputTokens"] == details["writes"]
+    return usage.tokens
 
 
 @pytest.mark.parametrize("receipt_only", [False, True])
@@ -19,29 +43,11 @@ def test_worker_counts_after_a_gap(
         del third["payload"]["thread_token_usage"]["cached_input_tokens"]
     key = "usage" if receipt_only else "thread_token_usage"
     third["payload"][key]["reasoning_output_tokens"] = reasoning
-    parent = _token_event(START, 80, 8, reasoning=0)
     details = dict(cached_input_tokens=reads, writes=writes, reasoning=reasoning)
-    receipts = [second, third]
-    receipts[position:position] = [_token_event(START, 80, 8, **details), parent]
-    events = [
-        first,
-        _token_event(START, 140, 14, reasoning=0),
-        _token_event(START, 60, 6),
-        *receipts,
-    ]
-    usage = _read_worker_snapshots(
-        scan_usage,
-        tmp_path,
-        parent,
-        events,
-        turn="next",
-        following=_token_event(START, 90, 9, **details),
+    counts = _replay(
+        scan_usage, tmp_path, first, [second, third], position, {"reasoning": 0}, details
     )
-    assert not usage.warnings
-    assert usage.tokens["totalTokens"] == 99
-    assert usage.tokens["cachedInputTokens"] == reads
-    assert usage.tokens["cacheWriteInputTokens"] == writes
-    assert usage.tokens["reasoningOutputTokens"] == (reasoning if receipt_only else 0)
+    assert counts["reasoningOutputTokens"] == (reasoning if receipt_only else 0)
 
 
 @pytest.mark.parametrize("position", [0, 1, 2])
@@ -68,13 +74,38 @@ def test_worker_counts_split_across_a_gap(scan_usage, tmp_path, position, earlie
     # The copied parent includes only the last response's counts.
     copied = dict(cached_input_tokens=later[0], writes=later[1], reasoning=later[2])
     details = dict(cached_input_tokens=reads, writes=writes, reasoning=reasoning)
-    parent = _token_event(START, 80, 8, **copied)
+    counts = _replay(scan_usage, tmp_path, first, [second, third], position, copied, details)
+    assert counts["reasoningOutputTokens"] == reasoning
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+@pytest.mark.parametrize("writes", [0, 6, 60])
+@pytest.mark.parametrize("reset, replay", [(False, True), (True, False), (True, True)])
+def test_worker_writes_before_a_gap_in_the_next_turn(
+    scan_usage, tmp_path, position, writes, reset, replay
+):
+    first, second, third = _worker_cache_receipts(
+        [(60, 0, writes, writes), (10, 0, 0, None), (10, 0, 0, None)]
+    )
+    first["payload"]["turn_id"] = "first"
+    first["payload"]["turn_token_usage"] = _tokens(60, 6, writes=writes)
+    del second["payload"]["thread_token_usage"]
+    second["payload"]["turn_token_usage"] = _tokens(10, 1)
+    third["payload"]["turn_token_usage"] = _tokens(20, 2)
+    inputs, outputs, current = (20, 2, 0) if reset else (80, 8, writes)
+    third["payload"]["thread_token_usage"] = _tokens(inputs, outputs, writes=None)
+    parent = _token_event(START, 80, 8)
     receipts = [second, third]
-    receipts[position:position] = [_token_event(START, 80, 8, **details), parent]
+    receipts.insert(position, _token_event(START, inputs, outputs, writes=current))
+    if replay:
+        receipts.insert(position + 1, parent)
     events = [
+        _task(START, "task_started", "first"),
         first,
-        _token_event(START, 140, 14, **copied),
-        _token_event(START, 60, 6),
+        _token_event(START, 140, 14, writes=writes),
+        _token_event(START, 60, 6, writes=writes),
+        _task(START, "task_complete", "first"),
+        _task(START, "task_started", "turn-scan-worker"),
         *receipts,
     ]
     usage = _read_worker_snapshots(
@@ -83,10 +114,8 @@ def test_worker_counts_split_across_a_gap(scan_usage, tmp_path, position, earlie
         parent,
         events,
         turn="next",
-        following=_token_event(START, 90, 9, **details),
+        following=_token_event(START, inputs + 10, outputs + 1, writes=current),
     )
     assert not usage.warnings
     assert usage.tokens["totalTokens"] == 99
-    assert usage.tokens["cachedInputTokens"] == reads
     assert usage.tokens["cacheWriteInputTokens"] == writes
-    assert usage.tokens["reasoningOutputTokens"] == reasoning

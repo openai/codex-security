@@ -27,6 +27,7 @@ from workbench.receipt_snapshots import (
     _match_thread_snapshot,
     _missing_cache_fields,
     _record_reset_snapshot,
+    _refines_classification,
     _reset_thread_usage,
     _retain_cache_baseline,
     _same_token_totals,
@@ -1011,6 +1012,7 @@ def _read_rollout_usage(
     worker_adjustments: dict[str, tuple[dict[str, int], int]] = {}
     missing_since: dict[str, int] = {}
     cache_limits: _CacheLimits | None = None
+    inherited_usage = reset_report = None
     reset_limits = _CacheLimits()
     snapshot_missing: set[str] = set()
     worker_reports: dict[str, list[tuple[dict[str, int], set[str]]]] = {}
@@ -1168,27 +1170,6 @@ def _read_rollout_usage(
                 if subtotal["totalTokens"] < start:
                     break
                 subtotal[key] += extra
-
-    def check_worker_cache(
-        usage: dict[str, int],
-        thread: dict[str, int] | None,
-        reads_missing: bool,
-        reasoning_missing: bool,
-        extends_period: bool,
-    ) -> None:
-        nonlocal cache_limits
-        cache_limits = _CacheLimits.before_receipt(
-            cache_limits, thread, usage, last_thread_usage is not None or extends_period
-        )
-        if cache_limits is None:
-            return
-        cache_limits.add(usage, reads_missing, reasoning_missing)
-        if thread is None:
-            return
-        if cache_limits.exceeded(thread):
-            warnings.add("token_breakdown_unavailable")
-        else:
-            cache_limits.confirm(thread)
 
     def backfill_worker_counts(
         receipt: dict[str, int], comparison: dict[str, int], thread: dict[str, int]
@@ -1425,7 +1406,20 @@ def _read_rollout_usage(
                     and _same_token_totals(last_thread_usage, period_receipts)
                 )
                 carry = None
-                if new_turn and pre_scan_baseline and thread_matches_period:
+                if (
+                    new_turn
+                    and thread_matches_period
+                    and reset_report is not None
+                    and unmatched_snapshot is not None
+                    and unmatched_snapshot == inherited_usage
+                    and _same_token_totals(reset_report[0], period_receipts)
+                ):
+                    # A replay of the parent follows the reset. Use the
+                    # worker's matching report as the next turn's baseline.
+                    carry, _ = _match_thread_snapshot(
+                        *reset_report, period_receipts, reported_thread, cache_limits
+                    )
+                elif new_turn and pre_scan_baseline and thread_matches_period:
                     # The thread excludes the pre-scan counters even without a reset snapshot.
                     prefix_unclassified = 0
                     carry = period_receipts
@@ -1458,6 +1452,7 @@ def _read_rollout_usage(
                     # A different legacy turn can still refine the snapshot.
                     reconcile_resumed_snapshot(native_baseline)
                 native_baseline = previous.copy()
+                reset_report = None
                 unmatched_snapshot = None
                 leading_snapshots.clear()
                 ambiguous_legacy_cache = False
@@ -1576,8 +1571,13 @@ def _read_rollout_usage(
                     for key in ("inputTokens", "outputTokens")
                 )
                 if session.parent_thread_id is not None:
-                    check_worker_cache(
-                        usage, reported_thread, reads_missing, reasoning_missing, extends_period
+                    cache_limits = _CacheLimits.for_receipt(
+                        cache_limits,
+                        reported_thread,
+                        usage,
+                        reads_missing,
+                        reasoning_missing,
+                        warnings,
                     )
                 # A leading snapshot can be a restart or the same worker
                 # dropping its parent. Count subsequent receipts separately
@@ -1802,11 +1802,18 @@ def _read_rollout_usage(
                         previous, previous_missing = leading
                         snapshot_ahead = True
                         leading = None
+                    # A reset snapshot can include the response that confirms it.
+                    after_gap = (
+                        session.parent_thread_id is not None
+                        and last_thread_usage is None
+                        and _same_token_totals(previous, native_baseline)
+                    )
                     restore = (
                         extends_period
                         and period_receipts["totalTokens"] > 0
                         and (
-                            (snapshot_ahead and _same_token_totals(previous, thread_usage))
+                            (snapshot_ahead or after_gap)
+                            and _same_token_totals(previous, thread_usage)
                             or (
                                 first_after_resume
                                 and native_baseline["totalTokens"] == 0
@@ -2198,19 +2205,8 @@ def _read_rollout_usage(
                 )
             if baseline is previous:
                 missing = previous_missing | missing
-            refines_classification = (
-                baseline["inputTokens"] >= previous["inputTokens"]
-                and baseline["outputTokens"] >= previous["outputTokens"]
-                and baseline["cachedInputTokens"] >= previous["cachedInputTokens"]
-                and baseline["cacheWriteInputTokens"] >= previous["cacheWriteInputTokens"]
-                and (
-                    (
-                        "cacheWriteInputTokens" in previous_missing
-                        and "cacheWriteInputTokens" not in missing
-                    )
-                    or baseline["cachedInputTokens"] > previous["cachedInputTokens"]
-                    or baseline["cacheWriteInputTokens"] > previous["cacheWriteInputTokens"]
-                )
+            refines_classification = _refines_classification(
+                baseline, previous, missing, previous_missing
             )
             previous_missing = missing
             delta = {
@@ -2224,6 +2220,8 @@ def _read_rollout_usage(
                 or previous.get("cacheWriteInputTokensReported") is False
             ):
                 delta["cacheWriteInputTokensReported"] = False
+            if reset or snapshot != inherited_usage:
+                reset_report = (snapshot, snapshot_missing) if reset else None
             previous = baseline
             if track_worker and (matched_earlier or matches_receipts):
                 leading_snapshots.pop((snapshot["inputTokens"], snapshot["outputTokens"]), None)
