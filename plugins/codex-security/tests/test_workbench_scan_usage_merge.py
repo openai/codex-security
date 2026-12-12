@@ -1891,13 +1891,13 @@ def test_rejected_retry_can_confirm_one_side_of_a_reset(deep, rejected_rows, nex
 
 
 @pytest.mark.parametrize("partial", [None, 7, 11])
-@pytest.mark.parametrize("accept", [False, True])
 @pytest.mark.parametrize(
-    "confirm, correction, expected", [(False, 8, 12), (False, 10, 3), (True, 10, 12), (True, 12, 3)]
+    "retry, confirm",
+    [("accept", None), ("reject", None), ("accept", 11), ("reject", 11), (None, 9)],
 )
-def test_rejected_retry_dates_the_saved_write_total(
-    deep, partial, accept, confirm, correction, expected
-):
+@pytest.mark.parametrize("offset", [-1, 1], ids=["older", "newer"])
+@pytest.mark.parametrize("writes", [3, 15])
+def test_rejected_retry_dates_the_saved_write_total(deep, partial, retry, confirm, offset, writes):
     deep.write_parent_rollout([_token_event(deep.at(1), 100)])
     deep.write_rollout("worker", _reset_turns(deep, (2, 12), (6, 0)), parent="scan-parent")
     deep.write_rollout(
@@ -1919,21 +1919,24 @@ def test_rejected_retry_dates_the_saved_write_total(
     if partial is not None:
         saved = save(_reset_turns(deep, (2, 12), (partial, None)))
         assert saved["cacheWriteInputTokens"] == 12
-    if confirm:
+    if confirm is not None:
         # A single report confirms the total without dating the individual rows.
-        confirmed = save([_token_event(deep.at(11), 150, writes=12)], sibling=1)
+        confirmed = save([_token_event(deep.at(confirm), 150, writes=12)], sibling=1)
         assert confirmed["cachedInputTokens"] == 140
         assert confirmed["cacheWriteInputTokens"] == 12
-    if accept:
-        retried = save(_reset_turns(deep, (2, 12), (9, 0)), sibling=12)
-        assert retried["cachedInputTokens"] == 0
-    else:
-        retried = save(_reset_turns(deep, (4, 4), (9, 0)), sibling=1)
-        assert retried["cachedInputTokens"] == 140
-    assert retried["cacheWriteInputTokens"] == 12
-    saved = save([_token_event(deep.at(correction), 150, writes=3)], sibling=12)
+    if retry is not None:
+        accepted = retry == "accept"
+        first = (2, 12) if accepted else (4, 4)
+        retried = save(_reset_turns(deep, first, (9, 0)), sibling=12 if accepted else 1)
+        assert retried["cachedInputTokens"] == (0 if accepted else 140)
+        assert retried["cacheWriteInputTokens"] == 12
+
+    # The retry dates the second counter at 9. A separate confirmation
+    # can date the total later without changing either counter.
+    correction = (confirm or 9) + offset
+    saved = save([_token_event(deep.at(correction), 150, writes=writes)], sibling=12)
     assert saved["cachedInputTokens"] == 0
-    assert saved["cacheWriteInputTokens"] == expected
+    assert saved["cacheWriteInputTokens"] == (12 if offset < 0 else writes)
 
 
 @pytest.mark.parametrize(

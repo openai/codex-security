@@ -428,7 +428,11 @@ def _retain_reported_writes(
                     else _write_floor(event.counts, event.writes_at or event.at),
                 )
                 continue
-            if difference < 0 or at is None or event.at is None:
+            if at is None or event.at is None:
+                continue
+            # After a reset, a stale total can be higher or lower than
+            # the confirmed sum. Restore it before comparing other workers.
+            if difference < 0 and (key not in counters or partial or event.sdk_writes):
                 continue
             # A partial zero omits writes. Only a later explicit report
             # can lower the saved count for the same input and output.
@@ -479,10 +483,13 @@ def _confirmed_write_times(
     updated = dict(write_times)
     for key, event in events.items():
         if key in counter_times:
-            # The retry can change the total and still confirm a saved row.
-            # Store a separate write time only when it predates the reads.
-            if _timestamp_ns(counter_times[key]) < _timestamp_ns(times[key]):
-                updated[key] = counter_times[key]
+            # A retry can confirm one counter without confirming the sum.
+            # A single report can confirm the sum without dating either row.
+            written = counter_times[key]
+            if event.writes_at is not None and event.counts == counts.get(key):
+                written = max(written, event.writes_at, key=_timestamp_ns)
+            if _timestamp_ns(written) < _timestamp_ns(times[key]):
+                updated[key] = written
             else:
                 updated.pop(key, None)
             continue
