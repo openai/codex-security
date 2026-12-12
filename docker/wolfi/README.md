@@ -130,6 +130,9 @@ Components keep their upstream licenses.
 
 [Update Wolfi dependencies](../../.github/workflows/wolfi-update.yml) runs daily
 or on demand on protected `main`. It keeps two separate PRs up to date.
+When Wolfi inputs change on `main`, the next update refreshes pending proposals.
+Retargeting a PR or closing it while keeping its branch pauses updates. Reopen
+the PR against `main` to resume.
 
 - **OS packages.** Verify both lock hashes against the signed x86_64 index.
   Select higher `-rN` revisions built and uploaded at least seven days ago.

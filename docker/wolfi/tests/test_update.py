@@ -24,6 +24,16 @@ class PackageUpdateTest(unittest.TestCase):
         self.assertEqual(update.select("p", "1-r0", rows, "repo", 0, {"p=1-r12"}), "1-r12")
         self.assertEqual(update.select("q", "1-r0", rows, "repo", 0, {"p=1-r12"}), "1-r0")
 
+    @patch.object(update, "uploaded", return_value=100)
+    def test_revising_existing_dependency_constraints_is_not_a_new_package(self, uploaded):
+        rows = {
+            "1-r0": {"t": 100, "D": "zlib libx>=1 so:liba.so.0"},
+            "1-r1": {"t": 100, "D": "zlib>=1.2 libx~2 so:liba.so.0=3"},
+            "1-r2": {"t": 100, "D": "zlib libx so:liba.so.1"},
+        }
+        self.assertEqual(update.select("p", "1-r0", rows, "repo", 100, set()), "1-r1")
+        uploaded.assert_called_once_with("repo/x86_64/p-1-r1.apk")
+
     def test_rejects_missing_and_floating_pins(self):
         with self.assertRaisesRegex(ValueError, "Missing"):
             update.select("p", "1-r0", {}, "repo", 100, set())
@@ -94,11 +104,13 @@ class PackageUpdateTest(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "Security fixes"):
                 propose("p=2-r0")
-            with (
-                patch.dict(versions["p"]["1-r1"], C="changed"),
-                self.assertRaisesRegex(ValueError, "Unexpected change"),
-            ):
-                propose()
+            for revision in ("1-r0", "1-r1"):
+                with (
+                    self.subTest(revision=revision),
+                    patch.dict(versions["p"][revision], C="changed"),
+                    self.assertRaisesRegex(ValueError, "Unexpected change"),
+                ):
+                    propose()
             # A candidate must also work as the baseline for the next update.
             rows = resolve(work, inputs, {"p": "1-r1"})
             other = {"p": dict(rows["p"], data={"checksum": "different"})}
@@ -122,35 +134,74 @@ class PackageUpdateTest(unittest.TestCase):
 
 
 class ToolUpdateTest(unittest.TestCase):
-    def test_release_selection_and_integrity(self):
+    def setUp(self):
         date = "1970-01-01T00:00:00Z"
-        sha = "a" * 64
-        archive = "apko_1.10.0_linux_amd64.tar.gz"
-        sums = f"{sha}  {archive}\n".encode()
-        binary = {"name": archive, "updated_at": date, "digest": "sha256:" + sha}
-        checksum = "sha256:" + hashlib.sha256(sums).hexdigest()
-        manifest = {"name": "checksums.txt", "updated_at": date, "digest": checksum}
-        release = {"tag_name": "v1.10.0", "published_at": date, "assets": [binary, manifest]}
-        release.update(draft=False, prerelease=False, immutable=True)
-        releases = [dict(release, tag_name="v1.9.0"), release, dict(release, tag_name="v2.0.0")]
-        for field in ("immutable", "draft", "prerelease"):
-            releases.append(dict(release, tag_name="v1.11.0", **{field: not release[field]}))
+        self.archive = "apko_1.10.0_linux_amd64.tar.gz"
+        self.sha = "a" * 64
+        self.sums = f"{self.sha}  {self.archive}\n".encode()
+        self.binary = {"name": self.archive, "updated_at": date, "digest": "sha256:" + self.sha}
+        self.manifest = {
+            "name": "checksums.txt",
+            "updated_at": date,
+            "digest": "sha256:" + hashlib.sha256(self.sums).hexdigest(),
+        }
+        self.release = {
+            "tag_name": "v1.10.0",
+            "published_at": date,
+            "assets": [self.binary, self.manifest],
+            "draft": False,
+            "prerelease": False,
+            "immutable": True,
+        }
 
-        def fetch(url):
-            return json.dumps(releases) if url.endswith("/releases") else sums
+    def latest(self, current="1.9.0", pages=None):
+        api = "https://api.github.com/repos/chainguard-dev/apko/releases"
+        download = "https://github.com/chainguard-dev/apko/releases/download/v1.10.0/checksums.txt"
+        responses = {download: self.sums}
+        for i, page in enumerate(pages or [[self.release]], 1):
+            responses[f"{api}?per_page=100&page={i}"] = json.dumps(page)
+        return update.latest_tool("apko", {"version": current}, 0, responses.__getitem__)
 
-        def latest(current="1.0.0"):
-            return update.latest_tool("apko", {"version": current}, 0, fetch)
+    def test_highest_eligible_version_across_pages(self):
+        def candidate(version, **overrides):
+            binary = dict(self.binary, name=f"apko_{version}_linux_amd64.tar.gz")
+            release = dict(self.release, tag_name=f"v{version}", assets=[binary, self.manifest])
+            return release | overrides
 
-        self.assertEqual(latest(), {"version": "1.10.0", "sha256": sha})
-        self.assertEqual(latest("1.10.0"), {"version": "1.10.0"})
-        dates = [(release, "published_at"), (binary, "updated_at"), (manifest, "updated_at")]
+        first = [
+            candidate("1.9.1"),
+            candidate("1.11.0", assets=[]),
+            candidate("1.11.1", immutable=False),
+            candidate("1.11.2", draft=True),
+            candidate("1.11.3", prerelease=True),
+        ]
+        first.extend(candidate(f"2.0.{i}") for i in range(100 - len(first)))
+        result = self.latest(pages=[first, [self.release]])
+        self.assertEqual(result, {"version": "1.10.0", "sha256": self.sha})
+        self.assertEqual(self.latest("1.10.0"), {"version": "1.10.0"})
+
+    def test_release_and_assets_must_be_old_enough(self):
+        dates = [
+            (self.release, "published_at"),
+            (self.binary, "updated_at"),
+            (self.manifest, "updated_at"),
+        ]
         for metadata, key in dates:
-            with patch.dict(metadata, {key: "1970-01-01T00:00:01Z"}):
-                self.assertEqual(latest("1.9.0"), {"version": "1.9.0"})
-        for asset in (binary, manifest):
-            with (
-                patch.dict(asset, digest="sha256:" + "b" * 64),
-                self.assertRaisesRegex(ValueError, "digest"),
-            ):
-                latest()
+            for date in (None, "1970-01-01T00:00:01Z"):
+                with patch.dict(metadata, {key: date}):
+                    self.assertEqual(self.latest(), {"version": "1.9.0"})
+
+    def test_both_asset_digests_must_match(self):
+        for asset in (self.binary, self.manifest):
+            for digest in (None, "sha256:" + "b" * 64):
+                with patch.dict(asset, digest=digest), self.assertRaisesRegex(ValueError, "digest"):
+                    self.latest()
+
+    def test_binary_mode_and_text_mode_identify_the_same_file(self):
+        self.sums = f"{self.sha} *{self.archive}\n".encode()
+        self.manifest["digest"] = "sha256:" + hashlib.sha256(self.sums).hexdigest()
+        self.assertEqual(self.latest()["sha256"], self.sha)
+        self.sums = f"{self.sha}  {self.archive}\n{'b' * 64} *{self.archive}\n".encode()
+        self.manifest["digest"] = "sha256:" + hashlib.sha256(self.sums).hexdigest()
+        with self.assertRaisesRegex(ValueError, "one matching"):
+            self.latest()

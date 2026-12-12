@@ -71,7 +71,7 @@ def uploaded(url):
 
 
 def dependencies(row):
-    return {dep.split("=", 1)[0] for dep in row.get("D", "").split()}
+    return {re.split(r"[<>=~]", dep, maxsplit=1)[0] for dep in row.get("D", "").split()}
 
 
 def select(name, current, records, repo, cutoff, fixes):
@@ -119,6 +119,9 @@ def package_updates(root, work, cutoff, fixes):
     records = index(work, runtime)
     changes = {}
     for name, current in runtime.items():
+        current_row = records[name].get(current)
+        if current_row is not None and current_row.get("C") != baseline[name]["checksum"]:
+            raise ValueError(f"Unexpected change to {name}={current} in the signed index")
         version = select(name, current, records[name], inputs["repository"], cutoff, fixes)
         if version != current:
             changes[name] = version
@@ -151,42 +154,54 @@ def package_updates(root, work, cutoff, fixes):
     return files
 
 
+def tool_releases(name, fetch):
+    # Backports can push the highest eligible version onto a later page.
+    url = f"https://api.github.com/repos/chainguard-dev/{name}/releases"
+    page = 1
+    while True:
+        releases = json.loads(fetch(f"{url}?per_page=100&page={page}"))
+        yield from releases
+        if len(releases) < 100:
+            return
+        page += 1
+
+
 def latest_tool(name, pin, cutoff, fetch):
     def eligible(date):
         return date and datetime.fromisoformat(date.replace("Z", "+00:00")).timestamp() <= cutoff
 
-    current = tuple(map(int, pin["version"].split(".")))
-    releases = json.loads(fetch(f"https://api.github.com/repos/chainguard-dev/{name}/releases"))
-    candidates = {}
-    for release in releases:
+    latest = tuple(map(int, pin["version"].split(".")))
+    selected = None
+    for release in tool_releases(name, fetch):
         tag = release["tag_name"]
         if release["draft"] or release["prerelease"] or not release.get("immutable"):
             continue
-        if not re.fullmatch(rf"v{current[0]}\.[0-9]+\.[0-9]+", tag):
+        if not re.fullmatch(rf"v{latest[0]}\.[0-9]+\.[0-9]+", tag):
             continue
         version = tuple(map(int, tag[1:].split(".")))
-        if version > current and eligible(release["published_at"]):
-            candidates[version] = release
-
-    for version in sorted(candidates, reverse=True):
-        release = candidates[version]
-        tag = release["tag_name"]
+        if version <= latest or not eligible(release.get("published_at")):
+            continue
         archive = f"{name}_{tag[1:]}_linux_amd64.tar.gz"
         assets = {a["name"]: a for a in release["assets"]}
-        binary, manifest = assets[archive], assets["checksums.txt"]
-        if not all(eligible(a["updated_at"]) for a in (binary, manifest)):
+        binary, manifest = assets.get(archive), assets.get("checksums.txt")
+        if not all(a and eligible(a.get("updated_at")) for a in (binary, manifest)):
             continue
-        url = f"https://github.com/chainguard-dev/{name}/releases/download/{tag}/checksums.txt"
-        sums = fetch(url)
-        if manifest["digest"] != "sha256:" + hashlib.sha256(sums).hexdigest():
-            raise ValueError(f"{name} {tag}: checksums.txt digest mismatch")
-        rows = map(str.split, sums.decode().splitlines())
-        hashes = [sha for sha, file in rows if file == archive]
-        match = re.fullmatch(r"sha256:([0-9a-f]{64})", binary["digest"] or "")
-        if not match or hashes != [match[1]]:
-            raise ValueError(f"{archive}: expected one matching GitHub asset digest")
-        return {"version": tag[1:], "sha256": match[1]}
-    return pin
+        latest = version
+        selected = tag, archive, binary, manifest
+
+    if selected is None:
+        return pin
+    tag, archive, binary, manifest = selected
+    sums = fetch(f"https://github.com/chainguard-dev/{name}/releases/download/{tag}/checksums.txt")
+    if manifest.get("digest") != "sha256:" + hashlib.sha256(sums).hexdigest():
+        raise ValueError(f"{name} {tag}: checksums.txt digest mismatch")
+    # GNU sha256sum prefixes binary filenames with an asterisk.
+    rows = (line.split(maxsplit=1) for line in sums.decode().splitlines() if line.strip())
+    hashes = [sha for sha, file in rows if file.removeprefix("*") == archive]
+    match = re.fullmatch(r"sha256:([0-9a-f]{64})", binary.get("digest") or "")
+    if not match or hashes != [match[1]]:
+        raise ValueError(f"{archive}: expected one matching GitHub asset digest")
+    return {"version": tag[1:], "sha256": match[1]}
 
 
 def tool_updates(root, cutoff):

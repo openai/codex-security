@@ -93,24 +93,37 @@ jobs:
           email='41898282+github-actions[bot]@users.noreply.github.com'
           gh auth setup-git
           git fetch --no-tags --depth=1 origin refs/heads/main
-          git diff --quiet HEAD FETCH_HEAD -- . || { echo 'Wolfi inputs changed on main. Rerun the updater.' >&2; exit 1; }
+          inputs=(. ../../.github/workflows/wolfi-{update,build}.yml)
+          git diff --quiet HEAD FETCH_HEAD -- "${inputs[@]}" || { echo 'Wolfi inputs changed on main. Rerun the updater.' >&2; exit 1; }
 
-          # Keep the existing head and its CI approvals when only unrelated files changed.
           old=$(git ls-remote --heads origin "$ref" | cut -f1)
+          # Respect a reviewer's decision before changing the branch, even if the PR moved off main.
+          decision=$(gh pr list --head "$branch" --state all --json isCrossRepository,number,state,baseRefName,headRefOid |
+            jq -er --arg old "$old" '
+              map(select(.isCrossRepository == false)) | max_by(.state == "OPEN", .number)
+              | if .state == "OPEN" and .baseRefName == "main" and .headRefOid == $old then "update"
+                elif .state == "OPEN" or (.state == "CLOSED" and .headRefOid == $old) then "hold"
+                else "create" end')
+          if [[ $decision == hold ]]; then
+            echo "Leaving $branch unchanged. Check the existing PR and its target before retrying."
+            exit 0
+          fi
           if [[ -n "$old" ]]; then
             git fetch --no-tags --depth=2 origin "$old"
-            [[ $(git show -s --format='%ce %s' "$old") == "$email $title" ]] ||
-              { echo "Refusing to replace manual edits on $branch." >&2; exit 1; }
+            if [[ $(git show -s --format='%ce %s' "$old") != "$email $title" ]] ||
+              ! git diff --quiet "$old^" "$old" -- :/ "${files[@]/#/:(exclude)}"; then
+              echo "Refusing to replace manual edits on $branch." >&2
+              exit 1
+            fi
           fi
-          # A manual pin change on main can conflict even when the proposal is unchanged.
-          if [[ -z "$old" ]] || ! git diff --quiet "$old^" HEAD -- "${files[@]}" ||
+          # Keep approvals for unrelated changes, but retest tools and package locks together.
+          if [[ -z "$old" ]] || ! git diff --quiet "$old^" HEAD -- "${inputs[@]}" ||
             ! git diff --cached --quiet "$old" -- "${files[@]}"; then
             git -c user.name='github-actions[bot]' -c user.email="$email" commit -m "$title"
             git push --force-with-lease="$ref:$old" origin "HEAD:$ref"
           fi
 
-          pr=$(gh pr list --base main --head "$branch" --json isCrossRepository,number --jq '.[] | select(.isCrossRepository == false) | .number')
-          [[ -z "$pr" ]] || exit 0
+          [[ $decision == create ]] || exit 0
           {
             printf '## Summary\n\nRefresh the pinned Wolfi %s.\n\n## Changes\n\n%s\n\n' "$KIND" "$CHANGES"
             printf '## Testing\n\nThe updater passed. Approve CI if prompted. CI requires the Wolfi smoke test.\n\n'
