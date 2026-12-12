@@ -360,6 +360,9 @@ export async function matchScanFindingsInternal(
   };
   const { compareCatalogue } = runtimeOptions;
   const singleTurn = runtimeOptions.singleTurn || !!compareCatalogue;
+  const limitMessage = compareCatalogue
+    ? "Matching needs more than one model call. Keeping the findings separate."
+    : AUTOMATIC_MATCHING_LIMIT_MESSAGE;
   const crossModeSites =
     !singleTurn && Boolean(input.crossModeOccurrenceIds?.length);
   if (crossModeSites) {
@@ -375,13 +378,18 @@ export async function matchScanFindingsInternal(
   }
   let omittedEvidence = emptyEvidenceIds();
   let pages = [initialCatalogue];
-  if (
-    characterCount(comparisonPrompt(initialCatalogue, 0, 1, crossModeSites)) >
-    MAX_CODEX_INPUT_CHARACTERS
-  ) {
+  const pagePrompt = (page: number) =>
+    comparisonPrompt(
+      pages[page]!,
+      page,
+      pages.length,
+      crossModeSites,
+      !!compareCatalogue,
+    );
+  if (characterCount(pagePrompt(0)) > MAX_CODEX_INPUT_CHARACTERS) {
     // Cost-limited scans retain the existing one-call post-scan allowance.
     if (singleTurn) {
-      throw new CodexSecurityError(AUTOMATIC_MATCHING_LIMIT_MESSAGE);
+      throw new CodexSecurityError(limitMessage);
     }
     ({ pages, omittedEvidence } = paginateCatalogue(
       initialCatalogue,
@@ -405,13 +413,7 @@ export async function matchScanFindingsInternal(
   };
   const compare = async (startThread: StartReadOnlyThread) => {
     const thread = startThread();
-    let prompt = comparisonPrompt(
-      pages[0]!,
-      0,
-      pages.length,
-      crossModeSites,
-      !!compareCatalogue,
-    );
+    let prompt = pagePrompt(0);
     progress("catalogue", 1);
     for (;;) {
       options.signal?.throwIfAborted();
@@ -460,11 +462,10 @@ export async function matchScanFindingsInternal(
       }
       if (request != null) {
         if (singleTurn) {
-          throw new CodexSecurityError(AUTOMATIC_MATCHING_LIMIT_MESSAGE);
+          throw new CodexSecurityError(limitMessage);
         }
         if (request.kind === "catalogue") {
-          const page = pages[request.page];
-          if (page === undefined) {
+          if (pages[request.page] === undefined) {
             throw new CodexSecurityError(
               "Scan comparison requested an unknown catalogue page.",
             );
@@ -474,12 +475,7 @@ export async function matchScanFindingsInternal(
               "Scan comparison repeated a request without making progress.",
             );
           }
-          prompt = comparisonPrompt(
-            page,
-            request.page,
-            pages.length,
-            crossModeSites,
-          );
+          prompt = pagePrompt(request.page);
           progress("catalogue", request.page + 1);
         } else {
           const ids = {
@@ -1178,7 +1174,9 @@ function comparisonPrompt(
   return [
     "Compare every finding from one or more earlier scans against a later scan of the same repository.",
     "Match findings with the same underlying root cause and remediation, regardless of titles, CWE labels, fingerprints, locations, or wording.",
-    "Different routes reaching the same vulnerable helper share one root cause. Group findings when either scan split or combined that issue.",
+    catalogueOnly
+      ? "Matching removes the later finding. Use related if it adds an exposed application caller, crosses a different access boundary, or identifies another trigger that needs its own fix. Naming a library defect alone does not cover a caller. Match different examples of a path already covered, even when one report is more specific."
+      : "Different routes reaching the same vulnerable helper share one root cause. Group findings when either scan split or combined that issue.",
     "When several earlier scans contain the same issue, include every earlier occurrence in one group with the matching later occurrences.",
     "Keep distinct independently vulnerable controls or instances separate.",
     ...(crossModeSites
