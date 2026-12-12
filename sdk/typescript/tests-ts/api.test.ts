@@ -7719,6 +7719,7 @@ if __name__ == "__main__":
     test.each(["completed", "missing worker", "failed", "unavailable"])(
       "handles %s Deep Scan recovery after budget exhaustion",
       async (outcome) => {
+        const exportWarning = "A finding writeup was unavailable.";
         const missingWorker = outcome === "missing worker";
         const completed = outcome === "completed" || missingWorker;
         using f = await overrun(missingWorker);
@@ -7782,7 +7783,12 @@ if __name__ == "__main__":
             return {
               scan: {
                 lifecycle: terminal,
-                warnings: missingWorker ? [] : [message, drift],
+                ...(completed ? {} : { progress: { status: "failed" } }),
+                warnings: missingWorker
+                  ? []
+                  : completed
+                    ? [message, drift]
+                    : [message, drift, exportWarning],
                 ...(completed ? { usage: { completion } } : {}),
               },
               targetWarnings: missingWorker ? [] : [drift],
@@ -7813,8 +7819,15 @@ if __name__ == "__main__":
           expect(flag(finalize, "--thread-id")).toBe(completion.threadId);
           expect(flag(finalize, "--turn-id")).toBe(completion.turnId);
           expect(flag(finalize, "--turn-status")).toBe("interrupted");
-        } else
+        } else {
           await expect(scan).rejects.toBeInstanceOf(ScanCostLimitExceededError);
+          if (outcome === "failed")
+            expect(onWarning.mock.calls).toEqual([
+              [expect.stringMatching(overrunMessage), undefined],
+              [drift, { kind: "target_changed" }],
+              [exportWarning, undefined],
+            ]);
+        }
         expect(f.events).toHaveBeenCalledTimes(1);
         expect(costReceipt(f.commands, recovery)).toMatchObject({
           cost,

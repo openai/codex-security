@@ -306,7 +306,7 @@ test.each(["scoped_path", "repository"] as const)(
       )
     )["scan"];
     expect(scan).toMatchObject({
-      progress: { status: "complete" },
+      progress: { status: "failed" },
       warnings: expect.arrayContaining([warning]),
     });
     const json = async (name: string) =>
@@ -352,7 +352,9 @@ test.each(["scoped_path", "repository"] as const)(
         },
       ]);
     }
-    expect(await f.report()).toContain("No findings were reported.");
+    expect(await f.report()).toContain(
+      "No vulnerability conclusion can be drawn.",
+    );
   },
 );
 

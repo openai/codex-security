@@ -13,11 +13,13 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
+from textwrap import dedent
 from typing import Any
 
 import pytest
 from workbench_test_support import (
     BUDGET_COST,
+    SCRIPT,
     RemediationRequest,
     begin_deep_scan,
     close_finding,
@@ -41,8 +43,10 @@ from workbench_test_support import (
     run_workbench,
     save_commit_diff,
     save_workspace,
+    saved_draft,
     scan_claim_command,
     scan_command,
+    select_checkpoint,
     set_triage,
     stable_target_id,
     start_delivered_scan,
@@ -51,6 +55,7 @@ from workbench_test_support import (
     start_workspace_scan,
     update_progress,
     workspace_command,
+    write_checkpoint,
     write_completed_contract,
     write_deep_contract,
     write_remediation_patch,
@@ -177,7 +182,7 @@ def test_running_scan_can_only_raise_its_cost_limit(tmp_path):
     reject(
         "has not exceeded its configured cost limit", complete_budget_scan, state, scan_id, measured
     )
-    assert complete_budget_scan(state, scan_id)["scan"]["progress"]["status"] == "complete"
+    assert complete_budget_scan(state, scan_id)["scan"]["progress"]["status"] == "failed"
     reject("running CLI scan", update, "1")
 
 
@@ -195,7 +200,7 @@ def test_budget_exhaustion_defers_scoped_discovery_and_supporting_paths(tmp_path
 
     completed = complete_budget_scan(state_dir, scan_id, warning=warning)["scan"]
 
-    assert completed["progress"]["status"] == "complete"
+    assert completed["progress"]["status"] == "failed"
     assert completed["findings"] == []
     assert completed["cost"] == BUDGET_COST
     assert completed["warnings"] == [warning]
@@ -216,11 +221,12 @@ def test_budget_exhaustion_defers_scoped_discovery_and_supporting_paths(tmp_path
     assert "User input reaches a SQL statement" in task["reason"]
     assert coverage["surfaces"][0]["disposition"] == "needs_follow_up"
     report = (scan_dir / "report.md").read_text()
-    assert "No findings were reported." in report
+    assert "No vulnerability conclusion can be drawn." in report
     assert DEFERRED_REASON in report
 
 
-def test_budget_exhaustion_preserves_reported_deferred_and_dismissed_candidates(tmp_path):
+@pytest.mark.parametrize("partial", [False, True])
+def test_budget_exhaustion_preserves_reported_deferred_and_dismissed_candidates(tmp_path, partial):
     candidates = [
         budget_candidate(),
         budget_candidate(candidate_id="published"),
@@ -229,6 +235,13 @@ def test_budget_exhaustion_preserves_reported_deferred_and_dismissed_candidates(
     ]
     state, target, scan, scan_id, _ = budget_scan_fixture(tmp_path, candidates=candidates)
     docs = write_deep_contract(scan, scan_id, target, relative_path="app.py")
+    if partial:
+        docs["manifest"]["scan"]["complete"] = False
+    previous = write_checkpoint(
+        scan / "checkpoints",
+        {"scanId": scan_id, "complete": False, "findings": [], "reviewState": {"deferred": []}},
+    )
+    head = select_checkpoint(scan, previous)
     prior = "The deployment configuration was unavailable."
     docs["manifest"]["scan"]["scope"]["limitations"] = [prior]
     docs["findings"]["findings"][0]["provenance"]["candidateId"] = "published"
@@ -256,6 +269,414 @@ def test_budget_exhaustion_preserves_reported_deferred_and_dismissed_candidates(
         DEFERRED_REASON,
     ]
     assert DEFERRED_REASON in (scan / "report.md").read_text()
+    assert completed["resultsRecoveryNeeded"] is False
+    checkpoint = scan / "checkpoints" / json.loads(head.read_text())["checkpoint"]
+    assert checkpoint != previous
+    assert json.loads(checkpoint.read_text())["reviewState"]["deferred"] == coverage["deferred"]
+    sealed = manifest.read_bytes()
+    scan_command(state, "preserve-scan-results", scan_id)
+    assert manifest.read_bytes() == sealed
+
+
+def budget_artifacts(scan_dir):
+    return {
+        path: (scan_dir / path).read_bytes()
+        for path in ("scan-manifest.json", "findings.json", "report.md", "exports/results.sarif")
+    }
+
+
+def budget_sources(state_dir, scan_id):
+    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+        return connection.execute(
+            "SELECT retained_source_digests_json, retained_checkpoint_heads_json "
+            "FROM scans WHERE id = ?",
+            (scan_id,),
+        ).fetchone()
+
+
+@pytest.fixture
+def authored_budget_scan(tmp_path: Path) -> tuple[Path, Path, str]:
+    state_dir, target, scan_dir, scan_id, _ = budget_scan_fixture(tmp_path)
+    scan_command(state_dir, "set-scan-thread", scan_id, "--thread-id", "sdk-thread")
+    write_completed_contract(
+        scan_dir, scan_id, target, relative_path="app.py", coverage_mode="deep_repository"
+    )
+    return state_dir, scan_dir, scan_id
+
+
+@pytest.mark.parametrize("command", ["preserve-scan-results", "recover-scan-results"])
+@pytest.mark.parametrize("projection_warning", [False, True])
+def test_budget_exhaustion_keeps_published_results_stable(
+    authored_budget_scan, command: str, projection_warning: bool
+) -> None:
+    state_dir, scan_dir, scan_id = authored_budget_scan
+    manifest_path = scan_dir / "scan-manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["scan"]["threatModel"] = {
+        "summary": "Queue producers and consumers cross a service boundary."
+    }
+    manifest_path.write_text(json.dumps(manifest))
+    complete_budget_scan(state_dir, scan_id)
+    artifacts = budget_artifacts(scan_dir)
+    baseline = budget_sources(state_dir, scan_id)
+    if projection_warning:
+        document = scan_dir / "threatmodel.md"
+        document.unlink()
+        document.mkdir()
+
+    saved = scan_command(state_dir, command, scan_id)["scan"]
+
+    assert saved["resultsRecoveryNeeded"] is False
+    assert saved["progress"]["status"] == "failed"
+    assert saved["findingCount"] == 1
+    assert saved["cost"] == BUDGET_COST
+    assert (
+        any(
+            warning.startswith("Automatic threat model save failed:")
+            for warning in saved["warnings"]
+        )
+        is projection_warning
+    )
+    assert get_scan(state_dir, scan_id)["scan"]["warnings"] == saved["warnings"]
+    repeated = scan_command(state_dir, "preserve-scan-results", scan_id)["scan"]
+    assert repeated["warnings"] == saved["warnings"]
+    assert repeated["resultsRecoveryNeeded"] is False
+    assert budget_sources(state_dir, scan_id) == baseline
+    assert budget_artifacts(scan_dir) == artifacts
+
+
+def test_budget_exhaustion_rejects_changed_checkpoint_after_terminal_commit(
+    authored_budget_scan,
+) -> None:
+    state_dir, scan_dir, scan_id = authored_budget_scan
+    complete_budget_scan(state_dir, scan_id)
+    artifacts = budget_artifacts(scan_dir)
+    head = json.loads((scan_dir / "checkpoint-head.json").read_text())
+    checkpoint = scan_dir / "checkpoints" / head["checkpoint"]
+    draft = json.loads(checkpoint.read_text())
+    draft["findings"][0]["title"] = "Changed accepted checkpoint"
+    checkpoint.write_text(json.dumps(draft))
+
+    reject(
+        "checkpoint changed after the scan stopped",
+        scan_command,
+        state_dir,
+        "recover-scan-results",
+        scan_id,
+    )
+    assert budget_artifacts(scan_dir) == artifacts
+    saved = get_scan(state_dir, scan_id)["scan"]
+    assert saved["cost"] == BUDGET_COST
+    assert "Unsafe archive extraction" in saved["findings"][0]["title"]
+
+
+@pytest.mark.parametrize("removed_before_stop", [True, False])
+def test_budget_exhaustion_recovery_preserves_parent_replacement(
+    authored_budget_scan, removed_before_stop: bool
+) -> None:
+    state_dir, scan_dir, scan_id = authored_budget_scan
+    documents = {
+        kind: json.loads((scan_dir / name).read_text())
+        for kind, name in (
+            ("manifest", "scan-manifest.json"),
+            ("findings", "findings.json"),
+            ("coverage", "coverage.json"),
+        )
+    }
+    original = documents["findings"]["findings"][0]
+    documents["manifest"]["scan"]["complete"] = True
+    drafts = scan_dir / "drafts"
+    drafts.mkdir()
+    staged = drafts / f"{uuid.uuid4()}.json"
+    checkpoint = staged.with_suffix(".checkpoint.json")
+
+    def publish(findings: list[dict[str, Any]]) -> dict[str, str]:
+        documents["findings"]["findings"] = findings
+        if not findings:
+            documents["coverage"]["surfaces"] = []
+        staged.write_text(json.dumps(documents))
+        checkpoint.write_text(json.dumps(saved_draft(scan_id, findings=findings, complete=True)))
+        written = scan_command(
+            state_dir,
+            "write-scan-draft",
+            scan_id,
+            "--draft-path",
+            str(staged),
+            "--checkpoint-path",
+            str(checkpoint),
+        )
+        assert written["status"] == "draft_written"
+        return json.loads((scan_dir / "checkpoint-head.json").read_text())
+
+    first_head = publish([original])
+    if removed_before_stop:
+        removed_head = publish([])
+        accepted = json.loads(
+            (scan_dir / "checkpoints" / removed_head["inputCheckpoint"]).read_text()
+        )
+        assert accepted["complete"] is True
+        assert accepted["findings"] == []
+        assert accepted["publication"] == {
+            "previousCheckpoint": first_head["checkpoint"],
+            "previousInputCheckpoint": first_head["inputCheckpoint"],
+        }
+
+    stopped = complete_budget_scan(state_dir, scan_id)["scan"]
+    assert stopped["progress"]["status"] == "failed"
+    assert stopped["findingCount"] == (0 if removed_before_stop else 1)
+    assert stopped["resultsRecoveryNeeded"] is False
+    manifest = json.loads((scan_dir / "scan-manifest.json").read_text())["scan"]
+    assert "preservedSources" not in manifest
+    baseline = budget_sources(state_dir, scan_id)[0]
+    assert json.loads(baseline)
+
+    later = {
+        **original,
+        "identity": {"anchor": "later-budget-result"},
+        "ruleId": "later.budget.result",
+        "title": "Later saved result",
+    }
+    write_checkpoint(
+        scan_dir / "checkpoints",
+        saved_draft(scan_id, findings=[later], complete=not removed_before_stop),
+    )
+    assert get_scan(state_dir, scan_id)["scan"]["resultsRecoveryNeeded"] is True
+
+    recovered = scan_command(state_dir, "recover-scan-results", scan_id)["scan"]
+
+    assert [finding["title"] for finding in recovered["findings"]] == [later["title"]]
+    assert recovered["findingCount"] == 1
+    assert recovered["progress"]["status"] == "failed"
+    assert recovered["cost"] == BUDGET_COST
+    assert BUDGET_WARNING in recovered["warnings"]
+    assert recovered["resultsRecoveryNeeded"] is False
+    canonical = (scan_dir / "findings.json").read_bytes()
+    repeated = scan_command(state_dir, "recover-scan-results", scan_id)["scan"]
+    assert repeated["findingCount"] == 1
+    assert repeated["resultsRecoveryNeeded"] is False
+    assert (scan_dir / "findings.json").read_bytes() == canonical
+
+
+@pytest.mark.parametrize("retry", ["preserve-scan-results", "recover-scan-results"])
+def test_budget_exhaustion_replays_pending_checkpoint_recovery(
+    authored_budget_scan, retry: str
+) -> None:
+    state_dir, scan_dir, scan_id = authored_budget_scan
+    complete_budget_scan(state_dir, scan_id)
+    artifacts = budget_artifacts(scan_dir)
+    head = json.loads((scan_dir / "checkpoint-head.json").read_text())
+    draft = json.loads((scan_dir / "checkpoints" / head["checkpoint"]).read_text())
+    draft["findings"][0]["occurrenceId"] = "occ_111111111111111111111111"
+    draft["findings"][0]["identity"]["anchor"] = "late-budget-checkpoint"
+    draft["findings"][0]["ruleId"] = "late.budget.checkpoint"
+    draft["findings"][0]["title"] = "Later saved checkpoint"
+    select_checkpoint(scan_dir, write_checkpoint(scan_dir / "checkpoints", draft))
+    assert get_scan(state_dir, scan_id)["scan"]["resultsRecoveryNeeded"] is True
+    database = state_dir / "workbench.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            """
+            CREATE TRIGGER reject_recovery_seal BEFORE UPDATE OF seal_manifest_digest ON scans
+            WHEN OLD.status = 'failed'
+            BEGIN SELECT RAISE(ABORT, 'synthetic recovery publication failure'); END
+            """
+        )
+
+    reject(
+        "synthetic recovery publication failure",
+        scan_command,
+        state_dir,
+        "recover-scan-results",
+        scan_id,
+    )
+    assert budget_artifacts(scan_dir) == artifacts
+    assert get_scan(state_dir, scan_id)["scan"]["resultsRecoveryNeeded"] is True
+    with sqlite3.connect(database) as connection:
+        connection.execute("DROP TRIGGER reject_recovery_seal")
+    saved = scan_command(state_dir, retry, scan_id)["scan"]
+    assert saved["resultsRecoveryNeeded"] is False
+    assert saved["progress"]["status"] == "failed"
+    assert saved["cost"] == BUDGET_COST
+    assert saved["findingCount"] == 2
+    assert "Later saved checkpoint" in {finding["title"] for finding in saved["findings"]}
+
+
+@pytest.fixture
+def interrupted_budget_stop(authored_budget_scan: tuple[Path, Path, str]) -> tuple[Path, Path, str]:
+    state_dir, scan_dir, scan_id = authored_budget_scan
+    database = state_dir / "workbench.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            """
+            CREATE TRIGGER reject_terminal_write BEFORE UPDATE OF status ON scans
+            WHEN NEW.status = 'failed'
+            BEGIN SELECT RAISE(ABORT, 'synthetic terminal write failure'); END
+            """
+        )
+    reject("synthetic terminal write failure", complete_budget_scan, state_dir, scan_id)
+    with sqlite3.connect(database) as connection:
+        connection.execute("DROP TRIGGER reject_terminal_write")
+
+    assert json.loads((scan_dir / "scan-manifest.json").read_bytes())["scan"]["artifacts"]
+    return state_dir, scan_dir, scan_id
+
+
+def test_budget_exhaustion_recovers_only_the_prepared_seal_after_process_exit(
+    authored_budget_scan, tmp_path: Path
+) -> None:
+    state_dir, scan_dir, scan_id = authored_budget_scan
+    expected = tmp_path / "prepared-seal.json"
+    # Exit the actual workbench process at its final canonical output write.
+    hook = dedent(
+        """
+        import os
+        import finalize_scan_contract as writer
+        import workbench_db
+
+        publish = writer.write_scan_local_bytes
+        def interrupt(scan_dir, path, data, **options):
+            if path == "scan-manifest.json":
+                (scan_dir.parent / "prepared-seal.json").write_bytes(data)
+                os._exit(91)
+            return publish(scan_dir, path, data, **options)
+        writer.write_scan_local_bytes = interrupt
+        workbench_db.main()
+        """
+    )
+    interrupted = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            hook,
+            "complete-budget-exhausted-scan",
+            "--scan-id",
+            scan_id,
+            "--cost-json",
+            json.dumps(BUDGET_COST),
+            "--message",
+            BUDGET_WARNING,
+        ],
+        cwd=SCRIPT.parent,
+        env={**os.environ, "CODEX_SECURITY_STATE_DIR": str(state_dir)},
+        capture_output=True,
+    )
+    assert interrupted.returncode == 91, interrupted.stderr
+    manifest = scan_dir / "scan-manifest.json"
+    draft = manifest.read_bytes()
+    assert not json.loads(draft)["scan"].get("artifacts")
+    assert json.loads(expected.read_bytes())["scan"]["artifacts"]
+
+    staged = scan_dir / "drafts" / f"{uuid.uuid4()}.json"
+    staged.parent.mkdir(exist_ok=True)
+    draft_manifest = json.loads(draft)
+    staged.write_text(
+        json.dumps(
+            {
+                "manifest": draft_manifest,
+                "findings": json.loads((scan_dir / "findings.json").read_bytes()),
+                "reviewState": draft_manifest["scan"]["reviewState"],
+            }
+        )
+    )
+    rejected_draft = scan_command(
+        state_dir, "write-scan-draft", scan_id, "--draft-path", str(staged), check=False
+    )
+    assert rejected_draft["returncode"] != 0
+    assert "The scan stopped" in rejected_draft["stderr"]
+    assert manifest.read_bytes() == draft
+    limit_change = scan_command(
+        state_dir, "set-scan-cost-limit", scan_id, "--max-cost-usd", "1", check=False
+    )
+    assert limit_change["returncode"] != 0
+    assert "already stopped" in limit_change["stderr"]
+
+    substituted = json.loads(draft)
+    substituted["scan"]["scope"]["limitations"].append("Substituted draft")
+    changed = json.dumps(substituted).encode()
+    manifest.write_bytes(changed)
+    reject("manifest changed", complete_budget_scan, state_dir, scan_id)
+    assert manifest.read_bytes() == changed
+    assert get_scan(state_dir, scan_id)["scan"]["progress"]["status"] == "running"
+
+    manifest.write_bytes(draft)
+    assert scan_command(state_dir, "get-cli-scan-resume", scan_id)["scanId"] == scan_id
+    result = complete_budget_scan(state_dir, scan_id)["scan"]
+    assert result["progress"]["status"] == "failed"
+    assert result["findingCount"] == 1
+    assert manifest.read_bytes() == expected.read_bytes()
+
+
+@pytest.mark.parametrize("fresh", [True, False], ids=["fresh-fallback", "resumed-retry"])
+def test_budget_exhaustion_recovers_after_terminal_database_error(
+    interrupted_budget_stop, fresh: bool
+) -> None:
+    state_dir, scan_dir, scan_id = interrupted_budget_stop
+    manifest = scan_dir / "scan-manifest.json"
+    sarif = scan_dir / "exports" / "results.sarif"
+    sealed_artifacts = {
+        path: path.read_bytes()
+        for path in (manifest, scan_dir / "findings.json", scan_dir / "report.md", sarif)
+    }
+
+    if fresh:
+        fail_scan(state_dir, scan_id, BUDGET_WARNING, "--cost-json", json.dumps(BUDGET_COST))
+    else:
+        assert scan_command(state_dir, "get-cli-scan-resume", scan_id)["scanId"] == scan_id
+        complete_budget_scan(state_dir, scan_id)
+
+    saved = get_scan(state_dir, scan_id)["scan"]
+    assert saved["progress"]["status"] == "failed"
+    assert saved["findingCount"] == 1
+    finding = json.loads((scan_dir / "findings.json").read_bytes())["findings"][0]
+    assert saved["findings"][0]["occurrenceId"] == finding["occurrenceId"]
+    assert saved["cost"] == BUDGET_COST
+    assert json.loads(manifest.read_bytes())["scan"]["status"] == "failed"
+    run = json.loads(sarif.read_bytes())["runs"][0]
+    assert run["invocations"][0]["executionSuccessful"] is False
+    assert len(run["results"]) == 1
+    assert "candidate-1" in {
+        item["id"] for item in read_review_state(state_dir, scan_dir)["deferred"]
+    }
+    repeated = complete_budget_scan(state_dir, scan_id, warning="A later retry")["scan"]
+    assert repeated["warnings"] == saved["warnings"]
+    fail_scan(
+        state_dir,
+        scan_id,
+        "A later failure",
+        "--cost-json",
+        json.dumps({**BUDGET_COST, "estimatedUsd": 1.0}),
+    )
+    assert get_scan(state_dir, scan_id)["scan"]["cost"] == BUDGET_COST
+    for path, original in sealed_artifacts.items():
+        assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("artifact", ["manifest", "checkpoint", "checkpoint-head"])
+def test_budget_exhaustion_rejects_changed_results_after_terminal_database_error(
+    interrupted_budget_stop, artifact: str
+) -> None:
+    state_dir, scan_dir, scan_id = interrupted_budget_stop
+    if artifact == "checkpoint-head":
+        path = scan_dir / "checkpoint-head.json"
+        head = json.loads(path.read_bytes())
+        altered = json.dumps({**head, "inputCheckpoint": head["checkpoint"]}).encode()
+    else:
+        if artifact == "manifest":
+            path = scan_dir / "scan-manifest.json"
+        else:
+            head = json.loads((scan_dir / "checkpoint-head.json").read_bytes())
+            path = scan_dir / "checkpoints" / head["checkpoint"]
+        altered = path.read_bytes() + b"\n"
+    path.write_bytes(altered)
+
+    retry = complete_budget_scan(state_dir, scan_id, check=False)
+
+    assert retry["returncode"] != 0
+    assert artifact.removesuffix("-head") in retry["stderr"]
+    assert path.read_bytes() == altered
+    saved = get_scan(state_dir, scan_id)["scan"]
+    assert saved["progress"]["status"] == "running"
+    assert saved["findingCount"] == 0
 
 
 def test_budget_exhaustion_prioritizes_deferred_and_terminal_candidate_decisions(tmp_path):
@@ -317,10 +738,10 @@ def test_budget_exhaustion_includes_one_trusted_reason_without_candidates(
         expected.append({"id": "scan-cost-limit", "reason": DEFERRED_REASON})
 
     completed = complete_budget_scan(state, scan_id)["scan"]
-    assert completed["progress"]["status"] == "complete"
+    assert completed["progress"]["status"] == "failed"
     assert completed["findings"] == []
     assert read_review_state(state, scan)["deferred"] == expected
-    assert "No findings were reported." in (scan / "report.md").read_text()
+    assert "No vulnerability conclusion can be drawn." in (scan / "report.md").read_text()
 
 
 def test_budget_exhaustion_rejects_standard_scan(tmp_path):
@@ -354,7 +775,7 @@ def test_budget_completion_requires_finished_discovery_and_safe_ledger_before_pu
         reject(error, finish)
         assert not (scan / "findings.json").exists()
     ledger.write_text(valid)
-    assert finish()["scan"]["progress"]["status"] == "complete"
+    assert finish()["scan"]["progress"]["status"] == "failed"
 
 
 def test_budget_exhaustion_rejects_symlink_candidate_ledger(tmp_path):

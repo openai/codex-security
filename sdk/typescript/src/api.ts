@@ -56,7 +56,7 @@ import {
 } from "./artifact-export.js";
 import { scanSkillConfig } from "./scan-skill-paths.js";
 import { resolveScanCyberAccessProgram } from "./scan-cyber-access.js";
-import { isRecord } from "./record.js";
+import { asRecord, isRecord } from "./record.js";
 import {
   STANDALONE_REMEDIATION_EVIDENCE,
   standaloneRemediationText,
@@ -4352,29 +4352,33 @@ export class CodexSecurity {
           activeScan = null;
           notifyScanLifecycle(options, completion["scan"]);
           runPostScan = null;
-          const result = await collectResult(
-            {
-              status: "completed",
-              model: budgetRecovery.model,
-              ...turnPricingMetadata(budgetRecovery.pricingContext),
-              usage: snapshot.usage,
-            },
-            budgetRecovery.threadId,
-            scanDir,
-            budgetRecovery.pluginRoot,
-            budgetRecovery.expectation,
-            callerSignal,
-            true,
-            budgetRecovery.modelPathOptions,
-          );
-          result.requestedCyberAccessProgram = cyberAccessProgram;
           notifyCompletionWarnings(
             options,
             completion,
             preparedTargetWarnings,
             failure.message,
           );
-          return result;
+          const progress = asRecord(asRecord(completion["scan"])?.["progress"]);
+          // Older plugins seal budget stops as completed scans.
+          if (progress?.["status"] !== "failed") {
+            const result = await collectResult(
+              {
+                status: "completed",
+                model: budgetRecovery.model,
+                ...turnPricingMetadata(budgetRecovery.pricingContext),
+                usage: snapshot.usage,
+              },
+              budgetRecovery.threadId,
+              scanDir,
+              budgetRecovery.pluginRoot,
+              budgetRecovery.expectation,
+              callerSignal,
+              true,
+              budgetRecovery.modelPathOptions,
+            );
+            result.requestedCyberAccessProgram = cyberAccessProgram;
+            return result;
+          }
         } catch {}
       }
       if (activeScan !== null && scanTurnStatus !== null) {

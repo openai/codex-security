@@ -1776,16 +1776,17 @@ The workbench reads compressed `.jsonl.zst` sessions with `compression.zstd`
 Node.js decoder bundled with the plugin.
 Without a limit, usage reporting remains best effort.
 
-If Deep Scan completes discovery and the measured cost already exceeds the
-limit, it can return a sealed report even with missing worker usage. When
-usage is incomplete, the SDK returns `cost: null` and warns that the estimate
-is partial.
+When Deep Scan exceeds its cost limit, the CLI emits `scan.failed` with
+`classification="cost_limit_exceeded"` and exits with code 2. If discovery
+finished and the measured cost already exceeds the limit, the workbench can
+seal a report even when some worker usage is missing. In that case the cost
+estimate is partial.
 
-A report sealed at the cost limit retains unvalidated candidates as
-follow-up work. The saved report and the manifest's `scan.scope.limitations`
-record that validation was deferred.
-Reaching a configured limit with a valid finalized report returns `0` by default,
-or `1` if findings meet a configured failure threshold.
+The report retains accepted findings and lists unvalidated candidates for
+follow-up. Both the report and the manifest's `scan.scope.limitations` record
+that validation was deferred. The manifest records `scan.status: "failed"`
+and SARIF records `executionSuccessful: false`. An empty findings list in a
+stopped scan is inconclusive.
 
 When a worker turn fails with a known policy refusal or an
 exhausted usage limit, Deep Scan stops retries and replacements, cancels active
