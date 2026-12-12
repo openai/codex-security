@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, onTestFinished, test } from "bun:test";
@@ -121,6 +122,56 @@ test("Node rerun reads saved recipes and reports unavailable ones without Python
     /ExperimentalWarning|node:sqlite|helpers\.mjs/u,
   );
 });
+
+test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/flock"))(
+  "Node raises a Python-registered budget without launching Python again",
+  async () => {
+    const { root, repository, scanDir, environment } = await directories();
+    await mkdir(scanDir, { mode: 0o700 });
+    const workbench = workbenchCommand(python()!, () => environment);
+    const saved = await workbench(
+      workbenchArgs("register-cli-scan", {
+        repository,
+        scanDir,
+        recipeJson: JSON.stringify({
+          repository,
+          mode: "standard",
+          target: { kind: "repository", paths: [] },
+          config: {},
+          maxCostUsd: 1,
+        }),
+      }),
+    );
+    const scanId = saved["scanId"] as string;
+    const bundle = await mkdtemp(
+      join(import.meta.dir, "..", ".budget-writer-"),
+    );
+    onTestFinished(() => rm(bundle, { recursive: true, force: true }));
+    const runtime = await buildNodeModule(
+      join(import.meta.dir, "../src/runtime.ts"),
+      bundle,
+    );
+    const script = `
+      const [runtime, pluginRoot, scanId] = process.argv.slice(1);
+      const { runWorkbench, setScanCostLimit } = await import(runtime);
+      const options = { pluginRoot, environment: process.env, python: process.env.PYTHON };
+      console.log(JSON.stringify(await setScanCostLimit(runWorkbench, options, { scanId, maxCostUsd: 2.50 })));
+    `;
+    const result = await runCommand(
+      nodeCommand().command,
+      ["--input-type=module", "-e", script, runtime, PLUGIN_ROOT, scanId],
+      {
+        cwd: root,
+        timeout: 30_000,
+        env: { ...environment, PATH: "", PYTHON: join(root, "absent-python") },
+      },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ scanId, maxCostUsd: 2.5 });
+    const loaded = await workbench(["get-scan-recipe", "--scan-id", scanId]);
+    expect(loaded["recipe"]).toMatchObject({ maxCostUsd: 2.5 });
+  },
+);
 
 test("successful registration retains private clears when the client closes", async () => {
   const {

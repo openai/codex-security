@@ -9,8 +9,7 @@ const binding = z.object({
   timeBudgetStartedAt: z.string().optional(),
 });
 
-export function resolveScanId(database: DatabaseSync, requested: string) {
-  // Match the workbench's full UUID spellings before looking for a prefix.
+export function scanUuid(requested: string): string | undefined {
   const value = requested.replaceAll("urn:", "").replaceAll("uuid:", "");
   const compact = /^[{}]*([0-9a-f-]+)[{}]*$/i
     .exec(value)?.[1]
@@ -19,6 +18,12 @@ export function resolveScanId(database: DatabaseSync, requested: string) {
     return compact
       .toLowerCase()
       .replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
+}
+
+export function resolveScanId(database: DatabaseSync, requested: string) {
+  // Match the workbench's full UUID spellings before looking for a prefix.
+  const id = scanUuid(requested);
+  if (id) return id;
   const length = Array.from(requested).length;
   if (length < 8)
     throw new Error("Scan ID prefixes must be at least eight characters.");

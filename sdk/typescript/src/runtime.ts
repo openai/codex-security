@@ -38,6 +38,7 @@ import {
   type SpawnOptionsWithoutStdio,
 } from "node:child_process";
 import { isUtf8 } from "node:buffer";
+import { isBuiltin } from "node:module";
 import { createHash, randomUUID, type Hash } from "node:crypto";
 import { shortArchivePrefix } from "./scan-archive-path.js";
 import {
@@ -1184,7 +1185,8 @@ export async function runWorkbench(
         "severity-classification",
         "read-severity-classification",
       ].includes(arguments_[0] ?? "") ||
-      (arguments_[0] === "set-scan-thread" &&
+      ((arguments_[0] === "set-scan-thread" ||
+        arguments_[0] === "set-scan-cost-limit") &&
         arguments_.length === 1 &&
         input !== undefined);
     const node =
@@ -1216,7 +1218,9 @@ export async function runWorkbench(
       { command },
       native
         ? [
-            ...(scanHistory ? ["--disable-warning=ExperimentalWarning"] : []),
+            ...(scanHistory || arguments_[0] === "set-scan-cost-limit"
+              ? ["--disable-warning=ExperimentalWarning"]
+              : []),
             join(options.pluginRoot, "mcp", "helpers.mjs"),
             ...arguments_,
           ]
@@ -1506,6 +1510,28 @@ export async function setScanThread(
         { ...options, stateDirectory },
         [command],
         JSON.stringify(binding),
+      );
+}
+
+export async function setScanCostLimit(
+  workbench: typeof runWorkbench,
+  options: Parameters<typeof runWorkbench>[0],
+  limit: { scanId: string; maxCostUsd: number },
+): Promise<JsonObject> {
+  const command = "set-scan-cost-limit";
+  const stateDirectory =
+    process.platform === "linux" &&
+    !process.versions["bun"] &&
+    isBuiltin("node:sqlite") &&
+    isExecutableFile("/usr/bin/flock")
+      ? await bundledWorkbenchStateDirectory(options)
+      : undefined;
+  return stateDirectory === undefined
+    ? workbench(options, workbenchArgs(command, limit))
+    : workbench(
+        { ...options, stateDirectory },
+        [command],
+        JSON.stringify(limit),
       );
 }
 
