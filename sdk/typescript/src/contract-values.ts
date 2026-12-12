@@ -1,5 +1,5 @@
 /* Generated from plugin contract-values.ts. Run `pnpm generate:models`. */
-import { hash } from "node:crypto";
+import { createHash, hash } from "node:crypto";
 import { isAbsolute, posix } from "node:path";
 import type { Finding, FindingLocation } from "./models.js";
 import { isWindowsUnsafePathComponent } from "./windows-path.js";
@@ -135,4 +135,14 @@ export function explicitCandidateId(finding: Finding): string | undefined {
     (value): value is string =>
       typeof value === "string" && value.trim() !== "",
   );
+}
+
+/** Stable identity of the retained import source, shared by registration and sealing. */
+export function importTargetName(format: string, contents: Uint8Array) {
+  const digest = createHash("sha256")
+    .update(format)
+    .update("\0")
+    .update(contents)
+    .digest("hex");
+  return `${format}-${digest}`;
 }

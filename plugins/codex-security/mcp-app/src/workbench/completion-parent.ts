@@ -1,12 +1,18 @@
 import { isDeepStrictEqual } from "node:util";
 import { hash } from "node:crypto";
+import { importTargetName } from "../contract-values";
+import { basename } from "node:path";
 import { contractJson } from "../contract-json";
 import { parseJsonNumbers } from "../helpers/json";
 import type { ScanManifest } from "../models";
-import { isRecord } from "../record";
+import { asRecord, isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
 import { trackingReviewState } from "../sealed-contract";
-import { readCompletionFile, type CompletionScan } from "./completion-binding";
+import {
+  completionRecipe,
+  readCompletionFile,
+  type CompletionScan,
+} from "./completion-binding";
 import { trustedRoot } from "./finding-artifacts";
 import { scanContract } from "./scan-contract";
 import type { Observations } from "./worker-observation";
@@ -135,7 +141,30 @@ export function captureParent(
         scope: { includePaths: [], excludePaths: [], ...scope },
       } as unknown as ScanManifest["scan"]);
   if (!coverage) return;
-  if (!simpleParent(findings, coverage)) return;
+  // A fresh SDK import has exactly one possible receipt: its retained
+  // source. Bind the bytes to the content-addressed registration before
+  // admitting that receipt. All competing worker evidence still needs replay.
+  let importSource: string | undefined;
+  if (scan.launch_kind === "import" && head === undefined) {
+    const imported = asRecord(asRecord(body.extensions)?.import);
+    const format = asRecord(completionRecipe(scan)?.import)?.format;
+    if (
+      (format !== "csv" && format !== "json") ||
+      format !== imported?.format ||
+      imported.findingCount !== findings.length ||
+      imported.sourceRef !== `artifacts/import/source.${format}`
+    )
+      return;
+    importSource = String(imported.sourceRef);
+    const retained = readCompletionFile(dir, importSource);
+    if (
+      !retained ||
+      basename(String(scan.target_path)) !== importTargetName(format, retained)
+    )
+      throw new Error("The retained import source has changed.");
+    inputs.set(importSource, retained);
+  }
+  if (!simpleParent(findings, coverage, importSource)) return;
   const scanId = String(scan.id),
     observedAtNs = String(modified);
   const saved = new Map<string, Buffer>();
@@ -304,7 +333,11 @@ export function captureParent(
   };
 }
 
-export function simpleParent(findings: unknown[], coverage: Document) {
+export function simpleParent(
+  findings: unknown[],
+  coverage: Document,
+  importSource?: string,
+) {
   const identities = new Set<string>();
   for (const finding of findings) {
     if (
@@ -335,7 +368,15 @@ export function simpleParent(findings: unknown[], coverage: Document) {
         Object.keys(row).some((field) =>
           /candidate|provenance/iu.test(field),
         ) ||
-        (Array.isArray(row.receiptRefs) && row.receiptRefs.length)
+        (Array.isArray(row.receiptRefs) &&
+          row.receiptRefs.length &&
+          !(
+            importSource &&
+            key === "surfaces" &&
+            rows.length === 1 &&
+            row.id === "import" &&
+            isDeepStrictEqual(row.receiptRefs, [importSource])
+          ))
       )
         return false;
       if (typeof row.id === "string") {

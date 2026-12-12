@@ -123,20 +123,23 @@ test("Deep engine publishes an accepted historical scan without another model tu
     pythonCommand: "fixture-python",
     parentSandbox: { filesystemDenies: [] },
     threadId: "fixture-owner",
+    savedScanCommand: async (command: string, fields: { scanId: string }) => {
+      assert.equal(command, "get-scan");
+      assert.equal(fields.scanId, run.scanId);
+      return {
+        scan: {
+          scanId: run.scanId,
+          scanDir: run.scanDir,
+          targetPath: run.targetPath,
+          scope: ".",
+          mode: "deep",
+          status: "running",
+          contract: context.targetContract,
+          targetRevision: context.targetRevision,
+        },
+      };
+    },
     runWorkbench: async (args: string[]) => {
-      if (args[0] === "get-scan")
-        return {
-          scan: {
-            scanId: run.scanId,
-            scanDir: run.scanDir,
-            targetPath: run.targetPath,
-            scope: ".",
-            mode: "deep",
-            status: "running",
-            contract: context.targetContract,
-            targetRevision: context.targetRevision,
-          },
-        };
       if (args[0] === "preserve-scan-results") return {};
       assert.equal(args[0], "write-scan-draft");
       staged.push({
