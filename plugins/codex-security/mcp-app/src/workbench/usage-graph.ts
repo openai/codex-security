@@ -1,0 +1,228 @@
+import { basename, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { compareCodePoints } from "../helpers/json";
+import { isRecord } from "../record";
+import { rolloutLines, rolloutPath } from "./rollout-files";
+import { resolveScanId, scanThreads, threads } from "./scan-thread";
+import { parseUsageJson, timestamp, UsageRequiresPython } from "./usage-values";
+
+export interface UsageScan {
+  id: string;
+  mode: string;
+  startedAt: string;
+  completedAt: string | null;
+  dedicated: boolean;
+  scanDir: string;
+  owner: string | null;
+  continuation: string | null;
+  parents: Set<string>;
+  roots: Set<string>;
+  directories: Map<string, boolean>;
+  warnings: Set<string>;
+}
+
+export interface Session {
+  threadId: string;
+  parentThreadId?: string;
+  path: string;
+}
+
+export function usageScan(
+  db: DatabaseSync,
+  request: { scanId: string; threadId: string; validationThreadId?: string },
+): UsageScan {
+  const id = resolveScanId(db, request.scanId);
+  const row = db
+    .prepare(
+      `
+    SELECT json_object('mode', mode, 'scanDir', scan_dir, 'startedAt', started_at,
+      'completedAt', completed_at) AS scan FROM scans WHERE id = ?
+  `,
+    )
+    .get(id);
+  if (!row) throw new Error("Codex Security scan not found.");
+  const data = JSON.parse(String(row.scan));
+  const { owners, workers, dedicated } = scanThreads(db, id);
+  const [continuation, owner] = owners;
+  const parents = new Set(threads([request.threadId, ...owners]));
+  const roots = new Set([...parents, ...threads(workers)]);
+  const warnings = new Set<string>();
+  const directories = new Map<string, boolean>();
+  if (data.mode === "deep") {
+    // An archived scan can reuse an original cwd. Python resolves these
+    // siblings using session evidence before admitting any peers.
+    if (basename(data.scanDir).includes(".previous-"))
+      throw new UsageRequiresPython();
+    if (
+      db
+        .prepare(
+          "SELECT 1 FROM deep_scan_runs WHERE scan_id=? AND worker_usage_gap=1",
+        )
+        .get(id)
+    )
+      warnings.add("worker_thread_unavailable");
+    const artifacts = join(data.scanDir, "artifacts");
+    directories.set(join(artifacts, "deep_discovery"), false);
+    for (const worker of db
+      .prepare(
+        `
+        SELECT kind, json_quote(artifact_dir) AS directory, attempt,
+          started_at IS NOT NULL AND started_at != '' AS started,
+          sdk_thread_id IS NOT NULL AND sdk_thread_id != '' AS identified
+        FROM deep_scan_workers WHERE scan_id = ? AND kind IN ('discovery', 'dedup')
+      `,
+      )
+      .all(id)) {
+      const missing = !!worker.started && !worker.identified;
+      if (missing && Number(worker.attempt) > 1)
+        warnings.add("worker_thread_unavailable");
+      if (worker.kind === "dedup") directories.set(artifacts, false);
+      else if (!worker.identified || worker.attempt !== 1)
+        directories.set(JSON.parse(String(worker.directory)), missing);
+    }
+  }
+  if (request.validationThreadId) {
+    roots.add(request.validationThreadId);
+    parents.add(request.validationThreadId);
+  }
+  return {
+    id,
+    ...data,
+    owner,
+    continuation,
+    dedicated,
+    parents,
+    roots,
+    directories,
+    warnings,
+  };
+}
+
+const descendantQuery = `
+  WITH RECURSIVE children(depth, parent, child, ancestry, cycle) AS (
+    SELECT 1, parent_thread_id, child_thread_id,
+      '|' || parent_thread_id || '|' || child_thread_id || '|', parent_thread_id = child_thread_id
+    FROM thread_spawn_edges WHERE parent_thread_id = ?
+    UNION ALL
+    SELECT depth+1, e.parent_thread_id, e.child_thread_id, ancestry || e.child_thread_id || '|',
+      instr(ancestry, '|' || e.child_thread_id || '|') > 0
+    FROM children JOIN thread_spawn_edges e ON e.parent_thread_id = child WHERE NOT cycle
+  )
+  SELECT json_array(parent, child, cycle, rollout_path) AS session
+  FROM children LEFT JOIN threads ON threads.id = child ORDER BY depth, child`;
+
+async function sessionCreatedAt(path: string, id: string) {
+  for await (const line of rolloutLines(path, false)) {
+    const event = parseUsageJson(line);
+    if (
+      !isRecord(event) ||
+      event.type !== "session_meta" ||
+      !isRecord(event.payload)
+    )
+      return;
+    const meta = event.payload;
+    if ((meta.id || meta.session_id) === id) return timestamp(meta.timestamp);
+    return;
+  }
+  throw new Error("Missing session header.");
+}
+
+export async function discoverRollouts(
+  path: string,
+  { directories, roots, warnings }: UsageScan,
+  started: bigint,
+  ended: bigint,
+) {
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    db.exec("PRAGMA busy_timeout=1000; PRAGMA query_only=ON");
+    const session = db.prepare(
+      "SELECT json_quote(rollout_path) AS path FROM threads WHERE id=?",
+    );
+    const children = db.prepare(descendantQuery);
+    const rootIds = new Map<string, string | undefined>(
+      Array.from(roots, (id) => [id, undefined]),
+    );
+    const unmatched = new Set<string>();
+    if (directories.size) {
+      const columns = db
+        .prepare("PRAGMA table_info(threads)")
+        .all()
+        .map(({ name }) => name);
+      if (!columns.includes("cwd") || !columns.includes("created_at"))
+        warnings.add("worker_directories_unavailable");
+      else {
+        const byDirectory = db.prepare(`
+          SELECT json_quote(id) AS id FROM threads WHERE cwd = ?
+            AND created_at >= ? AND created_at <= ? ORDER BY id
+        `);
+        for (const cwd of [...directories.keys()].sort(compareCodePoints)) {
+          if (directories.get(cwd)) unmatched.add(cwd);
+          for (const row of byDirectory.all(
+            cwd,
+            started / 1_000_000n,
+            ended / 1_000_000n,
+          ))
+            rootIds.set(JSON.parse(String(row.id)), cwd);
+        }
+      }
+    }
+    const sessions = new Map<string, Session>();
+    const missing = new Set<string>();
+    function unavailable(id: string, warning: string) {
+      missing.add(id);
+      warnings.add(warning);
+    }
+    const millisecond = started - (((started % 1000n) + 1000n) % 1000n);
+    for (const [id, cwd] of rootIds) {
+      const row = session.get(id);
+      if (!row) {
+        unavailable(id, "scan_root_unavailable");
+        continue;
+      }
+      const path = rolloutPath(JSON.parse(String(row.path)));
+      if (!path) {
+        unavailable(id, "rollout_unavailable");
+        continue;
+      }
+      if (!roots.has(id)) {
+        try {
+          const created = await sessionCreatedAt(path, id);
+          if (
+            created !== undefined &&
+            (created < millisecond || created > ended)
+          )
+            continue;
+        } catch (error) {
+          if (error instanceof UsageRequiresPython) throw error;
+          unavailable(id, "rollout_unavailable");
+          continue;
+        }
+      }
+      if (cwd !== undefined) unmatched.delete(cwd);
+      sessions.set(id, { threadId: id, path });
+      for (const row of children.iterate(id)) {
+        const [parent, child, cycle, file] = JSON.parse(String(row.session));
+        if (typeof child !== "string" || typeof parent !== "string") {
+          warnings.add("thread_lineage_incomplete");
+          continue;
+        }
+        if (cycle) unavailable(child, "thread_lineage_cycle");
+        else if (!sessions.has(child)) {
+          const path = rolloutPath(file);
+          if (!path) unavailable(child, "rollout_unavailable");
+          else
+            sessions.set(child, {
+              threadId: child,
+              parentThreadId: parent,
+              path,
+            });
+        }
+      }
+    }
+    if (unmatched.size) warnings.add("worker_thread_unavailable");
+    return { sessions, missing };
+  } finally {
+    db.close();
+  }
+}
