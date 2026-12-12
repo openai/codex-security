@@ -167,6 +167,7 @@ const distModules = [
   "finding-prompt",
   "findings-csv",
   "findings-import",
+  "finding-csv-rows",
   "findings-sarif",
   "git-remote",
   "local-git-metadata",

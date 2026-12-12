@@ -1233,6 +1233,7 @@ export async function runWorkbench(
         (arguments_[0] === "finding-issues" &&
           options.stateDirectory !== undefined) ||
         arguments_[0] === "get-scan-feedback" ||
+        arguments_[0] === "export-findings" ||
         arguments_[0] === "list-findings" ||
         arguments_[0] === "list-global-findings" ||
         arguments_[0] === "get-scan" ||
@@ -1638,6 +1639,24 @@ export async function tryBundledScanHistory(
         payload["message"] = args[5].slice("--message=".length).toWellFormed();
       else if (args.length !== 5) return;
     }
+  } else if (command === "export-findings") {
+    if (
+      process.platform !== "linux" ||
+      args.length !== 6 ||
+      flag !== "--scan-id" ||
+      !value ||
+      value.startsWith("-") ||
+      args[3] !== "--artifact" ||
+      (args[4] !== "findings" && args[4] !== "threat-model") ||
+      args[5] !== "--validate-only"
+    )
+      return;
+    payload = {
+      scanId: value,
+      artifact: args[4],
+      validateOnly: true,
+      includeDigest: true,
+    };
   } else if (isScanComparison(command)) {
     payload = comparisonPayload(args, input);
     if (!payload) return;

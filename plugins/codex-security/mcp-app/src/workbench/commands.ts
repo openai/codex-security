@@ -76,6 +76,7 @@ import {
   workspaceCommand,
   type WorkspaceSetup,
 } from "./workspace-setup";
+import { savedExport } from "./saved-exports";
 import { completionCommand, isCompletionCommand } from "./scan-completion";
 import { readScanUsage } from "./scan-usage";
 import { finalizeScanUsage } from "./usage-completion";
@@ -171,6 +172,8 @@ export async function workbenchCommand(
       command,
       payload,
     );
+  if (command === "export-findings")
+    return savedExport(workbenchDatabasePath(stateDirectory), payload);
   if (command === "list-global-findings")
     return listGlobalFindings(
       workbenchDatabasePath(stateDirectory),

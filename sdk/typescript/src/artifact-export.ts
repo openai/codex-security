@@ -42,6 +42,7 @@ import {
   pythonUtf8Environment,
   resolvePluginPython,
   runWorkbench,
+  tryBundledScanHistory,
 } from "./runtime.js";
 
 // Bun's promise-based realpath can return drive-relative Windows roots.
@@ -62,6 +63,7 @@ export type ExportArtifactKind = "findings" | "threat-model";
 export interface ArtifactExportArguments {
   scanDir: string;
   savedDeferredCount?: number;
+  expectedManifestDigest?: string;
   artifact?: ExportArtifactKind;
   format: ExportFormat;
   output: string;
@@ -333,7 +335,12 @@ async function projectFindings(
         "source root: expected an existing directory",
       );
   }
-  const scan = await readSealedFindingsExport(scanDir, signal, format);
+  const scan = await readSealedFindingsExport(
+    scanDir,
+    signal,
+    format,
+    options.expectedManifestDigest,
+  );
   return {
     scanIdentity: scan.scanIdentity,
     ...(await renderFindings(scan, format, options, root)),
@@ -413,7 +420,11 @@ export async function runArtifactExport(
       ).catch(exportFailure);
     const projection =
       format === "md"
-        ? readThreatModelExport(arguments_.scanDir, signal)
+        ? readThreatModelExport(
+            arguments_.scanDir,
+            signal,
+            arguments_.expectedManifestDigest,
+          )
         : projectFindings(format, arguments_);
     const result = await projection.catch((error: Error) => {
       signal?.throwIfAborted();
@@ -610,7 +621,12 @@ export async function resolveSavedArtifact(
   scanId: string,
   artifact: ExportArtifactKind,
   workbench: (args: readonly string[]) => Promise<JsonObject>,
-): Promise<{ scanDir: string; savedDeferredCount?: number }> {
+): Promise<
+  Pick<
+    ArtifactExportArguments,
+    "scanDir" | "savedDeferredCount" | "expectedManifestDigest"
+  >
+> {
   // Reuse the workbench's recorded digest and scan binding checks without
   // requiring a writable saved-scan directory for stdout or external exports.
   const context = await workbench(
@@ -628,6 +644,9 @@ export async function resolveSavedArtifact(
   const savedDeferredCount = scan["savedDeferredCount"];
   return {
     scanDir: resolve(expandHome(scan["scanDir"])),
+    ...(typeof scan["manifestDigest"] === "string"
+      ? { expectedManifestDigest: scan["manifestDigest"] }
+      : {}),
     ...(typeof savedDeferredCount === "number" ? { savedDeferredCount } : {}),
   };
 }
@@ -654,27 +673,31 @@ export async function exportArtifact(
   if (options.source.directory !== undefined) {
     source = { scanDir: resolveInputPath(options.source.directory) };
   } else {
-    const python = await resolvePluginPython({
-      configuredPath: options.pythonPath,
+    const workbench = {
+      pluginRoot: await bundledPluginRoot(),
       environment,
-      protectedRoot: await artifactSourceProtectionRoots(sourceRoot),
       signal: options.signal,
-    });
-    const pluginRoot = await bundledPluginRoot();
+      failureMessage: "Could not export Codex Security scan artifacts",
+    };
     source = await resolveSavedArtifact(
       options.source.scanId,
       artifact,
-      (args) =>
-        runWorkbench(
-          {
-            python,
-            pluginRoot,
-            environment,
-            signal: options.signal,
-            failureMessage: "Could not export Codex Security scan artifacts",
-          },
+      async (args) => {
+        if (options.pythonPath === undefined) {
+          const saved = await tryBundledScanHistory(workbench, args);
+          if (saved !== undefined) return saved;
+        }
+        const python = await resolvePluginPython({
+          configuredPath: options.pythonPath,
+          environment,
+          protectedRoot: await artifactSourceProtectionRoots(sourceRoot),
+          signal: options.signal,
+        });
+        return runWorkbench(
+          { ...workbench, python, skipBundledHistory: true },
           args,
-        ),
+        );
+      },
     );
   }
   const arguments_ = await resolveArtifactExportOutput(

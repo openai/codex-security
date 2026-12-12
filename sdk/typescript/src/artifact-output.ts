@@ -58,13 +58,14 @@ function exists(output: string) {
 }
 
 // Run only on Linux with procfs. All directory mutations use held descriptors.
-// Return false before publication when an exclusive rename needs Python.
+// Return false when Python can safely handle an unsupported destination.
 export async function writeExportFile(
   {
     scanDir,
     format,
     output,
     noClobber,
+    expectedManifestDigest,
     avitTemplate,
     signal,
   }: ArtifactExportArguments,
@@ -230,6 +231,12 @@ export async function writeExportFile(
           if (code === "EEXIST") throw exists(output);
           if (code && needsExclusiveRename.has(code)) {
             await verifyScan();
+            // The Python exporter would reopen the scan without its saved digest.
+            if (expectedManifestDigest !== undefined)
+              throw new CodexSecurityError(
+                `Exclusive write failed on this filesystem (${code}). Retrying could export a different version of the saved scan. Choose another output directory.`,
+                { cause: error },
+              );
             return false;
           }
           throw error;

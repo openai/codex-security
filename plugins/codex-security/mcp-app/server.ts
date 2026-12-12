@@ -2441,6 +2441,7 @@ function workbench(
     command === "cancel-scan" ||
     command === "recover-scan-results" ||
     command === "fail-scan" ||
+    (command === "export-findings" && process.platform === "linux") ||
     command === "list-findings" ||
     command === "acknowledge-deep-scan-result" ||
     command === "list-global-findings" ||

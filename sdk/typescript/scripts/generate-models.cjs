@@ -93,6 +93,7 @@ generate().then((models) => {
     "executable-path",
     "contract-values",
     "contract-json",
+    "finding-csv-rows",
     "findings-sarif",
     "token-usage",
     "windows-path",
