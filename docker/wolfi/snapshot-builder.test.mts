@@ -51,6 +51,8 @@ test("only publishes complete APKs that match the builder lock", (t) => {
     }
   }
 
+  // A duplicate must not overwrite the first APK or publish a partial repository.
+  stage(/EEXIST/, first);
   const mismatch = /differs from builder lock/;
   const gap = { ...second.control, range: "bytes=2-3" };
   stage(mismatch, { ...second, control: gap });
