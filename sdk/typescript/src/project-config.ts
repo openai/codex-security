@@ -1,3 +1,4 @@
+import { assertUniqueJsonKeys } from "./json-keys.js";
 import { isUtf8 } from "node:buffer";
 import { existsSync, lstatSync, statSync } from "node:fs";
 import { readFile, realpath } from "node:fs/promises";
@@ -155,7 +156,9 @@ export async function readProjectConfig(
   let text: string;
   try {
     path = await resolveConfigParent(path);
-    text = await readFile(path, "utf8");
+    const bytes = await readFile(path);
+    if (!isUtf8(bytes)) throw new Error("Expected UTF-8 text.");
+    text = bytes.toString("utf8");
   } catch (error) {
     throw new ConfigurationError(
       `Cannot read project configuration at ${path}: ${errorMessage(error)}`,
@@ -165,7 +168,9 @@ export async function readProjectConfig(
   let value: unknown;
   try {
     if (extension === ".json") {
-      value = JSON.parse(text.replace(/^\uFEFF/u, ""));
+      const json = text.replace(/^\uFEFF/u, "");
+      value = JSON.parse(json);
+      assertUniqueJsonKeys(json);
     } else {
       const { parseDocument } = await import("yaml");
       const document = parseDocument(text, { prettyErrors: false });

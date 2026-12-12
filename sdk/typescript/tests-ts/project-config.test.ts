@@ -557,3 +557,20 @@ describe("project configuration resolution", () => {
     },
   );
 });
+
+test("reads policy files without replacing duplicate members or invalid bytes", async () => {
+  const dir = await temporaryDirectory();
+  const file = join(dir, "config.json");
+  await writeFile(
+    file,
+    String.raw`{"policy":{"fail_on_severity":"high"},"pol\u0069cy":{}}`,
+  );
+  await expect(readProjectConfig(file)).rejects.toThrow(/duplicate/i);
+  await writeFile(
+    file,
+    Buffer.from('{"output":{"directory":"\xff"}}', "latin1"),
+  );
+  await expect(readProjectConfig(file)).rejects.toThrow("UTF-8");
+  await writeFile(file, '{"output":{"directory":"�"}}');
+  expect((await readProjectConfig(file)).input.output?.directory).toBe("�");
+});

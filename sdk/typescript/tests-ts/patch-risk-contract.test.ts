@@ -420,24 +420,13 @@ for (const location of ["absolute", "relative", "unc"] as const)
     },
   );
 
-test.skipIf(process.platform === "win32")(
-  "keeps stdin surrogate escapes distinct from replacement characters",
-  () => {
-    const serialized = JSON.stringify(assessment()).replace(
-      '"changedFiles":["src/request.ts"]',
-      '"changedFiles":["RAW","\\ufffd"]',
-    );
-    const [before, after] = serialized.split("RAW");
-    const result = validateText(
-      Buffer.concat([
-        Buffer.from(before!),
-        Buffer.from([0xff]),
-        Buffer.from(after!),
-      ]),
-    );
-    expect(result.status, result.stderr).toBe(0);
-  },
-);
+test("rejects malformed stdin bytes and accepts a literal replacement character", () => {
+  const input = JSON.stringify(assessment());
+  const file = "src/request.ts";
+  expect(validateText(input.replace(file, "src/\uFFFD.ts")).status).toBe(0);
+  const invalid = Buffer.from(input.replace(file, "src/\xff.ts"), "latin1");
+  expect(validateText(invalid).status).toBe(1);
+});
 
 test("supports documented help, positional arguments, and parser exit statuses", () => {
   for (const args of [["-h"], ["--help"]]) {
@@ -449,4 +438,15 @@ test("supports documented help, positional arguments, and parser exit statuses",
     expect(validateText("", PLUGIN_ROOT, args).status).toBe(2);
   }
   expect(validateText("", PLUGIN_ROOT, ["--", "-h"]).status).toBe(1);
+});
+
+test("does not let a second status erase failed verification", () => {
+  const input = JSON.stringify(assessment());
+  const ambiguous = input.replace(
+    '"status":"passed"',
+    String.raw`"status":"failed","stat\u0075s":"passed"`,
+  );
+  expect(ambiguous).not.toBe(input);
+  expect(validateText(ambiguous).status).toBe(1);
+  expect(validateText(input).status).toBe(0);
 });

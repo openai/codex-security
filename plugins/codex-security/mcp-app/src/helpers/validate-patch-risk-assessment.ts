@@ -8,7 +8,6 @@ import {
   normalizePath,
   readFile,
 } from "./helper-files";
-import { decodePosixBytes } from "./posix-path";
 import { object, parseJson } from "./json";
 
 const ajv = new Ajv2020({ strict: false });
@@ -131,12 +130,29 @@ function readAssessment(path: string): unknown {
   }
   const text =
     path === "-"
-      ? decodePosixBytes(contents)
+      ? decodeUtf8(contents)
       : decodeUtf8(contents)
           .replace(/^\uFEFF/u, "")
           .replace(/\r\n?/gu, "\n");
   try {
-    return parseJson(text);
+    const assessment = parseJson(text);
+    // Syntax is already checked. A later member must not hide a failed
+    // check or change the identity of the assessed patch.
+    const objects: Set<string>[] = [];
+    for (const [token, colon] of text.matchAll(
+      /"(?:[^"\\]|\\.)*"(\s*:)?|[{}]/gu,
+    )) {
+      if (token === "{") objects.push(new Set());
+      else if (token === "}") objects.pop();
+      else if (colon) {
+        const key: string = JSON.parse(token.slice(0, -colon.length));
+        const keys = objects.at(-1)!;
+        if (keys.has(key))
+          throw new SyntaxError("duplicate assessment property");
+        keys.add(key);
+      }
+    }
+    return assessment;
   } catch (error) {
     if (error instanceof SyntaxError)
       throw new Error(`cannot read assessment: ${error.message}`);
