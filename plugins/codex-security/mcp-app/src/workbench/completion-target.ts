@@ -7,7 +7,7 @@ import {
   worktreeContentDigest,
 } from "./checkout-digest";
 import type { CompletionScan } from "./completion-binding";
-import { databaseEncoding } from "./database";
+import { databaseDecoder } from "./database";
 import { repositoryScope } from "./repository-scope";
 import { checkoutFailure } from "./scan-target";
 
@@ -52,11 +52,7 @@ export async function targetWarning(db: DatabaseSync, scan: CompletionScan) {
     if (!digest || checkoutFailure(path, scan.target_inode) !== null) return;
     return digest === scan.target_snapshot_digest ? null : drift.directory;
   }
-  const scope = repositoryScope(
-    db,
-    path,
-    new TextDecoder(databaseEncoding(db), { fatal: true, ignoreBOM: true }),
-  );
+  const scope = repositoryScope(db, path, databaseDecoder(db));
   if (!scope?.checkout || scope.generation !== scan.repository_generation)
     return;
   const { git, root } = scope.checkout;

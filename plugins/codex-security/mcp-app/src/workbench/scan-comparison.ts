@@ -31,7 +31,11 @@ import {
   writeComparison,
   type Comparison,
 } from "./comparison-save";
-import { databaseEncoding, openWorkbenchDatabase } from "./database";
+import {
+  databaseDecoder,
+  openWorkbenchDatabase,
+  usesScanAdmissions,
+} from "./database";
 import { backfillLegacyDetails } from "./legacy-findings";
 import { DeferredRepositoryRepair } from "./migrations";
 import { repositoryScope } from "./repository-scope";
@@ -66,9 +70,7 @@ async function withHistory<T>(
     });
     // Admission histories have different reopening and comparison rules.
     if (
-      database
-        .prepare("SELECT 1 FROM sqlite_schema WHERE name='scan_admissions'")
-        .get() ||
+      usesScanAdmissions(database) ||
       database
         .prepare("SELECT 1 FROM scans WHERE target_id IS NULL LIMIT 1")
         .get()
@@ -299,10 +301,7 @@ export async function listUnmatchedScanPairs(
     return defer;
   return withHistory(path, async (db) => {
     const repository = resolvedPathText(request.repository, false);
-    const decoder = new TextDecoder(databaseEncoding(db), {
-      fatal: true,
-      ignoreBOM: true,
-    });
+    const decoder = databaseDecoder(db);
     const select = () => {
       const scope = repositoryScope(db, request.repository, decoder);
       // Matching uses the selected component directly. History browsing may
