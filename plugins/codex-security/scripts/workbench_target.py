@@ -71,18 +71,11 @@ def git_output(
     *args: str,
     git_dir: Path | None = None,
     work_tree: Path | None = None,
-    offline: bool = False,
 ) -> str | None:
     """Return decoded Git stdout with one trailing newline removed, or None on failure or empty output."""
-    completed = git_command(
-        target, *args, text=False, git_dir=git_dir, work_tree=work_tree, offline=offline
-    )
-    output = os.fsdecode(completed.stdout)
-    if sys.platform == "win32" and output.endswith("\r\n"):
-        output = output[:-2]
-    else:
-        output = output.removesuffix("\n")
-    return output if completed.returncode == 0 and output else None
+    output = os.fsdecode(git_bytes(target, *args, git_dir=git_dir, work_tree=work_tree) or b"")
+    newline = "\r\n" if sys.platform == "win32" and output.endswith("\r\n") else "\n"
+    return output.removesuffix(newline) or None
 
 
 def git_bytes(
@@ -90,10 +83,9 @@ def git_bytes(
     *args: str,
     git_dir: Path | None = None,
     work_tree: Path | None = None,
-    offline: bool = False,
 ) -> bytes | None:
     completed = git_command(
-        target, *args, text=False, git_dir=git_dir, work_tree=work_tree, offline=offline
+        target, *args, text=False, git_dir=git_dir, work_tree=work_tree, offline=True
     )
     return completed.stdout if completed.returncode == 0 else None
 
@@ -285,12 +277,12 @@ def git_command(
     stdout_file: BinaryIO | None = None,
     environment_overrides: dict[str, str] | None = None,
     inherit_git_environment: bool = True,
-    offline: bool = False,
+    offline: bool = True,
 ) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
     """Run Git against target and return the completed process with its exit status.
 
-    Pass git_dir and work_tree together to select an explicit checkout. Set
-    offline to disable transports and lazy fetches. The text flag selects
+    Pass git_dir and work_tree together to select an explicit checkout.
+    Checkout inspection disables transports and lazy fetches by default. The text flag selects
     decoded or binary output, and stdout_file can redirect it to a file.
     """
     if (git_dir is None) != (work_tree is None):
@@ -1531,14 +1523,7 @@ def git_target_metadata(target: Path) -> dict[str, Any]:
     metadata.update({"branch": branch, "detachedHead": revision is not None and branch is None})
     if revision is not None:
         subject = git_bytes(
-            target,
-            "log",
-            "-1",
-            "--no-patch",
-            "--no-show-signature",
-            "--format=%s",
-            "HEAD",
-            offline=True,
+            target, "log", "-1", "--no-patch", "--no-show-signature", "--format=%s", "HEAD"
         )
         metadata.update(
             {

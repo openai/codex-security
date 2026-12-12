@@ -241,16 +241,15 @@ function addDetachedWorktree(repository: string, linked: string) {
 }
 
 const origin = "https://example.test/team/components.git";
-function cloneWithMatchingOrigin(repository: string, clone: string) {
-  git(repository, "remote", "add", "origin", origin);
-  git(repository, "clone", "--quiet", repository, clone);
-  git(
-    clone,
-    "remote",
-    "set-url",
-    "origin",
-    "git@example.test:team/components.git",
-  );
+function setOrigin(repository: string, url: string) {
+  git(repository, "remote", "set-url", "origin", url);
+}
+function cloneWithOrigins(repo: string, sourceUrl: string, cloneUrl: string) {
+  const clone = join(dirname(repo), "clone");
+  git(repo, "remote", "add", "origin", sourceUrl);
+  git(repo, "clone", "--quiet", repo, clone);
+  setOrigin(clone, cloneUrl);
+  return clone;
 }
 async function commitComponents(repository: string, ...dirs: string[]) {
   for (const dir of dirs) {
@@ -1310,6 +1309,60 @@ posix(
   },
 );
 
+const ipv6 = "https://[2001:db8::1:444]/project.git";
+const scp = "git@host.test:project";
+const ipv4 = "https://127.1/team/project";
+const escaped = "ssh://[::1]/team%2Fproject";
+
+for (const [name, pairs] of Object.entries({
+  "bracketed IPv6 hosts and ports": [
+    [ipv6, "git@[2001:0db8:0:0:0:0:1:444]:project", true],
+    [ipv6, "https://[2001:db8::1]:444/project.git", false],
+    [ipv6, "https://[2001:db8::1:444]\\@elsewhere.test/project.git", false],
+    [ipv6, "ssh://[2001:db8::1:444]/project.git?", false],
+    [ipv6, "ssh://[2001:db8::1:444]/project.git#", false],
+  ],
+  "Git transports and local paths": [
+    [scp, "./local@host.test:project", false],
+    [scp, "ssh://other.test%2F@host.test/project", false],
+    [scp, "SSH://host.test/project", false],
+    [scp, "https://%68ost.test/project", false],
+    ["ssh://x/project", "x:project", process.platform !== "win32"],
+    ["ssh://ext/:project", "ext::project", false],
+  ],
+  "host aliases and SSH path escaping": [
+    [ipv4, "git@127.1:team/project.git", true],
+    [ipv4, "git@127.0.0.1:team/project.git", false],
+    [
+      "https://host.test/team@[::1]/project",
+      "ssh://host.test/team@[::1]/project",
+      false,
+    ],
+    [
+      "https://host.test/team/re%70o.git",
+      "ssh://host.test/team/re%70o.git",
+      true,
+    ],
+    ["https://[::1]/team/re%70o.git", "git@[::1]:team/re%70o.git", false],
+    ["https://host.test/team%2Frepo", "ssh://host.test/team/repo", false],
+    [escaped, "git@[::1]:team%2Fproject", false],
+    [escaped, "git@[::1]:team/project", true],
+  ],
+} as const)) {
+  test("latest compares clone origins using " + name, async () => {
+    const f = await workspace(true);
+    const clone = cloneWithOrigins(f.repository, pairs[0][0], pairs[0][1]);
+    const [local, other] = await f.complete([f.repository, clone]);
+    for (const [source, remote, matches] of pairs) {
+      setOrigin(f.repository, source);
+      setOrigin(clone, remote);
+      expect(await f.select("latest"), remote).toBe(
+        matches ? other!.scanId : local!.scanId,
+      );
+    }
+  });
+}
+
 posix(
   "latest does not match fetch URLs decoded with replacement characters",
   async () => {
@@ -1340,8 +1393,11 @@ test("latest enforces component scope across linked worktrees and same-origin cl
   await commitComponents(f.repository, a, join(f.repository, "b"));
   const linked = join(f.root, "linked");
   addDetachedWorktree(f.repository, linked);
-  const clone = join(f.root, "clone");
-  cloneWithMatchingOrigin(f.repository, clone);
+  const clone = cloneWithOrigins(
+    f.repository,
+    origin,
+    "git@example.test:team/components.git",
+  );
   const [local, remote] = await f.complete([
     a,
     join(clone, "a"),

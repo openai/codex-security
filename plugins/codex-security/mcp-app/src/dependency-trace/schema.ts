@@ -79,7 +79,7 @@ export const traceInputSchema = z
 
 export type TraceRequest = z.output<typeof traceInputSchema>;
 
-const graphName = text.max(4096);
+const graphName = z.string().min(1).regex(/\S/u).max(4096);
 export const serviceInputSchema = z
   .strictObject({
     project: graphName
@@ -106,7 +106,8 @@ export const graphQuerySchema = z.strictObject({
     .describe(
       "Exact node name or graph ID. Omit for counts, services, and sampled witness summaries.",
     ),
-  witness: graphName
+  witness: text
+    .max(4096)
     .optional()
     .describe(
       "Graph witness ID (summary.id, not native_id). With a node, return only that witness's adjacent observed calls; alone, return its root-first frames.",

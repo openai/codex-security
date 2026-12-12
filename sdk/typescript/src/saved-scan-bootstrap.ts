@@ -1,6 +1,7 @@
 import { isRecord } from "./record.js";
 import type { JsonValue } from "./config.js";
 import { environmentEntry } from "./auth.js";
+import { decodeUnreserved } from "./git-remote.js";
 import { inspectTrustedExecutable } from "./trusted-executable.js";
 import { access } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
@@ -619,35 +620,54 @@ function compareOrderKeys(left: string, right: string): number {
 
 // Match the workbench history's host/path identity across HTTPS and SSH origins.
 function repositoryOrigin(remote: string | null): string | null {
-  if (!remote) return null;
+  // Git can pass even a trailing ? or # literally to the SSH server.
+  if (!remote || /[?#]/.test(remote)) return null;
+  const sshUrl = remote.startsWith("ssh://");
+  // Parse bracketed SCP hosts as SSH authorities to keep the address colons intact.
+  remote = remote.replace(/^((?:[^@/:\s]+@)?\[[^\]]+\]):/u, "ssh://$1/");
   let host: string;
   let path: string;
   if (remote.includes("://")) {
-    let parsed: URL;
-    try {
-      parsed = new URL(remote);
-    } catch {
-      return null;
+    const urlPrefix = /^(?:https|ssh):\/\/([^/\\\t\r\n]+)\//.exec(remote);
+    const url = urlPrefix && URL.parse(urlPrefix[0]);
+    if (!url) return null;
+    const destination = urlPrefix[1]!.split("@").at(-1)!;
+    if (destination.includes("%")) return null;
+    // Keep DNS and IPv4 spellings consistent with SCP and the workbench.
+    host = destination.startsWith("[")
+      ? url.hostname
+      : destination.split(":")[0]!;
+    if (url.port && !(url.protocol === "ssh:" && url.port === "22"))
+      host += ":" + url.port;
+    path = remote.slice(urlPrefix[0].length);
+    // Git decodes SSH URLs before splitting the host and path. SCP paths stay literal.
+    if (sshUrl) {
+      if (urlPrefix[0].includes("%")) return null;
+      try {
+        path = decodeURIComponent(path);
+      } catch {
+        return null;
+      }
+      if (path.includes("\0")) return null;
+    } else if (url.protocol === "https:") {
+      path = decodeUnreserved(path);
     }
-    if (
-      !["https:", "ssh:"].includes(parsed.protocol) ||
-      parsed.search ||
-      parsed.hash
-    )
-      return null;
-    host = parsed.hostname.replace(/^\[|\]$/g, "");
-    if (
-      parsed.port &&
-      parsed.port !== (parsed.protocol === "https:" ? "443" : "22")
-    )
-      host += `:${parsed.port}`;
-    path = remote.match(/^[^:]+:\/\/[^/?#]*([^?#]*)/)?.[1] ?? "";
   } else {
     const colon = remote.indexOf(":");
-    if (colon < 0 || /[?#]/.test(remote)) return null;
-    host = remote.slice(0, colon).split("@").at(-1)!;
+    const authority = remote.slice(0, colon);
+    // A slash before the colon names a local path. A doubled colon selects a Git helper.
+    if (
+      colon < 0 ||
+      /[/\\]/.test(authority) ||
+      (process.platform === "win32" && /^[a-z]:/i.test(remote)) ||
+      (!authority.includes("@") && remote[colon + 1] === ":")
+    )
+      return null;
+    host = authority.split("@").at(-1)!;
     path = remote.slice(colon + 1);
   }
+  // Git can treat @[ in an SSH path as the start of a bracketed host.
+  if (path.includes("@[") && !remote.startsWith("https://")) return null;
   path = trimBoundary(path, "/", "/").replace(/\.git$/, "");
   return host && path ? JSON.stringify([host.toLowerCase(), path]) : null;
 }

@@ -2,7 +2,14 @@ import { renderDependencyReport } from "../src/exploitability/report/renderer.js
 import { renderDependencyReportMarkdown } from "../src/exploitability/report/text.js";
 import { hash } from "node:crypto";
 import { expect, spyOn, test } from "bun:test";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  rename,
+  rmdir,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { prepareStackInput } from "../src/exploitability/analyzers/stacks/packet.js";
@@ -596,6 +603,33 @@ test("captured uses stay within the selected labels, query window and workload",
     (await run(["finalize"])).report.vulnerabilities[0].result.verdict,
   ).toBe("unknown");
 });
+
+test.skipIf(process.platform !== "linux")(
+  "init rejects a non-UTF-8 resolved path before binding a sibling checkout",
+  async () => {
+    await using dir = await scopedTemporaryDirectory("hosted-checkout-");
+    const { repo, run } = await fixture(dir.path);
+    const sibling = repo + "\uFFFD";
+    await rename(repo, sibling);
+    const raw = Buffer.concat([Buffer.from(repo), Buffer.from([0xff])]);
+    const alias = join(dir.path, "selected");
+    await mkdir(raw);
+    try {
+      await symlink(raw, alias);
+      await expect(
+        run(["init", ...hypothesis, "--repo", alias]),
+      ).rejects.toThrow("Repository path cannot be represented as UTF-8");
+      await expect(run(["next"])).rejects.toThrow("Run init first");
+      expect(
+        await run(["init", ...hypothesis, "--repo", sibling]),
+      ).toMatchObject({
+        stage: "investigation",
+      });
+    } finally {
+      await rmdir(raw);
+    }
+  },
+);
 
 test("init requires exactly one subject and accepts an initial capture for a package hypothesis", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-hypothesis-");

@@ -1656,18 +1656,40 @@ def test_replacing_reverse_comparison_removes_only_that_link_and_preserves_triag
     clear_link({frozenset(ids)})
 
 
-@pytest.mark.parametrize("same_origin", [True, False])
+@pytest.mark.parametrize(
+    "origin, clone_origin, same_origin",
+    [
+        ("https://user:token@HOST.test/team/repo.git", "git@host.test:team/repo", True),
+        ("https://user:token@HOST.test/team/repo.git", "git@host.test:team/other", False),
+        ("https://[2001:db8::1]:444/project.git", "https://[2001:db8::1:444]/project.git", False),
+        ("https://[2001:db8::1]/project.git", "git@[2001:0db8:0:0:0:0:0:1]:project", True),
+        ("git@[2001:db8::1]:project", "git@[2001:db8::1]:pro\tject", False),
+        ("ssh://example.test/project.git", "ssh://example.test/project.git?", False),
+        ("ssh://example.test/project.git", "ssh://example.test/project.git#", False),
+        ("git@host.test:project", "./local@host.test:project", False),
+        ("git@host.test:project", "ssh://other.test%2F@host.test/project", False),
+        ("git@host.test:project", "SSH://host.test/project", False),
+        ("git@host.test:project", "https://%68ost.test/project", False),
+        ("ssh://x/project", "x:project", os.name != "nt"),
+        ("ssh://ext/:project", "ext::project", False),
+        ("https://host.test/team@[::1]/repo", "ssh://host.test/team@[::1]/repo", False),
+        ("https://host.test/team/re%70o.git", "ssh://host.test/team/re%70o.git", True),
+        ("https://[::1]/team/re%70o.git", "git@[::1]:team/re%70o.git", False),
+        ("https://host.test/team%2Frepo", "ssh://host.test/team/repo", False),
+        ("ssh://[::1]/team%2Fproject", "git@[::1]:team%2Fproject", False),
+        ("ssh://[::1]/team%2Fproject", "git@[::1]:team/project", True),
+    ],
+)
 def test_explicit_clone_comparisons_require_a_shared_origin_with_or_without_birth_metadata(
-    tmp_path, monkeypatch, same_origin
+    tmp_path, monkeypatch, origin, clone_origin, same_origin
 ):
     import workbench_target_state as state_api
 
     repo, clone = tmp_path / "repository", tmp_path / "clone"
     revision = initialize_git_repository(repo)
-    git_in(repo, "remote", "add", "origin", "https://user:token@GITHUB.com/example/project.git")
+    git_in(repo, "remote", "add", "origin", origin)
     git_in(tmp_path, "clone", "-q", str(repo), str(clone))
-    name = "project" if same_origin else "other"
-    git_in(clone, "remote", "set-url", "origin", f"git@github.com:example/{name}")
+    git_in(clone, "remote", "set-url", "origin", clone_origin)
     state = tmp_path / "state"
     record = partial(create_cli_scan, state, tmp_path / "results", target_revision=revision)
 

@@ -65,7 +65,7 @@ function npmDeclaration(
 ): TraceEvidence[] {
   let manifest: unknown;
   try {
-    manifest = JSON.parse(contents);
+    manifest = JSON.parse(contents.replace(/^\uFEFF/u, ""));
   } catch {
     return [];
   }

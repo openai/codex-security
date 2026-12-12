@@ -4,7 +4,7 @@ import {
   cloudRepositoryUrlKey,
   repositoryUrlKey,
 } from "./external-import-contract.js";
-import { isGitHubCloudHost } from "./git-remote.js";
+import { decodeUnreserved, isGitHubCloudHost } from "./git-remote.js";
 
 // Git treats a colon followed by "//" as the start of a URL transport.
 const scpRemote = /^(?:([^@/:\s?#]+)@)?(\[[^\]]+\]|[^@/:\s?#]+):(?!\/\/)(.+)$/u;
@@ -58,14 +58,6 @@ export function gitTransportBytes(raw: string, scpStyle: boolean): string {
     : bytes.replace(/%(?!00)([\da-f]{2})/giu, (_, hex: string) =>
         String.fromCharCode(parseInt(hex, 16)),
       );
-}
-
-/** Decode only URI escapes whose ASCII bytes cannot introduce a delimiter. */
-export function decodeUnreserved(value: string): string {
-  return value.replace(/%([0-9a-f]{2})/giu, (escape, hex: string) => {
-    const byte = String.fromCharCode(parseInt(hex, 16));
-    return /^[a-z0-9._~-]$/iu.test(byte) ? byte : escape.toUpperCase();
-  });
 }
 
 /** Represent upload-pack path bytes relative to an HTTP repository origin. */

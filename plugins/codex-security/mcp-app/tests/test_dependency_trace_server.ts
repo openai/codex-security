@@ -57,6 +57,7 @@ const saveRequest = {
   max_hops: 0,
   time_budget_ms: 60000,
 };
+const search = { package: "example", time_budget_ms: 5000, max_hops: 1 };
 const hits = (r: Trace) =>
   r.trace.flatMap(({ evidence }) => evidence.map((item) => item.source)).sort();
 
@@ -252,6 +253,40 @@ test(
   },
 );
 
+test("source discovery matches JavaScript dollar signs", native, async (t) => {
+  const symbol = "$fs$rename$";
+  const { session } = await fixture(t, {
+    "consumer.js": `import api from 'image_lib';\napi.${symbol}();`,
+  });
+  const result = await run(await session(false), {
+    ...saveRequest,
+    symbol,
+    rules: nativeRules(symbol, "javascript"),
+  });
+  assert.equal(result.coverage.complete, true);
+  assert.equal(result.trace.length, 1);
+  assert.equal(result.trace[0].calleeText, symbol);
+});
+
+test("dependency tools preserve whitespace in exact checkout names", async (t) => {
+  const project = " app";
+  const path = project + "/package.json";
+  const { session: create } = await fixture(t, {
+    [path]: '{"dependencies":{"example":"1"}}',
+    "app/package.json": "{}",
+  });
+  const session = await create(true);
+  const request = { ...search, source_only: true };
+  for (const scope of [{ files: [path] }, { paths: [project] }]) {
+    const result = await run(session, { ...request, ...scope });
+    assert.deepEqual(hits(result), [path]);
+  }
+  const queued = await session.call(resolve, { paths: [path], project });
+  assert.deepEqual(queued.service_resolution.paths, [path]);
+  const lookup = await session.call(query, { node: path });
+  assert.equal(lookup.service_lookup, "pending");
+});
+
 test("dependency graph sessions preserve source evidence with no service catalog", async (t) => {
   const { checkout, session: create } = await fixture(t);
   const session = await create(false);
@@ -419,7 +454,6 @@ test("only host catalog results settle requested service lookups", async (t) => 
     "README.md": "example",
   });
   const session = await create(true);
-  const search = { package: "example", time_budget_ms: 5000, max_hops: 1 };
   const raw = await session.call("trace-code", search);
   assert.deepEqual(raw.trace, []);
   assert.deepEqual(raw.textMatches, [
