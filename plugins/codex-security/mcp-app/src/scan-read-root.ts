@@ -22,7 +22,7 @@ import {
   writeFileSync,
   type BigIntStats,
 } from "node:fs";
-import { dirname, join, parse, relative, resolve } from "node:path";
+import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import { portableRelativePath } from "./contract-values.js";
 import { fsPath } from "./helpers/helper-files.js";
 import { windowsUnsafePathComponent } from "./windows-path.js";
@@ -124,7 +124,8 @@ export function openArtifactRoot(path: string) {
   if (
     !path.isWellFormed() ||
     (windows
-      ? (root.length > 0 && root.length < 3) || windowsUnsafePathComponent(path)
+      ? (sep === "\\" && root.length > 0 && root.length < 3) ||
+        windowsUnsafePathComponent(path)
       : path.split("/").includes(".."))
   )
     throw new Error("Expected a canonical artifact root.");

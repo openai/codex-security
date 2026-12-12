@@ -1039,11 +1039,11 @@ export async function recoverSavedDraft(
   context: ArtifactContext,
   warnings: string[],
   frozen?: FrozenDraft,
+  terminalParent?: { modifiedMs: number; attempt: number },
 ) {
   const replay = frozen && (await replayDraft(context, frozen, warnings));
-  const saved =
-    replay?.saved ?? (await readSavedCheckpoints(context, "current"));
-  const previous =
+  let saved = replay?.saved ?? (await readSavedCheckpoints(context, "current"));
+  let previous =
     replay?.previous ??
     (await readPreviousScanDraft(context, warnings, saved.length > 0));
   if (context.layout === "scan" && context.mode === "deep") {
@@ -1065,6 +1065,29 @@ export async function recoverSavedDraft(
       return { input, source, modifiedMs, canonical: previous.input };
     }
   }
+  let archives =
+    context.layout === "worker"
+      ? await readArchivedWorkerCheckpoints(context, frozen?.archives)
+      : [];
+  if (terminalParent) {
+    // A terminal parent replaces prior evidence. On a clock tie retain
+    // the latest attempt observed by then, plus any subsequent attempts.
+    const { modifiedMs, attempt } = terminalParent;
+    const attemptOf = (entry: SavedScanDraft) =>
+      entry.attempt ? Number(entry.attempt.slice("attempt-".length)) : attempt;
+    let latestAttempt = 0;
+    for (const entry of [...archives, ...saved])
+      if (entry.modifiedMs <= modifiedMs)
+        latestAttempt = Math.max(latestAttempt, attemptOf(entry));
+    if (previous.input && previous.modifiedMs <= modifiedMs)
+      latestAttempt = Math.max(latestAttempt, attempt);
+    const keep = (entry: SavedScanDraft) =>
+      entry.modifiedMs >= modifiedMs && attemptOf(entry) >= latestAttempt;
+    saved = saved.filter(keep);
+    archives = archives.filter(keep);
+    if (previous.modifiedMs < modifiedMs || attempt < latestAttempt)
+      previous = { input: undefined, modifiedMs: 0 };
+  }
   // Raw observations have their own wall clock. A committed head replaces
   // previous heads even if an old checkpoint has a later filesystem mtime.
   const head = saved.find((entry) => entry.head);
@@ -1074,10 +1097,6 @@ export async function recoverSavedDraft(
     (!previous.input ||
       latest.modifiedMs > previous.modifiedMs ||
       (latest.head && latest.modifiedMs === previous.modifiedMs));
-  const archives =
-    context.layout === "worker"
-      ? await readArchivedWorkerCheckpoints(context, frozen?.archives)
-      : [];
   const archived =
     !saved.length && !previous.input ? archives.shift() : undefined;
   const input = useCheckpoint

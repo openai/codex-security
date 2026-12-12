@@ -729,15 +729,11 @@ export async function captureSavedResults(
       },
       warnings,
       replay?.(path),
+      id && options.scanMode === "deep" && terminalParent
+        ? { modifiedMs: parentTime, attempt }
+        : undefined,
     );
     if (!recovered) continue;
-    if (
-      id &&
-      options.scanMode === "deep" &&
-      terminalParent &&
-      recovered.modifiedMs < parentTime
-    )
-      continue;
     const { input } = recovered;
     if (!id) {
       if (!replay && recovered.canonical)
