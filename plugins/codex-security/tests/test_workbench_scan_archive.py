@@ -53,6 +53,15 @@ def restore(directories):
 
 
 @pytest.mark.cross_platform
+def test_empty_output_inside_an_existing_scan_is_rejected(directories):
+    state, target, output = directories
+    register_scan(state, target, output)
+    nested = output / "nested"
+    nested.mkdir(mode=0o700)
+    reject("overlapping another registered scan", register_scan, state, target, nested)
+
+
+@pytest.mark.cross_platform
 def test_registration_adopts_an_archive_moved_by_an_older_client(directories, restore):
     state, target, output = directories
     output.chmod(0o775)
