@@ -1,3 +1,4 @@
+import { canPreviewFindings } from "./finding-page";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { isRecord } from "../record";
@@ -161,6 +162,7 @@ export async function prepareRetention(
       : {}),
   });
   if (!prepared || prepared.wasSealed !== hasSeal) return;
+  if (!canPreviewFindings(db, id, prepared.findings)) return;
   verifyManifestBinding(scan, prepared.manifest);
   const body = prepared.manifest.scan as unknown as Fields;
   if (
