@@ -30,10 +30,12 @@ from workbench.receipt_snapshots import (
     _refines_classification,
     _repeat_worker_snapshot,
     _replayed_reset,
+    _reported_thread,
     _reset_thread_usage,
     _retain_cache_baseline,
     _same_token_totals,
     _uncached_input,
+    _updated_reset,
     _with_receipt_details,
     _worker_receipt,
 )
@@ -1015,7 +1017,7 @@ def _read_rollout_usage(
     missing_since: dict[str, int] = {}
     cache_limits: _CacheLimits | None = None
     turn_limits = _CacheLimits()
-    inherited_usage = reset_report = None
+    parent_report = reset_report = None
     reset_limits = _CacheLimits()
     snapshot_missing: set[str] = set()
     worker_reports: dict[str, list[tuple[dict[str, int], set[str]]]] = {}
@@ -1366,6 +1368,7 @@ def _read_rollout_usage(
                         if baseline is None:
                             warnings.add("token_breakdown_unavailable")
                         else:
+                            parent_report = inherited_usage
                             previous = baseline
                             has_inherited_prefix = baseline["totalTokens"] > 0
                             prefix_unclassified = _uncached_input(baseline)
@@ -1410,7 +1413,7 @@ def _read_rollout_usage(
                 )
                 carry = None
                 replay = _replayed_reset(
-                    reset_report, inherited_usage, unmatched_snapshot, period_receipts
+                    reset_report, parent_report, unmatched_snapshot, period_receipts
                 )
                 if new_turn and thread_matches_period and replay:
                     carry, _ = _match_thread_snapshot(
@@ -1548,14 +1551,17 @@ def _read_rollout_usage(
                 if response_id in response_ids:
                     continue
                 response_ids.add(response_id)
-                # Filling a sparse total must not turn a snapshot into thread evidence.
-                reported_thread = thread_usage = _usage_counts(payload.get("thread_token_usage"))
-                if thread_usage is not None:
-                    reported_thread = thread_usage.copy()
-                    if "cached_input_tokens" not in payload["thread_token_usage"]:
-                        reported_thread.pop("cachedInputTokens")
-                    if "reasoning_output_tokens" not in payload["thread_token_usage"]:
-                        reported_thread.pop("reasoningOutputTokens")
+                # Bill a completed turn's late response below without advancing
+                # the active worker's thread counter or cache limits.
+                late = (
+                    session.parent_thread_id is not None
+                    and isinstance(receipt_turn_id, str)
+                    and receipt_turn_id != current_turn_id
+                    and receipt_turn_id in closed_turns
+                )
+                thread_usage = None if late else _usage_counts(payload.get("thread_token_usage"))
+                if not late:
+                    reported_thread = _reported_thread(thread_usage, payload)
                 reads_missing = "cached_input_tokens" not in payload["usage"]
                 reasoning_missing = "reasoning_output_tokens" not in payload["usage"]
                 same_turn = receipt_turn_id == current_turn_id
@@ -1569,7 +1575,7 @@ def _read_rollout_usage(
                     thread_usage[key] == period_receipts[key] + usage[key]
                     for key in ("inputTokens", "outputTokens")
                 )
-                if session.parent_thread_id is not None:
+                if session.parent_thread_id is not None and not late:
                     limits = turn_limits if same_turn else _CacheLimits()
                     cache_limits = limits.for_receipt(
                         cache_limits,
@@ -1583,7 +1589,7 @@ def _read_rollout_usage(
                 # dropping its parent. Count subsequent receipts separately
                 # until the thread total distinguishes those two histories.
                 delayed_reset = None
-                if reset_receipts is not None:
+                if reset_receipts is not None and not late:
                     reset_limits.add(usage, reads_missing, reasoning_missing)
                     _add_token_usage(raw_reset, usage)
                     _add_token_usage(reset_receipts, usage)
@@ -1616,7 +1622,7 @@ def _read_rollout_usage(
                     if reported_thread is not None
                     else None
                 )
-                if thread_reset or not period_receipts["totalTokens"]:
+                if not late and (thread_reset or not period_receipts["totalTokens"]):
                     tentative_writes = False
                     period_receipts = _empty_token_usage()
                     period_reads_missing = False
@@ -1627,7 +1633,7 @@ def _read_rollout_usage(
                     worker_reports.clear()
                 # A fully classified input cannot account for a delayed read
                 # or write. Keep the evidence for earlier gaps in that case.
-                if _uncached_input(usage):
+                if not late and _uncached_input(usage):
                     if "cached_input_tokens" not in payload["usage"]:
                         period_reads_missing = True
                         missing_since["cachedInputTokens"] = period_receipts["totalTokens"]
@@ -1723,7 +1729,7 @@ def _read_rollout_usage(
                             previous_missing = set()
                     prefix_unclassified = 0
                     pre_scan_baseline = False
-                else:
+                elif not late:
                     if (
                         extends_period
                         and tentative_writes
@@ -1906,7 +1912,8 @@ def _read_rollout_usage(
                         reconcile_resumed_snapshot(
                             native_baseline, thread=None if requires_reset else reported_thread
                         )
-                last_thread_usage = thread_usage
+                if not late:
+                    last_thread_usage = thread_usage
                 if thread_usage is not None:
                     # A later receipt can omit a count that the thread already
                     # confirmed. Remember how far each reported subtotal extends.
@@ -2037,9 +2044,9 @@ def _read_rollout_usage(
                 snapshot, native_baseline
             )
             matched_earlier = False
-            parent_replay = snapshot == inherited_usage
+            parent_replay = snapshot == parent_report
             if matches_receipts:
-                replay = _replayed_reset(reset_report, inherited_usage, snapshot, native_baseline)
+                replay = _replayed_reset(reset_report, parent_report, snapshot, native_baseline)
                 if replay:
                     snapshot, missing = replay
                     snapshot_missing = missing
@@ -2214,8 +2221,9 @@ def _read_rollout_usage(
                 or previous.get("cacheWriteInputTokensReported") is False
             ):
                 delta["cacheWriteInputTokensReported"] = False
-            if reset or not parent_replay:
-                reset_report = (snapshot, snapshot_missing) if reset else None
+            reset_report = _updated_reset(
+                reset_report, reset, parent_replay, snapshot, snapshot_missing
+            )
             previous = baseline
             if track_worker and (matched_earlier or matches_receipts):
                 leading_snapshots.pop((snapshot["inputTokens"], snapshot["outputTokens"]), None)

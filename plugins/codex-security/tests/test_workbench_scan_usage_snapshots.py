@@ -1336,7 +1336,9 @@ def _worker_cache_reset(scan_usage, tmp_path, position, next_turn=None, thread_r
     )
 
 
-def _read_worker_snapshots(scan_usage, tmp_path, parent, events, *, turn=None, following=None):
+def _read_worker_snapshots(
+    scan_usage, tmp_path, parent, events, *, turn=None, following=None, copied_tail=()
+):
     events.append(_task(START, "task_complete", "turn-scan-worker"))
     if turn is not None:
         events.extend(
@@ -1347,7 +1349,7 @@ def _read_worker_snapshots(scan_usage, tmp_path, parent, events, *, turn=None, f
         "scan-worker",
         events,
         parent_thread_id="scan-parent",
-        copied_events=[parent],
+        copied_events=[parent, *copied_tail],
     )
     return _measure_rollout(
         scan_usage, worker, START, START, thread_id="scan-worker", parent_id="scan-parent"

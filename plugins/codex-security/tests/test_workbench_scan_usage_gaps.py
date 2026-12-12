@@ -1,7 +1,7 @@
 """Reconcile worker responses across gaps in cumulative thread reports."""
 
 import pytest
-from test_workbench_scan_usage import START, _task, _token_event, _tokens
+from test_workbench_scan_usage import START, _allowance_event, _task, _token_event, _tokens
 from test_workbench_scan_usage import scan_usage as scan_usage
 from test_workbench_scan_usage_snapshots import _read_worker_snapshots, _worker_cache_receipts
 
@@ -105,7 +105,9 @@ def test_worker_writes_before_a_gap_in_the_next_turn(
     assert tokens["cacheWriteInputTokens"] == writes
 
 
-def _next_turn(scan_usage, tmp_path, first, receipts, parent_inputs, writes, following):
+def _next_turn(
+    scan_usage, tmp_path, first, receipts, parent_inputs, writes, following, *, copied_tail=()
+):
     parent = _token_event(START, parent_inputs, parent_inputs // 10)
     events = [
         _task(START, "task_started", "first"),
@@ -123,6 +125,7 @@ def _next_turn(scan_usage, tmp_path, first, receipts, parent_inputs, writes, fol
         events,
         turn="next",
         following=following,
+        copied_tail=copied_tail,
     )
     assert not usage.warnings
     return usage.tokens
@@ -161,12 +164,23 @@ def test_reset_after_missing_thread_report(scan_usage, tmp_path, writes, replay)
     assert tokens["cacheWriteInputTokens"] == writes
 
 
-@pytest.mark.parametrize("late", [False, True])
-@pytest.mark.parametrize("reads, repeats", [(0, 1), (10, 1), (10, 2)])
+@pytest.mark.parametrize("late", [None, "before", "after"])
+@pytest.mark.parametrize(
+    "reads, replay",
+    [
+        (0, "once"),
+        (10, "once"),
+        (10, "twice"),
+        (10, "allowance"),
+        (10, "repeat"),
+        (10, "sparse"),
+        (10, "correction"),
+    ],
+)
 @pytest.mark.parametrize(
     "writes, confirmed", [(None, None), (None, 0), (0, None), (6, None), (10, None)]
 )
-def test_parent_replay_after_a_reset(scan_usage, tmp_path, late, writes, confirmed, reads, repeats):
+def test_parent_replay_after_a_reset(scan_usage, tmp_path, late, writes, confirmed, reads, replay):
     first, second, third, delayed = _worker_cache_receipts(
         [(60, 0, 0, 0), (10, 0, writes, None), (10, 0, 0, None), (10, 0, 0, None)]
     )
@@ -178,13 +192,20 @@ def test_parent_replay_after_a_reset(scan_usage, tmp_path, late, writes, confirm
 
     reported = 10 if writes is None else writes
     receipts = [second, _token_event(START, 20, 2, writes=reported), third]
-    receipts.extend(_token_event(START, 20, 2) for _ in range(repeats))
+    copied_tail = [_allowance_event(START, 6)] if replay == "allowance" else []
+    if replay in ("repeat", "sparse", "correction"):
+        if replay == "correction" and writes is None and confirmed is None:
+            reported = 7
+        receipts.append(_token_event(START, 20, 2, writes=None if replay == "sparse" else reported))
+    receipts.append(_token_event(START, 20, 2))
+    if replay == "twice":
+        receipts.append(_token_event(START, 20, 2))
     if late:
         # This response is billable, but belongs to the previous turn.
         delayed["payload"]["turn_id"] = "first"
         del delayed["payload"]["thread_token_usage"]
         del delayed["payload"]["turn_token_usage"]
-        receipts.insert(0, delayed)
+        receipts.insert(0 if late == "before" else len(receipts), delayed)
 
     # A worker correction takes precedence over a matching parent report.
     following = _token_event(
@@ -194,7 +215,9 @@ def test_parent_replay_after_a_reset(scan_usage, tmp_path, late, writes, confirm
         cached_input_tokens=reads,
         writes=reported if confirmed is None else confirmed,
     )
-    tokens = _next_turn(scan_usage, tmp_path, first, receipts, 20, 0, following)
+    tokens = _next_turn(
+        scan_usage, tmp_path, first, receipts, 20, 0, following, copied_tail=copied_tail
+    )
     assert tokens["totalTokens"] == (110 if late else 99)
     assert tokens["cachedInputTokens"] == reads
     assert tokens["cacheWriteInputTokens"] == (writes or 0)

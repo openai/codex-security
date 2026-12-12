@@ -228,6 +228,41 @@ def _repeat_worker_snapshot(
     missing -= reported
 
 
+def _reported_thread(
+    usage: dict[str, int] | None, payload: Mapping[str, Any]
+) -> dict[str, int] | None:
+    """Only explicit thread counts can contradict a worker snapshot."""
+    if usage is None:
+        return None
+    reported = usage.copy()
+    for key, field in (
+        ("cached_input_tokens", "cachedInputTokens"),
+        ("reasoning_output_tokens", "reasoningOutputTokens"),
+    ):
+        if key not in payload["thread_token_usage"]:
+            reported.pop(field)
+    return reported
+
+
+def _updated_reset(
+    prior: tuple[dict[str, int], set[str]] | None,
+    reset: bool,
+    parent_replay: bool,
+    snapshot: dict[str, int],
+    missing: set[str],
+) -> tuple[dict[str, int], set[str]] | None:
+    if reset:
+        return snapshot, missing
+    if prior is None or parent_replay:
+        return prior
+    if not _same_token_totals(prior[0], snapshot):
+        return None
+    # A worker can repeat or refine a reset before the parent replays.
+    counts, absent = snapshot.copy(), missing.copy()
+    _repeat_worker_snapshot(counts, absent, *prior)
+    return counts, absent
+
+
 def _replayed_reset(
     reset: tuple[dict[str, int], set[str]] | None,
     parent: dict[str, int] | None,
