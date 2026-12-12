@@ -63,8 +63,57 @@ if [ -n "${CODEX_MCP_NODE_PATH:-}" ] && [ -x "$CODEX_MCP_NODE_PATH" ]; then
   launch_node "$CODEX_MCP_NODE_PATH" "$@"
 fi
 
+# Helpers can target a subdirectory while npm adds bins from the whole
+# checkout. Check the enclosing worktree before running even the SQLite probe.
+target=${CODEX_SECURITY_REPOSITORY:-}
+if [ "${1:-}" = "--helper" ]; then
+  expect_repo=false
+  for arg do
+    if [ "$expect_repo" = true ]; then
+      target=$arg
+      expect_repo=false
+      continue
+    fi
+    case "$arg" in
+      --repo|--repository) expect_repo=true ;;
+      --repo=*|--repository=*) target=${arg#*=} ;;
+    esac
+  done
+fi
+protected_root=
+if { [ -n "$target" ] || [ "${1:-}" = "--helper" ]; } && [ -d "${target:-.}" ]; then
+  directory=$(CDPATH= cd -P -- "${target:-.}" && printf '%s/' "$PWD")
+  if [ -n "$target" ]; then protected_root=$directory; fi
+  ancestor=${directory%/}
+  while [ -n "$ancestor" ]; do
+    if [ -e "$ancestor/.git" ] || [ -L "$ancestor/.git" ]; then
+      protected_root=$ancestor/
+    fi
+    ancestor=${ancestor%/*}
+  done
+fi
+trusted_node() {
+  [ -n "$protected_root" ] || return 0
+  file=$1
+  case "$file" in */*) ;; *) file=./$file ;; esac
+  while :; do
+    parent=${file%/*}
+    parent=$(CDPATH= cd -P -- "${parent:-/}" && printf '%s/' "$PWD") || return 1
+    case "$parent" in "$protected_root"*) return 1 ;; esac
+    file=$parent${file##*/}
+    [ -L "$file" ] || return 0
+    link=$(command -p readlink "$file" && printf .) || return 1
+    link=${link%??}
+    case "$link" in
+      /*) file=$link ;;
+      *) file=$parent$link ;;
+    esac
+  done
+}
+
 first_node=
 select_node() {
+  trusted_node "$1" || return 1
   selected_node=$1
   if [ -z "$first_node" ]; then
     first_node=$1
@@ -92,7 +141,7 @@ select_node() {
         *) continue ;;
       esac
     fi
-    if [ -x "$system_candidate" ] &&
+    if [ -x "$system_candidate" ] && trusted_node "$system_candidate" &&
       _sqlite_probe_output=$("$system_candidate" -e 'require("node:sqlite")' </dev/null 2>&1); then
       selected_node=$system_candidate
       break

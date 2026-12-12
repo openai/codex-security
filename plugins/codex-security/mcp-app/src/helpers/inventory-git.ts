@@ -10,6 +10,7 @@ import {
   type SpawnOptions,
   type ChildProcessWithoutNullStreams,
 } from "node:child_process";
+import { enclosingToolRoot } from "../trusted-executable";
 import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
@@ -105,11 +106,8 @@ function selectedBundledRipgrep(
   }
 }
 
-function protectedToolRoot(target: string): string {
-  let root = canonical(target);
-  for (const ancestor of ancestors(root))
-    if (exists(append(ancestor, ".git"))) root = ancestor;
-  return root;
+export function protectedToolRoot(target: string): string {
+  return enclosingToolRoot(canonical(target), exists);
 }
 
 function isRepositoryPath(root: string, path: string): boolean {

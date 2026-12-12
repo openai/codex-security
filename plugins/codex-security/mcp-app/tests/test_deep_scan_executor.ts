@@ -791,6 +791,41 @@ async function testPreflightBindsExecutableAndHomeBeforeChangingCwd() {
         await realpath(codexPath),
       );
     }
+    // A nested target also protects sibling bin directories and outside
+    // aliases. Both preflight and resumed exec inherit the trusted PATH.
+    const checkout = path.join(fixture.root, "checkout");
+    const target = path.join(checkout, "package");
+    const alias = path.join(fixture.root, "alias");
+    await mkdir(target, { recursive: true });
+    await mkdir(path.join(checkout, ".git"));
+    await mkdir(alias);
+    await writeFile(path.join(checkout, "codex"), "#!/bin/sh\nexit 89\n", {
+      mode: 0o755,
+    });
+    await symlink(path.join(checkout, "codex"), path.join(alias, "codex"));
+    delete process.env.CODEX_CLI_PATH;
+    process.env.PATH = [checkout, alias, binaryDirectory].join(path.delimiter);
+    const executor = new CodexSdkWorkerExecutor({
+      parentSandbox: trustedParentSandbox,
+      artifactContext: {
+        pluginRoot: fixture.root,
+        repoRoot: target,
+        scanId: "selection",
+      },
+    });
+    for (const resumeThreadId of [undefined, "running"]) {
+      await executor.run(
+        workerRequest(promptPath, workingDirectory, {
+          resumeThreadId,
+          artifactContext: { root: workingDirectory, layout: "worker" },
+        }),
+      );
+      for (const marker of [fixture.preflightMarkerPath, fixture.markerPath])
+        assert.equal(
+          (await readJson(marker)).gitEnvironment.PATH,
+          await realpath(binaryDirectory),
+        );
+    }
     // Neither the home nor the command resolves by normalizing the path lexically.
     process.env.CODEX_CLI_PATH = linkParent + "/codex";
     process.env.PATH = bundledTools;
@@ -1543,7 +1578,16 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     mcp_servers: { parent: { command: "foreign" } },
   };
   const pluginInfo = path.join(plugin, ".codex-plugin");
-  for (const directory of [home, knowledge, temp, tmp, pluginInfo])
+  const hostTools = path.join(dir, explicit ? "scan tools" : "selected tools");
+  for (const directory of [
+    home,
+    knowledge,
+    temp,
+    tmp,
+    pluginInfo,
+    source,
+    hostTools,
+  ])
     await mkdir(directory, { recursive: true });
   await writeJson(path.join(pluginInfo, "plugin.json"), { version });
   await writeFile(path.join(knowledge, "1-architecture.md.txt"), mode);
@@ -1600,7 +1644,7 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     },
     artifactContext: {
       pluginRoot: plugin,
-      repoRoot: dir,
+      repoRoot: source,
       scanId: mode,
       includePaths: scope,
       filePaths: files,
@@ -1656,6 +1700,7 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
         ...git,
         CODEX_MCP_NODE_PATH: node,
         ...selectedGit,
+        PATH: await realpath(hostTools),
       });
       assert.equal(child.codexHome, await realpath(home));
       assert.equal(child.configPath, config);

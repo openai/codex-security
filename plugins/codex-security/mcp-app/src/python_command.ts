@@ -7,9 +7,16 @@ import {
   isExecutableFile,
 } from "./executable-path.ts";
 
+import {
+  resolveTrustedExecutable,
+  enclosingToolRoot,
+  isWithin,
+} from "./trusted-executable.ts";
+
 type PythonPlatform = NodeJS.Platform;
 
 interface ResolvePythonCommandOptions {
+  targetPath?: string;
   cacheDirectory?: string;
   configuredPython?: string;
   homeDirectory?: string;
@@ -49,6 +56,22 @@ export async function resolvePythonCommand(
 
   const pathImplementation = platform === "win32" ? path.win32 : path.posix;
   const systemPython = platform === "win32" ? "python" : "python3";
+  const target = options.targetPath;
+  const root =
+    target &&
+    enclosingToolRoot(
+      await fs.realpath(target).catch(() => path.resolve(target)),
+    );
+  const fallback = async () => {
+    if (!target) return systemPython;
+    const host = await resolveTrustedExecutable(
+      systemPython,
+      process.env,
+      target,
+    );
+    if (!host) throw new Error(MISSING_PYTHON_HELPER_MESSAGE);
+    return host.executable;
+  };
   let cacheDirectory = options.cacheDirectory ?? process.env.XDG_CACHE_HOME;
   if (!cacheDirectory) {
     try {
@@ -62,7 +85,7 @@ export async function resolvePythonCommand(
         platform === "linux" &&
         (error as { info?: NodeJS.ErrnoException }).info?.code === "ENOENT"
       )
-        return systemPython;
+        return fallback();
       throw error;
     }
   }
@@ -88,11 +111,14 @@ export async function resolvePythonCommand(
     options.isUsableExecutable ??
     ((candidate: string) => isUsablePythonExecutable(candidate, platform));
   for (const candidate of bundledPythonCandidates) {
-    if (await isUsableExecutable(candidate)) {
+    if (
+      (await isUsableExecutable(candidate)) &&
+      (!root || !isWithin(root, await fs.realpath(candidate)))
+    ) {
       return candidate;
     }
   }
-  return systemPython;
+  return fallback();
 }
 
 /**

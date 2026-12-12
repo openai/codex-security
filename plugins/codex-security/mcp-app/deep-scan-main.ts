@@ -67,7 +67,9 @@ export async function runCliDeepScan(): Promise<void> {
         registry,
         runWorkbench,
         pluginRoot,
-        pythonCommand: await resolvePythonCommand(),
+        pythonCommand: await resolvePythonCommand({
+          targetPath: run.targetPath,
+        }),
         ...(input.diagnosticsVersion === 1 &&
           process.send && {
             log: (event) => {

@@ -369,6 +369,7 @@ import { startHeadDriftMonitor } from "./target-drift.js";
 import {
   campaignExecutable,
   inspectTrustedExecutable,
+  inspectCodexTools,
   isWithin,
   type InspectedExecutable,
 } from "./trusted-executable.js";
@@ -2485,19 +2486,11 @@ export class CodexSecurity {
         (await gitMarkerRoot(repo, signal, "outermost")) ?? repo,
         ...(knowledgeBase?.protectedRoots ?? []),
       ];
-      for (const root of session.toolRoots) {
-        git = await inspectTrustedExecutable("git", git.environment, root);
-        if (this.#dependencies.hostedScan !== undefined) {
-          // Match the hosted MCP launchers' PATH-based tool lookups.
-          for (const command of process.platform === "win32"
-            ? ["node"]
-            : ["dirname", "node"]) {
-            git.environment = (
-              await inspectTrustedExecutable(command, git.environment, root)
-            ).environment;
-          }
-        }
-      }
+      git = await inspectCodexTools(
+        git.environment,
+        session.toolRoots,
+        resolveCodexProfile(effectiveConfig),
+      );
       checkOpen();
       const scanOutputRoot =
         requestedOutput === null &&
@@ -5037,6 +5030,13 @@ export class CodexSecurity {
       apiKey,
       sessionConfig,
     } = session;
+    if (command !== "scan") {
+      git = await inspectCodexTools(
+        git?.environment ?? runtime.environment,
+        session.toolRoots,
+        resolveCodexProfile(session.effectiveConfig),
+      );
+    }
     const { method } = session.authentication;
     const environment = bindRuntimeEnvironment(
       {

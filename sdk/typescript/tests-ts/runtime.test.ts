@@ -1482,7 +1482,8 @@ for await (const line of createInterface({ input: process.stdin })) {
       expect((await sdkNodeSearchPath([systemBin])).split(":")).not.toContain(
         systemBin,
       );
-      expect(await sdkNodeSearchPath(["/"])).toBe("");
+      // An empty POSIX search path would try the current directory.
+      expect(await sdkNodeSearchPath(["/"])).toBe("/dev/null");
     },
   );
 

@@ -118,6 +118,20 @@ Module._load = function(request, ...args) {
     fallback,
     launcher,
     ordinary,
+    async addCheckoutRuntime() {
+      const executable = await runtime(
+        "checkout",
+        path.join(repo, "bin", "node"),
+        true,
+      );
+      const alias = path.join(root, "alias");
+      await mkdir(alias);
+      await symlink(executable, path.join(alias, "node"));
+      env.PATH = [alias, path.dirname(executable), env.PATH].join(
+        path.delimiter,
+      );
+      env.XDG_CACHE_HOME = alias;
+    },
     async addPathRuntime() {
       const executable = await runtime(
         "later",
@@ -367,5 +381,26 @@ launcherTest(
         "The original default must launch the command exactly once.",
       );
     }
+  },
+);
+
+launcherTest(
+  "helpers skip checkout Node and aliases before the SQLite probe",
+  async () => {
+    const setup = await fixture();
+    const target = path.join(setup.repo, "package");
+    await mkdir(path.join(setup.repo, ".git"));
+    await mkdir(target);
+    await setup.addCheckoutRuntime();
+    const result = setup.run([
+      "resolve-security-md",
+      "--repo=" + target,
+      "--list",
+    ]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(await setup.helperRuntimes(), ["ordinary"]);
+    assert.ok(
+      (await setup.launches()).every((entry) => entry.runtime === "ordinary"),
+    );
   },
 );

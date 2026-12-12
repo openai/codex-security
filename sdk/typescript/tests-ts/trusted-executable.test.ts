@@ -14,6 +14,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, expect, test } from "bun:test";
 import {
   inspectTrustedExecutable,
+  inspectCodexTools,
   resolveTrustedExecutable,
   withProtectedExecutableRoots,
 } from "../src/trusted-executable.js";
@@ -258,10 +259,12 @@ posix(
       [
         "build",
         fileURLToPath(new URL("../src/runtime.ts", import.meta.url)),
+        fileURLToPath(module),
         "--target=node",
         "--format=esm",
-        "--outfile",
-        runtime,
+        "--entry-naming=[name].mjs",
+        "--outdir",
+        root,
       ],
       { encoding: "utf8" },
     );
@@ -292,7 +295,7 @@ posix(
         "--input-type=module",
         "-e",
         script,
-        module,
+        pathToFileURL(join(root, "trusted-executable.mjs")).href,
         pathToFileURL(runtime).href,
         root,
         repository,
@@ -429,3 +432,33 @@ test("Windows campaign children exclude direct, relayed and linked-parent tool p
     "visible.ts",
   );
 });
+
+posix(
+  "native launch excludes outside Node and provider aliases from the inherited PATH",
+  async () => {
+    const { root, repository, trusted } = await fixture();
+    const aliases = await Promise.all(
+      ["node", "auth-helper", "git"].map(async (name) => {
+        const alias = join(root, name + "-bin");
+        await mkdir(alias);
+        await binary(join(repository, name));
+        await symlink(join(repository, name), join(alias, name));
+        await binary(join(trusted, name), "#!/bin/sh\nexit 0\n");
+        return alias;
+      }),
+    );
+    const result = await inspectCodexTools(
+      { PATH: [...aliases, trusted].join(delimiter) },
+      [repository],
+      {
+        model_provider: "gateway",
+        model_providers: { gateway: { auth: { command: "auth-helper" } } },
+      },
+    );
+    for (const name of ["node", "auth-helper", "git"])
+      expect(
+        spawnSync(name, [], { cwd: repository, env: result.environment })
+          .status,
+      ).toBe(0);
+  },
+);

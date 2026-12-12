@@ -1205,7 +1205,9 @@ export function createCodexSecurityServer(): McpServer {
           ...modelSettings,
           parentSandbox,
           parentTurn: codexParentTurnFromExtra(extra),
-          pythonCommand: await resolvePythonCommand(),
+          pythonCommand: await resolvePythonCommand({
+            targetPath: begun.targetPath,
+          }),
           pluginRoot: PLUGIN_ROOT,
           log: logDeepScanEvent,
           handoffClaimToken,

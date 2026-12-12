@@ -83,7 +83,7 @@ import {
   type CodexCommand,
 } from "./runtime.js";
 import { gitMarkerRoot } from "./targets.js";
-import { inspectTrustedExecutable } from "./trusted-executable.js";
+import { inspectCodexTools } from "./trusted-executable.js";
 import {
   CODEX_SECURITY_THREAD_SOURCES,
   type CodexSecurityThreadSource,
@@ -598,8 +598,6 @@ export async function withReadOnlyCodex<T>(
     componentRoot =
       (await gitMarkerRoot(componentRepository, options.signal, "outermost")) ??
       componentRepository;
-    const git = await inspectTrustedExecutable("git", source, componentRoot);
-    source = environmentWithGit(source, git);
   }
   const homeConfig = await readCodexHomeConfig(source, options.signal);
   const homeExecutionConfig = resolveCodexProfile(homeConfig);
@@ -615,6 +613,11 @@ export async function withReadOnlyCodex<T>(
     deepMerge(structuredClone(homeExecutionConfig), resolved),
     configuredCodexHome(source),
   );
+  if (componentRoot !== undefined)
+    source = environmentWithGit(
+      source,
+      await inspectCodexTools(source, [componentRoot], providerConfig),
+    );
   const windows =
     resolveCodexProfile(overrides ?? {})["windows"] === undefined
       ? (homeExecutionConfig["windows"] ?? DEFAULT_CODEX_CONFIG["windows"])

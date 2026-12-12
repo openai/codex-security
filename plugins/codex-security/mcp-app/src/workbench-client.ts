@@ -74,7 +74,17 @@ export async function runWorkbench(
   input?: string | Buffer,
   options: WorkbenchOptions = {},
 ): Promise<JsonObject> {
+  const targetIndex = args.indexOf("--target-path");
+  const target =
+    targetIndex >= 0
+      ? args[targetIndex + 1]
+      : args
+          .find((arg) => arg.startsWith("--target-path="))
+          ?.slice("--target-path=".length);
   const pythonCommand = await resolvePythonCommand({
+    targetPath: target
+      ? resolve(PLUGIN_ROOT, target)
+      : process.env.CODEX_SECURITY_REPOSITORY,
     workingDirectory: PLUGIN_ROOT,
   });
   try {

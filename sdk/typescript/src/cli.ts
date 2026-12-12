@@ -471,6 +471,7 @@ import {
   DiffTarget,
   resolveRepositoryPath,
   enclosingGitWorktreeRoots,
+  gitProtectionRoots,
   gitMarkerRoot,
   normalizeRepository,
   trustedGitCommand,
@@ -479,6 +480,7 @@ import {
 } from "./targets.js";
 import {
   inspectTrustedExecutable,
+  inspectCodexTools,
   isWithin,
   resolveTrustedExecutable,
 } from "./trusted-executable.js";
@@ -1677,8 +1679,8 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
   async (command, args, repository, options) => {
     const executable = await resolveTrustedExecutable(
       command,
-      process.env,
-      repository,
+      { ...process.env, ...options?.environment },
+      [repository, ...(await gitProtectionRoots(repository))],
     );
     if (executable === null) {
       throw new CodexSecurityError(
@@ -1687,7 +1689,7 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
     }
     const result = execFile(executable.executable, [...args], {
       cwd: repository,
-      env: { ...executable.environment, ...options?.environment },
+      env: executable.environment,
       windowsHide: true,
       maxBuffer: Infinity,
     });
@@ -2073,7 +2075,13 @@ async function runCodexSkillProcess(
         (authentication.method === "command" ||
           asRecord(ambientConfig["model_providers"])?.[provider] !== undefined);
       let credentialConfig: JsonObject | undefined;
-      let selected = resolved.environment;
+      let selected = (
+        await inspectCodexTools(
+          resolved.environment,
+          protectedRoots,
+          resolved.config,
+        )
+      ).environment;
       args = [
         ...args,
         ...resolved.configOverrides.flatMap((value) => ["--config", value]),

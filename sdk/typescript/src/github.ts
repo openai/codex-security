@@ -4,6 +4,7 @@ import { promisify } from "node:util";
 import type { Octokit } from "@octokit/core";
 import { githubRepositoryParts } from "./github-identifiers.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
+import { gitProtectionRoots } from "./targets.js";
 import { resolveTrustedExecutable } from "./trusted-executable.js";
 import { isGitHubCloudHost, qualifiedBranch } from "./git-remote.js";
 
@@ -65,10 +66,11 @@ export async function createAuthenticatedGitHub(
   host = host.toLowerCase();
   let token = options.token;
   if (token === undefined) {
+    const directory = options.currentDirectory ?? process.cwd();
     const trusted = await resolveTrustedExecutable(
       "gh",
       options.environment ?? process.env,
-      options.currentDirectory ?? process.cwd(),
+      [directory, ...(await gitProtectionRoots(directory, options.signal))],
     );
     if (trusted === null) {
       throw new CodexSecurityError(

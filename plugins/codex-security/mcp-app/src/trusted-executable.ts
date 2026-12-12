@@ -1,6 +1,26 @@
-import { constants } from "node:fs";
+import { constants, existsSync } from "node:fs";
 import { access, realpath, stat } from "node:fs/promises";
-import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
+import {
+  delimiter,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
+
+/** A nested package can share executable search paths with its entire worktree. */
+export function enclosingToolRoot(
+  target: string,
+  exists: (path: string) => boolean = existsSync,
+) {
+  let root = target;
+  for (let directory = target; ; directory = dirname(directory)) {
+    if (exists(join(directory, ".git"))) root = directory;
+    if (dirname(directory) === directory) return root;
+  }
+}
 
 export interface TrustedExecutable {
   executable: string;
@@ -10,12 +30,12 @@ export interface TrustedExecutable {
 export type TraceTool = "git" | "opengrep" | "rg";
 
 export async function resolveTrustedExecutable(
-  name: TraceTool,
+  name: TraceTool | "python" | "python3",
   environment: Readonly<Record<string, string | undefined>>,
   protectedRoot: string,
 ): Promise<TrustedExecutable | null> {
-  const root = await realpath(protectedRoot).catch(() =>
-    resolve(protectedRoot),
+  const root = enclosingToolRoot(
+    await realpath(protectedRoot).catch(() => resolve(protectedRoot)),
   );
   const windows = process.platform === "win32";
   const searchPath =

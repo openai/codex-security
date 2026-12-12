@@ -9049,7 +9049,10 @@ if __name__ == "__main__":
       (key) => key.toLowerCase() === "path",
     );
     expect(keys).toEqual(["PATH"]);
-    expect(codex.env?.["PATH"]).toBe(expected.join(delimiter));
+    expect(codex.env?.["PATH"]).toBe(
+      expected.join(delimiter) ||
+        (process.platform === "win32" ? "" : "/dev/null"),
+    );
     expect(codex.env?.["CODEX_CLI_PATH"]).toBe(executable);
     expect(codex.codexPathOverride).toBe(
       process.platform === "win32"

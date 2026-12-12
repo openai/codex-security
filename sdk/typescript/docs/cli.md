@@ -1627,6 +1627,11 @@ explicit path that selects an executable. Use an absolute path or a `./`
 prefix for filenames beginning or ending in whitespace. Bare command names
 are trimmed before lookup.
 
+Install host tools outside the checkout. When the target is known, implicit
+lookup skips executables in its enclosing checkout, including links to those
+executables. A standalone plugin server can start before it knows the target.
+Start it with a trusted `PATH` or select trusted runtimes by absolute path.
+
 #### Helper Node runtime
 
 If macOS reports `different Team IDs` when loading `unix.node`, update the

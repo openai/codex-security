@@ -14,6 +14,30 @@ import {
   sep,
 } from "node:path";
 
+import { isRecord } from "./record.js";
+
+/** Native Codex and its plugin launchers inherit this search path. */
+export async function inspectCodexTools(
+  environment: NodeJS.ProcessEnv,
+  roots: readonly string[],
+  settings: Record<string, unknown>,
+): Promise<InspectedExecutable> {
+  const providers = settings["model_providers"];
+  const provider = isRecord(providers)
+    ? providers[String(settings["model_provider"])]
+    : undefined;
+  const auth = isRecord(provider) ? provider["auth"] : undefined;
+  const helper = isRecord(auth) ? auth["command"] : undefined;
+  const commands =
+    process.platform === "win32" ? ["node"] : ["dirname", "node"];
+  if (typeof helper === "string" && !/[\\/]/u.test(helper))
+    commands.push(helper);
+  for (const command of commands)
+    environment = (await inspectTrustedExecutable(command, environment, roots))
+      .environment;
+  return inspectTrustedExecutable("git", environment, roots);
+}
+
 export interface TrustedExecutable {
   executable: string;
   environment: Record<string, string | undefined>;
@@ -295,9 +319,7 @@ export async function inspectTrustedExecutable(
     entries.filter((entry) => !unsafeEntries.has(entry)).join(delimiter);
   // An empty POSIX PATH searches the current directory.
   sanitizedEnvironment["PATH"] =
-    campaign && process.platform !== "win32" && !filteredPath
-      ? "/dev/null"
-      : filteredPath;
+    process.platform !== "win32" && !filteredPath ? "/dev/null" : filteredPath;
   return { executable, environment: sanitizedEnvironment };
 }
 

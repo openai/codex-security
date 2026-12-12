@@ -762,6 +762,9 @@ test("form elicitation returns the caller's answers and logs failures without th
 });
 test("the packaged launcher starts without a system runtime and finds Python installed later", async (t) => {
   const { root: emptyPath, connect } = await fixture(t);
+  // The managed runtime must be outside the source being inspected.
+  const target = path.join(emptyPath, "repo");
+  await mkdir(target);
   const launcherPath = path.join(
     pluginRoot,
     "scripts",
@@ -791,7 +794,7 @@ test("the packaged launcher starts without a system runtime and finds Python ins
           "cmd.exe",
         ))
       : launcherPath,
-    cwd: emptyPath,
+    cwd: target,
     env: {
       CODEX_BROWSER_USE_NODE_PATH: undefined,
       CODEX_CLI_PATH: undefined,
@@ -826,7 +829,7 @@ test("the packaged launcher starts without a system runtime and finds Python ins
   );
   await server.reject(
     "inspect_codex_security_target",
-    { targetPath: emptyPath },
+    { targetPath: target },
     /late-managed-python/,
   );
 });

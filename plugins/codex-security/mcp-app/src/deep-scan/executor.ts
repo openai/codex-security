@@ -31,6 +31,10 @@ import {
   preflightProviderDefinitions,
   profileConfigOverrides,
 } from "../../../scripts/codex_profile.mjs";
+import {
+  protectedToolRoot,
+  protectedHostPathResolver,
+} from "../helpers/inventory-git.js";
 import { DEEP_SCAN_SETTINGS } from "../deep-scan-settings.js";
 import {
   configuredExecutableValue,
@@ -92,6 +96,7 @@ interface BoundCodexExecutable {
 
 interface CodexSdkWorkerRuntimeSettings {
   hasProviderEnvKey?: boolean;
+  authCommand?: string;
   environment?: Record<string, string>;
   config: Record<string, unknown>;
   preflightProviderOverrides?: string[];
@@ -142,6 +147,8 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
     }
     if (parentSandbox.pluginReadRoot !== undefined)
       childEnv.CODEX_SECURITY_PLUGIN_ROOT = parentSandbox.pluginReadRoot;
+    const target = this.modelSettings.artifactContext?.repoRoot;
+    if (target) filterWorkerPath(childEnv, target, runtimeSettings.authCommand);
     return { childEnv, runtimeSettings };
   }
 
@@ -207,14 +214,17 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       if (!binding) {
         binding = {
           signal,
-          promise: bindCodexExecutable(environment, cwd, signal).catch(
-            (error) => {
-              // An unsuccessful snapshot has not pinned an executable yet.
-              if (this.codexExecutable === binding)
-                this.codexExecutable = undefined;
-              throw error;
-            },
-          ),
+          promise: bindCodexExecutable(
+            environment,
+            cwd,
+            signal,
+            this.modelSettings.artifactContext?.repoRoot,
+          ).catch((error) => {
+            // An unsuccessful snapshot has not pinned an executable yet.
+            if (this.codexExecutable === binding)
+              this.codexExecutable = undefined;
+            throw error;
+          }),
         };
         this.codexExecutable = binding;
       }
@@ -887,10 +897,46 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
+function filterWorkerPath(
+  childEnv: NodeJS.ProcessEnv,
+  target: string,
+  authCommand?: string,
+) {
+  const trusted = protectedHostPathResolver(process.cwd(), [
+    protectedToolRoot(target),
+  ]);
+  const windows = process.platform === "win32";
+  const tools = ["codex", "git", "node"];
+  if (authCommand && isBareCommandName(authCommand)) tools.push(authCommand);
+  if (childEnv.CODEX_CLI_PATH && isBareCommandName(childEnv.CODEX_CLI_PATH))
+    tools.push(childEnv.CODEX_CLI_PATH);
+  const path = searchPathForPlatform(childEnv, process.platform);
+  const entries = (path?.split(delimiter) ?? []).flatMap((entry) => {
+    const directory =
+      entry && trusted(windows ? entry.replace(/^"(.*)"$/, "$1") : entry);
+    if (!directory || directory.includes(delimiter) || !existsSync(directory))
+      return [];
+    for (const tool of tools) {
+      for (const suffix of windows
+        ? ["", ".exe", ".com", ".cmd", ".bat"]
+        : [""]) {
+        const file = join(directory, tool + suffix);
+        if (existsSync(file) && !trusted(file)) return [];
+      }
+    }
+    return [directory];
+  });
+  if (windows)
+    for (const key of Object.keys(childEnv))
+      if (key.toUpperCase() === "PATH") delete childEnv[key];
+  childEnv.PATH = entries.join(delimiter) || (windows ? "" : "/dev/null");
+}
+
 async function bindCodexExecutable(
   env: NodeJS.ProcessEnv,
   originalCwd: string,
   signal?: AbortSignal,
+  target?: string,
 ): Promise<BoundCodexExecutable> {
   signal?.throwIfAborted();
   const path = resolveCodexPath(
@@ -899,6 +945,15 @@ async function bindCodexExecutable(
     process.arch,
     originalCwd,
   );
+  const configured = env.CODEX_CLI_PATH?.trim();
+  if (
+    target &&
+    (!configured || isBareCommandName(configured)) &&
+    !protectedHostPathResolver(originalCwd, [protectedToolRoot(target)])(path)
+  )
+    throw new DeepScanNonRetryableError(
+      "Codex is not available on a trusted PATH.",
+    );
   const identity = await codexExecutableIdentity(path);
   signal?.throwIfAborted();
   if (process.platform !== "win32") return { path, identity };
@@ -1104,6 +1159,12 @@ export async function workerRuntimeSettings(
         typeof providerId === "string"
           ? nativeProfileConfig.model_providers[providerId]
           : undefined;
+      if (
+        isRecord(provider) &&
+        isRecord(provider.auth) &&
+        typeof provider.auth.command === "string"
+      )
+        settings.authCommand = provider.auth.command;
       if (
         isRecord(provider) &&
         typeof provider.env_key === "string" &&

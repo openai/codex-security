@@ -165,6 +165,30 @@ try {
     );
     const previousPath = process.env.PATH;
     try {
+      const checkout = path.join(executableFixtureRoot, "source");
+      const targetPath = path.join(checkout, "package");
+      const alias = path.join(executableFixtureRoot, "alias");
+      await mkdir(targetPath, { recursive: true });
+      await mkdir(path.join(checkout, ".git"));
+      await mkdir(alias);
+      await writeFile(path.join(checkout, "python3"), "#!/bin/sh\nexit 82\n", {
+        mode: 0o700,
+      });
+      await symlink(
+        path.join(checkout, "python3"),
+        path.join(alias, "python3"),
+      );
+      process.env.PATH = [alias, checkout, trusted].join(path.delimiter);
+      const implicit = await resolvePythonCommand({
+        targetPath,
+        configuredPython: "",
+        cacheDirectory: executableFixtureRoot,
+      });
+      assert.equal(
+        await runPythonWithInput(implicit, [], "", "fixture"),
+        "trusted",
+      );
+
       process.env.PATH = [trusted, executableFixtureRoot].join(path.delimiter);
       const command = await resolvePythonCommand({
         configuredPython: "python3 ",

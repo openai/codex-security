@@ -143,7 +143,9 @@ async function diffCandidateSources(
       );
     }
   });
-  const python = context.pythonCommand ?? (await resolvePythonCommand());
+  const python =
+    context.pythonCommand ??
+    (await resolvePythonCommand({ targetPath: context.repoRoot }));
   const output = await runPythonWithInput(
     python,
     [
