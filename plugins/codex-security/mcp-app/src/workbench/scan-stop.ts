@@ -26,6 +26,7 @@ import {
 } from "./usage-merge";
 import { parseUsageJson, UsageRequiresPython } from "./usage-values";
 import { scopeCount } from "./scope-count";
+import { missingParentFindings } from "./scan-availability";
 import { savedWorkers } from "./worker-observation";
 import {
   prepareRetention,
@@ -157,6 +158,7 @@ async function stopLocked(db: DatabaseSync, state: string, request: Stop) {
   const workers = savedWorkers(db, scanId);
   const now = timestamp();
   let publish: (() => Promise<void>) | undefined;
+  let missingFindings = false;
   if (owner.row.status === "running") {
     try {
       requireEmptyDrafts(db, scanId, dir, workers);
@@ -167,7 +169,10 @@ async function stopLocked(db: DatabaseSync, state: string, request: Stop) {
         completedAt: now,
         message: failure ? stripScanText(request.message) : undefined,
       }).catch(() => undefined);
-      if (!publish) return defer;
+      if (!publish) {
+        if (!missingParentFindings(db, scanId, dir)) return defer;
+        missingFindings = true;
+      }
     }
   }
   if (!(await stoppedContext(db, scanId))) return defer;
@@ -187,7 +192,15 @@ async function stopLocked(db: DatabaseSync, state: string, request: Stop) {
     if (version() !== before) return false;
     const current = authorize(db, request);
     if (current.row.status === "running") {
-      if (!publish) requireEmptyDrafts(db, scanId, dir, workers);
+      if (missingFindings) {
+        if (!missingParentFindings(db, scanId, dir)) return false;
+        const warning =
+          "Could not read the saved parent draft: Saved parent findings: expected a file inside the scan directory";
+        db.prepare(
+          `UPDATE scans SET completion_warnings_json=json_insert(completion_warnings_json,'$[#]',?)
+            WHERE id=? AND NOT EXISTS (SELECT 1 FROM json_each(completion_warnings_json) WHERE value=?)`,
+        ).run(warning, scanId, warning);
+      } else if (!publish) requireEmptyDrafts(db, scanId, dir, workers);
       transition(db, request, now, count);
     }
     return true;
