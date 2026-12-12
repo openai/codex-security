@@ -310,6 +310,11 @@ const sealedScopes = [
       "~",
     ],
   },
+  {
+    name: "a folder and a file in that folder",
+    paths: ["service-a", "service-a/index.ts"],
+    files: [],
+  },
   ...(process.platform === "win32"
     ? []
     : [
@@ -593,6 +598,7 @@ test("the protocol rejects the entire selection with a typed reason before execu
     ["scope_syntax", [...syntax, "../escape"]],
     ["scope_outside_repository", ["escape"]],
     ["scope_alias", ["alias", "root-alias"]],
+    ["scope_missing", ["service-a/index.ts/child"]],
     ["scope_missing", posix ? ["missing", " ", " service-a "] : ["missing"]],
   ] as const) {
     for (const path of paths)
@@ -915,6 +921,37 @@ test("hosted exclusions are normalized, sealed, and checked before dispatch", as
   ).rejects.toMatchObject({ reason: "scope_syntax" });
   expect(rejected.run).not.toHaveBeenCalled();
 });
+
+test("a path only present on disk cannot enter the frozen scope", async () => {
+  const input = await fixture();
+  const path = "service-a/local.ts";
+  await appendFile(join(input.repository, path), "untracked");
+  expect(
+    await protocolError({ ...input, scope: { paths: ["service-a", path] } }),
+  ).toMatchObject({
+    data: { reason: "scope_missing" },
+  });
+});
+
+test.each([false, true])(
+  "a tracked edit at unchanged HEAD fails hosted execution (diff=%s)",
+  async (diff) => {
+    const input = await fixture();
+    if (diff) {
+      delete input.scope;
+      input.baseRevision = input.revision;
+      git(input.repository, "commit", "--allow-empty", "-qm", "next");
+      input.revision = git(input.repository, "rev-parse", "HEAD");
+    }
+    const result = await runHostedScan(input, {
+      executor: draftExecutor(() =>
+        appendFile(join(input.repository, "service-a/index.ts"), "changed"),
+      ),
+    });
+    expect(result.status).toBe("failed");
+    expect(result.artifacts).toEqual([]);
+  },
+);
 
 test("a changed checkout cannot produce accepted completed output", async () => {
   const input = await fixture();
