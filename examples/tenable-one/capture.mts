@@ -21,7 +21,7 @@ const aliases = {
 type Chunks = AsyncIterable<readonly [string, Uint8Array]>;
 const blank = /^[\p{White_Space}\u001c-\u001f]*$/u;
 
-// Like csv.reader(strict=True), a quote only opens at the start of a field.
+// A quote only opens at the start of a field.
 // Keep embedded newlines intact, including CRLF, and track physical line numbers.
 function* records(bytes: Uint8Array) {
   const csv = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
@@ -34,18 +34,17 @@ function* records(bytes: Uint8Array) {
       for (;;) {
         let value = "";
         if (csv[pos] === '"') {
-          pos++;
+          const start = ++pos;
           for (;;) {
             const end = csv.indexOf('"', pos);
             if (end === -1) throw new Error("unexpected end of data");
-            value += csv.slice(pos, end);
             pos = end + 1;
             if (csv[pos] !== '"') break;
-            value += '"';
             pos++;
           }
           if (pos < csv.length && !",\r\n".includes(csv[pos]!))
             throw new Error("',' expected after '\"'");
+          value = csv.slice(start, pos - 1).replaceAll('""', '"');
           for (const _ of value.matchAll(/\r\n|[\r\n]/gu)) line++;
         } else {
           separator.lastIndex = pos;
@@ -69,9 +68,10 @@ function* records(bytes: Uint8Array) {
 
 async function* rows(
   chunks: Chunks,
-  required: string[],
+  kind: "asset" | "finding",
   sourceColumns: string[] = [],
 ) {
+  const required = kind === "asset" ? assetFields : findingFields;
   let first: string | undefined;
   for await (const [path, bytes] of chunks) {
     const reader = records(bytes);
@@ -81,7 +81,7 @@ async function* rows(
     const missing = new Set(
       sourceColumns.filter((column) => !index.has(column)),
     );
-    if (required === findingFields) {
+    if (kind === "finding") {
       for (const [source, name] of Object.entries(aliases))
         if (index.has(source) && !index.has(name))
           index.set(name, index.get(source)!);
@@ -120,7 +120,7 @@ async function* rows(
 
 export async function readAsset(chunks: Chunks, id: string, exact = false) {
   let asset: Selection["asset"] | undefined;
-  for await (const { get, selected, context } of rows(chunks, assetFields)) {
+  for await (const { get, selected, context } of rows(chunks, "asset")) {
     if (get("asset_id").toLowerCase() !== id) {
       if (exact)
         throw new Error(context + ": API returned an unrequested asset");
@@ -152,7 +152,7 @@ export async function readFindings(
   const findings = new Map<string, Selection["findings"][number]>();
   for await (const { get, selected, context } of rows(
     chunks,
-    findingFields,
+    "finding",
     [path, line].filter(Boolean),
   )) {
     if (get("asset_id").toLowerCase() !== id)
@@ -246,12 +246,12 @@ if (import.meta.main ?? import.meta.filename === process.argv[1])
       const { "asset-id": id, "repository-url": url, output, assets } = values;
       if (!id || !url || !output || !assets || !values.findings)
         throw new Error(usage);
-      let paths: string[] = [];
+      const paths: string[] = [];
       let collecting = false;
       for (const token of tokens) {
         if (token.kind === "option") {
           collecting = token.name === "findings";
-          if (collecting) paths = [token.value!];
+          if (collecting) paths.push(token.value!);
         } else if (token.kind === "positional" && collecting)
           paths.push(token.value);
         else throw new Error(usage);

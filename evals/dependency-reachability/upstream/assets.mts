@@ -15,7 +15,7 @@ import {
 import { dirname, join, posix } from "node:path";
 import { pipeline } from "node:stream/promises";
 import pins from "./assets.json" with { type: "json" };
-import { default as lock } from "./fixtures/mime-receiver/artifacts.json" with { type: "json" };
+import lock from "./fixtures/mime-receiver/artifacts.json" with { type: "json" };
 
 const assets = new Map(Object.entries(pins));
 const packages = new Map(
@@ -77,8 +77,7 @@ async function fetchAssets(cache: string) {
       } finally {
         await rm(tmp, { recursive: true, force: true });
       }
-    }
-    await cached(cache, name);
+    } else await cached(cache, name);
     console.log(name);
   }
 }
@@ -143,7 +142,7 @@ async function extractSource(archive: string, destination: string) {
   return join(destination, roots[0].name);
 }
 
-async function materialize(
+export async function materialize(
   cache: string,
   destination: string,
   scenario: Source & { stage: Stage[] },
@@ -218,14 +217,22 @@ async function materialize(
     }
     await writeFile(dest, content, { flag: "wx" });
   }
-  console.log(checkout);
+  return checkout;
 }
 
-const [command, cache, destination, ...rest] = process.argv.slice(2);
-if (command === "fetch" && cache && !destination) await fetchAssets(cache);
-else if (command === "materialize" && cache && destination && !rest.length)
-  await materialize(cache, destination, JSON.parse(readFileSync(0, "utf8")));
-else
-  throw Error(
-    "Usage: node assets.mts fetch CACHE | materialize CACHE DESTINATION",
-  );
+if (import.meta.main ?? import.meta.filename === process.argv[1]) {
+  const [command, cache, destination, ...rest] = process.argv.slice(2);
+  if (command === "fetch" && cache && !destination) await fetchAssets(cache);
+  else if (command === "materialize" && cache && destination && !rest.length)
+    console.log(
+      await materialize(
+        cache,
+        destination,
+        JSON.parse(readFileSync(0, "utf8")),
+      ),
+    );
+  else
+    throw Error(
+      "Usage: node assets.mts fetch CACHE | materialize CACHE DESTINATION",
+    );
+}

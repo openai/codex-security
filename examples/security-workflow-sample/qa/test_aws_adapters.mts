@@ -20,6 +20,11 @@ test("deployed entry points respect negative controls", (t) => {
     order({ requestContext: { http: { method: "POST" } } }).statusCode,
     405,
   );
+  const response = order({
+    rawPath: "/api/orders",
+    headers: { Authorization: "Bearer demo-acme", authorization: "invalid" },
+  });
+  assert.equal(response.statusCode, 401);
   assert.deepEqual(billing({ authorized_tenant_id: "beacon" }), {
     tenant_id: "acme",
     balance_cents: 500,

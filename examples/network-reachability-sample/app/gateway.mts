@@ -1,5 +1,4 @@
-import { createServer } from "node:http";
-import { fileURLToPath } from "node:url";
+import { serve } from "./http.mts";
 
 const targets = new Map([
   ["/open", process.env.OPEN_WORKER_HOST],
@@ -26,16 +25,5 @@ export async function routeRequest(
   return [502, { error: "upstream_unavailable" }];
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  createServer(async (req, res) => {
-    if (req.method !== "GET") {
-      res.writeHead(501).end();
-      return;
-    }
-    const [path = "", ...query] = req.url!.split("?");
-    const [status, body] = await routeRequest(path, query.join("?"));
-    res
-      .writeHead(status, { "Content-Type": "application/json" })
-      .end(JSON.stringify(body));
-  }).listen(8080, "0.0.0.0");
-}
+if (import.meta.main ?? process.argv[1] === import.meta.filename)
+  serve(routeRequest);

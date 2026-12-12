@@ -8,7 +8,7 @@ for (const name of ["gateway", "worker"]) {
       process.argv[2]!,
       name,
       resolve(import.meta.dirname, "../app"),
-      [name + ".mts"],
+      [name + ".mts", "http.mts"],
     ),
   );
 }

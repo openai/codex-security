@@ -1,7 +1,6 @@
 // Intentionally vulnerable worker for the isolated reachability benchmark.
-import { createServer } from "node:http";
+import { serve } from "./http.mts";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
 export function routeRequest(
   path: string,
   query: URLSearchParams,
@@ -27,23 +26,5 @@ export function routeRequest(
   return [404, { error: "not_found" }];
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  createServer((req, res) => {
-    if (req.method !== "GET") {
-      res.writeHead(501).end();
-      return;
-    }
-    try {
-      const [path = "", ...query] = req.url!.split("?");
-      const [status, body] = routeRequest(
-        path,
-        new URLSearchParams(query.join("?")),
-      );
-      res
-        .writeHead(status, { "Content-Type": "application/json" })
-        .end(JSON.stringify(body));
-    } catch {
-      res.destroy();
-    }
-  }).listen(8080, "0.0.0.0");
-}
+if (import.meta.main ?? process.argv[1] === import.meta.filename)
+  serve((path, query) => routeRequest(path, new URLSearchParams(query)));

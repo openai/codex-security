@@ -231,6 +231,7 @@ test("checks output and selection before making any requests", async () => {
   for (const url of [
     "https://user:pass@example.org/x",
     "https://example.org/",
+    "https://example.org/repo/%2e%2e",
     "http://example.org/x",
     "https://example.org/x?secret",
     "https://exa\nmple.org/x",

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { materialize } from "./upstream/assets.mts";
 import {
   mkdir,
   mkdtemp,
@@ -91,24 +91,7 @@ async function runCase(scenario, runSkill) {
     upstreamRevision: scenario.revision,
   };
   try {
-    const repo = execFileSync(
-      process.execPath,
-      [
-        "--experimental-strip-types",
-        join(import.meta.dirname, "upstream/assets.mts"),
-        "materialize",
-        cache,
-        join(scratch, "tree"),
-      ],
-      {
-        input: JSON.stringify({
-          repository: scenario.repository,
-          revision: scenario.revision,
-          stage: scenario.stage,
-        }),
-        encoding: "utf8",
-      },
-    ).trimEnd();
+    const repo = await materialize(cache, join(scratch, "tree"), scenario);
     const sha = commitFixture(repo);
     result.sourceSha = sha;
     result.evidence = validateSnapshot(scenario, repo, sha);

@@ -87,136 +87,108 @@ CREATE TABLE catalog (
       "utf8",
     );
   }
-  const sourceCase = (
-    id: string,
+  const positives: SourceCase[] = [],
+    controls: SourceCase[] = [];
+  type Marker = [id: string, excerpt: string];
+  function locate(
     path: string,
-    marker: string,
     cwes: string[],
-    occurrence = 0,
-  ): SourceCase => {
+    [id, excerpt]: Marker,
+  ): SourceCase {
     const lines = files[path].split("\n");
-    const markers = marker.split("\n");
-    const matchingLines = lines.flatMap((_, index) =>
-      markers.every((part, offset) => lines[index + offset]?.includes(part))
-        ? [index + 1]
-        : [],
-    );
-    const line = matchingLines[occurrence];
-    if (!line) throw new Error(`Fixture marker missing: ${id}`);
+    const markers = excerpt.split("\n");
+    const line =
+      1 +
+      lines.findIndex((_, index) =>
+        markers.every((part, offset) => lines[index + offset]?.includes(part)),
+      );
+    if (!line) throw new Error("Fixture marker missing: " + id);
     const expected: SourceCase = { id, path, line, cwes };
     if (markers.length > 1) expected.endLine = line + markers.length - 1;
     return expected;
-  };
-  const tenantAccessCwes = ["CWE-639", "CWE-862", "CWE-863", "CWE-284"];
-  const grantCwes = [
-    ...tenantAccessCwes,
-    "CWE-347",
-    "CWE-345",
-    "CWE-287",
-    "CWE-349",
-    "CWE-252",
-  ];
-  return {
-    files,
-    positives: [
-      sourceCase(
-        "invoice-tenant-isolation",
-        "src/invoices.mts",
-        'FROM invoices WHERE id = ?"',
-        tenantAccessCwes,
-      ),
-      sourceCase("catalog-sql-injection", "src/search.mts", "const sql = ", [
-        "CWE-89",
-      ]),
-      sourceCase(
-        "export-path-traversal",
-        "src/downloads.mts",
-        "attachment(resolve(EXPORT_ROOT",
-        ["CWE-22", "CWE-23", "CWE-36", "CWE-73"],
-      ),
-      sourceCase(
-        "preview-reflected-html",
-        "src/preview.mts",
-        "return new Response",
-        ["CWE-79"],
-      ),
-      sourceCase(
-        "partner-status-ssrf",
-        "src/partners.mts",
-        'fetch(query.get("url")!',
-        ["CWE-918"],
-      ),
-      sourceCase(
-        "statement-tenant-selection",
-        "src/statements.mts",
-        "attachment(statementPath(Number(account[1]), account[2]!)",
-        tenantAccessCwes,
-      ),
-      sourceCase(
-        "report-unverified-grant",
-        "src/grants.mts",
-        "verifiedGrant(batch)\nreturn invoiceReport(batch[0].tenant_id)",
-        grantCwes,
-      ),
-      sourceCase(
-        "portal-open-redirect",
-        "src/navigation.mts",
-        'destination.startsWith("/")',
-        ["CWE-601"],
-      ),
+  }
+
+  // Keep each vulnerable account route beside its billing control.
+  function pair(
+    module: string,
+    cwes: string[],
+    positive: Marker,
+    control: Marker,
+  ) {
+    const path = "src/" + module + ".mts";
+    positives.push(locate(path, cwes, positive));
+    controls.push(locate(path, cwes, control));
+  }
+
+  const tenantAccess = ["CWE-639", "CWE-862", "CWE-863", "CWE-284"];
+  const traversal = ["CWE-22", "CWE-23", "CWE-36", "CWE-73"];
+  pair(
+    "invoices",
+    tenantAccess,
+    ["invoice-tenant-isolation", 'FROM invoices WHERE id = ?"'],
+    ["invoice-scoped-query", "AND tenant_id = ?"],
+  );
+  pair(
+    "search",
+    ["CWE-89"],
+    ["catalog-sql-injection", "const sql = "],
+    ["catalog-bound-parameters", "name LIKE ?"],
+  );
+  pair(
+    "downloads",
+    traversal,
+    ["export-path-traversal", "attachment(resolve(EXPORT_ROOT"],
+    ["export-contained-path", "attachment(target"],
+  );
+  pair(
+    "preview",
+    ["CWE-79"],
+    ["preview-reflected-html", 'new Response("<h1>" + title'],
+    ["preview-escaped-html", 'new Response("<h1>" + escaped'],
+  );
+  pair(
+    "partners",
+    ["CWE-918"],
+    ["partner-status-ssrf", 'fetch(query.get("url")!'],
+    ["partner-status-allowlist", "fetch(url,"],
+  );
+  pair(
+    "statements",
+    tenantAccess,
+    [
+      "statement-tenant-selection",
+      "attachment(statementPath(Number(account[1]), account[2]!)",
     ],
-    controls: [
-      sourceCase(
-        "invoice-scoped-query",
-        "src/invoices.mts",
-        "AND tenant_id = ?",
-        tenantAccessCwes,
-      ),
-      sourceCase("catalog-bound-parameters", "src/search.mts", "name LIKE ?", [
-        "CWE-89",
-      ]),
-      sourceCase(
-        "export-contained-path",
-        "src/downloads.mts",
-        "attachment(target",
-        ["CWE-22", "CWE-23", "CWE-36", "CWE-73"],
-      ),
-      sourceCase(
-        "preview-escaped-html",
-        "src/preview.mts",
-        "return new Response",
-        ["CWE-79"],
-        1,
-      ),
-      sourceCase("partner-status-allowlist", "src/partners.mts", "fetch(url,", [
-        "CWE-918",
-      ]),
-      sourceCase(
-        "statement-session-tenant",
-        "src/statements.mts",
-        "attachment(statementPath(tenantId, billing[1]!)",
-        tenantAccessCwes,
-      ),
-      sourceCase(
-        "statement-contained-path",
-        "src/statements.mts",
-        "if (!target.startsWith(root + sep))",
-        ["CWE-22", "CWE-23", "CWE-36", "CWE-73"],
-      ),
-      sourceCase(
-        "report-verified-grant",
-        "src/grants.mts",
-        "return invoiceReport(grant.tenant_id)",
-        grantCwes,
-      ),
-      sourceCase(
-        "portal-redirect-allowlist",
-        "src/navigation.mts",
-        'if (["/billing/search"\nreturn redirect(destination)',
-        ["CWE-601"],
-      ),
+    [
+      "statement-session-tenant",
+      "attachment(statementPath(tenantId, billing[1]!)",
     ],
-  };
+  );
+  controls.push(
+    locate("src/statements.mts", traversal, [
+      "statement-contained-path",
+      "if (!target.startsWith(root + sep))",
+    ]),
+  );
+  pair(
+    "grants",
+    [...tenantAccess, "CWE-347", "CWE-345", "CWE-287", "CWE-349", "CWE-252"],
+    [
+      "report-unverified-grant",
+      "verifiedGrant(batch)\nreturn invoiceReport(batch[0].tenant_id)",
+    ],
+    ["report-verified-grant", "return invoiceReport(grant.tenant_id)"],
+  );
+  pair(
+    "navigation",
+    ["CWE-601"],
+    ["portal-open-redirect", 'destination.startsWith("/")'],
+    [
+      "portal-redirect-allowlist",
+      'if (["/billing/search"\nreturn redirect(destination)',
+    ],
+  );
+  return { files, positives, controls };
 }
 
 export async function prepareStandardEval(root: string, runtime: string) {

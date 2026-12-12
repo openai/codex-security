@@ -5,7 +5,11 @@ import { submit } from "./gateway.mts";
 
 const jobs: Buffer[] = [];
 await submit(readFileSync(0), jobs);
-execFileSync(process.execPath, [join(import.meta.dirname, "worker.mts")], {
-  input: jobs.shift(),
-  stdio: ["pipe", "inherit", "inherit"],
-});
+execFileSync(
+  process.execPath,
+  ["--experimental-strip-types", join(import.meta.dirname, "worker.mts")],
+  {
+    input: jobs.shift(),
+    stdio: ["pipe", "inherit", "inherit"],
+  },
+);

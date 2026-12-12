@@ -21,28 +21,21 @@ export function uuid(value: string) {
     .replaceAll("-", "")
     .toLowerCase();
   if (!/^[a-f0-9]{32}$/u.test(hex)) throw new Error("Invalid UUID");
-  return [
-    hex.slice(0, 8),
-    hex.slice(8, 12),
-    hex.slice(12, 16),
-    hex.slice(16, 20),
-    hex.slice(20),
-  ].join("-");
+  return hex.replace(/(.{8})(.{4})(.{4})(.{4})(.{12})/u, "$1-$2-$3-$4-$5");
 }
 
 function validateRepository(url: string) {
   // Check the original spelling too. URL parsers repair slashes and discard controls.
-  const match = /^https:\/\/([^/?#]+)(\/[^?#]*)?$/iu.exec(url);
+  const parsed = URL.parse(url);
   if (
-    !match ||
-    match[1]!.includes("@") ||
-    /[\\\p{Cc}\u2028\u2029]/u.test(url) ||
-    !URL.canParse(url)
+    !parsed ||
+    !/^https:\/\/[^/?#@]+(?:\/[^?#]*)?$/iu.test(url) ||
+    /[\\\p{Cc}\u2028\u2029]/u.test(url)
   )
     throw new Error(
       "--repository-url must be a sanitized HTTPS URL without credentials, query or fragment",
     );
-  if (!match[2]?.replaceAll("/", ""))
+  if (!parsed.pathname.replaceAll("/", ""))
     throw new Error("--repository-url must include a repository path");
 }
 

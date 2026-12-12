@@ -20,7 +20,7 @@ export function handler(event: Event) {
     (event.rawPath ?? "/") +
     (event.rawQueryString ? "?" + event.rawQueryString : "");
   const authorization =
-    Object.entries(event.headers ?? {}).find(
+    Object.entries(event.headers ?? {}).findLast(
       ([name]) => name.toLowerCase() === "authorization",
     )?.[1] ?? "";
   const db = createDatabase();
