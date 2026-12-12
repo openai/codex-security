@@ -1,3 +1,4 @@
+import { authorizeContext } from "./scan-owner";
 import { lstatSync } from "node:fs";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { parseJson, requireFiniteNumbers } from "../helpers/json";
@@ -139,6 +140,8 @@ export type ScanContextRequest = {
   scanId: string;
   occurrenceId?: string;
   includeCoverageDetails?: boolean;
+  modelThreadId?: string;
+  contextClaimToken?: string;
 };
 
 // Capture the database snapshot synchronously. Only the optional artifact
@@ -234,15 +237,17 @@ export async function getScan(
       throw new Error("Scan ID prefixes must be at least eight characters.");
     throw new Error("Codex Security scan not found.");
   }
-  const render = await readHistory(path, false, (database) =>
-    scanContext(
+  const render = await readHistory(path, false, (database) => {
+    const id = resolveScanId(database, request.scanId);
+    authorizeContext(database, id, request);
+    return scanContext(
       database,
-      resolveScanId(database, request.scanId),
+      id,
       request.occurrenceId,
       pluginRoot,
       request.includeCoverageDetails ?? false,
-    ),
-  );
+    );
+  });
   const result = typeof render === "function" ? await render() : undefined;
   return result ?? { requiresPython: true };
 }

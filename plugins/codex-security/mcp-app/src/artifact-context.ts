@@ -12,6 +12,7 @@ export type RunArtifactWorkbench = (
 ) => Promise<Record<string, unknown>>;
 
 export interface ScanArtifactContextOptions {
+  savedScanCommand?: typeof import("./workbench-client.js").savedScanCommand;
   requireRunning?: boolean;
   command?: "get-scan" | "prepare-scan-draft";
   requireClaim?: boolean;
@@ -35,12 +36,11 @@ export async function createScanArtifactContext(
     );
   }
 
-  const result = await runWorkbench(
-    workbenchArgs(options.command ?? "get-scan", {
-      scanId,
-      modelThreadId: options.modelThreadId,
-    }),
-  );
+  const command = options.command ?? "get-scan";
+  const fields = { scanId, modelThreadId: options.modelThreadId };
+  const result = options.savedScanCommand
+    ? await options.savedScanCommand(command, fields, runWorkbench)
+    : await runWorkbench(workbenchArgs(command, fields));
   const scan = scanRecord(result, scanId);
   const progress = asRecord(scan.progress);
   const status =
