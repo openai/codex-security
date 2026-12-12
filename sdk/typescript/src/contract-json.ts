@@ -1,0 +1,68 @@
+/* Generated from plugin contract-json.ts. Run `pnpm generate:models`. */
+// Preserve integral float spellings in retained documents (8.0 versus 8).
+const decimals = new WeakMap<object, Set<string>>();
+export function parseContractJson(bytes: Buffer): unknown {
+  return JSON.parse(
+    new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+    function (key, value, context?: { source?: string }) {
+      if (Number.isInteger(value) && /[eE.]/u.test(context?.source ?? "")) {
+        const fields = decimals.get(this) ?? new Set<string>();
+        decimals.set(this, fields.add(key));
+      }
+      return value;
+    },
+  );
+}
+
+export function normalizeIntegerField(row: object, key: string) {
+  decimals.get(row)?.delete(key);
+}
+
+// Seal and checkpoint digests bind the exact bytes emitted by json.dumps.
+// JSON.stringify would reorder numeric member names after sorting.
+export function contractJson(value: unknown, pretty = false): string {
+  function write(item: unknown, depth: number, decimal = false): string {
+    if (typeof item === "number") {
+      if (!Number.isFinite(item))
+        throw new TypeError("Expected a finite JSON number.");
+      if (decimal && Number.isSafeInteger(item))
+        return Object.is(item, -0) ? "-0.0" : String(item) + ".0";
+      if (item && Math.abs(item) < 1e-4)
+        return item.toExponential().replace(/e-(\d)$/u, "e-0$1");
+      return JSON.stringify(item);
+    }
+    if (item === null || typeof item !== "object") return JSON.stringify(item);
+    const array = Array.isArray(item);
+    const fields = decimals.get(item);
+    const entries = array
+      ? item.map((element, index) =>
+          write(element, depth + 1, fields?.has(String(index))),
+        )
+      : Object.entries(item)
+          .filter(([, element]) => element !== undefined)
+          .sort(([a], [b]) => Buffer.compare(Buffer.from(a), Buffer.from(b)))
+          .map(
+            ([key, element]) =>
+              JSON.stringify(key) +
+              (pretty ? ": " : ":") +
+              write(element, depth + 1, fields?.has(key)),
+          );
+    const pad = pretty && entries.length ? "\n" + "  ".repeat(depth) : "";
+    const gap = pad && pad + "  ";
+    return (
+      (array ? "[" : "{") +
+      gap +
+      entries.join("," + gap) +
+      pad +
+      (array ? "]" : "}")
+    );
+  }
+  return write(value, 0).replace(
+    /[\u007f-\uffff]/g,
+    (unit) => "\\u" + unit.charCodeAt(0).toString(16).padStart(4, "0"),
+  );
+}
+
+export function canonicalManifestBytes(value: unknown): Buffer {
+  return Buffer.from(contractJson(value, true) + "\n");
+}

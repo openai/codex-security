@@ -1,7 +1,7 @@
 /* Generated from plugin contract-values.ts. Run `pnpm generate:models`. */
 import { hash } from "node:crypto";
 import { isAbsolute, posix } from "node:path";
-import type { Finding } from "./models.js";
+import type { Finding, FindingLocation } from "./models.js";
 import { isWindowsUnsafePathComponent } from "./windows-path.js";
 
 export class SealedContractError extends Error {
@@ -108,4 +108,22 @@ export function deriveFindingIdentity(
       primary: fingerprint,
     },
   };
+}
+
+export function primaryLocation(finding: Finding): FindingLocation {
+  return (
+    finding.locations.find((entry) => entry.role === "root_control") ??
+    finding.locations[0]!
+  );
+}
+
+export function explicitCandidateIds(finding: Finding) {
+  return [finding.provenance["candidateId"], finding.extensions?.candidateId];
+}
+
+export function explicitCandidateId(finding: Finding): string | undefined {
+  return explicitCandidateIds(finding).find(
+    (value): value is string =>
+      typeof value === "string" && value.trim() !== "",
+  );
 }
