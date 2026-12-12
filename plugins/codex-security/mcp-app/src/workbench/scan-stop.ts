@@ -121,11 +121,7 @@ async function stoppedCost(
   const cost = JSON.parse(String(value!.cost)) as string | null;
   const raw =
     cost === null ? undefined : parseUsageJson(Buffer.from(cost), true);
-  const previous = !isRecord(raw)
-    ? {}
-    : "usage" in raw
-      ? { ...raw, costObservedAt: raw.costObservedAt ?? null }
-      : { cost: raw };
+  const previous = !isRecord(raw) ? {} : "usage" in raw ? raw : { cost: raw };
   const usage = await collectScanUsage(
     db,
     state,

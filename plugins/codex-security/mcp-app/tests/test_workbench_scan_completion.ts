@@ -167,6 +167,36 @@ test(
     );
     assert.deepEqual(await native("complete-scan"), completed);
     assert.deepEqual(completed, await command("complete-scan", { scanId }));
+    // Legacy prices have no timestamp even when their token reading is newer.
+    const cost = {
+      inputTokens: 8,
+      outputTokens: 2,
+      cachedInputTokens: 0,
+      cacheWriteInputTokens: 0,
+    };
+    const price = (estimatedUsd: number, observedAt: string) =>
+      JSON.stringify({
+        cost: { ...cost, estimatedUsd, model: "fixture" },
+        usage: {
+          ...cost,
+          source: "codex_runtime",
+          coverage: "complete",
+          observedAt,
+          totalTokens: 10,
+          reasoningOutputTokens: 0,
+          threadCount: 1,
+        },
+      });
+    const stored = price(2, "2026-01-02T00:00:00Z");
+    const costJson = price(1, "2026-01-01T00:00:00Z");
+    const reset = () =>
+      db.prepare("UPDATE scans SET cost_json=? WHERE id=?").run(stored, scanId);
+    reset();
+    const reference = await command("complete-scan", { scanId, costJson });
+    reset();
+    const repriced = await native("complete-scan", { costJson });
+    assert.equal(reference.scan.cost.estimatedUsd, 1);
+    assert.deepEqual(repriced, reference);
     await writeFile(manifest, Buffer.concat([sealed, Buffer.from(" ")]));
     await assert.rejects(native("complete-scan"), /changed after completion/);
   },
