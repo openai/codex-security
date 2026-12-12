@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstat, mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { gitProtectionRoots } from "./targets.js";
 import { stdin } from "node:process";
 import { Writable } from "node:stream";
 import type { Octokit } from "@octokit/core";
@@ -130,16 +131,25 @@ export function createBulkScanDiscoveryDependencies(options: {
 export async function runBulkScanWizard(
   dependencies: BulkScanDiscoveryDependencies,
   signal?: AbortSignal,
-  defaultOutputDir = "./security-scans",
+  defaultOutputDir?: string,
 ): Promise<BulkScanWizardResult | null> {
   const { prompt } = dependencies;
   if (!prompt.isInteractive()) {
     throw new Error(
-      "Interactive repository selection requires a terminal. Provide a CSV with 'codex-security bulk-scan repositories.csv --output-dir ./security-scans'.",
+      "Interactive repository selection requires a terminal. Provide a CSV with 'codex-security bulk-scan repositories.csv --output-dir /path/outside/checkout'.",
     );
   }
   signal?.throwIfAborted();
 
+  if (defaultOutputDir === undefined) {
+    const [root] = await gitProtectionRoots(
+      dependencies.currentDirectory(),
+      signal,
+    );
+    defaultOutputDir = root
+      ? join(dirname(root), "security-scans")
+      : "./security-scans";
+  }
   requireModelSafeOutputDir(defaultOutputDir);
   const githubHost = dependencies.githubHost ?? "github.com";
   const github = await dependencies.createGitHub(githubHost, signal);

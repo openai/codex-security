@@ -1268,6 +1268,7 @@ describe("multiscan", () => {
   test.each([
     ["completed", "malformed manifest", false],
     ["completed", "invalid manifest", false],
+    ["completed", "replacement manifest", true],
     ["completed", "different revision", true],
     ["completed", "changed findings", true],
     ["completed", "failed", true],
@@ -1285,7 +1286,8 @@ describe("multiscan", () => {
           JSON.stringify({ ...receipt, status, error: incomplete }) + "\n",
         );
       const manifest = join(scanDir, "scan-manifest.json");
-      if (problem === "malformed manifest") await writeFile(manifest, "{");
+      if (problem === "replacement manifest") await appendFile(manifest, "\n");
+      else if (problem === "malformed manifest") await writeFile(manifest, "{");
       else if (problem === "invalid manifest") await writeFile(manifest, "{}");
       else if (problem === "changed findings")
         await appendFile(join(scanDir, "findings.json"), "\n");
@@ -1490,7 +1492,7 @@ describe("multiscan", () => {
     },
   );
 
-  test.each(["complete", "running"])(
+  test.each(["complete", "running", "corrupt"])(
     "uses the selected Python and plugin to recover a %s scan without a receipt",
     async (status) => {
       const { paths } = await repositoryFixture("custom");
@@ -1514,6 +1516,8 @@ describe("multiscan", () => {
           const schema = join(root!, "schemas", "coverage.schema.json");
           expect(await readFile(schema, "utf8")).toContain("custom-test");
           commands.push(command!);
+          if (command === "get-scan")
+            return { scan: { scanId, sealManifestDigest } };
           return command === "list-scans"
             ? { scans: [scan] }
             : { unavailable: "No saved session" };
@@ -1530,17 +1534,24 @@ describe("multiscan", () => {
         scanId,
         scanDir,
         mode: "deep",
-        progress: { status },
+        progress: { status: status === "corrupt" ? "complete" : status },
         targetId: target.targetId,
         targetRevision: target.revision,
         targetPath: join(paths.output, "checkouts", "custom"),
       };
       if (status === "complete") await useCustomCoverage(scanDir);
+      const sealManifestDigest =
+        "sha256:" +
+        contracts.sha256Text(
+          await readFile(join(scanDir, "scan-manifest.json"), "utf8"),
+        );
+      if (status === "corrupt")
+        await appendFile(join(scanDir, "findings.json"), "bad");
       await rm(summary.resultsPath);
       expect((await bulk(["--recover"])).summary.completed).toBe(1);
       expect(commands).toEqual(
-        status === "complete"
-          ? ["list-scans"]
+        status !== "running"
+          ? ["list-scans", "get-scan"]
           : ["list-scans", "get-cli-scan-resume"],
       );
       expect(run).toHaveBeenCalledTimes(status === "complete" ? 1 : 2);
@@ -1551,10 +1562,21 @@ describe("multiscan", () => {
   test("validates a resumed scan with the selected ZIP's schema and cleans up after success or failure", async () => {
     const { paths } = await repositoryFixture("custom");
     const pluginPath = await customPlugin(paths.root, "zip");
-    const { configured, scanDir, run } = await sealed(paths, {
+    const { configured, scanDir, run, ledger, receipt } = await sealed(paths, {
       config: { pluginPath },
     });
     await useCustomCoverage(scanDir);
+    await writeFile(
+      ledger,
+      JSON.stringify({
+        ...receipt,
+        manifestDigest:
+          "sha256:" +
+          contracts.sha256Text(
+            await readFile(join(scanDir, "scan-manifest.json"), "utf8"),
+          ),
+      }) + "\n",
+    );
     await expect(
       loadContract(scanDir, { pluginRoot: PLUGIN_ROOT }),
     ).rejects.toThrow();

@@ -25,6 +25,7 @@ import type { CodexSecurity, ScanOptions } from "./api.js";
 import type { CodexSecurityConfig, JsonObject } from "./config.js";
 import {
   ContractSchemaError,
+  validatedFileDigests,
   expectedCoverageMode,
   type LoadedContract,
   loadContract,
@@ -97,6 +98,7 @@ interface MultiscanReceipt extends MultiscanTask {
   attempt: number;
   operationId?: string;
   scanId?: string;
+  manifestDigest?: string;
   resolvedPaths?: readonly string[];
   outputDir: string;
   threatModelPath?: string;
@@ -232,9 +234,14 @@ export async function runMultiscan(
   const documentRoots = () =>
     (pendingRoots ??= bulkDocumentRoots(tasks, options.signal));
   const requestedOutput = await resolveScanOutputPath(options.outputDir);
-  const localSources = [
-    ...new Set(tasks.map((task) => task.repository).filter(isAbsolute)),
-  ];
+  const sources = new Set(
+    tasks.map((task) => task.repository).filter(isAbsolute),
+  );
+  const physicalSources = await Promise.all(
+    [...sources].map((source) => realpath(source).catch(nullIfMissingPath)),
+  );
+  for (const source of physicalSources) if (source) sources.add(source);
+  const localSources = [...sources];
   const worktrees = await Promise.all(
     localSources.map((source) => gitProtectionRoots(source, options.signal)),
   );
@@ -648,6 +655,7 @@ async function runCampaign(
         let measurement: Readonly<ScanUsageMeasurement> | null = null;
         let savedUsage: JsonObject | undefined;
         let scanId: string | undefined;
+        let manifestDigest: string | undefined;
         let resolvedPaths: readonly string[] | undefined;
         let deferredCount: number | undefined;
         const observers: Pick<ScanOptions, "onMeasurement" | "onTelemetry"> = {
@@ -892,6 +900,10 @@ async function runCampaign(
           if (result.manifest.scan.status !== "completed")
             throw new Error(`Multiscan scan ${result.manifest.scan.status}.`);
           scanId = result.manifest.scan.id;
+          const digest = validatedFileDigests
+            .get(result.manifest)
+            ?.get("scan-manifest.json");
+          if (digest) manifestDigest = "sha256:" + digest;
           // The SDK validated these paths against the checkout, which is
           // removed after completion and cannot resolve aliases on replay.
           if (task.scope !== undefined || Array.isArray(scanSettings?.target))
@@ -941,6 +953,7 @@ async function runCampaign(
           status,
           attempt,
           scanId,
+          manifestDigest,
           resolvedPaths,
           ...(operationId === undefined ? {} : { operationId }),
           outputDir: scanDir,
@@ -1657,6 +1670,7 @@ async function completedContract(
       pluginRoot,
       signal,
       expectedScanId: receipt.scanId,
+      expectedManifestDigest: receipt.manifestDigest,
     });
     const expected = attemptScope(
       task,

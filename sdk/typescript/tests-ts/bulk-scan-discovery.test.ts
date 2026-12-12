@@ -121,6 +121,15 @@ function wizard(root: string, firstPage = page(["personal/one"])) {
 }
 
 describe("bulk scan repository discovery", () => {
+  test("offers an external output directory inside a checkout", async () => {
+    const root = await temporaryDirectory();
+    const checkout = join(root, "checkout");
+    await mkdir(join(checkout, ".git"), { recursive: true });
+    const { dependencies } = wizard(checkout);
+    const result = await runBulkScanWizard(dependencies);
+    expect(result?.outputDir).toBe(join(root, "security-scans"));
+  });
+
   test("queries owned active repositories of all visibilities and stops after the cutoff page", async () => {
     const root = await temporaryDirectory();
     const {

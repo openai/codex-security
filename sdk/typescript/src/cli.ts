@@ -160,7 +160,7 @@ import {
   withoutOpenAiApiKeys,
 } from "./auth.js";
 import { definedEnvironment } from "./codex-sdk-environment.js";
-import { loadContract, sha256Text } from "./contract.js";
+import { ContractSchemaError, loadContract, sha256Text } from "./contract.js";
 import type { DeepScanDiagnostic } from "./deep-scan.js";
 import {
   formatComponentFailures,
@@ -7096,12 +7096,29 @@ export async function main(
                       return undefined;
                     const status = (scan["progress"] as JsonObject)["status"];
                     if (status === "complete") {
+                      const details = await readHistory(
+                        workbenchArgs("get-scan", { scanId: scan.scanId }),
+                      );
+                      const saved = details["scan"];
+                      if (
+                        !isJsonObject(saved) ||
+                        saved["scanId"] !== scan.scanId ||
+                        typeof saved["sealManifestDigest"] !== "string" ||
+                        !saved["sealManifestDigest"]
+                      )
+                        return undefined;
                       const contract = await loadContract(scanDir, {
                         pluginRoot:
                           prompts.pluginRoot ?? (await bundledPluginRoot()),
                         expectedScanId: scan.scanId,
+                        expectedManifestDigest: saved["sealManifestDigest"],
                         signal: controller.signal,
+                      }).catch((error) => {
+                        controller.signal.throwIfAborted();
+                        if (error instanceof ContractSchemaError) throw error;
+                        return undefined;
                       });
+                      if (!contract) return undefined;
                       if (
                         contract.manifest.scan.target.targetId !==
                           scan["targetId"] ||
