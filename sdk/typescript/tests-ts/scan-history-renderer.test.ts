@@ -275,7 +275,7 @@ describe("scan history renderer", () => {
       ...plain,
       columns: 60,
     });
-    expect(list).toContain("1 scan  ·  latest: 1 finding\n");
+    expect(list).toContain("1 scan  ·  first complete: 1 finding\n");
     expect(list).toContain("1 finding  ·  ✓ COMPLETE");
     const details = show({
       ...scans[0],
@@ -465,10 +465,26 @@ test("narrow mock history wraps long names and keeps the full scan ID", () => {
     findingCount: 5,
     startedAt: "2026-07-24",
   };
-  const list = renderScanHistory({ scans: [saved] }, "list", { columns: 40 });
-  for (const line of list.split("\n"))
-    expect(stringWidth(line)).toBeLessThanOrEqual(40);
-  expect(list).toContain(scan.scanId);
-  expect(stripVTControlCharacters(list)).toContain("MOCK");
+  const real = {
+    ...scan,
+    scanId: "newer",
+    startedAt: "2026-07-25",
+    inCurrentWorktree: true,
+    findingCount: 1,
+  };
+  const scans = [{ ...saved, updatedAt: "2026-07-26" }, real];
+  const header = renderScanHistory({ scans }, "list", {
+    ...plain,
+    repository: "/demo/service",
+  });
+  expect(header).toContain("first complete (mock): 5 findings");
+  for (const columns of [24, 32, 37, 40]) {
+    const list = renderScanHistory({ scans }, "list", { columns });
+    for (const line of list.split("\n"))
+      if (line !== scan.scanId)
+        expect(stringWidth(line)).toBeLessThanOrEqual(columns);
+    expect(list).toContain(scan.scanId);
+    expect(stripVTControlCharacters(list)).toContain("MOCK");
+  }
   expect(show(saved)).toContain("Synthetic results");
 });

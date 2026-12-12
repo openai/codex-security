@@ -97,6 +97,7 @@ export function renderScanHistory(
     compare: "SCAN COMPARISON",
     "match-all": "MATCH RESULTS",
   };
+  const scanIdRows = new Set<number>();
   const lines = [
     "",
     `  ${accent("◆")} ${strong("CODEX SECURITY")}  ${accent("/")}  ${strong(labels[command])}`,
@@ -234,7 +235,7 @@ export function renderScanHistory(
     };
     const repositoriesByLabel = Map.groupBy(repositoryPaths, repositoryLabel);
     lines.push(
-      `  ${strong(clean(basename(root)))}  ${accent("·")}  ${scans.length} ${scans.length === 1 ? "scan" : "scans"}${latest === undefined ? "" : `  ${accent("·")}  latest${last && isMockScan(last) ? " (mock)" : ""}: ${clean(latest)} finding${latest === 1 ? "" : "s"}`}`,
+      `  ${strong(clean(basename(root)))}  ${accent("·")}  ${scans.length} ${scans.length === 1 ? "scan" : "scans"}${latest === undefined ? "" : `  ${accent("·")}  first complete${last && isMockScan(last) ? " (mock)" : ""}: ${clean(latest)} finding${latest === 1 ? "" : "s"}`}`,
     );
     if (!multipleRepositories && target && target !== root) wrap([target], 4);
     lines.push("");
@@ -262,7 +263,9 @@ export function renderScanHistory(
         );
         if (ambiguous) wrap([repositoryPath], 4);
       } else {
-        lines.push(`  ${clean(scan["scanId"])}`);
+        const id = clean(scan["scanId"]);
+        scanIdRows.add(lines.length);
+        lines.push(stringWidth(id) + 2 > width ? id : "  " + id);
         const separator = `  ${accent("·")}  `;
         const summary = `${findings} finding${scan["findingCount"] === 1 ? "" : "s"}${separator}${statusLabel}`;
         const scanRepository = ambiguous ? clean(repositoryPath) : label;
@@ -609,6 +612,7 @@ export function renderScanHistory(
   const displayed = lines.flatMap((line, index) => {
     if (
       (command !== "list" && index > 3) ||
+      scanIdRows.has(index) ||
       line.startsWith("    If interrupted") ||
       stringWidth(line) <= width
     )

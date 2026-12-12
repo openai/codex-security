@@ -372,7 +372,6 @@ test("mock scans bind clean Git, committed diff, and working-tree snapshots", as
     ]);
     expect(diff.findings.findings).toHaveLength(12);
     expect(diff.manifest.scan.target.kind).toBe("git_diff");
-    expect(diff.findings.findings).toHaveLength(12);
     expect(diff.manifest.scan.mode).toBe("branch_diff");
     await writeFile(
       join(repository, "example.ts"),
@@ -384,7 +383,6 @@ test("mock scans bind clean Git, committed diff, and working-tree snapshots", as
     });
     expect(workingTree.findings.findings).toHaveLength(12);
     expect(workingTree.manifest.scan.target.kind).toBe("git_diff");
-    expect(workingTree.findings.findings).toHaveLength(12);
     expect(workingTree.manifest.scan.mode).toBe("working_tree");
   } finally {
     await client.close();
