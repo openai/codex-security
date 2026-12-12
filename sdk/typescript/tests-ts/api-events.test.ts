@@ -18,6 +18,7 @@ import {
   type ScanActivity,
   type ScanProgress,
   type ScanTrustedAccessStatus,
+  type ScanWorkerSpawnEvent,
   type ScanWorkerStatus,
 } from "../src/index.js";
 import {
@@ -37,6 +38,19 @@ afterEach(cleanup);
 
 async function completedScan() {
   return await copyCompletedScan(await temporaryDirectory());
+}
+
+async function nativeEvents(...records: readonly object[]) {
+  const thread = new Codex({
+    codexPathOverride: process.execPath,
+  }).startThread();
+  const executable = thread as unknown as {
+    _exec: { run(): AsyncGenerator<string> };
+  };
+  executable._exec.run = async function* () {
+    for (const record of records) yield JSON.stringify(record);
+  };
+  return (await thread.runStreamed("Scan the repository.")).events;
 }
 
 async function* stream(...events: ThreadEvent[]) {
@@ -123,19 +137,11 @@ describe("one-shot scan events", () => {
     "preserves completed scans when the real Codex SDK receives %p token usage",
     async (usage) => {
       const scanDir = await completedScan();
-      const thread = new Codex({
-        codexPathOverride: process.execPath,
-      }).startThread();
-      const executable = thread as unknown as {
-        _exec: { run(): AsyncGenerator<string> };
-      };
-      executable._exec.run = async function* () {
-        yield JSON.stringify({ type: "thread.started", thread_id: "thread-1" });
-        yield JSON.stringify(completedMessage("message-1", "scan complete"));
-        yield JSON.stringify({ type: "turn.completed", usage });
-      };
-
-      const { events } = await thread.runStreamed("Scan the repository.");
+      const events = await nativeEvents(
+        { type: "thread.started", thread_id: "thread-1" },
+        completedMessage("message-1", "scan complete"),
+        { type: "turn.completed", usage },
+      );
       const result = await runEvents(scanDir, events);
 
       expect(result.threadId).toBe("thread-1");
@@ -620,6 +626,66 @@ describe("one-shot scan events", () => {
         kind: "reasoning",
         description: "Tracing the token",
       }),
+    ]);
+  });
+
+  test("reports native spawn attempts once, including missed starts and later failures", async () => {
+    // Exercise the SDK parser because ThreadItem omits collab_tool_call.
+    const spawn = (id: string, status: string, fields = {}) => ({
+      type: status === "in_progress" ? "item.started" : "item.completed",
+      item: {
+        type: "collab_tool_call",
+        tool: "spawn_agent",
+        id,
+        status,
+        ...fields,
+      },
+    });
+    const events = await nativeEvents(
+      spawn("ignored", "in_progress", { tool: "wait_agent" }),
+      spawn("mcp", "in_progress", { type: "mcp_tool_call", server: "fixture" }),
+      completedMessage(
+        "marker",
+        'CODEX_SECURITY_WORKER_STATUS {"phase":"ranking","planned":6,"started":3}',
+      ),
+      spawn("a", "in_progress"),
+      spawn("b", "in_progress"),
+      spawn("b", "completed"),
+      spawn("missed", "completed"),
+      spawn("a", "failed", {
+        agents_states: { child: { status: "errored", message: "init failed" } },
+      }),
+      spawn("a", "failed"),
+      spawn("unseen", "failed", { error: { message: "capacity exhausted" } }),
+      spawn("unknown", "failed"),
+    );
+    const attempts: ScanWorkerSpawnEvent[] = [];
+    const errors: ScanObserverName[] = [];
+    const statuses: ScanWorkerStatus[] = [];
+    await runEvents(await completedScan(), completedEvents("parent", events), {
+      onWorkerSpawn(event) {
+        attempts.push(event);
+        if (event.kind === "failed" && event.attempt === 1)
+          throw new Error("optional observer failed");
+      },
+      onObserverError: (observer) => errors.push(observer),
+      onWorkerStatus: (status) => statuses.push(status),
+    });
+    expect(attempts).toEqual([
+      { kind: "dispatch", attempt: 1 },
+      { kind: "dispatch", attempt: 2 },
+      { kind: "dispatch", attempt: 3 },
+      { kind: "failed", attempt: 1, reason: "init failed" },
+      { kind: "failed", attempt: 4, reason: "capacity exhausted" },
+      {
+        kind: "failed",
+        attempt: 5,
+        reason: "Delegated worker failed to start.",
+      },
+    ]);
+    expect(errors).toEqual(["onWorkerSpawn"]);
+    expect(statuses).toEqual([
+      { kind: "dispatch", phase: "ranking", planned: 6, started: 3 },
     ]);
   });
 
