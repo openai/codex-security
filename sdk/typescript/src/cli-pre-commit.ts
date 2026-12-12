@@ -20,10 +20,29 @@ async function checkStagedChanges(): Promise<void> {
     "--untracked-files=all",
     "-z",
   ];
-  const staged = verifyStatus(
-    await gitOutput(repository, status, undefined, environment),
-  );
+  // Use byte-preserving keys so unrelated paths need not be valid UTF-8.
+  const readStatus = async (env?: NodeJS.ProcessEnv) =>
+    (
+      await gitOutput(repository, status, undefined, env, undefined, "buffer")
+    ).toString("latin1");
+  const staged = verifyStatus(await readStatus(environment));
   if (staged.size === 0) return;
+  if (index !== undefined) {
+    // The worker only sees the default index. In particular a force-added
+    // ignored path in a temporary index can disappear from the scan.
+    const visible = new Set(
+      (await readStatus())
+        .split("\0")
+        .filter((row) => !row.startsWith("D"))
+        .map((row) => row.slice(3)),
+    );
+    for (const path of staged) {
+      if (!visible.has(path))
+        throw new Error(
+          "The working-tree scan cannot verify the staged version of a path missing from the default inventory. Stage it in the default index before committing.",
+        );
+    }
+  }
 
   const entries = await gitOutput(
     repository,
@@ -33,12 +52,18 @@ async function checkStagedChanges(): Promise<void> {
     undefined,
     "buffer",
   );
-  const hidden = new TextDecoder("utf-8", { fatal: true })
-    .decode(entries)
+  const hidden = entries
+    .toString("latin1")
     .split("\0")
     .flatMap((entry) => {
       const match = /^[hSs] (\d+) ([0-9a-f]+) 0\t(.+)$/su.exec(entry);
-      return match && staged.has(match[3]!) ? [match.slice(1).join(",")] : [];
+      return match && staged.has(match[3]!)
+        ? [
+            new TextDecoder("utf-8", { fatal: true }).decode(
+              Buffer.from(match.slice(1).join(","), "latin1"),
+            ),
+          ]
+        : [];
     });
   if (!hidden.length) return;
 
@@ -49,14 +74,17 @@ async function checkStagedChanges(): Promise<void> {
     async (git) => {
       for (const entry of hidden)
         await git(["update-index", "--cacheinfo", entry]);
-      verifyStatus(await git(status));
+      verifyStatus(await git(status), "utf8");
     },
     undefined,
     environment,
   );
 }
 
-function verifyStatus(status: string): Set<string> {
+function verifyStatus(
+  status: string,
+  encoding: BufferEncoding = "latin1",
+): Set<string> {
   // Disabling renames gives one XY status and path per entry. Git reports
   // a recreated staged deletion as separate deleted and untracked rows.
   const entries = new Set(status.split("\0"));
@@ -68,7 +96,7 @@ function verifyStatus(status: string): Set<string> {
       (entry.startsWith("D  ") && entries.has(`?? ${path}`))
     )
       throw new Error(
-        `The working-tree scan cannot verify the staged version of ${path}. Stage or stash the remaining changes to this path before committing.`,
+        `The working-tree scan cannot verify the staged version of ${Buffer.from(path, encoding).toString()}. Stage or stash the remaining changes to this path before committing.`,
       );
     if (/^[AMT]/u.test(entry)) staged.add(path);
   }

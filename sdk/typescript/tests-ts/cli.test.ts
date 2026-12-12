@@ -904,6 +904,13 @@ describe("CLI", () => {
     const tracked = join(root, "tracked.ts");
     await writeFile(tracked, "original\n");
     git(root, "add", "tracked.ts");
+    if (process.platform === "linux") {
+      await writeFile(
+        Buffer.concat([Buffer.from(join(root, "old-")), Buffer.from([255])]),
+        "legacy",
+      );
+      git(root, "add", "--", "old-*");
+    }
     // Host-supplied preload replaces the model call. Git runs the installed hook
     // through its own shell and the real CLI applies the severity policy.
     await writeFile(
@@ -1018,6 +1025,21 @@ CodexSecurity.prototype.run = async (repository, options) => {
     const alternate = join(gitDir, "alternate index");
     await writeFile(alternate, await readFile(env.GIT_INDEX_FILE));
     env.GIT_INDEX_FILE = alternate;
+    await writeFile(join(gitDir, "info", "exclude"), "ignored.ts\n");
+    await writeFile(join(root, "ignored.ts"), "excluded\n");
+    expect(
+      (await runCommand("git", ["add", "-f", "ignored.ts"], { cwd: root, env }))
+        .status,
+    ).toBe(0);
+    await blockedBeforeScan();
+    expect(
+      (
+        await runCommand("git", ["rm", "--cached", "ignored.ts"], {
+          cwd: root,
+          env,
+        })
+      ).status,
+    ).toBe(0);
     await writeFile(tracked, "ready\n");
     expect(
       (await runCommand("git", ["add", "tracked.ts"], { cwd: root, env }))
