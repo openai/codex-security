@@ -19,6 +19,8 @@ import {
   partialSearch,
   repositoryReport,
   repositoryBatch,
+  reviewedBatch,
+  terminalSummary,
   reviewed,
   report,
   unresolved,
@@ -415,5 +417,84 @@ test("a deployed revision cannot stand in for the checkout in report headers", (
     expect(text).toContain(checkout.repository);
     expect(text).toContain(checkout.sha);
     expect(text).not.toContain(deployed);
+  }
+});
+
+test("the terminal clears a missed MCP source after a successful lookup", async () => {
+  const gap = "No evidence from the configured sources.";
+  const input = report([]);
+  const failed: (typeof input.searches)[number] = {
+    source: "builds",
+    tool: "MCP startup",
+    scope: [],
+    startedAt: null,
+    finishedAt: "2099-02-01T01:00:00Z",
+    result: "not_run",
+    completeness: "unavailable",
+    details: ["Startup failed."],
+    evidenceReferences: [],
+  };
+  const lookup = { ...failed, tool: "lookup", details: [] };
+  input.searches.push(
+    { ...failed, details: ["Earlier startup failure."] },
+    failed,
+    {
+      ...failed,
+      source: "deployments",
+      tool: "MCP inventory",
+      completeness: "skipped",
+      details: ["No lookup."],
+    },
+    { ...lookup, result: "unknown", completeness: "error" },
+  );
+  const batch = repositoryBatch({ ...input, limitations: [gap] });
+  const original = structuredClone(input.searches);
+  const first = terminalSummary(reviewedBatch(input.cve, batch));
+  expect(first).toContain(gap);
+  expect(first.split("builds · unavailable at startup")).toHaveLength(2);
+  expect(first).not.toContain("Earlier startup failure.");
+  expect(first).toContain("Startup failed.");
+  expect(first).toContain("deployments · skipped · No lookup.");
+
+  for (const result of ["returned", "matches", "no_match"] as const) {
+    const later = repositoryBatch({
+      ...input,
+      claimEvidence: {
+        sources: {},
+        receipts: { reply: { server: lookup.source, tool: lookup.tool } },
+      },
+      searches: [
+        {
+          ...lookup,
+          finishedAt: "2099-02-01T01:00:00.000001Z",
+          result,
+          completeness: "unknown",
+          evidenceReferences: ["reply"],
+        },
+      ],
+    });
+    const raw = await runPreparedAnalyzers(
+      [batch, later].map((value) => ({
+        name: "repository" as const,
+        run: async () => value,
+      })),
+      input.cve,
+      () => {},
+      signal,
+      {
+        async synthesize() {
+          throw new Error("Synthesis unavailable");
+        },
+      },
+    );
+    const blocked = terminalSummary(raw);
+    expect(blocked).toContain("Investigation blocked · Synthesis unavailable");
+    expect(blocked).not.toContain("builds");
+    expect(blocked).toContain("deployments · skipped · No lookup.");
+    expect(raw.vulnerabilities[0]!.analyses[0]!.coverage!.searches).toEqual(
+      original,
+    );
+    raw.vulnerabilities[0]!.analyses.reverse();
+    expect(terminalSummary(raw)).toEqual(blocked);
   }
 });
