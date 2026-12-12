@@ -21,10 +21,13 @@ _CACHE_FIELDS = ("inputTokens", "cachedInputTokens", "cacheWriteInputTokens")
 WriteCounters = list[dict[str, Any]]
 
 
-def _counter_totals_match(counters: WriteCounters, tokens: Mapping[str, int]) -> bool:
-    return tokens.get("cacheWriteInputTokensReported") is not False and all(
-        sum(row[key] for row in counters) == tokens[key] for key in _CACHE_FIELDS
-    )
+def _counter_totals_match(
+    counters: WriteCounters, tokens: Mapping[str, int], *, allow_missing: bool = False
+) -> bool:
+    if tokens.get("cacheWriteInputTokensReported") is False:
+        if not allow_missing or all("at" in row for row in counters):
+            return False
+    return all(sum(row[key] for row in counters) == tokens[key] for key in _CACHE_FIELDS)
 
 
 @dataclass
@@ -45,10 +48,11 @@ class RolloutUsage:
     has_responses: bool = False
 
     def write_counters(self) -> WriteCounters | None:
-        # Only compare full snapshots that account for all counted inputs.
+        # Keep missing write reports only long enough to compare the input
+        # ranges with a complete set of saved counters.
         if self.has_responses or len(self.counters) < 2 or not all(self.counters):
             return None
-        if _counter_totals_match(self.counters, self.tokens):
+        if _counter_totals_match(self.counters, self.tokens, allow_missing=True):
             return self.counters
         return None
 
@@ -72,6 +76,8 @@ class RolloutUsage:
             self.counters.append({})
         if not snapshot["cacheWriteInputTokens"]:
             if snapshot.get(flag) is False:
+                if "at" not in self.counters[-1] and snapshot["inputTokens"]:
+                    self.counters[-1] = {key: snapshot[key] for key in _CACHE_FIELDS}
                 return
             # A zero can date the current counter even when earlier counters
             # recorded writes. It only fills omissions on inputs it covers.
@@ -337,6 +343,7 @@ def _retain_reported_writes(
             ):
                 # The rollout dates the reads. Losing an SDK receipt doesn't
                 # lower the write subtotal, even if the reads are current.
+                usage["source"] = "codex_runtime"
                 usage["cacheWriteInputTokens"] += difference
                 workers["cacheWriteInputTokens"] += difference
                 events[key] = RolloutEvent(
@@ -366,14 +373,21 @@ def _retain_reported_writes(
         events[key] = RolloutEvent(event.at, previous, at, counters=counters.get(key))
         restored = True
     if restored:
-        flag = "cacheWriteInputTokensReported"
-        if any(e.counts.get(flag) is False for k, e in events.items() if k not in parents):
-            workers[flag] = usage[flag] = False
-        else:
-            workers.pop(flag, None)
-            if usage["byRole"]["parent"].get(flag) is not False:
-                usage.pop(flag, None)
+        _refresh_write_reporting(usage, events, parents)
     return stale
+
+
+def _refresh_write_reporting(
+    usage: dict[str, Any], events: RolloutEvents, parents: set[str]
+) -> None:
+    workers = usage["byRole"]["workers"]
+    flag = "cacheWriteInputTokensReported"
+    if any(e.counts.get(flag) is False for k, e in events.items() if k not in parents):
+        workers[flag] = usage[flag] = False
+    else:
+        workers.pop(flag, None)
+        if usage["byRole"]["parent"].get(flag) is not False:
+            usage.pop(flag, None)
 
 
 def _confirmed_write_times(
@@ -488,7 +502,9 @@ def _rollout_fields(rollout_events: RolloutEvents) -> dict[str, Any]:
     source["rolloutWriteCounters"] = {
         key: event.counters
         for key, event in rollout_events.items()
-        if event.counters is not None and event.at is not None
+        if event.counters is not None
+        and event.at is not None
+        and all("at" in row for row in event.counters)
     }
     return source
 
@@ -503,6 +519,7 @@ def _merge_write_counters(
 ) -> set[str]:
     """Compare writes on each side of a reset only for matching input ranges."""
     matched = set()
+    restored = False
     for key in (events.keys() & counters.keys() & times.keys()) - parents:
         event = events[key]
         rows, prior = event.counters, counters[key]
@@ -514,7 +531,8 @@ def _merge_write_counters(
         ):
             continue
         best = [
-            a if _timestamp_ns(a["at"]) > _timestamp_ns(b["at"]) else b for a, b in zip(rows, prior)
+            a if "at" in a and _timestamp_ns(a["at"]) > _timestamp_ns(b["at"]) else b
+            for a, b in zip(rows, prior)
         ]
         field = "cacheWriteInputTokens"
         writes = sum(row[field] for row in best)
@@ -523,13 +541,18 @@ def _merge_write_counters(
         usage["byRole"]["workers"][field] += change
         at = max(event.at, times[key], key=_timestamp_ns)
         last_write = max((row["at"] for row in best), key=_timestamp_ns)
+        counts = {**event.counts, field: writes}
+        if counts.pop("cacheWriteInputTokensReported", None) is False:
+            restored = True
         events[key] = RolloutEvent(
             at,
-            {**event.counts, field: writes},
+            counts,
             last_write if _timestamp_ns(last_write) < _timestamp_ns(at) else None,
             counters=best,
         )
         matched.add(key)
+    if restored:
+        _refresh_write_reporting(usage, events, parents)
     return matched
 
 
@@ -577,6 +600,7 @@ def _confirmed_counters(
     events: RolloutEvents,
     matched: set[str],
     times: Mapping[str, str],
+    confirmed: dict[str, str],
 ) -> dict[str, WriteCounters]:
     """A rejected retry can confirm one counter without confirming its siblings."""
     updated = dict(counters)
@@ -584,10 +608,25 @@ def _confirmed_counters(
         rows = events[key].counters
         if rows and key in times:
             updated[key] = [
-                new
-                if new["cacheWriteInputTokens"] == old["cacheWriteInputTokens"]
-                and _timestamp_ns(new["at"]) <= _timestamp_ns(times[key])
-                else old
+                new if new["cacheWriteInputTokens"] == old["cacheWriteInputTokens"] else old
                 for new, old in zip(rows, counters[key])
             ]
+            # The worker clock bounds its saved rows. Only matching counters
+            # can move that bound on a rejected retry.
+            last = max((row["at"] for row in updated[key]), key=_timestamp_ns)
+            if _timestamp_ns(last) > _timestamp_ns(confirmed.get(key, times[key])):
+                confirmed[key] = last
     return updated
+
+
+def _write_observation(readings: list[dict[str, Any]], best: dict[str, Any]) -> str:
+    """Date a borrowed SDK subtotal with the receipt that supplied the writes."""
+    return max(
+        (
+            row["observedAt"]
+            for row in readings
+            if row["cacheWriteInputTokens"] == best["cacheWriteInputTokens"]
+            and _breakdown(row) == _breakdown(best)
+        ),
+        key=_timestamp_ns,
+    )

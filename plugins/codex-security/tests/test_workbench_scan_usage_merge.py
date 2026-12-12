@@ -1360,8 +1360,8 @@ def test_stale_writes_allow_an_sdk_receipt_to_fill_missing_writes(
         assert saved["cacheWriteInputTokens"] == 12 + writes
 
 
-@pytest.mark.parametrize("remove_both", [False, True])
-def test_rollout_reads_do_not_replace_a_missing_sdk_write_count(deep, remove_both):
+@pytest.mark.parametrize("retry", ["older", "missing", "partial"])
+def test_rollout_reads_do_not_replace_a_missing_sdk_write_count(deep, retry):
     deep.write_parent_rollout([_token_event(deep.at(2), 100)])
     deep.write_rollout("worker", [_token_event(deep.at(7), 150, writes=None)], parent="scan-parent")
 
@@ -1373,12 +1373,15 @@ def test_rollout_reads_do_not_replace_a_missing_sdk_write_count(deep, remove_bot
     newest = receipt(15, 11, 2)
     assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 15
     newest.unlink()
-    if remove_both:
+    if retry == "missing":
         older.unlink()
+    if retry == "partial":
+        receipt(0, 12, 3)
     for _ in range(2):
         usage = deep.fail()["scan"]["usage"]
         assert usage["cacheWriteInputTokens"] == 15
         assert usage["byRole"]["workers"]["cacheWriteInputTokens"] == 15
+        assert usage["source"] == "codex_runtime"
     _rollout(
         deep.target.parent,
         "worker",
@@ -1580,8 +1583,30 @@ def test_reset_zero_cannot_redate_writes_before_the_reset(
         assert saved["byRole"]["workers"]["cacheWriteInputTokens"] == expected
 
 
-@pytest.mark.parametrize("later,expected", [(3, 12), (5, 4)])
-def test_rejected_retry_can_confirm_one_side_of_a_reset(deep, later, expected):
+def test_partial_retry_confirms_writes_before_a_reset(deep):
+    deep.write_parent_rollout([_token_event(deep.at(1), 100)])
+    deep.write_rollout("worker", _reset_turns(deep, (2, 12), (6, 0)), parent="scan-parent")
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
+    for prefix, current in [((4, 12), (7, None)), ((3, 4), (5, 3))]:
+        _rollout(
+            deep.target.parent,
+            "worker",
+            _reset_turns(deep, prefix, current),
+            parent_thread_id="scan-parent",
+        )
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
+
+
+@pytest.mark.parametrize(
+    "rejected_rows, next_rows, expected",
+    [
+        (((4, 12), (6, 0)), ((3, 4), (6, 0)), 12),
+        (((4, 12), (6, 0)), ((5, 4), (6, 0)), 4),
+        (((4, 4), (8, 0)), ((4, 4), (7, 3)), 4),
+        (((4, 4), (8, 0)), ((4, 4), (9, 3)), 7),
+    ],
+)
+def test_rejected_retry_can_confirm_one_side_of_a_reset(deep, rejected_rows, next_rows, expected):
     deep.write_parent_rollout([_token_event(deep.at(1), 100)])
     deep.write_rollout("worker", _reset_turns(deep, (2, 12), (6, 0)), parent="scan-parent")
     deep.write_rollout(
@@ -1589,11 +1614,11 @@ def test_rejected_retry_can_confirm_one_side_of_a_reset(deep, later, expected):
     )
     assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
 
-    def retry(prefix, sibling):
+    def retry(rows, sibling):
         _rollout(
             deep.target.parent,
             "worker",
-            _reset_turns(deep, prefix, (6, 0)),
+            _reset_turns(deep, *rows),
             parent_thread_id="scan-parent",
         )
         _rollout(
@@ -1604,10 +1629,10 @@ def test_rejected_retry_can_confirm_one_side_of_a_reset(deep, later, expected):
         )
         return deep.fail()["scan"]["usage"]
 
-    rejected = retry((4, 12), 1)
+    rejected = retry(rejected_rows, 1)
     assert rejected["cachedInputTokens"] == 140
     assert rejected["cacheWriteInputTokens"] == 12
-    saved = retry((later, 4), 8)
+    saved = retry(next_rows, 9)
     assert saved["cachedInputTokens"] == 0
     assert saved["cacheWriteInputTokens"] == expected
 

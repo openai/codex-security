@@ -44,6 +44,7 @@ from workbench.usage_clocks import (
     _sdk_cutoffs,
     _stale_replay,
     _token_quality,
+    _write_observation,
 )
 from workbench_target_state import _timestamp_ns
 
@@ -852,6 +853,9 @@ def collect_retry_usage(
                 or _timestamp_ns(event.at) > _timestamp_ns(times.get(key) or cutoffs[key])
             )
         }
+        if matched:
+            rows = _confirmed_counters(counters, events, matched, times, confirmed)
+            stored = {**stored, "rolloutWriteCounters": rows}
         if confirmed:
             times = {**times, **confirmed}
             previous = {**previous, "tokensUpdatedAt": max(times.values(), key=_timestamp_ns)}
@@ -859,11 +863,6 @@ def collect_retry_usage(
         updated = _confirmed_write_times(write_times, {**confirmations, **times}, events, counts)
         if updated != write_times:
             stored = {**stored, "rolloutWriteTimes": updated}
-        if matched:
-            stored = {
-                **stored,
-                "rolloutWriteCounters": _confirmed_counters(counters, events, matched, times),
-            }
         return stored, current, True
     # A worker's confirmation can outlive every original contributor.
     if times:
@@ -1084,8 +1083,10 @@ def collect_scan_usage(
             ]
             if not candidates:
                 continue
-        best, _, _ = _best_usage(candidates, [], [])
+        best, _, selected = _best_usage(candidates, [], [])
         observed = _timestamp(best["observedAt"])
+        if best is not selected:
+            best = {**best, "observedAt": _write_observation(candidates, best)}
         extends_native = native is None or best["totalTokens"] > native["totalTokens"]
         if native is None or _prefer_usage(best, native):
             measured_threads[receipt_thread_id] = best
