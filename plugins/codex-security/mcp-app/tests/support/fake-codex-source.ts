@@ -107,6 +107,7 @@ writeFileSync(env.FAKE_CODEX_MARKER, JSON.stringify({
   ...launch, stdin, scopeInput, profileContents, configuration, knowledgeDocuments,
   openaiAuthentication, bedrockAuthentication, runtimeEnvironment, deepConfig, codexConfig,
   deepConfigPath: env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH, python: env.PYTHON,
+  pythonCommand: env.CODEX_SECURITY_PYTHON_COMMAND,
   bundledTool: toolProbe?.stdout.trim(), pythonPrefix: pythonRuntime?.[0],
   pythonLibraryPath: pythonRuntime?.[1], scanExclusions: env.CODEX_SECURITY_EXCLUDE_PATHS,
   originator: env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE,

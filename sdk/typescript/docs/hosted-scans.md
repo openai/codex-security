@@ -202,7 +202,13 @@ the same state. This includes:
 - The temporary files named by `CODEX_SECURITY_CONFIG_PATH` and, for path scans,
   `CODEX_SECURITY_TARGET_PATHS_FILE` in `runtime.environment`. These are required
   by preflight and scope binding, even though they can live outside the state
-  and output directories. The supplied interpreter paths must also resolve.
+  and output directories.
+
+Pass the supplied interpreter settings through unchanged. A fresh bundled
+Linux scan can run with Node.js when no trusted Python interpreter is
+available. In that case the host sets `PYTHON` to a path that cannot execute.
+Do not replace it with an interpreter from the target or the executor's PATH.
+Workflows that require Python need a trusted interpreter on both hosts.
 
 Keep these paths available throughout the invocation. The CLI removes its
 temporary config/scope files when the invocation closes; caller-owned state
@@ -234,10 +240,23 @@ expose this server to the intended executor. Other threads cannot take over
 the scan. The session ID returned after execution can differ from the thread ID.
 
 Before using the bundled diff review tools, the host must bind `scanId` to
-the executor's thread. Run
+the executor's thread. On Linux, run
+`scripts/launch_codex_security_mcp --helper set-scan-thread` from `pluginRoot`
+with the supplied environment. Pass the absolute state directory, registered
+scan ID and executor thread ID as JSON on standard input.
+
+```json
+{
+  "stateDirectory": "/path/to/state",
+  "payload": { "scanId": "ID", "threadId": "THREAD" }
+}
+```
+
+Hosts using Python can run
 `scripts/workbench_db.py set-scan-thread --scan-id ID --thread-id THREAD`
-from `pluginRoot` with the supplied Python interpreter and environment. Send
-the same thread ID in MCP request metadata (`_meta["openai/threadId"]`).
+with the supplied interpreter. Confirm that the binding succeeded before using
+the tools. Send the same thread ID in MCP request metadata
+(`_meta["openai/threadId"]`).
 
 Run the plugin stdio server from
 `pluginRoot/scripts/launch_codex_security_mcp --stdio` with the supplied
