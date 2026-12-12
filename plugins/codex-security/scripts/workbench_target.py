@@ -350,8 +350,8 @@ def git_command(
         return subprocess.CompletedProcess(full_command, 127, empty_output, empty_output)
 
 
-def run_git_changed_paths(repo: Path, diff_args: list[str]) -> list[tuple[str, str, str | None]]:
-    """Return changed regular files from the selected side of each change."""
+def run_git_changed_paths(repo: Path, diff_args: list[str]) -> list[tuple[str, str]]:
+    """Include removed regular paths independently of Git rename detection."""
     result = git_command(
         repo,
         "diff",
@@ -369,20 +369,23 @@ def run_git_changed_paths(repo: Path, diff_args: list[str]) -> list[tuple[str, s
     if fields and not fields[-1]:
         fields.pop()
 
-    changed: list[tuple[str, str, str | None]] = []
+    changed: list[tuple[str, str]] = []
     index = 0
     while index < len(fields):
         metadata = fields[index].split()
         status = chr(metadata[-1][0])
         index += 1
-        rename_source = os.fsdecode(fields[index]) if status == "R" else None
+        was_file = metadata[0].startswith(b":100")
+        if status == "R" and was_file:
+            changed.append((os.fsdecode(fields[index]), "D"))
         if status in {"C", "R"}:
             index += 1
         path = os.fsdecode(fields[index])
         index += 1
-        selected_mode = metadata[0].removeprefix(b":") if status == "D" else metadata[1]
-        if selected_mode.startswith(b"100"):
-            changed.append((path, status, rename_source))
+        if metadata[1].startswith(b"100"):
+            changed.append((path, status))
+        elif was_file and status in {"D", "T"}:
+            changed.append((path, "D"))
     return changed
 
 
@@ -390,11 +393,14 @@ def git_changed_paths(repo: Path, base: str, head: str, mode: str) -> list[tuple
     if mode == "revisions":
         return [
             (repo / name, status)
-            for name, status, _ in run_git_changed_paths(repo, [f"{base}..{head}"])
+            for name, status in run_git_changed_paths(repo, [f"{base}..{head}"])
         ]
     if mode == "local-patch":
-        unstaged = run_git_changed_paths(repo, [base])
         staged = run_git_changed_paths(repo, ["--cached", base])
+        # A staged removal may have been undone. Take removals only from the
+        # diff between the baseline and the working tree.
+        combined = {name: status for name, status in staged if status != "D"}
+        combined.update(run_git_changed_paths(repo, [base]))
         untracked = git_command(
             repo,
             "ls-files",
@@ -405,7 +411,6 @@ def git_changed_paths(repo: Path, base: str, head: str, mode: str) -> list[tuple
             offline=True,
         )
         untracked.check_returncode()
-        combined = {name: (status, source) for name, status, source in [*staged, *unstaged]}
         selected: dict[str, str] = {}
         linked_prefixes: dict[str, bool] = {}
 
@@ -425,16 +430,34 @@ def git_changed_paths(repo: Path, base: str, head: str, mode: str) -> list[tuple
             except (FileNotFoundError, NotADirectoryError):
                 return None
 
-        for name, (status, source) in combined.items():
+        for name, status in combined.items():
             if chosen := local_status(name, status):
                 selected[name] = chosen
-            elif source is not None and local_status(source, "D"):
-                selected.setdefault(source, "D")
         for relative in untracked.stdout.split(b"\0"):
-            if relative and not relative.endswith(b"/"):
-                name = os.fsdecode(relative)
+            if not relative:
+                continue
+            name = os.fsdecode(relative)
+            if not relative.endswith(b"/"):
                 if local_status(name, "A"):
                     selected[name] = "A"
+                continue
+            # Match the nested working-tree files selected by the review inventory.
+            directory = repo / name
+            if (
+                not SOURCE_METADATA_DIRECTORIES.isdisjoint(PurePosixPath(name).parts)
+                or _directory_link_boundary(repo, directory, linked_prefixes) != directory
+            ):
+                continue
+            metadata = directory.lstat()
+            if not stat.S_ISDIR(metadata.st_mode) or _is_directory_link(metadata):
+                continue
+            files = git_directory_snapshot_paths(directory)
+            if files is None:
+                raise SystemExit(f"Could not inspect untracked directory: {name}")
+            for child in files:
+                path = child.relative_to(repo).as_posix()
+                if local_status(path, "A"):
+                    selected[path] = "A"
         return sorted((repo / name, status) for name, status in selected.items())
     raise SystemExit(f"Unknown diff mode: {mode}")
 
@@ -1673,6 +1696,24 @@ def require_git_worktree_head(target: Path) -> str:
     return str(metadata["revision"])
 
 
+_TARGET_DRIFT_WARNINGS = {
+    "directory": "Directory contents changed while the scan was running; results were saved for the original snapshot.",
+    "missing_git": "The scanned Git repository became unavailable while the scan was running; results were saved for the original revision.",
+    "head": "Repository HEAD changed while the scan was running; results were saved for the original revision.",
+    "worktree": "Working-tree contents changed while the scan was running; results were saved for the original snapshot.",
+}
+_TARGET_UNVERIFIABLE = "Could not verify the scan target after scanning: "
+
+
+def saved_target_warnings(warnings: list[str]) -> list[str]:
+    """Completion warnings, including those in older records, are stored as text."""
+    return [
+        warning
+        for warning in warnings
+        if warning in _TARGET_DRIFT_WARNINGS.values() or warning.startswith(_TARGET_UNVERIFIABLE)
+    ]
+
+
 def scan_target_warning(scan: sqlite3.Row) -> str | None:
     if scan["diff_target_kind"] != "working_tree" and not scan["target_snapshot_digest"]:
         return None
@@ -1683,34 +1724,22 @@ def scan_target_warning(scan: sqlite3.Row) -> str | None:
                     directory_content_digest(target, excluded=(Path(scan["scan_dir"]),))
                     != scan["target_snapshot_digest"]
                 ):
-                    return (
-                        "Directory contents changed while the scan was running; "
-                        "results were saved for the original snapshot."
-                    )
+                    return _TARGET_DRIFT_WARNINGS["directory"]
                 return None
             if git_revision(target) == "unversioned":
-                return (
-                    "The scanned Git repository became unavailable while the scan was running; "
-                    "results were saved for the original revision."
-                )
+                return _TARGET_DRIFT_WARNINGS["missing_git"]
             working_tree = scan["diff_target_kind"] == "working_tree"
             expected_head = scan["diff_head_revision"] if working_tree else scan["target_revision"]
             if require_git_worktree_head(target) != expected_head:
-                return (
-                    "Repository HEAD changed while the scan was running; "
-                    "results were saved for the original revision."
-                )
+                return _TARGET_DRIFT_WARNINGS["head"]
             expected_digest = (
                 scan["diff_content_digest"] if working_tree else scan["target_snapshot_digest"]
             )
             if worktree_content_digest(target, expected_digest=expected_digest) != expected_digest:
-                return (
-                    "Working-tree contents changed while the scan was running; "
-                    "results were saved for the original snapshot."
-                )
+                return _TARGET_DRIFT_WARNINGS["worktree"]
     except (OSError, SystemExit) as error:
         return (
-            f"Could not verify the scan target after scanning: {error}; "
+            f"{_TARGET_UNVERIFIABLE}{error}; "
             "results were saved for the original revision or snapshot."
         )
     return None

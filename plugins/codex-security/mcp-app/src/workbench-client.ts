@@ -25,6 +25,15 @@ export const PLUGIN_ROOT =
   process.env.CODEX_SECURITY_PLUGIN_ROOT || resolve(__dirname, "..");
 
 export async function scanRoot(): Promise<string> {
+  const root = await resolveScanRoot();
+  // POSIX symlinks can resolve to bytes that JS filesystem calls and
+  // workbench arguments would replace with a different directory name.
+  if (!root.isWellFormed())
+    throw new Error("The scan artifact root must resolve to a UTF-8 path.");
+  return root;
+}
+
+async function resolveScanRoot(): Promise<string> {
   const windows = process.platform === "win32";
   const home = windows ? process.env.USERPROFILE : process.env.HOME;
   const override = CONFIGURED_SCAN_ROOT || process.env.CODEX_SECURITY_STATE_DIR;
