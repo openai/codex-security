@@ -2369,7 +2369,25 @@ export async function createMarketplace(
     for (const [path, file] of projection) {
       const destination = join(pluginDestination, path);
       await mkdir(dirname(destination), { recursive: true });
-      await writeFile(destination, file.contents, { mode: file.mode, signal });
+      // A read-only distribution can copy read-only directories and metadata.
+      // Only the private staging tree needs to be writable.
+      const parent = dirname(destination);
+      const directory = await lstat(parent);
+      if (!directory.isDirectory())
+        throw new PluginBootstrapError(`Unsafe plugin directory: ${parent}`);
+      if (!(directory.mode & 0o200))
+        await chmod(parent, directory.mode | 0o200);
+      const existing = await lstat(destination).catch(nullIfMissingFileError);
+      if (existing) {
+        if (!existing.isFile() || existing.nlink !== 1)
+          throw new PluginBootstrapError(`Unsafe plugin file: ${destination}`);
+        await rm(destination);
+      }
+      await writeFile(destination, file.contents, {
+        flag: "wx",
+        mode: file.mode ?? existing?.mode,
+        signal,
+      });
       if (file.mode !== undefined) await chmod(destination, file.mode);
     }
     await writeMarketplaceManifest(marketplace, signal);

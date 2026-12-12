@@ -1,9 +1,11 @@
 import { Cli, Completions, Help, SyncSkills, z } from "incur";
+import { createRequire } from "node:module";
+import { realpath } from "node:fs/promises";
 import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { registerMcp } from "./cli-mcp.js";
+import { checkProjectConfig, registerMcp } from "./cli-mcp.js";
 
 const cliName = "codex-security";
 const formats = ["toon", "json", "yaml", "md", "jsonl"] as const;
@@ -230,6 +232,24 @@ export function selectCommand(
   };
 }
 
+async function checkSkillDestinations() {
+  // SyncSkills installs and prunes both canonical and detected client
+  // locations. Use the pinned installer's own list so the two cannot drift.
+  const require = createRequire(
+    createRequire(import.meta.url).resolve("incur"),
+  );
+  const { detect } = require("./internal/agents.js") as {
+    detect(): Array<{ projectSkillsDir: string }>;
+  };
+  const root = await realpath(process.cwd());
+  const paths = new Set([
+    ".agents/skills",
+    ...detect().map((agent) => agent.projectSkillsDir),
+  ]);
+  for (const dir of paths)
+    await checkProjectConfig(root, join(root, dir), true);
+}
+
 function integrationGroups(
   cli: Cli.Cli,
   cliOptions: Cli.create.Options,
@@ -266,6 +286,7 @@ function integrationGroups(
       async run({ options }) {
         const { depth } = options;
         const local = projectScope(options);
+        if (local) await checkSkillDestinations();
         if (plain)
           return builtin([
             "skills",

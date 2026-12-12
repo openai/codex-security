@@ -630,3 +630,89 @@ command = "other"
     expect(defaultList).toContain("Skill grouping depth: 1");
   });
 });
+
+test("project skills refuse linked client parents before installing any skills", async () => {
+  await using tmp = await scopedTemporaryDirectory("cli-skill-parents-");
+  const { project, home, run } = await isolatedCli(tmp.path, {
+    CLAUDE_CONFIG_DIR: join(tmp.path, "home", ".claude"),
+  });
+  await mkdir(join(home, ".claude"));
+  const external = join(home, "outside");
+  await mkdir(join(external, "skills", "codex-security"), { recursive: true });
+  const file = join(external, "skills", "codex-security", "keep.md");
+  await writeFile(file, "untouched");
+  for (const name of [".agents", ".claude"]) {
+    const link = join(project, name);
+    await symlink(
+      external,
+      link,
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    const result = await run(
+      "skills",
+      "add",
+      "--scope",
+      "project",
+      "--depth",
+      "0",
+      ...(name === ".agents" ? [] : ["--json"]),
+    );
+    expect(result.status, result.stderr).toBe(2);
+    expect(await readFile(file, "utf8")).toBe("untouched");
+    await unlink(link);
+    expect(await readdir(project)).toEqual([]);
+  }
+});
+
+test("registration rejects malformed project config before updating any client", async () => {
+  await using tmp = await scopedTemporaryDirectory("cli-invalid-config-");
+  const { project, run } = await isolatedCli(tmp.path);
+  const dir = join(project, ".cursor");
+  await mkdir(dir);
+  const file = join(dir, "mcp.json");
+  const text = '{ "mcpServers":{ "older":{}';
+  await writeFile(file, text);
+  const result = await run(
+    "mcp",
+    "add",
+    "--scope",
+    "project",
+    "--agent",
+    "codex",
+    "--agent",
+    "cursor",
+    "--json",
+  );
+  expect(result.status).toBe(2);
+  expect(await readdir(project)).toEqual([".cursor"]);
+  expect(await readFile(file, "utf8")).toBe(text);
+});
+
+test("registration preserves unrelated TOML and JSONC entries on first install and refresh", async () => {
+  const { agents } = await import("add-mcp");
+  const { editMcpConfig } = await import("../src/cli-mcp-config.js");
+  const number = "9007199254740993";
+  for (const [agent, original] of [
+    [
+      agents.codex,
+      `# keep me\n[mcp_servers.other]\ncommand="safe"\nbig=${number}\n`,
+    ],
+    [
+      agents.codex,
+      `# keep me\n[mcp_servers]\ncodex-security={command="old"}\nother={command="safe",big=${number}}\n`,
+    ],
+    [
+      agents.cursor,
+      `{"mcpServers":{ // keep me\n "other":{"command":"safe","big":${number}}}}`,
+    ],
+  ] as const) {
+    const edit = (s: string, command: string) =>
+      editMcpConfig(s, agent, "codex-security", { command, args: [] }, true)!;
+    const updated = edit(edit(original, "first-launcher"), "second-launcher");
+    expect(updated).toContain(number);
+    expect(updated).toContain("keep me");
+    expect(updated).toContain("safe");
+    expect(updated).toContain("second-launcher");
+    expect(updated).not.toContain("first-launcher");
+  }
+});

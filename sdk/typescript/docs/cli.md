@@ -3617,6 +3617,15 @@ depth with `skills list`, for example `skills list --depth 0 --json`. Each
 entry includes its canonical `SKILL.md` locations in the current project and
 user profile.
 
+Project skill installation checks the destination directories of detected
+clients before installing or pruning skills. A project link cannot redirect
+the installation outside the project.
+
+Project settings must be UTF-8. JSON project settings and MCP registrations
+reject duplicate keys. MCP registration preserves unrelated settings and
+comments in ordinary TOML tables. If a layout cannot be edited safely, move
+the server entry into a separate table before retrying.
+
 Incur 0.11 tracks generated skills separately for each project. If you installed
 project skills with an earlier version, sync once at the original depth before
 changing it. For example, run `codex-security skills add --scope project --depth 1`

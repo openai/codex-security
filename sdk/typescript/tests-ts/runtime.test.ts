@@ -3379,3 +3379,36 @@ print(json.dumps({"focus":getattr(args, "after_scan_id", None)}))
     .map((line) => JSON.parse(line));
   expect(attempts).toEqual([args, args, args.slice(0, -2), args]);
 });
+
+testPosix(
+  "projects a read-only distribution into writable private staging",
+  async () => {
+    const root = await temporaryDirectory();
+    const source = await plugin(root);
+    const scripts = join(source, "scripts"),
+      manifest = join(source, ".mcp.json");
+    await writeFile(
+      manifest,
+      JSON.stringify({
+        mcpServers: {
+          "codex-security": { command: "./scripts/launch_codex_security_mcp" },
+        },
+      }),
+    );
+    await chmod(manifest, 0o444);
+    await chmod(scripts, 0o555);
+    try {
+      const market = await createMarketplace(join(root, "home"), source);
+      expect(
+        await readFile(
+          join(market, "plugins/codex-security/.mcp.json"),
+          "utf8",
+        ),
+      ).toContain("launch_codex_security_mcp_sdk");
+      expect((await stat(manifest)).mode & 0o777).toBe(0o444);
+      expect((await stat(scripts)).mode & 0o777).toBe(0o555);
+    } finally {
+      await chmod(scripts, 0o700);
+    }
+  },
+);
