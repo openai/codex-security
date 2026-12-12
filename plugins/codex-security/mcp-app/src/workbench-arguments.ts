@@ -22,3 +22,41 @@ export function workbenchArgs(
   }
   return args;
 }
+
+// Recognize only the staged file operations emitted by the bundled clients.
+export function scanWritePayload(args: readonly string[]) {
+  const allowed =
+    args[0] === "write-scan-draft"
+      ? [
+          "scan-id",
+          "draft-path",
+          "checkpoint-path",
+          "expected-draft-digest",
+          "claim-token",
+          "model-thread-id",
+        ]
+      : args[0] === "save-scan-artifact"
+        ? ["scan-id", "artifact-path", "claim-token", "model-thread-id"]
+        : args[0] === "save-artifact"
+          ? ["artifact-root", "artifact-path"]
+          : undefined;
+  if (!allowed) return;
+  const fields: Record<string, string> = {};
+  for (let i = 1; i < args.length; i++) {
+    const pair = /^--([\w-]+)(?:=(.*))?$/su.exec(args[i]!);
+    if (!pair || !allowed.includes(pair[1]!)) return;
+    const field = pair[1]!.replace(/-([a-z])/gu, (_, letter: string) =>
+      letter.toUpperCase(),
+    );
+    const value = pair[2] ?? args[++i];
+    if (
+      field in fields ||
+      value === undefined ||
+      (pair[2] === undefined && value.startsWith("-")) ||
+      !value.isWellFormed()
+    )
+      return;
+    fields[field] = value;
+  }
+  return fields;
+}

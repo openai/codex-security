@@ -96,6 +96,12 @@ function runHelper(): void {
   }
   const [command, ...args] = commandLine;
   const workbenchUsage: Record<string, string> = {
+    "write-scan-draft":
+      "Usage: write-scan-draft (reads stateDirectory and a staged draft payload from stdin)",
+    "save-scan-artifact":
+      "Usage: save-scan-artifact (reads stateDirectory, scanId, artifactPath and base64 content from stdin)",
+    "save-artifact":
+      "Usage: save-artifact (reads an artifactRoot, artifactPath and base64 content payload from stdin)",
     ...Object.fromEntries(
       findingActionNames.map((command) => [
         command,
