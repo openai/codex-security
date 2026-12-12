@@ -1193,6 +1193,29 @@ describe("skill authentication", () => {
   const refreshFailure =
     "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.";
   const routingFailure = "Workspace routing discovery unauthorized (401)";
+  test("patch checks routing before requesting a stored account", async () => {
+    const result = await runProviderSkill(stateDirectory, {
+      auth: "chatgpt",
+      overrides: [],
+      storedCredentials: true,
+      environment: {
+        SYNTHETIC_CONFIG_RESPONSE: JSON.stringify({
+          config: { chatgpt_base_url: "https://workspace.example.test" },
+          origins: {
+            chatgpt_base_url: { name: { type: "project" }, version: "fixture" },
+          },
+        }),
+      },
+    });
+    expect(result.requests.map(({ method }) => method)).toEqual([
+      "initialize",
+      "initialized",
+      "config/read",
+    ]);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("trusted patch catalog route");
+  });
+
   test.each([
     [refreshFailure, false, false],
     [null, false, false],
@@ -1213,12 +1236,13 @@ describe("skill authentication", () => {
         },
       });
       const methods = result.requests.map(({ method }) => method);
-      expect(methods.slice(0, 3)).toEqual([
+      expect(methods.slice(0, 4)).toEqual([
         "initialize",
         "initialized",
+        "config/read",
         "account/read",
       ]);
-      expect(result.requests[2]?.params).toEqual({ refreshToken: false });
+      expect(result.requests[3]?.params).toEqual({ refreshToken: false });
       expect(methods.includes("thread/start")).toBe(starts);
       expect(result.status, result.stderr).toBe(starts && !limited ? 0 : 1);
       if (!starts) expect(result.stderr).toContain("codex-security login");
@@ -1240,7 +1264,7 @@ describe("skill authentication", () => {
           SYNTHETIC_AUTH_ERRORS: JSON.stringify({
             "account/read": routingFailure,
           }),
-          SYNTHETIC_EXIT_AT_CONFIG: String(exitCode),
+          SYNTHETIC_EXIT_AT_THREAD: String(exitCode),
         },
       });
       expect(result.status).toBe(exitCode || 2);

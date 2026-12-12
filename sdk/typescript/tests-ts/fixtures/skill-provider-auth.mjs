@@ -90,9 +90,6 @@ if (process.env.SYNTHETIC_SKILL_COMMAND === "validate") {
     } else if (request.method === "account/login/start") {
       send({ id: request.id, result: { type: "apiKey" } });
     } else if (request.method === "config/read") {
-      if (process.env.SYNTHETIC_EXIT_AT_CONFIG !== undefined) {
-        process.exit(Number(process.env.SYNTHETIC_EXIT_AT_CONFIG));
-      }
       const result = process.env.SYNTHETIC_CONFIG_RESPONSE
         ? JSON.parse(process.env.SYNTHETIC_CONFIG_RESPONSE)
         : { config: {}, layers: [] };
@@ -109,6 +106,9 @@ if (process.env.SYNTHETIC_SKILL_COMMAND === "validate") {
         },
       });
     } else if (request.method === "thread/start") {
+      if (process.env.SYNTHETIC_EXIT_AT_THREAD !== undefined) {
+        process.exit(Number(process.env.SYNTHETIC_EXIT_AT_THREAD));
+      }
       send({
         id: request.id,
         result: {

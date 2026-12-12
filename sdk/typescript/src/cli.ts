@@ -11949,8 +11949,8 @@ async function runSkill(
   }
 }
 
-// Both patch model selection and Daybreak fallback can request an authenticated
-// catalog. Check the effective route, even when a project disables Daybreak.
+// Validate effective routes before account or catalog requests, even when
+// a project disables Daybreak.
 function trustedPatchCatalog(config: JsonObject, origins: unknown): boolean {
   const provider = asRecord(asRecord(config["model_providers"])?.["openai"]);
   const routes = {
@@ -12238,35 +12238,9 @@ export async function readSkillCommandOutput(
           error = rpcError.message;
           sandboxUnavailable = value["id"] === 5;
           appServer.input.end();
-        } else if (
-          value["id"] === 1 ||
-          value["id"] === "login" ||
-          readingAccount
-        ) {
-          if (readingAccount) {
-            const account = value["result"];
-            if (
-              isJsonObject(account) &&
-              account["requiresOpenaiAuth"] === true &&
-              account["account"] === null
-            ) {
-              error = `Codex could not use the stored sign-in. ${PATCH_SIGN_IN_RECOVERY}`;
-              appServer.input.end();
-              continue;
-            }
-            // Routing can fail independently of the worker's selected provider.
-            accountDiagnostic = rpcError?.message;
-          }
+        } else if (value["id"] === 1 || value["id"] === "login") {
           if (value["id"] === 1) {
             send({ method: "initialized" });
-            if (appServer.checkPatchAccount) {
-              send({
-                id: "patch-account",
-                method: "account/read",
-                params: { refreshToken: false },
-              });
-              continue;
-            }
             if (!patch && appServer.apiKey !== undefined) {
               login(appServer.apiKey);
               continue;
@@ -12292,7 +12266,11 @@ export async function readSkillCommandOutput(
                 Boolean(coordinator) || appServer.sandbox === "read-only",
             },
           });
-        } else if (value["id"] === 4 || value["id"] === "patch-login") {
+        } else if (
+          value["id"] === 4 ||
+          value["id"] === "patch-login" ||
+          readingAccount
+        ) {
           const result = asRecord(value["result"]);
           if (value["id"] === 4) {
             const settings = asRecord(result?.["config"]);
@@ -12307,11 +12285,33 @@ export async function readSkillCommandOutput(
                 appServer.input.end();
                 continue;
               }
+              if (appServer.checkPatchAccount) {
+                send({
+                  id: "patch-account",
+                  method: "account/read",
+                  params: { refreshToken: false },
+                });
+                continue;
+              }
               if (appServer.apiKey !== undefined) {
                 login(appServer.apiKey);
                 continue;
               }
             }
+          }
+          if (readingAccount) {
+            const account = value["result"];
+            if (
+              isJsonObject(account) &&
+              account["requiresOpenaiAuth"] === true &&
+              account["account"] === null
+            ) {
+              error = `Codex could not use the stored sign-in. ${PATCH_SIGN_IN_RECOVERY}`;
+              appServer.input.end();
+              continue;
+            }
+            // Routing can fail independently of the worker's selected provider.
+            accountDiagnostic = rpcError?.message;
           }
           if (!coordinator && appServer.sandbox !== "read-only") {
             if (
