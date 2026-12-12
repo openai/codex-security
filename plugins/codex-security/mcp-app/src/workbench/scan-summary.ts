@@ -55,7 +55,10 @@ export function scanStartKey(timestamp: string): string | null {
   );
 }
 
-function latestActivity(scan: string, progress: string): string | undefined {
+export function latestActivity(
+  scan: string,
+  progress: string,
+): string | undefined {
   if (scan === progress) return scan;
   const a = scanStartKey(scan) ?? "";
   const b = scanStartKey(progress) ?? "";
@@ -64,7 +67,7 @@ function latestActivity(scan: string, progress: string): string | undefined {
   return a > b ? scan : progress;
 }
 
-function storedCost(value: SQLOutputValue) {
+export function storedCost(value: SQLOutputValue) {
   if (value === null) return {};
   const stored = parseJson(String(value));
   if (!isRecord(stored)) return {};

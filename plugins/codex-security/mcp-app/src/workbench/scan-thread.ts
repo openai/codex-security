@@ -1,3 +1,4 @@
+import { stripScanText } from "./scan-text";
 import type { DatabaseSync } from "node:sqlite";
 import statement from "../../../shared/workbench-bind-scan-thread.json";
 import * as z from "zod/v4";
@@ -49,4 +50,45 @@ export function bindScanThread(database: DatabaseSync, payload: unknown) {
     });
   if (!row) throw new Error("Codex Security scan not found.");
   return { scanId, threadId: JSON.parse(String(row.thread)) as string };
+}
+
+export function scanThreadFields(database: DatabaseSync, scanId: string) {
+  const scan = database
+    .prepare(
+      `
+    SELECT json_array(s.continuation_thread_id,s.deep_scan_owner_thread_id,w.thread_id) AS owners,
+      s.mode, s.recipe_json IS NOT NULL AS dedicated
+    FROM scans s LEFT JOIN workspaces w ON w.id=s.workspace_id WHERE s.id=?
+  `,
+    )
+    .get(scanId)!;
+  const owners = JSON.parse(String(scan.owners)) as (string | null)[];
+  const workers =
+    scan.mode === "deep"
+      ? database
+          .prepare(
+            `
+      SELECT DISTINCT json_quote(sdk_thread_id) AS thread
+      FROM deep_scan_worker_threads WHERE scan_id=? ORDER BY sdk_thread_id
+    `,
+          )
+          .all(scanId)
+          .map((row) => JSON.parse(String(row.thread)) as string)
+      : [];
+  function threads(ids: (string | null)[]) {
+    return [
+      ...new Set(
+        ids.filter(
+          (id): id is string =>
+            typeof id === "string" && stripScanText(id) !== "",
+        ),
+      ),
+    ];
+  }
+  return {
+    threadIds: threads([...owners, ...workers]),
+    executionThreadIds: threads(
+      scan.dedicated ? [owners[0], ...workers] : workers,
+    ),
+  };
 }

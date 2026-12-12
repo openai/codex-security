@@ -23,6 +23,14 @@ export function readScanRecipe(database: DatabaseSync, scanId: string) {
     fatal: true,
     ignoreBOM: text,
   }).decode(row.recipe as Uint8Array);
+  return {
+    parentScanId: row.parent_scan_id,
+    recipe: publicRecipe(saved),
+    scanId,
+  };
+}
+
+export function publicRecipe(saved: string) {
   let recipe: unknown;
   try {
     recipe = parseJson(saved);
@@ -36,7 +44,7 @@ export function readScanRecipe(database: DatabaseSync, scanId: string) {
   delete recipe._codexSecurityFileScopes;
   delete recipe._codexSecurityHostedScanId;
   requireFiniteNumbers(recipe);
-  return { parentScanId: row.parent_scan_id, recipe, scanId };
+  return recipe;
 }
 
 export function renameScan(

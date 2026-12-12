@@ -123,6 +123,8 @@ function runHelper(): void {
       "Usage: rename-scan\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId and name. Changes only the scan's display name.",
     "get-scan-feedback":
       "Usage: get-scan-feedback\nReads stateDirectory and payload.scanId from JSON on stdin. Returns reviewed false positives or requiresPython for unsupported history.",
+    "get-scan":
+      "Usage: get-scan\nReads stateDirectory, payload.scanId, occurrenceId and includeCoverageDetails from JSON on stdin. Returns plain saved scan context or requiresPython.",
     "get-scan-progress":
       "Usage: get-scan-progress\nReads stateDirectory and payload.scanId from JSON on stdin. Returns current progress.",
     "update-progress":

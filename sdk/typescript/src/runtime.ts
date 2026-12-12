@@ -1118,15 +1118,19 @@ else:
 `;
 
 export async function runWorkbench(
-  options: Omit<WorkbenchCommandOptions, "python"> & { python?: string },
+  options: Omit<WorkbenchCommandOptions, "python"> & {
+    python?: string;
+    skipBundledHistory?: boolean;
+  },
   args: readonly string[],
   input?: string,
 ): Promise<JsonObject> {
   if (
     input === undefined &&
+    !options.skipBundledHistory &&
     (args[0] === "get-scan-feedback" ||
       (args[0] === "list-global-findings" && args[1] === "--target-id") ||
-      (args[0] === "get-scan" && args.includes("--progress-only")) ||
+      args[0] === "get-scan" ||
       (args[0] === "update-progress" && args.includes("--model-update")))
   ) {
     // The SDK has already pinned Python for registration. Keep that
@@ -1151,6 +1155,7 @@ export async function runWorkbench(
         arguments_[0] === "get-scan-feedback" ||
         arguments_[0] === "list-findings" ||
         arguments_[0] === "list-global-findings" ||
+        arguments_[0] === "get-scan" ||
         arguments_[0] === "get-scan-progress" ||
         arguments_[0] === "update-progress" ||
         arguments_[0] === "list-scans") &&
@@ -1446,6 +1451,17 @@ export async function tryBundledScanHistory(
     ) {
       command = "get-scan-progress";
       payload = { scanId };
+    } else if (command === "get-scan" && process.platform === "linux") {
+      if (args.length === 3) payload = { scanId };
+      else if (args.length === 4 && args[3] === "--include-coverage-details")
+        payload = { scanId, includeCoverageDetails: true };
+      else if (
+        args.length === 5 &&
+        args[3] === "--occurrence-id" &&
+        !args[4]!.startsWith("-")
+      )
+        payload = { scanId, occurrenceId: args[4]!.toWellFormed() };
+      else return;
     } else if (
       command === "update-progress" &&
       args.length === 6 &&
