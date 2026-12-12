@@ -5,6 +5,7 @@ import {
 } from "./src/workbench-operations";
 export { startDependencyToolServer } from "./src/dependency-trace/host-server.js";
 import { closeSync, readFileSync, existsSync, realpathSync } from "node:fs";
+import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 export {
   parseCanonicalScanDraft,
@@ -69,6 +70,10 @@ const lazyCommands = new Map<string, (args: string[]) => Promise<number>>();
 const entryPath = import.meta.url.startsWith("file:")
   ? fileURLToPath(import.meta.url)
   : import.meta.url;
+lazyCommands.set("build-explorer", async (args) => {
+  const { buildExplorerCommand } = await import("./src/helpers/build-explorer");
+  return buildExplorerCommand(args, dirname(dirname(entryPath)));
+});
 const invokedPath = process.argv[1];
 lazyCommands.set("collect-checkmarx", async (args) => {
   const modulePath = entryPath.endsWith(".ts")
