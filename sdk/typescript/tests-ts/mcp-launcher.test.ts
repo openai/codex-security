@@ -705,10 +705,22 @@ test.skipIf(process.platform !== "win32")(
         "",
       ].join("\r\n"),
     );
-    for (const mode of ["managed", "PATH", "batch"]) {
+    const untrusted = runBatch(
+      `"${launcher}" --helper resolve-security-md --repo . --list`,
+      repository,
+      {
+        PATH: `${repository};${runtime}`,
+        USERPROFILE: root,
+        LOCALAPPDATA: root,
+        XDG_CACHE_HOME: root,
+      },
+    );
+    expect(untrusted.status).toBe(127);
+    expect(untrusted.stderr).toContain("CODEX_MCP_NODE_PATH");
+    for (const mode of ["managed", "batch"]) {
       await rm(join(root, "%OUTPUT%.md"), { force: true });
       const result = runBatch(`"${caller}"`, repository, {
-        PATH: mode === "PATH" ? runtime : "",
+        PATH: repository,
         PATHEXT: ".CMD;.EXE;.BAT;.COM",
         HOME: root,
         USERPROFILE: root,
@@ -718,9 +730,7 @@ test.skipIf(process.platform !== "win32")(
         OUTPUT: "wrong",
         ...(mode === "managed"
           ? { CODEX_MCP_NODE_PATH: managedNode }
-          : mode === "batch"
-            ? { CODEX_MCP_NODE_PATH: batchNode }
-            : {}),
+          : { CODEX_MCP_NODE_PATH: batchNode }),
       });
       expect(result.status, result.stderr || result.error?.message).toBe(0);
       expect(result.stdout).toBe(

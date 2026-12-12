@@ -1634,6 +1634,9 @@ Install host tools outside the checkout. When the target is known, implicit
 lookup skips executables in its enclosing checkout, including links to those
 executables. A standalone plugin server can start before it knows the target.
 Start it with a trusted `PATH` or select trusted runtimes by absolute path.
+Direct Windows helper invocations need a managed Node runtime or an explicit
+`CODEX_MCP_NODE_PATH` outside the checkout. For a named home on POSIX, use
+the absolute repository path or select Node explicitly.
 
 #### Helper Node runtime
 

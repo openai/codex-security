@@ -392,13 +392,15 @@ launcherTest(
     await mkdir(path.join(setup.repo, ".git"));
     await mkdir(target);
     await setup.addCheckoutRuntime();
-    const result = setup.run([
-      "resolve-security-md",
-      "--repo=" + target,
-      "--list",
-    ]);
-    assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(await setup.helperRuntimes(), ["ordinary"]);
+    for (const repo of [target, "~/repo/package"]) {
+      const result = setup.run([
+        "resolve-security-md",
+        "--repo=" + repo,
+        "--list",
+      ]);
+      assert.equal(result.status, 0, result.stderr);
+    }
+    assert.deepEqual(await setup.helperRuntimes(), ["ordinary", "ordinary"]);
     assert.ok(
       (await setup.launches()).every((entry) => entry.runtime === "ordinary"),
     );
