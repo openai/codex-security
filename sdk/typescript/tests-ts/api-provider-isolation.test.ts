@@ -23,7 +23,7 @@ import { main } from "../src/cli.js";
 import { dependencies } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { copyCredentialTestPlugin, PLUGIN_ROOT } from "./plugin-root.js";
 import { profileConfigOverrides } from "../../../plugins/codex-security/scripts/codex_profile.mjs";
@@ -1020,6 +1020,8 @@ test("fresh and resumed discovery use native provider headers without OpenAI acc
     { mode: 0o600 },
   );
   const { CodexSdkWorkerExecutor } = await import(workerExecutorUrl);
+  const catalogPath = join(root, "catalog.json");
+  await copyFile(modelCatalog, catalogPath);
   const promptPath = join(repository, "prompt");
   await writeFile(promptPath, "Inspect the synthetic source.");
   await using client = new TestClient(
@@ -1027,7 +1029,7 @@ test("fresh and resumed discovery use native provider headers without OpenAI acc
       pluginPath: PLUGIN_ROOT,
       codexOverrides: {
         model: "gpt-test",
-        model_catalog_json: modelCatalog,
+        model_catalog_json: catalogPath,
         profile: "selected",
         profiles: {
           selected: {

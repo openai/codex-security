@@ -1392,3 +1392,56 @@ test("generation-bound history survives removal and replacement of a linked work
   git(linked, "init", "-q");
   expect(await f.select("latest")).toBe(other!.scanId);
 });
+
+test.skipIf(process.platform !== "win32")(
+  "saved model input roots survive a case-only Windows output directory rename",
+  async () => {
+    const state = await temporaryDirectory();
+    const scanDir = join(state, "résumé");
+    const savedScanDir = join(state, "RÉSUMÉ");
+    const inputRoot = join(state, "model-inputs");
+    await mkdir(scanDir);
+    await mkdir(join(inputRoot, ".git"), { recursive: true });
+    const database = new Database(join(state, "workbench.sqlite3"), {
+      create: true,
+    });
+    try {
+      database.exec(
+        "CREATE TABLE scans (id, target_path, scan_dir, recipe_json)",
+      );
+      database.query("INSERT INTO scans VALUES (?, ?, ?, ?)").run(
+        "synthetic",
+        state,
+        savedScanDir,
+        JSON.stringify({
+          config: {
+            model_instructions_file: join(inputRoot, "instructions.md"),
+          },
+        }),
+      );
+    } finally {
+      database.close();
+    }
+
+    const boundaries = await savedCheckoutBoundaries(
+      { CODEX_SECURITY_STATE_DIR: state },
+      { scanDir },
+    );
+    expect(boundaries?.inputRoots).toContain(inputRoot);
+  },
+);
+
+test("latest excludes completed discovery passes in preview databases", async () => {
+  const f = await pair();
+  using db = f.open();
+  db.query("UPDATE scan_progress SET updated_at=? WHERE scan_id=?").run(
+    "2099-01-01T00:00:00Z",
+    f.second,
+  );
+  expect(await f.select("latest")).toBe(f.second);
+  db.exec("ALTER TABLE scans ADD COLUMN parent_scan_role TEXT");
+  db.query("UPDATE scans SET parent_scan_role='deep_pass' WHERE id=?").run(
+    f.second,
+  );
+  expect(await f.select("latest")).toBe(f.first);
+});

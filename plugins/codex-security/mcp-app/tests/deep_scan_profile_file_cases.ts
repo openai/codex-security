@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, unlink, writeFile } from "node:fs/promises";
+import { mkdir, symlink, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { stringify } from "smol-toml";
 import { mockWorkerSpawn } from "./deep_scan_cancellation_cases.ts";
@@ -20,6 +20,13 @@ export async function testWorkerSelectedProfileFiles() {
   const scan = path.join(root, "parent scan");
   const worker = path.join(scan, "worker");
   await mkdir(worker, { recursive: true });
+  let compact = path.join(scan, "compact.md");
+  if (process.platform !== "win32") {
+    const child = path.join(root, "selected", "child");
+    await mkdir(child, { recursive: true });
+    await symlink(child, path.join(root, "alias"));
+    compact = root + "/alias/../compact.md";
+  }
   const configPath = path.join(root, "selected.toml");
   const deepPath = path.join(root, "deep.toml");
   const prompt = path.join(root, "prompt.md");
@@ -47,9 +54,10 @@ export async function testWorkerSelectedProfileFiles() {
   await writeFile(
     configPath,
     stringify({
+      developer_instructions: "Inline instructions",
       model_instructions_file: "../instructions.md",
       model_catalog_json: "model catalog.json",
-      experimental_compact_prompt_file: "./compact.md",
+      experimental_compact_prompt_file: compact,
       agents: { enabled: true, max_depth: 3 },
       features: {
         view_image: false,
@@ -79,9 +87,10 @@ export async function testWorkerSelectedProfileFiles() {
       assert.equal(child.argv.includes("resume"), Boolean(resumeThreadId));
       assertFlagPair(child.argv, "--cd", worker);
       assertConfigOverrides(child.argv, {
+        developer_instructions: "Inline instructions",
         model_instructions_file: path.join(root, "instructions.md"),
         model_catalog_json: path.join(scan, "model catalog.json"),
-        experimental_compact_prompt_file: path.join(scan, "compact.md"),
+        experimental_compact_prompt_file: compact,
         "agents.max_depth": 3,
         "features.view_image": false,
         "features.shell_tool": false,

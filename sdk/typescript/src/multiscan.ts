@@ -39,6 +39,7 @@ import {
 } from "./batch-cost.js";
 import { deepScanOptions } from "./deep-config.js";
 import { readThreatModelPath } from "./artifact-export.js";
+import { savedCheckoutBoundaries } from "./saved-scan-bootstrap.js";
 import {
   OutputDirectoryNotEmptyError,
   errorMessage,
@@ -51,6 +52,8 @@ import {
 import { type DocumentRoots, resolveScanPrompts } from "./prompt-files.js";
 import {
   requireSecureOutputAncestry,
+  canonicalConfigPath,
+  resolveParentTraversal,
   resolvePluginPath,
   resolveScanOutputPath,
   validateOutputDir,
@@ -132,6 +135,7 @@ type BulkAttemptResult = Pick<ScanResult, "manifest" | "cost" | "findings"> &
   };
 
 export interface MultiscanOptions extends ScanPromptSettings {
+  documentSourcePaths?: readonly string[];
   inputPath: string;
   outputDir: string;
   githubHost?: string;
@@ -238,16 +242,26 @@ export async function runMultiscan(
     join(output, "checkouts"),
     join(output, "recovery-checkouts"),
   ];
-  const prompts = await resolveScanPrompts(options, () =>
-    withProtectedExecutableRoots(
-      executableRoots(requestedOutput),
-      documentRoots,
-    ),
+  const { documentSourcePaths = [], ...prompts } = await resolveScanPrompts(
+    options,
+    () =>
+      withProtectedExecutableRoots(
+        executableRoots(requestedOutput),
+        documentRoots,
+      ),
   );
+  const inventory = resolveTargetPath(options.inputPath);
   const resolvedOptions: MultiscanOptions = {
     ...options,
     outputDir: requestedOutput,
     ...prompts,
+    documentSourcePaths: tasks.some((task) => task.mode === "deep")
+      ? [
+          ...documentSourcePaths,
+          inventory,
+          await canonicalConfigPath(await resolveParentTraversal(inventory)),
+        ]
+      : undefined,
     ...(options.scanOptionsByMode === undefined
       ? {}
       : {
@@ -786,6 +800,7 @@ async function runCampaign(
             operationId ??= randomUUID();
             result = await security.run(checkout, {
               ...scanSettings,
+              documentSourcePaths: options.documentSourcePaths,
               knowledgeBaseSnapshot: knowledge?.snapshot,
               ...(task.scope === undefined
                 ? {}
@@ -866,12 +881,27 @@ async function runCampaign(
         let reportedError =
           reportedErrors.length === 0 ? undefined : reportedErrors.join("; ");
         const status = failure !== undefined ? "failed" : "completed";
-        if (threatModelPath === undefined)
-          threatModelPath = await readThreatModelPath(scanDir, {
-            pythonPath: options.config.pythonPath,
-            protectedRoot,
-            signal: options.signal?.aborted ? undefined : options.signal,
-          });
+        if (threatModelPath === undefined) {
+          const signal = options.signal?.aborted ? undefined : options.signal;
+          try {
+            // Receipt collection also invokes Python when the recovery attempt failed.
+            const saved =
+              options.recoverScan &&
+              (await savedCheckoutBoundaries(process.env, { scanDir }, signal));
+            threatModelPath = await readThreatModelPath(scanDir, {
+              pythonPath: options.config.pythonPath,
+              excludeCheckoutPython: saved?.excludeCheckoutPython,
+              protectedRoot: saved?.inputRoots.length
+                ? [protectedRoot, ...saved.inputRoots]
+                : protectedRoot,
+              discoveryProtectedRoots: saved?.pythonDiscoveryRoots,
+              signal,
+            });
+          } catch {
+            signal?.throwIfAborted();
+            threatModelPath = null;
+          }
+        }
         const recoveryCheckout =
           options.recoverScan !== undefined && failure === undefined
             ? checkout

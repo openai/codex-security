@@ -114,6 +114,7 @@ import {
 import { asRecord, isRecord } from "./record.js";
 import {
   campaignExecutable,
+  campaignProtectedRoots,
   inspectTrustedExecutable,
   isWithin,
   resolveTrustedExecutable,
@@ -223,7 +224,14 @@ interface CodexCommandResult {
 
 export type ProcessEnvironment = Record<string, string | undefined>;
 
+export interface PythonProtectionRoots {
+  protected: string[];
+  discovery: string[];
+}
+
 export interface PluginPythonOptions {
+  /** @internal Retain the actual interpreter boundaries with the scan. */
+  captureRoots?: PythonProtectionRoots;
   configuredPath?: string;
   environment?: ProcessEnvironment;
   homeDirectory?: string;
@@ -233,6 +241,8 @@ export interface PluginPythonOptions {
   discoveryProtectedRoots?: readonly string[];
   /** @internal Ambient PATH lookup requires a known boundary for saved Git targets. */
   allowPathLookup?: boolean;
+  /** @internal Older recipes may lack their original source checkouts. */
+  excludeCheckoutPython?: boolean | "discovery";
   currentDirectory?: string;
   signal?: AbortSignal;
 }
@@ -1747,6 +1757,18 @@ export async function validatePreparedOutputDir(
   return canonical;
 }
 
+/** Check directory identity without following a replacement link at either leaf. */
+export async function sameOutputDirectory(
+  left: string,
+  right: string,
+): Promise<boolean> {
+  const [a, b] = await Promise.all([
+    lstat(left, { bigint: true }),
+    lstat(right, { bigint: true }),
+  ]);
+  return a.isDirectory() && b.isDirectory() && a.ino !== 0n && sameInode(a, b);
+}
+
 async function checkedOutputPath(path: string): Promise<string> {
   await requireSecureOutputAncestry(path);
   const canonical = await realpath(path);
@@ -2498,6 +2520,15 @@ async function pluginRuntimeProjection(
 export function resolveCodexCommand(
   environment: ProcessEnvironment = process.env,
 ): CodexCommand {
+  return {
+    command:
+      configuredCodexPath(environment) ?? resolveBundledCodexExecutable(),
+  };
+}
+
+export function configuredCodexPath(
+  environment: ProcessEnvironment,
+): string | undefined {
   const configured = configuredExecutableValue(
     environmentValue(environment, "CODEX_CLI_PATH", true),
     process.platform,
@@ -2511,17 +2542,11 @@ export function resolveCodexCommand(
     expanded &&
     (process.platform !== "win32" || /\.(?:exe|com)$/iu.test(expanded))
   ) {
-    return {
-      command:
-        process.platform === "win32"
-          ? resolve(expanded)
-          : isAbsolute(expanded)
-            ? expanded
-            : `${process.cwd()}${sep}${expanded}`,
-    };
+    if (process.platform === "win32") return resolve(expanded);
+    return isAbsolute(expanded)
+      ? expanded
+      : `${process.cwd()}${sep}${expanded}`;
   }
-
-  return { command: resolveBundledCodexExecutable() };
 }
 
 export async function codexExecutableReadPaths(
@@ -3075,13 +3100,22 @@ export async function resolvePluginPython(
     )
       discoveryRoots.push(directory);
   }
+  if (options.captureRoots) {
+    const protectedPaths = new Set([
+      ...protectedRoot,
+      ...campaignProtectedRoots(),
+    ]);
+    options.captureRoots.protected = [...protectedPaths];
+    options.captureRoots.discovery = [...new Set(discoveryRoots)].filter(
+      (path) => !protectedPaths.has(path),
+    );
+  }
+  const allowPathLookup =
+    options.allowPathLookup !== false && !options.excludeCheckoutPython;
   const missingBoundaryMessage =
     "Could not establish the saved checkout boundary for Python discovery. Set PYTHON to an absolute trusted interpreter.";
   if (options.configuredPath !== undefined) {
-    if (
-      !isPythonPathCandidate(options.configuredPath) &&
-      options.allowPathLookup === false
-    )
+    if (!isPythonPathCandidate(options.configuredPath) && !allowPathLookup)
       throw new PluginPythonUnavailableError(missingBoundaryMessage);
     return await requirePython(
       options.configuredPath,
@@ -3090,12 +3124,12 @@ export async function resolvePluginPython(
       isPythonPathCandidate(options.configuredPath)
         ? protectedRoot
         : discoveryRoots,
-      options.signal,
+      options,
     );
   }
   const inherited = environmentValue(environment, "PYTHON", true);
   if (inherited) {
-    if (!isPythonPathCandidate(inherited) && options.allowPathLookup === false)
+    if (!isPythonPathCandidate(inherited) && !allowPathLookup)
       throw new PluginPythonUnavailableError(missingBoundaryMessage);
     const roots = isPythonPathCandidate(inherited)
       ? protectedRoot
@@ -3115,7 +3149,7 @@ export async function resolvePluginPython(
       "PYTHON",
       environment,
       roots,
-      options.signal,
+      options,
     );
   }
 
@@ -3154,13 +3188,13 @@ export async function resolvePluginPython(
         candidate,
         environment,
         protectedRoot,
-        options.signal,
+        options,
       );
       if (resolved !== null) return resolved;
     }
   }
 
-  if (options.allowPathLookup === false)
+  if (!allowPathLookup)
     throw new PluginPythonUnavailableError(missingBoundaryMessage);
   for (const candidate of process.platform === "win32"
     ? ["python", "python3", "py"]
@@ -3169,7 +3203,7 @@ export async function resolvePluginPython(
       candidate,
       environment,
       discoveryRoots,
-      options.signal,
+      options,
     );
     if (resolved !== null) return resolved;
   }
@@ -3572,14 +3606,15 @@ async function requirePython(
   candidate: string,
   source: string,
   environment: ProcessEnvironment,
-  protectedRoot: string | readonly string[],
-  signal?: AbortSignal,
+  protectedRoot: readonly string[],
+  options: Pick<PluginPythonOptions, "signal" | "excludeCheckoutPython">,
 ): Promise<string> {
   const resolved = await usablePython(
     candidate,
     environment,
     protectedRoot,
-    signal,
+    options,
+    true,
   );
   if (resolved !== null) return resolved;
   throw new PluginPythonUnavailableError(
@@ -3590,18 +3625,29 @@ async function requirePython(
 
 async function usablePython(
   candidate: string,
-  environment: ProcessEnvironment = process.env,
-  protectedRoot: string | readonly string[] = process.cwd(),
-  signal?: AbortSignal,
+  environment: ProcessEnvironment,
+  protectedRoot: readonly string[],
+  options: Pick<PluginPythonOptions, "signal" | "excludeCheckoutPython">,
+  configured = false,
 ): Promise<string | null> {
+  const { signal } = options;
+  const path = isPythonPathCandidate(candidate)
+    ? expandHomeForLookup(candidate, environment)
+    : candidate;
+  const exclude = options.excludeCheckoutPython;
+  if (exclude && !isAbsolute(path)) return null;
   const command = await resolveTrustedExecutable(
-    isPythonPathCandidate(candidate)
-      ? expandHomeForLookup(candidate, environment)
-      : candidate,
+    path,
     environment,
     protectedRoot,
   );
   if (command === null) return null;
+  if (
+    exclude &&
+    !(exclude === "discovery" && configured) &&
+    (await gitProtectionRoots(command.executable, signal)).length
+  )
+    return null;
   try {
     const { stdout } = await execFile(
       command.executable,

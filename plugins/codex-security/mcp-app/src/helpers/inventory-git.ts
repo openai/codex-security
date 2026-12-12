@@ -439,6 +439,10 @@ export function protectedHostPathResolver(
   return campaignPathResolver(protectedPathBoundary(roots), cwd);
 }
 
+export function needsScriptPath(command: string): boolean {
+  return !windows && executable(command) && toolHeader(command) !== "native";
+}
+
 export function inventoryToolPath(
   path: string,
   cwd: string,
@@ -643,10 +647,7 @@ function spawnInventoryTool(
   if (windows || inherited.PATH === undefined)
     return spawnTool(command, args, options, inherited);
   const cwd = options.cwd ?? process.cwd();
-  const mode =
-    executable(command) && toolHeader(command) !== "native"
-      ? "script"
-      : "native";
+  const mode = needsScriptPath(command) ? "script" : "native";
   const views = inventoryViews.getStore();
   const key = JSON.stringify([root, cwd, inherited.PATH, mode]);
   let view = views?.get(key);

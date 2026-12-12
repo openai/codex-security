@@ -10,6 +10,7 @@ import type { ValidationProviderConfiguration } from "#validation-runtime";
 let validate: ValidateFunction | undefined;
 export interface DeepScanProjectConfig {
   path: string;
+  selectedPath?: string;
   settings: Partial<Record<(typeof DEEP_SCAN_SETTINGS)[number][0], number>>;
   validation?: ValidationProviderConfiguration;
 }
@@ -89,7 +90,7 @@ export async function readSelectedProjectConfig(
       `The selected project configuration must use scan.mode: ${setupMode} or omit scan.mode.`,
     );
   }
-  return { path, input };
+  return { path, requested, input };
 }
 
 export async function readDeepScanProjectConfig(
@@ -97,7 +98,7 @@ export async function readDeepScanProjectConfig(
   canonicalTarget: string,
 ): Promise<DeepScanProjectConfig | undefined> {
   if (file === undefined) return undefined;
-  const { path, input } = await readSelectedProjectConfig(
+  const { path, requested, input } = await readSelectedProjectConfig(
     file,
     canonicalTarget,
     "deep",
@@ -123,6 +124,7 @@ export async function readDeepScanProjectConfig(
   }
   return {
     path,
+    ...(requested === path ? {} : { selectedPath: requested }),
     settings,
     ...(input.scan?.validation && { validation: input.scan.validation }),
   };

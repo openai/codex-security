@@ -22,6 +22,7 @@ import {
 } from "../src/provider-profile.js";
 import { codexSecurityCredentialHome, runWorkbench } from "../src/runtime.js";
 import { dependencies } from "./cli-fixtures.js";
+import { git } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { TestClient, mockWorkbench } from "./support/api-client.js";
@@ -250,6 +251,8 @@ test.each([
             forced_chatgpt_workspace_id: "synthetic-explicit-workspace",
           }
         : {};
+    const skillCheckout = join(home, "file-skill");
+    if (skills === "inherited") git(home, "init", "-q", skillCheckout);
     const fileProfile = (version: string) => ({
       openai_base_url: `https://${version}.example.test/v1`,
       model: version === "first" ? "initial-model" : "updated-model",
@@ -339,6 +342,9 @@ test.each([
 
     const first = await start(explicit, scanDir);
     const { recipe } = first;
+    expect(recipe["sealedPricing"]).toEqual({ model: "initial-model" });
+    if (skills === "inherited")
+      expect(recipe["executableSourceRoots"]).toContain(skillCheckout);
     await writeFile(profilePath, stringify(fileProfile("reloaded")));
     const overrides = await replayOverrides(
       command,

@@ -225,6 +225,18 @@ hints produce per-finding errors. Working-tree and directory snapshots are
 unsupported. Explicit owner-only analysis remains available through `suggestOwners`
 and `suggest-owners`, sharing the same evidence validation and report code.
 
+### Supply a validation prompt
+
+For a Standard or diff scan, use your own instructions to validate candidates.
+
+```ts
+await security.run(repository, { validationPromptFile: "validation.md" });
+```
+
+The scan skips this step if it finds no candidates. Deep scans reject custom
+validation prompts. See [custom validation](cli.md#custom-validation) for the
+required evidence and result format.
+
 ### Use a validation provider
 
 `run()` accepts `validationProvider` configuration but does not invoke it. SDK

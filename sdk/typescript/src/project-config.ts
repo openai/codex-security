@@ -45,13 +45,17 @@ const validateProjectConfig = new Ajv({
 
 export interface ProjectConfigSource {
   path?: string;
+  executableSourcePaths?: string[];
   directory: string;
   input: ProjectConfigInput;
 }
 
 export interface ResolvedProjectConfig {
   exploitability?: ProjectConfigInput["exploitability"];
-  config: { codexOverrides: JsonObject };
+  config: {
+    codexOverrides: JsonObject;
+    executableSourcePaths?: readonly string[];
+  };
   options: ResolvedScanSettings;
   sources: ConfigurationSources;
   projectConfig?: ProjectConfigProvenance;
@@ -151,11 +155,19 @@ export async function readProjectConfig(
   directory = process.cwd(),
 ): Promise<ProjectConfigSource> {
   let path: string = resolveInputPath(file, directory);
+  const selectedPath = resolve(path);
   const extension = projectConfigExtension(path);
   let text: string;
+  let resolvedPath: string;
   try {
     path = await resolveConfigParent(path);
-    text = await readFile(path, "utf8");
+    const file = await realpath(path, { encoding: "buffer" });
+    if (!isUtf8(file))
+      throw new Error(
+        "The resolved configuration file is not a valid UTF-8 path.",
+      );
+    resolvedPath = file.toString();
+    text = await readFile(resolvedPath, "utf8");
   } catch (error) {
     throw new ConfigurationError(
       `Cannot read project configuration at ${path}: ${errorMessage(error)}`,
@@ -180,7 +192,12 @@ export async function readProjectConfig(
     );
   }
   requireProjectConfig(value, path);
-  return { path, directory: dirname(path), input: value };
+  return {
+    path,
+    executableSourcePaths: [...new Set([selectedPath, path, resolvedPath])],
+    directory: dirname(path),
+    input: value,
+  };
 }
 
 function projectConfigExtension(path: string): string {
@@ -446,7 +463,16 @@ export function resolveScanSettings(
   };
   const resolvedSources = configurationSources({ ...sources, ...scopeSources });
   return {
-    config: { codexOverrides },
+    config: {
+      codexOverrides,
+      ...(project?.path
+        ? {
+            executableSourcePaths: project.executableSourcePaths ?? [
+              project.path,
+            ],
+          }
+        : {}),
+    },
     options: settings,
     sources: resolvedSources,
     ...(file?.exploitability === undefined

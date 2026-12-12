@@ -2,7 +2,7 @@ import { readJsonLines } from "./support/json.js";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { watch } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
@@ -426,13 +426,15 @@ test.each(["omitted", "explicit"] as const)(
     };
     try {
       const { baseUrl } = await response();
+      const workerCatalog = join(root, "catalog.json");
+      await copyFile(modelCatalog, workerCatalog);
       if (settings === "explicit")
         workerRuntime["openai_base_url"] = new URL("/worker/v1", baseUrl).href;
       await writeCodexConfig(workerConfigPath, {
         worker_runtime: workerRuntime,
       });
       const workerConfig = {
-        model_catalog_json: modelCatalog,
+        model_catalog_json: workerCatalog,
         openai_base_url: baseUrl,
         mcp_servers: {
           "codex-security": { url: `${baseUrl}/mcp`, enabled: false },
