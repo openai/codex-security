@@ -1,4 +1,8 @@
-import { checkScannerImportMedia } from "./external-import-contract.js";
+import { type cloudImportTransport } from "./cloud-endpoint.js";
+import {
+  checkScannerImportMedia,
+  matchesImportRepository,
+} from "./external-import-contract.js";
 import { hash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
@@ -29,13 +33,18 @@ export const privateJobVersions: Partial<
 };
 const fileId = z.string().regex(/^aifile_[0-9a-f]{32}$/u);
 const sourceCheckpoint = z.string().min(1).optional();
-const contextSchema = z.object({
+const readContext = z.object({
   object: z.literal("security.finding_import_context"),
   context_version: z.string().min(1),
+  can_read: z.boolean(),
+});
+export const activityContext = readContext.extend({
+  native_activity_version: z.literal(1).optional(),
+});
+const contextSchema = readContext.extend({
   source_checkpoint: sourceCheckpoint,
   can_upload: z.boolean(),
   can_create_import_jobs: z.boolean(),
-  can_read: z.boolean(),
   formats: z.array(z.string()),
   limits: z.object({
     max_direct_file_bytes: z.int().positive(),
@@ -49,24 +58,10 @@ const fileSchema = z.object({
   sha256: z.string(),
   bytes: z.int().positive(),
 });
-const jobSchema = z.object({
+const jobSummary = z.object({
   object: z.literal("security.finding_import_job"),
   id: z.string().regex(/^import_[0-9a-f]{32}$/u),
-  request_id: z.uuid(),
   source: z.object({ provider: z.string(), source_key: z.string() }),
-  source_checkpoint: sourceCheckpoint.nullable(),
-  input: z.object({
-    type: z.literal("file"),
-    file_id: fileId,
-    format: privateFormat,
-  }),
-  default_targets: z.array(
-    z.object({
-      type: z.literal("repository"),
-      repo_id: z.string(),
-      repo_connector_id: z.string(),
-    }),
-  ),
   status: z.enum([
     "queued",
     "in_progress",
@@ -84,8 +79,45 @@ const jobSchema = z.object({
     error: z.int().nonnegative(),
     unprocessed: z.int().nonnegative(),
   }),
+});
+
+const jobSchema = jobSummary.extend({
+  request_id: z.uuid(),
+  source_checkpoint: sourceCheckpoint.nullable(),
+  input: z.object({
+    type: z.literal("file"),
+    file_id: fileId,
+    format: privateFormat,
+  }),
+  default_targets: z.array(
+    z.object({
+      type: z.literal("repository"),
+      repo_id: z.string(),
+      repo_connector_id: z.string(),
+    }),
+  ),
   poll_after_seconds: z.int().positive().nullable(),
   error: z.object({ message: z.string() }).nullable(),
+});
+
+// Jobs can originate outside the CLI. Do not require a file input, extract
+// vendor evidence, or return private target details from the history page.
+export const jobPage = z.object({
+  object: z.literal("page"),
+  data: z.array(
+    jobSummary.extend({
+      created_at: z.int().nonnegative(),
+      default_targets: z.array(
+        z.object({
+          type: z.string(),
+          repo_id: z.string().optional(),
+          repo_connector_id: z.string().optional(),
+        }),
+      ),
+    }),
+  ),
+  has_more: z.boolean(),
+  next: z.string().min(1).nullable(),
 });
 
 export type PrivateImportContext = z.infer<typeof contextSchema>;
@@ -250,8 +282,8 @@ function matchesJobScope(
     job.source.provider === scope.source.provider &&
     job.source.source_key === scope.source.source_key &&
     job.default_targets.length === 1 &&
-    target?.repo_id === scope.repository.id &&
-    target.repo_connector_id === scope.repository.repo_connector_id
+    target != null &&
+    matchesImportRepository(target, scope.repository)
   );
 }
 
@@ -333,9 +365,7 @@ export function rejectedSourceRevision(error: unknown) {
 }
 
 export function privateImportClient(
-  base: string,
-  credentials: { access_token: string; account_id: string },
-  fetch: (url: string, options: RequestInit) => Promise<Response>,
+  transport: ReturnType<typeof cloudImportTransport>,
   signal?: AbortSignal,
 ) {
   async function request(
@@ -343,19 +373,7 @@ export function privateImportClient(
     body?: FormData | string,
     mediaType = "application/json",
   ) {
-    const timeout = AbortSignal.timeout(body === undefined ? 30_000 : 60_000);
-    const response = await fetch(`${base}${path}`, {
-      method: body === undefined ? "GET" : "POST",
-      body,
-      redirect: "error",
-      headers: {
-        Authorization: `Bearer ${credentials.access_token}`,
-        "ChatGPT-Account-ID": credentials.account_id,
-        Accept: mediaType,
-        ...(typeof body === "string" ? { "Content-Type": mediaType } : {}),
-      },
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-    });
+    const response = await transport(path, mediaType, body);
     if (!response.ok) {
       const payload = await response.json().catch(() => undefined);
       const error = z

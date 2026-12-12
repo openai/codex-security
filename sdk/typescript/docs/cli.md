@@ -2115,8 +2115,9 @@ Choose the command by what you want to keep. [Scanner guides](https://github.com
 
 | Input and goal                                               | Command                                                                                            | Service contacted                 | Where to find the result                                                                                       |
 | ------------------------------------------------------------ | -------------------------------------------------------------------------------------------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| Save vendor evidence for a checkout                          | `findings import FILE`                                                                             | None                              | `findings imported PATH` lists unassessed local findings.                                                      |
+| Save vendor evidence for a checkout                          | `findings import FILE`                                                                             | None                              | `findings list` includes the saved evidence.                                                                   |
 | Upload a supported vendor report                             | [`findings upload FILE`](#publish-findings-to-cloud)                                               | Codex Security Cloud              | The receipt identifies the private inbox job or repository records.                                            |
+| Save live scanner findings                                   | [`findings collect PROVIDER`](#collect-live-findings-into-the-workbench)                           | Selected vendor                   | Review the batch with `findings imports` before uploading it.                                                  |
 | Collect upstream records to a file                           | `import continuum`, `import github`, `import github-advisories`, `import semgrep` or `import snyk` | Selected vendor                   | Redirect the complete `--format json` output to a private file, then preview it with `findings import`.        |
 | Collect live Sonar issues                                    | [`import sonar --dry-run`](#import-sonarqube-cloud-issues)                                         | SonarQube Cloud during collection | The `capture` field gives a private file path. Replay it to save locally or save locally and publish to Cloud. |
 | Save Codex Security findings CSV or JSON as a completed scan | [`scan import`](#import-findings-as-a-saved-scan)                                                  | None                              | `scans list --scan-root DIR --json` shows imports under the artifact root.                                     |
@@ -2184,8 +2185,9 @@ For Endor and Snyk file imports, an explicit `--source-repository-url` must
 agree with the selected Cloud repository or the checkout’s comparable Git
 remotes even when the file omits its own repository URL.
 
-Local readback uses `findings imported [PATH]`. The path defaults to the current
-directory. Each imported record starts as `not_assessed`. Unknown revisions and
+Use `findings list [PATH]` to review saved findings or `findings imported [PATH]`
+to see only imported evidence. The path defaults to the current directory.
+Each imported record starts as `not_assessed`. Unknown revisions and
 locations stay unknown. Repository-scoped sources are checked against comparable
 configured Git remotes as described in the provider guide. Reimporting the same
 source key and finding ID reports created, updated, or unchanged records.
@@ -2241,13 +2243,37 @@ cs findings export --import-id IMPORT_ID > saved-evidence.json
   acknowledged by each Cloud destination. Repeated uploads of one version
   count once per destination. Unchanged imports can share those receipts.
   A superseded batch contains an older version and can no longer be uploaded.
-  This history only includes receipts recorded locally for saved evidence.
-  It does not contact Cloud to list other uploads or refresh jobs.
+  By default, history only includes locally recorded receipts for saved evidence.
 - **Export** writes JSON to stdout. Choose a current batch with `--import-id`
   or omit it for all current scanner records. Keep the output private because
   it includes the original vendor evidence. This archive is for inspection.
   To send the saved batch to Cloud, use `cs findings upload --import-id IMPORT_ID`.
   Use `cs export` for a completed scan.
+
+### Include Cloud activity
+
+`cs findings imports` stays offline by default. Add `--cloud` to see the
+signed-in account’s activity alongside saved batches from this checkout.
+Cloud reads work without a local import or a Git checkout. If the current
+directory contains the workbench (for example, your home directory), the
+command shows Cloud activity only. Pass a checkout path to include its local
+imports.
+
+```sh
+cs findings imports --cloud
+cs findings imports --cloud --repository https://github.com/example/project --json
+```
+
+- In a workspace, `cloud.jobs` lists your private inbox jobs across machines,
+  including direct file uploads. Use `--repository` to show only jobs whose
+  default targets include that connected repository and connector.
+- In a personal account, supply `--repository` to see `cloud.records`. These
+  are the current source records and their versions. The repository API does
+  not expose a history of individual upload attempts.
+- `imports` still describes the selected local checkout. With `--cloud`,
+  its receipt counts are limited to the selected account and deployment and,
+  if supplied, the destination repository ID. A Cloud job ID identifies a
+  remote attempt. Use a local import ID with `findings upload --import-id`.
 
 ## Import Trivy dependency findings
 
@@ -2887,11 +2913,14 @@ in the workbench, without changing sealed report timestamps.
 | `scans rerun [SCAN_ID]`                               | Rerun a saved recipe in its checkout.                                            |
 | `scans match --all`                                   | Match completed scans in this repository generation, including linked worktrees. |
 | `scans compare [BEFORE] [AFTER]`                      | Compare scans; defaults to latest two completed.                                 |
-| `findings list [REPOSITORY]`                          | List open findings.                                                              |
+| `findings list [REPOSITORY]`                          | List open scan findings and imported vendor evidence.                            |
+| `findings show ID`                                    | Inspect one imported finding or scan occurrence.                                 |
+| `findings imports [--cloud]`                          | Review local batches and optionally include Cloud activity.                      |
+| `findings export [--import-id ID]`                    | Write current scanner evidence to stdout as JSON.                                |
 | `findings imported [REPOSITORY]`                      | Read locally imported, unassessed vendor evidence.                               |
 | `findings false-positive OCCURRENCE_ID --reason TEXT` | Dismiss a finding while the reason applies.                                      |
 
-In the terminal, `findings list` shows the occurrence ID for each open finding.
+In the terminal, `findings list` shows the occurrence ID for each open scan finding.
 Copy that ID into `findings false-positive` with your reason. Subsequent scans can
 use the explanation while it applies. In `scans show SCAN_ID --json`, each
 displayed occurrence has its saved rationale in `triage.note` after dismissal.

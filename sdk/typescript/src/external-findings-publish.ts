@@ -37,7 +37,12 @@ import {
   guardianFindingRepository,
   guardianSelectionFormat,
 } from "./semgrep-guardian-findings.js";
-import { cloudBaseUrl, cloudFindingsUrl } from "./cloud-endpoint.js";
+import {
+  cloudBaseUrl,
+  cloudFindingsUrl,
+  cloudImportTransport,
+  type CloudImportFetch,
+} from "./cloud-endpoint.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
   codexSecurityStateDirectory,
@@ -127,7 +132,10 @@ import {
   validateExternalEvidence,
   validateExternalReport,
   validateImportReceipt,
-  validateRepositories,
+  matchesImportRepository,
+  selectImportRepository,
+  sourcePath,
+  scannerImportScope,
   validateSourceReports,
   validateSourceReport,
 } from "./external-import-contract.js";
@@ -162,7 +170,7 @@ export interface ExternalPublicationDependencies {
   /** Independently verified source repositories supplied by the reader. */
   sourceRepositories?: readonly ExternalSourceRepository[];
   environment?: NodeJS.ProcessEnv;
-  fetch?: (url: string, options: RequestInit) => Promise<Response>;
+  fetch?: CloudImportFetch;
   credentials?: () => Promise<{ access_token: string; account_id: string }>;
   signal?: AbortSignal;
   onProgress?: (event: ExternalPublicationProgress) => void;
@@ -480,10 +488,6 @@ export function externalPublicationStateDirectory(
     codexSecurityStateDirectory(environment),
     "external-finding-publications",
   );
-}
-
-function sourcePath(repository: ImportRepository): string {
-  return `/repository_connectors/${encodeURIComponent(repository.repo_connector_id)}/repositories/${encodeURIComponent(repository.id)}/source_reports`;
 }
 
 class CloudImportError extends CodexSecurityError {
@@ -1149,33 +1153,24 @@ async function preparePublicationInput(
   // when publishing a provider introduced by that contract.
   const requestedJobVersion = String(providerJobVersion ?? 2);
   let jobApiVersion: typeof providerJobVersion;
+  const transport = cloudImportTransport(
+    apiBaseUrl,
+    credentials,
+    dependencies.fetch,
+    dependencies.signal,
+  );
   async function request(
     endpoint: string,
     body?: FindingImportRequest,
   ): Promise<unknown> {
-    dependencies.signal?.throwIfAborted();
-    // Allow upload and response transport around the server's publication budget.
-    const timeout = AbortSignal.timeout(body ? 60_000 : 30_000);
     const repositoryCatalog = endpoint.startsWith("/repositories?");
-    const response = await (dependencies.fetch ?? globalThis.fetch)(
-      `${cloudApiUrl}${endpoint}`,
-      {
-        method: body ? "POST" : "GET",
-        headers: {
-          Authorization: `Bearer ${credentials.access_token}`,
-          "ChatGPT-Account-ID": credentials.account_id,
-          Accept: mediaType,
-          ...(repositoryCatalog
-            ? { [jobVersionHeader]: requestedJobVersion }
-            : {}),
-          ...(body ? { "Content-Type": mediaType } : {}),
-        },
-        ...(body ? { body: JSON.stringify(body) } : {}),
-        redirect: "error",
-        signal: dependencies.signal
-          ? AbortSignal.any([dependencies.signal, timeout])
-          : timeout,
-      },
+    const response = await transport(
+      `/external${endpoint}`,
+      mediaType,
+      body && JSON.stringify(body),
+      repositoryCatalog
+        ? { [jobVersionHeader]: requestedJobVersion }
+        : undefined,
     );
     if (!response.ok) {
       const payload = (await response.json().catch(() => null)) as {
@@ -1196,15 +1191,7 @@ async function preparePublicationInput(
     if (repositoryCatalog) {
       mediaType = negotiateScannerImportMedia(response, mediaType);
       if (mediaType !== "application/json") {
-        const scope = response.headers.get("Codex-Security-Import-Scope");
-        if (
-          (scope !== "personal" && scope !== "workspace") ||
-          (importScope && scope !== importScope)
-        )
-          throw new CodexSecurityError(
-            "Cloud returned an invalid import scope for this account.",
-          );
-        importScope = scope;
+        importScope = scannerImportScope(response, importScope);
       }
       const advertised = (header: string) =>
         response.headers
@@ -1233,39 +1220,11 @@ async function preparePublicationInput(
     return response.json();
   }
   async function discoverDestination(): Promise<ImportRepository> {
-    const destinations: ImportRepository[] = [];
-    let page: string | null = null;
-    const seenPages = new Set<string>();
-    do {
-      const result = validateRepositories(
-        await request(
-          `/repositories?limit=20&repository=${encodeURIComponent(options.repository)}${page ? `&page=${encodeURIComponent(page)}` : ""}`,
-        ),
-      );
-      destinations.push(
-        ...result.data.filter(
-          (item) =>
-            item.id === options.repository ||
-            catalogKey(item.url) === catalogKey(options.repository),
-        ),
-      );
-      page = result.next;
-      if (
-        result.has_more !== (page !== null) ||
-        (page !== null && seenPages.has(page))
-      )
-        throw new CodexSecurityError(
-          "Cloud returned invalid repository pagination.",
-        );
-      if (page !== null) seenPages.add(page);
-    } while (page !== null);
-    if (destinations.length !== 1)
-      throw new CodexSecurityError(
-        destinations.length
-          ? "The repository matches multiple connectors. Select an unambiguous Cloud repository."
-          : "The destination repository is not available to this Cloud account. Copy its repository URL or ID from Codex Security Cloud and check that you are signed into the intended account.",
-      );
-    const destination = destinations[0]!;
+    const destination = await selectImportRepository(
+      options.repository,
+      request,
+      catalogKey,
+    );
     if (trivyReportUrls) validateTrivyRepositoryUrl(destination.url);
     return destination;
   }
@@ -1309,12 +1268,7 @@ async function preparePublicationInput(
   const underPublishLock = <T>(operation: () => Promise<T>) =>
     withImportLock(state, key, dependencies.signal, operation);
   const removePending = () => rm(pendingPath, { force: true });
-  const privateClient = privateImportClient(
-    apiBaseUrl,
-    credentials,
-    dependencies.fetch ?? globalThis.fetch,
-    dependencies.signal,
-  );
+  const privateClient = privateImportClient(transport, dependencies.signal);
   const scopedSemgrepReport =
     options.provider === "semgrep" &&
     "sourceFormat" in parsed &&
@@ -2025,8 +1979,7 @@ async function preparePublicationInput(
           (previous.source_finding_id !== finding.source_finding_id ||
             previous.source.provider !== source.provider ||
             previous.source.source_key !== source.source_key ||
-            previous.repo_id !== destination.id ||
-            previous.repo_connector_id !== destination.repo_connector_id)
+            !matchesImportRepository(previous, destination))
         )
           throw new CodexSecurityError(
             "Cloud returned a different source identity.",
@@ -2305,8 +2258,7 @@ async function preparePublicationInput(
                     report.evidence,
                   ))) ||
               report.source_finding_id !== expected.source_finding_id ||
-              report.repo_id !== destination.id ||
-              report.repo_connector_id !== destination.repo_connector_id ||
+              !matchesImportRepository(report, destination) ||
               report.environment_id !== batch.repository.environment_id ||
               canonicalJson(report.source) !== canonicalJson(source)
             )

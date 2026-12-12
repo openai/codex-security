@@ -189,6 +189,7 @@ import {
   resolveScannerDefaults,
   resolveScannerRepository,
 } from "./scanner-defaults.js";
+import { readCloudImportHistory } from "./cloud-import-history.js";
 import { prepareStoredImportPublication } from "./stored-findings-publication.js";
 import { prepareLocalExternalImport } from "./external-findings-import.js";
 import { continuumRowErrors } from "./private-finding-import.js";
@@ -845,6 +846,51 @@ function publicationIssueUrl(value: string | undefined): string | undefined {
   }
 
   return value;
+}
+
+function renderImportHistory(
+  imports: Awaited<ReturnType<typeof readLocalImportHistory>>,
+  cloud?: Awaited<ReturnType<typeof readCloudImportHistory>>,
+) {
+  const lines = [formatItemCount(imports.length, "saved import")];
+  for (const entry of imports) {
+    const { importId, createdAt, provider, sourceKey, count } = entry;
+    lines.push(
+      `${importId}  ${createdAt}  ${provider} / ${sourceKey}  ${formatItemCount(count, "finding")}`,
+    );
+    if (entry.superseded)
+      lines.push(
+        `  ${entry.superseded} superseded. Select a current import to upload.`,
+      );
+    if (!entry.uploads.length) lines.push("  No Cloud receipts recorded.");
+    for (const upload of entry.uploads)
+      lines.push(
+        `  ${upload.acknowledged}/${count} acknowledged · ${upload.destination} ${receiptDestination(upload)} · ${upload.latestAt}`,
+      );
+  }
+  if (cloud) {
+    lines.push(
+      "",
+      `Cloud account ${cloud.accountId}${cloud.repository ? " · " + cloud.repository.url : ""}`,
+    );
+    const time = (seconds: number) => new Date(seconds * 1000).toISOString();
+    if (cloud.kind === "inbox") {
+      lines.push(formatItemCount(cloud.jobs.length, "private inbox job"));
+      for (const { id, createdAt, source, status, counts } of cloud.jobs)
+        lines.push(
+          `${id}  ${time(createdAt)}  ${source.provider} / ${source.source_key}  ${status}  ${counts.discovered} discovered · ${counts.error} errors · ${counts.unprocessed} unprocessed`,
+        );
+    } else {
+      lines.push(
+        formatItemCount(cloud.records.length, "current source record"),
+      );
+      for (const row of cloud.records)
+        lines.push(
+          `${row.id}  ${time(row.updatedAt)}  ${row.source.provider} / ${row.source.source_key}  ${row.sourceFindingId}  v${row.version}`,
+        );
+    }
+  }
+  return lines.map(diagnosticValue).join("\n") + "\n";
 }
 
 function createIsolatedRuntimeHome(protectedRoots: string[]) {
@@ -3234,6 +3280,14 @@ export async function main(
   const evidenceEnvironment = { environment: dependencies.environment };
   const checkout = (path?: string) =>
     resolveInputPath(path ?? ".", dependencies.currentDirectory());
+  // Listing findings must not create a separate state database.
+  const hasLocalWorkbench = () =>
+    existsSync(
+      join(
+        codexSecurityStateDirectory(dependencies.environment),
+        "workbench.sqlite3",
+      ),
+    );
   async function scanHistoryPath(requested: string) {
     let stored = requested;
     try {
@@ -3265,48 +3319,67 @@ export async function main(
     .describe("Local checkout (default: current directory).");
   findingFeedback.command("imports", {
     description:
-      "List saved scanner imports and the Cloud upload receipts recorded here.",
-    hint: "Preview a current batch with findings upload --import-id ID --dry-run.",
-    args: z.object({ repository: historyRepository }),
+      "List saved batches and receipts. Add --cloud for account activity.",
+    hint: "Use --cloud for private inbox jobs. For a personal account, use --cloud --repository URL_OR_ID for current source records.",
+    args: z.object({ path: historyRepository }),
+    options: z.object({
+      cloud: optInFlag("Read Cloud activity in addition to local history."),
+      repository: optionalValue("--repository").describe(
+        "With --cloud, select a connected repository by URL or ID.",
+      ),
+    }),
     output: z.record(z.string(), z.unknown()).optional(),
-    async run({ args, format }) {
-      const repository = checkout(args.repository);
-      const imports = await readLocalImportHistory(
-        repository,
-        evidenceEnvironment,
-      );
-      if (useInteractiveHistory(format)) {
-        const lines = [formatItemCount(imports.length, "saved import")];
-        for (const entry of imports) {
-          const {
-            importId,
-            createdAt,
-            provider,
-            sourceKey,
-            count,
-            superseded,
-            uploads,
-          } = entry;
-          lines.push(
-            diagnosticValue(
-              `${importId}  ${createdAt}  ${provider} / ${sourceKey}  ${formatItemCount(count, "finding")}`,
-            ),
+    async run({ args, options, format }) {
+      if (options.repository !== undefined && !options.cloud)
+        throw new CodexSecurityError(
+          "--repository requires --cloud. Pass a local checkout as a positional path.",
+        );
+      const repository = checkout(args.path);
+      const controller = new AbortController();
+      const removeSignals = listenForAbort(dependencies, controller);
+      try {
+        const cloud = options.cloud
+          ? await readCloudImportHistory(
+              options.repository,
+              dependencies.environment,
+              dependencies.cloudFetch,
+              controller.signal,
+            )
+          : undefined;
+        const imports = hasLocalWorkbench()
+          ? await readLocalImportHistory(repository, {
+              ...evidenceEnvironment,
+              signal: controller.signal,
+            }).catch((error: unknown) => {
+              // The default directory (e.g. the user's home) can contain the workbench itself.
+              if (
+                cloud &&
+                args.path === undefined &&
+                error instanceof OutputInsideProtectedRootError
+              )
+                return [];
+              throw error;
+            })
+          : [];
+        if (cloud) {
+          const receiptUrls = ["external", "finding-imports"].map(
+            (endpoint) => new URL(endpoint, cloud.cloudApiUrl).href,
           );
-          if (superseded)
-            lines.push(
-              `  ${superseded} superseded. Select a current import to upload.`,
-            );
-          if (!uploads.length) lines.push("  No Cloud receipts recorded.");
-          for (const upload of uploads)
-            lines.push(
-              diagnosticValue(
-                `  ${upload.acknowledged}/${count} acknowledged · ${upload.destination} ${receiptDestination(upload)} · ${upload.latestAt}`,
-              ),
+          for (const entry of imports)
+            entry.uploads = entry.uploads.filter(
+              (upload) =>
+                upload.accountId === cloud.accountId &&
+                receiptUrls.includes(upload.cloudApiUrl) &&
+                (!cloud.repository ||
+                  upload.destinationId === cloud.repository.id),
             );
         }
-        renderedOutput = lines.join("\n") + "\n";
+        if (useInteractiveHistory(format))
+          renderedOutput = renderImportHistory(imports, cloud);
+        return { repository, imports, ...(cloud && { cloud }) };
+      } finally {
+        removeSignals();
       }
-      return { repository, imports };
     },
   });
   findingFeedback.command("show", {
@@ -3366,8 +3439,7 @@ export async function main(
     },
   });
   findingFeedback.command("export", {
-    description:
-      "Write local scanner evidence to stdout as JSON, including saved vendor data.",
+    description: "Write saved vendor evidence to stdout as JSON.",
     hint: "Use --import-id for one batch. To upload it, run findings upload --import-id ID. The archive is not a scanner report.",
     args: z.object({ repository: historyRepository }),
     options: z.object({
@@ -3429,16 +3501,7 @@ export async function main(
           },
         );
       });
-      // Do not initialize a separate state database to check for imported evidence.
-      if (
-        !existsSync(
-          join(
-            codexSecurityStateDirectory(dependencies.environment),
-            "workbench.sqlite3",
-          ),
-        )
-      )
-        return scanned;
+      if (!hasLocalWorkbench()) return scanned;
       const imported = await localEvidence(
         { repository: requestedRepository },
         evidenceEnvironment,
@@ -3482,7 +3545,7 @@ export async function main(
     },
   });
   findingFeedback.command("imported", {
-    description: "Read only the imported evidence for a local checkout.",
+    description: "Show vendor evidence for all imported findings.",
     hint: "Use findings show ID for a single finding or findings imports for saved batches.",
     args: z.object({ repository: historyRepository }),
     output: z.record(z.string(), z.unknown()).optional(),
@@ -4751,7 +4814,9 @@ export async function main(
           "Read and preview the destination and findings without storing them.",
         ),
         yes: optInFlag(
-          "Confirm without a prompt. Cloud uploads require --repository with --yes. Continuum inbox updates require a matching --dry-run.",
+          local
+            ? "Save the selected evidence locally without prompting."
+            : "Confirm without a prompt. Cloud uploads require --repository with --yes. Continuum inbox updates require a matching --dry-run.",
         ),
       }),
       output: z.record(z.string(), z.unknown()).optional(),
@@ -5005,7 +5070,7 @@ export async function main(
                   showExclusions(preview.excluded);
                   showFindingSample(preview.findings);
                   writeDiagnostic(
-                    `${collector ? `Collected from: ${collector.name}` : `Evidence file: ${diagnosticValue(report)}`}\nImported evidence remains not assessed by Codex.\nUse --dry-run --format json to inspect all normalized findings and complete evidence before storing them.\n`,
+                    `${collector ? `Collected from: ${collector.name}` : `Evidence file: ${diagnosticValue(report)}`}\nThese findings are not assessed by Codex. Use --dry-run --json for full evidence.\n`,
                   );
                 };
                 const disposition = externalImportDisposition(preview);

@@ -71,3 +71,39 @@ export function cloudPublishUrl(environment: NodeJS.ProcessEnv): string {
   if (configured?.trim()) return parseCloudApiUrl(configured, variable);
   return `${cloudBaseUrl(environment)}/cli/findings`;
 }
+
+export type CloudImportFetch = (
+  url: string,
+  options: RequestInit,
+) => Promise<Response>;
+
+/** Pin an import operation to the selected deployment and signed-in account. */
+export function cloudImportTransport(
+  base: string,
+  credentials: { access_token: string; account_id: string },
+  fetch: CloudImportFetch = globalThis.fetch,
+  signal?: AbortSignal,
+) {
+  return (
+    path: string,
+    accept: string,
+    body?: FormData | string,
+    headers?: Record<string, string>,
+  ) => {
+    signal?.throwIfAborted();
+    const timeout = AbortSignal.timeout(body === undefined ? 30_000 : 60_000);
+    return fetch(`${base}${path}`, {
+      method: body === undefined ? "GET" : "POST",
+      body,
+      redirect: "error",
+      headers: {
+        ...headers,
+        Authorization: `Bearer ${credentials.access_token}`,
+        "ChatGPT-Account-ID": credentials.account_id,
+        Accept: accept,
+        ...(typeof body === "string" ? { "Content-Type": accept } : {}),
+      },
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+  };
+}
