@@ -8,6 +8,8 @@ import {
   openSync,
   read,
   readSync,
+  readdirSync,
+  type Stats,
   realpathSync,
   type BigIntStats,
 } from "node:fs";
@@ -31,11 +33,23 @@ function verifyIdentity(before: BigIntStats, after: BigIntStats) {
     throw new Error("Scan path changed while opening");
 }
 
+export function scanParentProblem(parent: Stats, uid: number | undefined) {
+  if (!parent.isDirectory()) return "must be a non-symlink directory";
+  if (uid !== undefined && parent.uid !== 0 && parent.uid !== uid)
+    return "must have a trusted owner";
+  if ((parent.mode & 0o022) !== 0 && (parent.mode & 0o1000) === 0)
+    return "must not be group- or world-writable without the sticky bit";
+}
+
 const readChunk = promisify(read);
 
 function heldFile(descriptor: number) {
   let fd: number | undefined = descriptor;
   return {
+    stat() {
+      if (fd === undefined) throw new Error("Scan file is closed");
+      return identity(fd);
+    },
     read(buffer: Buffer) {
       if (fd === undefined) throw new Error("Scan file is closed");
       const size = buffer.length;
@@ -134,7 +148,31 @@ export function openScanReadRoot(path: string, readable = false) {
   }
 
   return {
-    // The caller validates the portable relative path before opening it.
+    // Both methods take validated portable relative paths.
+    readDirectory(relativePath: string) {
+      if (!linux)
+        throw new Error("Descriptor-relative enumeration requires Linux");
+      const parents = [verify()];
+      const parts = relativePath.split("/");
+      const fd = withLeaf(parts, parents, (current) =>
+        openSync(fsPath(current), fileFlags | constants.O_DIRECTORY),
+      );
+      try {
+        const before = identity(fd);
+        const entries = readdirSync("/proc/self/fd/" + fd, {
+          withFileTypes: true,
+          encoding: "buffer",
+        });
+        const after = withLeaf(parts, parents, metadata);
+        verifyIdentity(before, after);
+        if (before.ctimeNs !== after.ctimeNs)
+          throw new Error("Scan directory changed while reading");
+        verify();
+        return entries;
+      } finally {
+        closeSync(fd);
+      }
+    },
     openFile(relativePath: string, binding: "path" | "parent" = "path") {
       if (binding === "parent" && (!linux || !readable)) return null;
       const parents = [verify()];

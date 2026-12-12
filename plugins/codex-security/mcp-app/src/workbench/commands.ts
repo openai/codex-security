@@ -36,6 +36,7 @@ import {
   type GlobalFindings,
   type RepositoryList,
 } from "./finding-index";
+import { listFindings, type FindingPageRequest } from "./finding-page";
 import { scanFeedback } from "./scan-feedback";
 import { listScans, type ScanList } from "./scan-list";
 import { readScanRecipe, renameScan } from "./scan-metadata";
@@ -79,10 +80,16 @@ export async function workbenchCommand(
   if (
     command === "get-scan-recipe" ||
     command === "rename-scan" ||
-    command === "get-scan-feedback"
+    command === "get-scan-feedback" ||
+    command === "list-findings"
   ) {
     if (typeof metadata?.scanId !== "string")
       throw new Error(`${command} requires payload.scanId.`);
+    if (command === "list-findings")
+      return listFindings(
+        workbenchDatabasePath(stateDirectory),
+        payload as FindingPageRequest,
+      );
     if (command === "get-scan-feedback")
       return scanFeedback(
         workbenchDatabasePath(stateDirectory),

@@ -2428,6 +2428,7 @@ function workbench(
   if (
     command === "list-scans" ||
     command === "rename-scan" ||
+    command === "list-findings" ||
     command === "list-global-findings" ||
     command === "list-repositories"
   )

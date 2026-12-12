@@ -74,7 +74,11 @@ async function resolveScanRoot(): Promise<string> {
 
 export async function savedScanCommand(
   command:
-    "rename-scan" | "list-scans" | "list-global-findings" | "list-repositories",
+    | "rename-scan"
+    | "list-scans"
+    | "list-findings"
+    | "list-global-findings"
+    | "list-repositories",
   fields: WorkbenchFields,
 ): Promise<JsonObject> {
   const stateDirectory = bundledDirectory(process.env.CODEX_SECURITY_STATE_DIR);

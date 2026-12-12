@@ -21,7 +21,7 @@ import type {
   FindingsDocument,
   ScanManifest,
 } from "./models.js";
-import { openScanReadRoot } from "./scan-read-root.js";
+import { openScanReadRoot, scanParentProblem } from "./scan-read-root.js";
 import { filesystemErrorMessage, fsPath } from "./helpers/helper-files.js";
 import { decodePosixBytes, encodePosixPath } from "./helpers/posix-path.js";
 import { escapeControls } from "./helpers/json.js";
@@ -825,21 +825,10 @@ async function requireOwnedScanRoot(path: string): Promise<void> {
   let current = dirname(path);
   while (true) {
     const parent = await lstat(encodePosixPath(current));
-    if (!parent.isDirectory())
+    const problem = scanParentProblem(parent, effectiveUid);
+    if (problem)
       throw new ContractValidationError(
-        `Scan output parent must be a non-symlink directory: ${current}`,
-      );
-    if (
-      effectiveUid !== undefined &&
-      parent.uid !== 0 &&
-      parent.uid !== effectiveUid
-    )
-      throw new ContractValidationError(
-        `Scan output parent must have a trusted owner: ${current}`,
-      );
-    if ((parent.mode & 0o022) !== 0 && (parent.mode & 0o1000) === 0)
-      throw new ContractValidationError(
-        `Scan output parent must not be group- or world-writable without the sticky bit: ${current}`,
+        `Scan output parent ${problem}: ${current}`,
       );
     const next = dirname(current);
     if (next === current) return;
