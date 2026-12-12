@@ -263,12 +263,19 @@ export async function enclosingGitWorktreeRoot(
     requireIfPresent?: boolean;
     readGit?: ReadWorktreeGit;
     ancestor?: boolean;
+    emptyAncestors?: string[];
   } = {},
 ): Promise<string | null> {
   const strict = options.requireIfPresent === true;
   const readGit = options.readGit ?? gitOutput;
   const markerRoot = strict
-    ? await gitMarkerRoot(repository, signal, "nearest", options.ancestor)
+    ? await gitMarkerRoot(
+        repository,
+        signal,
+        "nearest",
+        options.ancestor,
+        options.emptyAncestors,
+      )
     : null;
   let canonicalRoot: string;
   try {
@@ -322,6 +329,7 @@ export async function enclosingGitWorktreeRoot(
 export async function enclosingGitWorktreeRoots(
   repository: string,
   signal?: AbortSignal,
+  options: { protectEmptyAncestorMarkers?: boolean } = {},
 ): Promise<string[]> {
   const roots: string[] = [];
   let directory = repository;
@@ -329,6 +337,7 @@ export async function enclosingGitWorktreeRoots(
     const root = await enclosingGitWorktreeRoot(directory, signal, {
       requireIfPresent: true,
       ancestor: roots.length > 0,
+      emptyAncestors: options.protectEmptyAncestorMarkers ? roots : undefined,
     });
     if (root === null) return roots;
     roots.push(root);
@@ -1148,6 +1157,7 @@ export async function gitMarkerRoot(
   signal: AbortSignal | undefined,
   search: "nearest" | "outermost",
   skipEmptyAncestor = false,
+  emptyAncestors?: string[],
 ): Promise<string | null> {
   let candidate = resolveTargetPath(repository);
   let current: string;
@@ -1168,7 +1178,13 @@ export async function gitMarkerRoot(
       candidate = parent;
     }
   }
-  return await walkGitMarkers(current, signal, search, skipEmptyAncestor);
+  return await walkGitMarkers(
+    current,
+    signal,
+    search,
+    skipEmptyAncestor,
+    emptyAncestors,
+  );
 }
 
 /** Protect both the stored path's checkout and its resolved destination. */
@@ -1188,6 +1204,7 @@ async function walkGitMarkers(
   signal: AbortSignal | undefined,
   search: "nearest" | "outermost",
   skipEmptyAncestor = false,
+  emptyAncestors?: string[],
 ): Promise<string | null> {
   let root: string | null = null;
   for (const current of pathAncestors(path)) {
@@ -1200,8 +1217,11 @@ async function walkGitMarkers(
         skipEmptyAncestor &&
         entry.isDirectory() &&
         (await abortable(() => readdir(marker), signal)).length === 0
-      )
+      ) {
+        // Credential writes must also avoid a masked checkout.
+        emptyAncestors?.push(current);
         continue;
+      }
       if (search === "nearest") return current;
       root = current;
     } catch (error) {

@@ -137,6 +137,34 @@ async function sandboxPatch(flags: string[], response?: unknown) {
 }
 
 describe("patch outcomes", () => {
+  test.each(["direct", "saved"])(
+    "retains the worker diagnostic and changed files on a failed %s patch",
+    async (mode) => {
+      await using fixture = await repositoryFixture();
+      const detail = "Worker could not start.\nSign in again and retry.";
+      const result = resultWithFindings(["high"]);
+      result.findings.findings[0]!.locations[0]!.path = "app.ts";
+      const outcome = await fixture.patch(
+        mode === "saved" ? ["--scan", "scan-1"] : ["text:Example issue."],
+        {
+          result,
+          onWorkbench: () => savedScan(result, "scan-1", fixture.directory),
+          onCodex: async (_args, output) => {
+            await fixture.write("app.ts");
+            output?.onFailure?.(detail);
+            return 1;
+          },
+        },
+      );
+      if (mode === "saved")
+        expect(outcome.result.patches).toMatchObject([
+          { status: "failed", reason: detail },
+        ]);
+      else expect(outcome.result.error.message).toBe(detail);
+      expect(outcome.result.files).toContain("app.ts");
+      expect(outcome.stderr.split("Sign in again and retry.")).toHaveLength(2);
+    },
+  );
   test("explicit external sandbox applies to the preflight and model turn and prints a warning", async () => {
     const result = await sandboxPatch(["--external-sandbox"]);
     expect(result.status, result.stderr).toBe(0);
