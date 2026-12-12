@@ -42,9 +42,9 @@ from workbench.usage_clocks import (
     _sdk_clocks,
     _sdk_confirmations,
     _sdk_cutoffs,
+    _sdk_reading,
     _stale_replay,
     _token_quality,
-    _write_observation,
 )
 from workbench_target_state import _timestamp_ns
 
@@ -82,6 +82,7 @@ def stored_scan_cost_fields(value: str | None, *, for_merge: bool = False) -> di
             ("rolloutTimes", dict),
             ("rolloutWriteTimes", dict),
             ("rolloutWriteCounters", dict),
+            ("rolloutWriteFloors", dict),
             ("rolloutCounts", dict),
             ("sdkCutoffs", dict),
             ("sdkConfirmations", dict),
@@ -665,7 +666,7 @@ def collect_retry_usage(
     # counters together, even if a later parent kept it out of rolloutTimes.
     counters = stored.get("rolloutWriteCounters", {})
     matched = _merge_write_counters(
-        current, events, counts, surviving, write_times, counters, parents
+        current, events, counts, {**confirmations, **surviving}, stored, parents
     )
     stale_writes = _retain_reported_writes(
         current, events, counts, {**confirmations, **surviving}, stored, parents | matched
@@ -722,7 +723,8 @@ def collect_retry_usage(
     )
     sdk_times = stored.get("sdkObservedAt", {})
     for key, cutoff in cutoffs.items():
-        if key not in events or key in parents:
+        # Reapplying the SDK estimate would undo a dated write correction.
+        if key not in events or key in parents or key in matched:
             continue
         at, reading = events[key].at, events[key].counts
         # Both an SDK fallback and a partial write can hide the original time.
@@ -807,7 +809,7 @@ def collect_retry_usage(
             events[key] = (
                 events[key].confirmed(at, writes_at if sdk_only else writes_at or at)
                 if reading == saved
-                else RolloutEvent(at, reading, writes_at)
+                else replace(events[key], at=at, writes_at=writes_at)
             )
             if observed is not None or reading != saved:
                 replayed = True
@@ -1097,7 +1099,7 @@ def collect_scan_usage(
         observed = _timestamp(best["observedAt"])
         extends_native = native is None or best["totalTokens"] > native["totalTokens"]
         if native is None or _prefer_usage(best, native):
-            write_times.pop(receipt_thread_id, None)
+            native_write_at = write_times.pop(receipt_thread_id, None)
             counters.pop(receipt_thread_id, None)
             accepted_thread_ids.add(receipt_thread_id)
             runtime_receipts_used = True
@@ -1107,11 +1109,14 @@ def collect_scan_usage(
                 replaced_at = rollout_times.pop(receipt_thread_id, None)
                 if replaced_at is not None and replaced_rollouts is not None:
                     replaced_rollouts[f"thread:{receipt_thread_id}"] = replaced_at.isoformat()
-            # A rollout dates its own reads. Otherwise retain both SDK times.
-            if best is not selected:
-                field = "observedAt" if receipt_thread_id in rollout_times else "sdkWriteAt"
-                best = {**best, field: _write_observation(candidates, best)}
-            measured_threads[receipt_thread_id] = best
+            measured_threads[receipt_thread_id] = _sdk_reading(
+                best,
+                selected,
+                candidates,
+                native,
+                rollout_times.get(receipt_thread_id),
+                native_write_at,
+            )
             if extends_native:
                 complete_native_thread_ids.discard(receipt_thread_id)
                 # Numeric SDK subtotals cannot establish that descendants and

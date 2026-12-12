@@ -461,6 +461,27 @@ def test_sdk_clock_marker_is_private_to_saved_usage(deep, workbench_api):
         {"inputTokens": 50, "cachedInputTokens": 0, "cacheWriteInputTokens": 0, "at": at},
     ]
     counters = {"thread:worker": rows}
+    floor = {"writes": 9, "at": deep.at(0).isoformat()}
+    mixed = {
+        **borrowed,
+        "rolloutTimes": promoted["rolloutTimes"],
+        "rolloutWriteTimes": {"thread:worker": None},
+        "rolloutWriteFloors": {"thread:worker": floor},
+    }
+    encoded = workbench_api["encode_scan_cost"](mixed)
+    assert "rolloutWriteFloors" not in scan_usage.stored_scan_cost_fields(encoded)
+    restored = scan_usage.stored_scan_cost_fields(encoded, for_merge=True)
+    assert merge(restored)["rolloutWriteFloors"] == mixed["rolloutWriteFloors"]
+    with pytest.raises(SystemExit, match="invalid measured"):
+        workbench_api["parse_scan_cost"](
+            json.dumps({**usage_only, "rolloutWriteFloors": mixed["rolloutWriteFloors"]})
+        )
+    for change in ({"at": deep.at(3).isoformat()}, {"writes": 12}, {"writes": True}, {"writes": 0}):
+        with pytest.raises(SystemExit, match="invalid measured"):
+            workbench_api["encode_scan_cost"](
+                {**mixed, "rolloutWriteFloors": {"thread:worker": {**floor, **change}}}
+            )
+
     split = {**promoted, "rolloutWriteCounters": counters}
     assert json.loads(workbench_api["encode_scan_cost"](split)) == split
     assert merge(split)["rolloutWriteCounters"] == counters
@@ -1429,7 +1450,7 @@ def test_sdk_write_update_keeps_the_later_read_time(deep, keep, writes, delay, e
     assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 140
 
 
-@pytest.mark.parametrize("rollout_first", [True, False])
+@pytest.mark.parametrize("rollout_order", ["first", "later", "replay"])
 @pytest.mark.parametrize(
     "latest, keep_older, update, expected",
     [
@@ -1442,7 +1463,7 @@ def test_sdk_write_update_keeps_the_later_read_time(deep, keep, writes, delay, e
     ],
 )
 def test_rollout_reads_do_not_replace_a_missing_sdk_write_count(
-    deep, latest, keep_older, update, expected, rollout_first
+    deep, latest, keep_older, update, expected, rollout_order
 ):
     deep.write_parent_rollout([_token_event(deep.at(2), 100)])
 
@@ -1455,13 +1476,20 @@ def test_rollout_reads_do_not_replace_a_missing_sdk_write_count(
         partial = {**_tokens(150, writes=writes), "cache_write_input_tokens_reported": False}
         return deep.receipt("worker", partial, delay=delay, attempt=attempt)
 
-    if rollout_first:
+    if rollout_order != "later":
         rollout()
     older = receipt(12, 8, 1)
     newest = receipt(latest, 12, 2)
     assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == max(12, latest)
-    if not rollout_first:
+    if rollout_order == "later":
         rollout()
+    elif rollout_order == "replay":
+        _rollout(
+            deep.target.parent,
+            "worker",
+            [_token_event(deep.at(6), 150, writes=None)],
+            parent_thread_id="scan-parent",
+        )
     newest.unlink()
     if not keep_older:
         older.unlink()
@@ -1479,6 +1507,42 @@ def test_rollout_reads_do_not_replace_a_missing_sdk_write_count(
         parent_thread_id="scan-parent",
     )
     assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 0
+
+
+@pytest.mark.parametrize("first", ["sdk", "rollout", "both"])
+@pytest.mark.parametrize("correction, expected", [(5, 9), (6, 9), (7, 0), (8, 0)])
+def test_sdk_supplement_preserves_the_rollouts_own_writes(deep, first, correction, expected):
+    deep.write_parent_rollout([_token_event(deep.at(2), 100)])
+    partial = {**_tokens(150, writes=12), "cache_write_input_tokens_reported": False}
+    if first == "sdk":
+        receipt = deep.receipt("worker", partial, delay=8)
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
+        receipt.unlink()
+    deep.write_rollout(
+        "worker",
+        [_token_event(deep.at(6), 100, writes=9), _token_event(deep.at(7), 150, writes=None)],
+        parent="scan-parent",
+    )
+    if first == "rollout":
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 9
+    if first != "sdk":
+        receipt = deep.receipt("worker", partial, delay=8)
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
+    if first != "sdk":
+        receipt.unlink()
+
+    # The zero replaces the SDK estimate. It can only replace the nine
+    # writes recorded by the rollout if it comes after their own report.
+    _rollout(
+        deep.target.parent,
+        "worker",
+        [_token_event(deep.at(correction), 150, writes=0)],
+        parent_thread_id="scan-parent",
+    )
+    for _ in range(2):
+        usage = deep.fail()["scan"]["usage"]
+        assert usage["cacheWriteInputTokens"] == expected
+        assert usage["byRole"]["workers"]["cacheWriteInputTokens"] == expected
 
 
 @pytest.mark.parametrize("correction, expected", [(5, 12), (6, 12), (8, 0)])

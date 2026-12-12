@@ -140,6 +140,7 @@ class RolloutEvent:
     sdk_writes: bool = False
     counters: WriteCounters | None = None
     sdk_write_at: str | None = None
+    write_floor: dict[str, Any] | None = None
 
     @classmethod
     def from_reading(
@@ -165,6 +166,7 @@ class RolloutEvent:
             and counts["cacheWriteInputTokens"] > 0,
             counters=counters,
             sdk_write_at=reading.get("sdkWriteAt"),
+            write_floor=reading.get("writeFloor"),
         )
 
     def confirmed(self, at: str | None, saved_write: str | None) -> RolloutEvent:
@@ -406,6 +408,9 @@ def _retain_reported_writes(
                     sdk_at=sdk_times[key],
                     sdk_writes=True,
                     sdk_write_at=stored.get("sdkWriteObservedAt", {}).get(key),
+                    write_floor=event.write_floor
+                    if event.sdk_writes
+                    else _write_floor(event.counts, event.writes_at or event.at),
                 )
                 continue
             if difference < 0 or at is None or event.at is None:
@@ -557,6 +562,36 @@ def _merge_rollout_clocks(
         merged["sdkCutoffs"] = cutoffs
     if confirmations:
         merged["sdkConfirmations"] = confirmations
+    _merge_write_floors(merged, observations)
+
+
+def _merge_write_floors(
+    merged: dict[str, Any], observations: tuple[Mapping[str, Any], ...]
+) -> None:
+    """Keep the rollout's share of a partial SDK count across retries."""
+    bounds = {**merged["rolloutTimes"], **merged.get("sdkConfirmations", {})}
+    floors = {}
+    for key, at in merged.get("rolloutWriteTimes", {}).items():
+        if at is not None or key not in bounds:
+            continue
+        current = merged["rolloutCounts"][key]
+        for prior in observations:
+            previous = prior.get("rolloutCounts", {}).get(key)
+            if previous is None or _breakdown(previous) != _breakdown(current):
+                continue
+            floor = prior.get("rolloutWriteFloors", {}).get(key)
+            if not floor:
+                read = prior.get("rolloutTimes", {}).get(key)
+                floor = _write_floor(previous, prior.get("rolloutWriteTimes", {}).get(key, read))
+            if not floor or floor["writes"] >= current["cacheWriteInputTokens"]:
+                continue
+            # A rejected retry cannot move the clock past the winning read.
+            if _timestamp_ns(floor["at"]) > _timestamp_ns(bounds[key]):
+                continue
+            if key not in floors or _timestamp_ns(floor["at"]) > _timestamp_ns(floors[key]["at"]):
+                floors[key] = floor
+    if floors:
+        merged["rolloutWriteFloors"] = floors
 
 
 def _rollout_fields(rollout_events: RolloutEvents) -> dict[str, Any]:
@@ -573,6 +608,11 @@ def _rollout_fields(rollout_events: RolloutEvents) -> dict[str, Any]:
         key: event.sdk_write_at
         for key, event in rollout_events.items()
         if event.sdk_write_at is not None
+    }
+    source["rolloutWriteFloors"] = {
+        key: event.write_floor
+        for key, event in rollout_events.items()
+        if event.sdk_writes and event.write_floor
     }
     source["rolloutWriteTimes"] = {
         key: event.writes_at
@@ -597,13 +637,39 @@ def _merge_write_counters(
     events: RolloutEvents,
     saved: Mapping[str, dict[str, int]],
     times: Mapping[str, str],
-    write_times: Mapping[str, str | None],
-    counters: Mapping[str, WriteCounters],
+    stored: Mapping[str, Any],
     parents: set[str],
 ) -> set[str]:
-    """Compare writes on each side of a reset only for matching input ranges."""
+    """Reconcile separately dated write counts for matching input ranges."""
+    write_times = stored.get("rolloutWriteTimes", {})
+    counters = stored.get("rolloutWriteCounters", {})
+    floors = stored.get("rolloutWriteFloors", {})
     matched = set()
     restored = False
+    for key in (events.keys() & floors.keys() & times.keys()) - parents:
+        event = events[key]
+        floor = floors[key]
+        if (
+            not event.at
+            or event.counts.get("cacheWriteInputTokensReported") is False
+            or _breakdown(event.counts) != _breakdown(saved[key])
+            or _timestamp_ns(event.writes_at or event.at) > _timestamp_ns(floor["at"])
+        ):
+            continue
+        # A complete report replaces the SDK estimate, but cannot undo a
+        # later rollout count. Keep just the writes the rollout confirmed.
+        change = floor["writes"] - event.counts["cacheWriteInputTokens"]
+        if change > 0:
+            usage["cacheWriteInputTokens"] += change
+            usage["byRole"]["workers"]["cacheWriteInputTokens"] += change
+            at = max(times[key], event.at, key=_timestamp_ns)
+            events[key] = RolloutEvent(
+                at,
+                {**saved[key], "cacheWriteInputTokens": floor["writes"]},
+                floor["at"] if _timestamp_ns(floor["at"]) < _timestamp_ns(at) else None,
+            )
+            matched.add(key)
+            restored = True
     for key in (events.keys() & counters.keys() & times.keys()) - parents:
         event = events[key]
         rows, prior = event.counters, counters[key]
@@ -731,3 +797,26 @@ def _write_observation(readings: list[dict[str, Any]], best: dict[str, Any]) -> 
         ),
         key=_timestamp_ns,
     )
+
+
+def _write_floor(counts: Mapping[str, int], at: str | None) -> dict[str, Any] | None:
+    if at and counts["cacheWriteInputTokens"]:
+        return {"writes": counts["cacheWriteInputTokens"], "at": at}
+    return None
+
+
+def _sdk_reading(
+    best: dict[str, Any],
+    selected: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    native: dict[str, Any] | None,
+    at: datetime | None,
+    written: str | None,
+) -> dict[str, Any]:
+    # A rollout dates its own reads. Otherwise retain both SDK times.
+    if best is not selected:
+        field = "observedAt" if at else "sdkWriteAt"
+        best = {**best, field: _write_observation(candidates, best)}
+    if native and at and native["cacheWriteInputTokens"]:
+        best = {**best, "writeFloor": _write_floor(native, written or at.isoformat())}
+    return best

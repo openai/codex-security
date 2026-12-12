@@ -398,6 +398,23 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
                         )
                     ):
                         allowed.add("rolloutWriteTimes")
+                        floors = cost.get("rolloutWriteFloors")
+                        if (
+                            isinstance(floors, dict)
+                            and floors
+                            and all(
+                                key in write_times
+                                and write_times[key] is None
+                                and isinstance(row, dict)
+                                and row.keys() == {"writes", "at"}
+                                and type(row["writes"]) is int
+                                and 0 < row["writes"] < counts[key]["cacheWriteInputTokens"]
+                                and usage_timestamp(row["at"]) is not None
+                                and usage_timestamp(row["at"]) <= usage_timestamp(write_bounds[key])
+                                for key, row in floors.items()
+                            )
+                        ):
+                            allowed.add("rolloutWriteFloors")
                     cutoffs = cost.get("sdkCutoffs")
                     if (
                         isinstance(cutoffs, dict)
