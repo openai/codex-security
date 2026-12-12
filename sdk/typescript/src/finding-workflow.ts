@@ -82,7 +82,7 @@ export function workflowDestination(url: string): string {
 
 /** State lives in the workbench database, never in sealed scan artifacts. */
 export class FindingWorkflow {
-  private options?: Promise<WorkbenchCommandOptions>;
+  private options?: Promise<Parameters<typeof runWorkbench>[0]>;
 
   constructor(
     readonly id: string,
@@ -262,11 +262,16 @@ export class FindingWorkflow {
   ): Promise<JsonObject> {
     this.options ??= (async () => ({
       pluginRoot: await bundledPluginRoot(),
-      python: await resolvePluginPython({
-        environment: this.environment,
-        configuredPath: this.pythonPath,
-        protectedRoot: this.selection.protectedRoot,
-      }),
+      skipBundledHistory: !!this.pythonPath,
+      protectedRoot: this.selection.protectedRoot,
+      python:
+        this.pythonPath || this.workbench !== runWorkbench
+          ? await resolvePluginPython({
+              environment: this.environment,
+              configuredPath: this.pythonPath,
+              protectedRoot: this.selection.protectedRoot,
+            })
+          : undefined,
       environment: workbenchEnvironment(this.environment),
       failureMessage: "Could not save or resume the findings workflow",
     }))();

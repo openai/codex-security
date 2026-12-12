@@ -120,6 +120,7 @@ const estimate = z
     estimatedUsd: z.number().nonnegative(),
   })
   .refine(withinInput);
+export const recordedEstimate = z.object(estimate.shape).refine(withinInput);
 const stored = z
   .strictObject({
     usage: z.discriminatedUnion("coverage", [unavailable, measured]),

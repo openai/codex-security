@@ -36,8 +36,12 @@ const [pluginRoot, repository, scanDir, scanId, state] = process.argv.slice(1);
 const environment = {...process.env, CODEX_SECURITY_STATE_DIR:state};
 const options = {pluginRoot,environment,python:join(state,"missing-python")};
 const args = ["register-cli-scan","--repository",repository,"--scan-dir",scanDir,"--registration-json-stdin"];
-const input = JSON.stringify({scanId, recipe:{repository,config:{},target:{kind:"repository",paths:[]},mode:"standard"}});
+const workflowId="registration";
+const workflow=action=>runWorkbench(options,["finding-workflow"],JSON.stringify({id:workflowId,action,stage:"scan"}));
+await workflow("begin");
+const input = JSON.stringify({scanId, workflowId, recipe:{repository,config:{},target:{kind:"repository",paths:[]},mode:"standard"}});
 const registration = await runWorkbench(options,args,input);
+if ((await workflow("get")).workflow.scanId!==scanId) throw Error("Missing workflow registration");
 const db = new DatabaseSync(join(state,"workbench.sqlite3"));
 const version = db.prepare("SELECT launch_plugin_version AS version FROM scans WHERE id=?").get(scanId).version;
 db.prepare("UPDATE scans SET continuation_thread_id='owner' WHERE id=?").run(scanId);
@@ -52,7 +56,7 @@ const cost = {model:"test",inputTokens:1,cachedInputTokens:0,cacheWriteInputToke
 const completed = await runWorkbench(options,["complete-scan","--scan-id",scanId,"--cost-json",JSON.stringify(cost)]);
 writeFileSync(join(scanDir,"output"),"retained");
 const archiveArgs=[...args,"--archive-existing","--parent-scan-id",scanId];
-const nextInput=JSON.stringify({...JSON.parse(input),scanId:randomUUID()});
+const nextInput=JSON.stringify({...JSON.parse(input),workflowId:undefined,scanId:randomUUID()});
 try {
   await runWorkbench({...options,signal:AbortSignal.abort()},archiveArgs,nextInput);
   throw new Error("cancellation was ignored");

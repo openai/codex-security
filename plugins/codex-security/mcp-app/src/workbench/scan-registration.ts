@@ -15,6 +15,7 @@ import { parseJsonNumbers } from "../helpers/json";
 import { isRecord } from "../record";
 import { openWorkbenchDatabase } from "./database";
 import { DeferredRepositoryRepair } from "./migrations";
+import { registerWorkflowScan } from "./finding-workflow";
 import { registrationTarget } from "./registration-target";
 import { scanContract } from "./scan-contract";
 import { inspectTarget } from "./setup-inspection";
@@ -57,7 +58,11 @@ function launchRecipe(args: Registration) {
   if (unsupported) return;
   if (!isRecord(data)) return;
   const registration = data;
-  if (registration.workflowId != null) return;
+  if (
+    registration.workflowId != null &&
+    typeof registration.workflowId !== "string"
+  )
+    return;
   const recipe = registration.recipe;
   const checked = validateRecipe(repository, recipe);
   if (!checked) return;
@@ -332,6 +337,8 @@ async function register(
     db.prepare(
       "UPDATE scans SET recipe_json=?,user_context=?,parent_scan_id=? WHERE id=?",
     ).run(saved(recipe), userContext, parent, scanId);
+    if (typeof registration.workflowId === "string")
+      registerWorkflowScan(db, registration.workflowId, scanId, scanDir, now);
     const query = db.prepare(
       "SELECT scans.*,snapshot AS lifecycle FROM scans JOIN scan_lifecycles ON scan_id=scans.id WHERE scans.id=?",
     );
