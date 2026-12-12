@@ -545,6 +545,31 @@ def test_sdk_clock_marker_is_private_to_saved_usage(deep, workbench_api):
     restored = scan_usage.stored_scan_cost_fields(encoded, for_merge=True)
     assert merge(restored)["rolloutWriteCounters"] == smaller
     assert merge(restored)["rolloutWriteFloors"] == raised["rolloutWriteFloors"]
+
+    # Replaying the same three writes with a later timestamp does not
+    # contradict the worker's complete count of 12.
+    parent, worker = "thread:scan-parent", "thread:worker"
+    first, second = smaller[worker]
+    replay = [{**first, "at": at}, second]
+    events = {
+        parent: scan_usage.RolloutEvent(times[parent], counts[parent]),
+        worker: scan_usage.RolloutEvent(
+            at, {**counts[worker], "cacheWriteInputTokens": 3}, counters=replay
+        ),
+    }
+    usage = json.loads(encoded)["usage"]
+    usage["cacheWriteInputTokens"] = 7
+    usage["byRole"]["workers"]["cacheWriteInputTokens"] = 3
+    scan_usage._merge_write_counters(
+        usage, events, counts, raised["rolloutTimes"], raised, {parent}
+    )
+    assert events[worker].counters == replay
+    assert usage["cacheWriteInputTokensReported"] is False
+    assert not scan_usage._newer_worker_minimum(raised, events)
+    result = merge(raised, collected=usage, rollout_events=events)["usage"]
+    assert result["cacheWriteInputTokens"] == 16
+    assert result.get("cacheWriteInputTokensReported", True)
+
     partial = {**counts["thread:worker"], "cacheWriteInputTokensReported": False}
     raised_partial = {**raised, "rolloutCounts": {**counts, "thread:worker": partial}}
     assert json.loads(workbench_api["encode_scan_cost"](raised_partial)) == raised_partial
