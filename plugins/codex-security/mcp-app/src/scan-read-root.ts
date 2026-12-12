@@ -22,7 +22,7 @@ import {
   writeFileSync,
   type BigIntStats,
 } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, parse, relative, resolve } from "node:path";
 import { portableRelativePath } from "./contract-values.js";
 import { fsPath } from "./helpers/helper-files.js";
 import { windowsUnsafePathComponent } from "./windows-path.js";
@@ -115,6 +115,20 @@ function heldFile(descriptor: number) {
       return Buffer.concat(chunks);
     },
   };
+}
+
+// Standalone artifact commands accept paths relative to the caller. Reject
+// traversal before resolving so a link followed by ".." cannot disappear.
+export function openArtifactRoot(path: string) {
+  const root = parse(path).root;
+  if (
+    !path.isWellFormed() ||
+    (windows
+      ? (root.length > 0 && root.length < 3) || windowsUnsafePathComponent(path)
+      : path.split("/").includes(".."))
+  )
+    throw new Error("Expected a canonical artifact root.");
+  return openScanReadRoot(resolve(path), true);
 }
 
 export function openScanReadRoot(path: string, readable = false) {

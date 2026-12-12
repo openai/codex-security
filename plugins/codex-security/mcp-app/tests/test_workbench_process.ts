@@ -1,9 +1,10 @@
-import { installedPlugin } from "./support/commands.ts";
+import { installedPlugin, workbenchPath } from "./support/commands.ts";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { test, type TestContext } from "node:test";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import { importSource } from "./import-module.ts";
 
@@ -129,7 +130,7 @@ await test("argv preserves NUL, newlines and valid Unicode while replacing lone 
 
 await test("artifact framing preserves binary stdin and concise contract errors", async (t) => {
   const root = await fixture(t);
-  const args = ["--artifact-root", root, "--artifact-path"];
+  const args = ["--artifact-root", root + path.sep, "--artifact-path"];
   const binary = Buffer.from([0xff, 0x00, 0x0a, 0x0d, 0xfe]);
   await run(["save-artifact", ...args, "raw.bin"], binary);
   const saved = await run(["read-artifact", ...args, "raw.bin"]);
@@ -145,6 +146,48 @@ await test("artifact framing preserves binary stdin and concise contract errors"
       return true;
     },
   );
+});
+
+await test("artifact roots allow relative spellings but reject links and traversal", async (t) => {
+  const root = await fixture(t);
+  const bytes = Buffer.from([0xff, 0x00, 0xfe]);
+  function run(command: string, directory: string, input?: Buffer) {
+    return spawnSync(
+      process.execPath,
+      [
+        workbenchPath,
+        command,
+        "--artifact-root",
+        directory,
+        "--artifact-path",
+        "raw.bin",
+      ],
+      { cwd: root, input },
+    );
+  }
+  for (const directory of [".", "artifacts/"]) {
+    await mkdir(path.join(root, directory), { recursive: true });
+    const saved = run("save-artifact", directory, bytes);
+    assert.equal(saved.status, 0, saved.stderr.toString());
+    assert.deepEqual(JSON.parse(saved.stdout.toString()), {
+      path: path.join(directory, "raw.bin"),
+    });
+    const read = run("read-artifact", directory);
+    assert.equal(read.status, 0, read.stderr.toString());
+    assert.deepEqual(JSON.parse(read.stdout.toString()), {
+      content: bytes.toString("base64"),
+    });
+  }
+  await symlink(root, path.join(root, "alias"), "junction");
+  for (const directory of ["alias/", "alias/artifacts", "alias/../artifacts"]) {
+    assert.notEqual(run("read-artifact", directory).status, 0);
+    assert.notEqual(
+      run("save-artifact", directory, Buffer.from("changed")).status,
+      0,
+    );
+  }
+  assert.deepEqual(await readFile(path.join(root, "raw.bin")), bytes);
+  assert.deepEqual(await readFile(path.join(root, "artifacts/raw.bin")), bytes);
 });
 
 await test("large saved context retains cancellation results and diagnostics", async (t) => {
@@ -188,7 +231,6 @@ await test(
   { skip: process.platform === "win32" },
   async (t) => {
     const root = await fixture(t);
-    const { symlink } = await import("node:fs/promises");
     await mkdir(path.join(root, "mcp"));
     await mkdir(path.join(root, "other", "nested"), { recursive: true });
     await symlink(

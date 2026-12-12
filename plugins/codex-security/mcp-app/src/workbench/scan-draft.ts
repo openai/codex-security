@@ -18,7 +18,7 @@ import {
   manifestIsSealed,
   publishScanModel,
 } from "../scan-finalization";
-import { openScanReadRoot } from "../scan-read-root";
+import { openArtifactRoot, openScanReadRoot } from "../scan-read-root";
 import reservedPaths from "../../../scripts/reserved_artifact_paths.json";
 import {
   completionScan,
@@ -429,9 +429,7 @@ export async function scanWriteCommand(
     const { artifactRoot, artifactPath, content } = z
       .strictObject({ ...save, artifactRoot: z.string() })
       .parse(payload);
-    if (!artifactRoot.isWellFormed() || resolve(artifactRoot) !== artifactRoot)
-      return defer;
-    const root = openScanReadRoot(artifactRoot, true);
+    const root = openArtifactRoot(artifactRoot);
     try {
       return saveFile(root, artifactRoot, artifactPath, content);
     } finally {

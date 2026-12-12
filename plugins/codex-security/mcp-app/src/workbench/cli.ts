@@ -5,7 +5,7 @@ import { resolvedPathText } from "../helpers/helper-files";
 import { parseJson } from "../helpers/json";
 import { expandHome } from "../helpers/resolve-security-md";
 import { decodeUtf8 } from "../helpers/utf8";
-import { openScanReadRoot } from "../scan-read-root";
+import { openArtifactRoot } from "../scan-read-root";
 import { isScanStart } from "../workbench-operations";
 import { commands } from "./cli-options";
 import { statePath } from "./state-path";
@@ -140,7 +140,7 @@ function canonicalScanRoot(path: string, allowBlocked: boolean) {
 }
 
 async function readArtifact(dir: string, path: string) {
-  const root = openScanReadRoot(dir, true);
+  const root = openArtifactRoot(dir);
   try {
     const file = root.openFile(
       portableRelativePath(path, "Saved artifact"),
