@@ -1,3 +1,4 @@
+import { backfillLegacyDetails } from "./legacy-findings";
 import { prepareTargetCheck } from "./checked-target";
 import { otherRunningDeepScans } from "./deep-admission";
 import { authorizeContext } from "./scan-owner";
@@ -213,21 +214,31 @@ export async function getScan(
       throw new Error("Scan ID prefixes must be at least eight characters.");
     throw new Error("Codex Security scan not found.");
   }
-  const render = await readHistory(path, false, (database) => {
-    const id = resolveScanId(database, request.scanId);
-    authorizeContext(database, id, request);
-    const load = scanContext(
-      database,
-      id,
-      request.occurrenceId,
-      pluginRoot,
-      request.includeCoverageDetails ?? false,
-    );
-    if (!request.checkTarget || !load) return load;
-    const check = prepareTargetCheck(database, id);
-    if (!check) return;
-    return async () => ((await check()) ? load() : undefined);
-  });
+  const render = await readHistory(
+    path,
+    false,
+    (database) => {
+      const id = resolveScanId(database, request.scanId);
+      authorizeContext(database, id, request);
+      const load = scanContext(
+        database,
+        id,
+        request.occurrenceId,
+        pluginRoot,
+        request.includeCoverageDetails ?? false,
+      );
+      if (!request.checkTarget || !load) return load;
+      const check = prepareTargetCheck(database, id);
+      if (!check) return;
+      return async () => ((await check()) ? load() : undefined);
+    },
+    (db) =>
+      backfillLegacyDetails(db, request.scanId, {
+        authorize: (id) => authorizeContext(db, id, request),
+        checkTarget: request.checkTarget,
+        pluginRoot,
+      }),
+  );
   const result = typeof render === "function" ? await render() : undefined;
   return result ?? { requiresPython: true };
 }
