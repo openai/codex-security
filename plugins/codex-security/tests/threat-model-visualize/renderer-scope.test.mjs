@@ -489,6 +489,13 @@ test('markerless controls retain their evidence qualifications in the export foo
   assert.match(r.svg(),caption);
  }
 });
+test('the inspector shows full subtitles shortened in the diagram',()=>{
+ const r=renderer();
+ r.model.nodes[1].subtitle='Workspace.Record.'.repeat(8)+'<3>';
+ r.select({node:'b'});
+ assert.ok(r.elements.get('inspector').innerHTML.includes('Workspace.Record.'.repeat(8)+'&lt;3&gt;'));
+});
+
 test('actor inspection retains every authorized role and its evidence',()=>{
  const r=renderer();
  r.model.evidence=[...r.model.evidence,{id:'approver',label:'Approver citation'},{id:'requester',label:'Requester citation'}];

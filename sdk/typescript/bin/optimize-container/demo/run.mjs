@@ -2,11 +2,11 @@ import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { compare, docker, remove, withCleanup } from "../scripts/compare.mjs";
 
-export function demo() {
+export async function demo() {
   const tags = [];
-  function build(target) {
+  async function build(target) {
     const tag = `codex-security-demo:${randomUUID()}`;
-    docker(
+    await docker(
       "build",
       "--network=none",
       "-q",
@@ -21,21 +21,21 @@ export function demo() {
   }
   let report;
   return withCleanup(
-    () => {
-      const source = build("original");
-      const probe = build("probe");
-      const dev = build("dev");
-      report = compare({
+    async () => {
+      const source = await build("original");
+      const probe = await build("probe");
+      const dev = await build("dev");
+      report = await compare({
         source,
         probe,
         state: ["/data"],
         checks: ["order", "phase"],
         candidates: [
           source,
-          build("broken"),
-          build("rewrite"),
-          build("larger"),
-          build("app"),
+          await build("broken"),
+          await build("rewrite"),
+          await build("larger"),
+          await build("app"),
         ].map((app) => ({
           app,
           dev,
@@ -43,10 +43,9 @@ export function demo() {
       });
       return report;
     },
-    () => {
-      if (!tags.length) return;
+    async () => {
       try {
-        remove("image", tags);
+        await remove("image", tags);
       } catch (error) {
         if (!report) throw error;
         report.error = error.message;
@@ -56,8 +55,8 @@ export function demo() {
   );
 }
 
-export function runDemo() {
-  const result = demo();
+export async function runDemo() {
+  const result = await demo();
   console.log(JSON.stringify(result, null, 2));
   const { source, selected, candidates } = result;
   if (!selected || selected !== candidates.at(-1) || selected.savedBytes <= 0) {

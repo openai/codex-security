@@ -578,18 +578,17 @@ def main():
         validate(model, assessment_bytes)
         assets = Path(__file__).resolve().parents[1] / "assets"
         template = (assets / "explorer.html").read_text(encoding="utf-8")
-        inputs = {"model.json": embedded(model), "assessment.json": embedded(assessment)}
+        replacements = {"model.json": embedded(model), "assessment.json": embedded(assessment)}
 
         def replace(match):
             filename = match.group(1)
-            if filename in inputs:
-                return inputs[filename]
+            if filename in replacements:
+                return replacements[filename]
             return (assets / filename).read_text(encoding="utf-8")
 
         # Replace only template tokens, never token-like text in inserted source data.
         result = re.sub(r"/\* embed ([a-z0-9-]+\.[a-z]+) \*/", replace, template)
-        contents = result.replace("\n", os.linesep).encode("utf-8")
-        write_explorer(args.output, contents, sources)
+        write_explorer(args.output, result.encode("utf-8"), sources)
         print(
             f"Built {args.output} ({len(model['nodes'])} nodes, {len(model['scenarios'])} scenarios)"
         )

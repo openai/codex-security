@@ -524,13 +524,13 @@ def test_failed_build_preserves_previous_explorer(model, tmp_path):
     assert output.read_bytes() == b"previous"
 
 
-def test_unpaired_surrogate_preserves_previous_explorer(model, tmp_path):
+def test_invalid_unicode_does_not_truncate_previous_output(model, tmp_path):
     base, source = inputs(tmp_path, model)
-    model["title"] = "\ud800"
-    base.write_text(json.dumps(model), encoding="utf-8")
+    model["title"] = "invalid \ud800"
     output = tmp_path / "explorer.html"
     output.write_bytes(b"previous")
-    build(base, source, output, "surrogates not allowed")
+    base.write_text(json.dumps(model), encoding="utf-8")
+    build(base, source, output, "surrogates")
     assert output.read_bytes() == b"previous"
 
 
