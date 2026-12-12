@@ -16,6 +16,13 @@ def _missing_cache_fields(payload: Mapping[str, Any]) -> set[str]:
     return missing
 
 
+def _missing_snapshot_fields(payload: Mapping[str, Any]) -> set[str]:
+    missing = _missing_cache_fields(payload)
+    if "reasoning_output_tokens" not in payload["info"]["total_token_usage"]:
+        missing.add("reasoningOutputTokens")
+    return missing
+
+
 def _uncached_input(usage: dict[str, int]) -> int:
     return usage["inputTokens"] - usage["cachedInputTokens"] - usage["cacheWriteInputTokens"]
 
@@ -244,6 +251,32 @@ def _reported_thread(
     return reported
 
 
+def _thread_baseline(
+    baseline: dict[str, int],
+    continuation: dict[str, int] | None,
+    thread: dict[str, int],
+    reported: dict[str, int],
+    *,
+    fill_gaps: bool,
+    reads_missing: bool,
+) -> dict[str, int]:
+    """Use late responses only if the active thread confirms both counters."""
+    if continuation is not None and _same_token_totals(continuation, thread):
+        missing = {"cachedInputTokens", "reasoningOutputTokens"} - reported.keys()
+        if thread.get("cacheWriteInputTokensReported") is False:
+            missing.add("cacheWriteInputTokens")
+        filled, _ = _with_receipt_details(thread, missing, continuation)
+        return filled or thread.copy()
+    # Fill gaps in the comparison only. Receipts still determine the bill.
+    if fill_gaps and _same_token_totals(baseline, thread):
+        if reads_missing and "cachedInputTokens" in reported:
+            baseline["cachedInputTokens"] = reported["cachedInputTokens"]
+        if thread.get("cacheWriteInputTokensReported") is not False:
+            baseline["cacheWriteInputTokens"] = thread["cacheWriteInputTokens"]
+            baseline.pop("cacheWriteInputTokensReported", None)
+    return baseline
+
+
 def _updated_reset(
     prior: tuple[dict[str, int], set[str]] | None,
     reset: bool,
@@ -265,13 +298,12 @@ def _updated_reset(
 
 def _replayed_reset(
     reset: tuple[dict[str, int], set[str]] | None,
-    parent: dict[str, int] | None,
-    snapshot: dict[str, int] | None,
+    parent_replay: bool,
     receipts: dict[str, int],
 ) -> tuple[dict[str, int], set[str]] | None:
     # A copy of the parent can match the worker's totals and still erase
     # known writes. Check the reset against the worker's own receipts.
-    if reset is None or snapshot is None or snapshot != parent:
+    if reset is None or not parent_replay:
         return None
     return reset if _same_token_totals(reset[0], receipts) else None
 

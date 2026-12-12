@@ -164,21 +164,41 @@ def test_reset_after_missing_thread_report(scan_usage, tmp_path, writes, replay)
     assert tokens["cacheWriteInputTokens"] == writes
 
 
+@pytest.mark.parametrize("report, expected", [((80, 8), 99), ((79, 9), 110), (None, 110)])
+@pytest.mark.parametrize("copies", [1, 2])
+def test_late_response_needs_confirmation_to_advance_a_thread(
+    scan_usage, tmp_path, report, expected, copies
+):
+    first, late, current = _worker_cache_receipts([(60, 0, 0, 0), (10, 0, 0, 0), (10, 0, 0, 0)])
+    first["payload"]["turn_id"] = late["payload"]["turn_id"] = "first"
+    del late["payload"]["turn_token_usage"]
+    current["payload"]["turn_token_usage"] = _tokens(10, 1)
+    if report is None:
+        del current["payload"]["thread_token_usage"]
+    else:
+        current["payload"]["thread_token_usage"] = _tokens(*report)
+    following = _token_event(START, 90, 9)
+    tokens = _next_turn(scan_usage, tmp_path, first, [late] * copies + [current], 20, 0, following)
+    assert tokens["totalTokens"] == expected
+
+
 @pytest.mark.parametrize("late", [None, "before", "after"])
 @pytest.mark.parametrize(
-    "reads, replay",
+    "writes, confirmed, reads, replay",
     [
-        (0, "once"),
-        (10, "once"),
-        (10, "twice"),
-        (10, "allowance"),
-        (10, "repeat"),
-        (10, "sparse"),
-        (10, "correction"),
-    ],
-)
-@pytest.mark.parametrize(
-    "writes, confirmed", [(None, None), (None, 0), (0, None), (6, None), (10, None)]
+        (writes, confirmed, reads, replay)
+        for writes, confirmed in [(None, None), (None, 0), (0, None), (6, None), (10, None)]
+        for reads, replay in [
+            (0, "once"),
+            (10, "once"),
+            (10, "twice"),
+            (10, "allowance"),
+            (10, "repeat"),
+            (10, "sparse"),
+        ]
+        if replay != "repeat" or writes != 0
+    ]
+    + [(None, None, 10, "correction"), (0, None, 10, "reasoning")],
 )
 def test_parent_replay_after_a_reset(scan_usage, tmp_path, late, writes, confirmed, reads, replay):
     first, second, third, delayed = _worker_cache_receipts(
@@ -191,10 +211,14 @@ def test_parent_replay_after_a_reset(scan_usage, tmp_path, late, writes, confirm
     third["payload"]["turn_token_usage"] = _tokens(20, 2, writes=None)
 
     reported = 10 if writes is None else writes
-    receipts = [second, _token_event(START, 20, 2, writes=reported), third]
-    copied_tail = [_allowance_event(START, 6)] if replay == "allowance" else []
+    reasoning = 1 if replay == "reasoning" else None
+    receipts = [second, _token_event(START, 20, 2, writes=reported, reasoning=reasoning), third]
+    copied_tail = [_allowance_event(START, 6)] if replay in ("allowance", "reasoning") else []
+    if replay == "reasoning":
+        # The copied parent omits reasoning. Only the worker reports an explicit zero.
+        receipts.append(_token_event(START, 20, 2, reasoning=0))
     if replay in ("repeat", "sparse", "correction"):
-        if replay == "correction" and writes is None and confirmed is None:
+        if replay == "correction":
             reported = 7
         receipts.append(_token_event(START, 20, 2, writes=None if replay == "sparse" else reported))
     receipts.append(_token_event(START, 20, 2))
@@ -214,6 +238,7 @@ def test_parent_replay_after_a_reset(scan_usage, tmp_path, late, writes, confirm
         3,
         cached_input_tokens=reads,
         writes=reported if confirmed is None else confirmed,
+        reasoning=reasoning,
     )
     tokens = _next_turn(
         scan_usage, tmp_path, first, receipts, 20, 0, following, copied_tail=copied_tail
@@ -221,3 +246,4 @@ def test_parent_replay_after_a_reset(scan_usage, tmp_path, late, writes, confirm
     assert tokens["totalTokens"] == (110 if late else 99)
     assert tokens["cachedInputTokens"] == reads
     assert tokens["cacheWriteInputTokens"] == (writes or 0)
+    assert tokens["reasoningOutputTokens"] == (reasoning or 0)
