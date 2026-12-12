@@ -283,6 +283,7 @@ import {
   loadCodexConfig,
   readCodexAuthConfig,
   readCodexFileProfile,
+  scanApprovalPolicy,
   scanPricingContext,
   scanModel,
   scanModelConfiguration,
@@ -2878,7 +2879,6 @@ export async function main(
         message: string;
       }
     | undefined;
-  let unfilteredFailure: Record<string, unknown> | undefined;
   const includeFailureResults = (
     format: string,
   ): format is "json" | "jsonl" | "toon" | "yaml" =>
@@ -2915,7 +2915,7 @@ export async function main(
       const message = errorMessage(outcome.error);
       if (!fullOutput) {
         const data = { status: "failed", code, message };
-        if (frameworkFlags.filters.length) unfilteredFailure = data;
+        retainBatchTotals = true;
         return data;
       }
       // Incur would wrap returned data in an ok: true envelope.
@@ -3976,6 +3976,21 @@ export async function main(
         };
         try {
           const currentDirectory = dependencies.currentDirectory();
+          const filter = frameworkFlags.filters.at(-1);
+          if (
+            filter &&
+            options.to === "linear" &&
+            !options.dryRun &&
+            parseOutputFilter(filter).some(
+              ([first]) =>
+                first &&
+                "key" in first &&
+                ["issues", "dryRun"].includes(first.key),
+            )
+          )
+            throw new CodexSecurityError(
+              "--filter-output issues and dryRun require --dry-run for Linear publication.",
+            );
           if (options.findingId.length > 0 && options.to !== "linear") {
             throw new CodexSecurityError(
               "--finding-id is only supported with --to linear.",
@@ -4842,7 +4857,10 @@ export async function main(
               return { published: false, preview };
             }
             const result = await prepared.publish();
-            if (result.status === "partial") exitCode = 1;
+            if (result.status === "partial") {
+              exitCode = 1;
+              retainBatchTotals = true;
+            }
             if (humanSummary)
               renderedOutput = renderExternalPublicationSummary(result);
             else if (!structured)
@@ -4903,12 +4921,7 @@ export async function main(
                   report: selection.report,
                 }),
             };
-            if (
-              machineFormat &&
-              (!fullOutput || selection !== undefined) &&
-              frameworkFlags.filters.length
-            )
-              unfilteredFailure = failure;
+            retainBatchTotals = true;
             return structured ? failure : undefined;
           } finally {
             removeSignals();
@@ -8642,6 +8655,12 @@ export async function main(
           "info",
         );
         const codex = await mergedCodexConfig(resolved.config, home);
+        scanApprovalPolicy(codex, (warning) =>
+          writeOptionalDiagnostic(
+            errorOutput,
+            `codex-security: warning: ${diagnosticValue(warning)}\n`,
+          ),
+        );
         const deep =
           resolved.options.mode === "deep"
             ? await resolveDeepScanConfig(
@@ -8937,6 +8956,8 @@ export async function main(
       // raw result objects and arrays keep notices in full-output metadata.
       cliOptions.sync = false;
     }
+    if (command === "export" && !inspection && frameworkFlags.filters.length)
+      return "--filter-output is not supported for exported artifacts.";
     if (command === "init" && !inspection) {
       const filter = frameworkFlags.filters.at(-1);
       if (filter && filter.split(",").some((field) => field !== "path"))
@@ -9224,7 +9245,14 @@ export async function main(
       filterCommands(
         commands,
         filter,
-        () => retainBatchTotals || unfilteredFailure !== undefined,
+        () => retainBatchTotals || failedResultOutput !== undefined,
+        (message) =>
+          writeOptionalDiagnostic(
+            errorOutput,
+            "codex-security: Command completed. " +
+              escapeTerminalText(message) +
+              "\n",
+          ),
         preserveScalar,
       );
     const serveOptions: Cli.serve.Options = {
@@ -9371,7 +9399,6 @@ export async function main(
     renderedOutput === undefined &&
     !(jsonFormat && frameworkFlags.tokenView?.count && exitCode === 0) &&
     streamedLogs === undefined &&
-    unfilteredFailure === undefined &&
     deferredVerificationDiagnostic === undefined
   )
     return exitCode;
@@ -9410,7 +9437,6 @@ export async function main(
         frameworkOutput = `${JSON.stringify(
           {
             ...envelope,
-            ...(unfilteredFailure && { data: unfilteredFailure }),
             ok: false,
             error: {
               code: failedResultOutput.code ?? "SCAN_FAILED",
@@ -9443,8 +9469,6 @@ export async function main(
           jsonFormat,
         ) + "\n";
     }
-    if (jsonFormat && unfilteredFailure && !failedResultOutput)
-      response = Formatter.format(unfilteredFailure, jsonFormat) + "\n";
     const { reportFormat, transformFlag, tokenView } = frameworkFlags;
     if (reportFormat && !jsonFormat && transformFlag) {
       // The internal envelope must not turn a diagnostic into raw JSON.

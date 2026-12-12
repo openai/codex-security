@@ -163,6 +163,19 @@ describe("CLI", () => {
     },
   );
 
+  test("rejects a filtered file export before writing", async () => {
+    const cli = createCliTest(main);
+    const deps = dependencies();
+    deps.exportFindings = mock(async () => Buffer.from("unexpected"));
+    expect(
+      await cli.runCli(
+        ["export", "scan", "--output=existing.json", "--filter-output=path"],
+        deps,
+      ),
+    ).toBe(2);
+    expect(cli.stderr.text()).toContain("--filter-output");
+    expect(deps.exportFindings).not.toHaveBeenCalled();
+  });
   test("atomically preserves the default file and explicitly replaces a requested output", async () => {
     const directory = await temporaryDirectory("export-no-clobber-");
     const scan = await copyCompletedScan(directory);

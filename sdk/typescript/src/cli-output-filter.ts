@@ -30,6 +30,8 @@ type Cursor = { path: Filter.FilterPath; at: number };
 export function selectOutput(
   data: unknown,
   paths: Filter.FilterPath[],
+  onMissing?: (message: string) => void,
+  keepTotals = false,
 ): unknown {
   const matched = new Set<Filter.FilterPath>();
   function project(value: unknown, fields: Cursor[], root: boolean): unknown {
@@ -87,6 +89,7 @@ export function selectOutput(
       result[key] = project(child, selections, false);
       // Preserve the CLI's shorthand for a single top-level scalar.
       if (
+        !keepTotals &&
         root &&
         paths.length === 1 &&
         paths[0]!.length === 1 &&
@@ -102,10 +105,24 @@ export function selectOutput(
     true,
   );
   const missing = paths.find((path) => !matched.has(path));
-  if (missing)
-    throw new Errors.ParseError({
-      message: `--filter-output did not match a result field: ${missing.map((s) => ("key" in s ? s.key : `[${s.start},${s.end}]`)).join(".")}`,
-    });
+  if (missing) {
+    const message = `--filter-output did not match a result field: ${missing.map((s) => ("key" in s ? s.key : `[${s.start},${s.end}]`)).join(".")}`;
+    if (!onMissing) throw new Errors.ParseError({ message });
+    onMissing(message);
+  }
+  if (keepTotals && isRecord(data) && isRecord(result)) {
+    for (const key of [
+      "status",
+      "code",
+      "message",
+      "error",
+      "counts",
+      "indeterminate",
+    ])
+      if (Object.hasOwn(data, key)) result[key] = data[key];
+    for (const [key, value] of Object.entries(data))
+      if (typeof value === "number") result[key] = value;
+  }
   return result;
 }
 
@@ -117,6 +134,7 @@ export function filterCommands(
   commands: Commands,
   expression: string,
   failed: () => boolean,
+  warn?: (message: string) => void,
   onSelect?: (value: unknown) => void,
 ) {
   const paths = parseOutputFilter(expression);
@@ -137,8 +155,25 @@ export function filterCommands(
             return context.error(options);
           },
         });
-        if (error || failed()) return value;
-        const selected = selectOutput(value, paths);
+        if (error) return value;
+        const failure = failed();
+        // Missing optional fields cannot undo a write or supersede its outcome.
+        let missing = false;
+        const selected = selectOutput(
+          value,
+          paths,
+          failure || (command.destructive && warn)
+            ? (message) => {
+                missing = true;
+                if (!failure) warn?.(message);
+              }
+            : undefined,
+          failure,
+        );
+        if (missing && !failure && isRecord(value) && isRecord(selected)) {
+          for (const key of ["status", "scanId", "uploadId", "counts"])
+            if (Object.hasOwn(value, key)) selected[key] = value[key];
+        }
         onSelect?.(selected);
         return selected;
       };

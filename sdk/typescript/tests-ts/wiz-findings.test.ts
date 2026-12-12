@@ -885,6 +885,16 @@ test("failed CLI preparations keep diagnostics with output filters and full outp
     status: "failed",
     error: expect.stringContaining("ENOENT"),
   });
+  expect(
+    JSON.parse(await fail("--json", "--full-output", "--filter-output=counts")),
+  ).toMatchObject({
+    ok: false,
+    error: {
+      code: "IMPORT_FAILED",
+      message: expect.stringContaining("ENOENT"),
+    },
+    data: { status: "failed" },
+  });
   await writeFile(f.file, "{");
   expect(
     JSON.parse(await fail("--format", "jsonl", "--full-output")),

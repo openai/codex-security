@@ -914,6 +914,27 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assertIn(str(output.parent), result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
+    def test_replacing_scan_while_rendering_preserves_new_projection(self):
+        self.write_sealed_scan()
+        output = self.scan_dir / FINALIZER.EXPORT_PATHS["csv"]
+
+        def render(*args, **kwargs):
+            self.scan_dir.rename(self.scan_dir.with_name("archived"))
+            output.parent.mkdir(parents=True)
+            output.write_bytes(b"replacement")
+            return b"previous"
+
+        argv = ["finalizer", "--scan-dir", str(self.scan_dir)]
+        argv += ["--export-format", "csv", "--export-output", str(output)]
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(FINALIZER, "build_findings_export", side_effect=render),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            FINALIZER.main()
+        self.assertEqual(raised.exception.code, 2)
+        self.assertEqual(output.read_bytes(), b"replacement")
+
     def test_unwritable_export_preserves_the_filesystem_diagnostic(self) -> None:
         self.write_sealed_scan()
         output = self.scan_dir.parent / "findings.csv"
