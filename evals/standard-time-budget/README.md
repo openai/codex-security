@@ -420,6 +420,42 @@ arms. Keep every attempt in cost and recall totals. An empty diagnostic only
 covers observed sessions. It cannot rule out missing workers, verify provider
 behavior or establish that the workload and cache conditions matched.
 
+### Check workload differences across retries
+
+Pass a saved row from the [effort trial](#plan-a-separate-reasoning-effort-trial)
+to `checkTrialAttempts` with every attempt in order, including failures.
+Read the workload from the scheduler and the time allowance from the SDK
+configuration used for that attempt. Copying the schedule into the observations
+would hide changes.
+
+Add this example after creating `schedule` in the planning example above.
+
+```js
+import { checkTrialAttempts } from "./evals/standard-time-budget/runtime-check.mts";
+
+const scheduled = schedule.pilot.find((row) => row.arm === "candidate");
+const executed = { maxTimeMinutes: 1.25 };
+const workload = {
+  pairId: "p1",
+  arm: "candidate",
+  repository: "alpha",
+  revision: "a1",
+  scope: "src",
+  cache: "warm",
+  concurrency: 1,
+  arrivalsPerHour: 6,
+  budgetMinutes: executed.maxTimeMinutes,
+};
+const [attempt] = checkTrialAttempts(scheduled, [{ workload }]);
+console.log(JSON.stringify(attempt.workload));
+```
+
+The workload check flags the warm cache, six arrivals per hour and 1.25-minute
+limit. Supply `sessions` alongside `workload` to check runtime settings too.
+The checker rejects invalid schedules and compares observations exactly.
+Leave unavailable observations absent so they appear as missing. The runner
+does not collect scheduler data. Keep both diagnostics private until adjudication.
+
 ## Interpretation and checks
 
 Use the `fixtures.mts` hash in `experiment.json` to identify the corpus revision.
