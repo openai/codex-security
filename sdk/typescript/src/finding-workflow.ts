@@ -67,11 +67,13 @@ export function workflowDigest(value: unknown): string {
   return createHash("sha256").update(json).digest("hex");
 }
 
+type ScanArtifacts = Pick<LoadedContract, "manifest" | "findings" | "review">;
+
 export function scanArtifactDigest({
   manifest,
   findings,
   review,
-}: Pick<LoadedContract, "manifest" | "findings" | "review">): string {
+}: ScanArtifacts): string {
   return workflowDigest({ manifest, findings, review });
 }
 
@@ -231,6 +233,25 @@ export class FindingWorkflow {
       await this.fail(stage, error);
       throw error;
     }
+  }
+
+  async completeScan(
+    artifacts: ScanArtifacts,
+    scanDir: string,
+    result: unknown,
+    mode: "replay" | "fresh",
+  ): Promise<WorkflowState> {
+    return (await this.command({
+      action: "complete",
+      stage: "scan",
+      result,
+      binding: {
+        scanId: artifacts.manifest.scan.id,
+        scanDir,
+        artifactDigest: scanArtifactDigest(artifacts),
+      },
+      replay: mode === "replay",
+    }))!;
   }
 
   async registeredScan(scanId: string) {
