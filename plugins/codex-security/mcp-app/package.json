@@ -27,7 +27,7 @@
     "@types/node": "^26.6.11",
     "@types/yauzl": "3.4.0",
     "esbuild": "^0.28.2",
-    "prettier": "3.10.1",
+    "prettier": "3.10.2",
     "typescript": "^7.0.2"
   }
 }
