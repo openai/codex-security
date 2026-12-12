@@ -113,7 +113,7 @@ if jq -e --arg tag "$tag" '.Tags | index($tag) != null' "$dir/tags.json" >/dev/n
         "$dir/published-inputs.json" "$inputs" >/dev/null ||
       ! git diff --quiet "$published_recipe" "$recipe" -- \
       docker/wolfi/{apko.yaml,builder.yaml,melange.yaml,wolfi-signing.rsa.pub} \
-      docker/wolfi/{build.sh,ci-build.sh,snapshot-builder.py}; then
+      docker/wolfi/{build.sh,ci-build.sh,snapshot-builder.mts}; then
       echo "::error::$tag already exists with different Wolfi build inputs. Increment image_revision."
       exit 1
     fi

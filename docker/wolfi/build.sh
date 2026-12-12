@@ -6,7 +6,7 @@ usage() {
   cat <<'EOF'
 Usage: ./build.sh [NEW_OUTPUT_DIR]   (default: ./build next to this script)
 Requires Linux with an x86_64-capable melange/bubblewrap runner, melange 0.61.1,
-apko 1.4.13, Python 3.9+, OpenSSL, and npm 11 for payload staging.
+apko 1.4.13, Node.js 22.6+, Python 3.9+, OpenSSL, and npm 11 for payload staging.
 APKO and MELANGE optionally name the installed tool executables.
 STAGED_PAYLOAD optionally names an absolute path to an already staged payload
 matching the payload_sha256 in build-inputs.json. All OS packages come from packages.wolfi.dev.
@@ -81,7 +81,7 @@ PY
 check_lock builder builder.lock.json
 # Sign an index over exactly the APK bytes authenticated by the builder lock.
 snapshot=$scratch/builder-repo
-python3 "$root/snapshot-builder.py" builder.lock.json "$snapshot"
+node --experimental-strip-types "$root/snapshot-builder.mts" builder.lock.json "$scratch/cache" "$snapshot"
 "$melange" index --arch x86_64 --signing-key "$scratch/melange.rsa" \
   --output "$snapshot/x86_64/APKINDEX.tar.gz" "$snapshot"/x86_64/*.apk
 if [[ -n ${STAGED_PAYLOAD:-} ]]; then
