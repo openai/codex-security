@@ -32,22 +32,37 @@ export function wrapLine(
   width: number,
   preserveSpaces = false,
 ): string[] {
-  if (stringWidth(text) <= width) return [text];
-  const lines: string[] = [];
-  while (text.length > 0) {
-    const fitting = fitLine(text, Math.max(2, width), "");
-    const space =
-      fitting.length === text.length || text[fitting.length] === " "
-        ? -1
-        : fitting.lastIndexOf(" ");
+  const available = Math.max(2, width);
+  const wrapped: string[] = [];
+  const segments = /^[\x20-\x7e]*$/u.test(text)
+    ? null
+    : graphemes.segment(text);
+  let remaining = text;
+  do {
+    let end = available;
+    if (segments) {
+      // Segment a long line once, even when it wraps across many rows.
+      const start = text.length - remaining.length;
+      let columns = 0;
+      end = 0;
+      while (end < remaining.length) {
+        const { index, segment } = segments.containing(start + end)!;
+        const nextEnd = index + segment.length - start;
+        columns += stringWidth(segment);
+        if (end > 0 && columns > available) break;
+        end = nextEnd;
+      }
+    }
+
+    const boundary =
+      remaining.length <= end ? -1 : remaining.lastIndexOf(" ", end);
     const split =
-      space > 0 && fitting.slice(0, space).trim()
-        ? space
-        : fitting.length ||
-          graphemes.segment(text).containing(0)!.segment.length;
-    lines.push(text.slice(0, split));
-    text = text.slice(split);
-    if (!preserveSpaces) text = text.trimStart();
-  }
-  return lines;
+      boundary > 0 && remaining.slice(0, boundary).trim().length > 0
+        ? boundary
+        : end;
+    wrapped.push(remaining.slice(0, split));
+    remaining = remaining.slice(split);
+    if (!preserveSpaces) remaining = remaining.trimStart();
+  } while (remaining.length > 0);
+  return wrapped;
 }

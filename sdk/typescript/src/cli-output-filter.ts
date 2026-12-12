@@ -13,13 +13,13 @@ export function parseOutputFilter(expression: string): Filter.FilterPath[] {
   for (const segments of paths)
     for (const segment of segments) {
       if ("key" in segment) continue;
-      if (Number.isNaN(segment.end))
-        segment.end = segment.start === -1 ? Infinity : segment.start + 1;
       if (
         !Number.isSafeInteger(segment.start) ||
-        (segment.end !== Infinity && !Number.isSafeInteger(segment.end))
+        (!Number.isNaN(segment.end) && !Number.isSafeInteger(segment.end))
       )
         throw new Error("--filter-output indices must be safe integers.");
+      if (Number.isNaN(segment.end))
+        segment.end = segment.start === -1 ? Infinity : segment.start + 1;
     }
   return paths;
 }
@@ -33,8 +33,13 @@ export function selectOutput(
 ): unknown {
   const matched = new Set<Filter.FilterPath>();
   function project(value: unknown, fields: Cursor[], root: boolean): unknown {
-    if (fields.some(({ path, at }) => path.length === at)) {
-      for (const field of fields) matched.add(field.path);
+    const pending = fields.filter(({ path, at }) => {
+      if (path.length !== at) return true;
+      matched.add(path);
+      return false;
+    });
+    if (pending.length !== fields.length) {
+      if (pending.length) project(value, pending, root);
       return value;
     }
     if (Array.isArray(value)) {
@@ -62,13 +67,14 @@ export function selectOutput(
       }
       return rows;
     }
+    if (!isRecord(value)) return {};
     const keys = new Map<string, Cursor[]>();
     for (const { path, at } of fields) {
       const segment = path[at]!;
       if (
         !("key" in segment) ||
-        !isRecord(value) ||
-        !Object.hasOwn(value, segment.key)
+        !Object.hasOwn(value, segment.key) ||
+        value[segment.key] === undefined
       )
         continue;
       const selections = keys.get(segment.key) ?? [];
@@ -76,20 +82,18 @@ export function selectOutput(
       keys.set(segment.key, selections);
     }
     const result: Record<string, unknown> = Object.create(null);
-    if (isRecord(value))
-      for (const [key, selections] of keys) {
-        const child = value[key];
-        result[key] = project(child, selections, false);
-        // Preserve the CLI's shorthand for a single top-level scalar.
-        if (
-          root &&
-          paths.length === 1 &&
-          paths[0]!.length === 1 &&
-          child != null &&
-          typeof child !== "object"
-        )
-          return child;
-      }
+    for (const [key, selections] of keys) {
+      const child = value[key];
+      result[key] = project(child, selections, false);
+      // Preserve the CLI's shorthand for a single top-level scalar.
+      if (
+        root &&
+        paths.length === 1 &&
+        paths[0]!.length === 1 &&
+        (child === null || typeof child !== "object")
+      )
+        return child;
+    }
     return result;
   }
   const result = project(

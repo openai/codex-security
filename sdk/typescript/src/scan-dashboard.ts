@@ -167,6 +167,7 @@ export class ScanDashboard {
   #finishedAt: number | null = null;
   #components: ComponentView[] = [];
   #selectedComponent = 0;
+  #componentPageSize = 1;
   #showComponent = false;
   #componentSummary: string | null = null;
   readonly #activities: TimedScanActivity[] = [];
@@ -945,9 +946,9 @@ export class ScanDashboard {
             : key === "\u001B[B"
               ? 1
               : key === "\u001B[5~"
-                ? -this.#componentRows()
+                ? -this.#componentPageSize
                 : key === "\u001B[6~"
-                  ? this.#componentRows()
+                  ? this.#componentPageSize
                   : 0;
         this.#selectedComponent = Math.max(
           0,
@@ -971,16 +972,13 @@ export class ScanDashboard {
     );
   }
 
-  #componentRows(costLines = this.#componentCostLines()): number {
-    return this.#compactComponents(costLines)
-      ? 1
-      : (this.#stream.rows ?? 24) - 10 - costLines.length;
-  }
-
   #componentFrame(): string {
     const width = this.#width();
     const costLines = this.#componentCostLines();
-    const rows = this.#componentRows(costLines);
+    const compact = this.#compactComponents(costLines);
+    const rows = compact
+      ? 1
+      : (this.#stream.rows ?? 24) - 10 - costLines.length;
     const first = Math.max(
       0,
       Math.min(
@@ -1071,10 +1069,9 @@ export class ScanDashboard {
           0,
         ),
       );
-    if (
-      this.#compactComponents(costLines) ||
-      nameAndStatusWidth < minimumNameWidth + "Status".length
-    ) {
+    this.#componentPageSize = rows;
+    if (compact || nameAndStatusWidth < minimumNameWidth + "Status".length) {
+      this.#componentPageSize = 1;
       const height = Math.max(1, this.#stream.rows ?? 24);
       const item = visible[this.#selectedComponent - first];
       const heading = [

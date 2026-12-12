@@ -1561,7 +1561,11 @@ test("small component screens retain the selected count, cost and actions", () =
     40,
     10,
   );
-  const receipts = components(["Checkout – fulfillment", "Shipments"]);
+  const receipts = components([
+    "Checkout – fulfillment",
+    "Shipments",
+    "Returns",
+  ]);
   t.dashboard.setComponents(receipts);
   t.dashboard.updateComponent({
     ...receipts[0]!,
@@ -1589,7 +1593,7 @@ test("small component screens retain the selected count, cost and actions", () =
   t.stream.rows = 24;
   t.dashboard.showComponents("Reviewing components");
   expect(t.frame()).toContain("$12.987654321");
-  t.send("\x1b[B");
+  t.send("\x1b[6~");
   expect(t.frame()).toContain("Shipments");
 });
 

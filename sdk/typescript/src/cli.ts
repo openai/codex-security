@@ -3138,7 +3138,7 @@ export async function main(
     useDefaultOutput(format) && output.isTTY === true;
   // Transformed reports travel through Incur as JSON. Escape Markdown fields
   // before a filter drops their names or a token window measures their text.
-  const historyData = <T>(result: T): T =>
+  const historyData = <T,>(result: T): T =>
     frameworkFlags.reportFormat === "md"
       ? (markdownHistory(result) as T)
       : result;
@@ -3958,7 +3958,7 @@ export async function main(
           controller.abort(signal);
         };
         const finishCancellation = (error?: unknown): boolean => {
-          const signal = controller.signal.reason ?? promptSignal(error);
+          const signal = controller.signal.reason;
           if (signal !== "SIGINT" && signal !== "SIGTERM") return false;
           const reason =
             signal === "SIGINT"
@@ -4503,11 +4503,7 @@ export async function main(
           }
           return { ...result };
         } catch (error) {
-          if (
-            !controller.signal.aborted &&
-            error instanceof Error &&
-            error.name === "ExitPromptError"
-          ) {
+          if (!controller.signal.aborted && promptSignal(error)) {
             cancel("SIGINT");
             error = controller.signal.reason;
           }
@@ -4528,6 +4524,12 @@ export async function main(
           if (cloudBatch === undefined) throw error;
           return cloudBatch;
         } finally {
+          if (cloudBatch && exitCode !== 0)
+            recordBatchFailure(
+              format,
+              "PUBLICATION_FAILED",
+              "Cloud publication did not complete for every scan.",
+            );
           removeSignalListeners?.();
         }
       });
@@ -4884,6 +4886,7 @@ export async function main(
               controller.signal.reason ?? promptSignal(error),
             );
             if (error instanceof ExternalPublicationError) {
+              retainBatchTotals = true;
               if (humanSummary)
                 renderedOutput = renderExternalPublicationSummary(error.result);
               return { ...error.result };
@@ -8942,10 +8945,12 @@ export async function main(
     if (command === "info") {
       for (const selector of frameworkFlags.filters) {
         if (selector === undefined) continue;
-        const valid = selector.split(/,(?!\d+\])/u).every((field) => {
-          const match = /^([\w-]+)(?:\.[\w-]+|\[\d+,\d+\])*$/u.exec(field);
-          return match !== null && Object.hasOwn(infoOutput.shape, match[1]!);
-        });
+        const valid = parseOutputFilter(selector).every(
+          ([first]) =>
+            first !== undefined &&
+            "key" in first &&
+            Object.hasOwn(infoOutput.shape, first.key),
+        );
         if (!valid)
           return "--filter-output must select an info metadata field.";
       }

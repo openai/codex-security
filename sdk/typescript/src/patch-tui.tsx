@@ -13,14 +13,13 @@ import {
   type Key,
 } from "ink";
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
-import stringWidth from "string-width";
 import type { Finding, FindingCodeEvidence } from "./models.js";
 import {
   meetsSeverity,
   REPORTABLE_SEVERITIES,
   SCAN_SEVERITIES,
 } from "./scan-settings.js";
-import { graphemes } from "./terminal-columns.js";
+import { graphemes, wrapLine } from "./terminal-columns.js";
 
 const SEVERITY_COLORS = {
   critical: "redBright",
@@ -263,43 +262,12 @@ function wrapFindingLines(
     const continuation = source
       ? `${prefix[0]}${" ".repeat(prefix.length - 3)}│ `
       : "";
-    const available = Math.max(2, width - prefix.length);
-    const wrapped: DetailRow[] = [];
-    const text = source?.[2] ?? line;
-    const segments = /^[\x20-\x7e]*$/u.test(text)
-      ? null
-      : graphemes.segment(text);
-    let remaining = text;
-    do {
-      let end = available;
-      if (segments) {
-        // Segment a long line once, even when it wraps across many rows.
-        const start = text.length - remaining.length;
-        let columns = 0;
-        end = 0;
-        while (end < remaining.length) {
-          const { index, segment } = segments.containing(start + end)!;
-          const nextEnd = index + segment.length - start;
-          columns += stringWidth(remaining.slice(end, nextEnd));
-          if (end > 0 && columns > available) break;
-          end = nextEnd;
-        }
-      }
-      if (!wrapped.length && remaining.length <= end) return row;
-      const boundary =
-        remaining.length <= end ? -1 : remaining.lastIndexOf(" ", end);
-      const split =
-        boundary > 0 && remaining.slice(0, boundary).trim().length > 0
-          ? boundary
-          : end;
-      wrapped.push({
+    return wrapLine(source?.[2] ?? line, width - prefix.length, !!source).map(
+      (part, index) => ({
         ...row,
-        line: `${wrapped.length === 0 ? prefix : continuation}${remaining.slice(0, split)}`,
-      });
-      remaining = remaining.slice(split);
-      if (source === null) remaining = remaining.trimStart();
-    } while (remaining.length > 0);
-    return wrapped;
+        line: (index ? continuation : prefix) + part,
+      }),
+    );
   });
 }
 
