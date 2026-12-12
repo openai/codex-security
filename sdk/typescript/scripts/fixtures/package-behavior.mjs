@@ -52,7 +52,9 @@ async function writeDraft(env, legacy) {
   };
 
   const findingsPath = join(output, "findings.json");
-  const findings = await read(findingsPath);
+  const findings = await read(
+    join(bundled, "examples", "completed-scan", "findings.json"),
+  );
   findings.scanId = scan.id;
   const [finding] = findings.findings;
   delete finding.findingId;

@@ -5,7 +5,7 @@ import { scanRegistrationArguments } from "./workbench-command.js";
 import { join } from "node:path";
 import type { JsonObject } from "../../src/config.js";
 import { readJson, writeJson } from "./json.js";
-import { copyCompletedScanFixture, PLUGIN_ROOT } from "../plugin-root.js";
+import { copyScanForResealing, PLUGIN_ROOT } from "../plugin-root.js";
 import { runCommand } from "./shell.js";
 
 export function workbenchMigrations(from: number, to: number) {
@@ -92,7 +92,7 @@ export async function copyRegisteredDraft(
   target: JsonObject = { kind: "directory_snapshot" },
   completedAt?: string,
 ) {
-  await copyCompletedScanFixture(scanDir);
+  await copyScanForResealing(scanDir);
   const manifestPath = join(scanDir, "scan-manifest.json");
   const manifest = await readJson<{ scan: JsonObject }>(manifestPath);
   manifest.scan["id"] = scanId;

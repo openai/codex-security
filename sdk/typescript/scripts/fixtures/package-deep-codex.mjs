@@ -220,6 +220,25 @@ function finding(path) {
     confidence: { level: "high", rationale: "Direct source trace." },
     taxonomy: { category: "path-traversal", cwe: ["CWE-22"] },
     locations: [{ path, startLine: 1, endLine: 1 }],
+    codeEvidence: [
+      {
+        id: "read",
+        label: "File read",
+        path,
+        startLine: 1,
+        code: "def read(path): return open(path).read()",
+        explanation: "The caller’s path is opened directly.",
+      },
+    ],
+    rootCause:
+      "The read function accepts paths outside the intended directory.",
+    attackPath: { dataflow: "The request path passes directly into open()." },
+    validation: {
+      method: "Static review",
+      summary:
+        "An absolute path selects a file outside the intended directory.",
+      evidenceRefs: ["read"],
+    },
     remediation: "Limit reads to a safe directory.",
     provenance: { source: "local_plugin" },
   };

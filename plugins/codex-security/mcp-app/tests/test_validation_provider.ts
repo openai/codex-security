@@ -12,7 +12,7 @@ import {
 import { delimiter, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { importSource as bundle } from "./import-module.ts";
-import { finding as draftFinding } from "./scan-draft-fixture.ts";
+import { finding } from "./scan-draft-fixture.ts";
 import { readJson } from "./support/json.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import type * as Host from "../src/validation-provider.js";
@@ -680,7 +680,8 @@ esac
         "src/artifact-scan-draft.ts",
       );
       const source = join(repository, "app.py");
-      await writeFile(source, "# synthetic source\n");
+      const sourceText = "return request.value\n# synthetic source\n";
+      await writeFile(source, sourceText);
       execFileSync("git", ["add", "app.py"], { cwd: repository });
       execFileSync(
         "git",
@@ -719,7 +720,7 @@ esac
         {
           scanId,
           complete: true,
-          findings: [draftFinding("example", "app.py")],
+          findings: [finding("example", "app.py")],
           reviewState: {
             completeness: "complete",
             surfaces: [],
@@ -739,7 +740,7 @@ esac
       const changed = await validateCompletedScan(scan);
       assert.equal(changed?.status, "incomplete", JSON.stringify(changed));
       await assert.rejects(readFile(aws + ".created"), { code: "ENOENT" });
-      await writeFile(source, "# synthetic source\n");
+      await writeFile(source, sourceText);
       const pending = await validateCompletedScan(scan);
       assert.equal(pending?.retryable, true);
       // Reproduce the previous aggregate cache format on plugin upgrade.

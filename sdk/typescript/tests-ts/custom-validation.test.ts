@@ -78,7 +78,9 @@ async function draft(
   scan.id = scanId;
   scan.target.kind = diff ? "git_diff" : "directory_snapshot";
   scan.scope.validationMode = "custom_pending";
-  const findings = await json<FindingsDocument>(join(example, "findings.json"));
+  const findings = await json<FindingsDocument>(
+    join(PLUGIN_ROOT, "examples", "completed-scan", "findings.json"),
+  );
   const original = findings.findings[0]!;
   findings.scanId = scanId;
   findings.findings = Array.from({ length: count }, (_, index) => ({
@@ -348,9 +350,14 @@ describe("custom validation", () => {
     expect(findings.findings[0]).toMatchObject({
       identity: f.findings.findings[0]!.identity,
       locations: f.findings.findings[0]!.locations,
+      codeEvidence: f.findings.findings[0]!.codeEvidence,
+      rootCause: f.findings.findings[0]!.rootCause,
       severity: output.validations[0]!.severity,
       confidence: { level: "medium" },
-      attackPath: { impact: output.validations[0]!.impact },
+      attackPath: {
+        dataflow: f.findings.findings[0]!.attackPath!.dataflow,
+        impact: output.validations[0]!.impact,
+      },
       validation: {
         disposition: "reportable",
         counterEvidence: [counterEvidence],

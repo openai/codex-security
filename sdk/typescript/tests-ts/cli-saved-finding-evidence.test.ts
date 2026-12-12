@@ -80,6 +80,8 @@ async function savedEvidence(git = false) {
     explanation: "Synthetic source-to-sink evidence.",
   }));
   finding.validation = {
+    method: "Static source inspection",
+    evidenceRefs: ["evidence-0"],
     summary: "Synthetic validation evidence.",
     counterEvidence: ["A mitigation remains unverified. ".repeat(300)],
   };

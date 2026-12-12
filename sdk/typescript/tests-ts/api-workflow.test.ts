@@ -11,7 +11,7 @@ import {
 import { runWorkbench } from "../src/runtime.js";
 import * as runtime from "../src/runtime.js";
 import * as ownerArtifacts from "../src/scan-owner-suggestions.js";
-import { copyCompletedScan } from "./plugin-root.js";
+import { copyCompletedScan, copyScanForResealing } from "./plugin-root.js";
 import { TestClient } from "./support/api-client.js";
 import { BUNDLED_PLUGIN_VERSION } from "../src/version.js";
 import { readJson, writeJson } from "./support/json.js";
@@ -32,6 +32,18 @@ import { DEFAULT_DEEP_SCAN_SETTINGS } from "../src/deep-scan-defaults.js";
 
 const { cleanup, temporaryDirectory } = createApiTestFixtures();
 afterEach(cleanup);
+
+async function writeWorkflowDraft(scanDir: string) {
+  await copyScanForResealing(scanDir);
+  const manifest = join(scanDir, "scan-manifest.json");
+  const { scan } = await readJson<{
+    scan: { scope: unknown; coverageRef: string };
+  }>(manifest);
+  await writeJson(manifest, {
+    scan: { scope: scan.scope, coverageRef: scan.coverageRef },
+  });
+  return manifest;
+}
 
 test.each(["model interruption", "lost receipt"] as const)(
   "recovers a workflow across clients after %s",
@@ -124,14 +136,7 @@ test.each(["model interruption", "lost receipt"] as const)(
           modelCalls++;
           expect(prompt).toContain(scanPrompt);
           if (phase === "interrupt") throw modelFailure;
-          await copyCompletedScan(root);
-          const path = join(scanDir, "scan-manifest.json");
-          const { scan } = await readJson<{
-            scan: { scope: unknown; coverageRef: string };
-          }>(path);
-          await writeJson(path, {
-            scan: { scope: scan.scope, coverageRef: scan.coverageRef },
-          });
+          await writeWorkflowDraft(scanDir);
           return { events: completedEvents() };
         }, "thread-1"),
       });
@@ -264,23 +269,9 @@ async function registeredWorkflow(differentDirectory = false) {
 }
 
 test("lost artifact binding cannot admit a re-sealed scan with fewer findings", async () => {
-  const {
-    root,
-    repository,
-    scanDir,
-    scanId,
-    environment,
-    workflow,
-    workbench,
-  } = await registeredWorkflow();
-  await copyCompletedScan(root);
-  const manifest = join(scanDir, "scan-manifest.json");
-  const { scan } = await readJson<{
-    scan: { scope: unknown; coverageRef: string };
-  }>(manifest);
-  await writeJson(manifest, {
-    scan: { scope: scan.scope, coverageRef: scan.coverageRef },
-  });
+  const { repository, scanDir, scanId, environment, workflow, workbench } =
+    await registeredWorkflow();
+  const manifest = await writeWorkflowDraft(scanDir);
   await workbench(["complete-scan", "--scan-id", scanId]);
   expect((await workflow.get())?.artifactDigest).toBeUndefined();
 

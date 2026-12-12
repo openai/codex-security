@@ -716,3 +716,58 @@ test("archived case collisions preserve the independent receipt while a linked t
   );
   assert.deepEqual(await snapshotFiles(archive), original);
 });
+
+test("worker admission requires complete evidence and accepts alternate proof representations", async (t) => {
+  const w = await worker(t);
+  for (const field of [
+    "codeEvidence",
+    "rootCause",
+    "attackPath.dataflow",
+    "validation.method",
+    "validation.summary",
+    "validation.evidence",
+  ]) {
+    const incomplete: JsonObject = finding("evidence", "handler.py");
+    const keys = field.split(".");
+    let owner = incomplete;
+    for (const key of keys.slice(0, -1)) owner = owner[key] as JsonObject;
+    delete owner[keys.at(-1)!];
+    await w.write(draft([incomplete]));
+    await assert.rejects(
+      w.validate(),
+      (error: Error) =>
+        error.message.includes(
+          field === "validation.evidence" ? "validation" : field,
+        ),
+      `${field} must be repaired before accepting a completed worker`,
+    );
+  }
+  // The persisted schema accepts a byte order mark as text.
+  const blank = "\uFEFF";
+  const validation = {
+    method: "Static source inspection",
+    summary: "The output is reachable.",
+    evidence: ["Observed output."],
+  };
+  for (const fields of [
+    { attackPath: { dataflow: { summary: blank } } },
+    { validation: { ...validation, evidence: [blank] } },
+    { validation: { ...validation, summary: undefined, result: blank } },
+  ]) {
+    await w.write(draft([{ ...finding("evidence", "handler.py"), ...fields }]));
+    await assert.rejects(w.validate(), /attackPath\.dataflow|validation/);
+  }
+
+  const supported = {
+    ...finding("representations", "handler.py"),
+    rootCause: { summary: "The output is not encoded." },
+    attackPath: { dataflow: { source: "request input", sink: "HTML output" } },
+    validation: {
+      method: "Static source inspection",
+      result: "The output is reachable.",
+      evidenceRefs: ["request-output"],
+    },
+  };
+  await w.write(draft([supported]));
+  await w.validate();
+});

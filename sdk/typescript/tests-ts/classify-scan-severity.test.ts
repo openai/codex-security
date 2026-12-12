@@ -34,7 +34,7 @@ import {
 } from "../src/publication.js";
 import { publishScanInternal } from "../src/publish.js";
 import { resolvePluginPython, runWorkbench } from "../src/runtime.js";
-import { copyCompletedScanFixture, PLUGIN_ROOT } from "./plugin-root.js";
+import { copyScanForResealing, PLUGIN_ROOT } from "./plugin-root.js";
 import {
   completeFixtureScans,
   registerFixtureScans,
@@ -52,7 +52,7 @@ afterEach(cleanup);
 
 async function writeScanArtifacts(root: string, scanId = "scan_example_001") {
   const scanDirectory = join(root, "scan");
-  await copyCompletedScanFixture(scanDirectory);
+  await copyScanForResealing(scanDirectory);
   if (process.platform !== "win32") await chmod(scanDirectory, 0o700);
   const findings = await writePublicationFindings(scanDirectory, scanId, 2);
   const rubricPath = join(root, "policy.md");

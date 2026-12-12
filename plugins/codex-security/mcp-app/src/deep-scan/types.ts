@@ -118,6 +118,7 @@ export interface CodexWorkerExecutor {
   watchParentTurn?(threadId: string): void;
   prepareParentTurn?(cwd: string, signal: AbortSignal): Promise<void>;
   readParentRefusal?(): Promise<string | undefined>;
+  repairFindingEvidence?: CodexWorkerExecutor["compareFindings"];
   compareFindings?(
     prompt: string,
     workingDirectory: string,

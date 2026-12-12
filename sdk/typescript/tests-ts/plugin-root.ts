@@ -50,6 +50,15 @@ export const copyCompletedScanFixture = (
     recursive: true,
   });
 
+/** Drafts reusing legacy coverage need the current example's finding evidence to seal. */
+export async function copyScanForResealing(destination: string) {
+  await copyCompletedScanFixture(destination);
+  await cp(
+    new URL("examples/completed-scan/findings.json", bundledPlugin),
+    join(destination, "findings.json"),
+  );
+}
+
 export async function copyCompletedScan(
   root: string,
   mode: "standard" | "deep" = "standard",
