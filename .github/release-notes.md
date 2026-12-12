@@ -22,6 +22,10 @@
 - keep pending ratings out of completed scan reviews ([#3633](https://github.com/openai/codex-security/pull/3633))
 - refresh the Wolfi scanner and builder package locks ([#3384](https://github.com/openai/codex-security/pull/3384))
 - skip Python recovery for byte-identical files on Linux ([#3058](https://github.com/openai/codex-security/pull/3058))
+- reject invalid UTF-8 before reading project settings ([#3689](https://github.com/openai/codex-security/pull/3689))
+- keep Standard scans resumable after DNS and socket failures ([#3687](https://github.com/openai/codex-security/pull/3687))
+- use the server clock for absolute Retry-After dates ([#3690](https://github.com/openai/codex-security/pull/3690))
+- read UTF-16 XML in DOCX files ([#3688](https://github.com/openai/codex-security/pull/3688))
 
 </details>
 
