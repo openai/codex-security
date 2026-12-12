@@ -580,7 +580,7 @@ def main():
             lambda match: replacements[match.group()],
             template,
         )
-        args.output.write_text(result, encoding="utf-8")
+        args.output.write_bytes(result.encode("utf-8"))
         print(
             f"Built {args.output} ({len(model['nodes'])} nodes, {len(model['scenarios'])} scenarios)"
         )

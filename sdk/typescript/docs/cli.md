@@ -91,9 +91,13 @@ printenv OPENAI_API_KEY | codex-security login --with-api-key
 ```
 
 `OPENAI_API_KEY` and `CODEX_API_KEY` also work without saving a login.
-Environment keys apply to the current command; only `login --with-api-key`
-saves them. `login --with-access-token` accepts a Codex access token on stdin.
-Access-token environment variables are not scan API keys.
+Status reports the configured spelling of the selected variable. Environment
+keys apply to the current command. Only `login --with-api-key` saves them.
+`login --with-access-token` accepts a Codex access token on stdin.
+Choose one sign-in mode. Pipe the credential on stdin for either credential
+option. Saved API keys must contain only visible ASCII characters. If a pasted
+key fails this check, copy the original again. Access-token environment
+variables are not scan API keys.
 
 On remote or headless machines, use `login --device-auth` if your workspace
 allows it. If device auth is disabled, use SSH forwarding below.
@@ -720,6 +724,9 @@ validates their findings. Deep scans support repository and path targets.
 in the selected scope. For a diff, include a location in a changed file, even
 when the finding also covers unchanged supporting code.
 
+Preflight rejects path targets the saved manifest cannot represent, including
+a drive-like prefix, a literal backslash on POSIX or an ASCII control character.
+
 Repeat `--exclude-path` to exclude literal
 repository-relative files or directories, including all descendants of a directory.
 Exclusions take precedence over `--path`, also apply to diff and Deep scans, and
@@ -760,8 +767,9 @@ are mutually exclusive.
 Working-tree scans read the files on disk. If you edit a file after staging
 it, the scan reviews the latest contents and skips the earlier staged version.
 A staged addition removed from disk has no content to review. Scans use the
-base for deleted files and skip files replaced by symbolic links or binary
-content.
+base for deleted files, including the old name of a renamed regular file.
+A regular file replaced by a symbolic link or gitlink is reviewed as a
+removal. Scans skip link targets and binary content.
 
 Working-tree snapshots and review inventories include untracked nested Git
 repositories. Each nested repository contributes its tracked files and any
@@ -916,6 +924,9 @@ failed or interrupted runs retain the partial report. JSON scan output includes
 the execution status, completed assessment count, and report path. Completion means the assessments finished,
 not that every finding was confirmed. A scan with no findings needs no second
 pass.
+
+A workflow retry checks the saved scan against the checkout. Use a new
+workflow ID if the source changed or the original scan recorded target drift.
 
 With `--workflow-id`, retries reuse completed assessments for unchanged findings,
 source, validation settings, and saved evidence. Missing or changed evidence
@@ -1167,7 +1178,9 @@ archiving, and severity thresholds work normally. Use `scans show` to inspect a
 mock scan. Mock scans have no Codex session logs. Reruns preserve mock mode.
 Separate matching or deduplication commands still make their usual model calls.
 
-Mock mode supports Standard repository, path, and diff scans. It cannot combine
+Mock mode supports Standard repository, path, and diff scans. The synthetic
+findings retain their fictional `mock/*.ts` locations across targets. Exclusions
+matching these locations still apply. Mock mode cannot combine
 with `--dry-run`, `--patch`, Deep mode, custom validation, or post-scan prompts.
 Scan prompts and knowledge bases do not change the fixtures.
 
@@ -1187,7 +1200,8 @@ await security.run("/path/to/repository", {
 ```
 
 Use 1–64 characters, with no NUL or personal data such as email addresses.
-The ID applies to workers, retries, and follow-ups. Supply it again for reruns.
+The ID applies to workers and follow-ups. Resume and rerun reuse the saved ID.
+Start a new scan with the appropriate ID when attribution changes.
 
 The bundled runtime does not yet support native `--safety-identifier`; select a
 compatible build with `CODEX_CLI_PATH` and a plugin that forwards it to workers.
@@ -1416,7 +1430,8 @@ resume and rerun do not depend on later changes to legacy defaults.
 ### Runtime configuration and worker limits
 
 Scans use an isolated Codex configuration. The default model and effort are
-`gpt-5.6-sol` and `xhigh`. Multi-agent v2 allows nine concurrent threads: the
+`gpt-5.6-sol` and `xhigh`. The [patch step](#choose-a-patch-model) can use a
+different model. Multi-agent v2 allows nine concurrent threads: the
 parent and up to eight delegated workers. That limit is separate from Deep Scan
 and bulk worker counts.
 
@@ -2125,6 +2140,10 @@ For Tenzai Test findings, export all pages with `tenzai --output json finding li
 
 For CrowdStrike FCS CLI 4.x IaC reports, use `--provider crowdstrike --to local` and select the directory where FCS ran with `--repository`. It does not need to be a Git checkout, but each scanned file must be unchanged since the scan. Add `--source-repository-url` to record the repository; it must match a fetch remote when the directory is a Git checkout. A `git::https://` report names its repository, and a different `--source-repository-url` stops the import. [CrowdStrike import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/crowdstrike.md)
 
+For Endor and Snyk file imports, an explicit `--source-repository-url` must
+agree with the selected Cloud repository or the checkout’s comparable Git
+remotes even when the file omits its own repository URL.
+
 Local readback uses `findings imported [PATH]`. The path defaults to the current
 directory. Each imported record starts as `not_assessed`. Unknown revisions and
 locations stay unknown. Repository-scoped sources are checked against comparable
@@ -2575,7 +2594,9 @@ Use `--reprocess` to replace assessments, including when changing only model
 or effort. If classifications overlap for the same scan, the last one to begin
 checkpointing owns the selection. An earlier review cannot save further votes or
 replace the JSON export and returns an error if it tries. A successful run
-writes `severity-classification.json`. Publication reads the database.
+writes `severity-classification.json`. Publication reads completed reviews from
+the database. If a review is interrupted, repeat the same command without
+`--reprocess` to reuse the findings already assessed in that review.
 Original findings and sealed artifacts remain unchanged.
 
 Repeat `--finding-id ID` for a subset from the selected scan. Dedupe returns
@@ -2724,8 +2745,10 @@ versions, and selected scan/session IDs. `--json` returns structured output.
 
 Logs are off by default. `--include-logs` sends Codex diagnostics and saved scan/
 worker activity, potentially including source, prompts, findings, and tool output.
-Include only logs you can share with OpenAI. `feedback.enabled = false` disables
-the service.
+Include only logs you can share with OpenAI. Use `--no-include-logs` or
+`--include-logs=false` to cancel an earlier request for logs.
+`feedback.enabled = false` in the same Codex home used for sign-in disables
+the service. The setting must be a TOML boolean.
 
 For Desktop-plugin scans, run on the machine where the scan ran with the same
 Codex home and state directory. The command searches active/archived sessions and
@@ -2763,7 +2786,9 @@ in the workbench, without changing sealed report timestamps.
 In the terminal, `findings list` shows the occurrence ID for each open finding.
 Copy that ID into `findings false-positive` with your reason. Subsequent scans can
 use the explanation while it applies. In `scans show SCAN_ID --json`, each
-displayed occurrence has its saved rationale in `triage.note` after dismissal. The list identifies
+displayed occurrence has its saved rationale in `triage.note` after dismissal.
+For scans larger than the preview, use `scans show SCAN_ID --json --full-output`
+to retrieve all occurrences in `data.findings`. The list identifies
 a repository with no saved scan history separately from one with zero open findings.
 From an unregistered Git subdirectory with no scan history of its own, it uses the worktree root.
 
@@ -3118,7 +3143,7 @@ clean, place output outside the checkout, and set a severity threshold:
 SCAN_ROOT="$(mktemp -d)"
 codex-security scan . --diff origin/main \
   --auth api-key --output-dir "$SCAN_ROOT/results" --json --fail-on-severity high \
-  > "$SCAN_ROOT/findings.json"
+  > "$SCAN_ROOT/scan-result.json"
 ```
 
 | Exit code     | Meaning                                                                  |
@@ -3127,6 +3152,8 @@ codex-security scan . --diff origin/main \
 | `1`           | Severity policy violation or blocked patch.                              |
 | `2`           | Invalid input, runtime error, target change, or required-output failure. |
 | `130` / `143` | Interrupt / termination.                                                 |
+
+The redirected JSON is a scan summary. Use the canonical findings document in the results directory for imports.
 
 If the scan exits with `2`, `130`, or `143`, skip export and upload. After a scan
 exits with `0` or `1`, use these steps:
@@ -3200,6 +3227,12 @@ The assessment uses source evidence and skips builds, tests, PoCs and applicatio
 execution. Both `validate` and `patch` accept files or literal text in the
 current directory. Patching by saved finding or occurrence ID selects the
 original repository.
+
+For standalone validation, `--token-count`, `--token-limit`, `--token-offset`,
+`--full-output` and `--filter-output` apply to a result with the model text
+in `report`. If validation stops after producing a partial report, full
+output retains that text and reports `ok: false`. Token counts and excerpts
+use the escaped text in the requested format.
 
 Basic patching also works in ordinary directories and Git worktrees before their
 first commit. Directory change tracking excludes `.git` and `.svn` metadata.
@@ -3344,7 +3377,8 @@ completed scan across linked worktrees. `scans show latest` prefers the current
 worktree. To patch the scan you inspected, pass its ID with `--scan SCAN_ID`.
 
 Patching supports JSON for saved findings, literal text, and files. Each finding
-gets a saved Codex desktop task. `--model` and `--effort` control the model.
+gets a saved Codex desktop task. See [Choose a patch model](#choose-a-patch-model)
+for defaults and overrides.
 Saved-scan patching and fix verification use the complete sealed finding evidence
 and exclude findings that are currently closed in triage.
 
@@ -3376,9 +3410,11 @@ For saved findings the assessment covers verified patch files. The report
 notes how many other changed files need separate review.
 With `--create-pr`, the draft description includes the concise Markdown summary.
 The CLI checks the returned JSON against the plugin's assessment schema and
-recommendation rules before displaying the report or creating a draft. If the
-assessment is missing or invalid, the command exits with code 2 and leaves
-the local edits available for review.
+recommendation rules. It compares the repository, source type, base, head,
+changed files and diff digest with the patch before displaying the report or
+creating a draft. A strong regression-protection rating requires passing
+validation at the assessed head. If the assessment is missing or invalid,
+the command exits with code 2 and leaves local edits available for review.
 The assessment does not change the patch or merge state.
 If a saved finding reports no change after editing files, or reports a verified
 patch without naming any files, the command exits with code 2 before assessment
@@ -3389,7 +3425,9 @@ and leaves the finding unresolved. Inspect the local edits before retrying.
 Patching first checks that its sandbox can start. Failure reports
 `SANDBOX_UNAVAILABLE`; no file changes from the task reports `NO_PATCH_APPLIED`.
 Results list `applied`, `filesChanged`, and `files`, excluding preexisting edits.
-File changes alone do not prove a fix; saved findings require a verified result.
+File changes alone do not prove a fix. Saved findings require a verified result.
+For supplied issues, output controls such as `--token-count`, `--full-output`
+and `--filter-output` apply to a single result with the model text in `report`.
 
 For a controlled container providing its own isolation:
 
@@ -3408,8 +3446,69 @@ scan saves the findings and skips the interactive patch offer. Use
 `high` selects high and critical findings. Interactive users can select findings
 and add instructions. Headless runs use the severity threshold. The interactive finding browser lists critical, high,
 medium, then low findings, preserving scan order within each severity.
+Press Space to toggle a finding, `n` to select none, or `i` to edit instructions.
+While editing, Enter saves and Esc discards the edit. Ctrl+C skips patching,
+including while editing. `--create-pr` starts the draft pull or merge request
+checkbox checked. Press `r` to toggle it. Enter in the browser applies the
+current selection and checkbox state. Selecting none skips patching.
 Patch results are `verified`, `no_change`, `blocked`, or
 `failed`. Verified/already-fixed findings no longer fail the severity threshold.
+
+### Choose a patch model
+
+Patching focuses on fixing a known vulnerability while preserving valid
+behavior. With the built-in OpenAI provider, the CLI prefers `gpt-6.2-astra`
+for `patch` and the patch step of `scan --patch` when you haven't chosen a
+model. Discovery and validation keep their usual settings.
+
+Codex must list Astra for your login or API project with support for the
+selected reasoning effort and Cyber access program. If the CLI can't confirm
+compatibility, it keeps the usual model (`gpt-5.6-sol` by default). The CLI
+prints the model, effort and reason for its automatic choice on stderr.
+It uses that choice for all findings in the batch and for `--assess-patch-risk`.
+Cost and latency may differ from the scan.
+
+`scan --patch` keeps the scan's [Cyber access program](#select-a-cyber-access-program).
+For example, if bundled Codex automatically selects Daybreak Blue for the
+scan and Astra is available only with Standard, the patch keeps the scan
+model on Blue. If `--codex daybreak=true` leaves the program up to Codex
+and the scan doesn't report which program it used, the patch also keeps
+the scan model. Use `--cyber-access-program daybreak_blue` or
+`--cyber-access-program daybreak_red` on the scan to choose a program
+explicitly and allow a compatible patch model. Choosing a model doesn't
+grant Daybreak access.
+For API keys, check the [required approval and request program](https://developers.openai.com/api/docs/guides/daybreak#choose-the-model-and-access-program)
+for the model and the project that owns the key. Access checks still apply.
+The CLI won't switch programs or try another model if a request is refused.
+
+An explicit model set with `--model` or `--codex` takes precedence. For
+`scan --patch`, a model set in the scan's project file or selected profile
+also applies to both steps, even when it matches the scan default. Setting
+`--effort` alone leaves automatic model selection enabled.
+
+```bash
+# Let the CLI choose a model for each step.
+codex-security scan . --patch
+
+# Pin the same model for both steps.
+codex-security scan . --patch --model gpt-5.6-sol
+
+# Ask Codex to use Daybreak when patching saved findings.
+codex-security patch --scan SCAN_ID --codex daybreak=true
+```
+
+To pin different models, run the commands separately. Replace `SCAN_ID` with
+the completed scan's ID. `patch --scan` reads saved findings and uses its
+own authentication and Daybreak settings.
+
+```bash
+codex-security scan . --model gpt-5.6-sol
+codex-security patch --scan SCAN_ID --model gpt-6.2-astra
+```
+
+This preference applies only to local CLI patching. Custom providers, the
+[SDK](sdk.md#generate-and-verify-a-patch), and the plugin inside Codex keep
+their existing model settings.
 
 ### Create or resume a draft pull request
 
@@ -3430,10 +3529,14 @@ GITLAB_HOST=gitlab.example.com codex-security patch --scan SCAN_ID --create-pr
 Both providers return `pullRequest: { branch, url }`. Saved-finding publication
 includes files changed and verified in the same patch turn. If a selected file
 already had local edits, the CLI keeps the patch in the working tree for review.
-The risk assessment and commit use the same verified tree. If staging changed
+For both supplied issues and saved findings, the risk assessment and commit
+use the same Git tree. If a selected file changes during assessment, the CLI
+stops publication and keeps the edits for review. If staging changed
 during the run and Git cannot update the index, the CLI reports it and keeps
 the existing staging.
-Supplied-issue patching requires a clean tree. If publication fails, run the printed
+Existing reviews are reused only for the same commit in the same project.
+For supplied issues, `--create-pr` requires a clean working tree and index.
+If publication fails, run the printed
 `patch --resume-pr BRANCH` command in the same repository. It reuses the saved
 commit and refuses changed branches. Retain the GitLab host setting on resume.
 
@@ -3541,8 +3644,12 @@ A temporary installation such as an `npx` cache may be removed.
 
 To update an earlier registration, run `mcp add` again with the same scope and
 client selection. Repeat this if the runtime or CLI moves. Review any custom
-settings on that server entry before replacing it. Project configurations
-with absolute paths are specific to the machine where you created them.
+settings on that server entry before replacing it. For Codex, an unchanged
+launcher leaves the file untouched. A new launcher keeps enablement, tool
+preferences, and timeouts. Reapply any environment or HTTP settings the new
+launcher needs. Writing the updated TOML can remove comments and reformat
+the file. Project configurations with absolute paths are specific to the
+machine where you created them.
 
 To register a different executable, use its name or path with `--exec` and repeat
 `--arg=VALUE` for each argument. Each value is stored literally, including
@@ -3602,11 +3709,12 @@ In `config.nu`, source the file and dispatch the two names to their completers:
 source codex-security-completions.nu
 let previous_completer = $env.config.completions.external.completer?
 $env.config.completions.external.enable = true
-$env.config.completions.external.completer = {|spans|
+$env.config.completions.external.completer = {|place|
+  let spans = $place.command? | default $place
   match $spans.0 {
     "codex-security" => { do $_incur_complete_codex_security $spans }
     "cs" => { do $_incur_complete_cs $spans }
-    _ => { if $previous_completer != null { do $previous_completer $spans } }
+    _ => { if $previous_completer != null { do $previous_completer $place } }
   }
 }
 ```
