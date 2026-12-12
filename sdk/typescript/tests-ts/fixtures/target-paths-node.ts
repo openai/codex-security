@@ -6,6 +6,7 @@ import {
   open,
   readFile,
   readdir,
+  realpath,
   rm,
   symlink,
   writeFile,
@@ -76,6 +77,19 @@ for (const path of [sibling, repository, selected])
   await writeFile(join(path, "app.ts"), "export {};");
 await symlink(child, join(entry, "link"));
 await symlink(join(selected, "child"), join(repository, "scope"));
+
+let dependencyRepository: string | undefined;
+await cli(
+  ["scan", "dependencies", requested, "--json"],
+  deps({
+    onScanDependencies: async (options) => {
+      dependencyRepository = await realpath(options.repositoryPath);
+      throw new Error("Synthetic dependency boundary reached");
+    },
+  }),
+  { error: /Synthetic dependency boundary reached/u },
+);
+assert.equal(dependencyRepository, repository);
 
 const target = { kind: "paths", paths: ["components/app.ts"] };
 for (const [path, mode] of [

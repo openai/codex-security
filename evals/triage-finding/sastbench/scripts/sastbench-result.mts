@@ -12,7 +12,10 @@ const ajv = new Ajv();
 const validate = ajv.compile(
   JSON.parse(
     readFileSync(
-      new URL("../../schemas/triage-result-v0.schema.json", import.meta.url),
+      new URL(
+        "../../../../plugins/codex-security/schemas/triage-result.schema.json",
+        import.meta.url,
+      ),
       "utf8",
     ),
   ),

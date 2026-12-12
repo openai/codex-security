@@ -62,8 +62,9 @@ export function captureWorkerLaunches(
       );
     launches.push({ command, args, environment, markerPath });
     return originalSpawn(
-      command,
-      command === process.execPath ||
+      command === fixture.executablePath ? process.execPath : command,
+      command === fixture.executablePath ||
+        command === process.execPath ||
         command === path.toNamespacedPath(process.execPath)
         ? [fixture.executablePath, ...args]
         : args,

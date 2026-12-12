@@ -279,6 +279,13 @@ export async function createProfileCodex(
   }) as Codex;
 }
 
+export async function isPermissionProfileFallbackError(
+  error: unknown,
+): Promise<boolean> {
+  const client = await nativeProfileClient();
+  return error instanceof client.PermissionProfileFallbackError;
+}
+
 /** Verify the effective helper policy before starting exec with a private profile. */
 export async function preflightReadOnlyProfileCodex(
   options: CodexOptions,
@@ -286,10 +293,12 @@ export async function preflightReadOnlyProfileCodex(
   providerConfig: JsonObject,
   cwd: string,
   signal?: AbortSignal,
+  requestedPermissionProfile?: string,
 ): Promise<{ permissionProfileId: string; configOverrides: string[] }> {
   const preflight = await nativePermissionPreflight();
   const permissionProfileId =
-    preflight.DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID as string;
+    requestedPermissionProfile ??
+    (preflight.DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID as string);
   const configOverrides = [
     ...(options.configOverrides ?? []),
     `default_permissions=${JSON.stringify(permissionProfileId)}`,
@@ -329,6 +338,7 @@ export async function preflightReadOnlyProfileCodex(
             },
           }),
       expectedProfile,
+      permissionProfileId,
       signal: signal ?? new AbortController().signal,
       context: "helper",
     });

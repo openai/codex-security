@@ -91,6 +91,14 @@ describe("scan import", () => {
 
   const preview = ["import", "--dry-run"];
   test.each([
+    ...[["--json"], ["--format=json"], ["--format", "json"]].map(
+      (flags) =>
+        [
+          [...flags, ...preview, "--json", "dependencies"],
+          "json",
+          "dependencies",
+        ] as const,
+    ),
     [[...preview, "report.CSV", "--json"], "csv", "report.CSV"],
     [[...preview, "report.JSON", "--json"], "json", "report.JSON"],
     [
