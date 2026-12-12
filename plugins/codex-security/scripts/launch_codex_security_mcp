@@ -75,11 +75,22 @@ if [ "${1:-}" = "--helper" ]; then
       continue
     fi
     case "$arg" in
-      --repo|--repository) expect_repo=true ;;
-      --repo=*|--repository=*) target=${arg#*=} ;;
+      --repo|--repository|--repo-root) expect_repo=true ;;
+      --repo=*|--repository=*|--repo-root=*) target=${arg#*=} ;;
     esac
   done
 fi
+case "$target" in
+  '~'|'~/'*)
+    if [ "${HOME+x}" = x ]; then
+      target=${HOME%/}${target#\~}
+      target=${target:-/}
+    else
+      echo 'Set CODEX_MCP_NODE_PATH or pass an absolute repository path when HOME is unset.' >&2
+      exit 127
+    fi ;;
+  '~'*) echo 'Set CODEX_MCP_NODE_PATH or pass an absolute repository path for a named home.' >&2; exit 127 ;;
+esac
 protected_root=
 if { [ -n "$target" ] || [ "${1:-}" = "--helper" ]; } && [ -d "${target:-.}" ]; then
   directory=$(CDPATH= cd -P -- "${target:-.}" && printf '%s/' "$PWD")

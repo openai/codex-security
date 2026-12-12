@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { expandHome } from "./helpers/resolve-security-md.js";
 import { isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { JsonObject } from "./types.js";
@@ -75,12 +76,13 @@ export async function runWorkbench(
   options: WorkbenchOptions = {},
 ): Promise<JsonObject> {
   const targetIndex = args.indexOf("--target-path");
-  const target =
+  const supplied =
     targetIndex >= 0
       ? args[targetIndex + 1]
       : args
           .find((arg) => arg.startsWith("--target-path="))
           ?.slice("--target-path=".length);
+  const target = supplied && expandHome(supplied, process.env.HOME);
   const pythonCommand = await resolvePythonCommand({
     targetPath: target
       ? isAbsolute(target)

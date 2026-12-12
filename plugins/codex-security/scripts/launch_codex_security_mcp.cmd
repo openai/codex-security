@@ -48,6 +48,11 @@ if defined CODEX_CLI_PATH for %%I in ("%CODEX_CLI_PATH%") do if exist "%%~dpIcua
   goto run
 )
 
+rem cmd cannot verify junctions between PATH and a helper's repository.
+if "%~1"=="--helper" (
+  echo Codex Security helpers require a managed Node runtime or CODEX_MCP_NODE_PATH on Windows. 1>&2
+  exit /b 127
+)
 rem Resolve Node from PATH once and launch that exact executable.
 set "CODEX_SECURITY_MCP_SEARCH_PATH=%PATH:"=%"
 for %%I in (node.exe) do set "CODEX_SECURITY_MCP_NODE=%%~$CODEX_SECURITY_MCP_SEARCH_PATH:I"
