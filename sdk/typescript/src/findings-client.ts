@@ -150,12 +150,10 @@ export class FindingsClient {
       } catch (error) {
         this.signal?.throwIfAborted();
         if (attempt === 3 || !isRetryable(error)) throw error;
-        const http = error instanceof FindingsHttpError ? error : undefined;
         const delay = retryDelay(
           attempt,
           this.retries.random,
-          http?.retryAfter,
-          http?.serverDate,
+          error instanceof FindingsHttpError ? error : undefined,
         );
         await (this.retries.wait ?? waitForRetry)(delay, this.signal);
       }

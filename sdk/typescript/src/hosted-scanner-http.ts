@@ -131,12 +131,9 @@ function retryAfterMs(response: Response): number | undefined {
   if (response.status !== 429) return;
   const hint = response.headers.get("retry-after");
   if (!hint) return;
-  let delay: number;
-  if (/^\d+$/u.test(hint)) {
-    delay = Number(hint) * 1000;
-  } else {
-    delay = retryAfterDateDelay(hint, response.headers.get("date"));
-  }
+  const delay = /^\d+$/u.test(hint)
+    ? Number(hint) * 1000
+    : retryAfterDateDelay(hint, response.headers.get("date"));
   return delay <= 10_000 ? delay : undefined;
 }
 

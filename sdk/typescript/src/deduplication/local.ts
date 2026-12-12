@@ -255,12 +255,10 @@ async function embeddingRequest(
       init.signal?.throwIfAborted();
       if (attempt === 3 || !(error instanceof TypeError)) throw error;
     }
-    const delay = retryDelay(
-      attempt,
-      Math.random,
-      headers?.get("Retry-After"),
-      headers?.get("Date"),
-    );
+    const delay = retryDelay(attempt, Math.random, {
+      retryAfter: headers?.get("Retry-After"),
+      serverDate: headers?.get("Date"),
+    });
     await waitForRetry(delay, init.signal ?? undefined);
   }
 }
