@@ -57,7 +57,7 @@ export function bindScanThread(database: DatabaseSync, payload: unknown) {
   return { scanId, threadId: JSON.parse(String(row.thread)) as string };
 }
 
-export function scanThreadFields(database: DatabaseSync, scanId: string) {
+export function scanThreads(database: DatabaseSync, scanId: string) {
   const scan = database
     .prepare(
       `
@@ -80,20 +80,24 @@ export function scanThreadFields(database: DatabaseSync, scanId: string) {
           .all(scanId)
           .map((row) => JSON.parse(String(row.thread)) as string)
       : [];
-  function threads(ids: (string | null)[]) {
-    return [
-      ...new Set(
-        ids.filter(
-          (id): id is string =>
-            typeof id === "string" && stripScanText(id) !== "",
-        ),
+  return { owners, workers, dedicated: !!scan.dedicated };
+}
+
+export function threads(ids: (string | null)[]) {
+  return [
+    ...new Set(
+      ids.filter(
+        (id): id is string =>
+          typeof id === "string" && stripScanText(id) !== "",
       ),
-    ];
-  }
+    ),
+  ];
+}
+
+export function scanThreadFields(database: DatabaseSync, scanId: string) {
+  const { owners, workers, dedicated } = scanThreads(database, scanId);
   return {
     threadIds: threads([...owners, ...workers]),
-    executionThreadIds: threads(
-      scan.dedicated ? [owners[0], ...workers] : workers,
-    ),
+    executionThreadIds: threads(dedicated ? [owners[0], ...workers] : workers),
   };
 }
