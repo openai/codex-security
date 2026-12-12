@@ -12,7 +12,7 @@ import {
 } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import {
-  patchRiskAssessment,
+  patchRiskReportForPrompt,
   publicationRepository,
   repositoryGit,
   resultWithFindings,
@@ -224,7 +224,7 @@ test.skipIf(process.platform !== "linux")(
                 Buffer.concat([Buffer.from(`${verification}/`), rawName]),
               ),
             ).rejects.toMatchObject({ code: "ENOENT" });
-            output.stdout.write(patchRiskAssessment().report);
+            output.stdout.write(patchRiskReportForPrompt(artifact));
             return 0;
           }
           await rename(raw, join(directory, "src/new.ts"));
@@ -772,7 +772,7 @@ test.each(["GIT_DIR", "GIT_WORK_TREE"])(
                 "HEAD",
               ]),
             );
-            output.stdout.write(patchRiskAssessment().report);
+            output.stdout.write(patchRiskReportForPrompt(artifact));
             return 0;
           }
           await writeFile(join(checkout, "app.ts"), "fixed\n");
@@ -837,7 +837,7 @@ for (const nested of [false, true]) {
                   "HEAD",
                 ),
               );
-              output.stdout.write(patchRiskAssessment().report);
+              output.stdout.write(patchRiskReportForPrompt(artifact));
               return 0;
             }
             if (change === "raw" || change === "both")

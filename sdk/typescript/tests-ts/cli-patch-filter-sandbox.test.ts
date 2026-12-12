@@ -13,7 +13,7 @@ import { join } from "node:path";
 import type { JsonObject } from "../src/index.js";
 import { runRepositoryCommand } from "../src/cli.js";
 import {
-  patchRiskAssessment,
+  patchRiskReportForPrompt,
   publicationRepository,
   runGitRepositoryCommand,
   repositoryGit,
@@ -477,7 +477,7 @@ process.stdout.write(fs.readFileSync(0, "utf8").toUpperCase());\n`;
               const patch = await readFile(artifact.path, "utf8");
               expect(patch).toContain("+FIXED");
               expect(patch).toContain("-ORIGINAL");
-              output.stdout.write(patchRiskAssessment().report);
+              output.stdout.write(patchRiskReportForPrompt(artifact));
               return 0;
             }
             if (!externalSandbox)

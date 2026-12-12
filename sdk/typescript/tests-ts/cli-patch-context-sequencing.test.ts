@@ -6,7 +6,7 @@ import { stringify as stringifyToml } from "smol-toml";
 import { runRepositoryCommand } from "../src/cli.js";
 import {
   verifiedPatchResponse,
-  patchRiskAssessment,
+  patchRiskReportForPrompt,
   publicationRepository,
   repositoryGit,
   resultWithFindings,
@@ -209,7 +209,7 @@ process.stdout.write(input+(process.env.SNAPSHOT_STYLE??"unset")+"\\n"+(input.st
               expect(patch).toContain("+new 1\n");
               expect(patch).toContain("+fixed");
               expect(patch).not.toContain("diff --git a/data");
-              output.stdout.write(patchRiskAssessment().report);
+              output.stdout.write(patchRiskReportForPrompt(artifact));
               return 0;
             }
             output!.appServer!.onPermissions!({

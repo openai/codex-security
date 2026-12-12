@@ -17,7 +17,7 @@ import {
   runGitRepositoryCommand,
   runWorkflow,
   completePatches,
-  patchRiskAssessment,
+  patchRiskReportForPrompt,
   publicationRepository,
   resultWithFindings,
   savedScan,
@@ -593,7 +593,7 @@ test.each([
             expect(patch).toContain("+fixed");
             expect(patch).not.toContain("unrelated local edit");
             expect(patch).not.toContain("hook rewritten");
-            output.stdout.write(patchRiskAssessment().report);
+            output.stdout.write(patchRiskReportForPrompt(artifact));
             return 0;
           }
           await writeFile(join(directory, "src/finding-1.ts"), "fixed\n");

@@ -29,7 +29,7 @@ import {
   resultWithFindings,
   savedScan,
   completePatches,
-  patchRiskAssessment,
+  patchRiskReportForPrompt,
   runWorkflow,
   repositoryGit,
   runGitRepositoryCommand,
@@ -286,7 +286,7 @@ describe("patch change tracking", () => {
               expect(patch).toContain("-original");
               expect(patch).toContain("+fixed");
               expect(artifact.changedFiles).toContain("nested/app.ts");
-              output?.stdout.write(patchRiskAssessment().report);
+              output?.stdout.write(patchRiskReportForPrompt(artifact));
               return 0;
             }
             if (dangling) nestedGit("checkout", "--detach");
@@ -492,7 +492,7 @@ describe("patch change tracking", () => {
             expect(artifact.changedFiles).toContain(
               change === "revision" ? path : `${destination}/app.ts`,
             );
-            output?.stdout.write(patchRiskAssessment().report);
+            output?.stdout.write(patchRiskReportForPrompt(artifact));
             return 0;
           }
           if (change === "revision")
@@ -665,7 +665,7 @@ describe("patch change tracking", () => {
             if (artifact) {
               assessments++;
               const patch = await readFile(artifact.path);
-              expect(artifact.changedFiles.sort()).toEqual(
+              expect(artifact.changedFiles.toSorted()).toEqual(
                 [
                   ...new Set([
                     `${nestedPath}/app.ts`,
@@ -702,7 +702,7 @@ describe("patch change tracking", () => {
                 expect(
                   await readAppliedText(join(verification, reported)),
                 ).toBe("original\nuser change\npatch change\n");
-              output?.stdout.write(patchRiskAssessment().report);
+              output?.stdout.write(patchRiskReportForPrompt(artifact));
               return 0;
             }
             output?.appServer?.onPermissions?.({
@@ -966,7 +966,7 @@ describe("patch change tracking", () => {
               await readAppliedText(join(verification, prefix, "added.ts")),
             ).toBe("added\n");
             expect(await readFile(join(root, ".git/index"))).toEqual(index);
-            output?.stdout.write(patchRiskAssessment().report);
+            output?.stdout.write(patchRiskReportForPrompt(artifact));
             return 0;
           }
           if (operation.startsWith("restore")) initialize();
@@ -1733,7 +1733,7 @@ for (const {
             assessments++;
             expect(artifact.changedFiles).toContain("nested/app.ts");
             expect(artifact.changedFiles).toContain("src/finding-1.ts");
-            output?.stdout.write(patchRiskAssessment().report);
+            output?.stdout.write(patchRiskReportForPrompt(artifact));
             return 0;
           }
           turns++;

@@ -62,7 +62,8 @@ import {
   completePatches,
   patchRiskSummary,
   patchRiskAssessment,
-  patchRiskReport,
+  patchRiskReceipt,
+  patchRiskReportForPrompt,
   runWorkflow,
   repositoryGit,
   runGitRepositoryCommand,
@@ -961,8 +962,9 @@ describe("scan and patch workflow", () => {
 
   test("assesses patch risk only when the patch flag is selected", async () => {
     for (const enabled of [false, true]) {
-      const result = resultWithFindings(["high"]);
+      const fixture = await publicationFixtures();
       let assessments = 0;
+      let expectedReceipt = "";
       const outcome = await runWorkflow(
         [
           "patch",
@@ -978,24 +980,24 @@ describe("scan and patch workflow", () => {
           ...(enabled ? ["--assess-patch-risk"] : []),
         ],
         {
-          result,
-          onWorkbench: () => savedScan(result),
+          ...fixture,
+          onRepositoryCommand: runPublicationCommand,
           onCodex: (args, output) => {
             expect(args).toContain('model="gpt-6.1-sol"');
             expect(args).toContain('model_reasoning_effort="max"');
             expect(output?.auth).toBe("chatgpt");
-            completePatches(args, output);
-            return 0;
+            return fixture.onCodex(args, output);
           },
         },
         {
           configure: (current) => {
-            current.assessPatchRisk = async (request) => {
+            current.assessPatchRisk = async (request, artifact) => {
               expect(request.auth).toBe("chatgpt");
               expect(request.configuration.model).toBe("gpt-6.1-sol");
               expect(request.configuration.effort).toBe("max");
               assessments += 1;
-              return patchRiskAssessment();
+              expectedReceipt = patchRiskReceipt(artifact);
+              return patchRiskAssessment(undefined, expectedReceipt);
             };
           },
         },
@@ -1008,7 +1010,7 @@ describe("scan and patch workflow", () => {
       expect("patchRisk" in resultBody).toBe(enabled);
       if (enabled) {
         expect(resultBody["patchRisk"]).toEqual({
-          report: patchRiskReport(),
+          report: patchRiskSummary() + expectedReceipt,
         });
       }
     }
@@ -1017,10 +1019,6 @@ describe("scan and patch workflow", () => {
   test("preserves patch-risk details in display and publication summaries", async () => {
     const fixture = await publicationFixtures();
     const detail = "Diagnostic detail: token=SYNTHETIC_RISK_VALUE";
-    const report = patchRiskAssessment().report.replace(
-      patchRiskSummary(),
-      `${patchRiskSummary()}\n\n${detail}`,
-    );
     const repositoryCommands: Array<{
       command: string;
       args: readonly string[];
@@ -1047,9 +1045,11 @@ describe("scan and patch workflow", () => {
       },
       {
         configure: (current) => {
-          Object.assign(current, {
-            assessPatchRisk: async () => ({ report }),
-          });
+          current.assessPatchRisk = async (_request, artifact) =>
+            patchRiskAssessment(
+              `${patchRiskSummary()}\n\n${detail}`,
+              patchRiskReceipt(artifact),
+            );
         },
       },
     );
@@ -1161,7 +1161,9 @@ describe("scan and patch workflow", () => {
                 if (mode === "literal")
                   expect(patch).not.toContain("+user change");
                 else expect(patch).toContain("deleted file mode");
-                output.stdout.write(patchRiskAssessment().report);
+                output.stdout.write(
+                  patchRiskReportForPrompt(output.appServer!.prompt),
+                );
                 return 0;
               }
               if (mode !== "literal")
@@ -1309,7 +1311,9 @@ describe("scan and patch workflow", () => {
               const artifact = patchArtifactFromPrompt(output.appServer.prompt);
               expect(artifact.changedFiles).toEqual(["src/checkout-hook.sh"]);
               expect(await readFile(artifact.path, "utf8")).toContain("+safe");
-              output.stdout.write(patchRiskAssessment().report);
+              output.stdout.write(
+                patchRiskReportForPrompt(output.appServer!.prompt),
+              );
               return 0;
             }
             expect(output?.appServer?.prompt).toContain("SEC-123");
@@ -1415,7 +1419,9 @@ describe("scan and patch workflow", () => {
               const patch = await readFile(artifact.path);
               expect(patch.byteLength).toBeGreaterThan(1024 * 1024);
               expect(hash("sha256", patch)).toBe(artifact.sha256);
-              output.stdout.write(patchRiskAssessment().report);
+              output.stdout.write(
+                patchRiskReportForPrompt(output.appServer!.prompt),
+              );
               return 0;
             }
             await writeFile(
@@ -1855,7 +1861,9 @@ describe("scan and patch workflow", () => {
               }).trim();
             expect(source(risk.base)).toBe("user edit");
             expect(source(risk.head)).toBe("fixed");
-            output.stdout.write(patchRiskAssessment().report);
+            output.stdout.write(
+              patchRiskReportForPrompt(output.appServer!.prompt),
+            );
             return 0;
           }
           if (calls === 2) {
@@ -1926,6 +1934,7 @@ describe("scan and patch workflow", () => {
       await writeFile(join(repository, "unrelated.ts"), "staged separately\n");
       git("add", "--", "unrelated.ts");
 
+      let expectedReceipt = "";
       const outcome = await runWorkflow(
         [
           "patch",
@@ -1966,7 +1975,7 @@ describe("scan and patch workflow", () => {
               );
               const patch = await readFile(artifact.path);
               expect(artifact.sourceType).toBe("patch_file");
-              expect(artifact.changedFiles.sort()).toEqual([
+              expect(artifact.changedFiles.toSorted()).toEqual([
                 dependency,
                 `${dependency}/.gitmodules`,
                 `${dependency}/${dependency}`,
@@ -1978,7 +1987,10 @@ describe("scan and patch workflow", () => {
               );
               expect(patch.toString()).toContain("+fixed  \n");
               expect(hash("sha256", patch)).toBe(artifact.sha256);
-              output.stdout.write(patchRiskAssessment(summary).report);
+              expectedReceipt = patchRiskReceipt(artifact);
+              output.stdout.write(
+                patchRiskAssessment(summary, expectedReceipt).report,
+              );
               return 0;
             }
             await writeFile(
@@ -2100,7 +2112,7 @@ describe("scan and patch workflow", () => {
       expect(githubCommands.some((args) => args[1] === "comment")).toBe(false);
       expect(JSON.parse(outcome.stdout)).toMatchObject({
         pullRequest: { branch: "codex-security/patch-scan", url },
-        patchRisk: { report: patchRiskReport(summary) },
+        patchRisk: { report: summary + expectedReceipt },
       });
       expect(outcome.stdout).not.toContain("codex-security:patch-risk-summary");
     });
@@ -2304,6 +2316,7 @@ describe("scan and patch workflow", () => {
       git("push", "--set-upstream", "origin", "main");
       await writeFile(join(repository, "unrelated.ts"), "staged separately\n");
       git("add", "--", "unrelated.ts");
+      let expectedReceipt = "";
       const outcome = await runWorkflow(
         [
           "patch",
@@ -2323,7 +2336,10 @@ describe("scan and patch workflow", () => {
               expect(await readFile(artifact.path, "utf8")).toEndWith(
                 "+fixed  \n",
               );
-              output.stdout.write(patchRiskAssessment().report);
+              expectedReceipt = patchRiskReceipt(artifact);
+              output.stdout.write(
+                patchRiskAssessment(undefined, expectedReceipt).report,
+              );
               return 0;
             }
             await writeFile(join(repository, "src/finding-1.ts"), "fixed  \n");
@@ -2334,7 +2350,7 @@ describe("scan and patch workflow", () => {
       );
       expect(outcome.exitCode, outcome.stderr).toBe(0);
       expect(JSON.parse(outcome.stdout).patchRisk.report).toEqual(
-        patchRiskReport(),
+        patchRiskSummary() + expectedReceipt,
       );
       expect(git("show", "--format=", "--name-only", "HEAD")).toBe(
         "src/finding-1.ts",
@@ -2709,9 +2725,9 @@ describe("scan and patch workflow", () => {
         },
         {
           configure: (current) => {
-            current.assessPatchRisk = async () => {
+            current.assessPatchRisk = async (_request, artifact) => {
               assessments++;
-              return patchRiskAssessment();
+              return patchRiskAssessment(undefined, patchRiskReceipt(artifact));
             };
           },
         },
@@ -3081,6 +3097,30 @@ describe("scan and patch workflow", () => {
     expect(outcome.exitCode).toBe(0);
     expect(outcome.stderr).toContain("VERIFIED  Unsafe title forged line");
     expect(outcome.stderr).not.toContain("Unsafe title\u001B[0m");
+  });
+  test("unchecking the interactive PR control overrides --create-pr", async () => {
+    const outcome = await runWorkflow(
+      ["scan", "--patch", "--create-pr"],
+      {
+        result: resultWithFindings(["high"]),
+        onCodex: (_args, output) => {
+          completePatch(output);
+          return 0;
+        },
+      },
+      {
+        interactive: true,
+        configure: (deps) => {
+          deps.patchEditor = async (_target, _findings, createPullRequest) => {
+            expect(createPullRequest).toBe(true);
+            return { severity: "high", occurrenceIds: ["occ_1"] };
+          };
+        },
+      },
+    );
+    expect(outcome.exitCode, outcome.stderr).toBe(0);
+    expect(outcome.stderr).toContain("VERIFIED");
+    expect(outcome.stderr).not.toContain("Pull request:");
   });
 
   test("passes separate instructions only for interactively selected findings", async () => {
@@ -3497,6 +3537,7 @@ describe("scan and patch workflow", () => {
         savedBody = "## Synthetic saved report\n\n>\r>>\n/label ~example";
       }
       let publishedBody = "";
+      let expectedReceipt = "";
       const outcome = await runWorkflow(
         resumed
           ? ["patch", "--resume-pr", "codex-security/patch-scan-1", "--json"]
@@ -3568,9 +3609,10 @@ describe("scan and patch workflow", () => {
         {
           hostingOrigin: `https://${provider}.com/example/repository.git`,
           configure: (current) => {
-            Object.assign(current, {
-              assessPatchRisk: async () => patchRiskAssessment(summary),
-            });
+            current.assessPatchRisk = async (_request, artifact) => {
+              expectedReceipt = patchRiskReceipt(artifact);
+              return patchRiskAssessment(summary, expectedReceipt);
+            };
           },
         },
       );
@@ -3579,7 +3621,7 @@ describe("scan and patch workflow", () => {
       expect(publishedBody).toBe(gitlab ? `${fence}\n${savedBody}` : savedBody);
       if (!resumed)
         expect(JSON.parse(outcome.stdout).patchRisk.report).toBe(
-          patchRiskReport(summary),
+          summary + expectedReceipt,
         );
     },
   );
@@ -4213,7 +4255,7 @@ describe("patch publication integrity", () => {
         },
         {
           configure: (current) => {
-            current.assessPatchRisk = async (request) => {
+            current.assessPatchRisk = async (request, artifact) => {
               assessments++;
               expect(request.repository).toBe(tree);
               expect(request.files).toBeUndefined();
@@ -4237,7 +4279,7 @@ describe("patch publication integrity", () => {
                   },
                 ),
               ).toBe("app.ts");
-              return patchRiskAssessment();
+              return patchRiskAssessment(undefined, patchRiskReceipt(artifact));
             };
           },
         },
@@ -4356,7 +4398,7 @@ describe("patch publication integrity", () => {
             inputDependencies = current;
             environmentBefore = { ...current.environment };
             inputRunner = current.runRepositoryCommand;
-            current.assessPatchRisk = async (request) => {
+            current.assessPatchRisk = async (request, artifact) => {
               expect(request.repository).toBe(root);
               expect(request.files).toBeUndefined();
               expect(
@@ -4371,7 +4413,7 @@ describe("patch publication integrity", () => {
                   ),
                 ),
               ).toBe(root);
-              return patchRiskAssessment();
+              return patchRiskAssessment(undefined, patchRiskReceipt(artifact));
             };
           },
         },
@@ -5026,9 +5068,12 @@ describe("patch publication integrity", () => {
           },
           {
             configure: (current) => {
-              current.assessPatchRisk = async (request) => {
+              current.assessPatchRisk = async (request, artifact) => {
                 expect(request.repository).toBe(directory);
-                return patchRiskAssessment();
+                return patchRiskAssessment(
+                  undefined,
+                  patchRiskReceipt(artifact),
+                );
               };
             },
           },
@@ -5267,7 +5312,7 @@ describe("patch change tracking", () => {
           onCodex: async (_args, output) => {
             if (output?.appServer?.prompt.includes(patchRiskSkill)) {
               const artifact = patchArtifactFromPrompt(output.appServer.prompt);
-              assessedFiles = artifact.changedFiles;
+              assessedFiles = [...artifact.changedFiles];
               const patch = await readFile(artifact.path, "utf8");
               expect(patch).toContain("diff --git a/new.ts b/new.ts");
               expect(patch).toContain("diff --git a/z.ts b/z.ts");
@@ -5278,7 +5323,9 @@ describe("patch change tracking", () => {
                 expect(patch).not.toContain("z.ts/inside.ts");
                 expect(patch).not.toContain("zz.ts");
               }
-              output.stdout.write(patchRiskAssessment().report);
+              output.stdout.write(
+                patchRiskReportForPrompt(output.appServer!.prompt),
+              );
               return 0;
             }
             await rename(join(directory, "z.ts"), join(directory, "new.ts"));
@@ -5580,7 +5627,9 @@ describe("patch change tracking", () => {
                   join(verification, "src/nested/generated.txt"),
                 ),
               ).toBe("new generated fix\n");
-              output.stdout.write(patchRiskAssessment().report);
+              output.stdout.write(
+                patchRiskReportForPrompt(output.appServer!.prompt),
+              );
               return 0;
             }
             await writeFile(join(directory, "src/nested/app.ts"), "fixed\n");
@@ -5810,4 +5859,132 @@ describe("directory replacement publication", () => {
         state === "clean" ? "unrelated\n" : "unrelated local edits\n",
       );
     });
+});
+
+describe("supplied issue publication controls", () => {
+  const publish = ["patch", "text:Synthetic issue", "--create-pr", "--json"];
+  test("requires a clean index before patching a supplied issue for publication", async () => {
+    const f = await publicationFixtures(initialPatchFiles);
+    const path = join(f.currentDirectory, "unrelated.ts");
+    await writeFile(path, "staged\n");
+    f.git("add", "unrelated.ts");
+    await writeFile(path, initialPatchFiles["unrelated.ts"]);
+    const onCodex = mock(f.onCodex);
+    const outcome = await runWorkflow(publish, {
+      ...f,
+      onCodex,
+      onRepositoryCommand: runPublicationCommand,
+    });
+    expect(outcome.exitCode).toBe(2);
+    expect(outcome.stderr).toContain("clean working tree and index");
+    expect(onCodex).not.toHaveBeenCalled();
+    expect(f.git("show", ":unrelated.ts")).toBe("staged");
+  });
+
+  test("keeps edits made during assessment out of the draft", async () => {
+    const fixture = await publicationFixtures(initialPatchFiles);
+    const parent = fixture.git("rev-parse", "HEAD");
+    const outcome = await runWorkflow([...publish, "--assess-patch-risk"], {
+      ...fixture,
+      onCodex: async (_args, output) => {
+        if (output?.telemetryCommand !== "assess-patch-risk") {
+          writeSource(fixture.currentDirectory, "src/finding-1.ts", "fixed\n");
+          return 0;
+        }
+        writeSource(
+          fixture.currentDirectory,
+          "src/finding-1.ts",
+          "later edit\n",
+        );
+        output.stdout.write(patchRiskReportForPrompt(output.appServer!.prompt));
+        return 0;
+      },
+      onRepositoryCommand: runPublicationCommand,
+    });
+    expect(outcome.exitCode, outcome.stderr).toBe(2);
+    expect(outcome.stderr).toContain("differs from the verified changes");
+    const branch = fixture.git("branch", "--show-current");
+    expect(branch).toBe("main");
+    expect(fixture.git("rev-parse", "HEAD")).toBe(parent);
+    expect(repositoryGit(fixture.remote)("for-each-ref")).toBe("");
+    expect(
+      await readFile(
+        join(fixture.currentDirectory, "src", "finding-1.ts"),
+        "utf8",
+      ),
+    ).toBe("later edit\n");
+  });
+
+  test.each([
+    ["base", "other"],
+    ["head", "other"],
+    ["repository", "other"],
+    ["sourceType", "commit_range"],
+    ["changedFiles", ["other.ts"]],
+    ["sha256", "0".repeat(64)],
+  ] as const)(
+    "refuses to publish a receipt with mismatched %s",
+    async (field, value) => {
+      const fixture = await publicationFixtures(initialPatchFiles);
+      const outcome = await runWorkflow([...publish, "--assess-patch-risk"], {
+        currentDirectory: fixture.currentDirectory,
+        onCodex: async (_args, output) => {
+          if (output?.telemetryCommand === "assess-patch-risk") {
+            const artifact = patchArtifactFromPrompt(output.appServer!.prompt);
+            output.stdout.write(
+              patchRiskAssessment(
+                undefined,
+                patchRiskReceipt({ ...artifact, [field]: value }),
+              ).report,
+            );
+            return 0;
+          }
+          await writeFile(
+            join(fixture.currentDirectory, "src", "finding-1.ts"),
+            "fixed",
+          );
+          return 0;
+        },
+        onRepositoryCommand: runPublicationCommand,
+      });
+      expect(outcome.exitCode, outcome.stderr).toBe(2);
+      expect(outcome.stderr).toContain(`patch.${field}`);
+      expect(outcome.stderr).not.toContain(patchRiskSummary());
+      expect(fixture.git("branch", "--show-current")).toBe("main");
+      expect(repositoryGit(fixture.remote)("for-each-ref")).toBe("");
+    },
+  );
+});
+
+test.each([
+  { flags: [] },
+  { flags: ["--token-count", "--filter-output", "report"] },
+  { flags: ["--format", "yaml", "--filter-output", "filesChanged"] },
+  { flags: ["--full-output"] },
+])("formats the patch report once for %p", async ({ flags }) => {
+  const { currentDirectory } = await publicationFixtures({
+    "app.ts": "unsafe",
+  });
+  const marker = "Synthetic report text";
+  const outcome = await runWorkflow(
+    ["patch", "text:Synthetic issue", ...flags],
+    {
+      currentDirectory,
+      onRepositoryCommand: runPublicationCommand,
+      onCodex: async (_args, output) => {
+        await writeFile(join(currentDirectory, "app.ts"), "fixed");
+        output!.stdout.write(`${marker}\u001b`);
+        return 0;
+      },
+    },
+  );
+  expect(outcome.exitCode, outcome.stderr).toBe(0);
+  if (!flags.length) expect(outcome.stdout).toBe(marker + "\\u001b");
+  else if (flags[0] === "--token-count")
+    expect(outcome.stdout.trim()).toMatch(/^[1-9]\d*$/u);
+  else if (flags[0] === "--format") expect(outcome.stdout.trim()).toBe("1");
+  else {
+    expect(outcome.stdout.split(marker)).toHaveLength(2);
+    expect(outcome.stdout).toContain("filesChanged");
+  }
 });
