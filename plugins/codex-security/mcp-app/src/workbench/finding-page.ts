@@ -6,6 +6,7 @@ import type { FindingsDocument } from "../models";
 import { sourceForScan } from "./scan-source";
 import { databaseEncoding, readHistory } from "./database";
 import { severityOrder, validPage } from "./finding-index";
+import { findingRelations } from "./finding-relations";
 import {
   locationLimit,
   previewLocations,
@@ -66,6 +67,17 @@ export function canPreviewFindings(
         compareCodePoints(a.occurrenceId, b.occurrenceId),
     )
     .slice(0, scanFindingLimit);
+  const scan = db
+    .prepare("SELECT json_quote(started_at) AS started FROM scans WHERE id=?")
+    .get(scanId);
+  const proposed = Object.fromEntries(
+    page.map((row) => [row.occurrenceId, row.findingId]),
+  );
+  if (
+    !scan ||
+    !findingRelations(db, scanId, JSON.parse(String(scan.started)), proposed)
+  )
+    return false;
   return page.every(({ locations }) => {
     const sites = [...locations]
       .sort(

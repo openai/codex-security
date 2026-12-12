@@ -99,6 +99,16 @@ with sqlite3.connect(sys.argv[1]) as db:
   db.exec("DELETE FROM scan_comparison_matches WHERE before_scan_id='d'");
 
   db.exec("UPDATE scans SET started_at='20260101T000000Z' WHERE id='b'");
+  assert.equal(
+    findingRelations(db, "d", times.d, { proposed: "a" }),
+    undefined,
+  );
+  assert.ok(
+    findingRelations(db, "d", times.d, {
+      proposed: "x",
+      fresh: "never-indexed",
+    }),
+  );
   assert.equal(findingRelations(db, "a", times.a, ["a"]), undefined);
   assert.ok(findingRelations(db, "c", times.c, ["x"]));
   assert.equal(findingRelations(db, "c", times.c, ["a"]), undefined);

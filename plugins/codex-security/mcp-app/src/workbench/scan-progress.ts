@@ -1,4 +1,9 @@
-import { scanOwner, requireModelOwner, requireClaim } from "./scan-owner";
+import {
+  scanOwner,
+  requireModelOwner,
+  requireClaim,
+  requireUuid,
+} from "./scan-owner";
 import { scopeCount } from "./scope-count";
 import { requireGeneration } from "./deep-coordinator";
 import type { DatabaseSync } from "node:sqlite";
@@ -28,7 +33,7 @@ export const phaseProgressUnitSchema = z.enum([
 
 const count = z.int().nonnegative().optional();
 const update = z.strictObject({
-  scanId: z.guid().toLowerCase(),
+  scanId: z.string(),
   modelUpdate: z.literal(true).optional(),
   ackOnly: z.literal(true).optional(),
   refreshScopeFileCount: z.literal(true).optional(),
@@ -198,6 +203,7 @@ export function updateProgress(database: DatabaseSync, payload: unknown) {
   const parsed = update.safeParse(payload);
   if (!parsed.success) return { requiresPython: true };
   const args = parsed.data;
+  args.scanId = requireUuid(args.scanId, "scan-id");
   const { scanId } = args;
   if (args.refreshScopeFileCount)
     return refreshScopeFileCount(database, scanId, args.claimToken);
