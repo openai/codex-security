@@ -179,7 +179,7 @@ test("only Cloud folds repository path case on custom GitHub Enterprise hosts", 
   const declared = original.toLowerCase();
   await fixture.writeJson({ ...report, repository_url: original });
   await expect(readTenableFindings(fixture.file, declared)).rejects.toThrow(
-    /does not match/,
+    /different repository/,
   );
   const result = await readTenableFindings(fixture.file, declared, "cloud");
   expect(result.findings[0]!.evidence.source_data).toMatchObject({
@@ -269,4 +269,28 @@ test("normalized Tenable publication rejects changed identities and mislabeled n
   ).rejects.toThrow(/tenable/i);
   expect(cloud.state.catalogReads).toBe(0);
   expect(cloud.posts).toHaveLength(0);
+});
+
+test("Tenable keeps distinct Git paths on an unknown host", async () => {
+  await using fixture = await checkout();
+  const url = "https://git.example.test/team/repo";
+  fixture.git("remote", "set-url", "origin", url);
+  await fixture.writeJson({ ...report, repository_url: url + ".git" });
+  await expect(fixture.prepare({ sourceRepositoryUrl: url })).rejects.toThrow(
+    /repository/u,
+  );
+  const mapped = {
+    sourceRepositoryUrl: url,
+    sourceRepositories: [{ url, platform: "gitlab" as const }],
+  };
+  const { preview, matchesRepositoryRemote } = await fixture.prepare(mapped);
+  expect(matchesRepositoryRemote).toBe(true);
+  expect(
+    (await fixture.prepareNormalized(preview, mapped)).matchesRepositoryRemote,
+  ).toBe(true);
+  await fixture.writeJson({ ...report, repository_url: url });
+  expect(
+    (await fixture.prepare({ sourceRepositoryUrl: url }))
+      .matchesRepositoryRemote,
+  ).toBe(true);
 });

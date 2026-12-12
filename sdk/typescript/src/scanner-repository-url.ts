@@ -1,5 +1,6 @@
 import { CodexSecurityError } from "./errors.js";
 import { isGitHubCloudHost } from "./git-remote.js";
+import { hostedRepositoryMatches } from "./hosted-git-repository.js";
 import type { Provider } from "./external-import-models.js";
 import {
   type ExternalImportTarget,
@@ -70,51 +71,54 @@ export function declaredScannerRepositoryUrl(
   return source;
 }
 
+/** Match local claims using the checkout’s SCM rules and Cloud claims using catalog keys. */
 export function scannerRepositoryBinding(
   declared: unknown,
-  scanner: string,
+  provider: string,
   target: ExternalImportTarget,
+  references: readonly ExternalSourceRepository[] = [],
 ) {
-  const url = declaredScannerRepositoryUrl(declared, scanner, target);
-  const key = target === "cloud" ? cloudRepositoryUrlKey : repositoryUrlKey;
-  const expected = key(url);
+  const url = declaredScannerRepositoryUrl(declared, provider, target);
+  const { hostname } = new URL(url);
+  const platform = isGitHubCloudHost(hostname)
+    ? "github"
+    : hostname === "gitlab.com"
+      ? "gitlab"
+      : references.find((ref) => ref.platform)?.platform;
+  const source: ExternalSourceRepository = { url, platform };
+  const expected = target === "cloud" ? cloudRepositoryUrlKey(url) : undefined;
   function check(claim: unknown) {
-    if (claim === url) return url;
-    const actual = declaredScannerRepositoryUrl(claim, scanner, target);
-    if (key(actual) !== expected)
+    const retained = declaredScannerRepositoryUrl(claim, provider, target);
+    if (target === "cloud") {
+      if (cloudRepositoryUrlKey(retained) !== expected)
+        throw new CodexSecurityError(
+          `${provider} repository URL does not match --source-repository-url.`,
+        );
+    } else if (!hostedRepositoryMatches(source, retained)) {
       throw new CodexSecurityError(
-        `${scanner} repository URL does not match --source-repository-url.`,
+        `${provider} findings name a different repository than --source-repository-url.`,
       );
-    return actual;
+    }
+    return retained;
   }
-
+  for (const ref of references) {
+    if (ref.platform && ref.platform !== platform)
+      throw new CodexSecurityError(
+        `${provider} findings declare conflicting repository platforms.`,
+      );
+    check(ref.url);
+  }
   return {
-    url,
+    source,
     check,
-    validateReport(
-      input: Pick<ExternalFindings, "findings" | "report">,
-      references: readonly ExternalSourceRepository[],
-    ) {
+    validateReport(input: Pick<ExternalFindings, "findings" | "report">) {
       if (input.report) check(input.report["repositoryUrl"]);
-      for (const ref of references) check(ref.url);
       for (const { evidence } of input.findings) {
         validateExternalEvidence(evidence, target);
         const claim = evidence.details?.repository?.url;
         if (claim !== undefined) check(claim);
       }
     },
-  };
-}
-
-export function hostedSourceRepository(url: string): ExternalSourceRepository {
-  const { hostname } = new URL(url);
-  return {
-    url,
-    platform: isGitHubCloudHost(hostname)
-      ? "github"
-      : hostname === "gitlab.com"
-        ? "gitlab"
-        : undefined,
   };
 }
 

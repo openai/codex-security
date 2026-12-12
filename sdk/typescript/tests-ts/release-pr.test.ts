@@ -264,6 +264,7 @@ function newPull(number: number, ref: string, title: string, sha: string) {
     state: "open",
     draft: false,
     merged_at: null as string | null,
+    merge_commit_sha: sha,
     head: { ref, sha, repo: { full_name: repository } },
     base: { ref: "main" },
     html_url: `https://github.com/${repository}/pull/${number}`,
@@ -275,6 +276,7 @@ function newPull(number: number, ref: string, title: string, sha: string) {
 
 class FakeGitHub {
   readonly pulls: ReturnType<typeof newPull>[] = [];
+  readonly commitLookups: string[] = [];
   readonly writes: string[] = [];
   readonly after = new Map<string, () => void>();
   stale = false;
@@ -359,6 +361,7 @@ class FakeGitHub {
         : new Response(null, { status: 404 });
     }
     if (method === "GET" && resource === "commits" && subresource === "pulls") {
+      this.commitLookups.push(id!);
       return Response.json(this.pulls.filter((p) => p.commits.includes(id!)));
     }
     if (method === "GET" && path === "pulls") {
@@ -1307,7 +1310,7 @@ describe("rolling release reconciliation", () => {
 });
 
 describe("read-only release previews and Git history", () => {
-  test("deduplicates rebased PRs and recognizes breaking direct commits", async () => {
+  test("reads merged PRs together and resolves other commits individually", async () => {
     const fixture = new Fixture();
     const first = fixture.merge("feat: use <key> and [origin]");
     const pull = fixture.github.pull(1);
@@ -1317,6 +1320,8 @@ describe("read-only release previews and Git history", () => {
       "fix: amend\n\nBREAKING CHANGE: config changes",
     );
     pull.commits.push(second);
+    pull.merge_commit_sha = second;
+    const squash = fixture.merge("fix: repair output");
     const direct = fixture.commit(
       "main",
       {},
@@ -1325,8 +1330,10 @@ describe("read-only release previews and Git history", () => {
     const { plan } = await fixture.run(true);
     expect(plan.changes).toMatchObject([
       { sha: first, number: pull.number, breaking: true },
+      { sha: squash, number: 2, breaking: false },
       { sha: direct, number: null, breaking: true },
     ]);
+    expect(fixture.github.commitLookups).toEqual([first, direct]);
     expect(plan.generated.upgrades).toContain(
       "use \\<key\\> and \\[origin\\] ([#1](" + pull.html_url + "))",
     );

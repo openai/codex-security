@@ -16,10 +16,7 @@ import {
   scannerSeverity,
   text,
 } from "./scanner-import.js";
-import {
-  scannerRepositoryBinding,
-  hostedSourceRepository,
-} from "./scanner-repository-url.js";
+import { scannerRepositoryBinding } from "./scanner-repository-url.js";
 
 export const tenableReportFormat = "tenable-one-code-repository/v1";
 
@@ -91,8 +88,9 @@ export function tenableSourceRepository(
         : undefined),
     "Tenable",
     target,
+    references,
   );
-  binding.validateReport(input, references);
+  binding.validateReport(input);
   for (const { source_finding_id, evidence } of input.findings) {
     const data = evidence.source_data;
     const rowAsset = asRecord(data?.["asset"]);
@@ -109,18 +107,21 @@ export function tenableSourceRepository(
       );
     binding.check(data["repository_url"]);
   }
-  return hostedSourceRepository(binding.url);
+  return binding.source;
 }
 
 export async function readTenableFindings(
   path: string,
   sourceRepositoryUrl: string,
-  target: ExternalImportTarget = "local",
+  destination:
+    ExternalImportTarget | readonly ExternalSourceRepository[] = "local",
 ): Promise<ExternalFindings> {
+  const target = typeof destination === "string" ? destination : "local";
   const binding = scannerRepositoryBinding(
     sourceRepositoryUrl,
     "Tenable",
     target,
+    typeof destination === "string" ? [] : destination,
   );
   const {
     asset,
