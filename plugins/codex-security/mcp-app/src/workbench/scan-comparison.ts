@@ -133,7 +133,6 @@ function comparisonState(
   before: Scan,
   after: Scan,
 ) {
-  requirePair(before, after);
   const saved = db
     .prepare(
       "SELECT result_json FROM scan_comparisons WHERE before_scan_id=? AND after_scan_id=?",
@@ -166,11 +165,12 @@ export async function compareScans(
     const before = selectedScan(db, request.beforeScanId);
     const after = selectedScan(db, request.afterScanId);
     requirePair(before, after);
-    const { cached } = comparisonState(db, request, before, after);
-    if (
-      request.includeMatchingInputs &&
-      (request.includeMatchingInputs !== "if-missing" || !cached)
-    ) {
+    const mode = request.includeMatchingInputs;
+    const cached =
+      request.requireMatches || mode === "if-missing"
+        ? comparisonState(db, request, before, after).cached
+        : undefined;
+    if (mode && (mode !== "if-missing" || !cached)) {
       // Inputs can repair details. A cached comparison never authorizes a repair
       // unless the caller explicitly asks for evidence again.
       for (const scan of [before, after]) {
@@ -190,7 +190,6 @@ export async function compareScans(
       )
         return defer;
       const { cached, reverse } = comparisonState(db, request, before, after);
-      const mode = request.includeMatchingInputs;
       const evidence = Boolean(mode && (mode !== "if-missing" || !cached));
       const previous = occurrences(db, before.id, evidence),
         current = occurrences(db, after.id, evidence);
