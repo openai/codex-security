@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import fs from "node:fs";
 import path from "node:path";
 import { parse } from "yaml";
+import { answer, scannerFinding } from "./sastbench-fixture.mts";
 
 const sastbenchRoot = path.resolve(import.meta.dirname, "..");
 const evalRoot = path.resolve(sastbenchRoot, "..");
@@ -141,24 +142,24 @@ try {
             if (id === "malformed") return { output: "invalid output" };
             const verdict =
               id === "unavailable" ? "confirmed" : id.split("-")[1];
-            const finding = {
+            const json = answer({
+              ...scannerFinding,
               input_id: id,
-              source_type: "scanner_ticket",
               verdict,
               boundary_assessment: {
+                ...scannerFinding.boundary_assessment,
                 boundary_crossed: verdict === "confirmed",
               },
               exploitability_stack_rank: {
+                ...scannerFinding.exploitability_stack_rank,
                 drivers: [],
                 rank_queue: verdict === "not_actionable" ? null : verdict,
                 rank: verdict === "not_actionable" ? null : 1,
               },
               fix_finding_handoff:
-                verdict === "confirmed" ? "Check input validation" : null,
-            };
-            const json = JSON.stringify({
-              schema_version: "triage-finding/v0",
-              findings: [finding],
+                verdict === "confirmed"
+                  ? scannerFinding.fix_finding_handoff
+                  : null,
             });
             if (id === "unavailable")
               return { error: "worker offline", output: json };

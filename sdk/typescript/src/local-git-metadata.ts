@@ -1,4 +1,4 @@
-import { lstat, readFile, realpath, stat } from "node:fs/promises";
+import { lstat, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { environmentEntry } from "./auth.js";
 import { abortReason } from "./errors.js";
@@ -7,8 +7,10 @@ import {
   abortable,
   gitMarkerRoot,
   gitProtectionRoots,
+  isGitHead,
   nullIfMissingPath,
   pathAncestors,
+  readGitPointer,
 } from "./targets.js";
 
 function readIfPresent<T>(read: () => Promise<T>, signal?: AbortSignal) {
@@ -26,11 +28,15 @@ async function bareMetadataRoots(
       readIfPresent(() => lstat(join(directory, name)), signal);
     // Git also discovers bare repositories and linked metadata without .git.
     const head = await entry("HEAD");
+    if (!head?.isFile() && !head?.isSymbolicLink()) continue;
+    const common = await entry("commondir");
     if (
-      (head?.isFile() || head?.isSymbolicLink()) &&
-      ((await entry("commondir")) ||
-        ((await entry("objects")) && (await entry("refs"))))
+      common &&
+      !common.isFile() &&
+      !(await isGitHead(directory, head, signal))
     )
+      continue;
+    if (common || ((await entry("objects")) && (await entry("refs"))))
       roots.push(directory);
   }
   return roots;
@@ -42,11 +48,8 @@ async function metadataPointer(
   context: { directory: string; environment: NodeJS.ProcessEnv },
   signal?: AbortSignal,
 ): Promise<string | null> {
-  const metadata = await readIfPresent(() => stat(path), signal);
-  if (!metadata?.isFile()) return null;
-  const text = await abortable(() => readFile(path, "utf8"), signal);
-  if (!text.startsWith(prefix) || (prefix === "" && text.length === 0))
-    return null;
+  const text = await readIfPresent(() => readGitPointer(path, signal), signal);
+  if (!text || !text.startsWith(prefix)) return null;
   const payload = text.slice(prefix.length).replace(/[\r\n]+$/u, "");
   if (prefix !== "" && payload.length === 0) return null;
   // Git checks emptiness before consuming the path as a NUL-terminated string.
@@ -78,6 +81,7 @@ async function metadataStorage(
   if (!head || (!head.isFile() && !head.isSymbolicLink())) return null;
   const commonMarker = join(directory, "commondir");
   const hasCommon = await readIfPresent(() => lstat(commonMarker), signal);
+  if (hasCommon?.isDirectory()) return null;
   const storage = hasCommon
     ? await metadataPointer(commonMarker, "", context, signal)
     : directory;
