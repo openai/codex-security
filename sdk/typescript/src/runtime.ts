@@ -1860,6 +1860,7 @@ export async function prepareScanArtifactRestorer(
   purpose: "rollback" | "publish" = "rollback",
 ): Promise<ScanArtifactRestorer> {
   let helperPath: string;
+  let restoreNative: ScanArtifactRestorer["restore"] | undefined;
   let identity: [canonicalPath: string, dev: string, ino: string];
   async function run(args: string[], contents?: Uint8Array) {
     const setup = contents === undefined;
@@ -1883,16 +1884,26 @@ export async function prepareScanArtifactRestorer(
     // Recovery uses the SDK-owned writer, even if the scan selected a custom plugin.
     const root = await bundledPluginRoot();
     helperPath = join(root, "scripts/finalize_scan_contract.py");
-    // Preflight the Python writer before a follow-up can change sealed files.
-    // Publishing a new artifact only needs to bind the destination directory.
+    // Bind the writer before a follow-up can change sealed files. Never
+    // switch interpreters after attempting to replace an artifact.
+    const native =
+      process.platform === "linux" &&
+      !process.versions["bun"] &&
+      (await access("/proc/self/fd").then(
+        () => true,
+        () => false,
+      ));
     const helper =
-      purpose === "publish"
+      native || purpose === "publish"
         ? await contractHelper(root).catch(() => null)
         : null;
     throwIfSignalAborted(options.signal);
-    const prepared: unknown =
-      helper?.scanRestorationIdentity(scanDirectory) ??
-      JSON.parse(await run([scanDirectory]));
+    const supportsNative =
+      native && typeof helper?.restoreScanArtifact === "function";
+    const bound =
+      (supportsNative || purpose === "publish") &&
+      helper?.scanRestorationIdentity(scanDirectory);
+    const prepared: unknown = bound || JSON.parse(await run([scanDirectory]));
     const decimal = (part: unknown): part is string =>
       typeof part === "string" && /^(?:0|[1-9]\d*)$/u.test(part);
     if (
@@ -1905,6 +1916,10 @@ export async function prepareScanArtifactRestorer(
       throw new Error("Artifact restoration setup returned invalid output.");
     }
     identity = [prepared[0], prepared[1], prepared[2]];
+    if (bound && supportsNative) {
+      restoreNative = (path, contents) =>
+        helper.restoreScanArtifact(identity, path, contents);
+    }
   } catch (error) {
     if (options.signal?.aborted) throw error;
     throw new OutputDirectoryError(
@@ -1916,7 +1931,8 @@ export async function prepareScanArtifactRestorer(
   return {
     async restore(relativePath, contents) {
       try {
-        await run([...identity, relativePath], contents);
+        if (restoreNative) await restoreNative(relativePath, contents);
+        else await run([...identity, relativePath], contents);
       } catch (error) {
         throw new OutputDirectoryError(
           "Could not safely restore a completed scan artifact.",
