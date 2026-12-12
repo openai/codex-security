@@ -1,15 +1,13 @@
 import { isUtf8 } from "node:buffer";
 import { EOL } from "node:os";
-import { hasRequiredFindingText } from "./contract-values.js";
+export { primaryLocation, explicitCandidateId } from "./contract-values.js";
+import {
+  hasRequiredFindingText,
+  primaryLocation,
+  explicitCandidateIds,
+} from "./contract-values.js";
 import { CodexSecurityError } from "./errors.js";
-import type { Finding, FindingLocation } from "./models.js";
-
-export function primaryLocation(finding: Finding): FindingLocation {
-  return (
-    finding.locations.find((entry) => entry.role === "root_control") ??
-    finding.locations[0]!
-  );
-}
+import type { Finding } from "./models.js";
 
 function hasIdentity(value: unknown): value is string {
   return typeof value === "string" && value.trim() !== "";
@@ -17,14 +15,6 @@ function hasIdentity(value: unknown): value is string {
 
 function hasText(value: unknown): value is string {
   return typeof value === "string" && hasRequiredFindingText(value);
-}
-
-function explicitCandidateIds(finding: Finding) {
-  return [finding.provenance["candidateId"], finding.extensions?.candidateId];
-}
-
-export function explicitCandidateId(finding: Finding): string | undefined {
-  return explicitCandidateIds(finding).find(hasIdentity);
 }
 
 function csvCandidateId(finding: Finding): string {

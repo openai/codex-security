@@ -60,7 +60,7 @@ export interface LoadedSealedContract {
   review: NonNullable<ScanManifest["scan"]["review"]>;
 }
 
-function scanProvenance(
+export function scanProvenance(
   scan: Record<string, unknown>,
   sealed: boolean,
   legacyDiff = false,
@@ -290,14 +290,7 @@ export async function loadSealedContract(
   const sarif = exporting && format === "sarif";
   const profile = operation === "sdk" ? "sdk" : "tracking";
   const validators = await loadContractValidators(
-    options.pluginRoot ??
-      dirname(
-        dirname(
-          import.meta.url.startsWith("file:")
-            ? fileURLToPath(import.meta.url)
-            : import.meta.url,
-        ),
-      ),
+    options.pluginRoot ?? defaultPluginRoot(),
     options.signal,
     exporting || operation === "threat-model-export" ? "sdk" : operation,
   );
@@ -427,31 +420,6 @@ export async function loadSealedContract(
         `Scan artifacts do not match selected scan ${options.expectedScanId}.`,
       );
     }
-    if (
-      findings.scanId !== manifest.scan.id ||
-      (coverage !== undefined && coverage.scanId !== manifest.scan.id)
-    ) {
-      throw new ContractValidationError(
-        "Canonical contract scan IDs do not match.",
-      );
-    }
-    if (
-      coverage !== undefined &&
-      !sameArray(coverage.includePaths, manifest.scan.scope.includePaths)
-    ) {
-      throw new ContractValidationError(
-        "Coverage include paths do not match the manifest scope.",
-      );
-    }
-    if (
-      coverage !== undefined &&
-      !sameArray(coverage.excludePaths, manifest.scan.scope.excludePaths)
-    ) {
-      throw new ContractValidationError(
-        "Coverage exclude paths do not match the manifest scope.",
-      );
-    }
-
     validateCanonicalContract(manifest, findings, coverage, profile);
 
     await validateSeal(
@@ -483,7 +451,7 @@ export async function loadSealedContract(
 }
 
 /** The Python tracking preflight validates this materialized coverage view for current manifests. */
-function trackingReviewState(scan: ScanManifest["scan"]) {
+export function trackingReviewState(scan: ScanManifest["scan"]) {
   const mode = scan.mode ?? "repository";
   return {
     surfaces: [],
@@ -533,12 +501,73 @@ function normalizeTrackingCoverage(payload: unknown): void {
   }
 }
 
+// Accept new documents only after schema and cross-document validation. The
+// returned validator is reused if completion adds warnings before publication.
+export async function validatePreparedDocuments(
+  manifest: ScanManifest,
+  findings: FindingsDocument,
+  coverage: CoverageDocument,
+  pluginRoot?: string,
+) {
+  const validators = await loadContractValidators(
+    pluginRoot ?? defaultPluginRoot(),
+  );
+  const documents = {
+    "scan-manifest.json": manifest,
+    "findings.json": findings,
+    "coverage.json": coverage,
+  };
+  const validate = () => {
+    for (const rule of validators) {
+      const value = documents[rule.filename as keyof typeof documents];
+      validateParsedJson(value, rule.filename);
+      if (rule.validate(value) !== true)
+        throw schemaError(rule.filename, rule.validate.errors ?? []);
+    }
+    validateCanonicalContract(manifest, findings, coverage, "tracking");
+    if (
+      manifest.scan.status === "completed" &&
+      manifest.scan.complete === false
+    )
+      throw new ContractValidationError(
+        "Cannot validate an incomplete scan as completed.",
+      );
+  };
+  validate();
+  return validate;
+}
+
 function validateCanonicalContract(
   manifest: ScanManifest,
   findings: FindingsDocument,
   coverage: CoverageDocument | undefined,
   profile: AdmissionProfile,
 ): void {
+  if (
+    findings.scanId !== manifest.scan.id ||
+    (coverage !== undefined && coverage.scanId !== manifest.scan.id)
+  ) {
+    throw new ContractValidationError(
+      "Canonical contract scan IDs do not match.",
+    );
+  }
+  if (
+    coverage !== undefined &&
+    !sameArray(coverage.includePaths, manifest.scan.scope.includePaths)
+  ) {
+    throw new ContractValidationError(
+      "Coverage include paths do not match the manifest scope.",
+    );
+  }
+  if (
+    coverage !== undefined &&
+    !sameArray(coverage.excludePaths, manifest.scan.scope.excludePaths)
+  ) {
+    throw new ContractValidationError(
+      "Coverage exclude paths do not match the manifest scope.",
+    );
+  }
+
   const requireText = (value: string | undefined, context: string) => {
     if (profile === "sdk" && value === undefined) return;
     if (!hasRequiredFindingText(value ?? "")) {
@@ -931,22 +960,13 @@ export async function isSealedExport(
         unsealedModel ? "model-draft" : "findings-export",
       ) as ScanManifest;
       if (unsealedModel && manifest.scan.artifacts == null) return false;
-      for (const { path } of manifest.scan.artifacts) {
-        const context = `sealed artifact ${path}`;
-        if (
-          portableContractPath(path, context, root.profile) === relativeOutput
-        )
-          return true;
-        if (!output) continue;
-        const file = openHeldFile(root, path, context, signal);
-        try {
-          const { dev, ino } = file.metadata();
-          if (output.dev === dev && output.ino === ino) return true;
-        } finally {
-          file.close();
-        }
-      }
-      return false;
+      return matchesSealedOutput(
+        root,
+        manifest,
+        relativeOutput,
+        output,
+        signal,
+      );
     },
     "tracking",
   );
@@ -1447,4 +1467,37 @@ function nodeErrorCode(error: unknown): string | undefined {
   return typeof error === "object" && error !== null && "code" in error
     ? String(error.code)
     : undefined;
+}
+
+export function matchesSealedOutput(
+  root: ScanRoot,
+  manifest: ScanManifest,
+  relativeOutput: string,
+  output: { dev: bigint; ino: bigint } | undefined,
+  signal?: AbortSignal,
+) {
+  for (const { path } of manifest.scan.artifacts) {
+    const context = `sealed artifact ${path}`;
+    if (portableContractPath(path, context, root.profile) === relativeOutput)
+      return true;
+    if (!output) continue;
+    const file = openHeldFile(root, path, context, signal);
+    try {
+      const { dev, ino } = file.metadata();
+      if (output.dev === dev && output.ino === ino) return true;
+    } finally {
+      file.close();
+    }
+  }
+  return false;
+}
+
+function defaultPluginRoot() {
+  return dirname(
+    dirname(
+      import.meta.url.startsWith("file:")
+        ? fileURLToPath(import.meta.url)
+        : import.meta.url,
+    ),
+  );
 }
