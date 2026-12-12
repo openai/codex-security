@@ -400,6 +400,7 @@ import {
   pluginMetadata,
   runWorkbench,
   tryBundledScanHistory,
+  isScanComparison,
   workbenchEnvironment,
   setCodexSecurityCredentialLogout,
   type CodexCommand,
@@ -1792,18 +1793,20 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
         : workbenchEnvironment(process.env);
     const failureMessage = "Could not read Codex Security scan history";
     if (
-      (args[0] === "get-scan" ||
+      (isScanComparison(args[0]) ||
+        args[0] === "get-scan" ||
         args[0] === "get-scan-recipe" ||
         args[0] === "list-scans" ||
         args[0] === "list-findings" ||
         args[0] === "list-global-findings") &&
-      input === undefined &&
+      (input === undefined || args[0] === "save-scan-comparison") &&
       pythonPath === undefined &&
       pluginPath === undefined
     ) {
       const saved = await tryBundledScanHistory(
         { environment, signal, failureMessage },
         args,
+        input,
       );
       if (saved !== undefined) return saved;
     }

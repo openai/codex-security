@@ -1,0 +1,192 @@
+import type { DatabaseSync } from "node:sqlite";
+import { compareCodePoints } from "../helpers/json";
+import { severityOrder } from "./finding-index";
+import {
+  confirmedAliases,
+  type Occurrence,
+  type Scan,
+} from "./comparison-history";
+import type { Comparison } from "./comparison-save";
+
+export type Scope = {
+  includePaths: string[];
+  excludePaths: string[];
+  patterns: string[];
+};
+
+export function posixPath(value: string) {
+  const root =
+    value.startsWith("//") && !value.startsWith("///")
+      ? "//"
+      : value.startsWith("/")
+        ? "/"
+        : "";
+  return (
+    root +
+      value
+        .split("/")
+        .filter((part) => part && part !== ".")
+        .join("/") || "."
+  );
+}
+
+// Python fnmatchcase permits '*' and '?' to span directory separators.
+// Character classes are deferred at admission. Keep wildcard matching free
+// of untrusted regular expressions and exponential backtracking.
+function glob(name: string, pattern: string) {
+  const target = Array.from(name),
+    tokens = Array.from(pattern);
+  let i = 0,
+    j = 0,
+    star = -1,
+    retry = 0;
+  while (i < target.length) {
+    if (tokens[j] === "*") {
+      star = j++;
+      retry = i;
+    } else if (tokens[j] === "?" || tokens[j] === target[i]) {
+      i++;
+      j++;
+    } else if (star >= 0) {
+      j = star + 1;
+      i = ++retry;
+    } else return false;
+  }
+  return tokens.slice(j).every((token) => token === "*");
+}
+
+function covers(scope: Scope, path: string | null) {
+  if (!path) return false;
+  const name = posixPath(path);
+  function within(value: string) {
+    const parent = posixPath(value);
+    return parent === "." || name === parent || name.startsWith(parent + "/");
+  }
+  return (
+    scope.includePaths.some(within) &&
+    !scope.excludePaths.some(within) &&
+    !scope.patterns.some((pattern) => within(pattern) || glob(path, pattern))
+  );
+}
+
+type Group = {
+  before: Occurrence[];
+  after: Occurrence[];
+  reasons: Set<string>;
+};
+const fixed = (row: Occurrence) =>
+  row.status === "closed" && row.reason === "already_fixed";
+const stable =
+  "The findings share a stable identity or a previously confirmed link.";
+
+export function comparisonResult(
+  database: DatabaseSync,
+  before: Scan,
+  after: Scan,
+  previous: Map<string, Occurrence>,
+  current: Map<string, Occurrence>,
+  cached: Comparison | undefined,
+  scope: Scope,
+) {
+  const aliases = confirmedAliases(database, [
+    ...previous.keys(),
+    ...current.keys(),
+  ]);
+  const groups = new Map<string, Group>();
+  const key = (row: Occurrence) => aliases.root(row.findingId);
+  function group(row: Occurrence) {
+    const id = key(row);
+    if (!groups.has(id))
+      groups.set(id, { before: [], after: [], reasons: new Set() });
+    return groups.get(id)!;
+  }
+  const matches = cached?.matches ?? [];
+  for (const match of matches)
+    group(previous.get(match.beforeOccurrenceIds[0])!).reasons.add(
+      match.reason,
+    );
+  const uncertain = new Map<string, string>();
+  for (const side of ["before", "after"] as const) {
+    const rows = side === "before" ? previous : current;
+    const order = new Set(
+      matches.flatMap((match) => match[`${side}OccurrenceIds`]),
+    );
+    for (const id of rows.keys()) order.add(id);
+    for (const id of order) {
+      const row = rows.get(id)!;
+      group(row)[side].push(row);
+    }
+    for (const pair of cached?.uncertain ?? [])
+      uncertain.set(pair[`${side}OccurrenceId`], pair.reason);
+  }
+  const first = (group: Group) => group.after[0] ?? group.before[0];
+  const ordered = [...groups.values()].sort(
+    (a, b) =>
+      compareCodePoints(first(a).findingId, first(b).findingId) ||
+      compareCodePoints(first(a).id, first(b).id),
+  );
+  const summary = {
+    new: 0,
+    persisting: 0,
+    resolved: 0,
+    not_observed: 0,
+    reopened: 0,
+    unknown: 0,
+  };
+  const findings = ordered.map(({ before, after, reasons }) => {
+    const rows = after.length ? after : before;
+    const selected = rows.reduce((a, b) =>
+      severityOrder.indexOf(a.severity) <= severityOrder.indexOf(b.severity)
+        ? a
+        : b,
+    );
+    const { findingId, path, severity, title } = selected;
+    const item: Record<string, unknown> = { findingId, path, severity, title };
+    const ambiguous = rows.find((row) => uncertain.has(row.id));
+    let status: keyof typeof summary;
+    if (before.length && after.length) {
+      status =
+        before.some(fixed) && after.some((row) => row.status === "open")
+          ? "reopened"
+          : "persisting";
+      item.matchReason = reasons.size ? [...reasons].join(" ") : stable;
+    } else if (ambiguous) {
+      status = "unknown";
+      item.reason = uncertain.get(ambiguous.id);
+    } else if (after.length) status = "new";
+    else if (!before.every((row) => covers(scope, row.path))) {
+      status = "unknown";
+      item.reason =
+        "The affected path was excluded or outside the later scope.";
+    } else if (before.every(fixed)) status = "resolved";
+    else {
+      status = "not_observed";
+      item.reason =
+        "Not observed in the later scan; remediation has not been verified.";
+    }
+    for (const [side, entries] of Object.entries({ before, after })) {
+      if (entries.length === 1) item[side + "OccurrenceId"] = entries[0].id;
+      else if (entries.length)
+        item[side + "OccurrenceIds"] = entries.map((row) => row.id);
+    }
+    if (after.length)
+      item.triage = { closeReason: selected.reason, status: selected.status };
+    summary[status]++;
+    return { ...item, status };
+  });
+  const related = (cached?.related ?? []).flatMap((pair) => {
+    const a = previous.get(pair.beforeOccurrenceId)!,
+      b = current.get(pair.afterOccurrenceId)!;
+    return key(a) === key(b)
+      ? []
+      : [{ ...pair, beforeTitle: a.title, afterTitle: b.title }];
+  });
+  return {
+    beforeScanId: before.id,
+    afterScanId: after.id,
+    repository: before.path,
+    findings,
+    summary,
+    ...(related.length ? { related } : {}),
+  };
+}

@@ -1,0 +1,247 @@
+import type { DatabaseSync } from "node:sqlite";
+import { stringifyJson } from "../helpers/json";
+import { isRecord } from "../record";
+import {
+  FindingAliases,
+  matchingInput,
+  occurrences,
+  sameRepository,
+  scanOrder,
+  scans,
+  type Scan,
+} from "./comparison-history";
+import { posixPath } from "./comparison-result";
+import { ComparisonUnsupported } from "./comparison-save";
+
+type Input = Record<string, unknown>;
+type Site = { anchor: unknown; id: unknown };
+function sites(findings: Input[]) {
+  const result = new Map<string, Site | null>();
+  const rank = (role: unknown) =>
+    role === "root_control"
+      ? 0
+      : role === "expected_control" || role === "concrete_implementation"
+        ? 1
+        : 2;
+  for (const finding of findings) {
+    const { identity, locations } = finding;
+    if (!Array.isArray(locations) || locations.length === 0)
+      return new Map<string, Site | null>();
+    if (!isRecord(identity) || !locations.every(isRecord))
+      throw new ComparisonUnsupported();
+    const location = locations.reduce((a, b) =>
+      rank(a.role) <= rank(b.role) ? a : b,
+    );
+    const { path, startLine, endLine = startLine } = location;
+    if (
+      typeof path !== "string" ||
+      !finding.ruleId ||
+      !identity.anchor ||
+      !startLine
+    )
+      throw new ComparisonUnsupported();
+    const key = stringifyJson(
+      [
+        finding.ruleId,
+        identity.instance ?? null,
+        posixPath(path),
+        startLine,
+        endLine,
+      ],
+      0,
+    );
+    result.set(
+      key,
+      result.has(key)
+        ? null
+        : { anchor: identity.anchor, id: finding.occurrenceId },
+    );
+  }
+  return result;
+}
+
+function crossMode(
+  before: Scan,
+  after: Scan,
+  previous: Input[],
+  current: Input[],
+  cache = new Map<string, ReturnType<typeof sites>>(),
+) {
+  if (
+    before.mode === after.mode ||
+    ![before, after].every((scan) =>
+      ["deep", "standard"].includes(scan.mode),
+    ) ||
+    before.revision !== after.revision ||
+    before.snapshot === null ||
+    before.snapshot !== after.snapshot ||
+    !previous.length ||
+    !current.length
+  )
+    return {};
+  if (!cache.has(before.id)) cache.set(before.id, sites(previous));
+  if (!cache.has(after.id)) cache.set(after.id, sites(current));
+  const ids = [];
+  for (const [site, old] of cache.get(before.id)!) {
+    const now = cache.get(after.id)!.get(site);
+    if (old && now && old.anchor !== now.anchor) ids.push(old.id, now.id);
+  }
+  return ids.length ? { crossModeOccurrenceIds: ids } : {};
+}
+
+// Keep unavailable scans in the timeline: their saved links still apply as
+// soon as both endpoints precede or coincide with the batch being matched.
+function matchingHistory(
+  database: DatabaseSync,
+  selected: Scan[],
+  exclude?: Set<string>,
+) {
+  const order = new Map(selected.map((scan, index) => [scan.id, index]));
+  const timeline = new Map<number, [string, string][]>();
+  const rows = database
+    .prepare(
+      `
+    SELECT json_array(a.scan_id,b.scan_id,a.finding_id,b.finding_id) AS item
+    FROM scan_comparison_matches m
+    JOIN finding_occurrences a ON a.id=m.before_occurrence_id
+    JOIN finding_occurrences b ON b.id=m.after_occurrence_id
+    WHERE m.before_scan_id IN (SELECT value FROM json_each(?))`,
+    )
+    .iterate(JSON.stringify([...order.keys()]));
+  for (const row of rows) {
+    const [a, b, first, last] = JSON.parse(String(row.item)) as string[];
+    if (!order.has(a) || !order.has(b) || (exclude?.has(a) && exclude.has(b)))
+      continue;
+    const index = Math.max(order.get(a)!, order.get(b)!);
+    if (!timeline.has(index)) timeline.set(index, []);
+    timeline.get(index)!.push([first, last]);
+  }
+  const aliases = new FindingAliases();
+  let next = 0;
+  let groups: string[][] = [];
+  return (through = selected.length - 1) => {
+    let changed = false;
+    for (; next <= through; next++) {
+      for (const pair of timeline.get(next) ?? []) {
+        aliases.link(...pair);
+        changed = true;
+      }
+    }
+    if (changed) groups = aliases.groups();
+    return groups.length ? { knownFindingGroups: groups } : {};
+  };
+}
+
+export function matchingInputs(
+  database: DatabaseSync,
+  before: Scan,
+  after: Scan,
+  previous: Input[],
+  current: Input[],
+) {
+  const history = scans(
+    database,
+    `status='complete' AND (
+    EXISTS (SELECT 1 FROM scan_comparison_matches WHERE before_scan_id=scans.id)
+    OR EXISTS (SELECT 1 FROM scan_comparisons c JOIN scan_comparison_matches USING (before_scan_id,after_scan_id)
+      WHERE c.after_scan_id=scans.id))`,
+    [],
+  ).filter(
+    (scan) => scanOrder(scan, after) <= 0 && sameRepository(scan, after),
+  );
+  const known = matchingHistory(
+    database,
+    history,
+    new Set([before.id, after.id]),
+  );
+  return {
+    before: previous,
+    after: current,
+    ...crossMode(before, after, previous, current),
+    ...known(),
+  };
+}
+
+export type MatchingPlan = {
+  repository: string;
+  afterScanId?: string;
+  force?: boolean;
+  compact?: boolean;
+};
+
+export function matchingPlan(
+  database: DatabaseSync,
+  request: MatchingPlan,
+  repository: string,
+  selected: Scan[],
+  available: Set<string>,
+) {
+  const compact =
+    request.compact ??
+    process.env.CODEX_SECURITY_MATCHING_PLAN_FORMAT === "compact";
+  const force = request.force === true;
+  const saved = new Set<string>();
+  const pair = (a: string, b: string) => JSON.stringify([a, b].sort());
+  if (!force && available.size > 1) {
+    for (const row of database
+      .prepare(
+        `
+      SELECT before_scan_id,after_scan_id FROM scan_comparisons
+      WHERE before_scan_id IN (SELECT value FROM json_each(?))`,
+      )
+      .iterate(JSON.stringify([...available])))
+      saved.add(pair(String(row.before_scan_id), String(row.after_scan_id)));
+  }
+  const inputs = new Map<string, Input[]>();
+  const cache = new Map<string, ReturnType<typeof sites>>();
+  const batches = [];
+  let skippedPairs = 0;
+  let known: ReturnType<typeof matchingHistory> | undefined;
+  for (const [index, after] of selected.entries()) {
+    if (
+      !available.has(after.id) ||
+      (request.afterScanId !== undefined && request.afterScanId !== after.id)
+    )
+      continue;
+    const previous = selected.slice(0, index).filter((before) => {
+      if (!available.has(before.id) || !sameRepository(before, after))
+        return false;
+      if (!saved.has(pair(before.id, after.id))) return true;
+      skippedPairs++;
+      return false;
+    });
+    if (!previous.length) continue;
+    if (!force) known ??= matchingHistory(database, selected);
+    for (const scan of [...previous, after]) {
+      if (!inputs.has(scan.id))
+        inputs.set(
+          scan.id,
+          [...occurrences(database, scan.id, true).values()].map(matchingInput),
+        );
+    }
+    const current = inputs.get(after.id)!;
+    batches.push({
+      afterScanId: after.id,
+      supportsBatchSave: true,
+      saveIfMissing: !force,
+      ...(compact ? {} : { afterFindings: current }),
+      ...known?.(index),
+      beforeScans: previous.map((before) => {
+        const findings = inputs.get(before.id)!;
+        return {
+          scanId: before.id,
+          ...(compact ? {} : { findings }),
+          ...crossMode(before, after, findings, current, cache),
+        };
+      }),
+    });
+  }
+  return {
+    ...(compact ? { findingsByScanId: Object.fromEntries(inputs) } : {}),
+    batches,
+    repository,
+    scanCount: selected.length,
+    skippedPairs,
+    unavailableScans: selected.length - available.size,
+  };
+}

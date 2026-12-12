@@ -1127,9 +1127,10 @@ export async function runWorkbench(
   input?: string,
 ): Promise<JsonObject> {
   if (
-    input === undefined &&
+    (input === undefined || args[0] === "save-scan-comparison") &&
     !options.skipBundledHistory &&
-    (args[0] === "get-scan-feedback" ||
+    ((args.length > 1 && isScanComparison(args[0])) ||
+      args[0] === "get-scan-feedback" ||
       (args[0] === "list-global-findings" && args[1] === "--target-id") ||
       args[0] === "get-scan" ||
       args[0] === "read-scan-usage" ||
@@ -1139,7 +1140,7 @@ export async function runWorkbench(
     // The SDK has already pinned Python for registration. Keep that
     // interpreter for operations the bundled helper cannot handle.
     const { python: _python, ...native } = options;
-    const result = await tryBundledScanHistory(native, args);
+    const result = await tryBundledScanHistory(native, args, input);
     if (result !== undefined) return result;
   }
   const script = join(options.pluginRoot, "scripts", "workbench_db.py");
@@ -1154,7 +1155,8 @@ export async function runWorkbench(
     registrationHandshake = false,
   ): Promise<string> => {
     const scanHistory =
-      (arguments_[0] === "get-scan-recipe" ||
+      (isScanComparison(arguments_[0]) ||
+        arguments_[0] === "get-scan-recipe" ||
         arguments_[0] === "get-scan-feedback" ||
         arguments_[0] === "list-findings" ||
         arguments_[0] === "list-global-findings" ||
@@ -1423,16 +1425,84 @@ function findingsPayload(args: readonly string[]): JsonObject | undefined {
   return payload;
 }
 
+export function isScanComparison(command: string | undefined) {
+  return (
+    command === "compare-scans" ||
+    command === "list-unmatched-scan-pairs" ||
+    command === "save-scan-comparison"
+  );
+}
+
+// Parse only the supported flags. Keep matches JSON as source text so the
+// workbench can reproduce the bytes Python hashes for reverse guards.
+function comparisonPayload(
+  args: readonly string[],
+  input?: string,
+): JsonObject | undefined {
+  if (process.platform === "win32") return;
+  const plan = args[0] === "list-unmatched-scan-pairs",
+    save = args[0] === "save-scan-comparison";
+  const payload: JsonObject = {};
+  const seen = new Set<string>();
+  for (let i = 1; i < args.length; i++) {
+    const flag = args[i]!;
+    if (seen.has(flag)) return;
+    seen.add(flag);
+    if (plan && flag === "--force") payload["force"] = true;
+    else if (save && flag === "--save-if-missing")
+      payload["saveIfMissing"] = true;
+    else if (save && flag === "--matches-json-stdin") {
+      if (input === undefined) return;
+      payload["matchesJson"] = input;
+    } else if (!save && !plan && flag === "--require-matches")
+      payload["requireMatches"] = true;
+    else if (!save && !plan && flag === "--include-matching-inputs") {
+      const mode = args[i + 1];
+      payload["includeMatchingInputs"] =
+        mode === "always" || mode === "if-missing" ? args[++i]! : "always";
+    } else {
+      const value = args[++i];
+      if (value === undefined || value.startsWith("-") || !value.isWellFormed())
+        return;
+      if (plan && flag === "--repository") {
+        if (process.platform !== "linux" || resolve(value) !== value) return;
+        payload["repository"] = value;
+      } else if (flag === "--after-scan-id") payload["afterScanId"] = value;
+      else if (!plan && flag === "--before-scan-id")
+        payload["beforeScanId"] = value;
+      else if (save && flag === "--matches-json" && input === undefined)
+        payload["matchesJson"] = value;
+      else if (save && flag === "--expected-reverse-hash")
+        payload["expectedReverseHash"] = value;
+      else return;
+    }
+  }
+  if (plan) return payload["repository"] ? payload : undefined;
+  if (!payload["beforeScanId"] || !payload["afterScanId"]) return;
+  if (
+    save &&
+    (!("matchesJson" in payload) ||
+      ("saveIfMissing" in payload && "expectedReverseHash" in payload))
+  )
+    return;
+  return payload;
+}
+
 export async function tryBundledScanHistory(
   options: Omit<WorkbenchCommandOptions, "python" | "pluginRoot"> & {
     pluginRoot?: string;
   },
   args: readonly string[],
+  input?: string,
 ): Promise<JsonObject | undefined> {
   if (process.versions["bun"]) return;
   let [command, flag, value] = args;
   let payload: JsonObject | undefined;
-  if (command === "get-scan-recipe" || command === "get-scan-feedback") {
+  if (input !== undefined && command !== "save-scan-comparison") return;
+  if (isScanComparison(command)) {
+    payload = comparisonPayload(args, input);
+    if (!payload) return;
+  } else if (command === "get-scan-recipe" || command === "get-scan-feedback") {
     if (command === "get-scan-feedback" && process.platform !== "linux") return;
     const scanId =
       args.length === 3 && flag === "--scan-id" && !value?.startsWith("-")
