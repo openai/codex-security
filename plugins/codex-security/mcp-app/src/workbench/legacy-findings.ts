@@ -1,3 +1,4 @@
+import { usesScanAdmissions } from "./database";
 import { hash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { contractJson } from "../contract-json";
@@ -55,7 +56,7 @@ export async function backfillLegacyDetails(
     process.platform !== "linux" ||
     access.checkTarget ||
     db.prepare("SELECT 1 FROM scans WHERE target_id IS NULL LIMIT 1").get() ||
-    db.prepare("SELECT 1 FROM sqlite_schema WHERE name='scan_admissions'").get()
+    usesScanAdmissions(db)
   )
     return false;
 

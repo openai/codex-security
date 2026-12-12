@@ -1041,6 +1041,7 @@ test("workflow and review checkpoints upgrade atomically with their preserved re
     destination: "local",
     scope: { allRepositories: true },
     stages: {
+      ["__proto__"]: { result: "retained" },
       scan: { status: "complete", result: { findings: 2 } },
       publish: { status: "failed", error: "diagnostic\0retained tail" },
       dedupe: { status: "running", pendingWrite: { digest: "pending" } },
@@ -1127,6 +1128,7 @@ test("workflow and review checkpoints upgrade atomically with their preserved re
         resultsJson.replace(/,\s*"opaqueId":\s*9007199254740993/u, ""),
       ),
       {
+        ["__proto__"]: "retained",
         scan: { findings: index },
         dedupePendingWrite: { digest: "pending" },
       },
@@ -1148,6 +1150,21 @@ test("workflow and review checkpoints upgrade atomically with their preserved re
     }
   }
   assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
+});
+
+test("a non-finite workflow result rolls back without replacing the original value with null", (t) => {
+  const db = memory(t, 37);
+  const value =
+    '{"stages":{"scan":{"status":"complete","result":1e999},"publish":{"status":"pending"},"dedupe":{"status":"pending"}}}';
+  db.prepare(
+    "INSERT INTO finding_workflows(id,state_json,created_at,updated_at) VALUES ('row',?,'then','then')",
+  ).run(value);
+  assert.throws(() => applyMigrations(db), /non-finite/);
+  assert.equal(storedValue(db, "finding_workflows", "state_json"), value);
+  assert.equal(
+    db.prepare("SELECT 1 FROM schema_migrations WHERE version=38").get(),
+    undefined,
+  );
 });
 
 test("a storage failure preserves its error and the original migration state", (t) => {

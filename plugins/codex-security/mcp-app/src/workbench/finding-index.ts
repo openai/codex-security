@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
 import { truncateUtf8 } from "../helpers/source-preview";
-import { databaseEncoding, readHistory } from "./database";
+import { databaseDecoder, readHistory, usesScanAdmissions } from "./database";
 import { findingGroups } from "./finding-groups";
 import { repositoryScope, repositoryScopeReader } from "./repository-scope";
 import { scanStartKey, scanSummary, scanSummaryColumns } from "./scan-summary";
@@ -38,20 +38,8 @@ function readIndex<T>(
   read: (database: DatabaseSync, decoder: TextDecoder) => T,
 ) {
   return readHistory(path, true, (database) => {
-    // Admission-based histories use a different decision order.
-    if (
-      database
-        .prepare("SELECT 1 FROM sqlite_schema WHERE name='scan_admissions'")
-        .get()
-    )
-      return defer;
-    return read(
-      database,
-      new TextDecoder(databaseEncoding(database), {
-        fatal: true,
-        ignoreBOM: true,
-      }),
-    );
+    if (usesScanAdmissions(database)) return defer;
+    return read(database, databaseDecoder(database));
   });
 }
 

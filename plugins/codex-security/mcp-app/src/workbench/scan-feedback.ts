@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { parseJson } from "../helpers/json";
 import { truncateUtf8 } from "../helpers/source-preview";
-import { databaseEncoding, readHistory } from "./database";
+import { databaseDecoder, readHistory, usesScanAdmissions } from "./database";
 import { repositoryScope } from "./repository-scope";
 import { findingGroups } from "./finding-groups";
 import { resolveScanId } from "./scan-thread";
@@ -121,13 +121,7 @@ function reviewedFeedback(
 export function scanFeedback(path: string, requested: string) {
   if (process.platform !== "linux") return { requiresPython: true };
   return readHistory(path, true, (database) => {
-    // Admission-based histories use a different decision order.
-    if (
-      database
-        .prepare("SELECT 1 FROM sqlite_schema WHERE name = 'scan_admissions'")
-        .get()
-    )
-      return { requiresPython: true };
+    if (usesScanAdmissions(database)) return { requiresPython: true };
     const scanId = resolveScanId(database, requested);
     const row = database
       .prepare(
@@ -152,10 +146,7 @@ export function scanFeedback(path: string, requested: string) {
     )
       return { scanId, targetId, falsePositives: [] };
     if (!row.current || !generation) return { requiresPython: true };
-    const decoder = new TextDecoder(databaseEncoding(database), {
-      fatal: true,
-      ignoreBOM: true,
-    });
+    const decoder = databaseDecoder(database);
     const scope = repositoryScope(database, targetPath, decoder);
     if (scope?.generation !== generation) return { requiresPython: true };
     return reviewedFeedback(database, generation, scanId, targetId);

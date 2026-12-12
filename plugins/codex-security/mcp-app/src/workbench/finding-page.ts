@@ -4,7 +4,7 @@ import { hash } from "node:crypto";
 import { compareCodePoints } from "../helpers/json";
 import type { FindingsDocument } from "../models";
 import { sourceForScan } from "./scan-source";
-import { databaseEncoding, readHistory } from "./database";
+import { databaseDecoder, readHistory, usesScanAdmissions } from "./database";
 import { severityOrder, validPage } from "./finding-index";
 import { findingRelations } from "./finding-relations";
 import {
@@ -102,9 +102,7 @@ function needsPython(
 ) {
   // Mutations cannot initiate backfill inside their writer transaction.
   return (
-    database
-      .prepare("SELECT 1 FROM sqlite_schema WHERE name = 'scan_admissions'")
-      .get() ||
+    usesScanAdmissions(database) ||
     (completed &&
       database
         .prepare(
@@ -217,10 +215,7 @@ export function listFindings(path: string, request: FindingPageRequest) {
     if (needsPython(database, scanId, scan.status === "complete"))
       return { requiresPython: true };
 
-    const decoder = new TextDecoder(databaseEncoding(database), {
-      fatal: true,
-      ignoreBOM: true,
-    });
+    const decoder = databaseDecoder(database);
     const values = [scanId];
     const filters = ["o.scan_id = ?"];
     if (occurrenceHash !== undefined) {
