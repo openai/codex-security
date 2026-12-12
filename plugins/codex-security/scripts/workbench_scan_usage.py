@@ -1012,6 +1012,7 @@ def _read_rollout_usage(
     worker_adjustments: dict[str, tuple[dict[str, int], int]] = {}
     missing_since: dict[str, int] = {}
     cache_limits: _CacheLimits | None = None
+    turn_limits = _CacheLimits()
     inherited_usage = reset_report = None
     reset_limits = _CacheLimits()
     snapshot_missing: set[str] = set()
@@ -1458,6 +1459,7 @@ def _read_rollout_usage(
                 ambiguous_legacy_cache = False
                 legacy_usage = _empty_token_usage()
                 if new_turn:
+                    turn_limits = _CacheLimits()
                     if period_receipts["totalTokens"]:
                         pre_scan_baseline = False
                     reset_receipts = None
@@ -1571,7 +1573,7 @@ def _read_rollout_usage(
                     for key in ("inputTokens", "outputTokens")
                 )
                 if session.parent_thread_id is not None:
-                    cache_limits = _CacheLimits.for_receipt(
+                    cache_limits = turn_limits.for_receipt(
                         cache_limits,
                         reported_thread,
                         usage,
@@ -1897,7 +1899,7 @@ def _read_rollout_usage(
                     elif (
                         first_after_resume
                         or (
-                            snapshot_ahead
+                            (snapshot_ahead or (restore and after_gap))
                             and (requires_reset or period_receipts["totalTokens"] > 0)
                         )
                     ) and _same_token_totals(previous, native_baseline):

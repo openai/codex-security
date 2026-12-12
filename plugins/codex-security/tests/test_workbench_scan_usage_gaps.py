@@ -99,10 +99,18 @@ def test_worker_writes_before_a_gap_in_the_next_turn(
     receipts.insert(position, _token_event(START, inputs, outputs, writes=current))
     if replay:
         receipts.insert(position + 1, parent)
+    following = _token_event(START, inputs + 10, outputs + 1, writes=current)
+    tokens = _next_turn(scan_usage, tmp_path, first, receipts, 80, writes, following)
+    assert tokens["totalTokens"] == 99
+    assert tokens["cacheWriteInputTokens"] == writes
+
+
+def _next_turn(scan_usage, tmp_path, first, receipts, parent_inputs, writes, following):
+    parent = _token_event(START, parent_inputs, parent_inputs // 10)
     events = [
         _task(START, "task_started", "first"),
         first,
-        _token_event(START, 140, 14, writes=writes),
+        _token_event(START, parent_inputs + 60, parent_inputs // 10 + 6, writes=writes),
         _token_event(START, 60, 6, writes=writes),
         _task(START, "task_complete", "first"),
         _task(START, "task_started", "turn-scan-worker"),
@@ -114,8 +122,40 @@ def test_worker_writes_before_a_gap_in_the_next_turn(
         parent,
         events,
         turn="next",
-        following=_token_event(START, inputs + 10, outputs + 1, writes=current),
+        following=following,
     )
     assert not usage.warnings
-    assert usage.tokens["totalTokens"] == 99
-    assert usage.tokens["cacheWriteInputTokens"] == writes
+    return usage.tokens
+
+
+@pytest.mark.parametrize("writes", [0, 4, 6, 10])
+@pytest.mark.parametrize("replay", [False, True])
+def test_reset_after_missing_thread_report(scan_usage, tmp_path, writes, replay):
+    # The reset snapshot arrives between the two responses it covers.
+    first, second, third, fourth = _worker_cache_receipts(
+        [
+            (60, 0, 0, 0),
+            (10, 0, writes if replay else None, None),
+            (10, 0, 0 if replay else writes, None),
+            (10, 0, 0, None),
+        ]
+    )
+    first["payload"]["turn_id"] = "first"
+    del second["payload"]["thread_token_usage"]
+    third["payload"]["thread_token_usage"] = _tokens(20, 2, writes=None)
+    for index, receipt in enumerate((second, third, fourth), 1):
+        receipt["payload"]["turn_token_usage"] = _tokens(index * 10, index, writes=None)
+    reported = writes if replay else 10
+    receipts = [second, _token_event(START, 20, 2, writes=reported), third]
+    if replay:
+        # The copied parent matches the reset total but reports zero writes.
+        receipts.append(_token_event(START, 20, 2))
+    else:
+        # The next response and snapshot cannot date the earlier writes again.
+        del fourth["payload"]["thread_token_usage"]
+        receipts.extend([fourth, _token_event(START, 30, 3, writes=None)])
+    inputs = 30 if replay else 40
+    following = _token_event(START, inputs, inputs // 10, writes=reported)
+    tokens = _next_turn(scan_usage, tmp_path, first, receipts, 20 if replay else 80, 0, following)
+    assert tokens["totalTokens"] == (99 if replay else 110)
+    assert tokens["cacheWriteInputTokens"] == writes

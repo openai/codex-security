@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Mapping
 
 
@@ -42,9 +42,8 @@ class _CacheLimits:
     inputs: int = 0
     outputs: int = 0
 
-    @classmethod
     def for_receipt(
-        cls,
+        self,
         prior: _CacheLimits | None,
         thread: dict[str, int] | None,
         usage: dict[str, int],
@@ -52,7 +51,8 @@ class _CacheLimits:
         reasoning_missing: bool,
         warnings: set[str],
     ) -> _CacheLimits | None:
-        limits = cls.before_receipt(prior, thread, usage)
+        limits = self.before_receipt(prior, thread, usage)
+        self.add(usage, reads_missing, reasoning_missing)
         if limits is None:
             return None
         limits.add(usage, reads_missing, reasoning_missing)
@@ -63,9 +63,8 @@ class _CacheLimits:
                 limits.confirm(thread)
         return limits
 
-    @classmethod
     def before_receipt(
-        cls,
+        self,
         prior: _CacheLimits | None,
         thread: dict[str, int] | None,
         usage: dict[str, int],
@@ -73,7 +72,7 @@ class _CacheLimits:
         # Keep provisional bounds during a gap. The next thread report
         # must confirm both totals before we can use those bounds.
         if thread is None:
-            return prior or cls()
+            return prior or _CacheLimits()
         inputs = thread["inputTokens"] - usage["inputTokens"]
         outputs = thread["outputTokens"] - usage["outputTokens"]
         if inputs < 0 or outputs < 0:
@@ -82,8 +81,11 @@ class _CacheLimits:
         # continue. Compare its own counters across the gap.
         if prior and (inputs, outputs) == (prior.inputs, prior.outputs):
             return prior
-        # A reset or unmatched prefix tells us nothing about earlier receipts.
-        return cls(
+        # A reset can rule out the preceding turn while confirming
+        # every receipt in this one. Keep their known counts separate.
+        if (inputs, outputs) == (self.inputs, self.outputs):
+            return replace(self)
+        return _CacheLimits(
             inputs=inputs,
             outputs=outputs,
             reads=inputs,
