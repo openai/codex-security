@@ -13032,6 +13032,7 @@ async function executeScan(
     );
     const options: ScanOptions = {
       ...pickScanSettings(arguments_),
+      includeFindingSummary: true,
       ...(arguments_.rubricPath === undefined
         ? {}
         : { rubricPath: arguments_.rubricPath }),
@@ -14437,6 +14438,30 @@ function printFailedScanReference(
   }
 }
 
+function currentSeverityCounts(
+  result: ScanResult,
+): Partial<Record<SeverityLevel, number>> {
+  // Older plugins and saved workflows may have only the open inventory and this scan's findings.
+  const groups = new Map<string, object>();
+  for (const group of result.repositoryFindings ?? []) {
+    for (const id of group.matchedFindingIds ?? [group.findingId])
+      groups.set(id, group);
+  }
+  const levels = new Map<object, SeverityLevel>();
+  for (const finding of result.findings.findings) {
+    const group = result.repositoryFindings
+      ? groups.get(finding.findingId)
+      : finding;
+    if (!group) continue;
+    const previous = levels.get(group);
+    if (!previous || meetsSeverity(finding, previous))
+      levels.set(group, finding.severity.level);
+  }
+  const counts: Partial<Record<SeverityLevel, number>> = {};
+  for (const level of levels.values()) counts[level] = (counts[level] ?? 0) + 1;
+  return counts;
+}
+
 function printScanSummary(
   result: ScanResult,
   progress: Progress | null,
@@ -14448,17 +14473,10 @@ function printScanSummary(
 ): void {
   const paint = (value: string, code: number | string): string =>
     color ? `\u001B[${code}m${value}\u001B[0m` : value;
-  const repositoryFindings = result.repositoryFindings;
-  const findings = repositoryFindings ?? result.findings.findings;
-  const severities = new Map<SeverityLevel, number>();
-  for (const finding of findings) {
-    severities.set(
-      finding.severity.level,
-      (severities.get(finding.severity.level) ?? 0) + 1,
-    );
-  }
+  const summary = result.findingSummary;
+  const severities = summary?.severities ?? currentSeverityCounts(result);
   const severitySummary = SCAN_SEVERITIES.flatMap((severity) =>
-    severities.has(severity) ? `${severities.get(severity)} ${severity}` : [],
+    severities[severity] ? `${severities[severity]} ${severity}` : [],
   ).join(", ");
 
   const started = Date.parse(result.manifest.scan.startedAt);
@@ -14473,19 +14491,28 @@ function printScanSummary(
     elapsed < 60
       ? `${elapsed}s`
       : `${Math.floor(elapsed / 60)}m ${elapsed % 60}s`;
-  const findingCount = findings.length;
-  const confirmedCount =
-    repositoryFindings?.filter((finding) => finding.confirmedInLatestScan)
-      .length ?? 0;
-  const findingSummary = repositoryFindings?.length
-    ? `${confirmedCount} confirmed in latest repository scan; ${findingCount - confirmedCount} previously found; ${severitySummary}`
-    : severitySummary;
+  const findingCount = Object.values(severities).reduce(
+    (total, n) => total + n,
+    0,
+  );
+  const missed = summary?.notObserved ?? 0;
+  let headline = `${findingCount} confirmed`;
+  if (summary?.previousScanId) {
+    const counts = [`${summary.new} new`, `${summary.persisting} persisting`];
+    const uncertain = summary.unknown;
+    if (uncertain) counts.push(`${uncertain} uncertain`);
+    headline += ` (${counts.join(", ")})`;
+  }
+  if (severitySummary) headline += `; ${severitySummary}`;
+  const previousScanLine = missed
+    ? `            ${missed} ${missed === 1 ? "finding" : "findings"} from the previous scan ${missed === 1 ? "was" : "were"} not seen this time.\n`
+    : "";
   const findingColor =
     findingCount === 0
       ? 32
-      : severities.has("critical") || severities.has("high")
+      : severities.critical || severities.high
         ? 31
-        : severities.has("medium")
+        : severities.medium
           ? 33
           : 36;
   const deferred = deferredReviewCount(result.review);
@@ -14495,7 +14522,8 @@ function printScanSummary(
       (threatModelPath === null
         ? ""
         : `  ${paint("THREAT MODEL", "1;36")}  ${paint(errorMessage(threatModelPath), 4)}\n`) +
-      `\n  ${paint(result.manifest.scan.scope.runtimeStatus === "mock" ? "MOCK FINDINGS" : "FINDINGS", 1)}  ${paint(`${findingCount}${findingSummary === "" ? "" : ` (${findingSummary})`}`, findingColor)}\n` +
+      `\n  ${paint(result.manifest.scan.scope.runtimeStatus === "mock" ? "MOCK FINDINGS" : "FINDINGS", 1)}  ${paint(headline, findingColor)}\n` +
+      previousScanLine +
       `  ${paint("SCOPE", 1)}     ${formatCoverageScope({ mode: result.mode, ...result.manifest.scan.scope, explicitExclusions: result.review.excludedPaths.map((pattern) => ({ pattern, reason: "Excluded from review" })) })}\n` +
       (deferred !== undefined
         ? `  ${paint("DEFERRED", 1)}  ${formatItemCount(deferred, "review item")}\n`

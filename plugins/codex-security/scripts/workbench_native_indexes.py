@@ -1,11 +1,12 @@
 """Read-only native findings and repository indexes for the Security workbench."""
 
 import argparse
+import json
 import os
 import sqlite3
 import sys
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from functools import cache
 from itertools import islice
 from pathlib import Path
@@ -112,17 +113,118 @@ def _legacy_generations(
     )
 
 
+def _completed_scans(
+    connection: sqlite3.Connection,
+    identities: RepositoryIdentityCache,
+    scan_scope: RepositoryScanScope | None,
+) -> list[sqlite3.Row]:
+    target_filter, target_values = (
+        scan_scope.sql(supports_generation=identities.supports_generation)
+        if scan_scope is not None
+        else ("1", ())
+    )
+    optional = ("repository_generation", "launch_kind", "completed_at", "completion_sequence")
+    optional_columns = ", ".join(
+        f"scans.{column}" if column in identities.scan_columns else f"NULL AS {column}"
+        for column in optional
+    )
+    return sorted(
+        connection.execute(
+            f"""
+            SELECT scans.target_id, scans.id, scans.started_at, {optional_columns}
+            FROM scans
+            JOIN security_targets AS targets ON targets.id = scans.target_id
+            WHERE scans.status = 'complete' AND {target_filter}
+            """,
+            target_values,
+        ),
+        key=scan_history._scan_completion_order,
+    )
+
+
+def scan_finding_summary(
+    connection: sqlite3.Connection,
+    scan: sqlite3.Row,
+    read_coverage: Callable[[sqlite3.Row], dict[str, Any]],
+) -> dict[str, Any]:
+    """Summarize open identities observed in this scan and its immediate predecessor."""
+    identities = RepositoryIdentityCache(connection)
+    scope = identities.scope_for_scan(scan)
+    scan_id = scan["id"]
+    history = _completed_scans(connection, identities, scope)
+    while history and history[-1]["id"] != scan_id:
+        history.pop()
+    if not history:
+        raise SystemExit("The scan is not a completed scan in this repository.")
+    previous_id = history[-2]["id"] if len(history) > 1 else None
+    cached = connection.execute(
+        "SELECT result_json " + scan_history.COMPARISON_PAIR_SQL, (previous_id, scan_id)
+    ).fetchone()
+    uncertain = scan_history.uncertainty_reasons(
+        json.loads(cached["result_json"]) if cached else None
+    )
+    coverage = read_coverage(scan) if previous_id else {}
+    diff_occurrences = (
+        scan_history.covered_diff_occurrences(connection, previous_id, scan, coverage)
+        if previous_id
+        else None
+    )
+    before = scan_history._scan_findings(connection, previous_id) if previous_id else {}
+    after = scan_history._scan_findings(connection, scan_id)
+    severities: dict[str, int] = {}
+    counts = {"new": 0, "persisting": 0, "unknown": 0, "notObserved": 0}
+    unmatched_before = False
+    unmatched_after = False
+    for finding in _indexed_findings(
+        connection, identities=identities, scan_scope=scope, history=history
+    ):
+        members = finding["matched_occurrence_ids"]
+        previous = [before[key] for key in members if key in before]
+        current = [after[key] for key in members if key in after]
+        if previous and not current:
+            unmatched_before = True
+        if current and not previous:
+            unmatched_after = True
+        if finding["status"] != "open" or not (previous or current):
+            continue
+        status, _ = scan_history.comparison_status(
+            previous, current, uncertain, scan, coverage, diff_occurrences
+        )
+        if current:
+            severity = scan_history.most_severe_occurrence(current)["severity"]
+            severities[severity] = severities.get(severity, 0) + 1
+            counts["persisting" if status == "reopened" else status] += 1
+        elif status == "not_observed":
+            counts["notObserved"] += 1
+
+    # Matching saves a comparison even when it finds no links. Without one,
+    # unmatched identities on both sides could be the same finding renamed.
+    # Two mock scans use deterministic identities and skip semantic matching.
+    mock_pair = (
+        len(history) > 1 and history[-2]["launch_kind"] == history[-1]["launch_kind"] == "mock"
+    )
+    if cached is None and unmatched_before and unmatched_after and not mock_pair:
+        previous_id = None
+        counts.update(unknown=counts["new"], new=0, notObserved=0)
+    return {"previousScanId": previous_id, "severities": severities, **counts}
+
+
 def _indexed_findings(
     connection: sqlite3.Connection,
     *,
     identities: RepositoryIdentityCache | None = None,
     scan_scope: RepositoryScanScope | None = None,
     legacy_generations: dict[str, str] | None = None,
+    history: list[sqlite3.Row] | None = None,
     status_only: bool = False,
 ) -> Iterator[dict[str, Any]]:
     identities = identities or RepositoryIdentityCache(connection)
 
+    selected = json.dumps([row["id"] for row in history]) if history is not None else None
+
     def scope_sql(alias: str) -> tuple[str, tuple[str, ...]]:
+        if selected is not None:
+            return f"{alias}.id IN (SELECT value FROM json_each(?))", (selected,)
         return (
             scan_scope.sql(alias, supports_generation=identities.supports_generation)
             if scan_scope is not None
@@ -180,31 +282,11 @@ def _indexed_findings(
         )
         for match in matches
     )
-    completion_column = (
-        "scans.completion_sequence" if "completion_sequence" in identities.scan_columns else "NULL"
-    )
-    completed_at_column = (
-        "scans.completed_at" if "completed_at" in identities.scan_columns else "NULL"
-    )
-    completed_scans = (
-        []
-        if status_only
-        else sorted(
-            connection.execute(
-                f"""
-            SELECT scans.target_id, scans.id, scans.started_at,
-                {generation_sql("scans")} AS repository_generation,
-                {completed_at_column} AS completed_at,
-                {completion_column} AS completion_sequence
-            FROM scans
-            JOIN security_targets AS targets ON targets.id = scans.target_id
-            WHERE scans.status = 'complete' AND {target_filter}
-            """,
-                target_values,
-            ),
-            key=scan_history._scan_completion_order,
+    completed_scans = history
+    if completed_scans is None:
+        completed_scans = (
+            [] if status_only else _completed_scans(connection, identities, scan_scope)
         )
-    )
     # Keep the sorted position so linked findings can compare repositories
     # without parsing the same completion timestamps for each finding.
     latest_scan_by_repository = {

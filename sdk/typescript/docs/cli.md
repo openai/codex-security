@@ -720,6 +720,15 @@ has a usable threat model, it can save a first draft before validating any
 findings. Deep mode uses repeated discovery workers, then combines and
 validates their findings. Deep scans support repository and path targets.
 
+The terminal summary counts open findings confirmed by this scan and shows
+their current severities. When the CLI can compare this scan with the
+preceding completed scan of the repository, it uses saved identities and
+matches to count findings that are new since that scan or persist across
+both. It also reports uncertain matches when present. If an open finding
+from the previous scan was in scope and went unobserved this time, a second
+line reports how many such findings remain in `findings list`. Use
+`scans compare BEFORE AFTER` to inspect the pair.
+
 `--path` selects files or directories. A finding must have at least one location
 in the selected scope. For a diff, include a location in a changed file, even
 when the finding also covers unchanged supporting code.
@@ -2938,6 +2947,10 @@ Use `scans match --all` to match completed scans in this repository generation, 
 The SDK accepts matching plans with inline findings and asks compatible workbenches to send each scan’s findings once.
 If another process saves a pair while `scans match --all` runs without `--force`,
 the current batch stops without overwriting it. Rerun the command to match the remaining pairs.
+
+If the later scan reviewed a diff, its sealed file inventory establishes which
+paths were in scope. Without that inventory, an absent finding remains unknown.
+
 Comparisons classify findings as new, persisting, reopened, not observed, resolved,
 or unknown. An absent finding in the later scope is not observed; absence alone
 does not verify remediation. A finding is resolved only after it was explicitly

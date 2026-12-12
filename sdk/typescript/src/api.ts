@@ -235,6 +235,7 @@ import { reviewSqliteHome } from "./deduplication/codex-review.js";
 import {
   deferredReviewCount,
   ScanResult,
+  scanFindingSummarySchema,
   type RepositoryFinding,
   type TurnResultMetadata,
   type ScanResultOptions,
@@ -444,6 +445,8 @@ const scanLifecycleSchema = z.object({
 export type ScanLifecycle = Readonly<z.infer<typeof scanLifecycleSchema>>;
 
 export interface ScanOptions extends ScanSettings {
+  /** @internal Request the CLI completion summary from this scan's workbench. */
+  includeFindingSummary?: boolean;
   /** @internal A bounded batch omits unmetered model calls after the scan. */
   skipFindingMatching?: boolean;
   /** Explicit policy for the initial scan and its workers. */
@@ -970,6 +973,7 @@ export class CodexSecurity {
           target: options.target ?? "repository",
           mode: options.mode ?? DEFAULT_SCAN_MODE,
           workflowId: undefined,
+          includeFindingSummary: undefined,
           severityRubric: undefined,
           rubricPath: undefined,
           signal: undefined,
@@ -993,6 +997,7 @@ export class CodexSecurity {
       | "requestedCyberAccessProgram"
       | "sarifPath"
       | "repositoryFindings"
+      | "findingSummary"
       | "ownerSuggestionsPath"
       | "ownerSuggestionsError"
     >;
@@ -1067,6 +1072,7 @@ export class CodexSecurity {
         requestedCyberAccessProgram: result.requestedCyberAccessProgram,
         sarifPath: result.sarifPath,
         repositoryFindings: result.repositoryFindings,
+        findingSummary: result.findingSummary,
         ownerSuggestionsPath: result.ownerSuggestionsPath,
         ownerSuggestionsError: result.ownerSuggestionsError,
       };
@@ -4264,6 +4270,7 @@ export class CodexSecurity {
           "onWarning",
         )(`Could not update repository findings: ${errorMessage(error)}`);
       }
+      await attachFindingSummary(result, options, workbench, workbenchOptions);
       return result;
     } catch (error) {
       // Capture who stopped the scan before cleanup can fire another signal.
@@ -4329,6 +4336,10 @@ export class CodexSecurity {
         !callerSignal.aborted
       ) {
         try {
+          const recoveredWorkbench = {
+            ...activeScan.options,
+            signal: callerSignal,
+          };
           const completion = await workbench(
             { ...activeScan.options, signal: undefined },
             [
@@ -4373,6 +4384,12 @@ export class CodexSecurity {
             completion,
             preparedTargetWarnings,
             failure.message,
+          );
+          await attachFindingSummary(
+            result,
+            options,
+            workbench,
+            recoveredWorkbench,
           );
           return result;
         } catch {}
@@ -5804,6 +5821,7 @@ export class CodexSecurity {
         (args) => workbench(workbenchOptions, args),
         targetId,
       )) as RepositoryFinding[] | undefined;
+      await attachFindingSummary(result, options, workbench, workbenchOptions);
       return result;
     } catch (error) {
       if (activeScan !== undefined) {
@@ -6059,6 +6077,25 @@ export class CodexSecurity {
 
   #requireOpen(): void {
     if (this.#closed) throw new CodexSecurityError("CodexSecurity is closed.");
+  }
+}
+
+async function attachFindingSummary(
+  result: ScanResult,
+  options: ScanOptions,
+  workbench: typeof runWorkbench,
+  workbenchOptions: WorkbenchCommandOptions,
+): Promise<void> {
+  if (!options.includeFindingSummary) return;
+  try {
+    const summary = await workbench(workbenchOptions, [
+      "scan-finding-summary",
+      "--scan-id",
+      result.manifest.scan.id,
+    ]);
+    result.findingSummary = scanFindingSummarySchema.parse(summary);
+  } catch {
+    // A custom plugin may predate the summary query. Current findings are still available.
   }
 }
 

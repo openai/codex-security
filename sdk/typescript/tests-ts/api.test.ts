@@ -139,6 +139,15 @@ import { fail, rejecting, throwing } from "./support/errors.js";
 
 const pythonExecutable = useTestPython();
 
+const currentOnlySummary = {
+  previousScanId: null,
+  severities: { high: 1 },
+  new: 0,
+  persisting: 0,
+  unknown: 1,
+  notObserved: 0,
+};
+
 function workbenchWithFileCount(
   scopeFileCount: number | null,
 ): typeof runWorkbench {
@@ -6711,6 +6720,12 @@ if __name__ == "__main__":
         ...f.dependencies,
         matchFindings,
         runWorkbench: async (options, args, input) => {
+          if (
+            args[0] === "scan-finding-summary" &&
+            failure === "matcher unavailable"
+          ) {
+            return currentOnlySummary;
+          }
           if (args[0] === "list-global-findings") {
             if (failure === "index unavailable") throw new Error(failure);
             if (failure === "projection unavailable")
@@ -6719,7 +6734,10 @@ if __name__ == "__main__":
           return f.dependencies.runWorkbench(options, args, input);
         },
       });
-      const result = await f.run(client);
+      const result = await f.run(client, { includeFindingSummary: true });
+      expect(result.findingSummary).toEqual(
+        failure === "matcher unavailable" ? currentOnlySummary : undefined,
+      );
       expect(result.findings.findings.map((row) => row.findingId)).toContain(
         current.findingId,
       );
@@ -7752,6 +7770,15 @@ if __name__ == "__main__":
         await using client = TestClient.withDependencies({
           ...f.dependencies,
           runWorkbench: async (options, args, input): Promise<JsonObject> => {
+            if (args[0] === "scan-finding-summary") {
+              expect(args).toEqual([
+                "scan-finding-summary",
+                "--scan-id",
+                lifecycle.scanId,
+              ]);
+              expect(options.signal?.aborted).toBe(false);
+              return currentOnlySummary;
+            }
             const result = await f.dependencies.runWorkbench(
               options,
               args,
@@ -7791,6 +7818,7 @@ if __name__ == "__main__":
         });
         const scan = client.run(f.repository, {
           mode: "deep",
+          includeFindingSummary: true,
           maxCostUsd,
           postScanPrompt,
           onLifecycle: (value) => statuses.push(value.status),
@@ -7799,6 +7827,8 @@ if __name__ == "__main__":
         if (completed) {
           const result = await scan;
           expect(result.threadId).toBe("scan-thread");
+          expect(result.findingSummary).toEqual(currentOnlySummary);
+          expect(result.repositoryFindings).toBeUndefined();
           expect(result.findings.findings).toHaveLength(1);
           if (missingWorker) expect(result.cost).toBeNull();
           else expect(result.cost).toMatchObject(cost);

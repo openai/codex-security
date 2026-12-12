@@ -182,26 +182,78 @@ describe("CLI workbench", () => {
     },
   );
   test.each([
+    [0, ""],
     [
-      [true, false],
-      "2 (1 confirmed in latest repository scan; 1 previously found; 2 high)",
+      1,
+      "            1 finding from the previous scan was not seen this time.\n",
     ],
-    [[], "0"],
-    [undefined, "1 (1 high)"],
+    [
+      2,
+      "            2 findings from the previous scan were not seen this time.\n",
+    ],
   ] as const)(
-    "summarizes projected findings %j, falling back to scan results only for absent history",
-    async (confirmed, expected) => {
+    "shows current counts with %i findings missing from the preceding scan",
+    async (notObserved, note) => {
+      const result = fakeResult();
+      result.findingSummary = {
+        previousScanId: "before",
+        severities: { critical: 1, high: 7, medium: 6, informational: 1 },
+        new: 5,
+        persisting: 10,
+        unknown: 0,
+        notObserved,
+      };
+      const stderr = captureCli(main, "stderr");
+      expect(await stderr.run(["scan"], dependencies({ result }))).toBe(0);
+      expect(stderr.text()).toContain(
+        "FINDINGS  15 confirmed (5 new, 10 persisting); 1 critical, 7 high, 6 medium, 1 informational\n" +
+          note +
+          "  SCOPE",
+      );
+    },
+  );
+
+  test("counts open identities with their highest current severity when a plugin lacks comparison support", async () => {
+    const result = fakeResult(["low", "medium", "informational", "critical"]);
+    for (const [index, id] of ["a", "b", "c", "dismissed"].entries())
+      result.findings.findings[index]!.findingId = id;
+    Object.assign(result, {
+      repositoryFindings: [
+        {
+          findingId: "alias",
+          matchedFindingIds: ["alias", "a", "b"],
+          severity: { level: "critical" },
+        },
+        { findingId: "c" },
+        { findingId: "out-of-scope" },
+        { findingId: "older" },
+      ],
+    });
+    const stderr = captureCli(main, "stderr");
+    expect(await stderr.run(["scan"], dependencies({ result }))).toBe(0);
+    expect(stderr.text()).toContain(
+      "FINDINGS  2 confirmed; 1 medium, 1 informational\n  SCOPE",
+    );
+  });
+  test.each([
+    [["scan", "before"], "1 confirmed; 1 high"],
+    [[], "0 confirmed"],
+    [undefined, "1 confirmed; 1 high"],
+  ] as const)(
+    "counts just current findings when scan comparison is unavailable (history %j)",
+    async (scanIds, expected) => {
       const result = fakeResult(["high"]);
-      if (confirmed)
+      result.findings.findings[0]!.findingId = "scan";
+      if (scanIds)
         Object.assign(result, {
-          repositoryFindings: confirmed.map((confirmedInLatestScan) => ({
+          repositoryFindings: scanIds.map((scanId) => ({
             severity: { level: "high" },
-            confirmedInLatestScan,
+            findingId: scanId,
           })),
         });
       const stderr = captureCli(main, "stderr");
       expect(await stderr.run(["scan"], dependencies({ result }))).toBe(0);
-      expect(stderr.text()).toContain(`FINDINGS  ${expected}\n`);
+      expect(stderr.text()).toContain(`FINDINGS  ${expected}\n  SCOPE`);
     },
   );
 

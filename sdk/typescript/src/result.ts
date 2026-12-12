@@ -2,6 +2,7 @@ import { isSafeNonNegativeInteger } from "./value.js";
 import type { ScanPricingContext } from "./cost-model.js";
 import { statSync } from "node:fs";
 import { join } from "node:path";
+import { z } from "zod";
 import type {
   CoverageDocument,
   Finding,
@@ -13,6 +14,7 @@ import type {
 import { estimateScanCost, type ScanCost } from "./cost.js";
 import {
   meetsSeverity,
+  SCAN_SEVERITIES,
   severityThresholdRank,
   type ScanSettings,
 } from "./scan-settings.js";
@@ -44,6 +46,17 @@ export interface RepositoryFinding extends Pick<
   [key: string]: unknown;
 }
 
+const count = z.int().nonnegative();
+/** @internal Open identities at completion and their comparison with the preceding scan. */
+export const scanFindingSummarySchema = z.object({
+  previousScanId: z.string().nullable(),
+  severities: z.partialRecord(z.enum(SCAN_SEVERITIES), count),
+  new: count,
+  persisting: count,
+  unknown: count,
+  notObserved: count,
+});
+
 export interface ScanResultOptions {
   manifest: ScanManifest;
   findings: FindingsDocument;
@@ -60,6 +73,8 @@ export interface ScanResultOptions {
   sarifPath?: string | null;
   threatModelPath?: string | null;
   repositoryFindings?: readonly RepositoryFinding[];
+  /** @internal */
+  findingSummary?: z.infer<typeof scanFindingSummarySchema>;
   ownerSuggestionsPath?: string;
   ownerSuggestionsError?: string;
 }
@@ -85,6 +100,8 @@ export class ScanResult {
   public readonly sarifPath: string | null;
   public readonly threatModelPath: string | null;
   public repositoryFindings: readonly RepositoryFinding[] | undefined;
+  /** @internal */
+  declare findingSummary?: z.infer<typeof scanFindingSummarySchema>;
   public ownerSuggestionsPath: string | undefined;
   public ownerSuggestionsError: string | undefined;
 
@@ -107,6 +124,10 @@ export class ScanResult {
     this.turnResult = options.turnResult;
     this.requestedCyberAccessProgram = options.requestedCyberAccessProgram;
     this.repositoryFindings = options.repositoryFindings;
+    if (options.findingSummary)
+      this.findingSummary = scanFindingSummarySchema.safeParse(
+        options.findingSummary,
+      ).data;
     this.ownerSuggestionsPath = options.ownerSuggestionsPath;
     this.ownerSuggestionsError = options.ownerSuggestionsError;
     this.threatModelPath = options.threatModelPath ?? null;
