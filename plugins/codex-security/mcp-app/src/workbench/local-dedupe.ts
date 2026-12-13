@@ -8,7 +8,7 @@ import {
   stringifyJson,
 } from "../helpers/json";
 import { decodeUtf8 } from "../helpers/utf8";
-import { requireSqliteText } from "./database";
+import { databaseEncoding, requireSqliteText } from "./database";
 import { findingTable, writeFindingState, type Finding } from "./findings";
 import { stableTargetId } from "./migrations";
 
@@ -45,11 +45,6 @@ class LocalDedupeError extends Error {}
 function column(expression: string, name: string): string {
   return `CASE WHEN typeof(${expression}) = 'text' THEN CAST(${expression} AS BLOB)
     ELSE ${expression} END AS ${name}, typeof(${expression}) AS ${name}_type`;
-}
-
-function databaseEncoding(database: DatabaseSync): string {
-  // CAST(TEXT AS BLOB) returns bytes in SQLite's database encoding.
-  return database.prepare("PRAGMA encoding").get()!.encoding as string;
 }
 
 function columnReader(encoding: string) {

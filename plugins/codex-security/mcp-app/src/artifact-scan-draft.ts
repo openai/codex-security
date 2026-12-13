@@ -2458,8 +2458,8 @@ function parseJsonObject(contents: string, label: string): JsonObject {
   return requireObject(parsed, `${label}: stored JSON`);
 }
 
-function draftDigest(
-  documents: ReadonlyArray<readonly [string, string | undefined]>,
+export function draftDigest(
+  documents: ReadonlyArray<readonly [string, string | Buffer | undefined]>,
 ): string {
   const digest = createHash("sha256");
   for (const [name, contents] of documents) {
@@ -2775,7 +2775,7 @@ function findingIdentityCandidate(finding: JsonObject): string | undefined {
   ].find(isNonEmptyString);
 }
 
-function findingCandidateId(finding: JsonObject): string | undefined {
+export function findingCandidateId(finding: JsonObject): string | undefined {
   const extensions = asRecord(finding.extensions);
   return [
     asRecord(finding.provenance)?.candidateId,
@@ -3107,7 +3107,10 @@ function buildScope(
   };
 }
 
-function buildFindings(findings: JsonObject[], mode?: string): JsonObject[] {
+export function buildFindings(
+  findings: JsonObject[],
+  mode?: string,
+): JsonObject[] {
   const anchorCounts = new Map<string, number>();
   const anchors = findings.map((finding, index) => {
     const identitySource =

@@ -160,6 +160,9 @@ export async function workerTurnWasRefused(
     return (
       error.codexErrorInfo === "cyberPolicy" ||
       error.codexErrorInfo === "bioPolicy" ||
+      error.codexErrorInfo === "inferenceHookDenied" ||
+      // Native token refresh failed. A generic HTTP 401 has httpConnectionFailed.
+      error.codexErrorInfo === "unauthorized" ||
       error.codexErrorInfo === "misalignmentPolicyViolation"
     );
   });

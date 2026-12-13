@@ -1,4 +1,9 @@
 import {
+  isScanStart,
+  isHandoffCommand,
+  isFindingAction,
+} from "./src/workbench-operations.js";
+import {
   workbenchArgs,
   type WorkbenchFields,
 } from "./src/workbench-arguments.js";
@@ -53,7 +58,12 @@ import type {
   DeepScanLogEvent,
   DeepScanRunState,
 } from "./src/deep-scan/types.js";
-import { PLUGIN_ROOT, runWorkbench, scanRoot } from "./src/workbench-client.js";
+import {
+  PLUGIN_ROOT,
+  runWorkbench,
+  savedScanCommand,
+  scanRoot,
+} from "./src/workbench-client.js";
 import {
   bindValidationProviderConfiguration,
   validateCompletedScan,
@@ -64,6 +74,11 @@ import {
   validationProviderFromConfiguration,
   type ValidationProviderConfiguration,
 } from "#validation-runtime";
+
+import {
+  phaseSchema,
+  phaseProgressUnitSchema,
+} from "./src/workbench/scan-progress.js";
 
 const USER_INPUT_WAIT_TIMEOUT_MS = 14 * 60 * 1000;
 const trimmedText = z.string().trim();
@@ -373,29 +388,13 @@ const appScanContextUpdateSchema = {
   ...scanSchema,
   userContext: trimmedText,
 };
-const phaseProgressUnitSchema = z.enum([
-  "checks",
-  "threat_surfaces",
-  "review_receipts",
-  "candidate_findings",
-  "validated_findings",
-  "report_artifacts",
-]);
 const progressSchema = {
   deepReviewPass: positiveInteger
     .optional()
     .describe(
       "Current Deep Scan discovery pass. Send it when starting each pass together with that pass's total and zero completed items.",
     ),
-  phase: z
-    .enum([
-      "preflight",
-      "threat_model",
-      "discovery",
-      "validation",
-      "attack_path",
-      "reporting",
-    ])
+  phase: phaseSchema
     .optional()
     .describe(
       "Current workflow phase. Send it immediately when the scan enters a new phase so persisted progress advances.",
@@ -583,7 +582,10 @@ export function createCodexSecurityServer(): McpServer {
   >();
   // Serialize start-or-join so a scan creates only one coordinator.
   const deepScanStartLock = new AsyncLock();
-  const deepScanStore = new WorkbenchDeepScanStore(runWorkbench);
+  const deepScanStore = new WorkbenchDeepScanStore(
+    runWorkbench,
+    savedScanCommand,
+  );
   const authenticatedArtifactClaims = new Map<
     string,
     {
@@ -1202,6 +1204,7 @@ export function createCodexSecurityServer(): McpServer {
           registry: deepScanCoordinators,
           store: deepScanStore,
           runWorkbench,
+          savedScanCommand,
           ...modelSettings,
           parentSandbox,
           parentTurn: codexParentTurnFromExtra(extra),
@@ -1409,7 +1412,7 @@ export function createCodexSecurityServer(): McpServer {
     ),
   );
 
-  registerScanHandoffTools(server, { appMeta, runWorkbench, workspaceResult });
+  registerScanHandoffTools(server, { appMeta, workbench, workspaceResult });
 
   server.registerTool(
     "get_codex_security_scan",
@@ -1938,6 +1941,7 @@ export function createCodexSecurityServer(): McpServer {
   registerFindingIssueTools(server, runWorkbench);
   registerCompactArtifactTools(server, {
     runWorkbench,
+    savedScanCommand,
     threadIdFromExtra,
     pluginRoot: PLUGIN_ROOT,
     resolveScanRoot: scanRoot,
@@ -2420,6 +2424,31 @@ function workbench(
   fields: WorkbenchFields,
   input?: string | Buffer,
 ) {
+  if (
+    isFindingAction(command) ||
+    (process.platform === "linux" && isScanStart(command)) ||
+    command === "list-scans" ||
+    command === "rename-scan" ||
+    (process.platform === "linux" &&
+      (command === "inspect-target" ||
+        command === "inspect-setup" ||
+        command === "get-workspace" ||
+        command === "create-workspace" ||
+        command === "save-workspace")) ||
+    command === "get-scan" ||
+    (command === "complete-scan" && process.platform === "linux") ||
+    isHandoffCommand(command) ||
+    command === "cancel-scan" ||
+    command === "recover-scan-results" ||
+    command === "fail-scan" ||
+    (command === "export-findings" && process.platform === "linux") ||
+    command === "list-findings" ||
+    command === "acknowledge-deep-scan-result" ||
+    command === "list-global-findings" ||
+    command === "list-repositories" ||
+    (command === "update-progress" && fields.modelUpdate)
+  )
+    return savedScanCommand(command, fields, undefined, input);
   return runWorkbench(workbenchArgs(command, fields), input);
 }
 
