@@ -13,6 +13,7 @@ import {
   relativePath,
   reportableScannerSeverity,
   requiredText,
+  scannerPrimaryUrl,
   sarifRunRepositories,
   strings,
   directSarifLocation,
@@ -323,7 +324,7 @@ export function normalizeEndorSarif(
       return validateExternalEvidence(
         {
           title: text(short["text"]) ?? text(rule?.["name"]) ?? ruleId,
-          url: text(properties["finding-url"]),
+          url: scannerPrimaryUrl(properties["finding-url"], "Endor"),
           description: [
             text(message["markdown"]) ?? text(message["text"]),
             text(full["text"]),
