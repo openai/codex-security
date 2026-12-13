@@ -1,11 +1,15 @@
+import { randomBytes } from "node:crypto";
 import {
   closeSync,
   mkdirSync,
   openSync,
   readFileSync,
   readSync,
+  renameSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { dirname, sep } from "node:path";
 import { decodePosixBytes, encodePosixPath } from "./posix-path.ts";
 import { escapeControls } from "./json.ts";
 import {
@@ -43,6 +47,10 @@ export function normalizePath(path: string): string {
 
 export const fsPath = (path: string) =>
   process.platform === "win32" ? windowsPathForFs(path) : encodePosixPath(path);
+
+// Keep link/.. components intact until the filesystem resolves them.
+export const append = (parent: string, child: string) =>
+  `${parent || "."}${parent.endsWith(sep) ? "" : sep}${child}`;
 
 export function resolvedPathText(path: string, strict = true): string {
   if (process.platform === "win32")
@@ -164,19 +172,41 @@ export function mkdir(path: string): void {
   mkdirSync(fsPath(path), { recursive: true });
 }
 
-export function writeFile(
-  path: string,
-  chunks: Iterable<Buffer>,
-  exclusive = false,
-): void {
-  const descriptor = openSync(
-    fsPath(path),
-    exclusive ? "wx" : "w",
-    exclusive ? 0o600 : undefined,
-  );
+function writeChunks(descriptor: number, chunks: Iterable<Buffer | string>) {
   try {
     for (const chunk of chunks) writeFileSync(descriptor, chunk);
   } finally {
     closeSync(descriptor);
+  }
+}
+
+export function writeFile(path: string, chunks: Iterable<Buffer>): void {
+  writeChunks(openSync(fsPath(path), "w"), chunks);
+}
+
+export function replaceFile(
+  output: string,
+  chunks: Iterable<Buffer | string>,
+  warningLabel?: string,
+): void {
+  const directory = dirname(output);
+  mkdir(directory);
+  const temporary = fsPath(
+    append(directory, `.${randomBytes(12).toString("base64url")}.tmp`),
+  );
+  const descriptor = openSync(temporary, "wx", 0o600);
+  try {
+    writeChunks(descriptor, chunks);
+    renameSync(temporary, fsPath(output));
+  } catch (error) {
+    try {
+      unlinkSync(temporary);
+    } catch (cleanup) {
+      if (warningLabel && (cleanup as NodeJS.ErrnoException).code !== "ENOENT")
+        console.error(
+          `${warningLabel}: Could not remove temporary file: ${escapeControls((cleanup as Error).message)}`,
+        );
+    }
+    throw error;
   }
 }

@@ -126,7 +126,6 @@ function fixture() {
     TMPDIR: temp,
     CX_CONFIG_FILE_PATH: config,
     PATH: source,
-    PYTHON: "unavailable",
   };
   const opts = { cwd: source, env, encoding: "utf8", timeout: 12_000 } as const;
   const invoke = join(root, "invocation.json");

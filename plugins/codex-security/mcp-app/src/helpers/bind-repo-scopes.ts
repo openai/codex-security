@@ -19,13 +19,13 @@ export function bindRepoScopesCommand(
     "usage: launch_codex_security_mcp[.cmd] --helper bind-repo-scopes [-h] --scopes-file PATH --manifest PATH";
   try {
     const values = argumentsFor(args, required);
-    if (values.help) {
+    if (!values) {
       print(
         `${usage}\n\nCopy SDK scoped-path targets into the unsealed manifest.\n\noptions:\n  -h, --help  show this help message and exit\n${required.map((name) => `  --${name} PATH`).join("\n")}`,
       );
       return 0;
     }
-    const scopesPath = worklistPath(values["scopes-file"] as string, posixHome);
+    const scopesPath = worklistPath(values["scopes-file"]!, posixHome);
     let scopes: unknown;
     try {
       scopes = read(scopesPath);
@@ -40,7 +40,7 @@ export function bindRepoScopesCommand(
       throw new Error(
         `Scopes file must contain a non-empty JSON string array: ${scopesPath}`,
       );
-    const manifestPath = worklistPath(values.manifest as string, posixHome);
+    const manifestPath = worklistPath(values.manifest!, posixHome);
     let manifest: unknown;
     try {
       manifest = read(manifestPath);

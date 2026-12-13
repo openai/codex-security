@@ -118,7 +118,7 @@ test("inline validation preserves completion fields and omits private paths from
   compare("missing_artifact", "report.md");
 }, 120000);
 
-test("the installed launcher validates a scan without Python", () => {
+test("the installed launcher validates a completed example scan", () => {
   const args = [
     "--helper",
     "validate-scan-contract",
@@ -140,7 +140,6 @@ test("the installed launcher validates a scan without Python", () => {
       env: {
         ...process.env,
         CODEX_MCP_NODE_PATH: Bun.which("node")!,
-        PYTHON: join(PLUGIN_ROOT, "unavailable"),
       },
     },
   );

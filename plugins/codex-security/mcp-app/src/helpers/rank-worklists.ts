@@ -93,30 +93,29 @@ export class ArgumentError extends Error {}
 export function argumentsFor(
   args: string[],
   required: readonly string[],
-): Record<string, string | true> {
+  optional: readonly string[] = [],
+) {
   try {
-    const { values }: { values: Record<string, string | boolean | undefined> } =
-      parseArgs({
-        args,
-        options: {
-          ...Object.fromEntries(
-            required.map((name) => [name, { type: "string" as const }]),
-          ),
-          help: { type: "boolean", short: "h" },
-        },
-      });
-    if (values.help) return { help: true };
-    const missing = required.filter((name) => values[name] === undefined);
+    const { values } = parseArgs({
+      args,
+      options: {
+        ...Object.fromEntries(
+          [...required, ...optional].map((name) => [
+            name,
+            { type: "string" as const },
+          ]),
+        ),
+        help: { type: "boolean", short: "h" },
+      },
+    });
+    if (values.help) return;
+    const fields = values as Record<string, string | undefined>;
+    const missing = required.filter((name) => fields[name] === undefined);
     if (missing.length)
       throw new Error(
         `Missing required options: ${missing.map((name) => `--${name}`).join(", ")}`,
       );
-    const result: Record<string, string | true> = {};
-    for (const [name, value] of Object.entries(values)) {
-      if (typeof value !== "string") continue;
-      result[name] = value;
-    }
-    return result;
+    return fields;
   } catch (error) {
     throw new ArgumentError(
       error instanceof Error ? error.message : String(error),

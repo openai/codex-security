@@ -1,3 +1,4 @@
+import { invalidUtf8Offsets } from "./utf8.ts";
 import { isUtf8 } from "node:buffer";
 import { lstatSync, realpathSync } from "node:fs";
 import { posix } from "node:path";
@@ -5,31 +6,16 @@ import { posix } from "node:path";
 export function decodePosixBytes(bytes: Buffer): string {
   // Node 20's fatal TextDecoder can replace invalid bytes in longer inputs.
   if (isUtf8(bytes)) return bytes.toString("utf8");
-  // A bounded source preview can end partway through a UTF-8 character.
-  // Decode the complete prefix at once and leave up to three bytes to escape.
-  let offset = 0;
-  for (let tail = 1; tail <= 3 && tail < bytes.length; tail++) {
-    if (isUtf8(bytes.subarray(0, bytes.length - tail))) {
-      offset = bytes.length - tail;
-      break;
-    }
+  // Escape only undecodable bytes, keeping each valid span intact.
+  let value = "";
+  let start = 0;
+  for (const index of invalidUtf8Offsets(bytes)) {
+    value +=
+      bytes.toString("utf8", start, index) +
+      String.fromCharCode(0xdc00 + bytes[index]!);
+    start = index + 1;
   }
-  let value = bytes.toString("utf8", 0, offset);
-  // Preserve undecodable POSIX bytes as lone low surrogates.
-  while (offset < bytes.length) {
-    let decoded = false;
-    for (let size = 1; size <= 4 && offset + size <= bytes.length; size++) {
-      const part = bytes.subarray(offset, offset + size);
-      if (isUtf8(part)) {
-        value += part.toString("utf8");
-        offset += size;
-        decoded = true;
-        break;
-      }
-    }
-    if (!decoded) value += String.fromCharCode(0xdc00 + bytes[offset++]!);
-  }
-  return value;
+  return value + bytes.toString("utf8", start);
 }
 
 export function encodePosixPath(value: string): Buffer {

@@ -49,8 +49,8 @@ The MCP `typecheck` command checks that the generated resources are current. SDK
 
 `pnpm --dir sdk/typescript run generate:models` also copies workbench argument
 encoding and executable path handling from the plugin source into the SDK. Edit the
-plugin helper, then regenerate its SDK copy. Historical finding normalization is
-maintained in the SDK.
+plugin helper, then regenerate its SDK copy. The plugin normalizes historical
+findings in `mcp-app/src/finding-normalization.ts`.
 `pnpm --dir sdk/typescript run types` checks freshness.
 
 The SDK build reads Deep Scan setting names from

@@ -491,7 +491,7 @@ test("invalid UTF-8 diagnostics include the byte offset before checking quotatio
     Buffer.from([0xe2, 0x82, 0xff]),
   ]);
   inputs(fixture().model, bytes).fail(
-    "bytes in position 8201-8202: invalid continuation byte",
+    "Invalid UTF-8 byte 0xe2 in position 8201",
   );
 });
 
@@ -692,7 +692,7 @@ test("citations and hashes preserve exact UTF-8 lines including mixed and unterm
   }
 });
 
-test("installed build-explorer skill command works with Python unavailable", async () => {
+test("installed build-explorer skill command preserves literal paths", async () => {
   const { model, assessment } = browserFixture();
   const { root, modelPath, assessmentPath } = inputs(model, assessment);
   const output = join(
@@ -705,10 +705,7 @@ test("installed build-explorer skill command works with Python unavailable", asy
     "<threat-model.md>": assessmentPath,
     "<explorer.html>": output,
   };
-  const env = {
-    PYTHON: join(root, "unavailable-python"),
-    CODEX_MCP_NODE_PATH: node,
-  };
+  const env = { CODEX_MCP_NODE_PATH: node };
   const verify = () => {
     const html = readFileSync(output, "utf8");
     expect(data(html, "model-data")).toEqual(model);

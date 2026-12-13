@@ -7,12 +7,10 @@ import {
 } from "node:fs";
 import { dirname, isAbsolute, parse, relative, sep } from "node:path";
 import { decodePosixBytes } from "./posix-path.ts";
-import { fsPath, isMissingPathError } from "./helper-files.ts";
+import { append, fsPath, isMissingPathError } from "./helper-files.ts";
 
 export const windows = process.platform === "win32";
-export { fsPath };
-export const append = (parent: string, child: string) =>
-  `${parent || "."}${parent.endsWith(sep) ? "" : sep}${child}`;
+export { append, fsPath };
 export const stat = (path: string) => statSync(fsPath(path));
 export const lstat = (path: string) => lstatSync(fsPath(path));
 export function exists(path: string): boolean {
@@ -82,16 +80,14 @@ export function linkedParent(scope: string, path: string): boolean {
   return false;
 }
 export const sourceMetadata = new Set([".git", ".svn"]);
-export function* walk(
-  path: string,
-  skipMetadata = false,
-  ignoreDirectoryReadErrors = false,
-): Iterable<string> {
+export function isSourceMetadata(path: string): boolean {
+  return path.split("/").some((part) => sourceMetadata.has(part));
+}
+export function* walk(path: string, skipMetadata: boolean): Iterable<string> {
   let names: Buffer[];
   try {
     names = readdirSync(fsPath(path), { encoding: "buffer" });
-  } catch (error) {
-    if (!ignoreDirectoryReadErrors) throw error;
+  } catch {
     return;
   }
   const children = names
@@ -101,8 +97,7 @@ export function* walk(
   yield* children;
   for (const child of children) {
     const info = lstat(child);
-    if (info.isDirectory())
-      yield* walk(child, skipMetadata, ignoreDirectoryReadErrors);
+    if (info.isDirectory()) yield* walk(child, skipMetadata);
   }
 }
 export function executable(path: string): boolean {

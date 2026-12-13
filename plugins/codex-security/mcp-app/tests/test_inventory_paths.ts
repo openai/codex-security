@@ -30,6 +30,31 @@ function publishMock(t: TestContext) {
   });
 }
 
+test("inventory keeps a competing writer's temporary file", async (t) => {
+  const { generateInventory } = await importSource(
+    "src/helpers/generate-inventory.ts",
+    { define },
+  );
+  const repo = directory(t);
+  const options = { repo, scope: ".git", out: join(repo, "inventory") };
+  fs.mkdirSync(join(repo, options.scope));
+  const open = fs.openSync;
+  let occupied: fs.PathLike | undefined;
+  t.mock.method(fs, "openSync", (...args: Parameters<typeof open>) => {
+    if (args[1] === "wx") {
+      occupied = args[0];
+      fs.writeFileSync(occupied, "other writer");
+    }
+    return open(...args);
+  });
+  publishMock(t);
+  await assert.rejects(generateInventory("generate-in-scope-files", options), {
+    code: "EEXIST",
+  });
+  assert.ok(occupied);
+  assert.equal(fs.readFileSync(occupied, "utf8"), "other writer");
+});
+
 test(
   "both named and numeric exec-format errors dispatch text through the shell",
   posix,

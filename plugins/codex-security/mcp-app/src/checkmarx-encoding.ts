@@ -39,6 +39,8 @@ function* reportBlocks(chunks: Iterable<Buffer>) {
 
 export function reportEncoding(bytes: Buffer) {
   const detected = initialEncoding(bytes);
+  const utf8Bom = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+  if (detected === "utf-8" && bytes[utf8Bom ? 3 : 0] !== 0x3c) return detected;
   const end = bytes.indexOf(0x3e);
   if (end < 0) return detected;
   const header = new TextDecoder(detected).decode(bytes.subarray(0, end));
@@ -50,7 +52,6 @@ export function reportEncoding(bytes: Buffer) {
     return detected;
   const encoding = label.replace(/^utf(8|16)/u, "utf-$1");
   if (encoding === detected) return detected;
-  const utf8Bom = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
   if (detected === "utf-8" && !utf8Bom) {
     if (/^(us-)?ascii$/u.test(label)) return "ascii";
     if (/^(iso[-_]?8859[-_]?1|latin-?1)$/u.test(label)) return "latin1";

@@ -1,3 +1,4 @@
+import { invalidUtf8Offsets } from "./utf8.js";
 import { isUtf8 } from "node:buffer";
 import { hash } from "node:crypto";
 import { hasRequiredFindingText } from "../contract-values";
@@ -538,29 +539,13 @@ function* connectorWarnings(graph: Graph): Generator<string> {
 }
 
 function strictText(bytes: Buffer) {
-  if (isUtf8(bytes)) return bytes.toString("utf8");
-  // Track the start of each code point until the decoder encounters the first error.
-  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-  let start = 0;
-  let end = 0;
-  let reason = "unexpected end of data";
-  try {
-    for (; end < bytes.length; end++) {
-      const ascii = start === end && bytes[end]! < 0x80;
-      if (
-        ascii ||
-        decoder.decode(bytes.subarray(end, end + 1), { stream: true })
-      )
-        start = end + 1;
-    }
-  } catch {
-    reason = end === start ? "invalid start byte" : "invalid continuation byte";
+  if (!isUtf8(bytes)) {
+    for (const index of invalidUtf8Offsets(bytes))
+      fail(
+        `Invalid UTF-8 byte 0x${bytes[index]!.toString(16)} in position ${index}`,
+      );
   }
-  const location =
-    end <= start + 1
-      ? `byte 0x${bytes[start].toString(16)} in position ${start}`
-      : `bytes in position ${start}-${end - 1}`;
-  throw new Error(`'utf-8' codec can't decode ${location}: ${reason}`);
+  return bytes.toString("utf8");
 }
 
 // Match the existing explorer's json.dumps(..., ensure_ascii=False) output.

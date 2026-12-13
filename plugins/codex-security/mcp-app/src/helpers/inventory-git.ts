@@ -1,3 +1,4 @@
+import { isWithin } from "../trusted-executable.ts";
 import { worktreeConfig } from "../git-worktree.ts";
 import {
   environmentValue,
@@ -46,6 +47,7 @@ import {
   exists,
   fsPath,
   inside,
+  isSourceMetadata,
   linkedParent,
   lstat,
   regular,
@@ -93,7 +95,7 @@ function selectedBundledRipgrep(
   if (!codex) return false;
   try {
     const binary = canonical(codex);
-    if (!isRepositoryPath(protectedRoot, binary)) return false;
+    if (!isWithin(protectedRoot, binary)) return false;
     return sameFile(
       candidate,
       append(
@@ -111,15 +113,6 @@ function protectedToolRoot(target: string): string {
   for (const ancestor of ancestors(root))
     if (exists(append(ancestor, ".git"))) root = ancestor;
   return root;
-}
-
-function isRepositoryPath(root: string, path: string): boolean {
-  try {
-    inside(root, path);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 // The kernel can dispatch a shebang or the POSIX shell can interpret an
@@ -539,7 +532,7 @@ function* trustedTools(
         });
   const cwd = name === "git" ? process.cwd() : target;
   const pathAllowed = campaignPathCheck(
-    (path) => isRepositoryPath(protectedRoot, path),
+    (path) => isWithin(protectedRoot, path),
     cwd,
   );
   const interpreterAllowed =
@@ -561,7 +554,7 @@ function* trustedTools(
       if (
         !windows &&
         name === "rg" &&
-        !isRepositoryPath(protectedRoot, resolve(candidate))
+        !isWithin(protectedRoot, resolve(candidate))
       ) {
         const code = (error as NodeJS.ErrnoException).code;
         if (code === "EACCES" || code === "EPERM") lookupDenied = true;
@@ -577,11 +570,9 @@ function* trustedTools(
       continue;
     // POSIX resolves each symlink before a following "..".
     const inRepository =
-      [invocation, resolved].some((path) =>
-        isRepositoryPath(protectedRoot, path),
-      ) ||
+      [invocation, resolved].some((path) => isWithin(protectedRoot, path)) ||
       (windows
-        ? isRepositoryPath(protectedRoot, resolve(candidate))
+        ? isWithin(protectedRoot, resolve(candidate))
         : !pathAllowed(candidate));
     if (
       (inRepository &&
@@ -1070,18 +1061,16 @@ export async function directoryPaths(
         nestedRoot.status === 0 && sameFile(gitLine(nestedRoot.stdout), path)
           ? await directoryPaths(path)
           : undefined;
-      for (const child of nested ?? walk(path, true, true)) found.add(child);
+      for (const child of nested ?? walk(path, true)) found.add(child);
     }
   }
   return [...found];
 }
 
-export interface Change {
-  path: string;
-  status: string;
-}
-async function changed(repo: string, args: string[]): Promise<Change[]> {
-  const result = await git(repo, [
+type Change = [path: string, status: string];
+
+export function diffArgs(args: string[]) {
+  return [
     "diff",
     "--ignore-submodules=all",
     "--raw",
@@ -1089,7 +1078,38 @@ async function changed(repo: string, args: string[]): Promise<Change[]> {
     "--diff-filter=ACMRDT",
     ...args,
     "--",
-  ]);
+  ];
+}
+
+export function diffEntries(fields: string[]) {
+  const entries: Change[] = [];
+  for (let index = 0; index < fields.length;) {
+    const [before, after, , , operation] = fields[index++].split(" ");
+    const status = operation[0];
+    // Keep the removed regular path even when Git detects a rename.
+    const regular = before.startsWith(":100");
+    if (status === "R" && regular) entries.push([fields[index], "D"]);
+    if (status === "R" || status === "C") index++;
+    const path = fields[index++];
+    if (!path) throw new Error("Missing path in Git diff");
+    if (after.startsWith("100")) entries.push([path, status]);
+    else if (regular && (status === "D" || status === "T"))
+      entries.push([path, "D"]);
+  }
+  return entries;
+}
+
+export function worktreeDiff(staged: Change[], current: Change[]) {
+  // A staged removal may have been undone. Keep removals from the worktree.
+  const files = new Map<string, string>();
+  for (const [path, status] of staged)
+    if (status !== "D") files.set(path, status);
+  for (const [path, status] of current) files.set(path, status);
+  return files;
+}
+
+async function changed(repo: string, args: string[]) {
+  const result = await git(repo, diffArgs(args));
   if (result.status !== 0 && result.stderr.trim()) {
     const detail = result.stderr
       .trim()
@@ -1102,23 +1122,9 @@ async function changed(repo: string, args: string[]): Promise<Change[]> {
       `Git diff failed with ${result.signal ?? `exit code ${result.status}`}: ${detail}`,
     );
   }
-  const fields = paths(requireSuccess(result));
-  const changes: Change[] = [];
-  for (let index = 0; index < fields.length;) {
-    const metadata = fields[index++]!.split(" "),
-      status = metadata.at(-1)![0]!;
-    // Keep the removed regular path even when Git detects a rename.
-    const wasFile = metadata[0]!.startsWith(":100");
-    if (status === "R" && wasFile)
-      changes.push({ path: fields[index]!, status: "D" });
-    if (status === "C" || status === "R") index++;
-    const path = fields[index++]!;
-    if (metadata[1]!.startsWith("100")) changes.push({ path, status });
-    else if (wasFile && (status === "D" || status === "T"))
-      changes.push({ path, status: "D" });
-  }
-  return changes;
+  return diffEntries(paths(requireSuccess(result)));
 }
+
 export async function changedPaths(
   repo: string,
   base: string,
@@ -1126,16 +1132,8 @@ export async function changedPaths(
   mode: string,
 ): Promise<Change[]> {
   if (mode === "revisions") return changed(repo, [`${base}..${head}`]);
-  // A staged removal may have been undone. Take removals only from the
-  // diff between the baseline and the working tree.
-  const result = new Map<string, string>();
-  for (const { path, status } of await changed(repo, ["--cached", base])) {
-    if (status !== "D") result.set(path, status);
-  }
-  for (const { path, status } of await changed(repo, [base]))
-    result.set(path, status);
   function localStatus(path: string, status: string): string | undefined {
-    if (path.split("/").some((part) => sourceMetadata.has(part))) return;
+    if (isSourceMetadata(path)) return;
     if (status === "D") return status;
     const absolute = append(repo, path);
     try {
@@ -1147,10 +1145,14 @@ export async function changedPaths(
     }
   }
 
-  const selected = new Map<string, string>();
-  for (const [path, status] of result) {
+  const selected = worktreeDiff(
+    await changed(repo, ["--cached", base]),
+    await changed(repo, [base]),
+  );
+  for (const [path, status] of selected) {
     const chosen = localStatus(path, status);
     if (chosen) selected.set(path, chosen);
+    else selected.delete(path);
   }
   for (const path of paths(
     requireSuccess(
@@ -1163,7 +1165,7 @@ export async function changedPaths(
     }
     // Git reports an untracked nested repository as a single directory.
     // Use the nested index and ignore rules, just like a directory scan.
-    if (path.split("/").some((part) => sourceMetadata.has(part))) continue;
+    if (isSourceMetadata(path)) continue;
     const directory = append(repo, path.slice(0, -1));
     if (linkedParent(repo, directory) || !lstat(directory).isDirectory())
       continue;
@@ -1175,7 +1177,7 @@ export async function changedPaths(
       if (localStatus(name, "A")) selected.set(name, "A");
     }
   }
-  return [...selected].map(([path, status]) => ({ path, status }));
+  return [...selected];
 }
 
 interface BlobPreview {
