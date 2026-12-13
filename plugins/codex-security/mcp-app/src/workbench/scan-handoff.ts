@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
-import { openWorkbenchDatabase } from "./database";
+import { withWorkbenchDatabase } from "./database";
 import { defaultPluginRoot } from "../helpers/helper-files";
 import { requireFiniteNumbers } from "../helpers/json";
 import { scanContext, scanResult, workspaceState } from "./scan-context";
@@ -321,8 +321,7 @@ export async function handoffCommand(
   command: HandoffCommand,
   payload: unknown,
 ) {
-  const database = await openWorkbenchDatabase(path, { deferred: true });
-  try {
+  return withWorkbenchDatabase(path, { deferred: true }, async (database) => {
     database.exec("BEGIN IMMEDIATE");
     const action = await transition(database, command, payload);
     if (typeof action === "function") {
@@ -334,7 +333,5 @@ export async function handoffCommand(
     requireFiniteNumbers(result);
     database.exec("COMMIT");
     return result;
-  } finally {
-    database.close();
-  }
+  });
 }

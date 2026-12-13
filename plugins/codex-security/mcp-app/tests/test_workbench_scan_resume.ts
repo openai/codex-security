@@ -9,7 +9,8 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { join, sep } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
+import type { Registration } from "../src/workbench/scan-registration.ts";
 import {
   bundledMcpDefine,
   importPluginSource,
@@ -269,33 +270,42 @@ for (const inline of [false, true])
     },
   );
 
-test(
-  "archive registration moves the artifact index and rolls back failed replacement",
-  linux,
-  async (t) => {
-    const {
-      state,
-      openDatabase,
-      scanRoot,
-      targetPath: repository,
-    } = await createWorkbenchFixture(t);
-    const scanDir = join(scanRoot, "output");
-    await mkdir(scanDir, { recursive: true, mode: 0o700 });
-    const registration = JSON.stringify({
-      recipe: {
-        repository,
-        mode: "deep",
-        config: {},
-        target: { kind: "repository", paths: [] },
-      },
-    });
-    const register = (flags: object = {}) =>
+async function archiveFixture(
+  t: TestContext,
+  mode: "deep" | "standard",
+  name = "output",
+) {
+  const fixture = await createWorkbenchFixture(t);
+  const { state, scanRoot, targetPath: repository } = fixture;
+  const scanDir = join(scanRoot, name);
+  const registration = JSON.stringify({
+    recipe: {
+      repository,
+      mode,
+      config: {},
+      target: { kind: "repository", paths: [] },
+    },
+  });
+  return {
+    ...fixture,
+    scanDir,
+    register: (flags: Partial<Registration> = {}) =>
       registerCliScan(join(state, "workbench.sqlite3"), {
         repository,
         scanDir,
         registration,
         ...flags,
-      });
+      }),
+  };
+}
+
+test(
+  "archive registration moves the artifact index and rolls back failed replacement",
+  linux,
+  async (t) => {
+    const { state, openDatabase, scanRoot, scanDir, register } =
+      await archiveFixture(t, "deep");
+    await mkdir(scanDir, { recursive: true, mode: 0o700 });
     const { scanId } = await register();
     const db = openDatabase(),
       artifact = join(scanDir, "report.md");
@@ -348,28 +358,13 @@ test(
   "archive and restore preserve nested scans and completion locks",
   linux,
   async (t) => {
-    const {
-      state,
-      openDatabase,
-      scanRoot,
-      targetPath: repository,
-    } = await createWorkbenchFixture(t);
-    const scanDir = join(scanRoot, "output");
+    const fixture = await archiveFixture(t, "standard");
+    const { state, openDatabase, scanDir } = fixture;
     const archivedScanDir = scanDir + ".previous-client";
     const child = join(archivedScanDir, "child");
-    const registration = JSON.stringify({
-      recipe: {
-        repository,
-        mode: "standard",
-        config: {},
-        target: { kind: "repository", paths: [] },
-      },
-    });
     const register = (dir: string, sibling?: string) =>
-      registerCliScan(join(state, "workbench.sqlite3"), {
-        repository,
+      fixture.register({
         scanDir: dir,
-        registration,
         archiveExisting: true,
         archivedScanDir: sibling,
       });
@@ -408,28 +403,13 @@ test(
   "direct and CLI restore agree on the full digest of a long output name",
   linux,
   async (t) => {
-    const {
-      state,
-      openDatabase,
-      scanRoot,
-      targetPath: repository,
-      runWorkbench,
-    } = await createWorkbenchFixture(t);
-    const scanDir = join(scanRoot, "é".repeat(125));
+    const { scanDir, openDatabase, register, runWorkbench } =
+      await archiveFixture(t, "standard", "é".repeat(125));
     await mkdir(scanDir, { recursive: true, mode: 0o700 });
     await writeFile(join(scanDir, "marker"), "saved");
-    const registration = JSON.stringify({
-      recipe: {
-        repository,
-        mode: "standard",
-        config: {},
-        target: { kind: "repository", paths: [] },
-      },
+    const { scanId, archivedScanDir } = await register({
+      archiveExisting: true,
     });
-    const { scanId, archivedScanDir } = await registerCliScan(
-      join(state, "workbench.sqlite3"),
-      { repository, scanDir, registration, archiveExisting: true },
-    );
     const expected = await runWorkbench([
       "restore-cli-scan-archive",
       "--scan-dir",
@@ -459,27 +439,14 @@ test(
   linux,
   async (t) => {
     const {
-      state,
-      openDatabase,
-      scanRoot,
-      targetPath: repository,
-    } = await createWorkbenchFixture(t);
-    const scanDir = join(scanRoot, "output"),
-      archivedScanDir = scanDir + ".previous-one";
-    await mkdir(scanDir, { recursive: true, mode: 0o700 });
-    const registration = JSON.stringify({
-      recipe: {
-        repository,
-        mode: "standard",
-        config: {},
-        target: { kind: "repository", paths: [] },
-      },
-    });
-    const { scanId } = await registerCliScan(join(state, "workbench.sqlite3"), {
-      repository,
       scanDir,
-      registration,
-    });
+      openDatabase,
+      targetPath: repository,
+      register,
+    } = await archiveFixture(t, "standard");
+    const archivedScanDir = scanDir + ".previous-one";
+    await mkdir(scanDir, { recursive: true, mode: 0o700 });
+    const { scanId } = await register();
     const db = openDatabase();
     await mkdir(archivedScanDir, { mode: 0o700 });
     await writeFile(join(archivedScanDir, "file"), "old");
@@ -487,47 +454,25 @@ test(
       restoreArchive(db, { scanDir, archivedScanDir }).disposition,
       "ownership-changed",
     );
-    assert.throws(
-      () =>
-        restoreArchive(db, {
-          scanDir,
-          archivedScanDir: repository,
-          previousScanId: scanId,
-        }),
-      /previous sibling/,
-    );
+    const restore = (sibling = archivedScanDir) =>
+      restoreArchive(db, {
+        scanDir,
+        archivedScanDir: sibling,
+        previousScanId: scanId,
+      });
+    assert.throws(() => restore(repository), /previous sibling/);
     const roots = db.prepare(
       "UPDATE workspaces SET rejected_checkout_roots_json=?",
     );
     for (const invalid of ["[]", "null", "{", '["relative"]']) {
       roots.run(invalid);
-      assert.throws(
-        () =>
-          restoreArchive(db, {
-            scanDir,
-            archivedScanDir,
-            previousScanId: scanId,
-          }),
-        /saved checkout boundaries/,
-      );
+      assert.throws(restore, /saved checkout boundaries/);
     }
     roots.run(JSON.stringify([join(archivedScanDir, "checkout")]));
-    assert.throws(
-      () =>
-        restoreArchive(db, {
-          scanDir,
-          archivedScanDir,
-          previousScanId: scanId,
-        }),
-      /containing a saved checkout/,
-    );
+    assert.throws(restore, /containing a saved checkout/);
     assert.equal(await readFile(join(archivedScanDir, "file"), "utf8"), "old");
     roots.run(JSON.stringify([repository]));
-    assert.equal(
-      restoreArchive(db, { scanDir, archivedScanDir, previousScanId: scanId })
-        .disposition,
-      "restored",
-    );
+    assert.equal(restore().disposition, "restored");
     assert.equal(await readFile(join(scanDir, "file"), "utf8"), "old");
   },
 );

@@ -8,11 +8,23 @@ import { canonicalJson } from "../record";
 import { reviewedFeedback } from "./scan-feedback";
 import { stringifyJson } from "../helpers/json";
 import { openScanReadRoot, scanParentProblem } from "../scan-read-root";
-import type { registrationTarget } from "./registration-target";
+import type { captureTarget } from "./registration-target";
 import type { targetBinding } from "./workspace-setup";
 
 type Binding = NonNullable<ReturnType<typeof targetBinding>>;
-type Identity = NonNullable<Awaited<ReturnType<typeof registrationTarget>>>;
+type Identity = NonNullable<Awaited<ReturnType<typeof captureTarget>>>;
+type ScanWorkspace = {
+  workspaceId: string;
+  repository: string;
+  mode: string;
+  scope: string;
+  binding: Binding;
+  identity: Identity;
+  timestamp: string;
+  userContext?: string | null;
+  threadId?: string | null;
+  targetSummary?: string | null;
+};
 
 function segment(name: string) {
   let value = name.replace(/[^\p{L}\p{N}_.-]/gu, "-");
@@ -22,9 +34,7 @@ function segment(name: string) {
 
 export function createScanDirectory(
   root: string,
-  repository: string,
-  revision: string,
-  timestamp: string,
+  { repository, identity: { revision }, timestamp }: ScanWorkspace,
 ) {
   const parent = join(root, segment(basename(repository)));
   if (resolve(root) !== root || resolvedPathText(parent, false) !== parent)
@@ -62,28 +72,45 @@ function needsFeedback(db: DatabaseSync, binding: Binding) {
 export function diffValues({ diff }: Identity) {
   return [
     diff?.kind ?? null,
-    diff?.base ?? null,
-    diff?.head ?? null,
-    diff?.digest ?? null,
+    diff?.baseRevision ?? null,
+    diff?.headRevision ?? null,
+    diff?.contentDigest ?? null,
   ];
 }
 
-type RunningScan = {
+export function insertWorkspace(
+  db: DatabaseSync,
+  workspace: ScanWorkspace,
+  configJson: string | null = null,
+) {
+  db.prepare(
+    `INSERT INTO workspaces(id,thread_id,target_id,target_path,target_title,target_summary,
+      default_scope,default_mode,user_context,diff_target_kind,diff_base_revision,diff_head_revision,
+      diff_content_digest,submitted,created_at,updated_at,deep_scan_config_json)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?)`,
+  ).run(
+    workspace.workspaceId,
+    workspace.threadId ?? null,
+    workspace.binding.id,
+    workspace.repository,
+    basename(workspace.repository),
+    workspace.targetSummary ?? null,
+    workspace.scope,
+    workspace.mode,
+    workspace.userContext ?? null,
+    ...diffValues(workspace.identity),
+    workspace.timestamp,
+    workspace.timestamp,
+    configJson,
+  );
+}
+
+type RunningScan = ScanWorkspace & {
   scanId: string;
-  workspaceId: string;
-  repository: string;
-  mode: string;
-  scope: string;
-  binding: Binding;
-  identity: Identity;
   scanDir: string;
-  timestamp: string;
   handoffStatus: "pending" | "delivered";
   model?: string | null;
   reasoningEffort?: string | null;
-  userContext?: string | null;
-  threadId?: string | null;
-  targetSummary?: string | null;
   cli?: {
     kind: string;
     surface: string | null;
