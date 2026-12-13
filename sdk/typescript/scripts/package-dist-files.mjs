@@ -267,6 +267,7 @@ const distModules = [
   "sqlite",
   "windows-path",
   "worker-progress",
+  "xml-encoding",
 ];
 
 export const packageDistFiles = [
