@@ -4,7 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
 import { parseJson } from "../helpers/json";
 import {
-  databaseEncoding,
+  databaseDecoder,
   openWorkbenchDatabase,
   workbenchDatabasePath,
 } from "./database";
@@ -173,10 +173,7 @@ export async function deepScanCommand(
   });
   if (!db) return { requiresPython: true };
   try {
-    const decode = new TextDecoder(databaseEncoding(db), {
-      fatal: true,
-      ignoreBOM: true,
-    });
+    const decode = databaseDecoder(db);
     const mutation = (
       request: Exclude<Request, { targetPath: string }>,
       extra: Record<string, unknown> = {},

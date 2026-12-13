@@ -373,7 +373,7 @@ def restore_cli_scan_archive(
             if (
                 os.path.normcase(supplied_scan_dir) != os.path.normcase(scan_dir)
                 or archived_scan_dir.parent != scan_dir.parent
-                or not archived_scan_dir.name.startswith(f"{scan_dir.name}.previous-")
+                or archive_source_directory(archived_scan_dir, scan_dir) != scan_dir
             ):
                 raise SystemExit(
                     "The archived scan must be a previous sibling of the scan directory."

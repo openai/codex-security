@@ -6,7 +6,7 @@ import { offlineGitEnvironment } from "../helpers/inventory-git";
 import { parseJson } from "../helpers/json";
 import { truncateUtf8 } from "../helpers/source-preview";
 import { isRecord } from "../record";
-import { databaseEncoding } from "./database";
+import { databaseDecoder } from "./database";
 import { repositoryScope } from "./repository-scope";
 import { checkoutFailure } from "./scan-target";
 import { caseFold } from "./scan-text";
@@ -271,10 +271,7 @@ export function sourceForScan(database: DatabaseSync, scanId: string) {
   statement.setReadBigInts(true);
   const row = statement.get(scanId);
   if (!row) return;
-  const decoder = new TextDecoder(databaseEncoding(database), {
-    fatal: true,
-    ignoreBOM: true,
-  });
+  const decoder = databaseDecoder(database);
   let scan: Scan;
   try {
     scan = JSON.parse(decoder.decode(row.data as Uint8Array)) as Scan;

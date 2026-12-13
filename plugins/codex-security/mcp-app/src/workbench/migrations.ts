@@ -1,7 +1,11 @@
 import type { DatabaseSync } from "node:sqlite";
 import history from "../../../shared/workbench-migrations.json" with { type: "json" };
 import repairPlan from "../../../shared/workbench-history-repairs.json" with { type: "json" };
-import { parseJson, stringifyJson } from "../helpers/json.ts";
+import {
+  parseJson,
+  requireFiniteNumbers,
+  stringifyJson,
+} from "../helpers/json.ts";
 import { transaction } from "./transaction.ts";
 import {
   backfillTargets,
@@ -299,12 +303,13 @@ function migrateWorkflowResults(database: DatabaseSync): void {
         { error?: string; result?: unknown; pendingWrite?: unknown }
       >;
     };
-    const results: Record<string, unknown> = {};
+    const results: Record<string, unknown> = Object.create(null);
     for (const [stage, value] of Object.entries(stages)) {
       if ("result" in value) results[stage] = value.result;
     }
     if ("pendingWrite" in stages.dedupe)
       results.dedupePendingWrite = stages.dedupe.pendingWrite;
+    requireFiniteNumbers(results);
     // Keep diagnostic strings intact on older SQLite runtimes.
     update.run(
       stages.scan.error ?? null,
