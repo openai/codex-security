@@ -20,7 +20,7 @@ import {
   TestClient,
 } from "./support/api-client.js";
 import { completedUsageFixture } from "./support/completed-usage.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import {
   basicUsage,
   legacyUsageRecord,
@@ -30,8 +30,7 @@ import {
   writeSession,
 } from "./support/usage-rollout.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 test.each([
   { saved: false, preassigned: false },
@@ -108,7 +107,7 @@ test.each([false, true])(
     const costs = mock();
     const usages = mock();
     const approaching = mock(() => 0.01);
-    const client = TestClient.withDependencies({
+    await using client = TestClient.withDependencies({
       ...scanRuntimeDependencies(codexHome, scanDir),
       runWorkbench: async (_options, args, input) => {
         if (args[0] === "read-scan-usage") {
@@ -142,26 +141,22 @@ test.each([false, true])(
         }),
       ),
     });
-    try {
-      await expect(
-        client.run(repository, {
-          maxCostUsd: 0.005,
-          onCost: costs,
-          onUsage: usages,
-          ...(raiseLimit ? { onBudgetApproaching: approaching } : {}),
-        }),
-      ).rejects.toMatchObject({
-        name: ScanCostLimitExceededError.name,
-        message: expect.stringContaining("partial, total unknown"),
-        maxCostUsd: raiseLimit ? 0.01 : 0.005,
-        cost: { inputTokens: 3_000, estimatedUsd: 0.015 },
-      });
-      expect(costs).not.toHaveBeenCalled();
-      expect(usages).not.toHaveBeenCalled();
-      expect(approaching).toHaveBeenCalledTimes(raiseLimit ? 1 : 0);
-    } finally {
-      await client.close();
-    }
+    await expect(
+      client.run(repository, {
+        maxCostUsd: 0.005,
+        onCost: costs,
+        onUsage: usages,
+        ...(raiseLimit ? { onBudgetApproaching: approaching } : {}),
+      }),
+    ).rejects.toMatchObject({
+      name: ScanCostLimitExceededError.name,
+      message: expect.stringContaining("partial, total unknown"),
+      maxCostUsd: raiseLimit ? 0.01 : 0.005,
+      cost: { inputTokens: 3_000, estimatedUsd: 0.015 },
+    });
+    expect(costs).not.toHaveBeenCalled();
+    expect(usages).not.toHaveBeenCalled();
+    expect(approaching).toHaveBeenCalledTimes(raiseLimit ? 1 : 0);
   },
 );
 
@@ -181,7 +176,7 @@ test.each([false, true])(
     const saved: string[][] = [];
     const controller = new AbortController();
     const complete = Promise.withResolvers<void>();
-    const client = new TestClient(
+    await using client = new TestClient(
       { codexOverrides: { model: "synthetic-unpriced-model" } },
       {
         ...scanRuntimeDependencies(codexHome, scanDir),
@@ -207,49 +202,45 @@ test.each([false, true])(
         })),
       },
     );
-    try {
-      await expect(
-        client.run(repository, {
-          signal: controller.signal,
-          onMeasurement: (measurement) => {
-            observed.push(measurement);
-            if (measurement.coverage === "complete") complete.resolve();
-            throw observerFailure;
-          },
-          onObserverError: observerErrors,
-        }),
-      ).rejects.toThrow(
-        cancel ? ScanInterruptedError : "Synthetic execution failure",
-      );
-      expect(observed.map((value) => value.coverage)).toEqual([
-        "complete",
-        "partial",
-      ]);
-      expect(observerErrors.mock.calls).toEqual([
-        ["onMeasurement", observerFailure],
-        ["onMeasurement", observerFailure],
-      ]);
-      expect(observed.at(-1)).toMatchObject({
-        cost: null,
-        usage: { input_tokens: 100, output_tokens: 5 },
-        missingThreadCount: 1,
-      });
-      expect(saved).toHaveLength(1);
-      expect(saved[0]![0]).toBe(cancel ? "cancel-scan" : "fail-scan");
-      const args = saved[0]!;
-      const receipt = JSON.parse(args[args.indexOf("--cost-json") + 1]!);
-      expect(receipt).toMatchObject({
-        usage: {
-          source: "codex_runtime",
-          coverage: "partial",
-          inputTokens: 100,
-          outputTokens: 5,
+    await expect(
+      client.run(repository, {
+        signal: controller.signal,
+        onMeasurement: (measurement) => {
+          observed.push(measurement);
+          if (measurement.coverage === "complete") complete.resolve();
+          throw observerFailure;
         },
-      });
-      expect(receipt.cost).toBeUndefined();
-    } finally {
-      await client.close();
-    }
+        onObserverError: observerErrors,
+      }),
+    ).rejects.toThrow(
+      cancel ? ScanInterruptedError : "Synthetic execution failure",
+    );
+    expect(observed.map((value) => value.coverage)).toEqual([
+      "complete",
+      "partial",
+    ]);
+    expect(observerErrors.mock.calls).toEqual([
+      ["onMeasurement", observerFailure],
+      ["onMeasurement", observerFailure],
+    ]);
+    expect(observed.at(-1)).toMatchObject({
+      cost: null,
+      usage: { input_tokens: 100, output_tokens: 5 },
+      missingThreadCount: 1,
+    });
+    expect(saved).toHaveLength(1);
+    expect(saved[0]![0]).toBe(cancel ? "cancel-scan" : "fail-scan");
+    const args = saved[0]!;
+    const receipt = JSON.parse(args[args.indexOf("--cost-json") + 1]!);
+    expect(receipt).toMatchObject({
+      usage: {
+        source: "codex_runtime",
+        coverage: "partial",
+        inputTokens: 100,
+        outputTokens: 5,
+      },
+    });
+    expect(receipt.cost).toBeUndefined();
   },
 );
 
@@ -263,7 +254,7 @@ test.each([false, true])(
     await mkdir(repository);
     await writeSession(codexHome, "worker", {}, { parent: "thread-1" });
     const commands: string[] = [];
-    const client = TestClient.withDependencies({
+    await using client = TestClient.withDependencies({
       ...scanRuntimeDependencies(codexHome, scanDir),
       createCodex: completedCodex(root),
       runWorkbench: async (_options, args, input) => {
@@ -281,23 +272,19 @@ test.each([false, true])(
         return mockWorkbench(args, input);
       },
     });
-    try {
-      // The completed parent supplies a receipt; its worker supplies none.
-      const run = client.run(repository, budgeted ? { maxCostUsd: 1 } : {});
-      if (budgeted) {
-        await expect(run).rejects.toThrow(/cost limit|usage/i);
-        expect(commands).not.toContain("prepare-scan-completion");
-        expect(commands).toContain("fail-scan");
-      } else {
-        expect((await run).toJSON()).toMatchObject({
-          cost: null,
-          turn: { status: "completed", usage: null },
-        });
-      }
-      expect(commands.includes("complete-scan")).toBe(!budgeted);
-    } finally {
-      await client.close();
+    // The completed parent supplies a receipt; its worker supplies none.
+    const run = client.run(repository, budgeted ? { maxCostUsd: 1 } : {});
+    if (budgeted) {
+      await expect(run).rejects.toThrow(/cost limit|usage/i);
+      expect(commands).not.toContain("prepare-scan-completion");
+      expect(commands).toContain("fail-scan");
+    } else {
+      expect((await run).toJSON()).toMatchObject({
+        cost: null,
+        turn: { status: "completed", usage: null },
+      });
     }
+    expect(commands.includes("complete-scan")).toBe(!budgeted);
   },
 );
 
@@ -339,16 +326,12 @@ test("a worker-shaped directory alone cannot exhaust a scan budget", async () =>
     ),
     timestamp: "2026-07-26T10:00:01Z",
   });
-  const client = TestClient.withDependencies({
+  await using client = TestClient.withDependencies({
     ...scanRuntimeDependencies(codexHome, scanDir),
     createCodex: completedCodex(root),
   });
-  try {
-    const result = await client.run(repository, { maxCostUsd: 1 });
-    expect(result.cost).toMatchObject({ inputTokens: 10, outputTokens: 3 });
-  } finally {
-    await client.close();
-  }
+  const result = await client.run(repository, { maxCostUsd: 1 });
+  expect(result.cost).toMatchObject({ inputTokens: 10, outputTokens: 3 });
 });
 
 const completionUsage = {

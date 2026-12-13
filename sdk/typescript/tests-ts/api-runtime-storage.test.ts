@@ -19,11 +19,10 @@ import { strToU8, zipSync } from "fflate";
 import * as runtime from "../src/runtime.js";
 import { TestClient } from "./support/api-client.js";
 import { parse as parseToml } from "smol-toml";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 function filesystem(overrides: readonly string[]) {
   const config = overrides.find((value) =>

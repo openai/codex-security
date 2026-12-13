@@ -2,11 +2,11 @@ import { randomUUID } from "node:crypto";
 import { readdirSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { isWithin } from "../trusted-executable";
 import { insertRunningScan, insertWorkspace, saved } from "./running-scan";
 import { normalizedScanRelativePath } from "../contract-values";
 import { resolvedPathText } from "../helpers/helper-files";
 import {
-  contains,
   requireScanDirectory,
   archiveTransaction,
   type ArchiveOptions,
@@ -31,7 +31,7 @@ export type Registration = ArchiveOptions & {
 
 function requireOutput(repository: string, dir: string, overwrite = false) {
   requireScanDirectory(dir);
-  if (contains(repository, dir) || contains(dir, repository))
+  if (isWithin(repository, dir) || isWithin(dir, repository))
     throw new Error(
       "The scan artifact directory must be outside and not contain the selected target.",
     );
@@ -118,7 +118,7 @@ export function validateRecipe(repository: string, recipe: unknown) {
     if (!path.isWellFormed()) throw new Error(invalid);
     const selected = resolve(repository, path);
     const info = statSync(selected, { throwIfNoEntry: false });
-    if (!info || !contains(repository, resolvedPathText(selected)))
+    if (!info || !isWithin(repository, resolvedPathText(selected)))
       throw new Error(invalid);
     if (info.isFile()) files.push(path);
   }

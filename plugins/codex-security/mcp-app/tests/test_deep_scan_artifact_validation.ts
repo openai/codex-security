@@ -62,6 +62,8 @@ async function worker(t: TestContext, outputPrefix = prefix) {
   await mkdir(output, { recursive: true });
   const validate = () =>
     validateDiscoveryArtifacts({ workersRoot, scanDir }, resultPath, scanId);
+  const projectResult = (result: JsonObject) =>
+    scanCoverage({ id: "first", attempt: 1, resultPath, result }, scanDir);
   return {
     output,
     resultPath,
@@ -76,10 +78,8 @@ async function worker(t: TestContext, outputPrefix = prefix) {
       await mkdir(path.dirname(file), { recursive: true });
       await writeFile(file, contents);
     },
-    async project() {
-      const result = await validate();
-      return scanCoverage({ id: "first", resultPath, result }, scanDir);
-    },
+    projectResult,
+    project: async () => projectResult(await validate()),
     async archive(attempt: number) {
       const destination = path.resolve(
         output,
@@ -124,14 +124,7 @@ test("only a list can bind recorded receipts to the shared scan root", async (t)
   ]);
   await saveScanDraftCheckpoint(w.context, result);
   await assert.rejects(w.validate(), /scanReceiptRefs/);
-  assert.throws(
-    () =>
-      scanCoverage(
-        { id: "first", resultPath: w.resultPath, result },
-        w.scanDir,
-      ),
-    /scanReceiptRefs/,
-  );
+  assert.throws(() => w.projectResult(result), /scanReceiptRefs/);
 });
 
 test("a legacy completed worker can publish findings alongside unfinished optional reviews", async (t) => {
@@ -345,7 +338,7 @@ test("projection normalizes receipt aliases and qualifies linked surfaces while 
     [refs, refs],
   );
   assert.deepEqual(coverage.deferred[0].surfaceIds, [
-    "first-attempt-unknown-surface-1",
+    "first-attempt-1-surface-1",
   ]);
   assert.deepEqual(coverage.deferred[0].receiptRefs, opaque);
   assert.deepEqual(coverage.explicitExclusions[0].receiptRefs, ["missing.md"]);
@@ -367,9 +360,9 @@ test("legacy tasks sharing an authored ID all reach the parent", async (t) => {
   assert.deepEqual(
     parent.reviewState.deferred.map((r: JsonObject) => [r.id, r.reason]),
     [
-      ["first-attempt-unknown-deferred-1", "Authentication"],
-      ["first-attempt-unknown-deferred-2", "Authorization"],
-      ["first-attempt-unknown-deferred-3", "Routing"],
+      ["first-attempt-1-deferred-1", "Authentication"],
+      ["first-attempt-1-deferred-2", "Authorization"],
+      ["first-attempt-1-deferred-3", "Routing"],
     ],
   );
 });

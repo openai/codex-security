@@ -135,6 +135,7 @@ async function merge(
 ): Promise<number[]> {
   const inputs = Object.entries(workers).map(([id, findings]) => ({
     id,
+    attempt: 1,
     resultPath: join("/tmp", id, "result.json"),
     result: {
       ...standardScanDraft(result.scanId, undefined, id),
