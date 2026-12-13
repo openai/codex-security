@@ -39,7 +39,7 @@ test('tool discovery preserves the selected PATH launcher spelling', async (t) =
   await assert.rejects(resolveTool('python3'), /python3/);
 });
 
-test('runtime installation accepts npm shell shims and uses the Action Node executable', async (t) => {
+for (const useRunnerNpmConfig of [false, true]) test(`isolated installation through the npm shim (runner config: ${useRunnerNpmConfig})`, async t => {
   preserveEnvironment(t);
   const root = await testDirectory(t);
   const python = await resolveTool('python3');
@@ -84,17 +84,38 @@ NODE
   const captured = `${bin}:${process.cwd()}`;
   assert.equal(captureRunnerPath(`:bin:${bin}`, repository, repository), bin);
   assert.throws(() => captureRunnerPath('', repository, repository), /outside the repository/);
-  const runtime = await setupRuntime({actionRoot:fileURLToPath(new URL('../', import.meta.url)), tempRoot:root, repository, provider:'openrouter', model:'example/model'});
+  const userConfig = join(root, 'runner auth.npmrc');
+  const ca = join(root, 'runner ca.pem');
+  process.env.NPM_CONFIG_USERCONFIG = userConfig;
+  process.env.NODE_EXTRA_CA_CERTS = ca;
+  process.env.NODE_AUTH_TOKEN = process.env.NPM_TOKEN = 'synthetic-ambient-token';
+  const install = () => setupRuntime({actionRoot:fileURLToPath(new URL('../', import.meta.url)), tempRoot:root, repository, provider:'openrouter', model:'example/model', useRunnerNpmConfig});
+  if (useRunnerNpmConfig) {
+    await writeFile(ca, '');
+    await assert.rejects(install(), {code: 'ENOENT', path: userConfig});
+    await writeFile(userConfig, 'registry=https://registry.example.invalid/\n');
+    process.env.NPM_CONFIG_USERCONFIG = join(repository, 'tool');
+    await assert.rejects(install(), /NPM_CONFIG_USERCONFIG.*outside the checkout/);
+    process.env.NPM_CONFIG_USERCONFIG = userConfig;
+    process.env.NODE_EXTRA_CA_CERTS = join(binAlias, 'tool');
+    await assert.rejects(install(), /NODE_EXTRA_CA_CERTS.*outside the checkout/);
+    process.env.NODE_EXTRA_CA_CERTS = ca;
+  }
+  const runtime = await install();
   const invocation = JSON.parse(await readFile(join(runtime.root, 'install', 'npm-invocation.json'), 'utf8'));
   assert.equal(invocation.nodePath, process.execPath);
   assert.equal(invocation.cwd, join(runtime.root, 'install'));
   assert.equal(invocation.args[0], 'ci');
   assert.ok(invocation.args.includes('--ignore-scripts'));
   assert.ok(invocation.args.includes('--include=optional'));
-  assert.ok(invocation.args.includes('--registry=https://registry.npmjs.org/'));
+  assert.equal(invocation.args.includes('--registry=https://registry.npmjs.org/'), !useRunnerNpmConfig);
+  assert.ok(invocation.args.includes(`--userconfig=${useRunnerNpmConfig ? userConfig : '/dev/null'}`));
+  assert.equal(invocation.env.NODE_EXTRA_CA_CERTS, useRunnerNpmConfig ? ca : undefined);
   assert.equal(invocation.env.PATH, `${join(runtime.root, 'bin')}:${captured}`);
   assert.equal(invocation.env.RUNNER_TRACKING_ID, 'synthetic-first-job');
   assert.equal(invocation.env.LD_LIBRARY_PATH, libraryPath);
+  assert.equal(invocation.env.NODE_AUTH_TOKEN, undefined);
+  assert.equal(invocation.env.NPM_TOKEN, undefined);
   assert.equal(invocation.env.OPENAI_API_KEY, undefined);
   assert.equal(invocation.env.ACTIONS_RUNTIME_TOKEN, undefined);
   const credentials = scanCredentials('openai', {OPENAI_API_KEY:'synthetic-scan-key'});
@@ -112,10 +133,15 @@ NODE
   assert.equal(scanEnv.CODEX_MCP_NODE_PATH, join(runtime.root, 'bin', 'node'));
   assert.equal(scanEnv.RUNNER_TRACKING_ID, 'synthetic-first-job');
   assert.equal(scanEnv.LD_LIBRARY_PATH, libraryPath);
-  const child = await runProcess(join(runtime.root, 'bin', 'node'), ['-e', 'console.log(process.env.RUNNER_TRACKING_ID)'],
+  const child = await runProcess(join(runtime.root, 'bin', 'node'), ['-e', 'console.log(JSON.stringify(process.env))'],
     {cwd:root, env:{...scanEnv, RUNNER_TRACKING_ID:undefined}});
   assert.equal(child.exitCode, 0, child.stderr);
-  assert.equal(child.stdout.trim(), 'synthetic-first-job');
+  const childEnv = JSON.parse(child.stdout);
+  assert.equal(childEnv.RUNNER_TRACKING_ID, 'synthetic-first-job');
+  for (const env of [sandboxInvocation.env, childEnv]) {
+    for (const key of ['NPM_CONFIG_USERCONFIG', 'NODE_EXTRA_CA_CERTS', 'NODE_AUTH_TOKEN', 'NPM_TOKEN'])
+      assert.equal(env[key], undefined, key);
+  }
   await cleanupRuntime(runtime.root, root);
 });
 
