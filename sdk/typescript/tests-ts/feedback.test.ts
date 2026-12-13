@@ -239,6 +239,8 @@ for (const [index, stderr] of [diagnostic, " \n\t", ""].entries()) {
     const split = bytes.indexOf(0xc3) + 1;
     let closed = false;
     const child = Object.assign(new EventEmitter(), {
+      exitCode: null,
+      signalCode: null,
       stdin: new PassThrough(),
       stdout: new PassThrough(),
       stderr: new PassThrough(),

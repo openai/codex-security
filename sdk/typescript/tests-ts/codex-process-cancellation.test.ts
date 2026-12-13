@@ -334,11 +334,9 @@ for (const surface of ["review", "feedback"] as const) {
             expect(child!.signalCode).toBeNull();
             expect(child!.stdout.destroyed).toBe(false);
             expect(child!.stderr.destroyed).toBe(false);
-            if (surface === "review") child!.kill("SIGKILL");
           }
           await pipes.exited();
-          if (mode === "active" && surface === "feedback")
-            expect(child!.signalCode).toBe("SIGKILL");
+          if (mode === "active") expect(child!.signalCode).toBe("SIGKILL");
         }
         if (mode === "late") {
           expect(child!.stdout.destroyed).toBe(false);

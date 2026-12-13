@@ -28,6 +28,8 @@ import {
 import { promisify } from "node:util";
 import { InvalidTargetError, abortReason, errorMessage } from "./errors.js";
 import {
+  isWithin,
+  relativeWithin,
   resolveTrustedExecutable,
   type TrustedExecutable,
 } from "./trusted-executable.js";
@@ -588,9 +590,7 @@ export async function gitObjectDirectories(
   return [...visited].filter(
     (path) =>
       options.includeLocalObjects ||
-      metadataDirectories.every((root) =>
-        relativePathIsOutside(relative(root, path)),
-      ),
+      metadataDirectories.every((root) => !isWithin(root, path)),
   );
 }
 
@@ -607,9 +607,7 @@ async function requireGitWorktreeBinding(
       { readGit },
     );
     if (
-      [directory, commonDirectory].every(
-        (path) => !relativePathIsOutside(relative(repository, path)),
-      )
+      [directory, commonDirectory].every((path) => isWithin(repository, path))
     )
       return;
     if (relative(directory, commonDirectory) === "") {
@@ -648,10 +646,6 @@ async function requireGitWorktreeBinding(
     "Git metadata is not bound to the selected checkout. Select the intended checkout, repair a moved worktree with git worktree repair, or set core.worktree for a separate Git directory you own.",
     { cause },
   );
-}
-
-export function relativePathIsOutside(path: string): boolean {
-  return path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path);
 }
 
 export function validatedGitEnvironment(
@@ -771,8 +765,8 @@ export async function normalizeSourceTarget(
         cause: error,
       });
     }
-    const relativePath = relative(root, canonical);
-    if (relativePathIsOutside(relativePath)) {
+    const relativePath = relativeWithin(root, canonical);
+    if (relativePath === undefined) {
       throw new InvalidTargetError(
         `Path target is outside the repository: ${value}`,
       );
@@ -857,11 +851,7 @@ async function requireCleanWorktree(
     if (!/^\S 160000 /u.test(entry)) continue;
     const path = Buffer.from(entry.slice(entry.indexOf("\t") + 1), "latin1");
     const child = resolve(repository, path.toString());
-    if (
-      !isUtf8(path) ||
-      !relative(repository, child) ||
-      relativePathIsOutside(relative(repository, child))
-    )
+    if (!isUtf8(path) || !relativeWithin(repository, child))
       throw new InvalidTargetError("Could not inspect the Git submodule path.");
     const canonical = await realpath(child).catch(nullIfMissingPath);
     if (!canonical) continue;

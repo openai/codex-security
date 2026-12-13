@@ -472,11 +472,11 @@ import {
   normalizeRepository,
   trustedGitCommand,
   type ScanTarget,
-  relativePathIsOutside as isOutsidePath,
 } from "./targets.js";
 import {
   inspectTrustedExecutable,
   isWithin,
+  relativeWithin,
   resolveTrustedExecutable,
 } from "./trusted-executable.js";
 import {
@@ -10353,11 +10353,11 @@ function verifiedPatchFiles(
       ),
     ),
   ].map((file) => {
-    const path = relative(
+    const path = relativeWithin(
       selected.repository,
       resolve(selected.repository, file),
     );
-    if (path === "" || isOutsidePath(path)) {
+    if (!path) {
       throw new CodexSecurityError(
         "Patch files must remain inside the scanned repository.",
       );

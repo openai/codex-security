@@ -27,12 +27,8 @@ export {
   type ExportArtifactKind,
 };
 import { CodexSecurityError } from "./errors.js";
-import {
-  abortable,
-  pathAncestors,
-  relativePathIsOutside as isOutsidePath,
-} from "./targets.js";
-import { isWithin } from "./trusted-executable.js";
+import { abortable, pathAncestors } from "./targets.js";
+import { isWithin, relativeWithin } from "./trusted-executable.js";
 import {
   bundledPluginRoot,
   codexSecurityStateDirectory,
@@ -230,14 +226,14 @@ export async function resolveArtifactExportOutput(
     allowMissing: true,
   });
   const canonicalScan = await exportRealpath(scanDir, true);
-  const scanRelativeOutput = relative(scanDir, arguments_.output);
+  const scanRelativeOutput = relativeWithin(scanDir, arguments_.output);
   const scanLocalOutput = join(
     "exports",
     ARTIFACT_EXPORT_FILENAMES[arguments_.format],
   );
   if (
     arguments_.output !== "-" &&
-    !isOutsidePath(scanRelativeOutput) &&
+    scanRelativeOutput !== undefined &&
     scanRelativeOutput !== scanLocalOutput
   ) {
     throw new CodexSecurityError(
@@ -247,7 +243,7 @@ export async function resolveArtifactExportOutput(
   const outputPath =
     arguments_.output === "-"
       ? "-"
-      : !isOutsidePath(scanRelativeOutput)
+      : scanRelativeOutput !== undefined
         ? join(canonicalScan, scanRelativeOutput)
         : join(
             await exportRealpath(dirname(arguments_.output)).catch(

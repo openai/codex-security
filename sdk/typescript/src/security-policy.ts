@@ -48,9 +48,8 @@ import {
   normalizeSourceTarget,
   pathAncestors,
   readGitPointer,
-  relativePathIsOutside,
 } from "./targets.js";
-import { isWithin } from "./trusted-executable.js";
+import { isWithin, relativeWithin } from "./trusted-executable.js";
 
 export type SecurityPolicyStage = "architecture" | "threat_model" | "policy";
 
@@ -701,8 +700,8 @@ async function requirePolicyOutsideGitMetadata(
 }
 
 function policyRelativePath(repository: string, path: string): string {
-  const result = relative(repository, path);
-  if (relativePathIsOutside(result)) {
+  const result = relativeWithin(repository, path);
+  if (result === undefined) {
     throw new InvalidTargetError(
       `Security-policy link is outside the repository: ${path}`,
     );

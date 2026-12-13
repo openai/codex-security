@@ -106,7 +106,10 @@ import {
   scanRuntimeDependencies,
 } from "./support/api-events.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
-import { runTestInSubprocess } from "./support/test-subprocess.js";
+import {
+  buildNodeModule,
+  runTestInSubprocess,
+} from "./support/test-subprocess.js";
 import {
   basicUsage,
   appendRecord,
@@ -473,35 +476,21 @@ describe("CodexSecurity orchestration", () => {
     async () => {
       const root = await temporaryDirectory();
       // Bun's realpath collapses parent traversal before resolving symlinks.
-      const source = new URL(
-        "./fixtures/target-paths-node.ts",
-        import.meta.url,
+      const module = await buildNodeModule(
+        "tests-ts/fixtures/target-paths-node.ts",
       );
-      const built = await Bun.build({
-        entrypoints: [fileURLToPath(source)],
-        target: "node",
-        format: "esm",
-        packages: "external",
-        define: {
-          "import.meta.url": JSON.stringify(
-            new URL("../src/api.ts", import.meta.url).href,
-          ),
-        },
-      });
-      expect(built.success).toBe(true);
-      await symlink(
-        fileURLToPath(new URL("../node_modules", import.meta.url)),
-        join(root, "node_modules"),
-        "dir",
-      );
-      const module = join(root, "target-paths.mjs");
-      await writeFile(module, await built.outputs[0]!.text());
       const exportRoot = await temporaryDirectory();
-      execFileSync(nodeCommand().command, [module, root, exportRoot], {
-        cwd: root,
-        encoding: "utf8",
-        env: { ...process.env, HOME: root, USERPROFILE: root },
-      });
+      // Import the fixture so the bundled CLI isn't the Node entrypoint.
+      execFileSync(
+        nodeCommand().command,
+        ["--input-type=module", "-", root, exportRoot],
+        {
+          input: `import ${JSON.stringify(pathToFileURL(module).href)};`,
+          cwd: root,
+          encoding: "utf8",
+          env: { ...process.env, HOME: root, USERPROFILE: root },
+        },
+      );
     },
   );
 
