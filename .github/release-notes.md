@@ -30,6 +30,8 @@
 - share the host output close listener across progress writes ([#3691](https://github.com/openai/codex-security/pull/3691))
 - warn on unrecognized scan approval policies ([#2891](https://github.com/openai/codex-security/pull/2891))
 - validate Trivy and Endor evidence URLs ([#3639](https://github.com/openai/codex-security/pull/3639))
+- keep synthesis from ruling out a potentially exploitable finding ([#3619](https://github.com/openai/codex-security/pull/3619))
+- fail patch results that leave a blocker or failure unexplained ([#3615](https://github.com/openai/codex-security/pull/3615))
 
 </details>
 
