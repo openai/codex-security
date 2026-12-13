@@ -12,6 +12,7 @@ import {
   rmSync,
   symlinkSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { delimiter, dirname, join, parse, relative, sep } from "node:path";
@@ -1028,13 +1029,51 @@ for (const mode of ["revisions", "local-patch"]) {
   });
 }
 
+test("local patch includes a file replacing a skipped directory", () => {
+  const f = fixture();
+  f.write("dir/file");
+  const base = f.commit();
+  git(f.repo, "update-index", "--skip-worktree", "dir/file");
+  rmSync(join(f.repo, "dir"), { recursive: true });
+  f.write("dir", "replacement\n");
+  f.diff(base, "local-patch", { dir: "replacement" });
+});
+
 test("local patch includes materialized changes hidden by index flags", () => {
   const f = fixture();
   const file = f.write("rule.conf", "original\n");
   const base = f.commit();
   git(f.repo, "update-index", "--assume-unchanged", "rule.conf");
-  writeFileSync(file, "revised\n");
-  f.diff(base, "local-patch", { "rule.conf": "revised" });
+  git(f.repo, "config", "core.hooksPath", ".git");
+  script(
+    join(f.repo, ".git/post-index-change"),
+    "#!/bin/sh\n: > .git/hook-ran\n",
+  );
+  utimesSync(file, 1, 1);
+  f.diff(base, "local-patch", {});
+  expect(existsSync(join(f.repo, ".git/hook-ran"))).toBe(false);
+  f.write(".git/info/attributes", "rule.conf filter=fixture\n");
+  const config = join(f.root, "global.config");
+  git(
+    f.repo,
+    "config",
+    "--file",
+    config,
+    "filter.fixture.clean",
+    'if test "$GIT_CONFIG_VALUE_0" = fixture; then echo inherited; else echo isolated; fi > .git/filter-result; cat',
+  );
+  Object.assign(f.toolEnvironment, {
+    GIT_CONFIG_GLOBAL: config,
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "http.extraHeader",
+    GIT_CONFIG_VALUE_0: "fixture",
+  });
+  writeFileSync(file, "modified\n");
+  utimesSync(file, 1, 1);
+  f.diff(base, "local-patch", { "rule.conf": "modified" });
+  expect(readFileSync(join(f.repo, ".git/filter-result"), "utf8").trim()).toBe(
+    "isolated",
+  );
 });
 
 testPosix(
@@ -1064,11 +1103,19 @@ test("local patch skips external reads and distinguishes deleted and staged file
   f.write("target/binary", Buffer.from([0]));
   writeFileSync(join(outside, "source"), "private\n");
   writeFileSync(join(outside, "changed"), Buffer.from([0]));
+  writeFileSync(join(outside, "skipped"), "private\n");
+  f.write("outside/skipped");
   f.write("outside/changed", "before\n");
   const base = f.commit();
   f.write("outside/changed", "after\n");
   f.commit();
-  git(f.repo, "update-index", "--skip-worktree", "outside/changed");
+  git(
+    f.repo,
+    "update-index",
+    "--skip-worktree",
+    "outside/changed",
+    "outside/skipped",
+  );
   for (const path of ["inside/source", "inside/binary", "outside/source"])
     f.write(path, "staged\n");
   git(f.repo, "add", "inside", "outside/source");

@@ -2570,8 +2570,14 @@ def test_snapshot_binds_materialized_hidden_edits_without_changing_index(tmp_pat
     file = target / "README.md"
     clean = workbench_target.worktree_content_digest(target)
     git_in(target, "update-index", flag, file.name)
+    git_in(target, "config", "core.hooksPath", ".git")
+    hook = target / ".git" / "post-index-change"
+    hook.write_bytes(b"#!/bin/sh\n: > .git/hook-ran\n")
+    hook.chmod(0o700)
+    os.utime(file, (1, 1))  # A stale timestamp can make git diff refresh the index.
     index = (target / ".git" / "index").read_bytes()
     assert workbench_target.worktree_content_digest(target) == clean
+    assert not (target / ".git" / "hook-ran").exists()
     file.write_text("edited behind index flag")
     edited = workbench_target.worktree_content_digest(target, expected_digest=clean)
     assert edited != clean
@@ -2582,6 +2588,28 @@ def test_snapshot_binds_materialized_hidden_edits_without_changing_index(tmp_pat
     if flag == "--skip-worktree":
         file.unlink()
         assert workbench_target.worktree_content_digest(target) == clean
+
+
+@pytest.mark.cross_platform
+def test_skipped_files_under_a_directory_link_do_not_depend_on_external_contents(tmp_path: Path):
+    target = tmp_path / "repo"
+    initialize_git_repository(target)
+    directory = target / "dir"
+    directory.mkdir()
+    (directory / "file").write_text("tracked")
+    git_in(target, "add", "dir")
+    git_in(target, "commit", "-qm", "track nested file")
+    git_in(target, "update-index", "--skip-worktree", "dir/file")
+    shutil.rmtree(directory)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    directory.symlink_to(outside, target_is_directory=True)
+    snapshot = workbench_target.worktree_content_digest(target)
+    changes = partial(workbench_target.git_changed_paths, target, "HEAD", "HEAD", "local-patch")
+    original = changes()
+    (outside / "file").write_text("external")
+    assert changes() == original
+    assert workbench_target.worktree_content_digest(target) == snapshot
 
 
 @pytest.mark.cross_platform

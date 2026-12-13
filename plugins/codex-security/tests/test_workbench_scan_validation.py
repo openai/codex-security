@@ -125,11 +125,12 @@ def test_check_scan_target_rejects_changed_revision(
         workbench_api["remediation_checkout_snapshot"](stored_scan)
 
 
-def test_check_committed_diff_target_rechecks_assume_unchanged_files(tmp_path: Path) -> None:
+@pytest.mark.parametrize("kind", ["refs", "working_tree"])
+def test_check_diff_target_rechecks_assume_unchanged_files(tmp_path: Path, kind: str) -> None:
     repository = tmp_path / "repository"
     initialize_git_repository(repository)
     state_dir, scan_id = start_validation_scan(
-        tmp_path, repository, target={"kind": "refs", "paths": [], "base": "HEAD", "head": "HEAD"}
+        tmp_path, repository, target={"kind": kind, "paths": [], "base": "HEAD", "head": "HEAD"}
     )
     source = repository / "README.md"
     original = source.read_bytes()

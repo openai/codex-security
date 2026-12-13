@@ -64,6 +64,11 @@ interface ToolResult {
   stderr: string;
 }
 
+const gitConfigSelection = [
+  "GIT_CONFIG_GLOBAL",
+  "GIT_CONFIG_SYSTEM",
+  "GIT_CONFIG_NOSYSTEM",
+];
 const repositoryEnvironment = [
   "GIT_ALLOW_PROTOCOL",
   "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -766,11 +771,8 @@ function inheritedToolPaths(additional: string[] = []): Record<string, string> {
   const toolConfiguration = keys.filter((name) => {
     const key = windows ? name.toUpperCase() : name;
     return (
-      [
-        "GIT_CONFIG_GLOBAL",
-        "GIT_CONFIG_SYSTEM",
-        "GIT_CONFIG_PARAMETERS",
-      ].includes(key) ||
+      gitConfigSelection.includes(key) ||
+      key === "GIT_CONFIG_PARAMETERS" ||
       /^GIT_CONFIG_(?:KEY|VALUE)_\d+$/u.test(key) ||
       // Restore loader settings before exec: the tool cannot repair them after
       // its dynamic loader has already tried to open libraries and preload files.
@@ -802,9 +804,26 @@ function gitProcess(repo: string, args: string[], index?: string) {
   const inherited = inheritedToolPaths();
   for (const name of Object.keys(env)) {
     const key = windows ? name.toUpperCase() : name;
-    if (repositoryEnvironment.includes(key)) delete env[name];
+    // A private index can expose hidden files to a repository's clean filters.
+    if (
+      repositoryEnvironment.includes(key) ||
+      (index && key.startsWith("GIT_") && !gitConfigSelection.includes(key))
+    ) {
+      delete env[name];
+      delete inherited[name];
+    }
   }
-  if (index) env.GIT_INDEX_FILE = index;
+  if (index) {
+    env.GIT_INDEX_FILE = index;
+    // Even git diff can refresh the index when only a timestamp changed.
+    args = [
+      "-c",
+      "core.hooksPath=" + dirname(index),
+      "-c",
+      "core.splitIndex=false",
+      ...args,
+    ];
+  }
   env.GIT_LITERAL_PATHSPECS = "1";
   env.GIT_NO_LAZY_FETCH = "1";
   env.GIT_ALLOW_PROTOCOL = "";
@@ -1076,17 +1095,19 @@ async function localChanges(repo: string, base: string) {
   const entries = paths(
     requireSuccess(await git(repo, ["ls-files", "-v", "-z"])),
   );
-  const hidden = entries.filter(
-    (entry) =>
-      entry.startsWith("h ") ||
-      (/^[Ss] /u.test(entry) &&
-        lstatSync(fsPath(append(repo, entry.slice(2))), {
-          throwIfNoEntry: false,
-        })),
-  );
+  const hidden = entries.filter((entry) => {
+    if (!/^[Ss] /u.test(entry)) return entry.startsWith("h ");
+    const path = append(repo, entry.slice(2));
+    try {
+      return !linkedParent(repo, path) && lstat(path);
+    } catch (error) {
+      if (isMissingPathError(error)) return false;
+      throw error;
+    }
+  });
   if (!hidden.length) return changed(repo, [base]);
   // Inspect materialized hidden files without changing the user's index.
-  const original = decodeGitPath(
+  const original = gitLine(
     requireSuccess(
       await git(repo, [
         "rev-parse",
@@ -1095,30 +1116,16 @@ async function localChanges(repo: string, base: string) {
         "index",
       ]),
     ),
-  ).replace(/\r?\n$/u, "");
+  );
   const directory = mkdtempSync(resolve(tmpdir(), "codex-security-index-"));
   try {
     const index = resolve(directory, "index");
     copyFileSync(fsPath(original), index);
     const names = hidden.map((entry) => entry.slice(2) + "\0").join("");
-    const input = windows ? Buffer.from(names) : encodePosixPath(names);
+    const input = encodeGitPath(names);
     for (const flag of ["--no-assume-unchanged", "--no-skip-worktree"])
       requireSuccess(
-        await git(
-          repo,
-          [
-            "-c",
-            "core.hooksPath=" + directory,
-            "-c",
-            "core.splitIndex=false",
-            "update-index",
-            flag,
-            "-z",
-            "--stdin",
-          ],
-          index,
-          input,
-        ),
+        await git(repo, ["update-index", flag, "-z", "--stdin"], index, input),
       );
     return await changed(repo, [base], index);
   } finally {

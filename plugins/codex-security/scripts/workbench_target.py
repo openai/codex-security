@@ -27,6 +27,7 @@ from windows_scan_local_files import copy_directory_junction, pinned_root_git_ma
 from workbench_constants import GIT_REPOSITORY_ENVIRONMENT
 
 SOURCE_METADATA_DIRECTORIES = {".git", ".svn"}
+GIT_CONFIG_SELECTION = {"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"}
 _WINDOWS = os.name == "nt"
 _SCOPED_GIT: ContextVar[Callable[[Path], str] | None] = ContextVar("workbench_git", default=None)
 
@@ -284,7 +285,6 @@ def git_command(
     work_tree: Path | None = None,
     stdout_file: BinaryIO | None = None,
     environment_overrides: dict[str, str] | None = None,
-    inherit_git_environment: bool = True,
     offline: bool = False,
 ) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
     """Run Git against target and return the completed process with its exit status.
@@ -295,19 +295,20 @@ def git_command(
     """
     if (git_dir is None) != (work_tree is None):
         raise ValueError("git_dir and work_tree must be provided together")
-    environment = (
-        os.environ.copy()
-        if inherit_git_environment
-        else {
-            name: value for name, value in os.environ.items() if not name.upper().startswith("GIT_")
-        }
-    )
-    for name in GIT_REPOSITORY_ENVIRONMENT:
-        environment.pop(name, None)
+    # A private index can expose hidden files to a repository's clean filters.
+    private_index = (environment_overrides or {}).get("GIT_INDEX_FILE")
+    environment = {
+        name: value
+        for name, value in os.environ.items()
+        if name not in GIT_REPOSITORY_ENVIRONMENT
+        and (
+            not private_index or not name.upper().startswith("GIT_") or name in GIT_CONFIG_SELECTION
+        )
+    }
     environment["GIT_LITERAL_PATHSPECS"] = "1"
     if environment_overrides is not None:
         environment.update(environment_overrides)
-    if offline:
+    if offline or private_index:
         # Deny transports even on Git versions that do not honor GIT_NO_LAZY_FETCH.
         environment.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
     executable = trusted_git_executable(target)
@@ -321,6 +322,11 @@ def git_command(
         "-C",
         str(target),
     ]
+    if private_index:
+        # Even git diff can refresh the index when only a timestamp changed.
+        command.extend(
+            ["-c", f"core.hooksPath={Path(private_index).parent}", "-c", "core.splitIndex=false"]
+        )
     if git_dir is not None and work_tree is not None:
         command.extend(["--git-dir", str(git_dir), "--work-tree", str(work_tree)])
     full_command = [*command, *args]
@@ -405,7 +411,12 @@ def git_changed_paths(repo: Path, base: str, head: str, mode: str) -> list[tuple
         combined = {name: status for name, status in staged if status != "D"}
         entries = git_command(repo, "ls-files", "-v", "-z", text=False, offline=True)
         entries.check_returncode()
-        hidden = [entry[2:] for entry in entries.stdout.split(b"\0") if _hidden_entry(repo, entry)]
+        linked_prefixes: dict[str, bool] = {}
+        hidden = [
+            entry[2:]
+            for entry in entries.stdout.split(b"\0")
+            if _hidden_entry(repo, entry, linked_prefixes)
+        ]
         with _snapshot_index(repo, hidden, None, None) as environment:
             combined.update(run_git_changed_paths(repo, [base], environment))
         untracked = git_command(
@@ -419,7 +430,6 @@ def git_changed_paths(repo: Path, base: str, head: str, mode: str) -> list[tuple
         )
         untracked.check_returncode()
         selected: dict[str, str] = {}
-        linked_prefixes: dict[str, bool] = {}
 
         def local_status(name: str, status: str) -> str | None:
             if not SOURCE_METADATA_DIRECTORIES.isdisjoint(PurePosixPath(name).parts):
@@ -646,7 +656,6 @@ def _update_digest_field_from_git(
             if stable_display
             else ()
         )
-        private_index = "GIT_INDEX_FILE" in (environment_overrides or {})
         completed = git_command(
             target,
             *driver_config,
@@ -656,8 +665,6 @@ def _update_digest_field_from_git(
             work_tree=work_tree,
             stdout_file=output,
             environment_overrides=environment_overrides,
-            inherit_git_environment=not private_index,
-            offline=private_index,
         )
         if completed.returncode != 0:
             detail = completed.stderr.decode("utf-8", errors="backslashreplace").replace(
@@ -760,14 +767,11 @@ def require_scan_target_unchanged(scan: sqlite3.Row) -> None:
         tracked = git_bytes(target, "ls-files", "-v", "-z")
         if tracked is None:
             raise SystemExit("Could not inspect tracked files in the scan target.")
-        entries = tracked.split(b"\0")
-        if any(entry.startswith((b"S ", b"s ")) for entry in entries):
+        if any(entry.startswith((b"S ", b"s ")) for entry in tracked.split(b"\0")):
             raise SystemExit(
                 "Committed-diff scans require a full repository checkout. "
                 "Sparse checkouts are not supported; materialize skipped tracked files and retry."
             )
-        if any(entry.startswith(b"h ") for entry in entries):
-            verify_assumed_unchanged_files(target)
     if scan["diff_target_kind"] == "working_tree" and scan["source_scopes_json"]:
         saved = json.loads(scan["source_scopes_json"])
         if "diffPaths" in saved:
@@ -781,39 +785,6 @@ def require_scan_target_unchanged(scan: sqlite3.Row) -> None:
         raise SystemExit(
             "Scan target contents changed since the scan. "
             "Run a new scan before validating its findings."
-        )
-
-
-def verify_assumed_unchanged_files(target: Path) -> None:
-    index = git_output(target, "rev-parse", "--path-format=absolute", "--git-path", "index")
-    if index is None:
-        raise SystemExit("Could not locate the Git index for the scan target.")
-    with tempfile.TemporaryDirectory(prefix="codex-security-git-index-") as directory:
-        # Refresh a private index without running checkout hooks or updating its shared index.
-        index_copy = Path(directory) / "index"
-        shutil.copyfile(index, index_copy)
-        result = git_command(
-            target,
-            "-c",
-            f"core.hooksPath={directory}",
-            "-c",
-            "core.splitIndex=false",
-            "update-index",
-            "--really-refresh",
-            text=False,
-            environment_overrides={"GIT_INDEX_FILE": str(index_copy)},
-            # A repository's clean filter can run while Git compares working-tree bytes.
-            inherit_git_environment=False,
-            offline=True,
-        )
-    if result.returncode == 1:
-        raise SystemExit(
-            "A tracked file marked assume-unchanged changed since the scan. "
-            "Run a new scan before validating its findings."
-        )
-    if result.returncode != 0:
-        raise SystemExit(
-            os.fsdecode(result.stderr) or "Could not refresh the scan target's Git index."
         )
 
 
@@ -842,10 +813,17 @@ def worktree_content_digest_for_context(
     return current
 
 
-def _hidden_entry(root: Path, entry: bytes) -> bool:
-    return entry[:1] == b"h" or (
-        entry[:1] in (b"S", b"s") and os.path.lexists(root / os.fsdecode(entry[2:]))
-    )
+def _hidden_entry(root: Path, entry: bytes, linked_prefixes: dict[str, bool]) -> bool:
+    if entry[:1] not in (b"S", b"s"):
+        return entry[:1] == b"h"
+    path = root / os.fsdecode(entry[2:])
+    try:
+        if _directory_link_boundary(root, path, linked_prefixes) != path:
+            return False
+        path.lstat()
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
 
 
 @contextmanager
@@ -878,10 +856,6 @@ def _snapshot_index(
         for flag in ("--no-assume-unchanged", "--no-skip-worktree"):
             result = git_command(
                 repository,
-                "-c",
-                f"core.hooksPath={directory}",
-                "-c",
-                "core.splitIndex=false",
                 "update-index",
                 flag,
                 "-z",
@@ -891,8 +865,6 @@ def _snapshot_index(
                 git_dir=git_dir,
                 work_tree=work_tree,
                 environment_overrides=environment,
-                inherit_git_environment=False,
-                offline=True,
             )
             if result.returncode:
                 raise SystemExit(
@@ -981,6 +953,7 @@ def _git_content_digest(
     selected = _scope_file_names(pathspec, scope_files)
     untracked = set()
     hidden = []
+    linked_prefixes: dict[str, bool] = {}
     for entry in entries.split(b"\0"):
         if not entry:
             continue
@@ -988,7 +961,7 @@ def _git_content_digest(
         selected.discard(name)
         if tag == b"?":
             untracked.add(name)
-        elif _hidden_entry(root, entry):
+        elif _hidden_entry(root, entry, linked_prefixes):
             hidden.append(name)
     # Files explicitly selected outside Git's visible inventory still bind the scan.
     for name in selected:
