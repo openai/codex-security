@@ -6,17 +6,17 @@ import { promisify } from "node:util";
 import { constants, zstdCompressSync } from "node:zlib";
 import { afterEach, beforeAll, expect, test } from "bun:test";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import {
   writeSession,
   basicUsage,
   responseMessage,
 } from "./support/usage-rollout.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "codex-security-cost-node-",
 );
-afterEach(cleanup);
 
 let moduleSource: string;
 beforeAll(async () => {

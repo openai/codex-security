@@ -54,12 +54,9 @@ import {
   scanThreadId,
 } from "./support/usage-rollout.js";
 
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory: codexHome, cleanup } = createApiTestFixtures(
-  "codex-security-cost-",
-);
-afterEach(cleanup);
+const codexHome = useTestDirectory(afterEach, "codex-security-cost-");
 
 test("warning-only budget measurements keep the reason for partial coverage in terminal receipts", async () => {
   const tracker = new ScanCostTracker({

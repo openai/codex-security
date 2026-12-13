@@ -9,11 +9,10 @@ import {
   legacyFindings,
   PLUGIN_ROOT,
 } from "./plugin-root.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { createCliTest } from "./support/cli-run.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures("owner-cli-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "owner-cli-");
 
 async function run(args: string[], deps = dependencies()) {
   const { stdout, stderr, runCli } = createCliTest(main);

@@ -83,6 +83,7 @@ import {
   win32,
 } from "node:path";
 import { promisify } from "node:util";
+import { createInterface } from "node:readline";
 import type { Duplex } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { crc32 } from "node:zlib";
@@ -3046,6 +3047,51 @@ function pluginHelperEnvironment(
 
 export async function cleanupSdkDirectory(path: string): Promise<void> {
   await rm(path, { recursive: true, force: true });
+}
+
+/** @internal Own the pipes and shutdown of a private Codex app-server. */
+export function openCodexStdio(
+  child: ChildProcessWithoutNullStreams,
+  signal?: AbortSignal,
+  reject?: (reason: unknown) => void,
+) {
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const closed = new Promise<void>((resolve) =>
+    child.once("close", () => resolve()),
+  );
+  const running = () => child.exitCode === null && child.signalCode === null;
+  const cancel = () => {
+    if (!signal?.aborted) return;
+    reject?.(signal.reason);
+    lines.close();
+    // A descendant may still hold the pipes after the direct child exits.
+    if (running()) return;
+    child.stdin.destroy();
+    child.stdout.destroy();
+    child.stderr.destroy();
+  };
+  signal?.addEventListener("abort", cancel, { once: true });
+  child.once("exit", cancel);
+  return {
+    lines,
+    send: (message: object) =>
+      child.stdin.write(`${JSON.stringify(message)}\n`),
+    async close() {
+      lines.close();
+      child.stdin.end();
+      if (running()) child.kill();
+      const timer = setTimeout(() => {
+        if (running()) child.kill("SIGKILL");
+      }, 1_000);
+      try {
+        await closed;
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", cancel);
+        child.removeListener("exit", cancel);
+      }
+    },
+  };
 }
 
 const disconnectedCodes = [

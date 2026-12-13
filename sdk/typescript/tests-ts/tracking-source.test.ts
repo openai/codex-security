@@ -22,13 +22,11 @@ import {
   validateTrackingSource,
 } from "./support/tracking-fixture.js";
 import { readJson, writeJson } from "./support/json.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { windowsHelperFixture } from "./windows-helper-command.js";
 
 const node = Bun.which("node")!;
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("tracking-source-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "tracking-source-");
 const fixture = async (count = 1) =>
   trackingFixture(await temporaryDirectory(), count);
 type Fixture = Awaited<ReturnType<typeof fixture>>;
