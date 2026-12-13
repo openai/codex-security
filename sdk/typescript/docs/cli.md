@@ -806,6 +806,11 @@ canonical paths for shared documents and prompt files.
 For DOCX files, put guidance in the main document body (`word/document.xml`).
 The loader reads UTF-8 and UTF-16 XML in that part and preserves ordinary and
 positional tabs between words.
+It skips runs marked hidden directly (`w:vanish`). Text hidden through a style
+can still appear. A document with no extractable text is rejected.
+
+If this changes a saved bulk scan’s knowledge-base digest, keep the original
+results and start a new campaign in a new `--output-dir` without `--recover`.
 
 Use `--output-dir DIR` to choose where a scan saves its results. The directory
 must be empty and outside the scanned directory and enclosing Git worktree.
