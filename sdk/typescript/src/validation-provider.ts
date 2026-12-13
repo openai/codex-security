@@ -80,8 +80,6 @@ export interface ValidationProviderAssessment {
 }
 
 export interface ValidationProviderContext {
-  /** Map each selected occurrence to the exact failed test authorized for replacement. */
-  restartFailedOccurrences?: ReadonlyMap<string, string>;
   repositoryPath: string;
   signal?: AbortSignal;
   /** Verify a saved scan's target before a new external submission. */
@@ -127,19 +125,11 @@ export function retryableAssessment(
   );
 }
 
-/**
- * Providers that save each accepted submission, so a repeated request polls
- * the same external work instead of starting it again.
- */
-export function resumableValidationProvider(name: string | undefined): boolean {
-  return name === "continuum" || name === "tenzai";
-}
-
 export function supplementalValidationStatus(
   provider: ValidationProvider | undefined,
   assessments: readonly ValidationProviderAssessment[] | undefined,
 ): "complete" | "incomplete" {
-  return resumableValidationProvider(provider?.name) &&
+  return (provider?.name === "continuum" || provider?.name === "tenzai") &&
     assessments?.some((item) => item.disposition === "deferred")
     ? "incomplete"
     : "complete";

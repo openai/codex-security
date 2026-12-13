@@ -1,4 +1,3 @@
-import { withoutTenzaiToken } from "./tenzai-environment.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import { existsSync } from "node:fs";
 import { isRecord } from "./record.js";
@@ -555,7 +554,7 @@ export async function withReadOnlyCodex<T>(
   use: (startThread: StartReadOnlyThread) => Promise<T>,
 ): Promise<T> {
   let source: NodeJS.ProcessEnv = {
-    ...withoutTenzaiToken(options.environment ?? process.env),
+    ...(options.environment ?? process.env),
     CODEX_HOME: scanCodexHome(options.environment ?? process.env),
   };
   const { config, overrides } =

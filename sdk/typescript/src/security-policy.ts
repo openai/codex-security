@@ -1,4 +1,3 @@
-import { withoutTenzaiToken } from "./tenzai-environment.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import { isUtf8 } from "node:buffer";
 import { execFile } from "node:child_process";
@@ -46,7 +45,7 @@ import {
   gitOutput,
   isGitMetadataDirectory,
   normalizeRepository,
-  normalizeTarget,
+  normalizeSourceTarget,
   pathAncestors,
   readGitPointer,
   relativePathIsOutside,
@@ -205,7 +204,7 @@ export async function resolveSecurityPolicyTarget(
   signal?: AbortSignal,
 ): Promise<SecurityPolicyTarget> {
   const selectedRoot = await normalizeRepository(repository, signal);
-  const normalized = await normalizeTarget(selectedRoot, [path], signal);
+  const normalized = await normalizeSourceTarget(selectedRoot, [path], signal);
   const directory = await realpath(join(selectedRoot, normalized.paths[0]!));
   if (!(await stat(directory)).isDirectory()) {
     throw new InvalidTargetError(
@@ -313,7 +312,7 @@ export async function readSecurityPolicySnapshot(
       metadata = await stat(path).catch(nullIfMissingPath);
     }
     if (metadata?.isFile()) {
-      const normalized = await normalizeTarget(
+      const normalized = await normalizeSourceTarget(
         target.repository,
         [path],
         signal,
@@ -752,12 +751,7 @@ export async function resolveSecurityPolicyGuidance(
         out: "-",
       }),
     ],
-    {
-      encoding: "utf8",
-      maxBuffer: Infinity,
-      env: withoutTenzaiToken(environment ?? process.env),
-      signal,
-    },
+    { encoding: "utf8", maxBuffer: Infinity, env: environment, signal },
   );
   return stdout;
 }

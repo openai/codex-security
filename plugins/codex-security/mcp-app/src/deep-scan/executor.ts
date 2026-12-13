@@ -37,7 +37,6 @@ import {
   executablePathForSpawn,
   isExecutableFile,
 } from "../executable-path.js";
-import { helperEnvironment } from "../helper-environment.js";
 import { writePrivateFile } from "./artifacts.js";
 import { workerTokenUsage } from "./usage-receipt.js";
 import {
@@ -1194,7 +1193,7 @@ export async function workerRuntimeSettings(
 
 async function snapshotWorkerEnvironment(): Promise<Record<string, string>> {
   const environment = Object.fromEntries(
-    Object.entries(helperEnvironment()).filter(
+    Object.entries(process.env).filter(
       (entry): entry is [string, string] => entry[1] !== undefined,
     ),
   ) as Record<string, string>;

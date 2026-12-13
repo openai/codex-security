@@ -13,12 +13,12 @@ import {
   requireOutputOutsideRepositories,
 } from "./runtime.js";
 import { nullIfMissingFile } from "./targets.js";
-import type { TenzaiValidationOptions } from "./tenzai-validation-provider.js";
-import type { tenzaiConnection } from "./tenzai-api.js";
 import type {
-  ValidationProviderAssessment,
-  ValidationProviderContext,
-} from "./validation-provider.js";
+  TenzaiValidationContext,
+  TenzaiValidationOptions,
+} from "./tenzai-validation-provider.js";
+import type { tenzaiConnection } from "./tenzai-api.js";
+import type { ValidationProviderAssessment } from "./validation-provider.js";
 
 const testId = z.guid().toLowerCase();
 const receipt = z.object({
@@ -39,7 +39,7 @@ async function readReceipt(path: string, orgId?: string) {
   if (isRecord(data) && data["pending"] === true)
     throw new Error(uncertain(path));
   const previous = receipt.parse(data);
-  if (previous.orgId !== orgId)
+  if ((previous.orgId || undefined) !== orgId)
     throw new Error(
       "Restore the original TENZAI_ORG_ID before resuming this test.",
     );
@@ -49,22 +49,25 @@ async function readReceipt(path: string, orgId?: string) {
 /** Serialize paid submissions per claim. Polling outside the lock must check for a replacement. */
 export async function tenzaiSubmissions(
   api: ReturnType<typeof tenzaiConnection>,
-  { applicationId, environment, stateDirectory }: TenzaiValidationOptions,
-  context: ValidationProviderContext,
+  applicationId: string,
+  {
+    environment = process.env,
+    stateDirectory = codexSecurityStateDirectory(environment),
+  }: TenzaiValidationOptions,
+  context: TenzaiValidationContext,
   now: () => Date,
 ) {
-  const approvals = new Map(context.restartFailedOccurrences);
+  const selected =
+    context.selectedOccurrences && new Map(context.selectedOccurrences);
+  const { checkOccurrence } = context;
   const { signal, orgId } = api;
   const repository = await realpath(context.repositoryPath);
   const state = await canonicalConfigPath(
-    join(
-      stateDirectory ?? codexSecurityStateDirectory(environment),
-      "tenzai-submissions",
-    ),
+    join(stateDirectory, "tenzai-submissions"),
   );
   const roots = await commandGitProtectionRoots(
     repository,
-    environment ?? process.env,
+    environment,
     signal,
   );
   requireOutputOutsideRepositories([repository, ...roots], state, "state");
@@ -86,7 +89,7 @@ export async function tenzaiSubmissions(
       assessment?: ValidationProviderAssessment;
     } = await withPublicationLock(state, key, signal, async () => {
       const previous = await read();
-      const approved = approvals.get(itemId);
+      const approved = selected?.get(itemId);
       if (previous) {
         if (approved !== previous.testId) return previous;
         const assessment = await refresh(previous);
@@ -98,12 +101,16 @@ export async function tenzaiSubmissions(
         );
       }
 
+      if (!checkOccurrence || (selected && !selected.has(itemId)))
+        throw new Error(
+          "Select a saved finding with codex-security validate --scan before starting a paid Tenzai test.",
+        );
       const submittedAt = now().toISOString();
       // There is no idempotency key. A lost response must block another POST.
       await writeAtomicJson(path, { pending: true, submittedAt });
       let sending = false;
       try {
-        await context.checkSubmissionTarget?.(signal);
+        await checkOccurrence(signal, itemId);
         signal?.throwIfAborted();
         sending = true;
         const created = await api.call(

@@ -560,10 +560,7 @@ const repositoryListSchema = {
   ...targetCollectionFiltersSchema,
   status: z.enum(["scanned", "not_scanned", "open_findings"]).optional(),
 };
-export function createCodexSecurityServer(tenzaiToken?: string): McpServer {
-  const resolveProvider: typeof validationProviderFromConfiguration = (
-    configuration,
-  ) => validationProviderFromConfiguration(configuration, tenzaiToken);
+export function createCodexSecurityServer(): McpServer {
   const server = new McpServer(
     {
       name: "codex-security",
@@ -1119,7 +1116,7 @@ export function createCodexSecurityServer(tenzaiToken?: string): McpServer {
           const { accountRateLimits: _limits, ...scanUsage } = usage ?? {};
           const validation = await validateCompletedScan(
             completion.scan as JsonObject,
-            resolveProvider,
+            undefined,
             deepScanHost.signal,
           );
           return deepScanTerminalResult(run, {
@@ -1697,7 +1694,7 @@ export function createCodexSecurityServer(tenzaiToken?: string): McpServer {
         const validation = scan
           ? await validateCompletedScan(
               scan,
-              resolveProvider,
+              undefined,
               abortSignalFromExtra(extra),
             )
           : undefined;

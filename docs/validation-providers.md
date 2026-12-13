@@ -1,9 +1,11 @@
 # Validation providers
 
+To run paid tests against an authorized deployment, follow the
+[Tenzai guide](tenzai-validation.md). Select the project file and occurrence
+IDs explicitly. Automatic validation is available for AWS Continuum.
+
 AWS Continuum can assess code findings after a Codex scan finishes. The host
 sends findings to AWS and reads the resulting verdicts and issue scores.
-To test findings against a running application instead, see
-[Tenzai validation](tenzai-validation.md).
 The sealed source report, Codex severity and `--fail-on-severity` stay unchanged.
 Provider work falls outside Codex cost accounting. Scan cost limits and
 `scan --validate` cannot be combined.

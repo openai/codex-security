@@ -40,6 +40,7 @@ export interface RuntimeOptions {
   repository: string;
   provider: ScanCredentials['provider'];
   model: string;
+  useRunnerNpmConfig?: boolean;
   log?: (line: string) => void;
 }
 export interface Runtime {
@@ -97,17 +98,31 @@ async function regularFile(path: string): Promise<string> {
   return target;
 }
 
+function inCheckout(path: string, repository: string): boolean {
+  return path === repository || path.startsWith(join(repository, sep));
+}
+
+async function runnerConfigurationFile(name: 'NPM_CONFIG_USERCONFIG' | 'NODE_EXTRA_CA_CERTS', options: RuntimeOptions) {
+  const path = process.env[name];
+  if (!options.useRunnerNpmConfig || path === undefined) return undefined;
+  if (!isAbsolute(path)) throw new Error(`${name} must be an absolute path.`);
+  const file = await regularFile(path);
+  if (inCheckout(resolve(path), options.repository) || inCheckout(file, options.repository))
+    throw new Error(`${name} must be outside the checkout.`);
+  // npm silently falls back to its default registry for an unreadable user config.
+  await fs.promises.access(file, fs.constants.R_OK);
+  return file;
+}
+
 /** Anchor PATH lookup before installer, scanner, or worker cwd changes. */
 export function captureRunnerPath(value = process.env.PATH ?? '/usr/bin:/bin', cwd = process.cwd(), repository?: string): string {
   const directories = value.split(delimiter).map(entry => resolve(cwd, entry));
   if (!repository) return directories.join(delimiter);
   // Keep runner launcher spellings (including virtualenv symlinks) across all children.
-  const prefix = join(repository, sep);
-  const inCheckout = (path: string) => path === repository || path.startsWith(prefix);
   const runner = directories.filter(directory => {
-    if (inCheckout(directory)) return false;
+    if (inCheckout(directory, repository)) return false;
     return ![directory, join(directory, 'npm'), join(directory, 'python3')].some(path =>
-      fs.existsSync(path) && inCheckout(fs.realpathSync.native(path)));
+      fs.existsSync(path) && inCheckout(fs.realpathSync.native(path), repository));
   });
   if (!runner.length) throw new Error('Runner PATH must include tools outside the repository.');
   return runner.join(delimiter);
@@ -254,11 +269,16 @@ export async function setupRuntime(options: RuntimeOptions): Promise<Runtime> {
     const destination = join(root, 'install');
     await copyFile(packagePath, join(destination, 'package.json'));
     await writeFile(join(destination, 'package-lock.json'), lockBytes, { mode: 0o600, flag: 'wx' });
-    const userConfig = join(root, 'npm-user.conf');
+    const userConfig = await runnerConfigurationFile('NPM_CONFIG_USERCONFIG', options);
+    const caCerts = await runnerConfigurationFile('NODE_EXTRA_CA_CERTS', options);
     const globalConfig = join(root, 'npm-global.conf');
-    await writeFile(userConfig, '', { mode: 0o600, flag: 'wx' });
     await writeFile(globalConfig, '', { mode: 0o600, flag: 'wx' });
-    const install = await runProcess(npmPath, ['ci', '--ignore-scripts', '--include=optional', `--registry=${REGISTRY}`, `--userconfig=${userConfig}`, `--globalconfig=${globalConfig}`, `--cache=${join(root, 'npm-cache')}`, '--no-audit', '--no-fund', '--loglevel=error'], { cwd: destination, env, timeoutMs: 10 * 60 * 1000, log: options.log });
+    const args = ['ci', '--ignore-scripts', '--include=optional', '--no-audit', '--no-fund', '--loglevel=error',
+      `--userconfig=${userConfig ?? '/dev/null'}`, `--globalconfig=${globalConfig}`, `--cache=${join(root, 'npm-cache')}`];
+    if (!userConfig) args.push(`--registry=${REGISTRY}`);
+    const install = await runProcess(npmPath, args, {
+      cwd: destination, env: {...env, NODE_EXTRA_CA_CERTS: caCerts}, timeoutMs: 10 * 60 * 1000, log: options.log,
+    });
     if (install.exitCode !== 0 || install.timedOut || install.interrupted) {
       // npm can write lockfile diagnostics to stdout.
       const details = safeLogLines([install.stderr, install.stdout].join('\n')).join('\n');

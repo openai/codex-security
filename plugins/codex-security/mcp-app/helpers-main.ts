@@ -1,4 +1,3 @@
-import { takeTenzaiToken } from "./src/tenzai-host.js";
 export { startDependencyToolServer } from "./src/dependency-trace/host-server.js";
 import { closeSync, readFileSync, existsSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -10,6 +9,7 @@ export { scanRestorationIdentity } from "./src/scan-read-root.js";
 export {
   digestSealedScanFiles,
   loadSealedContract,
+  matchesSavedArtifact,
   readSealedScanFile,
   requireSealedScanFile,
 } from "./src/sealed-contract.js";
@@ -67,7 +67,6 @@ if (
 }
 
 function runHelper(): void {
-  takeTenzaiToken();
   let commandLine = process.argv.slice(2);
   let posixHome = process.env.HOME;
   if (commandLine[0] === "--helper") {

@@ -1,4 +1,3 @@
-import { withoutTenzaiToken } from "./tenzai-environment.js";
 import {
   loadLinearSdk,
   preloadIntegrationClients,
@@ -1411,7 +1410,7 @@ async function runPublicationCodex(
   signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
     const child = spawn(executablePathForSpawn(command.command), [...args], {
-      env: withoutTenzaiToken(environment),
+      env: environment,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       detached: process.platform !== "win32" && signal !== undefined,
@@ -1513,6 +1512,7 @@ function terminatePublicationProcess(
       "taskkill.exe",
     );
     const taskkill = spawn(command, ["/PID", String(child.pid), "/T", "/F"], {
+      env: definedEnvironment(process.env),
       stdio: "ignore",
       windowsHide: true,
     });
@@ -1541,7 +1541,11 @@ function forceTerminatePublicationProcess(
     const args = ["/PID", String(child.pid), "/T", "/F"];
     const taskkill =
       dependencies.runTaskkill?.(command, args) ??
-      spawnSync(command, args, { stdio: "ignore", windowsHide: true });
+      spawnSync(command, args, {
+        env: definedEnvironment(process.env),
+        stdio: "ignore",
+        windowsHide: true,
+      });
     if (taskkill.error === undefined && taskkill.status === 0) return;
   }
   terminatePublicationProcessGroup(child, "SIGKILL");

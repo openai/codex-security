@@ -141,6 +141,18 @@ export function validateSarifRun(
   }
 }
 
+export function scannerPrimaryUrl(
+  value: unknown,
+  scanner: string,
+): string | null {
+  const url = text(value);
+  // The shared evidence contract validates bracketed hosts, including
+  // scoped IPv6 and IPvFuture addresses that URL.canParse rejects.
+  if (url && !URL.canParse(url) && !/^https?:\/\/\[/iu.test(url.trimStart()))
+    throw new Error(`Invalid ${scanner} finding URL.`);
+  return url;
+}
+
 export function text(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value : null;
 }
@@ -517,7 +529,8 @@ export function readSarifResults(
   const document = record(input, `${producer} SARIF`);
   if (document["version"] !== "2.1.0")
     throw new Error(`Expected ${producer} SARIF 2.1.0.`);
-  return array(document["runs"], "SARIF runs").flatMap((value) => {
+  const runs = array(document["runs"], "SARIF runs");
+  return runs.flatMap((value, index) => {
     const run = record(value, "SARIF run");
     const tool = record(run["tool"], "SARIF tool");
     const driver = record(tool["driver"], "SARIF driver");
@@ -532,6 +545,14 @@ export function readSarifResults(
     const { results: _results, tool: _tool, ...runContext } = run;
     const { rules: _rules, ...driverContext } = driver;
     const { driver: _driver, ...toolContext } = tool;
+    // endorctl emits only its driver identity when it has no findings.
+    if (producer === "Endor" && runs.length === 1 && !("results" in run)) {
+      const { name: _name, semanticVersion, ...rest } = driverContext;
+      const extra = [runContext, toolContext, rest].some(
+        (fields) => Object.keys(fields).length,
+      );
+      if (!extra && !("rules" in driver) && text(semanticVersion)) return [];
+    }
     if (snyk) runContext["tool"] = toolContext;
     documentContext ??= documentMetadata(document);
     const context = {
@@ -544,11 +565,8 @@ export function readSarifResults(
       document: documentContext,
       selectRun: sarifRunContextSelector(runContext),
     };
-    const label = snyk ? "SARIF" : producer;
-    return optionalArray(run["results"], `${label} results`).map((result) => ({
-      result,
-      context,
-    }));
+    const path = `${producer} SARIF runs[${index}].results`;
+    return array(run["results"], path).map((result) => ({ result, context }));
   });
 }
 

@@ -1,4 +1,3 @@
-import { withoutTenzaiToken } from "./tenzai-environment.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { constants } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -14,6 +13,15 @@ import {
   resolve,
   sep,
 } from "node:path";
+
+/** These credentials are consumed by the host, never by child processes. */
+export function isHostCredential(name: string): boolean {
+  const key = name.toUpperCase();
+  return (
+    key === "CODEX_SECURITY_EMBEDDINGS_API_KEY" ||
+    key === "TENZAI_SERVICE_ACCOUNT_TOKEN"
+  );
+}
 
 export interface TrustedExecutable {
   executable: string;
@@ -287,9 +295,10 @@ export async function inspectTrustedExecutable(
     }
   }
 
-  const sanitizedEnvironment = withoutTenzaiToken(environment);
+  const sanitizedEnvironment = { ...environment };
   for (const name of Object.keys(sanitizedEnvironment)) {
-    if (name.toUpperCase() === "PATH") delete sanitizedEnvironment[name];
+    if (name.toUpperCase() === "PATH" || isHostCredential(name))
+      delete sanitizedEnvironment[name];
   }
   const filteredPath =
     (windows ? undefined : view?.path) ??

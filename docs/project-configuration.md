@@ -1,6 +1,7 @@
 # Project configuration
 
 Use a YAML or JSON file to reuse a scan scope, cost limit, or findings threshold.
+Save it as UTF-8. The CLI and SDK reject invalid UTF-8 before applying settings.
 Select the file with `-c FILE` (or `--config FILE`) on `scan`, `bulk-scan`,
 `scan-components`, or `info`. The repository is a separate command argument.
 
@@ -144,8 +145,8 @@ built-in defaults. The per-user file remains
 change that file or unrelated scans. No repository configuration is discovered or
 activated automatically.
 
-Plugin scans run the configured validation provider on the host after sealing
-when the project file is explicitly selected.
+Plugin scans support AWS Continuum for validation after sealing. Select the
+project file explicitly to enable it.
 
 This integration supports `scan.mode: deep`, `scan.max_time_minutes`,
 `scan.validation`, and all `scan.deep` fields listed below. Other configured fields, including `codex`,
@@ -206,8 +207,15 @@ plugin or Python selection remain explicit CLI/SDK inputs.
 
 ### Validation provider settings
 
-Select a host-side provider in the trusted project file, then use
-`codex-security scan . --validate -c codex-security.yaml`:
+For [Tenzai runtime validation](tenzai-validation.md), set
+`scan.validation.provider` to `tenzai` and configure `application_id` and
+`target_url` under `scan.validation.tenzai`. Only the CLI command
+`codex-security validate --scan SCAN_ID -c FILE OCCURRENCE_ID` can start
+paid tests. Select the file with `-c` even if `CODEX_SECURITY_PROJECT_CONFIG`
+is set. Review the findings and authorized target first.
+
+For AWS Continuum, select a trusted project file with
+`codex-security scan . --validate -c codex-security.yaml`.
 
 ```yaml
 scan:
@@ -243,19 +251,14 @@ without `--validate`. Then use
 `codex-security export --scan SCAN_ID --export-format json --output -`
 to inspect the full fields for each occurrence. `scans show` can shorten
 them. Pass the selected occurrence IDs to `validate --scan`. Omitting the
-IDs selects all open findings. Plugin scans send automatically if a provider
-is configured.
+IDs selects all open findings for Continuum. Plugin scans send automatically
+when Continuum is configured.
 
 Changing this setting can create a new AWS finding. Unacknowledged requests
 retain the submitted text in private host state until a receipt is saved.
 The adapter rejects descriptions over 65,536 characters or documents over 256 KiB
 before saving the request. [AWS document limits](https://docs.aws.amazon.com/continuum/latest/APIReference/API_CreateCodeFinding.html)
 and [field limits](https://docs.aws.amazon.com/continuum/latest/APIReference/API_FindingVulnerability.html).
-
-For `provider: tenzai`, set `scan.validation.tenzai.application_id` to an
-existing application UUID or console link ID and `scan.validation.tenzai.target_url` to its
-authorized target. Each new test sends finding details and consumes allowance.
-See [Tenzai validation](tenzai-validation.md) for optional settings and retries.
 
 `--validate=NAME` overrides the provider name, not its settings. Without a
 configured provider, bare `--validate` keeps the existing Codex validation.

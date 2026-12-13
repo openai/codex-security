@@ -126,7 +126,6 @@ const distModules = [
   "veracode-findings",
   "tenable-findings",
   "tenzai-api",
-  "tenzai-environment",
   "tenzai-findings",
   "tenzai-submissions",
   "tenzai-validation-provider",
@@ -266,6 +265,7 @@ const distModules = [
   "version",
   "windows-path",
   "worker-progress",
+  "xml-encoding",
 ];
 
 export const packageDistFiles = [

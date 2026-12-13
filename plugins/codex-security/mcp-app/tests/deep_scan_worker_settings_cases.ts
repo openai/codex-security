@@ -109,7 +109,6 @@ export async function testWorkerCyberAccessSettings() {
     CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: undefined,
     OPENAI_API_KEY: undefined,
     CODEX_API_KEY: "synthetic-worker-api-key",
-    TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic-host-token",
   });
   const configPath = path.join(root, "scan.toml");
   const deepPath = path.join(root, "snapshot.toml");
@@ -148,13 +147,6 @@ export async function testWorkerCyberAccessSettings() {
       async function check(resumeThreadId?: string) {
         launches.length = 0;
         await executor.run({ ...request, resumeThreadId });
-        for (const { environment } of launches) {
-          assert.equal(environment.TENZAI_SERVICE_ACCOUNT_TOKEN, undefined);
-        }
-        assert.equal(
-          process.env.TENZAI_SERVICE_ACCOUNT_TOKEN,
-          "synthetic-host-token",
-        );
         const records = await Promise.all(
           launches.map((l) => readJson(l.markerPath)),
         );

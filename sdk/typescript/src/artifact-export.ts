@@ -1,4 +1,3 @@
-import { withoutTenzaiToken } from "./tenzai-environment.js";
 import { normalizedScanRelativePath } from "./contract-values.js";
 import { readCompletedThreatModelPath } from "./contract.js";
 import type { ScanManifest } from "./models.js";
@@ -171,9 +170,7 @@ export async function runArtifactHelper(
       ...args,
     ],
     {
-      env:
-        (await campaignCommandEnvironment(environment)) ??
-        withoutTenzaiToken(environment),
+      env: (await campaignCommandEnvironment(environment)) ?? environment,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
       signal: options.signal,

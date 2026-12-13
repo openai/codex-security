@@ -224,17 +224,6 @@ def validation_selection(snapshot: dict[str, Any]) -> dict[str, str]:
     validation = snapshot.get("validation")
     if not validation:
         return {}
-    if validation["provider"].strip().lower() == "tenzai":
-        settings = validation["tenzai"]
-        return {
-            "validationProvider": "tenzai",
-            "validationNotice": (
-                f"After sealing, test reported findings against {settings['target_url']}"
-                f" using Tenzai application {settings['application_id']}."
-                " Each new test consumes allowance and sends finding details,"
-                " which may include code or secrets."
-            ),
-        }
     config = validation.get("continuum") or {}
     details = "include" if config.get("include_local_validation") else "omit"
     destination = config.get("environment_id")

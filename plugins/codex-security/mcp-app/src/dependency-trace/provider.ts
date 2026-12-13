@@ -32,7 +32,6 @@ import {
   type TraceTool,
   type TrustedExecutable,
 } from "../trusted-executable.ts";
-import { helperEnvironment } from "../helper-environment.ts";
 import { catalogEvidence, catalogNames, maxCatalogBytes } from "./catalog.ts";
 import { configIdentity } from "./rule-config.ts";
 import type { DiscoveryScope } from "./discovery-scope.ts";
@@ -139,7 +138,7 @@ async function invoke(
           "pipe",
         ],
     env: {
-      ...helperEnvironment(tool.environment),
+      ...tool.environment,
       SEMGREP_SEND_METRICS: "off",
       SEMGREP_ENABLE_VERSION_CHECK: "0",
       OPENGREP_ENABLE_VERSION_CHECK: "0",
@@ -158,7 +157,6 @@ async function invoke(
         "taskkill.exe",
       );
       const killer = spawn(taskkill, ["/T", "/F", "/PID", String(child.pid)], {
-        env: helperEnvironment(),
         stdio: "ignore",
         windowsHide: true,
       });

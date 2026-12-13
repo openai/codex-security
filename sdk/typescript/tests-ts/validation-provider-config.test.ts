@@ -94,49 +94,88 @@ function savedValidation(directory: string) {
   return { scan, findings, deps };
 }
 
-test("Tenzai replacement approval names one occurrence and its failed test", async () => {
-  await using dir = await scopedTemporaryDirectory("saved-tenzai-");
-  const file = join(dir.path, "config.json");
-  const testId = "00000000-0000-4000-8000-000000000001";
+const testId = "00000000-0000-4000-8000-000000000001";
+const approval = `occ_1@${testId}`;
+
+async function tenzaiConfig(directory: string) {
+  const file = join(directory, "config.json");
+  const tenzai = { target_url: "https://example.test", application_id: testId };
   await writeJson(file, {
-    scan: {
-      validation: {
-        provider: "tenzai",
-        tenzai: { target_url: "https://example.test", application_id: testId },
-      },
-    },
+    scan: { validation: { provider: "tenzai", tenzai } },
   });
-  const { deps, findings } = savedValidation(dir.path);
+  const saved = savedValidation(directory);
   const args = ["validate", "--scan", "scan", "-c", file, "--json"];
-  using provider = spyOn(
-    TenzaiValidationProvider.prototype,
-    "validateBatch",
-  ).mockResolvedValue([
-    assessment("occ_1", {
-      provider: "tenzai",
-      findingId: testId,
-      restartRequired: true,
-      unavailable: "blocked",
-    }),
-  ]);
-  const poll = createCliTest(main);
-  expect(await poll.runCli([...args, "occ_1"], deps)).toBe(1);
-  expect(provider.mock.calls[0]?.[1].restartFailedOccurrences?.size).toBe(0);
-  const approval = `occ_1@${testId}`;
-  expect(poll.stderr.text()).toContain(approval);
-  provider.mockResolvedValue([
+  return { ...saved, file, args };
+}
+
+const mockTenzai = () =>
+  spyOn(TenzaiValidationProvider.prototype, "validateBatch").mockResolvedValue(
+    [],
+  );
+
+test("paid validation requires an explicit file and unambiguous occurrences", async () => {
+  await using dir = await scopedTemporaryDirectory("saved-tenzai-");
+  const { deps, args, file } = await tenzaiConfig(dir.path);
+  using provider = mockTenzai();
+  const ambient = {
+    ...deps,
+    environment: { ...deps.environment, CODEX_SECURITY_PROJECT_CONFIG: file },
+  };
+  const refused = createCliTest(main);
+  expect(
+    await refused.runCli(["validate", "--scan", "scan", "occ_1"], ambient),
+  ).toBe(2);
+  expect(refused.stderr.text()).toContain("-c FILE");
+  for (const invalid of [
+    [],
+    ["csf_1"],
+    ["occ_1@bad"],
+    [approval + "@extra"],
+    ["occ_1", approval],
+  ])
+    expect(await createCliTest(main).runCli([...args, ...invalid], deps)).toBe(
+      2,
+    );
+  const automatic = createCliTest(main);
+  expect(
+    await automatic.runCli(["scan", ".", "-c", file, "--validate"], deps),
+  ).toBe(2);
+  expect(automatic.stderr.text()).toContain("validate --scan");
+  expect(provider).not.toHaveBeenCalled();
+});
+
+test("a missing receipt cannot turn a paid replacement into a fresh submission", async () => {
+  await using dir = await scopedTemporaryDirectory("saved-tenzai-");
+  const { deps, args, findings } = await tenzaiConfig(dir.path);
+  using provider = mockTenzai().mockResolvedValue([
     assessment("occ_1", { provider: "tenzai", unavailable: "missing receipt" }),
   ]);
-  const missing = createCliTest(main);
-  expect(await missing.runCli([...args, approval], deps)).toBe(1);
-  expect(missing.stderr.text()).toContain(approval);
-  expect(provider.mock.calls[1]?.[0]).toEqual([findings[1]!]);
-  expect(
-    provider.mock.calls[1]?.[1].restartFailedOccurrences?.get("occ_1"),
-  ).toBe(testId);
-  for (const bad of ["occ_1@bad", `csf_1@${testId}`, approval + "@extra"])
-    expect(await createCliTest(main).runCli([...args, bad], deps)).toBe(2);
-  expect(provider).toHaveBeenCalledTimes(2);
+  const cli = createCliTest(main);
+  expect(await cli.runCli([...args, approval], deps)).toBe(1);
+  const [items, context] = provider.mock.calls[0]!;
+  expect(items).toEqual([findings[1]!]);
+  expect(context.selectedOccurrences?.get("occ_1")).toBe(testId);
+  expect(cli.stderr.text()).toContain("https://example.test");
+  expect(cli.stderr.text()).toContain("paid");
+  expect(cli.stderr.text()).not.toContain("validate --scan");
+});
+
+test("Tenzai checks live triage and the selected seal before each new test", async () => {
+  await using dir = await scopedTemporaryDirectory("saved-tenzai-");
+  const { deps, args, scan } = await tenzaiConfig(dir.path);
+  using provider = mockTenzai();
+  await createCliTest(main).runCli([...args, "occ_1"], deps);
+  const triage = { status: "open" };
+  Object.assign(scan.findings[1]!, { triage });
+  const check = provider.mock.calls[0]![1].checkOccurrence!;
+  await check(undefined, "occ_1");
+  triage.status = "closed";
+  await expect(check(undefined, "occ_1")).rejects.toThrow("no longer open");
+  expect(await createCliTest(main).runCli([...args, approval], deps)).toBe(2);
+  triage.status = "open";
+  scan.sealManifestDigest = "sha256:" + "b".repeat(64);
+  await expect(check(undefined, "occ_1")).rejects.toThrow("same sealed scan");
+  expect(provider).toHaveBeenCalledTimes(1);
 });
 
 test("saved validation rejects a stopped scan and limits retry guidance to the pending occurrence", async () => {

@@ -7,31 +7,22 @@ import {
 } from "./hosted-scanner-http.js";
 import { isRecord } from "./record.js";
 import { requiredText, text } from "./scanner-import.js";
-import { TENZAI_TOKEN_ENV } from "./tenzai-environment.js";
-
-export const tenzaiUUID = z.regexes.guid;
-const TENZAI_API_ORIGIN = "https://api.tenzai.io";
 
 const BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
 // Tenzai console links encode the API UUID as 22 base62 characters.
 export function tenzaiId(input: string, label = "Tenzai Test ID"): string {
   const value = input.trim();
-  if (tenzaiUUID.test(value)) return value.toLowerCase();
+  if (z.regexes.guid.test(value)) return value.toLowerCase();
   if (/^[0-9A-Za-z]{22}$/u.test(value)) {
     let number = 0n;
     for (const character of value)
       number = number * 62n + BigInt(BASE62.indexOf(character));
-    if (number >> 128n === 0n) {
-      const hex = number.toString(16).padStart(32, "0");
-      return [
-        hex.slice(0, 8),
-        hex.slice(8, 12),
-        hex.slice(12, 16),
-        hex.slice(16, 20),
-        hex.slice(20),
-      ].join("-");
-    }
+    if (number >> 128n === 0n)
+      return number
+        .toString(16)
+        .padStart(32, "0")
+        .replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/u, "$1-$2-$3-$4-$5");
   }
   throw new CodexSecurityError(
     `${label} must be a UUID or the 22-character ID in the Tenzai console link.`,
@@ -58,29 +49,24 @@ export function tenzaiOrigin(configured: string, label: string): string {
   return url.origin;
 }
 
-/** The non-secret parts of a host's authorization for a Tenzai deployment. */
-export function tenzaiDestination(environment = process.env) {
-  const origin = tenzaiOrigin(
-    scannerEnvironmentValue(environment, "TENZAI_API_URL") ?? TENZAI_API_ORIGIN,
-    "TENZAI_API_URL",
-  );
-  const orgId =
-    scannerEnvironmentValue(environment, "TENZAI_ORG_ID") || undefined;
-  return {
-    origin,
-    orgId: orgId && tenzaiUUID.test(orgId) ? orgId.toLowerCase() : orgId,
-  };
-}
-
 export function tenzaiConnection(
   dependencies: HostedScannerHttpOptions,
   suppliedToken?: string,
   callerSignal?: AbortSignal,
+  parse: (source: string) => unknown = JSON.parse,
 ) {
   const environment = dependencies.environment ?? process.env;
-  const { origin, orgId } = tenzaiDestination(environment);
+  const origin = tenzaiOrigin(
+    scannerEnvironmentValue(environment, "TENZAI_API_URL") ??
+      "https://api.tenzai.io",
+    "TENZAI_API_URL",
+  );
+  const org =
+    scannerEnvironmentValue(environment, "TENZAI_ORG_ID") || undefined;
+  const orgId = org && z.regexes.guid.test(org) ? org.toLowerCase() : org;
   const token = requiredText(
-    suppliedToken ?? scannerEnvironmentValue(environment, TENZAI_TOKEN_ENV),
+    suppliedToken ??
+      scannerEnvironmentValue(environment, "TENZAI_SERVICE_ACCOUNT_TOKEN"),
     "Tenzai access token (TENZAI_SERVICE_ACCOUNT_TOKEN)",
   );
   if (/[\0\r\n]/u.test(token))
@@ -88,11 +74,15 @@ export function tenzaiConnection(
       "TENZAI_SERVICE_ACCOUNT_TOKEN cannot contain a NUL or line break.",
     );
   const authorization = `Bearer ${token}`;
-  const { signal, requestText } = hostedScannerHttp(dependencies, callerSignal);
-  async function call(path: string, body?: object): Promise<unknown> {
+  const { signal, requestJson } = hostedScannerHttp(
+    dependencies,
+    callerSignal,
+    parse,
+  );
+  function call(path: string, body?: object) {
     const url = new URL(path, origin);
     if (orgId) url.searchParams.set("org_id", orgId);
-    return JSON.parse(await requestText(url, authorization, body));
+    return requestJson(url, authorization, body);
   }
   return { origin, orgId, signal, call };
 }
