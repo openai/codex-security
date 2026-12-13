@@ -2345,9 +2345,11 @@ checkout and create no workbench database. Explicit scanner errors
 and selections containing only excluded records fail; JSON output retains their
 diagnostics and exclusion reasons. Existing findings stay open.
 
-For automation, check the scanner's exit status as well as the import's. SARIF
-can contain no runs or omit results in a rules-only export. `empty` describes
-the selected report, not whether a scan completed successfully.
+Check the scanner's exit status as well as the import's. For SARIF imports,
+each run needs a `results` array, even when empty. A rules-only run without
+`results` fails the entire import. Reports with `"runs": []` and `endorctl`
+reports with a single run containing only the driver's `name` and
+`semanticVersion` still import as `empty`.
 
 For a partial or interrupted import, check `excluded` and any `error` before
 retrying. Some records may already have reached Cloud.
@@ -2945,11 +2947,18 @@ to update campaign receipts. Individual resume does not update `results.jsonl`.
 
 ### Matching saved scans
 
-Use `scans compare BEFORE AFTER` to compare a pair. A cache miss can use the model
-and save its matching decisions. Pass `--force` to recompute saved matches.
-If another process changes the saved comparison while matching runs, the save stops with an error unless you use `--force`.
-Use the same scan order as the successful command to read its saved matches.
-Reversing that order recomputes the comparison and can replace the saved matches.
+`scans compare [BEFORE] [AFTER]` defaults to the latest two completed scans.
+With one ID, it compares that scan to the latest completed scan.
+A cache miss can use the model and save its decisions. Use the same scan order
+to reuse them. Reversing the order can replace saved matches.
+Pass `--force` to recompute matches. If the saved comparison changes during
+matching, the save fails unless you used `--force`.
+
+`scans compare --skip-model` uses finding IDs and saved matches without calling
+a model or saving new decisions. Omit `--force`, `--model`, and `--effort`.
+Without a saved match, a changed ID can make one issue appear as both `new` and
+`not_observed`. A reused ID can make distinct issues look `persisting`.
+
 The older `scans match BEFORE AFTER` spelling is also supported.
 Use `scans match --all` to match completed scans in this repository generation, including linked worktrees.
 The SDK accepts matching plans with inline findings and asks compatible workbenches to send each scan’s findings once.
@@ -2959,7 +2968,6 @@ Comparisons classify findings as new, persisting, reopened, not observed, resolv
 or unknown. An absent finding in the later scope is not observed; absence alone
 does not verify remediation. A finding is resolved only after it was explicitly
 closed as already fixed. Excluded paths and uncertain matches remain unknown.
-One comparison ID is compared with the latest completed scan.
 
 ```bash
 codex-security scans match --all --force --model gpt-6.1-sol --effort high
