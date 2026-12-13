@@ -7,6 +7,42 @@ import {
 import { isRecord } from "../record.ts";
 import { completionTime } from "./migrations.ts";
 
+// Node 22 truncates SQLite text at embedded NULs, including in saved names.
+const textColumns = [
+  "id",
+  "name",
+  "parent_scan_id",
+  "continuation_thread_id",
+  "target_id",
+  "target_path",
+  "target_revision",
+  "target_summary",
+  "mode",
+  "scope",
+  "scan_dir",
+  "model",
+  "reasoning_effort",
+  "status",
+  "phase",
+  "handoff_status",
+  "canceled_at",
+  "started_at",
+  "updated_at",
+  "completed_at",
+  "log_completed_at",
+  "cost_json",
+  "completion_warnings_json",
+]
+  .map((column) => `CAST(scans.${column} AS BLOB) AS ${column}`)
+  .join(", ");
+export const scanSummaryColumns = `${textColumns},
+  scans.recipe_json IS NOT NULL AS recipe_available,
+  lifecycle.snapshot AS lifecycle_json,
+  progress.reportable_findings_count, progress.scope_file_count,
+  progress.review_items_completed, progress.review_items_total,
+  CAST(progress.updated_at AS BLOB) AS progress_updated_at,
+  (SELECT COUNT(*) FROM finding_occurrences WHERE scan_id = scans.id) AS finding_count`;
+
 // Shift UTC seconds into a nonnegative range for every supported year and
 // offset. The fractional digits are already normalized without rounding.
 const firstSecond = Date.parse("0000-01-01T00:00:00Z") / 1000;
@@ -19,7 +55,10 @@ export function scanStartKey(timestamp: string): string | null {
   );
 }
 
-function latestActivity(scan: string, progress: string): string | undefined {
+export function latestActivity(
+  scan: string,
+  progress: string,
+): string | undefined {
   if (scan === progress) return scan;
   const a = scanStartKey(scan) ?? "";
   const b = scanStartKey(progress) ?? "";
@@ -28,7 +67,7 @@ function latestActivity(scan: string, progress: string): string | undefined {
   return a > b ? scan : progress;
 }
 
-function storedCost(value: SQLOutputValue) {
+export function storedCost(value: SQLOutputValue) {
   if (value === null) return {};
   const stored = parseJson(String(value));
   if (!isRecord(stored)) return {};
@@ -50,6 +89,9 @@ export function scanSummary(row: Record<string, SQLOutputValue>) {
     logCompletedAt: row.log_completed_at,
     continuationThreadId: row.continuation_thread_id,
     ...storedCost(row.cost_json),
+    ...("in_current_worktree" in row
+      ? { inCurrentWorktree: Boolean(row.in_current_worktree) }
+      : {}),
     lifecycle: parseJson(String(row.lifecycle_json)),
     ...(row.completion_warnings_json === "[]"
       ? {}
