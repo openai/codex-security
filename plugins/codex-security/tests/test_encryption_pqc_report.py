@@ -28,18 +28,35 @@ def test_key_domains_cannot_mask_missing_coverage() -> None:
     assert not coverage.is_valid(rows)
 
 
-def test_a_rating_requires_an_observed_finding_with_locatable_evidence() -> None:
-    check = validator("findings")
+def observed_control() -> dict:
     ref = {
         "source_id": "edge",
         "locator": "edge.conf:3",
         "sha256": None,
         "evidence_role": "configured",
     }
+    return {
+        "id": "one",
+        "category": "configuration",
+        "status": "observed",
+        "title": "No peer check",
+        "assertion": "Verification disabled",
+        "limit": "Saved config",
+        "evidence_refs": [ref],
+        "risk": {"status": "not-assessed", "basis": "No likelihood assessment"},
+        "recommended_action": "Verify peers",
+        "owner": None,
+        "next_check": "Confirm deployment",
+    }
+
+
+def test_a_rating_requires_an_observation_with_locatable_evidence() -> None:
+    check = validator("observations")
+    row = observed_control()
+    ref = row["evidence_refs"][0]
     factor = {"level": "High", "rationale": "Test scenario", "evidence_refs": [ref]}
     risk = {
         "status": "rated",
-        "severity": "High",
         "basis": "Known path",
         "nist_result": "High",
         "scenario": {"asset": "edge"},
@@ -48,20 +65,9 @@ def test_a_rating_requires_an_observed_finding_with_locatable_evidence() -> None
         "likelihood": {"initiation": factor, "adverse_impact": factor, "overall": "High"},
         "what_would_change_rating": "An override",
     }
-    row = {
-        "id": "one",
-        "category": "current-misconfiguration",
-        "status": "observed",
-        "title": "No peer check",
-        "assertion": "Verification disabled",
-        "limit": "Saved config",
-        "evidence_refs": [ref],
-        "risk": risk,
-        "recommended_action": "Verify peers",
-        "owner": None,
-        "next_check": "Confirm deployment",
-    }
+    row["risk"] = risk
     check.validate([row])
+    assert not check.is_valid([dict(row, risk=dict(risk, severity="High"))])
     for status in ("unknown", "review-candidate", "conflicting-evidence", "human-review-required"):
         assert not check.is_valid([dict(row, status=status)])
     assert not check.is_valid([dict(row, category="coverage-gap")])
@@ -77,10 +83,24 @@ def test_a_rating_requires_an_observed_finding_with_locatable_evidence() -> None
         ("impact", dict(factor, rationale=" ")),
     ):
         assert not check.is_valid([dict(row, risk={**risk, field: empty})]), field
-    unrated = {"status": "inconclusive", "basis": "No deployment evidence", "severity": None}
+    unrated = {"status": "inconclusive", "basis": "No deployment evidence"}
     check.validate([dict(row, status="unknown", evidence_refs=[], risk=unrated)])
     assert not check.is_valid([dict(row, risk=dict(unrated, nist_result="High"))])
     assert not check.is_valid([dict(row, risk=dict(unrated, severity="High"))])
+
+
+def test_only_observed_controls_can_reference_native_findings() -> None:
+    check = validator("observations")
+    control = observed_control()
+    link = {"scanId": "example", "findingId": "csf_" + "a" * 24, "occurrenceId": "occ_" + "b" * 24}
+    linked = dict(control, native_finding=link)
+    check.validate([control])
+    check.validate([linked])
+    assert not check.is_valid([dict(linked, status="review-candidate")])
+    assert not check.is_valid([dict(control, native_finding=dict(link, severity="high"))])
+    for category in ("pqc-migration", "policy", "coverage-gap"):
+        check.validate([dict(control, category=category)])
+        assert not check.is_valid([dict(linked, category=category)])
 
 
 def test_offline_citations_need_a_source_but_no_fetch_time() -> None:

@@ -3,6 +3,11 @@
   "purpose": "Local integration proposal, not native upstream routing acceptance",
   "routing": [
     {
+      "id": "repository-audit",
+      "prompt": "Audit the records client in this checkout for encryption vulnerabilities and post-quantum readiness. Put verified vulnerabilities in Findings and give me a separate migration plan.",
+      "expected_skill": "encryption-pqc-audit"
+    },
+    {
       "id": "focused-review",
       "prompt": "Review this selected gateway configuration for encryption mistakes and post-quantum migration needs.",
       "expected_skill": "encryption-pqc-audit"

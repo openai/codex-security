@@ -105,17 +105,24 @@ class HostFit(unittest.TestCase):
     def test_draft_cannot_claim_canonical_document(self):
         self.assertFalse(self.validator('schemas/findings.schema.json').is_valid(self.example('scan-draft')))
 
-    def test_native_binding_preserves_separate_severity(self):
+    def test_report_references_a_host_occurrence_without_regrading(self):
         schema = read(self.skill / 'assets/report.schema.json')
         validator = Draft202012Validator({'$defs': schema['$defs'], '$ref': '#/$defs/native_finding'})
-        binding = {'source_artifact': 'verified/findings.json', 'finding_id': 'saved-fixture-id', 'rule_id': 'improper-certificate-validation.records-client', 'severity': 'informational', 'confidence': 'medium'}
+        document = read(self.host / 'examples/completed-scan/findings.json')
+        self.validator('schemas/findings.schema.json').validate(document)
+        finding = document['findings'][0]
+        binding = {
+            'scanId': document['scanId'],
+            'findingId': finding['findingId'],
+            'occurrenceId': finding['occurrenceId'],
+        }
         validator.validate(binding)
-        for field in ('source_artifact', 'finding_id', 'severity'):
+        for field in binding:
             bad = dict(binding)
             del bad[field]
             self.assertFalse(validator.is_valid(bad))
-        binding['severity'] = 'Very High'
-        self.assertFalse(validator.is_valid(binding))
+        self.assertFalse(validator.is_valid(dict(binding, findingId='draft')))
+        self.assertFalse(validator.is_valid(dict(binding, severity='high')))
 
 
 def main():

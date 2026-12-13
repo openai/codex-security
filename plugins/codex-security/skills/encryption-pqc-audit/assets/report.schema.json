@@ -1,11 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:encryption-pqc-review:1",
+  "$id": "urn:encryption-pqc-review:2",
   "title": "Evidence-backed encryption and PQC review",
   "type": "object", "additionalProperties": false,
-  "required": ["schema", "review", "sources", "guidance", "findings", "key_management", "decisions", "architecture", "standards", "coverage_gaps", "changes_applied"],
+  "required": ["schema", "review", "sources", "guidance", "observations", "key_management", "decisions", "architecture", "standards", "coverage_gaps", "changes_applied"],
   "properties": {
-    "schema": {"const": "encryption-pqc-review/1"},
+    "schema": {"const": "encryption-pqc-review/2"},
     "review": {
       "type": "object", "additionalProperties": false, "required": ["id", "title", "created_at", "scope", "workflow"],
       "properties": {
@@ -25,7 +25,7 @@
         "scope": {"type": "string"}, "applicability": {"type": "string"}, "limitations": {"type": "array", "items": {"type": "string"}}
       }
     }},
-    "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}},
+    "observations": {"type": "array", "items": {"$ref": "#/$defs/observation"}},
     "key_management": {
       "type": "array", "minItems": 10, "maxItems": 10, "items": {"$ref": "#/$defs/key_coverage"},
       "allOf": [
@@ -42,9 +42,9 @@
       ]
     },
     "decisions": {"type": "array", "items": {
-      "type": "object", "additionalProperties": false, "required": ["decision", "finding_ids", "owner", "next_step", "acceptance"],
+      "type": "object", "additionalProperties": false, "required": ["decision", "observation_ids", "owner", "next_step", "acceptance"],
       "properties": {
-        "decision": {"type": "string"}, "finding_ids": {"type": "array", "items": {"type": "string"}}, "owner": {"type": ["string", "null"]},
+        "decision": {"type": "string"}, "observation_ids": {"type": "array", "items": {"type": "string"}}, "owner": {"type": ["string", "null"]},
         "next_step": {"type": "string"}, "acceptance": {"type": "string"}, "rollback": {"type": ["string", "null"]},
         "depends_on": {"type": "array", "items": {"type": "string"}}
       }
@@ -108,18 +108,22 @@
         "evidence_refs": {"$ref": "#/$defs/references"}, "unknowns": {"type": "array", "items": {"type": "string"}}
       }
     },
-    "finding": {
+    "observation": {
       "type": "object", "additionalProperties": false,
       "required": ["id", "category", "status", "title", "assertion", "limit", "evidence_refs", "risk", "recommended_action", "owner", "next_check"],
       "properties": {
         "id": {"type": "string"}, "title": {"type": "string"}, "assertion": {"type": "string"}, "limit": {"type": "string"},
-        "category": {"enum": ["current-misconfiguration", "implementation-review", "pqc-migration", "policy", "coverage-gap"]},
+        "category": {"enum": ["configuration", "implementation-review", "pqc-migration", "policy", "coverage-gap"]},
         "status": {"enum": ["observed", "review-candidate", "unknown", "human-review-required", "evidence-supports-condition", "conflicting-evidence"]},
         "evidence_refs": {"$ref": "#/$defs/references"}, "risk": {"$ref": "#/$defs/risk"}, "native_finding": {"$ref": "#/$defs/native_finding"},
         "recommended_action": {"type": ["string", "null"]}, "owner": {"type": ["string", "null"]}, "next_check": {"type": "string"},
         "original_tool_record": {"type": ["string", "null"]}
       },
       "allOf": [
+        {
+          "if": {"required": ["native_finding"]},
+          "then": {"properties": {"status": {"const": "observed"}, "category": {"enum": ["configuration", "implementation-review"]}}}
+        },
         {
           "if": {"properties": {"status": {"enum": ["observed", "evidence-supports-condition", "conflicting-evidence"]}}},
           "then": {"properties": {"evidence_refs": {"minItems": 1}}}
@@ -138,9 +142,9 @@
       }
     },
     "risk": {
-      "type": "object", "additionalProperties": false, "required": ["status", "severity", "basis"],
+      "type": "object", "additionalProperties": false, "required": ["status", "basis"],
       "properties": {
-        "status": {"enum": ["rated", "inconclusive", "not-assessed"]}, "severity": {"enum": [null, "Critical", "High", "Medium", "Low"]},
+        "status": {"enum": ["rated", "inconclusive", "not-assessed"]},
         "basis": {"type": "string"}, "nist_result": {"enum": [null, "Very Low", "Low", "Moderate", "High", "Very High"]},
         "scenario": {"type": "object"}, "impact": {"$ref": "#/$defs/factor"}, "controls": {"type": "array", "items": {"type": "object"}},
         "likelihood": {
@@ -157,21 +161,21 @@
       "then": {
         "required": ["scenario", "likelihood", "impact", "nist_result", "confidence", "what_would_change_rating"],
         "properties": {
-          "severity": {"type": "string"}, "nist_result": {"type": "string"},
+          "nist_result": {"type": "string"},
           "scenario": {"minProperties": 1}, "confidence": {"type": "object", "minProperties": 1},
           "basis": {"pattern": "\\S"}, "what_would_change_rating": {"pattern": "\\S"}
         }
       },
-      "else": {"properties": {"severity": {"type": "null"}, "nist_result": {"type": "null"}}}
+      "else": {"properties": {"nist_result": {"type": "null"}}}
     },
     "native_finding": {
       "type": "object", "additionalProperties": false,
-      "description": "Copy the binding only from a canonical Codex Security finding you have read. Omit for drafts.",
-      "required": ["source_artifact", "finding_id", "rule_id", "severity", "confidence"],
+      "description": "Reference an occurrence read from the completed scan's findings.json. Omit for drafts.",
+      "required": ["scanId", "findingId", "occurrenceId"],
       "properties": {
-        "source_artifact": {"type": "string", "minLength": 1}, "source_sha256": {"$ref": "#/$defs/digest"},
-        "finding_id": {"type": "string", "minLength": 1}, "occurrence_id": {"type": ["string", "null"]}, "rule_id": {"type": "string", "minLength": 1},
-        "severity": {"enum": ["critical", "high", "medium", "low", "informational"]}, "confidence": {"enum": ["high", "medium", "low"]}
+        "scanId": {"type": "string", "pattern": "\\S"},
+        "findingId": {"type": "string", "pattern": "^csf_[a-f0-9]{24}$"},
+        "occurrenceId": {"type": "string", "pattern": "^occ_[a-f0-9]{24}$"}
       }
     },
     "key_coverage": {

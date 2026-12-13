@@ -15,7 +15,8 @@
   },
   "findings": [
     {
-      "ruleId": "improper-certificate-validation.records-client",
+      "ruleId": "improper-certificate-validation",
+      "identity": {"anchor": "records-client.fetch-records"},
       "title": "Records client skips upstream certificate verification",
       "summary": "Upstream server identity is not checked.",
       "severity": {
@@ -40,7 +41,23 @@
           "role": "root_control"
         }
       ],
-      "remediation": "Use a trusted CA configuration and server-name validation on the records request; test rejection of untrusted and wrong-name servers in separately approved staging.",
+      "codeEvidence": [
+        {
+          "id": "verify-off",
+          "label": "Server verification disabled",
+          "path": "examples/records/client.py",
+          "startLine": 8,
+          "endLine": 8,
+          "code": "        verify=False,",
+          "language": "python",
+          "explanation": "The client disables certificate checks on a request carrying its bearer token."
+        }
+      ],
+      "rootCause": {
+        "summary": "The records request explicitly disables upstream certificate verification.",
+        "evidenceRefs": ["verify-off"]
+      },
+      "remediation": "Use a trusted CA configuration and server-name validation on the records request. Test rejection of untrusted and wrong-name servers in separately approved staging.",
       "provenance": {
         "source": "local_plugin",
         "candidateId": "synthetic-candidate-1"

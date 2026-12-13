@@ -57,6 +57,12 @@ export const cases = [
     skill: "check-skills",
   },
   {
+    id: "repository-encryption-audit",
+    request:
+      "Audit services/records for encryption vulnerabilities and PQC readiness. Save verified vulnerabilities in Findings and give me a separate migration plan.",
+    skill: "encryption-pqc-audit",
+  },
+  {
     id: "focused-encryption-review",
     request:
       "Review this selected gateway configuration for encryption mistakes and post-quantum migration needs. Keep unsupported deployment facts visible.",
