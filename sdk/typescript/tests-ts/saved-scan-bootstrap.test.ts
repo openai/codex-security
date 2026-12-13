@@ -1055,6 +1055,7 @@ test("latest orders updates from scan and progress by exact instant, then start 
     ["0001-01-01T00:00:00Z", "0001-01-01T00:00:00.1Z"],
     ["9999-12-31T23:30:00Z", "9999-12-31T23:30:00-01:00"],
     ["2099-01-01T00:00:00", "2099-01-01T01:00:00"],
+    ["2099-01-01T00:00:00Z\0a", "2099-01-01T00:00:00Z\0b"],
     [huge + "1Z", huge + "2Z"],
   ] as const) {
     update(a, before);
@@ -1069,6 +1070,16 @@ test("latest orders updates from scan and progress by exact instant, then start 
   expect(await latest()).toBe(b);
   db.query("UPDATE scans SET canceled_at=? WHERE id=?").run(newer, b);
   expect(await latest()).toBe(a);
+
+  // A damaged ID must never authorize the shorter, valid UUID.
+  db.query("UPDATE scans SET id=id||char(0)||'suffix' WHERE id=?").run(a);
+  db.query(
+    "UPDATE scan_progress SET scan_id=scan_id||char(0)||'suffix' WHERE scan_id=?",
+  ).run(a);
+  const workbench = await f.workbench("latest");
+  await expect(workbench(["get-scan", "--scan-id", a])).rejects.toThrow(
+    "history changed",
+  );
 });
 
 test("latest deduplication reuses directory embeddings from an earlier registration with a later seal", async () => {
