@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { parse } from "smol-toml";
+import { definedEnvironment } from "./codex-sdk-environment.js";
 import { CODEX_AUTH_CONFIG_KEYS, type JsonObject } from "./config.js";
 import {
   CodexSecurityError,
@@ -145,7 +146,7 @@ export class CodexLoginHandle {
       executablePathForSpawn(command.command),
       [...(command.args ?? []), ...args],
       {
-        env: environment,
+        env: definedEnvironment(environment),
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
       },

@@ -2285,6 +2285,8 @@ console.log(JSON.stringify({args,payload:input,details:"x".repeat(5_000_000)}));
       OPENAI_API_KEY: "synthetic-secret",
       CODEX_API_KEY: "synthetic-secret",
       CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-secret",
+      TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic-secret",
+      Tenzai_Service_Account_Token: "synthetic-secret",
       OPENROUTER_API_KEY: "synthetic-secret",
       FIREWORKS_API_KEY: "synthetic-secret",
       CHEAPER_INFERENCE_API_KEY: "synthetic-secret",
