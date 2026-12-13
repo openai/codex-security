@@ -38,6 +38,7 @@
 - allow runner npm configuration during CLI installation ([#2557](https://github.com/openai/codex-security/pull/2557))
 - allow saved scan comparisons without model calls ([#2646](https://github.com/openai/codex-security/pull/2646))
 - collect Tenzai Test findings for local import ([#2876](https://github.com/openai/codex-security/pull/2876))
+- validate findings with Tenzai runtime tests ([#3594](https://github.com/openai/codex-security/pull/3594))
 
 </details>
 
