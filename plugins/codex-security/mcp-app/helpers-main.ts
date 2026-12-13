@@ -1,4 +1,5 @@
 import {
+  scanStartNames,
   handoffCommands,
   findingActionNames,
 } from "./src/workbench-operations";
@@ -178,6 +179,12 @@ function runHelper(): void {
       "Usage: get-scan-progress\nReads stateDirectory and payload.scanId from JSON on stdin. Returns current progress.",
     "update-progress":
       "Usage: update-progress\nReads stateDirectory and a modelUpdate payload from JSON on stdin. Deep Scan writes require Python.",
+    ...Object.fromEntries(
+      scanStartNames.map((command) => [
+        command,
+        `Usage: ${command}\nReads workspace or conversation scan settings as JSON on stdin.`,
+      ]),
+    ),
     "register-cli-scan":
       "Usage: register-cli-scan\nReads a fresh scan registration from JSON on stdin.",
     "get-scan-recipe":
@@ -190,6 +197,10 @@ function runHelper(): void {
       "Usage: read-scan-usage\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId, threadId and optional validationThreadId.",
     "finalize-scan-usage":
       "Usage: finalize-scan-usage\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId, threadId, turnId and optional turnStatus. Requires Linux and /usr/bin/flock.",
+    "cancel-scan":
+      "Usage: cancel-scan\nReads stateDirectory and payload containing scanId, optional threadId and costJson from JSON on stdin.",
+    "fail-scan":
+      "Usage: fail-scan\nReads stateDirectory and payload containing scanId, message, optional modelThreadId, claimToken and costJson from JSON on stdin.",
     "severity-classification":
       "Usage: severity-classification\nReads a JSON object from stdin with an absolute stateDirectory and payload describing the begin, save, or finish action.",
     "read-severity-classification":

@@ -26,3 +26,13 @@ export type HandoffCommand = (typeof handoffCommands)[number];
 export function isHandoffCommand(command: string): command is HandoffCommand {
   return (handoffCommands as readonly string[]).includes(command);
 }
+
+export const scanStartNames = [
+  "start-scan",
+  "start-prompt-only-scan",
+  "start-headless-standard-scan",
+] as const;
+export type ScanStartName = (typeof scanStartNames)[number];
+export function isScanStart(command: string): command is ScanStartName {
+  return (scanStartNames as readonly string[]).includes(command);
+}

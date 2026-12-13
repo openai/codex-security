@@ -1,4 +1,5 @@
 import {
+  isScanStart,
   isHandoffCommand,
   isFindingAction,
 } from "./src/workbench-operations.js";
@@ -2424,6 +2425,7 @@ function workbench(
 ) {
   if (
     isFindingAction(command) ||
+    (process.platform === "linux" && isScanStart(command)) ||
     command === "list-scans" ||
     command === "rename-scan" ||
     (process.platform === "linux" &&
@@ -2435,6 +2437,8 @@ function workbench(
         command === "save-workspace")) ||
     command === "get-scan" ||
     isHandoffCommand(command) ||
+    command === "cancel-scan" ||
+    command === "fail-scan" ||
     command === "list-findings" ||
     command === "acknowledge-deep-scan-result" ||
     command === "list-global-findings" ||

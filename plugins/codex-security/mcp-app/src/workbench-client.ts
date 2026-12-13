@@ -1,4 +1,5 @@
 import type {
+  ScanStartName,
   HandoffCommand,
   FindingActionName,
 } from "./workbench-operations.js";
@@ -81,6 +82,7 @@ export async function savedScanCommand(
   command:
     | HandoffCommand
     | FindingActionName
+    | ScanStartName
     | "get-scan"
     | "inspect-target"
     | "inspect-setup"
@@ -95,6 +97,8 @@ export async function savedScanCommand(
     | "claim-deep-scan-coordinator"
     | "fail-deep-scan"
     | "record-deep-scan-publication-failure"
+    | "cancel-scan"
+    | "fail-scan"
     | "get-deep-scan"
     | "upsert-deep-scan-worker"
     | "record-deep-scan-iteration"

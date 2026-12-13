@@ -1,5 +1,10 @@
+import { startScan, type ScanStart } from "./scan-start";
 import { handoffCommand } from "./scan-handoff";
-import { isHandoffCommand, isFindingAction } from "../workbench-operations";
+import {
+  isHandoffCommand,
+  isFindingAction,
+  isScanStart,
+} from "../workbench-operations";
 import { assignedRemediation, findingAction } from "./finding-actions";
 import { lstatSync } from "node:fs";
 import { deepScanCommand } from "./deep-state";
@@ -69,6 +74,7 @@ import {
 } from "./workspace-setup";
 import { readScanUsage } from "./scan-usage";
 import { finalizeScanUsage } from "./usage-completion";
+import { stopScan } from "./scan-stop";
 
 export async function workbenchCommand(
   command: string,
@@ -80,6 +86,12 @@ export async function workbenchCommand(
     payload: unknown;
   };
   const { stateDirectory, payload } = request;
+  if (isScanStart(command))
+    return startScan(
+      workbenchDatabasePath(stateDirectory),
+      command,
+      payload as ScanStart,
+    );
   if (command === "register-cli-scan")
     return registerCliScan(
       workbenchDatabasePath(stateDirectory),
@@ -286,6 +298,8 @@ export async function workbenchCommand(
         command !== "set-scan-thread" &&
         command !== "set-scan-cost-limit" &&
         command !== "finalize-scan-usage" &&
+        command !== "cancel-scan" &&
+        command !== "fail-scan" &&
         command !== "severity-classification",
     },
   );
@@ -361,6 +375,8 @@ export async function workbenchCommand(
       return await readScanUsage(database, stateDirectory, payload);
     if (command === "finalize-scan-usage")
       return await finalizeScanUsage(database, stateDirectory, payload);
+    if (command === "fail-scan" || command === "cancel-scan")
+      return await stopScan(database, stateDirectory, command, payload);
     if (command === "find-potential-duplicates")
       return findPotentialDuplicates(
         database,
