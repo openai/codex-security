@@ -251,6 +251,21 @@ test("lookup recovers on its last attempt after a lost connection and truncated 
   expect(f.delays()).toEqual([1250, 2500]);
 });
 
+test("absolute Retry-After uses the service clock on each response", async () => {
+  const busy = (date: string, retryAfter: string) =>
+    new Response(null, {
+      status: 429,
+      headers: { Date: date, "Retry-After": retryAfter },
+    });
+  const f = service(
+    busy("Sat, 01 Jan 2000 00:00:00 GMT", "Sat, 01 Jan 2000 00:00:12 GMT"),
+    busy("Fri, 01 Jan 2100 00:00:00 GMT", "Fri, 01 Jan 2100 00:00:07 GMT"),
+    Response.json(neighborhood),
+  );
+  expect(await f.lookup()).toEqual(neighborhood);
+  expect(f.delays()).toEqual([12_000, 7_000]);
+});
+
 test("invalid or shorter Retry-After values preserve the jittered backoff", async () => {
   const busy = (value: string) =>
     new Response(null, { status: 429, headers: { "Retry-After": value } });
