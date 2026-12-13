@@ -11,7 +11,7 @@ import { parseFindingPatch } from "../src/remediation.js";
 import { main } from "../src/cli.js";
 import { capture, dependencies } from "./cli-fixtures.js";
 import { git, initGitFixture } from "./git-fixture.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { writeSource } from "./support/shell.js";
 import { parseJsonLines } from "./support/json.js";
 import { rejecting } from "./support/errors.js";
@@ -22,10 +22,7 @@ import {
   verificationResult,
 } from "./support/hosted-remediation.mjs";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
-  "hosted-remediation-",
-);
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "hosted-remediation-");
 
 async function fixture(
   operation: HostedRemediationInput["operation"] = "patch",

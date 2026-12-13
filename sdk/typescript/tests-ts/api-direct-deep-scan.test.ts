@@ -11,15 +11,14 @@ import {
   preparedRuntime,
   scanRuntimeDependencies,
 } from "./support/api-events.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import {
   buildNodeModule,
   runTestInSubprocess,
 } from "./support/test-subprocess.js";
 import { writeSession } from "./support/usage-rollout.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 test.each([undefined, "Summarize the completed scan."])(
   "Deep Scan preserves worker usage and the finalized report with post-scan prompt %p",

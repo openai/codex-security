@@ -6,10 +6,9 @@ import { runWorkbench } from "../src/runtime.js";
 import { bundledSeverityRubric } from "../src/severity-rubric.js";
 import { TestClient } from "./support/api-client.js";
 import { codexFactory, preparedRuntime } from "./support/api-events.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 test.each([
   ["standard", "bundled"],

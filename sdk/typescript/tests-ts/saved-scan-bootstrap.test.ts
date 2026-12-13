@@ -43,7 +43,7 @@ import type { CodexReview } from "../src/deduplication/codex-review.js";
 import { screeningPairSlot } from "../src/deduplication/deduplication-reviewer.js";
 import { git } from "./git-fixture.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { rejecting } from "./support/errors.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import {
@@ -53,10 +53,10 @@ import {
   completeFixtureScans,
 } from "./support/workbench-fixtures.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "saved-scan-bootstrap-résumé-",
 );
-afterEach(cleanup);
 
 function seedSavedLifecycle(filename: string): void {
   const database = new Database(filename, { create: true });

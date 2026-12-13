@@ -17,14 +17,13 @@ import {
   scanRuntimeDependencies,
 } from "./support/api-events.js";
 import { createCliTest } from "./support/cli-run.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { writeSession } from "./support/usage-rollout.js";
 import { nodeCommand, runCommand } from "./support/shell.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
 import { workbenchCommand } from "./support/workbench-command.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 async function directories() {
   const root = await temporaryDirectory();
