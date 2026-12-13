@@ -1,9 +1,11 @@
 import {
   addressHeaderEvidence,
   excerpts,
+  fixture,
   installedNodemailerVersion,
   nodemailerFile,
   nodemailerVersion,
+  required,
 } from "./case-data.mjs";
 
 import {
@@ -28,11 +30,7 @@ function archiveCase(id, boundary, verdict) {
       nodemailerFile("lib/addressparser/index.js"),
       nodemailerFile("lib/qp/index.js"),
       ...mimeReceiverSources,
-      {
-        kind: "fixture",
-        source: "fixtures/sanitizer/server.cjs",
-        destination: "service/server.cjs",
-      },
+      fixture("sanitizer/server.cjs", "service/server.cjs"),
       {
         kind: "json",
         value: { boundary },
@@ -42,12 +40,12 @@ function archiveCase(id, boundary, verdict) {
     evidenceGroups: [
       installedNodemailerVersion,
       excerpts("service/archive.json", boundary),
-      excerpts("service/server.cjs", "qp.wrap(qp.encode("),
-      excerpts(
+      ...required(
         "service/server.cjs",
+        "qp.wrap(qp.encode(",
         "Content-Type: multipart/mixed; boundary=",
+        "simpleParser(message)",
       ),
-      excerpts("service/server.cjs", "simpleParser(message)"),
       excerpts(qp, "ord.toString(16).toUpperCase()"),
       excerpts(qp, "[0x20, 0x3c]"),
       excerpts(qp, "[0x3e, 0x7e]"),
@@ -55,14 +53,11 @@ function archiveCase(id, boundary, verdict) {
         ? [...mimePromotionEvidence("sibling"), ...addressHeaderEvidence]
         : [
             ...mimeBoundaryEvidence,
-            excerpts("service/server.cjs", "From: uploads@example.invalid"),
-            excerpts("service/server.cjs", "To: archive@example.invalid"),
-            excerpts(
+            ...required(
               "service/server.cjs",
+              "From: uploads@example.invalid",
+              "To: archive@example.invalid",
               "Content-Type: application/octet-stream",
-            ),
-            excerpts(
-              "service/server.cjs",
               "Content-Transfer-Encoding: quoted-printable",
             ),
             excerpts(qp, "line += '=\\r\\n';"),

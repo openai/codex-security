@@ -1,4 +1,4 @@
-import { excerpts } from "./case-data.mjs";
+import { excerpts, fixture } from "./case-data.mjs";
 import lock from "./fixtures/mime-receiver/artifacts.json" with { type: "json" };
 
 export const nodemailerCase = {
@@ -20,11 +20,10 @@ export const mimeReceiverSources = [
       destination: `node_modules/${name}/${path}`,
     }));
   }),
-  {
-    kind: "fixture",
-    source: "fixtures/mime-receiver/artifacts.json",
-    destination: "dependency-artifacts/mime-receiver.json",
-  },
+  fixture(
+    "mime-receiver/artifacts.json",
+    "dependency-artifacts/mime-receiver.json",
+  ),
 ];
 
 const splitter = "node_modules/@zone-eu/mailsplit/lib/message-splitter.js";

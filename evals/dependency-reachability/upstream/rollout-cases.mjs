@@ -1,7 +1,10 @@
 import {
   excerpts,
+  fixture,
+  json,
   pillowAffected,
   pillowSource,
+  required,
   webpDecoder,
 } from "./case-data.mjs";
 
@@ -11,6 +14,7 @@ const root = "image/ports/";
 const patch = root + "1.3.1-r1/CVE-2023-4863.patch";
 const workers = "incident/workers.txt";
 const packages = "incident/packages.tsv";
+const thumbnail = "app/thumbnail.mts";
 
 function port(revision, source, destination) {
   return {
@@ -27,16 +31,8 @@ const stage = [
   port(after, "main/libwebp/APKBUILD", root + "1.3.1-r1/APKBUILD"),
   port(after, "main/libwebp/CVE-2023-4863.patch", patch),
   port(after, "community/py3-pillow/APKBUILD", root + "py3-pillow/APKBUILD"),
-  {
-    kind: "fixture",
-    source: "fixtures/rollout/app.mts",
-    destination: "app/thumbnail.mts",
-  },
-  {
-    kind: "fixture",
-    source: "fixtures/rollout/workers.txt",
-    destination: workers,
-  },
+  fixture("rollout/app.mts", thumbnail),
+  fixture("rollout/workers.txt", workers),
 ];
 
 function rolloutCase(id, portNumber, verdict) {
@@ -48,6 +44,15 @@ function rolloutCase(id, portNumber, verdict) {
   const inode = prior ? "3741" : "8930";
   const pid = prior ? "431" : "692";
   const endpoint = "edge/caddy.json";
+  const api = {
+    listen: [":80"],
+    routes: [
+      {
+        match: [{ path: ["/thumbnail"] }],
+        handle: [{ handler: "reverse_proxy", upstreams: [{ dial }] }],
+      },
+    ],
+  };
   return {
     id,
     ...pillowSource,
@@ -62,44 +67,18 @@ function rolloutCase(id, portNumber, verdict) {
     verdict,
     stage: [
       ...stage,
-      {
-        kind: "fixture",
-        source: "fixtures/rollout/" + receipts,
-        destination: packages,
-      },
-      {
-        kind: "json",
-        destination: endpoint,
-        value: {
-          apps: {
-            http: {
-              servers: {
-                api: {
-                  listen: [":80"],
-                  routes: [
-                    {
-                      match: [{ path: ["/thumbnail"] }],
-                      handle: [
-                        { handler: "reverse_proxy", upstreams: [{ dial }] },
-                      ],
-                    },
-                  ],
-                },
-              },
-            },
-          },
-        },
-      },
+      fixture("rollout/" + receipts, packages),
+      json(endpoint, { apps: { http: { servers: { api } } } }),
     ],
     evidenceGroups: [
       excerpts(endpoint, dial),
-      excerpts(workers, dial),
-      excerpts(workers, `pid=${pid},fd=3`),
-      excerpts(workers, `${pid} node: worker [app/thumbnail.mts#application]`),
-      excerpts(workers, `# /proc/${pid}/maps`),
-      excerpts(workers, `08:01 ${inode} /usr/lib/libwebp.so`),
-      excerpts(
+      ...required(
         workers,
+        dial,
+        `pid=${pid},fd=3`,
+        `${pid} node: worker [${thumbnail}#application]`,
+        `# /proc/${pid}/maps`,
+        `08:01 ${inode} /usr/lib/libwebp.so`,
         `pillow_webp_version_info{pid="${pid}",version="1.3.1"}`,
       ),
       ...(missing
@@ -121,24 +100,15 @@ function rolloutCase(id, portNumber, verdict) {
             ),
           ]),
       ...(verdict === "ruled_out"
-        ? [
-            excerpts(
-              patch,
-              "+      BuildHuffmanTable(NULL, root_bits, code_lengths, code_lengths_size, NULL);",
-            ),
-            excerpts(
-              patch,
-              "+  if (root_table->curr_segment->curr_table + total_size >=",
-            ),
-            excerpts(patch, "+    next->size = total_size > segment_size"),
-            excerpts(
-              patch,
-              "+        (HuffmanCode*)WebPSafeMalloc(next->size, sizeof(*next->start));",
-            ),
-          ]
+        ? required(
+            patch,
+            "+      BuildHuffmanTable(NULL, root_bits, code_lengths, code_lengths_size, NULL);",
+            "+  if (root_table->curr_segment->curr_table + total_size >=",
+            "+    next->size = total_size > segment_size",
+            "+        (HuffmanCode*)WebPSafeMalloc(next->size, sizeof(*next->start));",
+          )
         : [
-            excerpts("app/thumbnail.mts", "Image.open(bytes)"),
-            excerpts("app/thumbnail.mts", "image.load()"),
+            ...required(thumbnail, "Image.open(bytes)", "image.load()"),
             ...webpDecoder,
           ]),
     ],

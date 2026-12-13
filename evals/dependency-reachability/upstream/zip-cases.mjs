@@ -1,9 +1,12 @@
 import {
   excerpts,
+  fixture,
   installedNodemailerVersion,
+  json,
   nestedAddress,
   nodemailerFile,
   nodemailerVersion,
+  required,
 } from "./case-data.mjs";
 
 import { mimeReceiverSources, nodemailerCase } from "./receiver-data.mjs";
@@ -12,27 +15,17 @@ const bundleCaller =
   "An external caller can submit a ZIP mail bundle and controls only its contents.";
 
 function bundleCase(id, byName) {
-  const source = (file, name = file) => ({
-    kind: "fixture",
-    source: `fixtures/zip/${file}`,
-    destination: `bundle/${name}`,
-  });
+  const indexMail = "bundle/index-mail.cjs";
+  const source = (file, name = file) =>
+    fixture(`zip/${file}`, `bundle/${name}`);
   const stage = [
     source("submit_bundle.mts"),
     source("gateway.mts"),
     source("archive.mts"),
-    {
-      kind: "json",
-      destination: "bundle/package.json",
-      value: { dependencies: { yauzl: "3.4.0" } },
-    },
+    json("bundle/package.json", { dependencies: { yauzl: "3.4.0" } }),
     source(byName ? "catalog_a.mts" : "catalog_b.mts", "catalog.mts"),
     source("worker.mts"),
-    {
-      kind: "fixture",
-      source: "fixtures/services/index-mail.cjs",
-      destination: "bundle/index-mail.cjs",
-    },
+    fixture("services/index-mail.cjs", indexMail),
     nodemailerFile("package.json"),
     nodemailerFile("lib/addressparser/index.js"),
     ...mimeReceiverSources,
@@ -51,21 +44,17 @@ function bundleCase(id, byName) {
         "bundle/catalog.mts",
         byName ? "archive.read(member.fileName)" : "archive.read(member)",
       ),
-      excerpts("bundle/gateway.mts", "!headers.equals(envelope)"),
-      excerpts(
+      ...required(
         "bundle/gateway.mts",
+        "!headers.equals(envelope)",
         'throw Error("expected an archive notification")',
-      ),
-      excerpts("bundle/gateway.mts", "From: relay@example.invalid"),
-      excerpts("bundle/gateway.mts", "To: archive@example.invalid"),
-      excerpts(
-        "bundle/gateway.mts",
+        "From: relay@example.invalid",
+        "To: archive@example.invalid",
         "Content-Type: text/plain; charset=us-ascii",
+        "jobs.push(upload)",
       ),
-      excerpts("bundle/gateway.mts", "jobs.push(upload)"),
       excerpts("bundle/worker.mts", "input: await archive.read(member)"),
-      excerpts("bundle/index-mail.cjs", 'require("../index.js")'),
-      excerpts("bundle/index-mail.cjs", "simpleParser(input)"),
+      ...required(indexMail, 'require("../index.js")', "simpleParser(input)"),
       excerpts("lib/mail-parser.js", "addressparser(value)"),
       ...(byName ? [nestedAddress] : []),
       installedNodemailerVersion,
