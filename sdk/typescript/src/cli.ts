@@ -654,6 +654,18 @@ function optionalRepeatedValue(flag: string) {
   return z.array(optionValue(flag)).optional().meta({ default: [] });
 }
 
+// These commands parse absent switches as false and repeated options as [].
+function hasSkillOverrides({ auth, ...options }: Record<string, unknown>) {
+  return (
+    auth !== "auto" ||
+    Object.values(options).some((value) =>
+      Array.isArray(value)
+        ? value.length > 0
+        : value !== undefined && value !== false,
+    )
+  );
+}
+
 function remediationInputOptions(verb: "Patch" | "Verify") {
   return z.object({
     scan: optionalValue("--scan").describe(
@@ -7406,23 +7418,12 @@ export async function main(
           if (options.records)
             throw new CodexSecurityError("Use validate --records alone.");
           if (options.scan !== undefined) {
-            if (
-              options.model !== undefined ||
-              options.effort !== undefined ||
-              options.auth !== "auto" ||
-              options.codex.length ||
-              options.knowledgeBase.length ||
-              options.outputSchema ||
-              options.context ||
-              options.contextFile
-            )
+            const { scan, config, ...overrides } = options;
+            if (hasSkillOverrides(overrides))
               throw new CodexSecurityError(
                 "Use only a selected project file and finding identifiers with validate --scan.",
               );
-            const project = await selectedProjectConfig(
-              options.config,
-              dependencies,
-            );
+            const project = await selectedProjectConfig(config, dependencies);
             const configuration = project?.input.scan?.validation;
             if (!configuration)
               throw new CodexSecurityError(
@@ -7431,7 +7432,7 @@ export async function main(
             const provider = validationProviderFromConfiguration(configuration);
             const selected = await selectSavedFindings(
               positionals,
-              options.scan,
+              scan,
               undefined,
               dependencies,
               "validation",
@@ -7889,31 +7890,15 @@ export async function main(
           if (options.host)
             throw new CodexSecurityError("Use patch --host alone.");
           if (options.resumePr !== undefined) {
-            if (
-              positionals.length > 0 ||
-              options.scan !== undefined ||
-              options.severity !== undefined ||
-              options.createPr ||
-              options.assessPatchRisk ||
-              options.validationPromptFile !== undefined ||
-              options.externalSandbox ||
-              options.verificationMode !== undefined ||
-              options.linearIssue.length > 0 ||
-              options.linearProject ||
-              options.linearFilter !== undefined ||
-              options.linearApiKey !== undefined ||
-              options.model !== undefined ||
-              options.effort !== undefined ||
-              options.auth !== "auto" ||
-              options.codex.length > 0
-            ) {
+            const { resumePr, ...overrides } = options;
+            if (positionals.length > 0 || hasSkillOverrides(overrides)) {
               throw new CodexSecurityError(
                 "--resume-pr cannot be combined with patch inputs or options.",
               );
             }
             const pullRequest = await resumePatchPullRequest(
               dependencies.currentDirectory(),
-              options.resumePr,
+              resumePr,
               errorOutput,
               dependencies,
             );

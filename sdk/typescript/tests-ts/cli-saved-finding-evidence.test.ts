@@ -176,7 +176,10 @@ test("saved validation polls receipts after edits but cannot upload for a replac
     expect(await first.runCli(args, current), first.stderr.text()).toBe(0);
     await writeFile(join(fixture.repository, "changed.txt"), "local edit");
     const poll = createCliTest(main);
-    expect(await poll.runCli(args, current), poll.stderr.text()).toBe(0);
+    expect(
+      await poll.runCli([...args, "--auth", "auto"], current),
+      poll.stderr.text(),
+    ).toBe(0);
     expect(calls).toEqual([
       "create-code-finding",
       "get-code-finding",
