@@ -7095,10 +7095,10 @@ await import(pathToFileURL(process.argv[1]));
     const warnings: string[] = [];
     await using client = TestClient.withDependencies({
       ...scanRuntimeDependencies(codexHome, scanDir),
-      prepareScanArtifactRestorer: (_, signal) =>
+      prepareScanArtifactRestorer: (_, options) =>
         runtime.prepareScanArtifactRestorer(
           join(root, "missing-directory"),
-          signal,
+          options,
         ),
       createCodex: codexFactory(turn, "thread-1"),
     });

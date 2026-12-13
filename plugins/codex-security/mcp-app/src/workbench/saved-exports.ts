@@ -305,7 +305,7 @@ export async function savedExport(
       );
       return { ...response, export: { artifact, format, path: output } };
     }
-    const { contract, scanIdentity, decimalFields, deferredReasons } =
+    const { contract, scanIdentity, deferredReasons } =
       await loadSealedContract(dir, {
         pluginRoot,
         expectedScanId: id,
@@ -334,7 +334,6 @@ export async function savedExport(
         {
           ...contract,
           deferredReasons,
-          decimalFields,
           deferredCount: body.coverageRef ? 0 : body.review?.deferredCount,
         },
         savedCount,

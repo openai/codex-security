@@ -902,7 +902,8 @@ test("worker binding keeps anonymous reports independent despite shared owner me
   for (const id of ["a", "b"]) {
     const w = await worker(recovered, id);
     await w.writeFindings([candidate("Review", "shared", "discovery")]);
-    rows.push(...(await saved(w)));
+    assert.equal((await saved(w))[0]?.provenance.workerId, "discovery");
+    rows.push(...(await fromWorker(w, id)));
     workers.push(savedWorker(w.root, id));
   }
   await normal.writeFindings(rows);
@@ -921,12 +922,13 @@ test("a bound worker revises its own owner alias on an authored report", async (
     await published.writeFindings([row]);
     await w.checkpoint(w.findingsDraft([row]));
   }
-  await normal.writeFindings(await saved(published));
+  assert.equal((await saved(published))[0]?.provenance.workerId, "revised");
+  await normal.writeFindings(await fromWorker(published));
   const [row] = sameFindings(
     await recover({ workers: [savedWorker(w.root)] }),
     1,
   );
-  assert.equal(row!.workerMetadata, "revised");
+  assert.equal(row!.workerMetadata, "reviewer");
 });
 
 test("enriching an unowned checkpoint with its local worker ID cannot join separate workers", async (t) => {

@@ -1,6 +1,6 @@
 import { posix, relative, resolve, sep } from "node:path";
 import type { openScanReadRoot } from "../scan-read-root";
-import type { savedWorkers } from "./worker-observation";
+import type { SavedWorker } from "./worker-observation";
 
 // Legacy workers wrote directly in the worker directory. Newer workers
 // write in its output subdirectory so the host can rename it on retry.
@@ -15,10 +15,7 @@ export function workerAttemptsPath(output: string) {
 // Keep each archive's own head namespace, even if the new output is still empty.
 export function getWorkerOutputs(
   dir: string,
-  worker: Pick<
-    ReturnType<typeof savedWorkers>[number],
-    "artifactDir" | "attempt" | "kind"
-  >,
+  worker: Pick<SavedWorker, "artifactDir" | "attempt" | "kind">,
   readDirectory: ReturnType<typeof openScanReadRoot>["readDirectory"],
 ) {
   const path = relative(dir, worker.artifactDir).split(sep).join("/");

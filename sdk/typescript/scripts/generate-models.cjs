@@ -98,6 +98,7 @@ generate().then((models) => {
     "finding-csv-rows",
     "artifact-format",
     "token-usage",
+    "sqlite",
     "windows-path",
   ].map((name) => [
     `src/${name}.ts`,

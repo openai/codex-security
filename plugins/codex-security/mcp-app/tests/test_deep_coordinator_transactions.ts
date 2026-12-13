@@ -144,7 +144,7 @@ test(
     );
     await writePrivateFile(ledger, "new ledger");
     await symlink(ledger, backup);
-    assert.deepEqual(await claim(), { requiresCompatibility: true });
+    await assert.rejects(claim(), /saved Deep Scan state/);
     assert.equal(
       db.prepare("SELECT status FROM deep_scan_workers").get()!.status,
       "running",
@@ -346,7 +346,7 @@ for (const reason of ["saturated", "capped"]) {
         db.exec(
           "UPDATE deep_scan_runs SET completion_sequence=0,created_at='2000-01-01T00:00:00Z'",
         );
-        assert.deepEqual(await attempt(), { requiresCompatibility: true });
+        await assert.rejects(attempt(), /saved Deep Scan state/);
         assert.equal(
           db.prepare("SELECT status FROM deep_scan_runs").get()!.status,
           "running",
@@ -378,7 +378,6 @@ test(
     const native = (
       name: string,
       fields: Record<string, unknown>,
-      _fallback?: unknown,
       stdin?: string,
     ) =>
       deepScanCommand(
@@ -401,12 +400,7 @@ test(
     const request = { ...args, userContext: undefined, userContextStdin: true };
     const compare = async (overrides: Record<string, string | boolean>) => {
       const input = { ...request, ...overrides };
-      const result = await native(
-        "begin-deep-scan",
-        input,
-        undefined,
-        userContext,
-      );
+      const result = await native("begin-deep-scan", input, userContext);
       assert.deepEqual(
         result,
         await fixture.command("begin-deep-scan", input, userContext),

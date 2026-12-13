@@ -1170,10 +1170,13 @@ testPosix(
     writeFileSync(
       preload,
       `const fs = require("node:fs");
-const original = fs.statSync;
-fs.statSync = (path, ...args) => {
-  if (String(path) === ${JSON.stringify(blocked)})
-    throw Object.assign(new Error("Synthetic access denial"), {code: "EACCES"});
+const original = fs.lstatSync;
+let enumerated = false;
+fs.lstatSync = (path, ...args) => {
+  if (String(path) === ${JSON.stringify(blocked)}) {
+    if (enumerated) throw Object.assign(new Error("Synthetic access denial"), {code: "EACCES"});
+    enumerated = true;
+  }
   return original(path, ...args);
 };
 require("node:module").syncBuiltinESMExports();

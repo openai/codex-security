@@ -1,4 +1,4 @@
-import type { SQLOutputValue } from "node:sqlite";
+import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import {
   compareCodePoints,
   parseJson,
@@ -52,6 +52,20 @@ export function scanStartKey(timestamp: string): string | null {
   if (time === null) return null;
   return (
     String(time.second - firstSecond).padStart(12, "0") + "." + time.fraction
+  );
+}
+
+// The index compares datetime values at microsecond precision. Feedback
+// source ranking uses the original timestamps, including finer fractions.
+export function microsecondKey(key: string) {
+  const [seconds, fraction] = key.split(".");
+  return seconds + fraction.slice(0, 6).padEnd(6, "0");
+}
+
+// Use the same precise time keys for SQL pagination and in-memory summaries.
+export function registerScanTime(database: DatabaseSync, decoder: TextDecoder) {
+  database.function("scan_time", { deterministic: true }, (value) =>
+    value === null ? null : scanStartKey(decoder.decode(value as Uint8Array)),
   );
 }
 

@@ -1,25 +1,55 @@
+import type { Finding } from "./models.js";
+
+export function compareCodePoints(left: string, right: string): number {
+  for (let i = 0; i < left.length && i < right.length;) {
+    const a = left.codePointAt(i)!;
+    const b = right.codePointAt(i)!;
+    if (a !== b) return a - b;
+    i += a > 0xffff ? 2 : 1;
+  }
+  return left.length - right.length;
+}
+
 // Preserve integral float spellings in retained documents (8.0 versus 8).
 const decimals = new WeakMap<object, Set<string>>();
+export function rememberDecimal(
+  this: object,
+  key: string,
+  value: unknown,
+  context?: { source?: string },
+) {
+  if (Number.isSafeInteger(value) && /[eE.]/u.test(context?.source ?? "")) {
+    const fields = decimals.get(this) ?? new Set<string>();
+    decimals.set(this, fields.add(key));
+  }
+  return value;
+}
+
+export function isDecimalField(row: object, key: string) {
+  return decimals.get(row)?.has(key) ?? false;
+}
+
 export function parseContractJson(bytes: Buffer): unknown {
   return JSON.parse(
     new TextDecoder("utf-8", { fatal: true }).decode(bytes),
     function (key, value, context?: { source?: string }) {
       if (Number.isInteger(value) && !Number.isSafeInteger(value))
         throw new TypeError("Unsafe integer-valued JSON number.");
-      if (Number.isInteger(value) && /[eE.]/u.test(context?.source ?? "")) {
-        const fields = decimals.get(this) ?? new Set<string>();
-        decimals.set(this, fields.add(key));
-      }
-      return value;
+      return rememberDecimal.call(this, key, value, context);
     },
   );
 }
 
-export function normalizeIntegerField(row: object, key: string) {
-  decimals.get(row)?.delete(key);
+// Canonical finding coordinates are integers regardless of their JSON spelling.
+export function normalizeFindingLines(finding: Finding) {
+  for (const row of [...finding.locations, ...(finding.codeEvidence ?? [])]) {
+    const fields = decimals.get(row);
+    fields?.delete("startLine");
+    fields?.delete("endLine");
+  }
 }
 
-// Seal and checkpoint digests bind the exact bytes emitted by json.dumps.
+// Seal and checkpoint digests bind the exact serialized bytes.
 // JSON.stringify would reorder numeric member names after sorting.
 export function contractJson(
   value: unknown,
@@ -30,10 +60,7 @@ export function contractJson(
     const entries = Object.entries(item).filter(
       ([, element]) => element !== undefined,
     );
-    if (sort)
-      entries.sort(([a], [b]) =>
-        Buffer.compare(Buffer.from(a), Buffer.from(b)),
-      );
+    if (sort) entries.sort(([a], [b]) => compareCodePoints(a, b));
     return entries;
   }
   function write(item: unknown, depth: number, decimal = false): string {
