@@ -265,9 +265,21 @@ export async function workbenchCommand(
       const path = workbenchDatabasePath(stateDirectory);
       if (!lstatSync(path, { throwIfNoEntry: false }))
         throw new Error("Codex Security scan not found.");
-      return withReadOnlyDatabase(path, (database) =>
-        readProgress(database, metadata.scanId),
-      );
+      return withReadOnlyDatabase(path, (database) => {
+        try {
+          return readProgress(database, metadata.scanId);
+        } catch (error) {
+          // This fast path must not initialize or migrate historical stores.
+          if (
+            error instanceof Error &&
+            "errcode" in error &&
+            error.errcode === 1 &&
+            /^no such (table|column): /u.test(error.message)
+          )
+            return { requiresPython: true };
+          throw error;
+        }
+      });
     }
     if (command === "get-scan-feedback")
       return scanFeedback(

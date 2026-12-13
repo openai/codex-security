@@ -143,6 +143,7 @@ export async function readHistory<T>(
   path: string,
   requireRepository: boolean,
   read: (database: DatabaseSync) => T,
+  prepare?: (database: DatabaseSync) => Promise<boolean>,
 ) {
   const database = await openWorkbenchDatabase(path, {
     deferred: true,
@@ -153,6 +154,7 @@ export async function readHistory<T>(
   });
   if (!database) return { requiresPython: true };
   try {
+    if (prepare && !(await prepare(database))) return { requiresPython: true };
     return transaction(database, "BEGIN", () => {
       // Unscanned checkouts can defer target backfill to Python. Filtering before
       // that repair would silently hide older scans in the same history.

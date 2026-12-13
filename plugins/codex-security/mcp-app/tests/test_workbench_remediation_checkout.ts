@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { hash } from "node:crypto";
 import { chmod, mkdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -153,6 +154,32 @@ test(
       );
     } finally {
       await chmod(scanRoot, 0o700);
+    }
+  },
+);
+
+test(
+  "checkout comparison only fails when a configured filter would run",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { start, targetPath, state, openDatabase, git } =
+      await createRepositoryHistory(t);
+    const scanId = await start(targetPath);
+    const db = openDatabase();
+    await writeFile(join(targetPath, "fixture.py"), "changed\n");
+    const expected = await reference(state, scanId);
+    const attributes = join(targetPath, ".git", "info", "attributes");
+    for (const setting of ["clean", "process"]) {
+      const key = "filter.Compare.Fixture." + setting;
+      git("config", key, "echo called > filter.result");
+      await writeFile(attributes, "*.other filter=Compare.Fixture\n");
+      assert.deepEqual(await snapshot(db, scanId), expected);
+      assert.deepEqual(await reference(state, scanId), expected);
+      await writeFile(attributes, "*.py filter=Compare.Fixture\n");
+      assert.equal(await snapshot(db, scanId), undefined);
+      await assert.rejects(reference(state, scanId), /clean filter/u);
+      assert.equal(existsSync(join(targetPath, "filter.result")), false);
+      git("config", "--unset", key);
     }
   },
 );

@@ -1,3 +1,4 @@
+import { backfillLegacyDetails } from "./legacy-findings";
 import type { DatabaseSync } from "node:sqlite";
 import { hash } from "node:crypto";
 import { compareCodePoints } from "../helpers/json";
@@ -87,8 +88,7 @@ function needsPython(
   scanId: string,
   completed: boolean,
 ) {
-  // Python checks the seal and may backfill any legacy occurrence before
-  // paging, including occurrences outside the requested filters and offset.
+  // Mutations cannot initiate backfill inside their writer transaction.
   return (
     database
       .prepare("SELECT 1 FROM sqlite_schema WHERE name = 'scan_admissions'")
@@ -193,7 +193,10 @@ export function listFindings(path: string, request: FindingPageRequest) {
     (status !== undefined && !["open", "closed"].includes(status))
   )
     return { requiresPython: true };
-  return readHistory(path, false, (database) => {
+  return readHistory(path, false, read, (db) =>
+    backfillLegacyDetails(db, request.scanId),
+  );
+  function read(database: DatabaseSync) {
     const scanId = resolveScanId(database, request.scanId);
     const scan = database
       .prepare("SELECT status FROM scans WHERE id = ?")
@@ -256,5 +259,5 @@ export function listFindings(path: string, request: FindingPageRequest) {
         total,
       },
     };
-  });
+  }
 }

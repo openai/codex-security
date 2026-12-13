@@ -9,6 +9,9 @@ import {
 } from "../helpers/inventory-git";
 import { ancestors } from "../helpers/inventory-paths";
 import { databaseEncoding } from "./database";
+import { requireEmptyDrafts } from "./deep-coordinator";
+import { unchangedWorkers } from "./retained-workers";
+import { savedWorkers } from "./worker-observation";
 import { unchangedParent, publicationWarning } from "./frozen-parent";
 import { repositoryScope } from "./repository-scope";
 import { checkoutFailure } from "./scan-target";
@@ -108,20 +111,20 @@ export function recoveryNeeded(database: DatabaseSync, scan: Row) {
   )
     return true;
 
-  // Comparing a failed publication with checkpoints, retained snapshots and
-  // worker results requires Python's recovery reader.
+  // Only established, unchanged source sets can skip recovery.
   const dir = String(scan.scan_dir);
   if (
     !lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() ||
     resolvedPathText(dir) !== dir
   )
     return false;
-  if (
-    database
-      .prepare("SELECT 1 FROM deep_scan_workers WHERE scan_id=? LIMIT 1")
-      .get(scan.id)
-  )
-    return;
+  const workers = savedWorkers(database, String(scan.id));
+  if (workers.length) {
+    if (scan.retained_source_digests_json !== null)
+      return unchangedWorkers(database, scan) ? false : undefined;
+    requireEmptyDrafts(database, String(scan.id), dir, workers);
+    return false;
+  }
   if (scan.retained_source_digests_json !== null)
     return unchangedParent(scan) ? false : undefined;
   for (const name of [
