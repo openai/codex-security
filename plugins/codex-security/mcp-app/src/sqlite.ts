@@ -6,8 +6,12 @@ export function openSqliteDatabase(
   path: string,
   options: DatabaseSyncOptions = {},
 ) {
-  const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
-  return new DatabaseSync(sqliteFilename(path), options);
+  const sqlite = process.getBuiltinModule("node:sqlite");
+  if (!sqlite)
+    throw new Error(
+      "The selected Node.js runtime does not provide node:sqlite.",
+    );
+  return new sqlite.DatabaseSync(sqliteFilename(path), options);
 }
 
 // SQLite keeps the primary result code in the low byte of extended errors.

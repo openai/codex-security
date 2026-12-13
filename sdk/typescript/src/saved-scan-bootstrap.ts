@@ -308,14 +308,32 @@ export function readSavedScanLifecycle(
   );
 }
 
+type SnapshotDatabase = Pick<DatabaseSync, "prepare" | "exec" | "close">;
+
+function openHistory(path: string): SnapshotDatabase {
+  if (process.platform !== "darwin" || !process.versions["bun"])
+    return openSqliteDatabase(path, { readOnly: true });
+
+  // Apple's SQLite needs writable access to initialize missing WAL sidecars.
+  // Bun can open an existing database for this without creating a missing one.
+  const { Database } = process.getBuiltinModule("bun:sqlite") as {
+    Database: new (
+      path: string,
+      options: { readwrite: true; create: false },
+    ) => SnapshotDatabase;
+  };
+  return new Database(path, { readwrite: true, create: false });
+}
+
 function readSnapshot<T>(
   path: string,
-  select: (database: DatabaseSync) => T,
+  select: (database: SnapshotDatabase) => T,
   timeout: 0 | 5000 = 5000,
 ): T {
-  const database = openSqliteDatabase(path, { readOnly: true });
+  const database = openHistory(path);
   try {
     database.exec(`PRAGMA busy_timeout = ${timeout}`);
+    database.exec("PRAGMA query_only = ON");
     // Select scans and their saved boundaries from the same snapshot.
     database.exec("BEGIN");
     return select(database);
@@ -325,7 +343,7 @@ function readSnapshot<T>(
 }
 
 function exactTargets(
-  database: DatabaseSync,
+  database: SnapshotDatabase,
   requestedId: string | { workflowId: string },
 ): ScanTarget[] {
   // Node 22 truncates raw SQLite text at NUL. Read the full identity
@@ -360,7 +378,7 @@ function exactTargets(
   );
 }
 
-function tableColumns(database: DatabaseSync, table: string): Set<string> {
+function tableColumns(database: SnapshotDatabase, table: string): Set<string> {
   return new Set(
     readRows<{ name: string }>(database, `PRAGMA table_info(${table})`).map(
       (row) => row.name,
@@ -369,7 +387,7 @@ function tableColumns(database: DatabaseSync, table: string): Set<string> {
 }
 
 /** Read registered boundaries without assuming an unversioned scan was outside Git. */
-function savedCheckouts(database: DatabaseSync): SavedBoundaries {
+function savedCheckouts(database: SnapshotDatabase): SavedBoundaries {
   const scan = tableColumns(database, "scans");
   const registry = tableColumns(database, "security_targets");
   const workspace = tableColumns(database, "workspaces");
@@ -416,14 +434,14 @@ function savedCheckouts(database: DatabaseSync): SavedBoundaries {
 }
 
 function readRows<T>(
-  database: DatabaseSync,
+  database: SnapshotDatabase,
   sql: string,
   ...parameters: (string | number)[]
 ): T[] {
   return database.prepare(sql).all(...parameters) as T[];
 }
 
-function completedScans(database: DatabaseSync): ScanTarget[] {
+function completedScans(database: SnapshotDatabase): ScanTarget[] {
   const columns = tableColumns(database, "scans");
   return readRows<
     ScanTarget & {
