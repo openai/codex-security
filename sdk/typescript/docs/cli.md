@@ -922,9 +922,10 @@ the execution status, completed assessment count, and report path. Completion me
 not that every finding was confirmed. A scan with no findings needs no second
 pass.
 
-A workflow can run only one scan at a time. Before reusing its completed scan,
-the CLI checks the checkout, resolved diff revisions and knowledge-base contents.
-Use a new workflow ID to scan changed inputs or if the original scan recorded target drift.
+Each workflow ID can run one scan at a time. On retry, the CLI checks the
+checkout, scope, resolved diff revisions and knowledge-base contents. Local
+edits count even when Git hides them with `assume-unchanged` or `skip-worktree`.
+Use a new workflow ID if the inputs changed or the scan recorded target drift.
 
 With `--workflow-id`, retries reuse completed assessments for unchanged findings,
 source, validation settings, and saved evidence. Missing or changed evidence
@@ -1946,21 +1947,21 @@ turn skips the follow-up.
 By default, `bulk-scan` runs up to four repositories concurrently and tries each
 unfinished CSV row once per run. With `--max-attempts 2`, a row that fails
 attempts 1 and 2 gets up to two more attempts (3 and 4) on the next run.
-An ordinary attempt removes its checkout after the scan, so an interrupted
-Standard scan in that checkout is marked failed. Use `--recover` to retry the
-row at the pinned revision. Recovery preserves failed checkouts for eligible
-direct resumptions and checks the saved checkout, revision, mode and scope
-before reusing an interrupted attempt.
-An occupied attempt directory stops that row and prompts for `--recover`.
-If an ordinary attempt finds its checkout path already occupied, it stops before
-fetching. Use `--recover` to scan in a fresh checkout, or inspect and move the
-existing checkout before an ordinary retry.
-If checkout cleanup previously failed, the next invocation removes it only when
-its marker still identifies the same directory and scan attempt. Older or
-replacement checkouts without a matching marker are preserved.
-Completed results are skipped only when their saved contract and seal are valid
-and the manifest records a completed scan. Damaged or unsuccessful results get a
-new attempt, including with `--recover`, while the old artifacts remain available.
+
+Ordinary attempts remove their checkouts after the scan. If a Standard scan
+was interrupted and its checkout is gone, use `--recover` to retry at the
+pinned revision. Recovery keeps failed checkouts and verifies the checkout,
+revision, mode and scope before resuming an attempt.
+
+If an ordinary attempt finds its output or checkout directory occupied, the
+CLI stops that row. Use `--recover` or inspect and move the directory before
+retrying. After a cleanup failure, the CLI removes a checkout only when its
+marker still identifies the same directory and scan attempt.
+
+The CLI skips a completed row only if the saved contract and seal are valid,
+the manifest matches the row’s revision, mode and scope, and `report.md`
+is present. A damaged or unsuccessful result gets a new attempt, even with
+`--recover`. The old artifacts remain available.
 When reusing an older completed result, the CLI shows its saved coverage warning
 alongside any other run warnings. The result still counts as completed.
 Missing or invalid plugin schemas stop resume without starting another scan.
@@ -2006,11 +2007,11 @@ Recovery uses the campaign’s `--python` and `--plugin-path` selections when
 looking up saved scans and retrieving Deep Scan sessions. The selected plugin
 also validates sealed scans whose receipts have yet to be recorded.
 
-Recovery requires a matching campaign manifest. It skips completed results
-(including saved results with legacy coverage notes) and repositories never started. For each latest
-failed or interrupted attempt:
+Recovery requires a matching campaign manifest. It skips completed rows and
+rows that never started. For each remaining row, it checks the latest attempt.
 
-- A sealed scan is recorded in `results.jsonl` without scanning again.
+- If a completed scan passes the checks above but its receipt is missing,
+  recovery records it in `results.jsonl` without scanning again.
 - An eligible running Deep Scan resumes its original session, keeping its ID,
   workers, artifacts, settings, and accumulated cost. The start message shows
   the effective limit after applying both the saved limit and the new budget share.
