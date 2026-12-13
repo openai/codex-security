@@ -19,6 +19,7 @@ export {
   isSealedExport,
   digestSealedScanFiles,
   loadSealedContract,
+  matchesSavedArtifact,
   readSealedScanFile,
   readThreatModelExport,
   requireSealedScanFile,
