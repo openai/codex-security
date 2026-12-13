@@ -324,7 +324,7 @@ test(
   },
 );
 
-test("resolved text preserves ordinary paths, aliases, and missing suffixes", async () => {
+test("resolved text preserves ordinary paths, aliases, and missing suffixes", async (t) => {
   const root = await directories.create("helper-path-");
   const target = join(root, "target");
   const alias = join(root, "alias");
@@ -344,11 +344,27 @@ test("resolved text preserves ordinary paths, aliases, and missing suffixes", as
     () => resolvedPathText(join(alias, "missing")),
     /ENOENT|filesystem error/u,
   );
-  if (process.platform !== "win32")
-    assert.throws(
-      () => resolvedPathText(`${root}/missing/../target`, false),
-      /ENOENT/u,
-    );
+  if (process.platform === "win32") return;
+  assert.throws(
+    () => resolvedPathText(`${root}/missing/../target`, false),
+    /ENOENT/u,
+  );
+  const dangling = join(root, "dangling");
+  await symlink(join(root, "absent"), dangling);
+  assert.throws(() => resolvedPathText(dangling, false), /ENOENT/u);
+
+  // A concurrent launch installs a directory alias just after realpath misses.
+  const state = join(root, "state");
+  const { native } = nodeFs.realpathSync;
+  function createAfterLookup() {
+    try {
+      return native(state);
+    } finally {
+      nodeFs.symlinkSync(target, state);
+    }
+  }
+  t.mock.method(nodeFs.realpathSync, "native", createAfterLookup, { times: 1 });
+  assert.equal(resolvedPathText(state, false), target);
 });
 
 const { git, runTool } = await importSource("src/helpers/inventory-git.ts", {
