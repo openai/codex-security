@@ -22,8 +22,9 @@ test("artifact reads and writes hold the selected directory through file lookup"
   const publish = (text: string) =>
     reader.publishFile(name, Buffer.from(text), false, undefined, "parent");
   publish("first");
+  const sibling = join(base, "other-scan");
+  let checked = false;
   if (process.platform === "win32") {
-    const sibling = join(base, "other-scan");
     fs.mkdirSync(sibling);
     const other = openArtifactRoot(sibling);
     t.after(() => other.close());
@@ -34,51 +35,37 @@ test("artifact reads and writes hold the selected directory through file lookup"
           code: /^(EBUSY|EPERM|EACCES)$/,
         });
     }
-    const replace = t.mock.method(
-      fs,
-      "renameSync",
-      (from: string, to: string) => {
-        if (to === join(sibling, "report.md")) return rename(from, to);
-        other.publishFile("report.md", Buffer.from("independent"));
-        assertPinned();
-        rename(from, to);
-      },
-    );
-    syncBuiltinESMExports();
-    try {
-      publish("updated");
-      assert.equal(
-        fs.readFileSync(join(sibling, "report.md"), "utf8"),
-        "independent",
-      );
-    } finally {
-      replace.mock.restore();
-      syncBuiltinESMExports();
-    }
+    t.mock.method(fs, "renameSync", (from: string, to: string) => {
+      if (to === join(sibling, "report.md")) return rename(from, to);
+      other.publishFile("report.md", Buffer.from("independent"));
+      assertPinned();
+      rename(from, to);
+    });
     const open = fs.openSync;
-    let checked = false;
-    const opening = t.mock.method(
-      fs,
-      "openSync",
-      (...args: Parameters<typeof open>) => {
-        if (String(args[0]).endsWith("worker.md")) {
-          assertPinned();
-          checked = true;
-        }
-        return open(...args);
-      },
-    );
+    t.mock.method(fs, "openSync", (...args: Parameters<typeof open>) => {
+      if (String(args[0]).endsWith("worker.md")) {
+        assertPinned();
+        checked = true;
+      }
+      return open(...args);
+    });
     syncBuiltinESMExports();
-    try {
-      const file = reader.openFile(name, "parent");
-      assert.equal((await file.readAndClose()).toString(), "updated");
-      assert.ok(checked);
-    } finally {
-      opening.mock.restore();
-      syncBuiltinESMExports();
-    }
-  } else publish("updated");
-  assert.equal(fs.readFileSync(join(root, name), "utf8"), "updated");
+  }
+  try {
+    publish("updated");
+    const file = reader.openFile(name, "parent");
+    assert.equal((await file.readAndClose()).toString(), "updated");
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  if (process.platform === "win32") {
+    assert.ok(checked);
+    assert.equal(
+      fs.readFileSync(join(sibling, "report.md"), "utf8"),
+      "independent",
+    );
+  }
   reader.renameFile(name, "artifacts/notes/backup");
   reader.publishFile("artifacts/notes/backup", null);
   assert.deepEqual(fs.readdirSync(nested), []);
