@@ -6,6 +6,7 @@ import { join, toNamespacedPath } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { after, test, type TestContext } from "node:test";
+import { resolvedPathText } from "../src/helpers/helper-files.ts";
 import { expandHome } from "../src/helpers/resolve-security-md.ts";
 import { sqliteFilename } from "../src/windows-path.ts";
 import {
@@ -19,12 +20,6 @@ import { registerWorkerExecutableFirstLaunchTests } from "./windows_executable_f
 const define = bundledMcpDefine("helpers");
 const windows = { skip: process.platform !== "win32" };
 const packagedHelper = bundledMcpUrl("helpers");
-const { resolvedPathText } = (await importSource(
-  "src/helpers/helper-files.ts",
-  {
-    define,
-  },
-)) as typeof import("../src/helpers/helper-files.ts");
 const directories = createTemporaryDirectories(true);
 after(() => directories.cleanup());
 

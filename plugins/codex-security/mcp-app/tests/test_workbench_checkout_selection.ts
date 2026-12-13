@@ -27,6 +27,15 @@ const { directoryContentDigest, worktreeContentDigest } = await importSource(
   "src/workbench/checkout-digest.ts",
 );
 const { gitGeneration } = await importSource("src/workbench/git-generation.ts");
+const { inspectTarget } = await importSource(
+  "src/workbench/setup-inspection.ts",
+);
+const { targetBinding } = await importSource(
+  "src/workbench/workspace-setup.ts",
+);
+const { repositoryScope } = await importSource(
+  "src/workbench/repository-scope.ts",
+);
 const linux = { skip: process.platform !== "linux" };
 const working = {
   kind: "working_tree",
@@ -223,17 +232,8 @@ test(
   },
 );
 
-async function registration(t: TestContext) {
+function registration(t: TestContext) {
   const db = open(t);
-  const { inspectTarget } = await importSource(
-    "src/workbench/setup-inspection.ts",
-  );
-  const { targetBinding } = await importSource(
-    "src/workbench/workspace-setup.ts",
-  );
-  const { repositoryScope } = await importSource(
-    "src/workbench/repository-scope.ts",
-  );
   t.after(replaceEnvironment({ CODEX_SECURITY_GIT: gitPath }));
   const now = "2099-01-01T00:00:00Z";
   const scope = (path: string) =>
@@ -283,7 +283,7 @@ test(
   linux,
   async (t) => {
     const { dir, root, git } = await checkout(t);
-    const { list, bind, record, db } = await registration(t);
+    const { list, bind, record, db } = registration(t);
     const linked = join(dir, "linked");
     git("worktree", "add", "--quiet", "--detach", linked);
     const component = join(root, "src"),
@@ -316,7 +316,7 @@ test(
   linux,
   async (t) => {
     const { dir, init } = await checkout(t);
-    const { db, record, list, bind } = await registration(t);
+    const { db, record, list, bind } = registration(t);
     const path = join(dir, "plain");
     mkdirSync(path);
     const first = record(path, "first");
@@ -361,7 +361,7 @@ test(
   linux,
   async (t) => {
     const { dir, init } = await checkout(t);
-    const { db, bind, now } = await registration(t);
+    const { db, bind, now } = registration(t);
     const path = join(dir, "older");
     mkdirSync(path);
     bind(path).register(now);
@@ -385,7 +385,7 @@ test(
   linux,
   async (t) => {
     const { root, init } = await checkout(t);
-    const { record, scope } = await registration(t);
+    const { record, scope } = registration(t);
     const peer = init("sibling").root;
     record(root, "first");
     record(peer, "second");
@@ -401,7 +401,7 @@ test(
   linux,
   async (t) => {
     const { dir, init } = await checkout(t);
-    const { db, record, list, scope } = await registration(t);
+    const { db, record, list, scope } = registration(t);
     const path = join(dir, "plain");
     mkdirSync(path);
     record(path, "plain-scan");
@@ -428,7 +428,7 @@ test(
   linux,
   async (t) => {
     const { dir, root } = await checkout(t);
-    const { db, record, scope } = await registration(t);
+    const { db, record, scope } = registration(t);
     record(root, "first");
     const rejected = join(dir, "rejected");
     mkdirSync(rejected);
