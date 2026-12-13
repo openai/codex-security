@@ -249,6 +249,12 @@ test("a path resembling a stale-lease diagnostic cannot evict the current lease 
 
 test("the retry classifier recognizes nested contention and killed children but gives permanent errors precedence", () => {
   const timeout = { message: "workbench command timed out" };
+  for (const errcode of [5, 6, 10, 517]) {
+    assert.equal(
+      isTransientPersistenceError({ code: "ERR_SQLITE_ERROR", errcode }),
+      true,
+    );
+  }
   assert.equal(
     isTransientPersistenceError({ cause: { code: "SQLITE_LOCKED" } }),
     true,
@@ -259,14 +265,20 @@ test("the retry classifier recognizes nested contention and killed children but 
   );
   assert.equal(
     isTransientPersistenceError({
-      stderr: "sqlite3.OperationalError: database is locked",
+      stderr: "database is locked",
     }),
     true,
+  );
+  assert.equal(isTransientPersistenceError(new Error("disk I/O error")), true);
+  assert.equal(
+    isTransientPersistenceError(new Error("worker reported disk I/O error")),
+    false,
   );
   for (const cause of [
     { code: "ABORT_ERR" },
     { name: "AbortError" },
     { code: "SQLITE_CORRUPT" },
+    { code: "ERR_SQLITE_ERROR", errcode: 11 },
     { stderr: "database disk image is malformed" },
     { message: "attempt to write a readonly database" },
     { message: "no such table: deep_scan_workers" },
@@ -293,7 +305,7 @@ test("even a retryable command returns its original deterministic rejection afte
 });
 
 test("an exhausted retry reports the affected scan and reducer before accepting the queued progress", async (t) => {
-  const message = "sqlite3.OperationalError: database is locked";
+  const message = "database is locked";
   const cause = Object.assign(new Error(message), {
     code: "SQLITE_BUSY",
     exitCode: 1,

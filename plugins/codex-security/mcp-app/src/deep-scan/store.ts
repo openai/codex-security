@@ -43,9 +43,12 @@ const WORKFLOW_VERSION = "deep-scan-mcp/v1";
 const MAX_IDEMPOTENT_PERSISTENCE_ATTEMPTS = 3;
 const PERSISTENCE_RETRY_BASE_DELAY_MS = 100;
 
+type Mutation = { operation: string; scanId?: string; workerId?: string };
+
 type PersistenceErrorRecord = {
   cause?: unknown;
   code?: unknown;
+  errcode?: unknown;
   exitCode?: unknown;
   killed?: unknown;
   message?: unknown;
@@ -69,14 +72,11 @@ class DeepScanPersistenceError extends Error {
   readonly timeoutMs: number | undefined;
 
   constructor(
-    args: string[],
+    { operation, scanId, workerId }: Mutation,
     error: unknown,
     attempts: number,
     elapsedMs: number,
   ) {
-    const operation = args[0] ?? "unknown";
-    const scanId = argumentValue(args, "--scan-id");
-    const workerId = argumentValue(args, "--worker-id");
     const diagnostic = deepScanErrorMessage(error);
     super(
       `Deep Scan persistence operation ${operation} failed after ${attempts} attempts` +
@@ -156,26 +156,26 @@ export class WorkbenchDeepScanStore {
     fields: WorkbenchFields,
     stdin?: string,
   ) {
-    const { message, ...other } = fields;
-    const args = workbenchArgs(command, other);
-    if (message !== undefined) args.push(`--message=${message}`);
-    const fallback = () => this.runWorkbench(args, stdin);
     const run = () =>
-      this.savedCommand &&
-      !(command === "fail-deep-scan" && fields.manifestPath) &&
-      !fields.stagedManifestPath
+      this.savedCommand
         ? this.savedCommand(
             command,
             command === "update-progress"
               ? { ...fields, ackOnly: true }
               : fields,
-            fallback,
             stdin,
           )
-        : fallback();
-    return command === "get-deep-scan"
-      ? run()
-      : this.enqueueWrite(args, stdin, run);
+        : this.runWorkbench(workbenchArgs(command, fields), stdin);
+    if (command === "get-deep-scan") return run();
+    return this.enqueueWrite(
+      {
+        operation: command,
+        scanId: typeof fields.scanId === "string" ? fields.scanId : undefined,
+        workerId:
+          typeof fields.workerId === "string" ? fields.workerId : undefined,
+      },
+      run,
+    );
   }
 
   preserveResults(fields: WorkbenchFields) {
@@ -476,17 +476,16 @@ export class WorkbenchDeepScanStore {
    * state before or after each mutation.
    */
   private enqueueWrite(
-    args: string[],
-    input?: string,
-    run = () => this.runWorkbench(args, input),
+    mutation: Mutation,
+    run: () => Promise<JsonObject>,
   ): Promise<JsonObject> {
     const operation = this.writeTail.then(async () => {
       try {
-        return RETRYABLE_PERSISTENCE_COMMANDS.has(args[0])
-          ? await this.runIdempotentPersistence(args, run)
+        return RETRYABLE_PERSISTENCE_COMMANDS.has(mutation.operation)
+          ? await this.runIdempotentPersistence(mutation, run)
           : await run();
       } catch (error) {
-        const scanId = argumentValue(args, "--scan-id");
+        const { scanId } = mutation;
         const lease = scanId ? this.coordinatorLeases.get(scanId) : undefined;
         if (lease && isStaleCoordinatorGenerationError(error)) {
           // Diagnostics can contain paths or user text; only state establishes ownership.
@@ -517,7 +516,7 @@ export class WorkbenchDeepScanStore {
 
   /** Replay only existing, same-identity workbench mutations after transient failures. */
   private async runIdempotentPersistence(
-    args: string[],
+    mutation: Mutation,
     run: () => Promise<JsonObject>,
   ): Promise<JsonObject> {
     const startedAt = Date.now();
@@ -530,7 +529,7 @@ export class WorkbenchDeepScanStore {
         }
         if (attempt === MAX_IDEMPOTENT_PERSISTENCE_ATTEMPTS) {
           const failure = new DeepScanPersistenceError(
-            args,
+            mutation,
             error,
             attempt,
             Math.max(0, Date.now() - startedAt),
@@ -566,24 +565,33 @@ export class WorkbenchDeepScanStore {
 export function isTransientPersistenceError(error: unknown): boolean {
   if (error instanceof DeepScanNonRetryableError) return false;
 
+  // Permanent failures in any cause override a retryable outer error.
+  let retryable = false;
   for (const record of persistenceErrorRecords(error)) {
     if (
       record.name === "AbortError" ||
       record.name === "CanceledError" ||
       record.name === "DeepScanNonRetryableError" ||
       record.code === "ABORT_ERR"
-    ) {
+    )
       return false;
-    }
     if (
-      typeof record.code === "string" &&
-      /^SQLITE_(?:CORRUPT|NOTADB|READONLY|AUTH|PERM|CONSTRAINT|MISUSE|CANTOPEN|FULL)(?:_[A-Z]+)?$/i.test(
-        record.code,
-      )
+      record.code === "ERR_SQLITE_ERROR" &&
+      typeof record.errcode === "number"
     ) {
-      return false;
+      // SQLite extended result codes keep BUSY (5), LOCKED (6) or IOERR (10) in the low byte.
+      if (![5, 6, 10].includes(record.errcode & 0xff)) return false;
+      retryable = true;
     }
-    for (const diagnostic of [record.message, record.stderr]) {
+    // A committed mutation can lose its response or return truncated JSON.
+    if (
+      record.name === "SyntaxError" ||
+      (record.killed === true && typeof record.signal === "string") ||
+      (typeof record.code === "string" &&
+        /^(?:EAGAIN|EBUSY|EINTR|ETIMEDOUT|ETIME)$/i.test(record.code))
+    )
+      retryable = true;
+    for (const diagnostic of [record.code, record.message, record.stderr]) {
       if (typeof diagnostic !== "string") continue;
       if (
         /\bSQLITE_(?:CORRUPT|NOTADB|READONLY|AUTH|PERM|CONSTRAINT|MISUSE|CANTOPEN|FULL)(?:_[A-Z]+)?\b/i.test(
@@ -592,63 +600,35 @@ export function isTransientPersistenceError(error: unknown): boolean {
         /\b(?:database disk image is malformed|file is not a database|no such table|attempt to write a readonly database|permission denied|operation not permitted)\b/i.test(
           diagnostic,
         )
-      ) {
-        return false;
-      }
-    }
-  }
-
-  for (const record of persistenceErrorRecords(error)) {
-    // A committed workbench mutation can lose or truncate its JSON stdout.
-    if (record.name === "SyntaxError") return true;
-    if (
-      typeof record.code === "string" &&
-      /^(?:SQLITE_BUSY(?:_[A-Z]+)?|SQLITE_LOCKED(?:_[A-Z]+)?|SQLITE_IOERR(?:_[A-Z]+)?|EAGAIN|EBUSY|EINTR|ETIMEDOUT|ETIME)$/i.test(
-        record.code,
       )
-    ) {
-      return true;
-    }
-    if (record.killed === true && typeof record.signal === "string") {
-      return true;
-    }
-    for (const diagnostic of [record.message, record.stderr]) {
-      if (typeof diagnostic !== "string") continue;
+        return false;
       if (
         /\bSQLITE_(?:BUSY|LOCKED|IOERR)(?:_[A-Z]+)?\b/i.test(diagnostic) ||
         /\bdatabase(?: table| schema)? is (?:locked|busy)\b/i.test(
           diagnostic,
         ) ||
-        /\bsqlite3\.OperationalError:\s*disk I\/O error\b/i.test(diagnostic) ||
+        /^disk I\/O error(?:\r?\n|$)/iu.test(diagnostic.trim()) ||
         /\b(?:timed? out|deadline exceeded)\b/i.test(diagnostic)
-      ) {
-        return true;
-      }
+      )
+        retryable = true;
     }
   }
-  return false;
+  return retryable;
 }
 
 function persistenceErrorRecords(error: unknown): PersistenceErrorRecord[] {
   const records: PersistenceErrorRecord[] = [];
   const observed = new Set<object>();
   let current = error;
-  for (let index = 0; index < 4; index += 1) {
-    if (
-      typeof current !== "object" ||
-      current === null ||
-      observed.has(current)
-    )
-      break;
+  while (
+    typeof current === "object" &&
+    current !== null &&
+    !observed.has(current)
+  ) {
     observed.add(current);
     const record = current as PersistenceErrorRecord;
     records.push(record);
     current = record.cause;
   }
   return records;
-}
-
-function argumentValue(args: string[], flag: string): string | undefined {
-  const index = args.indexOf(flag);
-  return index < 0 ? undefined : args[index + 1];
 }

@@ -159,7 +159,7 @@ export async function deepScanCommand(
   pluginRoot?: string,
 ) {
   const parsed = requests[command].safeParse(payload);
-  if (!parsed.success) return { requiresCompatibility: true };
+  if (!parsed.success) throw new Error(`Invalid ${command} request.`);
   type Request = z.infer<(typeof requests)[keyof typeof requests]>;
   const request = parsed.data as Request;
   const writing = command !== "get-deep-scan";
@@ -429,10 +429,6 @@ export async function deepScanCommand(
     return locked
       ? await withScanCompletionLock(stateDirectory, scanId, apply)
       : await apply();
-  } catch (error) {
-    if (error instanceof DeepStateUnavailable)
-      return { requiresCompatibility: true };
-    throw error;
   } finally {
     db.close();
   }

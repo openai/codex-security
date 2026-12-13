@@ -12,7 +12,7 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import type { TurnOptions } from "@openai/codex-sdk";
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import {
   OutputDirectoryError,
   ScanInterruptedError,
@@ -142,7 +142,6 @@ describe("completed scan follow-up instructions", () => {
     async (change) => {
       const root = await temporaryDirectory();
       const artifact = join(root, "scan", "threatmodel.md");
-      using python = spyOn(runtime, "resolvePluginPython");
       const result = await runPostScan(
         root,
         async (scanDir) => {
@@ -161,11 +160,9 @@ describe("completed scan follow-up instructions", () => {
               "Updated component boundaries.",
             );
           }
-          python.mockClear();
         },
         { end: "success" },
       );
-      expect(python).not.toHaveBeenCalled();
       expect(result.threatModelPath).toBe(
         change === "unchanged" ? artifact : null,
       );
@@ -243,19 +240,16 @@ describe("completed scan follow-up instructions", () => {
       join(pluginRoot, "mcp", "helpers.mjs"),
       "throw new Error('selected plugin helper must not run')\n",
     );
-    using python = spyOn(runtime, "resolvePluginPython");
     const report = join(root, "scan", "report.md");
     await runPostScan(
       root,
       async () => {
-        python.mockClear();
         await writeFile(report, "# Incomplete draft\n");
         if (process.platform !== "win32") await chmod(report, 0);
       },
       { pluginRoot },
     );
     expect(await readFile(report, "utf8")).toBe("# Scan report\n");
-    expect(python).not.toHaveBeenCalled();
   });
 
   test("reports an unsafe artifact parent even when the follow-up is canceled", async () => {

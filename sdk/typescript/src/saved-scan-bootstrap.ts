@@ -1,3 +1,5 @@
+import { openSqliteDatabase } from "./sqlite.js";
+import type { DatabaseSync } from "node:sqlite";
 import { scanUuid } from "./workbench-arguments.js";
 import { isRecord } from "./record.js";
 import type { JsonValue } from "./config.js";
@@ -18,8 +20,6 @@ import {
   sameFile,
   workbenchEnvironment,
   type ProcessEnvironment,
-  sqliteDatabaseOpener,
-  type RuntimeDatabase,
   type WorkbenchCommandOptions,
 } from "./runtime.js";
 
@@ -310,13 +310,12 @@ export function readSavedScanLifecycle(
 
 function readSnapshot<T>(
   path: string,
-  select: (database: RuntimeDatabase) => T,
+  select: (database: DatabaseSync) => T,
   timeout: 0 | 5000 = 5000,
 ): T {
-  const database = sqliteDatabaseOpener("read-existing")(path);
+  const database = openSqliteDatabase(path, { readOnly: true });
   try {
     database.exec(`PRAGMA busy_timeout = ${timeout}`);
-    database.exec("PRAGMA query_only = ON");
     // Select scans and their saved boundaries from the same snapshot.
     database.exec("BEGIN");
     return select(database);
@@ -326,7 +325,7 @@ function readSnapshot<T>(
 }
 
 function exactTargets(
-  database: RuntimeDatabase,
+  database: DatabaseSync,
   requestedId: string | { workflowId: string },
 ): ScanTarget[] {
   // Node 22 truncates raw SQLite text at NUL. Read the full identity
@@ -361,7 +360,7 @@ function exactTargets(
   );
 }
 
-function tableColumns(database: RuntimeDatabase, table: string): Set<string> {
+function tableColumns(database: DatabaseSync, table: string): Set<string> {
   return new Set(
     readRows<{ name: string }>(database, `PRAGMA table_info(${table})`).map(
       (row) => row.name,
@@ -370,7 +369,7 @@ function tableColumns(database: RuntimeDatabase, table: string): Set<string> {
 }
 
 /** Read registered boundaries without assuming an unversioned scan was outside Git. */
-function savedCheckouts(database: RuntimeDatabase): SavedBoundaries {
+function savedCheckouts(database: DatabaseSync): SavedBoundaries {
   const scan = tableColumns(database, "scans");
   const registry = tableColumns(database, "security_targets");
   const workspace = tableColumns(database, "workspaces");
@@ -417,21 +416,14 @@ function savedCheckouts(database: RuntimeDatabase): SavedBoundaries {
 }
 
 function readRows<T>(
-  database: RuntimeDatabase,
+  database: DatabaseSync,
   sql: string,
   ...parameters: (string | number)[]
 ): T[] {
-  const statement = database.prepare(sql);
-  try {
-    return statement.all(...parameters) as T[];
-  } finally {
-    // Bun's manually prepared statements otherwise retain Windows file locks after close.
-    // Node finalizes its statements when DatabaseSync.close() runs.
-    statement.finalize?.();
-  }
+  return database.prepare(sql).all(...parameters) as T[];
 }
 
-function completedScans(database: RuntimeDatabase): ScanTarget[] {
+function completedScans(database: DatabaseSync): ScanTarget[] {
   const columns = tableColumns(database, "scans");
   return readRows<
     ScanTarget & {
