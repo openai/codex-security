@@ -161,7 +161,6 @@ async function completeLocked(
   state: string,
   command: CompletionCommand,
   req: Request,
-  pluginRoot?: string,
 ) {
   const id = req.scanId;
   const prepare = command === "prepare-scan-completion",
@@ -224,7 +223,7 @@ async function completeLocked(
     throw new SealedContractError(
       "scan-manifest.json: expected a file inside the scan directory.",
     );
-  const binding = workbenchCompletionBinding(scan, time, manifest, pluginRoot);
+  const binding = workbenchCompletionBinding(scan, time, manifest);
   const fresh = !!manifest && !completed && !sealed && scan.mode !== "deep";
   const workers = fresh ? savedWorkers(db, id) : [];
   let captured:
@@ -233,17 +232,14 @@ async function completeLocked(
         "documents" | "publishCheckpoint"
       >
     | undefined =
-    fresh && !workers.length ? captureParent(scan, manifest, true) : undefined;
+    fresh && !workers.length ? captureParent(scan, manifest) : undefined;
   if (fresh && !captured && scan.launch_kind === "import")
     throw new SealedContractError(
       "Could not verify the retained import source.",
     );
   if (fresh && !captured && !budget)
     captured = await captureSavedResults(dir, id, binding, workers, warnings, {
-      reason: "",
-      stopped: false,
       scanMode: String(scan.mode),
-      projectWorkerCoverage: true,
     });
   const draftDocuments = budget?.documents ?? captured?.documents;
   const selected = draftDocuments?.[0].scan ?? body;
@@ -254,7 +250,6 @@ async function completeLocked(
   let prepared;
   try {
     prepared = await prepareScanFinalization(dir, {
-      pluginRoot,
       expectedCoverageMode: expectedCoverageMode(scan),
       ...(!completed
         ? {
@@ -300,7 +295,7 @@ async function completeLocked(
   for (const message of prepared.warnings) warn(message);
   if (!completed) warn(await targetWarning(db, scan));
   if (
-    !scanContext(db, id, undefined, pluginRoot) ||
+    !scanContext(db, id) ||
     (!prepare &&
       !completed &&
       !canPreviewFindings(db, id, prepared.findings)) ||
@@ -412,9 +407,7 @@ async function completeLocked(
       ).run(when, when, timestamp(), digest, cost, encoded, review, count, id);
     }
   });
-  const read = transaction(db, "BEGIN", () =>
-    scanContext(db, id, undefined, pluginRoot),
-  );
+  const read = transaction(db, "BEGIN", () => scanContext(db, id));
   const result = await read?.();
   if (!result)
     throw new Error(
@@ -434,11 +427,10 @@ export function completionCommand(
   state: string,
   command: CompletionCommand,
   payload: unknown,
-  pluginRoot?: string,
 ) {
   const req = schemas[command].parse(payload);
   req.scanId = requireUuid(req.scanId, "scan-id");
   return withScanCompletionLock(state, req.scanId, () =>
-    completeLocked(database, state, command, req, pluginRoot),
+    completeLocked(database, state, command, req),
   );
 }

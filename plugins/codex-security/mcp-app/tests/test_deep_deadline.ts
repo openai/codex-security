@@ -4,16 +4,17 @@ import { existsSync } from "node:fs";
 import { readFile, readdir, writeFile, utimes } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { importSource } from "./import-module.ts";
+import { importPluginSource } from "./import-module.ts";
 import { finding, apiSurface } from "./scan-draft-fixture.ts";
 import {
   createWorkbenchFixture,
   createWorkerFixture,
-  pluginRoot,
   insertWorker,
 } from "./workbench-command-fixture.ts";
 
-const { deepScanCommand } = await importSource("src/workbench/deep-state.ts");
+const { deepScanCommand } = await importPluginSource(
+  "src/workbench/deep-state.ts",
+);
 for (const stage of [
   "before reduction",
   "with only setup completed",
@@ -96,8 +97,7 @@ for (const stage of [
         "UPDATE deep_scan_runs SET created_at='2000-01-01T00:00:00Z',completion_sequence=?",
       ).run(Number(reduced));
       const args = { scanId, manifestPath, terminalReason: "capped" };
-      const finish = () =>
-        deepScanCommand("finish-deep-scan", state, args, pluginRoot);
+      const finish = () => deepScanCommand("finish-deep-scan", state, args);
       db.exec(
         `CREATE TRIGGER reject_deadline BEFORE UPDATE ON deep_scan_runs BEGIN SELECT RAISE(ABORT,'stop publication'); END`,
       );
@@ -189,12 +189,7 @@ test(
       deepStatus: "interrupted",
       message: "provider stopped",
     };
-    const stopped = await deepScanCommand(
-      "fail-deep-scan",
-      state,
-      args,
-      pluginRoot,
-    );
+    const stopped = await deepScanCommand("fail-deep-scan", state, args);
     assert.equal(stopped.deepScan.status, "interrupted");
     assert.equal(stopped.deepScan.workers[0].status, "canceled");
     assert.deepEqual(stopped, await command("fail-deep-scan", args));

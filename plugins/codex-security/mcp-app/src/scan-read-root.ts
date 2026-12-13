@@ -1,4 +1,5 @@
 import { promisify } from "node:util";
+import { StringDecoder } from "node:string_decoder";
 import { randomUUID } from "node:crypto";
 import {
   closeSync,
@@ -13,6 +14,7 @@ import {
   mkdirSync,
   openSync,
   read,
+  readFile,
   readSync,
   readdirSync,
   type Stats,
@@ -72,6 +74,7 @@ function windowsParents(path: string) {
 }
 
 const readChunk = promisify(read);
+const readBytes = promisify(readFile);
 
 function heldFile(descriptor: number) {
   let fd: number | undefined = descriptor;
@@ -84,6 +87,14 @@ function heldFile(descriptor: number) {
       if (fd === undefined) throw new Error("Scan file is closed");
       const size = buffer.length;
       return buffer.subarray(0, readSync(fd, buffer, 0, size, null));
+    },
+    // Pass scratch only when each chunk is consumed before advancing.
+    *chunks(scratch?: Buffer) {
+      for (;;) {
+        const chunk = this.read(scratch ?? Buffer.allocUnsafe(64 * 1024));
+        if (!chunk.length) return;
+        yield chunk;
+      }
     },
     async matchContents(contents: Uint8Array, signal?: AbortSignal) {
       if (fd === undefined) throw new Error("Scan file is closed");
@@ -107,6 +118,25 @@ function heldFile(descriptor: number) {
       if (fd !== undefined) closeSync(fd);
       fd = undefined;
     },
+    readBytes() {
+      if (fd === undefined) throw new Error("Scan file is closed");
+      return readBytes(fd);
+    },
+    async readText() {
+      if (fd === undefined) throw new Error("Scan file is closed");
+      const decoder = new StringDecoder("utf8");
+      const buffer = Buffer.allocUnsafe(64 * 1024);
+      let contents = "";
+      for (;;) {
+        const { bytesRead } = await readChunk(fd, { buffer });
+        if (!bytesRead) break;
+        contents += decoder.write(buffer.subarray(0, bytesRead));
+      }
+      return {
+        contents: contents + decoder.end(),
+        modifiedMs: fstatSync(fd).mtimeMs,
+      };
+    },
     async readAndClose() {
       if (fd === undefined) throw new Error("Scan file is closed");
       const stream = createReadStream("", { fd });
@@ -116,6 +146,34 @@ function heldFile(descriptor: number) {
       return Buffer.concat(chunks);
     },
   };
+}
+
+export type ScanFile = ReturnType<typeof heldFile>;
+
+// The caller validates the path relative to the bound directory.
+export async function readScanFile<T>(
+  rootPath: string,
+  relativePath: string,
+  read: (file: ScanFile) => Promise<T>,
+) {
+  const root = openScanReadRoot(rootPath);
+  let file;
+  try {
+    file = root.openFile(relativePath);
+    if (!file) throw new Error("Artifact changed while opening.");
+    return await read(file);
+  } catch (error) {
+    const failure = error as NodeJS.ErrnoException;
+    if (failure.path?.startsWith("/proc/self/fd/")) {
+      const path = join(rootPath, relativePath);
+      failure.message = failure.message.replace(failure.path, () => path);
+      failure.path = path;
+    }
+    throw error;
+  } finally {
+    file?.close();
+    root.close();
+  }
 }
 
 // Standalone artifact commands accept paths relative to the caller. Reject

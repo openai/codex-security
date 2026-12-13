@@ -160,8 +160,6 @@ export function projectWorkers(
 ) {
   const scope = requestedFindingScope(scan);
   if ("has" in scope) return false;
-  const include = scope.map(([path]) => path),
-    files = scope.filter(([, file]) => file).map(([path]) => path);
   const findings = documents[1].findings;
   if (!Array.isArray(findings)) return false;
   for (const draft of workers) {
@@ -169,8 +167,8 @@ export function projectWorkers(
     // force an instance suffix on a retained observation.
     const scoped = findingsWithinScope(
       draft.findings,
-      include,
-      files,
+      scope.includePaths,
+      scope.filePaths,
       excludePaths,
     );
     if (!reviewRows({ ...draft, findings: scoped }, documents[2])) return false;

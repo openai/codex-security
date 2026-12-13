@@ -4,14 +4,13 @@ import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { artifactFixture, type ScanClaim } from "./artifact-server-fixture.ts";
-import { importSource } from "./import-module.ts";
+import { importPluginSource } from "./import-module.ts";
 import { finding, workerDraft } from "./scan-draft-fixture.ts";
-import {
-  createWorkbenchFixture,
-  pluginRoot,
-} from "./workbench-command-fixture.ts";
+import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 
-const { scanWriteCommand } = await importSource("src/workbench/scan-draft.ts");
+const { scanWriteCommand } = await importPluginSource(
+  "src/workbench/scan-draft.ts",
+);
 const linux = { skip: process.platform !== "linux" };
 const writeCommand = "write-scan-draft";
 
@@ -60,7 +59,7 @@ async function fixture(t: TestContext, deep = false) {
   await writeFile(req.checkpointPath, JSON.stringify(input));
   await writeFile(req.draftPath, JSON.stringify(draft));
   const native = (command: string, payload: unknown) =>
-    scanWriteCommand(f.state, command, payload, pluginRoot);
+    scanWriteCommand(f.state, command, payload);
   const read = (name: string) => readFile(join(scanDir, name), "utf8");
   return { ...f, native, scanId, scanDir, req, input, draft, db, read };
 }

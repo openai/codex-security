@@ -99,15 +99,19 @@ export function relativeFile(
   return [name, path];
 }
 
+export function decodeInventory(data: Uint8Array) {
+  // Worker messages preserve the byte range but expose a Uint8Array.
+  const bytes = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  return windows ? decodeUtf8(bytes) : decodePosixBytes(bytes);
+}
+
 function readScope(
-  path: string,
+  inventory: Uint8Array,
   root: string,
   allowMissing: boolean,
   sources?: ReadonlyMap<string, CandidateSource>,
 ): Set<string> {
-  const bytes = readFile(path);
-  const contents = windows ? decodeUtf8(bytes) : decodePosixBytes(bytes);
-  const lines = contents.split("\n");
+  const lines = decodeInventory(inventory).split("\n");
   const listedRows = new Set(lines);
   const isScopeFile = (value: string): boolean => {
     try {
@@ -349,16 +353,16 @@ function combine(groups: Map<string, Candidate[]>) {
     });
 }
 
-export function createCandidateNormalizer(
+function createCandidateNormalizer(
   repoRoot: string,
-  scopePath: string,
+  inventory: Uint8Array,
   allowMissing = false,
   sources?: ReadonlyMap<string, CandidateSource>,
 ) {
   const root = resolvedPath(repoRoot);
   if (!stat(root).isDirectory())
     throw new Error("--repo-root: expected a directory");
-  const scope = readScope(scopePath, root, allowMissing, sources);
+  const scope = readScope(inventory, root, allowMissing, sources);
   const lineCounts = new Map<string, number>();
   const groups = new Map<string, Candidate[]>();
   return {
@@ -386,7 +390,7 @@ export function createCandidateNormalizer(
 
 export interface CandidateNormalizationInput {
   repoRoot: string;
-  scopePath: string;
+  inventory: Uint8Array;
   allowMissing: boolean;
   sources?: ReadonlyMap<string, CandidateSource>;
   candidates: unknown[];
@@ -395,7 +399,7 @@ export interface CandidateNormalizationInput {
 export function normalizeCandidateBatch(input: CandidateNormalizationInput) {
   const normalizer = createCandidateNormalizer(
     input.repoRoot,
-    input.scopePath,
+    input.inventory,
     input.allowMissing,
     input.sources,
   );
@@ -478,7 +482,7 @@ export function normalizeCandidatesCommand(
       throw new Error("--out: must not replace --in-scope-files");
     const normalizer = createCandidateNormalizer(
       root,
-      scopePath,
+      readFile(scopePath),
       values["allow-missing-in-scope"] ?? false,
     );
     let rowCount = 0;

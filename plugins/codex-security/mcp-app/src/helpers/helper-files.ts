@@ -10,6 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { decodePosixBytes, encodePosixPath } from "./posix-path.ts";
 import { escapeControls } from "./json.ts";
 import {
@@ -18,6 +19,14 @@ import {
   windowsPathForFs,
 } from "./resolve-security-md.ts";
 import { decodeUtf8 } from "./utf8.ts";
+
+// The packaged helper replaces import.meta.url with its CommonJS filename.
+export function defaultPluginRoot() {
+  const file = import.meta.url.startsWith("file:")
+    ? fileURLToPath(import.meta.url)
+    : import.meta.url;
+  return dirname(dirname(file));
+}
 
 export function filesystemErrorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);

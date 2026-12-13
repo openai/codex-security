@@ -1,5 +1,4 @@
 import { hash } from "node:crypto";
-import { join } from "node:path";
 import type { FindingsDocument, ScanManifest } from "../models";
 import { recoverUnsealedFindings } from "./retained-findings";
 import type { DatabaseSync } from "node:sqlite";
@@ -59,7 +58,6 @@ export async function prepareDeepDeadline(
   id: string,
   now: string,
   preserveReduction: boolean,
-  pluginRoot?: string,
   allowEmpty = false,
 ) {
   const scan = completionScan(db, id);
@@ -76,12 +74,11 @@ export async function prepareDeepDeadline(
     if (workers && workers.drafts.length === 0)
       return async (commit: () => void) => commit();
   }
-  const binding = workbenchCompletionBinding(scan, now, undefined, pluginRoot);
+  const binding = workbenchCompletionBinding(scan, now);
   const options = {
     completionBinding: binding,
     expectedCoverageMode: expectedCoverageMode(scan),
     allowMissingWriteups: preserveReduction,
-    pluginRoot,
   };
   if (preserveReduction && !(await prepareScanFinalization(dir, options)))
     return;
@@ -136,7 +133,7 @@ export async function prepareDeepDeadline(
       worker,
       dir,
       plan.warnings,
-      pluginRoot ? join(pluginRoot, "schemas") : undefined,
+      undefined,
       (value) => owners.push(workerId(value)),
     );
     draft.findings.push(...worker.findings);

@@ -16,7 +16,6 @@ export function deferPublication<T>(
   scanId: string,
   plan: DeepPublication,
   read: () => T,
-  pluginRoot?: string,
 ) {
   const version = () => db.prepare("PRAGMA data_version").get()!.data_version;
   const before = version();
@@ -36,7 +35,6 @@ export function deferPublication<T>(
           outcome: plan.outcome,
           message: plan.cause,
           completedAt: plan.now,
-          pluginRoot,
         });
         if (!publish)
           throw new Error(
@@ -50,7 +48,6 @@ export function deferPublication<T>(
         scanId,
         plan.now,
         plan.preserveReduction,
-        pluginRoot,
         plan.allowEmpty,
       ).catch(() => undefined);
       if (!publish) throw new DeepStateUnavailable();

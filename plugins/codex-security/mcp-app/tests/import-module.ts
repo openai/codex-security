@@ -56,6 +56,14 @@ export function importSource(entryPoint: string, options: BuildOptions = {}) {
   });
 }
 
+// Give temporary source bundles the same plugin-relative layout as the installed helper.
+export function importPluginSource(entryPoint: string) {
+  const entry = new URL("../../mcp/helpers.mjs", import.meta.url);
+  return importSource(entryPoint, {
+    define: { "import.meta.url": JSON.stringify(entry.href) },
+  });
+}
+
 export function bundledMcpUrl(entry: "helpers" | "server") {
   return new URL(entry + ".mjs", bundledMcpServerUrl);
 }

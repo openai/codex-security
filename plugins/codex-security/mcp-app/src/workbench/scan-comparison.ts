@@ -141,11 +141,7 @@ function comparisonState(
   };
 }
 
-export async function compareScans(
-  path: string,
-  request: CompareRequest,
-  pluginRoot?: string,
-) {
+export async function compareScans(path: string, request: CompareRequest) {
   return withHistory(path, async (db) => {
     const before = selectedScan(db, request.beforeScanId);
     const after = selectedScan(db, request.afterScanId);
@@ -159,14 +155,11 @@ export async function compareScans(
       // Inputs can repair details. A cached comparison never authorizes a repair
       // unless the caller explicitly asks for evidence again.
       for (const scan of [before, after]) {
-        if (
-          !scan.digest ||
-          !(await backfillLegacyDetails(db, scan.id, { pluginRoot }))
-        )
+        if (!scan.digest || !(await backfillLegacyDetails(db, scan.id)))
           return defer;
       }
     }
-    const scope = await coverage(after, comparisonReader(pluginRoot));
+    const scope = await coverage(after, comparisonReader());
     return transaction(db, "BEGIN", () => {
       if (
         !isDeepStrictEqual(after, selectedScan(db, request.afterScanId)) ||
@@ -211,11 +204,7 @@ export async function compareScans(
   });
 }
 
-export async function saveScanComparison(
-  path: string,
-  request: SaveRequest,
-  pluginRoot?: string,
-) {
+export async function saveScanComparison(path: string, request: SaveRequest) {
   return withHistory(path, async (db) => {
     const { batch, comparisons } = parseComparisons(
       request.beforeScanId,
@@ -226,7 +215,7 @@ export async function saveScanComparison(
     const after = selectedScan(db, request.afterScanId);
     if (after.status !== "complete")
       throw new Error("Only completed scans can be compared.");
-    const scope = await coverage(after, comparisonReader(pluginRoot));
+    const scope = await coverage(after, comparisonReader());
     return transaction(db, "BEGIN IMMEDIATE", () => {
       if (!isDeepStrictEqual(after, selectedScan(db, request.afterScanId)))
         return defer;
@@ -274,7 +263,6 @@ export async function saveScanComparison(
 export async function listUnmatchedScanPairs(
   path: string,
   request: MatchingPlan,
-  pluginRoot?: string,
 ) {
   if (resolve(request.repository) !== request.repository) return defer;
   return withHistory(path, async (db) => {
@@ -303,7 +291,7 @@ export async function listUnmatchedScanPairs(
       throw new Error(
         "The scan to match is not a completed scan in this repository.",
       );
-    const read = comparisonReader(pluginRoot);
+    const read = comparisonReader();
     const available = new Set<string>();
     for (const scan of selected) {
       try {
@@ -324,7 +312,7 @@ export async function listUnmatchedScanPairs(
     // Only uncached pairs may repair historical details. Read the requested
     // seals outside the snapshot and verify the selected scans again.
     for (const id of result.requiresDetails)
-      if (!(await backfillLegacyDetails(db, id, { pluginRoot }))) return defer;
+      if (!(await backfillLegacyDetails(db, id))) return defer;
     const repaired = plan();
     return "requiresDetails" in repaired ? defer : repaired;
   });

@@ -341,7 +341,7 @@ test("a reducer and unconsumed worker survive absent and partial parents until a
     await dateDraftFiles(root, 101 + index);
     workers.push({
       ...savedWorker(root, id, "succeeded"),
-      completed_at: `2026-10-11T20:00:0${index}Z`,
+      completedAt: `2026-10-11T20:00:0${index}Z`,
     });
   }
   const root = path.join(
@@ -366,7 +366,7 @@ test("a reducer and unconsumed worker survive absent and partial parents until a
   workers.push({
     ...savedWorker(root, "reducer-1", "succeeded"),
     kind: "dedup",
-    completed_at: "2026-10-11T20:00:02Z",
+    completedAt: "2026-10-11T20:00:02Z",
   });
   const unconsumed = {
     ...rows[1],

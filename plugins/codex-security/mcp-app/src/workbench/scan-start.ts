@@ -223,9 +223,8 @@ function context(
   id: string,
   workspace: boolean,
   disposition: "created" | "joined",
-  pluginRoot?: string,
 ) {
-  const load = scanContext(db, id, undefined, pluginRoot, false);
+  const load = scanContext(db, id, undefined, false);
   if (!load) throw new Error("Could not load the selected scan.");
   const config = db
     .prepare(
@@ -257,7 +256,6 @@ export async function startScan(
   path: string,
   command: ScanStartName,
   args: ScanStart,
-  pluginRoot?: string,
 ) {
   if (!args.scanRoot) throw new Error("A scan artifact root is required.");
   const scanRoot = resolvedPathText(
@@ -269,7 +267,7 @@ export async function startScan(
   });
   try {
     const result = await retryScanStart(db, () =>
-      start(db, command, { ...args, scanRoot }, pluginRoot),
+      start(db, command, { ...args, scanRoot }),
     );
     return typeof result === "function" ? await result() : result;
   } finally {
@@ -281,7 +279,6 @@ async function start(
   db: DatabaseSync,
   command: ScanStartName,
   args: ScanStart,
-  pluginRoot?: string,
 ) {
   const version = () => db.prepare("PRAGMA data_version").get()!.data_version;
   const before = version();
@@ -357,7 +354,7 @@ async function start(
         existing.repository_generation !== binding.generation
       )
         throw new Error(changed);
-      return context(db, String(existing.id), true, "joined", pluginRoot);
+      return context(db, String(existing.id), true, "joined");
     }
     if (mode === "deep") {
       const pending = consent();
@@ -416,7 +413,7 @@ async function start(
           targetSummary,
           headless,
         );
-        if (existing) return context(db, existing, false, "joined", pluginRoot);
+        if (existing) return context(db, existing, false, "joined");
         if (args.joinOnly) return { newScanTarget: repository };
       }
       if (mode === "deep") {
@@ -473,7 +470,6 @@ async function start(
         threadId: thread,
         targetSummary,
         userContext,
-        pluginRoot,
       });
       if (headless) {
         const claim = db
@@ -488,7 +484,7 @@ async function start(
             "Codex Security headless scan ownership could not be recorded.",
           );
       }
-      return context(db, scanId, saved, "created", pluginRoot);
+      return context(db, scanId, saved, "created");
     });
   } catch (error) {
     discardEmptyScanDirectory(scanDir);

@@ -13,7 +13,8 @@ import { runHelper } from "./support/commands.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import assert from "node:assert/strict";
 import { hash } from "node:crypto";
-import { promises as fsPromises } from "node:fs";
+import nativeFs, { promises as fsPromises } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import {
   mkdir,
   readFile,
@@ -368,44 +369,47 @@ for (const observation of ["checkpoint head", "worker result"]) {
     await utimes(replacementPath, 300, 300);
 
     let replaced = false;
-    const replaceOnce = async (destination: string) => {
+    const replaceOnce = (destination: string) => {
       if (replaced) return;
       // Windows can move the open result aside, but cannot overwrite its name.
       // Keep its original handle open while the pathname acquires the new mtime.
       if (process.platform === "win32" && destination === resultPath) {
-        await rename(resultPath, path.join(f.root, "previous-result.json"));
+        nativeFs.renameSync(
+          resultPath,
+          path.join(f.root, "previous-result.json"),
+        );
       }
-      await rename(replacementPath, destination);
+      nativeFs.renameSync(replacementPath, destination);
       replaced = true;
     };
     const originalLstat = fsPromises.lstat;
-    const originalOpen = fsPromises.open;
     if (observation === "checkpoint head") {
       t.mock.method(fsPromises, "lstat", (async (
         filename: Parameters<typeof originalLstat>[0],
         ...args: [options?: import("node:fs").StatOptions]
       ) => {
         const metadata = await originalLstat(filename, ...args);
-        if (filename === headPath) await replaceOnce(headPath);
+        if (filename === headPath) replaceOnce(headPath);
         return metadata;
       }) as typeof fsPromises.lstat);
     } else {
-      // Replace the path after reading. The timestamp must still belong to those bytes.
-      t.mock.method(fsPromises, "open", (async (
-        filename: Parameters<typeof originalOpen>[0],
-        ...args: [flags: string | number, mode?: string | number]
-      ) => {
-        const handle = await originalOpen(filename, ...args);
-        if (filename === resultPath) {
-          const read = handle.readFile.bind(handle);
-          handle.readFile = (async (...readArgs: Parameters<typeof read>) => {
-            const contents = await read(...readArgs);
-            await replaceOnce(resultPath);
-            return contents;
-          }) as typeof handle.readFile;
-        }
-        return handle;
-      }) as typeof fsPromises.open);
+      // Move the path between reading the contents and sampling the open file's clock.
+      const { fstatSync } = nativeFs;
+      const original = await stat(resultPath);
+      const hook = t.mock.method(
+        nativeFs,
+        "fstatSync",
+        (fd: number, options?: import("node:fs").StatOptions) => {
+          if (!options?.bigint && fstatSync(fd).ino === original.ino)
+            replaceOnce(resultPath);
+          return fstatSync(fd, options);
+        },
+      );
+      syncBuiltinESMExports();
+      t.after(() => {
+        hook.mock.restore();
+        syncBuiltinESMExports();
+      });
     }
     const result = await f.writeReviewState({}, true);
     assert.equal(replaced, true);
@@ -452,11 +456,10 @@ for (const headTime of [1, 2, 3]) {
     const worker = {
       id: "worker",
       kind: "discovery",
-      artifact_dir: f.root,
-      result_manifest_path: null,
+      artifactDir: f.root,
+      resultManifestPath: null,
       attempt: 1,
       status: "failed",
-      merged_output_path: null,
     };
     const binding = {
       status: "interrupted",
@@ -476,7 +479,11 @@ for (const headTime of [1, 2, 3]) {
         binding,
         [worker],
         [],
-        { stopped: true, reason: "interrupted", frozenSourceDigests },
+        {
+          stoppedReason: "interrupted",
+          projectWorkerCoverage: false,
+          frozenSourceDigests,
+        },
       );
     const [manifest, , reviewState] = await merge();
     const [, , replay] = await merge(manifest.scan.preservedSources);

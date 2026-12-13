@@ -199,19 +199,20 @@ export function observeWorkers(
           }
         }
         if (!archived) currentHeadOnly = !hasResult;
-        const previous = attempts[0];
         // Unfinished retries can preserve distinct reports, but never infer
         // review ownership or rank competing models across attempts.
         partial &&= payload.complete === false && !model;
-        if (previous) {
-          if (!partial || attempts.some((item) => item.attempt === attempt))
-            return;
-          if (
-            isDeepStrictEqual(previous.findings, payload.findings) &&
-            isDeepStrictEqual(previous.review, prepared)
+        // Archives have distinct attempt numbers, but the active output can overlap.
+        if (attempts.length && (!partial || attempts[0].attempt === attempt))
+          return;
+        if (
+          attempts.some(
+            (item) =>
+              isDeepStrictEqual(item.review, prepared) &&
+              isDeepStrictEqual(item.findings, findings),
           )
-            continue;
-        }
+        )
+          continue;
         const hasReview = Object.values(prepared).some(
           (value) => Array.isArray(value) && value.length,
         );

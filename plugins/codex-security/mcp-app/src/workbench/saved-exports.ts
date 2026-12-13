@@ -139,11 +139,7 @@ function publish(
   }
 }
 
-export async function savedExport(
-  path: string,
-  payload: unknown,
-  pluginRoot?: string,
-) {
+export async function savedExport(path: string, payload: unknown) {
   const {
     artifact,
     scanId,
@@ -205,7 +201,6 @@ export async function savedExport(
     if (artifact === "findings" && scan.seal_manifest_digest === null) {
       const prepared = await prepareScanFinalization(dir, {
         expectedCoverageMode: expectedCoverageMode(scan),
-        pluginRoot,
       });
       if (
         !prepared ||
@@ -246,12 +241,12 @@ export async function savedExport(
         )
         .get(scan.workspace_id);
       const active = owner && JSON.parse(String(owner.id));
-      const saved = scanResult(db, id, pluginRoot);
+      const saved = scanResult(db, id);
       const selected =
         active === id
           ? saved
           : typeof active === "string"
-            ? scanResult(db, active, pluginRoot)
+            ? scanResult(db, active)
             : undefined;
       if (
         !saved ||
@@ -282,12 +277,7 @@ export async function savedExport(
     requireFiniteNumbers(response);
     const output = join(dir, paths[format]);
     if (format === "md") {
-      const model = await readThreatModelExport(
-        dir,
-        undefined,
-        digest,
-        pluginRoot,
-      );
+      const model = await readThreatModelExport(dir, undefined, digest);
       publish(
         dir,
         format,
@@ -299,7 +289,6 @@ export async function savedExport(
       return { ...response, export: { artifact, format, path: output } };
     }
     const sealed = await loadSealedContract(dir, {
-      pluginRoot,
       expectedScanId: id,
       expectedManifestDigest: digest,
       profile: "findings-export",

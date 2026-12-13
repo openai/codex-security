@@ -52,12 +52,11 @@ async function lineHashes(
     const buffer = Buffer.allocUnsafe(64 * 1024);
     const decoder = new StringDecoder("utf8");
     consume("\n");
-    while (true) {
-      signal?.throwIfAborted();
-      const bytes = file.read(buffer);
-      if (!bytes.length) break;
+    signal?.throwIfAborted();
+    for (const bytes of file.chunks(buffer)) {
       consume(decoder.write(bytes));
       await setImmediate();
+      signal?.throwIfAborted();
     }
     consume(decoder.end());
     consume("\uffff" + "\0".repeat(size - 1));

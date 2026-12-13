@@ -1,13 +1,10 @@
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
 import type { CompletionScan } from "../src/workbench/completion-binding.ts";
-import { importSource } from "./import-module.ts";
-import {
-  pluginRoot,
-  type createWorkerFixture,
-} from "./workbench-command-fixture.ts";
+import { importPluginSource, importSource } from "./import-module.ts";
+import type { createWorkerFixture } from "./workbench-command-fixture.ts";
 
-const { completionScan, workbenchCompletionBinding } = await importSource(
+const { completionScan, workbenchCompletionBinding } = await importPluginSource(
   "src/workbench/completion-binding.ts",
 );
 const { captureWorkers, unchangedSelection } = await importSource(
@@ -20,12 +17,7 @@ export function stoppedBinding(
   status: "failed" | "interrupted",
 ) {
   return {
-    ...workbenchCompletionBinding(
-      scan,
-      new Date().toISOString(),
-      undefined,
-      pluginRoot,
-    ),
+    ...workbenchCompletionBinding(scan, new Date().toISOString()),
     status,
   };
 }

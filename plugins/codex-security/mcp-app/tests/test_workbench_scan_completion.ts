@@ -10,15 +10,14 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { importSource } from "./import-module.ts";
+import { importPluginSource, importSource } from "./import-module.ts";
 import { readJson } from "./support/json.ts";
 import {
-  pluginRoot,
   createDeepScan,
   createWorkbenchFixture,
 } from "./workbench-command-fixture.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
-const { completionCommand } = (await importSource(
+const { completionCommand } = (await importPluginSource(
   "src/workbench/scan-completion.ts",
 )) as typeof import("../src/workbench/scan-completion");
 const linux = { skip: process.platform !== "linux" };
@@ -40,8 +39,7 @@ test(
     const native = async (
       command: "complete-scan" | "prepare-scan-completion",
       extra = {},
-    ) =>
-      completionCommand(db, state, command, { scanId, ...extra }, pluginRoot);
+    ) => completionCommand(db, state, command, { scanId, ...extra });
     await writeFile(
       join(scanDir, "scoped-source-input.receipt.json"),
       JSON.stringify({ scanId, repository, count: 3 }),
@@ -191,13 +189,10 @@ test(
       estimatedUsd: 2.12345678,
     });
     const native = async () =>
-      completionCommand(
-        db,
-        state,
-        "complete-budget-exhausted-scan",
-        { scanId, costJson },
-        pluginRoot,
-      );
+      completionCommand(db, state, "complete-budget-exhausted-scan", {
+        scanId,
+        costJson,
+      });
     await writeFile(ledger, record("other.py"));
     await assert.rejects(native(), /in-scope inventory/);
     assert.ok(!(await readdir(scanDir)).includes("scan-manifest.json"));
@@ -261,7 +256,7 @@ test(
     const extra = join(scanDir, "checkpoints", "0".repeat(64) + ".json");
     await writeFile(extra, "{}");
     const complete = async () =>
-      completionCommand(db, state, "complete-scan", { scanId }, pluginRoot);
+      completionCommand(db, state, "complete-scan", { scanId });
     await assert.rejects(complete(), /checkpoint/);
     assert.ok(!(await readdir(scanDir)).includes("checkpoint-heads"));
     await unlink(extra);

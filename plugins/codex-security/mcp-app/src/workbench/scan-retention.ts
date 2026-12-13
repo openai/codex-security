@@ -136,7 +136,6 @@ export async function prepareRetention(
     completedAt: string;
     message?: string;
     recover?: boolean;
-    pluginRoot?: string;
   },
 ) {
   const scan = completionScan(db, id),
@@ -172,7 +171,6 @@ export async function prepareRetention(
       scan,
       completedAt,
       hasSeal ? manifest : undefined,
-      options.pluginRoot,
     ),
     status: outcome,
   };
@@ -186,7 +184,6 @@ export async function prepareRetention(
       // Workers may extend the selection only after the previous
       // publication has passed the same sealed artifact checks as a replay.
       const existing = await prepareScanFinalization(dir, {
-        pluginRoot: options.pluginRoot,
         expectedCoverageMode: expectedCoverageMode(scan),
       });
       if (
@@ -215,7 +212,7 @@ export async function prepareRetention(
       !recover &&
       scan.retained_checkpoint_heads_json === null
     )
-      parent = captureParent(scan, manifest, true);
+      parent = captureParent(scan, manifest);
   }
   if (!parent && (!hasSeal || extension)) {
     if (
@@ -223,8 +220,7 @@ export async function prepareRetention(
       scan.launch_kind === "import"
     )
       return;
-    const warnings: string[] = [],
-      selectedModelSource: string[] = [];
+    const warnings: string[] = [];
     const result = await captureSavedResults(
       dir,
       id,
@@ -232,11 +228,7 @@ export async function prepareRetention(
       workers,
       warnings,
       {
-        reason: "",
-        stopped: false,
         scanMode: String(scan.mode),
-        selectedModelSource,
-        projectWorkerCoverage: true,
         ignoreInvalidParent: !!missingParent,
         ...(extension ?? retained),
         pendingSnapshots: retained?.pendingOrder
@@ -260,8 +252,8 @@ export async function prepareRetention(
       ...result,
       warnings,
       modelSource: extension
-        ? selectedModelSource[0]
-        : (retained?.modelSource ?? selectedModelSource[0]),
+        ? result.modelSource
+        : (retained?.modelSource ?? result.modelSource),
       async publishCheckpoint() {
         extension?.verify?.();
         await result.publishCheckpoint();
@@ -279,7 +271,6 @@ export async function prepareRetention(
       review.deferred = [...deferred, item];
   }
   const prepared = await prepareScanFinalization(dir, {
-    pluginRoot: options.pluginRoot,
     expectedCoverageMode: expectedCoverageMode(scan),
     findingScope: parent || scan.mode === "diff" ? findingScope : undefined,
     ...(parent

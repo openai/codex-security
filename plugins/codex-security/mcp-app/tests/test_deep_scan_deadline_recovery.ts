@@ -4,17 +4,18 @@ import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
-import { importSource } from "./import-module.ts";
+import { importPluginSource, importSource } from "./import-module.ts";
 import { finding, apiSurface } from "./scan-draft-fixture.ts";
 import {
   createWorkerFixture,
   writePrivateFile,
-  pluginRoot,
   createDeepScan,
   insertWorker,
 } from "./workbench-command-fixture.ts";
-const { deepScanCommand } = await importSource("src/workbench/deep-state.ts");
-const { completionCommand } = await importSource(
+const { deepScanCommand } = await importPluginSource(
+  "src/workbench/deep-state.ts",
+);
+const { completionCommand } = await importPluginSource(
   "src/workbench/scan-completion.ts",
 );
 const linux = {
@@ -127,25 +128,16 @@ async function fixture(t: TestContext, reduced = true) {
   ).run(Number(reduced));
   const finish = async () => {
     const args = { scanId, manifestPath, terminalReason: "capped" };
-    const result = await deepScanCommand(
-      "finish-deep-scan",
-      state,
-      args,
-      pluginRoot,
-    );
+    const result = await deepScanCommand("finish-deep-scan", state, args);
     assert.equal(result.deepScan?.status, "succeeded", JSON.stringify(result));
     const manifest = JSON.parse(await readFile(manifestPath, "utf8")).scan;
     for (const [name, source] of originals) {
       assert.equal(await readFile(name, "utf8"), source);
       assert.ok(manifest.preservedSources[relative(scanDir, name)]);
     }
-    const { scan } = await completionCommand(
-      db,
-      state,
-      "complete-scan",
-      { scanId },
-      pluginRoot,
-    );
+    const { scan } = await completionCommand(db, state, "complete-scan", {
+      scanId,
+    });
     const { findings } = JSON.parse(
       await readFile(file("findings.json"), "utf8"),
     );

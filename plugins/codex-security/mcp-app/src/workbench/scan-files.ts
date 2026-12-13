@@ -13,7 +13,6 @@ export function scanFiles(
   database: DatabaseSync,
   scan: Record<string, SQLOutputValue>,
   includeDetails?: boolean,
-  pluginRoot?: string,
 ) {
   const dir = String(scan.scan_dir);
   const canonical = resolve(dir) === dir;
@@ -69,7 +68,7 @@ export function scanFiles(
       ? scanLocalRegularFile(dir, feedback)
       : false;
   return async () => {
-    const fields = await manifestFields(scan, includeDetails, pluginRoot);
+    const fields = await manifestFields(scan, includeDetails);
     return {
       artifacts: fields.threatModelPath
         ? { ...artifacts, threatModel: fields.threatModelPath }

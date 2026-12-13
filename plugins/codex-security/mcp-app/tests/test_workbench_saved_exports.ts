@@ -10,14 +10,11 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { importSource } from "./import-module.ts";
+import { importPluginSource } from "./import-module.ts";
 import { finding } from "./scan-draft-fixture.ts";
-import {
-  createWorkbenchFixture,
-  pluginRoot,
-} from "./workbench-command-fixture.ts";
+import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 
-const { savedExport } = (await importSource(
+const { savedExport } = (await importPluginSource(
   "src/workbench/saved-exports.ts",
 )) as typeof import("../src/workbench/saved-exports.ts");
 
@@ -32,11 +29,10 @@ test(
       paths: [],
     });
     const native = (fields: Record<string, string | boolean>) =>
-      savedExport(
-        join(state, "workbench.sqlite3"),
-        { scanId: scanId.slice(0, 10), ...fields },
-        pluginRoot,
-      );
+      savedExport(join(state, "workbench.sqlite3"), {
+        scanId: scanId.slice(0, 10),
+        ...fields,
+      });
     const manifest = join(scanDir, "scan-manifest.json");
     const findings = join(scanDir, "findings.json");
     const { allowedKinds, targetId, displayName, requiredSnapshotDigest } =

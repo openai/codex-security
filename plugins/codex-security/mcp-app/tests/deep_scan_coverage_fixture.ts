@@ -16,11 +16,13 @@ import { withDatabase } from "./support/workbench-database.ts";
 import {
   bundledMcpServerUrl,
   importModule,
+  importPluginSource,
   importSource,
 } from "./import-module.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
 type FixtureRuntime = typeof import("../src/deep-scan/artifacts.js") &
+  typeof import("../src/workbench/worker-observation.js") &
   typeof import("../src/deep-scan/coordinator.js") &
   typeof import("../src/deep-scan/store.js") &
   typeof import("../src/artifact-context.js") &
@@ -88,51 +90,41 @@ export async function readFixtureCoverage(
     return (await readJson(scanDir, "checkpoints", checkpoint)).reviewState;
   }
   const { workbenchCompletionBinding, completionScan, requestedFindingScope } =
-    await importSource("src/workbench/completion-binding.ts");
+    await importPluginSource("src/workbench/completion-binding.ts");
   const { mergeSavedResults } = await importSource(
     "src/workbench/retained-coverage.ts",
   );
-  const { prepareScanFinalization } = await importSource(
+  const { prepareScanFinalization } = await importPluginSource(
     "src/scan-finalization.ts",
   );
   const { scan, workers } = withDatabase(stateDir, (db) => ({
     scan: completionScan(db, summary.id),
-    workers: db
-      .prepare(
-        "SELECT * FROM deep_scan_workers WHERE scan_id=? ORDER BY created_at,id",
-      )
-      .all(summary.id),
+    workers: savedWorkers(db, summary.id),
   }));
   const binding = workbenchCompletionBinding(
     scan,
     summary.completedAt,
     manifest,
-    pluginRoot,
   );
   const findingScope = requestedFindingScope(scan);
   const documents = await mergeSavedResults(
     scanDir,
     summary.id,
-    { ...binding, status: "inspect-retained-review" },
+    binding,
     workers,
     [],
     {
-      stopped: summary.status !== "completed",
-      reason: (
-        "Scan " +
-        summary.status +
-        "; saved findings and pending review were preserved. " +
-        (scan.failure_message ?? "")
-      ).trim(),
+      stoppedReason:
+        summary.status === "completed"
+          ? undefined
+          : `Scan ${summary.status}; saved findings and pending review were preserved. ${scan.failure_message ?? ""}`.trim(),
       frozenSourceDigests: summary.preservedSources,
       checkpointHeads: { ...summary.preservedCheckpointHeads },
       scanMode: scan.mode,
       projectWorkerCoverage: scan.mode === "deep",
-      findingScope,
     },
   );
   const prepared = await prepareScanFinalization(scanDir, {
-    pluginRoot,
     completionBinding: { ...binding, status: summary.status },
     expectedCoverageMode: binding.coverageMode,
     draftDocuments: documents,
@@ -146,6 +138,7 @@ export async function readFixtureCoverage(
 
 const {
   archiveDirectory,
+  savedWorkers,
   getCodexSecurityCompletedScan,
   DeepScanCoordinator,
   WorkbenchDeepScanStore,
@@ -156,6 +149,7 @@ const {
   stdin: {
     contents: [
       'export { archiveDirectory } from "./src/deep-scan/artifacts.ts";',
+      'export { savedWorkers } from "./src/workbench/worker-observation.ts";',
       'export { DeepScanCoordinator } from "./src/deep-scan/coordinator.ts";',
       'export { WorkbenchDeepScanStore } from "./src/deep-scan/store.ts";',
       'export { createScanArtifactContext } from "./src/artifact-context.ts";',

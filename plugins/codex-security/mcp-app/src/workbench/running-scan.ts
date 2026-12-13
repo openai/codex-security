@@ -1,9 +1,8 @@
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { contains } from "./scan-archive";
 import type { DatabaseSync } from "node:sqlite";
-import { fileURLToPath } from "node:url";
-import { resolvedPathText } from "../helpers/helper-files";
+import { defaultPluginRoot, resolvedPathText } from "../helpers/helper-files";
 import { ancestors } from "../helpers/inventory-paths";
 import { canonicalJson } from "../record";
 import { reviewedFeedback } from "./scan-feedback";
@@ -85,7 +84,6 @@ type RunningScan = {
   userContext?: string | null;
   threadId?: string | null;
   targetSummary?: string | null;
-  pluginRoot?: string;
   cli?: {
     kind: string;
     surface: string | null;
@@ -93,21 +91,10 @@ type RunningScan = {
     hosted: boolean;
   };
 };
-export function loadedPluginVersion(pluginRoot?: string) {
-  const file = import.meta.url.startsWith("file:")
-    ? fileURLToPath(import.meta.url)
-    : import.meta.url;
+export function loadedPluginVersion() {
+  const path = join(defaultPluginRoot(), ".codex-plugin", "plugin.json");
   try {
-    const { version } = JSON.parse(
-      readFileSync(
-        join(
-          pluginRoot ?? dirname(dirname(file)),
-          ".codex-plugin",
-          "plugin.json",
-        ),
-        "utf8",
-      ),
-    );
+    const { version } = JSON.parse(readFileSync(path, "utf8"));
     return typeof version === "string" && version ? version : null;
   } catch {
     return null;
@@ -183,7 +170,7 @@ export function insertRunningScan(db: DatabaseSync, args: RunningScan) {
     now,
     cli ? cli.surface : "plugin",
     cli?.packageVersion ?? null,
-    loadedPluginVersion(args.pluginRoot),
+    loadedPluginVersion(),
     kind,
   );
   db.prepare(

@@ -20,7 +20,6 @@ function mergeFor(
   root: string,
   scanId: string | undefined,
   workers: Record<string, unknown>[],
-  projectWorkerCoverage = false,
 ) {
   assert.ok(scanId);
   const binding = {
@@ -29,10 +28,8 @@ function mergeFor(
   };
   return (selection = {}) =>
     mergeSavedResults(root, scanId, binding, workers, [], {
-      reason: "Stopped",
-      stopped: true,
+      stoppedReason: "Stopped",
       scanMode: "deep",
-      projectWorkerCoverage,
       ...selection,
     });
 }
@@ -72,7 +69,7 @@ for (const state of ["canceled", "checkpoint only", "incomplete", "complete"])
     } else await writePrivateFile(join(dir, "result.json"), payload);
     const status = state === "canceled" ? "canceled" : "succeeded";
     const worker = savedWorker(dir, "registered", status);
-    const merge = mergeFor(root, context.scanId, [worker], true);
+    const merge = mergeFor(root, context.scanId, [worker]);
     const live = await merge();
     const { scan } = live[0];
     const replay = await merge({
@@ -104,7 +101,7 @@ for (const archived of [false, true]) {
         ...savedWorker(dir, name, canceled ? "canceled" : "succeeded"),
         attempt: canceled ? 2 : 1,
         kind: "dedup",
-        completed_at: "2026-10-27T00:00:00Z",
+        completedAt: "2026-10-27T00:00:00Z",
       });
       const row = finding(title);
       row.provenance.deepScanRepairGroups = [

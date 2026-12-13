@@ -239,7 +239,8 @@ test(
       fs.realpathSync,
       "native",
       (...args: Parameters<typeof realpath>) => {
-        assertOutsideScan(args[0]);
+        // The bound inventory reader checks the root directory's identity.
+        if (String(args[0]) !== context.root) assertOutsideScan(args[0]);
         return realpath(...args);
       },
     );
@@ -322,6 +323,25 @@ async function gitFixture(t: TestContext, paths: string[]) {
   }
   return { ...f, git, commit, select, remove, write, reject };
 }
+
+test("diff selection and normalization use the same inventory snapshot", async (t) => {
+  const { put, commit, select, inventory, reject } = await gitFixture(t, [
+    "selected.ts",
+  ]);
+  await put("selected.ts", "source\n");
+  await put("other.ts", "other\n");
+  const scan = select("working_tree", commit());
+  const item = {
+    ...candidate,
+    get locations() {
+      // Simulate a refresh after diff selection has read the inventory.
+      fs.writeFileSync(inventory, "other.ts\n");
+      return [{ path: "selected.ts", start_line: 1, role: "sink" }];
+    },
+  };
+  await record({ candidates: [item] }, scan);
+  await reject(scan, [["selected.ts", 1]], /at least one in-scope/);
+});
 
 test("revision diffs use the selected head and deleted base blobs after the checkout changes", async (t) => {
   const { git, repo, commit, put, remove, select, write, reject } =

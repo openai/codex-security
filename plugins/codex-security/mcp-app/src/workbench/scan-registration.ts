@@ -155,11 +155,7 @@ function text(value: unknown) {
   return typeof value === "string" ? value : null;
 }
 
-export async function registerCliScan(
-  path: string,
-  args: Registration,
-  pluginRoot?: string,
-) {
+export async function registerCliScan(path: string, args: Registration) {
   if (
     Object.keys(args).some(
       (k) =>
@@ -186,21 +182,13 @@ export async function registerCliScan(
       args.archivedScanDir === undefined
         ? undefined
         : expandHome(args.archivedScanDir, process.env.HOME);
-    return await register(
-      db,
-      { ...args, scanDir, archivedScanDir },
-      pluginRoot,
-    );
+    return await register(db, { ...args, scanDir, archivedScanDir });
   } finally {
     db.close();
   }
 }
 
-async function register(
-  db: DatabaseSync,
-  args: Registration,
-  pluginRoot?: string,
-) {
+async function register(db: DatabaseSync, args: Registration) {
   const dataVersion = () =>
     db.prepare("PRAGMA data_version").get()!.data_version;
   const before = dataVersion();
@@ -336,7 +324,6 @@ async function register(
         handoffStatus: "delivered",
         model,
         reasoningEffort: effort,
-        pluginRoot,
         cli: { kind, surface, packageVersion, hosted },
       });
       db.prepare(

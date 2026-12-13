@@ -10,17 +10,20 @@ import {
 } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { test } from "node:test";
-import { bundledMcpDefine, importSource } from "./import-module.ts";
+import {
+  bundledMcpDefine,
+  importPluginSource,
+  importSource,
+} from "./import-module.ts";
 import { apiSurface } from "./scan-draft-fixture.ts";
 import {
   createWorkbenchFixture,
-  pluginRoot,
   writePrivateFile,
   createDeepScan,
 } from "./workbench-command-fixture.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 
-const { registerCliScan } = await importSource(
+const { registerCliScan } = await importPluginSource(
   "src/workbench/scan-registration.ts",
 );
 const { resumeCliScan } = await importSource("src/workbench/scan-resume.ts", {
@@ -73,11 +76,11 @@ test(
       userContext: "scan\0context",
       hosted: true,
     });
-    const { scanId } = await registerCliScan(
-      join(state, "workbench.sqlite3"),
-      { repository, scanDir, registration },
-      pluginRoot,
-    );
+    const { scanId } = await registerCliScan(join(state, "workbench.sqlite3"), {
+      repository,
+      scanDir,
+      registration,
+    });
     const db = openDatabase();
     const compare = async () => {
       const actual = await resumeCliScan(db, scanId.slice(0, 8), true);
@@ -287,11 +290,12 @@ test(
       },
     });
     const register = (flags: object = {}) =>
-      registerCliScan(
-        join(state, "workbench.sqlite3"),
-        { repository, scanDir, registration, ...flags },
-        pluginRoot,
-      );
+      registerCliScan(join(state, "workbench.sqlite3"), {
+        repository,
+        scanDir,
+        registration,
+        ...flags,
+      });
     const { scanId } = await register();
     const db = openDatabase(),
       artifact = join(scanDir, "report.md");
@@ -362,17 +366,13 @@ test(
       },
     });
     const register = (dir: string, sibling?: string) =>
-      registerCliScan(
-        join(state, "workbench.sqlite3"),
-        {
-          repository,
-          scanDir: dir,
-          registration,
-          archiveExisting: true,
-          archivedScanDir: sibling,
-        },
-        pluginRoot,
-      );
+      registerCliScan(join(state, "workbench.sqlite3"), {
+        repository,
+        scanDir: dir,
+        registration,
+        archiveExisting: true,
+        archivedScanDir: sibling,
+      });
     await mkdir(child, { recursive: true, mode: 0o700 });
     await mkdir(scanDir, { mode: 0o700 });
     const { scanId } = await register(child);
@@ -429,7 +429,6 @@ test(
     const { scanId, archivedScanDir } = await registerCliScan(
       join(state, "workbench.sqlite3"),
       { repository, scanDir, registration, archiveExisting: true },
-      pluginRoot,
     );
     const expected = await runWorkbench([
       "restore-cli-scan-archive",
@@ -476,11 +475,11 @@ test(
         target: { kind: "repository", paths: [] },
       },
     });
-    const { scanId } = await registerCliScan(
-      join(state, "workbench.sqlite3"),
-      { repository, scanDir, registration },
-      pluginRoot,
-    );
+    const { scanId } = await registerCliScan(join(state, "workbench.sqlite3"), {
+      repository,
+      scanDir,
+      registration,
+    });
     const db = openDatabase();
     await mkdir(archivedScanDir, { mode: 0o700 });
     await writeFile(join(archivedScanDir, "file"), "old");
@@ -557,11 +556,11 @@ test(
       config: {},
       target: { kind: "repository", paths: [] },
     };
-    const { scanId } = await registerCliScan(
-      join(state, "workbench.sqlite3"),
-      { repository, scanDir, registration: JSON.stringify({ recipe }) },
-      pluginRoot,
-    );
+    const { scanId } = await registerCliScan(join(state, "workbench.sqlite3"), {
+      repository,
+      scanDir,
+      registration: JSON.stringify({ recipe }),
+    });
     const db = openDatabase();
     db.prepare(
       "UPDATE scans SET continuation_thread_id='owner' WHERE id=?",

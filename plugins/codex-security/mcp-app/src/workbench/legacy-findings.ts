@@ -19,7 +19,6 @@ type Access = {
   authorize?: (id: string) => void;
   assignedOccurrence?: string;
   checkTarget?: boolean;
-  pluginRoot?: string;
 };
 
 // Restore every matching legacy row, even when the requested page is empty.
@@ -74,7 +73,6 @@ export async function backfillLegacyDetails(
       return false;
     prepared = await prepareScanFinalization(directory, {
       expectedCoverageMode: expectedCoverageMode(scan),
-      pluginRoot: access.pluginRoot,
     });
     // Never seal or repair unverified input on behalf of a history reader.
     if (!prepared?.wasSealed) return false;

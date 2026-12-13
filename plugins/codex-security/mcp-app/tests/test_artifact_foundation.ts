@@ -3,6 +3,8 @@ import * as z from "zod/v4";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { readJson } from "./support/json.ts";
 import assert from "node:assert/strict";
+import nativeFs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import fs, {
   chmod,
   mkdir,
@@ -266,16 +268,45 @@ test(async function testUnsafeArtifacts(t) {
   if (process.platform === "linux" || process.platform === "darwin") {
     const file = path.join(context.root, "swapped.json");
     await writeFile(file, "initial");
-    const { open } = fs;
-    t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
-      await fs.rename(linkedFile, file);
-      return open(...args);
+    const { openSync } = nativeFs;
+    const swap = t.mock.method(
+      nativeFs,
+      "openSync",
+      (...args: Parameters<typeof openSync>) => {
+        if (path.basename(String(args[0])) === "swapped.json")
+          nativeFs.renameSync(linkedFile, file);
+        return openSync(...args);
+      },
+    );
+    syncBuiltinESMExports();
+    t.after(() => {
+      swap.mock.restore();
+      syncBuiltinESMExports();
     });
     await assert.rejects(
       io.readArtifactText(context, ["swapped.json"], "scan_manifest"),
       /cannot be read/,
     );
     assert.equal(await fs.readlink(file), outsideFile);
+
+    const parent = path.join(context.root, "relinked");
+    const name = path.basename(outsideFile);
+    await mkdir(parent);
+    await writeFile(path.join(parent, name), "inside");
+    const { realpath } = fs;
+    t.mock.method(fs, "realpath", async (value: string) => {
+      const resolved = await realpath(value);
+      if (resolved === path.join(parent, name)) {
+        await fs.rename(parent, parent + ".old");
+        await fs.symlink(outside, parent);
+      }
+      return resolved;
+    });
+    await assert.rejects(
+      io.readArtifactText(context, ["relinked", name], "scan_manifest"),
+      /cannot be read/,
+    );
+    assert.equal(await fs.readlink(parent), outside);
   }
 
   const linkedRoot = path.join(fixture, "linked-root");

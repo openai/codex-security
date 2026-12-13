@@ -47,13 +47,10 @@ export async function launchDeepScan<T>(
   decode: TextDecoder,
   args: z.infer<typeof launch>,
   result: (scanId: string, extra: Record<string, unknown>) => T,
-  pluginRoot?: string,
 ) {
   if (args.claimToken !== undefined)
     throw new Error("claim-token is only valid with scan-id.");
-  return retryScanStart(db, () =>
-    attemptLaunch(db, decode, args, result, pluginRoot),
-  );
+  return retryScanStart(db, () => attemptLaunch(db, decode, args, result));
 }
 
 async function attemptLaunch<T>(
@@ -61,7 +58,6 @@ async function attemptLaunch<T>(
   decode: TextDecoder,
   args: z.infer<typeof launch>,
   result: (scanId: string, extra: Record<string, unknown>) => T,
-  pluginRoot?: string,
 ) {
   const threadId = optionalText(args.threadId, 512);
   if (!threadId) throw new Error("thread-id is required.");
@@ -208,7 +204,6 @@ async function attemptLaunch<T>(
         model,
         reasoningEffort: args.reasoningEffort,
         userContext,
-        pluginRoot,
       });
       insertDeepRun(
         db,

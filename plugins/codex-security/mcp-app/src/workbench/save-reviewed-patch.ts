@@ -52,11 +52,8 @@ export function verifySeal(reader: Reader, expected: string) {
   if (!file) throw new Error(manifestChanged);
   try {
     const before = file.stat();
-    const buffer = Buffer.allocUnsafe(64 * 1024);
     const digest = createHash("sha256");
-    for (;;) {
-      const chunk = file.read(buffer);
-      if (!chunk.length) break;
+    for (const chunk of file.chunks(Buffer.allocUnsafe(64 * 1024))) {
       digest.update(chunk);
     }
     if (

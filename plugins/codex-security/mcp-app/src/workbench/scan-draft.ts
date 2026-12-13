@@ -252,7 +252,6 @@ async function writeDraft(
   root: Root,
   scan: CompletionScan,
   request: z.infer<typeof draftRequest>,
-  pluginRoot?: string,
 ) {
   const id = String(scan.id),
     dir = String(scan.scan_dir),
@@ -269,7 +268,7 @@ async function writeDraft(
       manifest,
       findings,
       coverage,
-      workbenchCompletionBinding(scan, timestamp(), undefined, pluginRoot),
+      workbenchCompletionBinding(scan, timestamp()),
     ),
   );
   const projectedName = checkpointName(projected);
@@ -417,7 +416,6 @@ export async function scanWriteCommand(
   state: string,
   command: "write-scan-draft" | "save-scan-artifact" | "save-artifact",
   payload: unknown,
-  pluginRoot?: string,
 ) {
   if (
     process.platform !== "win32" &&
@@ -472,7 +470,7 @@ export async function scanWriteCommand(
             "The scan is sealed; its artifacts cannot be modified.",
           );
         return "draftPath" in req
-          ? await writeDraft(db, root, scan, req, pluginRoot)
+          ? await writeDraft(db, root, scan, req)
           : saveFile(root, dir, req.artifactPath, req.content, id);
       } finally {
         root.close();

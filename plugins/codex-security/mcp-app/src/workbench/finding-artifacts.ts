@@ -46,7 +46,6 @@ const previewBytes = 16000;
 function readPatch(file: File, expectedDigest: string) {
   const before = file.stat();
   const digest = createHash("sha256");
-  const buffer = Buffer.allocUnsafe(64 * 1024);
   const preview = Buffer.allocUnsafe(previewBytes);
   let size = 0;
   let additions = 0,
@@ -63,9 +62,7 @@ function readPatch(file: File, expectedDigest: string) {
     else if (prefix.startsWith("-")) deletions++;
     prefix = "";
   }
-  for (;;) {
-    const bytes = file.read(buffer);
-    if (!bytes.length) break;
+  for (const bytes of file.chunks(Buffer.allocUnsafe(64 * 1024))) {
     if (size < previewBytes) bytes.copy(preview, size);
     size += bytes.length;
     if (size > before.size) return;

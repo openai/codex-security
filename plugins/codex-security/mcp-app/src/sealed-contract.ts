@@ -2,7 +2,6 @@ import { isDeepStrictEqual as sameArray } from "node:util";
 import { createHash, hash } from "node:crypto";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { setImmediate } from "node:timers/promises";
 import Ajv2020, { type ErrorObject } from "ajv/dist/2020.js";
 import { regexes } from "zod";
@@ -11,6 +10,7 @@ import { isUtf8 } from "node:buffer";
 import { earlierUrlLiterals, nonblank } from "./threat-model-format.js";
 import { renderThreatModel } from "./threat-model-render.js";
 import { isRecord } from "./record.js";
+import { validateParsedJson } from "./validate-json.js";
 import {
   adaptTrackingSchema,
   isTrackingDateTime,
@@ -23,7 +23,11 @@ import type {
   ScanManifest,
 } from "./models.js";
 import { openScanReadRoot, scanParentProblem } from "./scan-read-root.js";
-import { filesystemErrorMessage, fsPath } from "./helpers/helper-files.js";
+import {
+  defaultPluginRoot,
+  filesystemErrorMessage,
+  fsPath,
+} from "./helpers/helper-files.js";
 import { decodePosixBytes, encodePosixPath } from "./helpers/posix-path.js";
 import { escapeControls } from "./helpers/json.js";
 import {
@@ -288,22 +292,21 @@ export async function readThreatModelExport(
   }
 }
 
+type ContractOptions = {
+  pluginRoot?: string;
+  schemaDirectory?: string;
+  expectedScanId?: string;
+  expectedManifestDigest?: string;
+  signal?: AbortSignal;
+  // Preserve the existing readers' admission rules without changing public SDK options.
+  profile?:
+    ContractProfile | "validation" | "findings-export" | "threat-model-export";
+  findingsFormat?: "json" | "csv" | "servicenow-avit" | "sarif";
+};
+
 export async function loadSealedContract(
   scanDirectory: string,
-  options: {
-    pluginRoot?: string;
-    schemaDirectory?: string;
-    expectedScanId?: string;
-    expectedManifestDigest?: string;
-    signal?: AbortSignal;
-    // Preserve the existing readers' admission rules without changing public SDK options.
-    profile?:
-      | ContractProfile
-      | "validation"
-      | "findings-export"
-      | "threat-model-export";
-    findingsFormat?: "json" | "csv" | "servicenow-avit" | "sarif";
-  } = {},
+  options: ContractOptions = {},
 ): Promise<{
   contract: LoadedSealedContract;
   threatModelPath: string | null;
@@ -383,7 +386,7 @@ function validateReceiptFields(manifest: Record<string, unknown>) {
 
 /** Compile the installed schemas once per matching plan. Each scan still
  * needs its own directory identity, sealed bytes and artifact checks. */
-export function comparisonReader(pluginRoot = defaultPluginRoot()) {
+export function comparisonReader() {
   const profile = "tracking";
   let validators: ReturnType<typeof loadContractValidators> | undefined;
   return (
@@ -394,13 +397,13 @@ export function comparisonReader(pluginRoot = defaultPluginRoot()) {
     readSealedContract(
       directory,
       { expectedScanId, expectedManifestDigest, profile },
-      (validators ??= loadContractValidators(pluginRoot, undefined, profile)),
+      (validators ??= loadContractValidators(profile)),
     );
 }
 
 async function readSealedContract(
   scanDirectory: string,
-  options: NonNullable<Parameters<typeof loadSealedContract>[1]>,
+  options: ContractOptions,
   comparison?: ReturnType<typeof loadContractValidators>,
 ) {
   const operation =
@@ -413,10 +416,8 @@ async function readSealedContract(
   const profile = operation === "sdk" ? "sdk" : "tracking";
   const validators = await (comparison ??
     loadContractValidators(
-      options.pluginRoot ?? defaultPluginRoot(),
-      options.signal,
       exporting || operation === "threat-model-export" ? "sdk" : operation,
-      options.schemaDirectory,
+      options,
     ));
   return withVerifiedScanRoot(
     scanDirectory,
@@ -657,15 +658,9 @@ export async function validatePreparedDocuments(
   manifest: ScanManifest,
   findings: FindingsDocument,
   coverage: CoverageDocument,
-  pluginRoot?: string,
   schemaDirectory?: string,
 ) {
-  const validators = await loadContractValidators(
-    pluginRoot ?? defaultPluginRoot(),
-    undefined,
-    "sdk",
-    schemaDirectory,
-  );
+  const validators = await loadContractValidators("sdk", { schemaDirectory });
   const documents = {
     "scan-manifest.json": manifest,
     "findings.json": findings,
@@ -1316,12 +1311,11 @@ async function readHeldFile(
   const onChunk = consume ?? ((chunk: Buffer) => chunks.push(chunk));
   const file = openHeldFile(root, relativePath, context, signal);
   try {
-    while (true) {
-      throwIfAborted(signal);
-      const chunk = file.read(scratch ?? Buffer.allocUnsafe(chunkSize));
-      if (chunk.length === 0) break;
+    throwIfAborted(signal);
+    for (const chunk of file.chunks(scratch)) {
       onChunk(chunk);
       await setImmediate();
+      throwIfAborted(signal);
     }
     throwIfAborted(signal);
     root.reader.verify();
@@ -1448,7 +1442,7 @@ function parseJson(
   validateParsedJson(
     payload,
     path,
-    !trackingFindings && profile !== "model-draft",
+    trackingFindings || profile === "model-draft" ? "numbers" : "document",
   );
   const findings = payload["findings"];
   if (!trackingFindings || !decimals.size || !Array.isArray(findings))
@@ -1476,59 +1470,13 @@ function parseJson(
   return payload;
 }
 
-export function validateParsedJson(
-  value: unknown,
-  context: string,
-  validateStrings = true,
-): void {
-  if (typeof value === "number") {
-    if (!Number.isFinite(value)) {
-      throw new ContractValidationError(
-        `${context}: non-finite JSON numbers are not supported.`,
-      );
-    }
-    if (Number.isInteger(value) && !Number.isSafeInteger(value)) {
-      throw new ContractValidationError(
-        `${context}: unsafe integer-valued JSON numbers are not supported.`,
-      );
-    }
-    return;
-  }
-  if (typeof value === "string") {
-    if (validateStrings && !value.isWellFormed()) {
-      throw new ContractValidationError(
-        `${context}: expected well-formed Unicode JSON strings.`,
-      );
-    }
-    return;
-  }
-  if (Array.isArray(value)) {
-    for (const [index, item] of value.entries()) {
-      validateParsedJson(item, `${context}[${index}]`, validateStrings);
-    }
-    return;
-  }
-  if (isRecord(value)) {
-    for (const [key, item] of Object.entries(value)) {
-      if (validateStrings && !key.isWellFormed()) {
-        throw new ContractValidationError(
-          `${context}: expected well-formed Unicode JSON keys.`,
-        );
-      }
-      validateParsedJson(
-        item,
-        `${context}[${JSON.stringify(key)}]`,
-        validateStrings,
-      );
-    }
-  }
-}
-
 async function loadContractValidators(
-  pluginRoot: string,
-  signal?: AbortSignal,
-  profile: ContractProfile = "sdk",
-  schemaDirectory = join(pluginRoot, "schemas"),
+  profile: ContractProfile,
+  {
+    pluginRoot,
+    schemaDirectory = join(pluginRoot ?? defaultPluginRoot(), "schemas"),
+    signal,
+  }: ContractOptions = {},
 ) {
   // The plugin schemas are the immutable v0 contract. They are valid Draft
   // 2020-12 but intentionally omit redundant local `type` keywords that Ajv's
@@ -1652,14 +1600,4 @@ export function matchesSealedOutput(
     }
   }
   return false;
-}
-
-export function defaultPluginRoot() {
-  return dirname(
-    dirname(
-      import.meta.url.startsWith("file:")
-        ? fileURLToPath(import.meta.url)
-        : import.meta.url,
-    ),
-  );
 }

@@ -88,19 +88,14 @@ function heartbeat(dir: string, generation: number): string | undefined {
     );
     if (!file) return;
     try {
-      const chunks: Buffer[] = [];
-      for (;;) {
-        const bytes = file.read(Buffer.allocUnsafe(64 * 1024));
-        if (!bytes.length) break;
-        chunks.push(bytes);
-      }
       const value = JSON.parse(
-        new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)),
+        new TextDecoder("utf-8", { fatal: true }).decode(
+          Buffer.concat([...file.chunks()]),
+        ),
       );
       if (value?.coordinatorGeneration !== generation) return;
       if (typeof value.updatedAt !== "string") return;
-      const key = scanStartKey(value.updatedAt);
-      if (key && key !== "legacy") return value.updatedAt as string;
+      if (scanStartKey(value.updatedAt)) return value.updatedAt;
     } catch {
       return;
     } finally {
@@ -111,7 +106,7 @@ function heartbeat(dir: string, generation: number): string | undefined {
 
 function live(value: string, now: string, grace: number) {
   const key = scanStartKey(value);
-  if (!key || key === "legacy") throw new DeepStateUnavailable();
+  if (!key) throw new DeepStateUnavailable();
   // Persisted timestamps have microsecond resolution.
   const cutoff = new Date(Date.parse(now) - 1000 * grace).toISOString();
   return microsecondKey(key) > microsecondKey(scanStartKey(cutoff)!);

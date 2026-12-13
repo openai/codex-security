@@ -114,7 +114,6 @@ export async function findingAction(
   path: string,
   command: string,
   payload: unknown,
-  pluginRoot?: string,
 ) {
   if (!isFindingAction(command)) throw new Error("Unknown finding action.");
   const schema =
@@ -192,7 +191,7 @@ export async function findingAction(
               { scanId, ...request },
               request.expectedVersion + 1,
             )
-          : await scanContext(database, scanId, selected, pluginRoot)?.();
+          : await scanContext(database, scanId, selected)?.();
       if (!context) throw new Error("Could not render the updated finding.");
       // Prove we can return the complete response before publishing bytes.
       // Only the patch preview depends on the new file. Workspace and scan

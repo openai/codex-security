@@ -8,7 +8,7 @@ import {
   type CompletionScan,
   type workbenchCompletionBinding,
 } from "./completion-binding";
-import { captureParent, checkpointSnapshot } from "./completion-parent";
+import { captureParent, sourceOrder } from "./completion-parent";
 import { trustedRoot } from "./finding-artifacts";
 import {
   retainedEvidence,
@@ -20,28 +20,11 @@ import {
   observeDrafts,
   savedInputs,
 } from "./retained-coverage";
-import {
-  observeWorkers,
-  savedWorkers,
-  type Observations,
-} from "./worker-observation";
+import { observeWorkers, savedWorkers } from "./worker-observation";
 import { projectWorkers, type Draft } from "./worker-retention";
 
 type Fields = Record<string, unknown>;
 type Binding = ReturnType<typeof workbenchCompletionBinding>;
-
-function workerOrder(scan: CompletionScan, sources: Observations["sources"]) {
-  const {
-    bytes: data,
-    digest,
-    name,
-  } = checkpointSnapshot("source-order", { scanId: scan.id, sources });
-  const preservedSources: Record<string, string> = Object.fromEntries(
-    Object.entries(sources).map(([key, value]) => [key, value.digest]),
-  );
-  preservedSources[name] = digest;
-  return { name, data, preservedSources };
-}
 
 // A worker-only publication cannot displace an unselected parent head.
 function noParent(dir: string) {
@@ -170,9 +153,9 @@ export function extendWorkerSelection(
     ),
   );
   if (Object.keys(added).length) {
-    const order = workerOrder(scan, added);
+    const order = sourceOrder(scan.id, added);
     Object.assign(sources, order.preservedSources);
-    pendingSnapshots.set(order.name, order.data);
+    pendingSnapshots.set(order.name, order.bytes);
   } else if (isDeepStrictEqual(checkpointHeads, heads)) return;
   for (const [path, bytes] of current.writes)
     if (Object.hasOwn(added, path)) pendingSnapshots.set(path, bytes);
@@ -233,7 +216,6 @@ export function captureWorkers(
     captureParent(
       scan,
       manifest,
-      true,
       observations,
       preserveReduction,
       deadline && !preserveReduction && observed.drafts.length === 0,
@@ -276,18 +258,18 @@ export function captureWorkers(
   if (preserveReduction && !observed.drafts.length) {
     Object.assign(body, { preservedSources: {}, preservedCheckpointHeads: {} });
   } else if (!captured || preserveReduction) {
-    const { data, name, preservedSources } = workerOrder(
-      scan,
+    const { bytes, name, preservedSources } = sourceOrder(
+      scan.id,
       observations.sources,
     );
-    order = data;
+    order = bytes;
     Object.assign(body, {
       preservedSources,
       preservedCheckpointHeads: observations.heads,
     });
     const existing = readCompletionFile(dir, name);
-    if (existing && !existing.equals(data)) return;
-    if (!existing) files.set(name, data);
+    if (existing && !existing.equals(bytes)) return;
+    if (!existing) files.set(name, bytes);
   }
   const workerStart = Array.isArray(documents[1].findings)
     ? documents[1].findings.length

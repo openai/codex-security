@@ -33,9 +33,52 @@ export function checkpointSnapshot(folder: string, value: unknown) {
   return { name: folder + "/" + digest + ".json", digest, bytes };
 }
 
+export function checkpointFiles() {
+  const sources: Observations["sources"] = {};
+  const writes = new Map<string, Buffer>();
+  function snapshot(folder: string, value: Document, observedAtNs: string) {
+    const { name, digest, bytes } = checkpointSnapshot(folder, value);
+    writes.set(name, bytes);
+    // A canonical draft can reselect an earlier checkpoint with its own clock.
+    sources[name] ??= { digest, observedAtNs };
+    return name;
+  }
+  function recordHead(prefix: string, head: Document, modified: bigint) {
+    const { checkpoint, inputCheckpoint } = head;
+    const observedAtNs = String(modified);
+    return snapshot(
+      prefix + "checkpoint-heads",
+      { checkpoint, inputCheckpoint, observedAtNs },
+      observedAtNs,
+    );
+  }
+  return { sources, writes, snapshot, recordHead };
+}
+
+export function sourceOrder(
+  scanId: CompletionScan["id"],
+  sources: Observations["sources"],
+  parentContext?: Document,
+  workers?: Observations["sources"],
+) {
+  const order = checkpointSnapshot("source-order", {
+    scanId,
+    sources: workers ? { ...workers, ...sources } : sources,
+    parentContext,
+  });
+  // Only the digest list includes the order itself. Keep the parent first
+  // and worker sources last in the stored selection.
+  const preservedSources = Object.fromEntries(
+    Object.entries({ ...sources, [order.name]: order, ...workers }).map(
+      ([name, source]) => [name, source.digest],
+    ),
+  );
+  return { name: order.name, bytes: order.bytes, preservedSources };
+}
+
 // An accepted head takes precedence over a partially published canonical set.
 // Require canonical files written after the accepted head.
-function observation(dir: string, input: string, allowHead: boolean) {
+function observation(dir: string, input: string) {
   const root = openScanReadRoot(dir, true);
   try {
     if (!trustedRoot(dir, root)) return;
@@ -49,7 +92,6 @@ function observation(dir: string, input: string, allowHead: boolean) {
       }
     }
     const head = mtime("checkpoint-head.json");
-    if (head !== undefined && !allowHead) return;
     const checkpoints = new Map<string, bigint>();
     for (const directory of [
       "checkpoints",
@@ -91,7 +133,6 @@ function observation(dir: string, input: string, allowHead: boolean) {
 export function captureParent(
   scan: CompletionScan,
   manifest: Document,
-  allowHead = false,
   workers?: Observations,
   validatedReduction = false,
   allowPendingProgress = false,
@@ -109,9 +150,9 @@ export function captureParent(
   const legacy =
     "coverageRef" in body || (!("review" in body) && !("reviewState" in body));
   const input = legacy ? "coverage.json" : "scan-manifest.json";
-  const snapshot = observation(dir, input, allowHead);
-  if (!snapshot) return;
-  const { modified, head, checkpoints } = snapshot;
+  const observed = observation(dir, input);
+  if (!observed) return;
+  const { modified, head, checkpoints } = observed;
   const inputs = new Map<string, Buffer>();
   function read(name: string) {
     const bytes = readCompletionFile(dir, name);
@@ -162,14 +203,7 @@ export function captureParent(
     return;
   const scanId = String(scan.id),
     observedAtNs = String(modified);
-  const saved = new Map<string, Buffer>();
-  const preservedSources: Record<string, string> = {};
-  function record(directory: string, value: unknown) {
-    const { name, digest, bytes } = checkpointSnapshot(directory, value);
-    saved.set(name, bytes);
-    preservedSources[name] = digest;
-    return name;
-  }
+  const { sources, writes, snapshot, recordHead } = checkpointFiles();
   const current = {
     scanId,
     findings,
@@ -178,9 +212,8 @@ export function captureParent(
     complete: body.complete,
     threatModel: body.threatModel,
   };
-  const canonical = record("checkpoints", current);
-  let checkpoint = preservedSources[canonical] + ".json";
-  let inputCheckpoint: string | undefined;
+  const canonical = snapshot("checkpoints", current, observedAtNs);
+  let reference: string | undefined;
   let pendingProgress = false;
   if (head !== undefined) {
     const accepted = read("checkpoint-head.json");
@@ -196,8 +229,7 @@ export function captureParent(
       (!("inputCheckpoint" in accepted) && checkpoints.size > 2)
     )
       return;
-    checkpoint = accepted.checkpoint;
-    inputCheckpoint = accepted.inputCheckpoint as string | undefined;
+    const { checkpoint, inputCheckpoint } = accepted;
     const entries = new Map<string, Document>();
     for (const [path, modified] of checkpoints) {
       const payload = read(path);
@@ -226,50 +258,27 @@ export function captureParent(
           throw new Error("Saved checkpoint changed after the accepted head.");
         entries.set(name, payload);
       }
-      preservedSources[path] = digest;
-      saved.delete(path);
+      sources[path] = { digest, observedAtNs: String(modified) };
+      writes.delete(path);
     }
     if (!matchesParentCheckpoints(entries, accepted, current, body.reviewState))
       return;
-  }
-  const reference = record("checkpoint-heads", {
-    checkpoint,
-    inputCheckpoint,
-    observedAtNs: String(head ?? modified),
-  });
-  const order = record("source-order", {
+    reference = recordHead("", accepted, head);
+  } else recordHead("", { checkpoint: basename(canonical) }, modified);
+  const order = sourceOrder(
     scanId,
-    parentContext: {
-      canonical,
-      canonicalObservedAtNs: observedAtNs,
-      head: head === undefined ? undefined : reference,
-    },
-    sources: {
-      ...workers?.sources,
-      ...Object.fromEntries(
-        Object.entries(preservedSources).map(([name, digest]) => [
-          name,
-          {
-            digest,
-            observedAtNs: String(
-              checkpoints.get(name) ??
-                (name === reference ? head : undefined) ??
-                modified,
-            ),
-          },
-        ]),
-      ),
-    },
-  });
-  for (const [key, value] of Object.entries(workers?.sources ?? {}))
-    preservedSources[key] = value.digest;
+    sources,
+    { canonical, canonicalObservedAtNs: observedAtNs, head: reference },
+    workers?.sources,
+  );
+  writes.set(order.name, order.bytes);
   const registered = scanContract(scan).scope;
   const merged: Document = {
     ...body,
-    preservedSources,
+    preservedSources: order.preservedSources,
     preservedCheckpointHeads: {
       ...workers?.heads,
-      ...(head === undefined ? {} : { ".": reference }),
+      ...(reference && { ".": reference }),
     },
   };
   if (isRecord(body.scope))
@@ -287,7 +296,7 @@ export function captureParent(
   ];
   function verify() {
     if (
-      !isDeepStrictEqual(observation(dir, input, allowHead), snapshot) ||
+      !isDeepStrictEqual(observation(dir, input), observed) ||
       [...inputs].some(
         ([name, bytes]) => !readCompletionFile(dir, name)?.equals(bytes),
       )
@@ -296,7 +305,7 @@ export function captureParent(
   }
   return {
     documents,
-    order: saved.get(order),
+    order: order.bytes,
     pendingProgress,
     verify,
     async publishCheckpoint() {
@@ -305,7 +314,7 @@ export function captureParent(
       try {
         if (!trustedRoot(dir, root))
           throw new Error("Scan directory changed during preparation.");
-        for (const [path, bytes] of saved)
+        for (const [path, bytes] of writes)
           root.publishFile(
             path,
             bytes,

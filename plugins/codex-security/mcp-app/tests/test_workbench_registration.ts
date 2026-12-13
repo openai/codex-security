@@ -3,14 +3,11 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { importSource } from "./import-module.ts";
-import {
-  createWorkbenchFixture,
-  pluginRoot,
-} from "./workbench-command-fixture.ts";
+import { importPluginSource, importSource } from "./import-module.ts";
+import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 
-const { registerCliScan } = (await importSource(
+const { registerCliScan } = (await importPluginSource(
   "src/workbench/scan-registration.ts",
 )) as typeof import("../src/workbench/scan-registration.ts");
 const linux = { skip: process.platform !== "linux" };
@@ -85,15 +82,11 @@ test(
       await mkdir(scanDir, { recursive: true, mode: 0o700 });
       await mkdir(reference, { mode: 0o700 });
       const scanId = randomUUID();
-      const actual = await registerCliScan(
-        join(state, "workbench.sqlite3"),
-        {
-          repository,
-          scanDir,
-          registration: JSON.stringify({ ...registration, scanId }),
-        },
-        pluginRoot,
-      );
+      const actual = await registerCliScan(join(state, "workbench.sqlite3"), {
+        repository,
+        scanDir,
+        registration: JSON.stringify({ ...registration, scanId }),
+      });
       assert.ok("scanId" in actual);
       const expected = await command(
         "register-cli-scan",
@@ -149,11 +142,11 @@ test(
       config: {},
     };
     const register = (value: unknown, output = scanDir) =>
-      registerCliScan(
-        join(state, "workbench.sqlite3"),
-        { repository, scanDir: output, registration: JSON.stringify(value) },
-        pluginRoot,
-      );
+      registerCliScan(join(state, "workbench.sqlite3"), {
+        repository,
+        scanDir: output,
+        registration: JSON.stringify(value),
+      });
     await symlink(scanRoot, join(repository, "outside"));
     for (const [edit, message] of [
       [{ mode: "unsupported" }, /mode must be/],
@@ -177,16 +170,12 @@ test(
     const count = () => db.prepare("SELECT count(*) AS n FROM scans").get()!.n;
     assert.equal(count(), 0);
     await assert.rejects(
-      registerCliScan(
-        join(state, "workbench.sqlite3"),
-        {
-          repository,
-          scanDir,
-          registration: JSON.stringify({ recipe }),
-          parentScanId: "",
-        },
-        pluginRoot,
-      ),
+      registerCliScan(join(state, "workbench.sqlite3"), {
+        repository,
+        scanDir,
+        registration: JSON.stringify({ recipe }),
+        parentScanId: "",
+      }),
       /parent-scan-id must be a UUID/,
     );
     assert.equal(count(), 0);

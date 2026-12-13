@@ -13,11 +13,9 @@ import { normalizePersistedFindingDetails } from "../finding-normalization";
 import type { Finding, FindingsDocument, ScanManifest } from "../models";
 import { isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
-import {
-  defaultPluginRoot,
-  validateFindingRows,
-  validateParsedJson,
-} from "../sealed-contract";
+import { defaultPluginRoot } from "../helpers/helper-files";
+import { validateFindingRows } from "../sealed-contract";
+import { validateParsedJson } from "../validate-json";
 import { stripScanText } from "./scan-text";
 
 type Fields = Record<string, unknown>;

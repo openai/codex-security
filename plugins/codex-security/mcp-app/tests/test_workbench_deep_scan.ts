@@ -10,15 +10,16 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { importSource } from "./import-module.ts";
+import { importPluginSource } from "./import-module.ts";
 import {
   createWorkbenchFixture,
   createWorkerFixture,
   writePrivateFile,
-  pluginRoot,
 } from "./workbench-command-fixture.ts";
 
-const { deepScanCommand } = await importSource("src/workbench/deep-state.ts");
+const { deepScanCommand } = await importPluginSource(
+  "src/workbench/deep-state.ts",
+);
 const linux = {
   skip: process.platform !== "linux" || !existsSync("/usr/bin/flock"),
 };
@@ -31,12 +32,7 @@ async function fixture(t: TestContext) {
   const { scanId, scanDir } = run;
   const db = workbench.openDatabase();
   const cmd = (command: string, fields = {}) =>
-    deepScanCommand(
-      command,
-      workbench.state,
-      { scanId, ...fields },
-      pluginRoot,
-    );
+    deepScanCommand(command, workbench.state, { scanId, ...fields });
   const owner = { threadId: workbench.request.threadId };
   const read = async () => (await cmd("get-deep-scan", owner)).deepScan;
   const expire = (seconds = 300) =>

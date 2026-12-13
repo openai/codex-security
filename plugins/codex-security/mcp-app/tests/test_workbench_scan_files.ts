@@ -3,12 +3,12 @@ import { hash } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { test } from "node:test";
-import { importSource } from "./import-module.ts";
+import { importPluginSource } from "./import-module.ts";
 import { readJson } from "./support/json.ts";
 import { pluginRoot } from "./workbench-command-fixture.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 
-const { scanFiles } = (await importSource(
+const { scanFiles } = (await importPluginSource(
   "src/workbench/scan-files.ts",
 )) as typeof import("../src/workbench/scan-files.ts");
 
@@ -25,7 +25,7 @@ test(
     const saved = () => statement.get(scanId)!;
     const row = saved();
     const dir = String(row.scan_dir);
-    const native = () => scanFiles(db, saved(), true, pluginRoot)?.();
+    const native = () => scanFiles(db, saved(), true)?.();
     async function compare() {
       const result = await native();
       const { scan } = await command("get-scan", {
