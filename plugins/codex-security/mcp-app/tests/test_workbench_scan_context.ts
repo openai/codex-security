@@ -1,0 +1,112 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { parseJson } from "../src/helpers/json.ts";
+import { workbenchArgs } from "../src/workbench-arguments.ts";
+import { bundledMcpUrl } from "./import-module.ts";
+import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
+
+const helper = fileURLToPath(bundledMcpUrl("helpers"));
+
+test(
+  "local scan context agrees with Python for running and saved scans",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { command, openDatabase, request, state, runWorkbench } =
+      await createWorkbenchFixture(t);
+    assert.throws(
+      () =>
+        execFileSync(process.execPath, [helper, "get-scan"], {
+          input: JSON.stringify({
+            stateDirectory: state,
+            payload: { scanId: "deadbeef" },
+          }),
+          stdio: "pipe",
+        }),
+      /scan not found/,
+    );
+    assert.equal(existsSync(state), false);
+    const { deepScan } = await command("begin-deep-scan", request);
+    const id: string = deepScan.scanId;
+    const { deepScan: other } = await command("begin-deep-scan", {
+      ...request,
+      threadId: "other",
+      confirmedConcurrentScanId: id,
+    });
+    const scanId = id.slice(0, 12).toUpperCase();
+    const db = openDatabase();
+
+    type Options = { occurrenceId?: string; includeCoverageDetails?: boolean };
+    function get(options: Options) {
+      return parseJson(
+        execFileSync(process.execPath, [helper, "get-scan"], {
+          encoding: "utf8",
+          input: JSON.stringify({
+            stateDirectory: state,
+            payload: { scanId, ...options },
+          }),
+        }),
+      );
+    }
+    async function compare(options: Options = {}) {
+      const native = get(options);
+      const expected = await runWorkbench(
+        workbenchArgs("get-scan", { scanId, ...options }),
+        undefined,
+        "text",
+      );
+      assert.deepEqual(native, parseJson(expected));
+    }
+
+    db.prepare(
+      `UPDATE scans SET investigation_policy='policy', user_context=?,
+      cost_json='{"usage":{"tokens":9007199254740993}}', continuation_thread_id='continuation' WHERE id=?`,
+    ).run("Before\0After", id);
+    await compare();
+
+    const recipe = {
+      target: { kind: "paths", paths: ["fixture.py"] },
+      excludePaths: ["out"],
+      scopeFilePaths: ["fixture.py"],
+      _codexSecurityFileScopes: ["private"],
+      _codexSecurityHostedScanId: "private",
+    };
+    db.prepare(
+      `UPDATE scans SET status='complete', recipe_json=?, completed_scope_file_count=3
+      WHERE id=?`,
+    ).run(JSON.stringify(recipe), id);
+    db.prepare(
+      "UPDATE scan_progress SET scope_file_count=4 WHERE scan_id=?",
+    ).run(id);
+    const time = "2099-01-01T00:00:00Z";
+    const insert = db.prepare(`
+      INSERT INTO findings (id,fingerprint,rule_id,identity_anchor,created_at,updated_at)
+      VALUES (?,?,'rule','anchor',?,?)
+    `);
+    const occurrence = db.prepare(`
+      INSERT INTO finding_occurrences
+      (id,finding_id,scan_id,title,summary,severity,confidence,remediation,details_json,created_at)
+      VALUES (?,?,?,'title','summary','medium','high','fix','{"rootCause":{"summary":"why"}}',?)
+    `);
+    for (let i = 0; i <= 20; i++) {
+      const name = String(i).padStart(2, "0");
+      insert.run(name, name, time, time);
+      occurrence.run(name, name, id, time);
+    }
+    db.exec(`INSERT INTO finding_triage (occurrence_id,status,close_reason,note,updated_at)
+      VALUES ('20','closed','false_positive','reviewed','2099-01-01T00:00:00.000000001Z')`);
+    await compare();
+    // The requested extra finding and the coverage estimate belong only to
+    // the top-level result. The workspace still shows a truncated first page.
+    await compare({ occurrenceId: " 20 ", includeCoverageDetails: true });
+    db.prepare(
+      "UPDATE scans SET updated_at='2000-01-01T00:00:00Z' WHERE id=?",
+    ).run(other.scanId);
+    assert.deepEqual(get({}), { requiresPython: true });
+    db.prepare("UPDATE scans SET status='failed' WHERE id=?").run(other.scanId);
+    db.exec("UPDATE finding_occurrences SET details_json='{}' WHERE id='20'");
+    assert.deepEqual(get({}), { requiresPython: true });
+  },
+);

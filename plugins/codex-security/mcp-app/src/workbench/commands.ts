@@ -1,5 +1,19 @@
+import { startScan, type ScanStart } from "./scan-start";
+import { handoffCommand } from "./scan-handoff";
+import {
+  isHandoffCommand,
+  isFindingAction,
+  isScanStart,
+} from "../workbench-operations";
+import { assignedRemediation, findingAction } from "./finding-actions";
+import { lstatSync } from "node:fs";
+import { deepScanCommand } from "./deep-state";
 import { parseJson } from "../helpers/json";
-import { openWorkbenchDatabase, workbenchDatabasePath } from "./database";
+import {
+  openWorkbenchDatabase,
+  withReadOnlyDatabase,
+  workbenchDatabasePath,
+} from "./database";
 import { localDedupe, type LocalDedupeRequest } from "./local-dedupe";
 import {
   listStoredFindings,
@@ -30,7 +44,37 @@ import {
   severityCheckpoint,
   type SeverityCheckpoint,
 } from "./severity";
+import {
+  listGlobalFindings,
+  listRepositories,
+  type GlobalFindings,
+  type RepositoryList,
+} from "./finding-index";
+import { listFindings, type FindingPageRequest } from "./finding-page";
+import { getScan, type ScanContextRequest } from "./scan-context";
+import {
+  compareScans,
+  listUnmatchedScanPairs,
+  saveScanComparison,
+  type CompareRequest,
+  type SaveRequest,
+  type MatchingPlan,
+} from "./scan-comparison";
+import { scanFeedback } from "./scan-feedback";
+import { listScans, type ScanList } from "./scan-list";
+import { readProgress, updateProgress } from "./scan-progress";
+import { readScanRecipe, renameScan, setScanCostLimit } from "./scan-metadata";
+import { registerCliScan, type Registration } from "./scan-registration";
 import { bindScanThread } from "./scan-thread";
+import type { Setup } from "./setup-inspection";
+import {
+  inspectionCommand,
+  workspaceCommand,
+  type WorkspaceSetup,
+} from "./workspace-setup";
+import { readScanUsage } from "./scan-usage";
+import { finalizeScanUsage } from "./usage-completion";
+import { stopScan } from "./scan-stop";
 
 export async function workbenchCommand(
   command: string,
@@ -42,6 +86,90 @@ export async function workbenchCommand(
     payload: unknown;
   };
   const { stateDirectory, payload } = request;
+  if (isScanStart(command))
+    return startScan(
+      workbenchDatabasePath(stateDirectory),
+      command,
+      payload as ScanStart,
+    );
+  if (command === "register-cli-scan")
+    return registerCliScan(
+      workbenchDatabasePath(stateDirectory),
+      payload as Registration,
+    );
+  if (command === "inspect-target" || command === "inspect-setup")
+    return inspectionCommand(command, payload as Setup);
+  if (
+    command === "create-workspace" ||
+    command === "save-workspace" ||
+    command === "get-workspace"
+  )
+    return workspaceCommand(
+      workbenchDatabasePath(stateDirectory),
+      command,
+      payload as WorkspaceSetup,
+    );
+  if (command === "list-unmatched-scan-pairs")
+    return listUnmatchedScanPairs(
+      workbenchDatabasePath(stateDirectory),
+      payload as MatchingPlan,
+    );
+  if (command === "compare-scans")
+    return compareScans(
+      workbenchDatabasePath(stateDirectory),
+      payload as CompareRequest,
+    );
+  if (command === "save-scan-comparison") {
+    const request = payload as SaveRequest;
+    if (
+      typeof request?.beforeScanId !== "string" ||
+      typeof request.afterScanId !== "string" ||
+      typeof request.matchesJson !== "string" ||
+      (request.saveIfMissing !== undefined &&
+        typeof request.saveIfMissing !== "boolean") ||
+      (request.expectedReverseHash !== undefined &&
+        typeof request.expectedReverseHash !== "string") ||
+      Object.keys(request).some(
+        (key) =>
+          ![
+            "beforeScanId",
+            "afterScanId",
+            "matchesJson",
+            "saveIfMissing",
+            "expectedReverseHash",
+          ].includes(key),
+      )
+    )
+      throw new Error("Invalid save-scan-comparison request.");
+    return saveScanComparison(workbenchDatabasePath(stateDirectory), request);
+  }
+  if (isHandoffCommand(command))
+    return handoffCommand(
+      workbenchDatabasePath(stateDirectory),
+      command,
+      payload,
+    );
+  if (isFindingAction(command))
+    return findingAction(
+      workbenchDatabasePath(stateDirectory),
+      command,
+      payload,
+    );
+  if (command === "list-global-findings")
+    return listGlobalFindings(
+      workbenchDatabasePath(stateDirectory),
+      payload as GlobalFindings,
+    );
+  if (command === "list-repositories")
+    return listRepositories(
+      workbenchDatabasePath(stateDirectory),
+      payload as RepositoryList,
+    );
+  if (command === "list-scans")
+    return listScans(
+      workbenchDatabasePath(stateDirectory),
+      payload as ScanList,
+    );
   if (command === "read-severity-classification") {
     const selectedScanId = scanId ?? (payload as { scanId?: unknown })?.scanId;
     if (typeof selectedScanId !== "string")
@@ -50,6 +178,75 @@ export async function workbenchCommand(
       workbenchDatabasePath(stateDirectory),
       selectedScanId,
     );
+  }
+  if (
+    command === "begin-deep-scan" ||
+    command === "claim-deep-scan-coordinator" ||
+    command === "fail-deep-scan" ||
+    command === "record-deep-scan-publication-failure" ||
+    command === "get-deep-scan" ||
+    command === "upsert-deep-scan-worker" ||
+    command === "record-deep-scan-iteration" ||
+    command === "acknowledge-deep-scan-result"
+  )
+    return deepScanCommand(command, stateDirectory, payload);
+  const metadata = payload as { scanId: string; name: string };
+  if (
+    command === "get-scan" ||
+    command === "get-scan-recipe" ||
+    command === "get-scan-progress" ||
+    command === "rename-scan" ||
+    command === "get-scan-feedback" ||
+    command === "list-findings"
+  ) {
+    if (typeof metadata?.scanId !== "string")
+      throw new Error(`${command} requires payload.scanId.`);
+    if (command === "get-scan") {
+      if ("requestId" in metadata || "actionToken" in metadata)
+        return assignedRemediation(
+          workbenchDatabasePath(stateDirectory),
+          payload,
+        );
+      // Do not silently drop target rechecks or unknown authorization fields.
+      if (
+        Object.keys(metadata).some(
+          (key) =>
+            ![
+              "scanId",
+              "occurrenceId",
+              "includeCoverageDetails",
+              "modelThreadId",
+              "contextClaimToken",
+            ].includes(key),
+        )
+      )
+        return { requiresPython: true };
+      return getScan(
+        workbenchDatabasePath(stateDirectory),
+        payload as ScanContextRequest,
+      );
+    }
+    if (command === "list-findings")
+      return listFindings(
+        workbenchDatabasePath(stateDirectory),
+        payload as FindingPageRequest,
+      );
+    if (command === "get-scan-progress") {
+      // Poll a registered SDK scan without migrating or taking a writer lock.
+      const path = workbenchDatabasePath(stateDirectory);
+      if (!lstatSync(path, { throwIfNoEntry: false }))
+        throw new Error("Codex Security scan not found.");
+      return withReadOnlyDatabase(path, (database) =>
+        readProgress(database, metadata.scanId),
+      );
+    }
+    if (command === "get-scan-feedback")
+      return scanFeedback(
+        workbenchDatabasePath(stateDirectory),
+        metadata.scanId,
+      );
+    if (command === "rename-scan" && typeof metadata.name !== "string")
+      throw new Error("rename-scan requires payload.name.");
   }
   const page = payload as { limit: number; offset: number };
   if (
@@ -97,7 +294,12 @@ export async function workbenchCommand(
         command !== "store-external-findings" &&
         command !== "record-external-finding-publications" &&
         command !== "store-dedupe-groups" &&
+        command !== "rename-scan" &&
         command !== "set-scan-thread" &&
+        command !== "set-scan-cost-limit" &&
+        command !== "finalize-scan-usage" &&
+        command !== "cancel-scan" &&
+        command !== "fail-scan" &&
         command !== "severity-classification",
     },
   );
@@ -161,7 +363,20 @@ export async function workbenchCommand(
       );
     if (command === "list-dedupe-groups")
       return listDedupeGroups(database, selection.findingId);
+    if (command === "get-scan-recipe")
+      return readScanRecipe(database, metadata.scanId);
+    if (command === "update-progress") return updateProgress(database, payload);
+    if (command === "rename-scan")
+      return renameScan(database, metadata.scanId, metadata.name);
     if (command === "set-scan-thread") return bindScanThread(database, payload);
+    if (command === "set-scan-cost-limit")
+      return await setScanCostLimit(database, stateDirectory, payload);
+    if (command === "read-scan-usage")
+      return await readScanUsage(database, stateDirectory, payload);
+    if (command === "finalize-scan-usage")
+      return await finalizeScanUsage(database, stateDirectory, payload);
+    if (command === "fail-scan" || command === "cancel-scan")
+      return await stopScan(database, stateDirectory, command, payload);
     if (command === "find-potential-duplicates")
       return findPotentialDuplicates(
         database,

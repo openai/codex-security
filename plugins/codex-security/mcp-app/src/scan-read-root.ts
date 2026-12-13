@@ -13,6 +13,8 @@ import {
   openSync,
   read,
   readSync,
+  readdirSync,
+  type Stats,
   realpathSync,
   renameSync,
   unlinkSync,
@@ -40,12 +42,20 @@ function verifyIdentity(before: BigIntStats, after: BigIntStats) {
     throw new Error("Scan path changed while opening");
 }
 
+export function scanParentProblem(parent: Stats, uid: number | undefined) {
+  if (!parent.isDirectory()) return "must be a non-symlink directory";
+  if (uid !== undefined && parent.uid !== 0 && parent.uid !== uid)
+    return "must have a trusted owner";
+  if ((parent.mode & 0o022) !== 0 && (parent.mode & 0o1000) === 0)
+    return "must not be group- or world-writable without the sticky bit";
+}
+
 const readChunk = promisify(read);
 
 function heldFile(descriptor: number) {
   let fd: number | undefined = descriptor;
   return {
-    metadata() {
+    stat() {
       if (fd === undefined) throw new Error("Scan file is closed");
       return identity(fd);
     },
@@ -163,6 +173,31 @@ export function openScanReadRoot(path: string, readable = false) {
       const { dev, ino } = verify();
       // Node's bigint stats can represent unsigned inode numbers as negative.
       return [dev, ino].map((id) => String(BigInt.asUintN(64, id)));
+    },
+    // Both methods take validated portable relative paths.
+    readDirectory(relativePath: string) {
+      if (!linux)
+        throw new Error("Descriptor-relative enumeration requires Linux");
+      const parents = [verify()];
+      const parts = relativePath.split("/");
+      const fd = withLeaf(parts, parents, (current) =>
+        openSync(fsPath(current), fileFlags | constants.O_DIRECTORY),
+      );
+      try {
+        const before = identity(fd);
+        const entries = readdirSync("/proc/self/fd/" + fd, {
+          withFileTypes: true,
+          encoding: "buffer",
+        });
+        const after = withLeaf(parts, parents, metadata);
+        verifyIdentity(before, after);
+        if (before.ctimeNs !== after.ctimeNs)
+          throw new Error("Scan directory changed while reading");
+        verify();
+        return entries;
+      } finally {
+        closeSync(fd);
+      }
     },
     // Never follow a symlink in an output path. Stage, sync, then rename
     // through the same held parent after verifying the directory chain.
