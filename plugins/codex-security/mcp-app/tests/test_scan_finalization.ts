@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import {
   cp,
+  link,
   mkdir,
   readdir,
   readFile,
@@ -111,6 +112,11 @@ for (const separate of [false, true]) {
     linux,
     async (t) => {
       const { directory, cli } = await fixture(t, separate);
+      if (separate)
+        await link(
+          join(directory, "scan-manifest.json"),
+          join(directory, "report.md"),
+        );
       for (const sealed of [false, true]) {
         const prepared = await prepareScanFinalization(directory);
         assert.equal(prepared?.wasSealed, sealed);

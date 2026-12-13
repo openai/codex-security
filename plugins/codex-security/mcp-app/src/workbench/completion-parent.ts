@@ -5,10 +5,12 @@ import { basename } from "node:path";
 import { contractJson, parseContractJson } from "../contract-json";
 import type { ScanManifest } from "../models";
 import { asRecord, isRecord } from "../record";
-import { openScanReadRoot } from "../scan-read-root";
+import { openScanReadRoot, type FileVersions } from "../scan-read-root";
+import { manifestIsSealed } from "../scan-finalization";
 import { trackingReviewState } from "../sealed-contract";
 import {
   completionRecipe,
+  readCompletionArtifact,
   readCompletionFile,
   type CompletionScan,
 } from "./completion-binding";
@@ -82,15 +84,7 @@ function observation(dir: string, input: string) {
   const root = openScanReadRoot(dir, true);
   try {
     if (!trustedRoot(dir, root)) return;
-    function mtime(name: string) {
-      const file = root.openFile(name);
-      if (!file) return;
-      try {
-        return file.stat().mtimeNs;
-      } finally {
-        file.close();
-      }
-    }
+    const mtime = (name: string) => root.statFile(name)?.mtimeNs;
     const head = mtime("checkpoint-head.json");
     const checkpoints = new Map<string, bigint>();
     for (const directory of [
@@ -129,6 +123,71 @@ function observation(dir: string, input: string) {
   }
 }
 
+export function usesExternalCoverage(scan: Document) {
+  return "coverageRef" in scan || !("review" in scan || "reviewState" in scan);
+}
+
+export function verifyCompletionFiles(
+  dir: string,
+  identity: { dev: bigint; ino: bigint },
+  versions: FileVersions,
+) {
+  const current = openScanReadRoot(dir, true, versions);
+  try {
+    if (!trustedRoot(dir, current, identity))
+      throw new Error("Scan directory changed during preparation.");
+    current.verifyOutputs();
+  } finally {
+    current.close();
+  }
+}
+
+// Bind an attempt to the actual draft, including files absent during budget
+// recovery. A retry takes its own snapshot, even when replaying a frozen order.
+export function readCompletionDraft(scan: CompletionScan) {
+  const dir = String(scan.scan_dir);
+  const versions: FileVersions = new Map();
+  const root = openScanReadRoot(dir, true);
+  try {
+    const identity = root.verify();
+    const file = readCompletionArtifact(dir, "scan-manifest.json");
+    const bytes = file?.data;
+    if (
+      scan.status === "complete" &&
+      scan.seal_manifest_digest != null &&
+      (!bytes ||
+        scan.seal_manifest_digest !== "sha256:" + hash("sha256", bytes))
+    )
+      throw new Error("The sealed scan manifest changed after completion.");
+    const manifest = bytes && completionDocument(bytes);
+    versions.set("scan-manifest.json", file?.stat);
+    versions.set("findings.json", root.statFile("findings.json"));
+    if (!isRecord(manifest?.scan) || !manifestIsSealed(manifest.scan)) {
+      // Inline publication removes stale coverage and may install a head.
+      for (const name of ["coverage.json", "checkpoint-head.json"])
+        versions.set(name, root.outputVersion(name));
+    } else if (usesExternalCoverage(manifest.scan))
+      versions.set("coverage.json", root.statFile("coverage.json"));
+    return {
+      bytes,
+      manifest,
+      versions,
+      verify: () => verifyCompletionFiles(dir, identity, versions),
+    };
+  } finally {
+    root.close();
+  }
+}
+
+export function isUnpublishedParent(scan: unknown): scan is Document {
+  return (
+    isRecord(scan) &&
+    !("preservedSources" in scan) &&
+    !("preservedCheckpointHeads" in scan) &&
+    !manifestIsSealed(scan)
+  );
+}
+
 /** Capture the canonical parent without inferring any receipt ownership. */
 export function captureParent(
   scan: CompletionScan,
@@ -139,16 +198,8 @@ export function captureParent(
 ) {
   const dir = String(scan.scan_dir),
     body = manifest.scan;
-  if (
-    !isRecord(body) ||
-    "preservedSources" in body ||
-    "preservedCheckpointHeads" in body ||
-    (body.artifacts != null &&
-      !(Array.isArray(body.artifacts) && !body.artifacts.length))
-  )
-    return;
-  const legacy =
-    "coverageRef" in body || (!("review" in body) && !("reviewState" in body));
+  if (!isUnpublishedParent(body)) return;
+  const legacy = usesExternalCoverage(body);
   const input = legacy ? "coverage.json" : "scan-manifest.json";
   const observed = observation(dir, input);
   if (!observed) return;
@@ -308,19 +359,21 @@ export function captureParent(
     order: order.bytes,
     pendingProgress,
     verify,
-    async publishCheckpoint() {
+    async publishCheckpoint(versions?: FileVersions) {
       verify();
-      const root = openScanReadRoot(dir, true);
+      const root = openScanReadRoot(dir, true, versions);
       try {
         if (!trustedRoot(dir, root))
           throw new Error("Scan directory changed during preparation.");
-        for (const [path, bytes] of writes)
+        for (const [path, bytes] of writes) {
+          if (versions && !versions.has(path)) versions.set(path, undefined);
           root.publishFile(
             path,
             bytes,
             true,
             path === canonical ? modified : undefined,
           );
+        }
       } finally {
         root.close();
       }

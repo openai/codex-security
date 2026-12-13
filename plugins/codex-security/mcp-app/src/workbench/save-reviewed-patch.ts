@@ -1,5 +1,5 @@
 import { loadSealedContract } from "../sealed-contract";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
   closeSync,
   constants,
@@ -16,7 +16,11 @@ import {
 import { dirname, join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { ancestors } from "../helpers/inventory-paths";
-import { openScanReadRoot, scanParentProblem } from "../scan-read-root";
+import {
+  openScanReadRoot,
+  scanParentProblem,
+  sameVersion,
+} from "../scan-read-root";
 import { trackingPortableRelativePath } from "../tracking-contract-compat";
 
 type Reader = ReturnType<typeof openScanReadRoot>;
@@ -27,14 +31,6 @@ const manifestChanged = "The sealed scan manifest changed after completion.";
 
 function same(a: BigIntStats, b: BigIntStats) {
   return a.dev === b.dev && a.ino === b.ino;
-}
-function sameVersion(a: BigIntStats, b: BigIntStats) {
-  return (
-    same(a, b) &&
-    a.size === b.size &&
-    a.mtimeNs === b.mtimeNs &&
-    a.ctimeNs === b.ctimeNs
-  );
 }
 function privateDirectory(info: BigIntStats) {
   if (
@@ -52,15 +48,7 @@ export function verifySeal(reader: Reader, expected: string) {
   if (!file) throw new Error(manifestChanged);
   try {
     const before = file.stat();
-    const digest = createHash("sha256");
-    for (const chunk of file.chunks(Buffer.allocUnsafe(64 * 1024))) {
-      digest.update(chunk);
-    }
-    if (
-      !sameVersion(before, file.stat()) ||
-      "sha256:" + digest.digest("hex") !== expected
-    )
-      throw new Error(manifestChanged);
+    if (!file.matchesSha256(before, expected)) throw new Error(manifestChanged);
     return before;
   } finally {
     file.close();
@@ -73,13 +61,7 @@ function verifyName(
   version: BigIntStats,
   message: string,
 ) {
-  const file = reader.openFile(path);
-  if (!file) throw new Error(message);
-  try {
-    if (!sameVersion(version, file.stat())) throw new Error(message);
-  } finally {
-    file.close();
-  }
+  if (!sameVersion(version, reader.statFile(path))) throw new Error(message);
 }
 
 function patchBinding(database: DatabaseSync, scanId: string) {

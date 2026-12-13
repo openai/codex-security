@@ -22,7 +22,11 @@ import type {
   FindingsDocument,
   ScanManifest,
 } from "./models.js";
-import { openScanReadRoot, scanParentProblem } from "./scan-read-root.js";
+import {
+  openScanReadRoot,
+  scanParentProblem,
+  type FileVersions,
+} from "./scan-read-root.js";
 import {
   defaultPluginRoot,
   filesystemErrorMessage,
@@ -54,6 +58,7 @@ type ContractProfile = AdmissionProfile | "threat-model";
 type ScanRoot = {
   path: string;
   digestBuffer?: Buffer;
+  versions?: FileVersions;
   reader: ReturnType<typeof openScanReadRoot>;
   profile: AdmissionProfile;
 };
@@ -1312,6 +1317,11 @@ async function readHeldFile(
   const file = openHeldFile(root, relativePath, context, signal);
   try {
     throwIfAborted(signal);
+    // Pin the same descriptor we hash, without advancing an earlier draft version.
+    if (root.versions) {
+      const name = portableContractPath(relativePath, context, root.profile);
+      if (!root.versions.has(name)) root.versions.set(name, file.stat());
+    }
     for (const chunk of file.chunks(scratch)) {
       onChunk(chunk);
       await setImmediate();
@@ -1344,8 +1354,10 @@ export async function digestSealedScanFiles(
   scanDirectory: string,
   relativePaths: readonly string[],
   expected: ReadonlyMap<string, string>,
+  versions?: FileVersions,
 ) {
   return withVerifiedScanRoot(scanDirectory, undefined, async (root) => {
+    root.versions = versions;
     const digests = [];
     for (const path of relativePaths) {
       const digest = await sha256ScanFile(root, path, path);

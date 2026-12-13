@@ -1,7 +1,5 @@
-const { mergeSavedResults } = await importSource(
-  "src/workbench/retained-coverage.ts",
-);
-import { importSource } from "./import-module.ts";
+import { mergeSavedResults } from "./support/saved-results.ts";
+import { importSource, syncBuiltinMocks } from "./import-module.ts";
 import {
   finding,
   type FixtureFinding,
@@ -14,7 +12,6 @@ import { readJson, writeJson } from "./support/json.ts";
 import assert from "node:assert/strict";
 import { hash } from "node:crypto";
 import nativeFs, { promises as fsPromises } from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
 import {
   mkdir,
   readFile,
@@ -396,7 +393,7 @@ for (const observation of ["checkpoint head", "worker result"]) {
       // Move the path between reading the contents and sampling the open file's clock.
       const { fstatSync } = nativeFs;
       const original = await stat(resultPath);
-      const hook = t.mock.method(
+      t.mock.method(
         nativeFs,
         "fstatSync",
         (fd: number, options?: import("node:fs").StatOptions) => {
@@ -405,11 +402,7 @@ for (const observation of ["checkpoint head", "worker result"]) {
           return fstatSync(fd, options);
         },
       );
-      syncBuiltinESMExports();
-      t.after(() => {
-        hook.mock.restore();
-        syncBuiltinESMExports();
-      });
+      syncBuiltinMocks(t);
     }
     const result = await f.writeReviewState({}, true);
     assert.equal(replaced, true);
@@ -479,16 +472,16 @@ for (const headTime of [1, 2, 3]) {
         binding,
         [worker],
         [],
-        {
-          stoppedReason: "interrupted",
-          projectWorkerCoverage: false,
-          frozenSourceDigests,
-        },
+        { frozenSourceDigests },
       );
     const [manifest, , reviewState] = await merge();
     const [, , replay] = await merge(manifest.scan.preservedSources);
     assert.deepEqual(replay, reviewState);
-    for (const [field, rows] of Object.entries(added)) {
+    const projected = {
+      ...added,
+      surfaces: [{ ...added.surfaces[0], id: "worker/newly-reviewed" }],
+    };
+    for (const [field, rows] of Object.entries(projected)) {
       assert.equal(
         (reviewState[field] ?? []).some((row: Record<string, unknown>) =>
           Object.entries(rows[0]).every(([key, value]) =>
@@ -500,7 +493,7 @@ for (const headTime of [1, 2, 3]) {
     }
     assert.ok(
       reviewState.surfaces.some(
-        (row: Record<string, unknown>) => row.id === "existing",
+        (row: Record<string, unknown>) => row.id === "worker/existing",
       ),
     );
     for (const [file, bytes] of originals)

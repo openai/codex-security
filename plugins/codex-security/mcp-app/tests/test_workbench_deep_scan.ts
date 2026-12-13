@@ -9,6 +9,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { importPluginSource } from "./import-module.ts";
 import {
@@ -207,6 +208,29 @@ test(
     assert.deepEqual((await record(input)).deepScan, saved.deepScan);
     await assert.rejects(record(input.toReversed()));
     assert.equal((await read()).workers.length, 3);
+  },
+);
+
+test(
+  "another writer cannot leave a failed scan running during draft recovery",
+  linux,
+  async (t) => {
+    const { db, dir, cmd, read } = await fixture(t);
+    await writeFile(join(dir, "findings.json"), "{}");
+    db.exec("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)");
+    const write = db.prepare("INSERT INTO unrelated DEFAULT VALUES");
+    const exec = DatabaseSync.prototype.exec;
+    t.mock.method(
+      DatabaseSync.prototype,
+      "exec",
+      function (this: DatabaseSync, sql: string) {
+        exec.call(this, sql);
+        if (sql === "COMMIT") write.run();
+      },
+    );
+    await cmd("fail-deep-scan", { message: "Failure" });
+    assert.ok(db.prepare("SELECT 1 FROM unrelated").get());
+    assert.equal((await read()).status, "failed");
   },
 );
 

@@ -256,7 +256,7 @@ test("the retry classifier recognizes nested contention and killed children but 
   );
   assert.equal(
     isTransientPersistenceError({
-      stderr: "sqlite3.OperationalError: database is locked",
+      stderr: "database is locked",
     }),
     true,
   );
@@ -290,7 +290,7 @@ test("even a retryable command returns its original deterministic rejection afte
 });
 
 test("an exhausted retry reports the affected scan and reducer before accepting the queued progress", async (t) => {
-  const message = "sqlite3.OperationalError: database is locked";
+  const message = "database is locked";
   const cause = Object.assign(new Error(message), {
     code: "SQLITE_BUSY",
     exitCode: 1,

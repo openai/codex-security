@@ -1,6 +1,6 @@
 import { promisify } from "node:util";
 import { StringDecoder } from "node:string_decoder";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
   constants,
@@ -96,6 +96,20 @@ function heldFile(descriptor: number) {
         yield chunk;
       }
     },
+    matchesSha256(before: BigIntStats, expected: string) {
+      const hash = createHash("sha256");
+      let remaining = before.size;
+      for (const chunk of this.chunks(Buffer.allocUnsafe(64 * 1024))) {
+        remaining -= BigInt(chunk.length);
+        if (remaining < 0n) return false;
+        hash.update(chunk);
+      }
+      return (
+        remaining === 0n &&
+        sameVersion(before, this.stat()) &&
+        "sha256:" + hash.digest("hex") === expected
+      );
+    },
     async matchContents(contents: Uint8Array, signal?: AbortSignal) {
       if (fd === undefined) throw new Error("Scan file is closed");
       const before = identity(fd);
@@ -154,14 +168,17 @@ export type ScanFile = ReturnType<typeof heldFile>;
 export async function readScanFile<T>(
   rootPath: string,
   relativePath: string,
-  read: (file: ScanFile) => Promise<T>,
+  read: (
+    file: ScanFile,
+    root: ReturnType<typeof openScanReadRoot>,
+  ) => T | Promise<T>,
 ) {
   const root = openScanReadRoot(rootPath);
   let file;
   try {
     file = root.openFile(relativePath);
     if (!file) throw new Error("Artifact changed while opening.");
-    return await read(file);
+    return await read(file, root);
   } catch (error) {
     const failure = error as NodeJS.ErrnoException;
     if (failure.path?.startsWith("/proc/self/fd/")) {
@@ -191,7 +208,33 @@ export function openArtifactRoot(path: string) {
   return openScanReadRoot(resolve(path), true);
 }
 
-export function openScanReadRoot(path: string, readable = false) {
+export type FileVersions = Map<string, BigIntStats | undefined>;
+export class ScanOutputChanged extends Error {}
+
+function sameFileMetadata(a?: BigIntStats, b?: BigIntStats) {
+  return (
+    a?.dev === b?.dev &&
+    a?.ino === b?.ino &&
+    a?.mode === b?.mode &&
+    a?.uid === b?.uid &&
+    a?.gid === b?.gid &&
+    a?.size === b?.size &&
+    a?.mtimeNs === b?.mtimeNs
+  );
+}
+
+export function sameVersion(a?: BigIntStats, b?: BigIntStats) {
+  return (
+    sameFileMetadata(a, b) && a?.ctimeNs === b?.ctimeNs && a?.nlink === b?.nlink
+  );
+}
+
+export function openScanReadRoot(
+  path: string,
+  readable = false,
+  versions?: FileVersions,
+  digests?: ReadonlyMap<string, string>,
+) {
   const directoryFlags = readable
     ? fileFlags | constants.O_DIRECTORY
     : searchDirectoryFlags;
@@ -233,7 +276,7 @@ export function openScanReadRoot(path: string, readable = false) {
     parts: string[],
     parents: BigIntStats[],
     use: (path: string) => T,
-    create = false,
+    operation?: "create" | "stat",
   ): T {
     let current = path;
     let parent = rootFd;
@@ -257,7 +300,7 @@ export function openScanReadRoot(path: string, readable = false) {
         current = join(linux ? "/proc/self/fd/" + parent : current, part);
         if (index < parts.length - 1) {
           if (
-            create &&
+            operation === "create" &&
             !lstatSync(fsPath(current), { throwIfNoEntry: false })
           ) {
             try {
@@ -269,14 +312,18 @@ export function openScanReadRoot(path: string, readable = false) {
           }
           if (!linux) {
             // A newly created child changes the parent ctime on Darwin.
-            if (create) {
+            if (operation === "create") {
               const after = metadata(dirname(current));
               verifyIdentity(info, after);
               parents[index] = after;
             }
             continue;
           }
-          const next = openSync(fsPath(current), directoryFlags);
+          // Rechecking a hashed file only requires search permission on its parents.
+          const next = openSync(
+            fsPath(current),
+            operation === "stat" ? searchDirectoryFlags : directoryFlags,
+          );
           if (parent !== rootFd) closeSync(parent!);
           parent = next;
         }
@@ -363,11 +410,36 @@ export function openScanReadRoot(path: string, readable = false) {
         }),
       );
     },
+    statFile(name: string) {
+      const file = this.openFile(name);
+      try {
+        return file?.stat();
+      } finally {
+        file?.close();
+      }
+    },
+    // An obsolete output may be a symlink we can unlink without opening it.
+    outputVersion(name: string) {
+      try {
+        const entry = withLeaf(name.split("/"), [verify()], metadata, "stat");
+        return windows && entry.isFile() ? this.statFile(name) : entry;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        return undefined;
+      }
+    },
+    verifyOutputs() {
+      if (versions)
+        for (const [name, expected] of versions)
+          if (!sameVersion(expected, this.outputVersion(name)))
+            throw new ScanOutputChanged(`${name} changed during publication.`);
+      verify();
+    },
     // Never follow a symlink in an output path. Stage, sync, then rename
     // through the same held parent after verifying the directory chain.
     publishFile(
       relativePath: string,
-      contents: Buffer | null,
+      contents: Buffer | ScanFile | null,
       ownerReadWrite = false,
       observedAtNs?: bigint,
       binding: "path" | "parent" = "path",
@@ -382,15 +454,26 @@ export function openScanReadRoot(path: string, readable = false) {
         "scan-local output",
       ).split("/");
       const parents = [verify()];
-      withLeaf(
+      const replaced = withLeaf(
         parts,
         parents,
         (leaf) => {
+          const tracked = versions?.has(relativePath) ? versions : undefined;
           const checkExisting = (current: string) => {
             const existing = lstatSync(current, {
               bigint: true,
               throwIfNoEntry: false,
             });
+            // A new checkpoint must still be absent. Use descriptor stats
+            // on Windows, where a path lookup reports a different device ID.
+            const version =
+              windows && existing?.isFile() && (tracked || digests)
+                ? this.statFile(relativePath)
+                : existing;
+            if (tracked && !sameVersion(tracked.get(relativePath), version))
+              throw new ScanOutputChanged(
+                `${relativePath} changed before publication.`,
+              );
             if (
               existing &&
               !existing.isFile() &&
@@ -399,7 +482,7 @@ export function openScanReadRoot(path: string, readable = false) {
               throw new Error(
                 `${relativePath}: expected a regular non-symlink file`,
               );
-            return existing;
+            return version;
           };
           const check = () => {
             verify();
@@ -410,8 +493,10 @@ export function openScanReadRoot(path: string, readable = false) {
               : withLeaf(parts, parents, checkExisting);
           };
           if (contents === null) {
-            if (check()) unlinkSync(leaf);
-            return;
+            const entry = check();
+            if (entry) unlinkSync(leaf);
+            tracked?.set(relativePath, undefined);
+            return entry;
           }
           const temp = join(dirname(leaf), ".codex-security-" + randomUUID());
           const fd = openSync(temp, "wx", 0o600);
@@ -422,7 +507,10 @@ export function openScanReadRoot(path: string, readable = false) {
               held.ino !== entry.ino ||
               (!windows && held.dev !== entry.dev)
             )
-              throw new Error("Scan output changed while publishing");
+              throw new ScanOutputChanged(
+                "Scan output changed while publishing",
+              );
+            return held;
           };
           try {
             if (!linux) {
@@ -432,17 +520,44 @@ export function openScanReadRoot(path: string, readable = false) {
             }
             // On Windows this clears the read-only attribute without changing the ACL.
             if (ownerReadWrite) fchmodSync(fd, 0o600);
-            writeFileSync(fd, contents);
+            if (Buffer.isBuffer(contents)) writeFileSync(fd, contents);
+            else {
+              const before = contents.stat();
+              let remaining = before.size;
+              for (const chunk of contents.chunks(
+                Buffer.allocUnsafe(64 * 1024),
+              )) {
+                remaining -= BigInt(chunk.length);
+                if (remaining < 0n) break;
+                writeFileSync(fd, chunk);
+              }
+              if (remaining !== 0n || !sameVersion(before, contents.stat()))
+                throw new ScanOutputChanged("Scan file changed while copying.");
+              fchmodSync(fd, Number(before.mode & 0o777n));
+            }
             if (observedAtNs !== undefined) {
               const seconds = Number(observedAtNs / 1000n) / 1e6;
               futimesSync(fd, seconds, seconds);
             }
             fsyncSync(fd);
-            check();
-            checkFile(metadata(temp));
+            const entry = check();
+            const staged = checkFile(metadata(temp));
             renameSync(temp, leaf);
+            if (tracked) {
+              // Rename can change ctime. Do not claim an intervening edit.
+              const installed = identity(fd);
+              if (
+                installed.size !== staged.size ||
+                installed.mtimeNs !== staged.mtimeNs
+              )
+                throw new ScanOutputChanged(
+                  "Scan output changed while publishing",
+                );
+              tracked.set(relativePath, installed);
+            }
             checkFile(metadata(leaf));
             verify();
+            return entry;
           } finally {
             try {
               const entry = lstatSync(temp, {
@@ -458,8 +573,33 @@ export function openScanReadRoot(path: string, readable = false) {
             }
           }
         },
-        contents !== null,
+        contents === null ? undefined : "create",
       );
+      // Replacing a projection may unlink an alias of a sealed input. Only
+      // accept the resulting ctime change on the same inode with verified bytes.
+      if (!digests || !versions || !replaced || replaced.nlink < 2n) return;
+      for (const [name, before] of versions) {
+        if (!before || !sameVersion(before, replaced)) continue;
+        const digest = digests.get(name);
+        if (!digest) continue;
+        const proof = openScanReadRoot(path);
+        let file;
+        try {
+          verifyIdentity(root, proof.verify());
+          file = proof.openFile(name);
+          if (!file) continue;
+          const after = file.stat();
+          if (
+            sameFileMetadata(before, after) &&
+            after.nlink + 1n === before.nlink &&
+            file.matchesSha256(after, "sha256:" + digest)
+          )
+            versions.set(name, after);
+        } finally {
+          file?.close();
+          proof.close();
+        }
+      }
     },
     // The caller validates the portable relative path before opening it.
     openFile(relativePath: string, binding: "path" | "parent" = "path") {

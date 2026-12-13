@@ -21,25 +21,42 @@ import { coverageReceiptComponents } from "../coverage-publication";
 import { isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
 import { readCompletionArtifact } from "./completion-binding";
-import { checkpointFiles, sourceOrder } from "./completion-parent";
+import {
+  checkpointFiles,
+  sourceOrder,
+  usesExternalCoverage,
+} from "./completion-parent";
 import { workerAttemptsPath, workerArchives } from "./worker-archives";
 import type { savedWorkers } from "./worker-observation";
 import { archivedPath } from "./deep-manifest";
 import { retainedFinding, reviewRows } from "./worker-retention";
 import { selectReducer } from "./reducer-selection";
 import { trustedRoot } from "./finding-artifacts";
+import { stripScanText } from "./scan-text";
 
 type Fields = Record<string, unknown>;
 type RecoveryOptions = {
-  stoppedReason?: string;
   scanMode?: string;
   frozenSourceDigests?: Record<string, string>;
   checkpointHeads?: Record<string, string | null>;
   pendingSnapshots?: ReadonlyMap<string, Buffer>;
-  projectWorkerCoverage?: boolean;
   ignoreInvalidParent?: boolean;
 };
 const dispositions = new Set<unknown>(surfaceDispositionSchema.options);
+
+export function addStoppedReview(
+  review: Fields,
+  outcome: string,
+  message: unknown,
+) {
+  const deferred = Array.isArray(review.deferred) ? review.deferred : [];
+  const reason = stripScanText(
+    `Scan ${outcome}; saved findings and pending review were preserved. ${message ?? ""}`,
+  );
+  const item = { id: "scan-stopped", reason };
+  if (!deferred.some((row) => isDeepStrictEqual(row, item)))
+    review.deferred = [...deferred, item];
+}
 
 // Salvage individual rows independently. A missing receipt can never support
 // a terminal disposition, even when other evidence on the same surface survives.
@@ -399,7 +416,10 @@ export function observeDrafts(
         )
           throw new Error("Saved result belongs to a different scan.");
         if (!location && !name.startsWith("checkpoints/")) {
-          canonicalFiles.set(name, file);
+          canonicalFiles.set(name, {
+            data: file.data,
+            modified: file.modified,
+          });
           continue;
         }
         const digest = hash("sha256", contractJson(value));
@@ -408,10 +428,10 @@ export function observeDrafts(
         files.sources[path] = { digest, observedAtNs: String(file.modified) };
       }
     }
+    return { ...files, heads, canonicalFiles, identity: root.verify() };
   } finally {
     root.close();
   }
-  return { ...files, heads, canonicalFiles };
 }
 
 // Bind replaceable parent files to an immutable checkpoint before the
@@ -425,9 +445,7 @@ function recordParent(
   const body = parseContractJson(manifest.data);
   if (!isRecord(body) || !isRecord(body.scan))
     throw new Error("Invalid saved scan manifest.");
-  const legacy =
-    "coverageRef" in body.scan ||
-    !("review" in body.scan || "reviewState" in body.scan);
+  const legacy = usesExternalCoverage(body.scan);
   let modified = (legacy ? canonicalFiles.get("coverage.json") : manifest)!
     .modified;
   if (heads["."])
@@ -589,7 +607,6 @@ export async function captureSavedResults(
     frozenSourceDigests,
     checkpointHeads = {},
     pendingSnapshots,
-    projectWorkerCoverage = true,
     scanMode,
   } = options;
   const inputs = savedInputs(dir, workers, frozenSourceDigests);
@@ -727,8 +744,8 @@ export async function captureSavedResults(
     );
     const reports: Fields[] = [];
     for (const row of rows) {
-      const finding = retainedFinding(row, id, projectWorkerCoverage);
-      if (id && projectWorkerCoverage && "writeup" in row)
+      const finding = retainedFinding(row, id);
+      if (id && "writeup" in row)
         warnings.push(
           `Skipped worker-local writeup from ${path} during parent publication.`,
         );
@@ -759,7 +776,10 @@ export async function captureSavedResults(
       }
       reports.push(finding);
     }
-    if (id)
+    if (!id) {
+      parent = reports;
+      parentTime = recovered.modifiedMs;
+    } else {
       findings.push(
         ...combineReports(
           parent,
@@ -769,11 +789,6 @@ export async function captureSavedResults(
           reduced,
         ),
       );
-    else {
-      parent = reports;
-      parentTime = recovered.modifiedMs;
-    }
-    if (id && projectWorkerCoverage) {
       // A recorded success alone cannot promote a missing, partial or stale
       // result. Only the selected observation can own an accepted review.
       const digest = (name: string) =>
@@ -830,7 +845,7 @@ export async function captureSavedResults(
           typeof record === "string" ? { question: record } : { ...record };
         if (id) {
           row.workerId = id;
-          if (row.id && projectWorkerCoverage) row.id = id + "/" + row.id;
+          if (row.id) row.id = id + "/" + row.id;
         }
         if (key === "surfaces") {
           row.receiptRefs ??= [];
@@ -840,11 +855,6 @@ export async function captureSavedResults(
       }
     }
   }
-  if (options.stoppedReason !== undefined)
-    (coverage.deferred as Fields[]).push({
-      id: "scan-stopped",
-      reason: options.stoppedReason,
-    });
   let orderBytes: Buffer | undefined;
   if (frozenSourceDigests) Object.assign(preservedSources, frozenSourceDigests);
   else {
@@ -876,7 +886,7 @@ export async function captureSavedResults(
       }
       const root = openScanReadRoot(dir, true);
       try {
-        if (!trustedRoot(dir, root))
+        if (!trustedRoot(dir, root, before.identity))
           throw new Error("Untrusted scan directory during publication.");
         for (const [name, bytes] of before.writes) {
           const existing = readCompletionArtifact(dir, name);
@@ -899,12 +909,4 @@ export async function captureSavedResults(
       }
     },
   };
-}
-
-export async function mergeSavedResults(
-  ...args: Parameters<typeof captureSavedResults>
-) {
-  const captured = await captureSavedResults(...args);
-  await captured.publishCheckpoint();
-  return captured.documents;
 }

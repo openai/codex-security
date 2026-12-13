@@ -3,7 +3,7 @@ import { hash } from "node:crypto";
 import { readFile, utimes } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { importSource } from "./import-module.ts";
+import { mergeSavedResults } from "./support/saved-results.ts";
 import { apiSurface } from "./scan-draft-fixture.ts";
 import {
   finding,
@@ -11,10 +11,6 @@ import {
   savedWorker,
 } from "./scan-identity-recovery-fixture.ts";
 import { writePrivateFile } from "./workbench-command-fixture.ts";
-
-const { mergeSavedResults } = await importSource(
-  "src/workbench/retained-coverage.ts",
-);
 
 function mergeFor(
   root: string,
@@ -28,7 +24,6 @@ function mergeFor(
   };
   return (selection = {}) =>
     mergeSavedResults(root, scanId, binding, workers, [], {
-      stoppedReason: "Stopped",
       scanMode: "deep",
       ...selection,
     });

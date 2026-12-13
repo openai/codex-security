@@ -238,8 +238,8 @@ export function observeWorkers(
         attempts.push(attempts.shift()!);
       for (const attempt of attempts) drafts.push(attempt);
     }
-    root.verify();
-    return { drafts, observations, saved, warnings };
+    const { dev, ino } = root.verify();
+    return { drafts, observations, saved, warnings, identity: { dev, ino } };
   } finally {
     root.close();
   }

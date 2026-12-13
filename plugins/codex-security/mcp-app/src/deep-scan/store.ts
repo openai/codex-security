@@ -553,7 +553,6 @@ export function isTransientPersistenceError(error: unknown): boolean {
         /\bdatabase(?: table| schema)? is (?:locked|busy)\b/i.test(
           diagnostic,
         ) ||
-        /\bsqlite3\.OperationalError:\s*disk I\/O error\b/i.test(diagnostic) ||
         /\b(?:timed? out|deadline exceeded)\b/i.test(diagnostic)
       ) {
         return true;

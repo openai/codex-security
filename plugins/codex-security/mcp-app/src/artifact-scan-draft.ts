@@ -25,6 +25,7 @@ import {
   readArtifactTextWithMetadata,
   replaceArtifactJson,
 } from "./artifact-io.js";
+import { readScanFile } from "./scan-read-root.js";
 import { artifactSchemaDocuments } from "./artifact-contracts.js";
 import { projectArtifactToolSchema } from "./artifact-schema-loader.js";
 import { saveThreatModelDocument } from "./threat-model-document.js";
@@ -1988,7 +1989,7 @@ async function preserveScanDraft(
         if (!receiptPaths.has(key)) receiptPaths.set(key, normalized);
         continue;
       }
-      let source: string;
+      let sourceRoot: string;
       try {
         const location = archivedReceipt(ref) ?? receiptLocation(ref);
         // receiptLocation validated the literal ref for non-archived receipts.
@@ -2001,7 +2002,7 @@ async function preserveScanDraft(
             ),
             { code: "invalid_coverage_receipt_path" },
           );
-        ({ path: source } = await artifactSource(
+        ({ root: sourceRoot } = await artifactSource(
           location.context,
           location.components,
           origin ? "archived coverage receipt" : "saved coverage receipt",
@@ -2107,13 +2108,11 @@ async function preserveScanDraft(
           value === ref ? origin : value,
         );
       } else if (origin) {
-        const location = receiptLocation(ref);
-        const destination = await artifactDestination(
-          location.context,
-          location.components,
-          "retained coverage receipt",
+        // Both names are validated scan-relative paths. Replace the directory
+        // entry so another link to an older copy cannot be overwritten.
+        await readScanFile(sourceRoot, origin, (file, root) =>
+          root.publishFile(normalized, file),
         );
-        await fs.copyFile(source, destination);
       }
       receiptPaths.set(key, normalized);
     }

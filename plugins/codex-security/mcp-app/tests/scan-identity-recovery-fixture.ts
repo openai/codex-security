@@ -1,6 +1,4 @@
-const { mergeSavedResults } = await importSource(
-  "src/workbench/retained-coverage.ts",
-);
+import { mergeSavedResults } from "./support/saved-results.ts";
 const { prepareScanFinalization } = await importPluginSource(
   "src/scan-finalization.ts",
 );
@@ -8,7 +6,7 @@ import assert from "node:assert/strict";
 import { readdir, stat, utimes } from "node:fs/promises";
 import path from "node:path";
 import { readJson } from "./support/json.ts";
-import { importPluginSource, importSource } from "./import-module.ts";
+import { importPluginSource } from "./import-module.ts";
 import type { TestContext } from "node:test";
 import { fixture, type draftFixture } from "./scan-draft-recovery-fixture.ts";
 
@@ -125,8 +123,6 @@ export async function recoverAndFinalize(
   const warnings: string[] = [];
   const merge = (diagnostics: string[], frozen = {}) =>
     mergeSavedResults(recovered.root, scanId, binding, workers, diagnostics, {
-      stoppedReason: "Interrupted",
-      projectWorkerCoverage: false,
       scanMode: normal.context.mode,
       ...frozen,
     });

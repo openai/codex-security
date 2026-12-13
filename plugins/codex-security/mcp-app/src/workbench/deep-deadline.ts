@@ -13,12 +13,11 @@ import {
 import {
   completionScan,
   expectedCoverageMode,
-  readCompletionFile,
   requestedFindingScope,
   verifyManifestBinding,
   workbenchCompletionBinding,
 } from "./completion-binding";
-import { completionDocument } from "./completion-parent";
+import { readCompletionDraft } from "./completion-parent";
 import { observeWorkers } from "./worker-observation";
 import { captureWorkers } from "./retained-workers";
 import { publishStoppedOutputs } from "./stopped-outputs";
@@ -62,17 +61,19 @@ export async function prepareDeepDeadline(
 ) {
   const scan = completionScan(db, id);
   const dir = String(scan.scan_dir);
-  const bytes = readCompletionFile(dir, "scan-manifest.json");
-  const manifest = bytes ? completionDocument(bytes) : undefined;
+  const draftInput = readCompletionDraft(scan);
+  const { bytes, manifest } = draftInput;
   if (manifest ? !isRecord(manifest.scan) : !allowEmpty || bytes) return;
   if (
     !manifest &&
-    !readCompletionFile(dir, "findings.json") &&
-    !readCompletionFile(dir, "checkpoint-head.json")
+    !draftInput.versions.get("findings.json") &&
+    !draftInput.versions.get("checkpoint-head.json")
   ) {
     const workers = observeWorkers(db, scan);
-    if (workers && workers.drafts.length === 0)
-      return async (commit: () => void) => commit();
+    if (workers && workers.drafts.length === 0) {
+      return async (commit: (verify: () => void) => void) =>
+        commit(draftInput.verify);
+    }
   }
   const binding = workbenchCompletionBinding(scan, now);
   const options = {
@@ -204,25 +205,21 @@ export async function prepareDeepDeadline(
     String(scan.completion_warnings_json),
   ) as string[];
   warnings.push(...plan.warnings, ...prepared.warnings);
-  return async (commit: () => void) => {
-    try {
-      await publishStoppedOutputs(
-        prepared,
-        () => plan.publishCheckpoint(),
-        async (root) => {
-          for (const [path, value] of outputs)
-            root.publishFile(path, value, true);
-          root.verify();
-          db.prepare(
-            "UPDATE scans SET completion_warnings_json=? WHERE id=?",
-          ).run(JSON.stringify([...new Set(warnings)]), id);
-          commit();
-        },
-        [...outputs.keys()],
-      );
-    } catch (error) {
-      plan.rollbackCheckpoint();
-      throw error;
-    }
+  return async (commit: (verify: () => void) => void) => {
+    await publishStoppedOutputs(
+      prepared,
+      draftInput.verify,
+      plan.publishCheckpoint,
+      async (root) => {
+        for (const [path, value] of outputs)
+          root.publishFile(path, value, true);
+        root.verify();
+        db.prepare(
+          "UPDATE scans SET completion_warnings_json=? WHERE id=?",
+        ).run(JSON.stringify([...new Set(warnings)]), id);
+        commit(root.verifyOutputs.bind(root));
+      },
+      [...outputs.keys()],
+    );
   };
 }

@@ -8,7 +8,11 @@ import type { ScanManifest } from "../models";
 import { trackingReviewState } from "../sealed-contract";
 import { manifestIsSealed } from "../scan-finalization";
 import { readCompletionFile } from "./completion-binding";
-import { completionDocument } from "./completion-parent";
+import {
+  completionDocument,
+  usesExternalCoverage,
+  isUnpublishedParent,
+} from "./completion-parent";
 import { requireEmptyDrafts } from "./deep-coordinator";
 import { unchangedSelection } from "./retained-workers";
 import { observeWorkers, savedWorkers } from "./worker-observation";
@@ -59,12 +63,7 @@ export function missingParentFindings(
     requireEmptyDrafts(database, id, dir, [], true);
     const bytes = readCompletionFile(dir, "scan-manifest.json");
     const scan = bytes && completionDocument(bytes)?.scan;
-    return (
-      isRecord(scan) &&
-      !manifestIsSealed(scan) &&
-      !("preservedSources" in scan) &&
-      !("preservedCheckpointHeads" in scan)
-    );
+    return isUnpublishedParent(scan);
   } catch {
     return false;
   }
@@ -81,10 +80,9 @@ function recoverableParent(dir: string, id: string) {
     const scan = read("scan-manifest.json")?.scan;
     const findings = read("findings.json");
     if (!isRecord(scan) || !Array.isArray(findings?.findings)) return false;
-    const coverage =
-      "coverageRef" in scan || (!("review" in scan) && !("reviewState" in scan))
-        ? read("coverage.json")
-        : trackingReviewState(scan as unknown as ScanManifest["scan"]);
+    const coverage = usesExternalCoverage(scan)
+      ? read("coverage.json")
+      : trackingReviewState(scan as unknown as ScanManifest["scan"]);
     if (!coverage) return false;
     return (
       !manifestIsSealed(scan) ||

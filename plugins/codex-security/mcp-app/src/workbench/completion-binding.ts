@@ -181,12 +181,8 @@ export function readCompletionArtifact(
     }
     if (before.ctimeNs !== file.stat().ctimeNs)
       throw new Error("Scan artifact changed during completion.");
-    return { data, modified: before.mtimeNs };
+    return { data, modified: before.mtimeNs, stat: before };
   });
-}
-
-export function hasCompletionFile(dir: string, name: string) {
-  return withCompletionFile(dir, name, () => true) === true;
 }
 
 type ScanRoot = ReturnType<typeof openScanReadRoot>;

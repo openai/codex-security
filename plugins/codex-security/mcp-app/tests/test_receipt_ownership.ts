@@ -1,5 +1,8 @@
-const { captureSavedResults, mergeSavedResults, recoverUnsealedCoverage } =
-  await importSource("src/workbench/retained-coverage.ts");
+import {
+  captureSavedResults,
+  mergeSavedResults,
+  recoverUnsealedCoverage,
+} from "./support/saved-results.ts";
 import { readJson } from "./support/json.ts";
 import assert from "node:assert/strict";
 import {
@@ -123,11 +126,7 @@ async function recoverCoverage(
     coverageMode: "deep_repository",
   };
   const merge = (options = {}) =>
-    mergeSavedResults(f.root, scanId, binding, [worker], [], {
-      stoppedReason: "interrupted",
-      projectWorkerCoverage: false,
-      ...options,
-    });
+    mergeSavedResults(f.root, scanId, binding, [worker], [], options);
   const [{ scan }, , coverage] = await merge();
   const [, , replay] = await merge({
     frozenSourceDigests: scan.preservedSources,
@@ -180,11 +179,7 @@ for (const layout of ["flat", "output"]) {
           },
         ],
         [],
-        {
-          stoppedReason: "interrupted",
-          scanMode: "deep",
-          ...options,
-        },
+        { scanMode: "deep", ...options },
       );
       await captured.publishCheckpoint();
       return {
