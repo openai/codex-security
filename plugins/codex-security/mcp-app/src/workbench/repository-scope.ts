@@ -226,6 +226,7 @@ export function repositoryOwner(
   rows.setReadBigInts(true);
   let historical = false,
     recorded = false,
+    missingOwner = false,
     mismatch = false,
     predates = true;
   let generation: string | null = null;
@@ -258,7 +259,10 @@ export function repositoryOwner(
       !historyPredates(live, [row.started_at, row.created_at])
     )
       predates = false;
-    if (row.target_device === null && row.target_inode === null) continue;
+    if (row.target_device === null && row.target_inode === null) {
+      missingOwner = true;
+      continue;
+    }
     if (row.target_device === null || row.target_inode === null) return;
     recorded = true;
     // Linux device numbers may change across remounts. A verified Git
@@ -290,6 +294,15 @@ export function repositoryOwner(
     if (!stored && !generation && !predates) return;
   }
   if (!live) return { historical, generation: null };
+  // A macOS checkout may have been offline during migration. Authenticate
+  // its old digest only with the same strict owner evidence as migration 84.
+  if (
+    process.platform === "darwin" &&
+    live.previous !== live.generation &&
+    (stored === live.previous || generation === live.previous) &&
+    (mismatch || missingOwner)
+  )
+    return;
   // Keep a surviving older bucket visible until the migration has verified
   // the device and inode evidence for upgrading every linked worktree.
   const previous = database
@@ -389,9 +402,9 @@ export function repositoryScopeReader(
         live.relative !== "." &&
         !database
           .prepare(
-            "SELECT 1 FROM scans WHERE repository_generation = ? LIMIT 1",
+            "SELECT 1 FROM scans WHERE repository_generation IN (?, ?) LIMIT 1",
           )
-          .get(live.generation)
+          .get(live.generation, live.previous)
       ) {
         path = live.root;
         target = targetAt(path);

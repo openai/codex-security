@@ -640,17 +640,17 @@ describe("scan target normalization", () => {
         "process.stdout.write(readFileSync(0));",
       ].join("\n"),
     );
-    git(
-      repo,
-      "config",
-      "filter.capture.clean",
-      `${JSON.stringify(process.execPath.replaceAll("\\", "/"))} ${JSON.stringify(filter.replaceAll("\\", "/"))}`,
-    );
+    const command = `${JSON.stringify(process.execPath.replaceAll("\\", "/"))} ${JSON.stringify(filter.replaceAll("\\", "/"))}`;
+    git(repo, "config", "filter.capture.clean", command);
     await utimes(join(repo, "src", "app.ts"), new Date(0), new Date(0));
 
     const result = validateCommittedDiffWithCredentialConfig(repo);
 
     expect(result.status).not.toBe(0);
+    // A touched file needs a clean comparison, never a checkout conversion.
+    git(repo, "config", "filter.capture.smudge", command);
+    git(repo, "config", "--unset", "filter.capture.clean");
+    expect(validateCommittedDiffWithCredentialConfig(repo).status).toBe(0);
     expect(existsSync(executed)).toBe(false);
     expect(existsSync(leaked)).toBe(false);
   });

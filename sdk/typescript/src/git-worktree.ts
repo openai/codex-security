@@ -10,30 +10,54 @@ export function worktreeConfig(args: readonly string[]) {
     return;
   const prefix = args.slice(0, i);
   return {
-    query: [...prefix, "config", "--name-only", "--null", "--list"],
-    command: (keys: Buffer) => [
+    // All callers set core.fsmonitor=false. Include it so --get-regexp
+    // succeeds even in a checkout with no filter commands. Match only the
+    // prefix here. A locale-aware Git regex can skip undecodable driver names.
+    query: [
       ...prefix,
-      ...worktreeOptions(keys),
+      "config",
+      "--null",
+      "--get-regexp",
+      "^(core\\.fsmonitor$|filter\\.)",
+    ],
+    command: (config: Buffer) => [
+      ...prefix,
+      ...worktreeOptions(config, args[i] === "apply"),
       ...args.slice(i),
     ],
   };
 }
 
-function worktreeOptions(keys: Buffer) {
+function worktreeOptions(config: Buffer, writesFiles: boolean) {
   const options = ["-c", "core.hooksPath=/dev/null"];
-  const names = new Set<string>();
-  for (const key of keys.toString("latin1").split("\0")) {
-    const driver = /^(filter\..*)\.(?:clean|process|smudge)$/s.exec(key)?.[1];
-    if (driver === undefined) continue;
+  const commands = new Map<string, Set<string>>();
+  for (const record of config.toString("latin1").split("\0")) {
+    const split = record.indexOf("\n");
+    const key = split < 0 ? record : record.slice(0, split);
+    const match = /^(filter\..*)\.(clean|process|smudge)$/s.exec(key);
+    if (!match) continue;
+    const driver = match[1]!;
+    const command = match[2]!;
     const bytes = Buffer.from(driver, "latin1");
     if (driver.includes("=") || !isUtf8(bytes))
       throw new Error("Cannot override the configured Git filter.");
-    names.add(bytes.toString());
+    const name = bytes.toString();
+    const active = commands.get(name) ?? new Set<string>();
+    if (split >= 0 && split + 1 < record.length) active.add(command);
+    else active.delete(command);
+    commands.set(name, active);
   }
-  // A required driver with no command fails only if Git needs conversion.
-  for (const name of names) {
-    for (const setting of ["clean=", "process=", "smudge=", "required=true"])
+  for (const [name, active] of commands) {
+    for (const setting of ["clean=", "process=", "smudge="])
       options.push("-c", name + "." + setting);
+    // Never unset an existing required flag. Read-only comparisons don't
+    // need smudge, but a patch application can also write worktree files.
+    if (
+      active.has("clean") ||
+      active.has("process") ||
+      (writesFiles && active.has("smudge"))
+    )
+      options.push("-c", name + ".required=true");
   }
   return options;
 }
