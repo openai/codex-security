@@ -181,6 +181,13 @@ for command discovery and output formats.
 | A macOS helper reports `different Team IDs`              | Update the affected CLI or plugin. For a pinned version, select a compatible [helper Node runtime](../sdk/typescript/docs/cli.md#helper-node-runtime).  |
 | Authentication fails on a headless machine               | Use [device or SSH login](../sdk/typescript/docs/cli.md#authentication), or configured API credentials for CI.                                          |
 
+Deep Scan workers save results through a separate MCP server, `cs_artifacts`.
+If Deep Scan reports that `cs_artifacts.record_codex_security_scan_draft` is
+unavailable, check the tool filters for that server. If your organization
+restricts MCP servers, ask your administrator to verify the executable and
+ordered arguments shown in the error against the trusted plugin installation
+and the MCP allowlist. Workers can save results with read-only file access.
+
 ## Recover an interrupted task
 
 If Codex stops waiting for a Deep Scan in chat, ask it to continue the same
