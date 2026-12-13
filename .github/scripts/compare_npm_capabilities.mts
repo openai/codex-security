@@ -1,7 +1,6 @@
 // Compare two npm archives using integrity values from reviewed lockfiles.
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import { posix, win32 } from "node:path";
-import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { gunzipSync } from "node:zlib";
 
@@ -16,37 +15,29 @@ export async function download(name: string, version: string): Promise<Buffer> {
     throw new Error("Invalid npm package name");
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version))
     throw new Error("Invalid npm package version");
-  const url =
-    "https://registry.npmjs.org/" +
-    name +
-    "/-/" +
-    posix.basename(name) +
-    "-" +
-    encodeURIComponent(version) +
-    ".tgz";
+  const archive = `${posix.basename(name)}-${encodeURIComponent(version)}.tgz`;
+  const url = `https://registry.npmjs.org/${name}/-/${archive}`;
   const response = await fetch(url, {
     redirect: "error",
     signal: AbortSignal.timeout(30_000),
   });
-  if (!response.ok || !response.body)
+  if (!response.ok || !response.body) {
+    await response.body?.cancel();
     throw new Error("Registry returned HTTP " + response.status);
-  const reader = response.body.getReader();
+  }
+  if (Number(response.headers.get("Content-Length")) > MAX_COMPRESSED) {
+    await response.body.cancel();
+    throw new Error("Archive exceeds compressed-byte limit");
+  }
   const chunks: Uint8Array[] = [];
   let length = 0;
-  try {
-    if (Number(response.headers.get("Content-Length")) > MAX_COMPRESSED)
+  for await (const chunk of response.body) {
+    length += chunk.length;
+    if (length > MAX_COMPRESSED)
       throw new Error("Archive exceeds compressed-byte limit");
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) return Buffer.concat(chunks, length);
-      length += value.length;
-      if (length > MAX_COMPRESSED)
-        throw new Error("Archive exceeds compressed-byte limit");
-      chunks.push(value);
-    }
-  } finally {
-    await reader.cancel();
+    chunks.push(chunk);
   }
+  return Buffer.concat(chunks, length);
 }
 
 function verifySRI(data: Buffer, expected: string) {
@@ -55,10 +46,7 @@ function verifySRI(data: Buffer, expected: string) {
   const algorithm = expected.split("-")[0];
   if (algorithm !== "sha256" && algorithm !== "sha512")
     throw new Error("Only SHA-256 and SHA-512 SRI are supported");
-  if (
-    algorithm + "-" + createHash(algorithm).update(data).digest("base64") !==
-    expected
-  )
+  if (`${algorithm}-${hash(algorithm, data, "base64")}` !== expected)
     throw new Error("SRI mismatch");
 }
 
@@ -247,13 +235,13 @@ const patterns = {
   "process-execution":
     /(?:node:)?child_process|\b(?:Bun\.spawn|Deno\.Command)\b/g,
   network:
-    /(?:node:)?(?:https?|http2|net|tls|dgram|dns)(?=['"])|\b(?:fetch|WebSocket|XMLHttpRequest)\s*\(/g,
+    /(?<=['"`])(?:node:)?(?:https?|http2|net|tls|dgram|dns(?:\/promises)?)(?=['"`])|\b(?:fetch|WebSocket|XMLHttpRequest)\s*\(/g,
   filesystem:
-    /(?:node:)?fs(?:\/promises)?(?=['"])|\bDeno\.(?:read|write|open)\w*/g,
+    /(?<=['"`])(?:node:)?fs(?:\/promises)?(?=['"`])|\bDeno\.(?:read|write|open)\w*/g,
   environment:
     /\b(?:process|Bun)\.env(?:\.[A-Za-z_][A-Za-z0-9_]*)?|\bDeno\.env\b/g,
   "dynamic-code":
-    /\beval\s*\(|\bnew\s+Function\s*\(|(?:node:)?vm(?=['"])|\bprocess\.dlopen\b/g,
+    /\beval\s*\(|\bnew\s+Function\s*\(|(?<=['"`])(?:node:)?vm(?=['"`])|\bprocess\.dlopen\b/g,
   "dynamic-module": /\b(?:require|import)\s*\(\s*[^'"\s)]/g,
 };
 const nodeShebang =
@@ -273,7 +261,7 @@ function fileCapabilities(files: Map<string, Buffer>) {
   let matchCount = 0;
   for (const [file, contents] of files) {
     const suffix = posix.extname(file).toLowerCase();
-    digests.set(file, createHash("sha256").update(contents).digest("hex"));
+    digests.set(file, hash("sha256", contents));
     if (
       /^\.(?:node|so|dll|dylib|exe|wasm)$/.test(suffix) ||
       nativeHeader(contents)
@@ -506,7 +494,7 @@ function mapChanges(before: Fields, after: Fields) {
   return changes;
 }
 function additions(before: Set<string>, after: Set<string>) {
-  return [...after].filter((key) => !before.has(key)).sort();
+  return [...after.difference(before)].sort();
 }
 function addedSignals(before: Snapshot, after: Snapshot) {
   return [...after.signals.keys()]
@@ -601,10 +589,7 @@ export async function review(args: string[]) {
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
-) {
+if (import.meta.filename === process.argv[1]) {
   const result = await review(process.argv.slice(2));
   console.log(JSON.stringify(result, null, 2));
   if (result.status !== "inspected") process.exitCode = 1;
