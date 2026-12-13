@@ -57,6 +57,7 @@ import {
   sourceMetadata,
   walk,
   windows,
+  gitPathResolver,
 } from "./inventory-paths.ts";
 import { createSourceSampler, renderTextPreview } from "./source-preview.ts";
 
@@ -1036,8 +1037,12 @@ export async function directoryPaths(
   );
   const found = new Set<string>(),
     matching = new Map<string, boolean>();
+  const resolvePath = gitPathResolver(
+    repository,
+    (await git(repository, ["config", "--bool", "core.ignorecase"])).stdout,
+  );
   for (const name of listing) {
-    const parts = name.split("/");
+    const parts = resolvePath(name);
     if (parts.some((part) => sourceMetadata.has(part))) continue;
     if (parts.length <= depth) continue;
     if (depth) {

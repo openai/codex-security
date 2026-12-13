@@ -2,7 +2,11 @@ import type { DatabaseSync } from "node:sqlite";
 import { parseJson } from "../helpers/json";
 import { truncateUtf8 } from "../helpers/source-preview";
 import { iterateRows } from "./sqlite-rows";
-import { databaseDecoder, readHistory, usesScanAdmissions } from "./database";
+import {
+  databaseDecoder,
+  readHistory,
+  requireSupportedHistory,
+} from "./database";
 import { repositoryScope, scanFilter } from "./repository-scope";
 import { findingGroups, indexedScans, type ScanFilter } from "./finding-groups";
 import { resolveScanId } from "./scan-thread";
@@ -29,7 +33,7 @@ const sources = (scope: ScanFilter) => `
     )
     WHERE s.id != ? AND s.status = 'complete'
   )
-  SELECT r.group_key,json_object(
+  SELECT json_object('generation',r.group_key,
     'findingId', f.id, 'fingerprint', f.fingerprint, 'ruleId', f.rule_id,
     'anchor', f.identity_anchor, 'instance', f.identity_instance,
     'title', o.title, 'summary', o.summary, 'reason', t.note,
@@ -45,6 +49,7 @@ const sources = (scope: ScanFilter) => `
   ORDER BY r.updated DESC, r.completed DESC, r.scan_id DESC, r.finding_id DESC`;
 
 type Preview = {
+  generation: string;
   findingId: string;
   fingerprint: string;
   ruleId: string;
@@ -68,9 +73,7 @@ export function reviewedFeedback(
   targetId: string,
 ) {
   const scope = scanFilter(generation, targetId);
-  const index = findingGroups(database, scope);
-  if (!index) throw new Error("Could not order saved finding decisions.");
-  const { root, groups, times } = index;
+  const { root, groups, times } = findingGroups(database, scope);
   if (
     ![...groups.values()].some(
       (group) => group.decision?.reason === "false_positive",
@@ -89,6 +92,7 @@ export function reviewedFeedback(
   ])) {
     // SQLite JSON quoting preserves text after embedded NULs on Node 22.
     const {
+      generation,
       anchor,
       instance,
       title,
@@ -99,7 +103,7 @@ export function reviewedFeedback(
       endLine,
       ...source
     } = parseJson(String(row.preview)) as Preview;
-    const group = root(String(row.group_key), source.findingId);
+    const group = root(generation, source.findingId);
     const decision = groups.get(group)?.decision;
     if (decision?.status !== "closed" || decision.reason !== "false_positive")
       continue;
@@ -124,7 +128,7 @@ export function reviewedFeedback(
 
 export function scanFeedback(path: string, requested: string) {
   return readHistory(path, (database) => {
-    if (usesScanAdmissions(database)) return { requiresCompatibility: true };
+    requireSupportedHistory(database);
     const scanId = resolveScanId(database, requested);
     const row = database
       .prepare(
