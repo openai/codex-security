@@ -1,14 +1,13 @@
+import { iterateRows } from "./sqlite-rows";
 import { lstatSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { sameFile } from "../helpers/inventory-paths";
-import { DeferredRepositoryRepair } from "./migrations";
 import { repositoryScope } from "./repository-scope";
 import { resolvedPathText } from "../helpers/helper-files";
-import { databaseEncoding, openWorkbenchDatabase } from "./database";
+import { databaseEncoding, readHistory } from "./database";
 import { caseFold, folderName, stripScanText } from "./scan-text";
-import { scanStartKey, scanSummary } from "./scan-summary";
-import { transaction } from "./transaction";
+import { scanStartKey, scanSummary, scanSummaryColumns } from "./scan-summary";
 
 export type ScanList = {
   scanId?: string;
@@ -24,52 +23,7 @@ export type ScanList = {
   limit?: number;
 };
 
-// Node 22 truncates SQLite text at embedded NULs, including in saved names.
-const textColumns = [
-  "id",
-  "name",
-  "parent_scan_id",
-  "continuation_thread_id",
-  "target_id",
-  "target_path",
-  "target_revision",
-  "target_summary",
-  "mode",
-  "scope",
-  "scan_dir",
-  "model",
-  "reasoning_effort",
-  "status",
-  "phase",
-  "handoff_status",
-  "canceled_at",
-  "started_at",
-  "updated_at",
-  "completed_at",
-  "log_completed_at",
-  "cost_json",
-  "completion_warnings_json",
-]
-  .map((column) => `CAST(scans.${column} AS BLOB) AS ${column}`)
-  .join(", ");
-const columns = `${textColumns},
-  scans.recipe_json IS NOT NULL AS recipe_available,
-  lifecycle.snapshot AS lifecycle_json,
-  progress.reportable_findings_count, progress.scope_file_count,
-  progress.review_items_completed, progress.review_items_total,
-  CAST(progress.updated_at AS BLOB) AS progress_updated_at,
-  (SELECT COUNT(*) FROM finding_occurrences WHERE scan_id = scans.id) AS finding_count`;
-
 function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
-  // Unscanned checkouts can defer target backfill to Python. Filtering before
-  // that repair would silently hide older scans in the same history.
-  if (
-    database
-      .prepare("SELECT 1 FROM scans WHERE target_id IS NULL LIMIT 1")
-      .get()
-  )
-    return { requiresPython: true };
-
   const filters: string[] = [];
   const values: SQLInputValue[] = [];
   const decoder = new TextDecoder(databaseEncoding(database), {
@@ -190,11 +144,11 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
         );
   if (limit !== undefined) values.push(limit, offset);
   const select =
-    database.prepare(`SELECT ${columns}${worktreeColumn} ${from} ORDER BY ${order}, scans.id ${completed ? "DESC" : "ASC"}
+    database.prepare(`SELECT ${scanSummaryColumns}${worktreeColumn} ${from} ORDER BY ${order}, scans.id ${completed ? "DESC" : "ASC"}
     ${limit === undefined ? "" : "LIMIT ? OFFSET ?"}`);
   select.setReadBigInts(true);
   const scans = [];
-  for (const row of select.iterate(...values)) {
+  for (const row of iterateRows(select, values)) {
     if (requiresPython) return { requiresPython: true };
     for (const [column, value] of Object.entries(row)) {
       if (value instanceof Uint8Array) row[column] = decoder.decode(value);
@@ -243,19 +197,7 @@ export async function listScans(path: string, request: ScanList) {
   // Browsing a fresh profile must not initialize persistent history.
   if (!lstatSync(path, { throwIfNoEntry: false }))
     return page([], 0, limit, offset);
-  const database = await openWorkbenchDatabase(path, {
-    deferred: true,
-    requireRepository: Boolean(request.repository),
-  }).catch((error: unknown) => {
-    if (error instanceof DeferredRepositoryRepair) return undefined;
-    throw error;
-  });
-  if (!database) return { requiresPython: true };
-  try {
-    return transaction(database, "BEGIN", () =>
-      readPage(database, request, limit),
-    );
-  } finally {
-    database.close();
-  }
+  return readHistory(path, Boolean(request.repository), (database) =>
+    readPage(database, request, limit),
+  );
 }
