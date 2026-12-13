@@ -682,6 +682,13 @@ function workerPaths(context: ArtifactContext) {
   };
 }
 
+export function closesCandidate(surface: Record<string, unknown>): boolean {
+  return (
+    surface.disposition === "rejected" ||
+    surface.disposition === "not_applicable"
+  );
+}
+
 export function recordedScanReceipts(surface: JsonObject): unknown[] {
   const refs = asRecord(surface.provenance)?.scanReceiptRefs ?? [];
   if (!Array.isArray(refs))
@@ -1713,9 +1720,7 @@ async function preserveScanDraft(
     const deferred = result.reviewState.deferred as JsonObject[];
     const dispositions = (result.reviewState.surfaces as JsonObject[]).filter(
       (surface) =>
-        (surface.disposition === "rejected" ||
-          surface.disposition === "not_applicable") &&
-        typeof surface.candidateId === "string",
+        closesCandidate(surface) && typeof surface.candidateId === "string",
     );
     const candidateRows = [...deferred, ...dispositions];
     for (const pending of source.reviewState.deferred) {
@@ -2141,11 +2146,7 @@ function completedCandidateIds(
       const id = findingCandidateId(finding);
       if (id !== undefined) completed.add(id);
     }
-    const dispositions = source.reviewState.surfaces.filter(
-      (surface) =>
-        surface.disposition === "rejected" ||
-        surface.disposition === "not_applicable",
-    );
+    const dispositions = source.reviewState.surfaces.filter(closesCandidate);
     for (const surface of dispositions) {
       const id = surface.candidateId;
       if (typeof id === "string" && !observed.has(id)) completed.add(id);

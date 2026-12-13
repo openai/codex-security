@@ -17,7 +17,10 @@ import {
   portableRelativePath,
 } from "../contract-values";
 import { surfaceDispositionSchema } from "../artifact-contracts";
-import { coverageReceiptComponents } from "../coverage-publication";
+import {
+  coverageReceiptComponents,
+  recordReceiptPath,
+} from "../coverage-publication";
 import { isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
 import { readCompletionArtifact } from "./completion-binding";
@@ -138,10 +141,7 @@ export function recoverUnsealedCoverage(
                 const file = root.openFile(name);
                 if (!file) throw new Error("missing scan artifact");
                 file.close();
-                const previous = paths.get(name.toLowerCase());
-                if (previous && previous !== name)
-                  throw new Error("duplicate artifact path");
-                paths.set(name.toLowerCase(), name);
+                recordReceiptPath(paths, name);
                 refs.push(name);
               } catch (error) {
                 warnings.push(

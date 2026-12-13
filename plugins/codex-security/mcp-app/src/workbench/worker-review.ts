@@ -1,4 +1,5 @@
 import { basename, dirname } from "node:path";
+import { recordReceiptPath } from "../coverage-publication";
 import { isRecord } from "../record";
 import type { openScanReadRoot } from "../scan-read-root";
 import { trackingPortableRelativePath } from "../tracking-contract-compat";
@@ -12,6 +13,7 @@ export function prepareWorkerReview(
   active: string,
   review: Record<string, unknown>,
   warnings: string[],
+  unsealedPaths: Map<string, string> | undefined,
 ) {
   const prefix =
     (basename(active) === "output" ? dirname(active) : active) + "/";
@@ -92,6 +94,7 @@ export function prepareWorkerReview(
               : [path + "/" + refPath, refPath];
           const ref = options.find(exists);
           if (!ref) throw new Error("missing artifact");
+          if (unsealedPaths) recordReceiptPath(unsealedPaths, ref);
           refs.push(ref);
         } catch (error) {
           warnings.push(
