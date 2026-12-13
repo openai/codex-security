@@ -58,15 +58,17 @@ function pinDirectory(
   handles: Map<string, number>,
 ) {
   if (handles.has(name) || dirname(name) === name) return;
+  // Windows holds its current directory open without delete sharing.
+  // The lookup is synchronous, so that handle lives through the mutation.
+  if (relative(name, realpathSync.native(".")) === "") {
+    verifyIdentity(expected, metadata("."));
+    return;
+  }
   const fd = openSync(fsPath(name), constants.O_RDONLY | exclusive);
   handles.set(name, fd);
   const held = identity(fd);
-  // Some Node versions return only the low word of the volume ID via fstat.
-  if (
-    !held.isDirectory() ||
-    held.ino !== expected.ino ||
-    BigInt.asUintN(32, held.dev) !== BigInt.asUintN(32, expected.dev)
-  )
+  // As for file reads, compare volume IDs only between path lookups.
+  if (!held.isDirectory() || held.ino !== expected.ino)
     throw new Error("Scan directory changed while locking");
   verifyIdentity(expected, metadata(name));
   // A runtime ignoring the flag must never silently allow unlocked writes.

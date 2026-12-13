@@ -1272,6 +1272,66 @@ export async function validateDirectoryLinks(
   }
 }
 
+// Bun on Windows ignores libuv's exclusive-open flag. Run the two in-process
+// artifact mutations with the same trusted Node executable as the workbench.
+export async function scanArtifactWriter(
+  directory: string,
+  options?: WorkbenchCommandOptions,
+) {
+  if (process.platform !== "win32" || !process.versions["bun"])
+    return contractHelper();
+  const pluginRoot = await bundledPluginRoot();
+  const node = await workbenchNode({
+    environment: process.env,
+    ...options,
+    pluginRoot,
+    protectedRoot: [directory, options?.protectedRoot ?? []].flat(),
+  });
+  const entry = join(pluginRoot, "mcp", "helpers.mjs");
+  async function invoke(
+    operation: "identify" | "restore" | "project",
+    args: readonly string[],
+    input?: Uint8Array,
+    signal?: AbortSignal,
+  ) {
+    const result = await runCodexCommand(
+      { command: node.executable },
+      [
+        "--input-type=module",
+        "-e",
+        `import {readFileSync} from "node:fs";
+         import {pathToFileURL} from "node:url";
+         const [operation, entry, path, device, inode, name] = process.argv.slice(1);
+         const {default: helper} = await import(pathToFileURL(entry).href);
+         if (operation === "identify") process.stdout.write(JSON.stringify(helper.scanRestorationIdentity(path)));
+         else if (operation === "project") process.stdout.write(await helper.projectSavedModel(path));
+         else await helper.restoreScanArtifact([path, device, inode], name, readFileSync(0));`,
+        "--",
+        operation,
+        entry,
+        ...args,
+      ],
+      { SystemRoot: process.env["SystemRoot"] },
+      input,
+      signal,
+    );
+    if (!result.success)
+      throw new Error(result.stderr || "Failed to write the scan artifact.");
+    return result.stdout;
+  }
+  return {
+    scanRestorationIdentity: async (path: string) =>
+      JSON.parse(await invoke("identify", [path], undefined, options?.signal)),
+    projectSavedModel: (path: string, signal?: AbortSignal) =>
+      invoke("project", [path], undefined, signal),
+    restoreScanArtifact: (
+      identity: readonly string[],
+      name: string,
+      contents: Uint8Array,
+    ) => invoke("restore", [...identity, name], contents),
+  };
+}
+
 export async function prepareScanArtifactRestorer(
   options: WorkbenchCommandOptions,
   scanDirectory: string,
@@ -1280,9 +1340,9 @@ export async function prepareScanArtifactRestorer(
   try {
     // Bind the SDK-owned writer to this directory before follow-up work
     // can change any sealed files, even when using an external plugin.
-    const helper = await contractHelper();
+    const helper = await scanArtifactWriter(scanDirectory, options);
     throwIfSignalAborted(options.signal);
-    const identity = helper.scanRestorationIdentity(scanDirectory);
+    const identity = await helper.scanRestorationIdentity(scanDirectory);
     if (!identity)
       throw new Error("Artifact restoration setup returned invalid output.");
     return {
