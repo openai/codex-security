@@ -8,7 +8,7 @@ import {
 import { isRecord } from "../record";
 import { databaseEncoding, requireSqliteText } from "./database";
 import { withScanCompletionLock } from "./completion-lock";
-import { scanUuid } from "../workbench-arguments";
+import { requireUuid } from "./scan-owner";
 import { resolveScanId } from "./scan-thread";
 import { transaction } from "./transaction";
 
@@ -71,8 +71,7 @@ export async function setScanCostLimit(
 ) {
   if (!isRecord(payload) || typeof payload.scanId !== "string")
     throw new Error("set-scan-cost-limit requires payload.scanId.");
-  const scanId = scanUuid(payload.scanId);
-  if (!scanId) throw new Error("scan-id must be a UUID.");
+  const scanId = requireUuid(payload.scanId, "scan-id");
   const limit =
     typeof payload.maxCostUsd === "bigint"
       ? Number(payload.maxCostUsd)

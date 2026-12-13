@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+import { optionalText } from "./scan-text";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { expandHome } from "../helpers/resolve-security-md";
 import { resolvedPathText } from "../helpers/helper-files";
@@ -7,9 +9,9 @@ import type { DatabaseSync } from "node:sqlite";
 import { ancestors } from "../helpers/inventory-paths";
 import { parseJson, requireFiniteNumbers } from "../helpers/json";
 import { withWorkbenchDatabase } from "./database";
-import { gitGeneration } from "./git-generation";
+import { filesystemId, gitGeneration } from "./git-generation";
 import { stableTargetId } from "./repository-migrations";
-import { repositoryOwner } from "./repository-scope";
+import { repositoryOwner, setupTools } from "./repository-scope";
 import { requireUuid } from "./scan-owner";
 import {
   scanResult,
@@ -21,7 +23,6 @@ import {
   diffSummary,
   inspectSetup,
   inspectTarget,
-  optionalText,
   type Setup,
 } from "./setup-inspection";
 import { dataVersion, transaction } from "./transaction";
@@ -63,56 +64,86 @@ export type WorkspaceSetup = Partial<Setup> & {
 };
 
 // Prepare in the caller's database snapshot. Register only while holding the
-// writer lock and after verifying that the snapshot is still current.
+// writer lock. Recheck ownership if another connection committed meanwhile.
 export function targetBinding(
   database: DatabaseSync,
   target: Inspected["setup"]["target"],
-  tools: Inspected["tools"],
+  inspected: Inspected["tools"],
 ) {
+  const version = dataVersion(database);
   const { targetPath: path, targetMetadata } = target;
   const original = statSync(path, { bigint: true });
-  const id = tools.target?.id ?? stableTargetId(path);
+  const id = inspected.target?.id ?? stableTargetId(path);
   let root = path;
   for (const parent of ancestors(path))
     if (lstatSync(join(parent, ".git"), { throwIfNoEntry: false }))
       root = parent;
   const live = targetMetadata.isGit
-    ? gitGeneration(path, tools.git, tools.stat)
+    ? gitGeneration(path, inspected.git, inspected.stat)
     : undefined;
   if (targetMetadata.isGit && !live)
     throw new Error("Cannot establish the selected Git checkout identity.");
-  const owner = repositoryOwner(
-    database,
-    id,
-    path,
-    tools.target?.identity ?? null,
-    live,
-    "register",
-  );
-  if (!owner || (owner.historical && !tools.target)) {
-    throw new Error(
-      "The repository checkout at " +
-        path +
-        " no longer matches its recorded security scan history; refusing to reuse its target.",
+  function checkedOwner(tools: Inspected["tools"]) {
+    const owner = repositoryOwner(
+      database,
+      id,
+      path,
+      tools.target?.identity ?? null,
+      live,
+      "register",
+    );
+    if (!owner || (owner.historical && !tools.target)) {
+      throw new Error(
+        "The repository checkout at " +
+          path +
+          " no longer matches its recorded security scan history; refusing to reuse its target.",
+      );
+    }
+    return owner;
+  }
+  const prepared = checkedOwner(inspected);
+  const { generation } = prepared;
+  const changed =
+    "The repository target changed while it was being registered.";
+  function verify() {
+    if (!current()) throw new Error(changed);
+    if (dataVersion(database) === version)
+      return { tools: inspected, owner: prepared };
+    const tools = setupTools(path, database);
+    if (
+      tools.git !== inspected.git ||
+      tools.stat !== inspected.stat ||
+      (inspected.target
+        ? !isDeepStrictEqual(inspected.target, tools.target)
+        : tools.target &&
+          (tools.target.id !== id || tools.target.identity !== generation))
+    )
+      throw new Error(changed);
+    const owner = checkedOwner(tools);
+    if (owner.generation !== generation) throw new Error(changed);
+    return { tools, owner };
+  }
+  function current() {
+    const stat = statSync(path, { bigint: true });
+    return (
+      (!live || live.current()) &&
+      original.dev === stat.dev &&
+      original.ino === stat.ino &&
+      realpathSync
+        .native(path, { encoding: "buffer" })
+        .equals(Buffer.from(path))
     );
   }
-  const { generation } = owner;
   return {
     id,
     generation,
     original,
+    device: filesystemId(original.dev),
+    inode: filesystemId(original.ino),
+    current,
+    verify,
     register(timestamp: string) {
-      const current = statSync(path, { bigint: true });
-      if (
-        original.dev !== current.dev ||
-        original.ino !== current.ino ||
-        !realpathSync
-          .native(path, { encoding: "buffer" })
-          .equals(Buffer.from(path))
-      )
-        throw new Error(
-          "The repository target changed while it was being registered.",
-        );
+      const { tools, owner } = verify();
       if (tools.target) {
         // Do not infer a missing historical boundary from today's checkout.
         const previous = tools.target.root;
@@ -140,10 +171,7 @@ export function targetBinding(
               id,
               path,
             );
-          if (!result.changes)
-            throw new Error(
-              "The repository target changed while it was being registered.",
-            );
+          if (!result.changes) throw new Error(changed);
         }
         return;
       }
@@ -210,6 +238,34 @@ function setupState(
   };
 }
 
+export function savedSetup(db: DatabaseSync, id: string) {
+  // JSON avoids truncating context or title strings at an embedded NUL.
+  const row = db
+    .prepare(
+      `SELECT json_object(
+      'submitted',submitted,'threadId',thread_id,'targetPath',target_path,
+      'targetId',target_id,'updatedAt',updated_at,'mode',default_mode,'scope',default_scope,
+      'diffTargetKind',diff_target_kind,'diffBaseRevision',diff_base_revision,
+      'diffHeadRevision',diff_head_revision,'diffContentDigest',diff_content_digest,
+      'targetSummary',target_summary,'userContext',user_context,'targetTitle',target_title,
+      'activeScanId',active_scan_id,'config',deep_scan_config_json,
+      'unvalidated',target_path_unvalidated,'rejectedRoots',rejected_checkout_roots_json
+    ) AS data FROM workspaces WHERE id=?`,
+    )
+    .get(id);
+  if (!row)
+    throw new Error(
+      "Codex Security workspace not found. Reopen it to continue.",
+    );
+  return JSON.parse(String(row.data), (_, v) =>
+    v === null ? undefined : v,
+  ) as Omit<WorkspaceSetup, "workspaceId"> & {
+    activeScanId?: string;
+    submitted: number;
+    targetId?: string;
+  };
+}
+
 async function prepare(
   database: DatabaseSync,
   command: WorkspaceCommand,
@@ -219,40 +275,23 @@ async function prepare(
   const create = command === "create-workspace";
   const read = command === "get-workspace";
   const thread = optionalText(args.threadId, 512);
-  if (!create) {
-    const row = database
-      .prepare(
-        "SELECT json_quote(active_scan_id) AS active, thread_id IS ? AS owner FROM workspaces WHERE id = ?",
-      )
-      .get(thread, id);
-    if (!row)
-      throw new Error(
-        "Codex Security workspace not found. Reopen it to continue.",
-      );
-    if (read && args.threadId !== undefined && !row.owner)
+  const previous = create ? undefined : savedSetup(database, id);
+  if (previous) {
+    if (
+      read &&
+      args.threadId !== undefined &&
+      previous.threadId !== (thread ?? undefined)
+    )
       throw new Error("Codex Security workspace not found in this thread.");
-    const active = JSON.parse(String(row.active));
-    if (active !== null) {
+    if (previous.activeScanId !== undefined) {
       if (!read) throw new Error(alreadyStarted);
-      const saved = scanResult(database, active);
+      const saved = scanResult(database, previous.activeScanId);
       if (!saved || saved.scan.workspace_id !== id)
         throw new Error("Codex Security scan not found.");
       return { saved, workspace: workspaceState(database, id) };
     }
   }
-  const previous = create ? null : workspaceState(database, id);
-  const selected =
-    read && previous
-      ? ({
-          targetPath: previous.targetPath,
-          mode: previous.mode,
-          scope: previous.scope,
-          diffTargetKind: previous.diffTarget?.kind,
-          diffBaseRevision: previous.diffTarget?.baseRevision,
-          diffHeadRevision: previous.diffTarget?.headRevision,
-          diffContentDigest: previous.diffTarget?.contentDigest,
-        } as Partial<Setup>)
-      : args;
+  const selected = read ? previous! : args;
   const path = optionalText(selected.targetPath)
     ? selected.targetPath
     : undefined;
@@ -321,7 +360,7 @@ async function prepare(
     ? optionalText(args.targetTitle, 200)
     : changed
       ? target!.displayName
-      : previous!.targetTitle;
+      : (previous?.targetTitle ?? null);
   let summary =
     args.targetSummary !== undefined
       ? optionalText(args.targetSummary, 2400)
@@ -349,6 +388,10 @@ async function prepare(
     now: new Date().toISOString(),
   };
   return () => {
+    if (previous && !isDeepStrictEqual(previous, savedSetup(database, id)))
+      throw new Error(
+        "Codex Security setup changed while it was being saved. Try again.",
+      );
     binding?.register(values.now);
     if (create)
       database
@@ -390,8 +433,6 @@ export async function workspaceCommand(
 ) {
   return withWorkbenchDatabase(path, { deferred: true }, async (database) => {
     // Run Git probes in a read snapshot, without blocking progress writers.
-    // Never write against a different set of checkout or workspace records.
-    const before = dataVersion(database);
     database.exec("BEGIN");
     let prepared;
     try {
@@ -409,12 +450,6 @@ export async function workspaceCommand(
         userContext: results.userContext,
       };
     }
-    return transaction(database, "BEGIN IMMEDIATE", () => {
-      if (dataVersion(database) !== before)
-        throw new Error(
-          "Codex Security setup changed while it was being saved. Try again.",
-        );
-      return prepared();
-    });
+    return transaction(database, "BEGIN IMMEDIATE", prepared);
   });
 }

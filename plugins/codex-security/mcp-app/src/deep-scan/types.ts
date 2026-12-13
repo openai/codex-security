@@ -34,8 +34,13 @@ export type DeepScanWorkerMutation = Omit<
   replaceableFailureKind?: DeepScanReplaceableFailureKind;
 };
 
+export const replaceableFailureKinds = [
+  "policy_refusal",
+  "transient_error",
+  "invalid_discovery_artifacts",
+] as const;
 export type DeepScanReplaceableFailureKind =
-  "policy_refusal" | "transient_error" | "invalid_discovery_artifacts";
+  (typeof replaceableFailureKinds)[number];
 
 /** Durable coordinator operations implemented by the workbench. */
 export type DeepScanStore = Omit<

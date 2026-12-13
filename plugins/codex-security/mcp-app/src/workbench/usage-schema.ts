@@ -21,6 +21,13 @@ const rateWindow = z
     resetsAt: integer.nullable(),
   })
   .nullable();
+const rateLimit = z.strictObject({
+  limitId: z.string(),
+  observedAt: instant,
+  primary: rateWindow,
+  secondary: rateWindow,
+});
+export type RateLimit = z.infer<typeof rateLimit>;
 const shared = {
   source: z.enum(["codex_rollout", "codex_runtime"]),
   completion: z
@@ -35,16 +42,7 @@ const shared = {
     .max(32)
     .refine(unique)
     .optional(),
-  accountRateLimits: z
-    .array(
-      z.strictObject({
-        limitId: z.string(),
-        observedAt: instant,
-        primary: rateWindow,
-        secondary: rateWindow,
-      }),
-    )
-    .optional(),
+  accountRateLimits: z.array(rateLimit).optional(),
 };
 const unavailable = z.strictObject({
   ...shared,

@@ -8,7 +8,7 @@ import { databaseDecoder, readHistory } from "./database";
 import { severityOrder, validPage } from "./finding-index";
 import { findingRelations } from "./finding-relations";
 import { renderFindings } from "./finding-result";
-import { caseFold, stripScanText } from "./scan-text";
+import { caseFold, optionalText, stripScanText } from "./scan-text";
 import { resolveScanId } from "./scan-thread";
 
 export type FindingPageRequest = {
@@ -107,10 +107,8 @@ export function scanFindings(
     0,
   );
   if (occurrenceId !== undefined) {
-    const id = stripScanText(occurrenceId);
+    const id = optionalText(occurrenceId, 256);
     if (!id) throw new Error("occurrence-id is required.");
-    if ([...id].length > 256)
-      throw new Error("Text value must be no longer than 256 characters.");
     if (!rows.some((row) => row.id === id)) {
       const selected = database
         .prepare(

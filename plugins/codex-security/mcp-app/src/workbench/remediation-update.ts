@@ -10,18 +10,16 @@ import {
 } from "./remediation-checkout";
 import {
   changed,
+  credential,
   requireOpen,
   requireRequest,
   type Attempt,
 } from "./remediation-requests";
 import { appliedDigest, validateNewPatch } from "./reviewed-patch";
 import { prepareReviewedPatch } from "./save-reviewed-patch";
-import { stripScanText } from "./scan-text";
+import { optionalText, stripScanText } from "./scan-text";
 
-export const workerUpdate = z.strictObject({
-  occurrenceId: z.string().transform(stripScanText),
-  requestId: z.guid().toLowerCase(),
-  actionToken: z.guid().toLowerCase(),
+export const workerUpdate = credential.extend({
   expectedVersion: z.int().positive(),
   state: z.enum(["generated", "applied", "verifying", "verified", "failed"]),
   assignedFinding: z.boolean().optional(),
@@ -61,13 +59,6 @@ function transition(current: Attempt, state: Update["state"]) {
   return action;
 }
 
-function optional(value: string | undefined, limit: number) {
-  const text = stripScanText(value ?? "");
-  if ([...text].length > limit)
-    throw new Error(`Text value must be no longer than ${limit} characters.`);
-  return text || null;
-}
-
 function metadata(
   current: Attempt,
   request: Update,
@@ -103,7 +94,7 @@ function metadata(
       path = posix.normalize(path);
     }
     if (digest !== undefined) {
-      digest = optional(digest, 71) ?? "";
+      digest = optionalText(digest, 71) ?? "";
       if (!/^sha256:[0-9a-f]{64}$/u.test(digest))
         throw new Error(
           "patch-digest must use sha256:<64 lowercase hex characters>.",
@@ -139,8 +130,8 @@ export async function prepareWorker(
 ) {
   const { state, requestId, occurrenceId, expectedVersion, actionToken } =
     request;
-  const summary = optional(request.summary, 2400);
-  const verification = optional(request.verificationSummary, 2400);
+  const summary = optionalText(request.summary, 2400);
+  const verification = optionalText(request.verificationSummary, 2400);
   requireOpen(database, occurrenceId);
   const current = requireRequest(database, request);
   if (current.version !== expectedVersion) throw new Error(changed);
@@ -172,7 +163,7 @@ export async function prepareWorker(
       root.close();
     }
   }
-  const base = optional(request.baseRevision, 512);
+  const base = optionalText(request.baseRevision, 512);
   if (action && !bytes)
     await requireMatchingPatchDigest(
       database,

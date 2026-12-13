@@ -77,7 +77,7 @@ export function stringifyJson(value: unknown, space = 2): string {
   );
 }
 
-// Match the decimal tokens retained in comparison results, previews and the explorer.
+// Match the decimal tokens retained in previews and the explorer.
 export function jsonFloat(value: number): string {
   if (Object.is(value, -0)) return "-0.0";
   const magnitude = Math.abs(value);
@@ -102,20 +102,7 @@ export function asciiJson(value: unknown) {
   return escapeNonAscii(JSON.stringify(value));
 }
 
-// Preserve spaces, code point order and ASCII escapes for receipts and hashes.
-// Numeric callers use bigint for integer tokens and number for decimal tokens.
-export function sortedJson(value: unknown): string {
-  if (typeof value === "bigint") return String(value);
-  if (typeof value === "number") return jsonFloat(value);
-  if (Array.isArray(value)) return "[" + value.map(sortedJson).join(", ") + "]";
-  if (isRecord(value))
-    return (
-      "{" +
-      Object.keys(value)
-        .sort(compareCodePoints)
-        .map((key) => sortedJson(key) + ": " + sortedJson(value[key]))
-        .join(", ") +
-      "}"
-    );
-  return escapeNonAscii(JSON.stringify(value));
+// Historical workspace hashes and SECURITY.md lists use spaced ASCII JSON.
+export function asciiJsonArray(values: readonly (string | null)[]): string {
+  return "[" + values.map(asciiJson).join(", ") + "]";
 }

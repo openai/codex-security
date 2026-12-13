@@ -10,7 +10,7 @@ import { requireGeneration } from "./deep-coordinator";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
 import { parseJson } from "../helpers/json";
-import { stripScanText } from "./scan-text";
+import { optionalText } from "./scan-text";
 import { resolveScanId } from "./scan-thread";
 import { phaseSchema, phaseProgressUnitSchema } from "./progress-phases";
 import { transaction } from "./transaction";
@@ -218,9 +218,7 @@ export function updateProgress(database: DatabaseSync, payload: unknown) {
   const { scanId } = args;
   if (args.refreshScopeFileCount)
     return refreshScopeFileCount(database, scanId, args.claimToken);
-  const model = stripScanText(args.model ?? "");
-  if (Array.from(model).length > 200)
-    throw new Error("Text value must be no longer than 200 characters.");
+  const model = optionalText(args.model, 200);
 
   // A model preflight observes the committed state even while the
   // coordinator holds the writer lock. All updates reread under that lock.
@@ -305,13 +303,7 @@ export function updateProgress(database: DatabaseSync, payload: unknown) {
       UPDATE scans SET phase=?, model=COALESCE(?,model), reasoning_effort=COALESCE(?,reasoning_effort), updated_at=?
       WHERE id=?`,
       )
-      .run(
-        phase,
-        model || null,
-        args.reasoningEffort ?? null,
-        timestamp,
-        scanId,
-      );
+      .run(phase, model, args.reasoningEffort ?? null, timestamp, scanId);
     database
       .prepare(
         `

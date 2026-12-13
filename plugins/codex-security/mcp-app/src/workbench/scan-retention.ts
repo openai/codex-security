@@ -11,7 +11,6 @@ import {
 import { manifestIsSealed } from "../sealed-contract";
 import {
   completionScan,
-  expectedCoverageMode,
   indexScan,
   publishedManifestDigest,
   readCompletionFile,
@@ -184,7 +183,7 @@ export async function prepareRetention(
       // Workers may extend the selection only after the previous
       // publication has passed the same sealed artifact checks as a replay.
       const existing = await prepareScanFinalization(dir, {
-        expectedCoverageMode: expectedCoverageMode(scan),
+        expectedCoverageMode: binding.coverageMode,
       });
       if (
         !existing?.wasSealed ||
@@ -262,7 +261,7 @@ export async function prepareRetention(
       options.message ?? scan.failure_message,
     );
   const prepared = await prepareScanFinalization(dir, {
-    expectedCoverageMode: expectedCoverageMode(scan),
+    expectedCoverageMode: binding.coverageMode,
     findingScope: parent || scan.mode === "diff" ? findingScope : undefined,
     ...(parent
       ? {

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { hash } from "node:crypto";
+import { rename, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
@@ -11,7 +12,8 @@ test(
   "per-scan finding pages agree across filtering, paging and review state",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { compareRead, scanId, scanDir, db } = await createDeepScan(t);
+    const { command, compareRead, scanId, scanDir, db, targetPath } =
+      await createDeepScan(t);
     const reportPath = "findings/demo/demo.md";
     const patch =
       "diff --git a/fixture.py b/fixture.py\n--- a/fixture.py\n+++ b/fixture.py\n-old\n+new\n";
@@ -96,5 +98,39 @@ test(
     // Missing details on an unrelated row cannot block a filtered page.
     await compare({ severity: "high" }, ["b", "c"]);
     await compare({ severity: "low" }, ["a"]);
+
+    await t.test("moved output hides only file previews", async (t) => {
+      await rename(scanDir, scanDir + "-moved");
+      t.after(() => rename(scanDir + "-moved", scanDir));
+      const { findingsPage } = await command("list-findings", {
+        scanId,
+        status: "closed",
+      });
+      const [finding] = findingsPage.findings;
+      assert.equal(finding.occurrenceId, "b");
+      assert.deepEqual(finding.artifactPaths, []);
+      assert.equal(finding.remediationState.state, "generated");
+      assert.equal(finding.remediationState.patch, null);
+      assert.equal(finding.remediationState.patchStats, null);
+    });
+
+    await t.test(
+      "an inaccessible checkout keeps findings readable",
+      async () => {
+        await rename(targetPath, targetPath + "-moved");
+        await symlink(targetPath, targetPath);
+        const { scan } = await command("get-scan", { scanId });
+        assert.equal(scan.remediationAvailable, false);
+        const [finding] = scan.findings;
+        assert.equal(finding.occurrenceId, "b");
+        assert.equal(finding.locations[0].absolutePath, undefined);
+        assert.equal(finding.sourceExcerpt, undefined);
+        await command("set-finding-triage", {
+          occurrenceId: "b",
+          status: "open",
+        });
+        await compare({ status: "open" }, ["b", "c", "a"]);
+      },
+    );
   },
 );
