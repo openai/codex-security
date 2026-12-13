@@ -10,7 +10,6 @@
     "package-application-mapping/*.mts",
     "secret-discovery/*.mts",
     "standard-time-budget/*.mts",
-    "standard-time-budget/portal/src/*.mts",
     "dependency-reachability/upstream/*.mts",
     "workflow-routing/*.mts",
     "triage-finding/assertions/*.mts",
