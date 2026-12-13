@@ -1,3 +1,4 @@
+import { iterateRows } from "./sqlite-rows";
 import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
@@ -201,7 +202,7 @@ export async function discoverRollouts(
       }
       if (cwd !== undefined) unmatched.delete(cwd);
       sessions.set(id, { threadId: id, path });
-      for (const row of children.iterate(id)) {
+      for (const row of iterateRows(children, [id])) {
         const [parent, child, cycle, file] = JSON.parse(String(row.session));
         if (typeof child !== "string" || typeof parent !== "string") {
           warnings.add("thread_lineage_incomplete");
