@@ -1,8 +1,7 @@
+import { tenzaiConnection, tenzaiId, tenzaiTest } from "./tenzai-api.js";
 import { z } from "zod";
 import {
-  hostedScannerHttp,
   parseHostedScannerJson,
-  scannerEnvironmentValue,
   type HostedScannerHttpOptions,
 } from "./hosted-scanner-http.js";
 import { CodexSecurityError } from "./errors.js";
@@ -38,27 +37,6 @@ function findingId(finding: Record<string, unknown>) {
   return uuid(finding["id"], "finding");
 }
 
-const BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-
-// Tenzai console links encode the API UUID as 22 base62 characters.
-function testUuid(input: string): string {
-  const value = input.trim();
-  if (z.regexes.guid.test(value)) return value.toLowerCase();
-  if (/^[0-9A-Za-z]{22}$/u.test(value)) {
-    let number = 0n;
-    for (const character of value)
-      number = number * 62n + BigInt(BASE62.indexOf(character));
-    if (number >> 128n === 0n)
-      return number
-        .toString(16)
-        .padStart(32, "0")
-        .replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/u, "$1-$2-$3-$4-$5");
-  }
-  throw new CodexSecurityError(
-    "Tenzai Test ID must be a UUID or the 22-character ID in the Tenzai console link.",
-  );
-}
-
 export interface TenzaiCollectionOptions {
   /** Tenzai Test whose findings are collected, by UUID or console link ID. */
   testId: string;
@@ -77,7 +55,7 @@ function sameTenzaiId(a: unknown, b: unknown) {
   );
 }
 
-function testScope(
+export function testScope(
   rows: Iterable<Record<string, unknown>>,
   testId: string | null = null,
   appId: string | null = null,
@@ -101,40 +79,24 @@ export async function collectTenzaiFindings(
   options: TenzaiCollectionOptions,
   dependencies: HostedScannerHttpOptions = {},
 ): Promise<Record<string, unknown>[]> {
-  const environment = dependencies.environment ?? process.env;
-  const origin = URL.parse(
-    scannerEnvironmentValue(environment, "TENZAI_API_URL") ??
-      "https://api.tenzai.io",
-  );
-  if (origin?.protocol !== "https:" || origin.href !== `${origin.origin}/`)
-    throw new CodexSecurityError("TENZAI_API_URL must be an HTTPS origin.");
-  const token = requiredText(
-    options.token ??
-      scannerEnvironmentValue(environment, "TENZAI_SERVICE_ACCOUNT_TOKEN"),
-    "TENZAI_SERVICE_ACCOUNT_TOKEN",
-  );
-  const org = scannerEnvironmentValue(environment, "TENZAI_ORG_ID");
-  const { signal, getJson } = hostedScannerHttp(
+  const { signal, call } = tenzaiConnection(
     dependencies,
+    options.token,
     options.signal,
     (source) => parseHostedScannerJson(source, "native"),
   );
-  const testId = testUuid(options.testId);
+  const testId = tenzaiId(options.testId);
   const wanted = options.findingIds?.slice();
-  const get = async (path: string) => {
-    const url = new URL(`/v1/tests/${testId}${path}`, origin);
-    if (org) url.searchParams.set("org_id", org);
-    return record(await getJson(url, `Bearer ${token}`), "Tenzai response");
-  };
-  const test = await get("");
-  if (!sameTenzaiId(test["id"], testId))
-    throw new CodexSecurityError("Tenzai returned a different Test.");
-
+  const path = `/v1/tests/${testId}`;
+  const test = tenzaiTest(await call(path), testId);
   const appId = uuid(test["applicationId"], "application");
   const byId = new Map<string, Record<string, unknown>>();
   let first: Record<string, unknown> | undefined;
   for (let page = 1; ; page++) {
-    const response = await get(`/findings?page=${page}&size=100`);
+    const response = record(
+      await call(`${path}/findings?page=${page}&size=100`),
+      "Tenzai response",
+    );
     first ??= response;
     const { total, pages } = first;
     if (
