@@ -31,7 +31,7 @@ export function defaultPluginRoot() {
 export function filesystemErrorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
   // Keep terminal controls in filesystem diagnostics escaped.
-  return error instanceof Error && ("errno" in error || "winerror" in error)
+  return error instanceof Error && "errno" in error
     ? escapeControls(message)
     : message;
 }
@@ -116,20 +116,8 @@ export function isMissingPathError(error: unknown): boolean {
   );
 }
 
-function readError(error: unknown, path: string, label?: string): never {
-  // Preserve pathlib.exists() diagnostics only for callers with missing-file labels.
-  if (label !== undefined && isMissingPathError(error))
-    throw new Error(`${label} missing: ${path}`);
-  throw error;
-}
-
-export function readFile(path: string | number, label?: string): Buffer {
-  if (typeof path === "number") return readFileSync(path);
-  try {
-    return readFileSync(fsPath(path));
-  } catch (error) {
-    return readError(error, path, label);
-  }
+export function readFile(path: string | number): Buffer {
+  return readFileSync(typeof path === "number" ? path : fsPath(path));
 }
 
 export function loadScopes(path: string): string[] {
@@ -165,7 +153,9 @@ export function* readChunks(
       yield chunk.subarray(0, length);
     }
   } catch (error) {
-    readError(error, path, label);
+    if (label !== undefined && isMissingPathError(error))
+      throw new Error(`${label} missing: ${path}`);
+    throw error;
   } finally {
     if (descriptor !== undefined) closeSync(descriptor);
   }

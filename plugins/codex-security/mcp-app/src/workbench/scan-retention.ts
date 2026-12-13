@@ -5,10 +5,10 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { isRecord } from "../record";
 import {
-  manifestIsSealed,
   prepareScanFinalization,
   writePreparedScanFinalization,
 } from "../scan-finalization";
+import { manifestIsSealed } from "../sealed-contract";
 import {
   completionScan,
   expectedCoverageMode,

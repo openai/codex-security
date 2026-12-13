@@ -1,5 +1,8 @@
 import { parse as parseToml } from "smol-toml";
-import { DEEP_SCAN_SETTINGS } from "../deep-scan-settings";
+import {
+  DEEP_SCAN_SETTINGS,
+  DEFAULT_DEEP_SCAN_SETTINGS as defaults,
+} from "../deep-scan-settings";
 import { isRecord } from "../record";
 import {
   checkoutGit,
@@ -12,7 +15,6 @@ import { readFileSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, relative } from "node:path";
 import { createInterface } from "node:readline";
 import type { DatabaseSync } from "node:sqlite";
-import defaults from "../../../scripts/deep_scan_defaults.json" with { type: "json" };
 import type { DeepScanProjectConfig } from "../deep-scan/project-config";
 import { expandHome } from "../helpers/resolve-security-md";
 import { homedir } from "node:os";
@@ -415,7 +417,7 @@ export function deepSetup(projectJson?: string) {
       legacy = data;
     }
   }
-  const settings = { ...defaults };
+  const settings: Record<keyof typeof defaults, number> = { ...defaults };
   const sources: Record<string, string> = {};
   for (const [name, key] of DEEP_SCAN_SETTINGS) {
     const source = Object.hasOwn(overrides, name)

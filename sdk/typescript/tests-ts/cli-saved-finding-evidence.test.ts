@@ -18,7 +18,7 @@ import {
   registeredSource,
 } from "./support/continuum-validation-fixtures.js";
 import { setFindingIdentity } from "./support/finding-identity.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import {
   scanRegistrationArguments,
   workbenchCommand,
@@ -31,10 +31,10 @@ function createRepository(repository: string, slug: string) {
   return git(repository, "rev-parse", "HEAD");
 }
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "saved-finding-evidence-",
 );
-afterEach(cleanup);
 async function savedEvidence(git = false) {
   const root = await temporaryDirectory();
   const repository = join(root, "repository");
@@ -176,7 +176,10 @@ test("saved validation polls receipts after edits but cannot upload for a replac
     expect(await first.runCli(args, current), first.stderr.text()).toBe(0);
     await writeFile(join(fixture.repository, "changed.txt"), "local edit");
     const poll = createCliTest(main);
-    expect(await poll.runCli(args, current), poll.stderr.text()).toBe(0);
+    expect(
+      await poll.runCli([...args, "--auth", "auto"], current),
+      poll.stderr.text(),
+    ).toBe(0);
     expect(calls).toEqual([
       "create-code-finding",
       "get-code-finding",

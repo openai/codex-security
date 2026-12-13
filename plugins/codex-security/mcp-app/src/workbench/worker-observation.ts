@@ -193,9 +193,7 @@ export function observeWorkers(
               throw new Error("expected a report path");
             const name =
               path + "/" + portableRelativePath(raw, "worker writeup");
-            const file = root.openFile(name);
-            if (!file) throw new Error("file not found");
-            file.close();
+            if (!root.hasFile(name)) throw new Error("file not found");
             warnings.push(`Retained worker writeup at ${name}.`);
           } catch (error) {
             warnings.push(

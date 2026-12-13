@@ -5,10 +5,10 @@ import { test, type TestContext } from "node:test";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { workbenchArgs } from "../src/workbench-arguments.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import { importSource } from "./import-module.ts";
 
-const { workbenchArgs } = await importSource("src/workbench-arguments.ts");
 async function workbench(root = installedPlugin) {
   return importSource("src/workbench-client.ts", {
     define: { "process.env.CODEX_SECURITY_PLUGIN_ROOT": JSON.stringify(root) },

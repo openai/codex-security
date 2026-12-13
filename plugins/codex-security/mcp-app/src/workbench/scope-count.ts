@@ -1,16 +1,11 @@
 import type { DatabaseSync } from "node:sqlite";
+import { sortedJson } from "../helpers/json";
 import { readCompletionFile } from "./completion-binding";
 
-// Bound this optional receipt by the largest JSON the inventory writer
-// could produce, including ASCII escapes, spaces and newline.
+// Include historical receipts with ASCII escapes, spaces and a final newline.
 function maximumLength(scanId: string, repository: string) {
-  return (
-    JSON.stringify({
-      scanId,
-      repository,
-      count: Number.MAX_SAFE_INTEGER,
-    }).replace(/[\x7f-\uffff]/g, "000000").length + 6
-  );
+  const count = BigInt(Number.MAX_SAFE_INTEGER);
+  return sortedJson({ scanId, repository, count }).length + 1;
 }
 
 export function scopeCount(db: DatabaseSync, id: string, dir: string) {

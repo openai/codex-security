@@ -30,14 +30,13 @@ import {
   preparedRuntime,
   scanRuntimeDependencies,
 } from "./support/api-events.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import {
   completedMessage,
   writeSessionEvents,
 } from "./support/usage-rollout.js";
 
-const { cleanup, temporaryDirectory } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 const binaryArtifact = "artifacts/worker.bin";
 const model = { summary: "Saved component boundaries." };

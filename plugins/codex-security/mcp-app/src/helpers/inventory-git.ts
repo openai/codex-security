@@ -1,3 +1,4 @@
+import { unicodeEscape } from "./json.ts";
 import { isWithin } from "../trusted-executable.ts";
 import { worktreeConfig } from "../git-worktree.ts";
 import {
@@ -13,6 +14,7 @@ import {
   type ChildProcessWithoutNullStreams,
 } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   lstatSync,
@@ -901,10 +903,7 @@ async function collect({
     stderr: Buffer[] = [];
   child.stdout!.on("data", (chunk: Buffer) => stdout.push(chunk));
   child.stderr!.on("data", (chunk: Buffer) => stderr.push(chunk));
-  await new Promise<void>((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", () => resolve());
-  });
+  await once(child, "close");
   const diagnostic = Buffer.concat(stderr);
   const start = failureMarker ? diagnostic.indexOf(failureMarker) : -1;
   if (start >= 0)
@@ -1118,11 +1117,7 @@ async function changed(repo: string, args: string[]) {
   if (result.status !== 0 && result.stderr.trim()) {
     const detail = result.stderr
       .trim()
-      .replace(
-        /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/gu,
-        (control) =>
-          `\\u${control.charCodeAt(0).toString(16).padStart(4, "0")}`,
-      );
+      .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/gu, unicodeEscape);
     throw new Error(
       `Git diff failed with ${result.signal ?? `exit code ${result.status}`}: ${detail}`,
     );
@@ -1205,10 +1200,9 @@ export async function blobPreviews(
     ...(nulInput ? ["-z"] : []),
   ])?.child as ChildProcessWithoutNullStreams | undefined;
   if (!child) return names.map(() => undefined);
-  const completion = new Promise<number>((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", (code) => resolve(code ?? 1));
-  });
+  const completion = once(child, "close");
+  // A spawn failure can precede EOF. Observe it now and propagate it below.
+  const settled = completion.catch(() => {});
   child.stderr.resume();
   child.stdin.on("error", () => {});
   child.stdin.end(encodeGitPath(names.join(separator) + separator));
@@ -1254,7 +1248,7 @@ export async function blobPreviews(
       }
     }
     if (
-      (await completion) ||
+      (await completion)[0] !== 0 ||
       remaining !== undefined ||
       result.length !== names.length
     )
@@ -1262,7 +1256,7 @@ export async function blobPreviews(
     return result;
   } catch (error) {
     child.kill();
-    await completion.catch(() => {});
+    await settled;
     throw error;
   }
 }

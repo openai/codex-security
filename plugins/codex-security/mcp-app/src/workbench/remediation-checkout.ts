@@ -1,11 +1,10 @@
-import { copyFileSync, lstatSync, mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, posix, resolve } from "node:path";
+import { join, posix, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { resolvedPathText } from "../helpers/helper-files";
-import { ancestors } from "../helpers/inventory-paths";
 import { checkoutFailure } from "./scan-target";
-import { openScanReadRoot, scanParentProblem } from "../scan-read-root";
+import { openScanReadRoot, requireScanParents } from "../scan-read-root";
 import { portableRelativePath } from "../contract-values";
 import {
   checkoutGit,
@@ -172,20 +171,18 @@ export async function remediationCheckoutSnapshot(
   scanId: string,
   expectedRevision?: string,
   expectedDigest?: string | null,
-): Promise<{ revision: string; digest: string } | undefined> {
+) {
   const snapshot = await prepareCheckoutSnapshot(
     database,
     scanId,
     expectedRevision,
     expectedDigest,
   )?.();
-  if (!snapshot) return;
-  const { revision, digest } = snapshot;
-  if (expectedDigest != null && digest !== expectedDigest)
+  if (snapshot && expectedDigest != null && snapshot.digest !== expectedDigest)
     throw new Error(
       "Working-tree contents changed. Regenerate the remediation patch against the current checkout.",
     );
-  return { revision, digest };
+  return snapshot;
 }
 
 export async function requireMatchingPatchDigest(
@@ -193,7 +190,7 @@ export async function requireMatchingPatchDigest(
   scanId: string,
   relative: string | null,
   digest: string | null,
-): Promise<true | undefined> {
+) {
   if (relative === null || digest === null)
     throw new Error(
       "Generated remediation states require a scan-local patch path and digest.",
@@ -215,11 +212,7 @@ export async function requireMatchingPatchDigest(
     const uid = process.geteuid?.();
     if (uid !== undefined && reader.verify().uid !== BigInt(uid))
       throw new Error("Scan directory must be owned by the current user.");
-    if (uid !== undefined)
-      for (const parent of ancestors(dirname(directory))) {
-        const problem = scanParentProblem(lstatSync(parent), uid);
-        if (problem) throw new Error(`Scan output parent ${problem}.`);
-      }
+    if (uid !== undefined) requireScanParents(directory, uid);
     try {
       const path = portableRelativePath(
         posix.normalize(relative),
@@ -235,5 +228,4 @@ export async function requireMatchingPatchDigest(
   }
   if ("sha256:" + actual.toString("hex") !== digest)
     throw new Error("Patch digest does not match the scan-local patch file.");
-  return true;
 }

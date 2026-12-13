@@ -5,7 +5,7 @@ import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
 import { withWorkbenchDatabase } from "./database";
 import { defaultPluginRoot } from "../helpers/helper-files";
-import { requireFiniteNumbers } from "../helpers/json";
+import { jsonFloat, requireFiniteNumbers } from "../helpers/json";
 import { scanContext, scanResult, workspaceState } from "./scan-context";
 import {
   authorizeContext,
@@ -60,12 +60,6 @@ function investigationDeadline(start: Date, minutes: number) {
     .replace("Z", String(micros % 1000).padStart(3, "0") + "Z");
 }
 
-function budgetMinutes(minutes: number) {
-  if (minutes < 0.0001)
-    return minutes.toExponential().replace(/e-(\d)$/u, "e-0$1");
-  return Number.isInteger(minutes) ? minutes.toFixed(1) : String(minutes);
-}
-
 function updateContext(
   database: DatabaseSync,
   id: string,
@@ -116,7 +110,7 @@ function updateContext(
         "utf8",
       );
       const policy = template
-        .replaceAll("{{budgetMinutes}}", budgetMinutes(maxTimeMinutes))
+        .replaceAll("{{budgetMinutes}}", jsonFloat(maxTimeMinutes))
         .replaceAll("{{startedAt}}", now.toISOString().replace("Z", "000Z"))
         .replaceAll("{{deadlineAt}}", deadline);
       database

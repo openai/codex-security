@@ -1,12 +1,12 @@
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
-import { contains } from "./scan-archive";
 import type { DatabaseSync } from "node:sqlite";
+import { isWithin } from "../trusted-executable";
 import { defaultPluginRoot, resolvedPathText } from "../helpers/helper-files";
 import { ancestors } from "../helpers/inventory-paths";
 import { canonicalJson } from "../record";
 import { reviewedFeedback } from "./scan-feedback";
-import { stringifyJson } from "../helpers/json";
+import { escapeNonAscii, stringifyJson } from "../helpers/json";
 import { openScanReadRoot, scanParentProblem } from "../scan-read-root";
 import type { captureTarget } from "./registration-target";
 import type { targetBinding } from "./workspace-setup";
@@ -41,7 +41,7 @@ export function createScanDirectory(
     throw new Error(
       "The scan artifact directory must stay within the scan root.",
     );
-  if (contains(repository, parent))
+  if (isWithin(repository, parent))
     throw new Error(
       "The scan artifact directory must be outside the selected target.",
     );
@@ -129,10 +129,7 @@ export function loadedPluginVersion() {
 }
 
 export function saved(value: unknown) {
-  return canonicalJson(value).replace(
-    /[\u007f-\uffff]/g,
-    (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"),
-  );
+  return escapeNonAscii(canonicalJson(value));
 }
 
 export function filesystemId(value: bigint) {

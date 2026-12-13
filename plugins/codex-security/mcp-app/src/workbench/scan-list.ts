@@ -6,6 +6,7 @@ import { decodedRows } from "./sqlite-rows";
 import { repositoryScope } from "./repository-scope";
 import { resolvedPathText } from "../helpers/helper-files";
 import { databaseDecoder, readHistory, requireSqliteText } from "./database";
+import { validPage } from "./finding-index";
 import { caseFold, folderName, stripScanText } from "./scan-text";
 import {
   registerScanTime,
@@ -165,11 +166,7 @@ export async function listScans(path: string, request: ScanList) {
   )
     throw new Error("Invalid scan filters or sort order.");
   const { offset = 0, limit = offset ? 20 : undefined } = request;
-  if (
-    !Number.isSafeInteger(offset) ||
-    offset < 0 ||
-    (limit !== undefined && (!Number.isSafeInteger(limit) || limit <= 0))
-  )
+  if (!validPage({ limit, offset }))
     throw new Error(
       "limit must be a positive integer and offset a non-negative integer.",
     );

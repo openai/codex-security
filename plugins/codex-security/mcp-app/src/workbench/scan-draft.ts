@@ -13,13 +13,10 @@ import type {
   ScanManifest,
 } from "../models";
 import { asRecord, isRecord } from "../record";
-import {
-  bindScanDraft,
-  manifestIsSealed,
-  publishScanModel,
-} from "../scan-finalization";
+import { bindScanDraft, publishScanModel } from "../scan-finalization";
+import { manifestIsSealed } from "../sealed-contract";
 import { openArtifactRoot, openScanReadRoot } from "../scan-read-root";
-import reservedPaths from "../../../scripts/reserved_artifact_paths.json";
+import { isReservedArtifactPath } from "../reserved-artifacts";
 import {
   completionScan,
   workbenchCompletionBinding,
@@ -37,7 +34,7 @@ import {
   requireUuid,
   scanOwner,
 } from "./scan-owner";
-import { phaseSchema } from "./scan-progress";
+import { phaseSchema } from "./progress-phases";
 import { transaction } from "./transaction";
 
 type Root = ReturnType<typeof openScanReadRoot>;
@@ -393,9 +390,7 @@ function saveFile(
         key === "report_validation.md" ||
         /^(?:artifacts|findings|hardening)\//u.test(key)
       ) ||
-      reservedPaths.some(
-        (reserved) => key === reserved || key.startsWith(reserved + "/"),
-      )
+      isReservedArtifactPath(key)
     )
       throw new Error(
         "Use the typed scan tools for canonical artifacts and checkpoints.",

@@ -13,6 +13,9 @@ import { open, openRaw } from "./workbench-database-fixture.ts";
 const { readScanRecipe, renameScan, setScanCostLimit } = (await importSource(
   "src/workbench/scan-metadata.ts",
 )) as typeof import("../src/workbench/scan-metadata.ts");
+const native = (await importSource(
+  "src/workbench/completion-lock.ts",
+)) as typeof import("../src/workbench/completion-lock.ts");
 const temporary = createTemporaryDirectories(true);
 after(() => temporary.cleanup());
 const id = "abcdef01-0001-4000-8000-000000000001";
@@ -150,9 +153,6 @@ test("portable completion locks serialize callers and release on failure", async
     /interrupted/,
   );
   let active = false;
-  const native = (await importSource(
-    "src/workbench/completion-lock.ts",
-  )) as typeof import("../src/workbench/completion-lock.ts");
   const publish = (lock: typeof withScanCompletionLock) =>
     lock(state, id, async () => {
       assert.equal(active, false);
@@ -209,9 +209,6 @@ test(
   "budget updates share the completion lock with another process and see its committed changes",
   { skip: process.platform !== "linux" || !existsSync("/usr/bin/flock") },
   async (t) => {
-    const { withScanCompletionLock } = await importSource(
-      "src/workbench/completion-lock.ts",
-    );
     const state = await temporary.create("budget-lock-");
     const db = fixture(t, join(state, "workbench.sqlite3"));
     db.prepare(
@@ -250,7 +247,7 @@ test(
     );
     // While the update waits, a different scan's lock is available and
     // remains exclusive after the flock subprocess exits.
-    await withScanCompletionLock(state, parent.toUpperCase(), () => {
+    await native.withScanCompletionLock(state, parent.toUpperCase(), () => {
       const contender = spawnSync("/usr/bin/flock", [
         "-n",
         join(locks, parent + ".lock"),

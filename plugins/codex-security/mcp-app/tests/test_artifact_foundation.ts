@@ -15,11 +15,11 @@ import fs, {
 } from "node:fs/promises";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import path from "node:path";
+import { artifactSchemaDocuments } from "../src/artifact-contracts.ts";
 import { importSource, syncBuiltinMocks } from "./import-module.ts";
 
 const io = await importSource("src/artifact-io.ts");
 const contextApi = await importSource("src/artifact-context.ts");
-const schemas = await importSource("src/artifact-contracts.ts");
 const fixture = await temporaryDirectory("artifact-foundation-", true);
 
 const context = {
@@ -37,7 +37,7 @@ before(async () => {
 
 test("artifact paths stay inside the repository in native and exported schemas", async () => {
   const { repositoryPath, candidateId } =
-    schemas.artifactSchemaDocuments["definitions/artifact-common"].$defs;
+    artifactSchemaDocuments["definitions/artifact-common"].$defs;
   const exported = await readJson(
     import.meta.dirname,
     "../../schemas/definitions/artifact-common.schema.json",

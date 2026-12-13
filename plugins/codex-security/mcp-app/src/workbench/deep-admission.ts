@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import { coordinatorLeaseLive, DeepStateUnavailable } from "./deep-coordinator";
-import { saved } from "./running-scan";
+import { sortedJson } from "../helpers/json";
 import { historicalTime } from "./completion-time";
 
 export function existingDeepScan(
@@ -93,9 +93,6 @@ export function workspaceVersion(db: DatabaseSync, id: string) {
     default_scope,user_context,deep_scan_config_json) AS setup FROM workspaces WHERE id=?`,
     )
     .get(id)!;
-  const fields = JSON.parse(String(row.setup)) as (string | null)[];
-  const digest = createHash("sha256")
-    .update("[" + fields.map(saved).join(", ") + "]")
-    .digest("hex");
+  const digest = hash("sha256", sortedJson(JSON.parse(String(row.setup))));
   return { digest, version: digest + "." + row.updated_at };
 }

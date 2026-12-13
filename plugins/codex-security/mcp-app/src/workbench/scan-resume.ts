@@ -3,10 +3,8 @@ import type { DatabaseSync } from "node:sqlite";
 import { parseJson } from "../helpers/json";
 import { SealedContractError } from "../contract-values";
 import { isRecord } from "../record";
-import {
-  manifestIsSealed,
-  prepareScanFinalization,
-} from "../scan-finalization";
+import { prepareScanFinalization } from "../scan-finalization";
+import { manifestIsSealed } from "../sealed-contract";
 import {
   type CompletionScan,
   readCompletionFile,

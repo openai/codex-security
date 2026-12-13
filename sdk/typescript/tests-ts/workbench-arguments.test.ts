@@ -6,16 +6,13 @@ import {
   measurementFromUsage,
 } from "../src/scan-measurement.js";
 import { workbenchArgs } from "../src/workbench-arguments.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import {
   scanRegistrationArguments,
   workbenchCommand,
 } from "./support/workbench-command.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
-  "workbench-arguments-",
-);
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "workbench-arguments-");
 
 test("workbench arguments preserve field order, values, and repeated flags", () => {
   expect(

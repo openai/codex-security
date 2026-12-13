@@ -3,10 +3,10 @@ import { parseJson, requireFiniteNumbers } from "../helpers/json";
 import { join } from "node:path";
 import { findingCandidateId } from "../artifact-scan-draft";
 import { isRecord } from "../record";
-import { checkpointReviewState, manifestIsSealed } from "../scan-finalization";
+import { checkpointReviewState } from "../scan-finalization";
 import { stripScanText } from "./scan-text";
 import type { CoverageDocument, ScanManifest } from "../models";
-import { trackingReviewState } from "../sealed-contract";
+import { manifestIsSealed, trackingReviewState } from "../sealed-contract";
 import {
   expectedCoverageMode,
   readCompletionFile,

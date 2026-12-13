@@ -44,23 +44,23 @@ function reportId(f: Finding) {
   );
 }
 
-function candidateKey(f: Finding) {
-  const provenance = f.provenance ?? { source: "" };
-  const id = explicitCandidateId(f);
-  if (id === undefined) return JSON.stringify(reportId(f));
-  const ids = provenance.sourceFindingIds;
+function candidateKey({ finding, id }: Report) {
+  const candidate = explicitCandidateId(finding);
+  if (candidate === undefined) return JSON.stringify(id);
+  const { provenance } = finding;
+  const ids = provenance?.sourceFindingIds;
   const sources =
-    Array.isArray(ids) && ids.length ? ids : provenance.sourceFindings;
+    Array.isArray(ids) && ids.length ? ids : provenance?.sourceFindings;
   const first = Array.isArray(sources) ? sources[0] : undefined;
   const source = isRecord(first) ? first.id : first;
   const worker =
     typeof source === "string"
       ? /^([^\n]+):[0-9]+$/u.exec(source)?.[1]
       : undefined;
-  const owner = provenance.workerId;
+  const owner = provenance?.workerId;
   return JSON.stringify([
     worker ?? (typeof owner === "string" && owner.trim() ? owner : null),
-    id,
+    candidate,
   ]);
 }
 
@@ -126,14 +126,12 @@ function groupRow(group: Report[]) {
 }
 
 export function deepFindingRows(findings: Finding[]) {
-  const groups = new Map<string, Report[]>();
-  for (const [i, finding] of findings.entries()) {
-    const key = candidateKey(finding);
-    const group = groups.get(key) ?? [];
-    group.push({ finding, number: i + 1, id: reportId(finding) });
-    groups.set(key, group);
-  }
-  return Array.from(groups.values(), groupRow);
+  const rows = findings.map((finding, i) => ({
+    finding,
+    number: i + 1,
+    id: reportId(finding),
+  }));
+  return Array.from(Map.groupBy(rows, candidateKey).values(), groupRow);
 }
 
 function stringValues(value: unknown): string[] {

@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { lstatSync, readdirSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
+import { isWithin } from "../trusted-executable";
 import { fsPath, resolvedPathText } from "../helpers/helper-files";
 import { offlineGitEnvironment } from "../helpers/inventory-git";
 import { parseJson } from "../helpers/json";
@@ -40,9 +41,7 @@ export function safeSourcePath(target: string, path: string) {
   if (!parts(path)) return;
   try {
     const resolved = resolvedPathText(join(target, path), false);
-    const value = relative(target, resolved);
-    if (value !== ".." && !value.startsWith(".." + sep) && !isAbsolute(value))
-      return resolved;
+    if (isWithin(target, resolved)) return resolved;
   } catch {
     // A dangling or unreadable component cannot establish containment.
   }
