@@ -806,6 +806,11 @@ canonical paths for shared documents and prompt files.
 For DOCX files, put guidance in the main document body (`word/document.xml`).
 The loader reads UTF-8 and UTF-16 XML in that part and preserves ordinary and
 positional tabs between words.
+It skips runs marked hidden directly (`w:vanish`). Text hidden through a style
+can still appear. A document with no extractable text is rejected.
+
+If this changes a saved bulk scan’s knowledge-base digest, keep the original
+results and start a new campaign in a new `--output-dir` without `--recover`.
 
 Use `--output-dir DIR` to choose where a scan saves its results. The directory
 must be empty and outside the scanned directory and enclosing Git worktree.
@@ -2816,11 +2821,22 @@ history. Inspect its saved status before choosing resume or rerun, and supply
 the original custom prompt files for reruns. Structured history and log output
 and command selection defaults are unchanged.
 
+On Linux and macOS, the bundled Node.js CLI can list scans under
+`scans list --scan-root DIR` without Python. On Linux x64 and arm64 it can
+also list a Git repository and select its latest scan using Git and
+`/usr/bin/stat` to verify the checkout. It uses Python when it cannot verify the
+saved identity or the database needs a legacy repair. A fresh profile returns
+an empty list without creating a history database.
+
 Run `codex-security scans rerun` with no ID to select the latest completed scan
 in the current worktree. Omit the word `latest` for this command.
 If only a related checkout has a completed scan, rerun shows its ID, path, and
 revision. Pass that ID to run the saved recipe using the files currently at its
 saved checkout and context paths. Reruns do not reload project files.
+With the bundled plugin on Node.js, the CLI can read the recipe for an explicit
+scan ID without Python. Loading full scan details and launching a new scan
+still require Python.
+
 The readable scan recipe records your authentication choice. A separate private
 replay profile stores explicit `openai_base_url`, `chatgpt_base_url`, and custom
 `model_providers` settings, including any credentials written directly in
@@ -3464,6 +3480,8 @@ checkbox checked. Press `r` to toggle it. Enter in the browser applies the
 current selection and checkbox state. Selecting none skips patching.
 Patch results are `verified`, `no_change`, `blocked`, or
 `failed`. Verified/already-fixed findings no longer fail the severity threshold.
+A blocked or failed result must explain why. A missing or blank explanation
+counts as a failed patch (exit code 2).
 
 ### Choose a patch model
 
