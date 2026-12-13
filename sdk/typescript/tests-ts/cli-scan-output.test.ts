@@ -108,7 +108,10 @@ describe("scan output schema", () => {
   test(stale, async () => {
     await using temp = await scopedTemporaryDirectory("stale-skills-");
     if (
-      runTestInSubprocess(import.meta.path, stale, { XDG_DATA_HOME: temp.path })
+      runTestInSubprocess(import.meta.path, stale, {
+        XDG_DATA_HOME: temp.path,
+        npm_config_user_agent: "npm/11.0.0",
+      })
     )
       return;
     await installStaleSkill(
@@ -127,6 +130,9 @@ describe("scan output schema", () => {
     expect(envelope.ok).toBe(false);
     expect(envelope.meta.cta.description).toContain("Skills are out of date:");
 
+    expect(envelope.meta.cta.commands[0].command).toContain(
+      "npx @openai/codex-security@",
+    );
     const advisories = [importedAdvisory()];
     const imports = { importGitHubAdvisories: async () => advisories };
     const command = ["import", "github-advisories", "example/project"];

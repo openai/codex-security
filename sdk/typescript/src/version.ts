@@ -31,8 +31,12 @@ export function updateNoticeEnabled(environment: NodeJS.ProcessEnv): boolean {
   return (
     environment["CODEX_SECURITY_NO_UPDATE_NOTICE"] === undefined &&
     environment["NO_UPDATE_NOTIFIER"] === undefined &&
-    environment["npm_config_update_notifier"] !== "false" &&
-    environment["CI"] === undefined
+    environment["CI"] === undefined &&
+    !Object.keys(environment).some(
+      (key) =>
+        key.toLowerCase() === "npm_config_update_notifier" &&
+        environment[key] === "false",
+    )
   );
 }
 
