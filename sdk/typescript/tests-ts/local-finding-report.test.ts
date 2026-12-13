@@ -107,15 +107,31 @@ test("agent inputs account for every occurrence and validate identities and evid
   await expect(
     prepare({ ...input, findings: [row!, row!], read: 3 }),
   ).rejects.toThrow("Duplicate source finding id");
-  for (const positions of [[3], [1, 1]]) {
-    await expect(
-      prepare({
-        ...input,
-        read: 1 + positions.length,
-        excluded: positions.map((position) => ({ ...excluded!, position })),
-      }),
-    ).rejects.toThrow("excluded position");
+  for (const provider of [source.provider, "armorcode"]) {
+    const options = { ...source, provider };
+    for (const read of [0, 1, 2.5]) {
+      await expect(prepare({ ...input, read }, options)).rejects.toThrow(
+        "source record",
+      );
+    }
+    for (const positions of [[3], [1, 1]]) {
+      await expect(
+        prepare(
+          {
+            ...input,
+            read: 1 + positions.length,
+            excluded: positions.map((position) => ({ ...excluded!, position })),
+          },
+          options,
+        ),
+      ).rejects.toThrow("excluded position");
+    }
   }
+  const subset = await prepare(
+    { ...input, read: 3 },
+    { ...source, provider: "armorcode" },
+  );
+  expect(subset.preview.read).toBe(3);
   const missingSeverity = {
     ...input,
     findings: [{ ...row, evidence: { title: "Missing severity" } }],

@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test";
 import {
   affectedByFrozenVersion,
+  sinkCatalogSchema,
   frozenDependencyAdvisorySchema,
   lookupDependencyAdvisory,
   lookupPackageAdvisories,
 } from "../src/exploitability/advisory.js";
+import { issueScopes } from "../src/exploitability/analyzers/repository/scopes.js";
 import {
   affectedSinkVersion,
   effectiveSinks,
@@ -14,6 +16,7 @@ import {
   matchesPackage,
   parseDependencyPackage,
 } from "../src/exploitability/package.js";
+import { dependencyRecordHash } from "../src/exploitability/attempt-store.js";
 import { versionTools } from "../src/exploitability/version-tools.js";
 
 const cve = "CVE-2099-0001";
@@ -71,13 +74,25 @@ test("CVE aliases freeze the original advisory text and disjoint version events"
     affected: record.affected,
   });
   expect(advisories[0]).not.toHaveProperty("vulnerableFunctions");
-  expect(
-    effectiveSinks({
+  const catalog = (detail: unknown) =>
+    sinkCatalogSchema.parse({
       format: "codex-security.sinks/v2",
       cve,
-      advisoryDetails: advisories,
-    }),
-  ).toEqual([]);
+      advisoryDetails: [detail],
+    });
+  const current = advisories[0]!;
+  expect(effectiveSinks(catalog(current))).toEqual([]);
+
+  // Earlier v2 catalogs hashed the advisory including any function hints.
+  const legacy = { ...current, vulnerableFunctions: ["decode"] };
+  for (const detail of [current, legacy]) {
+    const sha256 = dependencyRecordHash(detail);
+    expect(catalog({ ...detail, sha256 }).advisoryDetails).toEqual(advisories);
+  }
+  expect(() => catalog(legacy)).toThrow();
+  expect(() =>
+    catalog({ ...legacy, sha256: dependencyRecordHash(current) }),
+  ).toThrow(/SHA-256 mismatch/);
 });
 
 test("blocked OSV falls back to published GitHub records for this CVE and keeps their ranges", async () => {
@@ -295,6 +310,7 @@ test("package lookup keeps distinct advisories and unifies aliases across pages"
 });
 
 test("frozen advisories match Python distribution aliases only in their ecosystem", () => {
+  const pkg = { ecosystem: "PyPI", name: "sample-codec" };
   const advisories = [
     {
       id,
@@ -304,6 +320,8 @@ test("frozen advisories match Python distribution aliases only in their ecosyste
           package: { ecosystem: "PyPI", name: "Sample.._Codec" },
           versions: ["1.0"],
         },
+        { package: pkg, versions: ["1.1"] },
+        { package: { ecosystem: "npm", name: "sample.codec" } },
         {
           package: { ecosystem: "npm", name: "sample-codec" },
           versions: ["2.0"],
@@ -311,8 +329,13 @@ test("frozen advisories match Python distribution aliases only in their ecosyste
       ],
     },
   ];
-  const pkg = { ecosystem: "PyPI", name: "sample-codec" };
+  expect(issueScopes(advisories, "a".repeat(40))).toMatchObject([
+    { id: "1.1", ecosystem: "PyPI", component: "Sample.._Codec" },
+    { id: "2.1", ecosystem: "npm", component: "sample.codec" },
+    { id: "3.1", ecosystem: "npm", component: "sample-codec" },
+  ]);
   expect(affectedByFrozenVersion(pkg, "1.0+cpu", advisories)).toBe(true);
+  expect(affectedByFrozenVersion(pkg, "1.1", advisories)).toBe(true);
   expect(affectedByFrozenVersion(pkg, "2.0", advisories)).toBe(false);
   expect(
     affectedByFrozenVersion(

@@ -431,7 +431,9 @@ Keep unrelated credentials and deployment steps in separate jobs.
 - Set `paths` to newline-separated files or folders to scan part of a repository.
   Names such as `src/[slug]/page.tsx` are literal paths; glob characters are not expanded.
   This requires repository scope.
-- For diff scans outside PR events, set `diff-base`.
+- For diff scans outside PR events, set `diff-base`. Use a full ref such as
+  `refs/heads/release` or a commit ID if a branch and tag share a name.
+  The Action checks that the scan identifies the requested base and head.
 - Set `dry-run: 'true'` with `fail-on-severity: none` to check configuration and
   sandbox startup without an API key or model calls. Use a separate setup job;
   dry-run does not assess code or verify model access.
@@ -460,11 +462,20 @@ Anyone signed in to GitHub with read access to the repository can download the
 reports, which can contain source code and vulnerability details. Set
 `retention-days` to change the default of seven days.
 
-When the scan records scope limitations, the job summary displays them. For
-example, a time-limited Deep scan can finish before any source review completes.
+The job summary and log show how many review items the scan deferred, even
+when it reported no findings. If the CLI omitted that information, the Action
+shows `unavailable`. Deferred items do not change the severity policy.
+
+The summary shows scope limitations before up to 10 diagnostics and 30
+findings, highest severity first. If a finding does not fit, the summary omits
+it and the remaining findings. The summary counts entries omitted because
+of the display limits or the 58,000-byte budget. Check the reports for full
+findings and the logs for diagnostics.
 
 The job summary includes the configured provider, reported input/cached/output
-token usage, and estimated USD cost, including a range when supplied by the CLI.
+token usage, and estimated USD cost. Both the summary and the log show the
+CLI's cost range or indicate when the upper estimate is unavailable.
+The numeric `estimated-cost` output keeps the CLI's baseline estimate.
 Missing measurements or pricing appear as `unavailable`; measured zeros remain
 zero. Cost estimates are not billing totals.
 
@@ -492,16 +503,26 @@ A dry run checks local setup and requires `fail-on-severity: none`.
 Use the [required PR check](#scan-pull-requests) to handle skipped scan jobs as
 well as the Action's own results.
 
+The Action checks that required JSON reports identify the same scan as the CLI
+result. It verifies the saved manifest's target and status and checks that the
+saved finding count matches the CLI result.
+
 After an execution failure, the Action returns paths to usable reports and sets
 `sarif-upload-ready: false`. Invalid or missing required reports, a changed
 checkout, and requested artifact-upload or runtime-cleanup failures also fail
 the step. Empty diffs and dry runs use `scan-status: skipped`.
 
-SARIF is optional. If it cannot be produced, the Action warns and sets
+SARIF is optional. Before enabling upload, the Action checks for UTF-8 JSON
+with unique object keys, a SARIF 2.1.0 report with at least one run and a
+driver name for each run, and supported source references. If the CLI cannot
+produce the report or these checks fail, the Action warns and sets
 `report-status: partial` and `sarif-upload-ready: false`. Summaries, annotations,
 and JSON reports remain available, and the scan outcome is preserved. This report
 availability status does not describe scan coverage. A requested
 artifact upload that fails still fails the job.
+
+The Action also withholds SARIF if a run's scan ID differs from the scan
+manifest. This check applies to both current and legacy CLI exports.
 
 ### GitHub code scanning
 
@@ -567,7 +588,9 @@ Bubblewrap from `PATH`; see [Ubuntu sandbox setup](#ubuntu-sandbox-setup) for VM
 setup and requirements for self-hosted runners and job containers.
 
 npm and Python are found on the runner's `PATH`; `actions/setup-node` and `actions/setup-python` can select installations.
-Python helpers preserve the selected virtual environment and library settings.
+Install runner tools and virtual environments outside the checkout. The Action
+skips search directories inside the checkout and those that link npm or Python
+back into it. Python helpers preserve the selected virtual environment and library settings.
 The runner's process tracking marker is retained by the scan coordinator and Deep Scan workers.
 See [inference providers](#inference-providers) for the environment variables
 to pass to the scan step.
@@ -597,6 +620,9 @@ and artifact uploads retain their existing controls.
 
 - **Checkout or history errors:** use the triggering revision, `fetch-depth: 0`
   for PRs, and `persist-credentials: false`.
+- **CLI installation errors:** Even dry runs need direct HTTPS access to
+  `registry.npmjs.org` with a certificate chain Node trusts. The installer
+  isolates npm configuration and ignores runner proxy settings and `NODE_EXTRA_CA_CERTS`.
 - **Authentication errors:** for OpenAI, check the repository secret and model access.
   For Bedrock, check the AWS identity, session expiry, region, and permission to
   invoke the exact model ID.
@@ -725,6 +751,7 @@ All outputs are strings. An empty cost or count means unavailable, not zero.
 | `medium-count` | Available medium findings, or empty before results are available. |
 | `low-count` | Available low findings, or empty before results are available. |
 | `informational-count` | Available informational findings, or empty before results are available. |
+| `deferred-count` | Number of review items deferred by the scan, or empty if unavailable. |
 | `estimated-cost` | Estimated USD cost reported by the CLI. Empty means unavailable, not zero. |
 
 <!-- action-reference:end -->
