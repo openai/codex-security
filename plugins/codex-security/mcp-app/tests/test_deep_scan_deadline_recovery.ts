@@ -4,17 +4,18 @@ import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
-import { importSource } from "./import-module.ts";
-import { finding, apiSurface } from "./scan-draft-fixture.ts";
+import { importPluginSource, importSource } from "./import-module.ts";
+import { finding, apiSurface, reviewSurface } from "./scan-draft-fixture.ts";
 import {
   createWorkerFixture,
   writePrivateFile,
-  pluginRoot,
   createDeepScan,
   insertWorker,
 } from "./workbench-command-fixture.ts";
-const { deepScanCommand } = await importSource("src/workbench/deep-state.ts");
-const { completionCommand } = await importSource(
+const { deepScanCommand } = await importPluginSource(
+  "src/workbench/deep-state.ts",
+);
+const { completionCommand } = await importPluginSource(
   "src/workbench/scan-completion.ts",
 );
 const linux = {
@@ -127,25 +128,16 @@ async function fixture(t: TestContext, reduced = true) {
   ).run(Number(reduced));
   const finish = async () => {
     const args = { scanId, manifestPath, terminalReason: "capped" };
-    const result = await deepScanCommand(
-      "finish-deep-scan",
-      state,
-      args,
-      pluginRoot,
-    );
+    const result = await deepScanCommand("finish-deep-scan", state, args);
     assert.equal(result.deepScan?.status, "succeeded", JSON.stringify(result));
     const manifest = JSON.parse(await readFile(manifestPath, "utf8")).scan;
     for (const [name, source] of originals) {
       assert.equal(await readFile(name, "utf8"), source);
       assert.ok(manifest.preservedSources[relative(scanDir, name)]);
     }
-    const { scan } = await completionCommand(
-      db,
-      state,
-      "complete-scan",
-      { scanId },
-      pluginRoot,
-    );
+    const { scan } = await completionCommand(db, state, "complete-scan", {
+      scanId,
+    });
     const { findings } = JSON.parse(
       await readFile(file("findings.json"), "utf8"),
     );
@@ -303,6 +295,59 @@ test(
   },
 );
 
+for (const [reason, correction, reduced] of [
+  ["a conflicting shared receipt", { receiptRefs: ["artifacts/A.txt"] }, false],
+  ["an invalid disposition", { disposition: ["rejected"] }, false],
+  ["a missing receipt", { receiptRefs: ["artifacts/missing.txt"] }, false],
+  [
+    "a missing receipt after reduction",
+    { receiptRefs: ["artifacts/missing.txt"] },
+    true,
+  ],
+] as const) {
+  test(
+    `A partial rejection with ${reason} cannot erase a checkpoint finding`,
+    linux,
+    async (t) => {
+      const f = await fixture(t, reduced);
+      let w = await f.worker("partial");
+      if (
+        "receiptRefs" in correction &&
+        correction.receiptRefs[0] === "artifacts/A.txt"
+      ) {
+        let first = await f.worker("peer");
+        if (first.id > w.id) [first, w] = [w, first];
+        for (const ref of ["artifacts/a.txt", "artifacts/A.txt"])
+          await writePrivateFile(f.file(ref), ref);
+        await first.checkpoint([], {
+          surfaces: [apiSurface("no_issue_found", ["artifacts/a.txt"])],
+        });
+      }
+      const candidateId = "candidate";
+      await w.checkpoint([
+        {
+          ...finding("earlier", "fixture.py"),
+          provenance: { source: "local_plugin", candidateId },
+        },
+      ]);
+      await w.result(false, [], {
+        surfaces: [
+          { ...apiSurface("rejected", []), candidateId, ...correction },
+        ],
+        deferred: [],
+        explicitExclusions: [],
+      });
+      const { findings, review, warnings } = await f.finish();
+      assert.equal(review.surfaces.at(-1).disposition, "needs_follow_up");
+      assert.ok(warnings.some((text) => /disposition|receipt/.test(text)));
+      assert.deepEqual(
+        findings.map((item) => item.identity.anchor),
+        reduced ? ["parent", "earlier"] : ["earlier"],
+      );
+    },
+  );
+}
+
 for (const marker of [true, false, "false", 0, undefined]) {
   test(
     `Worker result completion marker ${JSON.stringify(marker)} preserves only the applicable pending history`,
@@ -370,5 +415,43 @@ test(
       ),
       false,
     );
+  },
+);
+
+test(
+  "Superseded rejections need evidence and only settle earlier observations",
+  linux,
+  async (t) => {
+    const f = await fixture(t, false);
+    const w = await f.worker("history");
+    const ids = ["missing", "reopened", "settled"];
+    const candidates = ids.map((candidateId) => ({
+      ...finding(candidateId, "fixture.py"),
+      provenance: { source: "local_plugin", candidateId },
+    }));
+    await w.checkpoint(candidates);
+    const receipt = "artifacts/decision.txt";
+    await writePrivateFile(join(w.output, receipt), "decision");
+    await w.checkpoint([], {
+      surfaces: ids.map((id) => ({
+        ...reviewSurface(id, id, "rejected", [
+          id === "missing" ? "artifacts/missing.txt" : receipt,
+        ]),
+        candidateId: id,
+      })),
+    });
+    await w.result(false, [candidates[1]], {
+      surfaces: ids.map((id) => ({
+        ...reviewSurface(id, id, "needs_follow_up"),
+        candidateId: id,
+      })),
+      deferred: [],
+      explicitExclusions: [],
+    });
+    const { findings } = await f.finish();
+    assert.deepEqual(findings.map((item) => item.identity.anchor).sort(), [
+      "missing",
+      "reopened",
+    ]);
   },
 );

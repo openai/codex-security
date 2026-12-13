@@ -3,7 +3,7 @@ import { parseJson, requireFiniteNumbers } from "../helpers/json";
 import { join } from "node:path";
 import { findingCandidateId } from "../artifact-scan-draft";
 import { isRecord } from "../record";
-import { checkpointReviewState } from "../scan-finalization";
+import { checkpointReviewState, manifestIsSealed } from "../scan-finalization";
 import { stripScanText } from "./scan-text";
 import type { CoverageDocument, ScanManifest } from "../models";
 import { trackingReviewState } from "../sealed-contract";
@@ -12,7 +12,7 @@ import {
   readCompletionFile,
   type CompletionScan,
 } from "./completion-binding";
-import { completionDocument } from "./completion-parent";
+import { completionDocument, usesExternalCoverage } from "./completion-parent";
 import { scanContract } from "./scan-contract";
 
 type Row = Record<string, unknown>;
@@ -193,15 +193,11 @@ export function budgetDraft(
         mode,
         reviewState: {},
       };
-  if (
-    body.artifacts != null &&
-    !(Array.isArray(body.artifacts) && !body.artifacts.length)
-  )
+  if (manifestIsSealed(body))
     throw new Error(
       "Budget-exhausted scan cannot replace an already sealed scan draft.",
     );
-  const legacy =
-    "coverageRef" in body || (!("review" in body) && !("reviewState" in body));
+  const legacy = usesExternalCoverage(body);
   const coverageBytes = legacy
     ? readCompletionFile(dir, "coverage.json")
     : undefined;

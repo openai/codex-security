@@ -156,7 +156,6 @@ export async function deepScanCommand(
   command: DeepScanCommand,
   stateDirectory: string,
   payload: unknown,
-  pluginRoot?: string,
 ) {
   const parsed = requests[command].safeParse(payload);
   if (!parsed.success) throw new Error(`Invalid ${command} request.`);
@@ -387,17 +386,11 @@ export async function deepScanCommand(
           },
         };
       };
-      return plan
-        ? deferPublication(db, scanId, plan, response, pluginRoot)
-        : response();
+      return plan ? deferPublication(db, scanId, plan, response) : response();
     };
     if ("targetPath" in request)
-      return await launchDeepScan(
-        db,
-        decode,
-        request,
-        (scanId, extra) => mutation({ scanId }, extra),
-        pluginRoot,
+      return await launchDeepScan(db, decode, request, (scanId, extra) =>
+        mutation({ scanId }, extra),
       );
     const { scanId } = request;
     const apply = async () => {

@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { workerAttemptsPath } from "../workbench/worker-archives.js";
 import { asRecord } from "../record.js";
 import type { JsonObject } from "../types.js";
-import { artifactSourcePath, type ArtifactContext } from "../artifact-io.js";
+import { artifactSource, type ArtifactContext } from "../artifact-io.js";
 import {
   validateRetainedCoverage,
   validateWorkerReport,
@@ -18,7 +18,7 @@ import {
   validateFindingSemantics,
   type ScanDraftInput,
 } from "../artifact-scan-draft.js";
-import { readJsonObject, requireRegularFile } from "./artifacts.js";
+import { readJsonObject } from "./artifacts.js";
 import type { DeepScanArtifacts } from "./artifacts.js";
 import { errorMessage } from "./errors.js";
 import type { AcceptedDiscovery } from "./worker-runner.js";
@@ -70,7 +70,6 @@ export async function validateDiscoveryArtifacts(
   > = {},
   admission: "new" | "previously-accepted" = "new",
 ): Promise<ScanDraftInput> {
-  await requireRegularFile(resultPath, artifacts.workersRoot);
   const root = dirname(resultPath);
   const context = {
     root,
@@ -83,7 +82,7 @@ export async function validateDiscoveryArtifacts(
     filePaths: boundScope.filePaths,
     excludePaths: boundScope.excludePaths,
   };
-  const stored = await readJsonObject(resultPath);
+  const stored = await readJsonObject(resultPath, artifacts.workersRoot);
   await retainRecordedReceiptOwnership(context, stored);
   const result = parseStoredScanDraft(
     stored,
@@ -137,7 +136,7 @@ export async function validateDiscoveryArtifacts(
           `Standard scan worker coverage receipt: duplicate artifact path: ${previous} and ${normalized}`,
         );
       receiptPaths.set(key, normalized);
-      await artifactSourcePath(
+      await artifactSource(
         location.context,
         location.components,
         "Standard scan worker coverage receipt",

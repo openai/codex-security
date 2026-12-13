@@ -28,7 +28,11 @@ const { directoryContentDigest, worktreeContentDigest } = await importSource(
 );
 const { gitGeneration } = await importSource("src/workbench/git-generation.ts");
 const linux = { skip: process.platform !== "linux" };
-const working = { kind: "working_tree", base: "HEAD", head: "HEAD" };
+const working = {
+  kind: "working_tree",
+  baseRevision: "HEAD",
+  headRevision: "HEAD",
+};
 
 async function checkout(t: TestContext) {
   const dir = await temporaryDirectory("checkout-selection-", true);

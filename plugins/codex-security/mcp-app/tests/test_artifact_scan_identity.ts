@@ -5,6 +5,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { readJson, writeJson } from "./support/json.ts";
 import {
+  draftApi,
   draftFixture,
   fixture,
   interruptDraftWrite,
@@ -902,7 +903,7 @@ test("worker binding keeps anonymous reports independent despite shared owner me
   for (const id of ["a", "b"]) {
     const w = await worker(recovered, id);
     await w.writeFindings([candidate("Review", "shared", "discovery")]);
-    assert.equal((await saved(w))[0]?.provenance.workerId, "discovery");
+    assert.equal((await saved(w))[0].provenance.workerId, "discovery");
     rows.push(...(await fromWorker(w, id)));
     workers.push(savedWorker(w.root, id));
   }
@@ -922,7 +923,12 @@ test("a bound worker revises its own owner alias on an authored report", async (
     await published.writeFindings([row]);
     await w.checkpoint(w.findingsDraft([row]));
   }
-  assert.equal((await saved(published))[0]?.provenance.workerId, "revised");
+  const { input } = await draftApi.recoverSavedDraft(
+    { ...w.context, scanRoot: recovered.root },
+    [],
+  );
+  assert.equal(input.findings[0].provenance.workerId, "revised");
+  assert.deepEqual(input.findings, await saved(published));
   await normal.writeFindings(await fromWorker(published));
   const [row] = sameFindings(
     await recover({ workers: [savedWorker(w.root)] }),

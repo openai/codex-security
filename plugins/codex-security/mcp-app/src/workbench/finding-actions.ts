@@ -9,7 +9,7 @@ import { occurrenceColumns, type FindingOccurrence } from "./finding-page";
 import { renderFindings } from "./finding-result";
 import { requireFiniteNumbers } from "../helpers/json";
 import {
-  openWorkbenchDatabase,
+  withWorkbenchDatabase,
   readHistory,
   requireSqliteText,
 } from "./database";
@@ -114,7 +114,6 @@ export async function findingAction(
   path: string,
   command: string,
   payload: unknown,
-  pluginRoot?: string,
 ) {
   if (!isFindingAction(command)) throw new Error("Unknown finding action.");
   const schema =
@@ -131,8 +130,7 @@ export async function findingAction(
   const note = "status" in request ? closeNote(request) : null;
   const id = request.occurrenceId;
   requireSqliteText([id, note]);
-  const database = await openWorkbenchDatabase(path);
-  try {
+  return withWorkbenchDatabase(path, {}, async (database) => {
     if (!id) throw new Error("occurrence-id is required.");
     if ([...id].length > 256)
       throw new Error("Text value must be no longer than 256 characters.");
@@ -192,7 +190,7 @@ export async function findingAction(
               { scanId, ...request },
               request.expectedVersion + 1,
             )
-          : await scanContext(database, scanId, selected, pluginRoot)?.();
+          : await scanContext(database, scanId, selected)?.();
       if (!context) throw new Error("Could not render the updated finding.");
       // Prove we can return the complete response before publishing bytes.
       // Only the patch preview depends on the new file. Workspace and scan
@@ -232,9 +230,7 @@ export async function findingAction(
         worker?.publication?.close();
       }
     }
-  } finally {
-    database.close();
-  }
+  });
 }
 
 const assigned = credential.extend({

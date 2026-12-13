@@ -158,7 +158,6 @@ async function coverageFields(
   saved: ObjectValue,
   includeDetails: boolean,
   digest: string,
-  pluginRoot?: string,
 ) {
   // A pinned digest allows coverage to survive removal of findings or receipts.
   // Older rows without it need the full legacy validation path.
@@ -167,7 +166,6 @@ async function coverageFields(
     const { contract } = await loadSealedContract(String(scan.scan_dir), {
       expectedScanId: String(scan.id),
       expectedManifestDigest: digest,
-      pluginRoot,
       profile: "findings-export",
     });
     if (contract.mode !== expectedCoverageMode(scan)) return {};
@@ -231,7 +229,6 @@ async function modelFields(
   saved: ObjectValue,
   sealed: boolean,
   digest: string,
-  pluginRoot?: string,
 ) {
   if (!manifestBound(scan, saved)) return unavailable;
   // An unsealed Markdown projection can only represent a legacy model on
@@ -257,7 +254,6 @@ async function modelFields(
     String(scan.scan_dir),
     undefined,
     digest,
-    pluginRoot,
   );
   return {
     threatModelAvailable: true,
@@ -276,7 +272,6 @@ type ManifestFields = {
 export async function manifestFields(
   scan: Row,
   includeDetails?: boolean,
-  pluginRoot?: string,
 ): Promise<ManifestFields> {
   if (resolve(String(scan.scan_dir)) !== scan.scan_dir) return unavailable;
   let reader: Reader | undefined;
@@ -308,17 +303,11 @@ export async function manifestFields(
             saved,
             includeDetails && scan.status === "complete",
             digest,
-            pluginRoot,
           ).catch(() => undefined)
         : {};
-    const model = await modelFields(
-      reader,
-      scan,
-      saved,
-      sealed,
-      digest,
-      pluginRoot,
-    ).catch(() => unavailable);
+    const model = await modelFields(reader, scan, saved, sealed, digest).catch(
+      () => unavailable,
+    );
     reader.verify();
     return { ...coverage, ...model };
   } catch {

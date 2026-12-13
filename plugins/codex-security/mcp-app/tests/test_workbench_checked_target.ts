@@ -2,12 +2,11 @@ import assert from "node:assert/strict";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { importSource } from "./import-module.ts";
-import { pluginRoot } from "./workbench-command-fixture.ts";
+import { importPluginSource } from "./import-module.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 
-const { getScan } = await importSource("src/workbench/scan-context.ts");
-const { registerCliScan } = await importSource(
+const { getScan } = await importPluginSource("src/workbench/scan-context.ts");
+const { registerCliScan } = await importPluginSource(
   "src/workbench/scan-registration.ts",
 );
 
@@ -29,15 +28,15 @@ test(
       await mkdir(scanDir, { recursive: true, mode: 0o700 });
       const target = { kind, paths: [], base: "HEAD", head: "HEAD" };
       const recipe = { repository, mode: "standard", target, config: {} };
-      const { scanId } = await registerCliScan(
-        db,
-        { repository, scanDir, registration: JSON.stringify({ recipe }) },
-        pluginRoot,
-      );
+      const { scanId } = await registerCliScan(db, {
+        repository,
+        scanDir,
+        registration: JSON.stringify({ recipe }),
+      });
       assert.ok(scanId);
       const request = { scanId, checkTarget: true };
       return {
-        native: () => getScan(db, request, pluginRoot),
+        native: () => getScan(db, request),
         reference: () => command("get-scan", request),
       };
     }

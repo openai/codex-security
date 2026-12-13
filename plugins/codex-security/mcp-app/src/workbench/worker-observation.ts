@@ -13,6 +13,7 @@ import { trustedRoot } from "./finding-artifacts";
 import { getWorkerOutputs } from "./worker-archives";
 import { selectWorkerCheckpoint } from "./worker-checkpoint";
 import { prepareWorkerReview } from "./worker-review";
+import { readWorkerDraft } from "./deep-worker-history";
 
 type Fields = Record<string, unknown>;
 export type Observations = {
@@ -69,6 +70,9 @@ export function observeWorkers(
   if (!workers.length && preserveReduction) return;
   const drafts: WorkerDraft[] = [];
   const warnings: string[] = [];
+  // Unsealed reviews are projected in worker order into one receipt namespace.
+  const receiptPaths =
+    deadline && !preserveReduction ? new Map<string, string>() : undefined;
   const observations: Observations = { sources: {}, heads: {} };
   const saved = new Map<string, Buffer>();
   const root = openScanReadRoot(dir, true);
@@ -131,24 +135,26 @@ export function observeWorkers(
                 "scope",
                 "threatModel",
               ].includes(key),
-          ) ||
-          !Array.isArray(payload.findings) ||
-          !payload.findings.every(isRecord)
+          )
         )
           return;
-        const review =
-          "reviewState" in payload ? payload.reviewState : payload.coverage;
-        if (!isRecord(review)) return;
-        const prepared = prepareWorkerReview(
-          root,
-          path,
-          outputs[0]!.path,
-          review,
-          warnings,
+        const draft = readWorkerDraft(
+          payload,
+          evidence.history,
+          (review, paths = receiptPaths) =>
+            prepareWorkerReview(
+              root,
+              path,
+              outputs[0]!.path,
+              review,
+              warnings,
+              paths,
+            ),
         );
-        if (!prepared) return;
+        if (!draft) return;
+        const { review: prepared, complete } = draft;
         // A local writeup must never be rebound to the parent's same-named file.
-        const findings = structuredClone(payload.findings).filter(
+        const findings = structuredClone(draft.findings).filter(
           (item, index) => {
             const { locations } = item;
             const valid =
@@ -198,19 +204,20 @@ export function observeWorkers(
           }
         }
         if (!archived) currentHeadOnly = !hasResult;
-        const previous = attempts[0];
         // Unfinished retries can preserve distinct reports, but never infer
         // review ownership or rank competing models across attempts.
-        partial &&= payload.complete === false && !model;
-        if (previous) {
-          if (!partial || attempts.some((item) => item.attempt === attempt))
-            return;
-          if (
-            isDeepStrictEqual(previous.findings, payload.findings) &&
-            isDeepStrictEqual(previous.review, prepared)
+        partial &&= complete === false && !model;
+        // Archives have distinct attempt numbers, but the active output can overlap.
+        if (attempts.length && (!partial || attempts[0].attempt === attempt))
+          return;
+        if (
+          attempts.some(
+            (item) =>
+              isDeepStrictEqual(item.review, prepared) &&
+              isDeepStrictEqual(item.findings, findings),
           )
-            continue;
-        }
+        )
+          continue;
         const hasReview = Object.values(prepared).some(
           (value) => Array.isArray(value) && value.length,
         );
@@ -225,7 +232,7 @@ export function observeWorkers(
           accepted:
             !archived &&
             !!hasResult &&
-            (payload.complete === true || payload.complete === undefined) &&
+            (complete === true || complete === undefined) &&
             row.status === "succeeded" &&
             row.resultManifestPath !== null,
         });
@@ -236,8 +243,8 @@ export function observeWorkers(
         attempts.push(attempts.shift()!);
       for (const attempt of attempts) drafts.push(attempt);
     }
-    root.verify();
-    return { drafts, observations, saved, warnings };
+    const { dev, ino } = root.verify();
+    return { drafts, observations, saved, warnings, identity: { dev, ino } };
   } finally {
     root.close();
   }

@@ -28,10 +28,62 @@ import {
   insertRetainedWorker,
 } from "./retention-reference.ts";
 
+const linux = {
+  skip: process.platform !== "linux" || !existsSync("/usr/bin/flock"),
+};
+
+test(
+  "partial retries compare retained findings and keep each local writeup separate",
+  linux,
+  async (t) => {
+    const run = await createDeepScan(t);
+    const { db, scanId } = run;
+    const worker = await createWorkerFixture(run, "retry", "discovery");
+    insertRetainedWorker(db, { ...worker, attempt: 3 }, "running");
+    const scan = completionScan(db, scanId);
+    const capture = () =>
+      captureWorkers(db, scan, stoppedBinding(scan, "failed"));
+    const base = "artifacts/deep_discovery/retry";
+    const current = base + "/output";
+    const archive = base + "/attempts/attempt-01";
+    const other = base + "/attempts/attempt-02";
+    const writeup = { reportPath: "report.md" };
+    const result = (label: string) =>
+      JSON.stringify({
+        scanId,
+        complete: false,
+        findings: [{ ...finding(label, "fixture.py"), writeup }],
+        reviewState:
+          label === "current" ? {} : { openQuestions: ["Follow up?"] },
+      });
+    for (const dir of [current, archive, other]) {
+      await mkdir(join(run.scanDir, dir), { recursive: true });
+      await writeFile(join(run.scanDir, dir, "report.md"), "local writeup");
+      await writeFile(join(run.scanDir, dir, "result.json"), result("same"));
+    }
+    assertRetained(capture().documents, ["same"]);
+    await writeFile(worker.resultPath, result("current"));
+    const { documents, warnings } = capture();
+    assertRetained(documents, ["current", "same"]);
+    assert.equal(documents[1].findings[0].writeup, undefined);
+    for (const dir of [current, archive, other]) {
+      assert.ok(documents[0].scan.preservedSources[dir + "/result.json"]);
+      assert.ok(
+        warnings.includes("Retained worker writeup at " + dir + "/report.md."),
+      );
+    }
+    await writeFile(
+      join(run.scanDir, archive, "result.json"),
+      result("different"),
+    );
+    assert.equal(capture(), undefined);
+  },
+);
+
 for (const withParent of [true, false])
   test(
     `stopping independent workers preserves ownership ${withParent ? "with" : "without"} an incomplete parent`,
-    { skip: process.platform !== "linux" || !existsSync("/usr/bin/flock") },
+    linux,
     async (t) => {
       const run = await createDeepScan(t);
       const { scanId, scanDir, command, state, db } = run;

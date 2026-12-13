@@ -121,7 +121,6 @@ export type ScanContextRequest = {
 export function scanResult(
   database: DatabaseSync,
   scanId: string,
-  pluginRoot?: string,
   occurrenceId?: string,
   includeCoverageDetails?: boolean,
 ) {
@@ -182,12 +181,7 @@ export function scanResult(
     userContext: scan.user_context,
     warnings: parseJson(String(scan.completion_warnings_json)),
   };
-  const loadFiles = scanFiles(
-    database,
-    scan,
-    includeCoverageDetails,
-    pluginRoot,
-  );
+  const loadFiles = scanFiles(database, scan, includeCoverageDetails);
   const load = async () => {
     const { coverage, reviewerFeedbackPath, ...artifacts } = await loadFiles();
     return {
@@ -199,11 +193,7 @@ export function scanResult(
   return { scan, recipe, load };
 }
 
-export async function getScan(
-  path: string,
-  request: ScanContextRequest,
-  pluginRoot?: string,
-) {
+export async function getScan(path: string, request: ScanContextRequest) {
   // A missing history profile is an empty database. Never create it for a read.
   if (!lstatSync(path, { throwIfNoEntry: false })) {
     if ([...request.scanId].length < 8)
@@ -219,7 +209,6 @@ export async function getScan(
         database,
         id,
         request.occurrenceId,
-        pluginRoot,
         request.includeCoverageDetails ?? false,
       );
       if (!request.checkTarget || !load) return load;
@@ -238,7 +227,6 @@ export async function getScan(
       await backfillLegacyDetails(db, request.scanId, {
         authorize: (id) => authorizeContext(db, id, request),
         checkTarget: request.checkTarget,
-        pluginRoot,
       });
     },
   );
@@ -253,13 +241,11 @@ export function scanContext(
   database: DatabaseSync,
   scanId: string,
   occurrenceId?: string,
-  pluginRoot?: string,
   includeCoverageDetails?: boolean,
 ) {
   const saved = scanResult(
     database,
     scanId,
-    pluginRoot,
     occurrenceId,
     includeCoverageDetails,
   );

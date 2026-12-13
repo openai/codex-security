@@ -1,7 +1,8 @@
-import { mergeSavedResults } from "./support/retained-results.ts";
-const { recoverUnsealedCoverage } = await importSource(
-  "src/workbench/retained-coverage.ts",
-);
+import {
+  captureSavedResults,
+  mergeSavedResults,
+  recoverUnsealedCoverage,
+} from "./support/saved-results.ts";
 import { readJson } from "./support/json.ts";
 import assert from "node:assert/strict";
 import {
@@ -160,8 +161,8 @@ for (const layout of ["flat", "output"]) {
       sibling,
       JSON.stringify(workerDraft([finding("unrelated", "other.ts")])),
     );
-    const merge = (options = {}) =>
-      mergeSavedResults(
+    const merge = async (options = {}) => {
+      const captured = await captureSavedResults(
         root,
         scanId,
         {
@@ -180,21 +181,26 @@ for (const layout of ["flat", "output"]) {
         [],
         { scanMode: "deep", ...options },
       );
-    const selectedModelSource: string[] = [];
-    const documents = await merge({ selectedModelSource });
+      await captured.publishCheckpoint();
+      return {
+        documents: captured.documents,
+        modelSource: captured.modelSource,
+      };
+    };
+    const { documents, modelSource } = await merge();
     const [{ scan }, reports, coverage] = documents;
     assert.equal(reports.findings.length, 1);
     assert.equal(reports.findings[0].title, "Unsafe request output saved");
     assert.deepEqual(coverage.surfaces[0].receiptRefs, [`${attempt}/${ref}`]);
-    assert.deepEqual(selectedModelSource, [`${attempt}/result.json`]);
-    assert.ok(scan.preservedSources[selectedModelSource[0]!]);
+    assert.equal(modelSource, `${attempt}/result.json`);
+    assert.ok(scan.preservedSources[modelSource]);
     assert.equal(scan.preservedSources[sibling], undefined);
     assert.deepEqual(
       await merge({
         frozenSourceDigests: scan.preservedSources,
         checkpointHeads: scan.preservedCheckpointHeads,
       }),
-      documents,
+      { documents, modelSource },
     );
   });
 }
@@ -521,6 +527,34 @@ test("newly resolved shared receipts survive a later local collision alongside i
   assert.deepEqual(coverage.surfaces[0].receiptRefs, refs);
 });
 
+function assertMissingReceipt(
+  recovered: Awaited<ReturnType<typeof recoverCoverage>>,
+  expected: string[],
+) {
+  assert.deepEqual(recovered.refs, expected);
+  assert.equal(recovered.surfaces[0].disposition, "needs_follow_up");
+  assert.ok(
+    recovered.warnings.some((warning) => warning.includes("coverage receipt")),
+  );
+}
+
+test("malformed archived ownership cannot adopt shared evidence on replay", async () => {
+  const f = await fixture();
+  const ref = "artifacts/evidence.txt";
+  await receipt(f.root, ref, "Unrelated");
+  await saveScanDraftCheckpoint(
+    f.worker,
+    draft([ref], { provenance: { scanReceiptRefs: ref } }),
+  );
+  const archive = path.resolve(f.workerRoot, "../attempts/attempt-01");
+  await archiveDirectory(f.workerRoot, archive);
+  const recovered = await recoverCoverage(f, false, 2);
+  assertMissingReceipt(recovered, [
+    path.relative(f.root, archive).split(path.sep).join("/") + "/" + ref,
+  ]);
+  await assert.rejects(f.write(workerDraft([])), /scanReceiptRefs/);
+});
+
 test("losing a local receipt cannot silently approve a review using unrelated shared evidence", async () => {
   const f = await fixture();
   const ref = "artifacts/evidence.txt";
@@ -531,13 +565,7 @@ test("losing a local receipt cannot silently approve a review using unrelated sh
   const expected = [f.prefix + "/" + ref];
   assert.deepEqual((await f.readCoverage()).surfaces[0].receiptRefs, expected);
   const recovered = await recoverCoverage(f);
-  assert.deepEqual(recovered.refs, expected);
-  assert.equal(recovered.surfaces[0].disposition, "needs_follow_up");
-  assert.ok(
-    recovered.warnings.some((warning: string) =>
-      warning.includes("coverage receipt"),
-    ),
-  );
+  assertMissingReceipt(recovered, expected);
 });
 
 test("a draft preserved after a malformed result keeps its local receipt after loss", async () => {
@@ -653,13 +681,7 @@ for (const spelling of ["original", "returned"] as const) {
     const coverage = await f.readCoverage();
     assert.deepEqual(coverage.surfaces[0].receiptRefs, [expected]);
     const recovered = await recoverCoverage(f, true, 2);
-    assert.deepEqual(recovered.refs, [expected]);
-    assert.equal(recovered.surfaces[0].disposition, "needs_follow_up");
-    assert.ok(
-      recovered.warnings.some((warning: string) =>
-        warning.includes("coverage receipt"),
-      ),
-    );
+    assertMissingReceipt(recovered, [expected]);
   });
 }
 

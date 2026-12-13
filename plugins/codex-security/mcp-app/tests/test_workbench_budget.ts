@@ -2,18 +2,21 @@ import assert from "node:assert/strict";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { bundledMcpDefine, importSource } from "./import-module.ts";
+import {
+  bundledMcpDefine,
+  importPluginSource,
+  importSource,
+} from "./import-module.ts";
 import {
   createWorkbenchFixture,
   writePrivateFile,
-  pluginRoot,
 } from "./workbench-command-fixture.ts";
 
 const { budgetDraft } = await importSource(
   "src/workbench/completion-budget.ts",
   { define: bundledMcpDefine("helpers") },
 );
-const { registerCliScan } = await importSource(
+const { registerCliScan } = await importPluginSource(
   "src/workbench/scan-registration.ts",
 );
 
@@ -34,11 +37,11 @@ async function fixture(t: TestContext) {
     target: { kind: "repository", paths: [] },
     excludePaths: ["examples"],
   };
-  const registered = await registerCliScan(
-    join(state, "workbench.sqlite3"),
-    { repository, scanDir, registration: JSON.stringify({ recipe }) },
-    pluginRoot,
-  );
+  const registered = await registerCliScan(join(state, "workbench.sqlite3"), {
+    repository,
+    scanDir,
+    registration: JSON.stringify({ recipe }),
+  });
   assert.deepEqual(registered.contract.scope.requiredExcludePaths, [
     "examples",
   ]);
