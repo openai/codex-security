@@ -9,7 +9,7 @@ import { buildNodeModule } from "./support/test-subprocess.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
 test.skipIf(process.platform !== "linux")(
-  "bundled Node registers, resumes, seals and archives SDK scans with a pinned but unavailable Python",
+  "bundled Node registers, resumes, writes, seals and archives SDK scans with a pinned but unavailable Python",
   async () => {
     const fixtures = createApiTestFixtures();
     const bundle = await mkdtemp(join(import.meta.dir, "..", ".registration-"));
@@ -28,7 +28,7 @@ test.skipIf(process.platform !== "linux")(
       const program = `
 import {runWorkbench} from ${JSON.stringify(pathToFileURL(module).href)};
 import {DatabaseSync} from "node:sqlite";
-import {writeFile} from "node:fs/promises";
+import {mkdir,writeFile} from "node:fs/promises";
 import {writeFileSync,readFileSync} from "node:fs";
 import {randomUUID} from "node:crypto";
 import {join} from "node:path";
@@ -36,23 +36,35 @@ const [pluginRoot, repository, scanDir, scanId, state] = process.argv.slice(1);
 const environment = {...process.env, CODEX_SECURITY_STATE_DIR:state};
 const options = {pluginRoot,environment,python:join(state,"missing-python")};
 const args = ["register-cli-scan","--repository",repository,"--scan-dir",scanDir,"--registration-json-stdin"];
-const input = JSON.stringify({scanId, recipe:{repository,config:{},target:{kind:"repository",paths:[]},mode:"standard"}});
+const workflowId="registration";
+const workflow=action=>runWorkbench(options,["finding-workflow"],JSON.stringify({id:workflowId,action,stage:"scan"}));
+await workflow("begin");
+const input = JSON.stringify({scanId, workflowId, recipe:{repository,config:{},target:{kind:"repository",paths:[]},mode:"standard"}});
 const registration = await runWorkbench(options,args,input);
+if ((await workflow("get")).workflow.scanId!==scanId) throw Error("Missing workflow registration");
 const db = new DatabaseSync(join(state,"workbench.sqlite3"));
 const version = db.prepare("SELECT launch_plugin_version AS version FROM scans WHERE id=?").get(scanId).version;
 db.prepare("UPDATE scans SET continuation_thread_id='owner' WHERE id=?").run(scanId);
 const resume=await runWorkbench(options,["get-cli-scan-resume","--scan-id",scanId]);
-await writeFile(join(scanDir,"findings.json"),JSON.stringify({findings:[]}));
-await writeFile(join(scanDir,"scan-manifest.json"), JSON.stringify({scan:{
-  target:{kind:registration.contract.target.allowedKinds[0]},scope:{includePaths:["."],excludePaths:[]},
-  reviewState:{surfaces:[],deferred:[]}
-}}));
+const stage = join(scanDir,"drafts");
+await mkdir(stage, {recursive:true});
+const draftPath = join(stage,"abc.json"), checkpointPath = join(stage,"def.checkpoint.json");
+const reviewState = {surfaces:[],explicitExclusions:[],deferred:[]};
+await writeFile(checkpointPath,JSON.stringify({scanId,complete:true,findings:[],reviewState}));
+await writeFile(draftPath,JSON.stringify({
+  manifest:{scan:{target:{kind:registration.contract.target.allowedKinds[0]},scope:{includePaths:["."],excludePaths:[]}}},
+  findings:{findings:[]},reviewState:{...reviewState,inventoryStrategy:"repository"}
+}));
+const draft = await runWorkbench(options,["write-scan-draft","--scan-id",scanId,"--draft-path",draftPath,"--checkpoint-path",checkpointPath]);
+if (draft.status !== "draft_written") throw new Error("Checkpoint publication failed.");
 const prepared = await runWorkbench(options,["prepare-scan-completion","--scan-id",scanId]);
 const cost = {model:"test",inputTokens:1,cachedInputTokens:0,cacheWriteInputTokens:0,outputTokens:1,estimatedUsd:0.05};
 const completed = await runWorkbench(options,["complete-scan","--scan-id",scanId,"--cost-json",JSON.stringify(cost)]);
+const checked=await runWorkbench(options,["get-scan","--scan-id",scanId,"--check-target"]);
+if (checked.scan.scanId!==scanId)throw new Error("checked another target");
 writeFileSync(join(scanDir,"output"),"retained");
 const archiveArgs=[...args,"--archive-existing","--parent-scan-id",scanId];
-const nextInput=JSON.stringify({...JSON.parse(input),scanId:randomUUID()});
+const nextInput=JSON.stringify({...JSON.parse(input),workflowId:undefined,scanId:randomUUID()});
 try {
   await runWorkbench({...options,signal:AbortSignal.abort()},archiveArgs,nextInput);
   throw new Error("cancellation was ignored");
@@ -78,7 +90,7 @@ db.close();
           scanId,
           join(root, "state"),
         ],
-        { timeout: 60000 },
+        { timeout: 90000 },
       );
       expect(result.status, result.stderr).toBe(0);
       const {
@@ -115,5 +127,5 @@ db.close();
       await rm(bundle, { recursive: true, force: true });
     }
   },
-  70000,
+  100000,
 );

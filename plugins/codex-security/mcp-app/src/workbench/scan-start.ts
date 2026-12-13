@@ -3,6 +3,12 @@ import { rmdirSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { ScanStartName } from "../workbench-operations";
+import {
+  concurrentConfirmation,
+  existingDeepScan,
+  workspaceVersion,
+} from "./deep-admission";
+import { DeepRequiresPython } from "./deep-coordinator";
 import { openWorkbenchDatabase } from "./database";
 import { DeferredRepositoryRepair } from "./migrations";
 import { captureTarget } from "./registration-target";
@@ -27,6 +33,7 @@ import { targetBinding } from "./workspace-setup";
 
 export type ScanStart = Partial<Setup> & {
   workspaceId?: string;
+  workspaceVersion?: string;
   confirmedConcurrentScanId?: string[];
   threadId?: string;
   scanRoot: string;
@@ -244,7 +251,7 @@ export async function startScan(
     process.platform !== "linux" ||
     !args.scanRoot ||
     resolve(args.scanRoot) !== args.scanRoot ||
-    args.confirmedConcurrentScanId?.length
+    (command !== "start-scan" && args.confirmedConcurrentScanId?.length)
   )
     return defer;
   const db = await openWorkbenchDatabase(path, {
@@ -255,7 +262,10 @@ export async function startScan(
   });
   if (!db) return defer;
   try {
-    const result = await start(db, command, args, pluginRoot);
+    const result = await start(db, command, args, pluginRoot).catch((error) => {
+      if (error instanceof DeepRequiresPython) return defer;
+      throw error;
+    });
     return typeof result === "function" ? await result() : result;
   } finally {
     db.close();
@@ -292,8 +302,27 @@ async function start(
         "SELECT id,target_id,repository_generation FROM scans WHERE workspace_id=? AND status='running' AND canceled_at IS NULL",
       )
       .get(workspaceId);
+  const consent = () => {
+    const pending = concurrentConfirmation(db, args.confirmedConcurrentScanId);
+    return (
+      pending && {
+        ...pending,
+        workspaceVersion: workspaceVersion(db, workspaceId).version,
+      }
+    );
+  };
   if (workspace) {
     const existing = active();
+    if (args.confirmedConcurrentScanId?.length) {
+      const expected = workspaceVersion(db, workspaceId);
+      const matches = existing
+        ? args.workspaceVersion?.split(".")[0] === expected.digest
+        : args.workspaceVersion === expected.version;
+      if (!matches)
+        throw new Error(
+          "Concurrent scan confirmation requires the current workspace setup. Try again.",
+        );
+    }
     if (existing) {
       const inspected = inspectTarget(repository, db);
       const binding =
@@ -308,16 +337,18 @@ async function start(
         context(db, String(existing.id), true, "joined", pluginRoot) ?? defer
       );
     }
-    // Deep launches with other active scans need interactive confirmation.
-    if (
-      mode === "deep" &&
-      db
-        .prepare(
-          "SELECT 1 FROM scans WHERE mode='deep' AND status='running' LIMIT 1",
+    if (mode === "deep") {
+      const pending = consent();
+      if (pending) {
+        const checked = inspectSetup(setup, db);
+        if (!checked) return defer;
+        if (
+          !thread ||
+          !existingDeepScan(db, thread, repository, checked.setup.scope)
         )
-        .get()
-    )
-      return defer;
+          return pending;
+      }
+    }
   } else if (
     args.joinOnly &&
     !db
@@ -381,6 +412,14 @@ async function start(
             ? (context(db, existing, false, "joined", pluginRoot) ?? defer)
             : defer;
         if (args.joinOnly) return { newScanTarget: repository };
+      }
+      if (mode === "deep") {
+        if (thread && existingDeepScan(db, thread, repository, scope))
+          throw new Error(
+            "This Codex thread already has an active Deep Scan for the selected target and scope. Rejoin that scan instead of starting another one.",
+          );
+        const pending = consent();
+        if (pending) return pending;
       }
       if (needsFeedback(db, binding)) return defer;
       const timestamp = new Date().toISOString(),

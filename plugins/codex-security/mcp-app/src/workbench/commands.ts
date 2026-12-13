@@ -1,4 +1,5 @@
 import { startScan, type ScanStart } from "./scan-start";
+import { findingWorkflow } from "./finding-workflow";
 import { handoffCommand } from "./scan-handoff";
 import {
   isHandoffCommand,
@@ -78,6 +79,7 @@ import { completionCommand, isCompletionCommand } from "./scan-completion";
 import { readScanUsage } from "./scan-usage";
 import { finalizeScanUsage } from "./usage-completion";
 import { stopScan } from "./scan-stop";
+import { recoverResults } from "./scan-recovery";
 
 export async function workbenchCommand(
   command: string,
@@ -89,6 +91,14 @@ export async function workbenchCommand(
     payload: unknown;
   };
   const { stateDirectory, payload } = request;
+  if (
+    command === "write-scan-draft" ||
+    command === "save-scan-artifact" ||
+    command === "save-artifact"
+  ) {
+    const { scanWriteCommand } = await import("./scan-draft");
+    return scanWriteCommand(stateDirectory, command, payload);
+  }
   if (isScanStart(command))
     return startScan(
       workbenchDatabasePath(stateDirectory),
@@ -207,6 +217,13 @@ export async function workbenchCommand(
     if (typeof metadata?.scanId !== "string")
       throw new Error(`${command} requires payload.scanId.`);
     if (command === "get-scan") {
+      if (
+        "checkTarget" in metadata &&
+        (metadata.checkTarget !== true ||
+          "requestId" in metadata ||
+          "actionToken" in metadata)
+      )
+        return { requiresPython: true };
       if ("requestId" in metadata || "actionToken" in metadata)
         return assignedRemediation(
           workbenchDatabasePath(stateDirectory),
@@ -220,6 +237,7 @@ export async function workbenchCommand(
               "scanId",
               "occurrenceId",
               "includeCoverageDetails",
+              "checkTarget",
               "modelThreadId",
               "contextClaimToken",
             ].includes(key),
@@ -304,6 +322,8 @@ export async function workbenchCommand(
         command !== "set-scan-cost-limit" &&
         command !== "finalize-scan-usage" &&
         command !== "cancel-scan" &&
+        command !== "preserve-scan-results" &&
+        command !== "recover-scan-results" &&
         command !== "fail-scan" &&
         !isCompletionCommand(command) &&
         command !== "severity-classification",
@@ -322,6 +342,8 @@ export async function workbenchCommand(
         payload as ExternalFindingsImport,
         new Date().toISOString(),
       );
+    if (command === "finding-workflow-state")
+      return await findingWorkflow(database, payload);
     if (command === "finding-workflow-review")
       return workflowReview(database, payload as ReviewRequest);
     if (command === "read-external-findings")
@@ -398,6 +420,11 @@ export async function workbenchCommand(
       return await finalizeScanUsage(database, stateDirectory, payload);
     if (command === "fail-scan" || command === "cancel-scan")
       return await stopScan(database, stateDirectory, command, payload);
+    if (
+      command === "preserve-scan-results" ||
+      command === "recover-scan-results"
+    )
+      return await recoverResults(database, stateDirectory, command, payload);
     if (command === "find-potential-duplicates")
       return findPotentialDuplicates(
         database,
