@@ -119,6 +119,52 @@ test(
 );
 
 test(
+  "registration and resume preserve undecodable POSIX filename bytes",
+  linux,
+  async (t) => {
+    const {
+      targetPath: repository,
+      scanRoot,
+      state,
+      openDatabase,
+    } = await createRepositoryHistory(t);
+    const raw = Buffer.concat([
+      Buffer.from(repository + "/a"),
+      Buffer.of(0xff),
+    ]);
+    await writeFile(raw, "x", { mode: 0o600 });
+    const scanDir = join(scanRoot, "raw");
+    await mkdir(scanDir, { recursive: true, mode: 0o700 });
+    const { scanId } = await registerCliScan(join(state, "workbench.sqlite3"), {
+      repository,
+      scanDir,
+      registration: JSON.stringify({
+        recipe: {
+          repository,
+          mode: "standard",
+          config: {},
+          target: { kind: "paths", paths: ["fixture.py"] },
+        },
+      }),
+    });
+    const db = openDatabase();
+    // The v1 digest includes bytes 61 ff, even outside the selected scope.
+    assert.equal(
+      db
+        .prepare("SELECT target_snapshot_digest FROM scans WHERE id=?")
+        .get(scanId)!.target_snapshot_digest,
+      "codex-security-snapshot/v1:sha256:8a6a9efe72cc356bdde230c4803591306e74eeee4d3c73c01e09f8155773a5d2",
+    );
+    db.prepare(
+      "UPDATE scans SET continuation_thread_id='owner' WHERE id=?",
+    ).run(scanId);
+    assert.equal((await resumeCliScan(db, scanId)).threadId, "owner");
+    await rename(raw, join(repository, "a\ufffd"));
+    await assert.rejects(resumeCliScan(db, scanId), /contents changed/);
+  },
+);
+
+test(
   "resume ignores other scans' writes but rejects changed sessions and protected tools",
   linux,
   async (t) => {
@@ -276,10 +322,16 @@ for (const inline of [false, true])
           },
         }),
       );
-      assert.match((await compare()).unavailable, /workbench producer/);
+      assert.match(
+        (await compare()).unavailable,
+        /manifest\.scan\.producer: must match the workbench scan/,
+      );
       await writeFile(manifest, JSON.stringify(saved));
       await writeFile(join(scanDir, receipt), "changed");
-      assert.match((await compare()).unavailable, /sealed artifact changed/);
+      assert.match(
+        (await compare()).unavailable,
+        /sealed artifact changed or is missing\.$/,
+      );
       await assert.rejects(
         resumeCliScan(db, scanId),
         /Cannot resume sealed scan:/,
@@ -292,7 +344,10 @@ for (const inline of [false, true])
         "UPDATE scans SET continuation_thread_id='owner' WHERE id=?",
       ).run(scanId);
       await unlink(join(scanDir, receipt));
-      assert.match((await compare()).unavailable, /expected a file/);
+      assert.match(
+        (await compare()).unavailable,
+        /expected a file inside the scan directory\. .+/,
+      );
       await writeFile(join(scanDir, receipt), "review");
       saved.scan.artifacts = saved.scan.artifacts.filter(
         (entry: { path: string }) => entry.path !== receipt,
@@ -300,7 +355,7 @@ for (const inline of [false, true])
       await writeFile(manifest, JSON.stringify(saved));
       assert.match(
         (await compare()).unavailable,
-        /coverage receipt is missing/,
+        /Coverage receipt is missing from sealed artifacts: artifacts\/review\.md/,
       );
     },
   );

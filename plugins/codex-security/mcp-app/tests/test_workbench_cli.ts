@@ -74,7 +74,6 @@ test("context flags consume UTF-8 stdin once and reject conflicting options befo
           "create-workspace",
           "--workspace-id",
           randomUUID(),
-          "--user-context-s",
           "--user-context-stdin",
         ],
       },

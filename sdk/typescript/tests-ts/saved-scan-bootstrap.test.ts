@@ -499,11 +499,11 @@ test("dedupe can resume by uppercase prefix without another review or group writ
   expect(
     await store.listDedupeGroups(first.duplicateGroups[0]![0]!),
   ).toHaveLength(1);
-  expect(
-    await f.select(
-      "urn:uuid:{{" + f.first.replaceAll("-", "").toUpperCase() + "}}",
-    ),
-  ).toBe(f.first);
+  expect(await f.select("urn:uuid:" + f.first.toUpperCase())).toBe(f.first);
+  expect(await f.select(f.first.replaceAll("-", ""))).toBe(f.first);
+  await expect(f.select("urn:uuid:{{" + f.first + "}}")).rejects.toThrow(
+    "scan not found",
+  );
 });
 
 posix(
