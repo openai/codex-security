@@ -394,19 +394,34 @@ for (const raw of [false, true]) {
           '#!/bin/sh\n: > "$GIT_PROBE"\nexec git "$@"\n',
           { mode: 0o700 },
         );
-        // A shell can export a byte that cannot be expressed in a JS string.
-        result = await execFile("/bin/sh", [
-          "-c",
-          'byte=$(printf "\\377"); suffix=$byte; if [ "$3" = mac ]; then suffix=; fi; export HOME="$1$byte" GIT_CONFIG_GLOBAL="$2$suffix" CODEX_SECURITY_GIT="$4$suffix" GIT_PROBE="$5"; shift 5; exec "$@"',
-          "raw-settings",
-          home.replace(/\udcff$/u, ""),
-          file("global config").replace(/\udcff$/u, ""),
-          mac ? "mac" : "posix",
-          selectedPath,
-          used,
-          process.execPath,
-          ...args,
-        ]);
+        // Use a fixed executable fixture to export bytes Node cannot encode.
+        const launcher = path.join(tools, "raw-settings");
+        await writeFile(
+          launcher,
+          String.raw`#!/bin/sh
+byte=$(printf '\377')
+export HOME="$HOME$byte"
+if [ "$1" = posix ]; then
+  export GIT_CONFIG_GLOBAL="$GIT_CONFIG_GLOBAL$byte" CODEX_SECURITY_GIT="$CODEX_SECURITY_GIT$byte"
+fi
+shift
+exec "$@"
+`,
+          { mode: 0o700 },
+        );
+        result = await execFile(
+          launcher,
+          [mac ? "mac" : "posix", process.execPath, ...args],
+          {
+            env: {
+              ...process.env,
+              HOME: home.replace(/\udcff$/u, ""),
+              GIT_CONFIG_GLOBAL: file("global config").replace(/\udcff$/u, ""),
+              CODEX_SECURITY_GIT: selectedPath,
+              GIT_PROBE: used,
+            },
+          },
+        );
         assert.equal(await readFile(used, "utf8"), "");
       } else result = await execFile(process.execPath, args);
       assert.deepEqual(JSON.parse(result.stdout), { reviewItemsTotal: 1 });
