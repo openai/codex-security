@@ -9,11 +9,15 @@ import { isDeepStrictEqual } from "node:util";
 import { version as MCP_APP_VERSION } from "../../package.json";
 import { DeepScanNonRetryableError, parentPolicyRefusal } from "./errors.js";
 import { executablePathForSpawn } from "../executable-path.js";
-import { isPermissionProfileFallbackWarning } from "../../../scripts/codex_profile.mjs";
+import {
+  isPermissionProfileFallbackWarning,
+  profileConfigOverrides,
+} from "../../../scripts/codex_profile.mjs";
 
 /** The stable profile id selected by the worker's raw config overrides. */
 export const DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID =
   "codex_security_deep_scan_worker";
+export const WORKER_DRAFT_TOOL = "record_codex_security_scan_draft";
 
 export interface DeepScanPermissionProfilePreflightOptions {
   /** The exact Codex executable that will run the worker turn. */
@@ -34,6 +38,8 @@ export interface DeepScanPermissionProfilePreflightOptions {
   readonly allowOpenAiApiKeyFallback?: boolean;
   /** The injected profile before app-server expands omitted options to null. */
   readonly expectedProfile: Readonly<Record<string, unknown>>;
+  /** Only discovery workers with a coordinator-bound result directory need this tool. */
+  readonly artifactWriter?: JsonRecord;
   readonly signal: AbortSignal;
   /** Internal SDK helper context changes the wrapper-owned subject label. */
   readonly context?: "helper";
@@ -104,16 +110,10 @@ export async function readDeepScanRuntimeConfig(
     }
     if (!inspect) return config;
     return inspect(config, async (serverName) => {
-      const result = await client
-        .request("mcpServerStatus/list", {
-          serverName,
-          detail: "toolsAndAuthOnly",
-        })
+      const match = await client
+        .mcpServerStatus(serverName)
         .catch(() => undefined);
       options.signal.throwIfAborted();
-      const match = Array.isArray(result?.data)
-        ? result.data.map(record).find((entry) => entry?.name === serverName)
-        : undefined;
       const tools = record(match?.tools);
       // Native status applies tool filters before it returns the catalog.
       return (
@@ -372,8 +372,21 @@ export async function prepareCliDeepScanSession(
  */
 export async function preflightDeepScanWorkerPermissionProfile(
   options: DeepScanPermissionProfilePreflightOptions,
-): Promise<{ useOpenAiApiKey: boolean; mcpServerNames: string[] }> {
-  return withPreflightClient(options, async (client) => {
+): Promise<{
+  useOpenAiApiKey: boolean;
+  mcpServerNames: string[];
+  artifactWriterAvailable?: boolean;
+}> {
+  const configOverrides = options.artifactWriter
+    ? [
+        ...options.configOverrides,
+        ...profileConfigOverrides({
+          mcp_servers: { cs_artifacts: options.artifactWriter },
+        }),
+      ]
+    : options.configOverrides;
+  const clientOptions = { ...options, configOverrides };
+  return withPreflightClient(clientOptions, async (client) => {
     const configResponse = await client.request("config/read", {
       cwd: options.cwd,
       includeLayers: false,
@@ -387,22 +400,36 @@ export async function preflightDeepScanWorkerPermissionProfile(
     }
     const config = verifiedWorkerConfig(options, configResponse);
     const mcpServerNames = Object.keys(record(config.mcp_servers) ?? {});
-    if (
-      !options.allowOpenAiApiKeyFallback ||
-      config.forced_login_method === "chatgpt"
-    ) {
-      return { useOpenAiApiKey: false, mcpServerNames };
+    // config/read still includes servers disabled by managed requirements.
+    // Check the filtered tool catalog without starting a worker turn.
+    let artifactWriterAvailable: boolean | undefined;
+    if (options.artifactWriter) {
+      const writer = await client.mcpServerStatus("cs_artifacts");
+      if (typeof writer?.toolsError === "string") {
+        throw new Error(
+          `Deep Scan could not load cs_artifacts tools: ${writer.toolsError}`,
+        );
+      }
+      const tools = record(writer?.tools);
+      if (writer && !tools) throw malformedPreflightError(options.context);
+      artifactWriterAvailable =
+        !!tools && Object.hasOwn(tools, WORKER_DRAFT_TOOL);
     }
-    // Reuse Codex's selected credential store, including keyring, instead of
-    // interpreting auth.json here. Custom provider auth is loaded privately by exec.
-    const account = await client.request("account/read", {
-      refreshToken: false,
-    });
-    return {
-      mcpServerNames,
-      useOpenAiApiKey:
-        account.requiresOpenaiAuth === true && account.account === null,
-    };
+    let useOpenAiApiKey = false;
+    if (
+      artifactWriterAvailable !== false &&
+      options.allowOpenAiApiKeyFallback &&
+      config.forced_login_method !== "chatgpt"
+    ) {
+      // Reuse Codex's selected credential store, including keyring, instead of
+      // interpreting auth.json here. Custom provider auth is loaded privately by exec.
+      const account = await client.request("account/read", {
+        refreshToken: false,
+      });
+      useOpenAiApiKey =
+        account.requiresOpenaiAuth === true && account.account === null;
+    }
+    return { useOpenAiApiKey, mcpServerNames, artifactWriterAvailable };
   });
 }
 
@@ -518,6 +545,16 @@ class AppServerPreflightClient {
     });
     if (this.terminalError) throw this.terminalError;
     this.write({ jsonrpc: "2.0", method: "initialized", params: {} });
+  }
+
+  async mcpServerStatus(serverName: string): Promise<JsonRecord | undefined> {
+    const result = await this.request("mcpServerStatus/list", {
+      serverName,
+      detail: "toolsAndAuthOnly",
+    });
+    if (!Array.isArray(result.data))
+      throw malformedPreflightError(this.options.context);
+    return result.data.map(record).find((entry) => entry?.name === serverName);
   }
 
   async workerProfileAllowed(cwd: string): Promise<boolean> {
