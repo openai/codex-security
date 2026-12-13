@@ -1342,21 +1342,26 @@ export async function resolveScanOutputPath(
   validateTraversalLink?: (path: string) => void | Promise<void>,
 ): Promise<string> {
   const requested = resolveInputPath(outputDirectory);
-  let path: string;
+  let validatingLink = false;
   try {
     // Inspect links before collapsing a missing parent followed by "..".
     if (requested.split(sep).includes(".."))
       await nearestOutputParent(requested);
-    path = await resolveParentTraversal(requested, { allowMissing: true });
+    const path = await resolveParentTraversal(requested, {
+      allowMissing: true,
+    });
     requireModelSafeOutputDir(path);
+    await validateDirectoryLinks(requested, async (location) => {
+      validatingLink = true;
+      await validateTraversalLink?.(location);
+      validatingLink = false;
+      await rejectCheckoutOutputLink(location);
+    });
+    return path;
   } catch (error) {
+    if (validatingLink) throw error;
     throw outputInspectionError(outputDirectory, error);
   }
-  await validateDirectoryLinks(requested, async (location) => {
-    await validateTraversalLink?.(location);
-    await rejectCheckoutOutputLink(location);
-  });
-  return path;
 }
 
 export async function validateOutputDir(

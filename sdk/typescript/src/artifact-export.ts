@@ -10,7 +10,6 @@ import { finished as watchFinished, Writable } from "node:stream";
 import { finished, pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import type { JsonObject } from "./config.js";
-import { resolveConfigPath } from "./config-path.js";
 import { CodexSecurityError } from "./errors.js";
 import { relativePathIsOutside as isOutsidePath } from "./targets.js";
 import { campaignCommandEnvironment, isWithin } from "./trusted-executable.js";
@@ -329,74 +328,68 @@ export async function resolveArtifactExportOutput(
   const scanDir = await resolveParentTraversal(arguments_.scanDir, {
     allowMissing: true,
   });
-  const canonicalScan = await realpath(scanDir).catch(() => scanDir);
+  const prepared = {
+    ...arguments_,
+    scanDir: await realpath(scanDir).catch(() => scanDir),
+    avitTemplate:
+      arguments_.avitTemplate &&
+      resolveInputPath(arguments_.avitTemplate, currentDirectory),
+  };
+  if (arguments_.output === "-") return prepared;
+
   const requested = await resolveParentTraversal(arguments_.output, {
     allowMissing: true,
   });
-  const scanRelativeOutput = relative(scanDir, requested);
-  const scanLocalOutput = join(
-    "exports",
-    ARTIFACT_EXPORT_FILENAMES[arguments_.format],
-  );
+  const destination = relative(scanDir, requested);
+  const external = isOutsidePath(destination);
+  const overwrite = "The export output path cannot overwrite a scan artifact.";
   if (
-    arguments_.output !== "-" &&
-    !isOutsidePath(scanRelativeOutput) &&
-    scanRelativeOutput !== scanLocalOutput
-  ) {
-    throw new CodexSecurityError(
-      "The export output path cannot overwrite a scan artifact.",
-    );
-  }
-  const outputPath =
-    arguments_.output === "-"
-      ? "-"
-      : !isOutsidePath(scanRelativeOutput)
-        ? join(canonicalScan, scanRelativeOutput)
-        : join(
-            await realpath(dirname(requested)).catch(
-              (error: NodeJS.ErrnoException) => {
-                if (error.code === "ENOENT")
-                  throw new CodexSecurityError(
-                    `Export output directory does not exist: ${dirname(arguments_.output)}. Create the directory and retry.`,
-                  );
-                throw error;
-              },
-            ),
-            basename(requested),
-          );
-  if (arguments_.output !== "-") {
-    const current = await nativeRealpath(currentDirectory).catch(
-      () => currentDirectory,
-    );
-    const linked =
-      "The export output path cannot traverse a repository symlink.";
-    await validateDirectoryLinks(arguments_.output, async (location) => {
-      if (isWithin(canonicalScan, location)) {
-        throw new CodexSecurityError(
-          "The export output path cannot overwrite a scan artifact.",
-        );
-      }
-      if (isWithin(current, location)) throw new CodexSecurityError(linked);
-      await rejectCheckoutOutputLink(location);
-    });
-    // A link replaced by a real directory during resolution would escape the
-    // inspection above. Bind the checked parent to the selected destination.
-    if (isOutsidePath(scanRelativeOutput)) {
-      const checked = await resolveParentTraversal(arguments_.output, {
-        allowMissing: true,
-      });
-      if (relative(await nativeRealpath(dirname(checked)), dirname(outputPath)))
-        throw new CodexSecurityError(linked);
+    !external &&
+    destination !==
+      join("exports", ARTIFACT_EXPORT_FILENAMES[arguments_.format])
+  )
+    throw new CodexSecurityError(overwrite);
+
+  const parent = external
+    ? await realpath(dirname(requested)).catch(
+        (error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT")
+            throw new CodexSecurityError(
+              `Export output directory does not exist: ${dirname(requested)}. Create the directory and retry.`,
+            );
+          throw error;
+        },
+      )
+    : join(prepared.scanDir, "exports");
+  const current = await nativeRealpath(currentDirectory).catch(
+    () => currentDirectory,
+  );
+  const source = await resolveArtifactSource(
+    arguments_.sourceRoot,
+    currentDirectory,
+  );
+  let sourceRoot: string | undefined;
+  const linked = "The export output path cannot traverse a repository symlink.";
+  await validateDirectoryLinks(arguments_.output, async (location) => {
+    if (isWithin(prepared.scanDir, location))
+      throw new CodexSecurityError(overwrite);
+    if (isWithin(current, location)) throw new CodexSecurityError(linked);
+    if (source) {
+      sourceRoot ??= await nativeRealpath(source.path);
+      if (isWithin(sourceRoot, location)) throw new CodexSecurityError(linked);
     }
+    await rejectCheckoutOutputLink(location);
+  });
+  // A link replaced by a real directory during resolution would escape the
+  // inspection above. Bind the checked parent to the selected destination.
+  if (external) {
+    const checked = await resolveParentTraversal(arguments_.output, {
+      allowMissing: true,
+    });
+    if (relative(await nativeRealpath(dirname(checked)), parent))
+      throw new CodexSecurityError(linked);
   }
-  return {
-    ...arguments_,
-    scanDir: canonicalScan,
-    output: outputPath,
-    avitTemplate:
-      arguments_.avitTemplate &&
-      resolveConfigPath(currentDirectory, arguments_.avitTemplate),
-  };
+  return { ...prepared, output: join(parent, basename(requested)) };
 }
 
 /** Resolve saved artifacts after the workbench validates their recorded identity. */

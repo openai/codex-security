@@ -6219,7 +6219,7 @@ export async function main(
           );
           const findings = await parseImportedFindings(
             await readRegularInputFile(
-              resolveCliPath(directory, args.findings),
+              resolveInputPath(args.findings, directory),
               repository,
             ),
             "json",
@@ -7432,8 +7432,10 @@ export async function main(
               await writeCliOutput(output, Buffer.from(contents));
             }
           } else {
+            const path =
+              outputPath === resolve(outputPath) ? outputPath : prepared.output;
             writeProgress(
-              `${format.toUpperCase()}: ${escapeTerminalText(outputPath)}\n`,
+              `${format.toUpperCase()}: ${escapeTerminalText(path)}\n`,
             );
           }
           exitCode = 0;
