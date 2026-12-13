@@ -165,7 +165,7 @@ export async function testDeepScanContextSnapshots() {
         assert.equal(result.status, "succeeded", result.error);
         const persisted = await store.get(scanId, owner);
         const output = path.dirname(
-          persisted.persistedWorkers.find(
+          persisted.workers.find(
             (w: { kind: string }) => w.kind === "discovery",
           ).artifactDir,
         );

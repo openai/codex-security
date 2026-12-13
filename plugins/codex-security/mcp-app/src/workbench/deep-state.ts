@@ -146,21 +146,21 @@ function runState(db: DatabaseSync, scanId: string, decode: TextDecoder) {
 
 export type DeepState = ReturnType<typeof runState>["state"];
 
-export function isDeepScanCommand(
-  command: string,
-): command is keyof typeof requests {
+export type DeepScanCommand = keyof typeof requests;
+
+export function isDeepScanCommand(command: string): command is DeepScanCommand {
   return Object.hasOwn(requests, command);
 }
 
 export async function deepScanCommand(
-  command: keyof typeof requests,
+  command: DeepScanCommand,
   stateDirectory: string,
   payload: unknown,
   pluginRoot?: string,
 ) {
   const parsed = requests[command].safeParse(payload);
   if (!parsed.success) return { requiresCompatibility: true };
-  type Request = z.infer<(typeof requests)[keyof typeof requests]>;
+  type Request = z.infer<(typeof requests)[DeepScanCommand]>;
   const request = parsed.data as Request;
   const writing = command !== "get-deep-scan";
   const locked =

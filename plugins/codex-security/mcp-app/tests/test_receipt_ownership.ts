@@ -401,8 +401,8 @@ for (const [fileScope, localReceipt] of [
             status: "running",
             terminalReason: undefined,
             manifestPath: undefined,
-            persistedWorkers: structuredClone([...store.workers.values()]),
-            persistedDedupInputs: store.iterations.flatMap(iterationInputs),
+            workers: structuredClone([...store.workers.values()]),
+            dedupInputs: store.iterations.flatMap(iterationInputs),
           };
         }
         const activeExecutor = resume ? new FakeExecutor() : executor;

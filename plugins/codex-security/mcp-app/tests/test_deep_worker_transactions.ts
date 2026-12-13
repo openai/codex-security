@@ -52,7 +52,7 @@ test("bundled Deep Scan transactions replay, fence, and roll back against existi
     assert.deepEqual(state, await fixture.command("get-deep-scan", owner));
     return state.deepScan;
   };
-  await store.updateProgress({ scanId, phase: "discovery" });
+  await store.startDiscovery(scanId);
   assert.equal((await compare()).discoveryStarted, true);
   await assert.rejects(store.get(scanId, "other"), /owning Codex thread/);
   if (process.platform !== "win32") {
@@ -63,7 +63,16 @@ test("bundled Deep Scan transactions replay, fence, and roll back against existi
       store.updateWorker({ ...worker, promptPath: link, status: "running" }),
       /canonical non-symlink/,
     );
-    await store.updateWorker({ ...worker, status: "queued", attempt: 0 });
+    await writePrivateFile(worker.resultPath, "{}");
+    const queued = {
+      ...worker,
+      status: "queued",
+      attempt: 0,
+      resultManifestPath: worker.resultPath,
+    };
+    const registered = await store.updateWorker(queued);
+    assert.equal(registered.resultManifestPath, worker.resultPath);
+    assert.deepEqual(await store.updateWorker(queued), registered);
     await store.updateWorker({
       ...worker,
       status: "running",
@@ -75,7 +84,7 @@ test("bundled Deep Scan transactions replay, fence, and roll back against existi
       attempt: 2,
     });
     assert.equal(retry.threadId, undefined);
-    await writePrivateFile(worker.resultPath, "{}");
+    assert.equal(retry.resultManifestPath, undefined);
     const done = {
       ...worker,
       status: "succeeded",

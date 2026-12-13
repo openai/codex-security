@@ -226,8 +226,8 @@ test("recovery selects the exact numeric reducer despite misleading names, UUIDs
   ]);
   const persisted = await store.get(run.scanId, owner);
   assert.deepEqual(
-    persisted
-      .persistedWorkers!.filter((worker) => worker.kind === "dedup")
+    persisted.workers
+      .filter((worker) => worker.kind === "dedup")
       .map((worker) => worker.resultManifestPath),
     [reducers[1], reducers[2], reducers[3], reducers[0]],
   );
@@ -295,8 +295,8 @@ test("recovery selects the exact numeric reducer despite misleading names, UUIDs
   assert.deepEqual(await snapshot(run), sealed);
   assert.deepEqual(await sources(), bytes);
   const final = await store.get(run.scanId, owner);
-  assert.deepEqual(final.persistedWorkers, persisted.persistedWorkers);
-  assert.deepEqual(final.persistedDedupInputs, persisted.persistedDedupInputs);
+  assert.deepEqual(final.workers, persisted.workers);
+  assert.deepEqual(final.dedupInputs, persisted.dedupInputs);
   await assertClean(run);
 });
 

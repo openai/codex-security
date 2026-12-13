@@ -173,7 +173,7 @@ test(
     await rm(join(reducer.artifactDir, "canonical"), { recursive: true });
     assert.equal(adopted.run.coordinatorGeneration, 3);
     assert.equal(adopted.run.dispatchedCount, 0);
-    assert.equal(adopted.run.persistedWorkers[0].status, "canceled");
+    assert.equal(adopted.run.workers[0].status, "canceled");
     const current = await createWorkerFixture(run, "new", "discovery");
     await store.updateWorker({ ...current, status: "running" });
     const request = {
@@ -201,7 +201,7 @@ test(
     const repeat = await fixture.command("fail-deep-scan", request);
     assert.deepEqual(await native("fail-deep-scan", request), repeat);
     assert.ok(
-      stopped.persistedWorkers.every(
+      stopped.workers.every(
         (worker: { status: string }) => worker.status === "canceled",
       ),
     );
@@ -243,7 +243,7 @@ test(
       .exec("UPDATE deep_scan_runs SET updated_at='2000-01-01T00:00:00Z'");
     const claim = await store.claimCoordinator(owner);
     assert.equal(claim.run.dispatchedCount, 0);
-    assert.match(claim.run.persistedWorkers[0].error, /replacement attempt/);
+    assert.match(claim.run.workers[0].error, /replacement attempt/);
     const setup = { ...worker, id: randomUUID(), kind: "setup" };
     await store.updateWorker({ ...setup, status: "running" });
     await store.updateWorker({
