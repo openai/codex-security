@@ -122,6 +122,37 @@ for (const [destination, missing] of [
     },
   );
 
+test("unborn snapshots follow case-only changes to indexed paths", async (t) => {
+  const { root, git } = await checkout(t);
+  git("checkout", "--quiet", "--orphan", "fresh");
+  git("config", "core.ignorecase", "true");
+  mkdirSync(join(root, "Src"));
+  writeFileSync(join(root, "Src", "File"), "original");
+  git("add", "Src/File");
+  renameSync(join(root, "Src"), join(root, "temp"));
+  renameSync(join(root, "temp"), join(root, "src"));
+  const file = join(root, "src", "file");
+  renameSync(join(root, "src", "File"), file);
+  writeFileSync(join(root, ".git", "info", "exclude"), "src/\n");
+  const snapshot = () => directoryContentDigest(root, [], "checkout", gitPath);
+  const before = await snapshot();
+  assert.ok(before);
+  writeFileSync(join(root, "src", "ignored"), "cache");
+  assert.equal(await snapshot(), before);
+  const { directoryPaths } = await importSource("src/helpers/inventory-git.ts");
+  assert.deepEqual(await directoryPaths(join(root, "src")), [file]);
+  writeFileSync(file, "changed");
+  assert.notEqual(await snapshot(), before);
+  if (process.platform === "linux") {
+    writeFileSync(join(root, "src", "FILE"), "ambiguous");
+    await assert.rejects(snapshot(), /Ambiguous Git working tree path/);
+    git("config", "core.ignorecase", "false");
+    const deleted = await snapshot();
+    writeFileSync(file, "ignored");
+    assert.equal(await snapshot(), deleted);
+  }
+});
+
 test(
   "checkout snapshots skip tracked and untracked .svn metadata and absent indexed files",
   linux,

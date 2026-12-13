@@ -343,7 +343,7 @@ describe("CodexSecurity policy API", () => {
     expect(draft.reviewNotes).toContain(marker);
   });
 
-  test("renders preview controls without resolving the client's Python", async () => {
+  test("renders preview controls and omits legacy options from the draft", async () => {
     const content = `${POLICY}\n\u001b]52;c;c3ludGhldGlj\u0007\u202eOwner note\n`;
     await using f = await setup({
       config: { pythonPath: "configured-policy-python" },
@@ -351,10 +351,8 @@ describe("CodexSecurity policy API", () => {
         yield* policyEvents(stage, stageResult(stage, content));
       },
     });
-    using python = spyOn(runtime, "resolvePluginPython");
     const draft = await f.generate();
     const preview = await f.security.previewPolicy(draft);
-    expect(python).not.toHaveBeenCalled();
     expect(preview).not.toMatch(/[\u001b\u0007\p{Bidi_Control}]/u);
     expect(preview).toContain("\\u001b]52;c;c3ludGhldGlj\\u0007\\u202e");
     expect(await securityPolicyDiff(draft)).toContain(

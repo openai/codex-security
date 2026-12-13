@@ -26,9 +26,9 @@ export interface Package {
   resolved: string;
   integrity: string;
   hasInstallScript?: boolean;
-  os?: string[];
-  cpu?: string[];
-  libc?: string[];
+  os?: string | string[];
+  cpu?: string | string[];
+  libc?: string | string[];
 }
 export type Packages = Record<string, Package>;
 export type NativeRecord = { path: string; source: string; sha256: string };
@@ -50,11 +50,14 @@ const licenses = new Set([
 ]);
 function matchesTarget(pkg: Package) {
   return (["os", "cpu", "libc"] as const).every((key) => {
-    const values = pkg[key] ?? [];
-    const allowed = values.filter((v) => !v.startsWith("!"));
+    const rule = pkg[key];
+    if (!rule) return true;
+    const values = typeof rule === "string" ? [rule] : rule;
+    // npm treats "any" as a wildcard only when it is the sole entry.
+    if (values.length === 1 && values[0] === "any") return true;
+    if (values.includes("!" + target[key])) return false;
     return (
-      !values.includes("!" + target[key]) &&
-      (!allowed.length || allowed.includes(target[key]))
+      values.includes(target[key]) || values.every((v) => v.startsWith("!"))
     );
   });
 }
