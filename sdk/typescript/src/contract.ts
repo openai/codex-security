@@ -1,6 +1,6 @@
 import { constants, type BigIntStats, type Stats } from "node:fs";
 import { lstat, open, type FileHandle } from "node:fs/promises";
-import { ContractValidationError, abortReason } from "./errors.js";
+import { ContractValidationError, throwIfAborted } from "./errors.js";
 import { isRecord } from "./record.js";
 import type {
   CoverageDocument,
@@ -60,7 +60,7 @@ async function translateContractError<T>(
   try {
     return await operation(await contractHelper());
   } catch (error) {
-    if (signal?.aborted) throw abortReason(signal);
+    throwIfAborted(signal);
     throw contractError(error);
   }
 }

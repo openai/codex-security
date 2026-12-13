@@ -1,4 +1,4 @@
-import { lstatSync } from "node:fs";
+import * as z from "zod/v4";
 import { resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
@@ -46,13 +46,13 @@ export type CompareRequest = {
   requireMatches?: boolean;
   includeMatchingInputs?: true | "if-missing" | "always";
 };
-export type SaveRequest = {
-  beforeScanId: string;
-  afterScanId: string;
-  saveIfMissing?: boolean;
-  expectedReverseHash?: string;
-  matchesJson: string;
-};
+export const saveComparisonRequest = z.strictObject({
+  beforeScanId: z.string(),
+  afterScanId: z.string(),
+  matchesJson: z.string(),
+  saveIfMissing: z.boolean().optional(),
+  expectedReverseHash: z.string().optional(),
+});
 
 async function withHistory<T>(
   path: string,
@@ -76,38 +76,23 @@ async function ensureDetails(db: DatabaseSync, id: string) {
     throw new Error("Could not restore the sealed findings for comparison.");
 }
 
-class UnavailableScan extends Error {}
 async function coverage(
   scan: Scan,
   read: ReturnType<typeof comparisonReader>,
 ): Promise<Scope> {
   if (scan.digest === null)
-    throw new UnavailableScan("Only sealed scans can be compared.");
+    throw new SealedContractError("Only sealed scans can be compared.");
   if (resolve(scan.dir) !== scan.dir)
-    throw new Error("Expected a canonical absolute scan directory.");
-  if (!lstatSync(scan.dir, { throwIfNoEntry: false })?.isDirectory())
-    throw new UnavailableScan(
-      "Scan directory must be an existing canonical non-symlink directory.",
+    throw new SealedContractError(
+      "Expected a canonical absolute scan directory.",
     );
-  try {
-    const { contract } = await read(scan.dir, scan.id, scan.digest);
-    const { includePaths, excludePaths } = contract.manifest.scan.scope;
-    return {
-      includePaths,
-      excludePaths,
-      patterns: contract.review.excludedPaths,
-    };
-  } catch (error) {
-    if (
-      error instanceof SealedContractError &&
-      !(error instanceof SealedContractSchemaError) &&
-      (error.message === "The sealed scan manifest changed after completion." ||
-        error.message.endsWith("sealed artifact changed or is missing.") ||
-        (error.cause as NodeJS.ErrnoException | undefined)?.code === "ENOENT")
-    )
-      throw new UnavailableScan(error.message);
-    throw error;
-  }
+  const { contract } = await read(scan.dir, scan.id, scan.digest);
+  const { includePaths, excludePaths } = contract.manifest.scan.scope;
+  return {
+    includePaths,
+    excludePaths,
+    patterns: contract.review.excludedPaths,
+  };
 }
 
 function comparisonState(
@@ -200,7 +185,10 @@ export async function compareScans(path: string, request: CompareRequest) {
   });
 }
 
-export async function saveScanComparison(path: string, request: SaveRequest) {
+export async function saveScanComparison(
+  path: string,
+  request: z.infer<typeof saveComparisonRequest>,
+) {
   return withHistory(path, async (db) => {
     const { batch, comparisons } = parseComparisons(
       request.beforeScanId,
@@ -291,7 +279,12 @@ export async function listUnmatchedScanPairs(
         await coverage(scan, read);
         available.add(scan.id);
       } catch (error) {
-        if (!(error instanceof UnavailableScan)) throw error;
+        // A damaged scan is unavailable. A broken validator affects every scan.
+        if (
+          !(error instanceof SealedContractError) ||
+          error instanceof SealedContractSchemaError
+        )
+          throw error;
       }
     }
     const plan = () =>

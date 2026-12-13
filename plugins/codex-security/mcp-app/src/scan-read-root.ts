@@ -588,32 +588,22 @@ export function openScanReadRoot(
     readDirectory(relativePath: string) {
       const parents = [verify()];
       const parts = relativePath.split("/");
-      if (!linux) {
-        const before = withLeaf(parts, parents, metadata);
+      const readEntries = (dir: string) =>
+        readdirSync(fsPath(dir), { withFileTypes: true, encoding: "buffer" });
+      const fd = linux
+        ? withLeaf(parts, parents, (current) =>
+            openSync(fsPath(current), fileFlags | constants.O_DIRECTORY),
+          )
+        : undefined;
+      try {
+        const before =
+          fd === undefined ? withLeaf(parts, parents, metadata) : identity(fd);
         if (!before.isDirectory())
           throw new Error("Expected a non-symlink scan directory");
-        const entries = withLeaf(parts, parents, (current) =>
-          readdirSync(fsPath(current), {
-            withFileTypes: true,
-            encoding: "buffer",
-          }),
-        );
-        const after = withLeaf(parts, parents, metadata);
-        verifyIdentity(before, after);
-        if (before.ctimeNs !== after.ctimeNs)
-          throw new Error("Scan directory changed while reading");
-        verify();
-        return entries;
-      }
-      const fd = withLeaf(parts, parents, (current) =>
-        openSync(fsPath(current), fileFlags | constants.O_DIRECTORY),
-      );
-      try {
-        const before = identity(fd);
-        const entries = readdirSync("/proc/self/fd/" + fd, {
-          withFileTypes: true,
-          encoding: "buffer",
-        });
+        const entries =
+          fd === undefined
+            ? withLeaf(parts, parents, readEntries)
+            : readEntries("/proc/self/fd/" + fd);
         const after = withLeaf(parts, parents, metadata);
         verifyIdentity(before, after);
         if (before.ctimeNs !== after.ctimeNs)
@@ -621,7 +611,7 @@ export function openScanReadRoot(
         verify();
         return entries;
       } finally {
-        closeSync(fd);
+        if (fd !== undefined) closeSync(fd);
       }
     },
     // Recovery retains the original file and metadata. On macOS one working

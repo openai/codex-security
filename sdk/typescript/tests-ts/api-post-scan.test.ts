@@ -26,8 +26,9 @@ import {
   codexFactory,
   completedEvents,
   completedTurn,
-  failedPostScanEvents,
+  failedEvents,
   preparedRuntime,
+  prepareScanDirectories,
   scanRuntimeDependencies,
 } from "./support/api-events.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
@@ -76,12 +77,7 @@ async function runPostScan(
     onMeasurement?: ScanOptions["onMeasurement"];
   } = {},
 ) {
-  const repository = join(root, "repository");
-  const codexHome = join(root, "codex-home");
-  const scanDir = join(root, "scan");
-  await mkdir(repository);
-  await mkdir(codexHome);
-  await mkdir(scanDir, { mode: 0o700 });
+  const { repository, codexHome, scanDir } = await prepareScanDirectories(root);
   const prepared = preparedRuntime(codexHome);
   prepared.plugin = {
     ...prepared.plugin,
@@ -108,8 +104,7 @@ async function runPostScan(
       // Closing waits for this turn to finish. The disposer awaits it below.
       if (end === "close") void client.close();
       return {
-        events:
-          end === "failure" ? failedPostScanEvents() : successfulFollowUp(),
+        events: end === "failure" ? failedEvents() : successfulFollowUp(),
       };
     }, "thread-1"),
   });

@@ -1,3 +1,4 @@
+import { normalizePosixPath } from "../helpers/posix-path";
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
 import { severityOrder } from "./finding-index";
@@ -13,22 +14,6 @@ export type Scope = {
   excludePaths: string[];
   patterns: string[];
 };
-
-export function posixPath(value: string) {
-  const root =
-    value.startsWith("//") && !value.startsWith("///")
-      ? "//"
-      : value.startsWith("/")
-        ? "/"
-        : "";
-  return (
-    root +
-      value
-        .split("/")
-        .filter((part) => part && part !== ".")
-        .join("/") || "."
-  );
-}
 
 // Wildcards span path separators. Parse bracket classes once so retries
 // after '*' never compile user-provided regular expressions.
@@ -91,9 +76,9 @@ export function glob(name: string, pattern: string) {
 
 function covers(scope: Scope, path: string | null) {
   if (!path) return false;
-  const name = posixPath(path);
+  const name = normalizePosixPath(path);
   function within(value: string) {
-    const parent = posixPath(value);
+    const parent = normalizePosixPath(value);
     return parent === "." || name === parent || name.startsWith(parent + "/");
   }
   return (

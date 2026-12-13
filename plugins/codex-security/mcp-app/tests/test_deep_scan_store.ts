@@ -94,7 +94,7 @@ test("rejects malformed state instead of resuming with unsafe limits or an expan
   );
 });
 
-test("worker updates select the requested ID and distinguish a missing legacy counter from an invalid one", async () => {
+test("worker updates read only the requested worker", async () => {
   const update = {
     scanId,
     id: workerId,
@@ -120,12 +120,33 @@ test("worker updates select the requested ID and distinguish a missing legacy co
   assert.equal(worker.id, workerId);
   assert.equal(worker.threadId, "resumed");
   assert.equal(worker.completionSequence, 3);
-  assert.equal(worker.consecutiveErrors, undefined);
-  response = state({ workers, consecutiveErrors: null });
-  await assert.rejects(
-    store.updateWorker(update),
-    /invalid deepScan.consecutiveErrors/,
+  for (const consecutiveErrors of [null, 2]) {
+    response = state({ workers, consecutiveErrors });
+    assert.deepEqual(await store.updateWorker(update), worker);
+  }
+});
+
+test("manifest writes use the selected workbench", async () => {
+  const manifestPath = "manifest.json";
+  const saved = async (command: string, fields: Record<string, unknown>) => {
+    assert.equal(fields.manifestPath, manifestPath);
+    if (command === "finish-deep-scan")
+      assert.equal(fields.stagedManifestPath, "staged.json");
+    else assert.equal(command, "fail-deep-scan");
+    return state();
+  };
+  const store = new WorkbenchDeepScanStore(
+    () => assert.fail("Unexpected CLI fallback"),
+    saved,
   );
+  await store.finish({
+    scanId,
+    manifestPath,
+    stagedManifestPath: "staged.json",
+    reason: "capped",
+    omittedWorkerIds: [],
+  });
+  await store.fail(scanId, "failure", "failed", manifestPath);
 });
 
 test("a failed write releases queued progress and begin calls with the original claim", async () => {

@@ -2,7 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { parseJson } from "../helpers/json";
 import { truncateUtf8 } from "../helpers/source-preview";
 import { isRecord } from "../record";
-import { artifactPaths, patchPreview } from "./finding-artifacts";
+import { artifactPaths, noPatch, patchPreview } from "./finding-artifacts";
 import type { FindingOccurrence } from "./finding-page";
 import { boundedFindingDetails } from "./finding-preview";
 import { findingRelations } from "./finding-relations";
@@ -36,9 +36,7 @@ export function previewLocations(
         : { absolutePath: truncateUtf8(absolute, 4096) }),
     });
   }
-  const sourceExcerpt = source.excerpt(citations);
-  if (sourceExcerpt === undefined) return;
-  return { locations, sourceExcerpt };
+  return { locations, sourceExcerpt: source.excerpt(citations) };
 }
 
 export function renderFindings(
@@ -93,16 +91,12 @@ export function renderFindings(
       row.details_json,
       assignedAction === "generate" || assignedAction === "verify",
     );
-    const preview = previewLocations(
+    const { locations, sourceExcerpt } = previewLocations(
       source,
       sites
         .all(row.id)
         .map((site) => parseJson(String(site.location)) as Location),
     );
-    if (!preview) return;
-    const { locations, sourceExcerpt } = preview;
-    const paths = artifactPaths(scanDir, details);
-    if (!paths) return;
     const decision = triage.get(row.id);
     const attempt = remediation.get(row.id);
     let remediationState: Record<string, unknown> = { state: "idle" };
@@ -112,8 +106,7 @@ export function renderFindings(
         patchDigest: string | null;
       };
       const preview = patchPreview(scanDir, saved.patchPath, saved.patchDigest);
-      if (!preview) return;
-      remediationState = { ...saved, ...preview };
+      remediationState = { ...saved, ...(preview ?? noPatch) };
     }
     findings.push({
       ...details,
@@ -132,7 +125,7 @@ export function renderFindings(
         : { status: "open" },
       ...related?.get(row.id),
       ...(sourceExcerpt ? { sourceExcerpt } : {}),
-      artifactPaths: paths,
+      artifactPaths: artifactPaths(scanDir, details) ?? [],
     });
   }
   return findings;

@@ -9,6 +9,7 @@ import { TestClient, mockWorkbench } from "./support/api-client.js";
 import {
   completedEvents,
   preparedRuntime,
+  prepareScanDirectories,
   scanRuntimeDependencies,
 } from "./support/api-events.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
@@ -24,14 +25,10 @@ test.each([undefined, "Summarize the completed scan."])(
   "Deep Scan preserves worker usage and the finalized report with post-scan prompt %p",
   async (postScanPrompt) => {
     const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    const codexHome = join(root, "codex-home");
-    const scanDir = join(root, "scan");
     const bootstrapWorkspace = join(root, "bootstrap");
     await mkdir(bootstrapWorkspace);
-    await mkdir(repository);
-    await mkdir(codexHome);
-    await mkdir(scanDir, { mode: 0o700 });
+    const { repository, codexHome, scanDir } =
+      await prepareScanDirectories(root);
     const finalReport =
       "# Final scan report\n\nFinalized synthetic findings.\n";
     const commands: string[] = [];
@@ -210,12 +207,7 @@ test.each([undefined, "Summarize the completed scan."])(
 
 test("Bun Deep Scans retain the parent route and managed Node configuration", async () => {
   const root = await temporaryDirectory();
-  const repository = join(root, "repository");
-  const codexHome = join(root, "codex-home");
-  const scanDir = join(root, "scan");
-  await mkdir(repository);
-  await mkdir(codexHome);
-  await mkdir(scanDir, { mode: 0o700 });
+  const { repository, codexHome, scanDir } = await prepareScanDirectories(root);
   const inheritedTools = join(root, "operator-tools");
   await mkdir(inheritedTools);
   const runtimeEnvironment = { XDG_CACHE_HOME: join(root, "managed-cache") };

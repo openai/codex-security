@@ -3,7 +3,7 @@ import { isRecord } from "../record";
 import { withScanCompletionLock } from "./completion-lock";
 import { databaseDecoder, workbenchDatabasePath } from "./database";
 import { getScan } from "./scan-context";
-import { scanUuid } from "../workbench-arguments";
+import { requireUuid } from "./scan-owner";
 import { collectScanUsage } from "./scan-usage";
 import { encodeScanCost, mergeScanUsageFields } from "./usage-merge";
 import { parseUsageJson, UsageError } from "./usage-values";
@@ -22,8 +22,7 @@ export async function finalizeScanUsage(
     throw new Error(
       "finalize-scan-usage requires a scanId, threadId and turnId.",
     );
-  const scanId = scanUuid(payload.scanId);
-  if (!scanId) throw new Error("scan-id must be a UUID.");
+  const scanId = requireUuid(payload.scanId, "scan-id");
   const { threadId, turnId, turnStatus = "completed" } = payload;
   if (
     turnStatus !== "completed" &&

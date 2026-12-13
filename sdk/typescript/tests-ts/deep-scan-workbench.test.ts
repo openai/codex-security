@@ -5,7 +5,7 @@ import type { CoverageDocument } from "../src/models.js";
 import { loadContract } from "../src/contract.js";
 import { readReviewState } from "./support/review-state.js";
 import { afterEach, expect, test } from "bun:test";
-import { workbenchCommand as workbench } from "./support/workbench-command.js";
+import { workbenchCommand } from "./support/workbench-command.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { createTemporaryDirectories } from "./support/temporary-directories.js";
 
@@ -29,10 +29,11 @@ async function workspace() {
   await mkdir(repository);
   await mkdir(scanDir, { mode: 0o700 });
   const environment: NodeJS.ProcessEnv = {
+    ...process.env,
     CODEX_HOME: dirname(configDir),
     CODEX_SECURITY_STATE_DIR: stateDir,
   };
-  const command = workbench(() => ({ ...process.env, ...environment }));
+  const command = workbenchCommand(environment);
   const source = async (name: string) => {
     const path = join(repository, name);
     await mkdir(dirname(path), { recursive: true });

@@ -1,19 +1,16 @@
 import type { DiscoveryBoardContext } from "../artifact-io.js";
 import type { WorkbenchDeepScanStore } from "./store.js";
-import type { z } from "zod";
 import type { WorkerTokenUsage } from "./usage-receipt.js";
-import type { configSchema, runSchema, workerSchema } from "./response.js";
+import type { parseDeepScan } from "./response.js";
 
 /** Effective configuration and durable run state returned by the workbench. */
-export type DeepScanConfig = z.output<typeof configSchema>;
-export type DeepScanRunState = z.output<typeof runSchema>;
+export type DeepScanRunState = ReturnType<typeof parseDeepScan>;
+export type DeepScanConfig = DeepScanRunState["config"];
 export type DeepScanTerminalReason = NonNullable<
   DeepScanRunState["terminalReason"]
 >;
 /** The authoritative worker record returned after SQLite commits the change. */
-export type PersistedDeepScanWorker = z.output<typeof workerSchema> & {
-  consecutiveErrors?: number;
-};
+export type PersistedDeepScanWorker = DeepScanRunState["workers"][number];
 export type DeepScanWorkerKind = PersistedDeepScanWorker["kind"];
 
 export interface DeepScanCoordinatorClaim {
@@ -30,15 +27,20 @@ export interface DeepScanCoordinatorLeaseInput {
 /** Fields supplied when the coordinator changes one worker. */
 export type DeepScanWorkerMutation = Omit<
   PersistedDeepScanWorker,
-  "completionSequence" | "consecutiveErrors" | "mergeState"
+  "completionSequence" | "mergeState"
 > & {
   scanId: string;
   terminalFailure?: boolean;
   replaceableFailureKind?: DeepScanReplaceableFailureKind;
 };
 
+export const replaceableFailureKinds = [
+  "policy_refusal",
+  "transient_error",
+  "invalid_discovery_artifacts",
+] as const;
 export type DeepScanReplaceableFailureKind =
-  "policy_refusal" | "transient_error" | "invalid_discovery_artifacts";
+  (typeof replaceableFailureKinds)[number];
 
 /** Durable coordinator operations implemented by the workbench. */
 export type DeepScanStore = Omit<

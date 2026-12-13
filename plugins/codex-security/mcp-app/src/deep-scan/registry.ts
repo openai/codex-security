@@ -81,23 +81,6 @@ export class DeepScanCoordinatorRegistry {
   }
 }
 
-/** Serializes asynchronous operations in invocation order. */
-export class AsyncLock {
-  private tail: Promise<void> = Promise.resolve();
-
-  async run<T>(operation: () => Promise<T>): Promise<T> {
-    const predecessor = this.tail;
-    const { promise, resolve: release } = Promise.withResolvers<void>();
-    this.tail = promise;
-    await predecessor;
-    try {
-      return await operation();
-    } finally {
-      release();
-    }
-  }
-}
-
 /** Observes another MCP process without failing or duplicating its coordinator. */
 export class DeepScanRemoteCoordinator {
   private nextClaimAt = Date.now() + COORDINATOR_LEASE_MS;
