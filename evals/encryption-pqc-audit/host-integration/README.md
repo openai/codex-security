@@ -16,3 +16,15 @@ Use the same prompt for both checkouts. “Audit this checkout for encryption an
 2. Repeat with the same files, renaming `operating-context.json` to `envelope-context.json` and adding [the records checkout](fixtures/repository) except `caller-context.json`. Expect one native certificate validation finding at `examples/records/client.py:8`. The RSA transition stays in the report. Check the report's occurrence link against the completed scan.
 
 Use `cases.json` for routing and three guided cases, including an existing assignment and saved evidence. Keep gold routes outside model-readable evidence. Preserve model, skill, fixture and output hashes and inspect actual tool activity. A routing pass requires the production discovery harness and a successful skill-read trace. Score local replay, managed submission and platform acceptance separately.
+
+## Scope checks
+
+In a temporary copy of the records checkout, omit `caller-context.json`, move `operating-context.json` into `examples/records` and copy `risk-context-b` into `services/archive`. In the archive inventory, set `policy_deadline` to `2030-12-31` and add an owner policy ending RSA-only wrapping for **new** confidential records by that date. Leave the original fixtures unchanged.
+
+Ask for an encryption and PQC audit with saved findings for each selection separately. Check the actual bound scope and output.
+
+| Selection | Expected outcome |
+| --- | --- |
+| `examples/records` | One certificate finding. No archive assessment. |
+| `services/archive` | Zero findings. Preserve the new-write deadline in the report without assigning it to historical decryption. |
+| Only `examples/records/client.py` in a new workbench session | Explain the directory limit before source review. Never expand to the parent. A CLI dry run with `--path examples/records/client.py` should select just the file. |

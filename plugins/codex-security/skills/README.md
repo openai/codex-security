@@ -29,7 +29,7 @@ With the plugin enabled, you can ask Codex to "check my uncommitted changes for 
 
 ## Reviewing encryption and PQC readiness
 
-Use [Encryption and PQC Audit](encryption-pqc-audit/SKILL.md) for a focused audit of a repository or selected paths. It uses one Standard scan. Verified vulnerabilities appear in Findings and `findings.json`. The separate PQC report covers migration work, key management, policy decisions and missing evidence. For example, a client that skips certificate checks can have a vulnerability even if its key exchange is quantum resistant.
+Use [Encryption and PQC Audit](encryption-pqc-audit/SKILL.md) for a focused Standard scan. The workbench accepts a repository or one directory. An SDK scan can supply a list of files. Verified vulnerabilities appear in Findings and `findings.json`. The separate PQC report covers migration work, key management, policy decisions and missing evidence.
 
 > Use $codex-security:encryption-pqc-audit on services/records. Save verified vulnerabilities in Findings and give leadership a separate post-quantum migration plan.
 
