@@ -1,3 +1,4 @@
+import { iterateRows } from "./sqlite-rows";
 import { lstatSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
@@ -144,7 +145,7 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
     ${limit === undefined ? "" : "LIMIT ? OFFSET ?"}`);
   select.setReadBigInts(true);
   const scans = [];
-  for (const row of select.iterate(...values)) {
+  for (const row of iterateRows(select, values)) {
     if (requiresPython) return { requiresPython: true };
     for (const [column, value] of Object.entries(row)) {
       if (value instanceof Uint8Array) row[column] = decoder.decode(value);
