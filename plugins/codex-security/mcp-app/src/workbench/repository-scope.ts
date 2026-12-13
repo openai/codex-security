@@ -9,6 +9,7 @@ import {
 import { ancestors, sameFile } from "../helpers/inventory-paths";
 import { databaseDecoder } from "./database";
 import { linuxGitGeneration } from "./git-generation";
+import { iterateRows } from "./sqlite-rows";
 
 type Target = {
   id: string;
@@ -111,13 +112,13 @@ export function repositoryScope(
 
 function recordedTargets(database: DatabaseSync, decoder: TextDecoder) {
   const targets: Target[] = [];
-  for (const row of database
-    .prepare(
+  for (const row of iterateRows(
+    database.prepare(
       `SELECT CAST(id AS BLOB) AS id,
       CAST(current_path AS BLOB) AS path, CAST(git_checkout_root AS BLOB) AS root,
       CAST(repository_identity AS BLOB) AS identity FROM security_targets`,
-    )
-    .iterate()) {
+    ),
+  )) {
     const decode = (field: string) => decoder.decode(row[field] as Uint8Array);
     targets.push({
       id: decode("id"),
