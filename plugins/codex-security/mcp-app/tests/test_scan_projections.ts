@@ -121,7 +121,7 @@ test("reports keep structured content inside its section and preserve authored M
     "\\--",
     "\\-- -",
   ]) {
-    const marker = escaped.replace("\\", "");
+    const marker = escaped.replaceAll("\\", "");
     const result = report({
       summary: marker,
       remediation: marker,
