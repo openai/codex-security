@@ -1,12 +1,14 @@
-import { decodeUtf8 } from "./utf8";
-import { readFile, writeFile } from "./helper-files";
+import { writeFileSync } from "node:fs";
+import { manifestIsSealed } from "../sealed-contract";
+import { fsPath, loadScopes, readFile } from "./helper-files";
 import { object, parseJson, stringifyJson } from "./json";
+import { decodeUtf8 } from "./utf8";
 import {
   argumentsFor,
   print,
   reportCommandError,
   worklistPath,
-} from "./rank-worklists";
+} from "./command";
 
 const read = (path: string) => parseJson(decodeUtf8(readFile(path)));
 
@@ -53,8 +55,12 @@ export function bindRepoScopesCommand(
     } catch {
       throw new Error("Unable to bind requested scopes into the scan contract");
     }
+    if (manifestIsSealed(manifest.scan))
+      throw new Error(
+        "Cannot bind requested scopes to a sealed scan manifest.",
+      );
     manifest.scan.scope.includePaths = scopes;
-    writeFile(manifestPath, [Buffer.from(stringifyJson(manifest) + "\n")]);
+    writeFileSync(fsPath(manifestPath), stringifyJson(manifest) + "\n");
     print(`Bound ${scopes.length} requested scopes into the scan contract`);
     return 0;
   } catch (error) {

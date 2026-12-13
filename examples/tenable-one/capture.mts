@@ -19,7 +19,6 @@ const aliases = {
   finding_description: "description",
 };
 type Chunks = AsyncIterable<readonly [string, Uint8Array]>;
-const blank = /^[\p{White_Space}\u001c-\u001f]*$/u;
 
 // A quote only opens at the start of a field.
 // Keep embedded newlines intact, including CRLF, and track physical line numbers.
@@ -107,8 +106,7 @@ async function* rows(
         return Object.fromEntries(
           required.map((name) => {
             const value = get(name);
-            if (blank.test(value))
-              throw new Error(context + ": missing " + name);
+            if (!value.trim()) throw new Error(context + ": missing " + name);
             return [name, value];
           }),
         );
@@ -167,17 +165,15 @@ export async function readFindings(
       );
     for (const field of ["description", "solution"])
       if (get(field)) finding[field] = get(field);
-    if (path && !blank.test(get(path))) finding["code_file_path"] = get(path);
-    if (line && !blank.test(get(line))) {
-      const digits =
-        /^[\p{White_Space}\u001c-\u001f]*([0-9]+)[\p{White_Space}\u001c-\u001f]*$/u.exec(
-          get(line),
-        );
-      if (!digits)
+    const file = path && get(path);
+    if (file.trim()) finding["code_file_path"] = file;
+    const digits = line && get(line).trim();
+    if (digits) {
+      if (!/^\d+$/u.test(digits))
         throw new Error(
           context + ": " + line + " must be a nonnegative integer",
         );
-      const number = Number(digits[1]);
+      const number = Number(digits);
       if (!Number.isSafeInteger(number))
         throw new Error(
           context + ": " + line + " exceeds the maximum exact line number",
