@@ -31,7 +31,11 @@ import {
   writeComparison,
   type Comparison,
 } from "./comparison-save";
-import { databaseEncoding, openWorkbenchDatabase } from "./database";
+import {
+  databaseDecoder,
+  openWorkbenchDatabase,
+  usesScanAdmissions,
+} from "./database";
 import { backfillLegacyDetails } from "./legacy-findings";
 import { DeferredRepositoryRepair } from "./migrations";
 import { repositoryScope } from "./repository-scope";
@@ -66,9 +70,7 @@ async function withHistory<T>(
     });
     // Admission histories have different reopening and comparison rules.
     if (
-      database
-        .prepare("SELECT 1 FROM sqlite_schema WHERE name='scan_admissions'")
-        .get() ||
+      usesScanAdmissions(database) ||
       database
         .prepare("SELECT 1 FROM scans WHERE target_id IS NULL LIMIT 1")
         .get()
@@ -133,7 +135,6 @@ function comparisonState(
   before: Scan,
   after: Scan,
 ) {
-  requirePair(before, after);
   const saved = db
     .prepare(
       "SELECT result_json FROM scan_comparisons WHERE before_scan_id=? AND after_scan_id=?",
@@ -166,11 +167,12 @@ export async function compareScans(
     const before = selectedScan(db, request.beforeScanId);
     const after = selectedScan(db, request.afterScanId);
     requirePair(before, after);
-    const { cached } = comparisonState(db, request, before, after);
-    if (
-      request.includeMatchingInputs &&
-      (request.includeMatchingInputs !== "if-missing" || !cached)
-    ) {
+    const mode = request.includeMatchingInputs;
+    const cached =
+      request.requireMatches || mode === "if-missing"
+        ? comparisonState(db, request, before, after).cached
+        : undefined;
+    if (mode && (mode !== "if-missing" || !cached)) {
       // Inputs can repair details. A cached comparison never authorizes a repair
       // unless the caller explicitly asks for evidence again.
       for (const scan of [before, after]) {
@@ -190,7 +192,6 @@ export async function compareScans(
       )
         return defer;
       const { cached, reverse } = comparisonState(db, request, before, after);
-      const mode = request.includeMatchingInputs;
       const evidence = Boolean(mode && (mode !== "if-missing" || !cached));
       const previous = occurrences(db, before.id, evidence),
         current = occurrences(db, after.id, evidence);
@@ -300,10 +301,7 @@ export async function listUnmatchedScanPairs(
     return defer;
   return withHistory(path, async (db) => {
     const repository = resolvedPathText(request.repository, false);
-    const decoder = new TextDecoder(databaseEncoding(db), {
-      fatal: true,
-      ignoreBOM: true,
-    });
+    const decoder = databaseDecoder(db);
     const select = () => {
       const scope = repositoryScope(db, request.repository, decoder);
       // Matching uses the selected component directly. History browsing may

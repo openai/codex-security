@@ -4,7 +4,8 @@ import { isUtf8 } from "node:buffer";
 import { EOL } from "node:os";
 export { primaryLocation, explicitCandidateId } from "./contract-values.js";
 import {
-  hasRequiredFindingText,
+  hasRequiredFindingText as hasText,
+  usesDeepPresentation,
   primaryLocation,
   explicitCandidateIds,
 } from "./contract-values.js";
@@ -13,10 +14,6 @@ import type { Finding } from "./models.js";
 
 function hasIdentity(value: unknown): value is string {
   return typeof value === "string" && value.trim() !== "";
-}
-
-function hasText(value: unknown): value is string {
-  return typeof value === "string" && hasRequiredFindingText(value);
 }
 
 function csvCandidateId(finding: Finding): string {
@@ -34,13 +31,7 @@ export function renderFindingsCsv(
   findings: readonly Finding[],
   mode: string,
 ): Buffer {
-  const deep =
-    mode === "deep_repository" ||
-    (mode === "scoped_path" &&
-      findings.some(
-        ({ extensions }) =>
-          hasText(extensions?.candidateId) || hasText(extensions?.reportId),
-      ));
+  const deep = usesDeepPresentation(mode, findings);
   const lines = [row(findingCsvColumns(deep))];
   for (const finding of findings) {
     const { path, startLine, endLine = startLine } = primaryLocation(finding);

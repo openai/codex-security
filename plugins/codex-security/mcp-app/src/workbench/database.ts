@@ -19,6 +19,21 @@ export function databaseEncoding(database: DatabaseSync): string {
   return database.prepare("PRAGMA encoding").get()!.encoding as string;
 }
 
+// Read CAST(TEXT AS BLOB) without losing a leading BOM or embedded NUL.
+export function databaseDecoder(database: DatabaseSync) {
+  return new TextDecoder(databaseEncoding(database), {
+    fatal: true,
+    ignoreBOM: true,
+  });
+}
+
+// Admission-based histories use a different order for finding decisions.
+export function usesScanAdmissions(database: DatabaseSync) {
+  return !!database
+    .prepare("SELECT 1 FROM sqlite_schema WHERE name='scan_admissions'")
+    .get();
+}
+
 export function requireSqliteText(
   values: readonly (string | null | undefined)[],
 ): void {

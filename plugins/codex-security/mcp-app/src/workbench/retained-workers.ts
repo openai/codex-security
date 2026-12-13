@@ -11,7 +11,11 @@ import {
 } from "./completion-binding";
 import { captureParent, completionDocument } from "./completion-parent";
 import { trustedRoot } from "./finding-artifacts";
-import { frozenParent } from "./frozen-parent";
+import {
+  frozenParent,
+  publishedSelection,
+  retainedTarget,
+} from "./frozen-parent";
 import {
   observeWorkers,
   type Observations,
@@ -57,36 +61,15 @@ function noParent(dir: string) {
   }
 }
 
-function publishedSelection(scan: CompletionScan) {
-  if (
-    !scan.seal_manifest_digest ||
-    !scan.retained_source_digests_json ||
-    !scan.retained_checkpoint_heads_json
-  )
-    return;
-  const dir = String(scan.scan_dir);
-  const bytes = readCompletionFile(dir, "scan-manifest.json");
-  if (!bytes || "sha256:" + hash("sha256", bytes) !== scan.seal_manifest_digest)
-    return;
-  const body = completionDocument(bytes)?.scan;
-  if (
-    !isRecord(body) ||
-    body.id !== scan.id ||
-    !isRecord(body.preservedSources)
-  )
-    return;
-  return body;
-}
-
 // Each recovery can add a new immutable ordering record. Every earlier
 // observation, including its clock, must still belong to the selection.
 function verifyWorkerSelection(
   scan: CompletionScan,
   current: Observations,
   model?: WorkerDraft["model"],
+  body = publishedSelection(scan),
 ) {
   const dir = String(scan.scan_dir);
-  const body = publishedSelection(scan);
   if (!body || !noParent(dir)) return;
   const state = JSON.parse(String(scan.retained_source_digests_json));
   const selected = isRecord(state?.sources) ? state.sources : state;
@@ -164,20 +147,19 @@ export function unchangedWorkers(db: DatabaseSync, scan: CompletionScan) {
     )
   )
     return !!frozenParent(scan, body, observed.observations, model);
-  const previous = verifyWorkerSelection(scan, observed.observations, model);
+  const previous = verifyWorkerSelection(
+    scan,
+    observed.observations,
+    model,
+    body,
+  );
   return isDeepStrictEqual(previous?.known, observed.observations.sources);
 }
 
 function freshDraft(binding: Binding): Draft {
-  const { scope, coverageMode: mode, target } = binding;
-  const kind =
-    binding.allowedTargetKinds[0] === "git_worktree" &&
-    !("snapshotDigest" in target) &&
-    binding.allowedTargetKinds.includes("git_revision")
-      ? "git_revision"
-      : binding.allowedTargetKinds[0];
+  const { scope, coverageMode: mode } = binding;
   return [
-    { scan: { target: { kind, ...target }, scope } },
+    { scan: { target: retainedTarget(binding), scope } },
     { findings: [] },
     {
       mode,
@@ -210,16 +192,23 @@ export function captureWorkers(
   )
     return;
   const { observations } = observed;
-  if (
-    manifest &&
-    observed.drafts.length &&
-    !preserveReduction &&
-    (!isRecord(manifest.scan) || manifest.scan.complete !== false)
-  )
-    return;
   const captured =
     manifest && captureParent(scan, manifest, true, observations);
   if (manifest && !captured) return;
+  if (captured && observed.drafts.length && !preserveReduction) {
+    const [parent, result] = captured.documents;
+    // A deadline before the first reduction may leave an empty coordinator
+    // draft without a completion marker. It cannot supersede pending reviews.
+    const emptyDeadline =
+      !("status" in binding) &&
+      Array.isArray(result.findings) &&
+      !result.findings.length;
+    if (
+      !emptyDeadline &&
+      (!isRecord(parent.scan) || parent.scan.complete !== false)
+    )
+      return;
+  }
   const workerOnly = () =>
     noParent(dir) &&
     (recovering || !readCompletionFile(dir, "scan-manifest.json"));

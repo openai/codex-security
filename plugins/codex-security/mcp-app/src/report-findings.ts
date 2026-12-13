@@ -1,3 +1,4 @@
+export { usesDeepPresentation } from "./contract-values";
 import { explicitCandidateId } from "./contract-values";
 import { mergeCauses, nonblank } from "./finding-evidence";
 import type { Finding } from "./models";
@@ -32,18 +33,6 @@ export function writeupReportPath(finding: Finding) {
   return path;
 }
 
-export function usesDeepPresentation(mode: string, findings: Finding[]) {
-  return (
-    mode === "deep_repository" ||
-    (mode === "scoped_path" &&
-      findings.some(
-        (f) =>
-          nonblank(f.extensions?.candidateId) ||
-          nonblank(f.extensions?.reportId),
-      ))
-  );
-}
-
 function reportId(f: Finding) {
   return (
     [
@@ -57,7 +46,7 @@ function reportId(f: Finding) {
 
 function candidateKey(f: Finding) {
   const provenance = f.provenance ?? { source: "" };
-  const id = explicitCandidateId(f.provenance ? f : { ...f, provenance });
+  const id = explicitCandidateId(f);
   if (id === undefined) return JSON.stringify(reportId(f));
   const ids = provenance.sourceFindingIds;
   const sources =

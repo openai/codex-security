@@ -26,10 +26,15 @@ const linkFields =
 // Stable IDs already encode target identity. Follow only the selected
 // components, including recurrences that supplied links in other scans.
 // UNION visits each (selected occurrence, finding ID) once, even in cycles.
-const linked = `
+const indexedPage = `
+  SELECT o.id, o.finding_id FROM json_each(?) page
+  CROSS JOIN finding_occurrences o ON o.id = page.value AND o.scan_id = ?`;
+const proposedPage = `
+  SELECT page.key, page.value FROM json_each(?) page
+  WHERE EXISTS (SELECT 1 FROM finding_occurrences o WHERE o.finding_id=page.value)`;
+const linked = (seed: string) => `
   WITH RECURSIVE component(selected, finding) AS (
-    SELECT o.id, o.finding_id FROM json_each(?) page
-    CROSS JOIN finding_occurrences o ON o.id = page.value AND o.scan_id = ?
+    ${seed}
     UNION
     SELECT c.selected,
       CASE WHEN (m.before_occurrence_id = src.id AND m.before_scan_id = src.scan_id AND m.after_scan_id = dst.scan_id)
@@ -73,8 +78,10 @@ export function findingRelations(
   database: DatabaseSync,
   scanId: string,
   startedAt: string,
-  occurrenceIds: string[],
+  page: string[] | Record<string, string>,
 ): Map<string, Relations> | undefined {
+  const proposed = !Array.isArray(page);
+  const occurrenceIds = proposed ? Object.keys(page) : page;
   const result = new Map<string, Relations>();
   if (!occurrenceIds.length) return result;
   const ids = JSON.stringify(occurrenceIds);
@@ -82,11 +89,22 @@ export function findingRelations(
     occurrenceIds.map((id) => [id, new Map<string, Link>()]),
   );
   const starts = new Map<string, { timestamp: string; key: string }>();
-  for (const row of iterateRows(database.prepare(linked), [
-    ids,
-    scanId,
-    sharedReason,
-  ])) {
+  // Before indexing there is no occurrence to seed the traversal. Walk
+  // the same confirmed links from each prospective stable finding ID.
+  const start = scanStartKey(startedAt);
+  if (!start || start === "legacy") return;
+  starts.set(scanId, { timestamp: startedAt, key: microsecondKey(start) });
+  const rows = proposed
+    ? iterateRows(database.prepare(linked(proposedPage)), [
+        JSON.stringify(page),
+        sharedReason,
+      ])
+    : iterateRows(database.prepare(linked(indexedPage)), [
+        ids,
+        scanId,
+        sharedReason,
+      ]);
+  for (const row of rows) {
     const [selected, timestamp, link] = JSON.parse(String(row.item)) as [
       string,
       string | null,
@@ -112,7 +130,7 @@ export function findingRelations(
   }
 
   for (const [id, group] of groups) {
-    if (!group.has(id)) return;
+    if (!group.has(id) && !proposed) return;
     const matches = [...group.values()].filter(
       (link) => link.occurrenceId !== id,
     );

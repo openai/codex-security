@@ -12,7 +12,7 @@ import {
   fileHash,
   worktreeContentDigest,
 } from "./checkout-digest";
-import { databaseEncoding } from "./database";
+import { databaseDecoder } from "./database";
 import { repositoryScope } from "./repository-scope";
 
 const changed =
@@ -26,10 +26,7 @@ export function readScan(database: DatabaseSync, scanId: string) {
   query.setReadBigInts(true);
   const row = query.get(scanId);
   if (!row) throw new Error("Codex Security scan not found.");
-  const decoder = new TextDecoder(databaseEncoding(database), {
-    fatal: true,
-    ignoreBOM: true,
-  });
+  const decoder = databaseDecoder(database);
   const [path, revision, directory, generation] = JSON.parse(
     decoder.decode(row.data as Uint8Array),
   ) as [string, string, string, string | null];

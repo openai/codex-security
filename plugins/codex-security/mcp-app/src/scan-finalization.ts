@@ -499,21 +499,28 @@ export async function prepareScanFinalization(
       throw new SealedContractError(
         "The sealed scan contains findings outside its requested scope; start a new scan to produce scoped results.",
       );
-    const retained = new Set(selected);
-    let index = 0;
-    for (const finding of findings.findings) {
-      if (retained.has(finding)) index++;
-      if (!finding.writeup || available(reader, finding.writeup.reportPath))
-        continue;
-      const message = `findings[${index - 1}].writeup.reportPath: expected a file inside the scan directory`;
-      if (options.recoverUnsealed) return;
-      if (wasSealed || !options.allowMissingWriteups)
-        throw new SealedContractError(message);
-      delete finding.writeup;
-      if (retained.has(finding))
-        warnings.push(
-          `Skipped missing writeup for finding ${index}: ${message}.`,
-        );
+    const groups = [selected];
+    if (selected.length !== findings.findings.length) {
+      const retained = new Set(selected);
+      groups.unshift(
+        findings.findings.filter((finding) => !retained.has(finding)),
+      );
+    }
+    // Check excluded writeups first. Only retained findings contribute warnings.
+    for (const group of groups) {
+      for (const [index, finding] of group.entries()) {
+        if (!finding.writeup || available(reader, finding.writeup.reportPath))
+          continue;
+        const message = `findings[${index}].writeup.reportPath: expected a file inside the scan directory`;
+        if (options.recoverUnsealed) return;
+        if (wasSealed || !options.allowMissingWriteups)
+          throw new SealedContractError(message);
+        delete finding.writeup;
+        if (group === selected)
+          warnings.push(
+            `Skipped missing writeup for finding ${index + 1}: ${message}.`,
+          );
+      }
     }
     findings.findings = selected;
     if (!wasSealed) {

@@ -7,7 +7,7 @@ import {
 import { isRecord } from "../record";
 import { iterateRows } from "./sqlite-rows";
 import { ComparisonUnsupported } from "./comparison-save";
-import { databaseEncoding } from "./database";
+import { databaseDecoder } from "./database";
 import { microsecondKey } from "./finding-groups";
 import { scanStartKey } from "./scan-summary";
 import { resolveScanId } from "./scan-thread";
@@ -28,19 +28,12 @@ export type Scan = {
   sequence: number | bigint | null;
 };
 
-function decoder(database: DatabaseSync) {
-  return new TextDecoder(databaseEncoding(database), {
-    fatal: true,
-    ignoreBOM: true,
-  });
-}
-
 export function scans(
   database: DatabaseSync,
   clause: string,
   values: string[],
 ) {
-  const text = decoder(database);
+  const text = databaseDecoder(database);
   return database
     .prepare(
       `
@@ -129,7 +122,7 @@ export function occurrences(
   scanId: string,
   evidence = false,
 ) {
-  const text = decoder(database);
+  const text = databaseDecoder(database);
   const rows = iterateRows(
     database.prepare(
       `

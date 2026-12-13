@@ -1,11 +1,9 @@
-import { hasRequiredFindingText } from "./contract-values";
+import { hasRequiredFindingText as nonblank } from "./contract-values";
 import { isRecord } from "./record";
 
 type Fields = Record<string, unknown>;
 
-export function nonblank(value: unknown): value is string {
-  return typeof value === "string" && hasRequiredFindingText(value);
-}
+export { nonblank };
 
 export function mergeCauses(value: Fields) {
   const keys = ["rootCause", "root_cause"].filter((key) => key in value);

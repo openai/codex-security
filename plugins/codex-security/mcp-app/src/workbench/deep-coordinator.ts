@@ -243,6 +243,7 @@ export function requireEmptyDrafts(
   scanId: string,
   dir: string,
   workers: Pick<Worker, "artifactDir" | "resultManifestPath">[],
+  allowParentManifest = false,
 ) {
   if (
     db
@@ -255,7 +256,6 @@ export function requireEmptyDrafts(
     throw new DeepRequiresPython();
   inspect(dir, (root) => {
     const sources = new Set([
-      "scan-manifest.json",
       "findings.json",
       "checkpoint-head.json",
       "checkpoint-heads",
@@ -263,6 +263,8 @@ export function requireEmptyDrafts(
       "result.json",
       "attempts",
     ]);
+    if (allowParentManifest && !workers.length) sources.add("source-order");
+    else sources.add("scan-manifest.json");
     function empty(path: string) {
       const names = path === "." ? readdirSync(dir) : entries(root, path);
       root.verify();

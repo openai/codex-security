@@ -1,14 +1,103 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, writeFileSync, unlinkSync } from "node:fs";
+import {
+  existsSync,
+  writeFileSync,
+  unlinkSync,
+  mkdirSync,
+  readFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { bundledMcpUrl } from "./import-module.ts";
+import { bundledMcpUrl, importSource } from "./import-module.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 
 const helper = fileURLToPath(bundledMcpUrl("helpers"));
+test(
+  "failure between import draft writes records Python's warning without publishing",
+  { skip: process.platform !== "linux" || !existsSync("/usr/bin/flock") },
+  async (t) => {
+    const { stopScan } = await importSource("src/workbench/scan-stop.ts");
+    const {
+      command,
+      openDatabase,
+      scanRoot,
+      state,
+      targetPath: repository,
+    } = await createWorkbenchFixture(t);
+    const message = "interrupted import";
+    async function draft(name: string) {
+      const scanDir = join(scanRoot, name);
+      mkdirSync(scanDir, { recursive: true, mode: 0o700 });
+      const { scanId } = await command(
+        "register-cli-scan",
+        { repository, scanDir, registrationJsonStdin: true },
+        JSON.stringify({
+          recipe: {
+            repository,
+            mode: "standard",
+            target: { kind: "repository", paths: [] },
+            config: {},
+            import: { format: "json" },
+          },
+        }),
+      );
+      const path = join(scanDir, "scan-manifest.json");
+      const manifest = JSON.stringify({
+        scan: {
+          target: { kind: "directory_snapshot" },
+          reviewState: { surfaces: [], deferred: [], explicitExclusions: [] },
+        },
+      });
+      writeFileSync(path, manifest);
+      return { scanId, scanDir, path, manifest };
+    }
+    const { scanId, scanDir, path, manifest } = await draft("native");
+    const reference = await draft("python");
+    const expected = await command("fail-scan", {
+      scanId: reference.scanId,
+      message,
+    });
+    const db = openDatabase();
+    const fail = () => stopScan(db, state, "fail-scan", { scanId, message });
+    const checkpoint = join(scanDir, "checkpoint-head.json");
+    writeFileSync(checkpoint, "{}");
+    assert.deepEqual(await fail(), { requiresPython: true });
+    unlinkSync(checkpoint);
+    writeFileSync(path, JSON.stringify({ scan: { artifacts: [{}] } }));
+    assert.deepEqual(await fail(), { requiresPython: true });
+    writeFileSync(path, manifest);
+    db.prepare("UPDATE scans SET seal_manifest_digest='pinned' WHERE id=?").run(
+      scanId,
+    );
+    assert.deepEqual(await fail(), { requiresPython: true });
+    db.prepare("UPDATE scans SET seal_manifest_digest=NULL WHERE id=?").run(
+      scanId,
+    );
+    await assert.rejects(
+      stopScan(db, state, "fail-scan", {
+        scanId,
+        message,
+        claimToken: randomUUID(),
+      }),
+      /another continuation/,
+    );
+    assert.equal(
+      db.prepare("SELECT status FROM scans WHERE id=?").get(scanId)!.status,
+      "running",
+    );
+    const result = await fail();
+    assert.deepEqual(result.scan.warnings, expected.scan.warnings);
+    assert.equal(result.scan.resultsRecoveryNeeded, false);
+    assert.deepEqual(result, await command("get-scan", { scanId }));
+    assert.equal(readFileSync(path, "utf8"), manifest);
+    assert.equal(existsSync(join(scanDir, "findings.json")), false);
+    assert.deepEqual(await fail(), result);
+  },
+);
+
 test(
   "stopping scans checks ownership, defers evidence before writes and keeps the first outcome",
   { skip: process.platform !== "linux" || !existsSync("/usr/bin/flock") },

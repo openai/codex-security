@@ -69,16 +69,18 @@ export function observeWorkers(
     if (!trustedRoot(dir, root)) return;
     const roots: string[] = [];
     for (const row of workers) {
-      if (
-        row.kind !== "discovery" ||
-        (row.resultManifestPath !== null &&
-          row.resultManifestPath !== join(row.artifactDir, "result.json"))
-      )
-        return;
+      if (row.kind !== "discovery" && row.kind !== "setup") return;
       const outputs = getWorkerOutputs(dir, row, (path) =>
         root.readDirectory(path),
       );
       if (!outputs) return;
+      // Setup may contribute context but never publishes discovery evidence.
+      if (row.kind === "setup") continue;
+      if (
+        row.resultManifestPath !== null &&
+        row.resultManifestPath !== join(row.artifactDir, "result.json")
+      )
+        return;
       const attempts: WorkerDraft[] = [];
       let currentHeadOnly = false;
       let partial = true;
@@ -127,7 +129,12 @@ export function observeWorkers(
         const review =
           "reviewState" in payload ? payload.reviewState : payload.coverage;
         if (!isRecord(review)) return;
-        const prepared = prepareWorkerReview(root, path, review);
+        const prepared = prepareWorkerReview(
+          root,
+          path,
+          outputs[0]!.path,
+          review,
+        );
         if (!prepared) return;
         if (!archived) currentHeadOnly = !hasResult;
         const previous = attempts[0];

@@ -8,7 +8,11 @@ import {
   protectedHostPathResolver,
 } from "../helpers/inventory-git";
 import { ancestors } from "../helpers/inventory-paths";
-import { databaseEncoding } from "./database";
+import { databaseDecoder } from "./database";
+import { isRecord } from "../record";
+import { manifestIsSealed } from "../scan-finalization";
+import { readCompletionFile } from "./completion-binding";
+import { completionDocument } from "./completion-parent";
 import { requireEmptyDrafts } from "./deep-coordinator";
 import { unchangedWorkers } from "./retained-workers";
 import { savedWorkers } from "./worker-observation";
@@ -46,14 +50,7 @@ function currentRevision(database: DatabaseSync, scan: Row) {
     return "unversioned";
   }
 
-  const scope = repositoryScope(
-    database,
-    path,
-    new TextDecoder(databaseEncoding(database), {
-      fatal: true,
-      ignoreBOM: true,
-    }),
-  );
+  const scope = repositoryScope(database, path, databaseDecoder(database));
   if (!scope?.checkout || scope.generation !== scan.repository_generation)
     return;
   const head = execFileSync(
@@ -88,6 +85,34 @@ export function remediationReason(database: DatabaseSync, scan: Row) {
   return revision === scan.target_revision
     ? null
     : "Remediation is unavailable because the selected checkout is not at the revision that was scanned. Check out the scanned revision or start a new scan.";
+}
+
+// A lone unsealed parent manifest has no review to publish. Never apply
+// this shortcut to a checkpoint, saved worker, pinned seal or unreadable file.
+export function missingParentFindings(
+  database: DatabaseSync,
+  id: string,
+  dir: string,
+) {
+  try {
+    if (
+      database
+        .prepare("SELECT 1 FROM deep_scan_workers WHERE scan_id=?")
+        .get(id)
+    )
+      return false;
+    requireEmptyDrafts(database, id, dir, [], true);
+    const bytes = readCompletionFile(dir, "scan-manifest.json");
+    const scan = bytes && completionDocument(bytes)?.scan;
+    return (
+      isRecord(scan) &&
+      !manifestIsSealed(scan) &&
+      !("preservedSources" in scan) &&
+      !("preservedCheckpointHeads" in scan)
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function recoveryNeeded(database: DatabaseSync, scan: Row) {
@@ -127,8 +152,11 @@ export function recoveryNeeded(database: DatabaseSync, scan: Row) {
   }
   if (scan.retained_source_digests_json !== null)
     return unchangedParent(scan) ? false : undefined;
+  if (lstatSync(join(dir, "scan-manifest.json"), { throwIfNoEntry: false }))
+    return missingParentFindings(database, String(scan.id), dir)
+      ? false
+      : undefined;
   for (const name of [
-    "scan-manifest.json",
     "checkpoint-head.json",
     "checkpoint-heads",
     "checkpoints",
