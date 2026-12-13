@@ -132,8 +132,8 @@ test("three Standard scans publish two distinct findings with their original evi
     },
   });
   coordinator.start();
-  const terminal = await coordinator.wait(undefined, 30_000);
-  assert.equal(terminal?.status, "succeeded");
+  const terminal = await coordinator.settled();
+  assert.equal(terminal.status, "succeeded", terminal.error);
   assert.equal(terminal.dispatchedCount, 3);
   assertSuccess(await completeScan());
   const { findings } = await readJson(run.scanDir, "findings.json");
@@ -416,13 +416,13 @@ for (const claimed of [false, true]) {
       },
     });
     coordinator.start();
-    const terminal = await coordinator.wait(undefined, 30_000);
+    const terminal = await coordinator.settled();
     assert.equal(
-      terminal?.status,
+      terminal.status,
       "succeeded",
-      terminal?.error ?? "Coordinator did not succeed",
+      terminal.error ?? "Coordinator did not succeed",
     );
-    assert.equal(terminal?.terminalReason, "capped");
+    assert.equal(terminal.terminalReason, "capped");
 
     const report = path.join(run.scanDir, "report.html");
     await mkdir(report);
