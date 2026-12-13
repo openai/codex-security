@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { DatabaseSync } from "node:sqlite";
 import { parseJson } from "../helpers/json";
+import { iterateRows } from "./sqlite-rows";
 import { writeFindingState } from "./findings";
 import { transaction } from "./transaction";
 import { requireSqliteText } from "./database";
@@ -69,7 +70,7 @@ export function findPotentialDuplicates(
     const ranked: { id: string; similarity: number }[] = [];
     try {
       const vector = normalizedVector(JSON.parse(anchor.vector_json as string));
-      for (const row of rows.iterate(...scope, findingId, findingId)) {
+      for (const row of iterateRows(rows, [...scope, findingId, findingId])) {
         const id: string = JSON.parse(row.finding_id_json as string);
         if (
           expectedCacheKeys !== undefined &&
