@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { isAbsolute, relative, sep } from "node:path";
+import { isWithin } from "./trusted-executable.js";
 import type { JsonObject } from "./config.js";
 import type { LoadedContract } from "./contract.js";
 import type { ScanCost } from "./cost-model.js";
@@ -93,15 +93,13 @@ export class FindingWorkflow {
   }
 
   async protectArtifacts(scanDir: string): Promise<void> {
-    const path = relative(
-      await canonicalizeModelSafePath(scanDir),
-      await canonicalizeModelSafePath(
-        codexSecurityStateDirectory(this.environment),
-      ),
-    );
     if (
-      path === "" ||
-      (!isAbsolute(path) && path !== ".." && !path.startsWith(`..${sep}`))
+      isWithin(
+        await canonicalizeModelSafePath(scanDir),
+        await canonicalizeModelSafePath(
+          codexSecurityStateDirectory(this.environment),
+        ),
+      )
     ) {
       throw new CodexSecurityError(
         "Workflow state must be outside the sealed scan artifacts.",

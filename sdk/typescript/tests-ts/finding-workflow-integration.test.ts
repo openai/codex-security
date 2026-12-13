@@ -696,13 +696,7 @@ test("the Node workbench stores and resumes typed screening and pair decisions o
     input,
   ) => {
     const payload = input ? JSON.parse(input) : {};
-    const review =
-      payload.action === "get-review" || payload.action === "save-review";
-    const result = await runWorkbench(
-      options,
-      review ? ["finding-workflow-review"] : args,
-      input,
-    );
+    const result = await runWorkbench(options, args, input);
     if (payload.action === "save-review") checkpoints.push(payload);
     return result;
   };

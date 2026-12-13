@@ -29,7 +29,7 @@ import { copyCredentialTestPlugin, PLUGIN_ROOT } from "./plugin-root.js";
 import { profileConfigOverrides } from "../../../plugins/codex-security/scripts/codex_profile.mjs";
 import { TestClient, mockWorkbench } from "./support/api-client.js";
 import { chatGptTokens } from "./support/chatgpt-credentials.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
 const workerExecutorUrl = new URL(
   "../../../plugins/codex-security/mcp-app/src/deep-scan/executor.ts",
@@ -43,8 +43,7 @@ const { workerRuntimeSettings } = (await import(workerExecutorUrl)) as {
   }>;
 };
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 async function readProviderProfile(home: string, name: string) {
   return parseToml(await readFile(join(home, `${name}.config.toml`), "utf8"));
@@ -907,7 +906,7 @@ test.each([
     const runWorkbench = mock(async () => {
       throw new Error("Scan registration or resume must not begin.");
     });
-    const client = TestClient.withDependencies({
+    await using client = TestClient.withDependencies({
       prepareRuntime: async () => ({
         ...runtime,
         deepScanConfigPath: isolated ? runtime.deepScanConfigPath : undefined,
@@ -920,19 +919,15 @@ test.each([
       createCodex,
       runWorkbench,
     });
-    try {
-      await expect(
-        client.run(repository, {
-          mode: "deep",
-          outputDir: scan,
-          ...(resume ? { resumeScanId: "saved-scan" } : {}),
-        }),
-      ).rejects.toThrow("Update the custom plugin or use the bundled plugin");
-      expect(createCodex).not.toHaveBeenCalled();
-      expect(runWorkbench).not.toHaveBeenCalled();
-    } finally {
-      await client.close();
-    }
+    await expect(
+      client.run(repository, {
+        mode: "deep",
+        outputDir: scan,
+        ...(resume ? { resumeScanId: "saved-scan" } : {}),
+      }),
+    ).rejects.toThrow("Update the custom plugin or use the bundled plugin");
+    expect(createCodex).not.toHaveBeenCalled();
+    expect(runWorkbench).not.toHaveBeenCalled();
   },
 );
 
@@ -948,7 +943,7 @@ test("standard scans do not require Deep Scan plugin capabilities", async () => 
   delete manifest.codexSecurity;
   await writeFile(manifestPath, JSON.stringify(manifest));
   const runtime = preparedRuntime(home);
-  const client = TestClient.withDependencies({
+  await using client = TestClient.withDependencies({
     prepareRuntime: async () => ({
       ...runtime,
       deepScanConfigPath: undefined,
@@ -958,13 +953,9 @@ test("standard scans do not require Deep Scan plugin capabilities", async () => 
       throw new Error("standard scan started");
     }),
   });
-  try {
-    await expect(
-      client.run(repository, { outputDir: join(root, "scan") }),
-    ).rejects.toThrow("standard scan started");
-  } finally {
-    await client.close();
-  }
+  await expect(
+    client.run(repository, { outputDir: join(root, "scan") }),
+  ).rejects.toThrow("standard scan started");
 });
 
 test("fresh and resumed discovery use native provider headers without OpenAI account auth", async () => {
