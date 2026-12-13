@@ -36,6 +36,7 @@ import {
   resolveInputPath,
   resolveParentTraversal,
   runWorkbench,
+  scanArtifactWriter,
 } from "./runtime.js";
 
 // Bun's promise-based realpath can return drive-relative Windows roots.
@@ -99,7 +100,7 @@ export async function writeThreatModel(
   signal?: AbortSignal,
 ): Promise<string> {
   signal?.throwIfAborted();
-  const helper = await contractHelper();
+  const helper = await scanArtifactWriter(directory);
   return helper.projectSavedModel(directory, signal);
 }
 

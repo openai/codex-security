@@ -1,8 +1,7 @@
 import { iterateRows } from "./sqlite-rows";
-import { microsecondKey } from "./finding-groups";
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
-import { scanStartKey } from "./scan-summary";
+import { microsecondKey, scanStartKey } from "./scan-summary";
 
 type Link = {
   scanId: string;

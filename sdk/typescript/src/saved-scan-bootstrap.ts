@@ -1,3 +1,5 @@
+import { openSqliteDatabase } from "./sqlite.js";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { scanUuid } from "./workbench-arguments.js";
 import { isRecord } from "./record.js";
 import type { JsonValue } from "./config.js";
@@ -18,8 +20,6 @@ import {
   sameFile,
   workbenchEnvironment,
   type ProcessEnvironment,
-  sqliteDatabaseOpener,
-  type RuntimeDatabase,
   type WorkbenchCommandOptions,
 } from "./runtime.js";
 
@@ -307,12 +307,31 @@ export function readSavedScanLifecycle(
   );
 }
 
+type SnapshotDatabase = Pick<DatabaseSync, "exec" | "close"> & {
+  prepare(sql: string): Pick<StatementSync, "all"> & { finalize?(): void };
+};
+
+function openHistory(path: string): SnapshotDatabase {
+  if (process.platform !== "darwin" || !process.versions["bun"])
+    return openSqliteDatabase(path, { readOnly: true });
+
+  // Apple's SQLite needs writable access to initialize missing WAL sidecars.
+  // Bun can open an existing database for this without creating a missing one.
+  const { Database } = process.getBuiltinModule("bun:sqlite") as {
+    Database: new (
+      path: string,
+      options: { readwrite: true; create: false },
+    ) => SnapshotDatabase;
+  };
+  return new Database(path, { readwrite: true, create: false });
+}
+
 function readSnapshot<T>(
   path: string,
-  select: (database: RuntimeDatabase) => T,
+  select: (database: SnapshotDatabase) => T,
   timeout: 0 | 5000 = 5000,
 ): T {
-  const database = sqliteDatabaseOpener("read-existing")(path);
+  const database = openHistory(path);
   try {
     database.exec(`PRAGMA busy_timeout = ${timeout}`);
     database.exec("PRAGMA query_only = ON");
@@ -325,7 +344,7 @@ function readSnapshot<T>(
 }
 
 function exactTargets(
-  database: RuntimeDatabase,
+  database: SnapshotDatabase,
   requestedId: string | { workflowId: string },
 ): ScanTarget[] {
   // Node 22 truncates raw SQLite text at NUL. Read the full identity
@@ -360,7 +379,7 @@ function exactTargets(
   );
 }
 
-function tableColumns(database: RuntimeDatabase, table: string): Set<string> {
+function tableColumns(database: SnapshotDatabase, table: string): Set<string> {
   return new Set(
     readRows<{ name: string }>(database, `PRAGMA table_info(${table})`).map(
       (row) => row.name,
@@ -369,7 +388,7 @@ function tableColumns(database: RuntimeDatabase, table: string): Set<string> {
 }
 
 /** Read registered boundaries without assuming an unversioned scan was outside Git. */
-function savedCheckouts(database: RuntimeDatabase): SavedBoundaries {
+function savedCheckouts(database: SnapshotDatabase): SavedBoundaries {
   const scan = tableColumns(database, "scans");
   const registry = tableColumns(database, "security_targets");
   const workspace = tableColumns(database, "workspaces");
@@ -416,7 +435,7 @@ function savedCheckouts(database: RuntimeDatabase): SavedBoundaries {
 }
 
 function readRows<T>(
-  database: RuntimeDatabase,
+  database: SnapshotDatabase,
   sql: string,
   ...parameters: (string | number)[]
 ): T[] {
@@ -424,13 +443,12 @@ function readRows<T>(
   try {
     return statement.all(...parameters) as T[];
   } finally {
-    // Bun's manually prepared statements otherwise retain Windows file locks after close.
-    // Node finalizes its statements when DatabaseSync.close() runs.
+    // Bun keeps the read lock until manually prepared statements are finalized.
     statement.finalize?.();
   }
 }
 
-function completedScans(database: RuntimeDatabase): ScanTarget[] {
+function completedScans(database: SnapshotDatabase): ScanTarget[] {
   const columns = tableColumns(database, "scans");
   return readRows<
     ScanTarget & {
