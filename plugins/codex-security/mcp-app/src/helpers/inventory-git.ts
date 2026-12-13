@@ -145,7 +145,9 @@ const legacyLinuxShebang =
   process.platform === "linux" &&
   /^(?:[0-4]\.|5\.0(?:\.|-|$))/u.test(release());
 const headerSize = macShebang ? 512 : 256;
-function toolHeader(path: string): "native" | "text" | string[] | undefined {
+export function toolHeader(
+  path: string,
+): "native" | "text" | string[] | undefined {
   try {
     for (const chunk of readChunks(path, undefined, headerSize)) {
       if (chunk.length >= 4 && nativeImageMagic.has(chunk.readUInt32BE()))
@@ -792,12 +794,8 @@ function inheritedToolPaths(additional: string[] = []): Record<string, string> {
   );
 }
 
-function gitProcess(repo: string, args: string[]) {
-  const root = protectedToolRoot(repo);
-  const command = trustedTools("git", repo, root).next().value;
-  if (!command) return undefined;
+export function offlineGitEnvironment() {
   const env: NodeJS.ProcessEnv = { ...process.env };
-  const inherited = inheritedToolPaths();
   for (const name of Object.keys(env)) {
     const key = windows ? name.toUpperCase() : name;
     if (repositoryEnvironment.includes(key)) delete env[name];
@@ -805,6 +803,15 @@ function gitProcess(repo: string, args: string[]) {
   env.GIT_LITERAL_PATHSPECS = "1";
   env.GIT_NO_LAZY_FETCH = "1";
   env.GIT_ALLOW_PROTOCOL = "";
+  return env;
+}
+
+function gitProcess(repo: string, args: string[]) {
+  const root = protectedToolRoot(repo);
+  const command = trustedTools("git", repo, root).next().value;
+  if (!command) return undefined;
+  const env = offlineGitEnvironment();
+  const inherited = inheritedToolPaths();
   return spawnInventoryTool(
     command,
     [

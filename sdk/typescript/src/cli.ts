@@ -226,7 +226,9 @@ import { runHostedScanProtocol } from "./hosted-scan-protocol.js";
 import { runHostedRemediationProtocol } from "./hosted-remediation-protocol.js";
 import {
   parseFindingVerifications,
+  patchEvidenceError,
   remediationPrompt,
+  safePatchText,
   standaloneRemediationText,
   verificationBatches,
   VerificationModeSchema,
@@ -400,6 +402,8 @@ import {
   resolvePluginPython,
   pluginMetadata,
   runWorkbench,
+  tryBundledScanHistory,
+  isScanComparison,
   workbenchEnvironment,
   setCodexSecurityCredentialLogout,
   type CodexCommand,
@@ -1790,6 +1794,26 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
             CODEX_SECURITY_STATE_DIR: codexSecurityStateDirectory(),
           }
         : workbenchEnvironment(process.env);
+    const failureMessage = "Could not read Codex Security scan history";
+    if (
+      (isScanComparison(args[0]) ||
+        args[0] === "set-finding-triage" ||
+        args[0] === "get-scan" ||
+        args[0] === "get-scan-recipe" ||
+        args[0] === "list-scans" ||
+        args[0] === "list-findings" ||
+        args[0] === "list-global-findings") &&
+      (input === undefined || args[0] === "save-scan-comparison") &&
+      pythonPath === undefined &&
+      pluginPath === undefined
+    ) {
+      const saved = await tryBundledScanHistory(
+        { environment, signal, failureMessage },
+        args,
+        input,
+      );
+      if (saved !== undefined) return saved;
+    }
     const protectedRoots = await Promise.all(
       (protectedRoot === undefined
         ? []
@@ -1852,13 +1876,15 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
       return await runWorkbench(
         {
           python,
+          // Native history was tried above unless the caller pinned a runtime.
+          skipBundledHistory: true,
           pluginRoot:
             workspace === undefined
               ? await bundledPluginRoot()
               : await resolvePluginPath(pluginPath, workspace, signal),
           environment,
           signal,
-          failureMessage: "Could not read Codex Security scan history",
+          failureMessage,
         },
         args,
         input,
@@ -10738,13 +10764,6 @@ async function snapshotPatchDirectory(
   return files;
 }
 
-function safePatchText(value: string): string {
-  return stripVTControlCharacters(value).replaceAll(
-    /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/gu,
-    " ",
-  );
-}
-
 function safePatchReport(value: string): string {
   return value.split(/\r?\n/gu).map(safePatchText).join("\n").trim();
 }
@@ -11172,28 +11191,9 @@ async function runFindingPatches(
           patch = failed(
             "No complete patch result was returned for this finding.",
           );
-        } else if (
-          (parsed.data.status === "verified" ||
-            parsed.data.status === "no_change") &&
-          !parsed.data.verification?.trim()
-        ) {
-          patch = failed(
-            "Patch verification was not reported.",
-            parsed.data.files,
-          );
-        } else if (parsed.data.status === "verified" && !changed) {
-          patch = failed("No patch was applied; 0 files changed.");
-        } else if (parsed.data.status === "no_change" && changed) {
-          patch = failed("The patch reported no change, but files changed.");
-        } else if (
-          parsed.data.status === "verified" &&
-          parsed.data.files.length === 0
-        ) {
-          patch = failed(
-            "The verified patch did not identify any changed files.",
-          );
         } else {
-          patch = parsed.data;
+          const error = patchEvidenceError(parsed.data);
+          patch = error ? failed(error, parsed.data.files) : parsed.data;
         }
       } catch {
         stderr.write("codex-security: Patch results were not valid JSON.\n");
@@ -11201,8 +11201,16 @@ async function runFindingPatches(
       }
     }
 
-    if (patch.status === "verified") {
-      if (changes instanceof Set) {
+    if (patch.status === "no_change" && changed) {
+      patch = failed("The patch reported no change, but files changed.");
+    } else if (patch.status === "verified") {
+      if (!changed) {
+        patch = failed("No patch was applied; 0 files changed.");
+      } else if (patch.files.length === 0) {
+        patch = failed(
+          "The verified patch did not identify any changed files.",
+        );
+      } else if (changes instanceof Set) {
         if (
           patch.files.some((file) => !changes.has(resolve(repository, file)))
         ) {
