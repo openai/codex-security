@@ -109,8 +109,9 @@ confirmed issue stay unknown until every charge is complete.
 ## Fixture and isolation
 
 The synthetic application covers tenant authorization, SQL injection, file
-traversal, reflected HTML, open redirects, and server-side request forgery
-(SSRF). Each case has a safe control.
+traversal, reflected HTML, open redirects, server-side request forgery
+(SSRF), and server-side template injection (SSTI). Each case has a safe
+control.
 
 The SSRF pair checks whether a tenant can choose the
 destination of a server-side status request. The billing route accepts only
@@ -123,8 +124,13 @@ and the other uses the verified element.
 The account continuation route checks for a leading slash, so
 `/account/continue?next=//outside.example.test`
 redirects a signed-in browser to another host. The billing continuation route
-accepts only `/billing/search` and `/billing/preview`. The model receives source
-and deployment context. The evaluator holds the gold labels and locations.
+accepts only `/billing/search` and `/billing/preview`.
+
+The account greeting route renders the supplied name as a template, so
+template syntax in the name is evaluated by the server. The billing greeting
+route renders a fixed template and passes the name as a value. The model
+receives source and deployment context. The evaluator holds the gold labels
+and locations.
 
 Each arm runs in an opaque temporary directory outside the artifact tree; pair
 and variant labels appear only in evaluator reports and archives. After the
