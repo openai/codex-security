@@ -9,9 +9,11 @@ import { trackingPortableRelativePath } from "../tracking-contract-compat";
 export function prepareWorkerReview(
   root: ReturnType<typeof openScanReadRoot>,
   path: string,
+  active: string,
   review: Record<string, unknown>,
 ) {
-  const prefix = (basename(path) === "output" ? dirname(path) : path) + "/";
+  const prefix =
+    (basename(active) === "output" ? dirname(active) : active) + "/";
   function exists(name: string) {
     const file = root.openFile(name);
     if (!file) return false;
@@ -66,10 +68,16 @@ export function prepareWorkerReview(
           trackingPortableRelativePath(value, "coverage receipt") !== value
         )
           return;
+        // A retry moves its predecessor's output and receipts together.
+        // Never resolve the earlier scan-relative reference against the
+        // new output, even if that file has since been recreated.
+        const refPath = value.startsWith(active + "/")
+          ? path + value.slice(active.length)
+          : value;
         const options =
-          value.startsWith(prefix) || inherited.includes(value)
-            ? [value]
-            : [path + "/" + value, value];
+          refPath.startsWith(prefix) || inherited.includes(refPath)
+            ? [refPath]
+            : [path + "/" + refPath, refPath];
         const ref = options.find(exists);
         if (!ref) return;
         refs.push(ref);

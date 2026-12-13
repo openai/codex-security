@@ -27,6 +27,13 @@ test(
       git,
       state,
     } = await createRepositoryHistory(t);
+    const { inspectTarget } = await importSource(
+      "src/workbench/setup-inspection.ts",
+    );
+    const { captureTarget } = await importSource(
+      "src/workbench/registration-target.ts",
+    );
+    const inspected = inspectTarget(repository);
     git("mv", "fixture.py", "renamed.py");
     git(
       "-c",
@@ -37,6 +44,10 @@ test(
       "--no-gpg-sign",
       "-qm",
       "rename",
+    );
+    await assert.rejects(
+      captureTarget(inspected, []),
+      /changed while the scan was starting/,
     );
     const cases = [
       { target: { kind: "paths", paths: ["renamed.py"] } },
@@ -173,8 +184,27 @@ test(
     const db = openDatabase();
     const count = () => db.prepare("SELECT count(*) AS n FROM scans").get()!.n;
     assert.equal(count(), 0);
-    const result = await register({ recipe });
+    await assert.rejects(
+      registerCliScan(
+        join(state, "workbench.sqlite3"),
+        {
+          repository,
+          scanDir,
+          registration: JSON.stringify({ recipe }),
+          parentScanId: "",
+        },
+        pluginRoot,
+      ),
+      /parent-scan-id must be a UUID/,
+    );
+    assert.equal(count(), 0);
+    const requested = randomUUID();
+    const result = await register({
+      recipe,
+      scanId: requested.replaceAll("-", ""),
+    });
     assert.ok("targetRevision" in result);
+    assert.equal(result.scanId, requested);
     assert.equal(result.targetRevision, "unversioned");
     assert.equal(count(), 1);
     await assert.rejects(

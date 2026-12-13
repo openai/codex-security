@@ -26,8 +26,11 @@ export const SEALED_DEFERRED_PATH_RULE = "invalidSealedDeferredPath";
 export const DEFERRED_PATH_LOCATION = /^\/deferred\/(\d+)\/paths\/(\d+)$/u;
 
 /** Match the producer's Python str.strip without changing saved text. */
-export function hasRequiredFindingText(value: string): boolean {
-  return !/^[\p{White_Space}\u001c-\u001f]*$/u.test(value);
+export function hasRequiredFindingText(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    !/^[\p{White_Space}\u001c-\u001f]*$/u.test(value)
+  );
 }
 
 /** Return canonical spelling for a valid scan-relative POSIX path. */
@@ -126,8 +129,23 @@ export function primaryLocation(finding: Finding): FindingLocation {
   );
 }
 
+export function usesDeepPresentation(
+  mode: string,
+  findings: readonly Finding[],
+) {
+  return (
+    mode === "deep_repository" ||
+    (mode === "scoped_path" &&
+      findings.some(
+        (f) =>
+          hasRequiredFindingText(f.extensions?.candidateId) ||
+          hasRequiredFindingText(f.extensions?.reportId),
+      ))
+  );
+}
+
 export function explicitCandidateIds(finding: Finding) {
-  return [finding.provenance["candidateId"], finding.extensions?.candidateId];
+  return [finding.provenance?.["candidateId"], finding.extensions?.candidateId];
 }
 
 export function explicitCandidateId(finding: Finding): string | undefined {

@@ -1,5 +1,6 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
+import { lstatSync } from "node:fs";
 import { isAbsolute, sep } from "node:path";
 import { createHash } from "node:crypto";
 import * as z from "zod/v4";
@@ -213,6 +214,14 @@ async function source(db: DatabaseSync, args: RecordValue) {
   if (process.platform !== "linux" || typeof args.repository !== "string")
     return defer;
   const evidence = args.evidence === true;
+  // An optional evidence snapshot can disappear between validation turns.
+  // Never follow a replacement symlink when deciding whether to reuse it.
+  if (
+    evidence &&
+    args.optional === true &&
+    !lstatSync(args.repository, { throwIfNoEntry: false })?.isDirectory()
+  )
+    return { source: null };
   const target = resolvedPathText(args.repository);
   if (!target.isWellFormed() || (evidence && target !== args.repository))
     return defer;
@@ -323,7 +332,7 @@ export async function findingWorkflow(db: DatabaseSync, payload: unknown) {
   const { id } = payload;
   const binding = isRecord(payload.binding) ? payload.binding : {};
   const version = () => db.prepare("PRAGMA data_version").get()!.data_version;
-  const before = version();
+  const before = payload.replay === true ? version() : undefined;
   if (payload.replay === true) {
     const id = String(binding.scanId);
     const scan = db

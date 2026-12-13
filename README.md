@@ -37,8 +37,11 @@ task selection, and recovery.
 
 ## Quick start
 
-Requires Node.js 22.13.0+ within 22.x, or Node.js 24.x or 26.x, and Python 3.10+.
-Python 3.10 also requires `tomli`.
+Use Node.js 22.13.0+ within 22.x, or Node.js 24.x or 26.x. Install Python
+3.10+ for full feature and platform support. Python 3.10 also requires `tomli`.
+On Linux, the [bundled plugin](sdk/typescript/README.md#install) can start
+and resume scans, import findings, and archive existing output without Python
+when all requested operations have Node.js support.
 
 Install the CLI globally and sign in:
 

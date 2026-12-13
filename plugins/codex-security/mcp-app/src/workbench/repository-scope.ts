@@ -7,7 +7,7 @@ import {
   toolHeader,
 } from "../helpers/inventory-git";
 import { ancestors, sameFile } from "../helpers/inventory-paths";
-import { databaseEncoding } from "./database";
+import { databaseDecoder } from "./database";
 import { linuxGitGeneration } from "./git-generation";
 import { iterateRows } from "./sqlite-rows";
 
@@ -135,13 +135,7 @@ function recordedTargets(database: DatabaseSync, decoder: TextDecoder) {
 // exclude checkout boundaries recorded by every earlier scan.
 export function setupTools(requested: string, database?: DatabaseSync) {
   const targets = database
-    ? recordedTargets(
-        database,
-        new TextDecoder(databaseEncoding(database), {
-          fatal: true,
-          ignoreBOM: true,
-        }),
-      )
+    ? recordedTargets(database, databaseDecoder(database))
     : [];
   try {
     const tools = historyTools(database, targets, requested);

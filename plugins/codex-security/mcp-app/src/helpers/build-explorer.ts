@@ -5,7 +5,6 @@ import { prepareExplorer } from "./explorer-model";
 import {
   filesystemErrorMessage,
   fsPath,
-  isMissingPathError,
   normalizePath,
   readFile,
 } from "./helper-files";
@@ -19,7 +18,8 @@ function embed(json: string): string {
 }
 
 function render(assets: string, model: string, assessment: string): string {
-  const asset = (name: string) => decodeUtf8(readFile(join(assets, name)));
+  const asset = (name: string) =>
+    decodeUtf8(readFile(join(assets, name))).replace(/\r\n?/g, "\n");
   const inputs = new Map([
     ["model.json", embed(model)],
     ["assessment.json", embed(JSON.stringify(assessment))],
@@ -51,55 +51,68 @@ function checkPath(path: string, output: boolean) {
     if (!info?.isDirectory())
       throw new Error(`Expected unlinked directory: ${dir}`);
   }
-  const info = fs.lstatSync(fsPath(path), { throwIfNoEntry: false });
+  const info = fs.lstatSync(fsPath(path), {
+    bigint: true,
+    throwIfNoEntry: false,
+  });
   if (!info && output) return;
   if (!info?.isFile())
     throw new Error(`Expected regular file without symbolic links: ${path}`);
-  if (output && info.nlink !== 1)
+  if (output && info.nlink !== 1n)
     throw new Error(`Output must not have hard links: ${path}`);
+  return info;
 }
 
 function build(assets: string, inputs: [string, string], output: string) {
-  const { O_RDONLY, O_WRONLY, O_CREAT, O_NONBLOCK } = fs.constants;
+  const { O_RDONLY, O_WRONLY, O_CREAT, O_EXCL, O_NONBLOCK, O_NOFOLLOW } =
+    fs.constants;
+  const same = (a: fs.BigIntStats, b: fs.BigIntStats) =>
+    a.dev === b.dev && a.ino === b.ino;
+  const identity = (fd: number) => fs.fstatSync(fd, { bigint: true });
   const descriptors: number[] = [];
-  function open(path: string, flags: number) {
-    const name = normalizePath(path);
-    checkPath(name, (flags & O_WRONLY) !== 0);
+  function open(path: string, writing: boolean) {
+    const expected = checkPath(path, writing);
+    const flags = writing
+      ? O_WRONLY | (expected ? 0 : O_CREAT | O_EXCL)
+      : O_RDONLY;
     const fd = fs.openSync(
-      fsPath(name),
-      flags | (fs.constants.O_NOFOLLOW ?? 0),
+      fsPath(path),
+      flags | (O_NOFOLLOW ?? 0) | (O_NONBLOCK ?? 0),
     );
     descriptors.push(fd);
-    return fd;
-  }
-  const identity = (fd: number) => fs.fstatSync(fd, { bigint: true });
-  function openCurrent(path: string) {
-    try {
-      open(path, O_RDONLY | O_NONBLOCK);
-    } catch (error) {
-      if (!isMissingPathError(error)) throw error;
-    }
+    // Compare full identities between paths. On Windows a handle can
+    // report a different volume serial width from a path to the same file.
+    const named = checkPath(path, false)!;
+    const opened = identity(fd);
+    if (
+      (expected && !same(expected, named)) ||
+      named.ino !== opened.ino ||
+      (process.platform !== "win32" && named.dev !== opened.dev)
+    )
+      throw new Error(`File changed during the build: ${path}`);
+    return { fd, named, opened };
   }
   try {
-    const [model, source] = inputs.map((path) =>
-      readFile(open(path, O_RDONLY)),
-    );
+    const sources = inputs
+      .map(normalizePath)
+      .map((path) => ({ path, ...open(path, false) }));
+    const [model, source] = sources.map(({ fd }) => readFile(fd));
     const prepared = prepareExplorer(model, source);
     const html = render(assets, prepared.modelJson, prepared.assessment);
-    const fd = open(output, O_WRONLY | O_CREAT);
-    // Protect the files read and any replacements. Compare handles to follow Windows links.
-    inputs.forEach(openCurrent);
-    const target = identity(fd);
-    for (const other of descriptors) {
-      if (other === fd) continue;
-      const file = identity(other);
-      if (target.dev === file.dev && target.ino === file.ino)
+    const { fd, named, opened } = open(output, true);
+    // Protect both the inputs read and the files currently at those paths.
+    for (const source of sources) {
+      if (
+        same(opened, source.opened) ||
+        same(named, checkPath(source.path, false)!)
+      )
         throw new Error(
           "output must not overwrite the model or assessment input",
         );
     }
-    if (!target.isFile() || target.nlink !== 1n)
-      throw new Error("Expected regular output without links");
+    const current = checkPath(output, false)!;
+    if (!same(named, current) || current.nlink !== 1n)
+      throw new Error(`Output changed during the build: ${output}`);
     fs.ftruncateSync(fd, 0);
     fs.writeFileSync(fd, html);
     return prepared;

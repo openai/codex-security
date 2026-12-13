@@ -58,6 +58,8 @@ import {
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { rootCertificates } from "node:tls";
+import { fileURLToPath } from "node:url";
+import { importSource } from "./import-module.ts";
 
 import type {
   CodexWorkerDiagnostic,
@@ -1304,7 +1306,11 @@ function plainToml(text: string) {
   return JSON.parse(JSON.stringify(parseToml(text)));
 }
 
-async function configureScan(root: string, mode: "inherited" | "snapshot") {
+async function configureScan(
+  root: string,
+  mode: "inherited" | "snapshot",
+  pin?: { PYTHON: string; CODEX_SECURITY_PYTHON_COMMAND: string },
+) {
   const explicit = mode === "snapshot";
   const dir = path.join(root, mode);
   const home = path.join(
@@ -1331,7 +1337,10 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     "worker-usage",
     mode,
   );
-  const python = explicit ? path.join(dir, "worker python ") : "python3";
+  // The artifact server can intentionally override the parent worker command.
+  const python = explicit
+    ? path.join(dir, "worker python ")
+    : (pin?.CODEX_SECURITY_PYTHON_COMMAND ?? "python3");
   const scope = explicit ? ["api", "background jobs"] : undefined;
   const files = explicit ? ["background jobs"] : [];
   const literal = '/repo/key"\\雪\u007f';
@@ -1424,9 +1433,10 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     LD_LIBRARY_PATH: libs,
     DYLD_LIBRARY_PATH: libs,
     DYLD_FALLBACK_LIBRARY_PATH: libs,
-    PYTHON: "host-python",
+    PYTHON: pin?.PYTHON ?? "host-python",
     PYTHONIOENCODING: explicit ? "utf-8-sig" : "utf-16-le",
-    CODEX_SECURITY_PYTHON_COMMAND: "stale-ambient-python",
+    CODEX_SECURITY_PYTHON_COMMAND:
+      pin?.CODEX_SECURITY_PYTHON_COMMAND ?? "stale-ambient-python",
   };
   const parent = {
     model_reasoning_summary: "none",
@@ -1697,6 +1707,7 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     assert.equal(launch.environment.CODEX_API_KEY, undefined);
     assert.equal(launch.environment.CODEX_SQLITE_HOME, env.CODEX_SQLITE_HOME);
     assert.equal(worker.python, ambient.PYTHON);
+    assert.equal(worker.pythonCommand, ambient.CODEX_SECURITY_PYTHON_COMMAND);
     assert.deepEqual(worker.knowledgeDocuments, {
       "1-architecture.md.txt": mode,
     });
@@ -1868,14 +1879,59 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
   };
 }
 
+async function workerPythonPins(root: string) {
+  if (process.platform !== "linux") return;
+  const source = new URL(
+    "../../../../sdk/typescript/src/runtime.ts",
+    import.meta.url,
+  );
+  const { bundledPluginRoot, pluginExecutionEnvironment, resolveScanPython } =
+    await importSource(fileURLToPath(source), {
+      define: { "import.meta.url": JSON.stringify(source.href) },
+    });
+  const plugin = await bundledPluginRoot();
+  const shim = path.join(root, "python3");
+  await writeFile(shim, '#!/bin/sh\n: > "$0.called"\nexit 1\n', {
+    mode: 0o700,
+  });
+  const options = {
+    environment: { PATH: root },
+    protectedRoot: root,
+    managedRuntimeRoots: [],
+  };
+  const unavailable = await resolveScanPython(options, plugin);
+  assert.equal(unavailable, "/dev/null/codex-security-python");
+  const trusted = await resolveScanPython({ protectedRoot: root });
+  const selected = await resolveScanPython(
+    {
+      ...options,
+      environment: { ...options.environment, PYTHON: unavailable },
+      configuredPath: trusted,
+    },
+    plugin,
+  );
+  assert.equal(selected, trusted);
+  await assert.rejects(readFile(shim + ".called"), { code: "ENOENT" });
+  function pin(python: string) {
+    const environment = pluginExecutionEnvironment(python, {
+      CODEX_CLI_PATH: process.execPath,
+    });
+    assert.equal(environment.PYTHON, python);
+    assert.equal(environment.CODEX_SECURITY_PYTHON_COMMAND, python);
+    return environment;
+  }
+  return { inherited: pin(unavailable), snapshot: pin(selected) };
+}
+
 async function testWorkerRuntimeSettings() {
   const fixture = await fakeCodexFixture(deniedWorkerPermissionProfile, true, {
     account: null,
     requiresOpenaiAuth: false,
   });
+  const pins = await workerPythonPins(fixture.root);
   const scans = [
-    await configureScan(fixture.root, "inherited"),
-    await configureScan(fixture.root, "snapshot"),
+    await configureScan(fixture.root, "inherited", pins?.inherited),
+    await configureScan(fixture.root, "snapshot", pins?.snapshot),
   ];
   const original = childProcess.spawn;
   const launches = captureWorkerLaunches(
