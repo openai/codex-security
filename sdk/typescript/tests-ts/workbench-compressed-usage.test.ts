@@ -3,7 +3,7 @@ import { afterEach, expect, test, onTestFinished } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -11,6 +11,10 @@ import { PLUGIN_ROOT } from "./plugin-root.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { appendRecords, legacyUsageRecord } from "./support/usage-rollout.js";
+import {
+  completeFixtureScans,
+  copyRegisteredDraft,
+} from "./support/workbench-fixtures.js";
 import {
   workbenchCommand,
   scanRegistrationArguments,
@@ -122,6 +126,14 @@ const complete = {
   cacheWriteInputTokens: 0,
   reasoningOutputTokens: 0,
 };
+const cost = {
+  inputTokens: 10,
+  outputTokens: 2,
+  cachedInputTokens: 0,
+  cacheWriteInputTokens: 0,
+  model: "test",
+  estimatedUsd: 0.25,
+};
 
 type Thread = [id: string, path: string, cwd?: string, createdAt?: number];
 
@@ -149,12 +161,7 @@ async function nodeReader({
   env,
   readArgs,
 }: Awaited<ReturnType<typeof setup>>) {
-  const dir = await mkdtemp(join(import.meta.dir, "..", ".usage-reader-"));
-  onTestFinished(() => rm(dir, { recursive: true, force: true }));
-  const runtime = await buildNodeModule(
-    join(import.meta.dir, "../src/runtime.ts"),
-    dir,
-  );
+  const runtime = await buildNodeModule("src/runtime.ts");
   // Observe the selected executable in the process that actually reads the rollout.
   const mcp = join(root, "mcp");
   await mkdir(mcp);
@@ -229,14 +236,6 @@ test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/flock"))(
       JSON.stringify({ scanId, repository, count: 3 }),
     );
     const bundled = await nodeReader(scan);
-    const cost = {
-      inputTokens: 10,
-      outputTokens: 2,
-      cachedInputTokens: 0,
-      cacheWriteInputTokens: 0,
-      model: "test",
-      estimatedUsd: 0.25,
-    };
     expect(
       await bundled("bundled", [
         "update-progress",
@@ -338,6 +337,42 @@ test.skipIf(process.platform !== "linux")(
       coverage: "unavailable",
       warnings: expect.arrayContaining(["rollout_unavailable"]),
     });
+  },
+);
+
+test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/flock"))(
+  "a completion retry excludes later usage on the same thread while live reads include it",
+  async () => {
+    const scan = await setup("owner");
+    const scanId = scan.readArgs[2]!;
+    await copyRegisteredDraft(join(scan.root, "scan"), scanId);
+    await completeFixtureScans(scan.env, [{ scanId }]);
+    using db = new Database(
+      join(scan.env.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
+    );
+    const end = "2026-01-01T00:00:01Z";
+    db.query(
+      "UPDATE scans SET continuation_thread_id='owner', completed_at=?",
+    ).run(end);
+    const path = join(scan.root, "owner.jsonl");
+    indexRollouts(scan.native, [["owner", path]]);
+    await appendRecords(path, [
+      { type: "session_meta", payload: { id: "owner" } },
+      { ...token(10, 2), timestamp: end },
+      token(30, 4),
+    ]);
+    const bundled = await nodeReader(scan);
+    expect(await bundled("bundled")).toMatchObject(counts(30, 4));
+    const retry = await bundled("bundled", [
+      "complete-scan",
+      "--scan-id",
+      scanId,
+      "--cost-json",
+      JSON.stringify(cost),
+    ]);
+    expect(retry.scan.cost).toEqual(cost);
+    expect(retry.scan.usage).toMatchObject({ ...complete, ...counts(10, 2) });
+    expect(retry.scan.usage).not.toHaveProperty("warnings");
   },
 );
 

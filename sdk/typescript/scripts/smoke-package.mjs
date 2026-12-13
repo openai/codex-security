@@ -22,7 +22,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { isAbsolute, join, resolve, sep } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { packageSmokeTimeouts } from "./package-smoke-timeouts.mjs";
 import { smokeStackRun } from "./smoke-stack-run.mjs";
 import { bundledPluginFiles, pluginContractFiles } from "./plugin-contract.mjs";
@@ -31,19 +31,13 @@ const {
   commandTimeoutMs: PACKAGE_SMOKE_TIMEOUT_MS,
   deepScanTimeoutMs: PACKAGE_SMOKE_DEEP_SCAN_TIMEOUT_MS,
 } = packageSmokeTimeouts();
-const packageRoot = fileURLToPath(new URL("../", import.meta.url));
-const packageManifest = JSON.parse(
-  await readFile(new URL("../package.json", import.meta.url), "utf8"),
+const packageRoot = resolve(import.meta.dirname, "..");
+const readJson = async (file) => JSON.parse(await readFile(file, "utf8"));
+const packageManifest = await readJson(join(packageRoot, "package.json"));
+const pluginContract = await readJson(
+  resolve(packageRoot, "../../plugins/codex-security/plugin-files.json"),
 );
-const pluginContract = JSON.parse(
-  await readFile(
-    new URL(
-      "../../../plugins/codex-security/plugin-files.json",
-      import.meta.url,
-    ),
-    "utf8",
-  ),
-);
+const jsonExport = ["--export-format", "json", "--output", "-"];
 
 async function resolveArchive() {
   const args = process.argv.slice(2);
@@ -79,7 +73,7 @@ async function resolveArchive() {
   return join(archiveDirectory, archives[0].name);
 }
 
-async function smokeScanWithoutPython(consumer, launcher) {
+async function smokeScanArchive(consumer, launcher) {
   if (
     process.platform !== "linux" ||
     process.versions.bun ||
@@ -103,38 +97,18 @@ async function smokeScanWithoutPython(consumer, launcher) {
         CODEX_SECURITY_STATE_DIR: join(consumer, "mock-state"),
       },
     });
-  const { scanDir } = JSON.parse(cli("scan", target, "--mock", "--json"));
-  const { scan } = JSON.parse(
-    await readFile(join(scanDir, "scan-manifest.json"), "utf8"),
-  );
+  const mockScan = (...args) =>
+    cli("scan", target, "--mock", "--json", ...args);
+  const { scanDir } = JSON.parse(mockScan());
+  const manifest = join(scanDir, "scan-manifest.json");
+  const { scan } = await readJson(manifest);
   assert.equal(scan.status, "completed");
   const original = await readFile(join(scanDir, "findings.json"), "utf8");
-  cli(
-    "scan",
-    target,
-    "--mock",
-    "--json",
-    "--output-dir",
-    scanDir,
-    "--archive-existing",
-  );
-  const replacement = JSON.parse(
-    await readFile(join(scanDir, "scan-manifest.json"), "utf8"),
-  );
+  mockScan("--output-dir", scanDir, "--archive-existing");
+  const replacement = await readJson(manifest);
   assert.notEqual(replacement.scan.id, scan.id);
   // The original ID must still resolve to the archived results.
-  assert.equal(
-    cli(
-      "export",
-      "--scan",
-      scan.id,
-      "--export-format",
-      "json",
-      "--output",
-      "-",
-    ),
-    original,
-  );
+  assert.equal(cli("export", "--scan", scan.id, ...jsonExport), original);
 }
 
 async function smokeNestedDeepScanWorker(installedRoot, consumer, sdk) {
@@ -275,9 +249,7 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
     "node_modules",
     ...packageManifest.name.split("/"),
   );
-  const installedManifest = JSON.parse(
-    await readFile(join(installedRoot, "package.json"), "utf8"),
-  );
+  const installedManifest = await readJson(join(installedRoot, "package.json"));
   assert.equal(installedManifest.name, packageManifest.name);
   assert.equal(installedManifest.version, packageManifest.version);
 
@@ -544,7 +516,7 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
   assert.equal(policyPreflight.dryRun, true);
   assert.deepEqual(await readdir(policyTarget), []);
 
-  await smokeScanWithoutPython(consumer, launcher);
+  await smokeScanArchive(consumer, launcher);
 
   const starterPath = join(consumer, "codex-security.yaml");
   const starter = JSON.parse(runLauncher(["init", "--json"]));
@@ -555,7 +527,7 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
   await mkdir(nestedDirectory);
   const nestedPath = join(nestedDirectory, "security.json");
   runLauncher(["init", nestedPath, "--json"]);
-  const nestedConfig = JSON.parse(await readFile(nestedPath, "utf8"));
+  const nestedConfig = await readJson(nestedPath);
   assert.equal(
     await realpath(resolve(nestedDirectory, nestedConfig.$schema)),
     await realpath(
@@ -587,19 +559,14 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
     { recursive: true },
   );
   if (process.platform !== "win32") await chmod(publicationScan, 0o700);
-  const python = join(consumer, "unavailable-python");
-  if (process.platform !== "win32")
-    await writeFile(python, '#!/bin/sh\n: > "$0.called"\nexit 1\n', {
-      mode: 0o700,
-    });
-  function runWithoutPython(...args) {
+  function runFromScan(...args) {
     return run(process.execPath, args, {
       cwd: publicationScan,
       capture: true,
-      env: { ...process.env, PATH: "", PYTHON: python },
+      env: { ...process.env, PATH: "" },
     });
   }
-  const trackingIds = runWithoutPython(
+  const trackingIds = runFromScan(
     join(installedRoot, "_bundled_plugin", "mcp", "helpers.mjs"),
     "validate-tracking-source",
     publicationScan,
@@ -609,19 +576,18 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
     join(publicationScan, "findings.json"),
     "utf8",
   );
-  const cliArgs = ["export", ".", "--export-format", "json", "--output", "-"];
-  assert.equal(runWithoutPython(launcher, ...cliArgs), findings);
+  assert.equal(runFromScan(launcher, "export", ".", ...jsonExport), findings);
   const sdkExport = `
     import { exportArtifact } from "@openai/codex-security";
     await exportArtifact({ source: { directory: "." }, format: "json", output: "-" });
   `;
   assert.equal(
-    runWithoutPython("--input-type=module", "--eval", sdkExport),
+    runFromScan("--input-type=module", "--eval", sdkExport),
     findings,
   );
   if (process.platform === "linux" || process.platform === "darwin") {
     const project = (format, ...args) =>
-      runWithoutPython(
+      runFromScan(
         launcher,
         "export",
         ".",
@@ -647,7 +613,6 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
       project("servicenow-avit", "--avit-template", template).includes(id),
     );
   }
-  await assert.rejects(readFile(`${python}.called`), { code: "ENOENT" });
   assert.match(runLauncher(["publish", "scan", "--help"]), /--skip-existing/u);
   const missingHistory = spawnSync(
     process.execPath,

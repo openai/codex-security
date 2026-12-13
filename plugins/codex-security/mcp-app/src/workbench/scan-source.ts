@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { safeSourcePath, sourceReader } from "./source-scopes";
 import { parseJson } from "../helpers/json";
-import { truncateUtf8 } from "../helpers/source-preview";
+import { bomEncoding, truncateUtf8 } from "../helpers/source-preview";
 import { isRecord } from "../record";
 import { databaseDecoder } from "./database";
 import { repositoryScope } from "./repository-scope";
@@ -20,12 +20,11 @@ export type Location = {
 };
 
 function linesOf(bytes: Buffer) {
+  const encoding = bomEncoding(bytes);
   const source =
-    bytes[0] === 0xff && bytes[1] === 0xfe
-      ? new TextDecoder("utf-16le").decode(bytes)
-      : bytes[0] === 0xfe && bytes[1] === 0xff
-        ? new TextDecoder("utf-16be").decode(bytes)
-        : bytes.toString("utf8");
+    encoding === "utf-8"
+      ? bytes.toString("utf8")
+      : new TextDecoder(encoding).decode(bytes);
   if (!source || source.includes("\0")) return [];
   return source.replace(/\r\n?/gu, "\n").replace(/\n$/u, "").split("\n");
 }

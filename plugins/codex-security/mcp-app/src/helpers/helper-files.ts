@@ -1,5 +1,4 @@
-import { randomUUID } from "node:crypto";
-import { dirname, sep } from "node:path";
+import { randomBytes } from "node:crypto";
 import {
   closeSync,
   mkdirSync,
@@ -10,6 +9,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { dirname, sep } from "node:path";
 import { decodePosixBytes, encodePosixPath } from "./posix-path.ts";
 import { escapeControls } from "./json.ts";
 import {
@@ -108,6 +108,7 @@ export function isMissingPathError(error: unknown): boolean {
 }
 
 function readError(error: unknown, path: string, label?: string): never {
+  // Preserve pathlib.exists() diagnostics only for callers with missing-file labels.
   if (label !== undefined && isMissingPathError(error))
     throw new Error(`${label} missing: ${path}`);
   throw error;
@@ -207,7 +208,9 @@ export function writeFile(path: string, chunks: Chunks): void {
 export function replaceFile(path: string, chunks: Chunks): void {
   const parent = dirname(path);
   mkdir(parent);
-  const temporary = fsPath(append(parent, "." + randomUUID() + ".tmp"));
+  const temporary = fsPath(
+    append(parent, "." + randomBytes(12).toString("base64url") + ".tmp"),
+  );
   const descriptor = openSync(temporary, "wx", 0o600);
   try {
     writeChunks(descriptor, chunks);

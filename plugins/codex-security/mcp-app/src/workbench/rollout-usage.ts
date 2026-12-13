@@ -45,6 +45,16 @@ function truthy(value: unknown) {
   return Boolean(value);
 }
 
+export function sessionMetadata(event: unknown, threadId: string) {
+  if (!isRecord(event) || event.type !== "session_meta") return;
+  const { payload } = event;
+  if (
+    isRecord(payload) &&
+    (truthy(payload.id) ? payload.id : payload.session_id) === threadId
+  )
+    return payload;
+}
+
 function limitWindow(value: unknown): LimitWindow | null | undefined {
   if (value == null) return null;
   if (
@@ -214,16 +224,10 @@ export async function readRolloutUsage(
       if (boundary) warnings.add("rollout_record_invalid");
       continue;
     }
-    if (!isRecord(event)) {
-      if (boundary) warnings.add("rollout_record_invalid");
-      continue;
-    }
-    const { payload, type } = event;
     if (first) {
+      const payload = sessionMetadata(event, threadId);
       if (
-        type !== "session_meta" ||
-        !isRecord(payload) ||
-        (truthy(payload.id) ? payload.id : payload.session_id) !== threadId ||
+        !payload ||
         (parentThreadId !== undefined &&
           sessionParentThreadId(payload) !== parentThreadId)
       ) {
@@ -240,6 +244,11 @@ export async function readRolloutUsage(
         payload.originator === "codex_security_deep_scan";
       continue;
     }
+    if (!isRecord(event)) {
+      if (boundary) warnings.add("rollout_record_invalid");
+      continue;
+    }
+    const { payload, type } = event;
     if (!isRecord(payload)) continue;
     const message = type === "event_msg" ? payload.type : undefined;
     const turn = payload.turn_id ?? undefined;

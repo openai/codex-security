@@ -1701,6 +1701,10 @@ describe("CodexSecurity orchestration", () => {
           outputDir: scanDir,
           archiveExisting: true,
           signal: cancellation.signal,
+          onLifecycle: ({ status }) => {
+            if (status === "running") notifications.push("running");
+          },
+          onScanRegistered: () => notifications.push("registered"),
           onOutputDirReady: () => {
             notifications.push("ready");
           },
@@ -1714,7 +1718,12 @@ describe("CodexSecurity orchestration", () => {
       ).rejects.toThrow(
         cancelRegistration ? "interrupted" : "scan did not start",
       );
-      expect(notifications).toEqual(["archived", "ready"]);
+      expect(notifications).toEqual([
+        "running",
+        "registered",
+        "archived",
+        "ready",
+      ]);
       expect(observerErrors).toEqual([
         ["onOutputArchived", "archive observer exploded"],
       ]);
@@ -7108,10 +7117,10 @@ await import(pathToFileURL(process.argv[1]));
     const warnings: string[] = [];
     await using client = TestClient.withDependencies({
       ...scanRuntimeDependencies(codexHome, scanDir),
-      prepareScanArtifactRestorer: (options) =>
+      prepareScanArtifactRestorer: (_, options) =>
         runtime.prepareScanArtifactRestorer(
-          options,
           join(root, "missing-directory"),
+          options,
         ),
       createCodex: codexFactory(turn, "thread-1"),
     });

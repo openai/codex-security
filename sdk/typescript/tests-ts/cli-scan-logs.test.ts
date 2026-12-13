@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
@@ -198,26 +198,18 @@ test("reports a failed output write", async () => {
 });
 
 test("writes a complete document larger than Node's maximum string", async () => {
-  const bundle = await mkdtemp(join(import.meta.dir, "..", ".logs-boundary-"));
-  try {
-    const module = await buildNodeModule(
-      join(import.meta.dir, "support", "cli-logs-large.mts"),
-      bundle,
-    );
-    const result = await runCommand(
-      "node",
-      [
-        "--input-type=module",
-        "--eval",
-        `await import(${JSON.stringify(pathToFileURL(module).href)})`,
-        "synthetic-launcher",
-        state,
-      ],
-      { timeout: 120_000 },
-    );
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stderr).toBe("");
-  } finally {
-    await rm(bundle, { recursive: true, force: true });
-  }
+  const module = await buildNodeModule("tests-ts/support/cli-logs-large.mts");
+  const result = await runCommand(
+    "node",
+    [
+      "--input-type=module",
+      "--eval",
+      `await import(${JSON.stringify(pathToFileURL(module).href)})`,
+      "synthetic-launcher",
+      state,
+    ],
+    { timeout: 120_000 },
+  );
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stderr).toBe("");
 });

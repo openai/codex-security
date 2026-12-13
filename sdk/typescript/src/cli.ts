@@ -2921,6 +2921,17 @@ export async function main(
     writeCommandError(error, hint);
     throw error;
   }
+  function failFindingCommand(
+    error: unknown,
+    signal: AbortSignal,
+    canceled: string,
+  ): never {
+    errorOutput.write(
+      `codex-security: ${interruptedExitCode(signal) ? canceled : diagnosticValue(error)}\n`,
+    );
+    exitCode = interruptedExitCode(signal) ?? 2;
+    throw error;
+  }
   function unsupportedScanFormat(): never {
     failCommand(
       new CodexSecurityError(
@@ -3249,21 +3260,20 @@ export async function main(
     }),
     output: z.record(z.string(), z.unknown()).optional(),
     async run({ args, format, error: incurError }) {
-      const controller = new AbortController();
-      const removeSignals = listenForAbort(dependencies, controller);
+      const { signal, removeSignals } = commandSignal(dependencies);
       try {
         const repository = resolveInputPath(
           args.repository ?? ".",
           dependencies.currentDirectory(),
         );
-        controller.signal.throwIfAborted();
+        signal.throwIfAborted();
         const result = await (
           dependencies.readLocalExternalFindings ?? readLocalExternalFindings
         )(
           { repository },
           {
             environment: dependencies.environment,
-            signal: controller.signal,
+            signal,
           },
         );
         if (useInteractiveHistory(format))
@@ -3274,8 +3284,8 @@ export async function main(
           );
         return result;
       } catch (error) {
-        if (controller.signal.aborted) {
-          exitCode = controller.signal.reason === "SIGINT" ? 130 : 143;
+        if (signal.aborted) {
+          exitCode = signal.reason === "SIGINT" ? 130 : 143;
           if (fullOutput && isJsonFormat(format)) {
             structuredError = true;
             return incurError({
@@ -4538,8 +4548,7 @@ export async function main(
             writeDiagnostic(
               "codex-security: warning: Use --source-repository-url only after verifying that every finding belongs to the repository you specify.\n",
             );
-          const controller = new AbortController();
-          const removeSignals = listenForAbort(dependencies, controller);
+          const { signal, removeSignals } = commandSignal(dependencies);
           const structured = formatExplicit && format !== "toon";
           const humanSummary = useDefaultOutput(format);
           const showExclusions = (excluded: ExternalFindings["excluded"]) => {
@@ -4576,7 +4585,7 @@ export async function main(
             const excluded = preview.excluded.length;
             if (excluded)
               action += ` and skip ${formatItemCount(excluded, "excluded record")}`;
-            return prompt.confirm(`${action}?`, false, controller.signal);
+            return prompt.confirm(`${action}?`, false, signal);
           };
           const showScannerReport = (preview: ExternalFindings) => {
             if (options.provider !== "opengrep") return;
@@ -4644,7 +4653,7 @@ export async function main(
                 prepareLocalExternalImport
               )(report, publicationOptions, {
                 environment: dependencies.environment,
-                signal: controller.signal,
+                signal,
               });
               const { preview } = prepared;
               const showPreview = () => {
@@ -4694,7 +4703,7 @@ export async function main(
               {
                 environment: dependencies.environment,
                 fetch: dependencies.cloudFetch,
-                signal: controller.signal,
+                signal,
                 onProgress,
               },
             );
@@ -4744,7 +4753,7 @@ export async function main(
                 report,
                 dependencies.environment,
                 options.dryRun,
-                controller.signal,
+                signal,
               );
             if (options.dryRun) {
               if (humanSummary)
@@ -4769,7 +4778,7 @@ export async function main(
             if (
               selection &&
               externalImportDisposition(selection) === "empty" &&
-              !controller.signal.aborted
+              !signal.aborted
             ) {
               const message =
                 "The report contains no findings. Nothing was uploaded.\n";
@@ -4795,10 +4804,7 @@ export async function main(
                 code: "IMPORT_FAILED",
                 message,
               };
-            reportPublicationError(
-              message,
-              controller.signal.aborted ? controller.signal.reason : undefined,
-            );
+            reportPublicationError(message, signal.reason);
             if (error instanceof ExternalPublicationError) {
               if (humanSummary)
                 renderedOutput = renderExternalPublicationSummary(error.result);
@@ -4846,8 +4852,7 @@ export async function main(
       output: z.record(z.string(), z.unknown()).optional(),
       async run({ args, options }) {
         return await withTerminalErrorsHandled(errorOutput, async () => {
-          const controller = new AbortController();
-          const removeSignals = listenForAbort(dependencies, controller);
+          const { signal, removeSignals } = commandSignal(dependencies);
           try {
             const input = resolveInputPath(
               args.scanDir,
@@ -4862,11 +4867,11 @@ export async function main(
             });
             const result = await (
               dependencies.checkScanPublication ?? checkScanPublication
-            )(directory, { ...destination, signal: controller.signal });
-            controller.signal.throwIfAborted();
+            )(directory, { ...destination, signal });
+            signal.throwIfAborted();
             return { ...result };
           } catch (error) {
-            reportPublicationError(error, controller.signal.reason);
+            reportPublicationError(error, signal.reason);
             throw error;
           } finally {
             removeSignals();
@@ -4922,8 +4927,7 @@ export async function main(
       )
       .optional(),
     async run({ args, options, error: fail }) {
-      const controller = new AbortController();
-      const removeSignals = listenForAbort(dependencies, controller);
+      const { signal, removeSignals } = commandSignal(dependencies);
       try {
         return await (
           dependencies.importGitHubAlerts ?? importGitHubCodeScanningAlerts
@@ -4933,7 +4937,7 @@ export async function main(
             alertNumbers: options.githubAlert.map(Number),
             ref: options.githubRef,
             state: options.githubState,
-            signal: controller.signal,
+            signal,
           },
           {
             environment: dependencies.environment,
@@ -4941,11 +4945,11 @@ export async function main(
           },
         );
       } catch (error) {
-        const signal = controller.signal.reason;
-        if (signal === "SIGINT" || signal === "SIGTERM") {
-          exitCode = signal === "SIGINT" ? 130 : 143;
+        const interrupted = interruptedExitCode(signal);
+        if (interrupted) {
+          exitCode = interrupted;
           errorOutput.write(
-            `codex-security: GitHub import ${signal === "SIGINT" ? "canceled" : "terminated"}.\n`,
+            `codex-security: GitHub import ${interrupted === 130 ? "canceled" : "terminated"}.\n`,
           );
         } else {
           exitCode = 2;
@@ -4966,12 +4970,11 @@ export async function main(
     fail: (error: { code: string; message: string; exitCode: number }) => never,
     run: (signal: AbortSignal) => Promise<T>,
   ) {
-    const controller = new AbortController();
-    const removeSignals = listenForAbort(dependencies, controller);
+    const { signal, removeSignals } = commandSignal(dependencies);
     try {
-      return await run(controller.signal);
+      return await run(signal);
     } catch (error) {
-      const interrupted = interruptedExitCode(controller.signal);
+      const interrupted = interruptedExitCode(signal);
       exitCode = interrupted ?? 2;
       const message = diagnosticValue(error);
       const diagnostic = interrupted
@@ -5366,14 +5369,11 @@ export async function main(
       async run({ args, options, format, formatExplicit, error: incurError }) {
         return await withTerminalErrorsHandled(errorOutput, async () => {
           const humanSummary = !formatExplicit && useDefaultOutput(format);
-          const controller = new AbortController();
-          const removeSignals = listenForAbort(dependencies, controller);
+          const { signal, removeSignals } = commandSignal(dependencies);
           const note = (line: string) =>
             notify(() => errorOutput.write(line + "\n"));
           const cloudFailure = (message: string) => {
-            const reason = controller.signal.reason;
-            exitCode =
-              reason === "SIGINT" ? 130 : reason === "SIGTERM" ? 143 : 2;
+            exitCode = interruptedExitCode(signal) ?? 2;
             if (fullOutput && isJsonFormat(format))
               failedResultOutput = {
                 format,
@@ -5407,7 +5407,7 @@ export async function main(
               },
               {
                 environment: dependencies.environment,
-                signal: controller.signal,
+                signal,
                 fetch: dependencies.cloudFetch,
                 collect: dependencies.collectSonarIssues,
                 onCapture: (path) =>
@@ -5492,7 +5492,7 @@ export async function main(
                     action +
                     "?",
                   false,
-                  controller.signal,
+                  signal,
                 ))
               ) {
                 if (humanSummary) renderedOutput = "Import canceled.\n";
@@ -5524,7 +5524,7 @@ export async function main(
             }
             return { ...result };
           } catch (error) {
-            reportPublicationError(error, controller.signal.reason);
+            reportPublicationError(error, signal.reason);
             if (fullOutput) structuredError = true;
             return incurError({
               code: "SONAR_IMPORT_FAILED",
@@ -6197,8 +6197,7 @@ export async function main(
       }),
       output: z.record(z.string(), z.unknown()).optional(),
       async run({ args, options }) {
-        const controller = new AbortController();
-        const removeSignals = listenForAbort(dependencies, controller);
+        const { signal, removeSignals } = commandSignal(dependencies);
         try {
           const directory = dependencies.currentDirectory();
           const repository = resolveInputPath(
@@ -6220,7 +6219,7 @@ export async function main(
             findings,
             {
               environment: dependencies.environment,
-              signal: controller.signal,
+              signal,
               model: options.model,
               reasoningEffort: options.effort,
             },
@@ -6230,12 +6229,7 @@ export async function main(
             exitCode = 2;
           return { ...result };
         } catch (error) {
-          const signal = controller.signal.reason;
-          errorOutput.write(
-            `codex-security: ${signal === "SIGINT" || signal === "SIGTERM" ? "Owner suggestions canceled." : diagnosticValue(error)}\n`,
-          );
-          exitCode = interruptedExitCode(controller.signal) ?? 2;
-          throw error;
+          failFindingCommand(error, signal, "Owner suggestions canceled.");
         } finally {
           removeSignals();
         }
@@ -6286,8 +6280,7 @@ export async function main(
           throw new CodexSecurityError(
             "Use classify-severity --records alone.",
           );
-        const controller = new AbortController();
-        const removeSignals = listenForAbort(dependencies, controller);
+        const { signal, removeSignals } = commandSignal(dependencies);
         try {
           if (
             (options.scan === undefined) ===
@@ -6301,7 +6294,7 @@ export async function main(
           const settings = {
             environment: dependencies.environment,
             workingDirectory: currentDirectory,
-            signal: controller.signal,
+            signal,
             rubricPath:
               options.rubric === undefined
                 ? undefined
@@ -6343,12 +6336,11 @@ export async function main(
                 );
           return { ...result };
         } catch (error) {
-          const signal = controller.signal.reason;
-          errorOutput.write(
-            `codex-security: ${signal === "SIGINT" || signal === "SIGTERM" ? "Severity classification canceled." : diagnosticValue(error)}\n`,
+          failFindingCommand(
+            error,
+            signal,
+            "Severity classification canceled.",
           );
-          exitCode = interruptedExitCode(controller.signal) ?? 2;
-          throw error;
         } finally {
           removeSignals();
         }
@@ -6412,8 +6404,7 @@ export async function main(
         return await withTerminalErrorsHandled(errorOutput, async () => {
           if (options.records)
             throw new CodexSecurityError("Use dedupe --records alone.");
-          const controller = new AbortController();
-          const removeSignals = listenForAbort(dependencies, controller);
+          const { signal, removeSignals } = commandSignal(dependencies);
           try {
             const defaultWorkbench =
               dependencies.runWorkbench === DEFAULT_DEPENDENCIES.runWorkbench;
@@ -6427,7 +6418,7 @@ export async function main(
                       environment: dependencies.environment,
                       pluginRoot: await bundledPluginRoot(),
                       currentDirectory: dependencies.currentDirectory(),
-                      signal: controller.signal,
+                      signal,
                     },
                   )
                 : undefined;
@@ -6457,7 +6448,7 @@ export async function main(
                   ? {}
                   : { workflowId: options.workflowId }),
                 allRepositories: options.allRepositories,
-                signal: controller.signal,
+                signal,
                 onDiagnostic: (diagnostic) => {
                   const level =
                     dependencies.environment[
@@ -6515,18 +6506,13 @@ export async function main(
             }
             return result;
           } catch (error) {
-            const signal = controller.signal.reason;
-            errorOutput.write(
-              `codex-security: ${
-                signal === "SIGINT" || signal === "SIGTERM"
-                  ? options.findingsUrl === undefined
-                    ? "Deduplication canceled. Completed local preparation is saved for retry."
-                    : "Deduplication canceled. Remote writes may have completed."
-                  : diagnosticValue(error)
-              }\n`,
+            failFindingCommand(
+              error,
+              signal,
+              options.findingsUrl === undefined
+                ? "Deduplication canceled. Completed local preparation is saved for retry."
+                : "Deduplication canceled. Remote writes may have completed.",
             );
-            exitCode = interruptedExitCode(controller.signal) ?? 2;
-            throw error;
           } finally {
             removeSignals();
           }
@@ -6949,9 +6935,7 @@ export async function main(
       hint: "Omit the CSV to select repositories interactively. A configured output.directory can supply the results directory; --max-cost applies per repository attempt.",
       output: z.record(z.string(), z.unknown()).optional(),
       async run({ args, options }) {
-        const controller = new AbortController();
-
-        const removeSignals = listenForAbort(dependencies, controller);
+        const { signal, removeSignals } = commandSignal(dependencies);
         try {
           const currentDirectory = dependencies.currentDirectory();
           if (options.recover && args.input === undefined) {
@@ -6985,7 +6969,7 @@ export async function main(
                   now: dependencies.now,
                   currentDirectory: dependencies.currentDirectory,
                 }),
-              controller.signal,
+              signal,
               settings.outputDir,
             );
             if (wizard === null) return;
@@ -7049,12 +7033,9 @@ export async function main(
               ? {
                   recoverScan: async (scanDir, prompts) => {
                     const readHistory = (args: string[]) =>
-                      dependencies.runWorkbench(
-                        args,
-                        undefined,
-                        controller.signal,
-                        { pluginPath: prompts.pluginRoot },
-                      );
+                      dependencies.runWorkbench(args, undefined, signal, {
+                        pluginPath: prompts.pluginRoot,
+                      });
                     const history = await readHistory(
                       workbenchArgs("list-scans", { scanRoot: scanDir }),
                     );
@@ -7068,7 +7049,7 @@ export async function main(
                         pluginRoot:
                           prompts.pluginRoot ?? (await bundledPluginRoot()),
                         expectedScanId: scan.scanId,
-                        signal: controller.signal,
+                        signal,
                       });
                       return {
                         alreadyCompleted: true,
@@ -7139,7 +7120,7 @@ export async function main(
                         safetyIdentifier: recipe.safetyIdentifier,
                         postScanPrompt:
                           recipe.postScanPrompt ?? prompts.postScanPrompt,
-                        signal: controller.signal,
+                        signal,
                       });
                     } finally {
                       await security.close();
@@ -7147,7 +7128,7 @@ export async function main(
                   },
                 }
               : {}),
-            signal: controller.signal,
+            signal,
             onBudget: ({ repositories, attempts, shareUsd }) => {
               if (options.maxTotalCost === undefined) return;
               errorOutput.write(
@@ -7191,7 +7172,7 @@ export async function main(
               `codex-security: Repositories skipped because they never started: ${result.unstarted}. Run again without --recover to include them.\n`,
             );
           exitCode =
-            interruptedExitCode(controller.signal) ??
+            interruptedExitCode(signal) ??
             (result.failed > 0 || result.deferred
               ? 2
               : result.policyFailed
@@ -7200,7 +7181,7 @@ export async function main(
           return { ...result };
         } catch (error) {
           exitCode =
-            interruptedExitCode(controller.signal) ??
+            interruptedExitCode(signal) ??
             (error instanceof Error && error.name === "ExitPromptError"
               ? 130
               : 2);
@@ -7474,12 +7455,11 @@ export async function main(
               throw new CodexSecurityError(
                 "Choose open findings for validation.",
               );
-            const controller = new AbortController();
-            const removeSignals = listenForAbort(dependencies, controller);
+            const { signal, removeSignals } = commandSignal(dependencies);
             try {
               const context = {
                 repositoryPath: selected.repository,
-                signal: controller.signal,
+                signal,
                 checkSubmissionTarget: (signal?: AbortSignal) =>
                   checkValidationTarget(
                     dependencies,
@@ -7514,13 +7494,9 @@ export async function main(
                 items,
                 requestedAt,
               );
-              exitCode = controller.signal.aborted
-                ? controller.signal.reason === "SIGTERM"
-                  ? 143
-                  : 130
-                : results.some((r) => r.unavailable)
-                  ? 1
-                  : 0;
+              exitCode =
+                interruptedExitCode(signal) ??
+                (results.some((r) => r.unavailable) ? 1 : 0);
               showValidationRetry(
                 errorOutput,
                 selected.scanId,
@@ -8469,19 +8445,18 @@ export async function main(
             : ((await history(["get-scan", "--scan-id", scanId]))[
                 "scan"
               ] as ScanLogSource);
-        const controller = new AbortController();
-        const removeSignals = listenForAbort(dependencies, controller);
+        const { signal, removeSignals } = commandSignal(dependencies);
         try {
           return await (dependencies.sendFeedback ?? sendFeedback)({
             ...options,
             scan,
             environment: dependencies.environment,
             workingDirectory: dependencies.currentDirectory(),
-            signal: controller.signal,
+            signal,
           });
         } catch (error) {
-          if (controller.signal.aborted) {
-            exitCode = controller.signal.reason === "SIGINT" ? 130 : 143;
+          if (signal.aborted) {
+            exitCode = signal.reason === "SIGINT" ? 130 : 143;
             errorOutput.write("codex-security: Feedback upload canceled.\n");
           }
           throw error;
@@ -8614,12 +8589,11 @@ export async function main(
         },
         recordsInput: dependencies.recordsInput ?? process.stdin,
         async withSignal(run) {
-          const controller = new AbortController();
-          const remove = listenForAbort(dependencies, controller);
+          const { signal, removeSignals } = commandSignal(dependencies);
           try {
-            return await run(controller.signal);
+            return await run(signal);
           } finally {
-            remove();
+            removeSignals();
           }
         },
         runAgent: (request) =>
@@ -9002,15 +8976,14 @@ export async function main(
         : command === "verify-fix"
           ? "verify"
           : undefined;
-    const controller = new AbortController();
-    const removeSignals = listenForAbort(dependencies, controller);
+    const { signal, removeSignals } = commandSignal(dependencies);
     let exitCode: number;
     try {
       const input = dependencies.recordsInput ?? process.stdin;
       const code =
         recordsCommand !== undefined
           ? await runHostRecordsProtocol(recordsCommand, input, output, {
-              signal: controller.signal,
+              signal,
               classificationRuns,
               diagnostics:
                 recordsCommand === "classify-severity" &&
@@ -9022,21 +8995,11 @@ export async function main(
             ? await runHostedRemediationProtocol(
                 input,
                 output,
-                controller.signal,
+                signal,
                 remediationOperation,
               )
-            : await runHostedScanProtocol(
-                input,
-                output,
-                controller.signal,
-                hostedDiff,
-              );
-      exitCode =
-        controller.signal.reason === "SIGINT"
-          ? 130
-          : controller.signal.reason === "SIGTERM"
-            ? 143
-            : code;
+            : await runHostedScanProtocol(input, output, signal, hostedDiff);
+      exitCode = interruptedExitCode(signal) ?? code;
     } finally {
       removeSignals();
     }
@@ -9349,11 +9312,10 @@ async function runScanImport(
   errorOutput: Writable,
   dependencies: CliDependencies,
 ): Promise<ScanOutcome> {
-  const controller = new AbortController();
-  const removeSignals = listenForAbort(dependencies, controller);
+  const { signal, removeSignals } = commandSignal(dependencies);
   try {
     const result = await (dependencies.importScan ?? importScan)(
-      { ...options, signal: controller.signal },
+      { ...options, signal },
       {
         environment: dependencies.environment,
         onWarning: (warning) => {
@@ -9372,14 +9334,12 @@ async function runScanImport(
     } catch {}
     return { exitCode: 0, data: result.toJSON() };
   } catch (error) {
-    const signal = controller.signal.reason;
-    const message =
-      signal === "SIGINT" || signal === "SIGTERM"
-        ? "Scan import canceled."
-        : errorMessage(error);
+    const message = interruptedExitCode(signal)
+      ? "Scan import canceled."
+      : errorMessage(error);
     errorOutput.write(`codex-security: ${diagnosticValue(message)}\n`);
     return {
-      exitCode: interruptedExitCode(controller.signal) ?? 2,
+      exitCode: interruptedExitCode(signal) ?? 2,
       error: message,
     };
   } finally {
@@ -15103,6 +15063,12 @@ function invokedAsMain(): boolean {
   } catch {
     return false;
   }
+}
+
+function commandSignal(dependencies: CliDependencies) {
+  const controller = new AbortController();
+  const removeSignals = listenForAbort(dependencies, controller);
+  return { signal: controller.signal, removeSignals };
 }
 
 const interruptedExitCode = (signal: AbortSignal): number | undefined =>

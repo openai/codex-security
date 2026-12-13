@@ -2,16 +2,13 @@ import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import {
   mkdir,
-  mkdtemp,
   readFile,
   realpath,
-  rm,
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, test, mock, onTestFinished } from "bun:test";
+import { expect, test, mock } from "bun:test";
 import { main } from "../src/cli.js";
 import { dependencies } from "./cli-fixtures.js";
 import { initGitFixture } from "./git-fixture.js";
@@ -28,30 +25,21 @@ import {
 } from "./support/workbench-fixtures.js";
 
 async function bundledHistory(cwd: string, state: string, path = "") {
-  const bundle = await mkdtemp(join(import.meta.dir, "..", ".scan-list-"));
-  onTestFinished(() => rm(bundle, { recursive: true, force: true }));
-  const cli = await buildNodeModule(
-    join(import.meta.dir, "../src/cli.ts"),
-    bundle,
-  );
+  const cli = await buildNodeModule("src/cli.ts");
   const node = nodeCommand().command;
   return (...args: string[]) =>
     runCommand(node, [cli, ...args, "--json"], {
       cwd,
       timeout: 30_000,
-      env: {
-        PATH: path,
-        PYTHON: join(state, "missing-python"),
-        CODEX_SECURITY_STATE_DIR: state,
-      },
+      env: { PATH: path, CODEX_SECURITY_STATE_DIR: state },
     });
 }
 
 test.skipIf(process.platform === "win32")(
-  "Node lists saved scans under an output root without Python or creating absent state",
+  "Node lists saved scans under an output root without creating absent state",
   async () => {
     await using dir = await scopedTemporaryDirectory("scan-list-");
-    const root = await realpath(dir.path);
+    const root = dir.path;
     const state = join(root, "state");
     const history = await bundledHistory(root, state);
     const list = (...args: string[]) => history("scans", "list", ...args);
@@ -86,10 +74,10 @@ test.skipIf(process.platform === "win32")(
 );
 
 test.skipIf(process.platform !== "linux")(
-  "Node shows and triages findings for the current Git checkout without Python",
+  "Node shows and triages findings for the current Git checkout",
   async () => {
     await using dir = await scopedTemporaryDirectory("scan-history-");
-    const root = await realpath(dir.path);
+    const root = dir.path;
     const state = join(root, "state");
     const repository = join(root, "repo");
     const other = join(root, "other");
@@ -171,10 +159,10 @@ test.skipIf(process.platform !== "linux")(
 );
 
 test.skipIf(process.platform !== "linux")(
-  "Node matches empty Git scans, saves a batch via stdin, and reads the comparison without Python",
+  "Node matches empty Git scans, saves a batch via stdin, and reads the comparison",
   async () => {
     await using dir = await scopedTemporaryDirectory("scan-matching-");
-    const root = await realpath(dir.path);
+    const root = dir.path;
     const state = join(root, "state");
     const target = join(root, "repo");
     initGitFixture(target, { "source.ts": "const value = 1;\n" });
@@ -221,10 +209,10 @@ test.skipIf(process.platform !== "linux")(
 );
 
 test.skipIf(process.platform !== "linux")(
-  "Node exports a saved scan by prefix without Python and keeps canonical findings immutable",
+  "Node exports a saved scan by prefix and keeps canonical findings immutable",
   async () => {
     await using dir = await scopedTemporaryDirectory("saved-export-");
-    const root = await realpath(dir.path);
+    const root = dir.path;
     const state = join(root, "state"),
       target = join(root, "target");
     await mkdir(target);
@@ -266,32 +254,29 @@ test.skipIf(process.platform !== "linux")(
 test.skipIf(process.platform !== "win32")(
   "rejects an aliased Windows scan root before querying history",
   async () => {
-    const root = await realpath(
-      await mkdtemp(join(tmpdir(), "codex-security-history-root-alias-")),
+    await using dir = await scopedTemporaryDirectory(
+      "codex-security-history-root-alias-",
     );
-    try {
-      const scanRoot = join(root, "history");
-      const ambiguous = join(root, "history.");
-      await Promise.all([mkdir(scanRoot), mkdir(ambiguous)]);
-      expect(await realpath(scanRoot)).not.toBe(await realpath(ambiguous));
-      const onWorkbench = mock(() => {
-        return { scans: [] };
-      });
-      const stderr = captureCli(main, "stderr");
+    const root = dir.path;
+    const scanRoot = join(root, "history");
+    const ambiguous = join(root, "history.");
+    await Promise.all([mkdir(scanRoot), mkdir(ambiguous)]);
+    expect(await realpath(scanRoot)).not.toBe(await realpath(ambiguous));
+    const onWorkbench = mock(() => {
+      return { scans: [] };
+    });
+    const stderr = captureCli(main, "stderr");
 
-      expect(
-        await stderr.run(
-          ["scans", "list", "--scan-root", ambiguous],
-          dependencies({
-            currentDirectory: root,
-            onWorkbench,
-          }),
-        ),
-      ).toBe(2);
-      expect(onWorkbench).toHaveBeenCalledTimes(0);
-      expect(stderr.text()).toContain("Windows-ambiguous components");
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
+    expect(
+      await stderr.run(
+        ["scans", "list", "--scan-root", ambiguous],
+        dependencies({
+          currentDirectory: root,
+          onWorkbench,
+        }),
+      ),
+    ).toBe(2);
+    expect(onWorkbench).toHaveBeenCalledTimes(0);
+    expect(stderr.text()).toContain("Windows-ambiguous components");
   },
 );

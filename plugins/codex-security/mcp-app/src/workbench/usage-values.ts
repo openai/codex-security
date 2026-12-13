@@ -111,13 +111,16 @@ function decodeUsage(line: Buffer) {
   return decoder.decode(line);
 }
 
-export function parseUsageJson(line: Buffer, stored = false): unknown {
-  const text = stored ? decoder.decode(line) : decodeUsage(line);
+export function parseUsageJson(line: Buffer | string, strict = false): unknown {
+  const stored = typeof line === "string";
+  const text = stored
+    ? line.toWellFormed().replace(/^\ufeff/u, "")
+    : decodeUsage(line);
   return JSON.parse(
     text,
     (key, value: unknown, context?: { source?: string }) => {
-      // Decimal and exponential spellings are not integer counters. In a
-      // rollout mark just the field invalid so earlier measurements survive.
+      // Decimal and exponential spellings are not integer counters. Rollouts
+      // and historical reads can retain independent fields. Billing cannot.
       if (typeof value !== "number") return value;
       const counter =
         key.endsWith("_tokens") ||
@@ -128,10 +131,10 @@ export function parseUsageJson(line: Buffer, stored = false): unknown {
         counter &&
         (!Number.isSafeInteger(value) || /[.eE]/u.test(context?.source ?? ""))
       ) {
-        if (stored) throw new UsageError();
+        if (strict) throw new UsageError();
         return null;
       }
-      if (stored && !Number.isFinite(value)) throw new UsageError();
+      if (strict && !Number.isFinite(value)) throw new UsageError();
       return value;
     },
   );

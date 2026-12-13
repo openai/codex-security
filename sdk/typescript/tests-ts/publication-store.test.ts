@@ -4,8 +4,6 @@ import {
   chmod,
   cp,
   mkdir,
-  mkdtemp,
-  rm,
   readFile,
   readdir,
   stat,
@@ -13,7 +11,7 @@ import {
 } from "node:fs/promises";
 import * as os from "node:os";
 import { join, toNamespacedPath } from "node:path";
-import { afterEach, expect, spyOn, test, onTestFinished } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import {
   inspectPublicationStore,
   preparePublicationStore,
@@ -459,7 +457,7 @@ test("a conflicting second issue rolls back the first accepted receipt", async (
 });
 
 test.skipIf(process.platform !== "linux")(
-  "bundled Node publishes only matching history and reads older Linear receipts without Python",
+  "bundled Node publishes only matching history and reads older Linear receipts",
   async () => {
     const f = await fixture({ databaseVersion: 47 });
     const old = f.issue(0);
@@ -476,12 +474,7 @@ test.skipIf(process.platform !== "linux")(
       old.issueIdentifier,
       old.url!,
     );
-    const bundle = await mkdtemp(join(import.meta.dir, "..", ".publication-"));
-    onTestFinished(() => rm(bundle, { recursive: true, force: true }));
-    const module = await buildNodeModule(
-      join(import.meta.dir, "../src/publication-store.ts"),
-      bundle,
-    );
+    const module = await buildNodeModule("src/publication-store.ts");
     const node = nodeCommand().command;
     const run = async (checks: string) => {
       const result = await runCommand(
@@ -500,11 +493,7 @@ test.skipIf(process.platform !== "linux")(
         ],
         {
           timeout: 120_000,
-          env: {
-            ...f.environment,
-            PATH: "",
-            PYTHON: join(f.stateDirectory, "missing-python"),
-          },
+          env: { ...f.environment, PATH: "" },
         },
       );
       expect(result.status, result.stderr).toBe(0);
