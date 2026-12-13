@@ -265,6 +265,22 @@ test("finalization ranks token corrections, coverage, allowances and stored cost
     completion: { finalized: false },
   };
   const cases = [
+    // A stopped scan can have both an older price and a new SDK receipt.
+    [
+      stored,
+      { cost: { ...cost, outputTokens: 10 }, usage: old },
+      { usage: current },
+    ],
+    [
+      { cost },
+      { cost: { ...cost, outputTokens: 10 }, usage: partial },
+      { usage: { coverage: "unavailable" } },
+    ],
+    [
+      { ...stored, usage: current },
+      { usage: { ...old, observedAt: after }, cost },
+      { usage: { ...old, tokensUpdatedAt: undefined } },
+    ],
     [stored, { usage: current }],
     [{ ...stored, usage: current }, { usage: { ...old, observedAt: after } }],
     [
@@ -318,7 +334,11 @@ print(json.dumps([merge_scan_usage_fields(*pair) for pair in json.load(sys.stdin
     }),
   );
   assert.deepEqual(
-    cases.map(([stored, observed]) => mergeScanUsageFields(stored, observed)),
+    cases.map(([stored, observed, last]) =>
+      last
+        ? mergeScanUsageFields(stored, last, observed)
+        : mergeScanUsageFields(stored, observed),
+    ),
     expected,
   );
 });
