@@ -1,3 +1,4 @@
+import { definedEnvironment } from "./codex-sdk-environment.js";
 import { normalizedScanRelativePath } from "./contract-values.js";
 import { isNonEmptyString } from "./value.js";
 import { isUtf8 } from "node:buffer";
@@ -1100,7 +1101,7 @@ export async function gitOutput(
     {
       encoding: remoteUrl ? "buffer" : encoding,
       signal,
-      env: { ...command.environment, ...environment },
+      env: definedEnvironment({ ...command.environment, ...environment }),
       maxBuffer: Infinity,
     },
   );
