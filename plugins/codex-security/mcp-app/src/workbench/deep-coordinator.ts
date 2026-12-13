@@ -1,3 +1,4 @@
+import type { DeepState } from "./deep-state";
 import { readdirSync } from "node:fs";
 import { isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -192,7 +193,7 @@ export function claimCoordinator(
   db: DatabaseSync,
   dir: string,
   request: z.infer<typeof claim>,
-  state: { coordinatorGeneration: number; updatedAt: string; phase: string },
+  state: DeepState,
 ) {
   const { scanId, coordinatorGeneration: requested } = request;
   const generation = state.coordinatorGeneration;
@@ -300,12 +301,7 @@ export function failDeepScan(
   db: DatabaseSync,
   dir: string,
   request: z.infer<typeof failure> | z.infer<typeof publicationFailure>,
-  state: {
-    coordinatorGeneration: number;
-    status: string;
-    manifestPath: string | null;
-    terminalReason: string | null;
-  },
+  state: DeepState,
   workers: () => Worker[],
 ) {
   const { scanId } = request;

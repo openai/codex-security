@@ -10,7 +10,7 @@ import {
   requireUuid,
   scanOwner,
 } from "./scan-owner";
-import { stripScanText } from "./scan-text";
+import { optionalText } from "./scan-text";
 import { collectScanUsage } from "./scan-usage";
 import { transaction } from "./transaction";
 import {
@@ -65,7 +65,7 @@ function transition(
 ) {
   const { scanId } = request;
   if ("message" in request) {
-    const message = stripScanText(request.message) || null;
+    const message = optionalText(request.message);
     if (!markRunningScanFailed(db, scanId, message, now))
       throw new Error("Only a running scan can be marked failed.");
     db.prepare(
@@ -127,9 +127,7 @@ async function stopLocked(db: DatabaseSync, state: string, request: Stop) {
   const { scanId } = request;
   const failure = "message" in request;
   if (!failure && request.threadId !== undefined) {
-    request.threadId = stripScanText(request.threadId);
-    if ([...request.threadId].length > 512)
-      throw new Error("Text value must be no longer than 512 characters.");
+    request.threadId = optionalText(request.threadId, 512) ?? "";
   }
 
   const receipt = parseScanCost(request.costJson);

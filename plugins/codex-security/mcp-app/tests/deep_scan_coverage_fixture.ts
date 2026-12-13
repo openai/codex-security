@@ -3,7 +3,6 @@ import {
   createWorkerFixture,
   pluginRoot,
 } from "./workbench-command-fixture.ts";
-import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
@@ -14,19 +13,9 @@ import type { JsonObject } from "../src/types.js";
 import type { CodexWorkerRequest } from "../src/deep-scan/types.js";
 import { readJson } from "./support/json.ts";
 import { withDatabase } from "./support/workbench-database.ts";
-import {
-  bundledMcpServerUrl,
-  importModule,
-  importPluginSource,
-} from "./import-module.ts";
+import { bundledMcpDefine, importPluginSource } from "./import-module.ts";
+import { engineDefine, importDeepScanHost } from "./import-deep-scan-host.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
-
-type FixtureRuntime = typeof import("../src/deep-scan/artifacts.js") &
-  typeof import("../src/workbench/worker-observation.js") &
-  typeof import("../src/deep-scan/coordinator.js") &
-  typeof import("../src/deep-scan/store.js") &
-  typeof import("../src/artifact-context.js") &
-  typeof import("../src/artifact-scan-draft.js");
 
 export type DiscoveryAttempt = (context: {
   resumed: boolean;
@@ -143,23 +132,11 @@ const {
   createScanArtifactContext,
   recordCodexSecurityScanDraftViaWorkbench,
   recordCodexSecurityWorkerScanDraft,
-} = (await importModule({
-  stdin: {
-    contents: [
-      'export { archiveDirectory } from "./src/deep-scan/artifacts.ts";',
-      'export { savedWorkers } from "./src/workbench/worker-observation.ts";',
-      'export { DeepScanCoordinator } from "./src/deep-scan/coordinator.ts";',
-      'export { WorkbenchDeepScanStore } from "./src/deep-scan/store.ts";',
-      'export { createScanArtifactContext } from "./src/artifact-context.ts";',
-      'export { getCodexSecurityCompletedScan, recordCodexSecurityWorkerScanDraft, recordCodexSecurityScanDraftViaWorkbench } from "./src/artifact-scan-draft.ts";',
-    ].join("\n"),
-    resolveDir: path.join(pluginRoot, "mcp-app"),
-  },
-  define: {
-    "import.meta.url": JSON.stringify(bundledMcpServerUrl),
-    __filename: JSON.stringify(fileURLToPath(bundledMcpServerUrl)),
-  },
-})) as FixtureRuntime;
+} = await importDeepScanHost({
+  ...engineDefine,
+  ...bundledMcpDefine("server"),
+});
+
 export async function writeReceipt(
   root: string,
   ref: string,
@@ -169,8 +146,6 @@ export async function writeReceipt(
   await mkdir(path.dirname(file), { recursive: true });
   await writeFile(file, contents);
 }
-
-export { createWorkbenchRunner };
 
 export async function publishCoverageFixture(
   t: TestContext,

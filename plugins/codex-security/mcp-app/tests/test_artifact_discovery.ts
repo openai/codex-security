@@ -460,6 +460,15 @@ test("working diffs distinguish live sources from deleted, ignored and metadata 
     saved.map(({ path }: { path: string }) => path),
     [support, ...files],
   );
+  const diffTarget = {
+    ...scan.targetContract.diffTarget,
+    kind: ["working_tree"],
+  };
+  await reject(
+    { ...scan, targetContract: { diffTarget } },
+    [["changed.ts", 1]],
+    /discovery candidates: the diff scan has an invalid authoritative change set/,
+  );
   for (const file of metadata)
     await reject(
       scan,

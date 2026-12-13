@@ -9,7 +9,7 @@ import { readJson } from "./support/json.ts";
 import { importPluginSource, syncBuiltinMocks } from "./import-module.ts";
 import { finding, apiSurface } from "./scan-draft-fixture.ts";
 import {
-  createWorkbenchFixture,
+  createRunningWorker,
   createDeepScan,
   createWorkerFixture,
   insertWorker,
@@ -246,22 +246,70 @@ for (const stage of [
 }
 
 test(
+  "deadline publication rejects a changed lease but allows another scan to report progress",
+  { skip: process.platform !== "linux" || !existsSync("/usr/bin/flock") },
+  async (t) => {
+    const { state, scanId, scanDir, db, registerStandard } =
+      await createDeepScan(t);
+    const other = await registerStandard("other");
+    db.exec("UPDATE deep_scan_runs SET created_at='2000-01-01T00:00:00Z'");
+    const manifestPath = join(scanDir, "scan-manifest.json");
+    const draft = JSON.stringify({
+      scan: {
+        mode: "deep_repository",
+        scope: { includePaths: ["."], excludePaths: [] },
+        reviewState: { surfaces: [], deferred: [], explicitExclusions: [] },
+        complete: false,
+      },
+    });
+    await writeFile(manifestPath, draft);
+    await writeFile(join(scanDir, "findings.json"), '{"findings":[]}');
+    // Commit on a second connection during draft preparation, outside the writer lock.
+    let update: (() => void) | undefined;
+    const open = fs.openSync;
+    t.mock.method(fs, "openSync", (...args: Parameters<typeof open>) => {
+      if (update && String(args[0]).endsWith("/scan-manifest.json")) {
+        update();
+        update = undefined;
+      }
+      return open(...args);
+    });
+    syncBuiltinMocks(t);
+    const finish = (coordinatorGeneration?: number) =>
+      deepScanCommand("finish-deep-scan", state, {
+        scanId,
+        manifestPath,
+        terminalReason: "capped",
+        coordinatorGeneration,
+      });
+    update = () =>
+      db.exec("UPDATE deep_scan_runs SET coordinator_generation=2");
+    await assert.rejects(finish(), /saved Deep Scan state/);
+    assert.equal(update, undefined);
+    assert.equal(await readFile(manifestPath, "utf8"), draft);
+    update = () => {
+      db.prepare(
+        "UPDATE scan_progress SET scope_file_count=7 WHERE scan_id=?",
+      ).run(other.scanId);
+    };
+    assert.equal((await finish(2)).deepScan.status, "succeeded");
+    assert.equal(update, undefined);
+    assert.equal(
+      db
+        .prepare("SELECT scope_file_count FROM scan_progress WHERE scan_id=?")
+        .get(other.scanId)!.scope_file_count,
+      7,
+    );
+  },
+);
+
+test(
   "interruption cancels active workers and seals their unfinished evidence",
   { skip: process.platform !== "linux" || !existsSync("/usr/bin/flock") },
   async (t) => {
-    const { state, request, command, openDatabase } =
-      await createWorkbenchFixture(t);
-    const { deepScan } = await command("begin-deep-scan", request);
+    const { state, command, openDatabase, deepScan, worker } =
+      await createRunningWorker(t, "pending");
     const { scanId, scanDir } = deepScan;
-    const worker = await createWorkerFixture(deepScan, "pending", "discovery");
-    await command("upsert-deep-scan-worker", {
-      scanId,
-      kind: "discovery",
-      workerId: worker.id,
-      status: "running",
-      promptPath: worker.promptPath,
-      artifactDir: worker.artifactDir,
-    });
     await writeFile(
       worker.resultPath,
       JSON.stringify({

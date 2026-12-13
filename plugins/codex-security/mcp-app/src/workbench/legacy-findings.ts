@@ -1,6 +1,7 @@
 import { usesScanAdmissions } from "./database";
 import { hash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 import { dataVersion } from "./transaction";
 import { contractJson } from "../contract-json";
 import {
@@ -31,20 +32,20 @@ export async function backfillLegacyDetails(
   access: Access = {},
 ) {
   const before = dataVersion(db);
-  const id =
+  const resolve = () =>
     access.assignedOccurrence === undefined
       ? resolveScanId(db, requested)
       : requested;
-  const legacy = db
-    .prepare(
-      `
+  const id = resolve();
+  const rows = db.prepare(`
     SELECT json_array(o.id, o.finding_id, o.title, o.summary, o.severity, o.confidence, o.remediation) AS fields
     FROM finding_occurrences o JOIN scans s ON s.id = o.scan_id
     WHERE s.id=? AND s.status='complete' AND o.details_json='{}'
-  `,
-    )
-    .all(id)
-    .map((row) => JSON.parse(String(row.fields)) as string[]);
+    ORDER BY o.id
+  `);
+  const readLegacy = () =>
+    rows.all(id).map((row) => JSON.parse(String(row.fields)) as string[]);
+  const legacy = readLegacy();
   if (
     !legacy.length ||
     (access.assignedOccurrence !== undefined &&
@@ -52,12 +53,11 @@ export async function backfillLegacyDetails(
   )
     return true;
   access.authorize?.(id);
-  if (
+  const unsupported = () =>
     access.checkTarget ||
     db.prepare("SELECT 1 FROM scans WHERE target_id IS NULL LIMIT 1").get() ||
-    usesScanAdmissions(db)
-  )
-    return false;
+    usesScanAdmissions(db);
+  if (unsupported()) return false;
 
   const scan = completionScan(db, id);
   const directory = String(scan.scan_dir);
@@ -115,9 +115,16 @@ export async function backfillLegacyDetails(
   db.exec("BEGIN IMMEDIATE");
   let committed = false;
   try {
-    // Do not refresh reports or pin history against changed authorization,
-    // occurrence fields, directory ownership or manifest bytes.
-    if (before !== dataVersion(db)) return false;
+    // Another scan's progress also changes data_version. Recheck the repair
+    // inputs under the writer lock before refreshing reports or pinning history.
+    if (
+      before !== dataVersion(db) &&
+      (resolve() !== id ||
+        unsupported() ||
+        !isDeepStrictEqual(legacy, readLegacy()) ||
+        !isDeepStrictEqual(scan, completionScan(db, id)))
+    )
+      return false;
     access.authorize?.(id);
     let versions;
     try {

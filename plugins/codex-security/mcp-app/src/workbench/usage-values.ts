@@ -1,3 +1,4 @@
+import type { RateLimit } from "./usage-schema";
 import { historicalTime } from "./completion-time";
 
 const empty = {
@@ -13,19 +14,6 @@ export const tokenFields = Object.keys(empty) as (keyof typeof empty)[];
 export type Tokens = typeof empty & {
   cacheWriteInputTokensReported?: boolean;
 };
-
-export interface LimitWindow {
-  usedPercent: number;
-  windowMinutes: number | null;
-  resetsAt: number | null;
-}
-
-export interface RateLimit {
-  limitId: string;
-  observedAt: string;
-  primary: LimitWindow | null;
-  secondary: LimitWindow | null;
-}
 
 export interface RolloutUsage {
   tokens: Tokens;

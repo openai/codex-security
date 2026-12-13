@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readdirSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { dataVersion } from "./transaction";
+import { transaction } from "./transaction";
 import { isWithin } from "../trusted-executable";
 import { insertRunningScan, insertWorkspace, saved } from "./running-scan";
 import { normalizedScanRelativePath } from "../contract-values";
@@ -184,8 +184,7 @@ export async function registerCliScan(path: string, args: Registration) {
   });
 }
 
-async function register(db: DatabaseSync, args: Registration) {
-  const before = dataVersion(db);
+function prepareRegistration(db: DatabaseSync, args: Registration) {
   const { scanDir } = args;
   const inspected = inspectTarget(args.repository, db);
   const repository = inspected.target.targetPath;
@@ -197,8 +196,17 @@ async function register(db: DatabaseSync, args: Registration) {
   if (!args.archiveExisting || args.archivedScanDir)
     requireOutput(repository, scanDir);
   const launch = launchRecipe({ ...args, repository });
-  const { registration, recipe, paths } = launch;
   const binding = targetBinding(db, target, tools);
+  return { inspected, launch, binding };
+}
+
+async function register(db: DatabaseSync, args: Registration) {
+  const { scanDir } = args;
+  const { inspected, launch, binding } = transaction(db, "BEGIN", () =>
+    prepareRegistration(db, args),
+  );
+  const repository = inspected.target.targetPath;
+  const { registration, recipe, paths } = launch;
   const diff = selectedDiff(inspected, launch.target);
   const identity = await captureTarget(inspected, paths, diff);
   if (!identity)
@@ -262,10 +270,6 @@ async function register(db: DatabaseSync, args: Registration) {
     args,
     now,
     (archive) => {
-      if (dataVersion(db) !== before)
-        throw new Error(
-          "The selected scan target changed while the scan was starting. Try again.",
-        );
       if (parent) {
         const previous = db
           .prepare(

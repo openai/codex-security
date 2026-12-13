@@ -10,7 +10,10 @@ import {
   recoveryPair,
   savedWorker,
 } from "./scan-identity-recovery-fixture.ts";
-import { writePrivateFile } from "./workbench-command-fixture.ts";
+import {
+  writePrivateFile,
+  writeWorkerCheckpoint,
+} from "./workbench-command-fixture.ts";
 
 function mergeFor(
   root: string,
@@ -54,14 +57,8 @@ for (const state of ["canceled", "checkpoint only", "incomplete", "complete"])
         explicitExclusions: [],
       },
     });
-    if (state === "checkpoint only") {
-      const checkpoint = hash("sha256", payload) + ".json";
-      await writePrivateFile(join(dir, "checkpoints", checkpoint), payload);
-      await writePrivateFile(
-        join(dir, "checkpoint-head.json"),
-        JSON.stringify({ checkpoint }),
-      );
-    } else await writePrivateFile(join(dir, "result.json"), payload);
+    if (state === "checkpoint only") await writeWorkerCheckpoint(dir, payload);
+    else await writePrivateFile(join(dir, "result.json"), payload);
     const status = state === "canceled" ? "canceled" : "succeeded";
     const worker = savedWorker(dir, "registered", status);
     const merge = mergeFor(root, context.scanId, [worker]);

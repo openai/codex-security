@@ -1,8 +1,9 @@
+import { replaceableFailureKinds } from "../deep-scan/types.js";
 import { phaseSchema, phaseProgressUnitSchema } from "./progress-phases.ts";
 
 type Rules = {
   description?: string;
-  choices?: Record<string, string[]>;
+  choices?: Record<string, readonly string[]>;
   exclusive?: [string, boolean][];
 };
 
@@ -148,11 +149,7 @@ const definitions = {
       choices: {
         kind: ["setup", "discovery", "dedup"],
         status: ["queued", "running", "succeeded", "failed", "canceled"],
-        "replaceable-failure-kind": [
-          "policy_refusal",
-          "transient_error",
-          "invalid_discovery_artifacts",
-        ],
+        "replaceable-failure-kind": replaceableFailureKinds,
       },
     },
   ),

@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { hash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readdir, readFile, unlink, writeFile, utimes } from "node:fs/promises";
 import { join } from "node:path";
@@ -15,7 +14,8 @@ import {
 } from "./retention-reference.ts";
 import { finding, apiSurface } from "./scan-draft-fixture.ts";
 import {
-  createWorkbenchFixture,
+  createRunningWorker,
+  writeWorkerCheckpoint,
   createWorkerFixture,
   writePrivateFile,
   createDeepScan,
@@ -23,34 +23,21 @@ import {
 } from "./workbench-command-fixture.ts";
 
 async function stoppedWorker(t: TestContext) {
-  const { command, request, openDatabase } = await createWorkbenchFixture(t);
-  const { deepScan } = await command("begin-deep-scan", request);
-  const { scanId, scanDir } = deepScan;
-  const { id, artifactDir, promptPath } = await createWorkerFixture(
-    deepScan,
+  const { command, openDatabase, deepScan, worker } = await createRunningWorker(
+    t,
     "one",
-    "discovery",
   );
-  await command("upsert-deep-scan-worker", {
-    scanId,
-    workerId: id,
-    artifactDir,
-    promptPath,
-    kind: "discovery",
-    status: "running",
-  });
+  const { scanId, scanDir } = deepScan;
+  const { artifactDir } = worker;
   const head = join(artifactDir, "checkpoint-head.json");
-  const write = async (...labels: string[]) => {
+  const write = (...labels: string[]) => {
     const bytes = JSON.stringify({
       scanId,
       complete: false,
       findings: labels.map((label) => finding(label, "fixture.py")),
       reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
     });
-    const checkpoint = hash("sha256", bytes) + ".json";
-    await writePrivateFile(join(artifactDir, "checkpoints", checkpoint), bytes);
-    await writePrivateFile(head, JSON.stringify({ checkpoint }));
-    return checkpoint;
+    return writeWorkerCheckpoint(artifactDir, bytes);
   };
   const run = async (verb: string) => (await command(verb, { scanId })).scan;
   await write("first");
