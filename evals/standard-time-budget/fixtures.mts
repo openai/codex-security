@@ -83,7 +83,7 @@ CREATE TABLE catalog (
   ]) {
     const path = "src/" + module + ".mts";
     files[path] = readFileSync(
-      join(import.meta.dirname, "portal", path),
+      join(import.meta.dirname, "portal", path + ".fixture"),
       "utf8",
     );
   }
