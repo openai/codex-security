@@ -80,7 +80,7 @@ import {
   prepareLoginConfig,
   logout as codexLogout,
   OPENAI_KEY_VARIABLES,
-  withoutOpenAiApiKeys,
+  withoutProviderKeys,
   type AccountStatus,
 } from "./auth.js";
 import { jsonForPrompt, shellEnvironmentReference } from "./codex-prompt.js";
@@ -2522,7 +2522,7 @@ export class CodexSecurity {
       checkOpen();
 
       const workerProviderEnvironment = {
-        ...withoutOpenAiApiKeys(
+        ...withoutProviderKeys(
           selectedScanEnvironment(
             runtime.environment,
             options.auth,
@@ -4967,7 +4967,7 @@ export class CodexSecurity {
             withoutCodexHome(
               selectedScanEnvironment(
                 method === "command" || method === "host"
-                  ? withoutOpenAiApiKeys(runtime.environment)
+                  ? withoutProviderKeys(runtime.environment)
                   : runtime.environment,
                 auth,
                 modelProvider,
@@ -5036,7 +5036,7 @@ export class CodexSecurity {
         : this.#codexCommand().command;
     let sdkEnvironment = definedEnvironment({
       ...session.nativeProviderEnvironment,
-      ...withoutOpenAiApiKeys(environment),
+      ...withoutProviderKeys(environment),
       ...(providerEnvKey === undefined ? {} : { [providerEnvKey]: apiKey! }),
     });
     if (
@@ -5191,7 +5191,7 @@ export class CodexSecurity {
           : null;
       const scanEnvironment = selectedScanEnvironment(
         authentication.method === "command" || authentication.method === "host"
-          ? withoutOpenAiApiKeys(this.#dependencies.environment)
+          ? withoutProviderKeys(this.#dependencies.environment)
           : this.#dependencies.environment,
         options.auth,
         modelProvider,
@@ -5337,7 +5337,7 @@ export class CodexSecurity {
         );
       }
       notifyObserver(options, "onAuthentication")(authentication);
-      const helperEnvironment = withoutOpenAiApiKeys(
+      const helperEnvironment = withoutProviderKeys(
         scanEnvironment,
         providerEnvKey,
       );
@@ -5363,9 +5363,9 @@ export class CodexSecurity {
             ? {
                 ...declaredProviderEnvironment(providers, {
                   ...(options.auth === "chatgpt"
-                    ? withoutOpenAiApiKeys(this.#dependencies.environment)
+                    ? withoutProviderKeys(this.#dependencies.environment)
                     : this.#dependencies.environment),
-                  ...withoutOpenAiApiKeys(runtime.environment),
+                  ...withoutProviderKeys(runtime.environment),
                 }),
                 [providerEnvKey]: apiKey,
               }
@@ -6900,7 +6900,7 @@ function scanGitEnvironment(
   { runtime, modelProvider, providerEnvKey }: PreparedSession,
   auth?: ScanAuthMode,
 ) {
-  return withoutOpenAiApiKeys(
+  return withoutProviderKeys(
     selectedScanEnvironment(
       runtime.environment,
       auth,
@@ -6921,7 +6921,7 @@ export function scanHelperEnvironment(
   const authentication = scanAuthentication(environment, auth, provider);
   return selectedScanEnvironment(
     authentication.method === "host"
-      ? withoutOpenAiApiKeys(environment)
+      ? withoutProviderKeys(environment)
       : environment,
     auth,
     provider.modelProvider,
@@ -6980,7 +6980,7 @@ export function selectedScanEnvironment(
       selected,
       declaredProviderEnvironment(
         resolveCodexProfile(config)["model_providers"],
-        auth === "chatgpt" ? withoutOpenAiApiKeys(environment) : environment,
+        auth === "chatgpt" ? withoutProviderKeys(environment) : environment,
       ),
     );
   }
