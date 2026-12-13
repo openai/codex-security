@@ -93,6 +93,10 @@ generate().then((models) => {
     "workbench-arguments",
     "executable-path",
     "contract-values",
+    "git-worktree",
+    "contract-json",
+    "finding-csv-rows",
+    "findings-sarif",
     "token-usage",
     "windows-path",
   ].map((name) => [

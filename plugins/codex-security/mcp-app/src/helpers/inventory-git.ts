@@ -1,3 +1,4 @@
+import { worktreeConfig } from "../git-worktree";
 import {
   environmentValue,
   isMissingPathError,
@@ -145,7 +146,9 @@ const legacyLinuxShebang =
   process.platform === "linux" &&
   /^(?:[0-4]\.|5\.0(?:\.|-|$))/u.test(release());
 const headerSize = macShebang ? 512 : 256;
-function toolHeader(path: string): "native" | "text" | string[] | undefined {
+export function toolHeader(
+  path: string,
+): "native" | "text" | string[] | undefined {
   try {
     for (const chunk of readChunks(path, undefined, headerSize)) {
       if (chunk.length >= 4 && nativeImageMagic.has(chunk.readUInt32BE()))
@@ -794,19 +797,25 @@ function inheritedToolPaths(additional: string[] = []): Record<string, string> {
   );
 }
 
-function gitProcess(repo: string, args: string[]) {
-  const root = protectedToolRoot(repo);
-  const command = trustedTools("git", repo, root).next().value;
-  if (!command) return undefined;
+export function offlineGitEnvironment() {
   const env: NodeJS.ProcessEnv = { ...process.env };
-  const inherited = inheritedToolPaths();
   for (const name of Object.keys(env)) {
     const key = windows ? name.toUpperCase() : name;
-    if (repositoryEnvironment.includes(key)) delete env[name];
+    if (key === "GIT_CONFIG" || repositoryEnvironment.includes(key))
+      delete env[name];
   }
   env.GIT_LITERAL_PATHSPECS = "1";
   env.GIT_NO_LAZY_FETCH = "1";
   env.GIT_ALLOW_PROTOCOL = "";
+  return env;
+}
+
+function gitProcess(repo: string, args: string[]) {
+  const root = protectedToolRoot(repo);
+  const command = trustedTools("git", repo, root).next().value;
+  if (!command) return undefined;
+  const env = offlineGitEnvironment();
+  const inherited = inheritedToolPaths();
   return spawnInventoryTool(
     command,
     [
@@ -931,8 +940,14 @@ const unavailableGit: ToolResult = {
   stderr: "",
 };
 
-export async function git(repo: string, args: string[]) {
+export async function git(repo: string, args: string[]): Promise<ToolResult> {
   try {
+    const config = worktreeConfig(args);
+    if (config) {
+      const cfg = await git(repo, config.query);
+      if (cfg.status !== 0) return cfg;
+      args = config.command(cfg.stdout);
+    }
     const execution = gitProcess(repo, args);
     if (execution) {
       execution.child.stdin!.end();

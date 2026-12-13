@@ -1,17 +1,28 @@
 import { promisify } from "node:util";
+import { randomUUID } from "node:crypto";
 import {
   closeSync,
   constants,
   createReadStream,
   fstatSync,
+  fchmodSync,
+  fsyncSync,
+  futimesSync,
   lstatSync,
+  mkdirSync,
   openSync,
   read,
   readSync,
+  readdirSync,
+  type Stats,
   realpathSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
   type BigIntStats,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { portableRelativePath } from "./contract-values.js";
 import { fsPath } from "./helpers/helper-files.js";
 
 const linux = process.platform === "linux";
@@ -31,11 +42,23 @@ function verifyIdentity(before: BigIntStats, after: BigIntStats) {
     throw new Error("Scan path changed while opening");
 }
 
+export function scanParentProblem(parent: Stats, uid: number | undefined) {
+  if (!parent.isDirectory()) return "must be a non-symlink directory";
+  if (uid !== undefined && parent.uid !== 0 && parent.uid !== uid)
+    return "must have a trusted owner";
+  if ((parent.mode & 0o022) !== 0 && (parent.mode & 0o1000) === 0)
+    return "must not be group- or world-writable without the sticky bit";
+}
+
 const readChunk = promisify(read);
 
 function heldFile(descriptor: number) {
   let fd: number | undefined = descriptor;
   return {
+    stat() {
+      if (fd === undefined) throw new Error("Scan file is closed");
+      return identity(fd);
+    },
     read(buffer: Buffer) {
       if (fd === undefined) throw new Error("Scan file is closed");
       const size = buffer.length;
@@ -105,6 +128,7 @@ export function openScanReadRoot(path: string, readable = false) {
     parts: string[],
     parents: BigIntStats[],
     use: (path: string) => T,
+    create = false,
   ): T {
     let current = path;
     let parent = rootFd;
@@ -122,6 +146,17 @@ export function openScanReadRoot(path: string, readable = false) {
         } else parents.push(info);
         current = join(linux ? "/proc/self/fd/" + parent : current, part);
         if (linux && index < parts.length - 1) {
+          if (
+            create &&
+            !lstatSync(fsPath(current), { throwIfNoEntry: false })
+          ) {
+            try {
+              mkdirSync(fsPath(current), { mode: 0o700 });
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== "EEXIST")
+                throw error;
+            }
+          }
           const next = openSync(fsPath(current), directoryFlags);
           if (parent !== rootFd) closeSync(parent!);
           parent = next;
@@ -138,6 +173,134 @@ export function openScanReadRoot(path: string, readable = false) {
       const { dev, ino } = verify();
       // Node's bigint stats can represent unsigned inode numbers as negative.
       return [dev, ino].map((id) => String(BigInt.asUintN(64, id)));
+    },
+    // Both methods take validated portable relative paths.
+    readDirectory(relativePath: string) {
+      if (!linux)
+        throw new Error("Descriptor-relative enumeration requires Linux");
+      const parents = [verify()];
+      const parts = relativePath.split("/");
+      const fd = withLeaf(parts, parents, (current) =>
+        openSync(fsPath(current), fileFlags | constants.O_DIRECTORY),
+      );
+      try {
+        const before = identity(fd);
+        const entries = readdirSync("/proc/self/fd/" + fd, {
+          withFileTypes: true,
+          encoding: "buffer",
+        });
+        const after = withLeaf(parts, parents, metadata);
+        verifyIdentity(before, after);
+        if (before.ctimeNs !== after.ctimeNs)
+          throw new Error("Scan directory changed while reading");
+        verify();
+        return entries;
+      } finally {
+        closeSync(fd);
+      }
+    },
+    // Recovery retains the original file and metadata. Hold both parent
+    // descriptors across the rename so a symlink cannot redirect either end.
+    renameFile(source: string, target: string) {
+      if (!linux) throw new Error("Scan publication requires Linux.");
+      const from = portableRelativePath(source, "scan-local source").split("/");
+      const to = portableRelativePath(target, "scan-local output").split("/");
+      const origin = [verify()],
+        destination = [verify()];
+      withLeaf(from, origin, (src) =>
+        withLeaf(to, destination, (dst) => {
+          const file = withLeaf(from, origin, metadata);
+          const output = withLeaf(to, destination, (path) =>
+            lstatSync(path, { throwIfNoEntry: false }),
+          );
+          if (!file.isFile() || (output && !output.isFile()))
+            throw new Error("Expected a regular non-symlink scan file");
+          verify();
+          renameSync(src, dst);
+          verifyIdentity(file, metadata(dst));
+        }),
+      );
+    },
+    // Never follow a symlink in an output path. Stage, sync, then rename
+    // through the same held parent after verifying the directory chain.
+    publishFile(
+      relativePath: string,
+      contents: Buffer | null,
+      ownerReadWrite = false,
+      observedAtNs?: bigint,
+    ) {
+      if (
+        !linux ||
+        !path.isWellFormed() ||
+        !realpathSync
+          .native(bytes, { encoding: "buffer" })
+          .equals(Buffer.from(path))
+      )
+        throw new Error(
+          "Scan publication requires a canonical Linux directory.",
+        );
+      const parts = portableRelativePath(
+        relativePath,
+        "scan-local output",
+      ).split("/");
+      const parents = [verify()];
+      withLeaf(
+        parts,
+        parents,
+        (leaf) => {
+          const check = () => {
+            verify();
+            return withLeaf(parts, parents, (current) => {
+              const existing = lstatSync(current, {
+                bigint: true,
+                throwIfNoEntry: false,
+              });
+              if (
+                existing &&
+                !existing.isFile() &&
+                !(contents === null && existing.isSymbolicLink())
+              )
+                throw new Error(
+                  `${relativePath}: expected a regular non-symlink file`,
+                );
+              return existing;
+            });
+          };
+          if (contents === null) {
+            if (check()) unlinkSync(leaf);
+            return;
+          }
+          const temp = join(dirname(leaf), ".codex-security-" + randomUUID());
+          const fd = openSync(temp, "wx", 0o600);
+          try {
+            if (ownerReadWrite) fchmodSync(fd, 0o600);
+            writeFileSync(fd, contents);
+            if (observedAtNs !== undefined) {
+              const seconds = Number(observedAtNs / 1000n) / 1e6;
+              futimesSync(fd, seconds, seconds);
+            }
+            fsyncSync(fd);
+            check();
+            verifyIdentity(identity(fd), metadata(temp));
+            renameSync(temp, leaf);
+            verifyIdentity(identity(fd), metadata(leaf));
+          } finally {
+            try {
+              const entry = lstatSync(temp, {
+                bigint: true,
+                throwIfNoEntry: false,
+              });
+              if (entry) {
+                verifyIdentity(identity(fd), entry);
+                unlinkSync(temp);
+              }
+            } finally {
+              closeSync(fd);
+            }
+          }
+        },
+        contents !== null,
+      );
     },
     // The caller validates the portable relative path before opening it.
     openFile(relativePath: string, binding: "path" | "parent" = "path") {
@@ -217,5 +380,31 @@ export function scanRestorationIdentity(path: string) {
     return [path, ...root.restorationIds()];
   } finally {
     root.close();
+  }
+}
+
+export async function restoreScanArtifact(
+  [directory, device, inode]: readonly [string, string, string],
+  relativePath: string,
+  contents: Uint8Array,
+) {
+  const name = portableRelativePath(relativePath, "scan-local output");
+  const reader = openScanReadRoot(directory, true);
+  try {
+    const [dev, ino] = reader.restorationIds();
+    if (dev !== device || ino !== inode)
+      throw new Error(
+        "Scan directory changed after artifact restoration setup.",
+      );
+    try {
+      if (await reader.matches(name, contents)) return;
+    } catch (error) {
+      // A follow-up can remove read permission. Replacement still requires
+      // a regular file and the same verified parent chain.
+      if ((error as NodeJS.ErrnoException).code !== "EACCES") throw error;
+    }
+    reader.publishFile(name, Buffer.from(contents));
+  } finally {
+    reader.close();
   }
 }

@@ -1,0 +1,49 @@
+import { dirname, basename, relative, resolve } from "node:path";
+import type { openScanReadRoot } from "../scan-read-root";
+import type { savedWorkers } from "./worker-observation";
+
+// Retries move the output directory aside before registering the next attempt.
+// Keep each archive's own head namespace, even if the new output is still empty.
+export function getWorkerOutputs(
+  dir: string,
+  worker: ReturnType<typeof savedWorkers>[number],
+  readDirectory: ReturnType<typeof openScanReadRoot>["readDirectory"],
+) {
+  const path = relative(dir, worker.artifactDir);
+  if (
+    !Number.isSafeInteger(worker.attempt) ||
+    worker.attempt < 0 ||
+    resolve(worker.artifactDir) !== worker.artifactDir ||
+    !path.startsWith("artifacts/") ||
+    path.includes("\\")
+  )
+    return;
+  const attempts =
+    (basename(path) === "output" ? dirname(path) : path) + "/attempts";
+  const current = { path, attempt: worker.attempt, archived: false };
+  const outputs = [current];
+  const seen = new Set<number>();
+  let latest = 0;
+  try {
+    const entries = readDirectory(attempts).sort((a, b) =>
+      a.name.compare(b.name),
+    );
+    for (const entry of entries) {
+      const name = entry.name.toString();
+      if (!name.startsWith("attempt-")) continue;
+      if (!entry.isDirectory() || !/^attempt-[0-9]+$/u.test(name)) return;
+      const attempt = Number(name.slice("attempt-".length));
+      if (!Number.isSafeInteger(attempt) || seen.has(attempt)) return;
+      seen.add(attempt);
+      latest = Math.max(latest, attempt);
+      outputs.push({ path: attempts + "/" + name, attempt, archived: true });
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  if (worker.kind === "discovery" && !current.attempt) {
+    current.attempt = latest + 1;
+    if (!Number.isSafeInteger(current.attempt)) return;
+  }
+  return outputs;
+}

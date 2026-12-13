@@ -1,5 +1,6 @@
 import { workbenchArgs } from "./workbench-arguments.js";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { importTargetName } from "./contract-values.js";
 import { constants } from "node:fs";
 import {
   lstat,
@@ -43,6 +44,7 @@ import {
   requireSecureOutputAncestry,
   resolvePluginPath,
   resolvePluginPython,
+  resolveScanPython,
   runWorkbench,
   validateOutputDir,
   type ProcessEnvironment,
@@ -184,16 +186,11 @@ export async function importScan(
     }
     const plugin = await pluginMetadata(pluginRoot);
     const stateDirectory = codexSecurityStateDirectory(environment);
-    const digest = createHash("sha256")
-      .update(options.format)
-      .update("\0")
-      .update(source)
-      .digest("hex");
     // A retained input directory is the scan target, independent of the caller's repository.
     const repository = await preparePersistentOutputRoot(
       stateDirectory,
       "imports",
-      `${options.format}-${digest}`,
+      importTargetName(options.format, source),
     );
     requirePrivateOutputDirectory(await lstat(repository), repository);
     await requireSecureOutputAncestry(repository);
@@ -206,14 +203,18 @@ export async function importScan(
         throw new CodexSecurityError("The retained import source has changed.");
       }
     }
-    const python = await (
-      dependencies.resolvePluginPython ?? resolvePluginPython
-    )({
-      configuredPath: options.config?.pythonPath,
-      environment,
-      protectedRoot: repository,
-      signal,
-    });
+    const python = await resolveScanPython(
+      {
+        configuredPath: options.config?.pythonPath,
+        environment,
+        protectedRoot: repository,
+        signal,
+      },
+      !options.archiveExisting && options.config?.pluginPath === undefined
+        ? pluginRoot
+        : undefined,
+      dependencies.resolvePluginPython,
+    );
     const outputRoot =
       options.outputDir === undefined
         ? await preparePersistentOutputRoot(stateDirectory, "scans", "imports")

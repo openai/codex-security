@@ -29,7 +29,7 @@ import {
   resolveTargetPath,
 } from "./targets.js";
 import type { AbsolutePath } from "./config-path.js";
-import { workbenchArgs } from "./workbench-arguments.js";
+import { scanWritePayload, workbenchArgs } from "./workbench-arguments.js";
 import { isNonEmptyString, notify } from "./value.js";
 import {
   execFile as execFileCallback,
@@ -38,6 +38,7 @@ import {
   type SpawnOptionsWithoutStdio,
 } from "node:child_process";
 import { isUtf8 } from "node:buffer";
+import { isBuiltin } from "node:module";
 import { createHash, randomUUID, type Hash } from "node:crypto";
 import { shortArchivePrefix } from "./scan-archive-path.js";
 import {
@@ -1078,16 +1079,13 @@ export async function preparePersistentOutputRoot(
 
 async function bundledWorkbenchStateDirectory(
   options: Omit<WorkbenchCommandOptions, "python">,
-  mode: "existing" | "create",
 ): Promise<string | undefined> {
   if (!(await sameFile(options.pluginRoot, await bundledPluginRoot()))) return;
   const state =
     options.stateDirectory ?? codexSecurityStateDirectory(options.environment);
-  const lookup = realpath(state, { encoding: "buffer" });
-  const path =
-    mode === "existing"
-      ? await lookup
-      : await lookup.catch(nullIfMissingFileError);
+  const path = await realpath(state, { encoding: "buffer" }).catch(
+    nullIfMissingFileError,
+  );
   // Python can open state directories whose resolved POSIX names contain raw bytes.
   if (path && !isUtf8(path)) return;
   return path?.toString() ?? state;
@@ -1120,11 +1118,102 @@ else:
     runpy.run_path(sys.argv[0], run_name="__main__")
 `;
 
+// Recognize the SDK's registration envelope. Let external plugins and
+// unknown command switches use the existing workbench protocol.
+function registrationFlags(args: readonly string[]) {
+  const flags: {
+    archiveExisting?: true;
+    parentScanId?: string;
+    archivedScanDir?: string;
+  } = {};
+  for (let i = 6; i < args.length; i++) {
+    const flag = args[i];
+    if (flag === "--archive-existing" && !flags.archiveExisting) {
+      flags.archiveExisting = true;
+      continue;
+    }
+    const value = args[++i];
+    if (!value || value.startsWith("-")) return;
+    if (flag === "--parent-scan-id" && !flags.parentScanId)
+      flags.parentScanId = value;
+    else if (flag === "--archived-scan-dir" && !flags.archivedScanDir)
+      flags.archivedScanDir = value;
+    else return;
+  }
+  return flags;
+}
+
 export async function runWorkbench(
-  options: Omit<WorkbenchCommandOptions, "python"> & { python?: string },
+  options: Omit<WorkbenchCommandOptions, "python"> & {
+    python?: string;
+    skipBundledHistory?: boolean;
+  },
   args: readonly string[],
   input?: string,
 ): Promise<JsonObject> {
+  if (
+    args[0] === "register-cli-scan" &&
+    args.length >= 6 &&
+    args[1] === "--repository" &&
+    args[3] === "--scan-dir" &&
+    args[5] === "--registration-json-stdin" &&
+    input !== undefined &&
+    process.platform === "linux" &&
+    !process.versions["bun"] &&
+    !options.skipBundledHistory
+  ) {
+    const flags = registrationFlags(args);
+    const stateDirectory =
+      flags && (await bundledWorkbenchStateDirectory(options));
+    if (flags && stateDirectory !== undefined) {
+      const result = await runWorkbench(
+        { ...options, python: undefined, stateDirectory },
+        ["register-cli-scan"],
+        JSON.stringify({
+          repository: args[2],
+          scanDir: args[4],
+          registration: input,
+          ...flags,
+          configuredState:
+            options.stateDirectory ??
+            codexSecurityStateDirectory(options.environment),
+          confirmOutput:
+            flags.archiveExisting &&
+            !flags.archivedScanDir &&
+            options.signal !== undefined,
+        }),
+      );
+      if (result["requiresPython"] !== true) return result;
+      options.signal?.throwIfAborted();
+    }
+  }
+  if (
+    (input === undefined || args[0] === "save-scan-comparison") &&
+    !options.skipBundledHistory &&
+    ((args.length > 1 && isScanComparison(args[0])) ||
+      args[0] === "set-finding-triage" ||
+      isScanCompletion(args[0]) ||
+      args[0] === "get-cli-scan-resume" ||
+      args[0] === "restore-cli-scan-archive" ||
+      args[0] === "get-scan-feedback" ||
+      (args[0] === "list-global-findings" && args[1] === "--target-id") ||
+      args[0] === "get-scan" ||
+      args[0] === "get-deep-scan" ||
+      args[0] === "list-scans" ||
+      args[0] === "get-scan-recipe" ||
+      args[0] === "read-scan-usage" ||
+      args[0] === "write-scan-draft" ||
+      args[0] === "cancel-scan" ||
+      args[0] === "fail-scan" ||
+      args[0] === "finalize-scan-usage" ||
+      args[0] === "update-progress")
+  ) {
+    // The SDK has already pinned Python for registration. Keep that
+    // interpreter for operations the bundled helper cannot handle.
+    const { python: _python, ...native } = options;
+    const result = await tryBundledScanHistory(native, args, input);
+    if (result !== undefined) return result;
+  }
   const script = join(options.pluginRoot, "scripts", "workbench_db.py");
   const signal = options.signal;
   // Explicitly selected external plugins retain their own workbench protocol.
@@ -1136,7 +1225,37 @@ export async function runWorkbench(
     input?: string,
     registrationHandshake = false,
   ): Promise<string> => {
+    const scanHistory =
+      (isScanComparison(arguments_[0]) ||
+        isScanCompletion(arguments_[0]) ||
+        arguments_[0] === "set-finding-triage" ||
+        arguments_[0] === "get-cli-scan-resume" ||
+        arguments_[0] === "restore-cli-scan-archive" ||
+        arguments_[0] === "register-cli-scan" ||
+        arguments_[0] === "get-scan-recipe" ||
+        (arguments_[0] === "finding-issues" &&
+          options.stateDirectory !== undefined) ||
+        arguments_[0] === "get-scan-feedback" ||
+        arguments_[0] === "export-findings" ||
+        arguments_[0] === "list-findings" ||
+        arguments_[0] === "list-global-findings" ||
+        arguments_[0] === "get-deep-scan" ||
+        arguments_[0] === "get-scan" ||
+        arguments_[0] === "get-scan-progress" ||
+        arguments_[0] === "read-scan-usage" ||
+        arguments_[0] === "write-scan-draft" ||
+        arguments_[0] === "cancel-scan" ||
+        arguments_[0] === "fail-scan" ||
+        arguments_[0] === "finalize-scan-usage" ||
+        arguments_[0] === "update-progress" ||
+        arguments_[0] === "list-scans") &&
+      arguments_.length === 1 &&
+      input !== undefined &&
+      options.python === undefined &&
+      !process.versions["bun"] &&
+      (await sameFile(options.pluginRoot, await bundledPluginRoot()));
     const native =
+      scanHistory ||
       nativeLocalDedupe ||
       [
         "database-info",
@@ -1152,10 +1271,12 @@ export async function runWorkbench(
         "list-dedupe-groups",
         "dashboard",
         "finding-workflow-review",
+        "finding-workflow-state",
         "severity-classification",
         "read-severity-classification",
       ].includes(arguments_[0] ?? "") ||
-      (arguments_[0] === "set-scan-thread" &&
+      ((arguments_[0] === "set-scan-thread" ||
+        arguments_[0] === "set-scan-cost-limit") &&
         arguments_.length === 1 &&
         input !== undefined);
     const node =
@@ -1179,6 +1300,10 @@ export async function runWorkbench(
           currentDirectory: options.currentDirectory,
           signal: options.signal,
         }));
+    if (command === NO_SCAN_PYTHON)
+      throw new PluginPythonUnavailableError(
+        `The workbench operation ${arguments_[0]} requires a trusted Python interpreter. Set pythonPath, --python or PYTHON.`,
+      );
     const stateDirectory = native
       ? (options.stateDirectory ??
         codexSecurityStateDirectory(options.environment))
@@ -1186,7 +1311,13 @@ export async function runWorkbench(
     const result = await runCodexCommand(
       { command },
       native
-        ? [join(options.pluginRoot, "mcp", "helpers.mjs"), ...arguments_]
+        ? [
+            ...(scanHistory || arguments_[0] === "set-scan-cost-limit"
+              ? ["--disable-warning=ExperimentalWarning"]
+              : []),
+            join(options.pluginRoot, "mcp", "helpers.mjs"),
+            ...arguments_,
+          ]
         : [
             "-I",
             "-X",
@@ -1246,7 +1377,10 @@ export async function runWorkbench(
     }
     return result.stdout;
   };
-  let preserveJson = nativeLocalDedupe || args[0] === "finding-workflow-review";
+  let preserveJson =
+    nativeLocalDedupe ||
+    args[0] === "finding-workflow-review" ||
+    args[0] === "finding-workflow-state";
   let stdout: string;
   try {
     // Validate one JSON document before framing its unchanged source as payload.
@@ -1255,22 +1389,30 @@ export async function runWorkbench(
       args[0] === "finding-workflow" &&
       !process.versions["bun"] &&
       input !== undefined &&
-      ["get-review", "save-review"].includes(JSON.parse(input)?.action)
+      !options.skipBundledHistory
     ) {
-      const stateDirectory = await bundledWorkbenchStateDirectory(
-        options,
-        "create",
-      );
+      const stateDirectory = await bundledWorkbenchStateDirectory(options);
       if (stateDirectory !== undefined) {
-        options = { ...options, stateDirectory };
-        args = ["finding-workflow-review"];
-        preserveJson = true;
+        if (["get-review", "save-review"].includes(JSON.parse(input)?.action)) {
+          options = { ...options, stateDirectory };
+          args = ["finding-workflow-review"];
+          preserveJson = true;
+        } else if (process.platform === "linux" && isBuiltin("node:sqlite")) {
+          const result = await runWorkbench(
+            { ...options, stateDirectory },
+            ["finding-workflow-state"],
+            input,
+          );
+          if (result["requiresPython"] !== true) return result;
+          signal?.throwIfAborted();
+        }
       }
     }
     const registrationHandshake =
       signal !== undefined &&
       args[0] === "register-cli-scan" &&
       (process.platform === "win32" ||
+        args.length === 1 ||
         (args.includes("--archive-existing") &&
           !args.includes("--archived-scan-dir")));
     try {
@@ -1314,6 +1456,427 @@ export async function runWorkbench(
   return result as JsonObject;
 }
 
+function scanListPayload(args: readonly string[]): JsonObject | undefined {
+  const payload: JsonObject = {};
+  for (let i = 1; i < args.length; i++) {
+    const flag = args[i];
+    if (flag === "--prefer-worktree") {
+      payload["preferWorktree"] = true;
+      continue;
+    }
+    const value = args[++i];
+    if (value === undefined) return;
+    if (flag === "--repository" || flag === "--scan-root") {
+      // Leave unresolved parent traversal to Python so symlink/.. keeps its meaning.
+      if (process.platform === "win32" || value !== resolve(value)) return;
+      if (flag === "--repository" && process.platform !== "linux") return;
+      payload[flag === "--repository" ? "repository" : "scanRoot"] =
+        value.toWellFormed();
+    } else if (flag === "--status" && value === "complete") {
+      payload["status"] = value;
+    } else if (
+      flag === "--sort" &&
+      (value === "started_desc" || value === "started_asc")
+    ) {
+      payload["sort"] = value;
+    } else if (flag === "--limit" && /^[1-9]\d*$/u.test(value)) {
+      const limit = Number(value);
+      if (!Number.isSafeInteger(limit)) return;
+      payload["limit"] = limit;
+    } else return;
+  }
+  if (
+    "repository" in payload ||
+    (args.length === 3 && ("status" in payload || "scanRoot" in payload))
+  )
+    return payload;
+}
+
+// The CLI and SDK page findings by scan, repository or saved target.
+function findingsPayload(args: readonly string[]): JsonObject | undefined {
+  const payload: JsonObject = {};
+  for (let i = 1; i < args.length; i += 2) {
+    const flag = args[i],
+      value = args[i + 1];
+    if (value === undefined || value.startsWith("-")) return;
+    if (flag === "--scan-id" && args[0] === "list-findings") {
+      payload["scanId"] = value.toWellFormed();
+    } else if (flag === "--repository" || flag === "--target-id") {
+      if (args[0] !== "list-global-findings") return;
+      if (
+        process.platform !== "linux" ||
+        "repository" in payload ||
+        "targetId" in payload
+      )
+        return;
+      if (flag === "--repository" && value !== resolve(value)) return;
+      payload[flag === "--repository" ? "repository" : "targetId"] =
+        value.toWellFormed();
+    } else if (flag === "--status" && value === "open") {
+      payload["status"] = value;
+    } else if (
+      (flag === "--offset" || flag === "--limit") &&
+      /^\d+$/u.test(value)
+    ) {
+      const n = Number(value);
+      if (!Number.isSafeInteger(n) || (flag === "--limit" && !n)) return;
+      payload[flag.slice(2)] = n;
+    } else return;
+  }
+  if (args[0] === "list-findings" && !("scanId" in payload)) return;
+  return payload;
+}
+
+function isScanCompletion(command: string | undefined) {
+  return (
+    command === "complete-scan" ||
+    command === "prepare-scan-completion" ||
+    command === "complete-budget-exhausted-scan"
+  );
+}
+
+export function isScanComparison(command: string | undefined) {
+  return (
+    command === "compare-scans" ||
+    command === "list-unmatched-scan-pairs" ||
+    command === "save-scan-comparison"
+  );
+}
+
+// Parse only the supported flags. Keep matches JSON as source text so the
+// workbench can reproduce the bytes Python hashes for reverse guards.
+function comparisonPayload(
+  args: readonly string[],
+  input?: string,
+): JsonObject | undefined {
+  if (process.platform === "win32") return;
+  const plan = args[0] === "list-unmatched-scan-pairs",
+    save = args[0] === "save-scan-comparison";
+  const payload: JsonObject = {};
+  const seen = new Set<string>();
+  for (let i = 1; i < args.length; i++) {
+    const flag = args[i]!;
+    if (seen.has(flag)) return;
+    seen.add(flag);
+    if (plan && flag === "--force") payload["force"] = true;
+    else if (save && flag === "--save-if-missing")
+      payload["saveIfMissing"] = true;
+    else if (save && flag === "--matches-json-stdin") {
+      if (input === undefined) return;
+      payload["matchesJson"] = input;
+    } else if (!save && !plan && flag === "--require-matches")
+      payload["requireMatches"] = true;
+    else if (!save && !plan && flag === "--include-matching-inputs") {
+      const mode = args[i + 1];
+      payload["includeMatchingInputs"] =
+        mode === "always" || mode === "if-missing" ? args[++i]! : "always";
+    } else {
+      const value = args[++i];
+      if (value === undefined || value.startsWith("-") || !value.isWellFormed())
+        return;
+      if (plan && flag === "--repository") {
+        if (process.platform !== "linux" || resolve(value) !== value) return;
+        payload["repository"] = value;
+      } else if (flag === "--after-scan-id") payload["afterScanId"] = value;
+      else if (!plan && flag === "--before-scan-id")
+        payload["beforeScanId"] = value;
+      else if (save && flag === "--matches-json" && input === undefined)
+        payload["matchesJson"] = value;
+      else if (save && flag === "--expected-reverse-hash")
+        payload["expectedReverseHash"] = value;
+      else return;
+    }
+  }
+  if (plan) return payload["repository"] ? payload : undefined;
+  if (!payload["beforeScanId"] || !payload["afterScanId"]) return;
+  if (
+    save &&
+    (!("matchesJson" in payload) ||
+      ("saveIfMissing" in payload && "expectedReverseHash" in payload))
+  )
+    return;
+  return payload;
+}
+
+export async function tryBundledScanHistory(
+  options: Omit<WorkbenchCommandOptions, "python" | "pluginRoot"> & {
+    pluginRoot?: string;
+  },
+  args: readonly string[],
+  input?: string,
+): Promise<JsonObject | undefined> {
+  if (process.versions["bun"]) return;
+  let [command, flag, value] = args;
+  let payload: JsonObject | undefined;
+  if (
+    input !== undefined &&
+    command !== "save-scan-comparison" &&
+    command !== "finding-workflow" &&
+    command !== "finding-issues"
+  )
+    return;
+  if (command === "finding-issues" || command === "finding-workflow") {
+    if (
+      process.platform !== "linux" ||
+      !isBuiltin("node:sqlite") ||
+      args.length !== 1 ||
+      input === undefined
+    )
+      return;
+    payload = JSON.parse(input) as JsonObject;
+    if (command === "finding-workflow") {
+      if (payload?.["action"] !== "get") return;
+      command = "finding-workflow-state";
+    }
+  } else if (isScanCompletion(command)) {
+    // Keep unsupported argv and future protocol extensions with the selected plugin.
+    if (
+      process.platform !== "linux" ||
+      flag !== "--scan-id" ||
+      !value ||
+      value.startsWith("-")
+    )
+      return;
+    payload = { scanId: value };
+    const budget = command === "complete-budget-exhausted-scan";
+    if (args.length !== 3 || budget) {
+      if (
+        command === "prepare-scan-completion" ||
+        args[3] !== "--cost-json" ||
+        !args[4] ||
+        args[4].startsWith("-")
+      )
+        return;
+      payload["costJson"] = args[4];
+      if (budget && args.length === 6 && args[5]?.startsWith("--message="))
+        payload["message"] = args[5].slice("--message=".length).toWellFormed();
+      else if (args.length !== 5) return;
+    }
+  } else if (command === "export-findings") {
+    if (
+      process.platform !== "linux" ||
+      args.length !== 6 ||
+      flag !== "--scan-id" ||
+      !value ||
+      value.startsWith("-") ||
+      args[3] !== "--artifact" ||
+      (args[4] !== "findings" && args[4] !== "threat-model") ||
+      args[5] !== "--validate-only"
+    )
+      return;
+    payload = {
+      scanId: value,
+      artifact: args[4],
+      validateOnly: true,
+      includeDigest: true,
+    };
+  } else if (isScanComparison(command)) {
+    payload = comparisonPayload(args, input);
+    if (!payload) return;
+  } else if (command === "write-scan-draft") {
+    if (process.platform !== "linux" || !isBuiltin("node:sqlite")) return;
+    payload = scanWritePayload(args);
+    if (!payload) return;
+  } else if (command === "set-finding-triage") {
+    // The CLI records a false-positive decision using a single quoted note.
+    if (
+      process.platform !== "linux" ||
+      args.length !== 8 ||
+      flag !== "--occurrence-id" ||
+      !value ||
+      value.startsWith("-") ||
+      args[3] !== "--status" ||
+      args[4] !== "closed" ||
+      args[5] !== "--close-reason" ||
+      args[6] !== "false_positive" ||
+      !args[7]?.startsWith("--note=")
+    )
+      return;
+    payload = {
+      occurrenceId: value.toWellFormed(),
+      status: "closed",
+      closeReason: "false_positive",
+      note: args[7].slice("--note=".length).toWellFormed(),
+    };
+  } else if (command === "restore-cli-scan-archive") {
+    if (
+      process.platform !== "linux" ||
+      flag !== "--scan-dir" ||
+      !value ||
+      args[3] !== "--archived-scan-dir" ||
+      !args[4]
+    )
+      return;
+    payload = {
+      scanDir: value,
+      archivedScanDir: args[4],
+      configuredState:
+        options.stateDirectory ??
+        codexSecurityStateDirectory(options.environment),
+    };
+    if (args[5] === "--previous-scan-id" && args.length === 7)
+      payload["previousScanId"] = args[6]!;
+    else if (args[5] !== "--previous-scan-absent" || args.length !== 6) return;
+  } else if (
+    command === "get-scan-recipe" ||
+    command === "get-scan-feedback" ||
+    command === "get-cli-scan-resume"
+  ) {
+    if (command === "get-cli-scan-resume" && process.platform !== "linux")
+      return;
+    const allowUnavailable =
+      command === "get-cli-scan-resume" &&
+      args.at(-1) === "--allow-unavailable";
+    if (allowUnavailable) args = args.slice(0, -1);
+    if (command === "get-scan-feedback" && process.platform !== "linux") return;
+    const scanId =
+      args.length === 3 && flag === "--scan-id" && !value?.startsWith("-")
+        ? value
+        : args.length === 2 && flag?.startsWith("--scan-id=")
+          ? flag.slice("--scan-id=".length)
+          : undefined;
+    if (scanId === undefined) return;
+    payload = {
+      scanId: scanId.toWellFormed(),
+      ...(allowUnavailable ? { allowUnavailable } : {}),
+    };
+  } else if (
+    command === "list-scans" ||
+    command === "list-findings" ||
+    command === "list-global-findings"
+  ) {
+    payload =
+      command === "list-scans" ? scanListPayload(args) : findingsPayload(args);
+    if (payload === undefined) return;
+  } else if (flag === "--scan-id" && value && !value.startsWith("-")) {
+    const scanId = value.toWellFormed();
+    if (command === "cancel-scan" || command === "fail-scan") {
+      if (
+        process.platform !== "linux" ||
+        !isBuiltin("node:sqlite") ||
+        !isExecutableFile("/usr/bin/flock")
+      )
+        return;
+      payload = { scanId };
+      let next = 3;
+      if (command === "fail-scan") {
+        const message = args[next++];
+        if (!message?.startsWith("--message=")) return;
+        payload["message"] = message.slice("--message=".length).toWellFormed();
+      }
+      if (
+        args.length === next + 2 &&
+        args[next] === "--cost-json" &&
+        !args[next + 1]!.startsWith("-")
+      )
+        payload["costJson"] = args[next + 1]!.toWellFormed();
+      else if (args.length !== next) return;
+    } else if (
+      command === "get-deep-scan" ||
+      command === "read-scan-usage" ||
+      command === "finalize-scan-usage"
+    ) {
+      if (
+        process.platform !== "linux" ||
+        !isBuiltin("node:sqlite") ||
+        args[3] !== "--thread-id" ||
+        args[4] === undefined ||
+        args[4].startsWith("-")
+      )
+        return;
+      payload = { scanId, threadId: args[4].toWellFormed() };
+      if (command === "get-deep-scan") {
+        if (args.length !== 5) return;
+      } else if (command === "read-scan-usage") {
+        if (
+          args.length === 7 &&
+          args[5] === "--validation-thread-id" &&
+          !args[6]!.startsWith("-")
+        )
+          payload["validationThreadId"] = args[6]!.toWellFormed();
+        else if (args.length !== 5) return;
+      } else {
+        if (
+          !isExecutableFile("/usr/bin/flock") ||
+          args[5] !== "--turn-id" ||
+          args[6] === undefined ||
+          args[6].startsWith("-")
+        )
+          return;
+        payload["turnId"] = args[6].toWellFormed();
+        if (
+          args.length === 9 &&
+          args[7] === "--turn-status" &&
+          ["completed", "failed", "interrupted"].includes(args[8]!)
+        )
+          payload["turnStatus"] = args[8]!;
+        else if (args.length !== 7) return;
+      }
+    } else if (
+      command === "get-scan" &&
+      args.length === 4 &&
+      args[3] === "--progress-only"
+    ) {
+      command = "get-scan-progress";
+      payload = { scanId };
+    } else if (command === "get-scan" && process.platform === "linux") {
+      if (args.length === 3) payload = { scanId };
+      else if (args.length === 4 && args[3] === "--check-target")
+        payload = { scanId, checkTarget: true };
+      else if (args.length === 4 && args[3] === "--include-coverage-details")
+        payload = { scanId, includeCoverageDetails: true };
+      else if (
+        args[3] === "--occurrence-id" &&
+        args[4] &&
+        !args[4].startsWith("-")
+      ) {
+        const occurrenceId = args[4].toWellFormed();
+        if (args.length === 5) payload = { scanId, occurrenceId };
+        else if (
+          args.length === 9 &&
+          args[5] === "--request-id" &&
+          args[7] === "--action-token"
+        )
+          payload = {
+            scanId,
+            occurrenceId,
+            requestId: args[6]!,
+            actionToken: args[8]!,
+          };
+        else return;
+      } else return;
+    } else if (
+      command === "update-progress" &&
+      args.length === 6 &&
+      args[3] === "--phase" &&
+      args[4] === "threat_model" &&
+      args[5] === "--model-update"
+    )
+      payload = { scanId, modelUpdate: true, phase: args[4] };
+    else if (
+      command === "update-progress" &&
+      args.length === 4 &&
+      args[3] === "--refresh-scope-file-count" &&
+      process.platform === "linux"
+    )
+      payload = { scanId, refreshScopeFileCount: true };
+    else return;
+  } else return;
+  const bundled = {
+    ...options,
+    pluginRoot: options.pluginRoot ?? (await bundledPluginRoot()),
+  };
+  const stateDirectory = await bundledWorkbenchStateDirectory(bundled);
+  if (stateDirectory === undefined) return;
+  const result = await runWorkbench(
+    { ...bundled, stateDirectory },
+    [command],
+    JSON.stringify(payload),
+  );
+  if (result["requiresPython"] === true) return;
+  return result;
+}
+
 export async function setScanThread(
   workbench: typeof runWorkbench,
   options: Parameters<typeof runWorkbench>[0],
@@ -1326,13 +1889,35 @@ export async function setScanThread(
   const command = "set-scan-thread";
   const stateDirectory = process.versions["bun"]
     ? undefined
-    : await bundledWorkbenchStateDirectory(options, "create");
+    : await bundledWorkbenchStateDirectory(options);
   return stateDirectory === undefined
     ? workbench(options, workbenchArgs(command, binding))
     : workbench(
         { ...options, stateDirectory },
         [command],
         JSON.stringify(binding),
+      );
+}
+
+export async function setScanCostLimit(
+  workbench: typeof runWorkbench,
+  options: Parameters<typeof runWorkbench>[0],
+  limit: { scanId: string; maxCostUsd: number },
+): Promise<JsonObject> {
+  const command = "set-scan-cost-limit";
+  const stateDirectory =
+    process.platform === "linux" &&
+    !process.versions["bun"] &&
+    isBuiltin("node:sqlite") &&
+    isExecutableFile("/usr/bin/flock")
+      ? await bundledWorkbenchStateDirectory(options)
+      : undefined;
+  return stateDirectory === undefined
+    ? workbench(options, workbenchArgs(command, limit))
+    : workbench(
+        { ...options, stateDirectory },
+        [command],
+        JSON.stringify(limit),
       );
 }
 
@@ -1459,6 +2044,7 @@ export async function prepareScanArtifactRestorer(
   purpose: "rollback" | "publish" = "rollback",
 ): Promise<ScanArtifactRestorer> {
   let helperPath: string;
+  let restoreNative: ScanArtifactRestorer["restore"] | undefined;
   let root: string;
   const loadHelper = () => contractHelper(root).catch(() => null);
   let identity: [canonicalPath: string, dev: string, ino: string];
@@ -1484,13 +2070,23 @@ export async function prepareScanArtifactRestorer(
     // Recovery uses the SDK-owned writer, even if the scan selected a custom plugin.
     root = await bundledPluginRoot();
     helperPath = join(root, "scripts/finalize_scan_contract.py");
-    // Preflight the Python writer before a follow-up can change sealed files.
-    // Publishing a new artifact only needs to bind the destination directory.
-    const reader = purpose === "publish" ? await loadHelper() : null;
+    // Bind the writer before a follow-up can change sealed files. Never
+    // switch interpreters after attempting to replace an artifact.
+    const native =
+      process.platform === "linux" &&
+      !process.versions["bun"] &&
+      (await access("/proc/self/fd").then(
+        () => true,
+        () => false,
+      ));
+    const helper = native || purpose === "publish" ? await loadHelper() : null;
     throwIfSignalAborted(options.signal);
-    const prepared: unknown =
-      reader?.scanRestorationIdentity(scanDirectory) ??
-      JSON.parse(await run([scanDirectory]));
+    const supportsNative =
+      native && typeof helper?.restoreScanArtifact === "function";
+    const bound =
+      (supportsNative || purpose === "publish") &&
+      helper?.scanRestorationIdentity(scanDirectory);
+    const prepared: unknown = bound || JSON.parse(await run([scanDirectory]));
     const decimal = (part: unknown): part is string =>
       typeof part === "string" && /^(?:0|[1-9]\d*)$/u.test(part);
     if (
@@ -1503,6 +2099,10 @@ export async function prepareScanArtifactRestorer(
       throw new Error("Artifact restoration setup returned invalid output.");
     }
     identity = [prepared[0], prepared[1], prepared[2]];
+    if (bound && supportsNative) {
+      restoreNative = (path, contents) =>
+        helper.restoreScanArtifact(identity, path, contents);
+    }
   } catch (error) {
     if (options.signal?.aborted) throw error;
     throw new OutputDirectoryError(
@@ -1513,13 +2113,13 @@ export async function prepareScanArtifactRestorer(
 
   return {
     async restore(relativePath, contents) {
-      const reader = process.platform === "linux" ? await loadHelper() : null;
-      const matches = await reader
-        ?.matchesSavedArtifact?.(identity, relativePath, contents)
-        .catch(() => false);
-      if (matches) return;
       try {
-        await run([...identity, relativePath], contents);
+        if (restoreNative) return await restoreNative(relativePath, contents);
+        const reader = process.platform === "linux" ? await loadHelper() : null;
+        const matches = await reader
+          ?.matchesSavedArtifact?.(identity, relativePath, contents)
+          .catch(() => false);
+        if (!matches) await run([...identity, relativePath], contents);
       } catch (error) {
         throw new OutputDirectoryError(
           "Could not safely restore a completed scan artifact.",
@@ -3045,9 +3645,23 @@ export async function pluginMetadata(
   return { name: PLUGIN_NAME, version };
 }
 
-export async function resolvePluginPython(
+// Use a non-directory component so exec can never resolve this pin, even
+// if a child runs in a checkout with an entirely different PATH.
+const NO_SCAN_PYTHON = "/dev/null/codex-security-python";
+
+export function resolvePluginPython(
   options: PluginPythonOptions = {},
 ): Promise<string> {
+  return resolveScanPython(options);
+}
+
+/** Bundled scan helpers may run without Python after protected discovery. */
+export async function resolveScanPython(
+  options: PluginPythonOptions,
+  bundledRoot?: string,
+  customResolver?: typeof resolvePluginPython,
+): Promise<string> {
+  if (customResolver) return customResolver(options);
   const environment = options.environment ?? process.env;
   const cwd = process.cwd();
   const requestedRoots = options.protectedRoot ?? cwd;
@@ -3176,6 +3790,26 @@ export async function resolvePluginPython(
       options.signal,
     );
     if (resolved !== null) return resolved;
+  }
+  if (
+    bundledRoot !== undefined &&
+    process.platform === "linux" &&
+    !process.versions["bun"] &&
+    isBuiltin("node:sqlite") &&
+    isExecutableFile("/usr/bin/flock") &&
+    !environmentValue(environment, "CODEX_SECURITY_PYTHON_COMMAND", true) &&
+    (await sameFile(bundledRoot, await bundledPluginRoot())) &&
+    (await lstat(join(bundledRoot, "mcp", "helpers.mjs")).then(
+      (file) => file.isFile(),
+      () => false,
+    )) &&
+    (await stat("/proc/self/fd").then(
+      (file) => file.isDirectory(),
+      () => false,
+    ))
+  ) {
+    throwIfSignalAborted(options.signal);
+    return NO_SCAN_PYTHON;
   }
   throw new PluginPythonUnavailableError(
     "The bundled Codex Security plugin requires Python 3.10 or later (Python 3.10 also requires tomli), but no usable interpreter was found. " +
