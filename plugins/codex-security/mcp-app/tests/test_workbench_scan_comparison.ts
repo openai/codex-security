@@ -192,6 +192,16 @@ test(
     );
     assert.deepEqual(result, await command("save-scan-comparison", fields));
     assert.equal(bytes(), saved);
+    const overwrite = db.prepare(
+      "UPDATE scan_comparisons SET result_json=? WHERE before_scan_id=? AND after_scan_id=?",
+    );
+    const stale = {
+      ...matches,
+      matches: [{ ...matches.matches[0], beforeOccurrenceIds: ["d"] }],
+    };
+    overwrite.run(JSON.stringify(stale), first, second);
+    await rejectCompare(pair, /must identify distinct scan findings/);
+    overwrite.run(saved!, first, second);
     for (const [changed, error] of [
       [
         { ...matches, uncertain: matches.related },
@@ -213,17 +223,12 @@ test(
       await assert.rejects(save(invalid), error);
       await assert.rejects(command("save-scan-comparison", invalid), error);
     }
-    await save({
-      ...fields,
-      matchesJson: fields.matchesJson.replace(
-        '"extra":',
-        '"score":1.0,"huge":9007199254740993,"weights":[-0.0,0.00001,1e16],"extra":',
-      ),
-    });
-    const extended = String(bytes());
-    assert.match(extended, /"score": 1\.0/);
-    assert.match(extended, /"huge": 9007199254740993/);
-    assert.match(extended, /"weights": \[-0\.0, 1e-05, 1e\+16\]/);
+    const extended = fields.matchesJson.replace(
+      '"extra":',
+      '"score":1.0,"huge":9007199254740993,"weights":[-0.0,0.00001,1e16],"extra":',
+    );
+    await save({ ...fields, matchesJson: extended });
+    assert.equal(bytes(), extended);
     await save(fields);
     assert.equal(bytes(), saved);
     await compare({
@@ -243,18 +248,23 @@ test(
       /already saved/,
     );
     await rejectCompare({ ...reverse, requireMatches: true }, /wrong order/);
+    // Guards also cover comparisons written with different whitespace.
+    const historical = JSON.stringify(matches, null, 2);
+    db.prepare(
+      "UPDATE scan_comparisons SET result_json=? WHERE before_scan_id=? AND after_scan_id=?",
+    ).run(historical, first, second);
     const { expectedReverseHash } = await compare({
       ...reverse,
       includeMatchingInputs: "always",
     });
-    assert.equal(expectedReverseHash, hash("sha256", String(saved)));
+    assert.equal(expectedReverseHash, hash("sha256", historical));
     const empty = { matches: [], uncertain: [] };
     const reversed = { ...reverse, matchesJson: JSON.stringify(empty) };
     await assert.rejects(
       save({ ...reversed, expectedReverseHash: "stale" }),
       /comparison changed/,
     );
-    assert.equal(bytes(), saved);
+    assert.equal(bytes(), historical);
     await save({ ...reversed, expectedReverseHash });
     assert.equal(bytes(), undefined);
     assert.equal(

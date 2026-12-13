@@ -1,4 +1,4 @@
-import { canonicalManifestBytes } from "./contract-json.js";
+import { canonicalManifestBytes, isDecimalField } from "./contract-json.js";
 import {
   hasRequiredFindingText,
   normalizedScanRelativePath,
@@ -7,10 +7,9 @@ import {
 } from "./contract-values.js";
 import type { Finding, SeverityLevel } from "./models.js";
 import type { loadSealedContract } from "./sealed-contract.js";
+import { compareCodePoints } from "./helpers/json.js";
 import { sarifSourceHashes } from "./sarif-source.js";
 import { asRecord, isRecord } from "./record.js";
-
-type DecimalFields = ReadonlyMap<object, ReadonlySet<string>>;
 
 const severityDefaults: Record<
   SeverityLevel,
@@ -37,15 +36,11 @@ function label(text: string) {
     .replace(/^./u, (first) => first.toUpperCase());
 }
 
-// Comparing UTF-8 preserves Unicode code point order
-// even when non-BMP characters occur in category or remediation text.
 function sortedUnique(values: Iterable<string>) {
-  return [...new Set(values)].sort((left, right) =>
-    Buffer.compare(Buffer.from(left), Buffer.from(right)),
-  );
+  return [...new Set(values)].sort(compareCodePoints);
 }
 
-function ruleScore(findings: Finding[], decimalFields: DecimalFields) {
+function ruleScore(findings: Finding[]) {
   // GitHub scores each shared rule. Keep the first tied
   // score, including its integer/float distinction (8 versus 8.0).
   let max = 0;
@@ -54,16 +49,14 @@ function ruleScore(findings: Finding[], decimalFields: DecimalFields) {
     const score = severity.score ?? severityDefaults[severity.level].score;
     if (score <= max) continue;
     max = score;
-    decimal =
-      severity.score === undefined ||
-      decimalFields.get(severity)?.has("score") === true;
+    decimal = severity.score === undefined || isDecimalField(severity, "score");
   }
   if (max === 0) return undefined;
   if (max < 1e-4) return max.toExponential().replace(/e-(\d)$/u, "e-0$1");
   return decimal && Number.isInteger(max) ? max.toFixed(1) : String(max);
 }
 
-function rule(id: string, findings: Finding[], decimalFields: DecimalFields) {
+function rule(id: string, findings: Finding[]) {
   const name = id.split(".").map(label).join(": ");
   const categories = sortedUnique(findings.map((f) => f.taxonomy.category));
   const cwes = sortedUnique(findings.flatMap((f) => f.taxonomy.cwe));
@@ -88,7 +81,7 @@ function rule(id: string, findings: Finding[], decimalFields: DecimalFields) {
     },
     properties: {
       tags: sortedUnique(tags),
-      "security-severity": ruleScore(findings, decimalFields),
+      "security-severity": ruleScore(findings),
     },
   };
 }
@@ -141,7 +134,7 @@ function* evidenceRows(finding: Finding) {
   }
 }
 
-function locations(finding: Finding, decimalFields: DecimalFields) {
+function locations(finding: Finding) {
   const seen = new Set<string>();
   const locations = [];
   function lineNumber(
@@ -151,7 +144,7 @@ function locations(finding: Finding, decimalFields: DecimalFields) {
     const value = row[key];
     return typeof value === "number" &&
       Number.isInteger(value) &&
-      !decimalFields.get(row)?.has(key)
+      !isDecimalField(row, key)
       ? value
       : undefined;
   }
@@ -216,7 +209,6 @@ function locations(finding: Finding, decimalFields: DecimalFields) {
 function result(
   finding: Finding,
   ruleIndex: number,
-  decimalFields: DecimalFields,
   primaryLocationLineHash?: string,
 ) {
   return {
@@ -224,7 +216,7 @@ function result(
     ruleIndex,
     level: severityDefaults[finding.severity.level].level,
     message: message(finding),
-    locations: locations(finding, decimalFields),
+    locations: locations(finding),
     partialFingerprints: {
       "codexSecurity/v1": finding.fingerprints.primary,
       primaryLocationLineHash,
@@ -243,7 +235,6 @@ function result(
 export async function findingsSarif(
   {
     contract: { manifest, findings, mode },
-    decimalFields,
     deferredReasons,
   }: Awaited<ReturnType<typeof loadSealedContract>>,
   savedDeferredCount?: number,
@@ -292,16 +283,11 @@ export async function findingsSarif(
       driver: {
         name: "Codex Security",
         version: scan.producer.version,
-        rules: ids.map((id) => rule(id, groups.get(id)!, decimalFields)),
+        rules: ids.map((id) => rule(id, groups.get(id)!)),
       },
     },
     results: ordered.map((f) =>
-      result(
-        f,
-        indexes.get(f.ruleId)!,
-        decimalFields,
-        lineHashes?.get(primaryLocation(f)),
-      ),
+      result(f, indexes.get(f.ruleId)!, lineHashes?.get(primaryLocation(f))),
     ),
     properties: {
       codexSecuritySchemaVersion: manifest.schemaVersion,

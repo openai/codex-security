@@ -1,17 +1,14 @@
 import { readFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { join } from "node:path";
 import * as z from "zod/v4";
 import { portableRelativePath } from "../contract-values";
-import { resolvedPathText } from "../helpers/helper-files";
 import { parseJson } from "../helpers/json";
-import { expandHome } from "../helpers/resolve-security-md";
 import { decodeUtf8 } from "../helpers/utf8";
 import { openArtifactRoot } from "../scan-read-root";
 import { isScanStart, commands, payloadKey } from "./cli-options";
-import { statePath } from "./state-path";
-import { dispatchWorkbench } from "./commands";
-import { databaseInfo, readHistory, workbenchDatabasePath } from "./database";
-import { readProgress } from "./scan-progress";
+import { canonicalScanRoot, statePath } from "./state-path";
+import { dispatchWorkbench, pollProgress } from "./commands";
+import { databaseInfo, workbenchDatabasePath } from "./database";
 
 const flags = new Set(
   "user-context-stdin join-only terminal-failure progress-only check-target include-coverage-details prefer-worktree force recipe-json-stdin registration-json-stdin archive-existing previous-scan-absent allow-unavailable require-matches save-if-missing matches-json-stdin model-update refresh-scope-file-count return-context take-over-stale assigned-finding patch-stdin validate-only".split(
@@ -115,26 +112,6 @@ function fields(command: string, args: string[]) {
       throw new UsageError(`Choose exactly one of --${options.join(", --")}.`);
   }
   return result;
-}
-
-function canonicalScanRoot(path: string, allowBlocked: boolean) {
-  let current = expandHome(path, process.env.HOME);
-  const suffix: string[] = [];
-  while (true) {
-    try {
-      return join(resolvedPathText(current, false), ...suffix.reverse());
-    } catch (error) {
-      // Temporary storage keys must survive a file blocking the persistent
-      // root. Follow links up to that file without creating any directories.
-      if (!allowBlocked || (error as NodeJS.ErrnoException).code !== "ENOTDIR")
-        throw error;
-      const parent = dirname(current);
-      const name = basename(current);
-      if (parent === current || name === "..") throw error;
-      suffix.push(name);
-      current = parent;
-    }
-  }
 }
 
 async function readArtifact(dir: string, path: string) {
@@ -269,29 +246,13 @@ export async function workbenchCli(value: unknown, stdin?: () => Buffer) {
   if (command === "export-findings" && payload.validateOnly && !stdin)
     payload.includeDigest = true;
   // Progress polling takes precedence over context and remediation options.
-  const progressOnly = command === "get-scan" && payload.progressOnly;
-  const result = progressOnly
-    ? await dispatchWorkbench("get-scan-progress", stateDirectory, {
-        scanId: payload.scanId,
-      })
-    : await dispatchWorkbench(command, stateDirectory, payload);
-  if (
-    result &&
-    typeof result === "object" &&
-    "requiresCompatibility" in result &&
-    result.requiresCompatibility === true
-  ) {
-    // The read-only SDK poll defers on older schemas. Upgrade only when needed
-    // and still return the progress projection, even for a legacy scan.
-    if (progressOnly)
-      return readHistory(workbenchDatabasePath(stateDirectory), (db) =>
-        readProgress(db, payload.scanId as string),
-      );
-    throw new Error(
-      `Cannot complete ${command} with the supplied arguments and saved workbench state.`,
+  if (command === "get-scan" && payload.progressOnly)
+    return pollProgress(
+      workbenchDatabasePath(stateDirectory),
+      payload.scanId as string,
+      true,
     );
-  }
-  return result;
+  return dispatchWorkbench(command, stateDirectory, payload);
 }
 
 export async function runWorkbench(args: string[]) {

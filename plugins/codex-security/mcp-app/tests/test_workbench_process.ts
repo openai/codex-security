@@ -10,10 +10,9 @@ import { temporaryDirectory } from "./support/temporary-directories.ts";
 import { importSource } from "./import-module.ts";
 
 async function workbench(root = installedPlugin) {
-  const { runWorkbench } = await importSource("src/workbench-client.ts", {
+  return importSource("src/workbench-client.ts", {
     define: { "process.env.CODEX_SECURITY_PLUGIN_ROOT": JSON.stringify(root) },
   });
-  return runWorkbench;
 }
 
 async function fixture(t: TestContext) {
@@ -34,6 +33,31 @@ async function fixture(t: TestContext) {
   return root;
 }
 
+test("an unsupported workbench write is neither acknowledged nor retried", async (t) => {
+  const root = await fixture(t);
+  const { savedScanCommand } = await workbench(root);
+  await assert.rejects(
+    savedScanCommand("get-scan", { checkTarget: false }),
+    /checkTarget/,
+  );
+  await mkdir(path.join(root, "mcp"));
+  for (const flag of ["requiresCompatibility", "requiresPython"]) {
+    await writeFile(
+      path.join(root, "mcp/helpers.mjs"),
+      `
+      import { appendFileSync } from "node:fs";
+      appendFileSync("calls", "x");
+      console.log(JSON.stringify({${flag}: true}));
+    `,
+    );
+    await assert.rejects(
+      savedScanCommand("set-finding-triage", {}),
+      /does not support this operation/,
+    );
+  }
+  assert.equal(await readFile(path.join(root, "calls"), "utf8"), "xx");
+});
+
 async function fixtureWorkbench(root: string) {
   await mkdir(path.join(root, "mcp"));
   await writeFile(
@@ -51,7 +75,7 @@ async function fixtureWorkbench(root: string) {
 
 await test("workbench helpers use the active runtime with an empty PATH", async (t) => {
   const root = await fixture(t);
-  const execute = await fixtureWorkbench(root);
+  const { runWorkbench: execute } = await fixtureWorkbench(root);
   process.env.PATH = "";
   for (const configured of [undefined, "", path.join(root, "selected node")]) {
     if (configured === undefined) delete process.env.CODEX_MCP_NODE_PATH;
@@ -63,9 +87,9 @@ await test("workbench helpers use the active runtime with an empty PATH", async 
   }
 });
 
-await test("workbench scalar arguments reach an independent argument parser literally", async (t) => {
+await test("alternate plugins receive workbench scalar arguments literally", async (t) => {
   const root = await fixture(t);
-  const executeParser = await fixtureWorkbench(root);
+  const { savedScanCommand } = await fixtureWorkbench(root);
   const workerIds = [
     "--help",
     "-",
@@ -75,21 +99,19 @@ await test("workbench scalar arguments reach an independent argument parser lite
     "x".repeat(200_000),
     "--help",
   ];
-  const result = await executeParser(
-    workbenchArgs("record-deep-scan-iteration", {
-      scanId: randomUUID(),
-      workerId: randomUUID(),
-      resultManifestPath: "--result.json",
-      noNewStreak: 1,
-      consecutiveErrors: 0,
-      inputWorkerId: workerIds,
-    }),
-  );
+  const result = await savedScanCommand("record-deep-scan-iteration", {
+    scanId: randomUUID(),
+    workerId: randomUUID(),
+    resultManifestPath: "--result.json",
+    noNewStreak: 1,
+    consecutiveErrors: 0,
+    inputWorkerId: workerIds,
+  });
   assert.equal(result.values["result-manifest-path"], "--result.json");
   assert.deepEqual(result.values["input-worker-id"], workerIds);
 });
 
-const run = await workbench();
+const { runWorkbench: run } = await workbench();
 
 await test("argv preserves NUL, newlines and valid Unicode while replacing lone surrogates", async (t) => {
   const root = await fixture(t);
@@ -249,9 +271,19 @@ await test(
   `,
     );
     process.env.CODEX_SECURITY_STATE_DIR = "linked/../state";
-    const execute = await workbench(root);
+    const { runWorkbench: execute } = await workbench(root);
     const result = await execute(["database-info"]);
     assert.equal(result.stateDirectory, path.join(root, "other", "state"));
     assert.equal(result.configuredState, root + "/linked/../state");
+    const { scanRoot } = await importSource("src/workbench-client.ts", {
+      define: {
+        __dirname: JSON.stringify(path.join(root, "mcp")),
+        "process.env.CODEX_SECURITY_PLUGIN_ROOT": JSON.stringify(root),
+        "process.env.CODEX_SECURITY_SCAN_ROOT": JSON.stringify(
+          "linked/../artifacts",
+        ),
+      },
+    });
+    assert.equal(await scanRoot(), path.join(root, "other", "artifacts"));
   },
 );

@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { extname, join as joinPath } from "node:path";
 import { gzipSync } from "node:zlib";
 import {
   compare,
@@ -14,7 +14,7 @@ import {
 const zeros = (size: number) => Buffer.alloc(size);
 const join = (...parts: Buffer[]) => Buffer.concat(parts);
 const sri = (data: Buffer, algorithm = "sha512") =>
-  algorithm + "-" + createHash(algorithm).update(data).digest("base64");
+  `${algorithm}-${hash(algorithm, data, "base64")}`;
 
 function editHeader(entry: Buffer, offset: number, value: string | Buffer) {
   const result = Buffer.from(entry);
@@ -226,6 +226,23 @@ test("extensionless Node commands and native headers", () => {
     Object.keys(scripts)
       .sort()
       .map((key) => [key, key, 2]),
+  );
+});
+
+test("built-in module signals require a complete module name", () => {
+  const result = compare(
+    snapshot({
+      "index.js": "require('planet'); require('memfs'); require('isolated-vm')",
+    }),
+    snapshot({
+      "index.js":
+        "require('net'); require('fs'); require('vm'); require('node:dns/promises')",
+    }),
+  );
+  assert.deepEqual(result.removed_static_signals, []);
+  assert.deepEqual(
+    result.new_static_signals.map(({ signal }) => signal),
+    ["vm", "fs", "net", "node:dns/promises"],
   );
 });
 
@@ -448,16 +465,15 @@ test("reports uninspected on invalid manifests or incomplete fetch", async (t) =
       (await review([...args, sri(response ?? old)])).status,
       "uninspected",
     );
-  const cli = new URL(
-    "./compare_npm_capabilities." +
-      (import.meta.url.endsWith(".mts") ? "mts" : "mjs"),
-    import.meta.url,
+  const cli = joinPath(
+    import.meta.dirname,
+    "compare_npm_capabilities" + extname(import.meta.filename),
   );
   const run = spawnSync(
     process.execPath,
     [
       "--experimental-strip-types",
-      fileURLToPath(cli),
+      cli,
       "../bad",
       ...args.slice(1),
       sri(current),
@@ -466,6 +482,31 @@ test("reports uninspected on invalid manifests or incomplete fetch", async (t) =
   );
   assert.equal(run.status, 1, run.stderr);
   assert.equal(JSON.parse(run.stdout).status, "uninspected");
+});
+
+test("failed and oversized registry responses cancel the download", async (t) => {
+  const chunk = new Uint8Array(8 * 1024 * 1024);
+  let response: Response;
+  t.mock.method(globalThis, "fetch", async () => response);
+  for (const [init, reason] of [
+    [{ status: 403 }, /HTTP 403/],
+    [
+      { headers: { "Content-Length": String(chunk.length * 3) } },
+      /compressed-byte limit/,
+    ],
+    [{}, /compressed-byte limit/],
+  ] as const) {
+    const cancel = t.mock.fn();
+    const body = new ReadableStream({
+      pull(controller) {
+        controller.enqueue(chunk);
+      },
+      cancel,
+    });
+    response = new Response(body, init);
+    await assert.rejects(download("example", "1.0.0"), reason);
+    assert.equal(cancel.mock.callCount(), 1);
+  }
 });
 
 test("fetch uses only the canonical registry URL and forbids redirects", async (t) => {
