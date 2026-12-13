@@ -15,7 +15,6 @@ import {
 export { stableTargetId } from "./repository-migrations.ts";
 
 import { historicalTime, type CompletionTime } from "./completion-time.ts";
-export { completionTime } from "./completion-time.ts";
 
 const repairHistory = JSON.stringify(history);
 
