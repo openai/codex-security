@@ -241,10 +241,12 @@ test(
       db.prepare("UPDATE scans SET scan_dir=?").run(archived);
       graph.exec("UPDATE threads SET cwd='/scan' WHERE id='owner'");
       await compare(completeRollout);
-      graph.exec("UPDATE threads SET cwd=NULL WHERE id='owner'");
-      const unbound = await collect();
-      assert.equal(unbound.byRole.workers.threadCount, 1);
-      assert.ok(!unbound.coverageScope.includes("thread:comparison"));
+      for (const invalid of ["/scan\0other", Buffer.from("/scan"), null]) {
+        graph.prepare("UPDATE threads SET cwd=? WHERE id='owner'").run(invalid);
+        const unbound = await collect();
+        assert.equal(unbound.byRole.workers.threadCount, 1);
+        assert.ok(!unbound.coverageScope.includes("thread:comparison"));
+      }
     }
     db.exec("UPDATE scans SET scan_dir='/scan'");
     const receipts = join(state, "codex-home", "worker-usage", id);

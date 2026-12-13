@@ -123,10 +123,13 @@ function directorySources(
     [...directories.keys()].map((dir) => [dir, new Set([dir])]),
   );
   if (!basename(scanDir).includes(".previous-")) return sources;
+  // Some Node SQLite versions truncate text at NUL, which can match a different scan.
   const bound = new Set(
     db
       .prepare(
-        "SELECT DISTINCT cwd FROM threads WHERE cwd IS NOT NULL AND id IN (SELECT value FROM json_each(?))",
+        `SELECT DISTINCT cwd FROM threads
+         WHERE typeof(cwd) = 'text' AND instr(cwd, char(0)) = 0
+           AND id IN (SELECT value FROM json_each(?))`,
       )
       .all(JSON.stringify([...roots]))
       .map((row) => String(row.cwd)),
