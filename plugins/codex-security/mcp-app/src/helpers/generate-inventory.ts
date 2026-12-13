@@ -1,13 +1,13 @@
 import {
   environmentValue,
   isMissingPathError,
-  mkdir,
   normalizePath,
-  readFile,
+  loadScopes,
   replaceFile,
-  resolvedPathText as canonical,
   writeFile,
+  resolvedPathText as canonical,
 } from "./helper-files";
+import { EOL } from "node:os";
 import {
   basename,
   dirname,
@@ -20,14 +20,13 @@ import {
 import { expandHome } from "./resolve-security-md";
 import { isWithin } from "../trusted-executable";
 import { decodePosixBytes, encodePosixPath } from "./posix-path";
-import { compareCodePoints, stringifyJson } from "./json";
+import { asciiJson, compareCodePoints } from "./json";
 import {
   argumentsFor,
   print,
   reportCommandError,
   ArgumentError,
-} from "./rank-worklists";
-import { decodeUtf8 } from "./utf8";
+} from "./command";
 import {
   ancestors,
   append,
@@ -203,24 +202,6 @@ async function scopeCandidates(repo: string, scope: string): Promise<string[]> {
     .split("\0")
     .filter(Boolean)
     .map((path) => append(repo, path));
-}
-
-function loadScopes(path: string): string[] {
-  let scopes: unknown;
-  try {
-    scopes = JSON.parse(decodeUtf8(readFile(path)));
-  } catch {
-    throw new Error(`Unable to read scopes file: ${path}`);
-  }
-  if (
-    !Array.isArray(scopes) ||
-    !scopes.length ||
-    scopes.some((scope: unknown) => typeof scope !== "string" || !scope)
-  )
-    throw new Error(
-      `Scopes file must contain a non-empty JSON string array: ${path}`,
-    );
-  return scopes as string[];
 }
 
 function inventoryOutput(value: string): string {
@@ -486,14 +467,7 @@ export async function generateInventory(
   }
   const rows = [...rankRows.values()]
     .sort((left, right) => compareCodePoints(left.path, right.path))
-    .map((row) =>
-      Buffer.from(
-        stringifyJson(row, 0).replace(
-          /[\u007f-\uffff]/g,
-          (unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`,
-        ) + (windows ? "\r\n" : "\n"),
-      ),
-    );
+    .map((row) => Buffer.from(asciiJson(row) + EOL));
   if (command === "make-hosted-repo-scope-input") {
     if (options.stateDir !== undefined) {
       const hosted = writeHostedScopeInventory(
@@ -508,7 +482,6 @@ export async function generateInventory(
     if (windows) replaceFile(output, rows);
     else writeHostedOutput(output, rows);
   } else {
-    mkdir(dirname(output));
     writeFile(output, rows);
     if (command === "make-repo-scope-input")
       reportScopedInventoryCount(
@@ -542,6 +515,7 @@ export async function inventoryCommand(
   if (command === "make-hosted-repo-scope-input") optional.push("state-dir");
   const usage = `usage: launch_codex_security_mcp[.cmd] --helper ${command} ${required.map((name) => `--${name} VALUE`).join(" ")}`;
   try {
+    // parseArgs would otherwise treat a negative byte count as a flag.
     const normalized: string[] = [];
     for (let i = 0; i < args.length; i++) {
       let arg = args[i];

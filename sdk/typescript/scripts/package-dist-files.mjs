@@ -264,6 +264,7 @@ const distModules = [
   "usd",
   "value",
   "version",
+  "sqlite",
   "windows-path",
   "worker-progress",
 ];

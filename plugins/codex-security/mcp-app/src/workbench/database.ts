@@ -7,8 +7,8 @@ import {
   statSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, sep } from "node:path";
-import { DatabaseSync } from "node:sqlite";
-import { sqliteFilename } from "../windows-path";
+import type { DatabaseSync } from "node:sqlite";
+import { openSqliteDatabase, sqliteBusy } from "../sqlite";
 import { setTimeout } from "node:timers/promises";
 import { applyMigrations } from "./migrations";
 import { transaction } from "./transaction";
@@ -32,6 +32,13 @@ export function usesScanAdmissions(database: DatabaseSync) {
   return !!database
     .prepare("SELECT 1 FROM sqlite_schema WHERE name='scan_admissions'")
     .get();
+}
+
+export function requireSupportedHistory(database: DatabaseSync) {
+  if (usesScanAdmissions(database))
+    throw new Error(
+      "This workbench cannot read decisions from scan admission history.",
+    );
 }
 
 export function requireSqliteText(
@@ -76,7 +83,7 @@ export async function openWorkbenchDatabase(
   try {
     createStateDirectory(dirname(databasePath));
     for (let attempt = 0; ; attempt++) {
-      const database = new DatabaseSync(sqliteFilename(databasePath));
+      const database = openSqliteDatabase(databasePath);
       try {
         database.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
         applyMigrations(database, undefined, !deferred || attempt > 0);
@@ -85,11 +92,7 @@ export async function openWorkbenchDatabase(
         return database;
       } catch (error) {
         database.close();
-        const busy =
-          error instanceof Error &&
-          "errcode" in error &&
-          [5, 6].includes(Number(error.errcode) & 0xff);
-        if (attempt === 4 || !busy) throw error;
+        if (attempt === 4 || !sqliteBusy(error, true)) throw error;
         await setTimeout(50 * 2 ** attempt);
       }
     }
@@ -97,6 +100,20 @@ export async function openWorkbenchDatabase(
     if (error instanceof Error && "errcode" in error)
       error.message += `\nWorkbench database: ${databasePath}. Ensure the state directory and SQLite journal files are writable, or set CODEX_SECURITY_STATE_DIR to a writable directory outside the scanned repository.`;
     throw error;
+  }
+}
+
+// Await the entire action, including deferred file work, before closing.
+export async function withWorkbenchDatabase<T>(
+  path: string,
+  options: { deferred?: boolean },
+  action: (db: DatabaseSync) => T,
+) {
+  const db = await openWorkbenchDatabase(path, options);
+  try {
+    return await action(db);
+  } finally {
+    db.close();
   }
 }
 
@@ -117,7 +134,7 @@ export function withReadOnlyDatabase<T>(
   databasePath: string,
   read: (database: DatabaseSync) => T,
 ): T {
-  const database = new DatabaseSync(sqliteFilename(databasePath), {
+  const database = openSqliteDatabase(databasePath, {
     readOnly: true,
   });
   try {
@@ -153,13 +170,10 @@ export async function readHistory<T>(
 ): Promise<T> {
   // Migration 16 repairs missing scan and workspace target IDs on every open,
   // even for databases that already contain the migration receipt.
-  const database = await openWorkbenchDatabase(path, { deferred: true });
-  try {
+  return withWorkbenchDatabase(path, { deferred: true }, async (database) => {
     // Some legacy rows can recover extra fields from verified artifacts. Missing
     // optional artifacts never prevent reading the original indexed records.
     await prepare?.(database);
     return transaction(database, "BEGIN", () => read(database));
-  } finally {
-    database.close();
-  }
+  });
 }

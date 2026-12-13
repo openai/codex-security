@@ -225,6 +225,7 @@ async function completeLocked(
       "scan-manifest.json: expected a file inside the scan directory.",
     );
   const binding = workbenchCompletionBinding(scan, time, manifest, pluginRoot);
+  const findingScope = completed ? undefined : requestedFindingScope(scan);
   const fresh = !!manifest && !completed && !sealed && scan.mode !== "deep";
   const workers = fresh ? savedWorkers(db, id) : [];
   let captured:
@@ -240,10 +241,8 @@ async function completeLocked(
     );
   if (fresh && !captured && !budget)
     captured = await captureSavedResults(dir, id, binding, workers, warnings, {
-      reason: "",
-      stopped: false,
       scanMode: String(scan.mode),
-      projectWorkerCoverage: true,
+      findingScope,
     });
   const draftDocuments = budget?.documents ?? captured?.documents;
   const selected = draftDocuments?.[0].scan ?? body;
@@ -259,7 +258,7 @@ async function completeLocked(
       ...(!completed
         ? {
             completionBinding: binding,
-            findingScope: requestedFindingScope(scan),
+            findingScope,
             recoverUnsealed: scan.mode !== "deep",
             allowMissingWriteups: true,
             draftDocuments,

@@ -23,7 +23,7 @@ export function exists(path: string): boolean {
 }
 export function regular(path: string): boolean {
   try {
-    return !lstat(path).isSymbolicLink() && stat(path).isFile();
+    return lstat(path).isFile();
   } catch (error) {
     if (isMissingPathError(error)) return false;
     throw error;
@@ -80,6 +80,74 @@ export function linkedParent(scope: string, path: string): boolean {
   return false;
 }
 export const sourceMetadata = new Set([".git", ".svn"]);
+
+// Git can keep the spelling from the index after a case-only rename. Walk
+// components, never links, so both the inventory and its consumers use the
+// actual names. An exact entry always wins on a case-sensitive filesystem.
+export function gitPathResolver(root: string, ignoreCase?: Buffer) {
+  type Entry = { name: string; directory: boolean };
+  const cache = new Map<string, Map<string, Entry[]>>();
+  const fold = ignoreCase?.toString().trim() === "true";
+  const key = (name: string) => name.normalize().toLowerCase();
+  const info = (path: string) =>
+    lstatSync(fsPath(path), { bigint: true, throwIfNoEntry: false });
+  return (raw: string) => {
+    const parts = raw.replace(/\/$/u, "").split("/");
+    if (
+      parts.some(
+        (part) =>
+          !part ||
+          part === ".." ||
+          part === "." ||
+          (windows && part.includes("\\")),
+      )
+    )
+      throw new Error("Invalid file path in Git index.");
+    if (!fold) return parts;
+    let parent = root;
+    for (const [index, part] of parts.entries()) {
+      let entries = cache.get(parent);
+      if (!entries) {
+        const children = readdirSync(fsPath(parent), {
+          encoding: "buffer",
+          withFileTypes: true,
+        });
+        entries = Map.groupBy(
+          children.map((entry) => ({
+            name: windows
+              ? entry.name.toString()
+              : decodePosixBytes(entry.name),
+            directory: entry.isDirectory(),
+          })),
+          (entry) => key(entry.name),
+        );
+        cache.set(parent, entries);
+      }
+      const matches = entries.get(key(part));
+      if (!matches) break;
+      let entry = matches.find(({ name }) => name === part);
+      if (!entry) {
+        const expected = info(append(parent, part));
+        const aliases = matches.filter(({ name }) => {
+          // Git can suppress the untracked spelling even on a case-sensitive
+          // volume. Accept a unique case match when the index path is gone.
+          if (!expected) return name.toLowerCase() === part.toLowerCase();
+          const actual = info(append(parent, name));
+          return actual?.dev === expected.dev && actual.ino === expected.ino;
+        });
+        if (aliases.length > 1)
+          throw new Error("Ambiguous Git working tree path: " + part);
+        entry = aliases[0];
+      }
+      if (!entry) break;
+      parts[index] = entry.name;
+      if (!entry.directory || sourceMetadata.has(entry.name)) break;
+      parent = append(parent, entry.name);
+    }
+    return parts;
+  };
+}
+
 export function isSourceMetadata(path: string): boolean {
   return path.split("/").some((part) => sourceMetadata.has(part));
 }

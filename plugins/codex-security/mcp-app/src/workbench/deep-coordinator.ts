@@ -7,12 +7,15 @@ import { ledgerRecovery } from "./deep-ledger";
 import { openScanReadRoot } from "../scan-read-root";
 import { requireScanDirectory } from "./scan-archive";
 import { timestamp, upsert, type Worker } from "./deep-workers";
-import { microsecondKey } from "./finding-groups";
-import { scanStartKey } from "./scan-summary";
+import { microsecondKey, scanStartKey } from "./scan-summary";
 import { stripScanText } from "./scan-text";
 import { claimToken } from "./scan-owner";
 
-export class DeepStateUnavailable extends Error {}
+export class DeepStateUnavailable extends Error {
+  constructor() {
+    super("Cannot complete the operation with the saved Deep Scan state.");
+  }
+}
 
 const identity = {
   scanId: upsert.shape.scanId,

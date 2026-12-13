@@ -11,6 +11,7 @@ import { findingIssues } from "./finding-issues";
 import { parseJson } from "../helpers/json";
 import {
   openWorkbenchDatabase,
+  readHistory,
   withReadOnlyDatabase,
   workbenchDatabasePath,
 } from "./database";
@@ -114,24 +115,24 @@ const scanContext = z.strictObject({
   contextClaimToken: z.string().optional(),
 });
 
-function pollProgress(path: string, id: string) {
-  // The SDK polls without initializing or migrating stores or waiting for a writer.
+export function pollProgress(path: string, id: string, upgrade = false) {
   if (!lstatSync(path, { throwIfNoEntry: false }))
     throw new Error("Codex Security scan not found.");
-  return withReadOnlyDatabase(path, (db) => {
-    try {
-      return readProgress(db, id);
-    } catch (error) {
-      if (
-        error instanceof Error &&
-        "errcode" in error &&
-        error.errcode === 1 &&
-        /^no such (table|column): /u.test(error.message)
-      )
-        return { requiresCompatibility: true };
-      throw error;
-    }
-  });
+  const read = (db: DatabaseSync) => readProgress(db, id);
+  try {
+    return withReadOnlyDatabase(path, read);
+  } catch (error) {
+    // The CLI can upgrade old schemas. Direct progress polls must remain read-only.
+    if (
+      upgrade &&
+      error instanceof Error &&
+      "errcode" in error &&
+      error.errcode === 1 &&
+      /^no such (table|column): /u.test(error.message)
+    )
+      return readHistory(path, read);
+    throw error;
+  }
 }
 
 export async function dispatchWorkbench(
@@ -224,14 +225,16 @@ export async function dispatchWorkbench(
     case "get-scan": {
       requireScanId();
       if ("requestId" in metadata || "actionToken" in metadata) {
-        if ("checkTarget" in metadata) return { requiresCompatibility: true };
+        if ("checkTarget" in metadata)
+          throw new Error(
+            "Cannot combine check-target with a remediation request.",
+          );
         return assignedRemediation(path, payload);
       }
       // Never ignore an unfamiliar authorization field or target recheck.
       const parsed = scanContext.safeParse(payload);
-      return parsed.success
-        ? getScan(path, parsed.data)
-        : { requiresCompatibility: true };
+      if (!parsed.success) throw new Error("Invalid get-scan request.");
+      return getScan(path, parsed.data);
     }
     case "list-findings":
       requireScanId();
