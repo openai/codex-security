@@ -1,5 +1,4 @@
 import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { packageSources } from "../../../package-sources.mts";
 const root = resolve(import.meta.dirname, "../..");
 export function packageHandlers(output: string) {
@@ -25,7 +24,7 @@ export function packageHandlers(output: string) {
   ];
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (process.argv[1] === import.meta.filename) {
   if (process.argv.length !== 3)
     throw new Error("usage: node deployment/aws/package.mts OUTPUT_DIR");
   for (const file of packageHandlers(process.argv[2]!)) console.log(file);

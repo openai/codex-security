@@ -81,6 +81,7 @@ test(
     function feedback() {
       return parseJson(
         execFileSync(process.execPath, [helper, "get-scan-feedback"], {
+          stdio: "pipe",
           input: JSON.stringify({ stateDirectory: state, payload: { scanId } }),
           encoding: "utf8",
         }),
@@ -111,7 +112,7 @@ test(
     await compare(["d"]);
 
     db.exec("CREATE TABLE scan_admissions (scan_id TEXT)");
-    assert.deepEqual(feedback(), { requiresCompatibility: true });
+    assert.throws(feedback, /scan admission history/);
     db.exec("DROP TABLE scan_admissions");
 
     db.prepare("UPDATE scans SET target_inode=target_inode+1 WHERE id=?").run(

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import {
   mkdir,
   mkdtemp,
@@ -431,8 +431,6 @@ const references = join(
   import.meta.dirname,
   "../../plugins/codex-security/references",
 );
-const digest = (text: string) =>
-  createHash("sha256").update(text).digest("hex");
 
 test("stages only source, the nested policy inventory and production instructions without gold labels", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "source-audit-policy-"));
@@ -487,7 +485,7 @@ test("selects and hashes sibling audit briefs while keeping fixed references bun
   await writeFile(join(root, "threat-model.md"), "Alternate threat model");
   const prepared = await prepareEval(join(root, "eval"), { corePromptPath });
 
-  assert.equal(prepared.promptSha256, digest(core));
+  assert.equal(prepared.promptSha256, hash("sha256", core));
   for (const [name, expected] of [
     ["validate-scan-findings.md", "Selected validation"],
     [
@@ -503,7 +501,7 @@ test("selects and hashes sibling audit briefs while keeping fixed references bun
       await readFile(join(prepared.runtime, "references", name), "utf8"),
       expected,
     );
-    assert.equal(prepared.referenceSha256[name], digest(expected));
+    assert.equal(prepared.referenceSha256[name], hash("sha256", expected));
   }
   assert.ok(!("focused-investigator.md" in prepared.referenceSha256));
 });

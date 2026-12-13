@@ -8,15 +8,14 @@ import {
 } from "../helpers/json";
 import { isRecord } from "../record";
 import { iterateRows } from "./sqlite-rows";
-import { ComparisonUnsupported } from "./comparison-save";
 import { checkoutGit } from "./checkout-digest";
 import {
   repositoryScopeReader,
   type RepositoryScope,
 } from "./repository-scope";
 import { databaseDecoder } from "./database";
-import { microsecondKey } from "./finding-groups";
-import { scanStartKey } from "./scan-summary";
+import { FindingAliases } from "./finding-groups";
+import { microsecondKey, scanStartKey } from "./scan-summary";
 import { resolveScanId } from "./scan-thread";
 
 export type Scan = {
@@ -176,7 +175,8 @@ export function scanOrder(a: Scan, b: Scan, byCompletion = false) {
         scanStartKey("1970-01-01T00:00:00Z")!
       );
     const time = scanStartKey(scan.started);
-    if (!time) throw new ComparisonUnsupported();
+    if (!time)
+      throw new Error("Cannot order scans with an invalid start time.");
     return microsecondKey(time);
   };
   return compareCodePoints(key(a), key(b)) || compareCodePoints(a.id, b.id);
@@ -225,13 +225,14 @@ export function occurrences(
 
 export function matchingInput(row: Occurrence): Record<string, unknown> {
   // Empty legacy details can trigger a write-back after seal validation.
-  if (!row.details || row.details === "{}") throw new ComparisonUnsupported();
+  if (!row.details || row.details === "{}")
+    throw new Error("Saved finding details are missing.");
   const finding = parseJson(row.details);
   if (
     !isRecord(finding) ||
     (finding.severity !== undefined && !isRecord(finding.severity))
   )
-    throw new ComparisonUnsupported();
+    throw new Error("Saved finding details are invalid.");
   requireFiniteNumbers(finding);
   return {
     ...finding,
@@ -244,38 +245,6 @@ export function matchingInput(row: Occurrence): Record<string, unknown> {
   };
 }
 
-export class FindingAliases {
-  private parents = new Map<string, string>();
-  root(id: string) {
-    while (this.parents.has(id)) {
-      const next = this.parents.get(id)!;
-      if (id === next) break;
-      const parent = this.parents.get(next)!;
-      this.parents.set(id, parent);
-      id = parent;
-    }
-    return id;
-  }
-  link(a: string, b: string) {
-    const left = this.root(a),
-      right = this.root(b);
-    this.parents.set(left, left);
-    this.parents.set(right, left);
-  }
-  groups() {
-    const groups = new Map<string, string[]>();
-    for (const id of this.parents.keys()) {
-      const key = this.root(id);
-      if (!groups.has(key)) groups.set(key, []);
-      groups.get(key)!.push(id);
-    }
-    return [...groups.values()]
-      .filter((group) => group.length > 1)
-      .map((group) => group.sort(compareCodePoints))
-      .sort((a, b) => compareCodePoints(a[0], b[0]));
-  }
-}
-
 // Traverse only reachable stable finding IDs. UNION terminates cycles and
 // follows links supplied by other occurrences of the same stable finding.
 export function confirmedAliases(database: DatabaseSync, ids: string[]) {
@@ -284,7 +253,9 @@ export function confirmedAliases(database: DatabaseSync, ids: string[]) {
     CROSS JOIN finding_occurrences a ON a.finding_id=linked.id
     CROSS JOIN scan_comparison_matches m ON m.before_occurrence_id=a.id OR m.after_occurrence_id=a.id
     CROSS JOIN finding_occurrences b ON b.id=CASE WHEN m.before_occurrence_id=a.id
-      THEN m.after_occurrence_id ELSE m.before_occurrence_id END`;
+      THEN m.after_occurrence_id ELSE m.before_occurrence_id END
+    WHERE (m.before_occurrence_id=a.id AND m.before_scan_id=a.scan_id AND m.after_scan_id=b.scan_id)
+       OR (m.after_occurrence_id=a.id AND m.after_scan_id=a.scan_id AND m.before_scan_id=b.scan_id)`;
   const aliases = new FindingAliases();
   for (const row of iterateRows(
     database.prepare(

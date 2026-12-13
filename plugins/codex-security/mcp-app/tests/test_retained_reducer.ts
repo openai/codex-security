@@ -3,7 +3,6 @@ import { hash } from "node:crypto";
 import { readFile, utimes } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { importSource } from "./import-module.ts";
 import { apiSurface } from "./scan-draft-fixture.ts";
 import {
   finding,
@@ -12,15 +11,12 @@ import {
 } from "./scan-identity-recovery-fixture.ts";
 import { writePrivateFile } from "./workbench-command-fixture.ts";
 
-const { mergeSavedResults } = await importSource(
-  "src/workbench/retained-coverage.ts",
-);
+import { mergeSavedResults } from "./support/retained-results.ts";
 
 function mergeFor(
   root: string,
   scanId: string | undefined,
   workers: Record<string, unknown>[],
-  projectWorkerCoverage = false,
 ) {
   assert.ok(scanId);
   const binding = {
@@ -29,10 +25,7 @@ function mergeFor(
   };
   return (selection = {}) =>
     mergeSavedResults(root, scanId, binding, workers, [], {
-      reason: "Stopped",
-      stopped: true,
       scanMode: "deep",
-      projectWorkerCoverage,
       ...selection,
     });
 }
@@ -72,7 +65,7 @@ for (const state of ["canceled", "checkpoint only", "incomplete", "complete"])
     } else await writePrivateFile(join(dir, "result.json"), payload);
     const status = state === "canceled" ? "canceled" : "succeeded";
     const worker = savedWorker(dir, "registered", status);
-    const merge = mergeFor(root, context.scanId, [worker], true);
+    const merge = mergeFor(root, context.scanId, [worker]);
     const live = await merge();
     const { scan } = live[0];
     const replay = await merge({
@@ -92,6 +85,74 @@ for (const state of ["canceled", "checkpoint only", "incomplete", "complete"])
     }
   });
 
+test("registered files exclude descendant reports before merging reductions and assigning review dispositions", async (t) => {
+  const {
+    recovered: { root, context },
+  } = await recoveryPair(t, "deep");
+  const dir = join(root, "artifacts/deep_discovery/workers/discovery-1/output");
+  const retained = finding("Registered file", {
+    locations: [{ path: "src", startLine: 1 }],
+  });
+  const row = finding("Outside registered file");
+  row.provenance.candidateId = "outside";
+  await writePrivateFile(
+    join(dir, "result.json"),
+    JSON.stringify({
+      scanId: context.scanId,
+      findings: [row, retained],
+      reviewState: {
+        surfaces: [{ ...apiSurface("reported", []), candidateId: "outside" }],
+        deferred: [],
+        explicitExclusions: [],
+      },
+    }),
+  );
+  // An excluded reducer must not absorb an in-scope discovery via sourceFindings.
+  const reduction = join(root, "artifacts/deep_discovery/dedup-1/output");
+  const aggregate = finding("Outside aggregate");
+  aggregate.provenance.sourceFindings = [
+    { id: "registered:1", finding: retained },
+  ];
+  await writePrivateFile(
+    join(reduction, "result.json"),
+    JSON.stringify({
+      scanId: context.scanId,
+      findings: [aggregate],
+    }),
+  );
+  const workers = [
+    savedWorker(dir, "registered", "succeeded"),
+    { ...savedWorker(reduction, "reducer", "succeeded"), kind: "dedup" },
+  ];
+  const merge = (selection = {}) =>
+    mergeSavedResults(
+      root,
+      context.scanId,
+      {
+        coverageMode: "deep_repository",
+        scope: { includePaths: ["src"], excludePaths: [] },
+      },
+      workers,
+      [],
+      { scanMode: "deep", findingScope: [["src", true]], ...selection },
+    );
+  const live = await merge();
+  const [{ scan }, { findings }, review] = live;
+  assert.deepEqual(
+    findings.map((row: { title: string }) => row.title),
+    [retained.title],
+  );
+  assert.equal(findings[0].provenance.workerId, "registered");
+  assert.equal(review.surfaces[0].disposition, "needs_follow_up");
+  assert.deepEqual(
+    await merge({
+      frozenSourceDigests: scan.preservedSources,
+      checkpointHeads: scan.preservedCheckpointHeads,
+    }),
+    live,
+  );
+});
+
 for (const archived of [false, true]) {
   test(`a frozen reduction retains the latest numbered ${archived ? "archived" : "committed"} iteration`, async (t) => {
     const { recovered } = await recoveryPair(t, "deep");
@@ -104,17 +165,20 @@ for (const archived of [false, true]) {
         ...savedWorker(dir, name, canceled ? "canceled" : "succeeded"),
         attempt: canceled ? 2 : 1,
         kind: "dedup",
-        completed_at: "2026-10-27T00:00:00Z",
+        completedAt: "2026-10-27T00:00:00Z",
       });
       const row = finding(title);
       row.provenance.deepScanRepairGroups = [
         { order: 0, sources: ["worker:1"] },
       ];
-      const bytes = JSON.stringify({
-        scanId: context.scanId,
-        findings: [row],
-        threatModel: { summary: title },
-      });
+      // Live and frozen inputs must decode UTF-8 the same way.
+      const bytes =
+        (canceled ? "" : "\uFEFF") +
+        JSON.stringify({
+          scanId: context.scanId,
+          findings: [row],
+          threatModel: { summary: title },
+        });
       const destination = join(output, "result.json");
       await writePrivateFile(destination, bytes);
       if (canceled) {
