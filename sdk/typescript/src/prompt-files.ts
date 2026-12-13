@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { constants, type BigIntStats } from "node:fs";
 import { lstat, open, readlink, realpath } from "node:fs/promises";
 import {
@@ -34,13 +35,14 @@ export async function resolveScanPrompts(
   repository: string | DocumentRootSource,
   directory = process.cwd(),
 ): Promise<ResolvedScanPrompts> {
-  const read = async (inline: string | undefined, file: string | undefined) =>
-    inline !== undefined || file === undefined
-      ? inline
-      : await readRegularInputFile(
-          resolveInputPath(file, directory),
-          repository,
-        );
+  const read = async (inline: string | undefined, file: string | undefined) => {
+    if (inline !== undefined || file === undefined) return inline;
+    const path = resolveInputPath(file, directory);
+    const bytes = await readRegularInputFileBytes(path, repository);
+    if (!isUtf8(bytes))
+      throw new CodexSecurityError(`Prompt file must be valid UTF-8: ${path}`);
+    return bytes.toString("utf8");
+  };
   const [scanPrompt, validationPrompt, postScanPrompt] = await Promise.all([
     read(options.scanPrompt, options.scanPromptFile),
     read(options.validationPrompt, options.validationPromptFile),

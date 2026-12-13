@@ -264,3 +264,27 @@ test("SDK prompt files retain empty-file and deep-validation behavior", async ()
     }),
   ).rejects.toThrow("Custom validation is not supported for Deep scans");
 });
+
+test.each([
+  "scanPromptFile",
+  "validationPromptFile",
+  "postScanPromptFile",
+] as const)("preflight rejects malformed UTF-8 in %s", async (option) => {
+  const root = await temporaryDirectory();
+  const repository = await temporaryDirectory();
+  const file = join(root, "prompt.md");
+  await using client = TestClient.withDependencies({
+    environment: {
+      CODEX_HOME: join(root, "ambient"),
+      CODEX_SECURITY_STATE_DIR: join(root, "state"),
+    },
+  });
+  await writeFile(file, Buffer.from([0x61, 0xc3, 0x28]));
+  await expect(
+    client.preflight(repository, { [option]: file }),
+  ).rejects.toThrow("Prompt file must be valid UTF-8");
+  await writeFile(file, "Review the replacement character �.");
+  await expect(
+    client.preflight(repository, { [option]: file }),
+  ).resolves.toMatchObject({ mode: "standard" });
+});
