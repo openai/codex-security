@@ -185,9 +185,8 @@ import {
 import { standaloneValidationPrompt } from "./standalone-validation-prompt.js";
 import { validationProviderFromConfiguration } from "./validation-providers.js";
 import {
-  unavailableAssessment,
+  assessFinding,
   type ValidationProvider,
-  type ValidationProviderAssessment,
   type ValidationItemRecord,
   type ValidationProvenance,
 } from "./validation-provider.js";
@@ -1095,26 +1094,16 @@ export class CodexSecurity {
     if (options.validationProvider !== undefined) {
       throwIfAborted(signal);
       const configured = options.validationProvider;
-      const provider: ValidationProvider =
-        typeof (configured as { validate?: unknown }).validate === "function"
-          ? (configured as ValidationProvider)
+      const provider =
+        "validate" in configured && typeof configured.validate === "function"
+          ? configured
           : validationProviderFromConfiguration(
               configured as ValidationProviderSettings,
             );
-      let assessment: ValidationProviderAssessment;
-      try {
-        assessment = await provider.validate(
-          typeof options.finding === "string"
-            ? options.finding
-            : (options.finding as Record<string, unknown>),
-          {
-            repositoryPath: options.repositoryPath,
-            signal,
-          },
-        );
-      } catch (error) {
-        assessment = unavailableAssessment(provider, error);
-      }
+      const assessment = await assessFinding(provider, options.finding, {
+        repositoryPath: options.repositoryPath,
+        signal,
+      });
       throwIfAborted(signal);
       return { ...assessment, outputDir: "", threadId: null };
     }

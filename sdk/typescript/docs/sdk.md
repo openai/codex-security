@@ -228,21 +228,20 @@ and `suggest-owners`, sharing the same evidence validation and report code.
 
 ### Use a validation provider
 
-`run()` accepts `validationProvider` configuration but does not invoke it. SDK
-callers validate sealed findings explicitly with `validate()`, which accepts
-that configuration or a `ValidationProvider` implementation:
+Pass `ValidationProviderSettings` to `run()`. Call `validate()` separately with
+an explicit provider or a `ValidationProvider` implementation. Omit it for
+source-only validation.
 
 ```ts
+const repositoryPath = "/path/to/repository";
 const validationProvider = {
   provider: "continuum",
   continuum: { environment_id: "example" },
 };
-const result = await security.run("/path/to/repository", {
-  validationProvider,
-});
+const result = await security.run(repositoryPath, { validationProvider });
 for (const finding of result.findings.findings) {
   const assessment = await security.validate({
-    repositoryPath: "/path/to/repository",
+    repositoryPath,
     finding,
     validationProvider,
   });
@@ -250,30 +249,22 @@ for (const finding of result.findings.findings) {
 }
 ```
 
-`validate()` returns the assessment; it does not save supplemental report files.
-The CLI and plugin completion workflows save those files automatically. See
-[validation providers](https://github.com/openai/codex-security/blob/main/docs/validation-providers.md) for selection,
-outputs, and requirements. Omit the provider to keep source-only validation.
+The SDK returns `ValidationProviderAssessment` in memory. The [CLI and plugin](https://github.com/openai/codex-security/blob/main/docs/validation-providers.md)
+persist their assessments. [Tenzai runtime tests](https://github.com/openai/codex-security/blob/main/docs/tenzai-validation.md)
+require explicit CLI selection. The SDK can [collect existing Test findings](#import-external-findings).
 
-Public types are `ValidationProviderSettings`, `ValidationProvider`,
-`ValidationProviderContext`, `ValidationProviderAssessment`,
-`ValidationProvenance`, `ValidationItemRecord`, `ValidationBasis`,
-`ValidationResultScope`, and `ValidationClaimMatch`. Continuum records distinguish
-finding and issue verdicts with `resultScope`. Both retain Codex severity.
-`issueFindingCount` describes membership and `providerSeverity` is the
-issue's severity. A member verdict alone cannot establish that the exact
-flaw was reproduced. `claimMatch` stays `unknown`. The `FINDING` reason
-basis indicates a statement from the submitted finding.
+Check `disposition` before prioritizing. Failed and inconclusive runs are
+deferred. For Continuum, check `record.resultScope` (finding or issue),
+`verdict`, optional `terminalStatus` and `statusMessage` for discarded findings.
+`issueFindingCount` and `providerSeverity` describe the AWS issue. Codex
+severity is unchanged and `claimMatch` stays `unknown`. The `FINDING` basis
+cites submitted text. Both provenance and record freshness can omit `validatedAt`.
 
-The built-in `ContinuumValidationProvider` constructor accepts
-`ContinuumValidationOptions`. Provider authors implement `validate()` and
-optionally `validateBatch()`. External registry discovery is unsupported.
-
-Continuum returns `record.terminalStatus` alongside `record.verdict` when AWS
-supplies a run status. Check `disposition` before using a result to prioritize
-a finding. Failed and inconclusive runs are deferred. For discarded findings,
-read `record.statusMessage` for the reason. `provenance.validatedAt` and
-`record.freshness.validatedAt` are optional.
+Construct `ContinuumValidationProvider` with `ContinuumValidationOptions`.
+Custom providers implement `validate()` and optionally `validateBatch()`.
+External registry discovery is unsupported. Other public types include
+`ValidationProviderContext`, `ValidationProvenance`, `ValidationItemRecord`,
+`ValidationBasis`, `ValidationResultScope` and `ValidationClaimMatch`.
 
 ### Scan a diff
 
