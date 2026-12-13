@@ -13,11 +13,7 @@ import type { JsonObject } from "../src/types.js";
 import type { CodexWorkerRequest } from "../src/deep-scan/types.js";
 import { readJson } from "./support/json.ts";
 import { withDatabase } from "./support/workbench-database.ts";
-import {
-  bundledMcpServerUrl,
-  importModule,
-  importSource,
-} from "./import-module.ts";
+import { bundledMcpServerUrl, importModule } from "./import-module.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
 type FixtureRuntime = typeof import("../src/deep-scan/artifacts.js") &
@@ -87,21 +83,18 @@ export async function readFixtureCoverage(
     const { checkpoint } = await readJson(scanDir, "checkpoint-head.json");
     return (await readJson(scanDir, "checkpoints", checkpoint)).reviewState;
   }
-  const { workbenchCompletionBinding, completionScan, requestedFindingScope } =
-    await importSource("src/workbench/completion-binding.ts");
-  const { mergeSavedResults } = await importSource(
-    "src/workbench/retained-coverage.ts",
-  );
-  const { prepareScanFinalization } = await importSource(
-    "src/scan-finalization.ts",
-  );
+  const {
+    workbenchCompletionBinding,
+    completionScan,
+    requestedFindingScope,
+    savedWorkers,
+    markStopped,
+    captureSavedResults,
+    prepareScanFinalization,
+  } = runtime;
   const { scan, workers } = withDatabase(stateDir, (db) => ({
     scan: completionScan(db, summary.id),
-    workers: db
-      .prepare(
-        "SELECT * FROM deep_scan_workers WHERE scan_id=? ORDER BY created_at,id",
-      )
-      .all(summary.id),
+    workers: savedWorkers(db, summary.id),
   }));
   const binding = workbenchCompletionBinding(
     scan,
@@ -110,27 +103,21 @@ export async function readFixtureCoverage(
     pluginRoot,
   );
   const findingScope = requestedFindingScope(scan);
-  const documents = await mergeSavedResults(
+  const { documents } = await captureSavedResults(
     scanDir,
     summary.id,
-    { ...binding, status: "inspect-retained-review" },
+    binding,
     workers,
     [],
     {
-      stopped: summary.status !== "completed",
-      reason: (
-        "Scan " +
-        summary.status +
-        "; saved findings and pending review were preserved. " +
-        (scan.failure_message ?? "")
-      ).trim(),
       frozenSourceDigests: summary.preservedSources,
       checkpointHeads: { ...summary.preservedCheckpointHeads },
       scanMode: scan.mode,
-      projectWorkerCoverage: scan.mode === "deep",
       findingScope,
     },
   );
+  if (summary.status !== "completed")
+    markStopped(documents[2], summary.status, scan.failure_message);
   const prepared = await prepareScanFinalization(scanDir, {
     pluginRoot,
     completionBinding: { ...binding, status: summary.status },
@@ -144,17 +131,14 @@ export async function readFixtureCoverage(
   return prepared.coverage;
 }
 
-const {
-  archiveDirectory,
-  getCodexSecurityCompletedScan,
-  DeepScanCoordinator,
-  WorkbenchDeepScanStore,
-  createScanArtifactContext,
-  recordCodexSecurityScanDraftViaWorkbench,
-  recordCodexSecurityWorkerScanDraft,
-} = (await importModule({
+const runtime = await importModule({
   stdin: {
     contents: [
+      'export { workbenchCompletionBinding, completionScan, requestedFindingScope } from "./src/workbench/completion-binding.ts";',
+      'export { savedWorkers } from "./src/workbench/worker-observation.ts";',
+      'export { markStopped } from "./src/workbench/scan-retention.ts";',
+      'export { captureSavedResults } from "./src/workbench/retained-coverage.ts";',
+      'export { prepareScanFinalization } from "./src/scan-finalization.ts";',
       'export { archiveDirectory } from "./src/deep-scan/artifacts.ts";',
       'export { DeepScanCoordinator } from "./src/deep-scan/coordinator.ts";',
       'export { WorkbenchDeepScanStore } from "./src/deep-scan/store.ts";',
@@ -167,7 +151,16 @@ const {
     "import.meta.url": JSON.stringify(bundledMcpServerUrl),
     __filename: JSON.stringify(fileURLToPath(bundledMcpServerUrl)),
   },
-})) as FixtureRuntime;
+});
+const {
+  archiveDirectory,
+  getCodexSecurityCompletedScan,
+  DeepScanCoordinator,
+  WorkbenchDeepScanStore,
+  createScanArtifactContext,
+  recordCodexSecurityScanDraftViaWorkbench,
+  recordCodexSecurityWorkerScanDraft,
+} = runtime as FixtureRuntime;
 export async function writeReceipt(
   root: string,
   ref: string,

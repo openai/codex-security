@@ -1,4 +1,5 @@
-const { mergeSavedResults, recoverUnsealedCoverage } = await importSource(
+import { mergeSavedResults } from "./support/retained-results.ts";
+const { recoverUnsealedCoverage } = await importSource(
   "src/workbench/retained-coverage.ts",
 );
 import { readJson } from "./support/json.ts";
@@ -103,9 +104,8 @@ async function recoverCoverage(
     id: "worker-1",
     kind: "discovery",
     status: complete ? "succeeded" : "running",
-    merge_state: "buffered",
-    artifact_dir: f.workerRoot,
-    result_manifest_path: complete
+    artifactDir: f.workerRoot,
+    resultManifestPath: complete
       ? path.join(f.workerRoot, "result.json")
       : null,
     attempt,
@@ -125,8 +125,6 @@ async function recoverCoverage(
   };
   const merge = (options = {}) =>
     mergeSavedResults(f.root, scanId, binding, [worker], [], {
-      stopped: true,
-      reason: "interrupted",
       ...options,
     });
   const [{ scan }, , coverage] = await merge();
@@ -176,16 +174,13 @@ for (const layout of ["flat", "output"]) {
             id: "worker-1",
             kind: "discovery",
             status: "running",
-            artifact_dir: path.join(root, layout === "flat" ? worker : prefix),
+            artifactDir: path.join(root, layout === "flat" ? worker : prefix),
             attempt: 2,
           },
         ],
         [],
         {
-          stopped: true,
-          reason: "interrupted",
           scanMode: "deep",
-          projectWorkerCoverage: true,
           ...options,
         },
       );
