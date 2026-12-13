@@ -37,7 +37,7 @@ export interface AcceptedDiscovery {
   id: string;
   resultPath: string;
   result: ScanDraftInput;
-  attempt?: number;
+  attempt: number;
 }
 
 export type DiscoveryOutcome =

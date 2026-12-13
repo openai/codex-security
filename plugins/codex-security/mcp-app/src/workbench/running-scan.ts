@@ -1,7 +1,7 @@
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
-import { contains } from "./scan-archive";
 import type { DatabaseSync } from "node:sqlite";
+import { isWithin } from "../trusted-executable";
 import { defaultPluginRoot, resolvedPathText } from "../helpers/helper-files";
 import { ancestors } from "../helpers/inventory-paths";
 import { canonicalJson } from "../record";
@@ -41,7 +41,7 @@ export function createScanDirectory(
     throw new Error(
       "The scan artifact directory must stay within the scan root.",
     );
-  if (contains(repository, parent))
+  if (isWithin(repository, parent))
     throw new Error(
       "The scan artifact directory must be outside the selected target.",
     );

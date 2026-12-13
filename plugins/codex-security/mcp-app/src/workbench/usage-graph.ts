@@ -1,5 +1,6 @@
-import { basename, dirname, join, relative, isAbsolute, sep } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { isWithin, relativeWithin } from "../trusted-executable";
 import { compareCodePoints } from "../helpers/json";
 import { iterateRows } from "./sqlite-rows";
 import { rolloutLines, rolloutPath } from "./rollout-files";
@@ -134,30 +135,25 @@ function directorySources(
       .all(JSON.stringify([...roots]))
       .map((row) => String(row.cwd)),
   );
-  const inside = (base: string, path: string) => {
-    const suffix = relative(base, path);
-    return (
-      !isAbsolute(suffix) && suffix !== ".." && !suffix.startsWith(".." + sep)
-    );
-  };
+  const parent = dirname(scanDir);
   const candidates = new Set<string>();
   for (const path of [...bound, ...directories.keys()]) {
-    if (path.split(sep).includes("..") || !inside(dirname(scanDir), path))
-      continue;
-    const name = relative(dirname(scanDir), path).split(sep)[0];
-    const original = join(dirname(scanDir), name);
+    if (path.split(sep).includes("..")) continue;
+    const name = relativeWithin(parent, path)?.split(sep)[0];
+    if (name === undefined) continue;
+    const original = join(parent, name);
     if (previousSibling(original, scanDir)) candidates.add(original);
   }
   for (const original of candidates) {
-    const aliases = new Map(
-      [...directories.keys()]
-        .filter((path) => inside(scanDir, path))
-        .map((path) => [join(original, relative(scanDir, path)), path]),
-    );
+    const aliases = new Map<string, string>();
+    for (const path of directories.keys()) {
+      const local = relativeWithin(scanDir, path);
+      if (local !== undefined) aliases.set(join(original, local), path);
+    }
     if (
       !bound.has(original) &&
       ![...aliases.keys()].some((path) => bound.has(path)) &&
-      ![...directories.keys()].some((path) => inside(original, path))
+      ![...directories.keys()].some((path) => isWithin(original, path))
     )
       continue;
     for (const [alias, path] of aliases) {

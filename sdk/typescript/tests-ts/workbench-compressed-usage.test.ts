@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { appendRecords, legacyUsageRecord } from "./support/usage-rollout.js";
 import {
   completeFixtureScans,
@@ -20,10 +20,10 @@ import {
   scanRegistrationArguments,
 } from "./support/workbench-command.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "workbench-compressed-usage-",
 );
-afterEach(cleanup);
 
 // Native level-3 frames keep these integration cases available on Node 22.13,
 // which has no compressor. The first two frames report cumulative 12 then 34.
