@@ -1,3 +1,8 @@
+import {
+  scanStartNames,
+  handoffCommands,
+  findingActionNames,
+} from "./src/workbench-operations";
 export { startDependencyToolServer } from "./src/dependency-trace/host-server.js";
 import { closeSync, readFileSync, existsSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -88,6 +93,12 @@ function runHelper(): void {
   }
   const [command, ...args] = commandLine;
   const workbenchUsage: Record<string, string> = {
+    ...Object.fromEntries(
+      findingActionNames.map((command) => [
+        command,
+        `Usage: ${command}\nReads a JSON object on stdin with stateDirectory and payload. Updates the selected finding or returns requiresPython before committing.`,
+      ]),
+    ),
     "database-info":
       "Usage: database-info (reads a JSON absolute state-directory string from stdin)",
     "local-dedupe":
@@ -114,8 +125,84 @@ function runHelper(): void {
       "Usage: store-dedupe-groups\nReads a JSON object from stdin with an absolute stateDirectory and payload.groups containing arrays of finding IDs.",
     "list-dedupe-groups":
       "Usage: list-dedupe-groups\nReads a JSON object from stdin with an absolute stateDirectory and payload.findingId.",
+    "list-findings":
+      "Usage: list-findings\nReads stateDirectory, payload.scanId and page filters from JSON on stdin. Lists finding previews or returns requiresPython for unsupported history.",
+    "list-global-findings":
+      "Usage: list-global-findings\nReads stateDirectory and finding filters from JSON on stdin. Lists indexed findings or returns requiresPython for unsupported history.",
+    "list-repositories":
+      "Usage: list-repositories\nReads stateDirectory and repository filters from JSON on stdin. Lists repositories or returns requiresPython for unsupported history.",
+    "list-unmatched-scan-pairs":
+      "Usage: list-unmatched-scan-pairs\nReads stateDirectory, payload.repository and optional matching filters from JSON on stdin.",
+    "compare-scans":
+      "Usage: compare-scans\nReads stateDirectory, payload.beforeScanId, afterScanId and optional matching filters from JSON on stdin.",
+    "save-scan-comparison":
+      "Usage: save-scan-comparison\nReads stateDirectory, payload.beforeScanId, afterScanId, matchesJson and optional write guards from JSON on stdin.",
+    "list-scans":
+      "Usage: list-scans\nReads stateDirectory and scan filters from JSON on stdin. Lists scans or returns requiresPython for unsupported filters, checkout identities or timestamps.",
+    "begin-deep-scan":
+      "Usage: begin-deep-scan\nReads stateDirectory and a registered Deep Scan request from JSON on stdin. Unsupported registrations require Python.",
+    "claim-deep-scan-coordinator":
+      "Usage: claim-deep-scan-coordinator\nReads stateDirectory and a coordinator claim from JSON on stdin. Unsupported requests require Python.",
+    "fail-deep-scan":
+      "Usage: fail-deep-scan\nReads stateDirectory and a Deep Scan failure from JSON on stdin. Unsupported requests require Python.",
+    "record-deep-scan-publication-failure":
+      "Usage: record-deep-scan-publication-failure\nReads stateDirectory and a stopped publication error from JSON on stdin. Unsupported requests require Python.",
+    "get-deep-scan":
+      "Usage: get-deep-scan\nReads stateDirectory and payload.scanId and payload.threadId from JSON on stdin. Returns requiresPython for unsupported requests.",
+    "upsert-deep-scan-worker":
+      "Usage: upsert-deep-scan-worker\nReads stateDirectory and a worker mutation payload from JSON on stdin. Returns requiresPython for unsupported requests.",
+    "record-deep-scan-iteration":
+      "Usage: record-deep-scan-iteration\nReads stateDirectory and a checkpoint payload with ordered inputWorkerId entries from JSON on stdin. Returns requiresPython for unsupported requests.",
+    "acknowledge-deep-scan-result":
+      "Usage: acknowledge-deep-scan-result\nReads stateDirectory and payload.scanId from JSON on stdin. Returns requiresPython for unsupported requests.",
+    "rename-scan":
+      "Usage: rename-scan\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId and name. Changes only the scan's display name.",
+    "get-scan-feedback":
+      "Usage: get-scan-feedback\nReads stateDirectory and payload.scanId from JSON on stdin. Returns reviewed false positives or requiresPython for unsupported history.",
+    "inspect-target":
+      "Usage: inspect-target\nReads payload.targetPath from JSON on stdin. Returns directory and Git metadata.",
+    "inspect-setup":
+      "Usage: inspect-setup\nReads the selected setup from JSON on stdin. Returns validated setup or requiresPython.",
+    "create-workspace":
+      "Usage: create-workspace\nReads stateDirectory and a workspace setup payload from JSON on stdin.",
+    "get-workspace":
+      "Usage: get-workspace\nReads stateDirectory and workspaceId and threadId in the payload from JSON on stdin.",
+    "save-workspace":
+      "Usage: save-workspace\nReads stateDirectory and a workspace setup payload from JSON on stdin.",
+    ...Object.fromEntries(
+      handoffCommands.map((command) => [
+        command,
+        `Usage: ${command}\nReads stateDirectory and the scan ownership fields in payload from JSON on stdin.`,
+      ]),
+    ),
+    "get-scan":
+      "Usage: get-scan\nReads stateDirectory and payload.scanId from JSON on stdin. Plain reads accept occurrenceId and includeCoverageDetails. Remediation assignments require occurrenceId, requestId and actionToken. Unsupported reads return requiresPython.",
+    "get-scan-progress":
+      "Usage: get-scan-progress\nReads stateDirectory and payload.scanId from JSON on stdin. Returns current progress.",
+    "update-progress":
+      "Usage: update-progress\nReads stateDirectory and a modelUpdate payload from JSON on stdin. Deep Scan writes require Python.",
+    ...Object.fromEntries(
+      scanStartNames.map((command) => [
+        command,
+        `Usage: ${command}\nReads workspace or conversation scan settings as JSON on stdin.`,
+      ]),
+    ),
+    "register-cli-scan":
+      "Usage: register-cli-scan\nReads a fresh scan registration from JSON on stdin.",
+    "get-scan-recipe":
+      "Usage: get-scan-recipe\nReads a JSON object from stdin with an absolute stateDirectory and payload.scanId. Returns the saved public launch recipe.",
     "set-scan-thread":
       "Usage: set-scan-thread\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId, threadId and optional timeBudgetStartedAt. Use the full scanId exactly as returned by scan registration, including case.",
+    "set-scan-cost-limit":
+      "Usage: set-scan-cost-limit\nReads a JSON object from stdin with an absolute stateDirectory and payload containing a full scanId and a higher maxCostUsd. Requires Linux and /usr/bin/flock.",
+    "read-scan-usage":
+      "Usage: read-scan-usage\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId, threadId and optional validationThreadId.",
+    "finalize-scan-usage":
+      "Usage: finalize-scan-usage\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId, threadId, turnId and optional turnStatus. Requires Linux and /usr/bin/flock.",
+    "cancel-scan":
+      "Usage: cancel-scan\nReads stateDirectory and payload containing scanId, optional threadId and costJson from JSON on stdin.",
+    "fail-scan":
+      "Usage: fail-scan\nReads stateDirectory and payload containing scanId, message, optional modelThreadId, claimToken and costJson from JSON on stdin.",
     "severity-classification":
       "Usage: severity-classification\nReads a JSON object from stdin with an absolute stateDirectory and payload describing the begin, save, or finish action.",
     "read-severity-classification":

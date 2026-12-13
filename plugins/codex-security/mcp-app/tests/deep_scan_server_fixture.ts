@@ -34,6 +34,9 @@ export const {
           export const PLUGIN_ROOT = ${JSON.stringify(pluginRoot)};
           export const workbench = {};
           export const runWorkbench = (...args) => workbench.run(...args);
+          import { workbenchArgs } from "./workbench-arguments.ts";
+          export const savedScanCommand = (command, fields, fallback, input) =>
+            (fallback ?? runWorkbench)(workbenchArgs(command, fields), input);
           export const scanRoot = () => workbench.root;
         `,
         }));
