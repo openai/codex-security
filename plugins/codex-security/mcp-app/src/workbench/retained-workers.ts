@@ -24,6 +24,7 @@ import {
   observeWorkers,
   savedWorkers,
   type Observations,
+  type SavedWorker,
 } from "./worker-observation";
 import { projectWorkers, type Draft } from "./worker-retention";
 
@@ -114,7 +115,7 @@ export function unchangedSelection(
 // immutable inputs and clocks of the original stopped publication.
 export function extendWorkerSelection(
   scan: CompletionScan,
-  workers: ReturnType<typeof savedWorkers>,
+  workers: SavedWorker[],
   retained: NonNullable<ReturnType<typeof retainedEvidence>>,
 ) {
   const dir = String(scan.scan_dir),

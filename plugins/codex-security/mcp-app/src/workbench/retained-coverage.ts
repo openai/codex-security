@@ -20,24 +20,30 @@ import { surfaceDispositionSchema } from "../artifact-contracts";
 import { coverageReceiptComponents } from "../coverage-publication";
 import { isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
-import { readCompletionArtifact } from "./completion-binding";
+import {
+  readCompletionArtifact,
+  type requestedFindingScope,
+} from "./completion-binding";
 import { checkpointSnapshot } from "./completion-parent";
 import { workerAttemptsPath, workerArchives } from "./worker-archives";
 import { archivedPath } from "./deep-manifest";
-import { retainedFinding, reviewRows } from "./worker-retention";
+import type { SavedWorker } from "./worker-observation";
+import {
+  registeredFilePaths,
+  retainedFinding,
+  reviewRows,
+} from "./worker-retention";
 import { selectReducer } from "./reducer-selection";
 import { trustedRoot } from "./finding-artifacts";
 
 type Fields = Record<string, unknown>;
 type RecoveryOptions = {
-  reason: string;
-  stopped: boolean;
   scanMode?: string;
+  findingScope?: ReturnType<typeof requestedFindingScope>;
   frozenSourceDigests?: Record<string, string>;
   checkpointHeads?: Record<string, string | null>;
   pendingSnapshots?: ReadonlyMap<string, Buffer>;
   selectedModelSource?: string[];
-  projectWorkerCoverage?: boolean;
   ignoreInvalidParent?: boolean;
 };
 const dispositions = new Set<unknown>(surfaceDispositionSchema.options);
@@ -182,14 +188,12 @@ export function frozenSelection(
     if (value.scanId !== undefined && value.scanId !== scanId)
       throw new Error("Saved checkpoint belongs to another scan.");
     if (path.startsWith("source-order/")) orders.push(value);
-    else {
-      const contents = file.data.toString("utf8");
+    else
       files.set(path, {
-        contents,
-        value: JSON.parse(contents),
+        contents: file.data.toString("utf8"),
+        value,
         modifiedMs: observedMillis(file.modified),
       });
-    }
   }
   let canonical: string | undefined;
   const times = new Map<string, string>();
@@ -503,7 +507,7 @@ function combineReports(
   latest: boolean,
   reduced: Set<Fields>,
 ) {
-  const claimed = new Set<Fields>();
+  const claimed = new Set<number>();
   const added: Fields[] = [];
   for (const observation of worker) {
     if (
@@ -522,17 +526,18 @@ function combineReports(
       )
     )
       continue;
-    const match = parent.find(
-      (row) =>
-        !claimed.has(row) &&
+    const index = parent.findIndex(
+      (row, i) =>
+        !claimed.has(i) &&
         provenance(row).workerId === id &&
         sameObservation(row, observation),
     );
-    if (!match) {
+    if (index < 0) {
       added.push(observation);
       continue;
     }
-    claimed.add(match);
+    claimed.add(index);
+    const match = parent[index];
     if (latest) {
       const revised = {
         ...observation,
@@ -541,8 +546,7 @@ function combineReports(
       const prior = provenance(match).preservedIdentity;
       if (prior !== undefined) provenance(revised).preservedIdentity ??= prior;
       preserveFindingDetails(revised, match);
-      parent[parent.indexOf(match)] = revised;
-      claimed.add(revised);
+      parent[index] = revised;
     } else preserveFindingDetails(match, observation);
   }
   return added;
@@ -550,32 +554,26 @@ function combineReports(
 
 export function savedInputs(
   dir: string,
-  workers: Fields[],
+  workers: SavedWorker[],
   frozen?: Record<string, string>,
 ) {
   const inputs = workers
     .filter((worker) => worker.kind === "discovery" || worker.kind === "dedup")
     .map((worker) => {
-      const root = archivedPath(
-        dir,
-        String(worker.artifact_dir ?? worker.artifactDir),
-      );
+      const root = archivedPath(dir, worker.artifactDir);
       if (!isAbsolute(root)) throw new Error("Invalid saved worker directory.");
       const path = portableRelativePath(
         relative(dir, root).split(sep).join("/"),
         "Saved worker directory",
       );
-      const attempt = Number(worker.attempt ?? 1);
-      const result = worker.result_manifest_path ?? worker.resultManifestPath;
-      if (
-        result &&
-        archivedPath(dir, String(result)) !== root + sep + "result.json"
-      )
+      const attempt = worker.attempt;
+      const result = worker.resultManifestPath;
+      if (result && archivedPath(dir, result) !== root + sep + "result.json")
         throw new Error("Invalid saved worker result path.");
       return {
-        id: String(worker.id),
+        id: worker.id,
         reducer: worker.kind === "dedup",
-        completedAt: String(worker.completed_at ?? worker.completedAt ?? ""),
+        completedAt: worker.completedAt ?? "",
         path,
         root,
         attempt,
@@ -605,7 +603,7 @@ export async function captureSavedResults(
   dir: string,
   scanId: string,
   binding: Fields,
-  workers: Fields[],
+  workers: SavedWorker[],
   warnings: string[],
   options: RecoveryOptions,
 ) {
@@ -616,6 +614,11 @@ export async function captureSavedResults(
   const excludePaths = Array.isArray(scope.excludePaths)
     ? scope.excludePaths
     : [];
+  const filePaths = registeredFilePaths(options.findingScope);
+  // Scope every source before matching reports. An excluded reduction could
+  // otherwise absorb an in-scope discovery through its sourceFindings.
+  const inScope = (rows: Fields[]) =>
+    findingsWithinScope(rows, includePaths, filePaths, excludePaths);
   const inputs = savedInputs(dir, workers, options.frozenSourceDigests);
   const locations = inputs.map(({ path }) => path);
   const {
@@ -701,11 +704,8 @@ export async function captureSavedResults(
           options.selectedModelSource?.push(source);
         }
       }
-      for (const row of result.findings)
-        if (
-          isRecord(row) &&
-          !parent.some((current) => sameObservation(current, row))
-        ) {
+      for (const row of inScope(result.findings.filter(isRecord)))
+        if (!parent.some((current) => sameObservation(current, row))) {
           delete provenance(row).deepScanRepairGroups;
           reduced.add(row);
           parent.push(row);
@@ -726,6 +726,7 @@ export async function captureSavedResults(
         mode: options.scanMode,
         layout: id ? "worker" : "scan",
         includePaths,
+        filePaths,
         excludePaths,
       },
       warnings,
@@ -756,43 +757,41 @@ export async function captureSavedResults(
         if (source) options.selectedModelSource?.push(source);
       }
     }
-    const rows = findingsWithinScope(
-      JSON.parse(JSON.stringify(input.findings)) as Fields[],
-      includePaths,
-      undefined,
-      excludePaths,
-    );
+    // Match the published JSON representation (including -0 becoming 0)
+    // before comparing observations with an existing parent report.
+    const rows = inScope(JSON.parse(JSON.stringify(input.findings)));
     const reports: Fields[] = [];
     for (const row of rows) {
-      const finding = retainedFinding(row, id, options.projectWorkerCoverage);
-      if (id && options.projectWorkerCoverage && "writeup" in row)
+      const finding = retainedFinding(row, id);
+      if (id && "writeup" in row)
         warnings.push(
           `Skipped worker-local writeup from ${path} during parent publication.`,
         );
-      const original = provenance(finding).preservedIdentity;
-      if (
-        !id &&
-        reports.some(
-          (existing) =>
-            sameObservation(existing, finding) &&
-            ((isRecord(original) &&
-              isDeepStrictEqual(existing.identity, original)) ||
-              (isDeepStrictEqual(
-                provenance(existing).preservedIdentity,
-                finding.identity,
-              ) &&
-                finding.identity !== undefined)),
-        )
-      ) {
+      if (!id) {
+        const original = provenance(finding).preservedIdentity;
         if (isRecord(original)) {
           const index = reports.findIndex(
             (existing) =>
               sameObservation(existing, finding) &&
               isDeepStrictEqual(existing.identity, original),
           );
-          if (index !== -1) reports[index] = finding;
+          if (index !== -1) {
+            reports[index] = finding;
+            continue;
+          }
         }
-        continue;
+        if (
+          finding.identity !== undefined &&
+          reports.some(
+            (existing) =>
+              sameObservation(existing, finding) &&
+              isDeepStrictEqual(
+                provenance(existing).preservedIdentity,
+                finding.identity,
+              ),
+          )
+        )
+          continue;
       }
       reports.push(finding);
     }
@@ -810,7 +809,7 @@ export async function captureSavedResults(
       parent = reports;
       parentTime = recovered.modifiedMs;
     }
-    if (id && options.projectWorkerCoverage) {
+    if (id) {
       // A recorded success alone cannot promote a missing, partial or stale
       // result. Only the selected observation can own an accepted review.
       const digest = (name: string) =>
@@ -867,8 +866,7 @@ export async function captureSavedResults(
           typeof record === "string" ? { question: record } : { ...record };
         if (id) {
           row.workerId = id;
-          if (row.id && options.projectWorkerCoverage)
-            row.id = id + "/" + row.id;
+          if (row.id) row.id = id + "/" + row.id;
         }
         if (key === "surfaces") {
           row.receiptRefs ??= [];
@@ -878,11 +876,6 @@ export async function captureSavedResults(
       }
     }
   }
-  if (options.stopped)
-    (coverage.deferred as Fields[]).push({
-      id: "scan-stopped",
-      reason: options.reason,
-    });
   let orderBytes: Buffer | undefined;
   if (frozenSourceDigests) Object.assign(preservedSources, frozenSourceDigests);
   else {
@@ -948,12 +941,4 @@ export async function captureSavedResults(
       }
     },
   };
-}
-
-export async function mergeSavedResults(
-  ...args: Parameters<typeof captureSavedResults>
-) {
-  const captured = await captureSavedResults(...args);
-  await captured.publishCheckpoint();
-  return captured.documents;
 }

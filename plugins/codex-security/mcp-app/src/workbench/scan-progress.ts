@@ -4,6 +4,7 @@ import {
   requireClaim,
   requireUuid,
 } from "./scan-owner";
+import { sqliteBusy } from "../sqlite";
 import { scopeCount } from "./scope-count";
 import { requireGeneration } from "./deep-coordinator";
 import type { DatabaseSync } from "node:sqlite";
@@ -124,12 +125,7 @@ function refreshScopeFileCount(
       return { scopeFileCount: count };
     });
   } catch (error) {
-    if (
-      error instanceof Error &&
-      "errcode" in error &&
-      [5, 6].includes(Number(error.errcode) & 0xff)
-    )
-      return { ...empty, retry: true };
+    if (sqliteBusy(error, true)) return { ...empty, retry: true };
     throw error;
   } finally {
     db.exec(`PRAGMA busy_timeout = ${timeout}`);

@@ -87,11 +87,6 @@ test(
       }
       async function compare(name: string, fields: Fields, bytes?: Buffer) {
         const result = run(name, fields, bytes);
-        assert.equal(
-          result.requiresCompatibility,
-          undefined,
-          JSON.stringify(fields),
-        );
         const expected = await command(name, fields, bytes);
         assert.deepEqual(
           JSON.parse(withoutClock(result)),

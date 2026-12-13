@@ -48,20 +48,19 @@ function updatedAt(database: DatabaseSync, scanId: string, ...times: string[]) {
   const management = iterateRows(
     database.prepare(
       `
-    SELECT json_quote(MAX(updated_at)) AS time FROM (
-      SELECT t.updated_at FROM finding_triage t
-      JOIN finding_occurrences o ON o.id=t.occurrence_id WHERE o.scan_id=?
-      UNION ALL
-      SELECT r.updated_at FROM finding_remediation_attempts r
-      JOIN finding_occurrences o ON o.id=r.occurrence_id WHERE o.scan_id=?
-    )
-    GROUP BY CASE WHEN updated_at GLOB '*T*Z' THEN length(updated_at) ELSE updated_at END
+    SELECT json_quote(t.updated_at) AS time FROM finding_triage t
+    JOIN finding_occurrences o ON o.id=t.occurrence_id WHERE o.scan_id=?
+    UNION
+    SELECT json_quote(r.updated_at) FROM finding_remediation_attempts r
+    JOIN finding_occurrences o ON o.id=r.occurrence_id WHERE o.scan_id=?
   `,
     ),
     [scanId, scanId],
   );
-  for (const row of management) times.push(JSON.parse(String(row.time)));
-  return times.reduce(latestActivity, "");
+  let latest = times.reduce(latestActivity, "");
+  for (const row of management)
+    latest = latestActivity(latest, JSON.parse(String(row.time)));
+  return latest;
 }
 
 export function validationSelection(snapshot: unknown) {
