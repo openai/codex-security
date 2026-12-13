@@ -55,6 +55,8 @@ import {
   workspaceCommand,
   type WorkspaceSetup,
 } from "./workspace-setup";
+import { readScanUsage } from "./scan-usage";
+import { finalizeScanUsage } from "./usage-completion";
 
 export async function workbenchCommand(
   command: string,
@@ -206,6 +208,7 @@ export async function workbenchCommand(
         command !== "rename-scan" &&
         command !== "set-scan-thread" &&
         command !== "set-scan-cost-limit" &&
+        command !== "finalize-scan-usage" &&
         command !== "severity-classification",
     },
   );
@@ -277,6 +280,10 @@ export async function workbenchCommand(
     if (command === "set-scan-thread") return bindScanThread(database, payload);
     if (command === "set-scan-cost-limit")
       return await setScanCostLimit(database, stateDirectory, payload);
+    if (command === "read-scan-usage")
+      return await readScanUsage(database, stateDirectory, payload);
+    if (command === "finalize-scan-usage")
+      return await finalizeScanUsage(database, stateDirectory, payload);
     if (command === "find-potential-duplicates")
       return findPotentialDuplicates(
         database,
