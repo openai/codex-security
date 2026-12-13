@@ -124,24 +124,3 @@ export function provider(
     ...options,
   });
 }
-
-export function declinedValidation(itemId: string) {
-  return {
-    disposition: "not_applicable" as const,
-    report: "Synthetic decline",
-    provenance: { provider: "continuum", providerVersion: "1" },
-    record: {
-      provider: "continuum",
-      itemId,
-      ...creation("f", "synthetic"),
-      submittedAt: "2026-01-01T00:00:00Z",
-      verdict: "DISCARDED",
-      statusMessage: "Synthetic provider declined validation",
-      severityBefore: "high",
-      severityAfter: "high",
-      reasons: [],
-      claimMatch: "unknown" as const,
-      freshness: { stale: false, reasons: [] },
-    },
-  };
-}

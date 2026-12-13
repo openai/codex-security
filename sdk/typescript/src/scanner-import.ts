@@ -23,77 +23,57 @@ export function optionalArray(value: unknown, label: string): unknown[] {
   return value === undefined ? [] : array(value, label);
 }
 
-// SARIF references descriptors by index, GUID or ID, and components by index,
-// GUID or name.
+// Both components and descriptors use indexes and GUIDs. Only descriptors have IDs.
 function sarifReferences<T>(
   entries: unknown[],
   select: (entry: Record<string, unknown>) => T,
-  key: "id" | "name",
   first = 0,
 ) {
-  type Match = { aliases: string[]; item: T };
-  const refs = new Map<string | number, Match | null>();
-  function aliases(entry: SarifObject) {
-    const names: string[] = [];
-    const guid = entry["guid"];
-    if (typeof guid === "string") names.push("guid:" + guid.toLowerCase());
-    if (typeof entry[key] === "string") names.push(key + ":" + entry[key]);
-    return names;
-  }
+  const refs = new Map<string | number, T>();
   entries.forEach((entry, index) => {
     if (!isRecord(entry)) return;
-    const match = { aliases: aliases(entry), item: select(entry) };
-    refs.set(index + first, match);
-    for (const name of match.aliases)
-      refs.set(name, refs.has(name) ? null : match);
+    const item = select(entry);
+    refs.set(index + first, item);
+    if (typeof entry["guid"] === "string")
+      refs.set("guid:" + entry["guid"].toLowerCase(), item);
+    if (typeof entry["id"] === "string") refs.set("id:" + entry["id"], item);
   });
   return (ref: unknown) => {
-    if (ref === undefined) return refs.get(-1)?.item;
-    if (!isRecord(ref)) return;
-    const index = ref["index"];
-    if (index !== undefined && typeof index !== "number") return;
-    const names = aliases(ref);
-    // An index or GUID can disambiguate a name. All supplied identifiers must agree.
-    const lookup =
-      index !== undefined && index !== -1 ? index : (names[0] ?? index);
-    if (lookup === undefined) return;
-    const match = refs.get(lookup);
-    if (match && names.every((name) => match.aliases.includes(name)))
-      return match.item;
+    const { index, guid, id } = asRecord(ref) ?? {};
+    if (typeof index === "number" && index >= 0) return refs.get(index);
+    if (typeof guid === "string") return refs.get("guid:" + guid.toLowerCase());
+    if (first === -1) return refs.get(-1);
+    return typeof id === "string" ? refs.get("id:" + id) : undefined;
   };
 }
 
-function notificationDescriptors(value: unknown, producer: string) {
+function notificationDescriptors(value: unknown) {
   const tool = asRecord(value);
-  const driver = asRecord(tool?.["driver"]);
   // The driver is the default component (-1); extension indexes start at 0.
   const component = sarifReferences(
-    [driver, ...optionalArray(tool?.["extensions"], "SARIF tool extensions")],
-    (owner) =>
-      sarifReferences(
+    [
+      tool?.["driver"],
+      ...optionalArray(tool?.["extensions"], "SARIF tool extensions"),
+    ],
+    (owner) => ({
+      name: owner["name"],
+      descriptor: sarifReferences(
         optionalArray(owner["notifications"], "SARIF notification descriptors"),
         (entry) => entry,
-        "id",
       ),
-    "name",
+    }),
     -1,
   );
-  return (notice: SarifObject) => {
-    const ref = record(notice["descriptor"], "SARIF notification descriptor");
-    // Some reports include a bare notification ID without a driver catalog.
-    if (
-      ref["toolComponent"] === undefined &&
-      ref["guid"] === undefined &&
-      ref["index"] === undefined &&
-      driver?.["notifications"] === undefined
-    )
-      return;
-    const descriptor = component(ref["toolComponent"])?.(ref);
-    if (!descriptor)
+  return (ref: SarifObject) => {
+    const target = asRecord(ref["toolComponent"]);
+    const owner = component(target);
+    // SARIF 2.1.0 §3.54. A name must agree with the selected component.
+    // Without an index or GUID, even a named reference selects the driver.
+    if (target?.["name"] !== undefined && target["name"] !== owner?.name)
       throw new Error(
-        `${producer} SARIF cannot resolve notification descriptor: ${JSON.stringify(notice)}`,
+        `Inconsistent SARIF notification component name: ${JSON.stringify(target)}`,
       );
-    return descriptor;
+    return owner?.descriptor(ref);
   };
 }
 
@@ -109,10 +89,10 @@ export function validateSarifRun(
     strictExecution: boolean,
   ) {
     let descriptors: ReturnType<typeof notificationDescriptors> | undefined;
-    const resolve = (value: SarifObject) =>
-      value["descriptor"] === undefined
-        ? undefined
-        : (descriptors ??= notificationDescriptors(tool, producer))(value);
+    const resolve = (ref: unknown) =>
+      isRecord(ref)
+        ? (descriptors ??= notificationDescriptors(tool))(ref)
+        : undefined;
     for (const value of values) {
       const invocation = record(value, `${producer} invocation`);
       const successful = invocation["executionSuccessful"];
@@ -141,28 +121,27 @@ export function validateSarifRun(
           `${producer} SARIF contains scan error notifications: ${JSON.stringify(execution)}`,
         );
       const overrides = list("notificationConfigurationOverrides");
-      let levels: Map<SarifObject, unknown> | undefined;
-      function inferredLevel(notice: SarifObject) {
-        const descriptor = resolve(notice);
-        if (!descriptor) return;
-        if (!levels) {
-          levels = new Map();
-          for (const value of overrides) {
-            const override = asRecord(value);
-            const level = asRecord(override?.["configuration"])?.["level"];
-            if (!override || level === undefined) continue;
-            const target = resolve(override);
-            if (target) levels.set(target, level);
-          }
+      const levels = new Map<SarifObject, unknown>();
+      if (
+        overrides.length &&
+        notices.some((n) => asRecord(n)?.["level"] == null)
+      ) {
+        for (const value of overrides) {
+          const override = asRecord(value);
+          const level = asRecord(override?.["configuration"])?.["level"];
+          if (level === undefined) continue;
+          const descriptor = resolve(override?.["descriptor"]);
+          if (descriptor) levels.set(descriptor, level);
         }
-        return (
-          levels.get(descriptor) ??
-          asRecord(descriptor["defaultConfiguration"])?.["level"]
-        );
       }
       for (const value of notices) {
         const notice = record(value, `${producer} notification`);
-        const level = notice["level"] ?? inferredLevel(notice);
+        const descriptor =
+          notice["level"] == null ? resolve(notice["descriptor"]) : undefined;
+        const level =
+          notice["level"] ??
+          (descriptor && levels.get(descriptor)) ??
+          asRecord(descriptor?.["defaultConfiguration"])?.["level"];
         if (level === "error")
           throw new Error(
             `${producer} SARIF contains scan error notifications: ${JSON.stringify(notice)}`,
@@ -181,6 +160,18 @@ export function validateSarifRun(
     if (conversion["invocation"] !== undefined)
       validate([conversion["invocation"]], conversion["tool"], false);
   }
+}
+
+export function scannerPrimaryUrl(
+  value: unknown,
+  scanner: string,
+): string | null {
+  const url = text(value);
+  // The shared evidence contract validates bracketed hosts, including
+  // scoped IPv6 and IPvFuture addresses that URL.canParse rejects.
+  if (url && !URL.canParse(url) && !/^https?:\/\/\[/iu.test(url.trimStart()))
+    throw new Error(`Invalid ${scanner} finding URL.`);
+  return url;
 }
 
 export function text(value: unknown): string | null {
@@ -559,7 +550,8 @@ export function readSarifResults(
   const document = record(input, `${producer} SARIF`);
   if (document["version"] !== "2.1.0")
     throw new Error(`Expected ${producer} SARIF 2.1.0.`);
-  return array(document["runs"], "SARIF runs").flatMap((value) => {
+  const runs = array(document["runs"], "SARIF runs");
+  return runs.flatMap((value, index) => {
     const run = record(value, "SARIF run");
     const tool = record(run["tool"], "SARIF tool");
     const driver = record(tool["driver"], "SARIF driver");
@@ -574,6 +566,14 @@ export function readSarifResults(
     const { results: _results, tool: _tool, ...runContext } = run;
     const { rules: _rules, ...driverContext } = driver;
     const { driver: _driver, ...toolContext } = tool;
+    // endorctl emits only its driver identity when it has no findings.
+    if (producer === "Endor" && runs.length === 1 && !("results" in run)) {
+      const { name: _name, semanticVersion, ...rest } = driverContext;
+      const extra = [runContext, toolContext, rest].some(
+        (fields) => Object.keys(fields).length,
+      );
+      if (!extra && !("rules" in driver) && text(semanticVersion)) return [];
+    }
     if (snyk) runContext["tool"] = toolContext;
     documentContext ??= documentMetadata(document);
     const context = {
@@ -586,11 +586,8 @@ export function readSarifResults(
       document: documentContext,
       selectRun: sarifRunContextSelector(runContext),
     };
-    const label = snyk ? "SARIF" : producer;
-    return optionalArray(run["results"], `${label} results`).map((result) => ({
-      result,
-      context,
-    }));
+    const path = `${producer} SARIF runs[${index}].results`;
+    return array(run["results"], path).map((result) => ({ result, context }));
   });
 }
 

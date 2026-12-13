@@ -14,6 +14,15 @@ import {
   sep,
 } from "node:path";
 
+/** These credentials are consumed by the host, never by child processes. */
+export function isHostCredential(name: string): boolean {
+  const key = name.toUpperCase();
+  return (
+    key === "CODEX_SECURITY_EMBEDDINGS_API_KEY" ||
+    key === "TENZAI_SERVICE_ACCOUNT_TOKEN"
+  );
+}
+
 export interface TrustedExecutable {
   executable: string;
   environment: Record<string, string | undefined>;
@@ -288,7 +297,8 @@ export async function inspectTrustedExecutable(
 
   const sanitizedEnvironment = { ...environment };
   for (const name of Object.keys(sanitizedEnvironment)) {
-    if (name.toUpperCase() === "PATH") delete sanitizedEnvironment[name];
+    if (name.toUpperCase() === "PATH" || isHostCredential(name))
+      delete sanitizedEnvironment[name];
   }
   const filteredPath =
     (windows ? undefined : view?.path) ??

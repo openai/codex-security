@@ -112,7 +112,7 @@
           "minLength": 1
         },
         "validation": {
-          "description": "Optional host-side follow-up validation provider. Omit to use Codex static validation.",
+          "description": "Host-side validation settings. Configure one or both providers. Omit provider to require an explicit choice for external validation.",
           "type": "object",
           "properties": {
             "provider": { "type": "string", "minLength": 1 },
@@ -132,9 +132,23 @@
               },
               "required": ["environment_id"],
               "additionalProperties": false
+            },
+            "tenzai": {
+              "type": "object",
+              "properties": {
+                "target_url": { "type": "string", "minLength": 1 },
+                "application_id": { "type": "string", "minLength": 1 },
+                "wait_minutes": {
+                  "type": "number",
+                  "exclusiveMinimum": 0,
+                  "maximum": 240
+                },
+                "console_base_url": { "type": "string", "minLength": 1 }
+              },
+              "required": ["target_url", "application_id"],
+              "additionalProperties": false
             }
           },
-          "required": ["provider"],
           "additionalProperties": false
         },
         "deep": {
