@@ -1,18 +1,17 @@
 import { execFile, execFileSync } from "node:child_process";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { bundledMcpServerUrl } from "../import-module.ts";
 
-export const installedPlugin = fileURLToPath(
-  new URL("../", bundledMcpServerUrl),
-);
-export const workbenchPath = fileURLToPath(
-  new URL("../scripts/workbench_db.mjs", bundledMcpServerUrl),
-);
-export const helpersPath = fileURLToPath(
-  new URL("helpers.mjs", bundledMcpServerUrl),
-);
+export const pluginRootOverride = process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT;
+export const installedPlugin = pluginRootOverride
+  ? resolve(pluginRootOverride)
+  : resolve(
+      import.meta.dirname,
+      "../../../../../sdk/typescript/_bundled_plugin",
+    );
+export const serverPath = join(installedPlugin, "mcp/server.mjs");
+export const helpersPath = join(installedPlugin, "mcp/helpers.mjs");
+export const workbenchPath = join(installedPlugin, "scripts/workbench_db.mjs");
 
 export function runHelper(command: string, ...args: string[]) {
   return promisify(execFile)(process.execPath, [helpersPath, command, ...args]);

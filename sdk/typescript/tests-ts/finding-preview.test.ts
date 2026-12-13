@@ -12,48 +12,24 @@ const fixture = fileURLToPath(
     import.meta.url,
   ),
 );
-// Source-scope scenarios exercise many native Git commands on Windows.
-const timeout = process.platform === "win32" ? 180_000 : 30_000;
-const scenarios = {
-  boundaries: "reads only the immutable source objects selected for the scan",
-  aliases:
-    "keeps captured filesystem aliases usable after their source paths disappear",
-  descendant_aliases:
-    "requires distinct filesystem witnesses for colliding descendants",
-  replacements: "reads saved objects after replacement refs change",
-  replacement_filters:
-    "avoids working-tree filters when registering a committed-ref scan",
-  replacement_snapshot:
-    "omits source authority when replacement refs changed the scanned tree",
-  working_tree_excerpt:
-    "omits stale committed excerpts for working-tree diff scans",
-  indexed_scopes: "indexes Git names once for large explicit scope lists",
-  display_locations:
-    "selects source excerpts from the displayed finding locations",
-  selected_redirects: "rejects source scope through a selected directory link",
-  unsafe_locations: "rejects unsafe finding locations before invoking Git",
-  alias_evidence:
-    "rejects links and reparse points as filesystem alias evidence",
-  worktrees:
-    "keeps subdirectory and linked-worktree targets bound to their selected tree",
-};
-const writers = ["workspace", "prompt", "headless", "deep", "cli"].map(
-  (writer) =>
-    [
-      `writer_${writer}`,
-      `records source authority through the ${writer} scan-start path`,
-    ] as const,
-);
-
 function runFixture(...args: string[]) {
-  execFileSync("node", ["--experimental-strip-types", fixture, ...args], {
-    stdio: "pipe",
-  });
+  execFileSync(
+    "node",
+    [
+      "--experimental-strip-types",
+      "--test-reporter=spec",
+      "--test-reporter-destination=stderr",
+      fixture,
+      ...args,
+    ],
+    {
+      stdio: "pipe",
+    },
+  );
 }
 
-for (const [scenario, name] of [...Object.entries(scenarios), ...writers]) {
-  test(name, () => runFixture(scenario), timeout);
-}
+// Source-scope scenarios exercise many native Git commands on Windows.
+test("source-scope capture and finding previews", () => runFixture(), 180_000);
 
 test(
   "source-scope upgrade rolls back conflicting history and preserves version-42 scans",
@@ -114,5 +90,5 @@ test(
     migrate("upgrade");
     expect(snapshot()).toEqual(upgraded);
   },
-  timeout,
+  process.platform === "win32" ? 180_000 : 30_000,
 );

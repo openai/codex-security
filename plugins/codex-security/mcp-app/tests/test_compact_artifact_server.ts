@@ -10,10 +10,10 @@ import { gitText } from "../scripts/git.mjs";
 import {
   artifactFixture,
   owner,
-  pluginRoot,
   type ArtifactClient,
   type ScanClaim,
 } from "./artifact-server-fixture.ts";
+import { installedPlugin as pluginRoot } from "./support/commands.ts";
 import { finding, workerDraft } from "./scan-draft-fixture.ts";
 import { readJson, snapshotScanDraft } from "./support/json.ts";
 

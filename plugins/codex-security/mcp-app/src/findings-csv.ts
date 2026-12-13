@@ -76,7 +76,7 @@ const FINDING_FIELDS = [
   "Technical details",
 ];
 
-// Python's csv.field_size_limit and AVIT limits count Unicode code points.
+// CSV fields and AVIT application values are limited by Unicode code points.
 function tooLong(value: string, limit: number): boolean {
   return (
     value.length > limit &&

@@ -1,14 +1,11 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { cp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
-import { join, relative, resolve } from "node:path";
+import { join, relative } from "node:path";
 import test from "node:test";
+import { installedPlugin } from "./support/commands.ts";
 import { startRpcServer } from "./support/rpc-server.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
-
-const source =
-  process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT ??
-  resolve(import.meta.dirname, "../../../../sdk/typescript/_bundled_plugin");
 
 test("repeated MCP launches leave the installed plugin unchanged", async (t) => {
   const runtime = await temporaryDirectory(
@@ -17,7 +14,7 @@ test("repeated MCP launches leave the installed plugin unchanged", async (t) => 
   );
   t.after(() => rm(runtime, { recursive: true, force: true }));
   const output = join(runtime, "plugin with spaces");
-  await cp(source, output, {
+  await cp(installedPlugin, output, {
     recursive: true,
   });
   const windows = process.platform === "win32";

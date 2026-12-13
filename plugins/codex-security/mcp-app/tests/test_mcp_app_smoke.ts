@@ -1,5 +1,10 @@
 import { continuumAssessmentVersion } from "../src/standalone-validation.ts";
 import { finding, workerDraft } from "./scan-draft-fixture.ts";
+import {
+  helpersPath,
+  installedPlugin as pluginRoot,
+  serverPath,
+} from "./support/commands.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import { gitText } from "../scripts/git.mjs";
@@ -11,7 +16,6 @@ import { execFileSync } from "node:child_process";
 import { hash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
-  chmod,
   mkdir,
   readFile,
   realpath,
@@ -49,10 +53,6 @@ const sdkRoot = path.resolve(mcpAppRoot, "../../../sdk/typescript");
 const includesSdkValidation =
   existsSync(path.join(sdkRoot, "src/plugin-validation.ts")) &&
   existsSync(path.join(sdkRoot, "node_modules"));
-const pluginRoot = process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT
-  ? path.resolve(process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT)
-  : path.join(sdkRoot, "_bundled_plugin");
-const serverPath = path.join(pluginRoot, "mcp", "server.mjs");
 
 const windows = process.platform === "win32";
 const startDeep = "start_codex_security_deep_scan";
@@ -1115,7 +1115,7 @@ test("workspace setup, prompt launch and inventory preserve literal scope and ta
   }
   const inventoryPath = path.join(root, "in_scope_files.txt");
   execFileSync(process.execPath, [
-    path.join(pluginRoot, "mcp", "helpers.mjs"),
+    helpersPath,
     "generate-in-scope-files",
     "--repo",
     canonicalTarget,

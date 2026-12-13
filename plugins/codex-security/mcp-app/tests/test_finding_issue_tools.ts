@@ -13,20 +13,19 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import type { TextContent } from "@modelcontextprotocol/sdk/types.js";
 import { applicationRoot, buildServer } from "./build-server.ts";
+import {
+  installedPlugin,
+  pluginRootOverride,
+  serverPath,
+} from "./support/commands.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
 const pluginRoot = path.resolve(applicationRoot, "..");
-const runtimePluginRoot = process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT
-  ? path.resolve(process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT)
-  : path.resolve(applicationRoot, "../../../sdk/typescript/_bundled_plugin");
 const root = await temporaryDirectory("codex-security-finding-issues-mcp-");
 const scanDirectory = path.join(root, "scan");
 const stateDirectory = path.join(root, "state");
-const native =
-  process.platform === "linux" && !process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT;
-const bundle = native
-  ? path.join(runtimePluginRoot, "mcp", "server.mjs")
-  : path.join(root, "server.cjs");
+const native = process.platform === "linux" && !pluginRootOverride;
+const bundle = native ? serverPath : path.join(root, "server.cjs");
 const client = new Client({ name: "finding-issues-test", version: "1.0.0" });
 
 try {
@@ -42,7 +41,7 @@ try {
       env: {
         ...process.env,
         ...(native && { PATH: "" }),
-        CODEX_SECURITY_PLUGIN_ROOT: runtimePluginRoot,
+        CODEX_SECURITY_PLUGIN_ROOT: installedPlugin,
         CODEX_SECURITY_STATE_DIR: stateDirectory,
       } as Record<string, string>,
     }),

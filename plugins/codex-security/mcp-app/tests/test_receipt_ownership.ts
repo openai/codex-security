@@ -24,7 +24,12 @@ import {
   fixtureRun,
   runCoordinator,
 } from "./deep_scan_coordinator_fixture.ts";
-import { finding, scanId, workerDraft } from "./scan-draft-fixture.ts";
+import {
+  finding,
+  reviewSurface,
+  scanId,
+  workerDraft,
+} from "./scan-draft-fixture.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 
 const { scanCoverage } = await importSource(
@@ -297,6 +302,35 @@ test("applying a file scope to inherited findings checkpoints the same trusted e
   assert.deepEqual((await f.readCoverage()).surfaces[0].receiptRefs, [ref]);
 });
 
+// The legacy writer saved both findings before applying the final scope filter.
+function legacyReceipts(ref: string, id = scanId, outside = "other/route.ts") {
+  function observation() {
+    return {
+      scanId: id,
+      findings: [finding("retained", "src/route.ts")],
+      coverage: {
+        completeness: "complete",
+        surfaces: [
+          {
+            ...reviewSurface(
+              "reviewed-route",
+              "Reviewed route",
+              "no_issue_found",
+              [ref],
+            ),
+            provenance: { scanReceiptRefs: [ref] },
+          },
+        ],
+        explicitExclusions: [],
+        deferred: [],
+      },
+    };
+  }
+  const checkpoint = observation();
+  checkpoint.findings.push(finding("outside", outside));
+  return { checkpoint, result: observation() };
+}
+
 for (const [scenario, resultIsNewer] of [
   ["scoped", true],
   ["wrong scope", true],
@@ -306,20 +340,15 @@ for (const [scenario, resultIsNewer] of [
 ] as const) {
   test(`legacy worker receipt ownership: ${scenario} (${resultIsNewer ? "newer result" : "tied observations"})`, async () => {
     const f = await fixture();
-    // Captured from the writer before it checkpointed the final scope filter.
-    const legacy = await readJson(
-      import.meta.dirname,
-      "fixtures/legacy-scoped-worker-receipts.json",
-    );
     const ref = "artifacts/evidence.txt";
+    const { checkpoint, result } = legacyReceipts(ref);
     await receipt(f.root, ref, "Shared evidence\n");
     await receipt(f.workerRoot, ref, "Unrelated local evidence\n");
-    await saveScanDraftCheckpoint(f.worker, legacy.checkpoint);
-    const result = legacy.result;
+    await saveScanDraftCheckpoint(f.worker, checkpoint);
     if (scenario === "changed finding")
       result.findings[0].title = "Changed finding";
     if (scenario === "changed coverage")
-      result.coverage.surfaces[0].notes = "Changed review";
+      Object.assign(result.coverage.surfaces[0], { notes: "Changed review" });
     await writeFile(
       path.join(f.workerRoot, "result.json"),
       JSON.stringify(result),
@@ -368,15 +397,11 @@ for (const [fileScope, localReceipt] of [
     executor.run = async (request) => {
       const result = await run(request);
       if (request.kind === "discovery") {
-        const legacy = await readJson(
-          import.meta.dirname,
-          "fixtures/legacy-scoped-worker-receipts.json",
+        const legacy = legacyReceipts(
+          ref,
+          fixture.run.scanId,
+          fileScope ? "src/route.ts/generated" : undefined,
         );
-        if (fileScope)
-          legacy.checkpoint.findings[1].locations[0].path =
-            "src/route.ts/generated";
-        legacy.checkpoint.scanId = fixture.run.scanId;
-        legacy.result.scanId = fixture.run.scanId;
         await receipt(fixture.run.scanDir, ref, "Shared evidence\n");
         if (localReceipt)
           await receipt(

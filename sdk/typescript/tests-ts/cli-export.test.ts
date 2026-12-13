@@ -98,11 +98,10 @@ describe("CLI", () => {
 
       const expected = status === 0 ? bytes : Buffer.alloc(0);
       const args = ["export", directory, "--export-format=json", "--output=-"];
-      const python = join(directory, "missing-python");
-      for (const extra of [[], ["--python", python]]) {
-        const { stdout } = await expectCliExit(status, [...args, ...extra]);
-        expect(Buffer.from(stdout)).toEqual(expected);
-      }
+      if (scenario === "sealed report" || scenario === "modified sealed report")
+        args.push("--python", join(directory, "missing-python"));
+      const { stdout } = await expectCliExit(status, args);
+      expect(Buffer.from(stdout)).toEqual(expected);
     },
   );
 

@@ -6,6 +6,7 @@ import { chmod, mkdir, rm, symlink, watch, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import type { DeepScanRunState } from "../src/deep-scan/types.js";
+import { decodePosixBytes } from "../src/helpers/posix-path.ts";
 import {
   createCoordinator,
   eventually,
@@ -204,9 +205,6 @@ test(
   { skip: process.platform === "win32" },
   async () => {
     const { run } = await fixtureRun();
-    const { decodePosixBytes } = await importSource(
-      "src/helpers/posix-path.ts",
-    );
     const name =
       process.platform === "darwin" ? Buffer.from("雪") : Buffer.from([0xff]);
     const directory = Buffer.concat([Buffer.from(run.targetPath + "/"), name]);

@@ -16,12 +16,12 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { mock } from "node:test";
-import { importSource } from "./import-module.ts";
+import { beforeEach, test } from "node:test";
+import { importSource, syncBuiltinMocks } from "./import-module.ts";
+import { replaceEnvironment } from "./support/fake-codex-source.ts";
 import { workbenchPath } from "./support/commands.ts";
 import {
   applyMigrations,
@@ -29,8 +29,6 @@ import {
 } from "./workbench-database-fixture.ts";
 
 const [, , scenario, ...args] = process.argv;
-delete process.env.GIT_NO_REPLACE_OBJECTS;
-delete process.env.GIT_REPLACE_REF_BASE;
 
 if (scenario === "migrate") {
   const [path, , step] = args;
@@ -55,10 +53,30 @@ const { cleanWorktreeDigest, scanSource } = (await importSource(
   "src/workbench/scan-source.ts",
 )) as typeof import("../src/workbench/scan-source.ts");
 type Scan = Parameters<typeof scanSource>[0];
-const root = realpathSync(mkdtempSync(join(tmpdir(), "source-scopes-")));
-const repo = join(root, "repository");
-const state = join(root, "state");
-const scanRoot = join(root, "scans");
+
+// The tests run serially because Git reads process-wide settings.
+let root: string;
+let repo: string;
+beforeEach((t) => {
+  if (!("after" in t)) return;
+  root = realpathSync(mkdtempSync(join(tmpdir(), "source-scopes-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  // Git for Windows requires an actual file for the isolated global config.
+  const config = join(root, "global.gitconfig");
+  writeFileSync(config, "", { flag: "wx" });
+  t.after(
+    replaceEnvironment({
+      GIT_CONFIG_GLOBAL: config,
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_NO_REPLACE_OBJECTS: undefined,
+      GIT_REPLACE_REF_BASE: undefined,
+    }),
+  );
+  repo = join(root, "repository");
+  mkdirSync(repo);
+  git("init", "--quiet");
+});
+
 const git = (...args: string[]) => runGit(args);
 function runGit(args: string[], input?: string) {
   return execFileSync(
@@ -125,7 +143,7 @@ function command(args: string[], fail = false, env: NodeJS.ProcessEnv = {}) {
       ...process.env,
       ...env,
       CODEX_HOME: join(root, "codex-home"),
-      CODEX_SECURITY_STATE_DIR: state,
+      CODEX_SECURITY_STATE_DIR: join(root, "state"),
     },
   });
   if (result.error) throw result.error;
@@ -138,7 +156,7 @@ function command(args: string[], fail = false, env: NodeJS.ProcessEnv = {}) {
 }
 
 function savedScan(id: string | null = null) {
-  const db = new DatabaseSync(join(state, "workbench.sqlite3"));
+  const db = new DatabaseSync(join(root, "state", "workbench.sqlite3"));
   try {
     const rows = db
       .prepare(
@@ -178,7 +196,7 @@ function register(
   return { record, result, recipe };
 }
 
-function boundaries() {
+test("reads only the immutable source objects selected for the scan", (t) => {
   for (const [path, content] of Object.entries({
     "src/public.ts": "public source",
     "src/support.ts": "support source",
@@ -244,8 +262,8 @@ function boundaries() {
   rmSync(join(repo, "src"), { recursive: true });
   assert.equal(excerpt(selected, "src/nested/child.ts"), "1  nested source");
 
-  const spy = mock.method(childProcess, "execFileSync");
-  syncBuiltinESMExports();
+  const spy = t.mock.method(childProcess, "execFileSync");
+  syncBuiltinMocks(t);
   assert.equal(excerpt(selected, "src/public.ts"), "1  public source");
   for (const operation of ["ls-tree", "cat-file"]) {
     const reads = spy.mock.calls.filter(
@@ -266,9 +284,9 @@ function boundaries() {
     throw Error("Unavailable object");
   });
   assert.equal(excerpt(selected, "src/public.ts"), null);
-}
+});
 
-function replacements() {
+test("reads saved objects after replacement refs change", () => {
   for (const group of ["selected", "private"]) {
     write(group + ".ts", group + " source\n");
     write(group + "/public.ts", group + " directory\n");
@@ -286,9 +304,9 @@ function replacements() {
   assert.equal(excerpt(files, "selected.ts"), "1  selected source");
   assert.equal(excerpt(dirs, "selected/public.ts"), "1  selected directory");
   assert.deepEqual(records(scan(revision, ["selected.ts", "selected"])), []);
-}
+});
 
-function replacementFilters() {
+test("avoids working-tree filters when registering a committed-ref scan", () => {
   write("tracked.ts", "synthetic source\n");
   write(".gitattributes", "tracked.ts filter=scope_probe\n");
   const revision = commit();
@@ -321,9 +339,9 @@ function replacementFilters() {
   assert.equal(existsSync(marker), false);
   assert.deepEqual(records(record), []);
   assert.deepEqual(JSON.parse(record.recipe!), recipe);
-}
+});
 
-function replacementSnapshot() {
+test("omits source authority when replacement refs changed the scanned tree", () => {
   write("src/public.ts", "historical source\n");
   write("src/removed.ts", "historical-only source\n");
   const historical = commit();
@@ -343,23 +361,23 @@ function replacementSnapshot() {
     assert.equal(excerpt(legacy(record), "src/removed.ts"), null);
     git("replace", "--delete", historical);
   }
-}
+});
 
-function indexedScopes() {
+test("indexes Git names once for large explicit scope lists", (t) => {
   const selected = Array.from({ length: 256 }, (_, i) => "source-" + i + ".ts");
   for (const name of selected) write(name, "synthetic source\n");
   const revision = commit();
-  const spy = mock.method(childProcess, "execFileSync");
-  syncBuiltinESMExports();
+  const spy = t.mock.method(childProcess, "execFileSync");
+  syncBuiltinMocks(t);
   assert.equal(records(scan(revision, selected)).length, selected.length);
   const indexes = spy.mock.calls.filter(
     ({ arguments: [, args] }) =>
       Array.isArray(args) && args.includes("ls-tree"),
   );
   assert.equal(indexes.length, 1);
-}
+});
 
-async function displayLocations() {
+test("selects source excerpts from the displayed finding locations", async () => {
   const { previewLocations, locationLimit } = (await importSource(
     "src/workbench/finding-result.ts",
   )) as typeof import("../src/workbench/finding-result.ts");
@@ -372,34 +390,18 @@ async function displayLocations() {
   const sites = paths.map((path, i) =>
     location(path, i === 8 ? "evidence:root_control" : "evidence"),
   );
-  const db = new DatabaseSync(":memory:");
-  try {
-    db.exec(
-      "CREATE TABLE finding_locations (relative_path TEXT, role TEXT, sort_order INTEGER)",
-    );
-    sites.forEach(({ path, role }, i) =>
-      db
-        .prepare("INSERT INTO finding_locations VALUES (?,?,?)")
-        .run(path, role, i),
-    );
-    const shown = db
-      .prepare(
-        "SELECT relative_path, role FROM finding_locations ORDER BY sort_order LIMIT ?",
-      )
-      .all(locationLimit)
-      .map((row) => location(String(row.relative_path), String(row.role)));
-    const result = previewLocations(source(record), shown)!;
-    assert.deepEqual(
-      result.locations.map((item) => item.path),
-      paths.slice(0, 8),
-    );
-    assert.equal(result.sourceExcerpt, "1  source 0");
-  } finally {
-    db.close();
-  }
-}
+  const result = previewLocations(
+    source(record),
+    sites.slice(0, locationLimit),
+  )!;
+  assert.deepEqual(
+    result.locations.map((item) => item.path),
+    paths.slice(0, 8),
+  );
+  assert.equal(result.sourceExcerpt, "1  source 0");
+});
 
-function selectedRedirects() {
+test("rejects source scope through a selected directory link", () => {
   write(".gitignore", "/selected/link\n");
   write("selected/public.ts", "selected source\n");
   write("private/secret.ts", "private source\n");
@@ -422,9 +424,9 @@ function selectedRedirects() {
     excerpt(scan(revision, ["private"]), "private/secret.ts"),
     "1  private source",
   );
-}
+});
 
-function workingTreeExcerpt() {
+test("omits stale committed excerpts for working-tree diff scans", () => {
   write("source.ts", "old committed source\n");
   const revision = commit();
   write("source.ts", "new working-tree source\n");
@@ -440,9 +442,9 @@ function workingTreeExcerpt() {
   assert.equal(excerpt(legacy(record), "source.ts"), null);
   const range = register({ ...target, kind: "refs" }).record;
   assert.equal(excerpt(range, "source.ts"), "1  old committed source");
-}
+});
 
-function unsafeLocations() {
+test("rejects unsafe finding locations before invoking Git", () => {
   write("source.ts", "selected source\n");
   const record = scan(commit(), ["."]);
   write("../outside/source.ts", "outside source\n");
@@ -466,7 +468,7 @@ function unsafeLocations() {
     null,
   );
   assert.equal(reads, 0);
-}
+});
 
 function collisionRevision(
   revision: string,
@@ -482,7 +484,7 @@ function collisionRevision(
   );
 }
 
-function aliases() {
+test("keeps captured filesystem aliases usable after their source paths disappear", () => {
   const composed = "café",
     decomposed = composed.normalize("NFD");
   const cases = [
@@ -525,9 +527,9 @@ function aliases() {
     rmSync(upper, { recursive: true });
     assert.deepEqual(records(scan(collision, ["src"])), []);
   }
-}
+});
 
-function descendantAliases() {
+test("requires distinct filesystem witnesses for colliding descendants", () => {
   const pairs = [
     ["foo.ts", "FOO.ts"],
     ["nested/public.ts", "NESTED/public.ts"],
@@ -563,9 +565,9 @@ function descendantAliases() {
   rmSync(selected, { recursive: true });
   for (const path of pairs.flat())
     assert.equal(excerpt(record, "selected/" + path), null);
-}
+});
 
-function aliasEvidence() {
+test("rejects links and reparse points as filesystem alias evidence", () => {
   write("secret.ts", "synthetic source\n");
   write("src/entry.ts", "synthetic source\n");
   const revision = commit();
@@ -580,9 +582,9 @@ function aliasEvidence() {
   renameSync(join(repo, "src"), join(repo, "real"));
   symlinkSync(join(repo, "real"), join(repo, "src"), "junction");
   assert.deepEqual(records(scan(revision, ["src/entry.ts"])), []);
-}
+});
 
-function worktrees() {
+test("keeps subdirectory and linked-worktree targets bound to their selected tree", () => {
   write("nested/src/public.ts", "nested target source\n");
   write("private.ts", "outside target source\n");
   const revision = commit();
@@ -602,9 +604,10 @@ function worktrees() {
     );
     assert.equal(excerpt(saved, "private.ts", linked), null);
   }
-}
+});
 
 function writer(kind: string) {
+  const scanRoot = join(root, "scans");
   write("src/public.ts", "public source\n");
   write("selected.ts", "selected file\n");
   const revision = commit();
@@ -693,33 +696,6 @@ function writer(kind: string) {
   }
 }
 
-const scenarios: Record<string, () => void | Promise<void>> = {
-  boundaries,
-  aliases,
-  descendant_aliases: descendantAliases,
-  replacements,
-  replacement_filters: replacementFilters,
-  replacement_snapshot: replacementSnapshot,
-  working_tree_excerpt: workingTreeExcerpt,
-  indexed_scopes: indexedScopes,
-  display_locations: displayLocations,
-  selected_redirects: selectedRedirects,
-  unsafe_locations: unsafeLocations,
-  alias_evidence: aliasEvidence,
-  worktrees,
-};
-try {
-  // Git for Windows cannot use Node's null device as a config file. Isolate
-  // both fixture commands and workbench subprocesses from host configuration.
-  process.env.GIT_CONFIG_GLOBAL = join(root, "global.gitconfig");
-  process.env.GIT_CONFIG_NOSYSTEM = "1";
-  writeFileSync(process.env.GIT_CONFIG_GLOBAL, "", { flag: "wx" });
-  mkdirSync(repo);
-  git("init", "--quiet");
-  if (scenario.startsWith("writer_")) writer(scenario.slice("writer_".length));
-  else await scenarios[scenario]();
-} finally {
-  mock.restoreAll();
-  syncBuiltinESMExports();
-  rmSync(root, { recursive: true, force: true });
-}
+for (const kind of ["workspace", "prompt", "headless", "deep", "cli"])
+  test(`records source authority through the ${kind} scan-start path`, () =>
+    writer(kind));

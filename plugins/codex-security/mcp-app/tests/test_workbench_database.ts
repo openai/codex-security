@@ -1378,7 +1378,7 @@ test("Node installs additive evidence columns without overwriting partially reco
   );
 });
 
-test("Repeated upgrades migrate repository previews without losing receipts or history", async (t) => {
+test("Repeated upgrades migrate repository previews without losing receipts or history", async () => {
   const checks: { path: string; check: () => void }[] = [];
   // Published schema version, followed by the historical identity migration range if installed.
   const fixtures: [string, number, number?, number?][] = [

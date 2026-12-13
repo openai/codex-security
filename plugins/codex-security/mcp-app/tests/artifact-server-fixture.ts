@@ -5,15 +5,12 @@ import path from "node:path";
 import type { TestContext } from "node:test";
 import type { TextContent } from "@modelcontextprotocol/sdk/types.js";
 import { startMcpClient } from "./support/mcp-client.ts";
-import { workbenchPath } from "./support/commands.ts";
+import {
+  serverPath as installedServerPath,
+  workbenchPath,
+} from "./support/commands.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
-export const pluginRoot = process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT
-  ? path.resolve(process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT)
-  : path.resolve(
-      import.meta.dirname,
-      "../../../../sdk/typescript/_bundled_plugin",
-    );
 export const owner = "artifact-owner";
 export type ScanClaim = {
   scanId: string;
@@ -68,14 +65,9 @@ function tools(client: Client) {
   };
 }
 
-const packaged = {
-  pluginRoot,
-  serverPath: path.join(pluginRoot, "mcp", "server.mjs"),
-};
-
 export async function artifactFixture(
   t: TestContext,
-  { pluginRoot, serverPath } = packaged,
+  { serverPath = installedServerPath } = {},
 ) {
   const root = await temporaryDirectory("artifact-mcp-", true);
   const repo = path.join(root, "repository");

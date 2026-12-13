@@ -58,8 +58,6 @@ import {
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { rootCertificates } from "node:tls";
-import { fileURLToPath } from "node:url";
-import { importSource } from "./import-module.ts";
 
 import type {
   CodexWorkerDiagnostic,
@@ -2392,7 +2390,7 @@ async function testSetupExitDiagnosticsRemainRetryable() {
 
 async function testMalformedCommandEventsRemainRetryable() {
   const output = "Request blocked by cyberPolicy.";
-  await withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
+  await withWorkerFixture(async (_fixture, promptPath, workingDirectory) => {
     await writeFile(
       promptPath,
       `MALFORMED_COMMAND_EVENT\n${JSON.stringify(output)}\n`,
@@ -2499,7 +2497,7 @@ function runWorker(
 }
 
 async function runFixtureWorker(prompt: string, subagents = 0) {
-  return withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
+  return withWorkerFixture(async (_fixture, promptPath, workingDirectory) => {
     await writeFile(promptPath, `${prompt}\n`);
     return await runWorker(promptPath, workingDirectory, { subagents });
   });

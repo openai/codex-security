@@ -230,7 +230,6 @@ const distModules = [
   "deduplication/deduplication",
   "finding-retrieval",
   "contract-values",
-  "contract-json",
   "workbench-arguments",
   "executable-path",
   "finding-workflow",

@@ -2,11 +2,7 @@ import assert from "node:assert/strict";
 import { buffer } from "node:stream/consumers";
 import { finished } from "node:stream/promises";
 import { test } from "node:test";
-import { importSource } from "./import-module.ts";
-
-const { createZstdDecompress } = await importSource(
-  "src/session-decompression.ts",
-);
+import { createZstdDecompress } from "../src/session-decompression.ts";
 
 // One frame containing 128 KiB of "a", compressed with Zstandard level 3.
 const frame = Buffer.from("KLUv/aAAAAIAVQAAEGFhAQD7/znAAg==", "base64");

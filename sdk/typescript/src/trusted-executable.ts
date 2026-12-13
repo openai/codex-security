@@ -1,6 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { constants } from "node:fs";
-import { pathToFileURL } from "node:url";
 import { access, realpath, stat } from "node:fs/promises";
 import {
   basename,
@@ -46,9 +45,8 @@ function canonicalRoot(root: string): Promise<string> {
 }
 
 async function bundledToolHelpers() {
-  const { bundledPluginRoot } = await import("./bundled-plugin.js");
-  const path = join(await bundledPluginRoot(), "mcp/helpers.mjs");
-  return (await import(pathToFileURL(path).href)).default;
+  const { contractHelper } = await import("./bundled-plugin.js");
+  return contractHelper();
 }
 
 export async function trustedHostPathResolver(
@@ -108,16 +106,6 @@ export function campaignExecutable(
       ).environment;
     return command;
   });
-}
-
-/** Host launchers and the workbench inherit the same Git search path as checkout. */
-export function campaignCommandEnvironment(
-  environment: Record<string, string | undefined>,
-): Promise<Record<string, string | undefined>> | undefined {
-  if (!campaignScope.getStore()) return undefined;
-  return inspectTrustedExecutable("git", environment, []).then(
-    (command) => command.environment,
-  );
 }
 
 function searchPath(

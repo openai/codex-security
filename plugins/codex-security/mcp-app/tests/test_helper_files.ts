@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import nodeFs, { promises as fs } from "node:fs";
-import { mkdir, rm, symlink } from "node:fs/promises";
+import { mkdir, symlink } from "node:fs/promises";
 import { join, toNamespacedPath } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { after, test, type TestContext } from "node:test";
+import { expandHome } from "../src/helpers/resolve-security-md.ts";
+import { sqliteFilename } from "../src/windows-path.ts";
 import {
   bundledMcpUrl,
   bundledMcpDefine,
@@ -23,12 +25,6 @@ const { resolvedPathText } = (await importSource(
     define,
   },
 )) as typeof import("../src/helpers/helper-files.ts");
-const { expandHome } = (await importSource(
-  "src/helpers/resolve-security-md.ts",
-)) as typeof import("../src/helpers/resolve-security-md.ts");
-const { sqliteFilename } = (await importSource(
-  "src/windows-path.ts",
-)) as typeof import("../src/windows-path.ts");
 const directories = createTemporaryDirectories(true);
 after(() => directories.cleanup());
 

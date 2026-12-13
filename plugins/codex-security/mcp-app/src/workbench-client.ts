@@ -103,7 +103,7 @@ export async function savedScanCommand(
       (_key, value) =>
         typeof value === "string" ? value.toWellFormed() : value,
     );
-    const result = await executeWorkbench([command], input, { signal });
+    const result = await executeWorkbench(command, input, signal);
     if (command === "rename-scan" || result.requiresCompatibility !== true)
       return result;
   }
@@ -111,14 +111,10 @@ export async function savedScanCommand(
   return fallback ? fallback(args) : runWorkbench(args, stdin, { signal });
 }
 
-interface WorkbenchOptions {
-  signal?: AbortSignal;
-}
-
 export async function runWorkbench(
   args: string[],
   input?: string | Buffer,
-  options: WorkbenchOptions = {},
+  options: { signal?: AbortSignal } = {},
 ): Promise<JsonObject> {
   const { stateDirectory, configuredState } = statePath(PLUGIN_ROOT);
   return executeWorkbench(
@@ -131,8 +127,7 @@ export async function runWorkbench(
         ? { inputBase64: input.toString("base64") }
         : { input }),
     }),
-    options,
-    "workbench-cli",
+    options.signal,
   );
 }
 
@@ -148,10 +143,8 @@ function workbenchExitMessage(error: unknown, command: string) {
     return `${operation} exited with code ${error.code}.`;
 }
 
-function workbenchTimeout(args: string[], native: boolean): number {
-  const contextHandoff =
-    args[0] === "mark-handoff-delivered" &&
-    (native || args.includes("--return-context"));
+function workbenchTimeout(command: string, returnsContext: boolean): number {
+  const contextHandoff = command === "mark-handoff-delivered" && returnsContext;
   const longRunningCommand = [
     "begin-deep-scan",
     "cancel-scan",
@@ -178,23 +171,27 @@ function workbenchTimeout(args: string[], native: boolean): number {
     "start-prompt-only-scan",
     "start-scan",
     "upsert-deep-scan-worker",
-  ].includes(args[0] ?? "");
+  ].includes(command);
   return contextHandoff || longRunningCommand ? 300_000 : 30_000;
 }
 
 async function executeWorkbench(
-  args: string[],
-  input?: string | Buffer,
-  options: WorkbenchOptions = {},
-  command = args[0],
+  request: PayloadCommand | string[],
+  input: string,
+  signal?: AbortSignal,
 ): Promise<JsonObject> {
-  const timeout = workbenchTimeout(args, command !== "workbench-cli");
+  const native = typeof request === "string";
+  const command = native ? request : request[0];
+  const timeout = workbenchTimeout(
+    command,
+    native || request.includes("--return-context"),
+  );
   const execution = execFileAsync(
     process.execPath,
     [
       "--disable-warning=ExperimentalWarning",
       join(PLUGIN_ROOT, "mcp", "helpers.mjs"),
-      command!,
+      native ? request : "workbench-cli",
     ],
     {
       cwd: PLUGIN_ROOT,
@@ -207,7 +204,7 @@ async function executeWorkbench(
       encoding: "utf8" as const,
       maxBuffer: Infinity,
       timeout,
-      signal: options.signal,
+      signal,
     },
   );
   execution.child.stdin!.on("error", () => {
@@ -223,11 +220,11 @@ async function executeWorkbench(
       error.signal === "SIGTERM"
     ) {
       throw new Error(
-        `Codex Security workbench ${args[0]} timed out after ${timeout / 1000} seconds: ${error.message}`,
+        `Codex Security workbench ${command} timed out after ${timeout / 1000} seconds: ${error.message}`,
         { cause: error },
       );
     }
-    const message = workbenchExitMessage(error, args[0]);
+    const message = workbenchExitMessage(error, command);
     if (message) throw new Error(message, { cause: error });
     throw error;
   });
