@@ -564,22 +564,23 @@ function assertMissingReceipt(
   );
 }
 
-test("malformed archived ownership cannot adopt shared evidence on replay", async () => {
-  const f = await fixture();
-  const ref = "artifacts/evidence.txt";
-  await receipt(f.root, ref, "Unrelated");
-  await saveScanDraftCheckpoint(
-    f.worker,
-    draft([ref], { provenance: { scanReceiptRefs: ref } }),
-  );
-  const archive = path.resolve(f.workerRoot, "../attempts/attempt-01");
-  await archiveDirectory(f.workerRoot, archive);
-  const recovered = await recoverCoverage(f, false, 2);
-  assertMissingReceipt(recovered, [
-    path.relative(f.root, archive).split(path.sep).join("/") + "/" + ref,
-  ]);
-  await assert.rejects(f.write(workerDraft([])), /scanReceiptRefs/);
-});
+for (const ownership of ["artifacts/evidence.txt", null])
+  test(`malformed archived ownership (${ownership}) cannot adopt shared evidence on replay`, async () => {
+    const f = await fixture();
+    const ref = "artifacts/evidence.txt";
+    await receipt(f.root, ref, "Unrelated");
+    await saveScanDraftCheckpoint(
+      f.worker,
+      draft([ref], { provenance: { scanReceiptRefs: ownership } }),
+    );
+    const archive = path.resolve(f.workerRoot, "../attempts/attempt-01");
+    await archiveDirectory(f.workerRoot, archive);
+    const recovered = await recoverCoverage(f, false, 2);
+    assertMissingReceipt(recovered, [
+      path.relative(f.root, archive).split(path.sep).join("/") + "/" + ref,
+    ]);
+    await assert.rejects(f.write(workerDraft([])), /scanReceiptRefs/);
+  });
 
 test("losing a local receipt cannot silently approve a review using unrelated shared evidence", async () => {
   const f = await fixture();

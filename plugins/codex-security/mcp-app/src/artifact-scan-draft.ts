@@ -1,8 +1,11 @@
+import { workbenchArgs } from "./workbench-arguments.js";
+import { AsyncLock } from "./async-lock.js";
 import type { JsonObject } from "./types.js";
 import { contractJson } from "./contract-json.js";
 import {
   normalizedScanRelativePath,
   safeRelativePath,
+  sha256Text,
 } from "./contract-values.js";
 import {
   coverageReceiptComponents,
@@ -15,13 +18,16 @@ import { promises as fs } from "node:fs";
 import { basename, dirname, join, posix, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import * as z from "zod/v4";
-import type { ArtifactContext } from "./artifact-context.js";
-import type { RunArtifactWorkbench } from "./artifact-context.js";
+import type {
+  ArtifactContext,
+  RunArtifactWorkbench,
+} from "./artifact-context.js";
 import {
   artifactDestination,
   artifactSource,
+  ArtifactUnavailable,
+  inspectOptionalPath,
   readArtifactJsonObject,
-  readArtifactText,
   readArtifactTextWithMetadata,
   replaceArtifactJson,
   replaceArtifactText,
@@ -261,7 +267,7 @@ function newestDraftFirst(left: NamedDraft, right: NamedDraft) {
   );
 }
 
-const pendingWorkerDrafts = new Map<string, Promise<void>>();
+const pendingWorkerDrafts = new AsyncLock<string>();
 const findingIdentitySchema = draftDefinitions.identity;
 const findingProvenanceSchema = draftDefinitions.finding.shape.provenance;
 
@@ -328,7 +334,12 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
       scope,
       target,
     );
-    const hardening = await readExistingHardeningPortfolio(context);
+    const hasHardening =
+      (await readOptionalArtifactTextWithMetadata(
+        context,
+        ["hardening", "hardening.md"],
+        "scan draft hardening portfolio",
+      )) !== undefined;
     const manifestScan: JsonObject = {
       ...(reconciled.complete === false ? { complete: false } : {}),
       target,
@@ -336,7 +347,9 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
       ...(reconciled.threatModel === undefined
         ? {}
         : { threatModel: reconciled.threatModel }),
-      ...(hardening === undefined ? {} : { hardening }),
+      ...(hasHardening && {
+        hardening: { portfolioPath: "hardening/hardening.md" },
+      }),
     };
 
     const draft = {
@@ -368,28 +381,17 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
           ? {}
           : { deepScanPublication: publication }),
       };
-      await Promise.all([
-        replaceArtifactJson(checkpointPath, snapshot),
-        replaceArtifactJson(draftPath, stagedDraft),
-      ]);
-      const arguments_ = [
-        "write-scan-draft",
-        "--scan-id",
-        checkpoint.scanId,
-        "--draft-path",
+      // Cleanup must never race an unfinished rename if the other write fails.
+      await replaceArtifactJson(checkpointPath, snapshot);
+      await replaceArtifactJson(draftPath, stagedDraft);
+      const arguments_ = workbenchArgs("write-scan-draft", {
+        scanId: checkpoint.scanId,
         draftPath,
-        "--checkpoint-path",
         checkpointPath,
-      ];
-      if (context.modelThreadId !== undefined) {
-        arguments_.push(`--model-thread-id=${context.modelThreadId}`);
-      }
-      if (expectedDigest !== undefined) {
-        arguments_.push("--expected-draft-digest", expectedDigest);
-      }
-      if (context.handoffClaimToken) {
-        arguments_.push("--claim-token", context.handoffClaimToken);
-      }
+        modelThreadId: context.modelThreadId,
+        expectedDraftDigest: expectedDigest,
+        claimToken: context.handoffClaimToken || undefined,
+      });
       const publish = async () => {
         const result = await runWorkbench(arguments_);
         return Array.isArray(result?.warnings)
@@ -472,38 +474,25 @@ export async function recordCodexSecurityWorkerScanDraft(
   for (const surface of parsed.reviewState.surfaces as JsonObject[]) {
     if (isObject(surface.provenance)) delete surface.provenance.scanReceiptRefs;
   }
-  const previous = pendingWorkerDrafts.get(context.root) ?? Promise.resolve();
-  const operation = previous.then(async () => {
-    const preserved = await preserveScanDraft(context, {
-      ...parsed,
-      findings: findingsWithinScope(
-        parsed.findings,
-        context.includePaths ?? [context.scope || "."],
-        context.filePaths,
-        context.excludePaths,
-      ),
-    });
-    const destination = await artifactDestination(
-      context,
-      ["result.json"],
-      "worker scan draft",
-    );
-    await replaceArtifactJson(destination, preserved.input);
-    return preserved;
-  });
-  const pending = operation.then(
-    () => undefined,
-    () => undefined,
-  );
-  pendingWorkerDrafts.set(context.root, pending);
-  let scoped: ScanDraftInput;
-  let preservedWarnings: string[] | undefined;
-  try {
-    ({ input: scoped, warnings: preservedWarnings } = await operation);
-  } finally {
-    if (pendingWorkerDrafts.get(context.root) === pending)
-      pendingWorkerDrafts.delete(context.root);
-  }
+  const { input: scoped, warnings: preservedWarnings } =
+    await pendingWorkerDrafts.run(async () => {
+      const preserved = await preserveScanDraft(context, {
+        ...parsed,
+        findings: findingsWithinScope(
+          parsed.findings,
+          context.includePaths ?? [context.scope || "."],
+          context.filePaths,
+          context.excludePaths,
+        ),
+      });
+      const destination = await artifactDestination(
+        context,
+        ["result.json"],
+        "worker scan draft",
+      );
+      await replaceArtifactJson(destination, preserved.input);
+      return preserved;
+    }, context.root);
   // Convenience rendering must not delay the next worker checkpoint.
   const documentWarning = await saveThreatModelDocument(
     context,
@@ -683,10 +672,15 @@ export function closesCandidate(surface: Record<string, unknown>): boolean {
   );
 }
 
+// Only omitted ownership can be inferred for legacy checkpoints.
+function scanReceiptList(surface: JsonObject): unknown[] | undefined {
+  const { scanReceiptRefs = [] } = asRecord(surface.provenance) ?? {};
+  return Array.isArray(scanReceiptRefs) ? scanReceiptRefs : undefined;
+}
+
 export function recordedScanReceipts(surface: JsonObject): unknown[] {
-  const refs = asRecord(surface.provenance)?.scanReceiptRefs ?? [];
-  if (!Array.isArray(refs))
-    throw new Error("Worker scanReceiptRefs must be a list.");
+  const refs = scanReceiptList(surface);
+  if (!refs) throw new Error("Worker scanReceiptRefs must be a list.");
   return refs;
 }
 
@@ -712,7 +706,7 @@ export function workerCoverageReceiptLocation(
 function repairableReceiptError(error: unknown): error is Error {
   return (
     error instanceof Error &&
-    (error.message.includes("the requested artifact is unavailable") ||
+    (error instanceof ArtifactUnavailable ||
       ("code" in error && error.code === "invalid_coverage_receipt_path"))
   );
 }
@@ -1992,11 +1986,11 @@ async function preserveScanDraft(
             ),
             { code: "invalid_coverage_receipt_path" },
           );
-        ({ root: sourceRoot } = await artifactSource(
+        sourceRoot = await artifactSource(
           location.context,
           location.components,
           origin ? "archived coverage receipt" : "saved coverage receipt",
-        ));
+        );
       } catch (error) {
         const closesSavedSurface = [...resolvedSurfaces].some((surface) =>
           (surface.receiptRefs as string[] | undefined)?.includes(ref),
@@ -2074,7 +2068,7 @@ async function preserveScanDraft(
           if (
             unchangedDisposition &&
             replacementError === error &&
-            error.message.includes("unavailable")
+            error instanceof ArtifactUnavailable
           ) {
             // Missing historical evidence remains bound to its original owner.
             // Preserve progress for recovery; discovery admission still rejects it.
@@ -2089,7 +2083,7 @@ async function preserveScanDraft(
           (value) => value !== ref,
         );
         warnings.push(
-          `Replaced ${error.message.includes("unavailable") ? "missing" : "invalid"} ${origin ? "archived" : "saved"} coverage receipt ${ref}: ${error.message}`,
+          `Replaced ${error instanceof ArtifactUnavailable ? "missing" : "invalid"} ${origin ? "archived" : "saved"} coverage receipt ${ref}: ${error.message}`,
         );
         continue;
       }
@@ -2473,7 +2467,7 @@ async function readCheckpointHead(
   | { checkpoint: string; inputCheckpoint?: string; modifiedMs: number }
   | undefined
 > {
-  const metadata = await lstatIfExists(
+  const metadata = await inspectOptionalPath(
     join(context.root, "checkpoint-head.json"),
   );
   if (metadata === undefined) return;
@@ -2509,8 +2503,13 @@ async function readSavedCheckpoints(
   excludedCheckpoint?: string,
 ): Promise<Array<SavedScanDraft & { name: string; snapshot: JsonObject }>> {
   let checkpointRoot = join(context.root, "checkpoints");
-  const checkpointRootMetadata = await lstatIfExists(checkpointRoot);
-  if (checkpointRootMetadata === undefined) return [];
+  const checkpointRootMetadata = await inspectOptionalPath(checkpointRoot);
+  if (checkpointRootMetadata === undefined && kind === "current") return [];
+  const head = await readCheckpointHead(context, kind);
+  if (checkpointRootMetadata === undefined) {
+    if (!head) return [];
+    throw new Error("scan checkpoint: archived checkpoint head is missing.");
+  }
   if (!checkpointRootMetadata.isDirectory()) {
     throw new Error(
       `scan checkpoint: ${kind} checkpoint set is not a safe directory.`,
@@ -2529,8 +2528,6 @@ async function readSavedCheckpoints(
     checkpointRoot = canonicalCheckpointRoot;
   }
 
-  const head =
-    kind === "current" ? await readCheckpointHead(context, kind) : undefined;
   const checkpointHead = head?.checkpoint;
 
   const checkpoints: Array<
@@ -2578,7 +2575,7 @@ async function readSavedCheckpoints(
         entry.name === checkpointHead ? head?.inputCheckpoint : undefined,
       modifiedMs:
         entry.name === checkpointHead ? head!.modifiedMs : saved.modifiedMs,
-      ...(kind === "current" ? { head: entry.name === checkpointHead } : {}),
+      head: entry.name === checkpointHead,
       name: entry.name,
     });
   }
@@ -2587,7 +2584,7 @@ async function readSavedCheckpoints(
     checkpointHead !== excludedCheckpoint &&
     !checkpoints.some(({ head }) => head)
   ) {
-    throw new Error("scan checkpoint: current checkpoint head is missing.");
+    throw new Error(`scan checkpoint: ${kind} checkpoint head is missing.`);
   }
   if (kind === "current") checkpoints.sort(newestDraftFirst);
   return checkpoints;
@@ -2595,10 +2592,7 @@ async function readSavedCheckpoints(
 
 function scanDraftCheckpointName(input: JsonObject): string {
   const { handoffClaimToken: _claim, ...snapshot } = input;
-  return (
-    createHash("sha256").update(JSON.stringify(snapshot)).digest("hex") +
-    ".json"
-  );
+  return sha256Text(JSON.stringify(snapshot)) + ".json";
 }
 
 async function readPreviousScanDraft(
@@ -2733,7 +2727,7 @@ async function readArchivedWorkerCheckpoints(
   const { workerRoot, scanRoot, activePrefix, archivePrefix } =
     workerPaths(context);
   const attemptsRoot = join(workerRoot, "attempts");
-  const attemptsMetadata = await lstatIfExists(attemptsRoot);
+  const attemptsMetadata = await inspectOptionalPath(attemptsRoot);
   if (attemptsMetadata === undefined) return [];
   if (!attemptsMetadata.isDirectory()) {
     throw new Error(
@@ -2793,27 +2787,8 @@ async function readArchivedWorkerCheckpoints(
         });
       for (const draft of drafts) requireMatchingScan(context, draft.input);
     } else {
-      const head = await readCheckpointHead(attemptContext, "archived");
-      if (head) {
-        const input = parsePersistedScanDraft(
-          parseJsonObject(
-            await readArtifactText(
-              attemptContext,
-              ["checkpoints", head.checkpoint],
-              "archived scan checkpoint head",
-            ),
-            "archived scan checkpoint head",
-          ),
-        );
-        requireMatchingScan(context, input);
-        drafts.push({
-          input,
-          modifiedMs: head.modifiedMs,
-          head: true,
-          name: head.checkpoint,
-        });
-      }
-      const resultMetadata = await lstatIfExists(
+      drafts.push(...(await readSavedCheckpoints(attemptContext, "archived")));
+      const resultMetadata = await inspectOptionalPath(
         join(attemptRoot, "result.json"),
       );
       if (resultMetadata !== undefined) {
@@ -2848,25 +2823,16 @@ async function readArchivedWorkerCheckpoints(
           });
         }
       }
-      drafts.push(
-        ...(await readSavedCheckpoints(
-          attemptContext,
-          "archived",
-          head?.checkpoint,
-        )),
-      );
     }
     drafts.sort(newestDraftFirst);
     for (const draft of drafts) {
       // Archive moves receipts with their attempt; preserve the checkpoint bytes.
       for (const surface of draft.input.reviewState.surfaces as JsonObject[]) {
         if (!Array.isArray(surface.receiptRefs)) continue;
-        const provenance = asRecord(surface.provenance) ?? {};
-        const refs = provenance.scanReceiptRefs ?? [];
+        const refs = scanReceiptList(surface);
         // Malformed ownership must not grant access to shared receipts.
-        const shared = Array.isArray(refs) ? new Set(refs) : undefined;
-        const original = shared?.size;
-        surface.receiptRefs = await Promise.all(
+        const shared = refs && new Set(refs);
+        const receipts = await Promise.all(
           (surface.receiptRefs as string[]).map(async (value) => {
             const ref = posix.normalize(value);
             if (ref.startsWith(archivePrefix) || shared?.has(ref)) return ref;
@@ -2879,12 +2845,20 @@ async function readArchivedWorkerCheckpoints(
               !(await hasReceipt(scanRoot, ref))
             )
               return archivedRef;
-            shared.add(ref);
             return ref;
           }),
         );
-        if (shared && shared.size !== original)
-          surface.provenance = { ...provenance, scanReceiptRefs: [...shared] };
+        surface.receiptRefs = receipts;
+        if (!shared) continue;
+        // Local refs now point into the archive. Append shared refs in receipt order.
+        const original = shared.size;
+        for (const ref of receipts)
+          if (!ref.startsWith(archivePrefix)) shared.add(ref);
+        if (shared.size !== original)
+          surface.provenance = {
+            ...asRecord(surface.provenance),
+            scanReceiptRefs: [...shared],
+          };
       }
       archived.push({
         ...draft,
@@ -2896,35 +2870,15 @@ async function readArchivedWorkerCheckpoints(
   return archived;
 }
 
-async function lstatIfExists(
-  path: string,
-): Promise<Awaited<ReturnType<typeof fs.lstat>> | undefined> {
-  try {
-    return await fs.lstat(path);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
-}
-
 async function readOptionalArtifactTextWithMetadata(
   context: ArtifactContext,
   components: readonly string[],
-): Promise<{ contents: string; modifiedMs: number } | undefined> {
+  label = "previous scan draft",
+) {
   try {
-    return await readArtifactTextWithMetadata(
-      context,
-      components,
-      "previous scan draft",
-    );
+    return await readArtifactTextWithMetadata(context, components, label);
   } catch (error) {
-    if (
-      error instanceof Error &&
-      error.message ===
-        "previous scan draft: the requested artifact is unavailable."
-    ) {
-      return undefined;
-    }
+    if (error instanceof ArtifactUnavailable) return undefined;
     throw error;
   }
 }
@@ -3696,10 +3650,7 @@ function normalizeSurfaces(
     const explicitId = typeof surface.id === "string";
     const baseId = explicitId
       ? (surface.id as string)
-      : `surface-${createHash("sha256")
-          .update(JSON.stringify(surface))
-          .digest("hex")
-          .slice(0, 16)}`;
+      : `surface-${sha256Text(JSON.stringify(surface)).slice(0, 16)}`;
     let id = baseId;
     if (surfaceIds.has(id) || (!explicitId && reservedSurfaceIds.has(id))) {
       let suffix = 2;
@@ -3717,14 +3668,8 @@ function normalizeDeferred(
   rows: DraftCoverage["deferred"],
 ): DraftCoverage["deferred"] {
   // Reserve later owned identities before deriving any earlier missing ones.
-  const ids = new Set(
-    rows.flatMap((item) => (typeof item.id === "string" ? [item.id] : [])),
-  );
-  const reservedCandidateIds = new Set(
-    rows.flatMap((item) =>
-      typeof item.candidateId === "string" ? [item.candidateId] : [],
-    ),
-  );
+  const ids = new Set(rows.map((item) => item.id));
+  const reservedCandidateIds = new Set(rows.map((item) => item.candidateId));
   return rows.map((item) => {
     if (typeof item.id === "string") return item;
 
@@ -3732,10 +3677,7 @@ function normalizeDeferred(
     const baseId =
       typeof candidateId === "string"
         ? candidateId
-        : `deferred-${createHash("sha256")
-            .update(JSON.stringify(item))
-            .digest("hex")
-            .slice(0, 16)}`;
+        : `deferred-${sha256Text(JSON.stringify(item)).slice(0, 16)}`;
     let id = baseId;
     let suffix = 2;
     while (
@@ -3833,24 +3775,6 @@ export function validateFindingSemantics(
     if (typeof endLine === "number" && endLine < startLine)
       throw new Error(`${label}.endLine must not precede startLine.`);
   }
-}
-
-async function readExistingHardeningPortfolio(
-  context: ArtifactContext,
-): Promise<{ portfolioPath: "hardening/hardening.md" } | undefined> {
-  const label = "scan draft hardening portfolio";
-  try {
-    await readArtifactText(context, ["hardening", "hardening.md"], label);
-  } catch (error) {
-    if (
-      error instanceof Error &&
-      error.message === `${label}: the requested artifact is unavailable.`
-    ) {
-      return undefined;
-    }
-    throw error;
-  }
-  return { portfolioPath: "hardening/hardening.md" };
 }
 
 function requireObject(value: unknown, context: string): JsonObject {
