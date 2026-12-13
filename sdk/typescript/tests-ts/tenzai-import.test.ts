@@ -110,6 +110,17 @@ test("Tenzai replays older uppercase UUIDs without changing stored keys", async 
   await expect(replay()).rejects.toThrow(/duplicate source finding id/iu);
 });
 
+test("Tenzai excludes a finding whose ui_link is not a valid URL", async () => {
+  const link = "https://app.tenzai.example/findings/1";
+  const result = await read([
+    { ...finding, ui_link: link },
+    { ...finding, id: anotherId, ui_link: "https://bad host/2" },
+  ]);
+  expect(result.findings.map(({ evidence }) => evidence.url)).toEqual([link]);
+  expect(result.excluded.map(({ position }) => position)).toEqual([2]);
+  expect(result.excluded[0]?.reason).toContain("Invalid Tenzai finding URL");
+});
+
 test("Tenzai keeps informational and unknown severities and does not substitute CVSS for severity", async () => {
   const { findings } = await read([
     {
