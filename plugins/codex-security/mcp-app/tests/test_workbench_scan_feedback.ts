@@ -3,7 +3,6 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { bundledWorkbench } from "./support/commands.ts";
-import { parseJson } from "../src/helpers/json.ts";
 import { importSource } from "./import-module.ts";
 import {
   createLinkedHistory,
@@ -94,9 +93,15 @@ test(
     await compare(["d"]);
 
     db.exec("CREATE TABLE scan_admissions (scan_id TEXT)");
-    assert.deepEqual(
-      parseJson(bundledWorkbench(state, "get-scan-feedback", { scanId })),
-      { requiresCompatibility: true },
+    assert.throws(
+      () =>
+        bundledWorkbench(
+          state,
+          "get-scan-feedback",
+          { scanId },
+          { stdio: "pipe" },
+        ),
+      /scan admission history/,
     );
     db.exec("DROP TABLE scan_admissions");
 

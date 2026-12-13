@@ -5,7 +5,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { resolvedPathText } from "../helpers/helper-files";
 import { checkoutFailure } from "./scan-target";
 import { openScanReadRoot, requireScanParents } from "../scan-read-root";
-import { trackingPortableRelativePath } from "../tracking-contract-compat";
+import { portableRelativePath } from "../contract-values";
 import {
   checkoutGit,
   directoryContentDigest,
@@ -214,7 +214,7 @@ export async function requireMatchingPatchDigest(
       throw new Error("Scan directory must be owned by the current user.");
     if (uid !== undefined) requireScanParents(directory, uid);
     try {
-      const path = trackingPortableRelativePath(
+      const path = portableRelativePath(
         posix.normalize(relative),
         "Patch path",
       );
