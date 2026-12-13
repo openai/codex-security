@@ -223,6 +223,7 @@ export async function prepareRetention(
       warnings,
       {
         scanMode: String(scan.mode),
+        findingScope,
         ignoreInvalidParent: !!missingParent,
         ...(extension ?? retained),
         pendingSnapshots: retained?.pendingOrder

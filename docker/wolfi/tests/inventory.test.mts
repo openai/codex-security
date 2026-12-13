@@ -17,6 +17,7 @@ import {
   LEGACY_PLUGIN_ADDON,
   LICENSE_DIR,
   SCANNER,
+  targetPackages,
   VENDOR,
   type Manifest,
   type Packages,
@@ -94,6 +95,25 @@ async function stage(
   checkNativeInventory(native, records);
   return { records, native, licenses, app, wanted, npm };
 }
+
+test("target selection honors npm platform strings, wildcards and exclusions", () => {
+  const pkg = {
+    version: "1.0.0",
+    license: "MIT",
+    resolved: "https://registry.npmjs.org/example.tgz",
+    integrity: "sha512-" + hash("sha512", "example", "base64"),
+  };
+  const selected = targetPackages({
+    "node_modules/native": { ...pkg, os: "linux", cpu: ["any"], libc: "!musl" },
+    "node_modules/portable": { ...pkg, os: "any", cpu: ["!arm64"] },
+    "node_modules/excluded": { ...pkg, cpu: ["x64", "!x64"] },
+    "node_modules/mixed": { ...pkg, os: ["any", "darwin"] },
+  });
+  assert.deepEqual(Object.keys(selected), [
+    "node_modules/native",
+    "node_modules/portable",
+  ]);
+});
 
 test("verify the complete Linux lock even when SOURCES.json also omits a package", async (t) => {
   const { app, wanted, npm } = await stage(t, "0.175.0-linux-x64");

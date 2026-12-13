@@ -3,9 +3,8 @@ import { once } from "node:events";
 import { chmodSync, constants, existsSync, lstatSync } from "node:fs";
 import { mkdir, open } from "node:fs/promises";
 import { sep } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
-import { sqliteFilename } from "../windows-path";
+import { openSqliteDatabase, sqliteBusy } from "../sqlite";
 import { scanUuid } from "../workbench-arguments";
 
 // Use a separate SQLite file per scan so an asynchronous publication can
@@ -15,7 +14,7 @@ async function withSqliteLock<T>(path: string, action: () => T | Promise<T>) {
   const entry = lstatSync(path, { throwIfNoEntry: false });
   if (entry && (!entry.isFile() || entry.nlink !== 1))
     throw new Error("Scan completion lock must be a regular, unshared file.");
-  const guard = new DatabaseSync(sqliteFilename(path));
+  const guard = openSqliteDatabase(path);
   try {
     if (process.platform !== "win32") chmodSync(path, 0o600);
     guard.exec("PRAGMA busy_timeout = 0");
@@ -24,9 +23,7 @@ async function withSqliteLock<T>(path: string, action: () => T | Promise<T>) {
         guard.exec("BEGIN EXCLUSIVE");
         break;
       } catch (error) {
-        const sqliteError = error as { errcode?: number; code?: string };
-        if (sqliteError.errcode !== 5 && sqliteError.code !== "SQLITE_BUSY")
-          throw error;
+        if (!sqliteBusy(error)) throw error;
         // A caller in this same event loop may be holding the lock.
         await delay(50);
       }

@@ -277,6 +277,25 @@ for (const matched of [false, true])
     },
   );
 
+test("a comparison cannot link occurrences owned by different scans", async (t) => {
+  const { db, findings } = await history(t, "all");
+  const { confirmedAliases } = await importSource(
+    "src/workbench/comparison-history.ts",
+  );
+  db.prepare("INSERT INTO scan_comparisons VALUES (?,?,'{}',?,?)").run(
+    ids[0],
+    ids[1],
+    now,
+    now,
+  );
+  db.prepare(
+    "INSERT INTO scan_comparison_matches VALUES (?,?,'occurrence-0','occurrence-2','wrong scan')",
+  ).run(ids[0], ids[1]);
+  assert.equal((await findings()).findings.length, 3);
+  for (const occurrence of ["occurrence-0", "occurrence-2"])
+    assert.deepEqual(confirmedAliases(db, [occurrence]).groups(), []);
+});
+
 test("equivalent and subsecond instants order global pages without rewriting timestamps", async (t) => {
   const { db, findings } = await history(t);
   for (const [times, order] of [
@@ -422,6 +441,43 @@ test("history orders UTC, compact offsets and fractional seconds without floatin
     "1970-01-01T00:00:00.١23456Z",
   ])
     assert.equal(historicalTime(time), null, String(time));
+});
+
+test("a legacy comparison cannot bridge two generations of the same target", async (t) => {
+  const { db, findings } = await history(t, "all");
+  for (const [i, generation] of [
+    [0, "old"],
+    [2, "current"],
+  ] as const) {
+    db.prepare("UPDATE scans SET repository_generation=? WHERE id=?").run(
+      generation,
+      ids[i],
+    );
+    db.prepare("INSERT INTO scan_comparisons VALUES (?,?,'{}',?,?)").run(
+      ids[i],
+      ids[1],
+      now,
+      now,
+    );
+    db.prepare(
+      "INSERT INTO scan_comparison_matches VALUES (?,?,?,'occurrence-1','verified')",
+    ).run(ids[i], ids[1], "occurrence-" + i);
+  }
+  db.prepare(
+    "INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at) VALUES('occurrence-0','closed','false_positive','Reviewed',?)",
+  ).run(now);
+  const page = await findings();
+  assert.deepEqual(
+    page.findings.map((row: { findingId: string; status: string }) => [
+      row.findingId,
+      row.status,
+    ]),
+    [
+      ["finding-1", "open"],
+      ["finding-2", "open"],
+      ["finding-0", "closed"],
+    ],
+  );
 });
 
 for (const reverse of [false, true])
