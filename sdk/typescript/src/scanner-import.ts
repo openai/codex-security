@@ -547,10 +547,11 @@ export function readSarifResults(
     const { driver: _driver, ...toolContext } = tool;
     // endorctl emits only its driver identity when it has no findings.
     if (producer === "Endor" && runs.length === 1 && !("results" in run)) {
-      const { name: _name, semanticVersion, ...metadata } = driver;
-      const extra = [runContext, toolContext, metadata];
-      if (text(semanticVersion) && extra.every((v) => !Object.keys(v).length))
-        return [];
+      const { name: _name, semanticVersion, ...rest } = driverContext;
+      const extra = [runContext, toolContext, rest].some(
+        (fields) => Object.keys(fields).length,
+      );
+      if (!extra && !("rules" in driver) && text(semanticVersion)) return [];
     }
     if (snyk) runContext["tool"] = toolContext;
     documentContext ??= documentMetadata(document);
