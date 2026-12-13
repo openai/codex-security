@@ -2,6 +2,8 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import Ajv2020, { type ValidateFunction } from "ajv/dist/2020.js";
+import { findingsWithinScope } from "../artifact-scan-draft";
+import type { FinalizationOptions } from "../scan-finalization";
 import {
   deriveFindingIdentity,
   hasRequiredFindingText,
@@ -173,7 +175,10 @@ export async function recoverUnsealedFindings(
   findings: FindingsDocument,
   dir: string,
   warnings: string[],
-  schemaDirectory = join(defaultPluginRoot(), "schemas"),
+  {
+    schemaDirectory = join(defaultPluginRoot(), "schemas"),
+    findingScope,
+  }: Pick<FinalizationOptions, "schemaDirectory" | "findingScope"> = {},
   onDiscard?: (value: unknown) => void,
 ) {
   if (findings.scanId !== scan.id)
@@ -201,6 +206,7 @@ export async function recoverUnsealedFindings(
   const discarded: string[] = [];
   const kept = new Map<string, Finding>();
   const owners = new Map<string, string>();
+  const diff = findingScope && "has" in findingScope ? findingScope : undefined;
   try {
     for (const [index, value] of findings.findings.entries()) {
       const n = index + 1;
@@ -235,59 +241,50 @@ export async function recoverUnsealedFindings(
           } catch (error) {
             delete row[field];
             notes.push(
-              "Skipped malformed " +
-                field +
-                " for finding " +
-                n +
-                ": " +
-                (error as Error).message +
-                ".",
+              `Skipped malformed ${field} for finding ${n}: ${(error as Error).message}.`,
             );
           }
         }
         validateParsedJson(row, "finding");
         if (!valid(row)) throw new Error(ajv.errorsText(valid.errors));
         validateFindingRows(scan, [value], "tracking");
-        const previous = kept.get(canonical.findingId);
-        if (previous) {
-          const replace = stronger(value, previous);
-          retainHistory(replace ? value : previous, replace ? previous : value);
-          if (!replace) {
-            warnings.push(
-              "Skipped malformed finding " + n + ": duplicate logical finding.",
-            );
-            continue;
-          }
-          if (previous.writeup) owners.delete(previous.writeup.reportPath);
-          warnings.push(
-            "Recovered finding " +
-              n +
-              ": retained stronger duplicate logical finding.",
-          );
-        }
-        kept.set(canonical.findingId, value);
-        if (value.writeup)
-          owners.set(value.writeup.reportPath, canonical.findingId);
-        warnings.push(...notes);
         if (changed.length)
-          warnings.push(
-            "Recovered finding " +
-              n +
-              ": normalized " +
-              changed.join(", ") +
-              ".",
+          notes.push(
+            `Recovered finding ${n}: normalized ${changed.join(", ")}.`,
           );
       } catch (error) {
-        const warning =
-          "Skipped malformed finding " +
-          n +
-          ": " +
-          (error as Error).message +
-          ".";
+        const warning = `Skipped malformed finding ${n}: ${(error as Error).message}.`;
         warnings.push(warning);
         discarded.push(warning);
         onDiscard?.(value);
+        continue;
       }
+      // Check each valid row before a duplicate can become retained history.
+      if (
+        diff &&
+        !findingsWithinScope([value], diff, [], scan.scope.excludePaths).length
+      )
+        throw new SealedContractError(
+          "The stopped scan contains findings outside the registered diff.",
+        );
+      const previous = kept.get(value.findingId);
+      if (previous) {
+        const replace = stronger(value, previous);
+        retainHistory(replace ? value : previous, replace ? previous : value);
+        if (!replace) {
+          warnings.push(
+            `Skipped malformed finding ${n}: duplicate logical finding.`,
+          );
+          continue;
+        }
+        if (previous.writeup) owners.delete(previous.writeup.reportPath);
+        warnings.push(
+          `Recovered finding ${n}: retained stronger duplicate logical finding.`,
+        );
+      }
+      kept.set(value.findingId, value);
+      if (value.writeup) owners.set(value.writeup.reportPath, value.findingId);
+      warnings.push(...notes);
     }
     findings.findings = [...kept.values()];
     return discarded;

@@ -33,8 +33,16 @@ for (const kind of ["working_tree", "refs"] as const)
     `stopped ${kind} diffs retain the registered path inventory`,
     linux,
     async (t) => {
-      const { scanId, scanDir, manifest, db, repository, invoke, command } =
-        await setup(t, kind);
+      const {
+        scanId,
+        scanDir,
+        manifest,
+        findings,
+        db,
+        repository,
+        invoke,
+        command,
+      } = await setup(t, kind);
       const { source_scopes_json: scopes } = db
         .prepare("SELECT source_scopes_json FROM scans WHERE id=?")
         .get(scanId)!;
@@ -51,15 +59,39 @@ for (const kind of ["working_tree", "refs"] as const)
         scanId,
       );
       await writeFile(join(repository, "new.py"), "late change");
-      const path = join(scanDir, "findings.json"),
-        original = await readFile(path, "utf8");
-      await writeFile(path, original.replaceAll("fixture.py", "new.py"));
-      const invalid = invoke("fail-scan", { message: "stopped" });
-      assert.equal(invalid.scan.sealManifestDigest, null);
-      assert.deepEqual(invalid.scan.findings, []);
-      await writeFile(path, original);
+      const draft = JSON.parse(await readFile(manifest, "utf8"));
+      draft.scan.reviewState.explicitExclusions = [];
+      await writeFile(manifest, JSON.stringify(draft));
+      const withSibling = (sibling: unknown) =>
+        writeFile(
+          join(scanDir, "findings.json"),
+          JSON.stringify({ findings: [...findings, sibling] }),
+        );
+      const outside = finding("late", "new.py");
+      for (const sibling of [
+        { ...findings[0], locations: outside.locations },
+        outside,
+      ]) {
+        await withSibling(sibling);
+        const invalid = invoke("fail-scan", { message: "stopped" });
+        assert.equal(invalid.scan.sealManifestDigest, null);
+        assert.deepEqual(invalid.scan.findings, []);
+        assert.match(
+          invalid.scan.warnings.at(-1),
+          /outside the registered diff/,
+        );
+      }
+      await withSibling({
+        ...finding("incomplete", "fixture.py"),
+        title: undefined,
+      });
       const result = invoke("fail-scan", { message: "stopped" });
       assert.equal(result.scan?.findings.length, 1);
+      assert.equal(result.scan.findings[0].title, findings[0].title);
+      assert.match(
+        result.scan.warnings.join("\n"),
+        /Skipped malformed finding 2: .*title/,
+      );
       const body = JSON.parse(await readFile(manifest, "utf8")).scan;
       assert.equal(body.target.kind, "git_diff");
       assert.ok(body.target.snapshotDigest);

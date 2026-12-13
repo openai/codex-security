@@ -272,13 +272,6 @@ export async function prepareRetention(
       : {}),
   });
   if (!prepared || prepared.wasSealed !== !parent) return;
-  if (
-    scan.mode === "diff" &&
-    parent &&
-    Array.isArray(parent.documents[1].findings) &&
-    parent.documents[1].findings.length !== prepared.findings.findings.length
-  )
-    return;
   if (!canPreviewFindings(db, id, prepared.findings)) return;
   verifyManifestBinding(scan, prepared.manifest);
   const body = prepared.manifest.scan as unknown as Fields;
