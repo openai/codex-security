@@ -98,19 +98,34 @@ async function regularFile(path: string): Promise<string> {
   return target;
 }
 
-async function runnerConfigurationFile(name: 'NPM_CONFIG_USERCONFIG' | 'NODE_EXTRA_CA_CERTS'): Promise<string | undefined> {
+function inCheckout(path: string, repository: string): boolean {
+  return path === repository || path.startsWith(join(repository, sep));
+}
+
+async function runnerConfigurationFile(name: 'NPM_CONFIG_USERCONFIG' | 'NODE_EXTRA_CA_CERTS', options: RuntimeOptions) {
   const path = process.env[name];
-  if (path === undefined) return undefined;
+  if (!options.useRunnerNpmConfig || path === undefined) return undefined;
   if (!isAbsolute(path)) throw new Error(`${name} must be an absolute path.`);
   const file = await regularFile(path);
+  if (inCheckout(resolve(path), options.repository) || inCheckout(file, options.repository))
+    throw new Error(`${name} must be outside the checkout.`);
   // npm silently falls back to its default registry for an unreadable user config.
   await fs.promises.access(file, fs.constants.R_OK);
   return file;
 }
 
 /** Anchor PATH lookup before installer, scanner, or worker cwd changes. */
-export function captureRunnerPath(value = process.env.PATH ?? '/usr/bin:/bin', cwd = process.cwd()): string {
-  return value.split(delimiter).map(entry => resolve(cwd, entry)).join(delimiter);
+export function captureRunnerPath(value = process.env.PATH ?? '/usr/bin:/bin', cwd = process.cwd(), repository?: string): string {
+  const directories = value.split(delimiter).map(entry => resolve(cwd, entry));
+  if (!repository) return directories.join(delimiter);
+  // Keep runner launcher spellings (including virtualenv symlinks) across all children.
+  const runner = directories.filter(directory => {
+    if (inCheckout(directory, repository)) return false;
+    return ![directory, join(directory, 'npm'), join(directory, 'python3')].some(path =>
+      fs.existsSync(path) && inCheckout(fs.realpathSync.native(path), repository));
+  });
+  if (!runner.length) throw new Error('Runner PATH must include tools outside the repository.');
+  return runner.join(delimiter);
 }
 
 /** Discover the same launcher that the captured child PATH will select. */
@@ -224,7 +239,7 @@ export async function setupRuntime(options: RuntimeOptions): Promise<Runtime> {
   if (process.platform !== 'linux' || process.arch !== 'x64') throw new Error('Codex Security Action currently supports Linux x64 runners only.');
   if (Number(process.versions.node.split('.')[0]) !== 24) throw new Error('Codex Security Action requires the Node 24 GitHub Actions runtime.');
   if (!isAbsolute(options.actionRoot) || !isAbsolute(options.tempRoot)) throw new Error('Action and temporary roots must be absolute.');
-  const runnerPath = captureRunnerPath();
+  const runnerPath = captureRunnerPath(process.env.PATH, process.cwd(), options.repository);
   const runnerTrackingId = process.env.RUNNER_TRACKING_ID;
   const runnerLibraryPath = process.env.LD_LIBRARY_PATH;
   const tempRoot = await realpath(options.tempRoot);
@@ -254,9 +269,8 @@ export async function setupRuntime(options: RuntimeOptions): Promise<Runtime> {
     const destination = join(root, 'install');
     await copyFile(packagePath, join(destination, 'package.json'));
     await writeFile(join(destination, 'package-lock.json'), lockBytes, { mode: 0o600, flag: 'wx' });
-    const [userConfig, caCerts] = options.useRunnerNpmConfig
-      ? await Promise.all([runnerConfigurationFile('NPM_CONFIG_USERCONFIG'), runnerConfigurationFile('NODE_EXTRA_CA_CERTS')])
-      : [];
+    const userConfig = await runnerConfigurationFile('NPM_CONFIG_USERCONFIG', options);
+    const caCerts = await runnerConfigurationFile('NODE_EXTRA_CA_CERTS', options);
     const globalConfig = join(root, 'npm-global.conf');
     await writeFile(globalConfig, '', { mode: 0o600, flag: 'wx' });
     const args = ['ci', '--ignore-scripts', '--include=optional', '--no-audit', '--no-fund', '--loglevel=error',

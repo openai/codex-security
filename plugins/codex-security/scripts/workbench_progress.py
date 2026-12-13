@@ -265,7 +265,7 @@ def update_progress(
     if args.refresh_scope_file_count:
         return refresh_scope_file_count(wb, connection, scan_id, args.claim_token)
     model = optional_text(args.model, maximum=200)
-    reasoning_effort = optional_text(args.reasoning_effort, maximum=32)
+    reasoning_effort = args.reasoning_effort
     with connection:
         scan = None
         if args.model_update:

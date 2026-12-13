@@ -31,6 +31,9 @@ export function feedbackServer(root: string) {
     CODEX_HOME: join(root, "ambient"),
     CODEX_SECURITY_STATE_DIR: join(root, "state"),
     CODEX_CLI_PATH: process.execPath,
+    OPENAI_API_KEY: "synthetic-api-key",
+    CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-embedding-key",
+    Codex_Security_Embeddings_Api_Key: "mixed-case-key",
     FEEDBACK_REQUEST_FILE: path,
     FEEDBACK_STDERR: "",
     FEEDBACK_REPLY: JSON.stringify({
@@ -44,6 +47,12 @@ export function feedbackServer(root: string) {
     expect(command).toBe(toNamespacedPath(process.execPath));
     expect(args).toEqual(["app-server", "--stdio"]);
     expect(options.env?.["CODEX_HOME"]).toBe(home);
+    expect(options.env?.["OPENAI_API_KEY"]).toBe("synthetic-api-key");
+    expect(options.env?.["CODEX_SECURITY_EMBEDDINGS_API_KEY"]).toBeUndefined();
+    expect(options.env?.["Codex_Security_Embeddings_Api_Key"]).toBeUndefined();
+    expect(environment.CODEX_SECURITY_EMBEDDINGS_API_KEY).toBe(
+      "synthetic-embedding-key",
+    );
     child = spawn(command, [fixture], options);
     return child;
   };

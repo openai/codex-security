@@ -1,9 +1,13 @@
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { resolving } from "./support/promises.js";
-import { parseJsonLines } from "./support/json.js";
+import { parseJsonLines, readJson, writeJson } from "./support/json.js";
+import { PLUGIN_ROOT } from "./plugin-root.js";
+import { reseal } from "./support/sealed-scan.js";
+import type { FindingsDocument, ScanManifest } from "../src/models.js";
 import { writeFileSync } from "node:fs";
 import {
   chmod,
+  cp,
   link,
   mkdir,
   readFile,
@@ -40,6 +44,7 @@ import {
   ScanCostLimitExceededError,
   ScanInterruptedError,
   ScanResult,
+  loadContract,
   VERSION,
 } from "../src/index.js";
 import { main, parseCodexOverrides, Progress } from "../src/cli.js";
@@ -778,10 +783,12 @@ describe("CLI", () => {
     if (process.platform !== "win32") await chmod(hook, 0o600);
     expect(await install("medium")).toBe(managed);
 
+    const previous = managed.replace("cli-pre-commit.ts'", "cli.ts'");
     for (const legacy of [
       "#!/bin/sh\nset -eu\nexec npx --no-install codex-security scan . --working-tree --fail-on-severity medium\n",
-      managed.replace(/^unset .*\n/m, ""),
-      managed.replace(
+      previous,
+      previous.replace(/^unset .*\n/m, ""),
+      previous.replace(
         /^unset .*\n/m,
         "unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\n",
       ),
@@ -842,6 +849,9 @@ describe("CLI", () => {
       );
     }
     git(root, "add", "-f", "node_modules/.bin");
+    const tracked = join(root, "tracked.ts");
+    await writeFile(tracked, "original\n");
+    git(root, "add", "tracked.ts");
     // Host-supplied preload replaces the model call. Git runs the installed hook
     // through its own shell and the real CLI applies the severity policy.
     await writeFile(
@@ -880,11 +890,8 @@ CodexSecurity.prototype.run = async (repository, options) => {
       GIT_REPLACE_REF_BASE: "refs/replace/",
     };
     const record = join(dir.path, "scan.json");
-    for (const [severity, exit] of [
-      ["low", 0],
-      ["medium", 1],
-    ] as const) {
-      const commit = await runCommand(
+    const tryCommit = (severity: string, ...flags: string[]) =>
+      runCommand(
         "git",
         [
           "-c",
@@ -892,6 +899,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
           "-c",
           "user.email=fixture@example.test",
           "commit",
+          ...flags,
           "--allow-empty",
           "--no-gpg-sign",
           "-qm",
@@ -899,6 +907,11 @@ CodexSecurity.prototype.run = async (repository, options) => {
         ],
         { cwd: root, env: { ...env, HOOK_FINDING: severity } },
       );
+    for (const [severity, exit] of [
+      ["low", 0],
+      ["medium", 1],
+    ] as const) {
+      const commit = await tryCommit(severity);
       expect(await Bun.file(join(root, "hijacked")).exists()).toBe(false);
       expect(commit.status, commit.stderr).toBe(exit);
       expect(commit.stderr).toContain(`1 (1 ${severity})`);
@@ -906,7 +919,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
         launcher: [
           await realpath(process.execPath),
           await realpath(
-            fileURLToPath(new URL("../src/cli.ts", import.meta.url)),
+            fileURLToPath(new URL("../src/cli-pre-commit.ts", import.meta.url)),
           ),
         ],
         repository: root,
@@ -914,7 +927,51 @@ CodexSecurity.prototype.run = async (repository, options) => {
       });
       await rm(record);
     }
+    async function blockedBeforeScan() {
+      const commit = await tryCommit("low");
+      expect(commit.status, commit.stderr).toBe(1);
+      expect(commit.stderr).toContain("staged version");
+      expect(await Bun.file(record).exists()).toBe(false);
+    }
+    const added = join(root, "new file.ts");
+    await writeFile(added, "staged\n");
+    git(root, "add", "new file.ts");
+    await rm(added);
+    await blockedBeforeScan();
+    await writeFile(added, "changed\n");
+    await blockedBeforeScan();
+    git(root, "add", "new file.ts");
+    await writeFile(tracked, "staged\n");
+    git(root, "add", "tracked.ts");
+    await writeFile(tracked, "original\n");
+    await blockedBeforeScan();
+    git(root, "rm", "-f", "--cached", "tracked.ts");
+    await blockedBeforeScan();
     expect(git(root, "rev-list", "--count", "HEAD")).toBe("1");
+    // An unrelated edit can be scanned alongside a fully staged addition.
+    git(root, "restore", "--staged", "tracked.ts");
+    await writeFile(tracked, "unstaged\n");
+    const commit = await tryCommit("low");
+    expect(commit.status, commit.stderr).toBe(0);
+    expect(git(root, "show", "HEAD:tracked.ts")).toBe("original");
+    git(root, "add", "tracked.ts");
+    await writeFile(tracked, "all edits\n");
+    const all = await tryCommit("low", "-a");
+    expect(all.status, all.stderr).toBe(0);
+    expect(git(root, "show", "HEAD:tracked.ts")).toBe("all edits");
+    await rm(record);
+
+    const alternate = join(gitDir, "alternate index");
+    await writeFile(alternate, await readFile(env.GIT_INDEX_FILE));
+    env.GIT_INDEX_FILE = alternate;
+    await writeFile(tracked, "ready\n");
+    expect(
+      (await runCommand("git", ["add", "tracked.ts"], { cwd: root, env }))
+        .status,
+    ).toBe(0);
+    const alternateCommit = await tryCommit("low");
+    expect(alternateCommit.status, alternateCommit.stderr).toBe(0);
+    expect(git(root, "show", "HEAD:tracked.ts")).toBe("ready");
   });
 
   testInTemporaryHome(
@@ -3270,6 +3327,8 @@ command="synthetic-auth"`,
     const { stdout, stderr, runCli } = createCliTest(main);
 
     const result = fakeResult(["high"], "complete", sampleUsage());
+    // Older inline reviews did not report a deferred count.
+    delete result.review["deferredCount"];
     result.manifest.scan.id = "12345678-abcd-4567-abcd-1234567890ab";
     result.manifest.scan.completedAt = "2026-01-01T00:06:37Z";
 
@@ -3292,6 +3351,46 @@ command="synthetic-auth"`,
     expect(stderr.text()).not.toContain("codex-security:");
     expect(stderr.text()).not.toContain("Next:");
   });
+
+  test.each([
+    [0, "0 review items"],
+    [1, "1 review item"],
+    [3, "3 review items"],
+  ] as const)(
+    "shows a deferred review count of %i separately from findings",
+    async (count, expected) => {
+      const { stdout, stderr, runCli } = createCliTest(main);
+      await using root = await scopedTemporaryDirectory("cli-review-");
+      const scanDir = join(root.path, "scan");
+      await cp(join(PLUGIN_ROOT, "examples/completed-scan"), scanDir, {
+        recursive: true,
+      });
+      await chmod(scanDir, 0o700);
+      const manifest = await readJson<ScanManifest>(
+        join(scanDir, "scan-manifest.json"),
+      );
+      manifest.scan.review!.deferredCount = count;
+      const findingsPath = join(scanDir, "findings.json");
+      const findings = await readJson<FindingsDocument>(findingsPath);
+      findings.findings = [];
+      await writeJson(findingsPath, findings);
+      await reseal(scanDir, manifest);
+      const loaded = await loadContract(scanDir, { pluginRoot: PLUGIN_ROOT });
+      const result = new ScanResult({
+        ...loaded,
+        scanDir,
+        threadId: "test",
+        turnResult: {},
+      });
+
+      expect(await runCli(["scan", "--json"], dependencies({ result }))).toBe(
+        0,
+      );
+      expect(JSON.parse(stdout.text())).toEqual(result.toJSON());
+      expect(stderr.text()).toContain("FINDINGS  0\n");
+      expect(stderr.text()).toContain(`DEFERRED  ${expected}\n`);
+    },
+  );
 
   test("styles terminal scan summaries and respects color settings", async () => {
     for (const [environment, color] of [

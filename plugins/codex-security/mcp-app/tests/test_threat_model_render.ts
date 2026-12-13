@@ -47,6 +47,12 @@ equivalent("all structured sections and multiline bodies", {
   securityObjectives: ["Keep [records] private"],
   assumptions: ["Authenticated callers"],
 });
+equivalent("marker-only structured fields alongside authored Markdown", {
+  summary: "---\r\n",
+  assumptions: ["#", "1.", "---", "+", "999999999)", "***", "```"],
+  assets: [" # ", "1.\n", "*", "_ _ _", ">", "~~~", "**Records**", "A\n- B"],
+});
+equivalent("authored Markdown rule", { format: "markdown", content: "---" });
 equivalent("whitespace-only structured strings", {
   summary: " \n\t",
   assets: [" \n\t"],
@@ -139,11 +145,19 @@ equivalent(
   { target: "R&D &lt;workspace&gt;" },
 );
 equivalent(
+  "web paths with leading underscores and letters added in Unicode 16",
+  markdownModel,
+  {
+    target:
+      "https://example.com/_next/static https://example.com/__init__.py HtTpS://example.com/\u1c89_x //example.com/\u1c89_x //example.com/\u212a_x (www.example.com/_api/v1) !https://example.com/path/_file.py then __init__.py",
+  },
+);
+equivalent(
   "URL query parameters beside prose and code entities",
   markdownModel,
   {
     target:
-      "https://example.com/?tag=&lt;x&gt; //localhost:8080/?x=&amp; WwW.example.com/?y=&amp; 例子.com/?z=&amp; then &amp; and `literal &amp;`",
+      "https://example.com/a__b_café_été?tag=&lt;x&gt; //localhost:8080/?x=&amp; WwW.example.com/?y=&amp; 例子.com/?z=&amp; then &amp; and `literal &amp;`",
   },
 );
 for (const [paths, expected] of [
@@ -208,8 +222,13 @@ for (const value of ["\ufeff", "\u0085", "\u001c", "\u00a0"]) {
     { target: `a${value}b` },
   );
 }
-equivalent("a BOM is authored Markdown", {
+equivalent("a next-line character is authored Markdown", {
   ...markdownModel,
+  content: "\u0085",
+});
+equivalent("BOM-only Markdown falls back to the structured model", {
+  ...markdownModel,
+  summary: "Saved summary",
   content: "\ufeff",
 });
 
@@ -232,7 +251,7 @@ const invalidCases: [unknown, string][] = [
   [{ summary: "" }, "summary"],
   [{ summary: "Model", assets: false }, "assets"],
   [{ summary: "Model", assets: [""] }, "assets"],
-  [{ ...markdownModel, content: "\u0085" }, "content"],
+  [{ ...markdownModel, content: "\ufeff" }, "content"],
   [{ ...markdownModel, origin: false }, "origin"],
   [{ ...markdownModel, scope: [] }, "scope"],
   [{ ...markdownModel, scope: {} }, "scope"],

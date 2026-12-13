@@ -5,6 +5,7 @@ Use its security workflows in Codex, or automate them with the
 `@openai/codex-security` CLI and TypeScript SDK.
 
 - **In Codex:** [choose a security workflow](docs/agent-workflows.md).
+- [Try the experimental container optimization skill](plugins/codex-security/skills/README.md#optimizing-a-container-image).
 - **In a terminal:** [install the CLI and scan your repository](#quick-start).
 - **In automation:** use the [TypeScript SDK](#typescript-sdk) or
   [GitHub Action](#github-actions).
@@ -89,6 +90,7 @@ for timing semantics and Deep Scan limits.
 
 Use `cs --help` to browse commands, or `cs scan --help`
 for scan options, cost limits, and patching after a scan.
+You can [choose a separate model for patching](sdk/typescript/docs/cli.md#choose-a-patch-model).
 
 For an application spread across repositories, see
 [review one system across repositories](sdk/typescript/docs/cli.md#review-one-system-across-repositories).

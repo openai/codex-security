@@ -130,13 +130,22 @@ export function contradictionFreeSubgroups(
   }
 
   // Conflicts inherited from one side can block support on the other.
-  function blocked(left: Cluster, right: Cluster): number {
-    if (!left.conflicts) return 0;
+  function blocked({ conflicts }: Cluster, right: Cluster): number {
+    if (!conflicts) return 0;
     let weight = 0;
-    for (const other of left.conflicts) {
+    // Intersect the smaller collection with the larger one.
+    const support = right.support!;
+    if (support.size < conflicts.size) {
+      for (const [other, gain] of support) {
+        if (metrics) metrics.conflictNeighborChecks++;
+        if (conflicts.has(other) && !right.conflicts?.has(other))
+          weight += gain;
+      }
+      return weight;
+    }
+    for (const other of conflicts) {
       if (metrics) metrics.conflictNeighborChecks++;
-      if (!right.conflicts?.has(other))
-        weight += right.support!.get(other) ?? 0;
+      if (!right.conflicts?.has(other)) weight += support.get(other) ?? 0;
     }
     return weight;
   }

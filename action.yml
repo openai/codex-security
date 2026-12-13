@@ -41,7 +41,7 @@ inputs:
     description: 'Validate local configuration without a scan or API key. Does not verify authentication or model access. Requires fail-on-severity: none; use a separate non-required job.'
     default: 'false'
   use-runner-npm-config:
-    description: 'Use runner-provided NPM_CONFIG_USERCONFIG and NODE_EXTRA_CA_CERTS only while installing the pinned CLI. Supplied values must be absolute paths to readable regular files.'
+    description: 'Use runner-provided NPM_CONFIG_USERCONFIG and NODE_EXTRA_CA_CERTS only to install the pinned CLI. Supply absolute paths to readable regular files outside the checkout.'
     default: 'false'
   summary:
     description: Write a human-readable job summary.
@@ -97,6 +97,8 @@ outputs:
     description: Available low findings, or empty before results are available.
   informational-count:
     description: Available informational findings, or empty before results are available.
+  deferred-count:
+    description: Number of review items deferred by the scan, or empty if unavailable.
   estimated-cost:
     description: Estimated USD cost reported by the CLI. Empty means unavailable, not zero.
 runs:

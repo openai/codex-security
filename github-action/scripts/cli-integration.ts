@@ -58,9 +58,9 @@ try {
   git('commit', '-m', 'Base');
   const diffBase = git('rev-parse', 'HEAD');
 
-  // Each path represents a distinct transformation that could select the wrong file.
+  // Exercise literal paths and keep a high-severity mock finding in the selected scope.
   const literalFiles = ['--help', 'src/[slug]/page.tsx', 'src/star*file.ts', 'src/question?file.ts',
-    '~/example.ts', 'module:handler.ts', ' leading.ts', 'trailing.ts ', '  '];
+    '~/example.ts', 'module:handler.ts', ' leading.ts', 'trailing.ts ', '  ', 'mock/path-traversal.ts'];
   const decoys = ['src/s/page.tsx', 'src/starOtherfile.ts', 'src/questionXfile.ts', 'leading.ts', 'trailing.ts'];
   for (const file of [...literalFiles, ...decoys]) {
     await mkdir(join(repository, dirname(file)), {recursive: true});
