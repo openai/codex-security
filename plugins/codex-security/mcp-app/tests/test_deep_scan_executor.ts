@@ -2624,7 +2624,7 @@ async function testWorkerTerminalEvents() {
       },
     ]);
     const response = "Synthetic provider response";
-    const outcome = (codexErrorInfo: string, message = response) => ({
+    const outcome = (codexErrorInfo: unknown, message = response) => ({
       error: { message, codexErrorInfo },
     });
     const cyber = outcome("cyberPolicy");
@@ -2639,6 +2639,14 @@ async function testWorkerTerminalEvents() {
       [response, true, undefined, cyber],
       [response, true, "prior", { ...outcome("bioPolicy"), id: "current" }],
       [response, true, "prior", outcome("misalignmentPolicyViolation")],
+      [response, true, "prior", outcome("inferenceHookDenied")],
+      [response, true, "prior", outcome("unauthorized")],
+      [
+        response,
+        false,
+        "prior",
+        outcome({ httpConnectionFailed: { httpStatusCode: 401 } }),
+      ],
       [response, false, "prior", { ...cyber, id: "earlier" }],
       [response, false, "prior", { ...cyber, startedAt: 1 }],
       [response, false, "prior", outcome("cyberPolicy", "Other")],
