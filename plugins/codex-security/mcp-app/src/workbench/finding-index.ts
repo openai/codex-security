@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
 import { truncateUtf8 } from "../helpers/source-preview";
+import { iterateRows } from "./sqlite-rows";
 import { databaseEncoding, readHistory } from "./database";
 import { findingGroups } from "./finding-groups";
 import { repositoryScope, repositoryScopeReader } from "./repository-scope";
@@ -143,15 +144,16 @@ export async function listGlobalFindings(
     const index = findingGroups(database, generation);
     if (!index) return defer;
     const latestScan = new Map<string, string>();
-    for (const row of database
-      .prepare(
+    for (const row of iterateRows(
+      database.prepare(
         `
         SELECT json_array(repository_generation,id) AS scan,
           completion_sequence IS NULL AS unordered FROM scans
         WHERE status = 'complete' ${generation ? "AND repository_generation = ?" : ""}
         ORDER BY completion_sequence`,
-      )
-      .iterate(...(generation ? [generation] : []))) {
+      ),
+      generation ? [generation] : [],
+    )) {
       if (row.unordered) return defer;
       const [scope, id] = JSON.parse(String(row.scan)) as [string, string];
       latestScan.set(scope, id);
@@ -265,7 +267,7 @@ function repositorySummaries(database: DatabaseSync, decoder: TextDecoder) {
   const sequence = new Map<string, bigint>();
   const activity = new Map<string, string>();
   const names = new Map<string, number>();
-  for (const row of rows.iterate()) {
+  for (const row of iterateRows(rows)) {
     for (const [column, value] of Object.entries(row))
       if (value instanceof Uint8Array) row[column] = decoder.decode(value);
     const id = String(row.repository_id);
