@@ -127,6 +127,16 @@ test(
     assert.equal(history.coverage?.deferredCount, 2);
     assert.equal(history.coverage?.deferredReview, undefined);
 
+    // A new directory at the same path must report replacement even if
+    // the checkout still resolves to a valid worktree.
+    const owner = db.prepare("UPDATE scans SET target_inode=? WHERE id=?");
+    owner.run(0, scanId);
+    assert.match(
+      (await compare()).remediationUnavailableReason!,
+      /path was replaced/,
+    );
+    owner.run(row.target_inode, scanId);
+
     db.prepare("UPDATE scans SET status='failed' WHERE id=?").run(scanId);
     assert.equal(await native(), undefined);
     db.prepare(

@@ -3,7 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { hasRequiredFindingText } from "../contract-values";
 import { compareCodePoints, parseJsonNumbers } from "../helpers/json";
 import { isRecord } from "../record";
-import { databaseEncoding } from "./database";
+import { databaseDecoder } from "./database";
 
 export class ComparisonUnsupported extends Error {}
 
@@ -167,10 +167,7 @@ export function reverseHash(
     )
     .get(afterId, beforeId);
   if (!row) return;
-  const json = new TextDecoder(databaseEncoding(database), {
-    fatal: true,
-    ignoreBOM: true,
-  }).decode(row.result as Uint8Array);
+  const json = databaseDecoder(database).decode(row.result as Uint8Array);
   return createHash("sha256").update(json).digest("hex");
 }
 

@@ -498,7 +498,7 @@ def build(model, source, output, error=None):
 
 
 def test_standalone_html_preserves_literal_inputs_and_embeds_styles(model, tmp_path):
-    tokens = "__MODEL_JSON__ __ASSESSMENT_JSON__ __EXPLORER_JS__ __EXPLORER_CSS__"
+    tokens = "/* embed model.json */ /* embed assessment.json */ /* embed explorer.js */"
     assessment = f"\ufeffContext: café\r\n{tokens}\r</script><script>unsafe()</script> & 日本語\n"
     model["title"] = tokens
     model["evidence"][0]["quote"] = assessment
@@ -532,6 +532,32 @@ def test_invalid_unicode_does_not_truncate_previous_output(model, tmp_path):
     base.write_text(json.dumps(model), encoding="utf-8")
     build(base, source, output, "surrogates")
     assert output.read_bytes() == b"previous"
+
+
+def test_replacing_checked_output_with_input_link_cannot_truncate_input(
+    model, tmp_path, monkeypatch
+):
+    base, source = inputs(tmp_path, model)
+    target = tmp_path / "explorer.html"
+    target.write_bytes(b"previous")
+    before = source.read_bytes()
+    check = builder.check_file
+
+    def replace_output(path, *, output=False):
+        info = check(path, output=output)
+        if output:
+            target.unlink()
+            target.hardlink_to(source)
+        return info
+
+    monkeypatch.setattr(builder, "check_file", replace_output)
+    monkeypatch.setattr(
+        sys, "argv", [str(SCRIPT), str(base), "--assessment", str(source), "--output", str(target)]
+    )
+    with pytest.raises(SystemExit) as error:
+        builder.main()
+    assert error.value.code == 2
+    assert source.read_bytes() == before
 
 
 def test_invalid_utf8_fails_before_quote_validation(model, tmp_path):

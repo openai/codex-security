@@ -19,6 +19,7 @@ import { registerWorkflowScan } from "./finding-workflow";
 import { registrationTarget } from "./registration-target";
 import { scanContract } from "./scan-contract";
 import { inspectTarget } from "./setup-inspection";
+import { hasUnversionedFeedback } from "./scan-feedback";
 import { requireUuid } from "./scan-owner";
 import { targetBinding } from "./workspace-setup";
 
@@ -253,13 +254,12 @@ async function register(
     registration.surface === "cli" || registration.surface === "sdk"
       ? registration.surface
       : null;
-  const scanId = text(registration.scanId)?.toLowerCase() ?? randomUUID();
-  if (
-    registration.scanId != null &&
-    (typeof registration.scanId !== "string" ||
-      !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(scanId))
-  )
+  if (registration.scanId != null && typeof registration.scanId !== "string")
     return defer;
+  const scanId =
+    registration.scanId == null
+      ? randomUUID()
+      : requireUuid(registration.scanId, "scan-id");
   if (
     registration.userContext != null &&
     typeof registration.userContext !== "string"
@@ -279,9 +279,10 @@ async function register(
   const standard = kind === "scan" && mode === "standard";
   const hosted = registration.hosted === true;
   if (standard && hosted) recipe._codexSecurityHostedScanId = scanId;
-  const parent = args.parentScanId
-    ? requireUuid(args.parentScanId, "parent-scan-id")
-    : null;
+  const parent =
+    args.parentScanId === undefined
+      ? null
+      : requireUuid(args.parentScanId, "parent-scan-id");
   return archiveTransaction(db, args, now, (archive) => {
     if (dataVersion() !== before) return defer;
     if (parent) {
@@ -300,6 +301,15 @@ async function register(
       scanDir,
       !!args.archiveExisting && !args.archivedScanDir,
     );
+    // A real scan loads feedback after registration. Defer before moving
+    // existing output if interpreting its prior decisions needs Python.
+    if (
+      args.archiveExisting &&
+      kind === "scan" &&
+      binding.generation === null &&
+      hasUnversionedFeedback(db, binding.id, scanId)
+    )
+      return defer;
     const archivedScanDir = archive();
     binding.register(now);
     db.prepare(

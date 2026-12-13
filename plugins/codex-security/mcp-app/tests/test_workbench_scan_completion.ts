@@ -101,6 +101,44 @@ test(
       "running",
     );
     setScopes.run(scopes, scanId);
+    // A recurrence can require legacy timestamp parsing even when the
+    // running scan has no indexed occurrences of its own yet.
+    const { deriveFindingIdentity } = await importSource(
+      "src/contract-values.ts",
+    );
+    const previous = deriveFindingIdentity(
+      "previous",
+      contract.target.targetId,
+      findings[0].ruleId,
+      findings[0].identity,
+    );
+    db.exec(`INSERT INTO workspaces(id,created_at,updated_at) VALUES ('history','then','then');
+      INSERT INTO scans (id,workspace_id,target_path,target_revision,scope,mode,scan_dir,status,phase,started_at,created_at,updated_at)
+        VALUES ('previous','history','/saved','r','.','standard','previous','complete','reporting','2026-01-01T00:00:00+0000','then','then');`);
+    db.prepare(
+      `INSERT INTO findings(id,fingerprint,rule_id,identity_anchor,created_at,updated_at)
+      VALUES(?,?,?,?,'then','then')`,
+    ).run(
+      previous.findingId,
+      previous.fingerprints.primary,
+      findings[0].ruleId,
+      findings[0].identity.anchor,
+    );
+    db.prepare(
+      `INSERT INTO finding_occurrences(id,finding_id,scan_id,title,summary,severity,confidence,remediation,created_at)
+      VALUES(?,?,'previous','title','summary','high','high','fix','then')`,
+    ).run(previous.occurrenceId, previous.findingId);
+    assert.deepEqual(await native("complete-scan"), { requiresPython: true });
+    assert.deepEqual(await readFile(manifest), draft);
+    assert.ok(!(await readdir(scanDir)).includes("checkpoints"));
+    assert.equal(
+      db.prepare("SELECT status FROM scans WHERE id=?").get(scanId)!.status,
+      "running",
+    );
+    db.exec(
+      "DELETE FROM finding_occurrences WHERE scan_id='previous'; DELETE FROM scans WHERE id='previous'; DELETE FROM workspaces WHERE id='history'",
+    );
+    db.prepare("DELETE FROM findings WHERE id=?").run(previous.findingId);
     await writeFile(join(repository, "fixture.py"), "print('changed')");
     const prepared = await native("prepare-scan-completion");
     assert.ok("scan" in prepared);
@@ -129,6 +167,36 @@ test(
     );
     assert.deepEqual(await native("complete-scan"), completed);
     assert.deepEqual(completed, await command("complete-scan", { scanId }));
+    // Legacy prices have no timestamp even when their token reading is newer.
+    const cost = {
+      inputTokens: 8,
+      outputTokens: 2,
+      cachedInputTokens: 0,
+      cacheWriteInputTokens: 0,
+    };
+    const price = (estimatedUsd: number, observedAt: string) =>
+      JSON.stringify({
+        cost: { ...cost, estimatedUsd, model: "fixture" },
+        usage: {
+          ...cost,
+          source: "codex_runtime",
+          coverage: "complete",
+          observedAt,
+          totalTokens: 10,
+          reasoningOutputTokens: 0,
+          threadCount: 1,
+        },
+      });
+    const stored = price(2, "2026-01-02T00:00:00Z");
+    const costJson = price(1, "2026-01-01T00:00:00Z");
+    const reset = () =>
+      db.prepare("UPDATE scans SET cost_json=? WHERE id=?").run(stored, scanId);
+    reset();
+    const reference = await command("complete-scan", { scanId, costJson });
+    reset();
+    const repriced = await native("complete-scan", { costJson });
+    assert.equal(reference.scan.cost.estimatedUsd, 1);
+    assert.deepEqual(repriced, reference);
     await writeFile(manifest, Buffer.concat([sealed, Buffer.from(" ")]));
     await assert.rejects(native("complete-scan"), /changed after completion/);
   },
@@ -268,8 +336,17 @@ test(
     assert.deepEqual(await complete(), { requiresPython: true });
     assert.ok(!(await readdir(scanDir)).includes("checkpoint-heads"));
     await unlink(extra);
+    const denied = process.getuid?.() !== 0;
+    if (denied)
+      await writeFile(join(repository, "unreadable.txt"), "changed", {
+        mode: 0,
+      });
     const completed = await complete();
     assert.ok("scan" in completed);
+    if (denied)
+      assert.deepEqual(completed.targetWarnings, [
+        "Could not verify the scan target after scanning: Could not read local file: unreadable.txt; results were saved for the original revision or snapshot.",
+      ]);
     assert.deepEqual(
       await readFile(join(scanDir, "checkpoint-head.json")),
       head,

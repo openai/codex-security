@@ -17,9 +17,7 @@ export function checkoutFailure(path: string, expected: SQLOutputValue) {
     const inode = BigInt.asUintN(64, metadata.ino);
     const id = inode < 1n << 63n ? inode : "stat:" + inode.toString(16);
     const saved = typeof expected === "number" ? BigInt(expected) : expected;
-    return saved === id
-      ? null
-      : "Remediation is unavailable because the selected checkout was replaced. Start a new scan.";
+    return saved === id ? null : replaced;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOTDIR") return replaced;

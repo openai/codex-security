@@ -196,7 +196,8 @@ export async function captureTarget(
     if (!root || !objectId.test(revision)) return;
     const prefix = relative(root, path) || ".";
     if (prefix === ".." || prefix.startsWith("../")) return;
-    if (!diff || diff.kind === "working_tree") {
+    const live = !diff || diff.kind === "working_tree";
+    if (live) {
       const digest =
         diff?.digest ?? (await worktreeContentDigest(git, root, prefix));
       if (!digest) return;
@@ -209,8 +210,7 @@ export async function captureTarget(
         if (!scopes.diffPaths) return;
       }
       if (
-        ((diff && diff.kind !== "working_tree") ||
-          snapshot === cleanWorktreeDigest) &&
+        (!live || snapshot === cleanWorktreeDigest) &&
         !captureTree(git, root, prefix, paths, scopes)
       )
         return;
@@ -219,10 +219,11 @@ export async function captureTarget(
       return;
     }
     if (
-      diff?.kind === "working_tree" &&
-      (inspected.git("rev-parse", "HEAD") !== revision ||
+      live &&
+      ((diff &&
         (await worktreeContentDigest(git, root, prefix, diff.digest)) !==
-          diff.digest)
+          diff.digest) ||
+        inspected.git("rev-parse", "--verify", "HEAD") !== revision)
     )
       throw new Error(
         "The selected scan target changed while the scan was starting. Try again.",
