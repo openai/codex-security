@@ -59,7 +59,7 @@ async function setup(owner: string, kind?: "discovery" | "dedup") {
   };
   await mkdir(repository);
   await mkdir(scanDir, { mode: 0o700 });
-  const command = workbenchCommand(() => env);
+  const command = workbenchCommand(env);
   const registered = await command(
     scanRegistrationArguments(repository, scanDir, kind ? "deep" : "standard"),
   );
@@ -436,7 +436,7 @@ test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/flock"))(
     expect(context.workspace.results.usage).toEqual(context.scan.usage);
     expect((await finalize("finish")).scan.usage).toEqual(context.scan.usage);
     // The workbench projection must see the committed receipt too.
-    const read = workbenchCommand(() => scan.env);
+    const read = workbenchCommand(scan.env);
     const savedContext = await read(["get-scan", ...scan.readArgs.slice(1, 3)]);
     expect(savedContext["scan"]).toMatchObject({ usage: context.scan.usage });
   },

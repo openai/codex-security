@@ -12,6 +12,7 @@ import { decodeInventory } from "./helpers/normalize-candidates.js";
 import { runTool } from "./helpers/inventory-git";
 import { environmentValue } from "./helpers/helper-files";
 import { encodePosixPath } from "./helpers/posix-path";
+import { asRecord } from "./record.js";
 
 const inventoryComponents = ["artifacts", "02_discovery", "in_scope_files.txt"];
 const label = "review_items";
@@ -23,6 +24,30 @@ export const {
   reviewItemsInput: reviewItemsReaderInputSchema,
   reviewItem: reviewItemSchema,
 } = definitions;
+
+export function inventoryDiff(context: ArtifactContext, label: string) {
+  const target = asRecord(context.targetContract?.diffTarget);
+  if (!target) {
+    throw new Error(`${label}: the diff scan has no authoritative change set.`);
+  }
+  const { kind, baseRevision: base, headRevision: head } = target;
+  if (
+    (kind !== "working_tree" && kind !== "commit" && kind !== "range") ||
+    typeof base !== "string" ||
+    !base ||
+    typeof head !== "string" ||
+    !head
+  ) {
+    throw new Error(
+      `${label}: the diff scan has an invalid authoritative change set.`,
+    );
+  }
+  return {
+    base,
+    head,
+    mode: kind === "working_tree" ? "local-patch" : "revisions",
+  } as const;
+}
 
 /** Build the selected repository or diff inventory from host-bound scan context. */
 export async function prepareCodexSecurityReviewItems(
@@ -51,29 +76,11 @@ export async function prepareCodexSecurityReviewItems(
   ];
 
   if (context.mode === "diff") {
-    const target = context.targetContract?.diffTarget;
-    if (!target || typeof target !== "object" || Array.isArray(target)) {
-      throw new Error(
-        `${label}: the diff scan has no authoritative change set.`,
-      );
-    }
-    const diffTarget = target as Record<string, unknown>;
-    const { kind, baseRevision, headRevision } = diffTarget;
-    if (
-      (kind !== "working_tree" && kind !== "commit" && kind !== "range") ||
-      typeof baseRevision !== "string" ||
-      !baseRevision ||
-      typeof headRevision !== "string" ||
-      !headRevision
-    ) {
-      throw new Error(
-        `${label}: the diff scan has an invalid authoritative change set.`,
-      );
-    }
+    const { base, head, mode } = inventoryDiff(context, label);
     arguments_.push(
-      `--diff-base=${baseRevision}`,
-      `--diff-head=${headRevision}`,
-      `--diff-mode=${kind === "working_tree" ? "local-patch" : "revisions"}`,
+      `--diff-base=${base}`,
+      `--diff-head=${head}`,
+      `--diff-mode=${mode}`,
     );
   }
 

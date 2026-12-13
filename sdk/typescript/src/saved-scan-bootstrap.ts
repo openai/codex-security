@@ -23,7 +23,7 @@ import {
   type WorkbenchCommandOptions,
 } from "./runtime.js";
 
-type TargetRelation = "same-target" | "clone" | "shared-ancestor" | "unrelated";
+type TargetRelation = "same-target" | "clone";
 
 interface ScanTarget {
   id: string;
@@ -343,16 +343,18 @@ function readSnapshot<T>(
   }
 }
 
+// Node 22 truncates raw SQLite text at NUL. Both selectors need the full
+// identity before authorizing tool discovery for a checkout.
+const scanIdentity = "'id', scans.id, 'target_path', scans.target_path";
+
 function exactTargets(
   database: SnapshotDatabase,
   requestedId: string | { workflowId: string },
 ): ScanTarget[] {
-  // Node 22 truncates raw SQLite text at NUL. Read the full identity
-  // before authorizing tool discovery for this checkout.
   function select(where: string, ...parameters: (string | number)[]) {
     return readRows<{ target: string }>(
       database,
-      `SELECT json_object('id', scans.id, 'target_path', scans.target_path) AS target FROM scans ${where}`,
+      `SELECT json_object(${scanIdentity}) AS target FROM scans ${where}`,
       ...parameters,
     ).map(({ target }) => JSON.parse(target) as ScanTarget);
   }
@@ -450,27 +452,26 @@ function readRows<T>(
 
 function completedScans(database: SnapshotDatabase): ScanTarget[] {
   const columns = tableColumns(database, "scans");
-  return readRows<
-    ScanTarget & {
-      updated_at: string;
-      progress_updated_at: string;
-      started_at: string;
-    }
-  >(
+  return readRows<{ target: string }>(
     database,
-    `SELECT scans.id, scans.target_path, scans.updated_at, scans.started_at,
-        progress.updated_at AS progress_updated_at,
-        ${columns.has("repository_generation") ? "scans.repository_generation" : "NULL"} AS repository_generation
+    `SELECT json_object(${scanIdentity},
+        'repository_generation',${columns.has("repository_generation") ? "scans.repository_generation" : "NULL"},
+        'updated', CAST(scans.updated_at AS TEXT),
+        'started', CAST(scans.started_at AS TEXT),
+        'progress', CAST(progress.updated_at AS TEXT)) AS target
       FROM scans JOIN scan_progress AS progress ON progress.scan_id = scans.id
       WHERE scans.status = 'complete' ${columns.has("canceled_at") ? "AND scans.canceled_at IS NULL" : ""}`,
   )
-    .map((scan) => {
-      const updated = timestampOrderKey(scan.updated_at);
-      const progress = timestampOrderKey(scan.progress_updated_at);
+    .map(({ target }) => {
+      const { updated, started, progress, ...scan } = JSON.parse(
+        target,
+      ) as ScanTarget & Record<"updated" | "started" | "progress", string>;
+      const updateKey = timestampOrderKey(updated);
+      const progressKey = timestampOrderKey(progress);
       return {
         ...scan,
-        updatedKey: updated > progress ? updated : progress,
-        startedKey: timestampOrderKey(scan.started_at),
+        updatedKey: updateKey > progressKey ? updateKey : progressKey,
+        startedKey: timestampOrderKey(started),
       };
     })
     .sort(
@@ -540,22 +541,12 @@ async function latestTargets(
       const origin = repositoryOrigin(identity.origin);
       for (const path of paths) {
         signal?.throwIfAborted();
-        if (identity.commonDirectory === null) break;
+        if (identity.commonDirectory === null || identity.relativePath === null)
+          break;
         if (related.has(path)) continue;
         const candidate = await gitHistoryIdentity(path, git, signal);
-        if (candidate.commonDirectory === null) {
-          const enclosing = await gitMarkerRoot(path, signal, "outermost");
-          if (enclosing === null) continue;
-          const ancestor = await gitHistoryIdentity(enclosing, git, signal);
-          if (
-            ancestor.commonDirectory !== null &&
-            (await sameFile(identity.commonDirectory, ancestor.commonDirectory))
-          )
-            related.set(path, "shared-ancestor");
-          continue;
-        }
         if (
-          identity.relativePath === null ||
+          candidate.commonDirectory === null ||
           candidate.relativePath !== identity.relativePath
         )
           continue;
@@ -572,12 +563,11 @@ async function latestTargets(
   const selected: ScanTarget[] = [];
   for (const scan of scans) {
     signal?.throwIfAborted();
-    const relation = related.get(scan.target_path) ?? "unrelated";
+    const relation = related.get(scan.target_path);
     // The caller-scoped workbench can recognize a saved generation after its
     // checkout moves. Related paths also constrain tool discovery.
     if (
-      relation === "same-target" ||
-      relation === "clone" ||
+      relation !== undefined ||
       (caller !== null && scan.repository_generation != null)
     )
       selected.push({ ...scan, relation });

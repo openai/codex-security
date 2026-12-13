@@ -9,7 +9,7 @@ const optionalValue = <T extends z.ZodType>(schema: T) =>
   schema.optional().catch(undefined);
 const optionalString = optionalValue(requiredString);
 
-export const workerSchema = z
+const workerSchema = z
   .object({
     id: requiredString,
     kind: z.enum(["setup", "discovery", "dedup"]),
@@ -36,7 +36,7 @@ const dedupInputSchema = z.object({
   inputOrder: nonNegativeInteger,
 });
 
-export const configSchema = z
+const configSchema = z
   .object({
     stopAfterNoNew: positiveInteger,
     workers: positiveInteger,
@@ -53,7 +53,7 @@ export const configSchema = z
   }));
 
 // Check the config object before status, then its fields before the run fields.
-export const runSchema = z.looseObject({ config: z.looseObject({}) }).pipe(
+const runSchema = z.looseObject({ config: z.looseObject({}) }).pipe(
   z.object({
     status: z.enum(
       ["running", "succeeded", "canceled", "failed", "interrupted"],
@@ -153,15 +153,5 @@ export function parseWorker(result: Record<string, unknown>, workerId: string) {
       `Codex Security workbench did not return Deep Scan worker ${workerId}.`,
     );
   }
-  const worker = parseResponse(workerSchema, value, "deepScan.worker");
-  return deepScan.consecutiveErrors === undefined
-    ? worker
-    : {
-        ...worker,
-        consecutiveErrors: parseResponse(
-          nonNegativeInteger,
-          deepScan.consecutiveErrors,
-          "deepScan.consecutiveErrors",
-        ),
-      };
+  return parseResponse(workerSchema, value, "deepScan.worker");
 }

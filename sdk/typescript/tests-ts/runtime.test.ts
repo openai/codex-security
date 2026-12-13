@@ -3,7 +3,10 @@ import { collidingInodes } from "./support/colliding-inodes.js";
 import { nativeRequest } from "./support/native-request.js";
 
 import { nodeCommand } from "./support/shell.js";
-import { scanRegistrationArguments } from "./support/workbench-command.js";
+import {
+  scanRegistrationArguments,
+  workbenchCommand,
+} from "./support/workbench-command.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { jsonLines } from "./support/json.js";
 import { execFile, spawnSync } from "node:child_process";
@@ -2365,23 +2368,22 @@ console.log(JSON.stringify({args,payload:input,details:"x".repeat(5_000_000)}));
     }
   });
 
-  test("Node dispatches and polls a bundled Standard scan with its own runtime", async () => {
+  async function registeredScan() {
     const root = await temporaryDirectory();
     const repository = join(root, "repo");
     const scanDir = join(root, "scan");
     const state = join(root, "state");
     await mkdir(repository);
     await mkdir(scanDir, { mode: 0o700 });
-    const saved = await runWorkbench(
-      {
-        pluginRoot: PLUGIN_ROOT,
-        environment: {
-          PATH: process.env["PATH"],
-          CODEX_SECURITY_STATE_DIR: state,
-        },
-      },
+    const workbench = workbenchCommand(state);
+    const saved = await workbench(
       scanRegistrationArguments(repository, scanDir),
     );
+    return { root, state, scanDir, scanId: String(saved["scanId"]), workbench };
+  }
+
+  test("Node dispatches and polls a bundled Standard scan with its own runtime", async () => {
+    const { state, scanId } = await registeredScan();
     const runtime = await buildNodeModule("src/runtime.ts");
     const script = `
       import { pathToFileURL } from "node:url";
@@ -2400,7 +2402,7 @@ console.log(JSON.stringify({args,payload:input,details:"x".repeat(5_000_000)}));
       runtime,
       PLUGIN_ROOT,
       state,
-      String(saved["scanId"]),
+      scanId,
     ]);
     const [updated, observed] = JSON.parse(stdout);
     expect(updated.phase).toBe("threat_model");
@@ -2408,28 +2410,8 @@ console.log(JSON.stringify({args,payload:input,details:"x".repeat(5_000_000)}));
   });
 
   test("failed completion reports missing artifacts and keeps the draft open for retry", async () => {
-    const root = await temporaryDirectory();
-    const repository = join(root, "repo");
-    const scanDir = join(root, "scan");
-    await mkdir(repository);
-    await mkdir(scanDir, { mode: 0o700 });
-    const options = {
-      pluginRoot: PLUGIN_ROOT,
-      environment: {
-        PATH: process.env["PATH"],
-        CODEX_SECURITY_STATE_DIR: join(root, "state"),
-      },
-    };
-    const registration = await runWorkbench(
-      options,
-      scanRegistrationArguments(repository, scanDir),
-    );
-    const command = (name: string) =>
-      runWorkbench(options, [
-        name,
-        "--scan-id",
-        String(registration["scanId"]),
-      ]);
+    const { root, scanDir, scanId, workbench } = await registeredScan();
+    const command = (name: string) => workbench([name, "--scan-id", scanId]);
     const missing = async (expected: string) => {
       await expect(command("complete-scan")).rejects.toThrow(
         `required draft artifacts: ${expected}. Check that the scan agent can run shell commands`,

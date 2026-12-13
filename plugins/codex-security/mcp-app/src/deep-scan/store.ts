@@ -1,6 +1,8 @@
+import { AsyncLock } from "../async-lock.js";
 import type { DeepScanCommand } from "../workbench/deep-state.js";
 import type { savedScanCommand } from "../workbench-client.js";
-import { workbenchArgs, type WorkbenchFields } from "../workbench-arguments.js";
+import type { WorkbenchFields } from "../workbench-arguments.js";
+import { workbenchRequest } from "../workbench-request.js";
 import { readDeepScanProjectConfig } from "./project-config.js";
 import { bindValidationProviderConfiguration } from "../validation-provider.js";
 import {
@@ -116,7 +118,7 @@ function leaseLost(run: DeepScanRunState, lease: Lease) {
 }
 
 export class WorkbenchDeepScanStore {
-  private writeTail: Promise<void> = Promise.resolve();
+  private readonly writes = new AsyncLock();
   private readonly coordinatorLeases = new Map<string, Lease>();
 
   constructor(
@@ -127,7 +129,6 @@ export class WorkbenchDeepScanStore {
   private saved(
     command: DeepScanCommand | "update-progress" | "preserve-scan-results",
     fields: WorkbenchFields & MutationIds,
-    stdin?: string,
   ) {
     const { scanId, workerId } = fields;
     const run = () =>
@@ -137,9 +138,8 @@ export class WorkbenchDeepScanStore {
             command === "update-progress"
               ? { ...fields, ackOnly: true }
               : structuredClone(fields),
-            stdin,
           )
-        : this.runWorkbench(workbenchArgs(command, fields), stdin);
+        : this.runWorkbench(...workbenchRequest(command, fields));
     return command === "get-deep-scan"
       ? run()
       : this.enqueueWrite({ operation: command, scanId, workerId }, run);
@@ -164,7 +164,6 @@ export class WorkbenchDeepScanStore {
     modelThreadId?: string;
     scanRoot: string;
   }): Promise<DeepScanRunState & { validationNotice?: string }> {
-    const userContext = input.userContext;
     const args = {
       threadId: input.threadId,
       modelThreadId: input.modelThreadId,
@@ -173,7 +172,7 @@ export class WorkbenchDeepScanStore {
       projectConfigPath: input.projectConfigPath,
       scope: input.scope || undefined,
       confirmedConcurrentScanId: input.confirmedConcurrentScanIds?.slice(),
-      userContextStdin: Boolean(userContext),
+      userContext: input.userContext || undefined,
       claimToken: input.handoffClaimToken || undefined,
       model: input.model || undefined,
       reasoningEffort: input.reasoningEffort || undefined,
@@ -185,7 +184,7 @@ export class WorkbenchDeepScanStore {
       ...args,
       joinOnly: input.projectConfigPath !== undefined,
     };
-    let result = await this.saved("begin-deep-scan", initial, userContext);
+    let result = await this.saved("begin-deep-scan", initial);
     if (
       input.projectConfigPath !== undefined &&
       typeof result.newScanTarget === "string"
@@ -196,15 +195,11 @@ export class WorkbenchDeepScanStore {
       );
       if (project?.validation)
         validationProviderFromConfiguration(project.validation);
-      result = await this.saved(
-        "begin-deep-scan",
-        {
-          ...args,
-          targetPath: input.scanId ? undefined : result.newScanTarget,
-          deepScanProjectJson: JSON.stringify(project),
-        },
-        userContext,
-      );
+      result = await this.saved("begin-deep-scan", {
+        ...args,
+        targetPath: input.scanId ? undefined : result.newScanTarget,
+        deepScanProjectJson: JSON.stringify(project),
+      });
     }
     if (
       result.confirmationRequired === true &&
@@ -417,20 +412,12 @@ export class WorkbenchDeepScanStore {
     return this.coordinatorLeases.get(scanId)?.generation;
   }
 
-  /**
-   * Run mutations in call order. Callers receive their own operation's result
-   * or error, while the stored tail always resolves so one failed write cannot
-   * prevent later persistence or cleanup from reaching the workbench.
-   *
-   * This orders one Node store instance; SQLite still provides transactions for
-   * other workbench processes. Reads remain concurrent and observe a committed
-   * state before or after each mutation.
-   */
+  // Serialize this store's mutations. Reads and lease renewals remain concurrent.
   private enqueueWrite(
     request: Mutation,
     run: () => Promise<JsonObject>,
   ): Promise<JsonObject> {
-    const operation = this.writeTail.then(async () => {
+    return this.writes.run(async () => {
       try {
         return RETRYABLE_PERSISTENCE_COMMANDS.has(request.operation)
           ? await this.runIdempotentPersistence(request, run)
@@ -450,11 +437,6 @@ export class WorkbenchDeepScanStore {
         throw error;
       }
     });
-    this.writeTail = operation.then(
-      () => undefined,
-      () => undefined,
-    );
-    return operation;
   }
 
   /** Replay only existing, same-identity workbench mutations after transient failures. */

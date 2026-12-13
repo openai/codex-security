@@ -234,6 +234,31 @@ test(
   },
 );
 
+test(
+  "a missing stage rolls back a stop with a saved worker draft",
+  linux,
+  async (t) => {
+    const { db, cmd, dir, read, worker } = await fixture(t);
+    const { resultPath } = await worker("pending");
+    await writeFile(resultPath, "{}");
+    const before = await read();
+    await assert.rejects(
+      cmd("fail-deep-scan", {
+        message: "Failure",
+        manifestPath: join(dir, "coordinator-manifest.json"),
+        stagedManifestPath: join(dir, "missing.json"),
+      }),
+      /Staged Deep Scan manifest path/,
+    );
+    assert.deepEqual(await read(), before);
+    assert.equal(
+      db.prepare("SELECT status FROM scans").get()?.status,
+      "running",
+    );
+    assert.equal(await readFile(resultPath, "utf8"), "{}");
+  },
+);
+
 for (const failure of [false, true]) {
   test(
     `Staged ${failure ? "failure" : "deadline"} manifests are confined, transactional and replayable`,

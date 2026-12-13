@@ -40,6 +40,7 @@ test("inventory keeps a competing writer's temporary file", async (t) => {
   const repo = directory(t);
   const options = { repo, scope: ".git", out: join(repo, "inventory") };
   fs.mkdirSync(join(repo, options.scope));
+  fs.writeFileSync(options.out, "old");
   const open = fs.openSync;
   let occupied: fs.PathLike | undefined;
   t.mock.method(fs, "openSync", (...args: Parameters<typeof open>) => {
@@ -53,6 +54,7 @@ test("inventory keeps a competing writer's temporary file", async (t) => {
   await assert.rejects(generateInventory("generate-in-scope-files", options), {
     code: "EEXIST",
   });
+  assert.equal(fs.readFileSync(options.out, "utf8"), "old");
   assert.ok(occupied);
   assert.equal(fs.readFileSync(occupied, "utf8"), "other writer");
 });
