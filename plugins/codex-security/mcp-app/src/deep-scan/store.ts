@@ -133,9 +133,7 @@ export class WorkbenchDeepScanStore {
     const fallback = () =>
       this.runWorkbench(workbenchArgs(command, fields), stdin);
     const run = () =>
-      this.savedCommand &&
-      !(command === "fail-deep-scan" && fields.manifestPath) &&
-      !fields.stagedManifestPath
+      this.savedCommand
         ? this.savedCommand(
             command,
             command === "update-progress"

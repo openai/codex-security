@@ -250,6 +250,17 @@ interface SavedScanDraft {
   attempt?: string;
 }
 
+type NamedDraft = SavedScanDraft & { name: string; result?: true };
+
+function newestDraftFirst(left: NamedDraft, right: NamedDraft) {
+  return (
+    right.modifiedMs - left.modifiedMs ||
+    Number(right.head ?? false) - Number(left.head ?? false) ||
+    Number(right.result ?? false) - Number(left.result ?? false) ||
+    right.name.localeCompare(left.name)
+  );
+}
+
 const pendingWorkerDrafts = new Map<string, Promise<void>>();
 const findingIdentitySchema = draftDefinitions.identity;
 const findingProvenanceSchema = draftDefinitions.finding.shape.provenance;
@@ -912,12 +923,7 @@ async function replayDraft(
         modifiedMs: selected ? head!.modifiedMs : modifiedMs,
       };
     })
-    .sort(
-      (a, b) =>
-        b.modifiedMs - a.modifiedMs ||
-        Number(b.head) - Number(a.head) ||
-        b.name.localeCompare(a.name),
-    );
+    .sort(newestDraftFirst);
   let input: ScanDraftInput | undefined;
   if (result) {
     const value = structuredClone(result.value);
@@ -2583,13 +2589,7 @@ async function readSavedCheckpoints(
   ) {
     throw new Error("scan checkpoint: current checkpoint head is missing.");
   }
-  if (kind === "current")
-    checkpoints.sort(
-      (left, right) =>
-        right.modifiedMs - left.modifiedMs ||
-        Number(right.head) - Number(left.head) ||
-        right.name.localeCompare(left.name),
-    );
+  if (kind === "current") checkpoints.sort(newestDraftFirst);
   return checkpoints;
 }
 
@@ -2775,8 +2775,7 @@ async function readArchivedWorkerCheckpoints(
         "scan checkpoint: archived attempt escaped its worker directory.",
       );
     }
-    const drafts: Array<SavedScanDraft & { result: boolean; name: string }> =
-      [];
+    const drafts: NamedDraft[] = [];
     const attemptContext = { ...context, root: attemptRoot };
     if (frozen) {
       const { saved, previous } = await replayDraft(
@@ -2784,7 +2783,7 @@ async function readArchivedWorkerCheckpoints(
         frozen.get(attempt.name)!,
         [],
       );
-      drafts.push(...saved.map((entry) => ({ ...entry, result: false })));
+      drafts.push(...saved);
       if (previous.input)
         drafts.push({
           name: "result.json",
@@ -2795,9 +2794,8 @@ async function readArchivedWorkerCheckpoints(
       for (const draft of drafts) requireMatchingScan(context, draft.input);
     } else {
       const head = await readCheckpointHead(attemptContext, "archived");
-      let checkpointHead: ScanDraftInput | undefined;
       if (head) {
-        checkpointHead = parsePersistedScanDraft(
+        const input = parsePersistedScanDraft(
           parseJsonObject(
             await readArtifactText(
               attemptContext,
@@ -2807,7 +2805,13 @@ async function readArchivedWorkerCheckpoints(
             "archived scan checkpoint head",
           ),
         );
-        requireMatchingScan(context, checkpointHead);
+        requireMatchingScan(context, input);
+        drafts.push({
+          input,
+          modifiedMs: head.modifiedMs,
+          head: true,
+          name: head.checkpoint,
+        });
       }
       const resultMetadata = await lstatIfExists(
         join(attemptRoot, "result.json"),
@@ -2845,31 +2849,14 @@ async function readArchivedWorkerCheckpoints(
         }
       }
       drafts.push(
-        ...(
-          await readSavedCheckpoints(
-            attemptContext,
-            "archived",
-            head?.checkpoint,
-          )
-        ).map((draft) => ({ ...draft, result: false })),
+        ...(await readSavedCheckpoints(
+          attemptContext,
+          "archived",
+          head?.checkpoint,
+        )),
       );
-      if (checkpointHead !== undefined) {
-        drafts.push({
-          input: checkpointHead,
-          modifiedMs: head!.modifiedMs,
-          head: true,
-          result: false,
-          name: head!.checkpoint,
-        });
-      }
     }
-    drafts.sort(
-      (left, right) =>
-        right.modifiedMs - left.modifiedMs ||
-        Number(right.head ?? false) - Number(left.head ?? false) ||
-        Number(right.result) - Number(left.result) ||
-        right.name.localeCompare(left.name),
-    );
+    drafts.sort(newestDraftFirst);
     for (const draft of drafts) {
       // Archive moves receipts with their attempt; preserve the checkpoint bytes.
       for (const surface of draft.input.reviewState.surfaces as JsonObject[]) {

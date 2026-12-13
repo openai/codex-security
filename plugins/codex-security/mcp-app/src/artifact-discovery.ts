@@ -1,6 +1,6 @@
 import { createRequire } from "node:module";
 import { isMarkedAsUntransferable, Worker } from "node:worker_threads";
-import { readInventory } from "./artifact-inventory.js";
+import { inventoryDiff, readInventory } from "./artifact-inventory.js";
 import {
   changedPaths,
   decodeGitPath,
@@ -104,20 +104,8 @@ async function diffCandidateSources(
   inventory: Buffer,
   candidates: RawDiscoveryCandidate[],
 ): Promise<Map<string, CandidateSource>> {
-  const target = context.targetContract?.diffTarget as
-    Record<string, unknown> | undefined;
-  if (
-    !target ||
-    !["working_tree", "commit", "range"].includes(String(target.kind)) ||
-    typeof target.baseRevision !== "string" ||
-    !target.baseRevision ||
-    typeof target.headRevision !== "string" ||
-    !target.headRevision
-  ) {
-    throw new Error(
-      "discovery candidates: the diff scan has no authoritative change set.",
-    );
-  }
+  const { base, head, mode } = inventoryDiff(context, discoveryLabel);
+  const local = mode === "local-patch";
   const nativePath = (value: string) =>
     process.platform === "win32" ? value.replaceAll("\\", "/") : value;
   const paths = decodeInventory(inventory)
@@ -136,16 +124,8 @@ async function diffCandidateSources(
       );
     }
   });
-  const base = target.baseRevision;
-  const head = target.headRevision;
-  const local = target.kind === "working_tree";
   return withInventoryToolPaths(async () => {
-    const changes = await changedPaths(
-      context.repoRoot,
-      base,
-      head,
-      local ? "local-patch" : "revisions",
-    );
+    const changes = await changedPaths(context.repoRoot, base, head, mode);
     const changed = new Map(changes);
     const read = async (...args: string[]) =>
       requireSuccess(await git(context.repoRoot, args));

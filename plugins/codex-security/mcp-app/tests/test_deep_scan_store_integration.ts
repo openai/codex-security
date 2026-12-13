@@ -318,7 +318,6 @@ async function testFailedRetryRetainsBothThreadsAndProviderError(
     error: message,
   });
   assert.equal(failed.status, "canceled");
-  assert.equal(failed.consecutiveErrors, 1);
   const manifest = path.join(
     run.scanDir,
     "artifacts",
@@ -334,6 +333,7 @@ async function testFailedRetryRetainsBothThreadsAndProviderError(
     run.scanId,
     threadId,
   );
+  assert.equal(resumed.consecutiveErrors, 1);
   assert.equal(resumed.workers.length, 1);
   assert.equal(resumed.workers[0].threadId, "retry-attempt");
   assert.equal(resumed.workers[0].attempt, 2);
