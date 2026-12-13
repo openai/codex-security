@@ -1204,6 +1204,7 @@ export function createCodexSecurityServer(): McpServer {
           registry: deepScanCoordinators,
           store: deepScanStore,
           runWorkbench,
+          savedScanCommand,
           ...modelSettings,
           parentSandbox,
           parentTurn: codexParentTurnFromExtra(extra),
