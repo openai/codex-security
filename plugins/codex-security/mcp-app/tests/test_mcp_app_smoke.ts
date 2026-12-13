@@ -827,7 +827,7 @@ test("the packaged launcher starts without a system runtime and finds Python ins
   await server.reject(
     "inspect_codex_security_setup",
     {
-      targetPath: emptyPath,
+      targetPath: "~",
       scope: ".",
       mode: "diff",
       diffTarget: { kind: "working_tree" },
@@ -976,7 +976,7 @@ test(
       env: {
         CODEX_SECURITY_GIT: "/usr/bin/git",
         CODEX_SECURITY_PYTHON_COMMAND: path.join(root, "absent-python"),
-        CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: path.join(root, "absent.toml"),
+        CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: path.join(root, "settings.toml"),
       },
     });
     const { target } = await server.read("inspect_codex_security_target", {
@@ -984,8 +984,39 @@ test(
     });
     assert.equal(target.targetPath, targetPath);
     const setup = { targetPath, mode: "deep", scope: "." };
+    await writeFile(
+      path.join(root, "settings.toml"),
+      "[deep_scan]\nsubagents = 0\n",
+    );
     const inspected = await server.read("inspect_codex_security_setup", setup);
     assert.equal(inspected.setup.deepScanConfig.sources.workers, "default");
+    assert.equal(inspected.setup.deepScanConfig.sources.subagents, "legacy");
+    assert.equal(inspected.setup.deepScanConfig.settings.subagents, 0);
+    const checkout = await repository("git");
+    const git = (...args: string[]) =>
+      execFileSync("/usr/bin/git", args, { cwd: checkout });
+    git("init", "-q");
+    git(
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.invalid",
+      "commit",
+      "--no-gpg-sign",
+      "--allow-empty",
+      "-qm",
+      "initial",
+    );
+    const diff = await server.read("inspect_codex_security_setup", {
+      targetPath: checkout,
+      mode: "diff",
+      scope: ".",
+      diffTarget: { kind: "working_tree" },
+    });
+    assert.match(
+      diff.setup.diffTarget.contentDigest,
+      /^codex-security-snapshot/,
+    );
     await assert.rejects(readFile(path.join(stateDir, "workbench.sqlite3")), {
       code: "ENOENT",
     });

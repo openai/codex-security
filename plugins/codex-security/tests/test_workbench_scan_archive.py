@@ -171,6 +171,43 @@ def test_archive_restore_requires_a_previous_sibling_and_an_empty_destination(di
     assert (archived / "report.md").read_bytes() == b"previous"
 
 
+@pytest.mark.cross_platform
+def test_archive_and_restore_preserve_nested_scans_and_completion_locks(directories, restore):
+    state, target, output = directories
+    archived = output.with_name("scan.previous-client")
+    child = archived / "child"
+    child.mkdir(mode=0o700, parents=True)
+    owner = register_scan(state, target, child)["scanId"]
+    (child / "marker").write_text("saved")
+    message = "another registered scan"
+    reject(message, register_scan, state, target, archived, "--archive-existing")
+    reject(
+        message,
+        register_scan,
+        state,
+        target,
+        output,
+        "--archive-existing",
+        "--archived-scan-dir",
+        str(archived),
+    )
+    with pytest.raises(SystemExit, match=message):
+        restore(archived)
+
+    locks = state / "completion-locks"
+    locks.mkdir(mode=0o700, exist_ok=True)
+    (locks / "marker").write_text("saved")
+    reject("workbench state", register_scan, state, target, locks, "--archive-existing")
+    assert (locks / "marker").read_text() == "saved"
+    assert list(output.iterdir()) == []
+    assert (child / "marker").read_text() == "saved"
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
+        assert db.execute("SELECT id, scan_dir FROM scans").fetchall() == [(owner, str(child))]
+
+    (output / "other").write_text("unrelated")
+    assert register_scan(state, target, output, "--archive-existing")["archivedScanDir"]
+
+
 def test_empty_failed_scan_can_be_archived_and_reused(directories):
     state, target, output = directories
     output.chmod(0o775)

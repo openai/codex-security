@@ -1,5 +1,9 @@
+import { parse as parseToml } from "smol-toml";
+import { DEEP_SCAN_SETTINGS } from "../deep-scan-settings";
+import { isRecord } from "../record";
+import { worktreeContentDigest } from "./checkout-digest";
 import { spawnSync } from "node:child_process";
-import { statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import defaults from "../../../scripts/deep_scan_defaults.json" with { type: "json" };
@@ -206,8 +210,7 @@ export function inspectTarget(targetPath: string, database?: DatabaseSync) {
   return { target, tools, git };
 }
 
-export function inspectSetup(args: Setup, database?: DatabaseSync) {
-  if (args.diffTargetKind === "working_tree") return;
+export async function inspectSetup(args: Setup, database?: DatabaseSync) {
   const inspected = inspectTarget(args.targetPath, database);
   if (!inspected) return;
   const { target, git, tools } = inspected;
@@ -244,6 +247,46 @@ export function inspectSetup(args: Setup, database?: DatabaseSync) {
     throw new Error(
       "Review changes requires the checked-out Git repository root as the target.",
     );
+  if (args.diffTargetKind === "working_tree") {
+    if (!targetMetadata.isGit || !targetMetadata.revision) return;
+    const current = targetMetadata.revision;
+    const commit = commitResolver(git);
+    const base = commit(args.diffBaseRevision || "HEAD", "Working-tree base");
+    const head = commit(args.diffHeadRevision || current, "Working-tree HEAD");
+    const digest = await worktreeContentDigest(
+      tools.git,
+      target.targetPath,
+      ".",
+      args.diffContentDigest,
+    );
+    if (!digest) return;
+    if (
+      base !== current ||
+      head !== current ||
+      git("rev-parse", "HEAD") !== current
+    )
+      throw new Error(
+        "Repository HEAD changed after these working-tree changes were selected. Select Uncommitted changes again.",
+      );
+    if (args.diffContentDigest && args.diffContentDigest !== digest)
+      throw new Error(
+        "Working-tree contents changed after they were selected. Select Uncommitted changes again.",
+      );
+    return {
+      tools,
+      git,
+      setup: {
+        target,
+        scope,
+        diffTarget: {
+          kind: "working_tree" as const,
+          baseRevision: current,
+          headRevision: current,
+          contentDigest: digest,
+        },
+      },
+    };
+  }
   return {
     tools,
     git,
@@ -251,8 +294,18 @@ export function inspectSetup(args: Setup, database?: DatabaseSync) {
   };
 }
 
-// MCP has already validated the explicitly selected project. Keep user TOML
-// and its interpreter-dependent diagnostics on the existing workbench.
+export function diffSummary(diff: {
+  kind: string;
+  baseRevision: string;
+  headRevision: string;
+}) {
+  if (diff.kind === "working_tree") return "Uncommitted changes";
+  if (diff.kind === "commit") return "Commit " + diff.headRevision.slice(0, 7);
+  return diff.baseRevision.slice(0, 7) + "…" + diff.headRevision.slice(0, 7);
+}
+
+// Use the SDK's parser and shared field names. Ambiguous TOML spellings
+// and invalid values keep the workbench's interpreter-specific diagnostics.
 export function deepSetup(projectJson?: string) {
   const configured = optionalText(
     process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH,
@@ -261,34 +314,73 @@ export function deepSetup(projectJson?: string) {
     process.env.CODEX_HOME ||
     (process.env.HOME && process.env.HOME + "/.codex");
   const path = configured ?? (home && home + "/codex-security/config.toml");
-  if (
-    !path ||
-    resolve(path) !== path ||
-    statSync(path, { throwIfNoEntry: false })
-  )
-    return;
+  if (!path || resolve(path) !== path) return;
   const project: DeepScanProjectConfig | undefined =
     projectJson && JSON.parse(projectJson);
   const overrides = project?.settings ?? {};
-  if (
-    Object.entries(overrides).some(
-      ([key, value]) =>
-        !Object.hasOwn(defaults, key) ||
-        (key === "maxTimeHours"
-          ? typeof value !== "number" || !(value > 0 && value <= 96)
-          : !Number.isSafeInteger(value) ||
-            value < (key === "subagents" ? 0 : 1)),
-    )
-  )
+  if (Object.keys(overrides).some((key) => !Object.hasOwn(defaults, key)))
     return;
+  const file = statSync(path, { throwIfNoEntry: false });
+  let legacy: Record<string, unknown> = {};
+  if (
+    file &&
+    DEEP_SCAN_SETTINGS.some(([name]) => !Object.hasOwn(overrides, name))
+  ) {
+    if (!file.isFile()) return;
+    try {
+      const text = new TextDecoder("utf-8", {
+        fatal: true,
+        ignoreBOM: true,
+      }).decode(readFileSync(path));
+      // TOML 1.1 allows new escapes, inline tables and short times that
+      // installed Python TOML 1.0 readers may reject.
+      if (/[\\{:\uFEFF]/u.test(text)) return;
+      const data = parseToml(text).deep_scan;
+      if (data !== undefined) {
+        if (
+          !isRecord(data) ||
+          data instanceof Date ||
+          Object.keys(data).some(
+            (key) => !DEEP_SCAN_SETTINGS.some(([, field]) => field === key),
+          )
+        )
+          return;
+        legacy = data;
+      }
+    } catch {
+      return;
+    }
+  }
+  const settings = { ...defaults };
+  const sources: Record<string, string> = {};
+  for (const [name, key] of DEEP_SCAN_SETTINGS) {
+    const source = Object.hasOwn(overrides, name)
+      ? "project"
+      : Object.hasOwn(legacy, key)
+        ? "legacy"
+        : "default";
+    let value =
+      source === "project"
+        ? overrides[name]
+        : source === "legacy"
+          ? legacy[key]
+          : defaults[name];
+    if (name === "workers" && value === "auto") value = defaults.workers;
+    if (
+      typeof value !== "number" ||
+      (name === "maxTimeHours"
+        ? !(value > 0 && value <= 96)
+        : !Number.isSafeInteger(value) ||
+          value < (name === "subagents" ? 0 : 1))
+    )
+      return;
+    settings[name] = value;
+    sources[name] = source;
+  }
   return {
-    settings: { ...defaults, ...overrides },
-    sources: Object.fromEntries(
-      Object.keys(defaults).map((key) => [
-        key,
-        Object.hasOwn(overrides, key) ? "project" : "default",
-      ]),
-    ),
+    settings,
+    sources,
+    ...(file ? { legacyConfigPath: path } : {}),
     ...(project ? { projectConfigPath: project.path } : {}),
     ...(project?.validation ? { validation: project.validation } : {}),
   };

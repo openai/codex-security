@@ -197,7 +197,8 @@ export async function captureTarget(
     const prefix = relative(root, path) || ".";
     if (prefix === ".." || prefix.startsWith("../")) return;
     if (!diff || diff.kind === "working_tree") {
-      const digest = await worktreeContentDigest(git, root, prefix);
+      const digest =
+        diff?.digest ?? (await worktreeContentDigest(git, root, prefix));
       if (!digest) return;
       if (diff) diff.digest = digest;
       else snapshot = digest;

@@ -1,14 +1,22 @@
 import { isDeepStrictEqual } from "node:util";
 import { hash } from "node:crypto";
+import { importTargetName } from "../contract-values";
+import { basename } from "node:path";
 import { contractJson } from "../contract-json";
 import { parseJsonNumbers } from "../helpers/json";
 import type { ScanManifest } from "../models";
-import { isRecord } from "../record";
+import { asRecord, isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
 import { trackingReviewState } from "../sealed-contract";
-import { readCompletionFile, type CompletionScan } from "./completion-binding";
+import {
+  completionRecipe,
+  readCompletionFile,
+  type CompletionScan,
+} from "./completion-binding";
 import { trustedRoot } from "./finding-artifacts";
+import { matchesParentCheckpoints } from "./parent-checkpoints";
 import { scanContract } from "./scan-contract";
+import type { Observations } from "./worker-observation";
 
 type Document = Record<string, unknown>;
 
@@ -32,7 +40,7 @@ export function completionDocument(bytes: Buffer): Document | undefined {
 }
 
 // An accepted head takes precedence over a partially published canonical set.
-// Only admit one, complete publication; any competing checkpoints need replay.
+// Require canonical files written after the accepted head.
 function observation(dir: string, input: string, allowHead: boolean) {
   const root = openScanReadRoot(dir, true);
   try {
@@ -60,7 +68,6 @@ function observation(dir: string, input: string, allowHead: boolean) {
           if (
             directory !== "checkpoints" ||
             head === undefined ||
-            checkpoints.size === 2 ||
             !/^[a-f0-9]{64}\.json$/u.test(name)
           )
             return;
@@ -94,6 +101,7 @@ export function captureParent(
   scan: CompletionScan,
   manifest: Document,
   allowHead = false,
+  workers?: Observations,
 ) {
   const dir = String(scan.scan_dir),
     body = manifest.scan;
@@ -133,7 +141,30 @@ export function captureParent(
         scope: { includePaths: [], excludePaths: [], ...scope },
       } as unknown as ScanManifest["scan"]);
   if (!coverage) return;
-  if (!simpleParent(findings, coverage)) return;
+  // A fresh SDK import has exactly one possible receipt: its retained
+  // source. Bind the bytes to the content-addressed registration before
+  // admitting that receipt. All competing worker evidence still needs replay.
+  let importSource: string | undefined;
+  if (scan.launch_kind === "import" && head === undefined) {
+    const imported = asRecord(asRecord(body.extensions)?.import);
+    const format = asRecord(completionRecipe(scan)?.import)?.format;
+    if (
+      (format !== "csv" && format !== "json") ||
+      format !== imported?.format ||
+      imported.findingCount !== findings.length ||
+      imported.sourceRef !== `artifacts/import/source.${format}`
+    )
+      return;
+    importSource = String(imported.sourceRef);
+    const retained = readCompletionFile(dir, importSource);
+    if (
+      !retained ||
+      basename(String(scan.target_path)) !== importTargetName(format, retained)
+    )
+      throw new Error("The retained import source has changed.");
+    inputs.set(importSource, retained);
+  }
+  if (!simpleParent(findings, coverage, importSource)) return;
   const scanId = String(scan.id),
     observedAtNs = String(modified);
   const saved = new Map<string, Buffer>();
@@ -146,73 +177,52 @@ export function captureParent(
     preservedSources[name] = digest;
     return name;
   }
-  const canonical = record("checkpoints", {
+  const current = {
     scanId,
     findings,
     reviewState: coverage,
     scope: body.scope,
     complete: body.complete,
     threatModel: body.threatModel,
-  });
+  };
+  const canonical = record("checkpoints", current);
   let checkpoint = preservedSources[canonical] + ".json";
+  let inputCheckpoint: string | undefined;
   if (head !== undefined) {
     const accepted = read("checkpoint-head.json");
     if (
       !accepted ||
       typeof accepted.checkpoint !== "string" ||
-      Object.keys(accepted).length !== 1 ||
-      !checkpoints.has("checkpoints/" + accepted.checkpoint)
+      Object.keys(accepted).some(
+        (key) => key !== "checkpoint" && key !== "inputCheckpoint",
+      ) ||
+      ("inputCheckpoint" in accepted &&
+        (scan.mode !== "deep" ||
+          typeof accepted.inputCheckpoint !== "string")) ||
+      (!("inputCheckpoint" in accepted) && checkpoints.size > 2)
     )
       return;
     checkpoint = accepted.checkpoint;
+    inputCheckpoint = accepted.inputCheckpoint as string | undefined;
+    const entries = new Map<string, Document>();
     for (const path of checkpoints.keys()) {
       const payload = read(path);
-      if (
-        !payload ||
-        path !== "checkpoints/" + hash("sha256", inputs.get(path)!) + ".json"
-      )
+      const name = path.slice("checkpoints/".length);
+      if (!payload || name !== hash("sha256", inputs.get(path)!) + ".json")
         return;
-      // The projected checkpoint can retain an inventory strategy dropped
-      // from inline metadata. The optional raw input predates projection.
-      const selected = path === "checkpoints/" + checkpoint;
-      if (
-        !isRecord(payload.reviewState) ||
-        payload.scanId !== scanId ||
-        Object.keys(payload).some(
-          (k) =>
-            ![
-              "scanId",
-              "findings",
-              "reviewState",
-              "scope",
-              "complete",
-              "threatModel",
-            ].includes(k),
-        ) ||
-        (selected
-          ? payload.complete !== body.complete
-          : payload.complete !== (body.complete !== false)) ||
-        !isDeepStrictEqual(payload.findings, findings) ||
-        !isDeepStrictEqual(payload.threatModel, body.threatModel) ||
-        ((selected || payload.scope !== undefined) &&
-          !isDeepStrictEqual(payload.scope, body.scope))
-      )
-        return;
-      const expected = selected
-        ? {
-            ...coverage,
-            inventoryStrategy: payload.reviewState.inventoryStrategy,
-          }
-        : body.reviewState;
-      if (!isDeepStrictEqual(payload.reviewState, expected)) return;
       const digest = hash("sha256", contractJson(payload));
-      if (selected && checkpoint !== digest + ".json") return;
+      if ((inputCheckpoint || name === checkpoint) && name !== digest + ".json")
+        return;
+      entries.set(name, payload);
       preservedSources[path] = digest;
       saved.delete(path);
     }
+    if (!matchesParentCheckpoints(entries, accepted, current, body.reviewState))
+      return;
   }
   const reference = record("checkpoint-heads", {
     checkpoint,
+    inputCheckpoint,
     observedAtNs: String(head ?? modified),
   });
   record("source-order", {
@@ -222,25 +232,33 @@ export function captureParent(
       canonicalObservedAtNs: observedAtNs,
       head: head === undefined ? undefined : reference,
     },
-    sources: Object.fromEntries(
-      Object.entries(preservedSources).map(([name, digest]) => [
-        name,
-        {
-          digest,
-          observedAtNs: String(
-            checkpoints.get(name) ??
-              (name === reference ? head : undefined) ??
-              modified,
-          ),
-        },
-      ]),
-    ),
+    sources: {
+      ...workers?.sources,
+      ...Object.fromEntries(
+        Object.entries(preservedSources).map(([name, digest]) => [
+          name,
+          {
+            digest,
+            observedAtNs: String(
+              checkpoints.get(name) ??
+                (name === reference ? head : undefined) ??
+                modified,
+            ),
+          },
+        ]),
+      ),
+    },
   });
+  for (const [key, value] of Object.entries(workers?.sources ?? {}))
+    preservedSources[key] = value.digest;
   const registered = scanContract(scan).scope;
   const merged: Document = {
     ...body,
     preservedSources,
-    preservedCheckpointHeads: head === undefined ? {} : { ".": reference },
+    preservedCheckpointHeads: {
+      ...workers?.heads,
+      ...(head === undefined ? {} : { ".": reference }),
+    },
   };
   if (isRecord(body.scope))
     merged.scope = {
@@ -262,16 +280,20 @@ export function captureParent(
     { findings },
     review,
   ];
+  function verify() {
+    if (
+      !isDeepStrictEqual(observation(dir, input, allowHead), snapshot) ||
+      [...inputs].some(
+        ([name, bytes]) => !readCompletionFile(dir, name)?.equals(bytes),
+      )
+    )
+      throw new Error("Saved parent draft changed during preparation.");
+  }
   return {
     documents,
+    verify,
     async publishCheckpoint() {
-      if (
-        !isDeepStrictEqual(observation(dir, input, allowHead), snapshot) ||
-        [...inputs].some(
-          ([name, bytes]) => !readCompletionFile(dir, name)?.equals(bytes),
-        )
-      )
-        throw new Error("Saved parent draft changed during preparation.");
+      verify();
       const root = openScanReadRoot(dir, true);
       try {
         if (!trustedRoot(dir, root))
@@ -290,7 +312,11 @@ export function captureParent(
   };
 }
 
-export function simpleParent(findings: unknown[], coverage: Document) {
+export function simpleParent(
+  findings: unknown[],
+  coverage: Document,
+  importSource?: string,
+) {
   const identities = new Set<string>();
   for (const finding of findings) {
     if (
@@ -321,7 +347,15 @@ export function simpleParent(findings: unknown[], coverage: Document) {
         Object.keys(row).some((field) =>
           /candidate|provenance/iu.test(field),
         ) ||
-        (Array.isArray(row.receiptRefs) && row.receiptRefs.length)
+        (Array.isArray(row.receiptRefs) &&
+          row.receiptRefs.length &&
+          !(
+            importSource &&
+            key === "surfaces" &&
+            rows.length === 1 &&
+            row.id === "import" &&
+            isDeepStrictEqual(row.receiptRefs, [importSource])
+          ))
       )
         return false;
       if (typeof row.id === "string") {

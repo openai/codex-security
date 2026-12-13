@@ -1,5 +1,8 @@
 import { dirname, join } from "node:path";
-import { createScanArtifactContext } from "../artifact-context.js";
+import {
+  createScanArtifactContext,
+  type ScanArtifactContextOptions,
+} from "../artifact-context.js";
 import { recordCodexSecurityScanDraftViaWorkbench } from "../artifact-scan-draft.js";
 import { runHelperWithInput, runPythonWithInput } from "../python_command.js";
 import { CodexSdkWorkerExecutor } from "./executor.js";
@@ -19,6 +22,7 @@ export function startDeepScanEngine(options: {
   store: WorkbenchDeepScanStore;
   registry: DeepScanCoordinatorRegistry;
   runWorkbench: Parameters<typeof createScanArtifactContext>[1];
+  savedScanCommand?: ScanArtifactContextOptions["savedScanCommand"];
   pluginRoot: string;
   pythonCommand: string;
   parentSandbox: DeepWorkerParentSandbox;
@@ -67,6 +71,7 @@ export function startDeepScanEngine(options: {
           run.scanId,
           runWorkbench,
           {
+            savedScanCommand: options.savedScanCommand,
             requireRunning: true,
             requireClaim: true,
             handoffClaimToken,
