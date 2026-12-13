@@ -620,9 +620,14 @@ and artifact uploads retain their existing controls.
 
 - **Checkout or history errors:** use the triggering revision, `fetch-depth: 0`
   for PRs, and `persist-credentials: false`.
-- **CLI installation errors:** Even dry runs need direct HTTPS access to
-  `registry.npmjs.org` with a certificate chain Node trusts. The installer
-  isolates npm configuration and ignores runner proxy settings and `NODE_EXTRA_CA_CERTS`.
+- **CLI installation errors:** Even dry runs need HTTPS access to
+  `registry.npmjs.org` by default. The installer ignores runner proxy variables.
+  On trusted runners, set `use-runner-npm-config: 'true'` to use `NPM_CONFIG_USERCONFIG`,
+  `NODE_EXTRA_CA_CERTS`, or both for installation. Both files must be outside the
+  checkout. For a mirror, set the default `registry=` in the npmrc. A scoped
+  registry alone can still send requests to public npm. Supply credentials in
+  the file because the installer receives neither `NODE_AUTH_TOKEN` nor
+  `NPM_TOKEN`. The scan receives neither file path.
 - **Authentication errors:** for OpenAI, check the repository secret and model access.
   For Bedrock, check the AWS identity, session expiry, region, and permission to
   invoke the exact model ID.
@@ -720,6 +725,7 @@ Inputs are strings. Quote booleans and use newline-separated literal paths for l
 | `fail-on-severity` | `none` | none, low, medium, high, or critical. Fails on reported findings at or above the selected severity. Scanner and required reporting errors also fail. |
 | `verbose` | `true` | Stream CLI diagnostics to the job log. Set false for lifecycle and elapsed-time messages only. |
 | `dry-run` | `false` | Validate local configuration without a scan or API key. Does not verify authentication or model access. Requires fail-on-severity: none; use a separate non-required job. |
+| `use-runner-npm-config` | `false` | Use runner-provided NPM_CONFIG_USERCONFIG and NODE_EXTRA_CA_CERTS only to install the pinned CLI. Supply absolute paths to readable regular files outside the checkout. |
 | `summary` | `true` | Write a human-readable job summary. |
 | `annotations` | `true` | Emit up to 50 source finding annotations; complete findings remain in reports. |
 | `upload-artifacts` | `false` | Upload an allowlist of validated reports and link the artifact in the job summary. Reports may contain source and vulnerability details. |
