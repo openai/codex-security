@@ -20,6 +20,35 @@ const { workspaceCommand, inspectionCommand } = await importSource(
 const linux = { skip: process.platform !== "linux" };
 
 test(
+  "concurrent setup saves conflict only on the same workspace",
+  linux,
+  async (t) => {
+    const { state, targetPath } = await createRepositoryHistory(t);
+    const path = join(state, "workbench.sqlite3");
+    const drafts = [randomUUID(), randomUUID()].map((workspaceId) => ({
+      workspaceId,
+      targetPath,
+    }));
+    await Promise.all(
+      drafts.map((args) => workspaceCommand(path, "create-workspace", args)),
+    );
+    const save = (draft: (typeof drafts)[number], targetSummary: string) =>
+      workspaceCommand(path, "save-workspace", { ...draft, targetSummary });
+    await Promise.all(drafts.map((draft) => save(draft, "Initial")));
+    const writes = await Promise.allSettled([
+      save(drafts[0], "First"),
+      save(drafts[0], "Second"),
+    ]);
+    assert.deepEqual(writes.map((write) => write.status).sort(), [
+      "fulfilled",
+      "rejected",
+    ]);
+    const conflict = writes.find((write) => write.status === "rejected");
+    assert.match(conflict!.reason.message, /setup changed/);
+  },
+);
+
+test(
   "setup resolves only in-target directories and local commit changes",
   linux,
   async (t) => {

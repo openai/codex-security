@@ -244,7 +244,10 @@ export async function appliedDigest(
           "The selected checkout does not contain the reviewed remediation patch. Apply exactly that patch before recording it as applied.",
         );
       return unversioned
-        ? directoryContentDigest(copy, [], "checkout", git, state)
+        ? directoryContentDigest(copy, [], "checkout", git, {
+            replay: state,
+            expected: base,
+          })
         : worktreeContentDigest(git, copy, scope, base, state);
     };
     if (
