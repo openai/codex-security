@@ -691,13 +691,10 @@ in-memory draft and escapes terminal controls; editing its saved file does not
 change that object. `securityPolicyDiff()` returns a raw diff for files and other
 non-terminal uses. Both preview methods compute the diff in Node.
 
-The optional second argument to `securityPolicyDiff(draft, python, signal)` is
-deprecated. Interpreter paths, including paths returned by a resolver callback,
-no longer select an executable or get validated. For compatibility, an explicitly
-supplied resolver is still awaited when the draft changes, and any error it throws
-propagates. Omit that argument for new code, or pass `undefined` when supplying a
-cancellation signal. Source freshness is checked before and after computing the
-diff.
+Use `securityPolicyDiff(draft)` or `securityPolicyDiff(draft, undefined, signal)`
+for a cancellable preview. The deprecated second argument is ignored. Resolver
+callbacks no longer run. The SDK checks the source before and after computing
+the diff.
 
 `generatePolicy()` accepts `auth`, `path`, `knowledgeBasePaths`, `outputDir`,
 `maxCostUsd`, `signal`, and progress/cost callbacks. `answerQuestions` receives
@@ -1514,8 +1511,12 @@ env_key = "API_ROUTE_API_KEY"
 Verification covered a request to a local Responses endpoint. Scan completion
 through the hosted gateway remains unverified.
 
-Choose plugins with `--plugin-path`; native plugin and marketplace overrides are
-rejected. New and resumed Deep Scans require the current plugin's direct engine,
+Choose plugins with `--plugin-path`. Native plugin and marketplace overrides are
+rejected. Scans, imports and recovery require the selected plugin's Node.js
+[`workbench-cli` protocol](sdk.md#custom-plugins). The deprecated `--python`
+option cannot enable older plugins. When resuming a workflow or bulk scan
+originally created with `--python`, pass the same value to verify its saved
+configuration. New and resumed Deep Scans require the current plugin's direct engine,
 worker provider snapshot, and isolated worker configuration capabilities. Update
 older custom plugins or omit `--plugin-path` to use the bundled plugin. The SDK
 no longer adapts direct `node ./mcp/server.mjs` entrypoints; use the current shell

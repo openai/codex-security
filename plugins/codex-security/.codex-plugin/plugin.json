@@ -23,6 +23,7 @@
     "hostedScopeInventory": 1,
     "scopedInventoryReceipt": 1,
     "standardScanHandoff": 1,
+    "workbenchCli": 1,
     "workerProviderSnapshot": 4
   },
   "interface": {

@@ -95,6 +95,7 @@ import {
   preparePolicyOutputDirectory,
   requireSecureCredentialHome,
   requireTrustedOutputAncestor,
+  requireWorkbenchCli,
   runWorkbench,
   workbenchEnvironment,
   writeCredentialHomeConfig,
@@ -2258,6 +2259,46 @@ describe("runtime directories and plugin execution", () => {
         },
       ]),
     );
+  });
+
+  test("workbench preflight checks capabilities independently of the plugin version", async () => {
+    const pluginRoot = await temporaryDirectory();
+    const options = {
+      pluginRoot,
+      environment: { PATH: process.env["PATH"], CUSTOM_TOKEN: "secret" },
+    };
+    const manifest = join(pluginRoot, ".codex-plugin", "plugin.json");
+    await mkdir(dirname(manifest));
+    const declare = (workbenchCli?: number) =>
+      writeFile(
+        manifest,
+        JSON.stringify({
+          name: "codex-security",
+          version: BUNDLED_PLUGIN_VERSION,
+          codexSecurity: { workbenchCli },
+        }),
+      );
+    const helper = join(pluginRoot, "mcp", "helpers.mjs");
+    const calls = join(pluginRoot, "calls");
+    await mkdir(dirname(helper));
+    await declare();
+    await expect(requireWorkbenchCli(options)).rejects.toThrow("workbench-cli");
+    await writeFile(
+      helper,
+      `
+      import {appendFileSync} from "node:fs";
+      import assert from "node:assert/strict";
+      assert.equal(process.env.CUSTOM_TOKEN, undefined);
+      appendFileSync(${JSON.stringify(calls)},process.argv.slice(2).join(" ")+"\\n");
+      console.log("Usage: workbench-cli < request.json");
+    `,
+    );
+    await requireWorkbenchCli(options);
+    await declare(1);
+    await requireWorkbenchCli(options);
+    await declare(2);
+    await expect(requireWorkbenchCli(options)).rejects.toThrow("workbench-cli");
+    expect(await readFile(calls, "utf8")).toBe("workbench-cli --help\n");
   });
 
   test("sends long arguments and raw stdin to isolated custom plugins without forwarding credentials", async () => {

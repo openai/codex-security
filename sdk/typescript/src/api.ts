@@ -314,6 +314,7 @@ import {
   SDK_NODE_SEARCH_PATH,
   sdkNodeSearchPath,
   environmentWithGit,
+  pluginCapabilities,
   pluginMetadata,
   planOutputArchive,
   prepareScanArtifactRestorer,
@@ -326,6 +327,7 @@ import {
   requireModelSafeOutputDir,
   requireOutputOutsideRepositories,
   requireOutputOutsideRepository,
+  requireWorkbenchCli,
   preparePolicyOutputDirectory,
   resolveCodexCommand,
   resolvePluginPath,
@@ -347,7 +349,6 @@ import {
   normalizeRepository,
   normalizeTarget,
   normalizeExcludedPaths,
-  nullIfMissingFile,
   gitMarkerRoot,
   repositoryRevision,
   resolveRepositoryPath,
@@ -2464,9 +2465,12 @@ export class CodexSecurity {
       };
       const hosted = this.#dependencies.hostedScan !== undefined;
       session.toolRoots = [
-        (await gitMarkerRoot(repo, signal, "outermost")) ?? repo,
-        ...(knowledgeBase?.protectedRoots ?? []),
-        ...(requestedOutput ? [requestedOutput] : []),
+        ...new Set([
+          ...inputs.protectedRoots,
+          (await gitMarkerRoot(repo, signal, "outermost")) ?? repo,
+          ...(knowledgeBase?.protectedRoots ?? []),
+          requestedOutput ?? join(stateDirectory, "scans"),
+        ]),
       ];
       for (const root of session.toolRoots) {
         git = await inspectTrustedExecutable("git", git.environment, root);
@@ -2482,6 +2486,17 @@ export class CodexSecurity {
         }
       }
       checkOpen();
+      // Markerless plugins require a Node lookup. Check the version and
+      // collect every untrusted root before probing, and keep output intact.
+      if (!hosted && this.config.pluginPath !== undefined) {
+        await requireWorkbenchCli({
+          pluginRoot: runtime.plugin.pluginRoot,
+          environment: git.environment,
+          protectedRoot: session.toolRoots,
+          signal,
+        });
+        checkOpen();
+      }
       const scanOutputRoot =
         requestedOutput === null &&
         this.#dependencies.prepareOutputDir === undefined
@@ -5535,6 +5550,16 @@ export class CodexSecurity {
         toolRoots.push(...knowledgeBase.protectedRoots);
         await knowledgeBase.cleanup();
       }
+      if (this.config.pluginPath !== undefined)
+        await requireWorkbenchCli({
+          pluginRoot,
+          environment: this.#dependencies.environment,
+          protectedRoot: [
+            ...toolRoots,
+            local.outputDir ?? join(local.stateDirectory, "scans"),
+          ],
+          signal,
+        });
       const outputRoot =
         local.outputDir === null
           ? await prepareDefaultArtifactRoot(local, "scans")
@@ -7613,19 +7638,6 @@ export function scanPreflightCodexConfig(
     if (Object.keys(sanitized).length > 0) result["projects"] = sanitized;
   }
   return result;
-}
-
-async function pluginCapabilities(pluginRoot: string) {
-  const source = await readFile(
-    join(pluginRoot, ".codex-plugin", "plugin.json"),
-    "utf8",
-  ).catch(nullIfMissingFile);
-  if (source === null) return undefined;
-  const manifest: unknown = JSON.parse(source);
-  const capabilities = isRecord(manifest)
-    ? manifest["codexSecurity"]
-    : undefined;
-  return isRecord(capabilities) ? capabilities : undefined;
 }
 
 async function requireCurrentDeepScanPlugin(

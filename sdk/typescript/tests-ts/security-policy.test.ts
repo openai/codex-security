@@ -14,7 +14,8 @@ import {
 } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import * as policyDiff from "../src/security-policy-diff.js";
 import {
   inspectSecurityPolicySources,
   readSecurityPolicy,
@@ -887,29 +888,18 @@ test("preview through Node without Python accepts plain Markdown with no heading
   expect(await readdir(f.repository)).toEqual([]);
 });
 
-test("preview distinguishes an empty existing file, awaits legacy resolvers and propagates cancellation", async () => {
+test("preview distinguishes an empty existing file, ignores legacy resolvers and propagates cancellation", async () => {
   const f = await fixture();
   await policy(f.repository, "");
   const draft = await f.generate();
   expect(
-    await securityPolicyDiff(draft, async () => "missing-python"),
+    await securityPolicyDiff(draft, async () => {
+      throw new Error("unexpected interpreter lookup");
+    }),
   ).toStartWith("--- a/SECURITY.md\n+++ b/SECURITY.md\n");
   const reason = new Error("stop");
   await expect(
-    securityPolicyDiff(draft, async () => {
-      throw reason;
-    }),
-  ).rejects.toBe(reason);
-  const controller = new AbortController();
-  await expect(
-    securityPolicyDiff(
-      draft,
-      async () => {
-        controller.abort(reason);
-        return "missing-python";
-      },
-      controller.signal,
-    ),
+    securityPolicyDiff(draft, undefined, AbortSignal.abort(reason)),
   ).rejects.toBe(reason);
 });
 
@@ -986,19 +976,24 @@ test("unchanged previews verify the target and every ancestor before returning a
   await expect(preview()).rejects.toThrow(inheritedChanged);
 });
 
-test("preview detects target and inherited changes during legacy resolution", async () => {
+test("preview rechecks target and inherited policies after computing the diff", async () => {
   const f = await fixture();
   const component = join(f.repository, "component");
   await mkdir(component);
   const draft = await f.generate({ path: "component" });
-  for (const directory of [component, f.repository]) {
-    await expect(
-      securityPolicyDiff(draft, async () => {
+  const compute = policyDiff.securityPolicyUnifiedDiff;
+  const preview = spyOn(policyDiff, "securityPolicyUnifiedDiff");
+  try {
+    for (const directory of [component, f.repository]) {
+      preview.mockImplementationOnce(async (...args) => {
         await policy(directory, "concurrent");
-        return "missing-python";
-      }),
-    ).rejects.toThrow(changed);
-    await rm(guidance(directory));
+        return compute(...args);
+      });
+      await expect(securityPolicyDiff(draft)).rejects.toThrow(changed);
+      await rm(guidance(directory));
+    }
+  } finally {
+    preview.mockRestore();
   }
 });
 
