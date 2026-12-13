@@ -34,6 +34,7 @@
 - fail patch results that leave a blocker or failure unexplained ([#3615](https://github.com/openai/codex-security/pull/3615))
 - skip hidden DOCX text when extracting knowledge ([#2613](https://github.com/openai/codex-security/pull/2613))
 - offer recovery when a stopped scan loses its report ([#2939](https://github.com/openai/codex-security/pull/2939))
+- stop retries after permanent program and workspace denials ([#2808](https://github.com/openai/codex-security/pull/2808))
 
 </details>
 
