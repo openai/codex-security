@@ -9,7 +9,7 @@ import {
 } from "./deep-coordinator";
 import { checkedPath, timestamp, upsert } from "./deep-workers";
 import type { DeepState } from "./deep-state";
-import { completionTime } from "./migrations";
+import { completionTime } from "./completion-time";
 import type { DatabaseSync } from "node:sqlite";
 
 export function requireDeepScanWorkersFinished(
@@ -79,7 +79,7 @@ export const finish = z.strictObject({
 
 export function deadlineReached(state: DeepState) {
   const start = completionTime(state.createdAt);
-  if (!start || start === "legacy") throw new DeepStateUnavailable();
+  if (!start) throw new DeepStateUnavailable();
   const seconds =
     Date.now() / 1000 -
     start.second -

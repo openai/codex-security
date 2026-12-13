@@ -1,6 +1,4 @@
-const { mergeSavedResults } = await importSource(
-  "src/workbench/retained-coverage.ts",
-);
+import { mergeSavedResults } from "./support/retained-results.ts";
 const { prepareScanFinalization } = await importSource(
   "src/scan-finalization.ts",
 );
@@ -86,8 +84,8 @@ export const savedWorker = (
   id,
   kind: "discovery",
   status,
-  artifact_dir: root,
-  result_manifest_path:
+  artifactDir: root,
+  resultManifestPath:
     status === "succeeded" ? path.join(root, "result.json") : null,
   attempt: 1,
 });
@@ -126,8 +124,6 @@ export async function recoverAndFinalize(
   const warnings: string[] = [];
   const merge = (diagnostics: string[], frozen = {}) =>
     mergeSavedResults(recovered.root, scanId, binding, workers, diagnostics, {
-      stopped: true,
-      reason: "Interrupted",
       scanMode: normal.context.mode,
       ...frozen,
     });

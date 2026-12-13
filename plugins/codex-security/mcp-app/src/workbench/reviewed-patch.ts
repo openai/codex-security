@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, join, relative, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { openScanReadRoot } from "../scan-read-root";
-import { trackingPortableRelativePath } from "../tracking-contract-compat";
+import { portableRelativePath } from "../contract-values";
 import {
   checkoutGit,
   directoryContentDigest,
@@ -106,14 +106,11 @@ export async function appliedDigest(
     metadata.status === 0
       ? metadata.stdout.toString().replace(/\n$/u, "")
       : undefined;
-  const selected = gitDir ? gitSelection(git, source) : undefined;
 
   const reader = openScanReadRoot(scan.directory, true);
   let bytes: Buffer;
   try {
-    const file = reader.openFile(
-      trackingPortableRelativePath(path, "Patch path"),
-    );
+    const file = reader.openFile(portableRelativePath(path, "Patch path"));
     if (!file) return;
     bytes = await file.readAndClose();
     if ("sha256:" + hash("sha256", bytes) !== current.patch_digest)
@@ -129,6 +126,8 @@ export async function appliedDigest(
     const replay = async (lf: boolean) => {
       const copy = join(temporary, lf ? "checkout-lf" : "checkout");
       const modes = new Map<string, number>();
+      const selected = gitDir ? gitSelection(git, source) : undefined;
+      const repositories = selected && unversioned ? [copy] : [];
       await cp(source, copy, {
         recursive: true,
         verbatimSymlinks: true,
@@ -140,16 +139,44 @@ export async function appliedDigest(
             [".git", ".svn"].includes(basename(path))
           )
             return false;
-          if (selected) {
-            const name = relative(source, path).split(sep).join("/");
-            if (!selected.names.has(name) && !selected.directories.has(name))
-              return false;
-          }
+          const name = relative(source, path).split(sep).join("/");
+          if (
+            selected &&
+            !selected.names.has(name) &&
+            !selected.directories.has(name)
+          )
+            return false;
           const info = lstatSync(path);
+          if (
+            info.isDirectory() &&
+            selected?.names.has(name) &&
+            lstatSync(join(path, ".git"), { throwIfNoEntry: false })
+          ) {
+            // Expand each listed repository before cp filters its descendants.
+            const nested = gitSelection(git, path);
+            for (const child of nested.names)
+              selected.names.add(name + "/" + child);
+            for (const child of nested.directories)
+              selected.directories.add(name + "/" + child);
+            repositories.push(destination);
+          }
           if (info.isFile()) modes.set(destination, info.mode);
           return true;
         },
       });
+      // Let Git discover the same repository boundaries without copying
+      // metadata or linking the scratch tree to any nested checkout.
+      for (const directory of repositories) {
+        if (
+          !lstatSync(directory).isDirectory() ||
+          checkoutGit(git, directory, ["init", "-q", "--template="], {
+            GIT_CEILING_DIRECTORIES: temporary,
+          }).status !== 0
+        )
+          throw new Error(
+            "Could not prepare the private remediation checkout.",
+          );
+      }
       const env: NodeJS.ProcessEnv = {
         GIT_OPTIONAL_LOCKS: "0",
         GIT_CEILING_DIRECTORIES: temporary,
@@ -178,7 +205,13 @@ export async function appliedDigest(
           "The selected checkout does not contain the reviewed remediation patch. Apply exactly that patch before recording it as applied.",
         );
       return unversioned
-        ? directoryContentDigest(copy, [], "checkout", undefined, modes)
+        ? directoryContentDigest(
+            copy,
+            [],
+            "checkout",
+            selected ? git : undefined,
+            modes,
+          )
         : worktreeContentDigest(git, copy, scope, base, env, modes);
     };
     if (

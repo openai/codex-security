@@ -319,7 +319,6 @@ import {
   OutputDirectoryError,
   OutputInsideProtectedRootError,
   PluginBootstrapError,
-  PluginPythonUnavailableError,
   SandboxUnavailableError,
   errorMessage,
   ScanCostLimitExceededError,
@@ -14041,7 +14040,6 @@ function isLocalScanFailure(
     error instanceof OutputDirectoryError ||
     error instanceof ConfigurationError ||
     error instanceof LocalPluginBootstrapError ||
-    error instanceof PluginPythonUnavailableError ||
     error instanceof SandboxUnavailableError
   ) {
     return true;

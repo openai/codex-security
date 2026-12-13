@@ -1,7 +1,7 @@
 import { invalidUtf8Offsets } from "./utf8.js";
 import { isUtf8 } from "node:buffer";
 import { hash } from "node:crypto";
-import { hasRequiredFindingText } from "../contract-values";
+import { hasRequiredFindingText as nonempty } from "../contract-values";
 import { isRecord } from "../record";
 import { parseJsonNumbers } from "./json";
 
@@ -81,10 +81,6 @@ function supplied(value: unknown) {
   if (Array.isArray(value)) return value.length > 0;
   if (isRecord(value)) return Object.keys(value).length > 0;
   return Boolean(value);
-}
-
-function nonempty(value: unknown): value is string {
-  return typeof value === "string" && hasRequiredFindingText(value);
 }
 
 function finite(value: unknown, label: string) {
@@ -575,10 +571,6 @@ export function prepareExplorer(modelBytes: Buffer, bytes: Buffer) {
   const source = strictText(modelBytes).replace(/^\ufeff/, "");
   // Distinguish integer step and line numbers from decimal or exponent tokens (even 1.0).
   const model = parseJsonNumbers(source, (value, token) => {
-    if (!token)
-      fail(
-        "build-explorer requires Node.js 22.13.0 or later. Set CODEX_MCP_NODE_PATH to a supported Node executable.",
-      );
     return /^-?\d+$/.test(token) ? BigInt(token) : value;
   });
   const assessment = strictText(bytes);

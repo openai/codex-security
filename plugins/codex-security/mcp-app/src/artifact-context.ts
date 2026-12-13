@@ -38,7 +38,7 @@ export async function createScanArtifactContext(
   const command = options.command ?? "get-scan";
   const fields = { scanId, modelThreadId: options.modelThreadId };
   const result = options.savedScanCommand
-    ? await options.savedScanCommand(command, fields, runWorkbench)
+    ? await options.savedScanCommand(command, fields)
     : await runWorkbench(workbenchArgs(command, fields));
   const scan = scanRecord(result, scanId);
   const progress = asRecord(scan.progress);

@@ -128,6 +128,16 @@ function sourceState(body: Fields, workerModel?: string) {
   );
 }
 
+export function markStopped(review: Fields, outcome: string, message: unknown) {
+  const deferred = Array.isArray(review.deferred) ? review.deferred : [];
+  const reason = stripScanText(
+    `Scan ${outcome}; saved findings and pending review were preserved. ${message ?? ""}`,
+  );
+  const item = { id: "scan-stopped", reason };
+  if (!deferred.some((row) => isDeepStrictEqual(row, item)))
+    review.deferred = [...deferred, item];
+}
+
 export async function prepareRetention(
   db: DatabaseSync,
   id: string,
@@ -232,11 +242,9 @@ export async function prepareRetention(
       workers,
       warnings,
       {
-        reason: "",
-        stopped: false,
         scanMode: String(scan.mode),
+        findingScope,
         selectedModelSource,
-        projectWorkerCoverage: true,
         ignoreInvalidParent: !!missingParent,
         ...(extension ?? retained),
         pendingSnapshots: retained?.pendingOrder
@@ -268,16 +276,12 @@ export async function prepareRetention(
       },
     };
   }
-  if (parent) {
-    const review = parent.documents[2];
-    const deferred = Array.isArray(review.deferred) ? review.deferred : [];
-    const reason = stripScanText(
-      `Scan ${outcome}; saved findings and pending review were preserved. ${options.message ?? scan.failure_message ?? ""}`,
+  if (parent)
+    markStopped(
+      parent.documents[2],
+      outcome,
+      options.message ?? scan.failure_message,
     );
-    const item = { id: "scan-stopped", reason };
-    if (!deferred.some((row) => isDeepStrictEqual(row, item)))
-      review.deferred = [...deferred, item];
-  }
   const prepared = await prepareScanFinalization(dir, {
     pluginRoot: options.pluginRoot,
     expectedCoverageMode: expectedCoverageMode(scan),

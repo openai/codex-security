@@ -25,17 +25,15 @@ import {
 } from "./comparison-plan";
 import { comparisonResult, type Scope } from "./comparison-result";
 import {
-  ComparisonUnsupported,
   parseComparisons,
   reverseHash,
   validateComparison,
   writeComparison,
-  type Comparison,
 } from "./comparison-save";
 import {
   databaseDecoder,
   openWorkbenchDatabase,
-  usesScanAdmissions,
+  requireSupportedHistory,
 } from "./database";
 import { backfillLegacyDetails } from "./legacy-findings";
 import { repositoryScope } from "./repository-scope";
@@ -56,25 +54,33 @@ export type SaveRequest = {
   matchesJson: string;
 };
 
-const defer = { requiresCompatibility: true };
 async function withHistory<T>(
   path: string,
   action: (db: DatabaseSync) => Promise<T>,
 ) {
-  let database: DatabaseSync | undefined;
+  const database = await openWorkbenchDatabase(path, { deferred: true });
   try {
-    database = await openWorkbenchDatabase(path, {
-      deferred: true,
-    });
-    // Admission histories have different reopening and comparison rules.
-    if (usesScanAdmissions(database)) return defer;
+    requireSupportedHistory(database);
     return await action(database);
-  } catch (error) {
-    if (error instanceof ComparisonUnsupported) return defer;
-    throw error;
   } finally {
-    database?.close();
+    database.close();
   }
+}
+
+function verifySnapshot(previous: Scan | Scan[], current: Scan | Scan[]) {
+  if (!isDeepStrictEqual(previous, current))
+    throw new Error(
+      "Scan history changed during comparison. Retry the command.",
+    );
+}
+
+async function ensureDetails(
+  db: DatabaseSync,
+  id: string,
+  pluginRoot?: string,
+) {
+  if (!(await backfillLegacyDetails(db, id, { pluginRoot })))
+    throw new Error("Could not restore the sealed findings for comparison.");
 }
 
 class UnavailableScan extends Error {}
@@ -84,7 +90,8 @@ async function coverage(
 ): Promise<Scope> {
   if (scan.digest === null)
     throw new UnavailableScan("Only sealed scans can be compared.");
-  if (resolve(scan.dir) !== scan.dir) throw new ComparisonUnsupported();
+  if (resolve(scan.dir) !== scan.dir)
+    throw new Error("Expected a canonical absolute scan directory.");
   if (!lstatSync(scan.dir, { throwIfNoEntry: false })?.isDirectory())
     throw new UnavailableScan(
       "Scan directory must be an existing canonical non-symlink directory.",
@@ -106,9 +113,7 @@ async function coverage(
         (error.cause as NodeJS.ErrnoException | undefined)?.code === "ENOENT")
     )
       throw new UnavailableScan(error.message);
-    // A legacy schema or stricter file check can fail native admission.
-    // Never save a result or silently skip a scan with ambiguous coverage.
-    throw new ComparisonUnsupported();
+    throw error;
   }
 }
 
@@ -133,12 +138,7 @@ function comparisonState(
         ? `These scans are in the wrong order. Run 'codex-security scans compare ${after.id} ${before.id}'.`
         : "No saved matches for these scans. Run 'codex-security scans compare BEFORE AFTER' first.",
     );
-  return {
-    cached: saved
-      ? (JSON.parse(String(saved.result_json)) as Comparison)
-      : undefined,
-    reverse,
-  };
+  return { cached: saved, reverse };
 }
 
 export async function compareScans(
@@ -159,20 +159,14 @@ export async function compareScans(
       // Inputs can repair details. A cached comparison never authorizes a repair
       // unless the caller explicitly asks for evidence again.
       for (const scan of [before, after]) {
-        if (
-          !scan.digest ||
-          !(await backfillLegacyDetails(db, scan.id, { pluginRoot }))
-        )
-          return defer;
+        if (!scan.digest) throw new Error("Only sealed scans can be compared.");
+        await ensureDetails(db, scan.id, pluginRoot);
       }
     }
     const scope = await coverage(after, comparisonReader(pluginRoot));
     return transaction(db, "BEGIN", () => {
-      if (
-        !isDeepStrictEqual(after, selectedScan(db, request.afterScanId)) ||
-        !isDeepStrictEqual(before, selectedScan(db, request.beforeScanId))
-      )
-        return defer;
+      verifySnapshot(after, selectedScan(db, request.afterScanId));
+      verifySnapshot(before, selectedScan(db, request.beforeScanId));
       const { cached, reverse } = comparisonState(db, request, before, after);
       const evidence = Boolean(mode && (mode !== "if-missing" || !cached));
       const previous = occurrences(db, before.id, evidence),
@@ -183,7 +177,13 @@ export async function compareScans(
         after,
         previous,
         current,
-        cached,
+        cached
+          ? validateComparison(
+              JSON.parse(String(cached.result_json)),
+              previous,
+              current,
+            )
+          : undefined,
         scope,
       );
       if (!mode) return result;
@@ -222,16 +222,16 @@ export async function saveScanComparison(
       request.matchesJson,
     );
     if (request.saveIfMissing && request.expectedReverseHash !== undefined)
-      return defer;
+      throw new Error(
+        "saveIfMissing and expectedReverseHash cannot be combined.",
+      );
     const after = selectedScan(db, request.afterScanId);
     if (after.status !== "complete")
       throw new Error("Only completed scans can be compared.");
     const scope = await coverage(after, comparisonReader(pluginRoot));
     return transaction(db, "BEGIN IMMEDIATE", () => {
-      if (!isDeepStrictEqual(after, selectedScan(db, request.afterScanId)))
-        return defer;
-      const current = occurrences(db, after.id),
-        afterIds = new Set(current.keys());
+      verifySnapshot(after, selectedScan(db, request.afterScanId));
+      const current = occurrences(db, after.id);
       const selected = [];
       const sameRepository = repositoryMatcher(db);
       for (const [id, payload] of comparisons) {
@@ -240,18 +240,14 @@ export async function saveScanComparison(
           throw new Error("Use full scan IDs for batched comparisons.");
         requirePair(before, after, sameRepository);
         const previous = occurrences(db, before.id);
-        const matches = validateComparison(
-          payload,
-          new Set(previous.keys()),
-          afterIds,
-        );
+        const matches = validateComparison(payload, previous, current);
         selected.push({
           before,
           previous: batch ? undefined : previous,
           matches,
         });
       }
-      // Complete all compatibility decisions before writing. Every reverse
+      // Validate the entire batch before writing. Every reverse
       // guard and the single-pair response share the same write transaction.
       const timestamp = new Date().toISOString();
       for (const { before, matches } of selected)
@@ -276,7 +272,8 @@ export async function listUnmatchedScanPairs(
   request: MatchingPlan,
   pluginRoot?: string,
 ) {
-  if (resolve(request.repository) !== request.repository) return defer;
+  if (resolve(request.repository) !== request.repository)
+    throw new Error("Expected a canonical absolute repository path.");
   return withHistory(path, async (db) => {
     const repository = resolvedPathText(request.repository, false);
     const decoder = databaseDecoder(db);
@@ -315,17 +312,18 @@ export async function listUnmatchedScanPairs(
     }
     const plan = () =>
       transaction(db, "BEGIN", () => {
-        if (!isDeepStrictEqual(selected, select())) return defer;
+        verifySnapshot(selected, select());
         return matchingPlan(db, request, repository, selected, available);
       });
     const result = plan();
-    if (!("requiresDetails" in result) || !result.requiresDetails)
-      return result;
+    if (!result.requiresDetails) return result;
     // Only uncached pairs may repair historical details. Read the requested
     // seals outside the snapshot and verify the selected scans again.
     for (const id of result.requiresDetails)
-      if (!(await backfillLegacyDetails(db, id, { pluginRoot }))) return defer;
+      await ensureDetails(db, id, pluginRoot);
     const repaired = plan();
-    return "requiresDetails" in repaired ? defer : repaired;
+    if (repaired.requiresDetails)
+      throw new Error("Missing finding details after repair.");
+    return repaired;
   });
 }

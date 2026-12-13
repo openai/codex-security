@@ -21,19 +21,14 @@ async function readSealedFindingsExport(
   expectedManifestDigest?: string,
   schemaDirectory?: string,
 ) {
-  const {
-    findingsBytes,
-    decimalFields,
-    deferredReasons,
-    contract,
-    scanIdentity,
-  } = await loadSealedContract(scanDirectory, {
-    profile: "findings-export",
-    findingsFormat,
-    expectedManifestDigest,
-    schemaDirectory,
-    signal,
-  });
+  const { findingsBytes, deferredReasons, contract, scanIdentity } =
+    await loadSealedContract(scanDirectory, {
+      profile: "findings-export",
+      findingsFormat,
+      expectedManifestDigest,
+      schemaDirectory,
+      signal,
+    });
   const { manifest, review } = contract;
   // Legacy SARIF lists each reason. Other legacy exports print the count.
   // For inline reviews a missing count can be supplied by saved history.
@@ -46,7 +41,6 @@ async function readSealedFindingsExport(
     ...contract,
     scanIdentity: scanIdentity!,
     findingsBytes: findingsBytes!,
-    decimalFields,
     deferredCount,
     deferredReasons,
   };

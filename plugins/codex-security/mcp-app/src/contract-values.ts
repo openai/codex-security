@@ -39,7 +39,7 @@ export function normalizedScanRelativePath(
 ): string | undefined {
   if (
     value.length === 0 ||
-    Buffer.from(value, "utf8").toString("utf8") !== value ||
+    !value.isWellFormed() ||
     value.startsWith("/") ||
     /^[A-Za-z]:/.test(value) ||
     value.split("/").includes("..") ||
@@ -73,7 +73,7 @@ export function safeRelativePath(
 export function portableRelativePath(value: string, context: string): string {
   const normalized = safeRelativePath(value, context);
   if (
-    value.trim().length === 0 ||
+    !/[^\s\u0085]/u.test(value) ||
     value.split("/").some(isWindowsUnsafePathComponent)
   ) {
     throw new SealedContractError(
