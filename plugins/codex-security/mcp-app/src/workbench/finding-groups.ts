@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
+import { iterateRows } from "./sqlite-rows";
 import { scanStartKey } from "./scan-summary";
 
 // A comparison may connect different finding IDs through several scans.
@@ -25,7 +26,7 @@ function matchedFindings(database: DatabaseSync, generation?: string) {
     JOIN scans sb ON sb.id = b.scan_id
     WHERE sa.repository_generation = sb.repository_generation
     ${generation ? "AND sa.repository_generation = ?" : ""}`);
-  for (const row of matches.iterate(...(generation ? [generation] : []))) {
+  for (const row of iterateRows(matches, generation ? [generation] : [])) {
     const [scope, a, b] = JSON.parse(String(row.pair)) as [
       string,
       string,
@@ -85,7 +86,7 @@ export function findingGroups(database: DatabaseSync, generation?: string) {
     FROM finding_occurrences o JOIN scans s ON s.id = o.scan_id
     LEFT JOIN finding_triage t ON t.occurrence_id = o.id
     ${generation ? "WHERE s.repository_generation = ?" : ""}`);
-  for (const row of rows.iterate(...(generation ? [generation] : []))) {
+  for (const row of iterateRows(rows, generation ? [generation] : [])) {
     const entry = JSON.parse(String(row.history)) as Occurrence;
     for (const time of [
       entry.created,
