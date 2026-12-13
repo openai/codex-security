@@ -923,7 +923,12 @@ test("Python spawn errors distinguish missing and inaccessible executables and a
   const { root, connect } = await fixture(t);
   const python = path.join(root, "python");
   const server = await connect({
-    env: { PYTHON: python, CODEX_SECURITY_PYTHON_COMMAND: undefined },
+    // An external plugin deliberately uses the Python protocol for every action.
+    env: {
+      PYTHON: python,
+      CODEX_SECURITY_PYTHON_COMMAND: undefined,
+      CODEX_SECURITY_PLUGIN_ROOT: root,
+    },
   });
   const inspect = async (pattern: RegExp) => {
     const result = await server.reject(
@@ -1005,6 +1010,19 @@ test(
       (await server.read(openWorkspace, session, owner)).workspace,
       saved.workspace,
     );
+    const pending = await server.read(
+      "start_codex_security_scan",
+      session,
+      owner,
+    );
+    assert.equal(pending.workspace.results.handoffStatus, "pending");
+    const args = { targetPath, userContext };
+    const started = await server.read(startStandard, args, other);
+    assert.equal(started.startDisposition, "created");
+    const joined = await server.read(startStandard, args, other);
+    assert.equal(joined.startDisposition, "joined");
+    assert.equal(joined.scanId, started.scanId);
+    assert.equal(joined.handoffClaimToken, started.handoffClaimToken);
   },
 );
 

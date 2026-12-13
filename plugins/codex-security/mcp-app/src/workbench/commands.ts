@@ -1,4 +1,10 @@
-import { isFindingAction } from "../workbench-operations";
+import { startScan, type ScanStart } from "./scan-start";
+import { handoffCommand } from "./scan-handoff";
+import {
+  isHandoffCommand,
+  isFindingAction,
+  isScanStart,
+} from "../workbench-operations";
 import { assignedRemediation, findingAction } from "./finding-actions";
 import { lstatSync } from "node:fs";
 import { deepScanCommand } from "./deep-state";
@@ -68,6 +74,7 @@ import {
 } from "./workspace-setup";
 import { readScanUsage } from "./scan-usage";
 import { finalizeScanUsage } from "./usage-completion";
+import { stopScan } from "./scan-stop";
 
 export async function workbenchCommand(
   command: string,
@@ -79,6 +86,12 @@ export async function workbenchCommand(
     payload: unknown;
   };
   const { stateDirectory, payload } = request;
+  if (isScanStart(command))
+    return startScan(
+      workbenchDatabasePath(stateDirectory),
+      command,
+      payload as ScanStart,
+    );
   if (command === "register-cli-scan")
     return registerCliScan(
       workbenchDatabasePath(stateDirectory),
@@ -130,6 +143,12 @@ export async function workbenchCommand(
       throw new Error("Invalid save-scan-comparison request.");
     return saveScanComparison(workbenchDatabasePath(stateDirectory), request);
   }
+  if (isHandoffCommand(command))
+    return handoffCommand(
+      workbenchDatabasePath(stateDirectory),
+      command,
+      payload,
+    );
   if (isFindingAction(command))
     return findingAction(
       workbenchDatabasePath(stateDirectory),
@@ -161,6 +180,10 @@ export async function workbenchCommand(
     );
   }
   if (
+    command === "begin-deep-scan" ||
+    command === "claim-deep-scan-coordinator" ||
+    command === "fail-deep-scan" ||
+    command === "record-deep-scan-publication-failure" ||
     command === "get-deep-scan" ||
     command === "upsert-deep-scan-worker" ||
     command === "record-deep-scan-iteration" ||
@@ -184,12 +207,17 @@ export async function workbenchCommand(
           workbenchDatabasePath(stateDirectory),
           payload,
         );
-      // Never treat an authenticated model request or a target recheck as
-      // a plain history read. Python owns those authorization checks.
+      // Do not silently drop target rechecks or unknown authorization fields.
       if (
         Object.keys(metadata).some(
           (key) =>
-            !["scanId", "occurrenceId", "includeCoverageDetails"].includes(key),
+            ![
+              "scanId",
+              "occurrenceId",
+              "includeCoverageDetails",
+              "modelThreadId",
+              "contextClaimToken",
+            ].includes(key),
         )
       )
         return { requiresPython: true };
@@ -270,6 +298,8 @@ export async function workbenchCommand(
         command !== "set-scan-thread" &&
         command !== "set-scan-cost-limit" &&
         command !== "finalize-scan-usage" &&
+        command !== "cancel-scan" &&
+        command !== "fail-scan" &&
         command !== "severity-classification",
     },
   );
@@ -345,6 +375,8 @@ export async function workbenchCommand(
       return await readScanUsage(database, stateDirectory, payload);
     if (command === "finalize-scan-usage")
       return await finalizeScanUsage(database, stateDirectory, payload);
+    if (command === "fail-scan" || command === "cancel-scan")
+      return await stopScan(database, stateDirectory, command, payload);
     if (command === "find-potential-duplicates")
       return findPotentialDuplicates(
         database,

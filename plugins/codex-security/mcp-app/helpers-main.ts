@@ -1,4 +1,8 @@
-import { findingActionNames } from "./src/workbench-operations";
+import {
+  scanStartNames,
+  handoffCommands,
+  findingActionNames,
+} from "./src/workbench-operations";
 export { startDependencyToolServer } from "./src/dependency-trace/host-server.js";
 import { closeSync, readFileSync, existsSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -133,6 +137,14 @@ function runHelper(): void {
       "Usage: save-scan-comparison\nReads stateDirectory, payload.beforeScanId, afterScanId, matchesJson and optional write guards from JSON on stdin.",
     "list-scans":
       "Usage: list-scans\nReads stateDirectory and scan filters from JSON on stdin. Lists scans or returns requiresPython for unsupported filters, checkout identities or timestamps.",
+    "begin-deep-scan":
+      "Usage: begin-deep-scan\nReads stateDirectory and a registered Deep Scan request from JSON on stdin. Unsupported registrations require Python.",
+    "claim-deep-scan-coordinator":
+      "Usage: claim-deep-scan-coordinator\nReads stateDirectory and a coordinator claim from JSON on stdin. Unsupported requests require Python.",
+    "fail-deep-scan":
+      "Usage: fail-deep-scan\nReads stateDirectory and a Deep Scan failure from JSON on stdin. Unsupported requests require Python.",
+    "record-deep-scan-publication-failure":
+      "Usage: record-deep-scan-publication-failure\nReads stateDirectory and a stopped publication error from JSON on stdin. Unsupported requests require Python.",
     "get-deep-scan":
       "Usage: get-deep-scan\nReads stateDirectory and payload.scanId and payload.threadId from JSON on stdin. Returns requiresPython for unsupported requests.",
     "upsert-deep-scan-worker":
@@ -155,12 +167,24 @@ function runHelper(): void {
       "Usage: get-workspace\nReads stateDirectory and workspaceId and threadId in the payload from JSON on stdin.",
     "save-workspace":
       "Usage: save-workspace\nReads stateDirectory and a workspace setup payload from JSON on stdin.",
+    ...Object.fromEntries(
+      handoffCommands.map((command) => [
+        command,
+        `Usage: ${command}\nReads stateDirectory and the scan ownership fields in payload from JSON on stdin.`,
+      ]),
+    ),
     "get-scan":
       "Usage: get-scan\nReads stateDirectory and payload.scanId from JSON on stdin. Plain reads accept occurrenceId and includeCoverageDetails. Remediation assignments require occurrenceId, requestId and actionToken. Unsupported reads return requiresPython.",
     "get-scan-progress":
       "Usage: get-scan-progress\nReads stateDirectory and payload.scanId from JSON on stdin. Returns current progress.",
     "update-progress":
       "Usage: update-progress\nReads stateDirectory and a modelUpdate payload from JSON on stdin. Deep Scan writes require Python.",
+    ...Object.fromEntries(
+      scanStartNames.map((command) => [
+        command,
+        `Usage: ${command}\nReads workspace or conversation scan settings as JSON on stdin.`,
+      ]),
+    ),
     "register-cli-scan":
       "Usage: register-cli-scan\nReads a fresh scan registration from JSON on stdin.",
     "get-scan-recipe":
@@ -173,6 +197,10 @@ function runHelper(): void {
       "Usage: read-scan-usage\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId, threadId and optional validationThreadId.",
     "finalize-scan-usage":
       "Usage: finalize-scan-usage\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId, threadId, turnId and optional turnStatus. Requires Linux and /usr/bin/flock.",
+    "cancel-scan":
+      "Usage: cancel-scan\nReads stateDirectory and payload containing scanId, optional threadId and costJson from JSON on stdin.",
+    "fail-scan":
+      "Usage: fail-scan\nReads stateDirectory and payload containing scanId, message, optional modelThreadId, claimToken and costJson from JSON on stdin.",
     "severity-classification":
       "Usage: severity-classification\nReads a JSON object from stdin with an absolute stateDirectory and payload describing the begin, save, or finish action.",
     "read-severity-classification":

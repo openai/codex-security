@@ -1,3 +1,4 @@
+import { scanOwner, requireModelOwner, requireClaim } from "./scan-owner";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import * as z from "zod/v4";
 import { parseJson } from "../helpers/json";
@@ -79,42 +80,15 @@ function authorize(
   args: z.infer<typeof update>,
   status: SQLOutputValue,
 ) {
-  // JSON quoting preserves embedded NULs in IDs on Node 22.
-  const row = database
-    .prepare(
-      `
-    SELECT s.handoff_status, s.launch_kind, json_quote(s.handoff_claim_token) AS token,
-      json_quote(COALESCE(NULLIF(s.continuation_thread_id, ''), s.deep_scan_owner_thread_id, w.thread_id)) AS owner
-    FROM scans s JOIN workspaces w ON w.id = s.workspace_id WHERE s.id = ?`,
-    )
-    .get(args.scanId)!;
-  const token = JSON.parse(String(row.token));
-  if (args.modelThreadId !== undefined && token === null) {
-    if (row.handoff_status === "pending")
-      throw new Error(
-        "This Codex Security scan handoff has not been delivered. Claim the pending Codex Security scan handoff before continuing.",
-      );
-    const owner = JSON.parse(String(row.owner));
-    if (owner === null) {
-      if (!(row.launch_kind === "import" && status === "complete"))
-        throw new Error("This scan is awaiting its owning Codex thread.");
-    } else if (owner !== args.modelThreadId)
-      throw new Error("This scan requires its owning Codex thread.");
-  }
+  const scan = scanOwner(database, args.scanId);
+  requireModelOwner(scan, args.modelThreadId);
   if (status !== "running")
     throw new Error("Only a running scan can update progress.");
-  if (
-    token === null &&
-    row.handoff_status === "delivered" &&
-    args.claimToken === undefined
-  )
-    return;
-  if (args.claimToken !== undefined) {
-    if (!z.guid().safeParse(args.claimToken.replace(/^recovery_/u, "")).success)
-      throw new Error("claim-token must be a UUID.");
-    if (args.claimToken.toLowerCase() === token) return;
-  }
-  throw new Error("Scan updates are owned by another continuation.");
+  requireClaim(
+    scan,
+    args.claimToken,
+    "Scan updates are owned by another continuation.",
+  );
 }
 
 export function updateProgress(database: DatabaseSync, payload: unknown) {
