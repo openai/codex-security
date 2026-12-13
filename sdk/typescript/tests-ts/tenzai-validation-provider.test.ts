@@ -1,4 +1,7 @@
 import { afterEach, expect, mock, test } from "bun:test";
+import { hash } from "node:crypto";
+import { realpath } from "node:fs/promises";
+import { join } from "node:path";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import {
   ValidationProviderSettingsSchema,
@@ -305,7 +308,11 @@ test.each([
 );
 
 test("a running test can resume after the deadline with an empty organization ID", async () => {
-  const first = await fixture({ status: "INPROGRESS" }, { wait_minutes: 5 });
+  const stateDirectory = await temporaryDirectory();
+  const first = await fixture(
+    { status: "INPROGRESS" },
+    { wait_minutes: 5, stateDirectory },
+  );
   const pending = await first.validate();
 
   expect(pending.disposition).toBe("deferred");
@@ -318,6 +325,18 @@ test("a running test can resume after the deadline with an empty organization ID
 
   const id = pending.record!.findingId!;
   expect(id).toBe(pending.provenance.referenceId!);
+  // Keep the original receipt key so upgrading never creates a second paid test.
+  const repository = await realpath(first.context.repositoryPath);
+  const lead = findingToTenzaiLead(finding(), target);
+  const origin = "https://api.tenzai.io";
+  const identity = [origin, appId, repository, finding().occurrenceId, lead];
+  const key = hash("sha256", JSON.stringify(identity));
+  const file = join(
+    stateDirectory,
+    "tenzai-submissions",
+    key + ".receipt.json",
+  );
+  expect(await Bun.file(file).json()).toMatchObject({ testId: id });
   first.tests.set(id, confirmed);
   const second = first.open({ environment: { ...token, TENZAI_ORG_ID: "" } });
   const resumed = await second.validate(finding(), first.context);

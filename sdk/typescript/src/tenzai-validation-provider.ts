@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { waitForRetry } from "./deduplication/retry.js";
+import { validationBatch, validationRecord } from "./validation-batch.js";
+import type { waitForRetry } from "./deduplication/retry.js";
 import {
   ScannerHttpError,
   type HostedScannerHttpOptions,
@@ -18,6 +19,7 @@ import {
 import { testScope } from "./tenzai-findings.js";
 import {
   unavailableAssessment,
+  validationText as text,
   type ValidationItemRecord,
   type ValidationProvider,
   type ValidationProviderAssessment,
@@ -51,13 +53,6 @@ export interface TenzaiValidationOptions extends HostedScannerHttpOptions {
 
 const id = z.guid().toLowerCase();
 
-function text(input: unknown, limit?: number) {
-  const value = typeof input === "string" ? input.trim() : undefined;
-  if (!value) return;
-  if (!limit || value.length <= limit) return value;
-  return value.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/u, "") + "…";
-}
-
 function lines(label: string, value: unknown): string[] {
   const single = text(value);
   if (!Array.isArray(value)) return single ? [`${label}: ${single}`] : [];
@@ -69,12 +64,16 @@ function lines(label: string, value: unknown): string[] {
 function prepareClaim(item: Partial<Finding> | string, target: string) {
   const finding = typeof item === "string" ? {} : item;
   const itemId = text(finding.occurrenceId);
-  const severity = finding.severity?.level ?? "unknown";
+  const record = validationRecord(
+    "tenzai",
+    itemId ?? "unknown",
+    finding.severity?.level ?? "unknown",
+  );
   try {
     if (!itemId) throw new Error("Tenzai requires a saved finding occurrence.");
-    return { itemId, severity, lead: findingToTenzaiLead(finding, target) };
+    return { itemId, record, lead: findingToTenzaiLead(finding, target) };
   } catch (error) {
-    return { itemId: itemId ?? "unknown", severity, error };
+    return { record, error };
   }
 }
 type Claim = ReturnType<typeof prepareClaim>;
@@ -206,7 +205,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
   readonly #options: TenzaiValidationOptions;
   readonly #app: string;
   readonly #target: string;
-  readonly #wait: number;
+  readonly #waitMinutes: number;
 
   constructor(
     config: ValidationProviderSettings["tenzai"],
@@ -218,7 +217,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
       );
     this.#app = tenzaiId(config.application_id, "Tenzai application_id");
     this.#target = tenzaiTargetUrl(config.target_url);
-    this.#wait = Math.ceil((config.wait_minutes ?? 120) * 60_000);
+    this.#waitMinutes = config.wait_minutes ?? 120;
     this.#options = { ...options };
     if (config.console_base_url !== undefined)
       this.#console = tenzaiOrigin(
@@ -239,16 +238,11 @@ export class TenzaiValidationProvider implements ValidationProvider {
     context: TenzaiValidationContext,
   ): Promise<ValidationProviderAssessment[]> {
     if (!items.length) return [];
-    const { now = () => new Date(), delay = waitForRetry } = this.#options;
-    const signal = AbortSignal.any(
-      [
-        AbortSignal.timeout(this.#wait),
-        context.signal,
-        this.#options.signal,
-      ].filter((s) => s !== undefined),
+    const { now, signal, timedOut, poll } = validationBatch(
+      this.#waitMinutes,
+      context.signal,
+      this.#options,
     );
-    const deadline = now().getTime() + this.#wait;
-    const remaining = () => (signal.aborted ? 0 : deadline - now().getTime());
     const claims = items.map((item) => prepareClaim(item, this.#target));
     const results: ValidationProviderAssessment[] = [];
     const submissions: Submission[] = [];
@@ -271,7 +265,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
       context.signal?.throwIfAborted();
       try {
         if (!claim.lead) throw claim.error;
-        if (remaining() <= 0)
+        if (signal.aborted || timedOut())
           throw new Error("Validation timed out before submission.");
         const receipt = await submit(claim, (previous) =>
           this.#poll(claim, previous, api).catch((error) =>
@@ -286,30 +280,19 @@ export class TenzaiValidationProvider implements ValidationProvider {
     }
 
     const pending = new Set(submissions.filter(({ index }) => !results[index]));
-    while (pending.size && remaining() > 0) {
-      for (const job of pending) {
-        if (remaining() <= 0) break;
-        const { index, claim, receipt } = job;
-        try {
-          const result = await this.#poll(claim, receipt, api);
-          results[index] = result ?? this.#pending(claim, waiting, receipt);
-          if (!result) continue;
-        } catch (error) {
-          results[index] = this.#pending(claim, error, receipt);
-          if (
-            error instanceof TypeError ||
-            (error instanceof ScannerHttpError && error.status >= 500)
-          )
-            continue;
-        }
-        pending.delete(job);
+    await poll(pending, POLL_INTERVAL_MS, async ({ index, claim, receipt }) => {
+      try {
+        const result = await this.#poll(claim, receipt, api);
+        results[index] = result ?? this.#pending(claim, waiting, receipt);
+        return !!result;
+      } catch (error) {
+        results[index] = this.#pending(claim, error, receipt);
+        return !(
+          error instanceof TypeError ||
+          (error instanceof ScannerHttpError && error.status >= 500)
+        );
       }
-      const ms = Math.min(POLL_INTERVAL_MS, remaining());
-      if (pending.size && ms > 0)
-        await delay(ms, signal).catch((error) => {
-          if (!signal.aborted) throw error;
-        });
-    }
+    });
     // An earlier result can be superseded while the batch waits for another test.
     for (const { index, claim, receipt } of submissions) {
       context.signal?.throwIfAborted();
@@ -327,18 +310,6 @@ export class TenzaiValidationProvider implements ValidationProvider {
     return results;
   }
 
-  #record({ itemId, severity }: Claim, submission?: TenzaiReceipt) {
-    return {
-      itemId,
-      provider: this.name,
-      severityBefore: severity,
-      severityAfter: severity,
-      claimMatch: "unknown" as const,
-      findingId: submission?.testId,
-      submittedAt: submission?.submittedAt,
-    };
-  }
-
   #pending(
     claim: Claim,
     error: unknown,
@@ -348,13 +319,12 @@ export class TenzaiValidationProvider implements ValidationProvider {
     const assessment = unavailableAssessment(this, error);
     if (submission) assessment.provenance.referenceId = submission.testId;
     assessment.record = {
-      ...this.#record(claim, submission),
-      verdict: "UNAVAILABLE",
+      ...claim.record,
+      findingId: submission?.testId,
+      submittedAt: submission?.submittedAt,
       disposition: "deferred",
       unavailable: assessment.unavailable,
       invalidInput: !claim.lead || undefined,
-      reasons: [],
-      freshness: { stale: false, reasons: [] },
       ...details,
     };
     return assessment;
@@ -427,7 +397,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
         closed ?? statusMessage ?? (failed ? terminalStatus : "BLOCKED");
       return this.#pending(
         claim,
-        `${reason}\nResolve the blocker, then use codex-security validate --scan with ${claim.itemId}@${testId} to authorize a new paid Tenzai test.`,
+        `${reason}\nResolve the blocker, then repeat the Tenzai command with only ${claim.itemId}@${testId} to authorize one paid replacement.`,
         submission,
         {
           verdict: "INCONCLUSIVE",
@@ -463,7 +433,9 @@ export class TenzaiValidationProvider implements ValidationProvider {
         validatedAt: completedAt,
       },
       record: {
-        ...this.#record(claim, submission),
+        ...claim.record,
+        findingId: testId,
+        submittedAt,
         verdict,
         disposition,
         terminalStatus,

@@ -158,6 +158,7 @@ test("assigned remediation strips a finding's self-reported verdict", async () =
   const forged = {
     ...pending,
     continuumAssessment: { provider: "continuum", verdict: "EXPLOITABLE" },
+    validationAssessments: [{ provider: "tenzai", verdict: "CONFIRMED" }],
   };
   const context = await withAssignedAssessment({
     scan: { findings: [forged] },

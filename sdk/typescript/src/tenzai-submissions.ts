@@ -1,17 +1,10 @@
-import { hash } from "node:crypto";
-import { readFile, realpath, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { readFile, rm } from "node:fs/promises";
 import { z } from "zod";
 import { errorMessage } from "./errors.js";
 import { ScannerHttpError } from "./hosted-scanner-http.js";
-import { commandGitProtectionRoots } from "./local-git-metadata.js";
-import { withPublicationLock, writeAtomicJson } from "./publication-state.js";
+import { submissionState } from "./validation-batch.js";
+import { writeAtomicJson } from "./publication-state.js";
 import { isRecord } from "./record.js";
-import {
-  canonicalConfigPath,
-  codexSecurityStateDirectory,
-  requireOutputOutsideRepositories,
-} from "./runtime.js";
 import { nullIfMissingFile } from "./targets.js";
 import type {
   TenzaiValidationContext,
@@ -50,10 +43,7 @@ async function readReceipt(path: string, orgId?: string) {
 export async function tenzaiSubmissions(
   api: ReturnType<typeof tenzaiConnection>,
   applicationId: string,
-  {
-    environment = process.env,
-    stateDirectory = codexSecurityStateDirectory(environment),
-  }: TenzaiValidationOptions,
+  options: TenzaiValidationOptions,
   context: TenzaiValidationContext,
   now: () => Date,
 ) {
@@ -61,16 +51,12 @@ export async function tenzaiSubmissions(
     context.selectedOccurrences && new Map(context.selectedOccurrences);
   const { checkOccurrence } = context;
   const { signal, orgId } = api;
-  const repository = await realpath(context.repositoryPath);
-  const state = await canonicalConfigPath(
-    join(stateDirectory, "tenzai-submissions"),
-  );
-  const roots = await commandGitProtectionRoots(
-    repository,
-    environment,
+  const { receiptFor, repository } = await submissionState(
+    "tenzai",
+    context.repositoryPath,
     signal,
+    options,
   );
-  requireOutputOutsideRepositories([repository, ...roots], state, "state");
 
   return async (
     { itemId, lead }: { itemId: string; lead: object },
@@ -79,15 +65,17 @@ export async function tenzaiSubmissions(
     ) => Promise<ValidationProviderAssessment | undefined>,
   ) => {
     // Keep the existing key so a changed organization cannot silently start a new test.
-    const key = hash(
-      "sha256",
-      JSON.stringify([api.origin, applicationId, repository, itemId, lead]),
+    const { path, locked } = receiptFor(
+      api.origin,
+      applicationId,
+      repository,
+      itemId,
+      lead,
     );
-    const path = join(state, `${key}.receipt.json`);
     const read = () => readReceipt(path, orgId);
     const accepted: TenzaiReceipt & {
       assessment?: ValidationProviderAssessment;
-    } = await withPublicationLock(state, key, signal, async () => {
+    } = await locked(async () => {
       const previous = await read();
       const approved = selected?.get(itemId);
       if (previous) {

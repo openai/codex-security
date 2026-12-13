@@ -1,3 +1,4 @@
+import { errorMessage } from "./errors.js";
 import type { Finding } from "./models.js";
 
 export interface ValidationProvenance {
@@ -93,17 +94,26 @@ export interface ValidationProviderContext {
     | Promise<(path: string) => string | null>;
 }
 
+export function validationText(input: unknown, limit?: number) {
+  const value = typeof input === "string" ? input.trim() : undefined;
+  if (!value) return;
+  if (!limit || value.length <= limit) return value;
+  return value.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/u, "") + "…";
+}
+
+type ValidationInput = Finding | Record<string, unknown> | string;
+
 /** Host-side extension point for supplemental finding validation. */
 export interface ValidationProvider {
   readonly name: string;
   readonly version: string;
   validate(
-    finding: Finding | Record<string, unknown> | string,
+    finding: ValidationInput,
     context: ValidationProviderContext,
   ): Promise<ValidationProviderAssessment>;
   /** Submit a complete validation scope before waiting for any result. */
   validateBatch?(
-    findings: readonly (Finding | Record<string, unknown> | string)[],
+    findings: readonly ValidationInput[],
     context: ValidationProviderContext,
   ): Promise<ValidationProviderAssessment[]>;
 }
@@ -135,14 +145,40 @@ export function supplementalValidationStatus(
     : "complete";
 }
 
+export async function assessFinding(
+  provider: ValidationProvider,
+  finding: string | object,
+  context: ValidationProviderContext,
+) {
+  try {
+    return await provider.validate(finding as ValidationInput, context);
+  } catch (error) {
+    return unavailableAssessment(provider, error);
+  }
+}
+
+/** Keep failures local to the failed call, including single-item providers. */
+export async function assessBatch(
+  provider: ValidationProvider,
+  findings: readonly ValidationInput[],
+  context: ValidationProviderContext,
+) {
+  if (!provider.validateBatch)
+    return Promise.all(
+      findings.map((item) => assessFinding(provider, item, context)),
+    );
+  try {
+    return await provider.validateBatch(findings, context);
+  } catch (error) {
+    return findings.map(() => unavailableAssessment(provider, error));
+  }
+}
+
 export function unavailableAssessment(
   provider: Pick<ValidationProvider, "name" | "version">,
   reason: unknown,
 ): ValidationProviderAssessment {
-  const message =
-    reason instanceof Error
-      ? reason.message
-      : String(reason || "unknown error");
+  const message = errorMessage(reason || "unknown error");
   return {
     disposition: "deferred",
     unavailable: message,

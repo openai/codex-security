@@ -49,13 +49,7 @@ export function tenzaiOrigin(configured: string, label: string): string {
   return url.origin;
 }
 
-export function tenzaiConnection(
-  dependencies: HostedScannerHttpOptions,
-  suppliedToken?: string,
-  callerSignal?: AbortSignal,
-  parse: (source: string) => unknown = JSON.parse,
-) {
-  const environment = dependencies.environment ?? process.env;
+export function tenzaiEndpoint(environment: NodeJS.ProcessEnv) {
   const origin = tenzaiOrigin(
     scannerEnvironmentValue(environment, "TENZAI_API_URL") ??
       "https://api.tenzai.io",
@@ -64,6 +58,17 @@ export function tenzaiConnection(
   const org =
     scannerEnvironmentValue(environment, "TENZAI_ORG_ID") || undefined;
   const orgId = org && z.regexes.guid.test(org) ? org.toLowerCase() : org;
+  return { origin, orgId };
+}
+
+export function tenzaiConnection(
+  dependencies: HostedScannerHttpOptions,
+  suppliedToken?: string,
+  callerSignal?: AbortSignal,
+  parse: (source: string) => unknown = JSON.parse,
+) {
+  const environment = dependencies.environment ?? process.env;
+  const { origin, orgId } = tenzaiEndpoint(environment);
   const token = requiredText(
     suppliedToken ??
       scannerEnvironmentValue(environment, "TENZAI_SERVICE_ACCOUNT_TOKEN"),
