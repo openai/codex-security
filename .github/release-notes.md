@@ -1,4 +1,4 @@
-<!-- release-version: 0.13.1 -->
+<!-- release-version: 0.14.0 -->
 
 <!-- release-section: highlights:start -->
 
@@ -44,6 +44,8 @@
 
 ## Upgrade notes
 
-No additional migration steps are documented for this release.
+<!-- Replace each candidate with the affected users and the action they need to take. -->
+
+- distinguish missing SARIF results from empty findings ([#3148](https://github.com/openai/codex-security/pull/3148))
 
 <!-- release-section: upgrades:end -->
