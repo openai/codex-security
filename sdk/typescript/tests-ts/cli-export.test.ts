@@ -231,6 +231,19 @@ describe("CLI", () => {
     await expect(
       exportArtifact({ ...options, output: template }),
     ).rejects.toThrow("cannot overwrite the reusable template");
+    if (process.platform !== "win32") {
+      // The same spelling selects a different file if ".." is collapsed before following the link.
+      const child = join(directory, "child");
+      const other = await temporaryDirectory();
+      const link = join(other, "link");
+      await mkdir(child);
+      await symlink(child, link);
+      await writeFile(join(other, "app template.csv"), sample);
+      const alias = `${link}/../app template.csv`;
+      await expect(
+        exportArtifact({ ...options, avitTemplate: alias, output: alias }),
+      ).rejects.toThrow("cannot overwrite the reusable template");
+    }
     expect(await readFile(template, "utf8")).toBe(sample);
   });
 
@@ -935,11 +948,41 @@ test("export escapes the acknowledgment while keeping the output path literal", 
   };
   const cli = captureCli(main, "stderr");
   expect(
-    await cli.run(["export", "saved", "--output", path], deps),
+    await cli.run(["export", "saved", "--output", `missing/../${path}`], deps),
     cli.text(),
   ).toBe(0);
   expect(cli.text()).not.toContain(path);
+  expect(cli.text()).not.toContain("missing");
   expect(cli.text()).toContain("u2028copy.sarif");
+});
+
+test("a directory snapshot cannot redirect an export through its own link", async () => {
+  const root = await temporaryDirectory();
+  const scan = await copyCompletedScan(root);
+  const snapshot = join(root, "snapshot");
+  const alias = join(root, "alias");
+  const outside = join(root, "outside");
+  const child = join(outside, "child");
+  const link = join(snapshot, "build");
+  const report = join(
+    process.platform === "win32" ? child : outside,
+    "report.sarif",
+  );
+  await mkdir(snapshot);
+  await mkdir(child, { recursive: true });
+  await symlink(snapshot, alias, "junction");
+  await symlink(child, link, "junction");
+  await writeFile(report, "existing report");
+  const output =
+    process.platform === "win32"
+      ? join(link, "report.sarif")
+      : link + "/../report.sarif";
+  for (const sourceRoot of [snapshot, alias]) {
+    await expect(
+      exportArtifact({ source: { directory: scan }, sourceRoot, output }),
+    ).rejects.toThrow("repository symlink");
+  }
+  expect(await readFile(report, "utf8")).toBe("existing report");
 });
 
 test("nested and indirect checkout links cannot redirect an export", async () => {
