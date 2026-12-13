@@ -18,7 +18,7 @@ import {
   registeredSource,
 } from "./support/continuum-validation-fixtures.js";
 import { setFindingIdentity } from "./support/finding-identity.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import {
   scanRegistrationArguments,
   workbenchCommand,
@@ -31,10 +31,10 @@ function createRepository(repository: string, slug: string) {
   return git(repository, "rev-parse", "HEAD");
 }
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "saved-finding-evidence-",
 );
-afterEach(cleanup);
 async function savedEvidence(git = false) {
   const root = await temporaryDirectory();
   const repository = join(root, "repository");

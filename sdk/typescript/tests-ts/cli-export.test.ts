@@ -37,13 +37,13 @@ import {
   installStaleSkill,
 } from "./cli-fixtures.js";
 import { copyCompletedScan, PLUGIN_ROOT } from "./plugin-root.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { runCapturedCli, failingOutput } from "./support/cli-run.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "codex-security-export-",
 );
-afterEach(cleanup);
 
 describe("CLI", () => {
   test.each([

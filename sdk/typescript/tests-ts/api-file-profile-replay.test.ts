@@ -32,12 +32,9 @@ import {
 } from "./support/api-events.js";
 import { rejecting } from "./support/errors.js";
 import { workbenchCommand } from "./support/workbench-command.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
-  "file-profile-replay-",
-);
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "file-profile-replay-");
 
 async function scanDirectories() {
   const root = await temporaryDirectory();

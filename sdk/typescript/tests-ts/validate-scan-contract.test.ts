@@ -3,11 +3,9 @@ import { appendFile, cp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("contract-receipts-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "contract-receipts-");
 
 async function example(name: string) {
   const dir = join(await temporaryDirectory(), "scan-λ");
