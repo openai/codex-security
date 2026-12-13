@@ -5,6 +5,7 @@ import { isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
 import { readCompletionFile, type CompletionScan } from "./completion-binding";
 import { completionDocument, simpleParent } from "./completion-parent";
+import type { Observations, WorkerDraft } from "./worker-observation";
 
 export const publicationWarning =
   "Saved scan evidence remains on disk; result publication needs follow-up:";
@@ -13,7 +14,12 @@ type Fields = Record<string, unknown>;
 
 // The native reader admits one immutable parent observation. Older layouts,
 // multiple observations and any new evidence require chronology reconciliation.
-export function frozenParent(scan: CompletionScan, body?: Fields) {
+export function frozenParent(
+  scan: CompletionScan,
+  body?: Fields,
+  workers?: Observations,
+  model?: WorkerDraft["model"],
+) {
   if (
     !scan.retained_source_digests_json ||
     !scan.retained_checkpoint_heads_json
@@ -28,10 +34,10 @@ export function frozenParent(scan: CompletionScan, body?: Fields) {
   if (!isRecord(retained) || !isRecord(heads) || "heads" in heads) return;
   const wrapped = isRecord(retained.sources);
   const sources = wrapped ? retained.sources : retained;
+  const workerCount = Object.keys(workers?.sources ?? {}).length;
   if (
     !isRecord(sources) ||
-    Object.keys(sources).length < 3 ||
-    Object.keys(sources).length > 5 ||
+    Object.keys(sources).length - workerCount < 3 ||
     (wrapped &&
       Object.keys(retained).some(
         (name) => !["sources", "threatModelSource"].includes(name),
@@ -71,14 +77,17 @@ export function frozenParent(scan: CompletionScan, body?: Fields) {
       }
       return entries;
     }
-    const checkpoints = load("checkpoints", 3),
+    const checkpoints = load(
+        "checkpoints",
+        Object.keys(sources).length - workerCount - 2,
+      ),
       head = load("checkpoint-heads", 1)?.[0],
       order = load("source-order", 1)?.[0];
     if (
       !checkpoints ||
       !head ||
       !order ||
-      checkpoints.length + 2 !== Object.keys(sources).length
+      checkpoints.length + 2 + workerCount !== Object.keys(sources).length
     )
       return;
     const { parentContext, sources: times } = order.value;
@@ -91,24 +100,44 @@ export function frozenParent(scan: CompletionScan, body?: Fields) {
     const canonical = checkpoints.find(
       (item) => item.path === parentContext.canonical,
     );
+    if (!canonical) return;
     if (
-      !canonical ||
-      (wrapped && retained.threatModelSource !== canonical.path)
+      wrapped &&
+      retained.threatModelSource !== canonical.path &&
+      (canonical.value.threatModel != null ||
+        !model ||
+        retained.threatModelSource !== model.source ||
+        !workers?.sources[model.source] ||
+        !isDeepStrictEqual(body?.threatModel, model.value))
     )
       return;
-    const { checkpoint, observedAtNs } = head.value;
+    const { checkpoint, inputCheckpoint, observedAtNs } = head.value;
+    const selection =
+      inputCheckpoint === undefined
+        ? { checkpoint }
+        : { checkpoint, inputCheckpoint };
+    if (
+      inputCheckpoint === undefined
+        ? checkpoints.length > 3
+        : scan.mode !== "deep" ||
+          !checkpoints.some((item) => item.name === inputCheckpoint)
+    )
+      return;
     const validTime = (value: unknown) =>
       typeof value === "string" && /^-?[0-9]+$/u.test(value);
     if (
       !validTime(observedAtNs) ||
       !validTime(parentContext.canonicalObservedAtNs) ||
-      !isDeepStrictEqual(head.value, { checkpoint, observedAtNs }) ||
+      !isDeepStrictEqual(head.value, { ...selection, observedAtNs }) ||
       !checkpoints.some((item) => item.name === checkpoint)
     )
       return;
     const selected = Object.hasOwn(heads, ".");
     if (
-      !isDeepStrictEqual(heads, selected ? { ".": head.path } : {}) ||
+      !isDeepStrictEqual(heads, {
+        ...workers?.heads,
+        ...(selected ? { ".": head.path } : {}),
+      }) ||
       !isDeepStrictEqual(parentContext, {
         canonical: canonical.path,
         canonicalObservedAtNs: parentContext.canonicalObservedAtNs,
@@ -123,7 +152,12 @@ export function frozenParent(scan: CompletionScan, body?: Fields) {
     )
       return;
     if (
-      Object.keys(times).length !== checkpoints.length + 1 ||
+      Object.keys(times).length !== checkpoints.length + 1 + workerCount ||
+      Object.entries(workers?.sources ?? {}).some(
+        ([name, item]) =>
+          sources[name] !== item.digest ||
+          !isDeepStrictEqual(times[name], item),
+      ) ||
       !isDeepStrictEqual(times[head.path], {
         digest: head.digest,
         observedAtNs,
@@ -148,12 +182,7 @@ export function frozenParent(scan: CompletionScan, body?: Fields) {
       try {
         if (!selected || String(live.stat().mtimeNs) !== observedAtNs) return;
         const bytes = readCompletionFile(dir, "checkpoint-head.json");
-        if (
-          !bytes ||
-          !isDeepStrictEqual(completionDocument(bytes), {
-            checkpoint,
-          })
-        )
+        if (!bytes || !isDeepStrictEqual(completionDocument(bytes), selection))
           return;
       } finally {
         live.close();

@@ -1,13 +1,22 @@
 /* Generated from plugin contract-values.ts. Run `pnpm generate:models`. */
-import { hash } from "node:crypto";
+import { createHash, hash } from "node:crypto";
 import { isAbsolute, posix } from "node:path";
 import type { Finding, FindingLocation } from "./models.js";
 import { isWindowsUnsafePathComponent } from "./windows-path.js";
 
 export class SealedContractError extends Error {
-  constructor(message: string, options?: ErrorOptions) {
+  readonly #rejection?: { reason: string; location?: string };
+  get rejection() {
+    return this.#rejection;
+  }
+  constructor(
+    message: string,
+    options?: ErrorOptions & { reason?: string; location?: string },
+  ) {
     super(message, options);
     this.name = new.target.name;
+    if (options?.reason)
+      this.#rejection = { reason: options.reason, location: options.location };
   }
 }
 
@@ -126,4 +135,14 @@ export function explicitCandidateId(finding: Finding): string | undefined {
     (value): value is string =>
       typeof value === "string" && value.trim() !== "",
   );
+}
+
+/** Stable identity of the retained import source, shared by registration and sealing. */
+export function importTargetName(format: string, contents: Uint8Array) {
+  const digest = createHash("sha256")
+    .update(format)
+    .update("\0")
+    .update(contents)
+    .digest("hex");
+  return `${format}-${digest}`;
 }

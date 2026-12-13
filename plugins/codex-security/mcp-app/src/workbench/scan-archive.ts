@@ -47,6 +47,7 @@ export type RestoreArchive = {
   scanDir: string;
   archivedScanDir: string;
   previousScanId?: string;
+  configuredState?: string;
 };
 const invalid =
   "The archived scan must be a previous sibling of the scan directory.";
@@ -119,18 +120,44 @@ function relocate(
   }
 }
 
-function protectState(db: DatabaseSync, dir: string, configured?: string) {
+function protectArchivePaths(
+  db: DatabaseSync,
+  dir: string,
+  sibling?: string,
+  configured?: string,
+) {
+  const endpoints = sibling ? [dir, sibling] : [dir];
   const paths = db
     .prepare("PRAGMA database_list")
     .all()
     .filter((row) => row.file)
     .map((row) => dirname(resolvedPathText(String(row.file))));
+  const state = configured ?? paths[0];
+  const locks = state && resolvedPathText(`${state}/completion-locks`, false);
+  if (locks) paths.push(locks);
   if (configured)
     for (const path of ancestors(configured))
       paths.push(resolvedPathText(path, false));
-  if (paths.some((path) => contains(dir, path)))
+  if (
+    endpoints.some(
+      (base) =>
+        (locks && contains(locks, base)) ||
+        paths.some((path) => contains(base, path)),
+    )
+  )
     throw new Error(
-      "Cannot archive output containing the workbench state or active database.",
+      "Cannot archive or restore output overlapping the workbench state or active database.",
+    );
+  // Relocation updates only the exact owner of dir. Other scans must stay put.
+  const nested = db.prepare(
+    "SELECT 1 FROM scans WHERE instr(scan_dir, ?) = 1 LIMIT 1",
+  );
+  if (
+    (sibling && owner(db, sibling)) ||
+    endpoints.some((base) => nested.get(base + "/"))
+  )
+    throw new Error(
+      "Cannot archive or restore output containing another registered scan.",
     );
 }
 
@@ -185,9 +212,10 @@ export function archiveTransaction<T>(
       throw new Error(
         "The scan artifact directory must be empty before the scan starts.",
       );
+    if (archiveExisting)
+      protectArchivePaths(db, dir, sibling, args.configuredState);
     if (!previous && !occupied) return sibling;
     if (!sibling) {
-      protectState(db, dir, args.configuredState);
       if (
         previous &&
         !occupied &&
@@ -265,7 +293,7 @@ export function restoreArchive(db: DatabaseSync, args: RestoreArchive) {
       !archivedScanDir.startsWith(scanDir + ".previous-")
     )
       throw new Error(invalid);
-    protectState(db, archivedScanDir);
+    protectArchivePaths(db, scanDir, archivedScanDir, args.configuredState);
     if (lstatSync(scanDir, { throwIfNoEntry: false }))
       requireScanDirectory(scanDir);
     // POSIX rename leaves nonempty destinations untouched on failure.

@@ -12,7 +12,7 @@ import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 const linux = {
   skip: process.platform !== "linux" || !existsSync("/usr/bin/flock"),
 };
-async function setup(t: TestContext) {
+async function setup(t: TestContext, diff?: "working_tree" | "refs") {
   const {
     targetPath: repository,
     state,
@@ -20,8 +20,21 @@ async function setup(t: TestContext) {
     command,
     runWorkbench,
     openDatabase,
+    git,
   } = await createRepositoryHistory(t);
-  const scanDir = join(scanRoot, "standard");
+  if (diff) await writeFile(join(repository, "fixture.py"), "updated");
+  if (diff === "refs")
+    git(
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      "commit",
+      "--no-gpg-sign",
+      "-qam",
+      "update",
+    );
+  const scanDir = join(scanRoot, diff ?? "standard");
   await mkdir(scanDir, { recursive: true, mode: 0o700 });
   const { scanId, contract } = await command(
     "register-cli-scan",
@@ -31,7 +44,14 @@ async function setup(t: TestContext) {
         repository,
         config: {},
         mode: "standard",
-        target: { kind: "paths", paths: ["fixture.py"] },
+        target: diff
+          ? {
+              kind: diff,
+              paths: [],
+              base: diff === "refs" ? "HEAD~1" : "HEAD",
+              head: "HEAD",
+            }
+          : { kind: "paths", paths: ["fixture.py"] },
       },
       surface: "sdk",
     }),
@@ -51,8 +71,11 @@ async function setup(t: TestContext) {
     JSON.stringify({
       scan: {
         target: { kind: contract.target.allowedKinds[0] },
-        scope: { includePaths: ["fixture.py"], excludePaths: [] },
-        mode: "scoped_path",
+        scope: {
+          includePaths: diff ? ["."] : ["fixture.py"],
+          excludePaths: [],
+        },
+        mode: diff === "refs" ? "branch_diff" : (diff ?? "scoped_path"),
         reviewState: { surfaces: [], deferred: [] },
       },
     }),
@@ -85,6 +108,52 @@ async function setup(t: TestContext) {
     runWorkbench,
   };
 }
+
+for (const kind of ["working_tree", "refs"] as const)
+  test(
+    `stopped ${kind} diffs retain the registered path inventory`,
+    linux,
+    async (t) => {
+      const { scanId, scanDir, manifest, db, repository, invoke, command } =
+        await setup(t, kind);
+      const { source_scopes_json: scopes } = db
+        .prepare("SELECT source_scopes_json FROM scans WHERE id=?")
+        .get(scanId)!;
+      assert.deepEqual(JSON.parse(String(scopes)).diffPaths, ["fixture.py"]);
+      db.prepare("UPDATE scans SET source_scopes_json='{}' WHERE id=?").run(
+        scanId,
+      );
+      assert.deepEqual(invoke("fail-scan", { message: "stopped" }), {
+        requiresPython: true,
+      });
+      assert.equal(
+        db.prepare("SELECT status FROM scans WHERE id=?").get(scanId)?.status,
+        "running",
+      );
+      db.prepare("UPDATE scans SET source_scopes_json=? WHERE id=?").run(
+        scopes,
+        scanId,
+      );
+      await writeFile(join(repository, "new.py"), "late change");
+      const path = join(scanDir, "findings.json"),
+        original = await readFile(path, "utf8");
+      await writeFile(path, original.replaceAll("fixture.py", "new.py"));
+      assert.deepEqual(invoke("fail-scan", { message: "stopped" }), {
+        requiresPython: true,
+      });
+      await writeFile(path, original);
+      const result = invoke("fail-scan", { message: "stopped" });
+      assert.equal(result.scan?.findings.length, 1);
+      const body = JSON.parse(await readFile(manifest, "utf8")).scan;
+      assert.equal(body.target.kind, "git_diff");
+      assert.ok(body.target.snapshotDigest);
+      assert.deepEqual(
+        result,
+        await command("recover-scan-results", { scanId }),
+      );
+      assert.deepEqual(result, invoke("recover-scan-results"));
+    },
+  );
 
 test(
   "stopping a typed draft preserves its accepted checkpoint head",

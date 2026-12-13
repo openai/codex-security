@@ -26,8 +26,9 @@ test.skipIf(process.platform !== "linux")(
         bundle,
       );
       const program = `
-import {runWorkbench} from ${JSON.stringify(pathToFileURL(module).href)};
+import {runWorkbench,tryBundledScanHistory} from ${JSON.stringify(pathToFileURL(module).href)};
 import {DatabaseSync} from "node:sqlite";
+import assert from "node:assert/strict";
 import {mkdir,writeFile} from "node:fs/promises";
 import {writeFileSync,readFileSync} from "node:fs";
 import {randomUUID} from "node:crypto";
@@ -39,9 +40,18 @@ const args = ["register-cli-scan","--repository",repository,"--scan-dir",scanDir
 const workflowId="registration";
 const workflow=action=>runWorkbench(options,["finding-workflow"],JSON.stringify({id:workflowId,action,stage:"scan"}));
 await workflow("begin");
-const input = JSON.stringify({scanId, workflowId, recipe:{repository,config:{},target:{kind:"repository",paths:[]},mode:"standard"}});
+const input = JSON.stringify({scanId, workflowId, recipe:{repository,providerProfile:{name:"saved-profile"},config:{},target:{kind:"repository",paths:[]},mode:"standard"}});
 const registration = await runWorkbench(options,args,input);
 if ((await workflow("get")).workflow.scanId!==scanId) throw Error("Missing workflow registration");
+// Cleanup must retain a profile referenced by an existing registration.
+const {scans} = await runWorkbench(options,["list-scans","--scan-root",scanDir]);
+assert.equal(scans[0].scanId,scanId);
+const {recipe} = await runWorkbench(options,["get-scan-recipe","--scan-id",scans[0].scanId]);
+assert.equal(recipe.providerProfile.name,"saved-profile");
+const history={pluginRoot,environment};
+const selected=await tryBundledScanHistory(history,["finding-workflow"],JSON.stringify({id:workflowId,action:"get"}));
+assert.equal(selected.workflow.scanId,scanId);
+await assert.rejects(tryBundledScanHistory(history,["get-deep-scan","--scan-id",scanId,"--thread-id","foreign"]), /owning Codex thread/);
 const db = new DatabaseSync(join(state,"workbench.sqlite3"));
 const version = db.prepare("SELECT launch_plugin_version AS version FROM scans WHERE id=?").get(scanId).version;
 db.prepare("UPDATE scans SET continuation_thread_id='owner' WHERE id=?").run(scanId);

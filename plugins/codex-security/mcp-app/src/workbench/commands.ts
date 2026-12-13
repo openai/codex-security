@@ -76,6 +76,7 @@ import {
   workspaceCommand,
   type WorkspaceSetup,
 } from "./workspace-setup";
+import { savedExport } from "./saved-exports";
 import { completionCommand, isCompletionCommand } from "./scan-completion";
 import { readScanUsage } from "./scan-usage";
 import { finalizeScanUsage } from "./usage-completion";
@@ -171,6 +172,8 @@ export async function workbenchCommand(
       command,
       payload,
     );
+  if (command === "export-findings")
+    return savedExport(workbenchDatabasePath(stateDirectory), payload);
   if (command === "list-global-findings")
     return listGlobalFindings(
       workbenchDatabasePath(stateDirectory),
@@ -262,9 +265,21 @@ export async function workbenchCommand(
       const path = workbenchDatabasePath(stateDirectory);
       if (!lstatSync(path, { throwIfNoEntry: false }))
         throw new Error("Codex Security scan not found.");
-      return withReadOnlyDatabase(path, (database) =>
-        readProgress(database, metadata.scanId),
-      );
+      return withReadOnlyDatabase(path, (database) => {
+        try {
+          return readProgress(database, metadata.scanId);
+        } catch (error) {
+          // This fast path must not initialize or migrate historical stores.
+          if (
+            error instanceof Error &&
+            "errcode" in error &&
+            error.errcode === 1 &&
+            /^no such (table|column): /u.test(error.message)
+          )
+            return { requiresPython: true };
+          throw error;
+        }
+      });
     }
     if (command === "get-scan-feedback")
       return scanFeedback(

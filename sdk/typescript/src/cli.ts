@@ -1825,14 +1825,16 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
     const failureMessage = "Could not read Codex Security scan history";
     if (
       (isScanComparison(args[0]) ||
+        args[0] === "finding-workflow" ||
+        args[0] === "get-deep-scan" ||
         args[0] === "set-finding-triage" ||
         args[0] === "get-scan" ||
         args[0] === "get-scan-recipe" ||
         args[0] === "get-cli-scan-resume" ||
         args[0] === "list-scans" ||
+        args[0] === "export-findings" ||
         args[0] === "list-findings" ||
         args[0] === "list-global-findings") &&
-      (input === undefined || args[0] === "save-scan-comparison") &&
       pythonPath === undefined &&
       pluginPath === undefined
     ) {
@@ -10325,15 +10327,20 @@ async function readSavedFindings(
   workbench: CliDependencies["runWorkbench"],
   expectedManifestDigest?: string,
 ): Promise<readonly Finding[]> {
-  const { scanDir: directory } = await resolveSavedArtifact(
-    scanId,
-    "findings",
-    workbench,
-  );
-  const { findings } = await loadContract(directory, {
+  const saved = await resolveSavedArtifact(scanId, "findings", workbench);
+  if (
+    expectedManifestDigest &&
+    saved.expectedManifestDigest &&
+    expectedManifestDigest !== saved.expectedManifestDigest
+  )
+    throw new CodexSecurityError(
+      "The sealed scan manifest changed after completion.",
+    );
+  const { findings } = await loadContract(saved.scanDir, {
     pluginRoot: await bundledPluginRoot(),
     expectedScanId: scanId,
-    expectedManifestDigest,
+    expectedManifestDigest:
+      expectedManifestDigest ?? saved.expectedManifestDigest,
   });
   return findings.findings;
 }

@@ -26,6 +26,7 @@ import {
 } from "./usage-merge";
 import { parseUsageJson, UsageRequiresPython } from "./usage-values";
 import { scopeCount } from "./scope-count";
+import { savedWorkers } from "./worker-observation";
 import {
   prepareRetention,
   publishAfterStop,
@@ -157,18 +158,7 @@ async function stopLocked(db: DatabaseSync, state: string, request: Stop) {
     )
     .get(scanId)!;
   const dir = JSON.parse(String(row.dir)) as string;
-  const workers = db
-    .prepare(
-      "SELECT json_quote(artifact_dir) AS dir, result_manifest_path AS manifest FROM deep_scan_workers WHERE scan_id=?",
-    )
-    .all(scanId)
-    .map((worker) => ({
-      artifactDir: JSON.parse(String(worker.dir)) as string,
-      resultManifestPath: worker.manifest as string | null,
-    }));
-  // Worker recovery checks and checkpoint publication require the complete
-  // retention reader. Decide before persisting a terminal outcome.
-  if (failure && workers.length) return defer;
+  const workers = savedWorkers(db, scanId);
   const now = timestamp();
   let publish: (() => Promise<void>) | undefined;
   if (owner.row.status === "running") {
@@ -176,7 +166,6 @@ async function stopLocked(db: DatabaseSync, state: string, request: Stop) {
       requireEmptyDrafts(db, scanId, dir, workers);
     } catch (error) {
       if (!(error instanceof DeepRequiresPython)) throw error;
-      if (workers.length) return defer;
       publish = await prepareRetention(db, scanId, {
         outcome: failure ? "failed" : "canceled",
         completedAt: now,
