@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { parseJson } from "../src/helpers/json.ts";
-import { workbenchArgs } from "../src/workbench-arguments.ts";
 import { bundledWorkbench } from "./support/commands.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 
@@ -10,7 +9,7 @@ test(
   "local scan context agrees with the CLI for running and saved scans",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { command, openDatabase, request, state, runWorkbench } =
+    const { command, openDatabase, request, state, compareRead } =
       await createWorkbenchFixture(t);
     assert.throws(
       () =>
@@ -33,27 +32,11 @@ test(
     const scanId = id.slice(0, 12).toUpperCase();
     const db = openDatabase();
 
-    type Options = { occurrenceId?: string; includeCoverageDetails?: boolean };
-    function get(options: Options) {
-      return parseJson(
-        bundledWorkbench(state, "get-scan", { scanId, ...options }),
-      );
-    }
-    async function compare(options: Options = {}) {
-      const native = get(options);
-      const expected = await runWorkbench(
-        workbenchArgs("get-scan", { scanId, ...options }),
-        undefined,
-        "text",
-      );
-      assert.deepEqual(native, parseJson(expected));
-    }
-
     db.prepare(
       `UPDATE scans SET investigation_policy='policy', user_context=?,
       cost_json='{"usage":{"tokens":9007199254740993}}', continuation_thread_id='continuation' WHERE id=?`,
     ).run("Before\0After", id);
-    await compare();
+    await compareRead("get-scan", { scanId });
 
     const recipe = {
       target: { kind: "paths", paths: ["fixture.py"] },
@@ -86,23 +69,58 @@ test(
     }
     db.exec(`INSERT INTO finding_triage (occurrence_id,status,close_reason,note,updated_at)
       VALUES ('20','closed','false_positive','reviewed','2099-01-01T00:00:00.000000001Z')`);
-    await compare();
+    await compareRead("get-scan", { scanId });
     // The requested extra finding and the coverage estimate belong only to
     // the top-level result. The workspace still shows a truncated first page.
-    await compare({ occurrenceId: " 20 ", includeCoverageDetails: true });
+    await compareRead("get-scan", {
+      scanId,
+      occurrenceId: " 20 ",
+      includeCoverageDetails: true,
+    });
     db.prepare(
       "UPDATE scans SET updated_at='2000-01-01T00:00:00Z' WHERE id=?",
     ).run(other.scanId);
     // The coordinator still has a recent update even though its parent is idle.
-    await compare();
+    await compareRead("get-scan", { scanId });
     db.prepare("UPDATE scans SET status='failed' WHERE id=?").run(other.scanId);
     db.exec("UPDATE finding_occurrences SET details_json='{}' WHERE id='20'");
-    const legacy = get({ occurrenceId: "20" }) as {
-      scan: { findings: { occurrenceId: string; title: string }[] };
+    // Equal-length timestamps can sort backwards as text across historical formats.
+    db.exec(`INSERT INTO finding_triage (occurrence_id,status,updated_at)
+      VALUES ('00','open','20990101T000000.123Z'),('01','open','2099-12-01T00:00:00Z')`);
+    const legacy = parseJson(
+      bundledWorkbench(state, "get-scan", { scanId, occurrenceId: "20" }),
+    ) as {
+      scan: {
+        findings: { occurrenceId: string; title: string }[];
+        updatedAt: string;
+      };
     };
+    assert.equal(legacy.scan.updatedAt, "2099-12-01T00:00:00Z");
     assert.equal(
       legacy.scan.findings.find((row) => row.occurrenceId === "20")?.title,
       "title",
+    );
+
+    // Node 22 truncates plain SQLite TEXT at NUL. Never attach an occurrence
+    // from a different scan whose stored ID starts with the requested UUID.
+    const foreignId = id + "\0other";
+    db.prepare(
+      `INSERT INTO scans (id,workspace_id,target_id,target_path,
+      target_revision,scope,mode,scan_dir,status,phase,started_at,created_at,updated_at)
+      SELECT ?,workspace_id,target_id,target_path,target_revision,scope,mode,
+        scan_dir || '-other',status,phase,started_at,created_at,updated_at
+      FROM scans WHERE id=?`,
+    ).run(foreignId, id);
+    occurrence.run("foreign", "20", foreignId, time);
+    assert.throws(
+      () =>
+        bundledWorkbench(
+          state,
+          "get-scan",
+          { scanId: id, occurrenceId: "foreign" },
+          { stdio: "pipe" },
+        ),
+      /does not belong/,
     );
   },
 );

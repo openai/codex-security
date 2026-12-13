@@ -207,15 +207,25 @@ test.each([
     "unexpected end of data",
   ],
   ["trailing text after quote", header + '\n"value" ', "expected after"],
-  [
-    "oversized field",
-    header + "\n" + "x".repeat(131073),
-    "field larger than field limit",
-  ],
 ])("rejects an AVIT template with %s", (_name, template, message) => {
   expect(() =>
     renderServiceNowAvit([], Buffer.from(template), "app.csv"),
   ).toThrow(message);
+});
+
+test("AVIT length limits apply to application fields, not extra columns", () => {
+  const extra = "x".repeat(131073);
+  const template = Buffer.from(header + ",Extra\n" + defaults + "," + extra);
+  expect(
+    renderServiceNowAvit([], template, "app.csv").contents.toString(),
+  ).toContain(",Extra");
+  expect(() =>
+    renderServiceNowAvit(
+      [],
+      Buffer.from(example.replace("Invoice Desk", extra)),
+      "app.csv",
+    ),
+  ).toThrow("at most 255 characters");
 });
 
 test("AVIT templates must decode as UTF-8", () => {

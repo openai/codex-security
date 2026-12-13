@@ -136,14 +136,14 @@ export function scanFindings(
       const selected = database
         .prepare(
           `
-        SELECT scan_id, json_object(${occurrenceColumns}) AS occurrence
+        SELECT o.scan_id = ? AS belongs, json_object(${occurrenceColumns}) AS occurrence
         FROM finding_occurrences o WHERE o.id=?
       `,
         )
-        .get(id);
+        .get(scanId, id);
       if (!selected)
         throw new Error("Codex Security finding occurrence not found.");
-      if (selected.scan_id !== scanId)
+      if (!selected.belongs)
         throw new Error("This finding does not belong to the selected scan.");
       rows.push(JSON.parse(String(selected.occurrence)) as FindingOccurrence);
     }

@@ -2,9 +2,11 @@ import { isRecord } from "../record.ts";
 export { isRecord as object };
 
 export function compareCodePoints(left: string, right: string): number {
-  for (let i = 0; i < left.length && i < right.length; i++) {
-    const diff = left.codePointAt(i)! - right.codePointAt(i)!;
-    if (diff) return diff;
+  for (let i = 0; i < left.length && i < right.length;) {
+    const a = left.codePointAt(i)!;
+    const b = right.codePointAt(i)!;
+    if (a !== b) return a - b;
+    i += a > 0xffff ? 2 : 1;
   }
   return left.length - right.length;
 }
@@ -60,12 +62,17 @@ export function parseJsonNumbers(
   }
 }
 
+export function rawJsonNumber(token: string): unknown {
+  return (JSON as typeof JSON & { rawJSON(text: string): unknown }).rawJSON(
+    token,
+  );
+}
+
 export function stringifyJson(value: unknown, space = 2): string {
-  const { rawJSON } = JSON as typeof JSON & { rawJSON(text: string): unknown };
   return JSON.stringify(
     value,
     (_key, item: unknown) =>
-      typeof item === "bigint" ? rawJSON(String(item)) : item,
+      typeof item === "bigint" ? rawJsonNumber(String(item)) : item,
     space,
   );
 }
@@ -89,6 +96,10 @@ export function unicodeEscape(character: string) {
 
 export function escapeNonAscii(text: string) {
   return text.replace(/[\u007f-\uffff]/g, unicodeEscape);
+}
+
+export function asciiJson(value: unknown) {
+  return escapeNonAscii(JSON.stringify(value));
 }
 
 // Preserve spaces, code point order and ASCII escapes for receipts and hashes.

@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
 import { iterateRows } from "./sqlite-rows";
-import { scanStartKey } from "./scan-summary";
+import { microsecondKey, scanStartKey } from "./scan-summary";
 
 // Only children have a parent, so matching an ID to itself never creates a group.
 export class FindingAliases {
@@ -52,19 +52,22 @@ export const matchedOccurrences = `FROM scan_comparison_matches m
     JOIN finding_occurrences b ON b.id=m.after_occurrence_id AND b.scan_id=m.after_scan_id`;
 
 // A comparison may connect different finding IDs through several scans.
-// Both endpoints must be in the verified repository generation.
+// Require the same resolved group even on one target. A legacy scan has
+// no reliable generation when that target has been replaced. Cross-target
+// links also require explicit generations on both sides.
 function matchedFindings(database: DatabaseSync, scope?: ScanFilter) {
   const aliases = new FindingAliases();
   const key = (scope: string, id: string) => JSON.stringify([scope, id]);
   const matches = database.prepare(`
-    ${indexedScans(scope)} SELECT json_array(sa.group_key, a.finding_id, sb.group_key, b.finding_id) AS pair
+    ${indexedScans(scope)} SELECT json_array(sa.group_key, a.finding_id, b.finding_id) AS pair
     ${matchedOccurrences}
     JOIN selected sa ON sa.id = a.scan_id
     JOIN selected sb ON sb.id = b.scan_id
-    WHERE coalesce(sa.repository_generation = sb.repository_generation,sa.target_id = sb.target_id)`);
+    WHERE sa.group_key = sb.group_key
+      AND (sa.target_id = sb.target_id OR sa.repository_generation = sb.repository_generation)`);
   for (const row of iterateRows(matches, scope?.values ?? [])) {
-    const [before, a, after, b] = JSON.parse(String(row.pair)) as string[];
-    aliases.link(key(before, a), key(after, b));
+    const [generation, a, b] = JSON.parse(String(row.pair)) as string[];
+    aliases.link(key(generation, a), key(generation, b));
   }
   return (scope: string, id: string) => aliases.root(key(scope, id));
 }
@@ -91,15 +94,7 @@ type Group = {
   count: number;
   findingIds: Set<string>;
   scans: Map<string, string>;
-  generations: Set<string>;
 };
-
-// The index compares datetime values at microsecond precision. Feedback
-// source ranking uses the original timestamps, including finer fractions.
-export function microsecondKey(key: string) {
-  const [seconds, fraction] = key.split(".");
-  return seconds + fraction.slice(0, 6).padEnd(6, "0");
-}
 
 export function findingGroups(database: DatabaseSync, scope?: ScanFilter) {
   const times = new Map<string, string>();
@@ -119,21 +114,16 @@ export function findingGroups(database: DatabaseSync, scope?: ScanFilter) {
     FROM finding_occurrences o JOIN selected s ON s.id = o.scan_id
     LEFT JOIN finding_triage t ON t.occurrence_id = o.id`);
   const entries: Occurrence[] = [];
-  const owners = new Map<string, Occurrence>();
+  const targets = new Map<string, string>();
   const linked = new Set<string>();
   for (const row of iterateRows(rows, scope?.values ?? [])) {
     const entry = JSON.parse(String(row.history)) as Occurrence;
     entries.push(entry);
     if (scope || entry.recorded === null) continue;
     const key = root(entry.generation, entry.finding);
-    const previous = owners.get(key);
-    if (
-      previous &&
-      (previous.targetId !== entry.targetId ||
-        previous.recorded !== entry.recorded)
-    )
+    if (targets.has(key) && targets.get(key) !== entry.targetId)
       linked.add(key);
-    owners.set(key, entry);
+    targets.set(key, entry.targetId);
   }
   for (const entry of entries) {
     for (const time of [
@@ -145,7 +135,7 @@ export function findingGroups(database: DatabaseSync, scope?: ScanFilter) {
     ]) {
       if (time === null || times.has(time)) continue;
       const key = scanStartKey(time);
-      if (!key) return;
+      if (!key) throw new Error("Could not order saved finding decisions.");
       times.set(time, key);
       micros.set(time, microsecondKey(key));
     }
@@ -165,12 +155,10 @@ export function findingGroups(database: DatabaseSync, scope?: ScanFilter) {
         count: 0,
         findingIds: new Set(),
         scans: new Map(),
-        generations: new Set(),
       };
       groups.set(key, group);
     }
     group.count++;
-    group.generations.add(entry.generation);
     group.findingIds.add(entry.finding);
     group.scans.set(entry.scanId, entry.started);
     const { latest, decision } = group;
