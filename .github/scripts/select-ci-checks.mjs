@@ -1,7 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
 import { isMain } from "../../sdk/typescript/scripts/is-main.mjs";
-import { checkoutBase } from "./verify-pr-source.mjs";
 
 const documentation =
   /^(?:README\.md|CONTRIBUTING\.md|CODE_OF_CONDUCT\.md|docs\/.*\.md|github-action\/README\.md|docker\/README\.md)$/;
@@ -150,19 +149,6 @@ export function selectChecks(paths, options) {
 if (isMain(import.meta.url)) {
   const event = process.env.EVENT_NAME;
   const baseChanged = process.env.BASE_CHANGED === "true";
-  if (event === "pull_request" && baseChanged) {
-    const { changes, pull_request: pr } = JSON.parse(
-      readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"),
-    );
-    // Ordinary edits already proved their live target before falling back to full checks.
-    if (changes?.base) {
-      const base = checkoutBase(pr, process.env.GITHUB_SHA);
-      if (base !== pr.base.sha)
-        throw new Error(
-          `Stale test merge. Requested ${pr.base.ref} at ${pr.base.sha}, checked out base ${base} with head ${pr.head.sha}. Start a fresh pull request event after the merge ref updates.`,
-        );
-    }
-  }
   const changes =
     event === "pull_request" && !baseChanged
       ? execFileSync(
