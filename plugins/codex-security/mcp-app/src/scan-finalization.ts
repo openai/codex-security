@@ -1,0 +1,734 @@
+import { hash } from "node:crypto";
+import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { isDeepStrictEqual, parseArgs } from "node:util";
+import {
+  findingsWithinScope,
+  parseCurrentFindings,
+} from "./artifact-scan-draft";
+import {
+  canonicalManifestBytes,
+  normalizeIntegerField,
+  parseContractJson,
+} from "./contract-json";
+import {
+  deriveFindingIdentity,
+  portableRelativePath,
+  primaryLocation,
+  safeRelativePath,
+  SealedContractError,
+} from "./contract-values";
+import { findingsSarif } from "./findings-sarif";
+import { compareCodePoints, escapeControls } from "./helpers/json";
+import type {
+  CoverageDocument,
+  Finding,
+  FindingsDocument,
+  ScanManifest,
+} from "./models";
+import { asRecord, isRecord } from "./record";
+import { sarifSourceHashes } from "./sarif-source";
+import { openScanReadRoot } from "./scan-read-root";
+import { scanReport } from "./scan-report";
+import {
+  digestSealedScanFiles,
+  loadSealedContract,
+  matchesSealedOutput,
+  scanProvenance,
+  trackingReviewState,
+  validatePreparedDocuments,
+} from "./sealed-contract";
+import { renderThreatModel } from "./threat-model-render";
+export { contractJson, canonicalManifestBytes } from "./contract-json";
+
+export class RecoverableContractError extends SealedContractError {}
+
+type Scan = ScanManifest["scan"];
+type Reader = ReturnType<typeof openScanReadRoot>;
+export type FindingScope =
+  readonly (readonly [string, boolean])[] | ReadonlySet<string>;
+export interface FinalizationOptions {
+  expectedCoverageMode?: string;
+  completionBinding?: Record<string, unknown>;
+  recoverUnsealed?: boolean;
+  allowMissingWriteups?: boolean;
+  draftDocuments?: readonly [unknown, unknown, unknown];
+  findingScope?: FindingScope;
+  pluginRoot?: string;
+}
+
+export interface PreparedScanFinalization {
+  scanDir: string;
+  manifest: ScanManifest;
+  findings: FindingsDocument;
+  coverage: CoverageDocument;
+  wasSealed: boolean;
+  reportMarkdownBytes: Buffer;
+  warnings: string[];
+  pluginRoot?: string;
+  identity: { dev: bigint; ino: bigint };
+  inputDigests: Map<string, string>;
+  validate: () => void;
+}
+
+type Binding = {
+  scanId: string;
+  status?: Scan["status"];
+  producer: Scan["producer"];
+  startedAt: string;
+  completedAt: string;
+  allowedTargetKinds: Scan["target"]["kind"][];
+  target: Partial<Scan["target"]>;
+  scope: Scan["scope"];
+  coverageMode: CoverageDocument["mode"];
+};
+
+const manifestFile = "scan-manifest.json";
+const findingsFile = "findings.json";
+const coverageFile = "coverage.json";
+const portfolio = "hardening/hardening.md";
+
+function populateManifest(manifest: ScanManifest, binding?: Binding) {
+  manifest.documentType = "codex-security.scan-manifest";
+  manifest.schemaVersion = "1.0";
+  const scan = manifest.scan;
+  delete scan.sealedAt;
+  scan.status = binding?.status ?? "completed";
+  scan.findingsRef = findingsFile;
+  if ("coverageRef" in scan) scan.coverageRef = coverageFile;
+  if (!binding) {
+    const started = process.env.CODEX_SECURITY_STARTED_AT;
+    if (started !== undefined) {
+      scan.startedAt = started;
+      scan.completedAt = new Date().toISOString();
+    }
+    return;
+  }
+  scan.id = binding.scanId;
+  scan.startedAt = binding.startedAt;
+  scan.completedAt = binding.completedAt;
+  scan.producer = structuredClone(binding.producer);
+  if (
+    ("target" in scan && !isRecord(scan.target)) ||
+    ("scope" in scan && !isRecord(scan.scope))
+  )
+    throw new SealedContractError("Expected target and scope objects.");
+  const target = { ...scan.target };
+  const required = (kind: string) =>
+    kind === "git_revision" ? "revision" : "snapshotDigest";
+  const [allowed] = binding.allowedTargetKinds;
+  // Only rewrite a conflicting kind when the binding owns its coordinate.
+  if (
+    binding.allowedTargetKinds.length === 1 &&
+    (!("kind" in target) || required(allowed) in binding.target)
+  )
+    target.kind = allowed;
+  for (const field of [
+    "revision",
+    "baseRevision",
+    "headRevision",
+    "snapshotDigest",
+  ])
+    if (!(field in binding.target) && field !== required(target.kind))
+      delete target[field];
+  scan.target = { ...target, ...binding.target };
+  scan.scope = { ...scan.scope, ...binding.scope };
+}
+
+function verifyBinding(
+  scan: Scan,
+  coverage: CoverageDocument,
+  binding: Binding,
+) {
+  const expected = {
+    id: binding.scanId,
+    status: binding.status ?? "completed",
+    producer: binding.producer,
+    startedAt: binding.startedAt,
+    completedAt: binding.completedAt,
+  };
+  for (const [label, actual, fields] of [
+    ["manifest.scan", scan, expected],
+    ["scan.target", scan.target, binding.target],
+    ["manifest.scan.scope", scan.scope, binding.scope],
+    ["coverage", coverage, { ...binding.scope, mode: binding.coverageMode }],
+  ] as const)
+    for (const [key, value] of Object.entries(fields))
+      if (!isDeepStrictEqual(actual[key], value))
+        throw new SealedContractError(
+          `${label}.${key}: must match the workbench scan`,
+        );
+  if (!binding.allowedTargetKinds.includes(scan.target.kind))
+    throw new SealedContractError(
+      "scan.target.kind: must match the workbench target",
+    );
+}
+
+function strip(value: unknown) {
+  return typeof value === "string"
+    ? value.replace(
+        /^[\p{White_Space}\u001c-\u001f]+|[\p{White_Space}\u001c-\u001f]+$/gu,
+        "",
+      )
+    : "";
+}
+
+function populateDocuments(
+  scan: Scan,
+  findings: FindingsDocument,
+  coverage: CoverageDocument,
+  binding?: Binding,
+) {
+  findings.documentType = "codex-security.findings";
+  findings.schemaVersion = "1.0";
+  coverage.documentType = "codex-security.coverage";
+  coverage.schemaVersion = "1.0";
+  delete coverage.completeness;
+  if (binding) {
+    findings.scanId = coverage.scanId = binding.scanId;
+    coverage.mode = binding.coverageMode;
+    coverage.includePaths = scan.scope.includePaths;
+    coverage.excludePaths = scan.scope.excludePaths;
+  }
+  if (Array.isArray(coverage.openQuestions)) {
+    coverage.openQuestions = coverage.openQuestions.flatMap((item: unknown) => {
+      const row = asRecord(item);
+      const question = strip(row ? row.question : item);
+      if (!question) return [];
+      if (row && !strip(row.followUpPrompt)) delete row.followUpPrompt;
+      return [{ ...row, question }];
+    });
+  } else delete coverage.openQuestions;
+  if (!scan.coverageRef) {
+    scan.mode = coverage.mode;
+    scan.review = {
+      excludedPaths: (coverage.explicitExclusions ?? []).map(
+        (row) => row.pattern,
+      ),
+      deferredCount: coverage.deferred?.length ?? 0,
+    };
+  }
+  try {
+    const seen = new Set<string>();
+    for (const finding of findings.findings) {
+      const { findingId, occurrenceId, fingerprints, ...authored } = finding;
+      parseCurrentFindings([authored]);
+      Object.assign(
+        finding,
+        deriveFindingIdentity(
+          scan.id,
+          scan.target.targetId,
+          finding.ruleId,
+          finding.identity,
+        ),
+      );
+      if (seen.has(finding.occurrenceId))
+        throw new SealedContractError(
+          "Duplicate occurrence identity; use identity.instance to split siblings.",
+        );
+      seen.add(finding.occurrenceId);
+      for (const row of [
+        ...finding.locations,
+        ...(finding.codeEvidence ?? []),
+      ]) {
+        normalizeIntegerField(row, "startLine");
+        normalizeIntegerField(row, "endLine");
+      }
+    }
+  } catch (cause) {
+    throw new RecoverableContractError(
+      "Scan result contains invalid findings; repair the finding records before completion. " +
+        (cause instanceof Error ? cause.message : String(cause)),
+      { cause },
+    );
+  }
+}
+
+function scoped(
+  findings: Finding[],
+  scope?: FindingScope,
+  exclusions: string[] = [],
+) {
+  if (!scope && !exclusions.length) return findings;
+  if (scope && "has" in scope)
+    return findings.filter((f) =>
+      f.locations.some((location) => {
+        const path = safeRelativePath(location.path, "finding location");
+        return (
+          scope.has(path) &&
+          findingsWithinScope(
+            [{ locations: [location] }],
+            ["."],
+            [],
+            exclusions,
+          ).length > 0
+        );
+      }),
+    );
+  return findingsWithinScope(
+    findings,
+    scope?.map(([name]) => name) ?? ["."],
+    scope?.filter(([, file]) => file).map(([name]) => name),
+    exclusions,
+  );
+}
+
+function available(root: Reader, path: string) {
+  const file = root.openFile(portableRelativePath(path, "scan file"));
+  file?.close();
+  return !!file;
+}
+
+function supplementary(scan: Scan, coverage: CoverageDocument) {
+  const paths = new Set<string>();
+  const include = (value: string) => {
+    const path = portableRelativePath(value, "supplementary artifact");
+    if (!path.startsWith("artifacts/"))
+      throw new SealedContractError("Expected a file under artifacts/.");
+    paths.add(path);
+    return path;
+  };
+  for (const row of coverage.surfaces)
+    if (row.receiptRefs) row.receiptRefs = row.receiptRefs.map(include);
+  const imported = asRecord(asRecord(scan.extensions)?.import);
+  if (imported && "sourceRef" in imported)
+    include(imported.sourceRef as string);
+  if (new Set([...paths].map((path) => path.toLowerCase())).size !== paths.size)
+    throw new SealedContractError("Duplicate sealed artifact path.");
+  return [...paths].sort(compareCodePoints);
+}
+
+function record(path: string, value: unknown) {
+  return {
+    path,
+    mediaType: "application/json",
+    sha256: hash("sha256", canonicalManifestBytes(value)),
+  };
+}
+
+function assertIdentity(
+  reader: Reader,
+  expected: { dev: bigint; ino: bigint },
+) {
+  const { dev, ino } = reader.verify();
+  if (dev !== expected.dev || ino !== expected.ino)
+    throw new SealedContractError("Scan directory changed during publication.");
+}
+
+export async function prepareScanFinalization(
+  scanDir: string,
+  options: FinalizationOptions = {},
+): Promise<PreparedScanFinalization | undefined> {
+  if (
+    process.platform !== "linux" ||
+    !existsSync("/proc/self/fd") ||
+    !scanDir.isWellFormed() ||
+    resolve(scanDir) !== scanDir
+  )
+    return;
+  if (
+    !realpathSync
+      .native(scanDir, { encoding: "buffer" })
+      .equals(Buffer.from(scanDir))
+  )
+    throw new SealedContractError("Expected a canonical scan directory.");
+  const reader = openScanReadRoot(scanDir, true);
+  try {
+    const identity = reader.verify();
+    const inputDigests = new Map<string, string>();
+    const warnings: string[] = [];
+    const draft =
+      options.draftDocuments && structuredClone(options.draftDocuments);
+    async function document(index: number, name: string) {
+      if (draft) return draft[index];
+      const file = reader.openFile(name);
+      if (!file)
+        throw new SealedContractError(
+          `${name}: expected a file inside the scan directory`,
+        );
+      const bytes = await file.readAndClose();
+      inputDigests.set(name, hash("sha256", bytes));
+      return parseContractJson(bytes);
+    }
+    const manifest = (await document(0, manifestFile)) as ScanManifest;
+    const { scan } = manifest;
+    if (!isRecord(scan))
+      throw new SealedContractError("manifest.scan: expected an object.");
+    const wasSealed =
+      scan.artifacts != null &&
+      !(Array.isArray(scan.artifacts) && !scan.artifacts.length);
+    if (wasSealed && draft) return;
+    const binding = options.completionBinding as Binding | undefined;
+    if (!wasSealed) {
+      if (
+        !draft &&
+        !("review" in scan || "reviewState" in scan) &&
+        available(reader, coverageFile)
+      )
+        scan.coverageRef = coverageFile;
+      populateManifest(manifest, binding);
+    }
+    const findings = (await document(1, findingsFile)) as FindingsDocument;
+    if (
+      !draft &&
+      !scan.coverageRef &&
+      ["scope", "reviewState", "review"].some(
+        (key) => key in scan && !isRecord(scan[key]),
+      )
+    )
+      throw new SealedContractError("Invalid inline review.");
+    const coverage = (
+      draft || scan.coverageRef
+        ? await document(2, coverageFile)
+        : trackingReviewState(scan)
+    ) as CoverageDocument;
+    if (!wasSealed) {
+      // Stopped-result recovery can repair malformed historical records. Only
+      // valid current drafts can proceed here, before any output is touched.
+      try {
+        populateDocuments(scan, findings, coverage, binding);
+      } catch (error) {
+        if (options.recoverUnsealed) return;
+        throw error;
+      }
+      if (options.expectedCoverageMode === "deep_repository")
+        coverage.inventoryStrategy = "repository";
+      if (!scan.hardening && available(reader, portfolio))
+        scan.hardening = { portfolioPath: portfolio };
+      scan.artifacts = [
+        record(findingsFile, findings),
+        ...(scan.coverageRef ? [record(coverageFile, coverage)] : []),
+      ];
+    }
+    if (
+      options.expectedCoverageMode &&
+      coverage.mode !== options.expectedCoverageMode
+    )
+      throw new SealedContractError(
+        `coverage.mode: must match selected scan mode ${options.expectedCoverageMode}`,
+      );
+    if (binding) verifyBinding(scan, coverage, binding);
+    if (wasSealed) {
+      const result = await loadSealedContract(scanDir, {
+        pluginRoot: options.pluginRoot,
+        profile: "findings-export",
+        expectedManifestDigest: "sha256:" + inputDigests.get(manifestFile),
+      });
+      for (const [path, digest] of result.fileDigests) {
+        if (inputDigests.has(path) && inputDigests.get(path) !== digest)
+          throw new SealedContractError(
+            "Scan input changed during validation.",
+          );
+        inputDigests.set(path, digest);
+      }
+      // Preserve historical normalized views and their raw bytes in Python.
+      if (!isDeepStrictEqual(result.contract.findings, findings)) return;
+    }
+    let validate: () => void;
+    try {
+      validate = await validatePreparedDocuments(
+        manifest,
+        findings,
+        coverage,
+        options.pluginRoot,
+      );
+    } catch (error) {
+      if (options.recoverUnsealed || wasSealed) return;
+      throw error;
+    }
+    if (scan.hardening && !available(reader, scan.hardening.portfolioPath)) {
+      if (options.recoverUnsealed) return;
+      throw new SealedContractError(
+        "manifest.scan.hardening.portfolioPath: expected a file inside the scan directory",
+      );
+    }
+    const selected = scoped(
+      findings.findings,
+      options.findingScope,
+      binding?.scope.excludePaths,
+    );
+    if (wasSealed && selected.length !== findings.findings.length)
+      throw new SealedContractError(
+        "The sealed scan contains findings outside its requested scope; start a new scan to produce scoped results.",
+      );
+    const retained = new Set(selected);
+    let index = 0;
+    for (const finding of findings.findings) {
+      if (retained.has(finding)) index++;
+      if (!finding.writeup || available(reader, finding.writeup.reportPath))
+        continue;
+      const message = `findings[${index - 1}].writeup.reportPath: expected a file inside the scan directory`;
+      if (options.recoverUnsealed) return;
+      if (wasSealed || !options.allowMissingWriteups)
+        throw new SealedContractError(message);
+      delete finding.writeup;
+      if (retained.has(finding))
+        warnings.push(
+          `Skipped missing writeup for finding ${index}: ${message}.`,
+        );
+    }
+    findings.findings = selected;
+    if (!wasSealed) {
+      const refs = supplementary(scan, coverage);
+      if (!scan.coverageRef) delete scan.reviewState;
+      scan.artifacts = [
+        record(findingsFile, findings),
+        ...(scan.coverageRef ? [record(coverageFile, coverage)] : []),
+      ];
+      for (const { path, sha256 } of await digestSealedScanFiles(
+        scanDir,
+        refs,
+        inputDigests,
+      )) {
+        inputDigests.set(path, sha256);
+        scan.artifacts.push({
+          path,
+          sha256,
+          mediaType: "application/octet-stream",
+        });
+      }
+      validate();
+    }
+    available(reader, "report.md");
+    const reportMarkdownBytes = scanReport(manifest, findings, coverage);
+    assertIdentity(reader, identity);
+    return {
+      scanDir,
+      manifest,
+      findings,
+      coverage,
+      wasSealed,
+      reportMarkdownBytes,
+      warnings,
+      identity,
+      inputDigests,
+      validate,
+      pluginRoot: options.pluginRoot,
+    };
+  } finally {
+    reader.close();
+  }
+}
+
+export function checkpointReviewState(state: CoverageDocument) {
+  return {
+    surfaces: state.surfaces.map(({ riskArea, ...item }) => item),
+    explicitExclusions: state.explicitExclusions ?? [],
+    deferred: state.deferred ?? [],
+    ...Object.fromEntries(
+      ["resolvedDeferred", "openQuestions", "reviews"]
+        .filter((key) => key in state)
+        .map((key) => [key, state[key]]),
+    ),
+  };
+}
+
+// Legacy seals may bind generated projections directly or through a hard link.
+function sealedOutput(
+  root: Reader,
+  prepared: PreparedScanFinalization,
+  name: string,
+) {
+  if (!prepared.wasSealed) return false;
+  const output = lstatSync(join(prepared.scanDir, name), {
+    bigint: true,
+    throwIfNoEntry: false,
+  });
+  return matchesSealedOutput(
+    { reader: root, path: prepared.scanDir, profile: "tracking" },
+    prepared.manifest,
+    name,
+    output,
+  );
+}
+
+function warn(warning: string) {
+  console.error("codex-security: warning: " + escapeControls(warning));
+}
+
+async function publishProjections(
+  root: Reader,
+  prepared: PreparedScanFinalization,
+  sourceRoot?: string,
+  warnings?: string[],
+) {
+  const { scanDir, manifest, identity, pluginRoot } = prepared;
+  const { scan } = manifest;
+  const sarif = "exports/results.sarif";
+  try {
+    if (!sealedOutput(root, prepared, sarif)) {
+      let source;
+      if (sourceRoot) {
+        source = realpathSync.native(sourceRoot, { encoding: "buffer" });
+        if (!statSync(source).isDirectory())
+          throw new Error("source root: expected an existing directory");
+      }
+      const { contract, decimalFields, deferredReasons } =
+        await loadSealedContract(scanDir, {
+          profile: "findings-export",
+          findingsFormat: "sarif",
+          pluginRoot,
+        });
+      const hashes =
+        source &&
+        (await sarifSourceHashes(
+          source,
+          contract.findings.findings.map(primaryLocation),
+        ));
+      assertIdentity(root, identity);
+      root.publishFile(
+        sarif,
+        findingsSarif(
+          {
+            ...contract,
+            decimalFields,
+            deferredReasons,
+            deferredCount: scan.coverageRef ? 0 : scan.review?.deferredCount,
+          },
+          undefined,
+          hashes,
+        ),
+      );
+    }
+  } catch (error) {
+    warn(
+      `automatic SARIF export failed: ${error instanceof Error ? error.message : error}. ` +
+        "Run `codex-security export <scan-dir> --export-format sarif` to retry.",
+    );
+  }
+  if (
+    !scan.threatModel ||
+    scan.artifacts.some(
+      ({ path }) =>
+        portableRelativePath(path, "sealed artifact").toLowerCase() ===
+        "threatmodel.md",
+    )
+  )
+    return;
+  try {
+    const markdown = renderThreatModel({
+      threatModel: scan.threatModel,
+      provenance: scanProvenance(scan, true),
+    });
+    assertIdentity(root, identity);
+    root.publishFile("threatmodel.md", Buffer.from(markdown), true);
+  } catch (error) {
+    const warning =
+      `Automatic threat model save failed: ${error instanceof Error ? error.message : error}. ` +
+      "Saved canonical content can be exported with `codex-security export <result-dir> --artifact threat-model`.";
+    warn(warning);
+    if (warnings && !warnings.includes(warning)) warnings.push(warning);
+  }
+}
+
+export async function writePreparedScanFinalization(
+  prepared: PreparedScanFinalization,
+  sourceRoot?: string,
+  projectionWarnings?: string[],
+): Promise<void> {
+  const { scanDir, manifest, findings, coverage, inputDigests } = prepared;
+  const { scan } = manifest;
+  const reader = openScanReadRoot(scanDir, true);
+  try {
+    assertIdentity(reader, prepared.identity);
+    await digestSealedScanFiles(
+      scanDir,
+      [...inputDigests.keys()],
+      inputDigests,
+    );
+    if (!prepared.wasSealed) {
+      const warnings = [
+        ...new Set(
+          [
+            ...(scan.warnings ?? []),
+            ...(projectionWarnings ?? []),
+            ...prepared.warnings,
+          ].map((message) =>
+            message.replace(
+              /[\ud800-\udfff]/gu,
+              (unit) => "\\u" + unit.charCodeAt(0).toString(16),
+            ),
+          ),
+        ),
+      ];
+      if (warnings.length) scan.warnings = warnings;
+      prepared.validate();
+      const authored = [
+        [findingsFile, findings],
+        ...(scan.coverageRef ? [[coverageFile, coverage] as const] : []),
+      ] as const;
+      for (const [path, payload] of authored)
+        if (
+          record(path, payload).sha256 !==
+          scan.artifacts.find((item) => item.path === path)?.sha256
+        )
+          throw new SealedContractError(
+            "Prepared scan contents changed before publication.",
+          );
+      for (const [path, payload] of authored)
+        reader.publishFile(path, canonicalManifestBytes(payload));
+      if (!scan.coverageRef) {
+        if (
+          !("preservedSources" in scan) &&
+          !available(reader, "checkpoint-head.json")
+        ) {
+          const checkpoint = canonicalManifestBytes({
+            scanId: scan.id,
+            complete: scan.status === "completed",
+            scope: scan.scope,
+            findings: findings.findings,
+            reviewState: checkpointReviewState(coverage),
+            ...(scan.threatModel ? { threatModel: scan.threatModel } : {}),
+          });
+          const name = hash("sha256", checkpoint) + ".json";
+          reader.publishFile("checkpoints/" + name, checkpoint);
+          reader.publishFile(
+            "checkpoint-head.json",
+            canonicalManifestBytes({ checkpoint: name }),
+          );
+        }
+        reader.publishFile(coverageFile, null);
+      }
+    }
+    if (!sealedOutput(reader, prepared, "report.md"))
+      reader.publishFile("report.md", prepared.reportMarkdownBytes);
+    if (!sealedOutput(reader, prepared, "report.html"))
+      reader.publishFile("report.html", null);
+    if (!prepared.wasSealed) {
+      // Publish the manifest last. A failure after this point must never
+      // restart the operation in a second interpreter.
+      reader.publishFile(manifestFile, canonicalManifestBytes(manifest));
+      const seal = new Map(
+        scan.artifacts.map(({ path, sha256 }) => [path, sha256]),
+      );
+      await digestSealedScanFiles(scanDir, [...seal.keys()], seal);
+    }
+    assertIdentity(reader, prepared.identity);
+    await publishProjections(reader, prepared, sourceRoot, projectionWarnings);
+    assertIdentity(reader, prepared.identity);
+  } finally {
+    reader.close();
+  }
+}
+
+export async function finalizeScanCommand(args: string[]) {
+  const { values } = parseArgs({
+    args,
+    options: {
+      help: { type: "boolean", short: "h" },
+      "scan-dir": { type: "string" },
+      "source-root": { type: "string" },
+    },
+  });
+  if (values.help) {
+    console.log(
+      "Usage: finalize-scan-contract --scan-dir <absolute path> [--source-root <directory>]",
+    );
+    return;
+  }
+  const path = values["scan-dir"];
+  if (!path) throw new Error("--scan-dir is required.");
+  const prepared = await prepareScanFinalization(path);
+  if (!prepared) throw new Error("This scan requires the Python finalizer.");
+  await writePreparedScanFinalization(prepared, values["source-root"]);
+}
