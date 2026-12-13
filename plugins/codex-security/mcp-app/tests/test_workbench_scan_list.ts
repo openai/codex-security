@@ -7,27 +7,15 @@ import { hash } from "node:crypto";
 import { importSource } from "./import-module.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 
-type Filters = Record<string, string | number>;
-
 test("The helper and CLI list the same unscoped scan history and pages", async (t) => {
-  const { command, state, openDatabase, scanRoot, targetPath } =
-    await createWorkbenchFixture(t);
-  function list(payload: Filters) {
-    return JSON.parse(bundledWorkbench(state, "list-scans", payload));
-  }
-  async function compare(filters: Filters, ids: string[]) {
-    const result = list(filters);
-    assert.deepEqual(
-      result,
-      await command("list-scans", filters),
-      JSON.stringify(filters),
-    );
-    assert.deepEqual(
-      result.scans.map((row: { scanId: string }) => row.scanId),
-      ids,
-    );
-  }
-
+  const {
+    command,
+    state,
+    openDatabase,
+    scanRoot,
+    targetPath,
+    compareScanList: compare,
+  } = await createWorkbenchFixture(t);
   await compare({ limit: 2, offset: 1 }, []);
   assert.equal(existsSync(state), false);
   await command("database-info", {});
@@ -72,7 +60,10 @@ test("The helper and CLI list the same unscoped scan history and pages", async (
   await compare({ status: "canceled" }, ["stopped"]);
   await compare({ scanId: "DONE", targetId: "target", mode: "deep" }, ["done"]);
   if (process.platform === "win32") {
-    assert.deepEqual(list({ scanRoot: root }), { requiresCompatibility: true });
+    assert.deepEqual(
+      JSON.parse(bundledWorkbench(state, "list-scans", { scanRoot: root })),
+      { requiresCompatibility: true },
+    );
   } else {
     await compare({ scanRoot: root }, ["active", "done"]);
   }

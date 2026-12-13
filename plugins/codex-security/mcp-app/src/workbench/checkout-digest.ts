@@ -16,7 +16,10 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve, relative } from "node:path";
 import { setImmediate } from "node:timers/promises";
-import { offlineGitEnvironment } from "../helpers/inventory-git";
+import {
+  checkoutGitFlags,
+  offlineGitEnvironment,
+} from "../helpers/inventory-git";
 import { sameFile } from "../helpers/inventory-paths";
 import { openScanReadRoot } from "../scan-read-root";
 
@@ -226,17 +229,6 @@ export async function directoryContentDigest(
       if (fd !== undefined) closeSync(fd);
     }
   }
-}
-
-export function checkoutGitFlags(root: string) {
-  return [
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "i18n.logOutputEncoding=UTF-8",
-    "-C",
-    root,
-  ];
 }
 
 export function checkoutGit(

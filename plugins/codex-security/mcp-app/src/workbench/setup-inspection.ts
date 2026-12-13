@@ -4,11 +4,7 @@ import {
   DEFAULT_DEEP_SCAN_SETTINGS as defaults,
 } from "../deep-scan-settings";
 import { isRecord } from "../record";
-import {
-  checkoutGit,
-  checkoutGitFlags,
-  worktreeContentDigest,
-} from "./checkout-digest";
+import { checkoutGit, worktreeContentDigest } from "./checkout-digest";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { readFileSync, statSync } from "node:fs";
@@ -19,7 +15,10 @@ import type { DeepScanProjectConfig } from "../deep-scan/project-config";
 import { expandHome } from "../helpers/resolve-security-md";
 import { homedir } from "node:os";
 import { resolvedPathText } from "../helpers/helper-files";
-import { offlineGitEnvironment } from "../helpers/inventory-git";
+import {
+  checkoutGitFlags,
+  offlineGitEnvironment,
+} from "../helpers/inventory-git";
 import { sameFile } from "../helpers/inventory-paths";
 import { setupTools } from "./repository-scope";
 import { stripScanText } from "./scan-text";

@@ -18,6 +18,7 @@ import {
   sep,
 } from "node:path";
 import {
+  checkoutGitFlags,
   offlineGitEnvironment,
   protectedHostPathResolver,
   toolHeader,
@@ -184,19 +185,7 @@ export function gitGeneration(
     return;
   const env = offlineGitEnvironment();
   const probe = (...args: string[]) =>
-    run(
-      git,
-      [
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "i18n.logOutputEncoding=UTF-8",
-        "-C",
-        path,
-        ...args,
-      ],
-      env,
-    );
+    run(git, [...checkoutGitFlags(path), ...args], env);
   try {
     const fields = probe(
       "rev-parse",

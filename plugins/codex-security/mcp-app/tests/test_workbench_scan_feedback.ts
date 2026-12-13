@@ -14,15 +14,8 @@ test(
   "feedback follows matched decisions across linked checkouts",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const {
-      state,
-      runWorkbench,
-      openDatabase,
-      targetPath,
-      linked,
-      git,
-      start,
-    } = await createLinkedHistory(t);
+    const { state, compareRead, openDatabase, targetPath, linked, git, start } =
+      await createLinkedHistory(t);
     const clone = targetPath + "-clone";
     git("clone", "--quiet", targetPath, clone);
     const unrelated = await start(clone, "2099-01-04T00:00:00Z");
@@ -80,19 +73,10 @@ test(
       FROM scan_comparisons, finding_occurrences WHERE id IN ('a','c')`);
 
     const scanId = current.slice(0, 12).toUpperCase();
-    function feedback() {
-      return parseJson(
-        bundledWorkbench(state, "get-scan-feedback", { scanId }),
-      );
-    }
     async function compare(ids: string[]) {
-      const result = feedback() as { falsePositives: { findingId: string }[] };
-      const cli = await runWorkbench(
-        ["get-scan-feedback", "--scan-id", scanId],
-        undefined,
-        "text",
-      );
-      assert.deepEqual(result, parseJson(cli));
+      const result = (await compareRead("get-scan-feedback", { scanId })) as {
+        falsePositives: { findingId: string }[];
+      };
       assert.deepEqual(
         result.falsePositives.map((row) => row.findingId),
         ids,
@@ -110,7 +94,10 @@ test(
     await compare(["d"]);
 
     db.exec("CREATE TABLE scan_admissions (scan_id TEXT)");
-    assert.deepEqual(feedback(), { requiresCompatibility: true });
+    assert.deepEqual(
+      parseJson(bundledWorkbench(state, "get-scan-feedback", { scanId })),
+      { requiresCompatibility: true },
+    );
     db.exec("DROP TABLE scan_admissions");
 
     db.prepare("UPDATE scans SET target_inode=target_inode+1 WHERE id=?").run(
