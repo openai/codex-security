@@ -1,5 +1,15 @@
 import type { DatabaseSync, SQLInputValue, StatementSync } from "node:sqlite";
 
+// SQLite JSON preserves embedded NULs on Node 22. parseJson also preserves
+// the full 64 bits of saved device and inode numbers.
+export function selectRow(columns: string) {
+  const args = columns
+    .trim()
+    .split(/\s+/u)
+    .map((name) => `'${name}',${name}`);
+  return `json_object(${args.join(",")}) AS data`;
+}
+
 export function tableColumns(database: DatabaseSync, table: string) {
   return new Set(
     database

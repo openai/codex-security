@@ -6,7 +6,7 @@ import { isRecord } from "../record";
 import { parseJson } from "../helpers/json";
 import { canonicalManifestBytes } from "../contract-json";
 import type { ScanManifest } from "../models";
-import { openScanReadRoot } from "../scan-read-root";
+import { openScanReadRoot, sameVersion } from "../scan-read-root";
 import { trackingPortableRelativePath } from "../tracking-contract-compat";
 import type {
   FindingScope,
@@ -14,16 +14,11 @@ import type {
 } from "../scan-finalization";
 import { indexFindings } from "./findings";
 import { scanLocalRegularFile, trustedRoot } from "./finding-artifacts";
-import { scanContract } from "./scan-contract";
+import { scanContract, scanRecipe } from "./scan-contract";
 import { manifestBound } from "./scan-manifest";
-import { publicRecipe } from "./scan-metadata";
+import { selectRow } from "./sqlite-rows";
 
 export type CompletionScan = Record<string, SQLOutputValue>;
-export function completionRecipe(scan: CompletionScan) {
-  return scan.recipe_json === null
-    ? undefined
-    : publicRecipe(String(scan.recipe_json));
-}
 
 export function expectedCoverageMode(scan: CompletionScan) {
   if (scan.mode === "diff") {
@@ -40,14 +35,14 @@ export function expectedCoverageMode(scan: CompletionScan) {
         );
     }
   }
-  const target = completionRecipe(scan)?.target;
+  const target = scanRecipe(scan)?.target;
   if (scan.scope !== "." || (isRecord(target) && target.kind === "paths"))
     return "scoped_path";
   return scan.mode === "deep" ? "deep_repository" : "repository";
 }
 
 export function requestedFindingScope(scan: CompletionScan): FindingScope {
-  const recipe = completionRecipe(scan);
+  const recipe = scanRecipe(scan);
   if (recipe?.mock === true) return { includePaths: ["mock"] };
   if (scan.mode === "diff" && scan.source_scopes_json) {
     const saved = parseJson(String(scan.source_scopes_json));
@@ -168,29 +163,6 @@ export function readCompletionArtifact(
   name: string,
   maximum = Infinity,
 ) {
-  return withCompletionFile(dir, name, (file) => {
-    const before = file.stat();
-    if (before.size > maximum) throw new Error("Oversized scan artifact.");
-    const data = Buffer.alloc(Number(before.size));
-    let offset = 0;
-    while (offset < data.length) {
-      const chunk = file.read(data.subarray(offset));
-      if (!chunk.length)
-        throw new Error("Scan artifact changed during completion.");
-      offset += chunk.length;
-    }
-    if (before.ctimeNs !== file.stat().ctimeNs)
-      throw new Error("Scan artifact changed during completion.");
-    return { data, modified: before.mtimeNs, stat: before };
-  });
-}
-
-type ScanRoot = ReturnType<typeof openScanReadRoot>;
-function withCompletionFile<T>(
-  dir: string,
-  name: string,
-  read: (file: NonNullable<ReturnType<ScanRoot["openFile"]>>) => T,
-) {
   if (!dir.isWellFormed() || resolve(dir) !== dir)
     throw new Error("Expected a canonical scan directory.");
   const root = openScanReadRoot(dir, true);
@@ -213,10 +185,19 @@ function withCompletionFile<T>(
     }
     if (!file) return null;
     try {
-      const result = read(file);
-      if (!trustedRoot(dir, root))
+      const before = file.stat();
+      if (before.size > maximum) throw new Error("Oversized scan artifact.");
+      const data = Buffer.alloc(Number(before.size));
+      let offset = 0;
+      while (offset < data.length) {
+        const chunk = file.read(data.subarray(offset));
+        if (!chunk.length)
+          throw new Error("Scan artifact changed during completion.");
+        offset += chunk.length;
+      }
+      if (!sameVersion(before, file.stat()) || !trustedRoot(dir, root))
         throw new Error("Scan artifact changed during completion.");
-      return result;
+      return { data, modified: before.mtimeNs, stat: before };
     } finally {
       file.close();
     }
@@ -237,23 +218,21 @@ export function publishedManifestDigest(
   return "sha256:" + hash("sha256", published);
 }
 
-const fields =
-  `id workspace_id status started_at completed_at mode launch_kind scope
+const fields = selectRow(`
+  id workspace_id status started_at completed_at mode launch_kind scope
   diff_target_kind diff_base_revision diff_head_revision diff_content_digest recipe_json
   target_id target_path target_snapshot_digest target_device target_inode target_revision
   repository_generation scan_dir source_scopes_json handoff_claim_token handoff_status
   cost_json completion_warnings_json seal_manifest_digest failure_message finalized_review_json
-  retained_source_digests_json retained_checkpoint_heads_json`
-    .split(/\s+/u)
-    .map((name) => `'${name}',${name}`)
-    .join(",");
+  retained_source_digests_json retained_checkpoint_heads_json
+`);
 
 export function completionScan(
   database: DatabaseSync,
   id: string,
 ): CompletionScan {
   const row = database
-    .prepare(`SELECT json_object(${fields}) AS data FROM scans WHERE id=?`)
+    .prepare(`SELECT ${fields} FROM scans WHERE id=?`)
     .get(id);
   if (!row) throw new Error("Codex Security scan not found.");
   return parseJson(String(row.data)) as CompletionScan;

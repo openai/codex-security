@@ -23,7 +23,6 @@ export { timestamp as usageTimestamp } from "./src/workbench/usage-values.js";
 export {
   digestSealedScanFiles,
   loadSealedContract,
-  matchesSavedArtifact,
   readSealedScanFile,
   readThreatModelExport,
   requireSealedScanFile,

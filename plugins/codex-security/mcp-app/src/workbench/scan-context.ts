@@ -1,4 +1,4 @@
-import { iterateRows } from "./sqlite-rows";
+import { iterateRows, selectRow } from "./sqlite-rows";
 import { backfillLegacyDetails } from "./legacy-findings";
 import { prepareTargetCheck } from "./checked-target";
 import { otherRunningDeepScans } from "./deep-admission";
@@ -9,24 +9,13 @@ import { parseJson, requireFiniteNumbers } from "../helpers/json";
 import { isRecord } from "../record";
 import { readHistory } from "./database";
 import { scanFindingLimit, scanFindings } from "./finding-page";
-import { scanContract, storedDiffTarget } from "./scan-contract";
+import { scanContract, scanRecipe, storedDiffTarget } from "./scan-contract";
 import { scanFiles } from "./scan-files";
-import { publicRecipe } from "./scan-metadata";
 import { scanProgressResult } from "./scan-progress";
 import { latestActivity, storedCost } from "./scan-summary";
 import { resolveScanId, scanThreadFields } from "./scan-thread";
 
 type Row = Record<string, SQLOutputValue>;
-
-// SQLite JSON preserves embedded NULs on Node 22. parseJson also preserves
-// the full 64 bits of saved device and inode numbers.
-function selectRow(columns: string) {
-  const args = columns
-    .trim()
-    .split(/\s+/u)
-    .map((name) => `'${name}',${name}`);
-  return `json_object(${args.join(",")}) AS data`;
-}
 
 const scanColumns = selectRow(`
   id workspace_id parent_scan_id target_path target_id target_revision target_summary target_snapshot_digest
@@ -133,9 +122,7 @@ export function scanResult(
   const findings = scanFindings(database, scanId, occurrenceId);
   if (!findings) return;
   const lifecycle = database
-    .prepare(
-      "SELECT json_quote(snapshot) AS data FROM scan_lifecycles WHERE scan_id=?",
-    )
+    .prepare("SELECT snapshot FROM scan_lifecycles WHERE scan_id=?")
     .get(scanId);
   if (!lifecycle) return;
   const { progress, reviewUpdatedAt } = scanProgressResult(database, scanId);
@@ -147,10 +134,7 @@ export function scanResult(
     reviewUpdatedAt,
   );
 
-  const recipe =
-    scan.recipe_json === null
-      ? undefined
-      : publicRecipe(String(scan.recipe_json));
+  const recipe = scanRecipe(scan);
   const contract = scanContract(scan, recipe);
   const result = {
     canceledAt: scan.canceled_at,
@@ -160,7 +144,7 @@ export function scanResult(
     continuationThreadId: scan.continuation_thread_id,
     ...scanThreadFields(database, scanId),
     failureMessage: scan.failure_message,
-    lifecycle: parseJson(JSON.parse(String(lifecycle.data))),
+    lifecycle: parseJson(String(lifecycle.snapshot)),
     ...findings,
     sealManifestDigest: scan.seal_manifest_digest,
     handoffClaimedAt: scan.handoff_claimed_at,

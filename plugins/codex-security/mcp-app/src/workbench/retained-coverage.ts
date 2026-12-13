@@ -138,9 +138,8 @@ export function recoverUnsealedCoverage(
                 const name = coverageReceiptComponents(ref).join("/");
                 if (!name.startsWith("artifacts/"))
                   throw new Error("expected a file under artifacts/");
-                const file = root.openFile(name);
-                if (!file) throw new Error("missing scan artifact");
-                file.close();
+                if (!root.hasFile(name))
+                  throw new Error("missing scan artifact");
                 recordReceiptPath(paths, name);
                 refs.push(name);
               } catch (error) {

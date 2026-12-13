@@ -5,7 +5,7 @@ import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import * as z from "zod/v4";
-import reservedArtifactPaths from "../../scripts/reserved_artifact_paths.json";
+import { isReservedArtifactPath } from "./reserved-artifacts.js";
 import { requireArtifactRoot, type ArtifactContext } from "./artifact-io.js";
 import type { RunArtifactWorkbench } from "./artifact-context.js";
 import { openScanReadRoot } from "./scan-read-root.js";
@@ -172,12 +172,7 @@ function supplementalPath(
     path === "report_validation.md" ||
     (path === "threatmodel.md" && (!context.scanId || !write)) ||
     (!context.scanId && !write && path === "threat_model.md");
-  if (
-    !allowed ||
-    reservedArtifactPaths.some(
-      (reserved) => path === reserved || path.startsWith(reserved + "/"),
-    )
-  ) {
+  if (!allowed || isReservedArtifactPath(path)) {
     throw new Error(
       "Use the existing scan tools for canonical artifacts, ledgers and checkpoints.",
     );

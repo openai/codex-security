@@ -69,6 +69,13 @@ export interface LoadedSealedContract {
   review: NonNullable<ScanManifest["scan"]["review"]>;
 }
 
+export function manifestIsSealed(scan: Record<string, unknown>) {
+  return (
+    scan.artifacts != null &&
+    !(Array.isArray(scan.artifacts) && !scan.artifacts.length)
+  );
+}
+
 export function scanProvenance(
   scan: Record<string, unknown>,
   sealed: boolean,
@@ -203,14 +210,9 @@ export async function readThreatModelExport(
       const record = manifest ? data.scan : data;
       if (!isRecord(record))
         throw new ContractValidationError("manifest.scan: expected an object");
-      const index = record.artifacts;
       // A nonempty or malformed index always requires full seal validation.
       // Drafts can retain stale timestamps and non-Unicode source spellings.
-      if (
-        manifest &&
-        index != null &&
-        !(Array.isArray(index) && !index.length)
-      ) {
+      if (manifest && manifestIsSealed(record)) {
         const loaded = await loadSealedContract(root.path, {
           profile: "threat-model-export",
           pluginRoot,
@@ -475,12 +477,7 @@ async function readSealedContract(
     }
     payloads[manifestFile] = rawManifest;
     const scan = rawManifest["scan"];
-    if (
-      exporting &&
-      isRecord(scan) &&
-      (scan["artifacts"] == null ||
-        (Array.isArray(scan["artifacts"]) && scan["artifacts"].length === 0))
-    )
+    if (exporting && isRecord(scan) && !manifestIsSealed(scan))
       throw new ContractValidationError(
         `manifest.scan: ${format === "sarif" ? "SARIF projection" : format.toUpperCase() + " export"} requires a sealed scan`,
       );
@@ -585,7 +582,7 @@ async function readSealedContract(
       options.signal,
       Boolean(comparison),
     );
-    if (comparison) scanRoot.reader.openFile("report.md")?.close();
+    if (comparison) scanRoot.reader.hasFile("report.md");
     else if (operation === "tracking")
       await checkScanFile(scanRoot, "report.md", "report.md", options.signal);
     return {
@@ -1189,22 +1186,6 @@ async function requireScanRoot(
       "Scan directory must be an existing non-symlink directory.",
       { cause: error },
     );
-  }
-}
-
-export async function matchesSavedArtifact(
-  [path, dev, ino]: [string, string, string],
-  relativePath: string,
-  contents: Uint8Array,
-) {
-  const name = trackingPortableRelativePath(relativePath, "Saved artifact");
-  const root = openScanReadRoot(path, true);
-  try {
-    const [currentDev, currentIno] = root.restorationIds();
-    if (currentDev !== dev || currentIno !== ino) return false;
-    return await root.matches(name, contents);
-  } finally {
-    root.close();
   }
 }
 

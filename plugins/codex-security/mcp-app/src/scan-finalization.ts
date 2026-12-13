@@ -35,6 +35,7 @@ import {
   digestSealedScanFiles,
   loadSealedContract,
   isSealedExport,
+  manifestIsSealed,
   readThreatModelExport,
   matchesSealedOutput,
   scanProvenance,
@@ -191,13 +192,6 @@ function populateArtifactEnvelope(
   }
 }
 
-export function manifestIsSealed(scan: Record<string, unknown>) {
-  return (
-    scan.artifacts != null &&
-    !(Array.isArray(scan.artifacts) && !scan.artifacts.length)
-  );
-}
-
 /** Bind an unsealed parent checkpoint, leaving final finding identities to sealing. */
 export function bindScanDraft(
   manifest: ScanManifest,
@@ -301,9 +295,7 @@ function populateFindingIdentities(scan: Scan, findings: FindingsDocument) {
 }
 
 function available(root: Reader, path: string) {
-  const file = root.openFile(portableRelativePath(path, "scan file"));
-  file?.close();
-  return !!file;
+  return root.hasFile(portableRelativePath(path, "scan file"));
 }
 
 function supplementary(scan: Scan, coverage: CoverageDocument) {

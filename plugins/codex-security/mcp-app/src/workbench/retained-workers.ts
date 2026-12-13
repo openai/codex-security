@@ -30,11 +30,7 @@ function noParent(dir: string) {
   const root = openScanReadRoot(dir, true);
   try {
     if (!trustedRoot(dir, root)) return false;
-    const head = root.openFile("checkpoint-head.json");
-    if (head) {
-      head.close();
-      return false;
-    }
+    if (root.hasFile("checkpoint-head.json")) return false;
     for (const path of ["checkpoint-heads", "checkpoints"])
       if (root.readOptionalDirectory(path).length) return false;
     root.verify();

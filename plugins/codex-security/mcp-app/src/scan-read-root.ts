@@ -410,6 +410,11 @@ export function openScanReadRoot(
         }),
       );
     },
+    hasFile(name: string) {
+      const file = this.openFile(name);
+      file?.close();
+      return !!file;
+    },
     statFile(name: string) {
       const file = this.openFile(name);
       try {

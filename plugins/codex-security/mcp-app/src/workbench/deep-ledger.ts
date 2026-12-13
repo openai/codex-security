@@ -1,7 +1,7 @@
 import { relative, resolve, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { portableRelativePath } from "../contract-values";
-import type { openScanReadRoot } from "../scan-read-root";
+import { type openScanReadRoot, sameVersion } from "../scan-read-root";
 
 type Root = ReturnType<typeof openScanReadRoot>;
 type Held = NonNullable<ReturnType<Root["openFile"]>>;
@@ -23,15 +23,6 @@ function identical(a: Held, b: Held) {
   }
 }
 
-function metadata(root: Root, path: string) {
-  const file = root.openFile(path);
-  try {
-    return file?.stat();
-  } finally {
-    file?.close();
-  }
-}
-
 // Reducers save a snapshot before installing the ledger. A matching worker's
 // persisted status tells us whether to roll back or discard the backups.
 export function ledgerRecovery(
@@ -47,7 +38,7 @@ export function ledgerRecovery(
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
     throw error;
   }
-  const installed = metadata(root, ledger);
+  const installed = root.statFile(ledger);
   const decode = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   const backups = files
     .map((entry) => decode.decode(entry.name))
@@ -61,7 +52,7 @@ export function ledgerRecovery(
         folder + "/" + file,
         "Candidate ledger backup",
       );
-      const info = metadata(root, path);
+      const info = root.statFile(path);
       if (!info) throw new Error("Candidate ledger backup disappeared.");
       return { path, info };
     })
@@ -111,12 +102,7 @@ export function ledgerRecovery(
         { path: ledger, info: installed },
         ...backups,
       ]) {
-        const now = metadata(root, path);
-        if (
-          now?.dev !== info?.dev ||
-          now?.ino !== info?.ino ||
-          now?.ctimeNs !== info?.ctimeNs
-        )
+        if (!sameVersion(info, root.statFile(path)))
           throw new Error("Candidate ledger changed during recovery.");
       }
       if (interrupted) {

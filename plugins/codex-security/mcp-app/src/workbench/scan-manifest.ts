@@ -222,12 +222,8 @@ async function modelFields(
       )
         return unavailable;
     } else {
-      const existing = legacyModelPaths.some((path) => {
-        const file = reader.openFile(path);
-        file?.close();
-        return !!file;
-      });
-      if (!existing) return unavailable;
+      if (!legacyModelPaths.some((path) => reader.hasFile(path)))
+        return unavailable;
     }
   }
   const model = await readThreatModelExport(

@@ -5,11 +5,11 @@ import * as z from "zod/v4";
 import { SealedContractError } from "../contract-values";
 import { isRecord } from "../record";
 import {
-  manifestIsSealed,
   prepareScanFinalization,
   RecoverableContractError,
   writePreparedScanFinalization,
 } from "../scan-finalization";
+import { manifestIsSealed } from "../sealed-contract";
 import {
   completionScan,
   expectedCoverageMode,

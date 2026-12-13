@@ -73,7 +73,7 @@ import {
 import {
   phaseSchema,
   phaseProgressUnitSchema,
-} from "./src/workbench/scan-progress.js";
+} from "./src/workbench/progress-phases.js";
 
 const USER_INPUT_WAIT_TIMEOUT_MS = 14 * 60 * 1000;
 const trimmedText = z.string().trim();
