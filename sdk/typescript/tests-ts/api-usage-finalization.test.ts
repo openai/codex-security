@@ -222,8 +222,10 @@ test.each([
         return mockWorkbench(args, input);
       },
     });
+    let totalTokens: number | undefined;
     const pending = client.run(repository, {
       mode: "deep",
+      onMeasurement: ({ usage }) => (totalTokens = usage?.total_tokens),
       ...(scenario === "resumed"
         ? { resumeScanId: "scan_example_001", outputDir: scanDir }
         : {}),
@@ -247,6 +249,7 @@ test.each([
         message: originalFailure.message,
       });
     }
+    if (status === "completed") expect(totalTokens).toBe(13);
     const finalization = commands.filter(
       (args) => args[0] === "finalize-scan-usage",
     );

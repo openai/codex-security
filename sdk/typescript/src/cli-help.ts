@@ -232,24 +232,14 @@ function globalRows(
     if (scan && label.startsWith("--filter-output")) return false;
     return !(
       plainOutput &&
-      /^(--format |--filter-output |--full-output$|--token-)/u.test(label)
+      /^(--format |--filter-output |--full-output$|--json$|--token-)/u.test(
+        label,
+      )
     );
   });
   const formats = visible.find((row) => rowName(row) === "format");
-  if (
-    formats &&
-    (scan || command === "scans rerun" || command === "scans resume")
-  ) {
-    formats.label = formats.label.replace("|md", "");
-  }
-  if (formats && dependencyReport)
-    formats.label = `--format <${cliOutputFormats(dependencyReport).join("|")}>`;
-  if (formats) {
-    visible.push({
-      label: "--json",
-      description: "Shorthand for --format json.",
-    });
-  }
+  if (formats)
+    formats.label = `--format <${cliOutputFormats(dependencyReport, command).join("|")}>`;
   return visible.map((row) =>
     optionRow(
       row.label === "--help" ? { ...row, label: "-h, --help" } : row,

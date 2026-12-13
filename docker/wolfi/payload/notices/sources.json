@@ -11,6 +11,10 @@
     "source": "https://raw.githubusercontent.com/Brooooooklyn/canvas/4627c0f8ddec93d8b25f2e24e6d7055a23b92691/third_party/emoji-segmenter/LICENSE",
     "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
   },
+  "ICU4X-LICENSE": {
+    "source": "https://raw.githubusercontent.com/unicode-org/icu4x/031d9e89f6a3fd26a14491e090729d46094328fd/LICENSE",
+    "sha256": "f367c1b8e1aa262435251e442901da4607b4650e0e63a026f5044473ecfb90f2"
+  },
   "JS-TIKTOKEN-LICENSE": {
     "source": "https://raw.githubusercontent.com/dqbd/tiktoken/4c8b748e07992c00386f3180af5c574b27b65139/LICENSE",
     "sha256": "418cb499b436128d653d79941333a5437b7be2ea9213dcc2f04d15d5d2c51d86"

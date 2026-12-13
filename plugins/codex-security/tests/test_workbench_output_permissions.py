@@ -8,7 +8,13 @@ import uuid
 from pathlib import Path
 
 import pytest
-from workbench_test_support import create_saved_workspace, empty_target_paths, run_workbench
+from workbench_test_support import (
+    create_saved_workspace,
+    empty_target_paths,
+    reject,
+    run_workbench,
+    start_scan_command,
+)
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX directory permissions")
 
@@ -92,6 +98,20 @@ def test_scan_start_creates_private_default_output_parents_under_permissive_umas
     for directory in (state_dir, state_dir / "scans", scan_dir.parent, scan_dir):
         assert stat.S_IMODE(directory.stat().st_mode) == 0o700
     assert workbench_api["require_canonical_scan_directory"](scan_dir) == scan_dir
+
+
+@pytest.mark.parametrize("inside_target", [False, True])
+def test_scan_output_stays_under_selected_root(tmp_path: Path, inside_target: bool) -> None:
+    state_dir, target = empty_target_paths(tmp_path)
+    root = (target if inside_target else tmp_path) / "scans"
+    root.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    (root / target.name).symlink_to(os.path.relpath(other, root), target_is_directory=True)
+
+    workspace = create_saved_workspace(state_dir, target)
+    reject("scan root", start_scan_command, state_dir, workspace["id"], "--scan-root", str(root))
+    assert not list(other.iterdir())
 
 
 @pytest.mark.parametrize("existing_mode", [0o755, 0o775, 0o757, 0o1777])

@@ -30,10 +30,11 @@ const server = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
   async fetch(request) {
-    if (new URL(request.url).pathname !== "/v1/responses")
+    const path = new URL(request.url).pathname;
+    if (path !== "/v1/responses" && path !== "/worker/v1/responses")
       return Response.json({});
     if (request.method !== "POST") return new Response(null, { status: 426 });
-    requests.push(await request.json());
+    requests.push({ path, body: await request.json() });
     return new Response(
       'event: response.completed\ndata: {"type":"response.completed","response":{"id":"synthetic-response","output":[],"usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}\n\n',
       { headers: { "content-type": "text/event-stream" } },
@@ -107,11 +108,11 @@ try {
     process.stdout.write(
       JSON.stringify({
         threadId,
+        requestPath: requests.at(-1).path,
         resumed: workerArgs.includes("resume"),
-        ...(request.kind === "compare" && {
-          tools: requests.at(-1)?.tools ?? [],
-        }),
-        program: requests.at(-1)?.access_programs?.cyber,
+        tools: (requests.at(-1).body.tools ?? []).map((tool) => tool.name),
+        program: requests.at(-1).body.access_programs?.cyber,
+        workspaceUrl: config.chatgpt_base_url,
         daybreak: config.daybreak ?? null,
         telemetry: {
           analyticsEnabled: config.analytics?.enabled ?? null,
@@ -123,6 +124,7 @@ try {
             "cli_daybreak",
             "api_key_cyber_access_programs",
             "api_key_model_discovery",
+            "respect_system_proxy",
           ].map((key) => [key, config.features?.[key] ?? null]),
         ),
       }) + "\n",
