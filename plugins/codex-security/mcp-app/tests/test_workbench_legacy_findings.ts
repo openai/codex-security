@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { pipedWorkbench as native } from "./support/commands.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 
-test("progress delegates older schemas without creating migration receipts", async (t) => {
+test("direct progress reads reject older schemas without creating migration receipts", async (t) => {
   const { state } = await createWorkbenchFixture(t);
   await mkdir(state);
   const path = join(state, "workbench.sqlite3");
@@ -17,9 +17,10 @@ test("progress delegates older schemas without creating migration receipts", asy
   db.prepare("INSERT INTO scans VALUES (?)").run(scanId);
   db.close();
   const bytes = await readFile(path);
-  assert.deepEqual(native(state, "get-scan-progress", { scanId }), {
-    requiresCompatibility: true,
-  });
+  assert.throws(
+    () => native(state, "get-scan-progress", { scanId }),
+    /no such (table|column)/,
+  );
   assert.deepEqual(await readFile(path), bytes);
 });
 

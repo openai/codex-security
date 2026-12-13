@@ -1,4 +1,3 @@
-import { workbenchArgs } from "./workbench-arguments.js";
 import {
   configuredExecutableValue,
   isExplicitPathWithTrailingWhitespace,
@@ -67,7 +66,11 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { createRequire } from "node:module";
+import { openSqliteDatabase, sqliteBusy } from "./sqlite.js";
+import {
+  unsupportedWorkbenchResponse,
+  workbenchArgs,
+} from "./workbench-arguments.js";
 import {
   basename,
   dirname,
@@ -115,7 +118,6 @@ import {
 } from "./trusted-executable.js";
 import {
   isWindowsUnsafePathComponent,
-  sqliteFilename,
   windowsUnsafePathComponent,
 } from "./windows-path.js";
 
@@ -191,10 +193,13 @@ interface CodexCommandResult {
 
 export type ProcessEnvironment = Record<string, string | undefined>;
 
+/** @deprecated Only used by the legacy resolvePluginPython helper. */
 export interface PluginPythonOptions {
   configuredPath?: string;
   environment?: ProcessEnvironment;
+  /** @deprecated Ignored. No managed runtime is searched. */
   homeDirectory?: string;
+  /** @deprecated Ignored. No managed runtime is searched. */
   managedRuntimeRoots?: readonly string[];
   protectedRoot?: string | readonly string[];
   /** @internal Additional roots excluded only from ambient interpreter discovery. */
@@ -211,6 +216,7 @@ export interface WorkbenchCommandOptions {
   stateDirectory?: string;
   protectedRoot?: string | readonly string[];
   allowPathLookup?: boolean;
+  currentDirectory?: string;
   signal?: AbortSignal;
   failureMessage?: string;
 }
@@ -368,49 +374,6 @@ export async function preparePolicyOutputDirectory(
   requireOutputDirectoryOwnership(await lstat(path), path);
 }
 
-export interface RuntimeDatabase {
-  exec(sql: string): unknown;
-  prepare(sql: string): {
-    all(...parameters: (string | number)[]): unknown[];
-    finalize?(): void;
-  };
-  close(): void;
-}
-
-export function sqliteDatabaseOpener(
-  access: "read-existing" | "read-write" = "read-write",
-) {
-  const require = createRequire(import.meta.url);
-  const bun = process.versions["bun"] !== undefined;
-  const Database = (
-    bun ? require("bun:sqlite").Database : require("node:sqlite").DatabaseSync
-  ) as new (filename: string, options?: object) => RuntimeDatabase;
-
-  return (path: string): RuntimeDatabase => {
-    const filename = sqliteFilename(path);
-    if (access === "read-write") return new Database(filename);
-    // Apple's SQLite requires write access to initialize missing WAL sidecars.
-    // The history reader sets PRAGMA query_only on this existing-file connection.
-    return new Database(
-      filename,
-      bun
-        ? {
-            readonly: process.platform !== "darwin",
-            readwrite: process.platform === "darwin",
-            create: false,
-          }
-        : { readOnly: true },
-    );
-  };
-}
-
-function sqliteBusy(error: unknown): boolean {
-  return (
-    isRecord(error) &&
-    (error["errcode"] === 5 || error["code"] === "SQLITE_BUSY")
-  );
-}
-
 export async function acquireScanExecutionLock(
   stateDirectory: string,
   scanDirectory: string,
@@ -420,7 +383,7 @@ export async function acquireScanExecutionLock(
   requirePrivateOutputDirectory(await stat(directory), directory);
   const identity = createHash("sha256").update(scanDirectory).digest("hex");
   const path = join(directory, `${identity}.sqlite3`);
-  const database = sqliteDatabaseOpener()(path);
+  const database = openSqliteDatabase(path);
   try {
     if (process.platform !== "win32") await chmod(path, 0o600);
     database.exec("PRAGMA busy_timeout = 0");
@@ -475,11 +438,10 @@ export async function acquireCodexSecurityCredentialHomeLock(
   if (existingDatabaseMetadata !== null) {
     requireCredentialLockDatabaseFile(existingDatabaseMetadata, databasePath);
   }
-  const openDatabase = sqliteDatabaseOpener();
   // Let SQLite create a missing guard so no separate descriptor can close after
   // another connection acquires its process-owned POSIX lock. Keep the guard
   // across releases so every contender locks the same inode.
-  const database = openDatabase(databasePath);
+  const database = openSqliteDatabase(databasePath);
 
   try {
     // SQLite creates new databases with the process umask. Tighten or repair
@@ -1043,32 +1005,45 @@ export async function preparePersistentOutputRoot(
   return root;
 }
 
+// Explicit executables must be outside the protected roots and any checkout.
+// PATH discovery must also exclude the caller's own directories.
+async function executableExclusions({
+  protectedRoot,
+  currentDirectory,
+  signal,
+}: Pick<
+  WorkbenchCommandOptions,
+  "protectedRoot" | "currentDirectory" | "signal"
+>) {
+  const cwd = process.cwd();
+  const callers = new Set([cwd, currentDirectory ?? cwd]);
+  const roots = new Set(
+    typeof protectedRoot === "string" ? [protectedRoot] : protectedRoot,
+  );
+  for (const path of new Set([...callers, ...roots])) {
+    for (const checkout of await gitProtectionRoots(path, signal))
+      roots.add(checkout);
+  }
+  return { roots: [...roots], callers };
+}
+
 async function workbenchNode(options: WorkbenchCommandOptions) {
-  const { environment, protectedRoot } = options;
+  const { environment } = options;
   if (!process.versions["bun"])
     return { executable: process.execPath, environment };
   if (options.allowPathLookup === false)
     throw new Error(
       "Could not establish the saved checkout boundary for Node.js discovery. Run this command with Node.js.",
     );
-  const roots = new Set(
-    typeof protectedRoot === "string" ? [protectedRoot] : protectedRoot,
-  );
-  for (const path of new Set([process.cwd(), ...roots])) {
-    if (dirname(path) !== path) roots.add(path);
-    for (const checkout of await gitProtectionRoots(path, options.signal))
-      roots.add(checkout);
-  }
-  // SQLite requires Node. A caller can give the helper a restricted PATH
+  const { roots, callers } = await executableExclusions(options);
+  for (const path of callers) if (dirname(path) !== path) roots.push(path);
+  // A caller can give the workbench helper a restricted PATH
   // containing only Git. Discover Node on the host without forwarding its
   // credentials or changing the helper's tool search path.
-  const selected = await inspectTrustedExecutable("node", environment, [
-    ...roots,
-  ]);
+  const selected = await inspectTrustedExecutable("node", environment, roots);
   const executable =
     selected.executable ??
-    (await resolveTrustedExecutable("node", process.env, [...roots]))
-      ?.executable;
+    (await resolveTrustedExecutable("node", process.env, roots))?.executable;
   if (!executable)
     throw new Error("Node.js is not available on a trusted PATH.");
   return {
@@ -1176,11 +1151,7 @@ export async function runWorkbench(
       "The Codex Security workbench returned an invalid response.",
     );
   }
-  // Compatibility requests from older plugins must never count as successful writes.
-  if (
-    result["requiresCompatibility"] === true ||
-    result["requiresPython"] === true
-  )
+  if (unsupportedWorkbenchResponse(result))
     throw new CodexSecurityError(
       "The Codex Security workbench does not support this operation on the saved state.",
     );
@@ -1336,16 +1307,77 @@ export async function validateDirectoryLinks(
   }
 }
 
+// Bun on Windows ignores libuv's exclusive-open flag. Run the two in-process
+// artifact mutations with the same trusted Node executable as the workbench.
+export async function scanArtifactWriter(
+  directory: string,
+  options?: WorkbenchCommandOptions,
+) {
+  if (process.platform !== "win32" || !process.versions["bun"])
+    return contractHelper();
+  const pluginRoot = await bundledPluginRoot();
+  const node = await workbenchNode({
+    environment: process.env,
+    ...options,
+    pluginRoot,
+    protectedRoot: [directory, options?.protectedRoot ?? []].flat(),
+  });
+  const entry = join(pluginRoot, "mcp", "helpers.mjs");
+  async function invoke(
+    operation: "identify" | "restore" | "project",
+    args: readonly string[],
+    input?: Uint8Array,
+    signal?: AbortSignal,
+  ) {
+    const result = await runCodexCommand(
+      { command: node.executable },
+      [
+        "--input-type=module",
+        "-e",
+        `import {readFileSync} from "node:fs";
+         import {pathToFileURL} from "node:url";
+         const [operation, entry, path, device, inode, name] = process.argv.slice(1);
+         const {default: helper} = await import(pathToFileURL(entry).href);
+         if (operation === "identify") process.stdout.write(JSON.stringify(helper.scanRestorationIdentity(path)));
+         else if (operation === "project") process.stdout.write(await helper.projectSavedModel(path));
+         else await helper.restoreScanArtifact([path, device, inode], name, readFileSync(0));`,
+        "--",
+        operation,
+        entry,
+        ...args,
+      ],
+      { SystemRoot: process.env["SystemRoot"] },
+      input,
+      signal,
+    );
+    if (!result.success)
+      throw new Error(result.stderr || "Failed to write the scan artifact.");
+    return result.stdout;
+  }
+  return {
+    scanRestorationIdentity: async (path: string) =>
+      JSON.parse(await invoke("identify", [path], undefined, options?.signal)),
+    projectSavedModel: (path: string, signal?: AbortSignal) =>
+      invoke("project", [path], undefined, signal),
+    restoreScanArtifact: (
+      identity: readonly string[],
+      name: string,
+      contents: Uint8Array,
+    ) => invoke("restore", [...identity, name], contents),
+  };
+}
+
 export async function prepareScanArtifactRestorer(
   scanDirectory: string,
-  signal?: AbortSignal,
+  options?: WorkbenchCommandOptions,
 ): Promise<ScanArtifactRestorer> {
+  const signal = options?.signal;
   try {
     // Bind the SDK-owned writer to this directory before follow-up work
     // can change any sealed files, even when using an external plugin.
-    const helper = await contractHelper();
+    const helper = await scanArtifactWriter(scanDirectory, options);
     throwIfSignalAborted(signal);
-    const identity = helper.scanRestorationIdentity(scanDirectory);
+    const identity = await helper.scanRestorationIdentity(scanDirectory);
     if (!identity)
       throw new Error("Artifact restoration setup returned invalid output.");
     return {
@@ -2923,68 +2955,51 @@ export async function resolvePluginPython(
 ): Promise<string> {
   throwIfSignalAborted(options.signal);
   const environment = options.environment ?? process.env;
-  const cwd = process.cwd();
-  const requestedRoots = options.protectedRoot ?? cwd;
-  const protectedRoot =
-    typeof requestedRoots === "string" ? [requestedRoots] : [...requestedRoots];
-  const callerDirectories = new Set([cwd, options.currentDirectory ?? cwd]);
-  // Preserve target and enclosing-checkout protection for every interpreter.
-  for (const directory of new Set([...callerDirectories, ...protectedRoot])) {
-    for (const checkout of await gitProtectionRoots(directory, options.signal))
-      if (!protectedRoot.includes(checkout)) protectedRoot.push(checkout);
-  }
-  // Named interpreters are ambient PATH discovery, even when PYTHON names one.
-  const discoveryRoots = [
-    ...protectedRoot,
-    ...(options.discoveryProtectedRoots ?? []),
-  ];
-  for (const directory of callerDirectories) {
-    const physical =
-      directory === cwd
-        ? cwd
-        : await realpath(directory).catch(() => undefined);
-    // A filesystem-root launch directory also contains the operator's installed tools.
-    // Explicit scan roots and enclosing checkouts are already in protectedRoot.
-    if (
-      protectedRoot.length === 0 ||
-      physical === undefined ||
-      dirname(physical) !== physical
-    )
-      discoveryRoots.push(directory);
-  }
-  const inherited = environmentValue(environment, "PYTHON", true);
-  const literal =
-    inherited &&
-    isExplicitPathWithTrailingWhitespace(inherited, process.platform);
-  const candidate =
-    options.configuredPath ??
-    (literal &&
-    (await resolveTrustedExecutable(
-      expandHomeForLookup(inherited, environment),
-      environment,
-      protectedRoot,
-    ))
-      ? inherited
-      : inherited?.trim());
+  const inherited =
+    options.configuredPath === undefined
+      ? environmentValue(environment, "PYTHON", true)
+      : undefined;
+  const candidate = options.configuredPath ?? inherited?.trim();
   if (!candidate) {
     throw new PluginPythonUnavailableError(
       "No Python interpreter was configured.",
     );
   }
-  const explicit = isPythonPathCandidate(candidate);
-  const selected =
-    (explicit || options.allowPathLookup !== false) &&
-    (await resolveTrustedExecutable(
-      explicit ? expandHomeForLookup(candidate, environment) : candidate.trim(),
-      environment,
-      explicit ? protectedRoot : discoveryRoots,
-    ));
-  throwIfSignalAborted(options.signal);
-  if (!selected)
-    throw new PluginPythonUnavailableError(
-      `The configured Python interpreter is unavailable: ${candidate}.`,
-    );
-  return selected.executable;
+  const explicit = candidate.includes("/") || candidate.includes("\\");
+  if (explicit || options.allowPathLookup !== false) {
+    const { roots, callers } = await executableExclusions({
+      ...options,
+      protectedRoot: options.protectedRoot ?? process.cwd(),
+    });
+    if (!explicit) {
+      // A filesystem-root launch directory also contains the installed tools.
+      const hasBoundary = roots.length > 0;
+      for (const path of callers) {
+        const physical = await realpath(path).catch(() => undefined);
+        if (!hasBoundary || !physical || dirname(physical) !== physical)
+          roots.push(path);
+      }
+      roots.push(...(options.discoveryProtectedRoots ?? []));
+    }
+    // A trailing space can be part of an explicit POSIX filename.
+    const candidates =
+      inherited &&
+      isExplicitPathWithTrailingWhitespace(inherited, process.platform)
+        ? [inherited, candidate]
+        : [candidate];
+    for (const name of candidates) {
+      const selected = await resolveTrustedExecutable(
+        explicit ? expandHomeForLookup(name, environment) : name.trim(),
+        environment,
+        roots,
+      );
+      throwIfSignalAborted(options.signal);
+      if (selected) return selected.executable;
+    }
+  }
+  throw new PluginPythonUnavailableError(
+    `The configured Python interpreter is unavailable: ${candidate}.`,
+  );
 }
 
 export function pluginExecutionEnvironment(
@@ -3363,10 +3378,6 @@ function safeArchivePath(value: string): string {
     );
   }
   return normalized;
-}
-
-export function isPythonPathCandidate(candidate: string): boolean {
-  return candidate.includes("/") || candidate.includes("\\");
 }
 
 /** @internal Compare filesystem identity without depending on path spelling. */

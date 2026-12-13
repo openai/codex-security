@@ -6,19 +6,21 @@ type Work<T> = Generator<void, T>;
 function* lines(text: string): Work<string[]> {
   const result: string[] = [];
   let start = 0;
-  for (let end = 0; end < text.length; end++) {
-    if (text.charCodeAt(end) === 10) {
-      result.push(text.slice(start, end + 1));
-      start = end + 1;
+  while (start < text.length) {
+    const end = text.indexOf("\n", start);
+    if (end < 0) {
+      result.push(text.slice(start));
+      break;
     }
+    result.push(text.slice(start, end + 1));
+    start = end + 1;
     yield;
   }
-  if (start < text.length) result.push(text.slice(start));
   return result;
 }
 
-// Match Python's SequenceMatcher(None, a, b), including its default autojunk
-// heuristic. A different longest-common-subsequence algorithm changes the diff.
+// Keep stable hunk boundaries for previously previewed policies. Common lines
+// may extend a match but cannot anchor one in long, repetitive policies.
 function* changedRanges(a: string[], b: string[]): Work<Range[]> {
   const positions = new Map<string, number[]>();
   for (let j = 0; j < b.length; j++) {

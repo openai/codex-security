@@ -6,7 +6,7 @@ import {
   readFileSync,
   readSync,
   renameSync,
-  unlinkSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, sep } from "node:path";
@@ -54,12 +54,12 @@ export function normalizePath(path: string): string {
   );
 }
 
-export const fsPath = (path: string) =>
-  process.platform === "win32" ? windowsPathForFs(path) : encodePosixPath(path);
-
-// Keep link/.. components intact until the filesystem resolves them.
+// Preserve link/.. until the OS resolves the parent directory.
 export const append = (parent: string, child: string) =>
   `${parent || "."}${parent.endsWith(sep) ? "" : sep}${child}`;
+
+export const fsPath = (path: string) =>
+  process.platform === "win32" ? windowsPathForFs(path) : encodePosixPath(path);
 
 export function resolvedPathText(path: string, strict = true): string {
   if (process.platform === "win32")
@@ -120,6 +120,24 @@ export function readFile(path: string | number): Buffer {
   return readFileSync(typeof path === "number" ? path : fsPath(path));
 }
 
+export function loadScopes(path: string): string[] {
+  let scopes: unknown;
+  try {
+    scopes = JSON.parse(decodeUtf8(readFile(path)));
+  } catch {
+    throw new Error(`Unable to read scopes file: ${path}`);
+  }
+  if (
+    !Array.isArray(scopes) ||
+    !scopes.length ||
+    scopes.some((scope: unknown) => typeof scope !== "string" || !scope)
+  )
+    throw new Error(
+      `Scopes file must contain a non-empty JSON string array: ${path}`,
+    );
+  return scopes as string[];
+}
+
 export function* readChunks(
   path: string,
   label?: string,
@@ -171,7 +189,9 @@ export function mkdir(path: string): void {
   mkdirSync(fsPath(path), { recursive: true });
 }
 
-function writeChunks(descriptor: number, chunks: Iterable<Buffer | string>) {
+type Chunks = Iterable<Buffer | string>;
+
+function writeChunks(descriptor: number, chunks: Chunks): void {
   try {
     for (const chunk of chunks) writeFileSync(descriptor, chunk);
   } finally {
@@ -179,32 +199,31 @@ function writeChunks(descriptor: number, chunks: Iterable<Buffer | string>) {
   }
 }
 
-export function writeFile(path: string, chunks: Iterable<Buffer>): void {
+export function writeFile(path: string, chunks: Chunks): void {
+  mkdir(dirname(path));
   writeChunks(openSync(fsPath(path), "w"), chunks);
 }
 
-export function replaceFile(
-  output: string,
-  chunks: Iterable<Buffer | string>,
-  warningLabel?: string,
-): void {
-  const directory = dirname(output);
-  mkdir(directory);
+export function replaceFile(path: string, chunks: Chunks): void {
+  const parent = dirname(path);
+  mkdir(parent);
   const temporary = fsPath(
-    append(directory, `.${randomBytes(12).toString("base64url")}.tmp`),
+    append(parent, "." + randomBytes(12).toString("base64url") + ".tmp"),
   );
   const descriptor = openSync(temporary, "wx", 0o600);
   try {
     writeChunks(descriptor, chunks);
-    renameSync(temporary, fsPath(output));
+    renameSync(temporary, fsPath(path));
   } catch (error) {
     try {
-      unlinkSync(temporary);
+      rmSync(temporary, { force: true });
     } catch (cleanup) {
-      if (warningLabel && (cleanup as NodeJS.ErrnoException).code !== "ENOENT")
-        console.error(
-          `${warningLabel}: Could not remove temporary file: ${escapeControls((cleanup as Error).message)}`,
-        );
+      console.error(
+        "Could not remove temporary file:",
+        escapeControls(
+          cleanup instanceof Error ? cleanup.message : String(cleanup),
+        ),
+      );
     }
     throw error;
   }
