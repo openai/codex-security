@@ -289,21 +289,19 @@ test("an oversized proposal is pageable even when the original findings fit", as
   expect(result.review.status).toBe("approved");
 });
 
-test("synthesis cannot discard an exploitable finding or publish a rejected result", async () => {
-  const native = report([reviewed(1, { verdict: "exploitable" })]);
-  const entry = repositoryBatch(native).vulnerabilities[0]!;
-  const proposal = {
-    verdict: "exploitable",
-    reason: "Attacker input reaches decode.",
-    questions: [],
-    findingRefs: [0],
-  };
-  for (const [verdict, reason] of [
-    ["ruled_out", /contradicts/u],
-    ["exploitable", /rejected.*Wrong copy/u],
-  ] as const) {
+test.each([
+  ["exploitable", "ruled_out", /contradicts/u, 1],
+  ["potentially_exploitable", "ruled_out", /contradicts/u, 1],
+  ["potentially_exploitable", "unknown", /contradicts/u, 1],
+  ["potentially_exploitable", "potentially_exploitable", /rejected/u, 0],
+  ["exploitable", "exploitable", /rejected.*Wrong copy/u, 0],
+] as const)(
+  "synthesis checks finding %s against proposal %s",
+  async (finding, verdict, reason, remaining) => {
+    const native = report([reviewed(1, { verdict: finding })]);
+    const entry = repositoryBatch(native).vulnerabilities[0]!;
     const responses = [
-      { ...proposal, verdict },
+      { verdict, reason: "Review the codec.", questions: [], findingRefs: [0] },
       { status: "rejected", reason: "Wrong copy." },
     ];
     await expect(
@@ -317,31 +315,7 @@ test("synthesis cannot discard an exploitable finding or publish a rejected resu
         },
       }),
     ).rejects.toThrow(reason);
-    expect(responses.length).toBe(verdict === "ruled_out" ? 1 : 0);
-  }
-});
-
-test.each(["ruled_out", "unknown"] as const)(
-  "synthesis cannot lower a potentially exploitable finding to %s",
-  async (verdict) => {
-    const native = report([
-      reviewed(1, { verdict: "potentially_exploitable" }),
-    ]);
-    const entry = repositoryBatch(native).vulnerabilities[0]!;
-    const responses = [
-      { verdict, reason: "No reachable use.", questions: [], findingRefs: [] },
-      { status: "approved", reason: "Looks right." },
-    ];
-    await expect(
-      synthesizeVulnerabilityResult(entry, {
-        directory: ".",
-        signal,
-        async runAgent() {
-          return JSON.stringify(responses.shift());
-        },
-      }),
-    ).rejects.toThrow(/contradicts/u);
-    expect(responses.length).toBe(1);
+    expect(responses).toHaveLength(remaining);
   },
 );
 

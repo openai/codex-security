@@ -1275,7 +1275,7 @@ test.each([
     const environment = {
       CODEX_HOME: join(root, "ambient"),
       CODEX_SECURITY_STATE_DIR: join(root, "state"),
-      OPENAI_API_KEY: "synthetic-openai-key",
+      OpenAI_Api_Key: "synthetic-openai-key",
       CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-embedding-key",
       Codex_Security_Embeddings_Api_Key: "mixed-case-key",
       OPENROUTER_API_KEY: "synthetic-openrouter-key",
@@ -1312,6 +1312,12 @@ test.each([
           createCodex: async (options) => {
             const worker = await workerRuntimeSettings(options.env!);
             const keys = Object.keys({ ...options.env, ...worker.environment });
+            if (provider === "openai") {
+              expect(keys).not.toContain("OpenAI_Api_Key");
+              expect(options.apiKey).toBe(
+                auth === "api-key" ? "synthetic-openai-key" : undefined,
+              );
+            }
             expect(keys.map((key) => key.toUpperCase())).not.toContain(
               "CODEX_SECURITY_EMBEDDINGS_API_KEY",
             );

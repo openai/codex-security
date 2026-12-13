@@ -58,6 +58,20 @@ afterEach(cleanup);
 const testPosix = test.skipIf(process.platform === "win32");
 
 describe("multiscan", () => {
+  test("an incompatible budget leaves the campaign free to retry", async () => {
+    const { paths } = await repositoryFixture("source", "repo");
+    const run = mock(completeRun);
+    const config = options(paths, client(run), { maxTotalCostUsd: 2 });
+    await expect(
+      runMultiscan({ ...config, postScanPrompt: "Prepare a follow-up" }),
+    ).rejects.toThrow("post-scan prompt");
+    expect(run).not.toHaveBeenCalled();
+    await expect(
+      access(join(paths.output, "manifest.json")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+    expect((await runMultiscan(config)).completed).toBe(1);
+  });
+
   testPosix(
     "follows the physical parent of an output alias on run and resume",
     async () => {
