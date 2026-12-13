@@ -46,10 +46,11 @@ const testPosix = process.platform === "win32" ? test.skip : test;
 
 afterEach(cleanup);
 
-function failRemoval(path: string, before?: () => Promise<void>) {
+function failRemoval(path: string | RegExp, before?: () => Promise<void>) {
   const remove = filesystem.rm;
   return spyOn(filesystem, "rm").mockImplementation(async (...args) => {
-    if (String(args[0]) === path) {
+    const target = String(args[0]);
+    if (typeof path === "string" ? target === path : path.test(target)) {
       await before?.();
       throw new Error("Checkout in use");
     }
@@ -258,6 +259,37 @@ describe("multiscan", () => {
     expect(run).toHaveBeenCalledTimes(1);
   });
 
+  test("recovers a dispatched checkout interrupted before its first scan output", async () => {
+    const { paths, source } = await repositoryFixture(
+      "interrupted-checkout",
+      "demo",
+    );
+    const checkout = join(paths.output, "checkouts", "demo");
+    const run = mock(completeRun);
+    const configured = options(paths, client(run), { maxAttempts: 1 });
+    // Recreate a supervisor exit before cleanup and the first ledger append.
+    {
+      using _remove = failRemoval(checkout);
+      const gitDir = join(source.path, ".git");
+      const saved = join(source.path, "saved.git");
+      await rename(gitDir, saved);
+      const { resultsPath } = await runMultiscan(configured);
+      expect(run).not.toHaveBeenCalled();
+      await rename(saved, gitDir);
+      await rm(resultsPath);
+    }
+
+    const recovered = await runMultiscan({
+      ...configured,
+      recoverScan: async () => undefined,
+    });
+    expect(recovered).toMatchObject({ completed: 1, skipped: 0, failed: 0 });
+    expect(await results(recovered.resultsPath)).toMatchObject([
+      { id: "demo", attempt: 2, status: "completed" },
+    ]);
+    await access(join(checkout, ".git"));
+  });
+
   test("preserves a crashed supervisor’s checkout on the first campaign attempt", async () => {
     const { paths } = await repositoryFixture("occupied-first", "demo");
     const checkout = join(paths.output, "checkouts", "demo");
@@ -370,7 +402,7 @@ describe("multiscan", () => {
     const { paths } = await repositoryFixture("occupied");
     const directory = join(paths.output, ".supervisor");
     await mkdir(directory, { mode: 0o700, recursive: true });
-    for (const suffix of ["", "-journal"]) {
+    for (const suffix of ["", "-journal", "-wal", "-shm"]) {
       const file = join(directory, "lock.sqlite3" + suffix);
       await writeFile(file, "keep");
       await expect(
@@ -462,15 +494,10 @@ describe("multiscan", () => {
     await mkdir(lock, { recursive: true });
     await expire(lock);
     const configured = options(paths, client(completeRun));
-    const error = new Error("Stale lease cleanup failed");
-    const remove = filesystem.rm;
-    using _remove = spyOn(filesystem, "rm").mockImplementation(
-      async (...args) => {
-        if (String(args[0]).startsWith(`${lock}.stale-`)) throw error;
-        return remove(...args);
-      },
-    );
-    await expect(runMultiscan(configured)).rejects.toBe(error);
+    {
+      using _remove = failRemoval(/\.lock\.stale-/u);
+      await expect(runMultiscan(configured)).rejects.toThrow("Checkout in use");
+    }
     expect(await runMultiscan(configured)).toMatchObject({ completed: 1 });
   });
 
@@ -796,6 +823,9 @@ describe("multiscan", () => {
     await expect(runMultiscan(configured)).rejects.toThrow("symbolic links");
     await rm(resultsPath);
     await rename(join(external, "attempt-1"), join(external, "retained"));
+    await expect(
+      runMultiscan({ ...configured, recoverScan: async () => undefined }),
+    ).rejects.toThrow("symbolic links");
     expect(await runMultiscan(configured)).toMatchObject({ failed: 1 });
     expect(await results(resultsPath)).toMatchObject([
       { error: expect.stringContaining("symbolic links") },

@@ -14,49 +14,33 @@ export function cloudFindingsUrl(
 ): string | undefined {
   const configured = environment["CODEX_SECURITY_CLOUD_WEB_URL"];
   const api = new URL(cloudBaseUrl(environment));
-  const hosted = api.href === DEFAULT_CLOUD_BASE_URL;
-  if (configured === undefined && !hosted) return undefined;
-  let url: URL;
-  try {
-    url = new URL(configured?.trim() ?? `${api.origin}${CLOUD_APP_PATH}`);
-  } catch {
+  if (configured === undefined && api.href !== DEFAULT_CLOUD_BASE_URL)
+    return undefined;
+  const url = httpUrl(configured ?? api.origin + CLOUD_APP_PATH);
+  if (!url)
     throw new CodexSecurityError(
-      "CODEX_SECURITY_CLOUD_WEB_URL must be an absolute HTTP(S) Cloud app URL.",
-    );
-  }
-  if (
-    !["https:", "http:"].includes(url.protocol) ||
-    url.username ||
-    url.password
-  )
-    throw new CodexSecurityError(
-      "CODEX_SECURITY_CLOUD_WEB_URL must be an HTTP(S) Cloud app URL without credentials.",
+      "CODEX_SECURITY_CLOUD_WEB_URL must be an absolute HTTP(S) URL without credentials.",
     );
   url.hash = `/repositories/${encodeURIComponent(repositoryId)}/findings`;
   return url.href;
 }
 
-/** Resolve the deployment once so discovery, writes, and retries share a host. */
-export function cloudBaseUrl(environment: NodeJS.ProcessEnv): string {
-  const configured = environment["CODEX_SECURITY_CLOUD_BASE_URL"];
-  if (configured === undefined) return DEFAULT_CLOUD_BASE_URL;
-  let url: URL;
-  try {
-    url = new URL(configured.trim());
-  } catch {
-    throw new CodexSecurityError(
-      "CODEX_SECURITY_CLOUD_BASE_URL must be an absolute HTTP(S) Cloud API base URL.",
-    );
-  }
+function httpUrl(value: string): URL | undefined {
+  const url = URL.parse(value.trim());
   if (
-    !["https:", "http:"].includes(url.protocol) ||
-    url.username ||
-    url.password ||
-    url.search ||
-    url.hash
+    url &&
+    !url.username &&
+    !url.password &&
+    ["https:", "http:"].includes(url.protocol)
   )
+    return url;
+}
+
+function parseCloudApiUrl(value: string, variable: string): string {
+  const url = httpUrl(value);
+  if (!url || url.href.includes("#"))
     throw new CodexSecurityError(
-      "CODEX_SECURITY_CLOUD_BASE_URL must be an HTTP(S) Cloud API base URL without credentials, a query, or a fragment.",
+      `${variable} must be an absolute HTTP(S) URL without credentials or a fragment.`,
     );
   if (
     url.protocol === "http:" &&
@@ -65,7 +49,25 @@ export function cloudBaseUrl(environment: NodeJS.ProcessEnv): string {
     !(isIP(url.hostname) === 4 && url.hostname.startsWith("127."))
   )
     throw new CodexSecurityError(
-      "CODEX_SECURITY_CLOUD_BASE_URL requires HTTPS for remote Cloud APIs; HTTP is supported only for loopback development.",
+      `${variable} requires HTTPS for remote Cloud APIs; HTTP is supported only for loopback development.`,
     );
-  return url.href.replace(/\/+$/u, "");
+  return url.href;
+}
+
+/** Resolve the deployment once so discovery, writes, and retries share a host. */
+export function cloudBaseUrl(environment: NodeJS.ProcessEnv): string {
+  const variable = "CODEX_SECURITY_CLOUD_BASE_URL";
+  const configured = environment[variable];
+  if (configured === undefined) return DEFAULT_CLOUD_BASE_URL;
+  const base = parseCloudApiUrl(configured, variable);
+  if (base.includes("?"))
+    throw new CodexSecurityError(`${variable} must be a URL without a query.`);
+  return base.replace(/\/+$/u, "");
+}
+
+export function cloudPublishUrl(environment: NodeJS.ProcessEnv): string {
+  const variable = "CODEX_SECURITY_CLOUD_PUBLISH_URL";
+  const configured = environment[variable];
+  if (configured?.trim()) return parseCloudApiUrl(configured, variable);
+  return `${cloudBaseUrl(environment)}/cli/findings`;
 }

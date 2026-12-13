@@ -233,6 +233,7 @@ describe("CLI workbench", () => {
 
   test.each([
     { args: [], count: "2", beforeId: "previous" },
+    { args: ["--skip-model"], count: "2", beforeId: "previous" },
     { args: ["baseline"], count: "1", beforeId: "baseline" },
   ])(
     "selects the latest completed scans in this repository for compare $args",
@@ -264,7 +265,9 @@ describe("CLI workbench", () => {
           beforeId,
           "--after-scan-id",
           "latest",
-          "--include-matching-inputs",
+          ...(args[0] === "--skip-model"
+            ? []
+            : ["--include-matching-inputs", "if-missing"]),
         ],
       ]);
     },
@@ -529,6 +532,9 @@ describe("CLI workbench", () => {
   });
 
   test.each([
+    [["compare", "--skip-model", "--force"], "cannot be combined"],
+    [["compare", "--skip-model", "--model", "m"], "cannot be combined"],
+    [["compare", "--skip-model", "--effort", "high"], "cannot be combined"],
     [["match", "before"], "requires two scan identifiers"],
     [["match", "--all=false"], "requires two scan identifiers"],
     [["match", "--all", "before"], "does not accept scan identifiers"],
@@ -660,6 +666,7 @@ describe("CLI workbench", () => {
       model: "gpt-original",
       model_reasoning_effort: "high",
       features: { goals: true },
+      "features.cli_daybreak": false,
       agents: { max_threads: 6 },
     };
     const deepScan = {
@@ -681,9 +688,11 @@ describe("CLI workbench", () => {
         knowledgeBasePaths: [knowledgeBasePath],
         deepScan,
         config: savedConfig,
+        requestedCyberAccessProgram: "standard",
       },
     });
     expect(result.config).toEqual(savedConfig);
+    expect(result.options.cyberAccessProgram).toBeUndefined();
     expect(result.repository).toBe(repository);
     expect(result.options).toMatchObject({
       target: ["src", "packages/core"],

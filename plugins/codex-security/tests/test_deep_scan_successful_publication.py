@@ -624,7 +624,7 @@ def test_resumed_sealed_out_of_scope_deep_scan_is_not_rewritten(
     )
     names = ["scan-manifest.json", "findings.json", "coverage.json", "report.md"]
     original = {name: (scan.scan_dir / name).read_bytes() for name in names}
-    with pytest.raises(SystemExit, match="sealed Deep scan contains findings outside"):
+    with pytest.raises(SystemExit, match="sealed scan contains findings outside"):
         scan.complete()
     assert {name: (scan.scan_dir / name).read_bytes() for name in names} == original
     # Historical sealed reads are retained; this change is not a migration.

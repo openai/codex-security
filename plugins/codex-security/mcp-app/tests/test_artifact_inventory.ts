@@ -223,6 +223,19 @@ test("a revision diff includes changed text in alternate encodings and applies c
   await checkInventory(context, ["src/entrypoint", "src/legacy.cgi"]);
 });
 
+test("renaming a control into an excluded directory still inventories the removal", async (t) => {
+  const fixture = await createFixture(true);
+  await fixture.writeRepositoryFile("strict.conf", "strict\n");
+  const base = fixture.commit();
+  await fixture.writeRepositoryFile("archive/strict.conf", "strict\n");
+  await unlink(path.join(fixture.repoRoot, "strict.conf"));
+  const head = fixture.commit();
+  setEnvironment(t, "CODEX_SECURITY_EXCLUDE_PATHS", '["archive"]');
+  await checkInventory(diff(fixture.scan, "range", base, head), [
+    "strict.conf",
+  ]);
+});
+
 test("working inventories include staged, unstaged and untracked changes", async () => {
   const fixture = await createFixture(true);
   await fixture.writeRepositoryFile("src/changed.ts", "old\n");
@@ -236,6 +249,24 @@ test("working inventories include staged, unstaged and untracked changes", async
     "src/changed.ts",
     "src/staged.ts",
     "src/untracked.ts",
+  ]);
+});
+
+test("working-tree inventory expands untracked repositories using their own ignore rules", async () => {
+  const { git, scan, commit, writeRepositoryFile } = await createFixture(true);
+  await writeRepositoryFile("base.py", "pass\n");
+  const revision = commit();
+  await writeRepositoryFile("nested/committed.py", "old\n");
+  git("-C", "nested", "init", "-q");
+  git("-C", "nested", "add", "committed.py");
+  git("-C", "nested", "commit", "-qm", "Nested revision");
+  await writeRepositoryFile("nested/.git/info/exclude", "*.py\n");
+  await writeRepositoryFile("nested/ignored.py", "ignored\n");
+  await writeRepositoryFile("nested/new.ts", "new\n");
+  await writeRepositoryFile("nested/binary", Buffer.from([0]));
+  await checkInventory(diff(scan, "working_tree", revision), [
+    "nested/committed.py",
+    "nested/new.ts",
   ]);
 });
 

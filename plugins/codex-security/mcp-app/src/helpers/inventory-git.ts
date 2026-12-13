@@ -53,7 +53,7 @@ import {
   walk,
   windows,
 } from "./inventory-paths";
-import { createSourceSampler } from "./source-preview";
+import { createSourceSampler, renderTextPreview } from "./source-preview";
 
 interface ToolResult {
   status: number | null;
@@ -1062,7 +1062,6 @@ export async function directoryPaths(
 export interface Change {
   path: string;
   status: string;
-  renameSource?: string;
 }
 async function changed(repo: string, args: string[]): Promise<Change[]> {
   const result = await git(repo, [
@@ -1091,13 +1090,15 @@ async function changed(repo: string, args: string[]): Promise<Change[]> {
   for (let index = 0; index < fields.length;) {
     const metadata = fields[index++]!.split(" "),
       status = metadata.at(-1)![0]!;
-    const renameSource = status === "R" ? fields[index] : undefined;
+    // Keep the removed regular path even when Git detects a rename.
+    const wasFile = metadata[0]!.startsWith(":100");
+    if (status === "R" && wasFile)
+      changes.push({ path: fields[index]!, status: "D" });
     if (status === "C" || status === "R") index++;
     const path = fields[index++]!;
-    if (
-      (status === "D" ? metadata[0]!.slice(1) : metadata[1]!).startsWith("100")
-    )
-      changes.push({ path, status, renameSource });
+    if (metadata[1]!.startsWith("100")) changes.push({ path, status });
+    else if (wasFile && (status === "D" || status === "T"))
+      changes.push({ path, status: "D" });
   }
   return changes;
 }
@@ -1108,10 +1109,14 @@ export async function changedPaths(
   mode: string,
 ): Promise<Change[]> {
   if (mode === "revisions") return changed(repo, [`${base}..${head}`]);
-  const unstaged = await changed(repo, [base]),
-    staged = await changed(repo, ["--cached", base]);
-  const result = new Map(staged.map((change) => [change.path, change]));
-  for (const change of unstaged) result.set(change.path, change);
+  // A staged removal may have been undone. Take removals only from the
+  // diff between the baseline and the working tree.
+  const result = new Map<string, string>();
+  for (const { path, status } of await changed(repo, ["--cached", base])) {
+    if (status !== "D") result.set(path, status);
+  }
+  for (const { path, status } of await changed(repo, [base]))
+    result.set(path, status);
   function localStatus(path: string, status: string): string | undefined {
     if (path.split("/").some((part) => sourceMetadata.has(part))) return;
     if (status === "D") return status;
@@ -1126,31 +1131,48 @@ export async function changedPaths(
   }
 
   const selected = new Map<string, string>();
-  for (const { path, status, renameSource } of result.values()) {
+  for (const [path, status] of result) {
     const chosen = localStatus(path, status);
     if (chosen) selected.set(path, chosen);
-    else if (
-      renameSource !== undefined &&
-      !selected.has(renameSource) &&
-      localStatus(renameSource, "D")
-    )
-      selected.set(renameSource, "D");
   }
   for (const path of paths(
     requireSuccess(
       await git(repo, ["ls-files", "--others", "--exclude-standard", "-z"]),
     ),
-  ))
-    if (!path.endsWith("/") && localStatus(path, "A")) selected.set(path, "A");
+  )) {
+    if (!path.endsWith("/")) {
+      if (localStatus(path, "A")) selected.set(path, "A");
+      continue;
+    }
+    // Git reports an untracked nested repository as a single directory.
+    // Use the nested index and ignore rules, just like a directory scan.
+    if (path.split("/").some((part) => sourceMetadata.has(part))) continue;
+    const directory = append(repo, path.slice(0, -1));
+    if (linkedParent(repo, directory) || !lstat(directory).isDirectory())
+      continue;
+    const files = await directoryPaths(directory);
+    if (!files)
+      throw new Error("Could not inspect untracked directory: " + path);
+    for (const child of files) {
+      const name = inside(repo, child);
+      if (localStatus(name, "A")) selected.set(name, "A");
+    }
+  }
   return [...selected].map(([path, status]) => ({ path, status }));
 }
 
-/** Consume each complete blob while retaining at most the preview prefix. */
-export async function blobSamples(
+interface BlobPreview {
+  binary: boolean;
+  preview: string;
+}
+
+/** Classify the complete blob, retaining only the requested text between blobs. */
+export async function blobPreviews(
   repo: string,
-  names: string[],
-): Promise<([Buffer, boolean] | undefined)[]> {
-  if (!names.length) return [];
+  requests: { name: string; previewBytes: number }[],
+): Promise<(BlobPreview | undefined)[]> {
+  if (!requests.length) return [];
+  const names = requests.map(({ name }) => name);
   const nulInput = names.some((name) => /[\r\n]/u.test(name));
   const separator = nulInput ? "\0" : "\n";
   const child = gitProcess(repo, [
@@ -1166,13 +1188,14 @@ export async function blobSamples(
   child.stderr.resume();
   child.stdin.on("error", () => {});
   child.stdin.end(encodeGitPath(names.join(separator) + separator));
-  const result: ([Buffer, boolean] | undefined)[] = [];
+  const result: (BlobPreview | undefined)[] = [];
   let pending = Buffer.alloc(0),
     remaining: number | undefined,
+    previewBytes = 0,
     sampler = createSourceSampler();
   try {
     for await (const chunk of child.stdout) {
-      pending = Buffer.concat([pending, chunk as Buffer]);
+      pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
       while (pending.length) {
         if (remaining === undefined) {
           const end = pending.indexOf(0x0a);
@@ -1184,7 +1207,8 @@ export async function blobSamples(
             continue;
           }
           remaining = Number(header.at(-1));
-          sampler = createSourceSampler();
+          previewBytes = requests[result.length]?.previewBytes ?? 0;
+          sampler = createSourceSampler({ preview: previewBytes > 0 });
         }
         if (remaining > 0) {
           const length = Math.min(remaining, pending.length),
@@ -1197,7 +1221,11 @@ export async function blobSamples(
         if (!pending.length) break;
         if (pending[0] !== 0x0a) throw new Error("Invalid Git blob framing");
         pending = pending.subarray(1);
-        result.push(sampler.finish());
+        const [sample, binary] = sampler.finish();
+        result.push({
+          binary,
+          preview: binary ? "" : renderTextPreview(sample, previewBytes),
+        });
         remaining = undefined;
       }
     }

@@ -2,18 +2,49 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { expect, test } from "bun:test";
+import { normalizeArmorCodeFindings } from "../src/armorcode-findings.js";
+import { normalizeEndorSarif } from "../src/endor-findings.js";
 import { prepareLocalExternalImport } from "../src/external-findings-import.js";
 import { listLocalExternalFindings } from "../src/external-findings-local.js";
 import { readExternalFindings } from "../src/external-findings-read.js";
 import type { Provider } from "../src/external-import-models.js";
+import { normalizeTrivyFindings } from "../src/trivy-findings.js";
 import { localFindingsFixture } from "./external-findings-local-helpers.js";
 import { endorFinding, endorSarif } from "./support/endor-import-fixtures.js";
 import { semgrepSarif } from "./support/semgrep-import-fixtures.js";
 import { snykSarif, snykJson } from "./support/snyk-import-fixtures.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+import { trivyReport } from "./support/trivy-import-fixtures.js";
 
 const repositoryUrl = "https://github.com/example/project";
 const emptySelection = { read: 0, findings: [], excluded: [] };
+
+test.each([
+  ["", true],
+  ["https://example.invalid/1", true],
+  ["https://bad host/1", false],
+  ["https://host:bad/1", false],
+  ["https://[example.test]/1", false],
+  ["https://[::1]:non-numeric/finding", true],
+  ["https://[fe80::1%25eth0]:8443/1", true],
+  ["https://[vF.example]:service/1", true],
+] as const)("scanner imports agree on the primary link %s", (url, keep) => {
+  const sarif = endorSarif();
+  sarif.runs[0]!.results[0]!.properties["finding-url"] = url;
+  const report = trivyReport();
+  report.Results[0]!.Vulnerabilities[0]!.PrimaryURL = url;
+  const armorCode = [{ id: 1, title: "Example", url }];
+  const expected = keep
+    ? { findings: [{ evidence: { url: url || null } }], excluded: [] }
+    : { findings: [], excluded: [{ position: 1 }] };
+  for (const target of ["local", "cloud"] as const) {
+    expect(normalizeArmorCodeFindings(armorCode, target)).toMatchObject(
+      expected,
+    );
+    expect(normalizeEndorSarif(sarif, target)).toMatchObject(expected);
+    expect(normalizeTrivyFindings(report, target, ".")).toMatchObject(expected);
+  }
+});
 
 test("GitHub and Wiz accept empty record streams and reject blank documents", async () => {
   await using root = await scopedTemporaryDirectory("scanner-import-contract-");
@@ -151,7 +182,8 @@ test.each(sarifCases)(
   async (provider, fixture) => {
     const report = fixture();
     const first = report.runs[0]!;
-    const { results: _results, ...empty } = first;
+    const { results: _results, ...missing } = first;
+    const empty = { ...missing, results: [] };
     await using root = await scopedTemporaryDirectory(
       "scanner-import-contract-",
     );
@@ -166,15 +198,26 @@ test.each(sarifCases)(
     };
     expect((await read([])).findings).toMatchObject(emptySelection);
     expect((await read([empty])).findings).toMatchObject(emptySelection);
+    expect((await read([first, empty])).findings.findings).toHaveLength(1);
+    for (const invalid of [missing, { ...missing, results: null }]) {
+      await expect(read([invalid])).rejects.toThrow("runs[0].results");
+      await expect(read([first, invalid])).rejects.toThrow("runs[1].results");
+    }
+    if (provider === "endor") {
+      const driver = { name: "endorctl", semanticVersion: "v1.2.3" };
+      const run = { tool: { driver } };
+      expect((await read([run])).findings).toMatchObject(emptySelection);
+      await expect(read([first, run])).rejects.toThrow("runs[1].results");
+      await expect(read([{ ...run, properties: {} }])).rejects.toThrow(
+        "runs[0].results",
+      );
+    }
     await expect(read(null)).rejects.toThrow("must be an array");
-    await expect(read([{ ...empty, results: null }])).rejects.toThrow(
-      "must be an array",
-    );
     await expect(
       read([
         first,
         {
-          ...empty,
+          ...missing,
           invocations: [
             {
               executionSuccessful: false,
@@ -191,7 +234,6 @@ test.each(sarifCases)(
     const url = "https://github.com/example/other";
     const foreign = {
       ...empty,
-      results: [],
       versionControlProvenance: [{ repositoryUri: url }],
     };
     for (const runs of [

@@ -172,6 +172,8 @@ def test_reserves_diagnostics_and_writeup_amid_oversized_core_fields():
     assert result["validation"]["method"] == "Traversal"
     assert result["validation"]["counterEvidence"] == ["Mitigation"]
     assert result["writeup"] == {"reportPath": "findings/x/x.md"}
+    near_limit = bounded({"writeup": finding["writeup"], "remediationTests": ["x" * 15_950]})
+    assert near_limit["writeup"] == result["writeup"]
     assert len(result["codeEvidence"]) == 4
     for item in result["codeEvidence"]:
         assert item["role"] == "user_input"
@@ -179,18 +181,53 @@ def test_reserves_diagnostics_and_writeup_amid_oversized_core_fields():
         assert encoded_size(item["code"]) <= 1_500
 
 
-def test_filters_malformed_and_duplicate_evidence_before_truncating_catalog():
+def test_keeps_all_short_cited_snippets_across_legacy_catalogs():
     valid = [{"id": str(i), "code": f"call_{i}()"} for i in range(5)]
     duplicate = {"id": "0", "code": "shadowed()"}
+    oversized = {"id": "large", "code": "call()", "explanation": "x" * 16_000}
     guidance = {"remediationTests": ["Reject traversal"], "preventiveControls": ["Contain paths"]}
-    result = bounded(
-        {
-            **guidance,
-            "codeEvidence": [valid[0], duplicate, valid[1]],
-            "code_evidence": [duplicate, None, {}, {"id": "blank", "code": ""}, *valid[2:]],
-        }
-    )
-    assert result == {**guidance, "codeEvidence": valid[:4]}
+    extra = {"id": "context", "code": "x" * 2_000}
+    guidance["rootCause"] = {"evidenceRefs": [item["id"] for item in valid]}
+    legacy = [duplicate, None, {"id": "blank", "code": ""}, *valid[2:4], extra, valid[4], oversized]
+    result = bounded({**guidance, "codeEvidence": valid[:2], "code_evidence": legacy})
+    assert result == {**guidance, "codeEvidence": valid}
+
+
+@pytest.mark.parametrize("position", [0, 4, 5])
+def test_oversized_evidence_metadata_leaves_room_for_later_citations(position):
+    rows = [{"id": str(i), "code": f"call_{i}()"} for i in range(4)]
+    cited = {"id": "cited", "code": "check()"}
+    rows.append(cited)
+    rows.insert(position, {"explanation": "😀" * 2_000, "code": "long()", "id": "verbose"})
+    result = bounded({"rootCause": {"evidenceRefs": ["cited"]}, "codeEvidence": rows})
+    snippets = result["codeEvidence"]
+    assert cited in snippets
+    assert [row["id"] for row in snippets if row["id"] != "verbose"] == [
+        "0",
+        "1",
+        "2",
+        "3",
+        "cited",
+    ]
+    if position == 0:
+        assert snippets[0]["id"] == "verbose"
+        assert snippets[0]["code"] == "long()"
+    else:
+        assert len(snippets) == 5
+
+
+def test_long_explanations_leave_reserved_and_cited_snippets_identifiable():
+    snippets = [{"id": str(index), "code": "read()"} for index in range(4)]
+    rows = [{"explanation": "😀" * 2_000, **row} for row in snippets]
+    cited = {"id": "cited", "code": "check()"}
+    finding = {"rootCause": {"evidenceRefs": ["cited"]}, "codeEvidence": [*rows, cited]}
+    diagnostics = {"validation": {"summary": "confirmed", "evidence": "x" * 2_000}}
+    assert bounded({**finding, **diagnostics})["codeEvidence"] == [*snippets, cited]
+
+    # Guidance gets spare bytes before extra snippets, but cannot crowd out the reserved four.
+    result = bounded({**finding, "remediationTests": ["test" + "x" * 15_900]})
+    assert result["codeEvidence"] == snippets
+    assert result["remediationTests"][0].startswith("test")
 
 
 def test_large_code_preview_avoids_oversized_encoding_probes(monkeypatch):

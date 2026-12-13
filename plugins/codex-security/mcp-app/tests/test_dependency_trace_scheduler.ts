@@ -39,34 +39,41 @@ function declaration(source: string, name: string) {
   };
 }
 
-test("a fast branch can finish its shared child before the other branch returns", async () => {
-  const release = Promise.withResolvers<void>();
-  const calls = new Map<string, number>();
-  const result = await processTrace(
-    request,
-    async ({ path }) => {
-      calls.set(path!, (calls.get(path!) ?? 0) + 1);
-      if (path === "a") await release.promise;
-      if (path === "shared") {
-        release.resolve();
-        return finished();
-      }
-      return finished(file("shared"));
-    },
-    2,
-  );
-  assert.equal(result.complete, true);
-  assert.equal(calls.get("shared"), 1);
-  assert.deepEqual(
-    result.scopes.map(({ scope, hops }) => [scope.path, hops]),
-    [
-      ["a", 0],
-      ["b", 0],
-      ["shared", 1],
-    ],
-  );
-  assert.deepEqual(result.frontier, []);
-});
+for (const detour of [false, true]) {
+  const route = detour ? "a shorter" : "an equal";
+  test(`a late branch reaches a completed scope by ${route} path without repeated lookups`, async () => {
+    const release = Promise.withResolvers<void>();
+    let sharedLookups = 0;
+    const result = await processTrace(
+      { ...request, max_hops: 2 },
+      async ({ path }) => {
+        if (path === "a") await release.promise;
+        if (path === "b" && detour) return finished(file("middle"));
+        if (path === "shared") {
+          sharedLookups++;
+          // Let the coordinator process this completion before the late branch.
+          setImmediate(() => release.resolve());
+          return finished(file("leaf"));
+        }
+        return path === "leaf" ? finished() : finished(file("shared"));
+      },
+      2,
+    );
+    assert.equal(result.complete, true);
+    assert.deepEqual(result.frontier, []);
+    assert.equal(sharedLookups, 1);
+    assert.deepEqual(
+      result.scopes.map(({ scope, hops }) => [scope.path, hops]),
+      [
+        ["a", 0],
+        ["b", 0],
+        ...(detour ? [["middle", 1]] : []),
+        ["shared", 1],
+        ["leaf", 2],
+      ],
+    );
+  });
+}
 
 test("zero hops returns unresolved candidate scopes and deadline retains completed work", async () => {
   const zero = await processTrace(
