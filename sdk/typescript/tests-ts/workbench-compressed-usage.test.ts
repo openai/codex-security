@@ -12,6 +12,10 @@ import { buildNodeModule } from "./support/test-subprocess.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { appendRecords, legacyUsageRecord } from "./support/usage-rollout.js";
 import {
+  completeFixtureScans,
+  copyRegisteredDraft,
+} from "./support/workbench-fixtures.js";
+import {
   workbenchCommand,
   scanRegistrationArguments,
 } from "./support/workbench-command.js";
@@ -122,6 +126,14 @@ const complete = {
   cacheWriteInputTokens: 0,
   reasoningOutputTokens: 0,
 };
+const cost = {
+  inputTokens: 10,
+  outputTokens: 2,
+  cachedInputTokens: 0,
+  cacheWriteInputTokens: 0,
+  model: "test",
+  estimatedUsd: 0.25,
+};
 
 type Thread = [id: string, path: string, cwd?: string, createdAt?: number];
 
@@ -224,14 +236,6 @@ test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/flock"))(
       JSON.stringify({ scanId, repository, count: 3 }),
     );
     const bundled = await nodeReader(scan);
-    const cost = {
-      inputTokens: 10,
-      outputTokens: 2,
-      cachedInputTokens: 0,
-      cacheWriteInputTokens: 0,
-      model: "test",
-      estimatedUsd: 0.25,
-    };
     expect(
       await bundled("bundled", [
         "update-progress",
@@ -333,6 +337,42 @@ test.skipIf(process.platform !== "linux")(
       coverage: "unavailable",
       warnings: expect.arrayContaining(["rollout_unavailable"]),
     });
+  },
+);
+
+test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/flock"))(
+  "a completion retry excludes later usage on the same thread while live reads include it",
+  async () => {
+    const scan = await setup("owner");
+    const scanId = scan.readArgs[2]!;
+    await copyRegisteredDraft(join(scan.root, "scan"), scanId);
+    await completeFixtureScans(scan.env, [{ scanId }]);
+    using db = new Database(
+      join(scan.env.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
+    );
+    const end = "2026-01-01T00:00:01Z";
+    db.query(
+      "UPDATE scans SET continuation_thread_id='owner', completed_at=?",
+    ).run(end);
+    const path = join(scan.root, "owner.jsonl");
+    indexRollouts(scan.native, [["owner", path]]);
+    await appendRecords(path, [
+      { type: "session_meta", payload: { id: "owner" } },
+      { ...token(10, 2), timestamp: end },
+      token(30, 4),
+    ]);
+    const bundled = await nodeReader(scan);
+    expect(await bundled("bundled")).toMatchObject(counts(30, 4));
+    const retry = await bundled("bundled", [
+      "complete-scan",
+      "--scan-id",
+      scanId,
+      "--cost-json",
+      JSON.stringify(cost),
+    ]);
+    expect(retry.scan.cost).toEqual(cost);
+    expect(retry.scan.usage).toMatchObject({ ...complete, ...counts(10, 2) });
+    expect(retry.scan.usage).not.toHaveProperty("warnings");
   },
 );
 

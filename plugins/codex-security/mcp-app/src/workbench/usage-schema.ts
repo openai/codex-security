@@ -120,7 +120,7 @@ const estimate = z
     estimatedUsd: z.number().nonnegative(),
   })
   .refine(withinInput);
-export const recordedEstimate = z.object(estimate.shape).refine(withinInput);
+export const recordedEstimate = estimate.strip();
 const stored = z
   .strictObject({
     usage: z.discriminatedUnion("coverage", [unavailable, measured]),
@@ -139,7 +139,7 @@ export function parseScanCost(value?: string): {
   let parsed: unknown;
   try {
     if (value.startsWith("\ufeff")) throw new SyntaxError();
-    parsed = parseUsageJson(Buffer.from(value), true);
+    parsed = parseUsageJson(value, true);
   } catch (error) {
     if (error instanceof UsageError) throw error;
     throw new Error("Scan cost must be a valid JSON object.");
@@ -160,15 +160,6 @@ export function parseScanCost(value?: string): {
 export function encodeScanCost(
   fields: ReturnType<typeof mergeScanUsageFields>,
 ): string {
-  if (!("usage" in fields)) return JSON.stringify(estimate.parse(fields));
-  if (!stored.safeParse(fields).success)
-    throw new Error("Scan cost includes invalid measured token usage.");
-  return JSON.stringify(fields, (_key, value: unknown) => {
-    if (
-      typeof value === "bigint" ||
-      (typeof value === "number" && !Number.isFinite(value))
-    )
-      throw new UsageError();
-    return value;
-  });
+  if (!stored.safeParse(fields).success) throw new UsageError();
+  return JSON.stringify(fields);
 }

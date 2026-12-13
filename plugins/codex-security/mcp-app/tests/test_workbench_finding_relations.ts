@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { importSource } from "./import-module.ts";
-import { expectedResult } from "./support/expected.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import { open } from "./workbench-database-fixture.ts";
 
@@ -62,18 +61,84 @@ test("paged relations follow recurring identities and confirmed links in both di
     }),
   );
 
-  function compare(index: number) {
+  const link = (
+    occurrenceId: keyof typeof times,
+    reason = "The findings share a stable identity or a previously confirmed link.",
+  ) => ({
+    scanId: occurrenceId,
+    occurrenceId,
+    findingId: occurrenceId === "d" ? "a" : occurrenceId,
+    title: occurrenceId + "\0title",
+    reason,
+  });
+  const known = (last: "c" | "d", ...matches: ReturnType<typeof link>[]) => ({
+    matches,
+    knownSince: times.a,
+    knownScanIds: ["a", last],
+  });
+  const separate = {
+    scanId: "c",
+    occurrenceId: "x",
+    findingId: "x",
+    title: "separate",
+    reason: "different\0control",
+  };
+  const x = { related: [link("d", "different\0control")] };
+
+  function compare(expected: [keyof typeof times, string, object][]) {
     const results = Object.entries(times).map(([scan, started]) => {
       const ids = scan === "c" ? ["c", "x"] : [scan];
       const page = findingRelations(db, scan, started, ids);
       assert.ok(page);
       return [scan, started, Object.fromEntries(page)];
     });
-    assert.deepEqual(results, expectedResult("finding-relations")[index]);
+    assert.deepEqual(results, expected);
   }
-  compare(0);
+  compare([
+    [
+      "a",
+      times.a,
+      { a: known("c", link("b", "direct"), link("c"), link("d")) },
+    ],
+    [
+      "b",
+      times.b,
+      { b: known("c", link("a", "direct"), link("c", "bridge"), link("d")) },
+    ],
+    [
+      "c",
+      times.c,
+      { c: known("c", link("a"), link("b", "bridge"), link("d")), x },
+    ],
+    [
+      "d",
+      times.d,
+      {
+        d: {
+          ...known("c", link("a"), link("b"), link("c")),
+          related: [separate],
+        },
+      },
+    ],
+  ]);
+
+  // Removing the bridge makes the previously redundant c ↔ d relation visible.
   db.exec("DELETE FROM scan_comparison_matches WHERE before_scan_id='b'");
-  compare(1);
+  compare([
+    ["a", times.a, { a: known("d", link("b", "direct"), link("d")) }],
+    ["b", times.b, { b: known("d", link("a", "direct"), link("d")) }],
+    ["c", times.c, { c: { related: [link("d", "already linked")] }, x }],
+    [
+      "d",
+      times.d,
+      {
+        d: {
+          ...known("d", link("a"), link("b")),
+          related: [link("c", "already linked"), separate],
+        },
+      },
+    ],
+  ]);
 
   db.exec(
     "INSERT INTO scan_comparison_matches VALUES ('d','c','a','x','wrong owner')",
