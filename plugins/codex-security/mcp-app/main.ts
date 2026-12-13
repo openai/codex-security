@@ -46,13 +46,16 @@ async function main(): Promise<void> {
 }
 
 main().catch((error) => {
+  const deep = process.argv.includes("--deep-scan-engine");
+  if (deep && error instanceof Error && process.connected)
+    process.send?.({ event: "deep_scan.failed", stack: error.stack }, () => {});
   console.error(
-    process.argv.includes("--deep-scan-engine")
+    deep
       ? "Codex Security Deep Scan failed:"
       : process.argv.includes("--artifact-writer")
         ? "Codex Security artifact writer failed to start:"
         : "Codex Security MCP server failed to start:",
-    error,
+    deep && error instanceof Error ? error.message : error,
   );
   process.exitCode = 1;
 });

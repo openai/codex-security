@@ -890,7 +890,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
       GIT_REPLACE_REF_BASE: "refs/replace/",
     };
     const record = join(dir.path, "scan.json");
-    const tryCommit = (severity: string) =>
+    const tryCommit = (severity: string, ...flags: string[]) =>
       runCommand(
         "git",
         [
@@ -899,6 +899,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
           "-c",
           "user.email=fixture@example.test",
           "commit",
+          ...flags,
           "--allow-empty",
           "--no-gpg-sign",
           "-qm",
@@ -953,6 +954,24 @@ CodexSecurity.prototype.run = async (repository, options) => {
     const commit = await tryCommit("low");
     expect(commit.status, commit.stderr).toBe(0);
     expect(git(root, "show", "HEAD:tracked.ts")).toBe("original");
+    git(root, "add", "tracked.ts");
+    await writeFile(tracked, "all edits\n");
+    const all = await tryCommit("low", "-a");
+    expect(all.status, all.stderr).toBe(0);
+    expect(git(root, "show", "HEAD:tracked.ts")).toBe("all edits");
+    await rm(record);
+
+    const alternate = join(gitDir, "alternate index");
+    await writeFile(alternate, await readFile(env.GIT_INDEX_FILE));
+    env.GIT_INDEX_FILE = alternate;
+    await writeFile(tracked, "ready\n");
+    expect(
+      (await runCommand("git", ["add", "tracked.ts"], { cwd: root, env }))
+        .status,
+    ).toBe(0);
+    const alternateCommit = await tryCommit("low");
+    expect(alternateCommit.status, alternateCommit.stderr).toBe(0);
+    expect(git(root, "show", "HEAD:tracked.ts")).toBe("ready");
   });
 
   testInTemporaryHome(
