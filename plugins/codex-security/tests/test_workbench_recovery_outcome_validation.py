@@ -4,12 +4,83 @@ from __future__ import annotations
 
 import copy
 import json
+import sys
+from argparse import Namespace
 
 import pytest
 from workbench_test_support import (
     read_review_state,
     review_surface,
 )
+
+
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("mode", ["standard", "deep"])
+def test_missing_report_recovery_requires_intact_inputs(publication_scan, mode, monkeypatch):
+    scan = publication_scan(mode=mode)
+    root = scan.scan_dir
+    writeup = "findings/example/example.md"
+    portfolio = "hardening/hardening.md"
+    for name in (writeup, portfolio):
+        (root / name).parent.mkdir(parents=True)
+        (root / name).write_text("Details")
+    manifest = scan.manifest()
+    manifest["hardening"] = {"portfolioPath": portfolio}
+    (root / "scan-manifest.json").write_text(json.dumps({"scan": manifest}))
+    scan.findings[0]["writeup"] = {"reportPath": writeup}
+    (root / "findings.json").write_text(json.dumps({"findings": scan.findings}))
+
+    failed = scan.fail()
+    report = root / "report.md"
+    expected = report.read_bytes()
+    report.unlink()
+    report.mkdir()
+    assert not scan.needs_recovery()
+    report.rmdir()
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "finalize_scan_contract._generate_report_projection",
+            lambda *_: pytest.fail("Reading status must not render the report"),
+        )
+        assert scan.needs_recovery()
+    assert not report.exists()
+
+    for name in (writeup, portfolio, "findings.json", *scan.manifest()["preservedSources"]):
+        path = root / name
+        hidden = path.rename(path.with_suffix(".hidden"))
+        assert not scan.needs_recovery(), name
+        hidden.rename(path)
+    checkpoint = next((root / "checkpoints").glob("*.json"))
+    original = checkpoint.read_bytes()
+    checkpoint.write_text(json.dumps({**json.loads(original), "findings": []}))
+    assert not scan.needs_recovery()
+    checkpoint.write_bytes(original)
+
+    recovered = scan.recover()
+    assert report.read_bytes() == expected
+    assert recovered["sealManifestDigest"] == failed["sealManifestDigest"]
+    assert recovered["progress"]["status"] == "failed"
+    assert not recovered["resultsRecoveryNeeded"]
+
+
+@pytest.mark.cross_platform
+def test_damaged_findings_do_not_break_triage_when_report_is_missing(publication_scan):
+    scan = publication_scan(mode="standard")
+    occurrence = scan.fail()["findings"][0]["occurrenceId"]
+    (scan.scan_dir / "report.md").unlink()
+    depth = sys.getrecursionlimit() + 1
+    (scan.scan_dir / "findings.json").write_text('{"findings":' + "[" * depth + "]" * depth + "}")
+    response = scan.api["set_finding_triage"](
+        scan.connection,
+        Namespace(
+            occurrence_id=occurrence,
+            status="closed",
+            close_reason="false_positive",
+            note="Reviewed",
+        ),
+    )
+    assert response["scan"]["findings"][0]["triage"]["status"] == "closed"
+    assert not response["scan"]["resultsRecoveryNeeded"]
 
 
 @pytest.mark.parametrize(
