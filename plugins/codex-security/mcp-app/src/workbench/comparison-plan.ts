@@ -11,7 +11,7 @@ import {
   scans,
   type Scan,
 } from "./comparison-history";
-import { posixPath } from "./comparison-result";
+import { normalizePosixPath } from "../helpers/posix-path";
 import { ComparisonUnsupported } from "./comparison-save";
 
 type Input = Record<string, unknown>;
@@ -45,7 +45,7 @@ function sites(findings: Input[]) {
       [
         finding.ruleId,
         identity.instance ?? null,
-        posixPath(path),
+        normalizePosixPath(path),
         startLine,
         endLine,
       ],

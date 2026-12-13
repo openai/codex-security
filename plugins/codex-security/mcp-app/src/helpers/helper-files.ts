@@ -11,7 +11,11 @@ import {
 } from "node:fs";
 import { dirname, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { decodePosixBytes, encodePosixPath } from "./posix-path.ts";
+import {
+  decodePosixBytes,
+  encodePosixPath,
+  normalizePosixPath,
+} from "./posix-path.ts";
 import { escapeControls } from "./json.ts";
 import {
   parsedPath,
@@ -38,20 +42,7 @@ export function filesystemErrorMessage(error: unknown): string {
 
 export function normalizePath(path: string): string {
   if (process.platform === "win32") return parsedPath(path);
-  const prefix =
-    path.startsWith("//") && !path.startsWith("///")
-      ? "//"
-      : path.startsWith("/")
-        ? "/"
-        : "";
-  // Remove empty/dot components without changing symlink-sensitive "..".
-  return (
-    prefix +
-      path
-        .split("/")
-        .filter((part) => part && part !== ".")
-        .join("/") || "."
-  );
+  return normalizePosixPath(path);
 }
 
 export const fsPath = (path: string) =>

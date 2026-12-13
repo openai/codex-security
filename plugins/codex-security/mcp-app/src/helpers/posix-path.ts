@@ -33,6 +33,23 @@ export function encodePosixPath(value: string): Buffer {
   );
 }
 
+export function normalizePosixPath(path: string): string {
+  const prefix =
+    path.startsWith("//") && !path.startsWith("///")
+      ? "//"
+      : path.startsWith("/")
+        ? "/"
+        : "";
+  // Remove empty/dot components without changing symlink-sensitive "..".
+  return (
+    prefix +
+      path
+        .split("/")
+        .filter((part) => part && part !== ".")
+        .join("/") || "."
+  );
+}
+
 export function resolvePosixPath(value: Buffer, strict = true): Buffer {
   const missing: string[] = [];
   let current = value;

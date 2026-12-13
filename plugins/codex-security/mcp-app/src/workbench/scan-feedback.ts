@@ -7,9 +7,6 @@ import { repositoryScope, scanFilter } from "./repository-scope";
 import { findingGroups, indexedScans, type ScanFilter } from "./finding-groups";
 import { resolveScanId } from "./scan-thread";
 
-const dismissal =
-  "t.status = 'closed' AND t.close_reason = 'false_positive' AND trim(t.note) != ''";
-
 // Rank every eligible occurrence before filtering. A newer, unreviewed
 // occurrence can displace an older dismissal of the same finding.
 const sources = (scope: ScanFilter) => `
@@ -44,7 +41,7 @@ const sources = (scope: ScanFilter) => `
   JOIN findings f ON f.id = r.finding_id
   JOIN finding_triage t ON t.occurrence_id = r.id
   JOIN finding_locations l ON l.id = r.location_id
-  WHERE r.rank = 1 AND ${dismissal}
+  WHERE r.rank = 1 AND t.status = 'closed' AND t.close_reason = 'false_positive' AND trim(t.note) != ''
   ORDER BY r.updated DESC, r.completed DESC, r.scan_id DESC, r.finding_id DESC`;
 
 type Preview = {
@@ -133,7 +130,7 @@ export function scanFeedback(path: string, requested: string) {
       .prepare(
         `
       SELECT json_array(s.target_id, s.target_path, s.repository_generation) AS scan,
-        s.target_path = t.current_path AS current, s.target_revision = 'unversioned' AS unversioned
+        s.target_path = t.current_path AS current
       FROM scans s LEFT JOIN security_targets t ON t.id = s.target_id
       WHERE s.id = ?`,
       )

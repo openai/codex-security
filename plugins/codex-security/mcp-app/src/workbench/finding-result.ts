@@ -36,9 +36,7 @@ export function previewLocations(
         : { absolutePath: truncateUtf8(absolute, 4096) }),
     });
   }
-  const sourceExcerpt = source.excerpt(citations);
-  if (sourceExcerpt === undefined) return;
-  return { locations, sourceExcerpt };
+  return { locations, sourceExcerpt: source.excerpt(citations) };
 }
 
 export function renderFindings(
@@ -93,14 +91,12 @@ export function renderFindings(
       row.details_json,
       assignedAction === "generate" || assignedAction === "verify",
     );
-    const preview = previewLocations(
+    const { locations, sourceExcerpt } = previewLocations(
       source,
       sites
         .all(row.id)
         .map((site) => parseJson(String(site.location)) as Location),
     );
-    if (!preview) return;
-    const { locations, sourceExcerpt } = preview;
     const paths = artifactPaths(scanDir, details);
     if (!paths) return;
     const decision = triage.get(row.id);
