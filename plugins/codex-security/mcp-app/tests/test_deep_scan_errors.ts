@@ -26,13 +26,17 @@ test("only policy failures from completed parent turns stop a scan", () => {
   const fallback =
     "Error running remote compact task: The input was rejected by the content policy.";
   for (const [code, message, expected] of [
+    ["cyber_policy", "", "cyber_policy"],
+    ["other", "", undefined],
     ["cyber_policy", "Synthetic refusal", "Synthetic refusal"],
     ["bio_policy", "Synthetic refusal", "Synthetic refusal"],
     ["misalignment_policy_violation", "Synthetic refusal", "Synthetic refusal"],
     ["invalid_prompt", fallback, fallback],
+    ["invalid_prompt", fallback + "\n", fallback + "\n"],
     ["invalid_prompt", "Content policy violation", "Content policy violation"],
     ["invalid_prompt", "Command failed: " + fallback, undefined],
     ["policy_capacity_unavailable", fallback, undefined],
+    ["policy_capacity_unavailable", fallback + "\n", undefined],
   ]) {
     assert.equal(
       parentPolicyRefusal({ codex_error_info: code, message }),
@@ -47,6 +51,7 @@ test(function testNativeTurnFailureClassification() {
     "Request blocked by a safety policy violation.",
     "This content was flagged for possible biological risk.",
     "This content was flagged for possible cybersecurity risk.",
+    "This content was flagged for possible cybersecurity risk. ",
     "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. To get authorized for security work, join the Trusted Access for Cyber program: https://chatgpt.com/cyber",
     "This content was flagged for potentially high-risk cyber activity.",
     "This request has been flagged for possible biological risk.",

@@ -7,10 +7,59 @@ import { registerMcp } from "./cli-mcp.js";
 
 const cliName = "codex-security";
 const formats = ["toon", "json", "yaml", "md", "jsonl"] as const;
-export const cliOutputFormats = (
+export function cliOutputFormats(
   dependencyReport: boolean,
-): readonly string[] => (dependencyReport ? [...formats, "html"] : formats);
+  commandPath = "",
+  json = true,
+): readonly string[] {
+  if (dependencyReport) return [...formats, "html"];
+  const scan = ["scan", "scan import", "scans resume", "scans rerun"].includes(
+    commandPath,
+  );
+  return formats.filter(
+    (value) => (json || !isJsonFormat(value)) && (!scan || value !== "md"),
+  );
+}
+
 export const completionShell = z.enum(["bash", "fish", "nushell", "zsh"]);
+
+export function supportsJsonOutput(
+  commandPath: string,
+  argv: readonly string[],
+) {
+  if (commandPath === "validate")
+    return argv.some((arg) => arg === "--scan" || arg.startsWith("--scan="));
+  return commandPath !== "logout" && commandPath !== "login";
+}
+
+// Incur's Bash hook already enables native file completion. The other
+// shells need registrations that allow files when there are no candidates.
+function registerShell(shell: z.infer<typeof completionShell>, name: string) {
+  const fn = `_incur_complete_${name.replaceAll("-", "_")}`;
+  switch (shell) {
+    case "bash":
+      return Completions.register(shell, name);
+    case "fish":
+      return `complete --keep-order --command ${name} --arguments "(COMPLETE=fish ${name} -- (commandline -opc) (commandline -ct))"`;
+    case "zsh":
+      return `#compdef ${name}
+${fn}() {
+    local items=("\${(@f)$(COMPLETE=zsh _COMPLETE_INDEX=$((CURRENT - 1)) "${name}" -- "\${words[@]}" 2>/dev/null)}")
+    if [[ -n $items ]]; then
+        _describe 'values' items -S ''
+    else
+        _files
+    fi
+}
+compdef ${fn} ${name}`;
+    case "nushell":
+      return `let ${fn} = {|spans|
+    let items = (COMPLETE=nushell ${name} -- ...$spans | from json)
+    if ($items | is-empty) { null } else { $items }
+}`;
+  }
+}
+
 const depth = z
   .number()
   .int()
@@ -92,6 +141,94 @@ const options = {
   command: { ...string, short: "c" },
   agent: { ...string, multiple: true },
 } as const;
+
+export function isJsonFormat(
+  format: string | undefined,
+): format is "json" | "jsonl" {
+  return format === "json" || format === "jsonl";
+}
+
+/** Skip recognized global options and their operands while locating a command. */
+export function firstNonGlobal(
+  argv: readonly string[],
+  start: number,
+  scan = false,
+): number {
+  let index = start;
+  while (index < argv.length) {
+    const value = argv[index]!;
+    const [flag] = value.split("=", 1);
+    if (FRAMEWORK_VALUE_OPTIONS.has(flag!)) {
+      if (
+        !value.includes("=") &&
+        (argv[index + 1] === undefined || argv[index + 1]!.startsWith("-"))
+      )
+        break;
+      index += value.includes("=") ? 1 : 2;
+    } else if (
+      INSPECTION_FLAGS.includes(value) ||
+      OUTPUT_SWITCHES.includes(scan ? value.replace(/^--no-/u, "--") : value)
+    ) {
+      index++;
+    } else break;
+  }
+  return index;
+}
+
+type Commands = NonNullable<ReturnType<typeof Cli.toCommands.get>>;
+type CommandEntry = ReturnType<Commands["get"]>;
+
+/** Resolve the same leaf and output capabilities for dispatch and completion. */
+export function selectCommand(
+  entry: CommandEntry,
+  argv: readonly string[],
+  commandIndex: number,
+): {
+  commandPath: string;
+  selected: CommandEntry;
+  selectedIndex: number;
+  unknownCommand: string | undefined;
+  optionFields: Record<string, unknown> | undefined;
+  dependencyReport: boolean;
+} {
+  const command = argv[commandIndex];
+  let commandPath = command ?? cliName;
+  let selected = entry;
+  let selectedIndex = commandIndex;
+  let unknownCommand: string | undefined;
+  while (selected && "_group" in selected) {
+    const nextIndex = firstNonGlobal(
+      argv,
+      selectedIndex + 1,
+      command === "scan",
+    );
+    const token = argv[nextIndex];
+    const next = token === undefined ? undefined : selected.commands.get(token);
+    if (!next) {
+      if (selected !== entry && token && !token.startsWith("-"))
+        unknownCommand = commandPath + " " + token;
+      selected = selected.root;
+      break;
+    }
+    commandPath += " " + token;
+    selected = next;
+    selectedIndex = nextIndex;
+  }
+  const optionFields =
+    selected && "options" in selected ? selected.options?.shape : undefined;
+  // The report-file option marks the exploitability operations that publish a
+  // completed report (check and run finalize).
+  const dependencyReport =
+    command === "exploitability" && !!optionFields?.["reportFile"];
+  return {
+    commandPath,
+    selected,
+    selectedIndex,
+    unknownCommand,
+    optionFields,
+    dependencyReport,
+  };
+}
 
 function integrationGroups(
   cli: Cli.Cli,
@@ -198,7 +335,7 @@ function integrationGroups(
     })
     .command("add", {
       description:
-        "Register the read-only info tool with detected clients. Use --agent NAME or --all when no clients are detected. Amp supports user scope only.",
+        "Register the read-only info tool with detected clients. Defaults to absolute paths for the current runtime and CLI. Use --agent NAME or --all when no clients are detected. Amp supports user scope only.",
       options: z.object({
         agent: z
           .array(z.string().min(1))
@@ -239,7 +376,6 @@ function integrationGroups(
         const result = await registerMcp(
           cliName,
           options,
-          cliOptions.mcp ? (cliOptions.mcp.command ?? "") : "",
           projectScope(options),
         );
         if (plain)
@@ -277,12 +413,26 @@ export function completeCli(
   const words = argv[0] === "--" ? argv.slice(1) : [...argv];
   if (words.length === 0)
     return [cliName, ...(cliOptions.aliases ?? [])]
-      .map((name) => Completions.register(shell, name))
+      .map((name) => registerShell(shell, name))
       .join("\n");
   const index = Number(process.env["_COMPLETE_INDEX"] ?? words.length - 1);
   if (!Number.isSafeInteger(index) || index < 0 || index > words.length)
     return "";
-  const before = words.slice(0, index);
+  // Bash splits --name=value in COMP_WORDS. Rejoin complete options on
+  // either side of the cursor, leaving the word being replaced alone.
+  function context(start: number, end: number) {
+    const args = words.slice(start, end);
+    if (shell === "bash") {
+      for (let i = 0; i + 2 < args.length; i++) {
+        if (args[i] === "--") break;
+        if (args[i]!.startsWith("--") && args[i + 1] === "=")
+          args.splice(i, 3, `${args[i]}=${args[i + 2]}`);
+      }
+    }
+    return args;
+  }
+  const before = context(0, index);
+  if (before.includes("--")) return Completions.format(shell, []);
   let current = words[index] ?? "";
   // Replace the entire word unless Bash split off the equals sign.
   let prefix = current.match(/^--[\w-]+=/u)?.[0];
@@ -300,22 +450,33 @@ export function completeCli(
   }
   integrationGroups(cli, cliOptions).register();
   const commands = Cli.toCommands.get(cli)!;
-  const complete = (value: string, reportFormat = false) =>
-    Completions.complete(
-      commands,
-      undefined,
-      [...before, value],
-      before.length,
-      {
-        schema: z.object({ format: z.enum(cliOutputFormats(reportFormat)) }),
-      },
+  let formats = cliOutputFormats(false);
+  if (before.at(-1) === "--format") {
+    // The command or its options can follow the cursor. Leave out the
+    // format being edited and any literal arguments after the terminator.
+    const args = [...before.slice(1, -1), ...context(index + 1, words.length)];
+    const end = args.indexOf("--");
+    if (end !== -1) args.length = end;
+    const commandIndex = firstNonGlobal(args, 0, true);
+    const command = args[commandIndex];
+    const { commandPath, dependencyReport } = selectCommand(
+      commands.get(command ?? ""),
+      args,
+      commandIndex,
     );
-  // Only report-producing operations offer HTML as an output format.
-  const reportFormat =
-    before.at(-1) === "--format" &&
-    before.includes("exploitability") &&
-    complete("--report-file").some(({ value }) => value === "--report-file");
-  const candidates = complete(current, reportFormat);
+    formats = cliOutputFormats(
+      dependencyReport,
+      commandPath,
+      supportsJsonOutput(commandPath, args),
+    );
+  }
+  const candidates = Completions.complete(
+    commands,
+    undefined,
+    [...before, current],
+    before.length,
+    { schema: z.object({ format: z.enum(formats) }) },
+  );
   if (prefix === undefined) return Completions.format(shell, candidates);
   return Completions.format(
     shell,
@@ -355,7 +516,8 @@ export async function serveIntegration(
     ];
     if (extra.length)
       throw new Error("Unexpected positional argument for completions.");
-    if (shell !== undefined && !completionShell.safeParse(shell).success)
+    const parsed = completionShell.safeParse(shell);
+    if (shell !== undefined && !parsed.success)
       throw new Error(
         `Unknown shell. Supported: ${completionShell.options.join(", ")}.`,
       );
@@ -374,6 +536,13 @@ export async function serveIntegration(
       return true;
     }
     if (!manifest) {
+      if (
+        parsed.success &&
+        !argv.some((arg) => INSPECTION_FLAGS.includes(arg))
+      ) {
+        output.stdout?.(completeCli(cli, cliOptions, parsed.data, []) + "\n");
+        return true;
+      }
       await cli.serve([...argv, ...literalArgs], output);
       return true;
     }

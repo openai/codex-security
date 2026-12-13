@@ -143,6 +143,21 @@ def inventory_npm(manifests, packages, sources):
     return npm
 
 
+def check_native_inventory(native, records):
+    """Match the staged native files, including the MCP addon only in legacy images."""
+    vendor = APP + "node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/"
+    required = {
+        vendor + "bin/codex", vendor + "bin/codex-code-mode-host",
+        vendor + "codex-resources/bwrap", vendor + "codex-path/rg",
+        APP + "node_modules/@napi-rs/canvas-linux-x64-gnu/skia.linux-x64-gnu.node",
+    }
+    legacy = APP + SCANNER + "/_bundled_plugin/mcp/native/linux-x64-gnu/unix.node"
+    check(native.keys() - {legacy} == required, "Unknown native runtime layout")
+    check(all(p["source"].startswith("https://github.com/") for p in records), "Unknown native runtime source")
+    declared = {APP + p["path"]: p["sha256"] for p in records}
+    check(len(records) == len(declared) and declared == native, "Native files differ from source inventory")
+
+
 def inventory_tokenizer(manifests, bom):
     """Return the bundled tokenizer's verified CycloneDX components.
 
@@ -226,9 +241,7 @@ def verify(archive, lock):
     src = json.loads(raw[SOURCES])
     npm = inventory_npm(manifests, json.loads(raw[APP+"package-lock.json"])["packages"], src["npm"])
     records = src["native_executables_and_addons"]
-    check(len(records) == 6 and all(p["source"].startswith("https://github.com/") for p in records),
-          "Unknown native runtime source")
-    check({APP+p["path"]:p["sha256"] for p in records} == native, "Native files differ from source inventory")
+    check_native_inventory(native, records)
     components = {"image_manifest":index["digest"], "platform":"linux/amd64", "apk_repository":WOLFI,
         "apk_trust_sha256":key_hashes, "apk_count":len(apks), "installed_apks":apks,
         "npm_package_count":len(npm), "installed_npm":npm, "bundled_native":records,

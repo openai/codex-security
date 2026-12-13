@@ -191,11 +191,21 @@ test("saved validation polls receipts after edits but cannot upload for a replac
     source = "example/replacement";
     createRepository(fixture.repository, source);
     calls.length = 0;
-    const swapped = createCliTest(main);
-    expect(await swapped.runCli(args, current), swapped.stderr.text()).toBe(1);
-    expect(JSON.parse(swapped.stdout.text()).items[0].unavailable).toMatch(
-      /checkout path was replaced/,
-    );
+    for (const format of ["json", "jsonl"]) {
+      const swapped = createCliTest(main);
+      expect(
+        await swapped.runCli(
+          [...args.slice(0, -1), "--format", format, "--full-output"],
+          current,
+        ),
+        swapped.stderr.text(),
+      ).toBe(1);
+      const result = JSON.parse(swapped.stdout.text());
+      expect(result.ok).toBe(false);
+      expect(result.data.items[0].unavailable).toMatch(
+        /checkout path was replaced/,
+      );
+    }
     expect(calls).toEqual([]);
   } finally {
     if (previous === undefined) delete process.env["CODEX_SECURITY_STATE_DIR"];
@@ -272,7 +282,7 @@ test("saved patch and verification tasks receive complete sealed evidence and li
             join(fixture.repository, "src", "extract.py"),
             "fixed",
           );
-          received.push(completePatch(output));
+          received.push(completePatch(output, { files: ["src/extract.py"] }));
         } else {
           received.push(
             ...JSON.parse(output!.appServer!.prompt.split("\n").at(-1)!),
@@ -366,7 +376,7 @@ test("patch rechecks files against the workbench's identity and digest before st
   const current = dependencies({
     onWorkbench: () => ({ scan }),
     onCodex: (_args, output) => {
-      completePatch(output, { status: "no_change", files: [] });
+      completePatch(output);
       return 0;
     },
   });

@@ -1,4 +1,11 @@
-import { lstat, mkdir, readFile, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  readFile,
+  realpath,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { Octokit } from "@octokit/core";
 import { afterEach, describe, expect, mock, test } from "bun:test";
@@ -274,20 +281,44 @@ describe("bulk scan repository discovery", () => {
     },
   );
 
-  test("rejects an existing scan without replacing its inventory", async () => {
-    const root = await temporaryDirectory();
-    const output = join(root, "existing-results");
-    const inventory = join(output, "repositories.csv");
-    await mkdir(output);
-    await writeFile(inventory, "do not overwrite\n");
-    const { dependencies, prompt } = wizard(root);
-    prompt.input = async () => "./existing-results";
+  test.each(["repositories.csv", "manifest.json", "results.jsonl"])(
+    "rejects an existing scan containing %s",
+    async (name) => {
+      const root = await temporaryDirectory();
+      const output = join(root, "existing-results");
+      const inventory = join(output, name);
+      await mkdir(output);
+      await writeFile(inventory, "do not overwrite\n");
+      const { dependencies, prompt } = wizard(root);
+      prompt.input = async () => "./existing-results";
 
-    await expect(runBulkScanWizard(dependencies)).rejects.toThrow(
-      "already contains a repository list or scan",
-    );
-    expect(await readFile(inventory, "utf8")).toBe("do not overwrite\n");
-  });
+      await expect(runBulkScanWizard(dependencies)).rejects.toThrow(
+        "already contains a repository list or scan",
+      );
+      expect(await readFile(inventory, "utf8")).toBe("do not overwrite\n");
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "writes the inventory under the physical parent of an output alias",
+    async () => {
+      const root = await realpath(await temporaryDirectory());
+      const parent = join(root, "physical");
+      await mkdir(join(parent, "child"), { recursive: true });
+      await symlink(join(parent, "child"), join(root, "alias"));
+      const { dependencies, prompt } = wizard(root);
+      prompt.input = async () => "alias/../campaign";
+      const result = await runBulkScanWizard(dependencies);
+      expect(result?.inputPath).toBe(
+        join(parent, "campaign", "repositories.csv"),
+      );
+      expect(await readFile(result!.inputPath, "utf8")).toContain(REVISION);
+      await expect(lstat(join(root, "campaign"))).rejects.toHaveProperty(
+        "code",
+        "ENOENT",
+      );
+    },
+  );
 
   test("requires an interactive terminal and honors cancellation", async () => {
     const root = await temporaryDirectory();

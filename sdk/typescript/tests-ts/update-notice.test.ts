@@ -33,7 +33,11 @@ const info = ["info", "--json"];
 
 test("interactive update checks read the latest tag from the selected registry and keep JSON clean", async () => {
   for (const registry of [undefined, "https://registry.example.test/npm"]) {
-    const environment = { npm_command: "exec", npm_config_registry: registry };
+    const environment = {
+      npm_command: "exec",
+      npm_config_registry: registry,
+      NPM_CONFIG_UPDATE_NOTIFIER: "true",
+    };
     const fetch = mock(async (_url: unknown) =>
       Response.json({ version: "0.2.0" }),
     );
@@ -308,11 +312,17 @@ test("only a strictly newer valid release produces a notice", async () => {
 test("disabled notices, noninteractive output and metadata skip registry calls", async () => {
   const check = mock(async () => notice);
   const deps = dependencies({ onUpdateCheck: check });
+  await using dir = await scopedTemporaryDirectory("offline-init-");
   await createCliTest(main).runCli(info, deps);
   const cli = createCliTest(main, { stderr: true });
   for (const args of [
     ["--help"],
     ["--version"],
+    ["init", join(dir.path, "config.yaml")],
+    ["init", join(dir.path, "config.json"), "--json"],
+    ["scan", "--dry-run=true"],
+    ["scan", "--dryRun"],
+    ["scan", "--dryRun=true"],
     ["scan", "--dry-run"],
     ["info", "--workers"],
   ])
@@ -321,6 +331,9 @@ test("disabled notices, noninteractive output and metadata skip registry calls",
     { CODEX_SECURITY_NO_UPDATE_NOTICE: "1" },
     { NO_UPDATE_NOTIFIER: "1" },
     { npm_config_update_notifier: "false" },
+    { NPM_CONFIG_UPDATE_NOTIFIER: "false" },
+    { Npm_Config_Update_Notifier: "false" },
+    { npm_config_update_notifier: "true", NPM_CONFIG_UPDATE_NOTIFIER: "false" },
     { CI: "true" },
   ]) {
     await cli.runCli(info, dependencies({ onUpdateCheck: check, environment }));

@@ -294,7 +294,7 @@ describe("canonical scan contract", () => {
       "target_sha256_example",
     );
     expect(contract.findings.findings[0]?.severity.level).toBe("high");
-    expect(contract.review).toEqual({ excludedPaths: [] });
+    expect(contract.review).toEqual({ excludedPaths: [], deferredCount: 0 });
     expect(contract.findings.scanId).toBe(contract.manifest.scan.id);
   });
 
@@ -707,7 +707,8 @@ describe("canonical scan contract", () => {
     await saveAndSeal("coverage");
     const sealedBytes = await readFile(coveragePath);
 
-    await load(scanDir);
+    const contract = await load(scanDir);
+    expect(contract.review).toEqual({ excludedPaths: [], deferredCount: 1 });
     expect(await readFile(coveragePath)).toEqual(sealedBytes);
   });
 

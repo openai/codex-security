@@ -34,6 +34,7 @@ import {
   type ScanTokenUsage,
 } from "./cost-model.js";
 import {
+  formatComponentFailures,
   formatComponentSummary,
   formatDeepScanReviews,
   formatItemCount,
@@ -499,7 +500,9 @@ export class ScanDashboard {
         dashboard.#startedAt = this.#options.clock.now();
         dashboard.setStage("Preparing scan");
       } else if (receipt.status !== "pending") {
-        const status = COMPONENT_STATUS[receipt.status];
+        const status = receipt.notStarted
+          ? "Not started"
+          : COMPONENT_STATUS[receipt.status];
         dashboard.#componentReviews = null;
         dashboard.#finishedAt = this.#options.clock.now();
         dashboard.setStage(status);
@@ -869,11 +872,18 @@ export class ScanDashboard {
             ...(this.#budget === null
               ? []
               : [
-                  `  BUDGET   Raise total USD limit: ${this.#budget.input}_`,
-                  `           ${this.#budget.error || "Scan running. Enter blank/Esc keeps limit."}`,
+                  budgetField(this.#budget.input, width),
+                  width < 54
+                    ? this.#budget.error.replace(
+                        "Enter a finite total",
+                        "Total must be",
+                      ) || "Enter blank/Esc keeps limit"
+                    : `           ${this.#budget.error || "Scan running. Enter blank/Esc keeps limit."}`,
                 ]),
           ]),
-      `  TIME     ${time}  ·  ${this.#budget === null ? scrollStatus : "Enter to apply · Ctrl+C to exit"}`,
+      this.#budget !== null && width < 45
+        ? "Enter apply · Ctrl+C exit"
+        : `  TIME     ${time}  ·  ${this.#budget === null ? scrollStatus : "Enter to apply · Ctrl+C to exit"}`,
     ]);
   }
 
@@ -955,8 +965,16 @@ export class ScanDashboard {
     this.#refresh();
   }
 
+  #compactComponents(costLines: string[]): boolean {
+    return (
+      this.#width() < 60 || (this.#stream.rows ?? 24) < 11 + costLines.length
+    );
+  }
+
   #componentRows(costLines = this.#componentCostLines()): number {
-    return Math.max(1, (this.#stream.rows ?? 24) - 10 - costLines.length);
+    return this.#compactComponents(costLines)
+      ? 1
+      : (this.#stream.rows ?? 24) - 10 - costLines.length;
   }
 
   #componentFrame(): string {
@@ -981,7 +999,9 @@ export class ScanDashboard {
         const status =
           receipt.status === "started"
             ? dashboard.#stage
-            : COMPONENT_STATUS[receipt.status];
+            : receipt.notStarted
+              ? "Not started"
+              : COMPONENT_STATUS[receipt.status];
         return { receipt, status, progress };
       });
     const progressWidth = Math.max(
@@ -1030,6 +1050,9 @@ export class ScanDashboard {
     const count = (status: ComponentReceipt["status"]) =>
       this.#components.filter(({ receipt }) => receipt.status === status)
         .length;
+    const notStarted = this.#components.filter(
+      ({ receipt }) => receipt.notStarted,
+    ).length;
     const selected = this.#components[this.#selectedComponent]?.receipt;
     const findings =
       this.#componentSummary ??
@@ -1039,11 +1062,38 @@ export class ScanDashboard {
           0,
         ),
       );
+    if (this.#compactComponents(costLines)) {
+      const height = Math.max(1, this.#stream.rows ?? 24);
+      const item = visible[0];
+      const heading = [
+        `COMPONENTS  ${count("completed")} done · ${count("started")} running`,
+        `${count("pending")} queued · ${formatComponentFailures(count("failed"), notStarted)}`,
+        ...(item === undefined
+          ? [this.#stage]
+          : [
+              `› ${first + 1}/${this.#components.length} ${item.receipt.name}`,
+              `${item.status} · ${item.progress}`,
+              `Findings: ${item.receipt.findingCount ?? "—"}`,
+              ...(this.#showCost ? [`Cost: ${costs[first]}`] : []),
+              ...(item.receipt.error ? [item.receipt.error] : []),
+            ]),
+      ];
+      const detail = [
+        ...costLines,
+        findings,
+        selected?.paths.join(", ") ?? "",
+        this.#stage,
+      ];
+      const lines = [...heading, ...detail].slice(0, height - 1);
+      while (lines.length < height - 1) lines.push("");
+      lines.push("↑↓ select · Enter view · Ctrl+C");
+      return this.#formatFrame(lines);
+    }
     const divider = `  ${"─".repeat(Math.max(0, width - 4))}`;
     return this.#formatFrame([
       `  CODEX SECURITY  ·  COMPONENTS  ·  ${basename(this.#options.repository)}`,
       divider,
-      `  ${count("completed")} complete · ${count("started")} running · ${count("pending")} queued · ${count("failed")} failed`,
+      `  ${count("completed")} complete · ${count("started")} running · ${count("pending")} queued · ${formatComponentFailures(count("failed"), notStarted)}`,
       "",
       row(" ", "Component", "Status", "Progress", "Findings", "Cost"),
       ...table,
@@ -1079,8 +1129,9 @@ export class ScanDashboard {
     let summary: string;
     if (costs.length) {
       const partial = this.#components.some(
-        ({ dashboard }) =>
-          dashboard.#cost === null || dashboard.#usageCoverage !== "complete",
+        ({ dashboard, receipt }) =>
+          !receipt.notStarted &&
+          (dashboard.#cost === null || dashboard.#usageCoverage !== "complete"),
       );
       summary = formatScanCosts(costs) + (partial ? " (partial)" : "");
     } else {
@@ -1171,23 +1222,30 @@ export class ScanDashboard {
 
   #costLines(prefix: string): string[] {
     if (!this.#showCost) return [];
-    if (
-      this.#cost === null &&
-      this.#options.maxCostUsd === undefined &&
-      estimateScanCost(
-        this.#options.model?.model,
-        { input_tokens: 0, output_tokens: 0 },
-        this.#options.pricingContext,
-      ) === null
-    ) {
-      return [];
+    const limit = this.#options.maxCostUsd;
+    let cost: string;
+    if (this.#cost === null) {
+      if (limit === undefined) {
+        if (
+          estimateScanCost(
+            this.#options.model?.model,
+            { input_tokens: 0, output_tokens: 0 },
+            this.#options.pricingContext,
+          ) === null
+        )
+          return [];
+        return wrapActivity(
+          "  COST     ",
+          this.#usageCoverage === null ? "waiting for usage" : "unavailable",
+          this.#width(),
+        );
+      }
+      cost = `— / ${formatUsd(limit)}`;
+    } else {
+      cost = formatScanCost(this.#cost);
+      if (limit !== undefined)
+        cost += `; short-context budget baseline: ${formatUsd(this.#cost.estimatedUsd)} / ${formatUsd(limit)} · ${budgetBar(this.#cost.estimatedUsd, limit)}`;
     }
-    const cost =
-      this.#cost === null
-        ? this.#options.maxCostUsd === undefined
-          ? "waiting for usage"
-          : `— / ${formatUsd(this.#options.maxCostUsd)}`
-        : `${formatScanCost(this.#cost)}${this.#options.maxCostUsd === undefined ? "" : `; short-context budget baseline: ${formatUsd(this.#cost.estimatedUsd)} / ${formatUsd(this.#options.maxCostUsd)} · ${budgetBar(this.#cost.estimatedUsd, this.#options.maxCostUsd)}`}`;
     return wrapActivity(
       "  COST     ",
       `${prefix}${cost}${this.#usageCoverage === "unavailable" ? " (usage unavailable)" : ""}`,
@@ -1753,6 +1811,30 @@ function styleLine(
 
 function formatCount(value: number): string {
   return value.toLocaleString("en-US");
+}
+
+function budgetField(input: string, width: number): string {
+  const value = terminalText(input) + "_";
+  const columns = stringWidth(value);
+  for (const label of [
+    "  BUDGET   Raise total USD limit: ",
+    "BUDGET · Total USD: ",
+    "USD: ",
+    "",
+  ]) {
+    if (label.length + columns <= width) return label + value;
+  }
+  // Keep the insertion point visible even after a long paste.
+  const segments = graphemes.segment(value);
+  let start = value.length;
+  let available = width - 1;
+  while (start > 0) {
+    const segment = segments.containing(start - 1)!;
+    available -= stringWidth(segment.segment);
+    if (available < 0) break;
+    start = segment.index;
+  }
+  return width === 1 ? "_" : "…" + value.slice(start);
 }
 
 function budgetBar(cost: number, limit: number): string {
