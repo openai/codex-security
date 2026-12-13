@@ -37,6 +37,7 @@
 - stop retries after permanent program and workspace denials ([#2808](https://github.com/openai/codex-security/pull/2808))
 - allow runner npm configuration during CLI installation ([#2557](https://github.com/openai/codex-security/pull/2557))
 - allow saved scan comparisons without model calls ([#2646](https://github.com/openai/codex-security/pull/2646))
+- collect Tenzai Test findings for local import ([#2876](https://github.com/openai/codex-security/pull/2876))
 
 </details>
 
