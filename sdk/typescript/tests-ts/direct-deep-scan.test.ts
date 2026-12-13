@@ -16,11 +16,10 @@ import {
 } from "../src/deep-scan.js";
 import { ScanCostTracker } from "../src/cost.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { writeSession } from "./support/usage-rollout.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 async function fixture() {
   const root = await temporaryDirectory();

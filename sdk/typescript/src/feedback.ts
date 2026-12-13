@@ -2,7 +2,6 @@ import { spawn } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import { configuredCodexHome, readCodexHomeConfig } from "./auth.js";
 import { definedEnvironment } from "./codex-sdk-environment.js";
 import { isConfigTable } from "./config.js";
@@ -10,6 +9,7 @@ import { CodexSecurityError } from "./errors.js";
 import {
   codexSecurityCredentialHome,
   executablePathForSpawn,
+  openCodexStdio,
   resolveCodexCommand,
   type StartCodex,
 } from "./runtime.js";
@@ -100,15 +100,17 @@ export async function sendFeedback(
     const uploaded = Promise.withResolvers<string>();
     let stderr = "";
     let stdinError: Error | undefined;
-    const closed = new Promise<void>((resolve) => {
-      child.once("close", () => {
-        uploaded.reject(
-          new CodexSecurityError(
-            stderr || "Codex exited before feedback was uploaded.",
-          ),
-        );
-        resolve();
-      });
+    const { lines, send, close } = openCodexStdio(
+      child,
+      options.signal,
+      uploaded.reject,
+    );
+    child.once("close", () => {
+      uploaded.reject(
+        new CodexSecurityError(
+          stderr || "Codex exited before feedback was uploaded.",
+        ),
+      );
     });
     child.once("error", uploaded.reject);
     child.stdin.on("error", (error: Error) => {
@@ -118,22 +120,6 @@ export async function sendFeedback(
     child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
       stderr += chunk;
     });
-    const send = (message: object) =>
-      child.stdin.write(`${JSON.stringify(message)}\n`);
-    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-    const releaseCanceledPipes = () => {
-      if (!options.signal?.aborted) return;
-      uploaded.reject(options.signal.reason);
-      if (child.exitCode === null && child.signalCode === null) return;
-      lines.close();
-      child.stdin.destroy();
-      child.stdout.destroy();
-      child.stderr.destroy();
-    };
-    options.signal?.addEventListener("abort", releaseCanceledPipes, {
-      once: true,
-    });
-    child.once("exit", releaseCanceledPipes);
     let pendingId = 1;
     lines.on("line", (line) => {
       try {
@@ -191,17 +177,7 @@ export async function sendFeedback(
           includedLogs: includeLogs,
         };
       } finally {
-        lines.close();
-        child.stdin.end();
-        child.kill();
-        const timer = setTimeout(() => child.kill("SIGKILL"), 1_000);
-        try {
-          await closed;
-        } finally {
-          clearTimeout(timer);
-          options.signal?.removeEventListener("abort", releaseCanceledPipes);
-          child.removeListener("exit", releaseCanceledPipes);
-        }
+        await close();
       }
     } catch (error) {
       options.signal?.throwIfAborted();

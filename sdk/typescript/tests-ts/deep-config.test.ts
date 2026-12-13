@@ -8,10 +8,9 @@ import {
   writeDeepScanConfig,
 } from "../src/deep-config.js";
 import { DEFAULT_DEEP_SCAN_SETTINGS } from "../src/deep-scan-defaults.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures("deep-config-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "deep-config-");
 async function fixture(contents?: string) {
   const root = await temporaryDirectory();
   const ambient = join(root, "ambient");

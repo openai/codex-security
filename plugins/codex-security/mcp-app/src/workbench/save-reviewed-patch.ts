@@ -13,12 +13,11 @@ import {
   writeFileSync,
   type BigIntStats,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { ancestors } from "../helpers/inventory-paths";
 import {
   openScanReadRoot,
-  scanParentProblem,
+  requireScanParents,
   sameVersion,
 } from "../scan-read-root";
 import { portableRelativePath } from "../contract-values";
@@ -109,11 +108,7 @@ export async function prepareReviewedPatch(
     const uid = process.geteuid?.();
     if (!directory.isWellFormed() || resolve(directory) !== directory)
       throw new Error("Invalid scan directory.");
-    if (uid !== undefined)
-      for (const parent of ancestors(dirname(directory))) {
-        const problem = scanParentProblem(lstatSync(parent), uid);
-        if (problem) throw new Error("Scan output parent " + problem + ".");
-      }
+    if (uid !== undefined) requireScanParents(directory, uid);
     const root = (reader = openScanReadRoot(directory, true));
     privateDirectory(root.verify());
     // Legacy rows have no saved pin. Validate their whole artifact set, then
