@@ -17,7 +17,7 @@ import {
 } from "./scan-executor.js";
 export type { ScanExecutor, ScanExecutionRequest } from "./scan-executor.js";
 import { realpath } from "node:fs/promises";
-import { isAbsolute, posix, relative, resolve, sep } from "node:path";
+import { isAbsolute, posix, resolve, sep } from "node:path";
 import { z } from "zod";
 import { CodexSecurity, type CodexSecuritySurface } from "./api.js";
 import { severityRubricSnapshotSchema } from "./classify-severity-records.js";
@@ -33,7 +33,7 @@ import {
   repositoryRevision,
   resolveGitRef,
 } from "./targets.js";
-import { isWithin } from "./trusted-executable.js";
+import { relativeWithin } from "./trusted-executable.js";
 
 const commitId = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
 
@@ -193,14 +193,14 @@ async function prepareHostedRepository(
       signal,
     );
     if (target === null) throw missingScope(path);
-    if (!isWithin(repository, target))
+    const local = relativeWithin(repository, target);
+    if (local === undefined)
       throw new HostedScanPreparationError(
         "scope_outside_repository",
         `${path} resolves outside the repository.`,
       );
     if (target !== selected) {
-      const canonical =
-        relative(repository, target).split(sep).join("/") || ".";
+      const canonical = local.split(sep).join("/") || ".";
       throw new HostedScanPreparationError(
         "scope_alias",
         `${path} resolves to ${canonical}. Use the canonical repository path and start a new scan.`,

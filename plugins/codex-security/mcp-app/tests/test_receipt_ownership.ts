@@ -54,6 +54,7 @@ async function fixture() {
   await mkdir(workerRoot, { recursive: true });
   const source = {
     id: "worker-1",
+    attempt: 1,
     resultPath: path.join(workerRoot, "result.json"),
   };
   const worker = { root: workerRoot, repoRoot: root, scanId, layout: "worker" };

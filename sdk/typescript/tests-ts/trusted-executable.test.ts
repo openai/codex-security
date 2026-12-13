@@ -21,13 +21,9 @@ import { bundledCodexSdkEnvironment } from "../src/codex-sdk-environment.js";
 import { resolveCodexCommand } from "../src/runtime.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { nodeCommand } from "./support/shell.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
-  "trusted-executable-",
-);
-
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "trusted-executable-");
 
 const windows = process.platform === "win32";
 const posix = test.skipIf(windows);
