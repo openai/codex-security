@@ -101,17 +101,21 @@ export class ScanInterruptedError extends CodexSecurityError {
 export class ScanCostLimitExceededError extends ScanInterruptedError {
   public readonly maxCostUsd: number;
   public readonly cost: Readonly<ScanCost>;
+  /** @internal Whether the final usage confirms this estimate. */
+  public readonly costComplete: boolean;
 
   public constructor(
     maxCostUsd: number,
     cost: Readonly<ScanCost>,
     scanDir: string,
+    complete = true,
   ) {
     super(
-      `Scan stopped: short-context budget baseline ${formatUsd(cost.estimatedUsd)} exceeded the ${formatUsd(maxCostUsd)} limit; estimated cost ${formatScanCost(cost)}; scan output directory: ${scanDir}.`,
+      `Scan stopped: short-context budget baseline ${formatUsd(cost.estimatedUsd)} exceeded the ${formatUsd(maxCostUsd)} limit; estimated cost ${formatScanCost(cost)}${complete ? "" : " (partial, total unknown)"}; scan output directory: ${scanDir}.`,
       scanDir,
     );
     this.maxCostUsd = maxCostUsd;
     this.cost = cost;
+    this.costComplete = complete;
   }
 }

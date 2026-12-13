@@ -194,6 +194,7 @@ test("static verification keeps the CLI verdict and rejects contradictory well-f
 test.each([
   { status: "verified", verification: undefined },
   { status: "no_change", verification: " " },
+  { status: "verified", verification: "\x1b[0m" },
   { status: "blocked", reason: undefined },
   { status: "failed", reason: " " },
   {

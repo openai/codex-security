@@ -34,6 +34,8 @@ async function runQueued(
   concurrency: number,
   signal?: AbortSignal,
 ): Promise<void> {
+  // Pop the fixed batch in input order without shifting every remaining job.
+  pending.reverse();
   let failure: { error: unknown } | undefined;
   await new Promise<void>((resolve) => {
     let running = 0;
@@ -53,7 +55,7 @@ async function runQueued(
         !signal?.aborted &&
         running < concurrency
       ) {
-        const job = ready.shift() ?? pending.shift();
+        const job = ready.shift() ?? pending.pop();
         if (job === undefined) break;
         running++;
         void run(job);
@@ -109,10 +111,14 @@ export function contradictionFreeSubgroups(
   const clusters = new Map<string, Cluster>();
   for (const [index, id] of findingIds.entries())
     clusters.set(id, { index, members: [id], support: null, conflicts: null });
+  // Repeated IDs retain their first map position but take their last index.
+  const inIndexOrder = clusters.size === findingIds.length;
+  let maxGain = 0;
   for (const [a, b] of samePairs) {
     const left = clusters.get(a)!;
     const right = clusters.get(b)!;
     const weight = (left.support?.get(right) ?? 0) + 1;
+    maxGain = Math.max(maxGain, weight);
     (left.support ??= new Map()).set(right, weight);
     (right.support ??= new Map()).set(left, weight);
   }
@@ -124,13 +130,22 @@ export function contradictionFreeSubgroups(
   }
 
   // Conflicts inherited from one side can block support on the other.
-  function blocked(left: Cluster, right: Cluster): number {
-    if (!left.conflicts) return 0;
+  function blocked({ conflicts }: Cluster, right: Cluster): number {
+    if (!conflicts) return 0;
     let weight = 0;
-    for (const other of left.conflicts) {
+    // Intersect the smaller collection with the larger one.
+    const support = right.support!;
+    if (support.size < conflicts.size) {
+      for (const [other, gain] of support) {
+        if (metrics) metrics.conflictNeighborChecks++;
+        if (conflicts.has(other) && !right.conflicts?.has(other))
+          weight += gain;
+      }
+      return weight;
+    }
+    for (const other of conflicts) {
       if (metrics) metrics.conflictNeighborChecks++;
-      if (!right.conflicts?.has(other))
-        weight += right.support!.get(other) ?? 0;
+      if (!right.conflicts?.has(other)) weight += support.get(other) ?? 0;
     }
     return weight;
   }
@@ -153,6 +168,9 @@ export function contradictionFreeSubgroups(
         )
           best = { left, right, net, gain };
       }
+      // Penalties only reduce gain. Once a row reaches the upper bound,
+      // later left indices lose every tie, even if the bound is stale.
+      if (inIndexOrder && best?.net === maxGain) break;
     }
     if (!best)
       return [...clusters.values()]
@@ -167,6 +185,7 @@ export function contradictionFreeSubgroups(
     for (const [neighbor, rightWeight] of right.support!) {
       if (neighbor === left || neighbor === right) continue;
       const weight = (support.get(neighbor) ?? 0) + rightWeight;
+      maxGain = Math.max(maxGain, weight);
       support.set(neighbor, weight);
       neighbor.support!.set(left, weight).delete(right);
     }

@@ -86,6 +86,23 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
         self.assertIn(b"tmp/\\*", document)
         self.assertIn(b"Service boundaries.", document)
 
+    def test_reopen_previous_url_escaping(self) -> None:
+        self.manifest["scan"]["threatModel"] = {
+            "summary": "Service.",
+            "scope": {"includePaths": ["src/"], "summary": "https://example.com/a_b/_next"},
+        }
+        self.write_sealed_scan()
+        path = self.scan_dir / "threatmodel.md"
+        current = path.read_bytes()
+        self.assertIn(rb"a_b/_next", current)
+        earlier = current.replace(rb"a_b/_next", rb"a_b/\_next")
+        path.write_bytes(earlier)
+        self.assertEqual(FINALIZER.describe_threat_model(self.scan_dir)["path"], str(path))
+        self.assertEqual(FINALIZER.build_threat_model_export(self.scan_dir), current)
+        self.assertEqual(path.read_bytes(), earlier)
+        path.write_bytes(earlier + b"stale")
+        self.assertIsNone(FINALIZER.describe_threat_model(self.scan_dir)["path"])
+
     def test_scope_paths_distinguish_ambiguous_literals_from_empty_paths(self):
         scope = {
             "includePaths": ["a  b", "Résumé.md", "Résumé, final.md", "\U0001fae9,notes.md"],
@@ -177,6 +194,19 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
         self.assertIn("Original queue", (self.scan_dir / "threatmodel.md").read_text())
         self.assertIn(b"Updated queue", FINALIZER.build_threat_model_export(self.scan_dir))
 
+    def test_marker_only_structured_values_remain_visible(self) -> None:
+        self.manifest["scan"]["threatModel"] = {
+            "summary": "---\n",
+            "assumptions": ["*", "***", "_ _ _", ">", "~~~", "```"],
+            "assets": [" # ", "1. ", "---", "**Records**", "First\n- Nested"],
+        }
+        self.write_scan()
+        document = FINALIZER.build_threat_model_export(self.scan_dir).decode()
+        self.assertIn(r"\---", document.split("## Assets")[0])
+        for marker in self.manifest["scan"]["threatModel"]["assumptions"]:
+            self.assertIn(f"- \\{marker}\n", document)
+        self.assertIn("-  \\# \n- 1\\. \n- \\---\n- **Records**\n- First\n  - Nested", document)
+
     def test_exports_provisional_model_without_sealing_or_collapsing_summary_markdown(self) -> None:
         body = "A summary.\n\n- First boundary\n- Second boundary\n\n```text\nA -> B\n```"
         self.manifest["scan"]["threatModel"] = {"summary": body, "assets": ["Stored records"]}
@@ -202,6 +232,68 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
         self.assertIn("Private inputs stay isolated.", report)
         self.assertIn("Existing threat model", report)
         self.assertNotIn("\n# Existing threat model\n", report)
+
+    def test_diff_export_recognizes_only_current_and_exact_legacy_documents(self) -> None:
+        scan = self.manifest["scan"]
+        scan["target"]["displayName"] = "org.example/repo_name"
+        scan["threatModel"] = {
+            "summary": "See https://example.com/body_link.",
+            "scope": {
+                "includePaths": ["src/"],
+                "summary": "See https://example.com/policy_v1?q=&amp; and `code_sample`.",
+            },
+        }
+        target = scan["target"]
+        target.pop("revision")
+        target.update(kind="git_diff", baseRevision="base", headRevision="head")
+        path = self.scan_dir / "threatmodel.md"
+        revisions = b"- Diff base: base\n- Revision: head\n"
+        for fields, old_revision in [({}, "head"), ({"revision": "old"}, "old")]:
+            scan["target"] = target | fields
+            self.write_sealed_scan()
+            document = path.read_bytes()
+            self.assertIn(revisions, document)
+            self.assertEqual(FINALIZER.describe_threat_model(self.scan_dir)["path"], str(path))
+            old_header = f"- Revision: {old_revision}\n".encode()
+            legacy = document.replace(revisions, old_header)
+            self.assertIn(b"policy_v1?q=&amp;", document)
+            escaped = document.replace(b"repo_name", rb"repo\_name").replace(
+                b"policy_v1", rb"policy\_v1"
+            )
+            for stored in (legacy, escaped, escaped.replace(revisions, old_header)):
+                path.write_bytes(stored)
+                description = FINALIZER.describe_threat_model(self.scan_dir)
+                self.assertEqual(description["path"], str(path))
+            self.assertEqual(description["provenance"]["baseRevision"], "base")
+            self.assertEqual(description["provenance"]["revision"], "head")
+            self.assertEqual(FINALIZER.build_threat_model_export(self.scan_dir), document)
+            for stale in (
+                document.replace(b"Diff base: base", b"Diff base: other"),
+                document.replace(revisions, b"- Revision: wrong\n"),
+                legacy.replace(b"body_link", b"stale"),
+                escaped.replace(b"body_link", rb"body\_link"),
+                escaped.replace(b"code_sample", rb"code\_sample"),
+                escaped.replace(rb"policy\_v1", rb"policy\_v2"),
+            ):
+                path.write_bytes(stale)
+                self.assertIsNone(FINALIZER.describe_threat_model(self.scan_dir)["path"])
+
+    def test_reopen_previous_structured_markers(self) -> None:
+        self.manifest["scan"]["threatModel"] = {"summary": "---", "assets": ["#"]}
+        self.write_sealed_scan()
+        path = self.scan_dir / "threatmodel.md"
+        current = path.read_bytes()
+        self.assertIn(rb"\---", current)
+        partial = current.replace(rb"\---", b"---")
+        path.write_bytes(partial)
+        self.assertIsNone(FINALIZER.describe_threat_model(self.scan_dir)["path"])
+        earlier = partial.replace(rb"- \#", b"- #")
+        path.write_bytes(earlier)
+        self.assertEqual(FINALIZER.describe_threat_model(self.scan_dir)["path"], str(path))
+        self.assertEqual(FINALIZER.build_threat_model_export(self.scan_dir), current)
+        self.assertEqual(path.read_bytes(), earlier)
+        path.write_bytes(earlier + b"stale")
+        self.assertIsNone(FINALIZER.describe_threat_model(self.scan_dir)["path"])
 
     def test_missing_threat_model_does_not_create_placeholder(self) -> None:
         self.write_sealed_scan()
@@ -242,7 +334,7 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
             (self.scan_dir / "findings.json").read_bytes(),
         )
 
-    def test_scan_manifest_does_not_fall_back_to_an_unrelated_policy_model(self) -> None:
+    def test_scan_manifest_takes_precedence_over_policy_and_legacy_models(self) -> None:
         self.write_scan()
         self.write_json(
             "policy-draft.json",
@@ -252,12 +344,21 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
             },
         )
         FINALIZER.finalize_scan(self.scan_dir)
-        self.assertFalse((self.scan_dir / "threatmodel.md").exists())
+        legacy = self.scan_dir / "threatmodel.md"
+        self.assertFalse(legacy.exists())
         self.assert_saved_model_error(self.scan_dir, "No saved threat model")
-        (self.scan_dir / "scan-manifest.json").unlink()
-        self.assertIn(
-            b"A separate policy model.", FINALIZER.build_threat_model_export(self.scan_dir)
-        )
+        manifest = self.scan_dir / "scan-manifest.json"
+        manifest.unlink()
+        policy = FINALIZER.build_threat_model_export(self.scan_dir)
+        self.assertIn(b"A separate policy model.", policy)
+
+        manifest.symlink_to("missing-manifest.json")
+        legacy.write_text("# Earlier model\n")
+        self.assert_saved_model_error(self.scan_dir, r"scan-manifest\.json")
+        self.assertTrue(manifest.is_symlink())
+        self.assertEqual(legacy.read_text(), "# Earlier model\n")
+        manifest.unlink()
+        self.assertEqual(FINALIZER.build_threat_model_export(self.scan_dir), policy)
 
     def test_threat_model_write_failure_preserves_canonical_content(self) -> None:
         self.manifest["scan"]["threatModel"] = {"summary": "Queue ownership and boundaries."}
@@ -272,26 +373,6 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
             self.assertEqual(destination.read_text(), "unchanged")
         self.assertIn("artifacts", self.read_json("scan-manifest.json")["scan"])
         self.assertIn(b"Queue ownership", FINALIZER.build_threat_model_export(self.scan_dir))
-
-    def test_dangling_scan_manifest_does_not_select_an_unrelated_policy_model(self) -> None:
-        manifest = self.scan_dir / "scan-manifest.json"
-        manifest.symlink_to("missing-manifest.json")
-        self.write_json(
-            "policy-draft.json",
-            {
-                "documentType": "codex-security.policy-draft",
-                "threatModel": {"summary": "A separate policy model."},
-            },
-        )
-        legacy = self.scan_dir / "threatmodel.md"
-        legacy.write_text("# Earlier model\n")
-        self.assert_saved_model_error(self.scan_dir, r"scan-manifest\.json")
-        self.assertTrue(manifest.is_symlink())
-        self.assertEqual(legacy.read_text(), "# Earlier model\n")
-        manifest.unlink()
-        self.assertIn(
-            b"A separate policy model.", FINALIZER.build_threat_model_export(self.scan_dir)
-        )
 
     @unittest.skipIf(os.name == "nt", "POSIX permission modes")
     def test_model_files_remain_private_and_editable_under_restrictive_umask(self) -> None:
