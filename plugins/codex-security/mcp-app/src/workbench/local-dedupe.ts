@@ -11,7 +11,7 @@ import { decodeUtf8 } from "../helpers/utf8";
 import { iterateRows } from "./sqlite-rows";
 import { databaseEncoding, requireSqliteText } from "./database";
 import { findingTable, writeFindingState, type Finding } from "./findings";
-import { stableTargetId } from "./migrations";
+import { stableTargetId } from "./repository-migrations";
 
 interface Preparation {
   action: "prepare";

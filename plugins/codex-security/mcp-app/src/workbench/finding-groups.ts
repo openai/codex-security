@@ -3,6 +3,33 @@ import { compareCodePoints } from "../helpers/json";
 import { iterateRows } from "./sqlite-rows";
 import { scanStartKey } from "./scan-summary";
 
+// Only children have a parent, so matching an ID to itself never creates a group.
+export class FindingAliases {
+  private parents = new Map<string, string>();
+  root(id: string) {
+    while (this.parents.has(id)) {
+      const parent = this.parents.get(id)!;
+      const next = this.parents.get(parent) ?? parent;
+      this.parents.set(id, next);
+      id = next;
+    }
+    return id;
+  }
+  link(a: string, b: string) {
+    const left = this.root(a),
+      right = this.root(b);
+    if (left !== right) this.parents.set(right, left);
+  }
+  groups() {
+    const groups = Map.groupBy(this.parents.keys(), (id) => this.root(id));
+    for (const [root, group] of groups) {
+      group.push(root);
+      group.sort(compareCodePoints);
+    }
+    return [...groups.values()].sort((a, b) => compareCodePoints(a[0], b[0]));
+  }
+}
+
 export type ScanFilter = { clause: string; values: string[] };
 
 // Infer a legacy scan's group only when every saved generation for its
@@ -20,35 +47,26 @@ export function indexedScans(scope?: ScanFilter) {
   )`;
 }
 
+export const matchedOccurrences = `FROM scan_comparison_matches m
+    JOIN finding_occurrences a ON a.id=m.before_occurrence_id AND a.scan_id=m.before_scan_id
+    JOIN finding_occurrences b ON b.id=m.after_occurrence_id AND b.scan_id=m.after_scan_id`;
+
 // A comparison may connect different finding IDs through several scans.
 // Both endpoints must be in the verified repository generation.
 function matchedFindings(database: DatabaseSync, scope?: ScanFilter) {
-  const parents = new Map<string, string>();
-  function root(id: string): string {
-    while (parents.has(id)) {
-      const parent = parents.get(id)!;
-      const next = parents.get(parent) ?? parent;
-      parents.set(id, next);
-      id = next;
-    }
-    return id;
-  }
-  const key = (scope: string, id: string) => root(JSON.stringify([scope, id]));
+  const aliases = new FindingAliases();
+  const key = (scope: string, id: string) => JSON.stringify([scope, id]);
   const matches = database.prepare(`
     ${indexedScans(scope)} SELECT json_array(sa.group_key, a.finding_id, sb.group_key, b.finding_id) AS pair
-    FROM scan_comparison_matches m
-    JOIN finding_occurrences a ON a.id = m.before_occurrence_id
-    JOIN finding_occurrences b ON b.id = m.after_occurrence_id
+    ${matchedOccurrences}
     JOIN selected sa ON sa.id = a.scan_id
     JOIN selected sb ON sb.id = b.scan_id
     WHERE coalesce(sa.repository_generation = sb.repository_generation,sa.target_id = sb.target_id)`);
   for (const row of iterateRows(matches, scope?.values ?? [])) {
     const [before, a, after, b] = JSON.parse(String(row.pair)) as string[];
-    const left = key(before, a),
-      right = key(after, b);
-    if (left !== right) parents.set(right, left);
+    aliases.link(key(before, a), key(after, b));
   }
-  return key;
+  return (scope: string, id: string) => aliases.root(key(scope, id));
 }
 
 type Occurrence = {
@@ -101,16 +119,21 @@ export function findingGroups(database: DatabaseSync, scope?: ScanFilter) {
     FROM finding_occurrences o JOIN selected s ON s.id = o.scan_id
     LEFT JOIN finding_triage t ON t.occurrence_id = o.id`);
   const entries: Occurrence[] = [];
-  const targets = new Map<string, string>();
+  const owners = new Map<string, Occurrence>();
   const linked = new Set<string>();
   for (const row of iterateRows(rows, scope?.values ?? [])) {
     const entry = JSON.parse(String(row.history)) as Occurrence;
     entries.push(entry);
     if (scope || entry.recorded === null) continue;
     const key = root(entry.generation, entry.finding);
-    if (targets.has(key) && targets.get(key) !== entry.targetId)
+    const previous = owners.get(key);
+    if (
+      previous &&
+      (previous.targetId !== entry.targetId ||
+        previous.recorded !== entry.recorded)
+    )
       linked.add(key);
-    targets.set(key, entry.targetId);
+    owners.set(key, entry);
   }
   for (const entry of entries) {
     for (const time of [
@@ -126,9 +149,8 @@ export function findingGroups(database: DatabaseSync, scope?: ScanFilter) {
       times.set(time, key);
       micros.set(time, microsecondKey(key));
     }
-    // An unbound decision can follow a same-target upgrade. Once a
-    // component spans multiple targets, only recorded generations can
-    // carry decisions between them.
+    // A legacy link cannot carry a decision between different checkouts.
+    // A recorded generation can still link worktrees of that checkout.
     const component = root(entry.generation, entry.finding);
     const key = linked.has(component)
       ? JSON.stringify([

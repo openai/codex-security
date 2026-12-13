@@ -2,8 +2,8 @@ import type { DatabaseSync } from "node:sqlite";
 import { stringifyJson } from "../helpers/json";
 import { isRecord } from "../record";
 import { iterateRows } from "./sqlite-rows";
+import { FindingAliases, matchedOccurrences } from "./finding-groups";
 import {
-  FindingAliases,
   matchingInput,
   occurrences,
   repositoryMatcher,
@@ -105,9 +105,7 @@ function matchingHistory(
     database.prepare(
       `
     SELECT json_array(a.scan_id,b.scan_id,a.finding_id,b.finding_id) AS item
-    FROM scan_comparison_matches m
-    JOIN finding_occurrences a ON a.id=m.before_occurrence_id
-    JOIN finding_occurrences b ON b.id=m.after_occurrence_id
+    ${matchedOccurrences}
     WHERE m.before_scan_id IN (SELECT value FROM json_each(?))`,
     ),
     [JSON.stringify([...order.keys()])],

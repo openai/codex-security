@@ -15,8 +15,8 @@ import {
   type RepositoryScope,
 } from "./repository-scope";
 import { databaseDecoder } from "./database";
-import { microsecondKey } from "./finding-groups";
-import { scanStartKey } from "./scan-summary";
+import { FindingAliases, microsecondKey } from "./finding-groups";
+import { completionKey, scanStartKey } from "./scan-summary";
 import { resolveScanId } from "./scan-thread";
 
 export type Scan = {
@@ -169,12 +169,7 @@ export function scanOrder(a: Scan, b: Scan, byCompletion = false) {
   const key = (scan: Scan) => {
     // Saved comparison membership follows the original microsecond
     // timestamps. Completion repair retains every fractional digit.
-    if (byCompletion)
-      return (
-        scanStartKey(scan.completed ?? "") ??
-        scanStartKey(scan.started) ??
-        scanStartKey("1970-01-01T00:00:00Z")!
-      );
+    if (byCompletion) return completionKey(scan.completed, scan.started);
     const time = scanStartKey(scan.started);
     if (!time) throw new ComparisonUnsupported();
     return microsecondKey(time);
@@ -244,38 +239,6 @@ export function matchingInput(row: Occurrence): Record<string, unknown> {
   };
 }
 
-export class FindingAliases {
-  private parents = new Map<string, string>();
-  root(id: string) {
-    while (this.parents.has(id)) {
-      const next = this.parents.get(id)!;
-      if (id === next) break;
-      const parent = this.parents.get(next)!;
-      this.parents.set(id, parent);
-      id = parent;
-    }
-    return id;
-  }
-  link(a: string, b: string) {
-    const left = this.root(a),
-      right = this.root(b);
-    this.parents.set(left, left);
-    this.parents.set(right, left);
-  }
-  groups() {
-    const groups = new Map<string, string[]>();
-    for (const id of this.parents.keys()) {
-      const key = this.root(id);
-      if (!groups.has(key)) groups.set(key, []);
-      groups.get(key)!.push(id);
-    }
-    return [...groups.values()]
-      .filter((group) => group.length > 1)
-      .map((group) => group.sort(compareCodePoints))
-      .sort((a, b) => compareCodePoints(a[0], b[0]));
-  }
-}
-
 // Traverse only reachable stable finding IDs. UNION terminates cycles and
 // follows links supplied by other occurrences of the same stable finding.
 export function confirmedAliases(database: DatabaseSync, ids: string[]) {
@@ -284,7 +247,10 @@ export function confirmedAliases(database: DatabaseSync, ids: string[]) {
     CROSS JOIN finding_occurrences a ON a.finding_id=linked.id
     CROSS JOIN scan_comparison_matches m ON m.before_occurrence_id=a.id OR m.after_occurrence_id=a.id
     CROSS JOIN finding_occurrences b ON b.id=CASE WHEN m.before_occurrence_id=a.id
-      THEN m.after_occurrence_id ELSE m.before_occurrence_id END`;
+      THEN m.after_occurrence_id ELSE m.before_occurrence_id END
+    WHERE CASE WHEN m.before_occurrence_id=a.id
+      THEN m.before_scan_id=a.scan_id AND m.after_scan_id=b.scan_id
+      ELSE m.after_scan_id=a.scan_id AND m.before_scan_id=b.scan_id END`;
   const aliases = new FindingAliases();
   for (const row of iterateRows(
     database.prepare(

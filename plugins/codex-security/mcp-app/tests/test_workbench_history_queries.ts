@@ -457,22 +457,28 @@ for (const reverse of [false, true])
         db.prepare(
           "INSERT INTO finding_triage (occurrence_id,status,close_reason,note,updated_at) VALUES (?,'closed','false_positive','Reviewed',?)",
         ).run("occurrence-" + index, now);
-      const page = await findings();
-      const summaries = Object.fromEntries(
-        page.findings.map(
-          (row: {
-            occurrenceId: string;
-            knownScanIds: string[];
-            status: string;
-          }) => [row.occurrenceId, [row.knownScanIds, row.status]],
-        ),
-      );
-      assert.deepEqual(summaries, {
-        "occurrence-0": [[ids[0]], "closed"],
-        "occurrence-2": [ids.slice(1), "open"],
-        "occurrence-3": [[replaced], "closed"],
-        unmatched: [[ids[0]], "open"],
-      });
+      for (const target of ["target1", "target0"]) {
+        db.prepare("UPDATE scans SET target_id=? WHERE id=?").run(
+          target,
+          ids[1],
+        );
+        const page = await findings();
+        const summaries = Object.fromEntries(
+          page.findings.map(
+            (row: {
+              occurrenceId: string;
+              knownScanIds: string[];
+              status: string;
+            }) => [row.occurrenceId, [row.knownScanIds, row.status]],
+          ),
+        );
+        assert.deepEqual(summaries, {
+          "occurrence-0": [[ids[0]], "closed"],
+          "occurrence-2": [ids.slice(1), "open"],
+          "occurrence-3": [[replaced], "closed"],
+          unmatched: [[ids[0]], "open"],
+        });
+      }
     },
   );
 

@@ -1,4 +1,13 @@
-import type { SQLInputValue, StatementSync } from "node:sqlite";
+import type { DatabaseSync, SQLInputValue, StatementSync } from "node:sqlite";
+
+export function tableColumns(database: DatabaseSync, table: string) {
+  return new Set(
+    database
+      .prepare("SELECT name FROM pragma_table_info(?)")
+      .all(table)
+      .map((row) => row.name),
+  );
+}
 
 // Node 22.13's SQLite iterator does not retain its prepared statement.
 // Keep it alive until the iterator is unreachable without loading all rows.
