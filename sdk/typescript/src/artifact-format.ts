@@ -26,8 +26,6 @@ export interface ArtifactExportArguments {
   output: string;
   sourceRoot?: string;
   avitTemplate?: string;
-  /** @deprecated Ignored by the Node.js exporter. */
-  pythonPath?: string;
   signal?: AbortSignal;
   includeMetadata?: boolean;
   noClobber?: boolean;

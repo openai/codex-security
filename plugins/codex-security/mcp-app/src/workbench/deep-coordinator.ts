@@ -6,12 +6,15 @@ import { checkManifest } from "./deep-manifest";
 import { ledgerRecovery } from "./deep-ledger";
 import { openScanReadRoot } from "../scan-read-root";
 import { canonicalRoot, timestamp, upsert, type Worker } from "./deep-workers";
-import { microsecondKey } from "./finding-groups";
-import { scanStartKey } from "./scan-summary";
+import { microsecondKey, scanStartKey } from "./scan-summary";
 import { stripScanText } from "./scan-text";
 import { claimToken } from "./scan-owner";
 
-export class DeepStateUnavailable extends Error {}
+export class DeepStateUnavailable extends Error {
+  constructor() {
+    super("Cannot complete the operation with the saved Deep Scan state.");
+  }
+}
 
 const identity = {
   scanId: upsert.shape.scanId,
@@ -101,8 +104,7 @@ function heartbeat(dir: string, generation: number): string | undefined {
       );
       if (value?.coordinatorGeneration !== generation) return;
       if (typeof value.updatedAt !== "string") return;
-      const key = scanStartKey(value.updatedAt);
-      if (key && key !== "legacy") return value.updatedAt as string;
+      if (scanStartKey(value.updatedAt)) return value.updatedAt as string;
     } catch {
       return;
     } finally {
@@ -113,7 +115,7 @@ function heartbeat(dir: string, generation: number): string | undefined {
 
 function live(value: string, now: string, grace: number) {
   const key = scanStartKey(value);
-  if (!key || key === "legacy") throw new DeepStateUnavailable();
+  if (!key) throw new DeepStateUnavailable();
   // Persisted timestamps have microsecond resolution.
   const cutoff = new Date(Date.parse(now) - 1000 * grace).toISOString();
   return microsecondKey(key) > microsecondKey(scanStartKey(cutoff)!);

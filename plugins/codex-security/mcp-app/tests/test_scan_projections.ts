@@ -170,7 +170,6 @@ function run(
     manifest: { scan: { ...scan, ...context } },
     findings: { findings: [{ ...issue, ...fields }] },
     mode,
-    decimalFields: new Map(),
     deferredReasons,
   });
   return JSON.parse(output).runs[0];

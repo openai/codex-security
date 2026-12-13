@@ -1,7 +1,6 @@
 import { createServer } from "node:http";
 import type { DatabaseSync } from "node:sqlite";
 import { unescape } from "node:querystring";
-import { fileURLToPath } from "node:url";
 import { TOKENS, createDatabase, listOrders, lookupOrder } from "./data.mts";
 import { ordersByRegion } from "./reports.mts";
 
@@ -56,7 +55,7 @@ export function createOrderServer() {
   return server;
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (process.argv[1] === import.meta.filename) {
   const server = createOrderServer();
   server.listen(Number(process.env.PORT ?? 4312), "127.0.0.1", () => {
     const address = server.address();

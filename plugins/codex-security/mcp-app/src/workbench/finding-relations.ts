@@ -1,8 +1,7 @@
 import { iterateRows } from "./sqlite-rows";
-import { microsecondKey } from "./finding-groups";
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
-import { scanStartKey } from "./scan-summary";
+import { microsecondKey, scanStartKey } from "./scan-summary";
 
 type Link = {
   scanId: string;
@@ -92,7 +91,7 @@ export function findingRelations(
   // Before indexing there is no occurrence to seed the traversal. Walk
   // the same confirmed links from each prospective stable finding ID.
   const start = scanStartKey(startedAt);
-  if (!start || start === "legacy") return;
+  if (!start) return;
   starts.set(scanId, { timestamp: startedAt, key: microsecondKey(start) });
   const rows = proposed
     ? iterateRows(database.prepare(linked(proposedPage)), [
@@ -116,7 +115,7 @@ export function findingRelations(
       return;
     if (!starts.has(owner)) {
       const key = scanStartKey(timestamp);
-      if (!key || key === "legacy") return;
+      if (!key) return;
       // Compare historical timestamps at microsecond precision.
       starts.set(owner, {
         timestamp,

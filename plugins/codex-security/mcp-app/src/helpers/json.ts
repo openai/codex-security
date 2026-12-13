@@ -1,12 +1,12 @@
 export { isRecord as object } from "../record.ts";
 
-export function compareCodePoints(left: string, right: string): number {
-  const a = Array.from(left, (character) => character.codePointAt(0)!);
-  const b = Array.from(right, (character) => character.codePointAt(0)!);
-  for (let index = 0; index < Math.min(a.length, b.length); index++) {
-    if (a[index] !== b[index]) return a[index]! - b[index]!;
-  }
-  return a.length - b.length;
+export { compareCodePoints } from "../contract-json.ts";
+
+export function asciiJson(value: unknown): string {
+  return JSON.stringify(value).replace(
+    /[\u007f-\uffff]/g,
+    (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"),
+  );
 }
 
 export function requireFiniteNumbers(value: unknown): void {
@@ -60,11 +60,14 @@ export function parseJsonNumbers(
   }
 }
 
-export function exactJsonValue(value: unknown): unknown {
-  if (typeof value !== "bigint") return value;
+export function rawJsonNumber(token: string): unknown {
   return (JSON as typeof JSON & { rawJSON(text: string): unknown }).rawJSON(
-    String(value),
+    token,
   );
+}
+
+export function exactJsonValue(value: unknown): unknown {
+  return typeof value === "bigint" ? rawJsonNumber(String(value)) : value;
 }
 
 export function stringifyJson(value: unknown, space = 2): string {

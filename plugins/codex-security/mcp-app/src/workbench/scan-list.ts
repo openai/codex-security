@@ -5,9 +5,13 @@ import { sameFile } from "../helpers/inventory-paths";
 import { decodedRows } from "./sqlite-rows";
 import { repositoryScope } from "./repository-scope";
 import { resolvedPathText } from "../helpers/helper-files";
-import { databaseDecoder, readHistory } from "./database";
+import { databaseDecoder, readHistory, requireSqliteText } from "./database";
 import { caseFold, folderName, stripScanText } from "./scan-text";
-import { scanStartKey, scanSummary, scanSummaryColumns } from "./scan-summary";
+import {
+  registerScanTime,
+  scanSummary,
+  scanSummaryColumns,
+} from "./scan-summary";
 
 export type ScanList = {
   scanId?: string;
@@ -37,7 +41,7 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
   }
   if (request.scanRoot) {
     const root = resolvedPathText(request.scanRoot, false);
-    if (!root.isWellFormed()) return { requiresCompatibility: true };
+    requireSqliteText([root]);
     const prefix = root.endsWith(sep) ? root : root + sep;
     filters.push("(scans.scan_dir = ? OR substr(scans.scan_dir, 1, ?) = ?)");
     values.push(root, Array.from(prefix).length, prefix);
@@ -80,20 +84,23 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
     JOIN scan_progress AS progress ON progress.scan_id = scans.id
     JOIN scan_lifecycles AS lifecycle ON lifecycle.scan_id = scans.id
     ${filters.length ? "WHERE " + filters.join(" AND ") : ""}`;
-  let order = `CASE WHEN scans.status = 'running' AND scans.canceled_at IS NULL THEN 0 ELSE 1 END,
-    MAX(julianday(upper(scans.updated_at)), julianday(upper(progress.updated_at))) DESC,
-    julianday(upper(scans.started_at)) DESC`;
+  registerScanTime(database, decoder);
+  const start = "scan_time(CAST(scans.started_at AS BLOB))";
   const completed = scope && request.status === "complete" && !request.sort;
-  if (request.sort || completed) {
-    database.function("scan_start", { deterministic: true }, (value) => {
-      return scanStartKey(decoder.decode(value as Uint8Array));
-    });
-    const direction = request.sort === "started_asc" ? "ASC" : "DESC";
+  let order: string;
+  if (completed) {
     // Remediation changes activity dates. Completed repository scans use
     // completion sequence, then precise completion time and descending ID.
-    order = completed
-      ? "scans.completion_sequence DESC, scan_start(CAST(COALESCE(scans.completed_at, scans.started_at) AS BLOB)) DESC NULLS LAST"
-      : `scan_start(CAST(scans.started_at AS BLOB)) ${direction} NULLS LAST`;
+    order = `scans.completion_sequence DESC,
+      COALESCE(scan_time(CAST(scans.completed_at AS BLOB)), ${start}) DESC`;
+  } else if (request.sort) {
+    const direction = request.sort === "started_asc" ? "ASC" : "DESC";
+    order = `${start} ${direction} NULLS LAST`;
+  } else {
+    order = `CASE WHEN scans.status = 'running' AND scans.canceled_at IS NULL THEN 0 ELSE 1 END,
+      MAX(COALESCE(scan_time(CAST(scans.updated_at AS BLOB)), ''),
+          COALESCE(scan_time(CAST(progress.updated_at AS BLOB)), '')) DESC,
+      ${start} DESC`;
   }
 
   if (request.sort === "name_asc" || request.sort === "name_desc") {
@@ -156,7 +163,7 @@ export async function listScans(path: string, request: ScanList) {
       )) ||
     (request.scanRoot && !isAbsolute(request.scanRoot))
   )
-    return { requiresCompatibility: true };
+    throw new Error("Invalid scan filters or sort order.");
   const { offset = 0, limit = offset ? 20 : undefined } = request;
   if (
     !Number.isSafeInteger(offset) ||

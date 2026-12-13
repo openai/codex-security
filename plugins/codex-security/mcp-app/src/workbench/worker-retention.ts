@@ -26,8 +26,7 @@ function empty(value: unknown) {
 // checkpoints retain their local IDs, qualified by their owner on the parent.
 export function reviewRows(draft: WorkerDraft, coverage: Fields) {
   const { review, workerId, attempt, accepted } = draft;
-  const reported = (id: unknown) =>
-    draft.findings.some((value) => findingCandidateId(value) === id);
+  const reported = new Set<unknown>(draft.findings.map(findingCandidateId));
   if (accepted) {
     const result = scanDraftInputSchema.shape.reviewState.safeParse({
       surfaces: [],
@@ -40,7 +39,7 @@ export function reviewRows(draft: WorkerDraft, coverage: Fields) {
       if (
         surface.disposition === "reported" &&
         surface.candidateId &&
-        !reported(surface.candidateId)
+        !reported.has(surface.candidateId)
       )
         surface.disposition = "needs_follow_up";
     const projected = projectAcceptedReview(
@@ -90,7 +89,7 @@ export function reviewRows(draft: WorkerDraft, coverage: Fields) {
         if (
           key === "surfaces" &&
           item.disposition === "reported" &&
-          !reported(candidateId)
+          !reported.has(candidateId)
         ) {
           row.disposition = "needs_follow_up";
         }
@@ -131,13 +130,9 @@ export function reviewRows(draft: WorkerDraft, coverage: Fields) {
   return true;
 }
 
-// A parent projection is bound to the registered worker. A plain draft
-// merge preserves authored aliases and keeps its own writeup namespace.
-export function retainedFinding(
-  row: Fields,
-  workerId: string,
-  project = false,
-) {
+// Parent findings belong to the registered worker. Worker-local writeups
+// cannot be resolved against the parent scan directory.
+export function retainedFinding(row: Fields, workerId: string) {
   const finding = { ...row };
   for (const key of ["findingId", "occurrenceId", "fingerprints"])
     delete finding[key];
@@ -146,10 +141,19 @@ export function retainedFinding(
   finding.provenance = {
     source: "local_plugin",
     ...provenance,
-    workerId: project ? workerId : (provenance.workerId ?? workerId),
+    workerId,
   };
-  if (project) delete finding.writeup;
+  delete finding.writeup;
   return finding;
+}
+
+// Registered files are exact matches, even when a saved worker names a
+// descendant. Apply this before computing which candidates were reported.
+export function registeredFilePaths(
+  scope?: ReturnType<typeof requestedFindingScope>,
+) {
+  if (!scope || "has" in scope) return;
+  return scope.filter(([, file]) => file).map(([path]) => path);
 }
 
 export function projectWorkers(
@@ -161,7 +165,7 @@ export function projectWorkers(
   const scope = requestedFindingScope(scan);
   if ("has" in scope) return false;
   const include = scope.map(([path]) => path),
-    files = scope.filter(([, file]) => file).map(([path]) => path);
+    files = registeredFilePaths(scope);
   const findings = documents[1].findings;
   if (!Array.isArray(findings)) return false;
   for (const draft of workers) {
@@ -175,7 +179,7 @@ export function projectWorkers(
     );
     if (!reviewRows({ ...draft, findings: scoped }, documents[2])) return false;
     for (const value of scoped)
-      findings.push(retainedFinding(value, draft.workerId, true));
+      findings.push(retainedFinding(value, draft.workerId));
   }
   // The same semantic anchor can describe different source locations.
   // Reuse the reducer's collision policy for these independent reviews.
