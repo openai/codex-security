@@ -390,11 +390,20 @@ for (const [kind, cleanupFails, workbenchFails] of [
       const script = "mcp/helpers.mjs";
       const files = {
         ".codex-plugin/plugin.json": strToU8(
-          JSON.stringify({ name: "codex-security", version: "0.0.0-custom" }),
+          JSON.stringify({
+            name: "codex-security",
+            version: "0.0.0-custom",
+            codexSecurity: kind === "zip" ? { workbenchCli: 1 } : undefined,
+          }),
         ),
         [script]: strToU8(`import assert from "node:assert/strict";
 import {readFileSync, writeFileSync} from "node:fs";
 assert.equal(process.argv[2],"workbench-cli");
+if (process.argv[3] === "--help") {
+  assert.equal(${JSON.stringify(kind)}, "directory");
+  console.log("Usage: workbench-cli < request.json");
+  process.exit(0);
+}
 const {args, stateDirectory} = JSON.parse(readFileSync(0,"utf8"));
 assert.deepEqual(args,["get-scan", "--scan-id", "custom", "--check-target"]);
 writeFileSync(${JSON.stringify(marker)}, JSON.stringify([import.meta.filename,process.execPath,stateDirectory]));

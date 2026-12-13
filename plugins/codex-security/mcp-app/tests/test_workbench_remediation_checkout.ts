@@ -2,7 +2,15 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { hash } from "node:crypto";
-import { chmod, mkdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  appendFile,
+  chmod,
+  mkdir,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
@@ -215,6 +223,110 @@ test(
 );
 
 test(
+  "directory snapshots retain POSIX names before and after git init",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { directoryContentDigest, worktreeContentDigest } =
+      await importSource("src/workbench/checkout-digest.ts");
+    const { targetPath, git } = await createRepositoryHistory(t);
+    const repo = join(targetPath, "nested");
+    await mkdir(repo);
+    const name = Buffer.concat([Buffer.from("/a"), Buffer.of(0xff)]);
+    await writeFile(Buffer.concat([Buffer.from(repo), name]), "x", {
+      mode: 0o600,
+    });
+    const expected =
+      "codex-security-snapshot/v1:sha256:59dda1f7f0b319d2c890a1794a1c9a6fa8f45180f31813bd0f765789a2ebdc59";
+    assert.equal(await directoryContentDigest(repo), expected);
+    git("init", "-q", repo);
+    assert.equal(
+      await directoryContentDigest(repo, [], "checkout", "/usr/bin/git"),
+      expected,
+    );
+    // Git also needs the original spelling when the nested repository
+    // itself has a non-UTF-8 directory name.
+    const nested = Buffer.concat([
+      Buffer.from(targetPath + "/n"),
+      Buffer.of(0xfe),
+    ]);
+    await rename(repo, nested);
+    const digest = () => worktreeContentDigest("/usr/bin/git", targetPath, ".");
+    const before = await digest();
+    assert.ok(before);
+    await writeFile(Buffer.concat([nested, name]), "y");
+    const after = await digest();
+    assert.ok(after);
+    assert.notEqual(after, before);
+  },
+);
+
+test(
+  "a non-UTF-8 gitlink still requires a clean initialized submodule",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { worktreeContentDigest } = await importSource(
+      "src/workbench/checkout-digest.ts",
+    );
+    const { targetPath, git } = await createRepositoryHistory(t);
+    const revision = git("rev-parse", "HEAD").trim();
+    git("clone", "--quiet", "--local", "--no-hardlinks", ".", "sub");
+    const name = Buffer.from("sub\xff", "latin1");
+    const child = Buffer.concat([Buffer.from(targetPath + "/"), name]);
+    await rename(join(targetPath, "sub"), child);
+    execFileSync(
+      "/usr/bin/git",
+      ["update-index", "--add", "-z", "--index-info"],
+      {
+        cwd: targetPath,
+        input: Buffer.concat([
+          Buffer.from("160000 " + revision + "\t"),
+          name,
+          Buffer.of(0),
+        ]),
+      },
+    );
+    const digest = () => worktreeContentDigest("/usr/bin/git", targetPath, ".");
+    assert.ok(await digest());
+    await writeFile(
+      Buffer.concat([child, Buffer.from("/fixture.py")]),
+      "dirty\n",
+    );
+    await assert.rejects(digest(), /Dirty Git submodules/);
+  },
+);
+
+test(
+  "an undecodable filter name cannot bypass command isolation in a UTF-8 locale",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { checkoutGit } = await importSource(
+      "src/workbench/checkout-digest.ts",
+    );
+    const { targetPath } = await createRepositoryHistory(t);
+    await appendFile(
+      join(targetPath, ".git/config"),
+      Buffer.from(
+        '\n[filter "driver\xff"]\n  clean = echo called > filter.result\n',
+        "latin1",
+      ),
+    );
+    await writeFile(
+      join(targetPath, ".git/info/attributes"),
+      Buffer.from("*.py filter=driver\xff\n", "latin1"),
+    );
+    await writeFile(join(targetPath, "fixture.py"), "changed\n");
+    assert.throws(
+      () =>
+        checkoutGit("/usr/bin/git", targetPath, ["diff", "HEAD"], {
+          LC_ALL: "C.UTF-8",
+        }),
+      /Cannot override the configured Git filter/,
+    );
+    assert.equal(existsSync(join(targetPath, "filter.result")), false);
+  },
+);
+
+test(
   "checkout comparison only fails when a configured filter would run",
   { skip: process.platform !== "linux" },
   async (t) => {
@@ -240,6 +352,16 @@ test(
       assert.equal(existsSync(join(targetPath, "filter.result")), false);
       git("config", "--unset", key);
     }
+    git(
+      "config",
+      "filter.Compare.Fixture.smudge",
+      "echo called > filter.result",
+    );
+    git("config", "filter.Compare.Fixture.clean", "");
+    assert.deepEqual(await snapshot(db, scanId), expected);
+    git("config", "filter.Compare.Fixture.required", "true");
+    assert.equal(await snapshot(db, scanId), undefined);
+    assert.equal(existsSync(join(targetPath, "filter.result")), false);
   },
 );
 

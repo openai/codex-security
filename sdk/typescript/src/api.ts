@@ -177,9 +177,8 @@ import {
 import { standaloneValidationPrompt } from "./standalone-validation-prompt.js";
 import { validationProviderFromConfiguration } from "./validation-providers.js";
 import {
-  unavailableAssessment,
+  assessFinding,
   type ValidationProvider,
-  type ValidationProviderAssessment,
   type ValidationItemRecord,
   type ValidationProvenance,
 } from "./validation-provider.js";
@@ -314,6 +313,7 @@ import {
   SDK_NODE_SEARCH_PATH,
   sdkNodeSearchPath,
   environmentWithGit,
+  pluginCapabilities,
   pluginMetadata,
   planOutputArchive,
   prepareScanArtifactRestorer,
@@ -326,6 +326,7 @@ import {
   requireModelSafeOutputDir,
   requireOutputOutsideRepositories,
   requireOutputOutsideRepository,
+  requireWorkbenchCli,
   preparePolicyOutputDirectory,
   resolveCodexCommand,
   resolvePluginPath,
@@ -347,7 +348,6 @@ import {
   normalizeRepository,
   normalizeTarget,
   normalizeExcludedPaths,
-  nullIfMissingFile,
   gitMarkerRoot,
   repositoryRevision,
   resolveRepositoryPath,
@@ -1095,26 +1095,16 @@ export class CodexSecurity {
     if (options.validationProvider !== undefined) {
       throwIfAborted(signal);
       const configured = options.validationProvider;
-      const provider: ValidationProvider =
-        typeof (configured as { validate?: unknown }).validate === "function"
-          ? (configured as ValidationProvider)
+      const provider =
+        "validate" in configured && typeof configured.validate === "function"
+          ? configured
           : validationProviderFromConfiguration(
               configured as ValidationProviderSettings,
             );
-      let assessment: ValidationProviderAssessment;
-      try {
-        assessment = await provider.validate(
-          typeof options.finding === "string"
-            ? options.finding
-            : (options.finding as Record<string, unknown>),
-          {
-            repositoryPath: options.repositoryPath,
-            signal,
-          },
-        );
-      } catch (error) {
-        assessment = unavailableAssessment(provider, error);
-      }
+      const assessment = await assessFinding(provider, options.finding, {
+        repositoryPath: options.repositoryPath,
+        signal,
+      });
       throwIfAborted(signal);
       return { ...assessment, outputDir: "", threadId: null };
     }
@@ -2464,9 +2454,12 @@ export class CodexSecurity {
       };
       const hosted = this.#dependencies.hostedScan !== undefined;
       session.toolRoots = [
-        (await gitMarkerRoot(repo, signal, "outermost")) ?? repo,
-        ...(knowledgeBase?.protectedRoots ?? []),
-        ...(requestedOutput ? [requestedOutput] : []),
+        ...new Set([
+          ...inputs.protectedRoots,
+          (await gitMarkerRoot(repo, signal, "outermost")) ?? repo,
+          ...(knowledgeBase?.protectedRoots ?? []),
+          requestedOutput ?? join(stateDirectory, "scans"),
+        ]),
       ];
       for (const root of session.toolRoots) {
         git = await inspectTrustedExecutable("git", git.environment, root);
@@ -2482,6 +2475,17 @@ export class CodexSecurity {
         }
       }
       checkOpen();
+      // Markerless plugins require a Node lookup. Check the version and
+      // collect every untrusted root before probing, and keep output intact.
+      if (!hosted && this.config.pluginPath !== undefined) {
+        await requireWorkbenchCli({
+          pluginRoot: runtime.plugin.pluginRoot,
+          environment: git.environment,
+          protectedRoot: session.toolRoots,
+          signal,
+        });
+        checkOpen();
+      }
       const scanOutputRoot =
         requestedOutput === null &&
         this.#dependencies.prepareOutputDir === undefined
@@ -5111,10 +5115,10 @@ export class CodexSecurity {
     await preloadIntegrationClients();
     if (this.#activeOperation?.journalStarted)
       await this.#activeOperation.journalStarted;
+    const environment = definedEnvironment(this.#dependencies.environment);
     if (this.#dependencies.hostedScan !== undefined) {
       // Hosted scans use only the explicitly selected bundle and configuration.
       // No local auth, Codex subprocess, provider profile, or ambient config.
-      const environment = this.#dependencies.environment;
       const pluginRoot = await bundledPluginRoot();
       const metadata = await pluginMetadata(pluginRoot);
       const effectiveConfig = {
@@ -5133,7 +5137,7 @@ export class CodexSecurity {
         bootstrapWorkspace: runtimeHome,
         configPath,
         credentialsAvailable: false,
-        environment: definedEnvironment(environment),
+        environment,
         plugin: {
           ...metadata,
           pluginRoot,
@@ -5164,11 +5168,8 @@ export class CodexSecurity {
     };
     try {
       const requestedConfig = resolveCommandAuthConfig(
-        await mergedCodexConfig(
-          this.config,
-          scanCodexHome(this.#dependencies.environment),
-        ),
-        scanCodexHome(this.#dependencies.environment),
+        await mergedCodexConfig(this.config, scanCodexHome(environment)),
+        scanCodexHome(environment),
       );
       const providerAuth = scanProviderAuth(requestedConfig);
       const { modelProvider, commandAuth } = providerAuth;
@@ -5177,22 +5178,18 @@ export class CodexSecurity {
         ? undefined
         : providerAuth.providerEnvKey;
       let authentication = scanAuthentication(
-        this.#dependencies.environment,
+        environment,
         options.auth,
         providerAuth,
       );
       const apiKey =
         authentication.method === "api_key"
-          ? environmentApiKey(
-              this.#dependencies.environment,
-              modelProvider,
-              providerEnvKey,
-            )
+          ? environmentApiKey(environment, modelProvider, providerEnvKey)
           : null;
       const scanEnvironment = selectedScanEnvironment(
         authentication.method === "command" || authentication.method === "host"
-          ? withoutProviderKeys(this.#dependencies.environment)
-          : this.#dependencies.environment,
+          ? withoutProviderKeys(environment)
+          : environment,
         options.auth,
         modelProvider,
         providerEnvKey,
@@ -5264,9 +5261,7 @@ export class CodexSecurity {
           {
             environment: runtime.environment,
             headerEnvironment:
-              authentication.method === "host"
-                ? this.#dependencies.environment
-                : undefined,
+              authentication.method === "host" ? environment : undefined,
           },
         );
       } else {
@@ -5289,7 +5284,7 @@ export class CodexSecurity {
         authentication.method === "stored_credentials" &&
         runtime.credentialsAvailable === null
       ) {
-        const ambientHome = scanCodexHome(this.#dependencies.environment);
+        const ambientHome = scanCodexHome(environment);
         runtime.credentialsAvailable = await initialCredentialsAvailable(
           scanEnvironment,
           ambientHome,
@@ -5318,7 +5313,7 @@ export class CodexSecurity {
       }
       if (authentication.method === "stored_credentials")
         authentication = await runtimeScanAuthentication(
-          this.#dependencies.environment,
+          environment,
           runtime.codexHome,
           options.auth,
           modelProvider,
@@ -5363,8 +5358,8 @@ export class CodexSecurity {
             ? {
                 ...declaredProviderEnvironment(providers, {
                   ...(options.auth === "chatgpt"
-                    ? withoutProviderKeys(this.#dependencies.environment)
-                    : this.#dependencies.environment),
+                    ? withoutProviderKeys(environment)
+                    : environment),
                   ...withoutProviderKeys(runtime.environment),
                 }),
                 [providerEnvKey]: apiKey,
@@ -5535,6 +5530,16 @@ export class CodexSecurity {
         toolRoots.push(...knowledgeBase.protectedRoots);
         await knowledgeBase.cleanup();
       }
+      if (this.config.pluginPath !== undefined)
+        await requireWorkbenchCli({
+          pluginRoot,
+          environment: this.#dependencies.environment,
+          protectedRoot: [
+            ...toolRoots,
+            local.outputDir ?? join(local.stateDirectory, "scans"),
+          ],
+          signal,
+        });
       const outputRoot =
         local.outputDir === null
           ? await prepareDefaultArtifactRoot(local, "scans")
@@ -7613,19 +7618,6 @@ export function scanPreflightCodexConfig(
     if (Object.keys(sanitized).length > 0) result["projects"] = sanitized;
   }
   return result;
-}
-
-async function pluginCapabilities(pluginRoot: string) {
-  const source = await readFile(
-    join(pluginRoot, ".codex-plugin", "plugin.json"),
-    "utf8",
-  ).catch(nullIfMissingFile);
-  if (source === null) return undefined;
-  const manifest: unknown = JSON.parse(source);
-  const capabilities = isRecord(manifest)
-    ? manifest["codexSecurity"]
-    : undefined;
-  return isRecord(capabilities) ? capabilities : undefined;
 }
 
 async function requireCurrentDeepScanPlugin(

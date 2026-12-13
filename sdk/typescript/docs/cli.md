@@ -691,13 +691,10 @@ in-memory draft and escapes terminal controls; editing its saved file does not
 change that object. `securityPolicyDiff()` returns a raw diff for files and other
 non-terminal uses. Both preview methods compute the diff in Node.
 
-The optional second argument to `securityPolicyDiff(draft, python, signal)` is
-deprecated. Interpreter paths, including paths returned by a resolver callback,
-no longer select an executable or get validated. For compatibility, an explicitly
-supplied resolver is still awaited when the draft changes, and any error it throws
-propagates. Omit that argument for new code, or pass `undefined` when supplying a
-cancellation signal. Source freshness is checked before and after computing the
-diff.
+Use `securityPolicyDiff(draft)` or `securityPolicyDiff(draft, undefined, signal)`
+for a cancellable preview. The deprecated second argument is ignored. Resolver
+callbacks no longer run. The SDK checks the source before and after computing
+the diff.
 
 `generatePolicy()` accepts `auth`, `path`, `knowledgeBasePaths`, `outputDir`,
 `maxCostUsd`, `signal`, and progress/cost callbacks. `answerQuestions` receives
@@ -914,120 +911,72 @@ See [Exports and CI](#exports-and-ci) for exit codes and CI examples.
 
 ### Follow-up finding validation
 
-Scans already validate findings against local source. Add `--validate` to run
-the existing standalone validation workflow for each reported finding after
-the scan, using the same selected Cyber access program. Validation sends each
-finding to the configured model provider. Its review tools have read-only
-filesystem access, with network access and web search disabled. Each assessment uses a
-separate evidence directory; the combined report is saved as
-`<scan-dir>/validation.md`, or a uniquely suffixed report
-if that path already exists. Each completed assessment is saved immediately;
-failed or interrupted runs retain the partial report. JSON scan output includes
-the execution status, completed assessment count, and report path. Completion means the assessments finished,
-not that every finding was confirmed. A scan with no findings needs no second
-pass.
+Scans already assess local source. With no [`scan.validation` section](#host-side-validation-providers),
+`scan --validate` sends each reported finding to the configured model provider
+using the scan's Cyber access program. Tools have read-only filesystem access.
+Network access and web search are disabled. Empty scans skip this step.
 
-A workflow retry checks the saved scan against the checkout. Use a new
-workflow ID if the source changed or the original scan recorded target drift.
+Each assessment uses its own evidence directory. Codex appends each result to
+`<scan-dir>/validation.md`, using a unique suffix if the file already exists.
+Scan JSON includes status, completed count and report path. Completion can
+include unconfirmed findings. Validation failure exits with `2` and preserves
+the completed scan. Both failure and interruption preserve partial reports.
 
-With `--workflow-id`, retries reuse completed assessments for unchanged findings,
-source, validation settings, and saved evidence. Missing or changed evidence
-causes validation to run again, as do older assessments without recorded evidence
-fingerprints. By default, regeneration uses a new evidence directory. An explicit
-SDK validation `outputDir` reuses an assessment only when it points to the same
-evidence directory. A different destination starts a new assessment. The requested
-directory must be empty when regenerating; existing files are never overwritten.
-When `--knowledge-base` is supplied, the scan and all follow-up assessments use
-one captured copy of those documents. A workflow retry must use the same document
-contents. Use a new workflow ID if they changed or if the workflow was created
-before document snapshots were bound to follow-up validation.
+With `--workflow-id`, retries check the checkout and reuse assessments with
+unchanged findings, source, settings and verified evidence. If evidence is
+missing, changed or lacks a fingerprint, Codex regenerates it in a fresh
+directory. An explicit SDK `outputDir` must match for reuse or be empty for
+regeneration. Scan and validation share one snapshot of `--knowledge-base`
+documents. Use a new workflow ID after source or document changes, target
+drift, or if your original workflow predates document snapshots.
 
-The report is supplemental: its assessments are not applied to the saved
-findings or the `--fail-on-severity` decision. Validation failures exit with
-`2` while retaining the completed scan. The additional model calls are not
-cost-tracked, so `--validate` cannot be combined with `--max-cost` (including a
-configured scan cost limit), `--dry-run`, or `--mock`.
+Follow-up results leave findings and `--fail-on-severity` unchanged. Extra
+calls fall outside scan cost accounting. `--validate` excludes `--dry-run`,
+`--mock` and scan cost limits, including configured `--max-cost`.
 
 #### Host-side validation providers
 
-`scan.validation.provider` selects an optional host-side provider for the
-post-seal follow-up. Select the project file with `-c FILE` or
-`CODEX_SECURITY_PROJECT_CONFIG`. A bare `--validate` uses that selection;
-`--validate=NAME` overrides the name, retaining the project-file options.
-Without a provider, the existing Codex validator is unchanged. This setting
-does not change the inference provider selected with `--provider`.
-
-```yaml
-scan:
-  validation:
-    provider: continuum
-    continuum:
-      environment_id: example
-      aws_region: us-east-1
-      wait_minutes: 45
-```
-
-```sh
-codex-security scan . --validate -c codex-security.yaml
-```
-
-To send findings from a completed scan, supply its scan ID and the selected
-occurrence IDs. `--scan latest` selects the repository's latest completed scan
-across linked worktrees. Omitting the IDs submits all open findings in that scan.
-
-Continuum receives titles, summaries, identifiers, severities, CWEs and code
-locations. Setting `scan.validation.continuum.include_local_validation` to
-`true` also sends the full local `validation.method` and `validation.summary`,
-including any secrets in those fields. This setting defaults to `false`.
-For a local review before submission, run the CLI scan without `--validate`
-and export the complete sealed findings. `scans show` may shorten these fields.
+Configure AWS Continuum, Tenzai or both in [one trusted file](https://github.com/openai/codex-security/blob/main/docs/validation-providers.md#choose-the-destination).
+On `validate --scan`, `--provider` overrides the optional `scan.validation.provider`
+default. Without a default, choose a provider explicitly. `--scan latest` spans
+linked worktrees. Use exact IDs for comparisons and retries. Review the full
+export first because summaries can truncate sensitive text.
 
 ```sh
 codex-security export --scan SCAN_ID --export-format json --output -
-codex-security validate --scan SCAN_ID -c codex-security.yaml OCCURRENCE_ID --format json
+codex-security validate --scan SCAN_ID -c FILE --provider continuum OCCURRENCE_ID --format json
+codex-security validate --scan SCAN_ID -c FILE --provider tenzai OCCURRENCE_ID --format json
 ```
 
-The command writes results to stdout and saves accepted assessments in
-private host state for patch and verify. It leaves the scan's original
-`validation.md` and `validation.json` unchanged and exits with code 1 if
-any assessment is unavailable. Check `status` and each item's `disposition` in JSON.
-An inconclusive assessment can return `incomplete` with exit code 0. JSON
-also includes the AWS finding ID and ARN after acceptance and the issue ID
-and ARN when found.
+- **Continuum** accepts `-c FILE` or `CODEX_SECURITY_PROJECT_CONFIG`.
+  Omitting IDs sends **all open findings**. AWS receives titles, summaries,
+  IDs, severities, CWEs and code locations. Enabling
+  `scan.validation.continuum.include_local_validation` also sends the full
+  validation method and summary, including any secrets.
+- **[Tenzai](https://github.com/openai/codex-security/blob/main/docs/tenzai-validation.md)**
+  requires `-c FILE` and explicit open occurrence IDs. Each new Test costs
+  money, sends sensitive finding details and exercises the authorized target.
+  Only the failed Test's `OCCURRENCE_ID@TEST_ID` authorizes one paid replacement.
 
-To resume, use the original scan ID, pending occurrence IDs, configuration
-and private host state. New uploads and retries without receipts require
-the original checkout and scan snapshot. With a receipt, the host can poll
-after local edits if the repository still matches the destination. Changing
-the payload or environment, or losing the receipt, can create a new AWS
-finding. Until a receipt is saved, the request remains in private host state.
+Check stdout for `status`, each `disposition` and AWS `resultScope` (issue or
+finding). Exit 1 indicates unavailable evidence. Exit 0 can still mean
+`incomplete`. Repeat the command to resume. Missing receipts, a different
+checkout or changed inputs can create new submissions.
 
-In Codex CLI, explicitly select the same project file when requesting a plugin
-scan. Standard, diff and Deep Scan completion runs the configured provider on
-the MCP host after sealing, and includes its supplemental report and paths in
-the existing completion result. No provider means no additional work.
+Read private host history offline. Omit IDs to include all findings, even
+closed ones. Patch and verify use selected status and scope fields. Neither
+service proves the deployed revision or the effectiveness of a fix.
 
-AWS Continuum is the first built-in adapter. It submits reported code findings
-before waiting in parallel under one deadline. Per-item rejections and timeouts
-remain visible without failing the completed scan. The existing trusted AWS
-launcher uses an optional `aws_profile` or the ordinary credential chain.
+```sh
+codex-security validate --scan SCAN_ID --history OCCURRENCE_ID --format json
+```
 
-Provider reports add conclusions-only `validation.json` beside `validation.md`,
-with matching suffixes on repeated runs and `validation.recordsPath` in CLI JSON.
-The versioned document shows each verdict's scope, the issue URL, evidence
-freshness and any issue severity. Only an explicit result for the submitted
-finding is labeled as its verdict. Issue evidence cannot establish that a
-specific finding or fix was validated. Codex severity stays unchanged.
-Continuum reports `terminalStatus` separately from its exploitability verdict.
-Failed or inconclusive runs and discarded findings omit
-`freshness.validatedAt`. A discard can include a `statusMessage`.
-When Continuum defers an assessment, `scan --validate --format json` reports
-`validation.status` as `incomplete`. The sealed findings still determine
-`--fail-on-severity`. Continuum verifies that its only code source matches
-a Git remote of the scanned repository root. Evidence freshness describes its age and
-leaves the deployed revision unverified.
-See [validation providers](https://github.com/openai/codex-security/blob/main/docs/validation-providers.md)
-for configuration, permissions and limits.
+Use `codex-security scan . --validate=continuum -c FILE` for automatic validation
+after sealing. On `scan`, `--provider` selects inference. A default of `continuum`
+enables bare `--validate` and automatic plugin validation with that file
+explicitly selected. Check `validation.status` and `validation.recordsPath`
+in scan JSON. Deferred assessments yield `incomplete`. The report files
+`validation.md` and `validation.json` share a suffix on repeated runs.
 
 ### Understand scan scope and follow-up work
 
@@ -1514,8 +1463,12 @@ env_key = "API_ROUTE_API_KEY"
 Verification covered a request to a local Responses endpoint. Scan completion
 through the hosted gateway remains unverified.
 
-Choose plugins with `--plugin-path`; native plugin and marketplace overrides are
-rejected. New and resumed Deep Scans require the current plugin's direct engine,
+Choose plugins with `--plugin-path`. Native plugin and marketplace overrides are
+rejected. Scans, imports and recovery require the selected plugin's Node.js
+[`workbench-cli` protocol](sdk.md#custom-plugins). The deprecated `--python`
+option cannot enable older plugins. When resuming a workflow or bulk scan
+originally created with `--python`, pass the same value to verify its saved
+configuration. New and resumed Deep Scans require the current plugin's direct engine,
 worker provider snapshot, and isolated worker configuration capabilities. Update
 older custom plugins or omit `--plugin-path` to use the bundled plugin. The SDK
 no longer adapts direct `node ./mcp/server.mjs` entrypoints; use the current shell
@@ -2116,7 +2069,7 @@ Choose the command by what you want to keep. [Scanner guides](https://github.com
 | ------------------------------------------------------------ | -------------------------------------------------------------------------------------------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------------- |
 | Save vendor evidence for a checkout                          | `publish findings FILE --to local`                                                                 | None                              | `findings imported PATH` lists unassessed local findings.                                                      |
 | Publish a supported vendor report                            | [`publish findings FILE --to cloud`](#publish-findings-to-cloud)                                   | Codex Security Cloud              | The receipt identifies the private inbox job or repository records.                                            |
-| Collect upstream records to a file                           | `import continuum`, `import github`, `import github-advisories`, `import semgrep` or `import snyk` | Selected vendor                   | Redirect the complete `--format json` output to a private file, then preview it with `publish findings`.       |
+| Collect upstream records to a file                           | `import <provider>` with `continuum`, `github`, `github-advisories`, `semgrep`, `snyk` or `tenzai` | Selected vendor                   | Redirect the complete `--format json` output to a private file, then preview it with `publish findings`.       |
 | Collect live Sonar issues                                    | [`import sonar --dry-run`](#import-sonarqube-cloud-issues)                                         | SonarQube Cloud during collection | The `capture` field gives a private file path. Replay it to save locally or save locally and publish to Cloud. |
 | Save Codex Security findings CSV or JSON as a completed scan | [`scan import`](#import-findings-as-a-saved-scan)                                                  | None                              | `scans list --scan-root DIR --json` shows imports under the artifact root.                                     |
 
@@ -2140,7 +2093,7 @@ on stderr to verify that every finding belongs to the repository you specify.
 
 For Tenable One Code Repository findings, use `--provider tenable --to local` and set `--source-repository-url` to the checkout’s verified HTTPS remote. [Tenable export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenable.md)
 
-For Tenzai Test findings, export all pages with `tenzai --output json finding list --test-id UUID --paginate`, then use `--provider tenzai --to local` and `--source-repository-url` for the verified source repository. The URL must match a Git fetch remote of the selected checkout. Native code references and runtime evidence are retained without guessing checkout locations. [Tenzai export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenzai.md)
+Use `codex-security import tenzai TEST_ID --format json` with `TENZAI_SERVICE_ACCOUNT_TOKEN` to collect all findings from a Tenzai Test. Save the array outside the checkout. Verify each finding belongs to this repository before importing with `--provider tenzai --to local` and a `--source-repository-url` matching a Git fetch remote. [Tenzai export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenzai.md)
 
 For CrowdStrike FCS CLI 4.x IaC reports, use `--provider crowdstrike --to local` and select the directory where FCS ran with `--repository`. It does not need to be a Git checkout, but each scanned file must be unchanged since the scan. Add `--source-repository-url` to record the repository; it must match a fetch remote when the directory is a Git checkout. A `git::https://` report names its repository, and a different `--source-repository-url` stops the import. [CrowdStrike import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/crowdstrike.md)
 
@@ -3257,7 +3210,9 @@ Hosts that manage their own model execution can use `codex-security validate --r
 This mode exchanges a review over JSON-RPC and checks the returned answer against a caller-provided schema.
 See [host-provided standalone validation](validate-records.md) for the protocol and execution requirements.
 
-`validate` sends the finding to your configured model provider. Its review
+To compare external evidence for a saved scan, use
+[`validate --scan`](#host-side-validation-providers). For standalone validation,
+`validate` sends a file or text to the configured model provider. Its review
 tools can read the checkout, with network access and web search disabled.
 The assessment uses source evidence and skips builds, tests, PoCs and application
 execution. Both `validate` and `patch` accept files or literal text in the

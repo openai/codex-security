@@ -7,7 +7,7 @@ import { readRepositoryApi } from "./repository-api.mjs";
 const successful = (job) =>
   job.status === "completed" && job.conclusion === "success";
 
-function samePull(candidate, pr, base) {
+function samePull(candidate, pr, base = pr.base.sha) {
   return (
     candidate?.number === pr.number &&
     candidate.head?.sha === pr.head.sha &&
@@ -43,13 +43,63 @@ export function checkoutBase(pr, sha, cwd) {
   return parents[0];
 }
 
-async function confirmTarget({ pr, sha, base, api }) {
+// Above the bottom PR, GitHub merges onto the preceding PR's test merge.
+// Its second parent must still be the branch tip named by this PR.
+async function confirmStackParent(pr, stack, base, api) {
+  const { open, pull_requests: entries } = await api(`stacks/${stack.number}`);
+  const index = entries.findIndex((entry) => entry.number === pr.number);
+  const previous = entries[index - 1];
+  if (
+    !open ||
+    !samePull(entries[index], pr) ||
+    entries[index].state !== "open" ||
+    previous?.state !== "open" ||
+    previous.head.repo.id !== pr.base.repo.id ||
+    previous.head.ref !== pr.base.ref ||
+    previous.head.sha !== pr.base.sha
+  )
+    throw new Error("The preceding pull request in the stack changed.");
+
+  // The gate has a depth-one checkout. Resolve the live preview by ref,
+  // since the old preview can remain in place while GitHub rebuilds it.
+  const ref = encodeURIComponent(`refs/pull/${previous.number}/merge`);
+  const preview = await api(`commits/${ref}?per_page=1`);
+  const branch = await api(`git/ref/heads/${encodeURIComponent(pr.base.ref)}`);
+  if (
+    preview.sha !== base ||
+    preview.parents.length !== 2 ||
+    (previous.base.ref === stack.base.ref &&
+      preview.parents[0].sha !== stack.base.sha) ||
+    preview.parents[1].sha !== pr.base.sha ||
+    branch.object.sha !== pr.base.sha
+  )
+    throw new Error("Stale test merge. The preceding stack preview changed.");
+}
+
+async function confirmTarget({ pr, sha, base, api, baseRef, retarget }) {
   const live = await api(`pulls/${pr.number}`);
-  if (!samePull(live, pr, base) || live.merge_commit_sha !== sha)
+  const stack = live.stack;
+  const stacked = stack && stack.base.ref !== pr.base.ref;
+  if (
+    live.state !== "open" ||
+    !samePull(live, pr, stacked ? undefined : base) ||
+    live.merge_commit_sha !== sha ||
+    (baseRef && baseRef !== (stack?.base.ref ?? live.base.ref)) ||
+    (pr.stack && pr.stack.number !== stack?.number) ||
+    (stacked &&
+      pr.stack?.base &&
+      (pr.stack.base.ref !== stack.base.ref ||
+        pr.stack.base.sha !== stack.base.sha))
+  )
     throw new Error(
       "The pull request target changed while its checks were running.",
     );
+  if (stacked) return confirmStackParent(pr, stack, base, api);
   if (base !== pr.base.sha) {
+    if (retarget)
+      throw new Error(
+        "Stale test merge. The new base has not been checked out.",
+      );
     // PR metadata can lag its test merge. Compare the named branch itself, including its ancestry.
     const ref = encodeURIComponent(`refs/heads/${pr.base.ref}`);
     const comparison = await api(`compare/${ref}...${pr.base.sha}?per_page=1`);
@@ -77,8 +127,12 @@ export function realSource(page, run) {
   });
 }
 
-function sourceCandidate(runs, { pr, sha, base }) {
-  const target = `PR #${pr.number} → ${pr.base.ref}`;
+function sourceCandidate(
+  runs,
+  { pr, sha, base, baseRef = pr.stack?.base.ref ?? pr.base.ref },
+) {
+  // run-name uses github.base_ref, which is the stack's destination branch.
+  const target = `PR #${pr.number} → ${baseRef}`;
   const source = `Source CI · ${target}`;
   const edit = `PR edit CI · ${target}`;
   function identified(run, index) {
@@ -87,7 +141,9 @@ function sourceCandidate(runs, { pr, sha, base }) {
       run.event === "pull_request" &&
       run.head_sha === pr.head.sha &&
       run.run_attempt === 1 &&
-      run.pull_requests.some((p) => samePull(p, pr, base)) &&
+      run.pull_requests.some((p) =>
+        samePull(p, pr, baseRef === pr.base.ref ? base : undefined),
+      ) &&
       refs?.length &&
       refs.every(
         (ref) => ref.sha === sha && ref.ref === `refs/pull/${pr.number}/merge`,
@@ -95,6 +151,18 @@ function sourceCandidate(runs, { pr, sha, base }) {
       run.display_title === (index === 0 ? source : edit)
     );
   }
+  // Updating both branches in a stack can start two source runs for the
+  // same preview. GitHub cancels the first when the second is queued.
+  const [prior, replacement] = runs;
+  if (
+    baseRef !== pr.base.ref &&
+    prior?.status === "completed" &&
+    prior.conclusion === "cancelled" &&
+    identified(prior, 0) &&
+    replacement?.display_title === source &&
+    Date.parse(replacement.created_at) <= Date.parse(prior.updated_at)
+  )
+    runs = runs.slice(1);
   if (!runs.length || !runs.every(identified)) return "full";
   const [first, ...later] = runs; // Oldest first.
   if (runs.some((r) => r.status !== "completed")) return "pending";
@@ -151,6 +219,7 @@ async function verifyHistory(input, wait) {
 
 export async function verifyEdit(input, wait) {
   await confirmTarget(input);
+  if (input.retarget) return "full";
   let result;
   try {
     result = await verifyHistory(input, wait);
@@ -177,7 +246,7 @@ export async function confirmEdit(input, expectedId, classifierAttempt) {
 
 if (isMain(import.meta.url)) {
   const env = process.env;
-  const { pull_request: pr } = JSON.parse(
+  const { pull_request: pr, changes } = JSON.parse(
     readFileSync(env.GITHUB_EVENT_PATH, "utf8"),
   );
   const sha = env.GITHUB_SHA;
@@ -185,6 +254,8 @@ if (isMain(import.meta.url)) {
     pr,
     sha,
     base: checkoutBase(pr, sha),
+    baseRef: env.GITHUB_BASE_REF,
+    retarget: Boolean(changes?.base),
     runId: Number(env.GITHUB_RUN_ID),
     runAttempt: Number(env.GITHUB_RUN_ATTEMPT),
     api: readRepositoryApi,

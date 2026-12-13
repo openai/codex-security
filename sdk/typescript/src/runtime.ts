@@ -15,7 +15,10 @@ export {
   bundledPluginCandidates,
   bundledPluginRoot,
 } from "./bundled-plugin.js";
-import { resolveBundledCodexExecutable } from "./codex-sdk-environment.js";
+import {
+  definedEnvironment,
+  resolveBundledCodexExecutable,
+} from "./codex-sdk-environment.js";
 import {
   abortable,
   gitProtectionRoots,
@@ -165,7 +168,6 @@ const SANDBOX_PROBE_TIMEOUT_MILLISECONDS = 10_000;
 const PLUGIN_HELPER_SECRET_ENVIRONMENT_VARIABLES = new Set([
   "OPENAI_API_KEY",
   "CODEX_API_KEY",
-  "CODEX_SECURITY_EMBEDDINGS_API_KEY",
   "OPENROUTER_API_KEY",
   "FIREWORKS_API_KEY",
   // Existing installations may still export the retired provider's key.
@@ -1050,6 +1052,46 @@ async function workbenchNode(options: WorkbenchCommandOptions) {
         ? environment
         : selected.environment,
   };
+}
+
+export async function pluginCapabilities(pluginRoot: string) {
+  const source = await readFile(
+    join(pluginRoot, ".codex-plugin", "plugin.json"),
+    "utf8",
+  ).catch(nullIfMissingFile);
+  if (source === null) return undefined;
+  const manifest: unknown = JSON.parse(source);
+  const capabilities = isRecord(manifest)
+    ? manifest["codexSecurity"]
+    : undefined;
+  return isRecord(capabilities) ? capabilities : undefined;
+}
+
+/** Check the selected plugin before preparing a scan or retaining an import. */
+export async function requireWorkbenchCli(options: WorkbenchCommandOptions) {
+  const { pluginRoot, signal } = options;
+  signal?.throwIfAborted();
+  const version = (await pluginCapabilities(pluginRoot))?.["workbenchCli"];
+  const entry = join(pluginRoot, "mcp", "helpers.mjs");
+  if ((await stat(entry).catch(nullIfMissingPath))?.isFile()) {
+    if (version === 1) return;
+    if (version === undefined) {
+      // Early Node plugins supported the protocol before the manifest flag.
+      // Their help command needs neither a scan payload nor host credentials.
+      const node = await workbenchNode(options);
+      const result = await runCodexCommand(
+        { command: node.executable },
+        [entry, "workbench-cli", "--help"],
+        { SystemRoot: process.env["SystemRoot"] },
+        undefined,
+        signal,
+      );
+      if (result.success && /\bworkbench-cli\b/u.test(result.stdout)) return;
+    }
+  }
+  throw new LocalPluginBootstrapError(
+    "The selected plugin must support the Node.js workbench-cli protocol. Update the custom plugin or omit --plugin-path (SDK pluginPath) to use the bundled plugin.",
+  );
 }
 
 export async function runWorkbench(
@@ -2937,8 +2979,9 @@ export async function pluginMetadata(
   return { name: PLUGIN_NAME, version };
 }
 
-/** @deprecated Resolves an explicitly selected executable for legacy callers.
- * The SDK no longer starts or probes interpreters.
+/** @deprecated The SDK no longer needs an interpreter. This helper only resolves
+ * configuredPath or PYTHON. It does not discover runtimes or verify that the
+ * selected executable is Python.
  */
 export async function resolvePluginPython(
   options: PluginPythonOptions = {},
@@ -3026,12 +3069,12 @@ export function environmentWithGit(
 function pluginHelperEnvironment(
   environment: ProcessEnvironment,
 ): ProcessEnvironment {
-  return Object.fromEntries(
-    Object.entries(environment).filter(
-      ([name]) =>
-        !PLUGIN_HELPER_SECRET_ENVIRONMENT_VARIABLES.has(name.toUpperCase()),
-    ),
-  );
+  const child = definedEnvironment(environment);
+  for (const name of Object.keys(child)) {
+    if (PLUGIN_HELPER_SECRET_ENVIRONMENT_VARIABLES.has(name.toUpperCase()))
+      delete child[name];
+  }
+  return child;
 }
 
 export async function cleanupSdkDirectory(path: string): Promise<void> {
@@ -3148,7 +3191,7 @@ export async function runCodexCommand(
     [...(command.args ?? []), ...commandArgs],
     {
       cwd,
-      env: selected?.environment ?? environment,
+      env: definedEnvironment(selected?.environment ?? environment),
       stdio: registrationHandshake
         ? ["pipe", "pipe", "pipe", "pipe"]
         : ["pipe", "pipe", "pipe"],

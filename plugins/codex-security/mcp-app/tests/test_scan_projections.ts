@@ -131,6 +131,26 @@ test("reports keep structured content inside its section and preserve authored M
   }
 });
 
+test("reports preserve whitespace in evidence and large finding sections", () => {
+  const code = " ".repeat(40_000) + "write(value)";
+  const text = report({
+    rootCause: { summary: "Unchecked write", evidenceRefs: ["write"] },
+    codeEvidence: [
+      {
+        id: "write",
+        label: "Write",
+        path: "src/request.ts",
+        startLine: 1,
+        code,
+        explanation: "Writes the value.",
+      },
+    ],
+    preventiveControls: Array.from({ length: 130_000 }, (_, i) => String(i)),
+  });
+  assert.ok(text.includes("\n" + code + "\n"));
+  assert.ok(text.endsWith("\n- 129998\n- 129999\n"));
+});
+
 test("only distinct worker threat models link to their saved review record", () => {
   for (const external of [true, false])
     for (const distinct of [false, true]) {
@@ -203,9 +223,9 @@ test("SARIF normalizes CWE tags without coercing digits or changing the recorded
   assert.ok(rule.fullDescription.text.includes([...cwe].sort().join(", ")));
   for (const [level, expected] of Object.entries({
     informational: undefined,
-    low: "2.0",
-    medium: "5.0",
-    high: "8.0",
+    low: "2",
+    medium: "5",
+    high: "8",
     critical: "9.5",
   }))
     assert.equal(

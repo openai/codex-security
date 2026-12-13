@@ -34,6 +34,7 @@ export async function copyCredentialTestPlugin(root: string): Promise<string> {
   );
   for (const file of [
     ".mcp.json",
+    "mcp/helpers.mjs",
     "scripts/launch_codex_security_mcp",
     "scripts/launch_codex_security_mcp.cmd",
     "skills/security-scan/SKILL.md",

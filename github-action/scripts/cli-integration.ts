@@ -11,7 +11,7 @@ import { promisify } from 'node:util';
 import { parse as parseYaml } from 'yaml';
 import { parseInputs, scanArguments } from '../src/inputs.ts';
 import { analyzeResults } from '../src/results.ts';
-import { captureRunnerPath, checkSandbox, runtimeEnvironment, scanCredentials, SandboxUnavailableError, writeNodeLauncher } from '../src/runtime.ts';
+import { captureRunnerPath, checkSandbox, prepareLegacyCli, runtimeEnvironment, scanCredentials, SandboxUnavailableError, writeNodeLauncher } from '../src/runtime.ts';
 import { initGitFixture } from '../tests/fixtures.ts';
 import runtimeManifest from '../runtime/package.json' with { type: 'json' };
 
@@ -39,7 +39,10 @@ try {
     return {root, home, codexHome: join(home, '.codex'), stateDirectory: join(home, 'state'),
       runnerPath, runnerTrackingId: 'synthetic-cli-job', runnerLibraryPath: libraryPath};
   }
-  const runtime = runtimePaths(home);
+  const pathsForInstall = runtimePaths(home);
+  const legacyPython = await prepareLegacyCli(cliPackage, repository, pathsForInstall, runtimeEnvironment(pathsForInstall));
+  if (candidatePackage !== undefined) assert.equal(legacyPython, false);
+  const runtime = {...pathsForInstall, legacyPython};
   const env = runtimeEnvironment(runtime);
   const stripped = {...env, LD_LIBRARY_PATH: undefined};
   await mkdir(runtime.codexHome, {recursive: true, mode: 0o700});
@@ -171,7 +174,7 @@ try {
     const endpoint = `http://127.0.0.1:${address.port}`;
     for (const provider of ['openai', 'amazon-bedrock'] as const) {
       requests.length = 0;
-      const paths = runtimePaths(join(root, 'home-' + provider));
+      const paths = {...runtimePaths(join(root, 'home-' + provider)), legacyPython};
       await mkdir(paths.codexHome, {recursive: true, mode: 0o700});
       const credentials = scanCredentials(provider, {
         OPENAI_API_KEY: 'synthetic-openai', CODEX_API_KEY: 'synthetic-fallback',
@@ -310,20 +313,17 @@ try {
   assert.equal(deep.maxTimeHours, 0.25);
   assert.equal(deep.maxTimeMinutes, 15);
 
-  // The locked 0.6.0 release predates the Node inventory command. Verify
-  // its selected paths independently and exercise the shipped helper on every candidate.
-  let files: string[];
-  if (candidatePackage === undefined && installed.version === '0.6.0') {
-    files = git('--literal-pathspecs', 'ls-files', '-z', '-t', '--', ...deep.target.paths).split('\0').filter(Boolean).map(row => row.slice(2));
-  } else {
-    const scopesFile = join(root, 'scopes.json');
-    const inventory = join(root, 'source.jsonl');
-    await writeFile(scopesFile, JSON.stringify(deep.target.paths));
-    const helpers = join(cliPackage, '_bundled_plugin/mcp/helpers.mjs');
-    execFileSync(nodeLauncher, [helpers, 'make-repo-scope-input', '--repo', repository, '--scopes-file', scopesFile, '--out', inventory],
-      {cwd: repository, env: stripped});
-    files = (await readFile(inventory, 'utf8')).trim().split('\n').map(row => JSON.parse(row).path);
-  }
+  // Exercise the shipped inventory helper on both the development pin and the candidate.
+  const scopesFile = join(root, 'scopes.json');
+  const inventory = join(root, 'source.jsonl');
+  await writeFile(scopesFile, JSON.stringify(deep.target.paths));
+  const legacy = join(cliPackage, '_bundled_plugin/scripts/generate_rank_input.py');
+  const [cmd, script] = existsSync(legacy)
+    ? [join(root, 'bin', 'python3'), legacy]
+    : [nodeLauncher, join(cliPackage, '_bundled_plugin/mcp/helpers.mjs')];
+  execFileSync(cmd, [script, 'make-repo-scope-input', '--repo', repository, '--scopes-file', scopesFile, '--out', inventory],
+    {cwd: repository, env: stripped});
+  const files = (await readFile(inventory, 'utf8')).trim().split('\n').map(row => JSON.parse(row).path);
   assert.deepEqual(files.sort(), literalFiles.sort());
 
   // The CLI owns scan validation: an output directory inside the source checkout is forbidden.

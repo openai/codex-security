@@ -226,21 +226,20 @@ and `suggest-owners`, sharing the same evidence validation and report code.
 
 ### Use a validation provider
 
-`run()` accepts `validationProvider` configuration but does not invoke it. SDK
-callers validate sealed findings explicitly with `validate()`, which accepts
-that configuration or a `ValidationProvider` implementation:
+Pass `ValidationProviderSettings` to `run()`. Call `validate()` separately with
+an explicit provider or a `ValidationProvider` implementation. Omit it for
+source-only validation.
 
 ```ts
+const repositoryPath = "/path/to/repository";
 const validationProvider = {
   provider: "continuum",
   continuum: { environment_id: "example" },
 };
-const result = await security.run("/path/to/repository", {
-  validationProvider,
-});
+const result = await security.run(repositoryPath, { validationProvider });
 for (const finding of result.findings.findings) {
   const assessment = await security.validate({
-    repositoryPath: "/path/to/repository",
+    repositoryPath,
     finding,
     validationProvider,
   });
@@ -248,30 +247,22 @@ for (const finding of result.findings.findings) {
 }
 ```
 
-`validate()` returns the assessment; it does not save supplemental report files.
-The CLI and plugin completion workflows save those files automatically. See
-[validation providers](https://github.com/openai/codex-security/blob/main/docs/validation-providers.md) for selection,
-outputs, and requirements. Omit the provider to keep source-only validation.
+The SDK returns `ValidationProviderAssessment` in memory. The [CLI and plugin](https://github.com/openai/codex-security/blob/main/docs/validation-providers.md)
+persist their assessments. [Tenzai runtime tests](https://github.com/openai/codex-security/blob/main/docs/tenzai-validation.md)
+require explicit CLI selection. The SDK can [collect existing Test findings](#import-external-findings).
 
-Public types are `ValidationProviderSettings`, `ValidationProvider`,
-`ValidationProviderContext`, `ValidationProviderAssessment`,
-`ValidationProvenance`, `ValidationItemRecord`, `ValidationBasis`,
-`ValidationResultScope`, and `ValidationClaimMatch`. Continuum records distinguish
-finding and issue verdicts with `resultScope`. Both retain Codex severity.
-`issueFindingCount` describes membership and `providerSeverity` is the
-issue's severity. A member verdict alone cannot establish that the exact
-flaw was reproduced. `claimMatch` stays `unknown`. The `FINDING` reason
-basis indicates a statement from the submitted finding.
+Check `disposition` before prioritizing. Failed and inconclusive runs are
+deferred. For Continuum, check `record.resultScope` (finding or issue),
+`verdict`, optional `terminalStatus` and `statusMessage` for discarded findings.
+`issueFindingCount` and `providerSeverity` describe the AWS issue. Codex
+severity is unchanged and `claimMatch` stays `unknown`. The `FINDING` basis
+cites submitted text. Both provenance and record freshness can omit `validatedAt`.
 
-The built-in `ContinuumValidationProvider` constructor accepts
-`ContinuumValidationOptions`. Provider authors implement `validate()` and
-optionally `validateBatch()`. External registry discovery is unsupported.
-
-Continuum returns `record.terminalStatus` alongside `record.verdict` when AWS
-supplies a run status. Check `disposition` before using a result to prioritize
-a finding. Failed and inconclusive runs are deferred. For discarded findings,
-read `record.statusMessage` for the reason. `provenance.validatedAt` and
-`record.freshness.validatedAt` are optional.
+Construct `ContinuumValidationProvider` with `ContinuumValidationOptions`.
+Custom providers implement `validate()` and optionally `validateBatch()`.
+External registry discovery is unsupported. Other public types include
+`ValidationProviderContext`, `ValidationProvenance`, `ValidationItemRecord`,
+`ValidationBasis`, `ValidationResultScope` and `ValidationClaimMatch`.
 
 ### Scan a diff
 
@@ -302,10 +293,18 @@ const security = new CodexSecurity({
 ```
 
 Constructor options are `codexOverrides`, `pythonPath`, and `pluginPath`.
-The SDK uses the bundled runtime and plugin by default. It accepts `pythonPath`
-for compatibility and ignores it for bundled operations. To choose a model,
-set `codexOverrides.model`.
+The SDK uses the bundled runtime and plugin by default. The deprecated
+`pythonPath` never selects a runtime. When resuming a workflow or bulk scan
+created with an explicit interpreter path, supply the original value so the
+SDK can verify the saved configuration. To choose a model, set `codexOverrides.model`.
 For a custom `pluginPath`, check [custom plugin compatibility](#custom-plugins).
+
+The deprecated `resolvePluginPython()` export remains available to direct
+callers. It resolves only `configuredPath` or the `PYTHON` environment variable.
+Without either selection it throws `PluginPythonUnavailableError`, even if
+Python is on `PATH`. It no longer searches managed runtimes or runs a probe.
+The returned path identifies an executable and carries no guarantee that it
+is a Python interpreter or supports a particular version.
 
 With bundled Codex, OpenAI scans automatically request Daybreak Blue when the
 selected model advertises it for the scan's credentials. Set `cyberAccessProgram`
@@ -658,6 +657,12 @@ The SDK provides `generatePolicy()`, `preflightPolicy()`, and `previewPolicy()`.
 [policy generation](cli.md#generate-a-security-policy) for SDK examples,
 policy locations and reporting instructions, headless use, and saved artifacts.
 
+For a raw unified diff, call `securityPolicyDiff(draft)` or
+`securityPolicyDiff(draft, undefined, signal)` to support cancellation.
+The second argument remains accepted for compatibility. Node ignores any
+interpreter path or resolver function, including resolver side effects and
+errors. Hunk boundaries can change for repeated or reordered lines.
+
 ### Exports and CI
 
 Export a completed scan's findings to a SARIF file:
@@ -910,6 +915,8 @@ Semgrep Web API responses. See the [Semgrep SDK example](https://github.com/open
 Use `selectSemgrepPlatformFindings` to [save a selection for the local CLI](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/semgrep.md#existing-platform-findings).
 Use `collectSemgrepPlatformFindings` to [collect one project at an explicit ref](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/semgrep.md#collect-a-platform-project-and-branch) for a single product (default `sast`).
 
+Call `collectTenzaiFindings({ testId, findingIds, token, signal })` to collect native findings in selection order. Only `testId` is required when the collector environment supplies `TENZAI_SERVICE_ACCOUNT_TOKEN`. Omit `findingIds` for all findings, or pass an array of display IDs or UUIDs. Save the returned JSON array for `readTenzaiFindings`. [Tenzai collection and local import](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenzai.md)
+
 Use `collectSnykIssues` to [collect existing Open Source or Code issues](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/snyk.md#existing-issues-from-snyk) for local import or Cloud publication.
 For a private repository with a verified SCM, pass its URL and `platform: "gitlab"` or `"github"` in `sourceRepositories` to match standard SSH clone URLs.
 
@@ -1008,6 +1015,14 @@ in its [verified release attestation](https://github.com/openai/codex-security/b
 
 ### Custom plugins
 
+Standard, Deep and mock scans, scan imports, and saved scan operations require
+the Node.js `mcp/helpers.mjs workbench-cli` protocol. Use a plugin that declares
+`codexSecurity.workbenchCli: 1` in `.codex-plugin/plugin.json`. For plugins
+without that declaration, the SDK runs `workbench-cli --help` before
+registration. This command must succeed and print `workbench-cli` to stdout.
+A matching plugin version alone does not establish compatibility.
+Upgrade incompatible plugins or omit `pluginPath` to use the bundled plugin.
+
 New and resumed Deep Scans require a plugin with `directDeepScanEngine: 1`,
 `workerProviderSnapshot: 4`, and isolated worker configuration support. Older
 custom plugins fail before scan execution; update the plugin or omit `pluginPath`
@@ -1017,9 +1032,8 @@ execution capabilities.
 Use the current shell or Windows launcher for runtime-root routing. The SDK does
 not adapt the older `node ./mcp/server.mjs` MCP entrypoint.
 
-Custom plugins must support the current workbench protocol for scan comparison
-and archival. The SDK does not adapt older payloads or archive scan directories
-on behalf of older workbench implementations.
+For scan comparison and archival, the plugin must also support the current
+request payloads. The SDK does not archive directories on its behalf.
 
 ### Older progress integrations
 
