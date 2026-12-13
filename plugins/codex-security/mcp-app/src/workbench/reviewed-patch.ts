@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, join, relative, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { openScanReadRoot } from "../scan-read-root";
-import { trackingPortableRelativePath } from "../tracking-contract-compat";
+import { portableRelativePath } from "../contract-values";
 import {
   checkoutGit,
   directoryContentDigest,
@@ -112,7 +112,7 @@ export async function appliedDigest(
   let bytes: Buffer;
   try {
     const file = reader.openFile(
-      trackingPortableRelativePath(path, "Patch path"),
+      portableRelativePath(path, "Patch path"),
     );
     if (!file) return;
     bytes = await file.readAndClose();

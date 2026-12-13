@@ -17,7 +17,6 @@ import { basename, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PassThrough, Writable } from "node:stream";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import * as runtime from "../src/runtime.js";
 import { exportArtifact } from "../src/index.js";
 import {
   resolveArtifactExportOutput,
@@ -115,11 +114,9 @@ describe("offline artifact export", () => {
       const reference = await runArtifactExport(args, undefined, expected);
       const actual = new PassThrough();
       const output = new PassThrough();
-      using python = spyOn(runtime, "resolvePluginPython");
       await runArtifactExport(args, output, actual);
       expect(output.read()).toEqual(Buffer.from(reference!));
       expect(actual.read()).toEqual(expected.read());
-      expect(python).not.toHaveBeenCalled();
     },
   );
 
@@ -147,13 +144,11 @@ describe("offline artifact export", () => {
       Buffer.from("\n".repeat(40)),
     ]) {
       await writeFile(file, data);
-      using python = spyOn(runtime, "resolvePluginPython");
       const actual = (await runArtifactExport(args))!;
       const hash =
         JSON.parse(actual).runs[0].results[0].partialFingerprints
           .primaryLocationLineHash;
       expect(hash.endsWith(data.length > 40 ? ":2" : ":1")).toBe(true);
-      expect(python).not.toHaveBeenCalled();
     }
     const moved = join(sourceRoot, "relocated");
     await filesystem.rename(src, moved);
@@ -185,7 +180,6 @@ describe("offline artifact export", () => {
           expected,
         ))!,
       );
-      using python = spyOn(runtime, "resolvePluginPython");
       const actual = new PassThrough();
       await runArtifactExport({ ...args, noClobber: true }, undefined, actual);
       expect(await readFile(output)).toEqual(reference);
@@ -201,7 +195,6 @@ describe("offline artifact export", () => {
       await runArtifactExport(args, undefined, actual);
       expect(await readFile(output)).toEqual(reference);
       expect(await readdir(root)).toEqual(["export"]);
-      expect(python).not.toHaveBeenCalled();
     },
   );
 
@@ -212,7 +205,6 @@ describe("offline artifact export", () => {
       const dir = await copyCompletedScan(root);
       const output = join(dir, "exports", "findings.json");
       const args = { scanDir: dir, ...json, output };
-      using python = spyOn(runtime, "resolvePluginPython");
       await runArtifactExport(args);
       const findings = join(dir, "findings.json");
       expect(await readFile(output)).toEqual(await readFile(findings));
@@ -238,7 +230,6 @@ describe("offline artifact export", () => {
           format: "servicenow-avit",
         }),
       ).rejects.toThrow("cannot overwrite the reusable template");
-      expect(python).not.toHaveBeenCalled();
     },
   );
 
@@ -265,7 +256,6 @@ describe("offline artifact export", () => {
         output: "-",
         format: "sarif",
       } as const;
-      using python = spyOn(runtime, "resolvePluginPython");
       const actual = await runArtifactExport(args);
       expect(actual).toContain("primaryLocationLineHash");
       expect(actual).not.toBe(
@@ -279,7 +269,6 @@ describe("offline artifact export", () => {
         }),
       ).rejects.toThrow("cannot be represented as UTF-8");
       expect(await readFile(join(other, "report"), "utf8")).toBe("untouched");
-      expect(python).not.toHaveBeenCalled();
     },
   );
 
@@ -296,7 +285,6 @@ describe("offline artifact export", () => {
     const original = await readFile(path, "utf8");
     const manifest = JSON.parse(original);
     const output = new PassThrough();
-    using python = spyOn(runtime, "resolvePluginPython");
     manifest.scan.target.snapshotDigest += "\n";
     await writeFile(path, JSON.stringify(manifest));
     await expect(
@@ -326,7 +314,6 @@ describe("offline artifact export", () => {
       runArtifactExport(projection(dir, "sarif"), output),
     ).rejects.toThrow(/digest|SHA-256|seal/iu);
     expect(output.read()).toBeNull();
-    expect(python).not.toHaveBeenCalled();
   });
 
   const request = { source: { directory: scanDir }, ...json };
@@ -629,22 +616,19 @@ describe("offline artifact export", () => {
         manifest.scan.target.snapshotDigest += "\n";
       else manifest.scan.startedAt = "2026-05-31T18:00:00+00:60";
       await writeFile(path, JSON.stringify(manifest));
-      for (const pythonPath of [join(root, "missing"), undefined]) {
-        const stdout = new PassThrough();
-        await expect(
-          runArtifactExport(
-            {
-              scanDir,
-              artifact: "threat-model",
-              format: "md",
-              output: "-",
-              pythonPath,
-            },
-            stdout,
-          ),
-        ).rejects.toThrow(field);
-        expect(stdout.read()).toBeNull();
-      }
+      const stdout = new PassThrough();
+      await expect(
+        runArtifactExport(
+          {
+            scanDir,
+            artifact: "threat-model",
+            format: "md",
+            output: "-",
+          },
+          stdout,
+        ),
+      ).rejects.toThrow(field);
+      expect(stdout.read()).toBeNull();
     },
   );
 
@@ -731,7 +715,6 @@ describe("offline artifact export", () => {
         output: reference,
       });
       const bytes = await readFile(reference);
-      using python = spyOn(runtime, "resolvePluginPython");
       expect(await runArtifactExport({ ...args, output: "-" })).toBe(
         bytes.toString("utf8"),
       );
@@ -756,7 +739,6 @@ describe("offline artifact export", () => {
           expect(await readFile(output)).toEqual(bytes);
         }
       }
-      expect(python).not.toHaveBeenCalled();
     },
   );
 
@@ -813,12 +795,6 @@ describe("offline artifact export", () => {
     expect(await readFile(modelPath, "utf8")).toContain("Original model");
     await writeThreatModel(root, options);
     expect(await readThreatModelPath(root, options)).toBe(modelPath);
-    expect(
-      await readThreatModelPath(root, {
-        ...options,
-        pythonPath: join(root, "missing-python"),
-      }),
-    ).toBe(modelPath);
     const controller = new AbortController();
     controller.abort(new Error("Synthetic path lookup cancellation"));
     await expect(

@@ -8,7 +8,7 @@ import {
 } from "./artifact-scan-draft";
 import {
   canonicalManifestBytes,
-  normalizeIntegerField,
+  normalizeFindingLines,
   parseContractJson,
 } from "./contract-json";
 import {
@@ -285,13 +285,7 @@ function populateFindingIdentities(scan: Scan, findings: FindingsDocument) {
           "Duplicate occurrence identity; use identity.instance to split siblings.",
         );
       seen.add(finding.occurrenceId);
-      for (const row of [
-        ...finding.locations,
-        ...(finding.codeEvidence ?? []),
-      ]) {
-        normalizeIntegerField(row, "startLine");
-        normalizeIntegerField(row, "endLine");
-      }
+      normalizeFindingLines(finding);
     }
   } catch (cause) {
     throw new RecoverableContractError(
@@ -650,13 +644,12 @@ async function publishProjections(
         if (!statSync(source).isDirectory())
           throw new Error("source root: expected an existing directory");
       }
-      const { contract, decimalFields, deferredReasons } =
-        await loadSealedContract(scanDir, {
-          profile: "findings-export",
-          findingsFormat: "sarif",
-          pluginRoot,
-          schemaDirectory: prepared.schemaDirectory,
-        });
+      const { contract, deferredReasons } = await loadSealedContract(scanDir, {
+        profile: "findings-export",
+        findingsFormat: "sarif",
+        pluginRoot,
+        schemaDirectory: prepared.schemaDirectory,
+      });
       const hashes =
         source &&
         (await sarifSourceHashes(
@@ -669,7 +662,6 @@ async function publishProjections(
         findingsSarif(
           {
             ...contract,
-            decimalFields,
             deferredReasons,
             deferredCount: scan.coverageRef ? 0 : scan.review?.deferredCount,
           },

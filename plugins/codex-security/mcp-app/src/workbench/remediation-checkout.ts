@@ -6,7 +6,7 @@ import { resolvedPathText } from "../helpers/helper-files";
 import { ancestors } from "../helpers/inventory-paths";
 import { checkoutFailure } from "./scan-target";
 import { openScanReadRoot, scanParentProblem } from "../scan-read-root";
-import { trackingPortableRelativePath } from "../tracking-contract-compat";
+import { portableRelativePath } from "../contract-values";
 import {
   checkoutGit,
   directoryContentDigest,
@@ -221,7 +221,7 @@ export async function requireMatchingPatchDigest(
         if (problem) throw new Error(`Scan output parent ${problem}.`);
       }
     try {
-      const path = trackingPortableRelativePath(
+      const path = portableRelativePath(
         posix.normalize(relative),
         "Patch path",
       );

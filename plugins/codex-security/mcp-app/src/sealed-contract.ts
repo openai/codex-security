@@ -1,4 +1,4 @@
-import { isDeepStrictEqual as sameArray } from "node:util";
+import { isDeepStrictEqual } from "node:util";
 import { createHash, hash } from "node:crypto";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
@@ -10,13 +10,9 @@ import { normalizePersistedFindingDetails } from "./finding-normalization.js";
 import { isUtf8 } from "node:buffer";
 import { earlierUrlLiterals, nonblank } from "./threat-model-format.js";
 import { renderThreatModel } from "./threat-model-render.js";
+import { validateParsedJson } from "./contract-validation.js";
+import { rememberDecimal, normalizeFindingLines } from "./contract-json.js";
 import { isRecord } from "./record.js";
-import {
-  adaptTrackingSchema,
-  isTrackingDateTime,
-  isTrackingRemoteAuthority,
-  trackingPortableRelativePath,
-} from "./tracking-contract-compat.js";
 import type {
   CoverageDocument,
   FindingsDocument,
@@ -211,7 +207,7 @@ export async function readThreatModelExport(
         });
         seals = new Map(
           loaded.contract.manifest.scan.artifacts.map(({ path, sha256 }) => [
-            portableContractPath(path, "sealed artifact path", root.profile),
+            portableRelativePath(path, "sealed artifact path"),
             sha256,
           ]),
         );
@@ -311,7 +307,6 @@ export async function loadSealedContract(
   scanIdentity?: { dev: bigint; ino: bigint };
   fileDigests: ReadonlyMap<string, string>;
   findingsBytes: Buffer | undefined;
-  decimalFields: Map<object, Set<string>>;
   deferredReasons: string[];
 }> {
   return readSealedContract(scanDirectory, options);
@@ -356,7 +351,7 @@ function validateReceiptFields(manifest: Record<string, unknown>) {
     const paths = new Set(
       scan.artifacts.map((item: unknown) =>
         isRecord(item) && typeof item.path === "string"
-          ? trackingPortableRelativePath(item.path, "manifest.scan.artifacts")
+          ? portableRelativePath(item.path, "manifest.scan.artifacts")
           : undefined,
       ),
     );
@@ -413,8 +408,6 @@ async function readSealedContract(
 ) {
   const operation =
     options.profile === "validation" ? "tracking" : (options.profile ?? "sdk");
-  // Saved models share tracking's file checks, but follow the current
-  // projection rules for Markdown content and integral line numbers.
   const exporting = operation === "findings-export";
   const format = options.findingsFormat ?? "json";
   const sarif = exporting && format === "sarif";
@@ -422,7 +415,6 @@ async function readSealedContract(
   const validators = await loadContractValidators(
     options.pluginRoot ?? defaultPluginRoot(),
     options.signal,
-    exporting || operation === "threat-model-export" ? "sdk" : operation,
     options.schemaDirectory,
   );
   return withVerifiedScanRoot(
@@ -444,7 +436,6 @@ async function readSealedContract(
     const payloads: Record<string, unknown> = {};
     const manifestFile = "scan-manifest.json";
     let findingsBytes: Buffer | undefined;
-    const decimalFields = new Map<object, Set<string>>();
     async function readScanJson(filename: keyof typeof DOCUMENTS) {
       const bytes = await readHeldFile(
         scanRoot,
@@ -459,8 +450,8 @@ async function readSealedContract(
       return parseJson(
         path,
         bytes,
-        operation === "threat-model-export" ? "threat-model" : operation,
-        sarif && filename === "findings.json" ? decimalFields : undefined,
+        profile,
+        sarif && filename === "findings.json",
       );
     }
     const rawManifest = await readScanJson(manifestFile);
@@ -570,6 +561,7 @@ async function readSealedContract(
       );
     }
     validateCanonicalContract(manifest, findings, coverage, profile);
+    original?.findings.forEach(normalizeFindingLines);
 
     await validateSeal(
       scanRoot,
@@ -599,7 +591,6 @@ async function readSealedContract(
       ...(exporting ? { scanIdentity: scanRoot.reader.verify() } : {}),
       fileDigests,
       findingsBytes,
-      decimalFields,
       deferredReasons: sarif
         ? (coverage?.deferred ?? []).map((item) => item.reason)
         : [],
@@ -650,7 +641,7 @@ function normalizeTrackingCoverage(payload: unknown): void {
     if (!isRecord(surface) || !Array.isArray(surface["receiptRefs"])) continue;
     for (const [refIndex, reference] of surface["receiptRefs"].entries()) {
       if (typeof reference !== "string") continue;
-      surface["receiptRefs"][refIndex] = trackingPortableRelativePath(
+      surface["receiptRefs"][refIndex] = portableRelativePath(
         reference,
         `coverage.surfaces[${surfaceIndex}].receiptRefs[${refIndex}]`,
       );
@@ -670,7 +661,6 @@ export async function validatePreparedDocuments(
   const validators = await loadContractValidators(
     pluginRoot ?? defaultPluginRoot(),
     undefined,
-    "sdk",
     schemaDirectory,
   );
   const documents = {
@@ -698,6 +688,27 @@ export async function validatePreparedDocuments(
   return validate;
 }
 
+function validateRemote(remote: string) {
+  // Check the supplied authority before URL parsing can strip whitespace,
+  // empty credentials or delimiters introduced by Unicode normalization.
+  const authority = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]+)/iu.exec(remote)?.[1];
+  const url = URL.parse(remote);
+  if (
+    !authority ||
+    !url?.host ||
+    /[\\\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(remote) ||
+    /\s/u.test(authority) ||
+    /[/?#@:]/u.test(authority.replace(/[@:]/g, "").normalize("NFKC"))
+  )
+    throw new ContractValidationError(
+      "scan.target.remote: expected a sanitized canonical absolute URL.",
+    );
+  if (authority.includes("@") || url.search || url.hash)
+    throw new ContractValidationError(
+      "scan.target.remote: remote URL must not contain credentials, query, or fragment.",
+    );
+}
+
 function validateCanonicalContract(
   manifest: ScanManifest,
   findings: FindingsDocument,
@@ -712,21 +723,14 @@ function validateCanonicalContract(
       "Canonical contract scan IDs do not match.",
     );
   }
-  if (
-    coverage !== undefined &&
-    !sameArray(coverage.includePaths, manifest.scan.scope.includePaths)
-  ) {
-    throw new ContractValidationError(
-      "Coverage include paths do not match the manifest scope.",
-    );
-  }
-  if (
-    coverage !== undefined &&
-    !sameArray(coverage.excludePaths, manifest.scan.scope.excludePaths)
-  ) {
-    throw new ContractValidationError(
-      "Coverage exclude paths do not match the manifest scope.",
-    );
+  for (const field of ["includePaths", "excludePaths"] as const) {
+    if (
+      coverage &&
+      !isDeepStrictEqual(coverage[field], manifest.scan.scope[field])
+    )
+      throw new ContractValidationError(
+        `Coverage ${field === "includePaths" ? "include" : "exclude"} paths do not match the manifest scope.`,
+      );
   }
 
   const requireText = textValidator(profile);
@@ -745,71 +749,13 @@ function validateCanonicalContract(
     requireText(scan.target.snapshotDigest, "scan.target.snapshotDigest");
   if (coverage?.inventoryStrategy !== undefined)
     requireText(coverage.inventoryStrategy, "coverage.inventoryStrategy");
-  if (profile === "tracking") {
-    for (const [index, artifact] of scan.artifacts.entries()) {
-      requireText(
-        artifact.mediaType,
-        `manifest.scan.artifacts[${index}].mediaType`,
-      );
-    }
+  for (const [index, artifact] of scan.artifacts.entries()) {
+    requireText(
+      artifact.mediaType,
+      `manifest.scan.artifacts[${index}].mediaType`,
+    );
   }
-  const remote = manifest.scan.target.remote;
-  if (remote !== undefined) {
-    const authority = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/([^/?#]+)/.exec(
-      profile === "tracking" ? remote.replace(/^ +/u, "") : remote,
-    )?.[1];
-    if (
-      remote.includes("\\") ||
-      /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(remote) ||
-      authority === undefined
-    ) {
-      throw new ContractValidationError(
-        "scan.target.remote: expected a sanitized canonical absolute URL.",
-      );
-    }
-    if (authority.includes("@")) {
-      throw new ContractValidationError(
-        "scan.target.remote: remote URL must not contain credentials, query, or fragment.",
-      );
-    }
-    if (profile === "tracking") {
-      if (!isTrackingRemoteAuthority(authority)) {
-        throw new ContractValidationError(
-          "scan.target.remote: expected a sanitized canonical absolute URL.",
-        );
-      }
-      if (/\?[^#]+|#./u.test(remote)) {
-        throw new ContractValidationError(
-          "scan.target.remote: remote URL must not contain credentials, query, or fragment.",
-        );
-      }
-    } else {
-      let parsed: URL;
-      try {
-        parsed = new URL(remote);
-      } catch (error) {
-        throw new ContractValidationError(
-          "scan.target.remote: expected a sanitized canonical absolute URL.",
-          { cause: error },
-        );
-      }
-      if (parsed.protocol.length === 0 || parsed.host.length === 0) {
-        throw new ContractValidationError(
-          "scan.target.remote: expected a sanitized canonical absolute URL.",
-        );
-      }
-      if (
-        parsed.username.length > 0 ||
-        parsed.password.length > 0 ||
-        parsed.search.length > 0 ||
-        parsed.hash.length > 0
-      ) {
-        throw new ContractValidationError(
-          "scan.target.remote: remote URL must not contain credentials, query, or fragment.",
-        );
-      }
-    }
-  }
+  if (scan.target.remote !== undefined) validateRemote(scan.target.remote);
 
   for (const field of ["includePaths", "excludePaths"] as const) {
     for (const [index, value] of manifest.scan.scope[field].entries()) {
@@ -831,7 +777,7 @@ function validateCanonicalContract(
     const context = `coverage.surfaces[${index}]`;
     requireText(surface.id, `${context}.id`);
     requireText(surface.label, `${context}.label`);
-    if (profile === "tracking" && surfaceIds.has(surface.id)) {
+    if (surfaceIds.has(surface.id)) {
       throw new ContractValidationError(`${context}.id: duplicate surface id.`);
     }
     surfaceIds.add(surface.id);
@@ -854,26 +800,24 @@ function validateCanonicalContract(
       }
     }
   }
-  if (profile === "tracking") {
-    const resolvedDeferredIds = new Set<string>();
-    for (const [index, resolved] of (
-      coverage?.resolvedDeferred ?? []
-    ).entries()) {
-      const context = `coverage.resolvedDeferred[${index}]`;
-      requireText(resolved.id, `${context}.id`);
-      requireText(resolved.reason, `${context}.reason`);
-      if (resolvedDeferredIds.has(resolved.id)) {
-        throw new ContractValidationError(
-          `${context}.id: duplicate resolved deferred id.`,
-        );
-      }
-      if (activeDeferredIds.has(resolved.id)) {
-        throw new ContractValidationError(
-          `${context}.id: deferred work is still active.`,
-        );
-      }
-      resolvedDeferredIds.add(resolved.id);
+  const resolvedDeferredIds = new Set<string>();
+  for (const [index, resolved] of (
+    coverage?.resolvedDeferred ?? []
+  ).entries()) {
+    const context = `coverage.resolvedDeferred[${index}]`;
+    requireText(resolved.id, `${context}.id`);
+    requireText(resolved.reason, `${context}.reason`);
+    if (resolvedDeferredIds.has(resolved.id)) {
+      throw new ContractValidationError(
+        `${context}.id: duplicate resolved deferred id.`,
+      );
     }
+    if (activeDeferredIds.has(resolved.id)) {
+      throw new ContractValidationError(
+        `${context}.id: deferred work is still active.`,
+      );
+    }
+    resolvedDeferredIds.add(resolved.id);
   }
   validateFindingRows(manifest.scan, findings.findings, profile);
 }
@@ -881,13 +825,35 @@ function validateCanonicalContract(
 function textValidator(profile: AdmissionProfile) {
   const requireText = (value: string | undefined, context: string) => {
     if (profile === "sdk" && value === undefined) return;
-    if (!hasRequiredFindingText(value ?? "")) {
+    if (!hasRequiredFindingText(value)) {
       throw new ContractValidationError(
         `${context}: expected a non-empty string.`,
       );
     }
   };
   return requireText;
+}
+
+function validateSourceRange(
+  {
+    path,
+    startLine,
+    endLine,
+  }: { path: string; startLine: number; endLine?: number },
+  context: string,
+) {
+  try {
+    safeRelativePath(path, `${context}.path`);
+  } catch (cause) {
+    throw new ContractValidationError(
+      `${context}.path: expected a safe repository-relative POSIX path.`,
+      { cause },
+    );
+  }
+  if (endLine !== undefined && endLine < startLine)
+    throw new ContractValidationError(
+      `${context}.endLine: expected an integer >= startLine.`,
+    );
 }
 
 export function validateFindingRows(
@@ -918,44 +884,18 @@ export function validateFindingRows(
     ]) {
       requireText(value, `${context}.${field}`);
     }
-    for (const [locationIndex, location] of finding.locations.entries()) {
-      const locationContext = `${context}.locations[${locationIndex}]`;
-      try {
-        safeRelativePath(location.path, `${locationContext}.path`);
-      } catch (error) {
-        throw new ContractValidationError(
-          `${locationContext}.path: expected a safe repository-relative POSIX path.`,
-          { cause: error },
-        );
-      }
-      if ((location.endLine ?? location.startLine) < location.startLine) {
-        throw new ContractValidationError(
-          `${locationContext}.endLine: expected an integer >= startLine.`,
-        );
-      }
-    }
+    for (const [index, location] of finding.locations.entries())
+      validateSourceRange(location, `${context}.locations[${index}]`);
     const evidenceIds = new Set<string>();
-    for (const [evidenceIndex, evidence] of (
-      finding.codeEvidence ?? []
-    ).entries()) {
-      const evidenceContext = `${context}.codeEvidence[${evidenceIndex}]`;
-      if (profile === "tracking") {
-        requireText(evidence.code, `${evidenceContext}.code`);
-        if (evidenceIds.has(evidence.id)) {
-          throw new ContractValidationError(
-            `${evidenceContext}.id: duplicate code-evidence id.`,
-          );
-        }
-        evidenceIds.add(evidence.id);
-      }
-      try {
-        safeRelativePath(evidence.path, `${evidenceContext}.path`);
-      } catch (error) {
+    for (const [index, evidence] of (finding.codeEvidence ?? []).entries()) {
+      const evidenceContext = `${context}.codeEvidence[${index}]`;
+      requireText(evidence.code, `${evidenceContext}.code`);
+      if (evidenceIds.has(evidence.id))
         throw new ContractValidationError(
-          `${evidenceContext}.path: expected a safe repository-relative POSIX path.`,
-          { cause: error },
+          `${evidenceContext}.id: duplicate code-evidence id.`,
         );
-      }
+      evidenceIds.add(evidence.id);
+      validateSourceRange(evidence, evidenceContext);
     }
 
     const { findingId, occurrenceId, fingerprints } = deriveFindingIdentity(
@@ -976,7 +916,7 @@ export function validateFindingRows(
     }
     if (
       profile === "tracking"
-        ? !sameArray(finding.fingerprints, fingerprints)
+        ? !isDeepStrictEqual(finding.fingerprints, fingerprints)
         : finding.fingerprints.primary !== fingerprints.primary
     ) {
       throw new ContractValidationError(
@@ -984,16 +924,6 @@ export function validateFindingRows(
       );
     }
   }
-}
-
-function portableContractPath(
-  value: string,
-  context: string,
-  profile: AdmissionProfile,
-): string {
-  return profile === "tracking"
-    ? trackingPortableRelativePath(value, context)
-    : portableRelativePath(value, context);
 }
 
 async function verifyArtifactDigests(
@@ -1014,11 +944,7 @@ async function verifyArtifactDigests(
   for (const [index, artifact] of scan.artifacts.entries()) {
     throwIfAborted(signal);
     const context = `manifest.scan.artifacts[${index}]`;
-    const normalized = portableContractPath(
-      artifact.path,
-      `${context}.path`,
-      root.profile,
-    );
+    const normalized = portableRelativePath(artifact.path, `${context}.path`);
     const collisionKey = normalized.toLowerCase();
     if (artifactCollisionKeys.has(collisionKey)) {
       throw new ContractValidationError(
@@ -1057,11 +983,7 @@ async function validateSeal(
     if (typeof reference !== "string") {
       throw new ContractValidationError(`${context}: expected a string.`);
     }
-    const normalized = portableContractPath(
-      reference,
-      context.toLowerCase(),
-      root.profile,
-    );
+    const normalized = portableRelativePath(reference, context.toLowerCase());
     if (!normalized.startsWith("artifacts/")) {
       throw new ContractValidationError(
         `${context} must be under artifacts/: ${reference}`,
@@ -1144,7 +1066,7 @@ export async function isSealedExport(
       const manifest = parseJson(
         name,
         bytes,
-        unsealedModel ? "model-draft" : "findings-export",
+        unsealedModel ? "model-draft" : "tracking",
       ) as ScanManifest;
       if (unsealedModel && manifest.scan.artifacts == null) return false;
       return matchesSealedOutput(
@@ -1202,7 +1124,10 @@ async function requireScanRoot(
     root = { path, reader: openScanReadRoot(path), profile };
     const current = await scanDirectoryIdentity(absolute);
     const canonical = await scanDirectoryIdentity(path);
-    if (!sameArray(current, identity) || !sameArray(canonical, identity)) {
+    if (
+      !isDeepStrictEqual(current, identity) ||
+      !isDeepStrictEqual(canonical, identity)
+    ) {
       throw new Error("scan directory changed while opening");
     }
     if (profile === "sdk") {
@@ -1236,7 +1161,7 @@ export async function matchesSavedArtifact(
   relativePath: string,
   contents: Uint8Array,
 ) {
-  const name = trackingPortableRelativePath(relativePath, "Saved artifact");
+  const name = portableRelativePath(relativePath, "Saved artifact");
   const root = openScanReadRoot(path, true);
   try {
     const [currentDev, currentIno] = root.restorationIds();
@@ -1300,7 +1225,7 @@ function openHeldFile(
   signal?: AbortSignal,
 ) {
   throwIfAborted(signal);
-  const normalized = portableContractPath(relativePath, context, root.profile);
+  const normalized = portableRelativePath(relativePath, context);
   try {
     const file = root.reader.openFile(normalized);
     if (file === null)
@@ -1430,8 +1355,8 @@ async function readJson(
 function parseJson(
   path: string,
   bytes: Uint8Array,
-  profile: ContractProfile | "findings-export" | "model-draft" = "sdk",
-  sarifDecimals?: Map<object, Set<string>>,
+  profile: AdmissionProfile | "model-draft" = "sdk",
+  sarif = false,
 ): Record<string, unknown> {
   let text: string;
   try {
@@ -1444,32 +1369,8 @@ function parseJson(
     });
   }
   let payload: unknown;
-  // Tracking rejects decimal line tokens. SARIF needs them for historical
-  // evidence and for formatting severity scores (8 versus 8.0).
-  const decimals = sarifDecimals ?? new Map<object, Set<string>>();
-  function rememberDecimals(
-    this: object,
-    key: string,
-    value: unknown,
-    context?: { source?: string },
-  ) {
-    if (
-      typeof value === "number" &&
-      (key === "startLine" ||
-        key === "endLine" ||
-        (sarifDecimals && key === "score")) &&
-      /[.eE]/u.test(context?.source ?? "")
-    ) {
-      const fields = decimals.get(this) ?? new Set<string>();
-      decimals.set(this, fields.add(key));
-    }
-    return value;
-  }
   try {
-    payload = JSON.parse(
-      text,
-      profile === "tracking" || sarifDecimals ? rememberDecimals : undefined,
-    );
+    payload = JSON.parse(text, sarif ? rememberDecimal : undefined);
   } catch (error) {
     const message = `${path}: invalid JSON: ${String(error)}`;
     throw new ContractValidationError(
@@ -1489,97 +1390,19 @@ function parseJson(
     path,
     !trackingFindings && profile !== "model-draft",
   );
-  const findings = payload["findings"];
-  if (!trackingFindings || !decimals.size || !Array.isArray(findings))
-    return payload;
-  for (const [findingIndex, finding] of findings.entries()) {
-    if (!isRecord(finding)) continue;
-    for (const field of ["locations", "codeEvidence"]) {
-      const rows = finding[field];
-      if (!Array.isArray(rows)) continue;
-      for (const [rowIndex, row] of rows.entries()) {
-        const fields = decimals.get(row);
-        if (!fields) continue;
-        if (sarifDecimals) {
-          // Normalize canonical coordinates, including 41.0 or 41e0.
-          decimals.delete(row);
-        } else {
-          const line = fields.has("startLine") ? "startLine" : "endLine";
-          throw new ContractValidationError(
-            `${path}.findings[${findingIndex}].${field}[${rowIndex}].${line}: expected an integer JSON number.`,
-          );
-        }
-      }
-    }
-  }
   return payload;
-}
-
-export function validateParsedJson(
-  value: unknown,
-  context: string,
-  validateStrings = true,
-): void {
-  if (typeof value === "number") {
-    if (!Number.isFinite(value)) {
-      throw new ContractValidationError(
-        `${context}: non-finite JSON numbers are not supported.`,
-      );
-    }
-    if (Number.isInteger(value) && !Number.isSafeInteger(value)) {
-      throw new ContractValidationError(
-        `${context}: unsafe integer-valued JSON numbers are not supported.`,
-      );
-    }
-    return;
-  }
-  if (typeof value === "string") {
-    if (validateStrings && !value.isWellFormed()) {
-      throw new ContractValidationError(
-        `${context}: expected well-formed Unicode JSON strings.`,
-      );
-    }
-    return;
-  }
-  if (Array.isArray(value)) {
-    for (const [index, item] of value.entries()) {
-      validateParsedJson(item, `${context}[${index}]`, validateStrings);
-    }
-    return;
-  }
-  if (isRecord(value)) {
-    for (const [key, item] of Object.entries(value)) {
-      if (validateStrings && !key.isWellFormed()) {
-        throw new ContractValidationError(
-          `${context}: expected well-formed Unicode JSON keys.`,
-        );
-      }
-      validateParsedJson(
-        item,
-        `${context}[${JSON.stringify(key)}]`,
-        validateStrings,
-      );
-    }
-  }
 }
 
 async function loadContractValidators(
   pluginRoot: string,
   signal?: AbortSignal,
-  profile: ContractProfile = "sdk",
   schemaDirectory = join(pluginRoot, "schemas"),
 ) {
   // The plugin schemas are the immutable v0 contract. They are valid Draft
   // 2020-12 but intentionally omit redundant local `type` keywords that Ajv's
   // optional strict-schema linter requires.
   const ajv = new Ajv2020({ allErrors: false, strict: false, verbose: true });
-  ajv.addFormat("date-time", {
-    type: "string",
-    validate:
-      profile !== "sdk"
-        ? (value: string) => isTrackingDateTime(value, validRfc3339DateTime)
-        : validRfc3339DateTime,
-  });
+  ajv.addFormat("date-time", validRfc3339DateTime);
   const validators = [];
   for (const [filename, schemaName] of Object.entries(DOCUMENTS)) {
     const schema = await readJson(
@@ -1588,18 +1411,8 @@ async function loadContractValidators(
     ).catch((error: unknown) => {
       throwIfAborted(signal);
       const message = error instanceof Error ? error.message : String(error);
-      throw new ContractSchemaError(
-        profile !== "sdk" &&
-          error instanceof ContractValidationError &&
-          (error.cause instanceof SyntaxError ||
-            (error.cause instanceof Error &&
-              ("errno" in error.cause || "winerror" in error.cause)))
-          ? escapeControls(message)
-          : message,
-        { cause: error },
-      );
+      throw new ContractSchemaError(escapeControls(message), { cause: error });
     });
-    if (profile !== "sdk") adaptTrackingSchema(filename, schema, profile);
     try {
       const validate = ajv.compile(schema);
       if ("$async" in validate && validate.$async === true) {
@@ -1679,8 +1492,7 @@ export function matchesSealedOutput(
 ) {
   for (const { path } of manifest.scan.artifacts) {
     const context = `sealed artifact ${path}`;
-    if (portableContractPath(path, context, root.profile) === relativeOutput)
-      return true;
+    if (portableRelativePath(path, context) === relativeOutput) return true;
     if (!output) continue;
     const file = openHeldFile(root, path, context, signal);
     try {

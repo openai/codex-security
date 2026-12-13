@@ -7,12 +7,10 @@ import {
 } from "node:fs";
 import { dirname, isAbsolute, parse, relative, sep } from "node:path";
 import { decodePosixBytes } from "./posix-path.ts";
-import { fsPath, isMissingPathError } from "./helper-files.ts";
+import { append, fsPath, isMissingPathError } from "./helper-files.ts";
 
 export const windows = process.platform === "win32";
-export { fsPath };
-export const append = (parent: string, child: string) =>
-  `${parent || "."}${parent.endsWith(sep) ? "" : sep}${child}`;
+export { append, fsPath };
 export const stat = (path: string) => statSync(fsPath(path));
 export const lstat = (path: string) => lstatSync(fsPath(path));
 export function exists(path: string): boolean {
@@ -25,7 +23,7 @@ export function exists(path: string): boolean {
 }
 export function regular(path: string): boolean {
   try {
-    return !lstat(path).isSymbolicLink() && stat(path).isFile();
+    return lstat(path).isFile();
   } catch (error) {
     if (isMissingPathError(error)) return false;
     throw error;

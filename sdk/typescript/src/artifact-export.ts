@@ -82,8 +82,6 @@ export interface ArtifactExportResult {
 }
 
 interface HelperOptions {
-  /** @deprecated Ignored by the Node.js exporter. */
-  pythonPath?: string;
   pluginRoot?: string;
   signal?: AbortSignal;
 }

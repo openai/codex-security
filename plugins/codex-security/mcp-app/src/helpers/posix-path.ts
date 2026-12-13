@@ -3,7 +3,6 @@ import { lstatSync, realpathSync } from "node:fs";
 import { posix } from "node:path";
 
 export function decodePosixBytes(bytes: Buffer): string {
-  // Node 20's fatal TextDecoder can replace invalid bytes in longer inputs.
   if (isUtf8(bytes)) return bytes.toString("utf8");
   // A bounded source preview can end partway through a UTF-8 character.
   // Decode the complete prefix at once and leave up to three bytes to escape.
@@ -33,6 +32,7 @@ export function decodePosixBytes(bytes: Buffer): string {
 }
 
 export function encodePosixPath(value: string): Buffer {
+  if (value.isWellFormed()) return Buffer.from(value);
   if (/[\ud800-\udc7f\udd00-\udfff]/u.test(value)) {
     throw new Error("UTF-8 cannot encode an unpaired surrogate");
   }
