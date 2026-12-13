@@ -301,3 +301,25 @@ describe("completed scan follow-up instructions", () => {
     expect(await readFile(manifest, "utf8")).toBe("untouched");
   });
 });
+
+test.skipIf(process.platform !== "linux")(
+  "after writer preflight, recovery skips Python when the saved bytes match",
+  async () => {
+    const root = await temporaryDirectory();
+    const python = join(root, "python");
+    await symlink(PYTHON, python);
+    const restorer = await runtime.prepareScanArtifactRestorer(
+      { python, pluginRoot: PLUGIN_ROOT, environment: {} },
+      root,
+    );
+    await rm(python);
+    const bytes = Buffer.alloc(128 * 1024 + 1, 0xff);
+    await writeFile(join(root, "notes.bin"), bytes);
+    await restorer.restore("notes.bin", bytes);
+
+    bytes[bytes.length - 1] = 0;
+    await expect(restorer.restore("notes.bin", bytes)).rejects.toBeInstanceOf(
+      OutputDirectoryError,
+    );
+  },
+);

@@ -265,6 +265,7 @@ const distModules = [
   "version",
   "windows-path",
   "worker-progress",
+  "xml-encoding",
 ];
 
 export const packageDistFiles = [
