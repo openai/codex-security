@@ -108,6 +108,10 @@ confirmed issue stay unknown until every charge is complete.
 
 ## Fixture and isolation
 
+The portal is intentionally vulnerable. Its modules are stored as fixture data
+to prevent running the server from this checkout. The eval writes them into
+an isolated repository, where the contract test also checks their types.
+
 The synthetic application covers tenant authorization, SQL injection, file
 traversal, reflected HTML, open redirects, and server-side request forgery
 (SSRF). Each case has a safe control.
