@@ -41,8 +41,8 @@ export const OPENAI_KEY_VARIABLES: readonly string[] = [
   "CODEX_API_KEY",
 ];
 
-/** @internal */
-export function withoutOpenAiApiKeys<Value>(
+/** @internal Copy the environment without OpenAI keys or the selected provider key. */
+export function withoutProviderKeys<Value>(
   environment: Record<string, Value>,
   providerEnvKey?: string,
 ): Record<string, Value> {
