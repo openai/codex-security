@@ -7,7 +7,7 @@ import { parseJson } from "../helpers/json";
 import { canonicalManifestBytes } from "../contract-json";
 import type { ScanManifest } from "../models";
 import { openScanReadRoot } from "../scan-read-root";
-import { trackingPortableRelativePath } from "../tracking-contract-compat";
+import { portableRelativePath } from "../contract-values";
 import type {
   FindingScope,
   PreparedScanFinalization,
@@ -199,7 +199,7 @@ function withCompletionFile<T>(
       throw new Error("Scan directory and parents must have trusted owners.");
     let file;
     try {
-      file = root.openFile(trackingPortableRelativePath(name, "scan artifact"));
+      file = root.openFile(portableRelativePath(name, "scan artifact"));
     } catch (error) {
       if (
         error instanceof Error &&
