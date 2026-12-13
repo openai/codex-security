@@ -35,6 +35,8 @@
 - skip hidden DOCX text when extracting knowledge ([#2613](https://github.com/openai/codex-security/pull/2613))
 - offer recovery when a stopped scan loses its report ([#2939](https://github.com/openai/codex-security/pull/2939))
 - stop retries after permanent program and workspace denials ([#2808](https://github.com/openai/codex-security/pull/2808))
+- allow runner npm configuration during CLI installation ([#2557](https://github.com/openai/codex-security/pull/2557))
+- allow saved scan comparisons without model calls ([#2646](https://github.com/openai/codex-security/pull/2646))
 
 </details>
 
