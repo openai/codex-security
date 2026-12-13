@@ -7,7 +7,10 @@ import { sessionCases } from "./session-accounting-fixture.ts";
 const { readRolloutUsage } = await importSource(
   "src/workbench/rollout-usage.ts",
 );
-const { timestamp, isoformat } = await importSource(
+const { mergeScanUsageFields, encodeScanCost } = await importSource(
+  "src/workbench/usage-merge.ts",
+);
+const { timestamp, isoformat, parseUsageJson } = await importSource(
   "src/workbench/usage-values.ts",
 );
 const before = "2026-06-01T00:00:00Z",
@@ -315,10 +318,7 @@ test("rollout ownership, response receipts and late legacy classifications match
   }
 });
 
-test("finalization ranks token corrections, coverage, allowances and stored costs independently", async () => {
-  const { mergeScanUsageFields } = await importSource(
-    "src/workbench/usage-merge.ts",
-  );
+test("finalization ranks token corrections, coverage, allowances and stored costs independently", () => {
   const cost = {
     inputTokens: 10,
     cachedInputTokens: 3,
@@ -507,8 +507,7 @@ test("finalization ranks token corrections, coverage, allowances and stored cost
   );
 });
 
-test("stored costs validate measured roles, coverage and completion", async () => {
-  const { encodeScanCost } = await importSource("src/workbench/usage-merge.ts");
+test("stored costs validate measured roles, coverage and completion", () => {
   const counts = {
     inputTokens: 10,
     outputTokens: 1,
@@ -610,10 +609,7 @@ for (const { name, options, records, expected } of sessionCases) {
   });
 }
 
-test("usage counters retain their JSON spelling across Unicode encodings", async () => {
-  const { parseUsageJson } = await importSource(
-    "src/workbench/usage-values.ts",
-  );
+test("usage counters retain their JSON spelling across Unicode encodings", () => {
   const text =
     '{"input_tokens":3,"output_tokens":2.0,"total_tokens":5e0,"label":"é"}';
   const expected = {

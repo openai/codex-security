@@ -28,6 +28,7 @@ import {
 import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import { portableRelativePath } from "./contract-values.js";
 import { fsPath } from "./helpers/helper-files.js";
+import { ancestors } from "./helpers/inventory-paths.js";
 import { windowsUnsafePathComponent } from "./windows-path.js";
 
 const linux = process.platform === "linux" && existsSync("/proc/self/fd");
@@ -110,6 +111,13 @@ export function scanParentProblem(parent: Stats, uid: number | undefined) {
     return "must have a trusted owner";
   if ((parent.mode & 0o022) !== 0 && (parent.mode & 0o1000) === 0)
     return "must not be group- or world-writable without the sticky bit";
+}
+
+export function requireScanParents(dir: string, uid: number | undefined) {
+  for (const parent of ancestors(dirname(dir))) {
+    const problem = scanParentProblem(lstatSync(parent), uid);
+    if (problem) throw new Error(`Scan output parent ${problem}.`);
+  }
 }
 
 // A junction in any component can redirect an otherwise regular leaf.

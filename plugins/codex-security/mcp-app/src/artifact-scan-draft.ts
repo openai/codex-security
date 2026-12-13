@@ -24,6 +24,7 @@ import {
   readArtifactText,
   readArtifactTextWithMetadata,
   replaceArtifactJson,
+  replaceArtifactText,
 } from "./artifact-io.js";
 import { readScanFile } from "./scan-read-root.js";
 import { artifactSchemaDocuments } from "./artifact-contracts.js";
@@ -280,7 +281,7 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
     // Do not merge older review work into them.
     const preserved = finalDeepDraft
       ? await preserveDeepThreatModel(context, parsed)
-      : await preserveScanDraft(context, parsed, false);
+      : await preserveScanDraft(context, parsed);
     const reconciled = preserved.input;
     const contract = requireObject(
       context.targetContract,
@@ -553,25 +554,7 @@ export async function saveScanDraftCheckpoint(
   input: Omit<ScanDraftInput, "reviewState">,
   updateHead = true,
 ): Promise<void> {
-  const { handoffClaimToken: _claim, ...raw } = input;
-  const head =
-    context.layout === "scan" &&
-    context.mode === "deep" &&
-    input.complete !== false
-      ? await readCheckpointHead(context, "current")
-      : undefined;
-  const snapshot =
-    context.layout === "scan" &&
-    context.mode === "deep" &&
-    input.complete !== false
-      ? {
-          ...raw,
-          publication: {
-            previousCheckpoint: head?.checkpoint ?? null,
-            previousInputCheckpoint: head?.inputCheckpoint ?? null,
-          },
-        }
-      : raw;
+  const { handoffClaimToken: _claim, ...snapshot } = input;
   const contents = JSON.stringify(snapshot, null, 2) + "\n";
   const name = scanDraftCheckpointName(snapshot);
   const destination = await artifactDestination(
@@ -587,7 +570,7 @@ export async function saveScanDraftCheckpoint(
       );
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    await replaceArtifactJson(destination, snapshot);
+    await replaceArtifactText(destination, contents);
   }
   if (context.layout === "worker" && updateHead) {
     const head = await artifactDestination(
@@ -1060,7 +1043,7 @@ export async function recoverSavedDraft(
       let input = replacement.input;
       for (const progress of partial.toReversed()) {
         input = (
-          await preserveScanDraft(context, progress.input, false, [
+          await preserveScanDraft(context, progress.input, [
             { input, modifiedMs },
           ])
         ).input;
@@ -1157,7 +1140,7 @@ export async function recoverSavedDraft(
     let prior: SavedScanDraft | undefined;
     for (const entry of previousInputs) {
       const value: ScanDraftInput = prior
-        ? (await preserveScanDraft(context, entry.input, false, [prior])).input
+        ? (await preserveScanDraft(context, entry.input, [prior])).input
         : entry.input;
       prior = {
         input: {
@@ -1170,15 +1153,12 @@ export async function recoverSavedDraft(
         modifiedMs: entry.modifiedMs,
       };
     }
-    const { input: result } = await preserveScanDraft(context, input, false, [
-      prior!,
-    ]);
+    const { input: result } = await preserveScanDraft(context, input, [prior!]);
     return { ...selected, input: result };
   }
   const { input: result } = await preserveScanDraft(
     context,
     input,
-    false,
     previousInputs,
     archives,
   );
@@ -1237,12 +1217,11 @@ function recoverFindingRows(
 async function preserveScanDraft(
   context: ArtifactContext,
   input: ScanDraftInput,
-  saveCheckpoint = true,
   recovering?: SavedScanDraft[],
   savedArchives?: SavedScanDraft[],
 ): Promise<{
   input: ScanDraftInput;
-  previousDigest: string;
+  previousDigest?: string;
   warnings?: string[];
 }> {
   requireFiniteNumbers(input);
@@ -1251,16 +1230,16 @@ async function preserveScanDraft(
   const currentCheckpointName = scanDraftCheckpointName(input);
   const requiresClosureValidation =
     resolvedDeferred(input.reviewState).length > 0;
+  const saveCheckpoint =
+    context.layout === "worker" && recovering === undefined;
   const saveObservation = saveCheckpoint && !requiresClosureValidation;
-  if (saveObservation && context.layout !== "worker")
-    await saveScanDraftCheckpoint(context, input, false);
   let result = structuredClone(input);
   let previousState: Awaited<ReturnType<typeof readPreviousScanDraft>>;
   let current: SavedScanDraft[];
   let archived: SavedScanDraft[];
   try {
     previousState = recovering
-      ? { digest: "", modifiedMs: 0 }
+      ? { modifiedMs: 0 }
       : await readPreviousScanDraft(context);
     if (previousState.input && previousState.input.scanId !== input.scanId)
       throw new Error(
@@ -1275,7 +1254,7 @@ async function preserveScanDraft(
         : [];
   } catch (error) {
     // Failed source reads must still preserve valid submitted progress.
-    if (saveObservation && context.layout === "worker") {
+    if (saveObservation) {
       await qualifyWorkerReceipts(context, input);
       await saveScanDraftCheckpoint(context, input, false);
     }
@@ -2626,12 +2605,11 @@ async function readPreviousScanDraft(
   context: ArtifactContext,
   warnings?: string[],
   hasCheckpoint = false,
-): Promise<{ input?: ScanDraftInput; digest: string; modifiedMs: number }> {
+): Promise<{ input?: ScanDraftInput; digest?: string; modifiedMs: number }> {
   if (context.layout === "worker") {
     const saved = await readOptionalArtifactTextWithMetadata(context, [
       "result.json",
     ]);
-    const digest = draftDigest([["result.json", saved?.contents]]);
     let input: ScanDraftInput | undefined;
     if (saved !== undefined) {
       let stored;
@@ -2642,7 +2620,7 @@ async function readPreviousScanDraft(
         warnings.push(
           "Worker result.json was incomplete. Recovered the saved checkpoint.",
         );
-        return { digest, modifiedMs: 0 };
+        return { modifiedMs: 0 };
       }
       await retainRecordedReceiptOwnership(context, stored);
       if (warnings) recoverFindingRows(stored, warnings, true);
@@ -2650,7 +2628,6 @@ async function readPreviousScanDraft(
     }
     return {
       input,
-      digest,
       modifiedMs: saved?.modifiedMs ?? 0,
     };
   }

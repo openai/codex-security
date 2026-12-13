@@ -27,14 +27,12 @@ import {
   runEvents,
   type ScanObserverName,
 } from "./support/api-events.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { writePublicationFindings } from "./support/sealed-scan.js";
 import { throwing } from "./support/errors.js";
 import { runScanEvents } from "../src/api.js";
 
-const { cleanup, temporaryDirectory } = createApiTestFixtures();
-
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 async function completedScan() {
   return await copyCompletedScan(await temporaryDirectory());

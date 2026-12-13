@@ -1,23 +1,18 @@
-import { readJson } from "./support/json.js";
 import { Database } from "bun:sqlite";
 import { DatabaseSync } from "node:sqlite";
 import { createLegacyWorkbench } from "./support/workbench-fixtures.js";
 import { dirname, join } from "node:path";
 import { afterEach, expect, mock, test } from "bun:test";
-import type { Finding, FindingsDocument } from "../src/models.js";
+import type { Finding } from "../src/models.js";
 import { SqliteFindingsStore } from "../src/server/sqlite-store.js";
 import type { EmbeddedFinding } from "../src/server/storage.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
+import { legacyFindings } from "./plugin-root.js";
 
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
 const { temporaryDirectory, cleanup } =
   createApiTestFixtures("findings-store-");
-const example = (
-  await readJson<FindingsDocument>(
-    join(PLUGIN_ROOT, "examples/legacy-completed-scan/findings.json"),
-  )
-).findings[0]!;
+const example = (await legacyFindings()).findings[0]!;
 const page = { limit: 50, offset: 0 };
 const all = { allRepositories: true } as const;
 function databaseFile(env: NodeJS.ProcessEnv) {

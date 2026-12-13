@@ -3,10 +3,9 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import zlib from "node:zlib";
 import { sessionLines } from "../src/session-lines.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures("session-lines-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "session-lines-");
 
 // Native level-3 frame, also usable on Node versions without a compressor.
 const frame = Buffer.from(

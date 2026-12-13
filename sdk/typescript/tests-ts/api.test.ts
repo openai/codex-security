@@ -105,8 +105,11 @@ import {
   preparedRuntime,
   scanRuntimeDependencies,
 } from "./support/api-events.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
-import { runTestInSubprocess } from "./support/test-subprocess.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
+import {
+  buildNodeModule,
+  runTestInSubprocess,
+} from "./support/test-subprocess.js";
 import {
   basicUsage,
   appendRecord,
@@ -190,8 +193,7 @@ function writeWorkerSession(codexHome: string, id = "worker-thread") {
 }
 
 const EXAMPLE = join(PLUGIN_ROOT, "examples", "legacy-completed-scan");
-const { cleanup, temporaryDirectory } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 function localClient(
   config: ConstructorParameters<typeof TestClient>[0] = {},
@@ -495,35 +497,21 @@ describe("CodexSecurity orchestration", () => {
     async () => {
       const root = await temporaryDirectory();
       // Bun's realpath collapses parent traversal before resolving symlinks.
-      const source = new URL(
-        "./fixtures/target-paths-node.ts",
-        import.meta.url,
+      const module = await buildNodeModule(
+        "tests-ts/fixtures/target-paths-node.ts",
       );
-      const built = await Bun.build({
-        entrypoints: [fileURLToPath(source)],
-        target: "node",
-        format: "esm",
-        packages: "external",
-        define: {
-          "import.meta.url": JSON.stringify(
-            new URL("../src/api.ts", import.meta.url).href,
-          ),
-        },
-      });
-      expect(built.success).toBe(true);
-      await symlink(
-        fileURLToPath(new URL("../node_modules", import.meta.url)),
-        join(root, "node_modules"),
-        "dir",
-      );
-      const module = join(root, "target-paths.mjs");
-      await writeFile(module, await built.outputs[0]!.text());
       const exportRoot = await temporaryDirectory();
-      execFileSync(nodeCommand().command, [module, root, exportRoot], {
-        cwd: root,
-        encoding: "utf8",
-        env: { ...process.env, HOME: root, USERPROFILE: root },
-      });
+      // Import the fixture so the bundled CLI isn't the Node entrypoint.
+      execFileSync(
+        nodeCommand().command,
+        ["--input-type=module", "-", root, exportRoot],
+        {
+          input: `import ${JSON.stringify(pathToFileURL(module).href)};`,
+          cwd: root,
+          encoding: "utf8",
+          env: { ...process.env, HOME: root, USERPROFILE: root },
+        },
+      );
     },
   );
 
@@ -2750,7 +2738,7 @@ await import(pathToFileURL(process.argv[1]));
     const { repository, codexHome, scanDir } = await scanDirectories();
     const updates: ScanProgress[] = [];
     const savedProgress = Promise.withResolvers<JsonObject>();
-    const client = new TestClient(
+    await using client = new TestClient(
       {
         codexOverrides: {
           model: "gpt-5.6-sol",
@@ -2797,21 +2785,17 @@ await import(pathToFileURL(process.argv[1]));
         },
       },
     );
-    try {
-      await expect(
-        client.run(repository, {
-          onProgress: (progress) => updates.push(progress),
-        }),
-      ).rejects.toThrow("hosted execution failed");
-      expect(
-        updates.map(({ phase, filesCompleted }) => [phase, filesCompleted]),
-      ).toEqual([
-        ["preflight", 0],
-        ["validation", 8],
-      ]);
-    } finally {
-      await client.close();
-    }
+    await expect(
+      client.run(repository, {
+        onProgress: (progress) => updates.push(progress),
+      }),
+    ).rejects.toThrow("hosted execution failed");
+    expect(
+      updates.map(({ phase, filesCompleted }) => [phase, filesCompleted]),
+    ).toEqual([
+      ["preflight", 0],
+      ["validation", 8],
+    ]);
   });
 
   test.each([
@@ -8908,7 +8892,7 @@ await import(pathToFileURL(process.argv[1]));
         PATH: tools,
       };
       const createCodex = mock(completedCodex(root));
-      const client = TestClient.withDependencies({
+      await using client = TestClient.withDependencies({
         ...scanRuntimeDependencies(codexHome, scanDir),
         environment,
         prepareRuntime: runtimePreparer(codexHome, () => ({
@@ -8916,27 +8900,23 @@ await import(pathToFileURL(process.argv[1]));
         })),
         createCodex,
       });
-      try {
-        await withProtectedExecutableRoots([repository], async () => {
-          const refused = `trusted PATH: ${executable}`;
-          const timeout = spyOn(AbortSignal, "timeout");
-          try {
-            await expect(
-              runtime.probeCodexSandbox({ command: executable }, environment),
-            ).rejects.toThrow(refused);
-            expect(timeout).not.toHaveBeenCalled();
-          } finally {
-            timeout.mockRestore();
-          }
-          await expect(client.run(repository)).rejects.toThrow(refused);
-        });
-        expect(existsSync(marker)).toBe(false);
-        expect(createCodex).not.toHaveBeenCalled();
-        await runtime.probeCodexSandbox({ command: executable }, environment);
-        expect(existsSync(marker)).toBe(true);
-      } finally {
-        await client.close();
-      }
+      await withProtectedExecutableRoots([repository], async () => {
+        const refused = `trusted PATH: ${executable}`;
+        const timeout = spyOn(AbortSignal, "timeout");
+        try {
+          await expect(
+            runtime.probeCodexSandbox({ command: executable }, environment),
+          ).rejects.toThrow(refused);
+          expect(timeout).not.toHaveBeenCalled();
+        } finally {
+          timeout.mockRestore();
+        }
+        await expect(client.run(repository)).rejects.toThrow(refused);
+      });
+      expect(existsSync(marker)).toBe(false);
+      expect(createCodex).not.toHaveBeenCalled();
+      await runtime.probeCodexSandbox({ command: executable }, environment);
+      expect(existsSync(marker)).toBe(true);
     },
   );
 
@@ -9438,7 +9418,7 @@ await import(pathToFileURL(process.argv[1]));
     const { repository, codexHome, scanDir } = await scanDirectories();
     const prepared = preparedRuntime(codexHome);
     const createCodex = mock(throwing("synthetic scan reached"));
-    const client = new TestClient(
+    await using client = new TestClient(
       {
         codexOverrides: {
           model_provider: "synthetic-provider",
@@ -9461,32 +9441,28 @@ await import(pathToFileURL(process.argv[1]));
         createCodex,
       },
     );
-    try {
-      await expect(
-        client.run(repository, { mode: "standard" }),
-      ).rejects.toThrow("synthetic scan reached");
-      const previous = prepared.providerProfile!;
-      const cleanup = previous.cleanup;
-      const failure = new Error("synthetic raw profile cleanup failure");
-      let cleanups = 0;
-      previous.cleanup = async () => {
-        if (++cleanups === 1) throw failure;
-        await cleanup();
-      };
-      await expect(client.run(repository, { mode: "standard" })).rejects.toBe(
-        failure,
-      );
-      expect(createCodex).toHaveBeenCalledTimes(1);
-      const profiles = (await readdir(codexHome)).filter((name) =>
-        name.endsWith(".config.toml"),
-      );
-      await client.close();
-      expect(existsSync(previous.path)).toBe(false);
-      expect(cleanups).toBe(2);
-      expect(profiles).toEqual([`${previous.name}.config.toml`]);
-    } finally {
-      await client.close();
-    }
+    await expect(client.run(repository, { mode: "standard" })).rejects.toThrow(
+      "synthetic scan reached",
+    );
+    const previous = prepared.providerProfile!;
+    const cleanup = previous.cleanup;
+    const failure = new Error("synthetic raw profile cleanup failure");
+    let cleanups = 0;
+    previous.cleanup = async () => {
+      if (++cleanups === 1) throw failure;
+      await cleanup();
+    };
+    await expect(client.run(repository, { mode: "standard" })).rejects.toBe(
+      failure,
+    );
+    expect(createCodex).toHaveBeenCalledTimes(1);
+    const profiles = (await readdir(codexHome)).filter((name) =>
+      name.endsWith(".config.toml"),
+    );
+    await client.close();
+    expect(existsSync(previous.path)).toBe(false);
+    expect(cleanups).toBe(2);
+    expect(profiles).toEqual([`${previous.name}.config.toml`]);
   });
 
   test.each(["profile", "all"])(

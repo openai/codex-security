@@ -14,13 +14,12 @@ import {
   type JsonObject,
 } from "../src/config.js";
 import { EXTERNAL_PROVIDER_CASES, TestClient } from "./support/api-client.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "codex-security-preflight-",
 );
-
-afterEach(cleanup);
 
 describe("CodexSecurity preflight configuration", () => {
   test("retains only native skill path and enabled settings for fallback workers", () => {
