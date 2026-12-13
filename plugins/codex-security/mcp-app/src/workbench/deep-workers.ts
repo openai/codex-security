@@ -1,3 +1,4 @@
+import { replaceableFailureKinds } from "../deep-scan/types.js";
 import type { DeepState } from "./deep-state";
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
@@ -34,9 +35,7 @@ export const upsert = z.strictObject({
   sdkThreadId: z.string().optional(),
   errorMessage: z.string().optional(),
   terminalFailure: z.boolean().optional(),
-  replaceableFailureKind: z
-    .enum(["policy_refusal", "transient_error", "invalid_discovery_artifacts"])
-    .optional(),
+  replaceableFailureKind: z.enum(replaceableFailureKinds).optional(),
 });
 export const iteration = z.strictObject({
   ...mutation,

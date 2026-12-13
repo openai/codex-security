@@ -50,6 +50,7 @@ import type {
   DeepScanTerminalReason,
   PersistedDeepScanWorker,
 } from "./types.js";
+import { replaceableFailureKinds } from "./types.js";
 
 const RETRY_DELAYS_MS = [60_000, 180_000, 540_000] as const;
 // Native Codex user-message limit, also used in sdk/typescript/src/codex-prompt.ts.
@@ -1158,12 +1159,7 @@ function persistedReplaceableFailure(
     !worker.error
   )
     return undefined;
-  const kinds: DeepScanReplaceableFailureKind[] = [
-    "policy_refusal",
-    "transient_error",
-    "invalid_discovery_artifacts",
-  ];
-  for (const kind of kinds) {
+  for (const kind of replaceableFailureKinds) {
     const prefix = `${kind}:`;
     if (worker.error.startsWith(prefix)) {
       return { kind, message: worker.error.slice(prefix.length).trim() };

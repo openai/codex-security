@@ -122,11 +122,10 @@ function generate(
   base: { revision: string; digest: string },
 ) {
   const { occurrenceId } = request;
-  if (existingRequest(database, request)) return true;
+  if (existingRequest(database, request)) return;
   const latest = latestAttempt(database, occurrenceId);
   if (latest) {
-    const active = latest.state === "failed" ? activeClaim(latest) : false;
-    if (latest.state === "failed" && !active) {
+    if (latest.state === "failed" && !activeClaim(latest)) {
       // Cancellation can restore this failed attempt, including its retry action.
       if (latest.pending_action_claim_token)
         release(
@@ -163,7 +162,6 @@ function generate(
   `,
     )
     .run({ ...request, ...base, time });
-  return true;
 }
 
 type Action = z.infer<typeof action>;
@@ -178,7 +176,7 @@ export async function prepareRequest(
   const { occurrenceId, actionToken } = request;
   requireOpen(database, occurrenceId);
   if (!("action" in request)) {
-    if (existingRequest(database, request)) return () => true;
+    if (existingRequest(database, request)) return () => {};
     const base = await remediationCheckoutSnapshot(database, scanId);
     if (!base) return;
     return (time: string) => generate(database, request, time, base);
@@ -189,7 +187,7 @@ export async function prepareRequest(
       current.pending_action === request.action &&
       current.pending_action_claim_token === actionToken
     )
-      return () => true;
+      return () => {};
     throw new Error("Another remediation operation is already pending.");
   }
   if (current.version !== request.expectedVersion) throw new Error(changed);
@@ -227,7 +225,6 @@ export async function prepareRequest(
       )
       .run({ ...request, time });
     if (changes !== 1) throw new Error(changed);
-    return true;
   };
 }
 
@@ -293,7 +290,7 @@ function resend(database: DatabaseSync, request: Credential, time: string) {
     throw new Error(
       "This remediation attempt does not have a pending host request.",
     );
-  if (current.pending_action_claim_token === actionToken) return true;
+  if (current.pending_action_claim_token === actionToken) return;
   const active = activeClaim(current);
   if (current.pending_action_delivered_at !== null) {
     if (current.pending_action_claim_token === null || active)
@@ -313,7 +310,6 @@ function resend(database: DatabaseSync, request: Credential, time: string) {
   `,
     )
     .run(time, actionToken, time, requestId);
-  return true;
 }
 
 export function updateClaim(
@@ -325,11 +321,9 @@ export function updateClaim(
 ) {
   switch (command) {
     case "cancel-finding-remediation-request":
-      cancel(database, scanId, request, time);
-      return true;
+      return cancel(database, scanId, request, time);
     case "release-finding-remediation-claim":
-      release(database, request, time);
-      return true;
+      return release(database, request, time);
     case "claim-finding-remediation-resend":
       return resend(database, request, time);
     case "mark-finding-remediation-delivered": {
@@ -345,7 +339,8 @@ export function updateClaim(
         throw new Error(
           "This remediation host request is no longer owned by this action token.",
         );
-      return true;
+      return;
     }
   }
+  throw new Error("Unknown remediation claim action.");
 }
