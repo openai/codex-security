@@ -1,5 +1,7 @@
+import { z } from "zod";
 import {
   hostedScannerHttp,
+  parseHostedScannerJson,
   scannerEnvironmentValue,
   type HostedScannerHttpOptions,
 } from "./hosted-scanner-http.js";
@@ -8,10 +10,7 @@ import type {
   ExternalFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
-import {
-  repositoryUrlKey,
-  validateExternalEvidence,
-} from "./external-import-contract.js";
+import { validateExternalEvidence } from "./external-import-contract.js";
 import { asRecord } from "./record.js";
 import {
   array,
@@ -22,32 +21,38 @@ import {
   scannerSeverity,
   text,
 } from "./scanner-import.js";
-import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
+import {
+  declaredScannerRepositoryUrl,
+  localScannerRepository,
+} from "./scanner-repository-url.js";
 
 export const tenzaiReportFormat = "tenzai-test-findings/v1";
 
-const tenzaiUUID =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+function uuid(value: unknown, kind: string) {
+  if (typeof value !== "string" || !z.regexes.guid.test(value))
+    throw new CodexSecurityError(`Tenzai ${kind} ID must be a UUID.`);
+  return value.toLowerCase();
+}
+
+function findingId(finding: Record<string, unknown>) {
+  return uuid(finding["id"], "finding");
+}
+
 const BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
 // Tenzai console links encode the API UUID as 22 base62 characters.
 function testUuid(input: string): string {
   const value = input.trim();
-  if (tenzaiUUID.test(value)) return value.toLowerCase();
+  if (z.regexes.guid.test(value)) return value.toLowerCase();
   if (/^[0-9A-Za-z]{22}$/u.test(value)) {
     let number = 0n;
     for (const character of value)
       number = number * 62n + BigInt(BASE62.indexOf(character));
-    if (number >> 128n === 0n) {
-      const hex = number.toString(16).padStart(32, "0");
-      return [
-        hex.slice(0, 8),
-        hex.slice(8, 12),
-        hex.slice(12, 16),
-        hex.slice(16, 20),
-        hex.slice(20),
-      ].join("-");
-    }
+    if (number >> 128n === 0n)
+      return number
+        .toString(16)
+        .padStart(32, "0")
+        .replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/u, "$1-$2-$3-$4-$5");
   }
   throw new CodexSecurityError(
     "Tenzai Test ID must be a UUID or the 22-character ID in the Tenzai console link.",
@@ -66,8 +71,9 @@ export interface TenzaiCollectionOptions {
 function sameTenzaiId(a: unknown, b: unknown) {
   return (
     typeof a === "string" &&
+    a.trim() !== "" &&
     typeof b === "string" &&
-    (a === b || (tenzaiUUID.test(a) && a.toLowerCase() === b.toLowerCase()))
+    (a === b || (z.regexes.guid.test(a) && a.toLowerCase() === b.toLowerCase()))
   );
 }
 
@@ -76,15 +82,13 @@ function testScope(
   testId: string | null = null,
   appId: string | null = null,
 ) {
-  for (const row of rows) {
-    const test = requiredText(row["testId"], "Tenzai Test ID");
-    const app =
-      row["appId"] == null
-        ? null
-        : requiredText(row["appId"], "Tenzai application ID");
-    testId ??= test;
-    appId ??= app;
-    if (!sameTenzaiId(test, testId) || (app && !sameTenzaiId(app, appId)))
+  for (const { testId: test, appId: app } of rows) {
+    testId ??= requiredText(test, "Tenzai Test ID");
+    if (app != null) appId ??= requiredText(app, "Tenzai application ID");
+    if (
+      !sameTenzaiId(test, testId) ||
+      (app != null && !sameTenzaiId(app, appId))
+    )
       throw new CodexSecurityError(
         "Select Tenzai findings from one Test and application.",
       );
@@ -113,7 +117,7 @@ export async function collectTenzaiFindings(
   const { signal, getJson } = hostedScannerHttp(
     dependencies,
     options.signal,
-    JSON.parse,
+    (source) => parseHostedScannerJson(source, "native"),
   );
   const testId = testUuid(options.testId);
   const wanted = options.findingIds?.slice();
@@ -123,9 +127,10 @@ export async function collectTenzaiFindings(
     return record(await getJson(url, `Bearer ${token}`), "Tenzai response");
   };
   const test = await get("");
-  if (requiredText(test["id"], "Tenzai Test ID").toLowerCase() !== testId)
+  if (!sameTenzaiId(test["id"], testId))
     throw new CodexSecurityError("Tenzai returned a different Test.");
 
+  const appId = uuid(test["applicationId"], "application");
   const byId = new Map<string, Record<string, unknown>>();
   let first: Record<string, unknown> | undefined;
   for (let page = 1; ; page++) {
@@ -145,7 +150,7 @@ export async function collectTenzaiFindings(
     const items = array(response["items"], "Tenzai findings");
     for (const value of items) {
       const row = record(value, "Tenzai finding");
-      const id = requiredText(row["id"], "Tenzai finding ID").toLowerCase();
+      const id = findingId(row);
       if (byId.has(id))
         throw new CodexSecurityError("Tenzai repeated a finding ID.");
       byId.set(id, row);
@@ -158,19 +163,14 @@ export async function collectTenzaiFindings(
       );
   }
   signal?.throwIfAborted();
-  const app = test["applicationId"];
-  testScope(
-    byId.values(),
-    testId,
-    app == null ? null : requiredText(app, "Tenzai application ID"),
-  );
+  testScope(byId.values(), testId, appId);
   if (!wanted) return [...byId.values()];
   const byDisplayId = Map.groupBy(byId.values(), (row) => row["displayId"]);
   const selection = new Set<Record<string, unknown>>();
   for (const id of wanted) {
     const matches = new Set(byDisplayId.get(id));
     const native = byId.get(id.toLowerCase());
-    if (native && sameTenzaiId(native["id"], id)) matches.add(native);
+    if (native) matches.add(native);
     const [match] = matches;
     if (!match || matches.size > 1)
       throw new CodexSecurityError(
@@ -186,9 +186,10 @@ function reportRows(input: unknown) {
   const document = record(input, "Tenzai report");
   if (document["items"] !== undefined) {
     const items = array(document["items"], "Tenzai findings");
+    const empty = !items.length && document["pages"] === 0;
     if (
       document["page"] !== 1 ||
-      (document["pages"] !== 0 && document["pages"] !== 1) ||
+      (!empty && document["pages"] !== 1) ||
       document["total"] !== items.length
     )
       throw new CodexSecurityError(
@@ -255,7 +256,7 @@ export async function readTenzaiFindings(
         "local",
       );
     },
-    (finding) => requiredText(finding["id"], "Tenzai finding ID"),
+    findingId,
     "local",
     { report: { format: tenzaiReportFormat, repositoryUrl, ...scope } },
   );
@@ -267,40 +268,34 @@ export function tenzaiSourceRepository(
   declared: string | undefined,
   references: readonly ExternalSourceRepository[],
 ): ExternalSourceRepository {
-  const url = declaredScannerRepositoryUrl(declared, "Tenzai", "local");
   if (input.report?.["format"] !== tenzaiReportFormat)
     throw new CodexSecurityError(
       "Tenzai imports require a report from the tenzai reader.",
     );
-  for (const claim of [
-    input.report["repositoryUrl"],
-    ...references.map((ref) => ref.url),
-  ]) {
-    if (
-      repositoryUrlKey(
-        declaredScannerRepositoryUrl(claim, "Tenzai", "local"),
-      ) !== repositoryUrlKey(url)
-    )
-      throw new CodexSecurityError(
-        "Tenzai repository URL does not match --source-repository-url.",
-      );
-  }
-  const rows = input.findings.map(({ source_finding_id, evidence }) => {
+  const { source, check } = localScannerRepository(
+    declared,
+    references,
+    "Tenzai",
+  );
+  check(input.report["repositoryUrl"]);
+  for (const { source_finding_id, evidence } of input.findings) {
     validateExternalEvidence(evidence, "local");
+    if (evidence.details?.repository?.url !== undefined)
+      check(evidence.details.repository.url);
     const data = evidence.source_data;
     const finding = record(data?.["finding"], "Tenzai retained finding");
     if (
       data?.["format"] !== tenzaiReportFormat ||
-      finding["id"] !== source_finding_id ||
-      !sameTenzaiId(finding["testId"], input.report!["testId"]) ||
+      findingId(finding) !== source_finding_id.toLowerCase() ||
+      !sameTenzaiId(finding["testId"], input.report["testId"]) ||
+      (evidence.source_scan_id != null &&
+        !sameTenzaiId(evidence.source_scan_id, finding["testId"])) ||
       (finding["appId"] != null &&
-        !sameTenzaiId(finding["appId"], input.report!["appId"]))
+        !sameTenzaiId(finding["appId"], input.report["appId"]))
     )
       throw new CodexSecurityError(
         "Tenzai findings must retain their native identity, Test and application.",
       );
-    return finding;
-  });
-  testScope(rows);
-  return { url };
+  }
+  return source;
 }

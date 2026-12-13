@@ -1,12 +1,13 @@
-import { fixturePython } from "./support/python.ts";
+import {
+  createWorkbenchRunner,
+  isolatedScript,
+  pluginRoot,
+} from "./workbench-command-fixture.ts";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import type { TestContext } from "node:test";
-import { promisify } from "node:util";
 
 import type { JsonObject } from "../src/types.js";
 import type { CodexWorkerRequest } from "../src/deep-scan/types.js";
@@ -69,7 +70,7 @@ export async function readFixtureCoverage(
   scanDir: string,
   stateDir = path.resolve(scanDir, "../../../state"),
 ): Promise<PublishedCoverage> {
-  const { stdout } = await exec(fixturePython, [
+  const { stdout } = await isolatedScript(
     "-c",
     `import json,sys
 from pathlib import Path
@@ -79,12 +80,10 @@ print(json.dumps(read_review_state(Path(sys.argv[2]),Path(sys.argv[3]))))`,
     path.join(pluginRoot, "tests"),
     stateDir,
     scanDir,
-  ]);
+  );
   return JSON.parse(stdout);
 }
 
-const pluginRoot = fileURLToPath(new URL("../../", import.meta.url));
-const exec = promisify(execFile);
 const {
   archiveDirectory,
   getCodexSecurityCompletedScan,
@@ -116,43 +115,7 @@ export async function writeReceipt(
   await writeFile(file, contents);
 }
 
-export function createWorkbenchRunner(
-  root: string,
-  interruptFinalization: boolean,
-  signal?: AbortSignal,
-) {
-  return async (args: string[], input?: string | Buffer) => {
-    const workbenchPath = path.join(pluginRoot, "scripts", "workbench_db.py");
-    const command = [workbenchPath, ...args];
-    if (interruptFinalization && args[0] === "fail-scan") {
-      command.unshift(
-        "-c",
-        `
-import os, runpy, sys
-sys.path.insert(0, os.path.dirname(sys.argv[1]))
-import workbench_saved_results
-
-def interrupt_publication(*args, **kwargs):
-    raise OSError("Synthetic publication interruption.")
-
-workbench_saved_results._write_prepared_scan_finalization = interrupt_publication
-sys.argv = sys.argv[1:]
-runpy.run_path(sys.argv[0], run_name="__main__")
-`,
-      );
-    }
-    const execution = exec(fixturePython, command, {
-      signal,
-      env: {
-        ...process.env,
-        CODEX_HOME: path.join(root, "codex-home"),
-        CODEX_SECURITY_STATE_DIR: path.join(root, "state"),
-      },
-    });
-    execution.child.stdin!.end(input);
-    return JSON.parse((await execution).stdout);
-  };
-}
+export { createWorkbenchRunner };
 
 export async function publishCoverageFixture(
   t: TestContext,

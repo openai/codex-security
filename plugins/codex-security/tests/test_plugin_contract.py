@@ -90,6 +90,7 @@ def test_deep_scan_config_override_is_forwarded_to_mcp_server() -> None:
 
 
 def test_every_skill_has_valid_frontmatter_and_agent_interface() -> None:
+    shipped = set(read_json(PLUGIN_ROOT / "plugin-files.json")["shippedExact"])
     skill_dirs = sorted(path for path in (PLUGIN_ROOT / "skills").iterdir() if path.is_dir())
     assert skill_dirs
 
@@ -98,6 +99,8 @@ def test_every_skill_has_valid_frontmatter_and_agent_interface() -> None:
         agent_path = skill_dir / "agents" / "openai.yaml"
         assert skill_path.is_file(), skill_path
         assert agent_path.is_file(), agent_path
+        for path in (skill_path, agent_path):
+            assert path.relative_to(PLUGIN_ROOT).as_posix() in shipped, path
 
         text = skill_path.read_text(encoding="utf-8")
         match = re.match(r"\A---\n(.*?)\n---\n", text, re.DOTALL)

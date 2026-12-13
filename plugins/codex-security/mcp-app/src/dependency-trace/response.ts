@@ -185,6 +185,9 @@ export function traceResponse(result: TraceResult) {
   };
 }
 
+export const traceHistory =
+  "The graph retains earlier trace matches even when files change.";
+
 // Summarize the original trace before applying the model-facing response bound.
 export function traceSearch(
   response: Partial<ReturnType<typeof traceResponse>>,
@@ -213,10 +216,8 @@ export function traceSearch(
       "Service and runtime checks were skipped in this source-only trace.",
     );
   details.push(
-    trace.length +
-      " structural trace entries and " +
-      textMatches.length +
-      " text match groups.",
+    `The working tree at search time yielded ${trace.length} structural trace entries and ${textMatches.length} text match groups.`,
+    traceHistory,
   );
   return {
     source: "Checkout trace graph",

@@ -23,6 +23,7 @@ import {
   isGitMetadataDirectory,
   nullIfMissingFile,
 } from "./targets.js";
+import { xmlEncoding } from "./xml-encoding.js";
 
 const DOCUMENT_EXTENSIONS = new Set([
   ".md",
@@ -261,16 +262,17 @@ async function isAppleDouble(path: string): Promise<boolean> {
   }
 }
 
-function decodeText(path: string, bytes: Uint8Array): string {
-  if (bytes.includes(0)) {
+function decodeText(path: string, bytes: Uint8Array, encoding = "utf-8") {
+  if (encoding === "utf-8" && bytes.includes(0)) {
     throw new Error(`Knowledge base document contains binary data: ${path}`);
   }
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  } catch (error) {
-    throw new Error(`Knowledge base document is not valid UTF-8: ${path}`, {
-      cause: error,
-    });
+    return new TextDecoder(encoding, { fatal: true }).decode(bytes);
+  } catch (cause) {
+    throw new Error(
+      `Knowledge base document is not valid ${encoding.toUpperCase()}: ${path}`,
+      { cause },
+    );
   }
 }
 
@@ -335,7 +337,7 @@ function extractDocx(path: string, bytes: Uint8Array): string {
     });
     const document = files["word/document.xml"];
     if (document === undefined) throw new Error("Missing word/document.xml.");
-    const xml = decodeText(path, document);
+    const xml = decodeText(path, document, xmlEncoding(document));
     let text: string[] = [];
     let fields: {
       instructions: boolean;
@@ -356,24 +358,46 @@ function extractDocx(path: string, bytes: Uint8Array): string {
         new Set(["pctPosHOffset", "pctPosVOffset", "pctWidth", "pctHeight"]),
       ],
     ]);
-    const declarations = new Map<string, (Set<string> | undefined)[]>();
-    const layout: boolean[] = [];
+    const wordNamespaces = new Set([
+      "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+      "http://purl.oclc.org/ooxml/wordprocessingml/main",
+    ]);
+    // Saxes namespace mode walks all ancestor tags per name. Index declarations
+    // by prefix and decode once so deeply nested document XML stays linear.
+    const declarations = new Map<string, string[]>();
+    const namespace = (name: string) => {
+      const colon = name.indexOf(":");
+      const key = colon < 0 ? "xmlns" : "xmlns:" + name.slice(0, colon);
+      return declarations.get(key)?.at(-1) ?? "";
+    };
+    const elements: {
+      wordName?: string;
+      hidden?: boolean;
+      ignored?: boolean;
+      layout: boolean;
+    }[] = [];
     let documentElement = false;
-    let ignoredDepth = 0;
     let instructionText = false;
     // Content controls mark unfilled prompt text with w:showingPlcHdr.
     const placeholders: boolean[] = [];
+    const local = (name: string) => name.slice(name.lastIndexOf(":") + 1);
     const wordAttribute = (
       attributes: Record<string, string>,
       localName: string,
-    ) =>
-      decodeXml(
-        Object.entries(attributes).find(
-          ([key]) => key.split(":").at(-1) === localName,
-        )?.[1] ?? "",
-      );
+      wordOnly = false,
+    ) => {
+      let fallback: string | undefined;
+      for (const [name, value] of Object.entries(attributes)) {
+        if (local(name) !== localName) continue;
+        if (name.includes(":") && wordNamespaces.has(namespace(name)))
+          return decodeXml(value);
+        if (!wordOnly) fallback ??= value;
+      }
+      return decodeXml(fallback ?? "");
+    };
+    const isEnabled = (value: string) =>
+      !["0", "false", "off"].includes(value.trim());
     const append = (value: string) => {
-      if (ignoredDepth > 0) return;
       const field = fields.at(-1);
       if (field === undefined) text.push(value);
       else if (!field.instructions) field.result.push(value);
@@ -389,34 +413,45 @@ function extractDocx(path: string, bytes: Uint8Array): string {
     parser.on("attribute", ({ name, value }) => {
       if (name !== "xmlns" && !name.startsWith("xmlns:")) return;
       const bindings = declarations.get(name) ?? [];
-      bindings.push(drawingLayout.get(decodeXml(value)));
+      bindings.push(decodeXml(value));
       declarations.set(name, bindings);
     });
     parser.on("opentag", ({ name, attributes }) => {
-      const colon = name.indexOf(":");
-      const declaration = colon < 0 ? "xmlns" : "xmlns:" + name.slice(0, colon);
-      const localName = name.split(":").at(-1)!;
-      layout.push(
-        declarations.get(declaration)?.at(-1)?.has(localName) ?? false,
-      );
-      if (
-        ignoredDepth > 0 ||
+      const localName = local(name);
+      const uri = namespace(name);
+      const wordName = wordNamespaces.has(uri) ? localName : undefined;
+      const parent = elements.at(-1);
+      const ignored =
+        parent?.ignored ||
         // Paragraph tab stops use w:tab elements inside w:tabs.
         localName === "tabs" ||
         localName === "del" ||
         localName === "delText" ||
         localName === "delInstrText" ||
         localName === "moveFrom" ||
-        (localName === "sdtContent" && placeholders.at(-1))
-      ) {
-        ignoredDepth++;
-        return;
-      }
+        (localName === "sdtContent" && placeholders.at(-1)) ||
+        // A hidden text box belongs to a separate field scope.
+        (parent?.hidden && localName === "txbxContent");
+      elements.push({
+        wordName,
+        ignored,
+        hidden: parent?.hidden,
+        layout: drawingLayout.get(uri)?.has(localName) ?? false,
+      });
+      // Hidden wrappers can contain field markers that delimit visible results.
+      if (ignored || (parent?.hidden && wordName !== "fldChar")) return;
       if (localName === "sdt") placeholders.push(false);
       else if (localName === "showingPlcHdr" && placeholders.length)
-        placeholders[placeholders.length - 1] = !["0", "false", "off"].includes(
+        placeholders[placeholders.length - 1] = isEnabled(
           wordAttribute(attributes, "val"),
         );
+      const run = elements.at(-3);
+      if (
+        wordName === "vanish" &&
+        parent?.wordName === "rPr" &&
+        run?.wordName === "r"
+      )
+        run.hidden = isEnabled(wordAttribute(attributes, "val", true));
       if (localName === "txbxContent") {
         // Text boxes have their own field boundaries.
         stories.push({ text, fields });
@@ -436,18 +471,15 @@ function extractDocx(path: string, bytes: Uint8Array): string {
       else if (localName === "noBreakHyphen") append("-");
     });
     parser.on("closetag", ({ name, attributes, isSelfClosing }) => {
-      layout.pop();
+      const element = elements.pop();
       for (const key of Object.keys(attributes)) {
         const bindings = declarations.get(key);
         if (!bindings) continue;
         bindings.pop();
         if (!bindings.length) declarations.delete(key);
       }
-      const localName = name.split(":").at(-1);
-      if (ignoredDepth > 0) {
-        ignoredDepth--;
-        return;
-      }
+      if (element?.ignored || element?.hidden) return;
+      const localName = local(name);
       if (localName === "sdt") placeholders.pop();
       if (localName === "txbxContent") {
         while (fields.length > 0) finishField(false);
@@ -460,7 +492,9 @@ function extractDocx(path: string, bytes: Uint8Array): string {
     });
     // Word stores drawing positions and relative sizes as character data.
     const appendCharacters = (value: string) => {
-      if (!layout.at(-1)) append(value);
+      const element = elements.at(-1);
+      if (!element?.layout && !element?.ignored && !element?.hidden)
+        append(value);
     };
     parser.on("text", (value) => appendCharacters(decodeXml(value)));
     parser.on("cdata", (value) =>

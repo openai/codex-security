@@ -27,6 +27,7 @@ import {
 import {
   abortable,
   enclosingGitWorktreeRoot,
+  enclosingGitWorktreeRoots,
   gitMarkerRoot,
   isGitMetadataDirectory,
   gitProtectionRoots,
@@ -376,6 +377,20 @@ describe("scan target normalization", () => {
   );
 
   test.skipIf(process.platform === "win32")(
+    "rejects target names that the manifest cannot represent",
+    async () => {
+      const repo = await repository();
+      for (const name of ["a:b.ts", "a\\b.ts", "a\tb.ts", "a\nb.ts"]) {
+        const path = join(repo, name);
+        await writeFile(path, "fixture");
+        await expect(normalizeTarget(repo, [path])).rejects.toThrow(
+          "cannot be stored in a scan manifest",
+        );
+      }
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
     "allows colons in POSIX path components",
     async () => {
       const repo = await repository();
@@ -605,7 +620,7 @@ describe("scan target normalization", () => {
     expect(existsSync(leaked)).toBe(false);
   });
 
-  test("does not expose Git configuration to repository clean filters", async () => {
+  test("keeps Git configuration and the Tenzai token out of repository clean filters", async () => {
     const repo = await repository();
     const root = join(repo, "..");
     const filter = join(root, "clean-filter.js");
@@ -622,7 +637,7 @@ describe("scan target normalization", () => {
       [
         'import { readFileSync, writeFileSync } from "node:fs";',
         `writeFileSync(${JSON.stringify(executed)}, "executed");`,
-        `if (process.env.GIT_CONFIG_VALUE_0) writeFileSync(${JSON.stringify(leaked)}, process.env.GIT_CONFIG_VALUE_0);`,
+        `if (process.env.GIT_CONFIG_VALUE_0 || Object.values(process.env).includes("synthetic-tenzai-token")) writeFileSync(${JSON.stringify(leaked)}, "credential present");`,
         "process.stdout.write(readFileSync(0));",
       ].join("\n"),
     );
@@ -634,7 +649,10 @@ describe("scan target normalization", () => {
     );
     await utimes(join(repo, "src", "app.ts"), new Date(0), new Date(0));
 
-    const result = validateCommittedDiffWithCredentialConfig(repo);
+    const result = validateCommittedDiffWithCredentialConfig(repo, {
+      TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic-tenzai-token",
+      Tenzai_Service_Account_Token: "synthetic-tenzai-token",
+    });
 
     expect(result.status).toBe(0);
     expect(existsSync(executed)).toBe(true);
@@ -954,4 +972,17 @@ test("executable protection follows native parent traversal before finding Git r
       expected.toSorted(),
     );
   }
+});
+
+test("nested checkouts include outer worktrees past an empty Git marker", async () => {
+  const outer = await realpath(await temporaryDirectory());
+  const middle = join(outer, "placeholder");
+  const inner = join(middle, "inner");
+  execFileSync("git", ["init", "-q", outer]);
+  await mkdir(join(middle, ".git"), { recursive: true });
+  execFileSync("git", ["init", "-q", inner]);
+  expect((await enclosingGitWorktreeRoots(inner)).slice(0, 2)).toEqual([
+    inner,
+    outer,
+  ]);
 });
