@@ -91,6 +91,14 @@ export async function workbenchCommand(
     payload: unknown;
   };
   const { stateDirectory, payload } = request;
+  if (
+    command === "write-scan-draft" ||
+    command === "save-scan-artifact" ||
+    command === "save-artifact"
+  ) {
+    const { scanWriteCommand } = await import("./scan-draft");
+    return scanWriteCommand(stateDirectory, command, payload);
+  }
   if (isScanStart(command))
     return startScan(
       workbenchDatabasePath(stateDirectory),
@@ -209,6 +217,13 @@ export async function workbenchCommand(
     if (typeof metadata?.scanId !== "string")
       throw new Error(`${command} requires payload.scanId.`);
     if (command === "get-scan") {
+      if (
+        "checkTarget" in metadata &&
+        (metadata.checkTarget !== true ||
+          "requestId" in metadata ||
+          "actionToken" in metadata)
+      )
+        return { requiresPython: true };
       if ("requestId" in metadata || "actionToken" in metadata)
         return assignedRemediation(
           workbenchDatabasePath(stateDirectory),
@@ -222,6 +237,7 @@ export async function workbenchCommand(
               "scanId",
               "occurrenceId",
               "includeCoverageDetails",
+              "checkTarget",
               "modelThreadId",
               "contextClaimToken",
             ].includes(key),

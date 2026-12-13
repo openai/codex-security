@@ -173,7 +173,7 @@ function strip(value: unknown) {
     : "";
 }
 
-function populateDocuments(
+function populateArtifactEnvelope(
   scan: Scan,
   findings: FindingsDocument,
   coverage: CoverageDocument,
@@ -183,13 +183,63 @@ function populateDocuments(
   findings.schemaVersion = "1.0";
   coverage.documentType = "codex-security.coverage";
   coverage.schemaVersion = "1.0";
-  delete coverage.completeness;
   if (binding) {
     findings.scanId = coverage.scanId = binding.scanId;
     coverage.mode = binding.coverageMode;
     coverage.includePaths = scan.scope.includePaths;
     coverage.excludePaths = scan.scope.excludePaths;
   }
+}
+
+export function manifestIsSealed(scan: Record<string, unknown>) {
+  return (
+    scan.artifacts != null &&
+    !(Array.isArray(scan.artifacts) && !scan.artifacts.length)
+  );
+}
+
+/** Bind an unsealed parent checkpoint, leaving final finding identities to sealing. */
+export function bindScanDraft(
+  manifest: ScanManifest,
+  findings: FindingsDocument,
+  coverage: CoverageDocument,
+  completionBinding: Record<string, unknown>,
+) {
+  const { scan } = manifest;
+  const binding = completionBinding as Binding;
+  if (manifestIsSealed(scan) || !Array.isArray(findings.findings))
+    throw new SealedContractError(
+      "Expected an unsealed manifest and a findings array.",
+    );
+  scan.reviewState = checkpointReviewState(coverage);
+  delete scan.coverageRef;
+  populateManifest(manifest, binding);
+  populateArtifactEnvelope(scan, findings, coverage, binding);
+  verifyBinding(scan, coverage, binding);
+  scan.mode = coverage.mode;
+  scan.review = {
+    excludedPaths: (coverage.explicitExclusions ?? []).map(
+      (row) => row.pattern,
+    ),
+  };
+  return {
+    scanId: scan.id,
+    findings: findings.findings,
+    reviewState: coverage,
+    scope: scan.scope,
+    threatModel: scan.threatModel,
+    complete: scan.complete,
+  };
+}
+
+function populateDocuments(
+  scan: Scan,
+  findings: FindingsDocument,
+  coverage: CoverageDocument,
+  binding?: Binding,
+) {
+  delete coverage.completeness;
+  populateArtifactEnvelope(scan, findings, coverage, binding);
   if (Array.isArray(coverage.openQuestions)) {
     coverage.openQuestions = coverage.openQuestions.flatMap((item: unknown) => {
       const row = asRecord(item);
@@ -354,9 +404,7 @@ export async function prepareScanFinalization(
     const { scan } = manifest;
     if (!isRecord(scan))
       throw new SealedContractError("manifest.scan: expected an object.");
-    const wasSealed =
-      scan.artifacts != null &&
-      !(Array.isArray(scan.artifacts) && !scan.artifacts.length);
+    const wasSealed = manifestIsSealed(scan);
     if (wasSealed && draft) return;
     const binding = options.completionBinding as Binding | undefined;
     if (!wasSealed) {
@@ -512,7 +560,7 @@ export async function prepareScanFinalization(
 
 export function checkpointReviewState(state: CoverageDocument) {
   return {
-    surfaces: state.surfaces.map(({ riskArea, ...item }) => item),
+    surfaces: (state.surfaces ?? []).map(({ riskArea, ...item }) => item),
     explicitExclusions: state.explicitExclusions ?? [],
     deferred: state.deferred ?? [],
     ...Object.fromEntries(
@@ -596,9 +644,18 @@ async function publishProjections(
         "Run `codex-security export <scan-dir> --export-format sarif` to retry.",
     );
   }
+  assertIdentity(root, identity);
+  publishScanModel(root, manifest, warnings);
+}
+
+export function publishScanModel(
+  root: Reader,
+  { scan }: ScanManifest,
+  warnings?: string[],
+) {
   if (
     !scan.threatModel ||
-    scan.artifacts.some(
+    scan.artifacts?.some(
       ({ path }) =>
         portableRelativePath(path, "sealed artifact").toLowerCase() ===
         "threatmodel.md",
@@ -608,9 +665,8 @@ async function publishProjections(
   try {
     const markdown = renderThreatModel({
       threatModel: scan.threatModel,
-      provenance: scanProvenance(scan, true),
+      provenance: scanProvenance(scan, manifestIsSealed(scan)),
     });
-    assertIdentity(root, identity);
     root.publishFile("threatmodel.md", Buffer.from(markdown), true);
   } catch (error) {
     const warning =
