@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
 import {
+  readFileSync,
   realpathSync,
   lstatSync,
   statSync,
@@ -23,6 +24,8 @@ import {
   protectedHostPathResolver,
   toolHeader,
 } from "../helpers/inventory-git.ts";
+import { sameFile } from "../helpers/inventory-paths.ts";
+import { decodePosixBytes } from "../helpers/posix-path.ts";
 
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -96,18 +99,95 @@ export function repositoryTools(
 }
 
 function run(executable: string, args: string[], env: NodeJS.ProcessEnv) {
-  return utf8.decode(
-    execFileSync(executable, args, {
-      env,
-      stdio: ["ignore", "pipe", "ignore"],
-      maxBuffer: Infinity,
-    }),
-  );
+  return execFileSync(executable, args, {
+    env,
+    stdio: ["ignore", "pipe", "ignore"],
+    maxBuffer: Infinity,
+  });
 }
 
 export function filesystemId(value: bigint) {
   const id = BigInt.asUintN(64, value);
   return id < 1n << 63n ? id : "stat:" + id.toString(16);
+}
+
+type GitProbe = (...args: string[]) => Buffer;
+
+// Before Git 2.36, worktree list lacked -z. Its newline-separated output is
+// ambiguous. Verify the checkout and administrative directory in both directions.
+function registeredByMetadata(root: string, common: string, probe: GitProbe) {
+  const line = (text: string) =>
+    text.replace(process.platform === "win32" ? /\r?\n$/u : /\n$/u, "");
+  const admin = line(utf8.decode(probe("rev-parse", "--absolute-git-dir")));
+  if (!isAbsolute(admin) || !statSync(admin).isDirectory()) return false;
+  const dotGit = join(root, ".git");
+  const entry = lstatSync(dotGit);
+  if (entry.isDirectory())
+    return sameFile(admin, common) && sameFile(admin, dotGit);
+  if (!entry.isFile()) return false;
+  const forward = line(utf8.decode(readFileSync(dotGit)));
+  if (!forward.startsWith("gitdir: ")) return false;
+  const pointsTo = (base: string, path: string, expected: string) =>
+    !!path && sameFile(isAbsolute(path) ? path : base + sep + path, expected);
+  if (!pointsTo(root, forward.slice(8), admin)) return false;
+  if (sameFile(admin, common)) {
+    const [scope, path, end, ...extra] = utf8
+      .decode(
+        probe(
+          "config",
+          "--null",
+          "--show-scope",
+          "--no-includes",
+          "--get",
+          "core.worktree",
+        ),
+      )
+      .split("\0");
+    return (
+      (scope === "local" || scope === "worktree") &&
+      end === "" &&
+      !extra.length &&
+      pointsTo(admin, path, root)
+    );
+  }
+  if (!sameFile(dirname(admin), join(common, "worktrees"))) return false;
+  const backlink = join(admin, "gitdir");
+  return (
+    lstatSync(backlink).isFile() &&
+    pointsTo(admin, line(utf8.decode(readFileSync(backlink))), dotGit)
+  );
+}
+
+function registeredWorktree(root: string, common: string, probe: GitProbe) {
+  let registered;
+  try {
+    registered = probe("worktree", "list", "--porcelain", "-z");
+  } catch (error) {
+    // Only a Git usage error can indicate an unsupported option.
+    if ((error as { status?: number }).status !== 129) throw error;
+    return registeredByMetadata(root, common, probe);
+  }
+  // A sibling may have a non-UTF-8 path. Never resolve its bytes as U+FFFD.
+  return decodePosixBytes(registered)
+    .split("\0")
+    .some((record) => {
+      if (!record.startsWith("worktree ")) return false;
+      const path = record.slice("worktree ".length);
+      if (!path.isWellFormed() || !isAbsolute(path)) return false;
+      try {
+        return canonical(path) === root;
+      } catch {
+        return false; // A prunable sibling worktree can be absent.
+      }
+    });
+}
+
+// Older macOS scans stored birth time as floating-point seconds before
+// converting back to nanoseconds. Recreate that rounding for old digests only.
+function legacyMacBirth(ns: bigint) {
+  const seconds =
+    Number(ns / 1_000_000_000n) + Number(ns % 1_000_000_000n) * 1e-9;
+  return BigInt(Math.trunc(seconds * 1e9));
 }
 
 function directoryEvidence(stat: string | undefined, paths: string[]) {
@@ -129,9 +209,9 @@ function directoryEvidence(stat: string | undefined, paths: string[]) {
   }
   if (!stat || !isAbsolute(stat)) return;
   const read = (...args: string[]) =>
-    run(stat, [...args, "--", ...paths], { LC_ALL: "C", TZ: "UTC0" }).split(
-      "\n",
-    );
+    utf8
+      .decode(run(stat, [...args, "--", ...paths], { LC_ALL: "C", TZ: "UTC0" }))
+      .split("\n");
   // GNU stat and uutils both print nanoseconds with %w. Only GNU
   // honors precision on %W. A missing birth time prints "-" for %w.
   const metadata = read("--format=%f %i %W %w");
@@ -187,15 +267,19 @@ export function gitGeneration(
   const probe = (...args: string[]) =>
     run(git, [...checkoutGitFlags(path), ...args], env);
   try {
-    const fields = probe(
-      "rev-parse",
-      "--path-format=absolute",
-      "--git-common-dir",
-      "--git-path",
-      "objects",
-      "--show-toplevel",
-      "--show-prefix",
-    ).split(process.platform === "win32" ? /\r?\n/u : "\n");
+    const fields = utf8
+      .decode(
+        probe(
+          "rev-parse",
+          "--path-format=absolute",
+          "--git-common-dir",
+          "--git-path",
+          "objects",
+          "--show-toplevel",
+          "--show-prefix",
+        ),
+      )
+      .split(process.platform === "win32" ? /\r?\n/u : "\n");
     // Extra line feeds make the fields ambiguous. Defer those paths.
     if (fields.length !== 5 || fields[4] !== "") return;
     const [common, objects, top, prefix] = fields;
@@ -209,20 +293,7 @@ export function gitGeneration(
       prefix !== (component ? component + "/" : "")
     )
       return;
-    const registered = probe("worktree", "list", "--porcelain", "-z");
-    if (
-      !registered.split("\0").some((record) => {
-        if (!record.startsWith("worktree ")) return false;
-        const path = record.slice("worktree ".length);
-        if (!isAbsolute(path)) return false;
-        try {
-          return canonical(path) === root;
-        } catch {
-          return false; // A prunable sibling worktree can be absent.
-        }
-      })
-    )
-      return;
+    if (!registeredWorktree(root, common, probe)) return;
     const evidence = directoryEvidence(stat, [
       canonical(common),
       canonical(objects),
@@ -232,12 +303,20 @@ export function gitGeneration(
     const [directory, objectsDir] = evidence;
     const digest = (...parts: (string | bigint)[]) =>
       "repository_sha256_" + hash("sha256", parts.join("\0"));
-    const previous = digest(
-      "git-generation-v2",
-      ...evidence.flatMap((e) => [e.path, e.dev, e.ino, e.birth]),
-      scope,
-    );
-    let generation = previous;
+    const version2 = (rounded: boolean) =>
+      digest(
+        "git-generation-v2",
+        ...evidence.flatMap((e) => [
+          e.path,
+          e.dev,
+          e.ino,
+          rounded ? legacyMacBirth(e.birth) : e.birth,
+        ]),
+        scope,
+      );
+    let generation = version2(false);
+    const previous =
+      process.platform === "darwin" ? version2(true) : generation;
     if ("fsid" in directory && "fsid" in objectsDir) {
       const material = [
         "git-generation-v3",

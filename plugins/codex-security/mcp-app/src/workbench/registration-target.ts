@@ -1,8 +1,13 @@
 import { lstatSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { compareCodePoints } from "../helpers/json";
-import { resolvedPathText } from "../helpers/helper-files";
-import { diffArgs, diffEntries, worktreeDiff } from "../helpers/inventory-git";
+import { fsPath, resolvedPathText } from "../helpers/helper-files";
+import {
+  decodeGitPath,
+  diffArgs,
+  diffEntries,
+  worktreeDiff,
+} from "../helpers/inventory-git";
 import { isSourceMetadata } from "../helpers/inventory-paths";
 import {
   checkoutGit,
@@ -50,7 +55,11 @@ export function selectedDiff(
 function changes(git: string, root: string, args: string[]) {
   const result = checkoutGit(git, root, diffArgs(args));
   if (result.status !== 0) return;
-  const fields = utf8.decode(result.stdout).split("\0");
+  const fields = (
+    process.platform === "win32"
+      ? utf8.decode(result.stdout)
+      : decodeGitPath(result.stdout)
+  ).split("\0");
   if (fields.at(-1) === "") fields.pop();
   for (const name of fields)
     if (!name || name.startsWith("/") || name.split("/").includes("..")) return;
@@ -79,7 +88,7 @@ export function diffPaths(git: string, root: string, diff: Diff) {
       let entry;
       try {
         if (resolvedPathText(parent) !== parent) return;
-        entry = lstatSync(file);
+        entry = lstatSync(fsPath(file));
       } catch (error) {
         // A staged file or one of its parent directories can be gone.
         const code = (error as NodeJS.ErrnoException).code;

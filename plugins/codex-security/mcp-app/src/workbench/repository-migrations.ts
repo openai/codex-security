@@ -185,8 +185,7 @@ export function normalizePreviewIdentities(database: DatabaseSync) {
 /** Convert a v2 digest only when the live checkout and its strict scan owners
  * authenticate the old device and inode evidence. A verified digest also
  * identifies matching linked worktrees with the same repository scope. */
-export function upgradeLinuxGenerations(database: DatabaseSync) {
-  if (process.platform !== "linux") return;
+export function upgradeRepositoryGenerations(database: DatabaseSync) {
   const targets = database
     .prepare(
       `SELECT id,current_path,repository_identity FROM security_targets
@@ -201,6 +200,13 @@ export function upgradeLinuxGenerations(database: DatabaseSync) {
     const evidence = read(String(target.id), String(target.current_path));
     if (!evidence?.strict) continue;
     const { identity, generations, rows } = evidence;
+    if (identity.generation === identity.previous) continue;
+    if (
+      process.platform === "darwin" &&
+      !generations.has(identity.previous) &&
+      target.repository_identity !== identity.previous
+    )
+      continue;
     const known = [identity.previous, identity.generation];
     if (
       generations.size > 1 ||
