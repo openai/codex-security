@@ -45,6 +45,42 @@ function verifyIdentity(before: BigIntStats, after: BigIntStats) {
     throw new Error("Scan path changed while opening");
 }
 
+// libuv opens Windows directories with FILE_FLAG_BACKUP_SEMANTICS. Its
+// UV_FS_O_EXLOCK flag denies delete sharing, so ancestors cannot be replaced
+// between the identity check and the final rename or cleanup.
+const exclusive = 0x10000000;
+const temporaryFlags = windows
+  ? constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | exclusive
+  : "wx";
+function pinDirectory(
+  name: string,
+  expected: BigIntStats,
+  handles: Map<string, number>,
+) {
+  if (handles.has(name) || dirname(name) === name) return;
+  const fd = openSync(fsPath(name), constants.O_RDONLY | exclusive);
+  handles.set(name, fd);
+  const held = identity(fd);
+  // Some Node versions return only the low word of the volume ID via fstat.
+  if (
+    !held.isDirectory() ||
+    held.ino !== expected.ino ||
+    BigInt.asUintN(32, held.dev) !== BigInt.asUintN(32, expected.dev)
+  )
+    throw new Error("Scan directory changed while locking");
+  verifyIdentity(expected, metadata(name));
+  // A runtime ignoring the flag must never silently allow unlocked writes.
+  if (sep === "\\") {
+    try {
+      closeSync(openSync(fsPath(name), "r"));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EBUSY") return;
+      throw error;
+    }
+    throw new Error("Cannot securely lock the scan directory.");
+  }
+}
+
 export function scanParentProblem(parent: Stats, uid: number | undefined) {
   if (!parent.isDirectory()) return "must be a non-symlink directory";
   // Windows exposes synthetic POSIX permission bits, not the directory ACL.
@@ -267,12 +303,19 @@ export function openScanReadRoot(path: string, readable = false) {
   function withLeaf<T>(
     parts: string[],
     parents: BigIntStats[],
-    use: (path: string) => T,
-    create = false,
+    use: (path: string, locks?: Map<string, number>) => T,
+    operation: "read" | "write" | "remove" | "rename" = "read",
+    sharedLocks?: Map<string, number>,
   ): T {
     let current = path;
     let parent = rootFd;
+    const locks =
+      sharedLocks ??
+      (windows && operation !== "read" ? new Map<string, number>() : undefined);
     try {
+      if (locks && !sharedLocks)
+        for (const [name, expected] of [...ancestors].reverse())
+          pinDirectory(name, expected, locks);
       for (const [index, part] of parts.entries()) {
         const info = linux ? identity(parent!) : metadata(current);
         if (!info.isDirectory())
@@ -289,10 +332,11 @@ export function openScanReadRoot(path: string, readable = false) {
           if (process.platform === "darwin" && before.ctimeNs !== info.ctimeNs)
             throw new Error("Scan file parent changed while opening");
         } else parents.push(info);
+        if (locks) pinDirectory(current, info, locks);
         current = join(linux ? "/proc/self/fd/" + parent : current, part);
         if (index < parts.length - 1) {
           if (
-            create &&
+            operation === "write" &&
             !lstatSync(fsPath(current), { throwIfNoEntry: false })
           ) {
             try {
@@ -302,21 +346,16 @@ export function openScanReadRoot(path: string, readable = false) {
                 throw error;
             }
           }
-          if (!linux) {
-            if (create) {
-              const after = metadata(dirname(current));
-              verifyIdentity(info, after);
-              parents[index] = after;
-            }
-            continue;
-          }
+          if (!linux) continue;
           const next = openSync(fsPath(current), directoryFlags);
           if (parent !== rootFd) closeSync(parent!);
           parent = next;
         }
       }
-      return use(current);
+      return use(current, locks);
     } finally {
+      if (locks && !sharedLocks)
+        for (const handle of locks.values()) closeSync(handle);
       if (parent !== rootFd) closeSync(parent!);
     }
   }
@@ -387,19 +426,29 @@ export function openScanReadRoot(path: string, readable = false) {
       }
       const origin = [verify()],
         destination = [verify()];
-      withLeaf(from, origin, (src) =>
-        withLeaf(to, destination, (dst) => {
-          const file = withLeaf(from, origin, metadata);
-          const output = withLeaf(to, destination, (path) =>
-            lstatSync(path, { throwIfNoEntry: false }),
-          );
-          if (!file.isFile() || (output && !output.isFile()))
-            throw new Error("Expected a regular non-symlink scan file");
-          verify();
-          renameSync(src, dst);
-          verifyIdentity(file, metadata(dst));
-          verify();
-        }),
+      withLeaf(
+        from,
+        origin,
+        (src, locks) =>
+          withLeaf(
+            to,
+            destination,
+            (dst) => {
+              const file = withLeaf(from, origin, metadata);
+              const output = withLeaf(to, destination, (path) =>
+                lstatSync(path, { throwIfNoEntry: false }),
+              );
+              if (!file.isFile() || (output && !output.isFile()))
+                throw new Error("Expected a regular non-symlink scan file");
+              verify();
+              renameSync(src, dst);
+              verifyIdentity(file, metadata(dst));
+              verify();
+            },
+            "rename",
+            locks,
+          ),
+        "rename",
       );
     },
     // Never follow a symlink in an output path. Stage, sync, then rename
@@ -471,10 +520,11 @@ export function openScanReadRoot(path: string, readable = false) {
             return;
           }
           const temp = join(dirname(leaf), ".codex-security-" + randomUUID());
-          const fd = openSync(temp, "wx", 0o600);
+          const fd = openSync(temp, temporaryFlags, 0o600);
+          let held: BigIntStats | undefined;
           const checkFile = (entry: BigIntStats) => {
-            const held = identity(fd);
             if (
+              !held ||
               !entry.isFile() ||
               held.ino !== entry.ino ||
               (!windows && held.dev !== entry.dev)
@@ -482,16 +532,18 @@ export function openScanReadRoot(path: string, readable = false) {
               throw new Error("Scan output changed while publishing");
           };
           try {
-            if (!linux) {
-              const after = metadata(dirname(leaf));
-              verifyIdentity(parents.at(-1)!, after);
-              parents[parents.length - 1] = after;
+            try {
+              held = identity(fd);
+              // On Windows this clears the read-only attribute without changing the ACL.
+              if (ownerReadWrite) fchmodSync(fd, 0o600);
+              writeFileSync(fd, contents);
+              if (seconds !== undefined) futimesSync(fd, seconds, seconds);
+              fsyncSync(fd);
+            } finally {
+              // MoveFileEx needs the exclusive temporary handle released. Keep
+              // the directory chain pinned through rename and cleanup.
+              if (windows) closeSync(fd);
             }
-            // On Windows this clears the read-only attribute without changing the ACL.
-            if (ownerReadWrite) fchmodSync(fd, 0o600);
-            writeFileSync(fd, contents);
-            if (seconds !== undefined) futimesSync(fd, seconds, seconds);
-            fsyncSync(fd);
             check();
             checkFile(metadata(temp));
             renameSync(temp, leaf);
@@ -508,11 +560,11 @@ export function openScanReadRoot(path: string, readable = false) {
                 unlinkSync(temp);
               }
             } finally {
-              closeSync(fd);
+              if (!windows) closeSync(fd);
             }
           }
         },
-        contents !== null,
+        contents === null ? "remove" : "write",
       );
     },
     // The caller validates the portable relative path before opening it.

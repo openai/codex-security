@@ -161,3 +161,42 @@ test("Windows worker paths and artifact output reject junctions, streams and sib
   );
   assert.deepEqual(readdirSync(sibling), []);
 });
+
+test(
+  "Windows locks the artifact directory chain during publication",
+  {
+    skip: process.platform !== "win32",
+  },
+  async (t) => {
+    const root = await tmp.create("windows-publication-");
+    const parent = join(root, "artifacts");
+    const nested = join(parent, "notes");
+    const target = join(nested, "worker.md");
+    const rename = fs.renameSync;
+    const publish = t.mock.method(
+      fs,
+      "renameSync",
+      (from: string, to: string) => {
+        assert.equal(to, target);
+        for (const dir of [root, parent, nested])
+          assert.throws(() => rename(dir, dir + ".moved"), {
+            code: /^(EBUSY|EPERM|EACCES)$/,
+          });
+        rename(from, to);
+      },
+    );
+    syncBuiltinESMExports();
+    t.after(() => {
+      publish.mock.restore();
+      syncBuiltinESMExports();
+    });
+    await scanWriteCommand(root, "save-artifact", {
+      artifactRoot: root,
+      artifactPath: "artifacts/notes/worker.md",
+      content: Buffer.from("saved").toString("base64"),
+    });
+    assert.equal(publish.mock.callCount(), 1);
+    assert.equal(readFileSync(target, "utf8"), "saved");
+    rename(parent, parent + ".moved");
+  },
+);
