@@ -188,6 +188,16 @@ describe("scan activity", () => {
       ["my file.ts", "one\\two.ts"],
     ],
     [
+      ["bash", "-Euc", "/repo/inside.ts /repo/fake.ts", "/repo/direct.ts"],
+      "/repo",
+      ["direct.ts"],
+    ],
+    [
+      ["sh", "-C", "/repo/run.sh", "/repo/options.conf"],
+      "/repo",
+      ["run.sh", "options.conf"],
+    ],
+    [
       ["sh", "-e", "-c", "/repo/inside.ts /repo/fake.ts", "/repo/direct.ts"],
       "/repo",
       ["direct.ts"],
@@ -245,6 +255,15 @@ describe("scan activity", () => {
     });
     expect(live({ ...item, status: "failed" }, repo, "item.completed")).toEqual(
       { ...expected, status: "failed" },
+    );
+  });
+
+  test("recognizes uppercase flags alongside a lowercase shell command flag", () => {
+    const script = "cat /repo/my\\ file.ts";
+    const expected = { description: script, paths: ["my file.ts"] };
+    expect(command(`/bin/bash -Euc '${script}'`)).toMatchObject(expected);
+    expect(call("exec_command", { cmd: `sh -Cec '${script}'` })).toMatchObject(
+      expected,
     );
   });
 

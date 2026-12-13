@@ -172,7 +172,7 @@ function unwrapCommand(command: string) {
     return { text: powershell[4]! };
   }
   const match =
-    /^((?:\/(?:usr\/)?bin\/)?(?:zsh|bash|sh))\s+-[a-z]*c[a-z]*\s+(["'].*)$/su.exec(
+    /^((?:\/(?:usr\/)?bin\/)?(?:zsh|bash|sh))\s+-[a-zA-Z]*c[a-zA-Z]*\s+(["'].*)$/su.exec(
       normalized,
     );
   if (match === null) return { text: normalized, script: command };
@@ -470,7 +470,7 @@ function literalRepositoryPaths(argv: string[], repository: string): string[] {
         (powershell && /^-file$/iu.test(part))
       )
         break;
-      if (posix && /^-[a-z]*c[a-z]*$/u.test(part)) {
+      if (posix && /^-[a-zA-Z]*c[a-zA-Z]*$/u.test(part)) {
         const script = argv[i + 1] === "--" ? i + 2 : i + 1;
         operands = argv.filter((_, index) => index !== script);
         break;
