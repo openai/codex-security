@@ -16,7 +16,11 @@ import {
 } from "./python_command.js";
 import { WORKBENCH_PYTHON } from "./server/workbench-process.js";
 import { resolvedPathText } from "./helpers/helper-files.js";
-import { workbenchArgs, type WorkbenchFields } from "./workbench-arguments.js";
+import {
+  scanWritePayload,
+  workbenchArgs,
+  type WorkbenchFields,
+} from "./workbench-arguments.js";
 import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
 // Use MCP's native environment lookup in both source and packaged builds.
 import { codexSecurityStateDirectory } from "./standalone-validation.js";
@@ -155,6 +159,28 @@ export async function runWorkbench(
   input?: string | Buffer,
   options: WorkbenchOptions = {},
 ): Promise<JsonObject> {
+  if (process.platform === "linux" && usesLoadedWorkbench()) {
+    const payload = scanWritePayload(args);
+    if (payload && existsSync(join(__dirname, "helpers.mjs"))) {
+      const stateDirectory = bundledDirectory(
+        process.env.CODEX_SECURITY_STATE_DIR,
+      );
+      if (
+        args[0] === "save-artifact" ||
+        (stateDirectory?.isWellFormed() && isBuiltin("node:sqlite"))
+      ) {
+        if (args[0] !== "write-scan-draft")
+          payload.content = Buffer.from(input ?? "").toString("base64");
+        const result = await executeWorkbench(
+          [args[0]!],
+          JSON.stringify({ stateDirectory, payload }),
+          options,
+        );
+        if (result.requiresPython !== true) return result;
+        options.signal?.throwIfAborted();
+      }
+    }
+  }
   const pythonCommand = await resolvePythonCommand({
     workingDirectory: PLUGIN_ROOT,
   });

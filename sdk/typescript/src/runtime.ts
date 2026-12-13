@@ -29,7 +29,7 @@ import {
   resolveTargetPath,
 } from "./targets.js";
 import type { AbsolutePath } from "./config-path.js";
-import { workbenchArgs } from "./workbench-arguments.js";
+import { scanWritePayload, workbenchArgs } from "./workbench-arguments.js";
 import { isNonEmptyString, notify } from "./value.js";
 import {
   execFile as execFileCallback,
@@ -1199,10 +1199,11 @@ export async function runWorkbench(
       (args[0] === "list-global-findings" && args[1] === "--target-id") ||
       args[0] === "get-scan" ||
       args[0] === "read-scan-usage" ||
+      args[0] === "write-scan-draft" ||
       args[0] === "cancel-scan" ||
       args[0] === "fail-scan" ||
       args[0] === "finalize-scan-usage" ||
-      (args[0] === "update-progress" && args.includes("--model-update")))
+      args[0] === "update-progress")
   ) {
     // The SDK has already pinned Python for registration. Keep that
     // interpreter for operations the bundled helper cannot handle.
@@ -1235,6 +1236,7 @@ export async function runWorkbench(
         arguments_[0] === "get-scan" ||
         arguments_[0] === "get-scan-progress" ||
         arguments_[0] === "read-scan-usage" ||
+        arguments_[0] === "write-scan-draft" ||
         arguments_[0] === "cancel-scan" ||
         arguments_[0] === "fail-scan" ||
         arguments_[0] === "finalize-scan-usage" ||
@@ -1623,6 +1625,10 @@ export async function tryBundledScanHistory(
   } else if (isScanComparison(command)) {
     payload = comparisonPayload(args, input);
     if (!payload) return;
+  } else if (command === "write-scan-draft") {
+    if (process.platform !== "linux" || !isBuiltin("node:sqlite")) return;
+    payload = scanWritePayload(args);
+    if (!payload) return;
   } else if (command === "set-finding-triage") {
     // The CLI records a false-positive decision using a single quoted note.
     if (
@@ -1790,6 +1796,13 @@ export async function tryBundledScanHistory(
       args[5] === "--model-update"
     )
       payload = { scanId, modelUpdate: true, phase: args[4] };
+    else if (
+      command === "update-progress" &&
+      args.length === 4 &&
+      args[3] === "--refresh-scope-file-count" &&
+      process.platform === "linux"
+    )
+      payload = { scanId, refreshScopeFileCount: true };
     else return;
   } else return;
   const bundled = {
