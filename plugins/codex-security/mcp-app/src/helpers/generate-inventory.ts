@@ -1,12 +1,13 @@
 import {
   environmentValue,
   isMissingPathError,
-  mkdir,
   normalizePath,
+  loadScopes,
   replaceFile,
-  resolvedPathText as canonical,
   writeFile,
+  resolvedPathText as canonical,
 } from "./helper-files";
+import { EOL } from "node:os";
 import {
   basename,
   dirname,
@@ -19,14 +20,13 @@ import {
 import { expandHome } from "./resolve-security-md";
 import { isWithin } from "../trusted-executable";
 import { decodePosixBytes, encodePosixPath } from "./posix-path";
-import { compareCodePoints, escapeNonAscii, stringifyJson } from "./json";
+import { asciiJson, compareCodePoints } from "./json";
 import {
   argumentsFor,
-  loadScopes,
   print,
   reportCommandError,
   ArgumentError,
-} from "./rank-worklists";
+} from "./command";
 import {
   ancestors,
   append,
@@ -467,11 +467,7 @@ export async function generateInventory(
   }
   const rows = [...rankRows.values()]
     .sort((left, right) => compareCodePoints(left.path, right.path))
-    .map((row) =>
-      Buffer.from(
-        escapeNonAscii(stringifyJson(row, 0)) + (windows ? "\r\n" : "\n"),
-      ),
-    );
+    .map((row) => Buffer.from(asciiJson(row) + EOL));
   if (command === "make-hosted-repo-scope-input") {
     if (options.stateDir !== undefined) {
       const hosted = writeHostedScopeInventory(
@@ -486,7 +482,6 @@ export async function generateInventory(
     if (windows) replaceFile(output, rows);
     else writeHostedOutput(output, rows);
   } else {
-    mkdir(dirname(output));
     writeFile(output, rows);
     if (command === "make-repo-scope-input")
       reportScopedInventoryCount(
@@ -520,6 +515,7 @@ export async function inventoryCommand(
   if (command === "make-hosted-repo-scope-input") optional.push("state-dir");
   const usage = `usage: launch_codex_security_mcp[.cmd] --helper ${command} ${required.map((name) => `--${name} VALUE`).join(" ")}`;
   try {
+    // parseArgs would otherwise treat a negative byte count as a flag.
     const normalized: string[] = [];
     for (let i = 0; i < args.length; i++) {
       let arg = args[i];

@@ -10,7 +10,7 @@ import { requireArtifactRoot, type ArtifactContext } from "./artifact-io.js";
 import type { RunArtifactWorkbench } from "./artifact-context.js";
 import { openScanReadRoot } from "./scan-read-root.js";
 import { isWithin } from "./trusted-executable.js";
-import { trackingPortableRelativePath } from "./tracking-contract-compat.js";
+import { portableRelativePath } from "./contract-values.js";
 import { handoffClaimTokenSchema } from "./server/handoff-tools.js";
 import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
 import { workbenchArgs } from "./workbench-arguments.js";
@@ -296,7 +296,7 @@ async function tryReadSupplementalFile(
   if (process.platform !== "linux" || !usesLoadedWorkbench()) return;
   let reader;
   try {
-    relativePath = trackingPortableRelativePath(
+    relativePath = portableRelativePath(
       relativePath.toWellFormed(),
       "Saved artifact",
     );

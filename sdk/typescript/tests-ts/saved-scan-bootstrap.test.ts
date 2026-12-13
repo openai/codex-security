@@ -1,6 +1,8 @@
 import type { JsonObject } from "../src/config.js";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { Database } from "bun:sqlite";
+import { DatabaseSync } from "node:sqlite";
+import { sqliteFilename } from "../src/windows-path.js";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import {
@@ -59,35 +61,33 @@ const temporaryDirectory = useTestDirectory(
 );
 
 function seedSavedLifecycle(filename: string): void {
-  const database = new Database(filename, { create: true });
+  const database = new DatabaseSync(filename);
   try {
     database.exec("CREATE TABLE scan_lifecycles (scan_id TEXT, snapshot TEXT)");
     database
-      .query("INSERT INTO scan_lifecycles VALUES (?, ?)")
+      .prepare("INSERT INTO scan_lifecycles VALUES (?, ?)")
       .run("synthetic", JSON.stringify({ completed: true }));
   } finally {
     database.close();
   }
 }
 
-function recordSavedDatabaseOpens(rejectedFilename?: string): unknown[] {
-  const opened: unknown[] = [];
-  class RecordedDatabase extends Database {
-    constructor(...args: ConstructorParameters<typeof Database>) {
-      opened.push(args[0]);
-      if (rejectedFilename !== undefined && args[0] === rejectedFilename)
-        throw new Error("Ordinary long SQLite filename unavailable");
-      super(...args);
-    }
-  }
-  mock.module("bun:sqlite", () => ({ Database: RecordedDatabase }));
-  return opened;
-}
+test("saved history releases the read lock before a schema upgrade", async () => {
+  const state = await temporaryDirectory();
+  const filename = join(state, "workbench.sqlite3");
+  seedSavedLifecycle(filename);
+  expect(
+    readSavedScanLifecycle({ CODEX_SECURITY_STATE_DIR: state }, "synthetic"),
+  ).toEqual({ completed: true });
+  using db = new DatabaseSync(filename);
+  db.exec(
+    "PRAGMA busy_timeout = 0; ALTER TABLE scan_lifecycles ADD COLUMN version INTEGER",
+  );
+});
 
 const legacyPathTest =
   "reads saved history when ordinary long Windows filenames are unavailable";
 test.skipIf(process.platform !== "win32")(legacyPathTest, async () => {
-  if (runTestInSubprocess(import.meta.path, legacyPathTest)) return;
   const root = await temporaryDirectory();
   const filename = "workbench.sqlite3";
   const padding = Math.max(0, 260 - join(root, filename).length);
@@ -97,17 +97,15 @@ test.skipIf(process.platform !== "win32")(legacyPathTest, async () => {
   if (ordinary === namespaced || Buffer.byteLength(namespaced) > 1032) return;
   await mkdir(state, { recursive: true });
   seedSavedLifecycle(namespaced);
-  const opened = recordSavedDatabaseOpens(ordinary);
+  expect(sqliteFilename(ordinary)).toBe(namespaced);
   expect(
     readSavedScanLifecycle({ CODEX_SECURITY_STATE_DIR: state }, "synthetic"),
   ).toEqual({ completed: true });
-  expect(opened).toEqual([namespaced]);
 });
 
 const byteLimitTest =
-  "Bun reads saved history near the Win32 SQLite filename limit";
+  "reads saved history near the Win32 SQLite filename limit";
 test.skipIf(process.platform !== "win32")(byteLimitTest, async () => {
-  if (runTestInSubprocess(import.meta.path, byteLimitTest)) return;
   const filename = "workbench.sqlite3";
   // A 1,030-byte filename fits the default VFS until a drive namespace is added.
   const targetBytes = 1030;
@@ -122,20 +120,15 @@ test.skipIf(process.platform !== "win32")(byteLimitTest, async () => {
   try {
     seedSavedLifecycle(ordinary);
   } catch (error) {
-    // Exercise the compatibility boundary only where Bun itself can open this filename.
-    if (
-      error instanceof Error &&
-      "code" in error &&
-      error.code === "SQLITE_CANTOPEN"
-    )
+    // Only exercise a path this SQLite build can open.
+    if (error instanceof Error && "errcode" in error && error.errcode === 14)
       return;
     throw error;
   }
-  const opened = recordSavedDatabaseOpens();
+  expect(sqliteFilename(ordinary)).toBe(ordinary);
   expect(
     readSavedScanLifecycle({ CODEX_SECURITY_STATE_DIR: state }, "synthetic"),
   ).toEqual({ completed: true });
-  expect(opened).toEqual([ordinary]);
 });
 
 const posix = test.skipIf(process.platform === "win32");
