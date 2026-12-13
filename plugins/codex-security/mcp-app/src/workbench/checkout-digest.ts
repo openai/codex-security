@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import { join, resolve, relative } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { offlineGitEnvironment } from "../helpers/inventory-git";
-import { sameFile } from "../helpers/inventory-paths";
+import { gitPathResolver, sameFile } from "../helpers/inventory-paths";
 import { openScanReadRoot } from "../scan-read-root";
 
 const format = "codex-security-snapshot/v1";
@@ -81,13 +81,17 @@ export function gitSelection(git: string, target: string, replay = false) {
     );
   const names = new Set<string>();
   const directories = new Set<string>();
+  const resolvePath = gitPathResolver(
+    target,
+    replay
+      ? undefined
+      : checkoutGit(git, target, ["config", "--bool", "core.ignorecase"])
+          .stdout,
+  );
   for (const raw of listing.stdout.toString().split("\0")) {
     if (!raw) continue;
-    const name = raw.replace(/\/$/u, "");
-    const parts = name.split("/");
-    if (parts.some((part) => !part || part === ".." || part === "."))
-      throw new Error("Invalid file path in Git index.");
-    names.add(name);
+    const parts = resolvePath(raw);
+    names.add(parts.join("/"));
     for (let n = 1; n < parts.length; n++)
       directories.add(parts.slice(0, n).join("/"));
   }

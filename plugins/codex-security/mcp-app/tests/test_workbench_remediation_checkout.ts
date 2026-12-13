@@ -276,8 +276,10 @@ for (const unborn of [true, false]) {
       }
       await mkdir(join(repo, "lib"));
       const local = join(repo, "lib/local");
-      await writeFile(local, "present\n");
-      git("-C", repo, "add", "lib/local");
+      git("-C", repo, "config", "core.ignorecase", "true");
+      await writeFile(join(repo, "lib/Local"), "present\n");
+      git("-C", repo, "add", "lib/Local");
+      await rename(join(repo, "lib/Local"), local);
       await writeFile(join(repo, ".gitignore"), "ignored\nlib/\n");
       const ignored = join(repo, "ignored");
       await writeFile(ignored, "cache\n");
