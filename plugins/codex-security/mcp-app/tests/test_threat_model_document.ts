@@ -176,7 +176,15 @@ test("draft schema accepts legacy summary fields and rejects blank authored Mark
     scanDraftInputSchema.parse(checkpoint).threatModel,
     threatModel,
   );
-  for (const content of ["", " \n\t"]) {
+  for (const content of ["\u0085", "\u001c", "\ufeff# Authored"]) {
+    const model = { ...threatModel, content };
+    assert.deepEqual(
+      scanDraftInputSchema.parse({ ...checkpoint, threatModel: model })
+        .threatModel,
+      model,
+    );
+  }
+  for (const content of ["", " \n\t", "\ufeff"]) {
     assert.equal(
       scanDraftInputSchema.safeParse({
         ...checkpoint,

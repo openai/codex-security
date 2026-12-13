@@ -14,30 +14,12 @@ import {
   sep,
 } from "node:path";
 
-const MODEL_CREDENTIAL_VARIABLES = new Set([
-  "OPENAI_API_KEY",
-  "CODEX_API_KEY",
-  "OPENROUTER_API_KEY",
-  "FIREWORKS_API_KEY",
-  "AWS_BEARER_TOKEN_BEDROCK",
-  "MINIMAX_API_KEY",
-  "OPPER_API_KEY",
-  "GATEWAY_API_KEY",
-  "API_ROUTE_API_KEY",
-  "STANDARD_COMPUTE_API_KEY",
-  "XAI_API_KEY",
-  "MARTLLM_API_KEY",
-  "MORSE_API_KEY",
-  // Existing installations may still export the retired provider's key.
-  "CHEAPER_INFERENCE_API_KEY",
-  "HF_TOKEN",
-]);
-
-export function withoutModelCredentials(environment: NodeJS.ProcessEnv) {
-  return Object.fromEntries(
-    Object.entries(environment).filter(
-      ([name]) => !MODEL_CREDENTIAL_VARIABLES.has(name.toUpperCase()),
-    ),
+/** These credentials are consumed by the host, never by child processes. */
+export function isHostCredential(name: string): boolean {
+  const key = name.toUpperCase();
+  return (
+    key === "CODEX_SECURITY_EMBEDDINGS_API_KEY" ||
+    key === "TENZAI_SERVICE_ACCOUNT_TOKEN"
   );
 }
 
@@ -315,7 +297,8 @@ export async function inspectTrustedExecutable(
 
   const sanitizedEnvironment = { ...environment };
   for (const name of Object.keys(sanitizedEnvironment)) {
-    if (name.toUpperCase() === "PATH") delete sanitizedEnvironment[name];
+    if (name.toUpperCase() === "PATH" || isHostCredential(name))
+      delete sanitizedEnvironment[name];
   }
   const filteredPath =
     (windows ? undefined : view?.path) ??

@@ -27,6 +27,7 @@ import {
 import {
   abortable,
   enclosingGitWorktreeRoot,
+  enclosingGitWorktreeRoots,
   gitMarkerRoot,
   isGitMetadataDirectory,
   gitProtectionRoots,
@@ -376,6 +377,20 @@ describe("scan target normalization", () => {
   );
 
   test.skipIf(process.platform === "win32")(
+    "rejects target names that the manifest cannot represent",
+    async () => {
+      const repo = await repository();
+      for (const name of ["a:b.ts", "a\\b.ts", "a\tb.ts", "a\nb.ts"]) {
+        const path = join(repo, name);
+        await writeFile(path, "fixture");
+        await expect(normalizeTarget(repo, [path])).rejects.toThrow(
+          "cannot be stored in a scan manifest",
+        );
+      }
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
     "allows colons in POSIX path components",
     async () => {
       const repo = await repository();
@@ -605,10 +620,11 @@ describe("scan target normalization", () => {
     expect(existsSync(leaked)).toBe(false);
   });
 
-  test("keeps Git and model credentials out of repository clean filters", async () => {
+  test("keeps Git, host and model credentials out of repository clean filters", async () => {
     const repo = await repository();
     const root = join(repo, "..");
     const filter = join(root, "clean-filter.js");
+    const secret = credentials.GIT_CONFIG_VALUE_0;
     const filterKey = join(root, "filter-key");
     const leaked = join(root, "leaked-credential");
     await writeFile(
@@ -622,7 +638,7 @@ describe("scan target normalization", () => {
       [
         'import { readFileSync, writeFileSync } from "node:fs";',
         `writeFileSync(${JSON.stringify(filterKey)}, process.env.FILTER_API_KEY ?? "");`,
-        `if (Object.values(process.env).includes("SYNTHETIC_GIT_CREDENTIAL")) writeFileSync(${JSON.stringify(leaked)}, "credential present");`,
+        `if (Object.values(process.env).includes(${JSON.stringify(secret)})) writeFileSync(${JSON.stringify(leaked)}, "credential present");`,
         "process.stdout.write(readFileSync(0));",
       ].join("\n"),
     );
@@ -636,21 +652,21 @@ describe("scan target normalization", () => {
 
     const environment = {
       FILTER_API_KEY: "fixture-scan",
-      MiniMax_API_Key: credentials.GIT_CONFIG_VALUE_0,
-      OPENAI_API_KEY: credentials.GIT_CONFIG_VALUE_0,
-      AWS_BEARER_TOKEN_BEDROCK: credentials.GIT_CONFIG_VALUE_0,
-      GATEWAY_API_KEY: credentials.GIT_CONFIG_VALUE_0,
-      API_ROUTE_API_KEY: credentials.GIT_CONFIG_VALUE_0,
+      TENZAI_SERVICE_ACCOUNT_TOKEN: secret,
+      Tenzai_Service_Account_Token: secret,
+      CODEX_SECURITY_EMBEDDINGS_API_KEY: secret,
+      MiniMax_API_Key: secret,
+      OPENAI_API_KEY: secret,
+      AWS_BEARER_TOKEN_BEDROCK: secret,
+      GATEWAY_API_KEY: secret,
+      API_ROUTE_API_KEY: secret,
     };
     const result = validateCommittedDiffWithCredentialConfig(repo, environment);
     expect(result.status).toBe(0);
     expect(await readFile(filterKey, "utf8")).toBe("fixture-scan");
     expect(existsSync(leaked)).toBe(false);
 
-    await writeFile(
-      join(repo, "src", "app.ts"),
-      "export const patched = true;\n",
-    );
+    await writeFile(join(repo, "src", "app.ts"), "patched\n");
     const { runRepositoryCommand } = await import("../src/cli.js");
     await runRepositoryCommand("git", ["add", "--all"], repo, {
       environment: { ...environment, FILTER_API_KEY: "fixture-patch" },
@@ -972,4 +988,17 @@ test("executable protection follows native parent traversal before finding Git r
       expected.toSorted(),
     );
   }
+});
+
+test("nested checkouts include outer worktrees past an empty Git marker", async () => {
+  const outer = await realpath(await temporaryDirectory());
+  const middle = join(outer, "placeholder");
+  const inner = join(middle, "inner");
+  execFileSync("git", ["init", "-q", outer]);
+  await mkdir(join(middle, ".git"), { recursive: true });
+  execFileSync("git", ["init", "-q", inner]);
+  expect((await enclosingGitWorktreeRoots(inner)).slice(0, 2)).toEqual([
+    inner,
+    outer,
+  ]);
 });

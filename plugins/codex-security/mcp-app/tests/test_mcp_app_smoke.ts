@@ -20,7 +20,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { withDatabase } from "./support/workbench-database.ts";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -199,16 +199,6 @@ async function fixture(t: TestContext) {
   };
 }
 
-function withDatabase<T>(stateDir: string, read: (db: DatabaseSync) => T) {
-  const db = new DatabaseSync(path.join(stateDir, "workbench.sqlite3"));
-  try {
-    db.exec("PRAGMA busy_timeout=5000");
-    return read(db);
-  } finally {
-    db.close();
-  }
-}
-
 const remediationCriteria = Array.from(
   { length: 40 },
   (_, index) => `Regression ${index}. ${"Synthetic check. ".repeat(32)}`,
@@ -222,6 +212,7 @@ async function recordDraft(
   const primary = {
     ...finding("reflected", "src/a.py"),
     continuumAssessment: { provider: "continuum", verdict: "EXPLOITABLE" },
+    validationAssessments: [{ provider: "tenzai", verdict: "CONFIRMED" }],
     remediationTests: remediationCriteria,
   };
   const secondary = {
@@ -1358,13 +1349,15 @@ test("opening a workspace preserves scope and only its host thread can reopen th
     { ...session, scope: "." },
     /sessionId only reopens/,
   );
+  // The server runs from the plugin root, so "./" must resolve against targetPath.
   const deep = await read(openWorkspace, {
     targetPath,
-    scope: ".",
+    scope: "./",
     mode: "deep",
   });
   assert.equal(deep.workspace.mode, "deep");
   assert.equal(deep.workspace.scope, ".");
+  assert.equal(deep.workspace.setupValidation.valid, true);
   await reject(
     openWorkspace,
     { targetPath, scope: "src", mode: "deep" },
@@ -1646,6 +1639,34 @@ async function completedScan(t: TestContext) {
   );
   return { ...data, scan };
 }
+test("findings exports report deferred review even with no findings", async (t) => {
+  const { server, target } = await workspaceServer(t);
+  const { scanId, handoffClaimToken } = await server.read(
+    startStandard,
+    { targetPath: target },
+    owner,
+  );
+  await server.call("record_codex_security_scan_draft", {
+    ...workerDraft([], {
+      reviewState: {
+        surfaces: [],
+        explicitExclusions: [],
+        deferred: [{ id: "pending", reason: "Check a background task." }],
+      },
+    }),
+    scanId,
+    handoffClaimToken,
+  });
+  await server.read(completeScan, { scanId, handoffClaimToken }, owner);
+  for (const format of ["csv", "json", "sarif"]) {
+    const result = await server.call("export_codex_security_findings", {
+      scanId,
+      format,
+    });
+    assert.equal(result.structuredContent.export.deferredCount, 1);
+    assert.match(result.content[0].text, /Deferred review items: 1/);
+  }
+});
 test("native indexes filter before paging and exports point to the selected scan", async (t) => {
   const { target, server, scan, repository } = await completedScan(t);
   const { scanId, scanDir } = scan;
@@ -1735,6 +1756,7 @@ test("native indexes filter before paging and exports point to the selected scan
     scanId,
     format: "csv",
   });
+  assert.equal(csvExport.export.deferredCount, undefined);
   assert.equal(
     csvExport.export.path,
     path.join(scanDir, "exports", "findings.csv"),
@@ -1871,6 +1893,7 @@ test("remediation grants one finding, exposes trusted assessment only for genera
     generationRequest.actionToken,
   );
   assert.equal(original.continuumAssessment, undefined);
+  assert.equal(original.validationAssessments, undefined);
   assert.deepEqual(original.remediationTests, remediationCriteria);
   const modelAssessment = {
     itemId: occurrenceId,
@@ -1905,7 +1928,7 @@ test("remediation grants one finding, exposes trusted assessment only for genera
   ]);
   assert.deepEqual(scoped.scan.findings, [
     includesSdkValidation
-      ? { ...original, continuumAssessment: modelAssessment }
+      ? { ...original, validationAssessments: [modelAssessment] }
       : original,
   ]);
   await reject(
@@ -1961,7 +1984,7 @@ test("remediation grants one finding, exposes trusted assessment only for genera
   const apply = await next("apply", 2);
   const assigned = (await context(apply)).scan.findings[0];
   assert.equal(assigned.triage.status, "open");
-  assert.equal(assigned.continuumAssessment, undefined);
+  assert.equal(assigned.validationAssessments, undefined);
   assert.equal(assigned.remediationState.patch, remediationPatch);
   const marked = await change(
     "mark_codex_security_finding_remediation_delivered",
@@ -2005,9 +2028,9 @@ test("remediation grants one finding, exposes trusted assessment only for genera
 
   const refreshed = (await context(verify)).scan.findings[0];
   assert.deepEqual(
-    refreshed.continuumAssessment,
+    refreshed.validationAssessments,
     includesSdkValidation
-      ? { ...modelAssessment, freshness: { stale: true } }
+      ? [{ ...modelAssessment, freshness: { stale: true } }]
       : undefined,
   );
   assert.deepEqual(refreshed.remediationTests, remediationCriteria);

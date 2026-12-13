@@ -1,5 +1,5 @@
 import { workbenchArgs } from "./workbench-arguments.js";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import {
   lstat,
@@ -26,6 +26,10 @@ import {
 } from "./findings-import.js";
 import { pathAncestors } from "./targets.js";
 import { ScanResult } from "./result.js";
+import {
+  recoverScanRegistration,
+  type RegisteredScan,
+} from "./saved-scan-bootstrap.js";
 import {
   bundledPluginRoot,
   cleanupSdkDirectory,
@@ -132,7 +136,7 @@ export async function importScan(
     join(await realpath(tmpdir()), "codex-security-import-"),
   );
   const workbench = dependencies.runWorkbench ?? runWorkbench;
-  let activeScan: { id: string; options: WorkbenchCommandOptions } | undefined;
+  let activeScan: RegisteredScan | undefined;
   let scanDir = "";
   try {
     const pluginRoot = await resolvePluginPath(
@@ -229,6 +233,7 @@ export async function importScan(
       failureMessage: "Could not save the imported scan",
     };
     signal?.throwIfAborted();
+    const requestedScanId = randomUUID();
     const registration = await workbench(
       workbenchOptions,
       workbenchArgs("register-cli-scan", {
@@ -239,6 +244,7 @@ export async function importScan(
         parentScanId: options.parentScanId,
       }),
       JSON.stringify({
+        scanId: requestedScanId,
         surface: "cli",
         packageVersion: VERSION,
         recipe: {
@@ -250,7 +256,10 @@ export async function importScan(
           import: { format: options.format, sourcePath },
         },
       }),
-    );
+    ).catch((error: unknown) => {
+      activeScan = recoverScanRegistration(workbenchOptions, requestedScanId);
+      throw error;
+    });
     const scanId = registration["scanId"];
     const targetId = registration["targetId"];
     if (

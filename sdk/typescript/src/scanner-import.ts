@@ -10,9 +10,8 @@ import { REPORTABLE_SEVERITIES, SCAN_SEVERITIES } from "./scan-settings.js";
 import { asRecord, isRecord } from "./record.js";
 
 export function record(value: unknown, label: string): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value))
-    throw new Error(`${label} must be an object.`);
-  return value as Record<string, unknown>;
+  if (!isRecord(value)) throw new Error(`${label} must be an object.`);
+  return value;
 }
 
 export function array(value: unknown, label: string): unknown[] {
@@ -140,6 +139,18 @@ export function validateSarifRun(
     if (conversion["invocation"] !== undefined)
       validate([conversion["invocation"]], conversion["tool"], false);
   }
+}
+
+export function scannerPrimaryUrl(
+  value: unknown,
+  scanner: string,
+): string | null {
+  const url = text(value);
+  // The shared evidence contract validates bracketed hosts, including
+  // scoped IPv6 and IPvFuture addresses that URL.canParse rejects.
+  if (url && !URL.canParse(url) && !/^https?:\/\/\[/iu.test(url.trimStart()))
+    throw new Error(`Invalid ${scanner} finding URL.`);
+  return url;
 }
 
 export function text(value: unknown): string | null {
@@ -309,11 +320,28 @@ export async function readScannerText(path: string): Promise<string> {
 export function parseJsonOrJsonl(contents: string): unknown {
   try {
     return JSON.parse(contents);
-  } catch {
-    return contents
-      .split(/\r?\n/u)
-      .filter((line) => line.trim())
-      .map((line) => JSON.parse(line));
+  } catch (documentError) {
+    const records: unknown[] = [];
+    // Stop at a CSV header without splitting the entire Wiz export.
+    let start = 0;
+    for (let lineNumber = 1; start < contents.length; lineNumber++) {
+      const newline = contents.indexOf("\n", start);
+      const end = newline === -1 ? contents.length : newline;
+      const line = contents.slice(
+        start,
+        contents[end - 1] === "\r" ? end - 1 : end,
+      );
+      start = end + 1;
+      if (!line.trim()) continue;
+      try {
+        records.push(JSON.parse(line));
+      } catch (cause) {
+        if (records.length === 0) throw documentError;
+        const message = `JSONL line ${lineNumber}: ${errorMessage(cause)}`;
+        throw new CodexSecurityError(message, { cause });
+      }
+    }
+    return records;
   }
 }
 
@@ -501,7 +529,8 @@ export function readSarifResults(
   const document = record(input, `${producer} SARIF`);
   if (document["version"] !== "2.1.0")
     throw new Error(`Expected ${producer} SARIF 2.1.0.`);
-  return array(document["runs"], "SARIF runs").flatMap((value) => {
+  const runs = array(document["runs"], "SARIF runs");
+  return runs.flatMap((value, index) => {
     const run = record(value, "SARIF run");
     const tool = record(run["tool"], "SARIF tool");
     const driver = record(tool["driver"], "SARIF driver");
@@ -516,6 +545,14 @@ export function readSarifResults(
     const { results: _results, tool: _tool, ...runContext } = run;
     const { rules: _rules, ...driverContext } = driver;
     const { driver: _driver, ...toolContext } = tool;
+    // endorctl emits only its driver identity when it has no findings.
+    if (producer === "Endor" && runs.length === 1 && !("results" in run)) {
+      const { name: _name, semanticVersion, ...rest } = driverContext;
+      const extra = [runContext, toolContext, rest].some(
+        (fields) => Object.keys(fields).length,
+      );
+      if (!extra && !("rules" in driver) && text(semanticVersion)) return [];
+    }
     if (snyk) runContext["tool"] = toolContext;
     documentContext ??= documentMetadata(document);
     const context = {
@@ -528,11 +565,8 @@ export function readSarifResults(
       document: documentContext,
       selectRun: sarifRunContextSelector(runContext),
     };
-    const label = snyk ? "SARIF" : producer;
-    return optionalArray(run["results"], `${label} results`).map((result) => ({
-      result,
-      context,
-    }));
+    const path = `${producer} SARIF runs[${index}].results`;
+    return array(run["results"], path).map((result) => ({ result, context }));
   });
 }
 
