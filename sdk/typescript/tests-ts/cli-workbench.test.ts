@@ -227,6 +227,7 @@ describe("CLI workbench", () => {
 
   test.each([
     { args: [], count: "2", beforeId: "previous" },
+    { args: ["--skip-model"], count: "2", beforeId: "previous" },
     { args: ["baseline"], count: "1", beforeId: "baseline" },
   ])(
     "selects the latest completed scans in this repository for compare $args",
@@ -258,8 +259,9 @@ describe("CLI workbench", () => {
           beforeId,
           "--after-scan-id",
           "latest",
-          "--include-matching-inputs",
-          "if-missing",
+          ...(args[0] === "--skip-model"
+            ? []
+            : ["--include-matching-inputs", "if-missing"]),
         ],
       ]);
     },
@@ -524,6 +526,9 @@ describe("CLI workbench", () => {
   });
 
   test.each([
+    [["compare", "--skip-model", "--force"], "cannot be combined"],
+    [["compare", "--skip-model", "--model", "m"], "cannot be combined"],
+    [["compare", "--skip-model", "--effort", "high"], "cannot be combined"],
     [["match", "before"], "requires two scan identifiers"],
     [["match", "--all=false"], "requires two scan identifiers"],
     [["match", "--all", "before"], "does not accept scan identifiers"],

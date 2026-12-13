@@ -27,6 +27,13 @@ With the plugin enabled, you can ask Codex to "check my uncommitted changes for 
 - [validation](validation/SKILL.md) checks whether a suspected bug is real by tracing the code or trying to reproduce it.
 - [attack-path-analysis](attack-path-analysis/SKILL.md) traces how an attacker could trigger the bug and what they'd gain.
 
+## Optimizing a container image
+
+Select [Optimize Container Image](optimize-container/SKILL.md) explicitly.
+Use a trusted checkout, a compatible CLI and a disposable Linux Docker executor.
+
+> Use $codex-security:optimize-container to shrink this image. Keep monthly PDF exports working and verify existing data survives the upgrade.
+
 ## Fixing a bug
 
 - [fix-finding](fix-finding/SKILL.md) patches a vulnerability and checks that the fix stops the attack and preserves normal use.

@@ -296,7 +296,10 @@ test("directory dedupe recovers from throttling and a lost connection, then reus
     .mockResolvedValueOnce(
       new Response(new ReadableStream({ cancel }), {
         status: 429,
-        headers: { "Retry-After": "5" },
+        headers: {
+          Date: "Fri, 06 Nov 2026 08:48:00 GMT",
+          "Retry-After": "Fri, 06 Nov 2026 08:48:05 GMT",
+        },
       }),
     )
     .mockRejectedValueOnce(new TypeError("connection lost"));

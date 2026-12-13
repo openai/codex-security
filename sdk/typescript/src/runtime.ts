@@ -21,7 +21,10 @@ import {
   PLUGIN_PYTHON_PROBE_TIMEOUT_MS,
   PLUGIN_PYTHON_READY,
 } from "./plugin-python-probe.js";
-import { resolveBundledCodexExecutable } from "./codex-sdk-environment.js";
+import {
+  definedEnvironment,
+  resolveBundledCodexExecutable,
+} from "./codex-sdk-environment.js";
 import {
   abortable,
   gitProtectionRoots,
@@ -170,7 +173,6 @@ const SANDBOX_PROBE_TIMEOUT_MILLISECONDS = 10_000;
 const PLUGIN_HELPER_SECRET_ENVIRONMENT_VARIABLES = new Set([
   "OPENAI_API_KEY",
   "CODEX_API_KEY",
-  "CODEX_SECURITY_EMBEDDINGS_API_KEY",
   "OPENROUTER_API_KEY",
   "FIREWORKS_API_KEY",
   // Existing installations may still export the retired provider's key.
@@ -1490,6 +1492,8 @@ export async function prepareScanArtifactRestorer(
   purpose: "rollback" | "publish" = "rollback",
 ): Promise<ScanArtifactRestorer> {
   let helperPath: string;
+  let root: string;
+  const loadHelper = () => contractHelper(root).catch(() => null);
   let identity: [canonicalPath: string, dev: string, ino: string];
   async function run(args: string[], contents?: Uint8Array) {
     const setup = contents === undefined;
@@ -1511,17 +1515,14 @@ export async function prepareScanArtifactRestorer(
   }
   try {
     // Recovery uses the SDK-owned writer, even if the scan selected a custom plugin.
-    const root = await bundledPluginRoot();
+    root = await bundledPluginRoot();
     helperPath = join(root, "scripts/finalize_scan_contract.py");
     // Preflight the Python writer before a follow-up can change sealed files.
     // Publishing a new artifact only needs to bind the destination directory.
-    const helper =
-      purpose === "publish"
-        ? await contractHelper(root).catch(() => null)
-        : null;
+    const reader = purpose === "publish" ? await loadHelper() : null;
     throwIfSignalAborted(options.signal);
     const prepared: unknown =
-      helper?.scanRestorationIdentity(scanDirectory) ??
+      reader?.scanRestorationIdentity(scanDirectory) ??
       JSON.parse(await run([scanDirectory]));
     const decimal = (part: unknown): part is string =>
       typeof part === "string" && /^(?:0|[1-9]\d*)$/u.test(part);
@@ -1545,6 +1546,11 @@ export async function prepareScanArtifactRestorer(
 
   return {
     async restore(relativePath, contents) {
+      const reader = process.platform === "linux" ? await loadHelper() : null;
+      const matches = await reader
+        ?.matchesSavedArtifact?.(identity, relativePath, contents)
+        .catch(() => false);
+      if (matches) return;
       try {
         await run([...identity, relativePath], contents);
       } catch (error) {
@@ -3242,7 +3248,7 @@ export function environmentWithGit(
 export function pythonUtf8Environment(
   environment: ProcessEnvironment,
 ): ProcessEnvironment {
-  const normalized = { ...environment };
+  const normalized = definedEnvironment(environment);
   for (const name of Object.keys(normalized)) {
     if (name.toUpperCase() === "PYTHONUTF8") delete normalized[name];
   }
@@ -3253,14 +3259,12 @@ export function pythonUtf8Environment(
 function pluginHelperEnvironment(
   environment: ProcessEnvironment,
 ): ProcessEnvironment {
-  return pythonUtf8Environment(
-    Object.fromEntries(
-      Object.entries(environment).filter(
-        ([name]) =>
-          !PLUGIN_HELPER_SECRET_ENVIRONMENT_VARIABLES.has(name.toUpperCase()),
-      ),
-    ),
-  );
+  const child = pythonUtf8Environment(environment);
+  for (const name of Object.keys(child)) {
+    if (PLUGIN_HELPER_SECRET_ENVIRONMENT_VARIABLES.has(name.toUpperCase()))
+      delete child[name];
+  }
+  return child;
 }
 
 export async function cleanupSdkDirectory(path: string): Promise<void> {
@@ -3314,7 +3318,7 @@ export async function runCodexCommand(
     [...(command.args ?? []), ...commandArgs],
     {
       cwd,
-      env: selected?.environment ?? environment,
+      env: definedEnvironment(selected?.environment ?? environment),
       stdio: registrationHandshake
         ? ["pipe", "pipe", "pipe", "pipe"]
         : ["pipe", "pipe", "pipe"],

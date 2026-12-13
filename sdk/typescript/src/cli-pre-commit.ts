@@ -6,14 +6,23 @@ import { gitOutput } from "./targets.js";
 // Working-tree inventories read files from disk. A scan of the checkout
 // cannot vouch for a different version staged at the same path.
 async function checkStagedChanges(): Promise<void> {
-  const status = await gitOutput(process.cwd(), [
-    "--no-optional-locks",
-    "status",
-    "--porcelain=v1",
-    "--no-renames",
-    "--untracked-files=all",
-    "-z",
-  ]);
+  // Git may be committing from a temporary or explicitly selected index.
+  // Limit that override to this status check, never the scan or its workers.
+  const index = process.env["GIT_INDEX_FILE"];
+  delete process.env["GIT_INDEX_FILE"];
+  const status = await gitOutput(
+    process.cwd(),
+    [
+      "--no-optional-locks",
+      "status",
+      "--porcelain=v1",
+      "--no-renames",
+      "--untracked-files=all",
+      "-z",
+    ],
+    undefined,
+    index === undefined ? {} : { GIT_INDEX_FILE: index },
+  );
   // Disabling renames gives one XY status and path per entry. Git reports
   // a recreated staged deletion as separate deleted and untracked rows.
   const entries = new Set(status.split("\0"));
