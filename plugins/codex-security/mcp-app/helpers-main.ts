@@ -1,16 +1,28 @@
+import {
+  scanStartNames,
+  handoffCommands,
+  findingActionNames,
+} from "./src/workbench-operations";
 export { startDependencyToolServer } from "./src/dependency-trace/host-server.js";
 import { closeSync, readFileSync, existsSync, realpathSync } from "node:fs";
+import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 export {
   parseCanonicalScanDraft,
   parseCurrentFindings,
 } from "./src/artifact-scan-draft.js";
-export { scanRestorationIdentity } from "./src/scan-read-root.js";
 export {
+  restoreScanArtifact,
+  scanRestorationIdentity,
+} from "./src/scan-read-root.js";
+export { sarifSourceHashes } from "./src/sarif-source.js";
+export {
+  isSealedExport,
   digestSealedScanFiles,
   loadSealedContract,
   matchesSavedArtifact,
   readSealedScanFile,
+  readThreatModelExport,
   requireSealedScanFile,
 } from "./src/sealed-contract.js";
 import { withInventoryToolPaths } from "./src/helpers/inventory-git.js";
@@ -41,6 +53,7 @@ import {
   normalizeCandidateBatch,
   normalizeCandidatesCommand,
 } from "./src/helpers/normalize-candidates";
+import { validateScanContractCommand } from "./src/helpers/validate-scan-contract.js";
 import { validateTrackingSourceCommand } from "./src/helpers/validate-tracking-source.js";
 import { deepReviewInputCommand } from "./src/helpers/deep-review-input";
 import { inventoryCommand } from "./src/helpers/generate-inventory";
@@ -52,11 +65,25 @@ import {
 } from "./src/helpers/json";
 import { decodeUtf8 } from "./src/helpers/utf8";
 
+const lazyCommands = new Map<string, (args: string[]) => Promise<number>>();
+
 // Importing the bundled parser does not invoke its CLI adapter.
 const entryPath = import.meta.url.startsWith("file:")
   ? fileURLToPath(import.meta.url)
   : import.meta.url;
+lazyCommands.set("build-explorer", async (args) => {
+  const { buildExplorerCommand } = await import("./src/helpers/build-explorer");
+  return buildExplorerCommand(args, dirname(dirname(entryPath)));
+});
 const invokedPath = process.argv[1];
+lazyCommands.set("collect-checkmarx", async (args) => {
+  const modulePath = entryPath.endsWith(".ts")
+    ? "./src/helpers/checkmarx/collect.ts"
+    : "./collect-checkmarx.mjs";
+  const module = await import(modulePath);
+  const { collectCheckmarxCommand } = module.default ?? module;
+  return collectCheckmarxCommand(args);
+});
 if (
   invokedPath &&
   existsSync(invokedPath) &&
@@ -85,7 +112,20 @@ function runHelper(): void {
     }
   }
   const [command, ...args] = commandLine;
+  const lazyCommand = lazyCommands.get(command);
   const workbenchUsage: Record<string, string> = {
+    "write-scan-draft":
+      "Usage: write-scan-draft (reads stateDirectory and a staged draft payload from stdin)",
+    "save-scan-artifact":
+      "Usage: save-scan-artifact (reads stateDirectory, scanId, artifactPath and base64 content from stdin)",
+    "save-artifact":
+      "Usage: save-artifact (reads an artifactRoot, artifactPath and base64 content payload from stdin)",
+    ...Object.fromEntries(
+      findingActionNames.map((command) => [
+        command,
+        `Usage: ${command}\nReads a JSON object on stdin with stateDirectory and payload. Updates the selected finding or returns requiresPython before committing.`,
+      ]),
+    ),
     "database-info":
       "Usage: database-info (reads a JSON absolute state-directory string from stdin)",
     "local-dedupe":
@@ -94,6 +134,8 @@ function runHelper(): void {
       "Usage: store-findings\nReads a JSON object from stdin with an absolute stateDirectory and payload.entries containing finding and embedding records; payload.repositoryId is optional.",
     "list-stored-findings":
       "Usage: list-stored-findings\nReads a JSON object from stdin with an absolute stateDirectory, positive payload.limit and non-negative payload.offset.",
+    "finding-workflow-state":
+      "Usage: finding-workflow-state\nReads stateDirectory and a workflow request as payload from JSON on stdin.",
     "finding-workflow-review":
       "Usage: finding-workflow-review\nReads a JSON object from stdin with an absolute stateDirectory and a get-review or save-review payload.",
     "store-external-findings":
@@ -112,8 +154,104 @@ function runHelper(): void {
       "Usage: store-dedupe-groups\nReads a JSON object from stdin with an absolute stateDirectory and payload.groups containing arrays of finding IDs.",
     "list-dedupe-groups":
       "Usage: list-dedupe-groups\nReads a JSON object from stdin with an absolute stateDirectory and payload.findingId.",
+    "export-findings":
+      "Usage: export-findings\nReads stateDirectory and payload with scanId, optional artifact, format and validateOnly from JSON on stdin.",
+    "list-findings":
+      "Usage: list-findings\nReads stateDirectory, payload.scanId and page filters from JSON on stdin. Lists finding previews or returns requiresPython for unsupported history.",
+    "list-global-findings":
+      "Usage: list-global-findings\nReads stateDirectory and finding filters from JSON on stdin. Lists indexed findings or returns requiresPython for unsupported history.",
+    "list-repositories":
+      "Usage: list-repositories\nReads stateDirectory and repository filters from JSON on stdin. Lists repositories or returns requiresPython for unsupported history.",
+    "list-unmatched-scan-pairs":
+      "Usage: list-unmatched-scan-pairs\nReads stateDirectory, payload.repository and optional matching filters from JSON on stdin.",
+    "compare-scans":
+      "Usage: compare-scans\nReads stateDirectory, payload.beforeScanId, afterScanId and optional matching filters from JSON on stdin.",
+    "save-scan-comparison":
+      "Usage: save-scan-comparison\nReads stateDirectory, payload.beforeScanId, afterScanId, matchesJson and optional write guards from JSON on stdin.",
+    "list-scans":
+      "Usage: list-scans\nReads stateDirectory and scan filters from JSON on stdin. Lists scans or returns requiresPython for unsupported filters, checkout identities or timestamps.",
+    "begin-deep-scan":
+      "Usage: begin-deep-scan\nReads stateDirectory and a Deep Scan request from JSON on stdin. Unsupported registrations require Python.",
+    "claim-deep-scan-coordinator":
+      "Usage: claim-deep-scan-coordinator\nReads stateDirectory and a coordinator claim from JSON on stdin. Unsupported requests require Python.",
+    "finish-deep-scan":
+      "Usage: finish-deep-scan\nReads stateDirectory and a Deep Scan completion from JSON on stdin. Unsupported publications require Python.",
+    "fail-deep-scan":
+      "Usage: fail-deep-scan\nReads stateDirectory and a Deep Scan failure from JSON on stdin. Unsupported requests require Python.",
+    "record-deep-scan-publication-failure":
+      "Usage: record-deep-scan-publication-failure\nReads stateDirectory and a stopped publication error from JSON on stdin. Unsupported requests require Python.",
+    "get-deep-scan":
+      "Usage: get-deep-scan\nReads stateDirectory and payload.scanId and payload.threadId from JSON on stdin. Returns requiresPython for unsupported requests.",
+    "upsert-deep-scan-worker":
+      "Usage: upsert-deep-scan-worker\nReads stateDirectory and a worker mutation payload from JSON on stdin. Returns requiresPython for unsupported requests.",
+    "record-deep-scan-iteration":
+      "Usage: record-deep-scan-iteration\nReads stateDirectory and a checkpoint payload with ordered inputWorkerId entries from JSON on stdin. Returns requiresPython for unsupported requests.",
+    "acknowledge-deep-scan-result":
+      "Usage: acknowledge-deep-scan-result\nReads stateDirectory and payload.scanId from JSON on stdin. Returns requiresPython for unsupported requests.",
+    "rename-scan":
+      "Usage: rename-scan\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId and name. Changes only the scan's display name.",
+    "finding-issues":
+      "Usage: finding-issues\nReads stateDirectory and payload from JSON on stdin. Inspects or records issue receipts for a sealed scan. Set requireHistory to bind publication to a completed local scan.",
+    "get-scan-feedback":
+      "Usage: get-scan-feedback\nReads stateDirectory and payload.scanId from JSON on stdin. Returns reviewed false positives or requiresPython for unsupported history.",
+    "inspect-target":
+      "Usage: inspect-target\nReads payload.targetPath from JSON on stdin. Returns directory and Git metadata.",
+    "inspect-setup":
+      "Usage: inspect-setup\nReads the selected setup from JSON on stdin. Returns validated setup or requiresPython.",
+    "create-workspace":
+      "Usage: create-workspace\nReads stateDirectory and a workspace setup payload from JSON on stdin.",
+    "get-workspace":
+      "Usage: get-workspace\nReads stateDirectory and workspaceId and threadId in the payload from JSON on stdin.",
+    "save-workspace":
+      "Usage: save-workspace\nReads stateDirectory and a workspace setup payload from JSON on stdin.",
+    ...Object.fromEntries(
+      handoffCommands.map((command) => [
+        command,
+        `Usage: ${command}\nReads stateDirectory and the scan ownership fields in payload from JSON on stdin.`,
+      ]),
+    ),
+    "get-scan":
+      "Usage: get-scan\nReads stateDirectory and payload.scanId from JSON on stdin. Plain reads accept occurrenceId and includeCoverageDetails. Remediation assignments require occurrenceId, requestId and actionToken. Unsupported reads return requiresPython.",
+    "get-scan-progress":
+      "Usage: get-scan-progress\nReads stateDirectory and payload.scanId from JSON on stdin. Returns current progress.",
+    "update-progress":
+      "Usage: update-progress\nReads stateDirectory and a progress payload from JSON on stdin. Model updates return the progress snapshot. Deep Scan coordinator writes may request ackOnly. refreshScopeFileCount checks the saved inventory receipt.",
+    ...Object.fromEntries(
+      scanStartNames.map((command) => [
+        command,
+        `Usage: ${command}\nReads workspace or conversation scan settings as JSON on stdin.`,
+      ]),
+    ),
+    "prepare-scan-completion":
+      "Usage: prepare-scan-completion\nReads stateDirectory and payload.scanId, optionally claimToken, from JSON on stdin.",
+    "complete-scan":
+      "Usage: complete-scan\nReads stateDirectory and scan ownership, turn and cost fields in payload from JSON on stdin.",
+    "complete-budget-exhausted-scan":
+      "Usage: complete-budget-exhausted-scan\nReads stateDirectory and payload.scanId, costJson and optional message from JSON on stdin.",
+    "register-cli-scan":
+      "Usage: register-cli-scan\nReads a fresh scan registration from JSON on stdin.",
+    "get-cli-scan-resume":
+      "Usage: get-cli-scan-resume\nChecks the owning session and original checkout.",
+    "restore-cli-scan-archive":
+      "Usage: restore-cli-scan-archive\nRestores an unregistered sibling archive.",
+    "get-scan-recipe":
+      "Usage: get-scan-recipe\nReads a JSON object from stdin with an absolute stateDirectory and payload.scanId. Returns the saved public launch recipe.",
     "set-scan-thread":
       "Usage: set-scan-thread\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId, threadId and optional timeBudgetStartedAt. Use the full scanId exactly as returned by scan registration, including case.",
+    "set-scan-cost-limit":
+      "Usage: set-scan-cost-limit\nReads a JSON object from stdin with an absolute stateDirectory and payload containing a full scanId and a higher maxCostUsd. Requires Linux and /usr/bin/flock.",
+    "read-scan-usage":
+      "Usage: read-scan-usage\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId, threadId and optional validationThreadId.",
+    "finalize-scan-usage":
+      "Usage: finalize-scan-usage\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId, threadId, turnId and optional turnStatus. Requires Linux and /usr/bin/flock.",
+    "cancel-scan":
+      "Usage: cancel-scan\nReads stateDirectory and payload containing scanId, optional threadId and costJson from JSON on stdin.",
+    "preserve-scan-results":
+      "Usage: preserve-scan-results\nReads stateDirectory and payload containing scanId, optional threadId, claimToken and coordinatorGeneration from JSON on stdin.",
+    "recover-scan-results":
+      "Usage: recover-scan-results\nReads stateDirectory and payload.scanId from JSON on stdin.",
+    "fail-scan":
+      "Usage: fail-scan\nReads stateDirectory and payload containing scanId, message, optional modelThreadId, claimToken and costJson from JSON on stdin.",
     "severity-classification":
       "Usage: severity-classification\nReads a JSON object from stdin with an absolute stateDirectory and payload describing the begin, save, or finish action.",
     "read-severity-classification":
@@ -140,6 +278,25 @@ function runHelper(): void {
         process.exitCode = validatePatchRiskAssessmentCommand(args);
       },
     );
+  } else if (command === "finalize-scan-contract") {
+    void import("./src/scan-finalization")
+      .then(({ finalizeScanCommand }) => finalizeScanCommand(args))
+      .catch((error: unknown) => {
+        console.error(
+          escapeControls(
+            error instanceof Error ? error.message : String(error),
+          ),
+        );
+        process.exitCode = 1;
+      });
+  } else if (command === "validate-scan-contract") {
+    void validateScanContractCommand(args, posixHome).then((status) => {
+      process.exitCode = status;
+    });
+  } else if (lazyCommand) {
+    void lazyCommand(args).then((status) => {
+      process.exitCode = status;
+    });
   } else if (command === "validate-tracking-source") {
     void validateTrackingSourceCommand(args, posixHome).then((status) => {
       process.exitCode = status;
@@ -192,11 +349,17 @@ function runHelper(): void {
       console.error(
         escapeControls(error instanceof Error ? error.message : String(error)),
       );
-      process.exitCode = 1;
+      process.exitCode =
+        command === "finding-issues" &&
+        error instanceof Error &&
+        "exitCode" in error &&
+        error.exitCode === 73
+          ? 73
+          : 1;
     });
   } else {
     console.error(
-      `Usage: launch_codex_security_mcp[.cmd] --helper <generate-in-scope-files | make-repo-scope-input | make-diff-rank-input | resolve-security-md | normalize-candidates | validate-patch-risk-assessment | validate-tracking-source | copy-deep-review-input | bind-repo-scopes | ${Object.keys(workbenchUsage).join(" | ")}> [options]`,
+      `Usage: launch_codex_security_mcp[.cmd] --helper <generate-in-scope-files | make-repo-scope-input | make-diff-rank-input | resolve-security-md | normalize-candidates | validate-patch-risk-assessment | ${Array.from(lazyCommands.keys()).join(" | ")} | finalize-scan-contract | validate-scan-contract | validate-tracking-source | copy-deep-review-input | bind-repo-scopes | ${Object.keys(workbenchUsage).join(" | ")}> [options]`,
     );
     process.exitCode = 2;
   }

@@ -67,6 +67,7 @@ export async function buildMcpApp({ output }) {
 
   await writeRuntime("server", "main.ts");
   await writeRuntime("helpers", "helpers-main.ts");
+  await writeRuntime("collect-checkmarx", "src/helpers/checkmarx/collect.ts");
   await build({
     bundle: true,
     entryPoints: [join(root, "src/session-decompression.ts")],

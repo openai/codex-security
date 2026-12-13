@@ -60,15 +60,17 @@ export function parseJsonNumbers(
   }
 }
 
+export function exactJsonValue(value: unknown): unknown {
+  if (typeof value !== "bigint") return value;
+  return (JSON as typeof JSON & { rawJSON(text: string): unknown }).rawJSON(
+    String(value),
+  );
+}
+
 export function stringifyJson(value: unknown, space = 2): string {
   return JSON.stringify(
     value,
-    (_key, item: unknown) =>
-      typeof item === "bigint"
-        ? (JSON as typeof JSON & { rawJSON(text: string): unknown }).rawJSON(
-            String(item),
-          )
-        : item,
+    (_key, item: unknown) => exactJsonValue(item),
     space,
   );
 }
