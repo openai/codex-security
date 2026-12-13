@@ -194,15 +194,12 @@ export async function prepareRequest(
     throw new Error(
       `Finding remediation cannot request ${request.action} from ${current.state}.`,
     );
-  if (
-    !(await requireMatchingPatchDigest(
-      database,
-      scanId,
-      current.patch_path,
-      current.patch_digest,
-    ))
-  )
-    return;
+  await requireMatchingPatchDigest(
+    database,
+    scanId,
+    current.patch_path,
+    current.patch_digest,
+  );
   const digest = verify
     ? current.applied_content_digest
     : current.base_content_digest;

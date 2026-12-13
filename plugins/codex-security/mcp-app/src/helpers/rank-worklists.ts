@@ -5,14 +5,40 @@ import {
   filesystemErrorMessage,
   mkdir,
   normalizePath,
+  readFile,
   readUtf8Lines,
   writeFile,
 } from "./helper-files";
 import { encodePosixPath } from "./posix-path";
-import { compareCodePoints, formatDiagnostic, object, parseJson } from "./json";
+import {
+  compareCodePoints,
+  formatDiagnostic,
+  object,
+  parseJson,
+  unicodeEscape,
+} from "./json";
+import { decodeUtf8 } from "./utf8";
 import { expandHome } from "./resolve-security-md";
 
 type ReviewRow = { path: string; area: string };
+
+export function loadScopes(path: string): string[] {
+  let scopes: unknown;
+  try {
+    scopes = JSON.parse(decodeUtf8(readFile(path)));
+  } catch {
+    throw new Error(`Unable to read scopes file: ${path}`);
+  }
+  if (
+    !Array.isArray(scopes) ||
+    !scopes.length ||
+    scopes.some((scope: unknown) => typeof scope !== "string" || !scope)
+  )
+    throw new Error(
+      `Scopes file must contain a non-empty JSON string array: ${path}`,
+    );
+  return scopes as string[];
+}
 
 export function loadReviewRows(path: string): ReviewRow[] {
   const fields = ["area", "path", "preview"];
@@ -103,12 +129,7 @@ export function argumentsFor(
 
 export function print(message: string, stderr = false): void {
   let text = message + "\n";
-  if (stderr)
-    text = text.replace(
-      /[\ud800-\udfff]/gu,
-      (character) =>
-        `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`,
-    );
+  if (stderr) text = text.replace(/[\ud800-\udfff]/gu, unicodeEscape);
   (stderr ? process.stderr : process.stdout).write(
     process.platform === "win32"
       ? text.replaceAll("\n", "\r\n")

@@ -23,7 +23,7 @@ import {
 import type { DatabaseSync } from "node:sqlite";
 import { resolvedPathText } from "../helpers/helper-files";
 import { ancestors } from "../helpers/inventory-paths";
-import { openScanReadRoot, scanParentProblem } from "../scan-read-root";
+import { openScanReadRoot, requireScanParents } from "../scan-read-root";
 import { recordedCheckoutRoots } from "./repository-scope";
 import {
   registerResumeIdentity,
@@ -54,10 +54,7 @@ export function requireScanDirectory(dir: string) {
   const uid = process.geteuid?.();
   if (uid !== undefined && info.uid !== uid)
     throw new Error("Scan directory must be owned by the current user.");
-  for (const parent of ancestors(dirname(dir))) {
-    const reason = scanParentProblem(lstatSync(parent), uid);
-    if (reason) throw new Error(`Scan output parent ${reason}.`);
-  }
+  requireScanParents(dir, uid);
 }
 export type ArchiveOptions = {
   scanDir: string;

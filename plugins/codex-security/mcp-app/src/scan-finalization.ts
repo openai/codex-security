@@ -18,7 +18,11 @@ import {
 } from "./contract-values";
 import { exportScanArtifact } from "./artifact-export";
 import { findingsSarif } from "./findings-sarif";
-import { compareCodePoints, escapeControls } from "./helpers/json";
+import {
+  compareCodePoints,
+  escapeControls,
+  unicodeEscape,
+} from "./helpers/json";
 import type {
   CoverageDocument,
   FindingsDocument,
@@ -705,10 +709,7 @@ export async function writePreparedScanFinalization(
             ...(projectionWarnings ?? []),
             ...prepared.warnings,
           ].map((message) =>
-            message.replace(
-              /[\ud800-\udfff]/gu,
-              (unit) => "\\u" + unit.charCodeAt(0).toString(16),
-            ),
+            message.replace(/[\ud800-\udfff]/gu, unicodeEscape),
           ),
         ),
       ];

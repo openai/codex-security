@@ -111,9 +111,7 @@ try {
               deepScan: {
                 ...run,
                 status: "failed",
-                error: args
-                  .find((arg) => arg.startsWith("--message="))!
-                  .slice("--message=".length),
+                error: value("--message"),
               },
             };
           default:

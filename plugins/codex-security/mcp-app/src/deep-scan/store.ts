@@ -130,12 +130,8 @@ export class WorkbenchDeepScanStore {
     stdin?: string,
   ) {
     const { scanId, workerId } = fields;
-    const fallback = () => {
-      const { message, ...other } = fields;
-      const args = workbenchArgs(command, other);
-      if (message !== undefined) args.push(`--message=${message}`);
-      return this.runWorkbench(args, stdin);
-    };
+    const fallback = () =>
+      this.runWorkbench(workbenchArgs(command, fields), stdin);
     const run = () =>
       this.savedCommand &&
       !(command === "fail-deep-scan" && fields.manifestPath) &&

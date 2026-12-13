@@ -3,7 +3,6 @@ import {
   isMissingPathError,
   mkdir,
   normalizePath,
-  readFile,
   replaceFile,
   resolvedPathText as canonical,
   writeFile,
@@ -23,11 +22,11 @@ import { decodePosixBytes, encodePosixPath } from "./posix-path";
 import { compareCodePoints, escapeNonAscii, stringifyJson } from "./json";
 import {
   argumentsFor,
+  loadScopes,
   print,
   reportCommandError,
   ArgumentError,
 } from "./rank-worklists";
-import { decodeUtf8 } from "./utf8";
 import {
   ancestors,
   append,
@@ -203,24 +202,6 @@ async function scopeCandidates(repo: string, scope: string): Promise<string[]> {
     .split("\0")
     .filter(Boolean)
     .map((path) => append(repo, path));
-}
-
-function loadScopes(path: string): string[] {
-  let scopes: unknown;
-  try {
-    scopes = JSON.parse(decodeUtf8(readFile(path)));
-  } catch {
-    throw new Error(`Unable to read scopes file: ${path}`);
-  }
-  if (
-    !Array.isArray(scopes) ||
-    !scopes.length ||
-    scopes.some((scope: unknown) => typeof scope !== "string" || !scope)
-  )
-    throw new Error(
-      `Scopes file must contain a non-empty JSON string array: ${path}`,
-    );
-  return scopes as string[];
 }
 
 function inventoryOutput(value: string): string {

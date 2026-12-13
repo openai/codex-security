@@ -64,6 +64,7 @@ import {
   escapeControls,
   requireFiniteNumbers,
   stringifyJson,
+  unicodeEscape,
 } from "./src/helpers/json";
 import { decodeUtf8 } from "./src/helpers/utf8";
 
@@ -292,12 +293,7 @@ async function runHelper(): Promise<void> {
 
 function printWorkbenchResult(result: unknown) {
   console.log(
-    stringifyJson(result, 0).replace(/[\p{Cc}\p{Cf}]/gu, (character) =>
-      character
-        .split("")
-        .map((unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`)
-        .join(""),
-    ),
+    stringifyJson(result, 0).replace(/[\p{Cc}\p{Cf}]/gu, unicodeEscape),
   );
 }
 export async function runWorkbenchCli(args: string[]) {

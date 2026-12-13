@@ -268,8 +268,6 @@ export async function workbenchCli(value: unknown, stdin?: () => Buffer) {
   }
   if (command === "export-findings" && payload.validateOnly && !stdin)
     payload.includeDigest = true;
-  if (command === "finalize-scan-usage") payload.turnStatus ??= "completed";
-  if (command === "fail-deep-scan") payload.deepStatus ??= "failed";
   // Progress polling takes precedence over context and remediation options.
   const progressOnly = command === "get-scan" && payload.progressOnly;
   const result = progressOnly
