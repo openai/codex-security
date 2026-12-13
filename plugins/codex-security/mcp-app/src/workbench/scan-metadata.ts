@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import { hasRequiredFindingText } from "../contract-values";
+import { stripScanText } from "./scan-text";
 import { parseJson, requireFiniteNumbers } from "../helpers/json";
 import { isRecord } from "../record";
 import { databaseEncoding, requireSqliteText } from "./database";
@@ -23,6 +23,14 @@ export function readScanRecipe(database: DatabaseSync, scanId: string) {
     fatal: true,
     ignoreBOM: text,
   }).decode(row.recipe as Uint8Array);
+  return {
+    parentScanId: row.parent_scan_id,
+    recipe: publicRecipe(saved),
+    scanId,
+  };
+}
+
+export function publicRecipe(saved: string) {
   let recipe: unknown;
   try {
     recipe = parseJson(saved);
@@ -36,7 +44,7 @@ export function readScanRecipe(database: DatabaseSync, scanId: string) {
   delete recipe._codexSecurityFileScopes;
   delete recipe._codexSecurityHostedScanId;
   requireFiniteNumbers(recipe);
-  return { parentScanId: row.parent_scan_id, recipe, scanId };
+  return recipe;
 }
 
 export function renameScan(
@@ -47,13 +55,7 @@ export function renameScan(
   scanId = resolveScanId(database, scanId);
   if (!database.prepare("SELECT 1 FROM scans WHERE id = ?").get(scanId))
     throw new Error("Codex Security scan not found.");
-  // Use Python's whitespace set. Scan only the edges so long internal
-  // whitespace runs are preserved without regex backtracking.
-  let start = 0;
-  let end = name.length;
-  while (start < end && !hasRequiredFindingText(name[start])) start++;
-  while (end > start && !hasRequiredFindingText(name[end - 1])) end--;
-  name = name.slice(start, end);
+  name = stripScanText(name);
   if (!name) throw new Error("Scan name cannot be empty.");
   requireSqliteText([name]);
   database.prepare("UPDATE scans SET name = ? WHERE id = ?").run(name, scanId);

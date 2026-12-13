@@ -55,8 +55,8 @@ import type {
 } from "./src/deep-scan/types.js";
 import {
   PLUGIN_ROOT,
-  renameSavedScan,
   runWorkbench,
+  savedScanCommand,
   scanRoot,
 } from "./src/workbench-client.js";
 import {
@@ -69,6 +69,11 @@ import {
   validationProviderFromConfiguration,
   type ValidationProviderConfiguration,
 } from "#validation-runtime";
+
+import {
+  phaseSchema,
+  phaseProgressUnitSchema,
+} from "./src/workbench/scan-progress.js";
 
 const USER_INPUT_WAIT_TIMEOUT_MS = 14 * 60 * 1000;
 const trimmedText = z.string().trim();
@@ -378,29 +383,13 @@ const appScanContextUpdateSchema = {
   ...scanSchema,
   userContext: trimmedText,
 };
-const phaseProgressUnitSchema = z.enum([
-  "checks",
-  "threat_surfaces",
-  "review_receipts",
-  "candidate_findings",
-  "validated_findings",
-  "report_artifacts",
-]);
 const progressSchema = {
   deepReviewPass: positiveInteger
     .optional()
     .describe(
       "Current Deep Scan discovery pass. Send it when starting each pass together with that pass's total and zero completed items.",
     ),
-  phase: z
-    .enum([
-      "preflight",
-      "threat_model",
-      "discovery",
-      "validation",
-      "attack_path",
-      "reporting",
-    ])
+  phase: phaseSchema
     .optional()
     .describe(
       "Current workflow phase. Send it immediately when the scan enters a new phase so persisted progress advances.",
@@ -1560,11 +1549,7 @@ export function createCodexSecurityServer(): McpServer {
       annotations: writingAnnotations,
       _meta: appMeta,
     },
-    async (input) =>
-      scanActionResult(
-        await renameSavedScan(input),
-        "Renamed Codex Security scan.",
-      ),
+    workbenchAction("rename-scan", "Renamed Codex Security scan."),
   );
 
   const updateRunningScanContext = async (input: {
@@ -2429,6 +2414,23 @@ function workbench(
   fields: WorkbenchFields,
   input?: string | Buffer,
 ) {
+  if (
+    command === "list-scans" ||
+    command === "rename-scan" ||
+    (command === "get-scan" &&
+      fields.modelThreadId === undefined &&
+      fields.contextClaimToken === undefined &&
+      fields.requestId === undefined &&
+      fields.actionToken === undefined) ||
+    command === "list-findings" ||
+    command === "list-global-findings" ||
+    command === "list-repositories" ||
+    (command === "update-progress" &&
+      fields.modelUpdate &&
+      fields.coordinatorGeneration === undefined &&
+      fields.deepReviewPass === undefined)
+  )
+    return savedScanCommand(command, fields);
   return runWorkbench(workbenchArgs(command, fields), input);
 }
 
