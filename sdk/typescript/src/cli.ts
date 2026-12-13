@@ -2931,16 +2931,22 @@ export async function main(
     writeCommandError(error, hint);
     throw error;
   }
-  function failFindingCommand(
-    error: unknown,
-    signal: AbortSignal,
+  async function runFindingCommand<T>(
     canceled: string,
-  ): never {
-    errorOutput.write(
-      `codex-security: ${interruptedExitCode(signal) ? canceled : diagnosticValue(error)}\n`,
-    );
-    exitCode = interruptedExitCode(signal) ?? 2;
-    throw error;
+    run: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    const { signal, removeSignals } = commandSignal(dependencies);
+    try {
+      return await run(signal);
+    } catch (error) {
+      errorOutput.write(
+        `codex-security: ${interruptedExitCode(signal) ? canceled : diagnosticValue(error)}\n`,
+      );
+      exitCode = interruptedExitCode(signal) ?? 2;
+      throw error;
+    } finally {
+      removeSignals();
+    }
   }
   function unsupportedScanFormat(): never {
     failCommand(
@@ -6197,8 +6203,8 @@ export async function main(
       }),
       output: z.record(z.string(), z.unknown()).optional(),
       async run({ args, options }) {
-        const { signal, removeSignals } = commandSignal(dependencies);
-        try {
+        const canceled = "Owner suggestions canceled.";
+        return runFindingCommand(canceled, async (signal) => {
           const directory = dependencies.currentDirectory();
           const repository = resolveInputPath(
             options.sourceRoot ?? ".",
@@ -6228,11 +6234,7 @@ export async function main(
           if (result.results.some(({ status }) => status === "error"))
             exitCode = 2;
           return { ...result };
-        } catch (error) {
-          failFindingCommand(error, signal, "Owner suggestions canceled.");
-        } finally {
-          removeSignals();
-        }
+        });
       },
     })
     .command("classify-severity", {
@@ -6280,8 +6282,8 @@ export async function main(
           throw new CodexSecurityError(
             "Use classify-severity --records alone.",
           );
-        const { signal, removeSignals } = commandSignal(dependencies);
-        try {
+        const canceled = "Severity classification canceled.";
+        return runFindingCommand(canceled, async (signal) => {
           if (
             (options.scan === undefined) ===
             (options.scanDir === undefined)
@@ -6335,15 +6337,7 @@ export async function main(
                   "cli",
                 );
           return { ...result };
-        } catch (error) {
-          failFindingCommand(
-            error,
-            signal,
-            "Severity classification canceled.",
-          );
-        } finally {
-          removeSignals();
-        }
+        });
       },
     })
     .command("dedupe", {
@@ -6404,8 +6398,11 @@ export async function main(
         return await withTerminalErrorsHandled(errorOutput, async () => {
           if (options.records)
             throw new CodexSecurityError("Use dedupe --records alone.");
-          const { signal, removeSignals } = commandSignal(dependencies);
-          try {
+          const canceled =
+            options.findingsUrl === undefined
+              ? "Deduplication canceled. Completed local preparation is saved for retry."
+              : "Deduplication canceled. Remote writes may have completed.";
+          return runFindingCommand(canceled, async (signal) => {
             const defaultWorkbench =
               dependencies.runWorkbench === DEFAULT_DEPENDENCIES.runWorkbench;
             const workflowWorkbench =
@@ -6505,17 +6502,7 @@ export async function main(
               }
             }
             return result;
-          } catch (error) {
-            failFindingCommand(
-              error,
-              signal,
-              options.findingsUrl === undefined
-                ? "Deduplication canceled. Completed local preparation is saved for retry."
-                : "Deduplication canceled. Remote writes may have completed.",
-            );
-          } finally {
-            removeSignals();
-          }
+          });
         });
       },
     })
