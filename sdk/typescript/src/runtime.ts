@@ -1497,7 +1497,7 @@ export async function prepareOutputDir(
   );
 }
 
-async function publishExclusive(temporary: string, destination: string) {
+export async function publishExclusive(temporary: string, destination: string) {
   try {
     await link(temporary, destination);
   } catch (error) {

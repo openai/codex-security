@@ -251,6 +251,37 @@ test.each(["completed", "failed", "interrupted", "preview"] as const)(
   },
 );
 
+test("an interrupted source write leaves the same import retryable", async () => {
+  if (isolated("an interrupted source write leaves the same import retryable"))
+    return;
+  const context = await fixture();
+  const controller = new AbortController();
+  const reason = new Error("Interrupted after a partial write");
+  const write = filesystem.writeFile;
+  {
+    using _writing = spyOn(filesystem, "writeFile").mockImplementation(
+      async (...args) => {
+        if (basename(String(args[0])) !== "source.csv") return write(...args);
+        await write(args[0], "partial", args[2]);
+        controller.abort(reason);
+        throw reason;
+      },
+    );
+    await expect(
+      context.run({ signal: controller.signal }),
+    ).rejects.toMatchObject({
+      name: "ScanInterruptedError",
+      cause: reason,
+    });
+  }
+  await context.save();
+  const retained = join(storedScans(context)[0]!.target_path, "source.csv");
+  expect(await readFile(retained, "utf8")).toBe(context.source);
+  expect(
+    await filesystem.readdir(join(context.stateDirectory, "imports")),
+  ).toHaveLength(1);
+});
+
 test.each(["csv", "json"] as const)(
   "%s import seals every source occurrence and indexes a separate dataset scan",
   async (format) => {
@@ -335,6 +366,11 @@ test.each(["csv", "json"] as const)(
       retained.sourcePath,
     ])
       expect(await readFile(path, "utf8")).toBe(context.source);
+    await writeFile(retained.sourcePath, "changed");
+    await expect(context.run()).rejects.toThrow(
+      "retained import source has changed",
+    );
+    expect(await readFile(retained.sourcePath, "utf8")).toBe("changed");
     await rm(retained.sourcePath);
     await symlink(context.sourcePath, retained.sourcePath, "file");
     await expect(context.run()).rejects.toThrow("must be a regular file");

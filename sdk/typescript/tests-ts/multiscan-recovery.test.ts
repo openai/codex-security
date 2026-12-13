@@ -422,6 +422,32 @@ describe("multiscan", () => {
     },
   );
 
+  test("canceling the recovery lookup leaves the interrupted attempt as the next candidate", async () => {
+    const { paths } = await repositoryFixture("cancel-lookup", "repo");
+    const configured = options(paths, client(rejecting("Stopped")), {
+      maxAttempts: 1,
+    });
+    await runMultiscan(configured);
+    const controller = new AbortController();
+    const reason = new Error("Canceled during lookup");
+    const onProgress = mock(() => {});
+    await expect(
+      runMultiscan({
+        ...configured,
+        signal: controller.signal,
+        onProgress,
+        recoverScan: async () => {
+          controller.abort(reason);
+          return undefined;
+        },
+      }),
+    ).rejects.toBe(reason);
+    expect(await readdir(join(paths.output, "artifacts", "repo"))).toEqual([
+      "attempt-1",
+    ]);
+    expect(onProgress).not.toHaveBeenCalled();
+  });
+
   test("canceled recovery retains the new checkout and attempt without appending a failure receipt", async () => {
     const { paths } = await repositoryFixture("cancel-recovery", "repo");
     await runMultiscan(

@@ -30,6 +30,7 @@ import {
   pluginMetadata,
   prepareScanRegistrationOutput,
   preparePersistentOutputRoot,
+  publishExclusive,
   registrationIds,
   requireOutputOutsideRepository,
   requirePrivateOutputDirectory,
@@ -163,13 +164,20 @@ export async function importScan(
     requirePrivateOutputDirectory(await lstat(repository), repository);
     await requireSecureOutputAncestry(repository);
     const sourcePath = join(repository, `source.${options.format}`);
+    // Keep partial writes out of the target that concurrent imports snapshot.
+    const staging = await mkdtemp(join(dirname(repository), ".import-"));
     try {
-      await writeFile(sourcePath, source, { flag: "wx", signal });
+      const temporary = join(staging, basename(sourcePath));
+      await writeFile(temporary, source, { flag: "wx", mode: 0o600, signal });
+      signal?.throwIfAborted();
+      await publishExclusive(temporary, sourcePath);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       if (!(await readImportSource(sourcePath, signal)).equals(source)) {
         throw new CodexSecurityError("The retained import source has changed.");
       }
+    } finally {
+      await cleanupSdkDirectory(staging);
     }
     const outputRoot =
       options.outputDir === undefined

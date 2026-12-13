@@ -694,6 +694,8 @@ async function runCampaign(
                 : { telemetryContext: { operationId } }),
             });
             if (result === undefined) {
+              // An empty newer attempt would hide the interrupted scan on the next recovery.
+              options.signal?.throwIfAborted();
               resumeDir = undefined;
               attempt = nextAttempt();
               scanDir = attemptPath(attempt);
@@ -701,6 +703,7 @@ async function runCampaign(
           }
           if (result === undefined) {
             notifyStarted(maxCostUsd);
+            options.signal?.throwIfAborted();
             if (options.recoverScan === undefined)
               await validateOutputDir(scanDir);
             if (knowledge?.failure !== undefined) {
@@ -1639,6 +1642,7 @@ async function checkoutRevision(
     throw new Error("Git is not available on a trusted PATH.");
   }
   const git = async (...args: string[]): Promise<string> => {
+    signal?.throwIfAborted();
     // Use the resolved absolute path so Windows PATHEXT cannot prefer a
     // .bat/.cmd shim over the trusted executable selected above.
     const result = await execFile(
