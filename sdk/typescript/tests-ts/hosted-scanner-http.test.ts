@@ -171,6 +171,32 @@ test("bounds a streamed scanner error while retaining its status and diagnostic 
   expect(cancel).toHaveBeenCalledTimes(1);
 });
 
+test("stops reading at the error byte limit without waiting for another chunk", async () => {
+  const cancel = mock(() => {});
+  const pull = mock(() => {
+    throw new Error("unexpected read past the limit");
+  });
+  const response = new Response(
+    new ReadableStream(
+      {
+        start(controller) {
+          controller.enqueue(new Uint8Array(32 * 1024).fill(97));
+          controller.enqueue(new Uint8Array(32 * 1024).fill(98));
+        },
+        pull,
+        cancel,
+      },
+      { highWaterMark: 0 },
+    ),
+    { status: 503 },
+  );
+  await expect(get({ fetch: async () => response })).rejects.toThrow(
+    "Showing the first 65536 bytes",
+  );
+  expect(pull).not.toHaveBeenCalled();
+  expect(cancel).toHaveBeenCalledTimes(1);
+});
+
 test("an interrupted error body retains the HTTP status, received text and transport cause", async () => {
   const failure = new Error("scanner disconnected");
   let sent = false;

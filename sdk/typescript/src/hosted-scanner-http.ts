@@ -163,7 +163,7 @@ async function scannerHttpError(
       const prefix = value.subarray(0, remaining);
       detail += decoder.decode(prefix, { stream: true });
       remaining -= prefix.byteLength;
-      if (prefix.byteLength < value.byteLength) {
+      if (remaining === 0) {
         void reader.cancel().catch(() => undefined);
         detail += `\nShowing the first ${HTTP_ERROR_DETAIL_BYTES} bytes of the error response.`;
         break;
