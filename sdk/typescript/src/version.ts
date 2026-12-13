@@ -133,6 +133,7 @@ function resolveUpdate(
       ["yarn.lock", "yarn"],
       ["bun.lock", "bun"],
       ["bun.lockb", "bun"],
+      ["npm-shrinkwrap.json", "npm"],
       ["package-lock.json", "npm"],
     ] as const;
     const selected =
