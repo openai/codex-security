@@ -11,7 +11,7 @@ type Credential = {
   requestId: string;
   actionToken: string;
 };
-type Attempt = {
+export type Attempt = {
   request_id: string;
   occurrence_id: string;
   version: number | bigint;
@@ -35,7 +35,7 @@ const columns = `
   .split(/\s+/u)
   .map((name) => `'${name}',${name}`)
   .join(",");
-const changed =
+export const changed =
   "This remediation request changed. Refresh it before recording an update.";
 
 function attempt(database: DatabaseSync, where: string, key: string) {
@@ -62,6 +62,16 @@ function existingRequest(
   const current = attempt(database, "request_id=?", requestId);
   if (current && current.occurrence_id !== occurrenceId)
     throw new Error("This remediation request belongs to a different finding.");
+  return current;
+}
+
+export function requireRequest(
+  database: DatabaseSync,
+  { requestId, occurrenceId }: Credential,
+) {
+  const current = attempt(database, "request_id=?", requestId);
+  if (!current || current.occurrence_id !== occurrenceId)
+    throw new Error("Codex Security finding remediation request not found.");
   return current;
 }
 
@@ -183,9 +193,7 @@ export async function prepareRequest(
     if (!base) return;
     return (time: string) => generate(database, request, time, base);
   }
-  const current = attempt(database, "request_id=?", requestId);
-  if (!current || current.occurrence_id !== occurrenceId)
-    throw new Error("Codex Security finding remediation request not found.");
+  const current = requireRequest(database, request);
   if (current.pending_action !== null) {
     if (
       current.pending_action === request.action &&

@@ -1,5 +1,6 @@
 export const findingActionNames = [
   "set-finding-triage",
+  "set-finding-remediation",
   "request-finding-remediation",
   "request-finding-remediation-action",
   "mark-finding-remediation-delivered",

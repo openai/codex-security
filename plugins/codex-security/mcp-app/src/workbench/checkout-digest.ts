@@ -134,6 +134,7 @@ export function checkoutGit(
   root: string,
   args: string[],
   env?: NodeJS.ProcessEnv,
+  input?: Buffer,
 ) {
   return spawnSync(
     git,
@@ -149,7 +150,8 @@ export function checkoutGit(
     {
       env: { ...offlineGitEnvironment(), ...env },
       maxBuffer: Infinity,
-      stdio: ["ignore", "pipe", "ignore"],
+      stdio: input ? ["pipe", "pipe", "pipe"] : ["ignore", "pipe", "ignore"],
+      input,
     },
   );
 }

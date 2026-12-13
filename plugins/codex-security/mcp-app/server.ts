@@ -2436,6 +2436,7 @@ function workbench(
         command === "create-workspace" ||
         command === "save-workspace")) ||
     command === "get-scan" ||
+    (command === "complete-scan" && process.platform === "linux") ||
     isHandoffCommand(command) ||
     command === "cancel-scan" ||
     command === "fail-scan" ||

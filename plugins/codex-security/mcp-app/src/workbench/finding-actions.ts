@@ -1,3 +1,5 @@
+import { prepareWorker, workerUpdate } from "./remediation-update";
+import { patchPreview } from "./finding-artifacts";
 import { isFindingAction } from "../workbench-operations";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
@@ -136,14 +138,18 @@ export async function findingAction(
   if (!isFindingAction(command) || process.platform !== "linux")
     return fallback;
   const schema =
-    command === "set-finding-triage"
-      ? triage
-      : command === "request-finding-remediation-action"
-        ? action
-        : credential;
+    command === "set-finding-remediation"
+      ? workerUpdate
+      : command === "set-finding-triage"
+        ? triage
+        : command === "request-finding-remediation-action"
+          ? action
+          : credential;
   const parsed = schema.safeParse(payload);
   if (!parsed.success) return fallback;
-  const request = parsed.data;
+  const request = parsed.data as z.infer<
+    typeof triage | typeof credential | typeof workerUpdate | typeof action
+  >;
   const note = "status" in request ? closeNote(request) : null;
   const id = request.occurrenceId;
   if (!id.isWellFormed() || (note && !note.isWellFormed())) return fallback;
@@ -156,6 +162,11 @@ export async function findingAction(
   if (!database) return fallback;
   try {
     const scanId = scanForOccurrence(database, id);
+    const worker =
+      "state" in request
+        ? await prepareWorker(database, scanId, request)
+        : undefined;
+    if ("state" in request && !worker) return fallback;
     let prepared;
     if (
       "requestId" in request &&
@@ -178,7 +189,8 @@ export async function findingAction(
       if ("status" in request) {
         if (!(await setTriage(database, scanId, request, note, time)))
           return fallback;
-      } else if (prepared) {
+      } else if (worker) worker.record(time);
+      else if (prepared) {
         requireOpen(database, id);
         if (!prepared(time)) return fallback;
       } else if (!updateClaim(database, scanId, command, request, time))
@@ -187,16 +199,46 @@ export async function findingAction(
       // This includes the selected occurrence for triage, but an ordinary
       // first page for remediation. If the context needs Python, roll back
       // before returning so that fallback performs the only committed write.
-      const selected = "status" in request ? id : undefined;
+      const selected = "status" in request || worker ? id : undefined;
       let context;
       try {
-        context = await scanContext(database, scanId, selected, pluginRoot)?.();
+        context =
+          "state" in request && request.assignedFinding
+            ? renderAssigned(
+                database,
+                { scanId, ...request },
+                request.expectedVersion + 1,
+              )
+            : await scanContext(database, scanId, selected, pluginRoot)?.();
       } catch {
         // A Python context error follows the write. Defer the entire operation
         // while we still hold a reversible transaction.
         return fallback;
       }
       if (!context) return fallback;
+      // Prove we can return the complete response before publishing bytes.
+      // Only the patch preview depends on the new file. Workspace and scan
+      // share the finding object, so both get the verified preview.
+      if (worker?.publish) {
+        if (!(await worker.publish())) return fallback;
+        if ("scan" in context && context.scan) {
+          const state = context.scan.findings.find(
+            (f) => f.occurrenceId === id,
+          )?.remediationState;
+          if (state) {
+            const preview = patchPreview(
+              String(context.scan.scanDir),
+              state.patchPath as string,
+              state.patchDigest as string,
+            );
+            if (!preview || preview.patch === null)
+              throw new Error(
+                "The scan-local patch changed during generation.",
+              );
+            Object.assign(state, preview);
+          }
+        }
+      }
       const result =
         command === "claim-finding-remediation-resend" &&
         "actionToken" in request
@@ -224,47 +266,79 @@ export async function assignedRemediation(path: string, payload: unknown) {
   const parsed = assigned.safeParse(payload);
   if (!parsed.success || process.platform !== "linux")
     return { requiresPython: true };
-  const { scanId, occurrenceId, requestId, actionToken } = parsed.data;
-  return readHistory(path, false, (database) => {
-    const row = database
-      .prepare(
-        `
+  return readHistory(
+    path,
+    false,
+    (database) =>
+      renderAssigned(database, parsed.data) ?? { requiresPython: true },
+  );
+}
+
+function renderAssigned(
+  database: DatabaseSync,
+  request: z.infer<typeof assigned>,
+  writtenVersion?: number,
+) {
+  const { scanId, occurrenceId, requestId, actionToken } = request;
+  const row = database
+    .prepare(
+      `
       SELECT json_object(${occurrenceColumns}) AS occurrence, a.pending_action AS action,
         json_object('scanId',s.id,'targetPath',s.target_path,'targetRevision',s.target_revision,
                     'scanDir',s.scan_dir) AS scan, s.status
       FROM finding_remediation_attempts a
       JOIN finding_occurrences o ON o.id=a.occurrence_id
       JOIN scans s ON s.id=o.scan_id
-      WHERE o.scan_id=? AND o.id=? AND a.request_id=? AND a.pending_action_claim_token=?
-        AND a.pending_action IS NOT NULL
+      WHERE o.scan_id=? AND o.id=? AND a.request_id=?
+        AND (? OR (a.pending_action_claim_token=? AND a.pending_action IS NOT NULL))
     `,
-      )
-      .get(scanId, occurrenceId, requestId, actionToken);
-    if (!row || !row.action) throw new Error(notOwned);
-    const occurrence = JSON.parse(String(row.occurrence)) as FindingOccurrence;
-    if (
-      (occurrence.details_json === "{}" && row.status === "complete") ||
-      !occurrenceId ||
-      stripScanText(occurrenceId) !== occurrenceId ||
-      [...occurrenceId].length > 256
     )
-      return { requiresPython: true };
-    // Never include the workspace, other occurrences or cross-scan links.
-    const findings = renderFindings(
-      database,
+    .get(
       scanId,
-      [occurrence],
-      String(row.action),
+      occurrenceId,
+      requestId,
+      Number(writtenVersion !== undefined),
+      actionToken,
     );
-    if (!findings) return { requiresPython: true };
-    const state = findings[0].remediationState;
+  if (!row || (!row.action && writtenVersion === undefined))
+    throw new Error(notOwned);
+  const occurrence = JSON.parse(String(row.occurrence)) as FindingOccurrence;
+  if (
+    (occurrence.details_json === "{}" && row.status === "complete") ||
+    !occurrenceId ||
+    stripScanText(occurrenceId) !== occurrenceId ||
+    [...occurrenceId].length > 256
+  )
+    return;
+  // Never include the workspace, other occurrences or cross-scan links.
+  const findings = renderFindings(
+    database,
+    scanId,
+    [occurrence],
+    row.action === null ? null : String(row.action),
+  );
+  if (!findings) return;
+  const state = findings[0].remediationState;
+  if (writtenVersion !== undefined) {
     if (
       state.requestId !== requestId ||
-      state.actionClaimToken !== actionToken ||
-      !state.pendingAction
+      state.version !== writtenVersion ||
+      (state.actionClaimToken !== null &&
+        state.actionClaimToken !== actionToken)
     )
-      throw new Error(notOwned);
-    requireFiniteNumbers(findings);
-    return { scan: { ...JSON.parse(String(row.scan)), findings } };
-  });
+      return { occurrenceId, requestId, version: writtenVersion };
+  } else if (
+    state.requestId !== requestId ||
+    state.actionClaimToken !== actionToken ||
+    !state.pendingAction
+  )
+    throw new Error(notOwned);
+  requireFiniteNumbers(findings);
+  const scan = JSON.parse(String(row.scan)) as {
+    scanId: string;
+    scanDir: string;
+    targetPath: string;
+    targetRevision: string;
+  };
+  return { scan: { ...scan, findings } };
 }
