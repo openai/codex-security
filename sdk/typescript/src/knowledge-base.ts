@@ -23,6 +23,7 @@ import {
   isGitMetadataDirectory,
   nullIfMissingFile,
 } from "./targets.js";
+import { xmlEncoding } from "./xml-encoding.js";
 
 const DOCUMENT_EXTENSIONS = new Set([
   ".md",
@@ -261,16 +262,17 @@ async function isAppleDouble(path: string): Promise<boolean> {
   }
 }
 
-function decodeText(path: string, bytes: Uint8Array): string {
-  if (bytes.includes(0)) {
+function decodeText(path: string, bytes: Uint8Array, encoding = "utf-8") {
+  if (encoding === "utf-8" && bytes.includes(0)) {
     throw new Error(`Knowledge base document contains binary data: ${path}`);
   }
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  } catch (error) {
-    throw new Error(`Knowledge base document is not valid UTF-8: ${path}`, {
-      cause: error,
-    });
+    return new TextDecoder(encoding, { fatal: true }).decode(bytes);
+  } catch (cause) {
+    throw new Error(
+      `Knowledge base document is not valid ${encoding.toUpperCase()}: ${path}`,
+      { cause },
+    );
   }
 }
 
@@ -335,7 +337,7 @@ function extractDocx(path: string, bytes: Uint8Array): string {
     });
     const document = files["word/document.xml"];
     if (document === undefined) throw new Error("Missing word/document.xml.");
-    const xml = decodeText(path, document);
+    const xml = decodeText(path, document, xmlEncoding(document));
     let text: string[] = [];
     let fields: {
       instructions: boolean;
@@ -368,10 +370,13 @@ function extractDocx(path: string, bytes: Uint8Array): string {
       const key = colon < 0 ? "xmlns" : "xmlns:" + name.slice(0, colon);
       return declarations.get(key)?.at(-1) ?? "";
     };
-    const elements: { wordName?: string; layout: boolean; hidden?: boolean }[] =
-      [];
+    const elements: {
+      wordName?: string;
+      hidden?: boolean;
+      ignored?: boolean;
+      layout: boolean;
+    }[] = [];
     let documentElement = false;
-    let ignoredDepth = 0;
     let instructionText = false;
     // Content controls mark unfilled prompt text with w:showingPlcHdr.
     const placeholders: boolean[] = [];
@@ -390,12 +395,9 @@ function extractDocx(path: string, bytes: Uint8Array): string {
       }
       return decodeXml(fallback ?? "");
     };
-    const isEnabled = (attributes: Record<string, string>, wordOnly = false) =>
-      !["0", "false", "off"].includes(
-        wordAttribute(attributes, "val", wordOnly).trim(),
-      );
+    const isEnabled = (value: string) =>
+      !["0", "false", "off"].includes(value.trim());
     const append = (value: string) => {
-      if (ignoredDepth > 0) return;
       const field = fields.at(-1);
       if (field === undefined) text.push(value);
       else if (!field.instructions) field.result.push(value);
@@ -419,13 +421,8 @@ function extractDocx(path: string, bytes: Uint8Array): string {
       const uri = namespace(name);
       const wordName = wordNamespaces.has(uri) ? localName : undefined;
       const parent = elements.at(-1);
-      elements.push({
-        wordName,
-        hidden: parent?.hidden,
-        layout: drawingLayout.get(uri)?.has(localName) ?? false,
-      });
-      if (
-        ignoredDepth > 0 ||
+      const ignored =
+        parent?.ignored ||
         // Paragraph tab stops use w:tab elements inside w:tabs.
         localName === "tabs" ||
         localName === "del" ||
@@ -433,22 +430,28 @@ function extractDocx(path: string, bytes: Uint8Array): string {
         localName === "delInstrText" ||
         localName === "moveFrom" ||
         (localName === "sdtContent" && placeholders.at(-1)) ||
-        // Field markers still delimit visible instructions and results across runs.
-        (parent?.hidden && wordName !== "fldChar")
-      ) {
-        ignoredDepth++;
-        return;
-      }
+        // A hidden text box belongs to a separate field scope.
+        (parent?.hidden && localName === "txbxContent");
+      elements.push({
+        wordName,
+        ignored,
+        hidden: parent?.hidden,
+        layout: drawingLayout.get(uri)?.has(localName) ?? false,
+      });
+      // Hidden wrappers can contain field markers that delimit visible results.
+      if (ignored || (parent?.hidden && wordName !== "fldChar")) return;
       if (localName === "sdt") placeholders.push(false);
       else if (localName === "showingPlcHdr" && placeholders.length)
-        placeholders[placeholders.length - 1] = isEnabled(attributes);
+        placeholders[placeholders.length - 1] = isEnabled(
+          wordAttribute(attributes, "val"),
+        );
       const run = elements.at(-3);
       if (
         wordName === "vanish" &&
         parent?.wordName === "rPr" &&
         run?.wordName === "r"
       )
-        run.hidden = isEnabled(attributes, true);
+        run.hidden = isEnabled(wordAttribute(attributes, "val", true));
       if (localName === "txbxContent") {
         // Text boxes have their own field boundaries.
         stories.push({ text, fields });
@@ -468,18 +471,15 @@ function extractDocx(path: string, bytes: Uint8Array): string {
       else if (localName === "noBreakHyphen") append("-");
     });
     parser.on("closetag", ({ name, attributes, isSelfClosing }) => {
-      elements.pop();
+      const element = elements.pop();
       for (const key of Object.keys(attributes)) {
         const bindings = declarations.get(key);
         if (!bindings) continue;
         bindings.pop();
         if (!bindings.length) declarations.delete(key);
       }
+      if (element?.ignored || element?.hidden) return;
       const localName = local(name);
-      if (ignoredDepth > 0) {
-        ignoredDepth--;
-        return;
-      }
       if (localName === "sdt") placeholders.pop();
       if (localName === "txbxContent") {
         while (fields.length > 0) finishField(false);
@@ -493,7 +493,8 @@ function extractDocx(path: string, bytes: Uint8Array): string {
     // Word stores drawing positions and relative sizes as character data.
     const appendCharacters = (value: string) => {
       const element = elements.at(-1);
-      if (!element?.layout && !element?.hidden) append(value);
+      if (!element?.layout && !element?.ignored && !element?.hidden)
+        append(value);
     };
     parser.on("text", (value) => appendCharacters(decodeXml(value)));
     parser.on("cdata", (value) =>

@@ -14,6 +14,8 @@ import { Writable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { parse as parseToml } from "smol-toml";
+import { estimateTokenCount, sliceByTokens } from "tokenx";
+import { parse as parseYaml } from "yaml";
 import {
   main,
   readSkillCommandOutput,
@@ -21,6 +23,7 @@ import {
   skillCommandFailure,
 } from "../src/cli.js";
 import type { LinearClientFactory } from "../src/linear.js";
+import { readOperationTelemetry } from "../src/operation-telemetry.js";
 import { pluginMetadata } from "../src/runtime.js";
 import { VERSION } from "../src/version.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
@@ -101,7 +104,7 @@ describe("CLI skill commands", () => {
   test.each([
     [
       "valid",
-      '{"disposition":"deferred","report":"Missing deployment context."}',
+      '{"disposition":"deferred","report":"Missing\u009f deployment context."}',
       0,
     ],
     ["wrong shape", '{"disposition":42}', 2],
@@ -119,14 +122,15 @@ describe("CLI skill commands", () => {
         required: ["disposition"],
         properties: { disposition: { type: "string" } },
       });
+      const state = await skillState.temporaryDirectory();
       const onCodex = mock<OnCodex>(async (_args, output) =>
         runNativeSkillCommand(
           ["-e", reply(response)],
           output,
           { command: process.execPath },
           {
-            CODEX_SECURITY_STATE_DIR: await skillState.temporaryDirectory(),
-            CODEX_HOME: join(directory, "credentials"),
+            CODEX_SECURITY_STATE_DIR: state,
+            CODEX_HOME: await skillState.temporaryDirectory(),
             OPENAI_API_KEY: "synthetic-validation-key",
           },
         ),
@@ -149,6 +153,12 @@ describe("CLI skill commands", () => {
         ),
       ).toBe(status);
       const [args, , , input] = onCodex.mock.lastCall!;
+      const { events } = await readOperationTelemetry(state);
+      expect(events.at(-1)).toMatchObject({
+        outcome: status === 0 ? "completed" : "failed",
+        pluginVersion: (await pluginMetadata(PLUGIN_ROOT)).version,
+        providerFamily: "openai",
+      });
       expect(args[args.indexOf("--output-schema") + 1]).toBe(schemaPath);
       expect(args[args.indexOf("--sandbox") + 1]).toBe("read-only");
       expect(input).toMatch(/return only JSON/i);
@@ -159,6 +169,7 @@ describe("CLI skill commands", () => {
         "Candidate B",
       ]);
       if (status === 0) {
+        expect(stdout.text()).not.toContain("\u009f");
         expect(JSON.parse(stdout.text())).toEqual(JSON.parse(response));
         expect(stderr.text()).toBe("");
       } else {
@@ -817,6 +828,21 @@ describe("CLI skill commands", () => {
     expect(stderr.text()).toBe("");
   });
 
+  test("validate keeps all findings after -- literal", async () => {
+    const onCodex = mock<OnCodex>().mockReturnValue(0);
+    const findings = ["--help", "--json"];
+    await expectCliExit(
+      0,
+      ["validate", "--", ...findings],
+      dependencies({
+        currentDirectory: await skillState.temporaryDirectory(),
+        onCodex,
+      }),
+    );
+    const prompt = onCodex.mock.lastCall?.[3] ?? "";
+    expect(JSON.parse(prompt.split("\n").at(-1)!)).toEqual(findings);
+  });
+
   const missingLocalInput =
     "explicit local finding file URLs resolve escapes and fail before model work when missing";
   test(missingLocalInput, async () => {
@@ -1158,7 +1184,7 @@ describe("CLI skill commands", () => {
     },
   );
 
-  test("preserves the selected Codex home from copied Windows environments", async () => {
+  test("preserves the selected Codex home and excludes the embedding key from copied environments", async () => {
     const configuredHome = "./synthetic home with spaces";
     const source = `
 process.stdout.write(JSON.stringify({
@@ -1168,6 +1194,7 @@ process.stdout.write(JSON.stringify({
     text: JSON.stringify({
       home: process.env.CODEX_HOME ?? null,
       homeKeys: Object.keys(process.env).filter((name) => name.toUpperCase() === "CODEX_HOME"),
+      hasEmbeddingKey: "CODEX_SECURITY_EMBEDDINGS_API_KEY" in process.env,
       other: process.env.SYNTHETIC_OTHER,
     }),
   },
@@ -1176,6 +1203,7 @@ process.stdout.write(JSON.stringify({
     for (const name of ["CODEX_HOME", "Codex_Home"]) {
       const environment = Object.freeze({
         [name]: configuredHome,
+        CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-embedding-key",
         SYNTHETIC_OTHER: "preserved",
       });
       const { status, stdout, stderr } = await runValidationChild(
@@ -1187,6 +1215,7 @@ process.stdout.write(JSON.stringify({
       expect(JSON.parse(stdout)).toEqual({
         home: selected ? resolve(configuredHome) : null,
         homeKeys: selected ? ["CODEX_HOME"] : [],
+        hasEmbeddingKey: false,
         other: "preserved",
       });
       expect(stderr).toBe("");
@@ -1312,11 +1341,13 @@ process.stdout.write(JSON.stringify({
   });
 
   test.each([
-    [7, ["--full-output"]],
-    [130, ["--format", "yaml", "--full-output"]],
+    [0, []],
+    [0, ["--format", "yaml"]],
+    [0, ["--token-count"]],
+    [7, []],
     [143, ["--token-count"]],
   ] as const)(
-    "retains partial validation output for exit %i",
+    "retains validation output for exit %i",
     async (status, flags) => {
       const cli = createCliTest(main);
       expect(
@@ -1324,16 +1355,189 @@ process.stdout.write(JSON.stringify({
           ["validate", "issue", ...flags],
           dependencies({
             onCodex: (_args, output) => {
-              output!.stdout.write("Partial assessment.\n");
+              output!.stdout.write("Partial\u001b assessment.\n");
               return status;
             },
           }),
         ),
       ).toBe(status);
-      expect(cli.stdout.text()).toBe("Partial assessment.\n");
+      if (flags[0] === "--token-count")
+        expect(cli.stdout.text().trim()).toMatch(/^[1-9]\d*$/u);
+      else expect(cli.stdout.text()).toBe("Partial\\u001b assessment.\n");
       expect(cli.stderr.text()).toBe("");
     },
   );
+
+  test.each(["toon", "yaml", "md"])(
+    "marks interrupted validation as failed in %s envelopes",
+    async (format) => {
+      for (const flags of [
+        [],
+        ["--filter-output", "report"],
+        ["--token-limit", "1"],
+        ["--token-count"],
+      ]) {
+        const cli = createCliTest(main);
+        expect(
+          await cli.runCli(
+            [
+              "validate",
+              "issue",
+              "--full-output",
+              "--format",
+              format,
+              ...flags,
+            ],
+            dependencies({
+              onCodex: (_args, output) => {
+                output!.stdout.write("Partial assessment with several words.");
+                output!.stderr.write("Interrupted.\n");
+                return 130;
+              },
+            }),
+          ),
+        ).toBe(130);
+        expect(cli.stderr.text()).toBe("Interrupted.\n");
+        const text = cli.stdout.text();
+        if (flags[0] === "--token-count") {
+          expect(text.trim()).toMatch(/^[1-9]\d*$/u);
+          continue;
+        }
+        expect(text).toMatch(/^(?:ok: |## ok\n\n)false\n/u);
+        expect(text).toContain("VALIDATION_FAILED");
+        if (!flags.length && format === "yaml")
+          expect(parseYaml(text).data.report).toBe(
+            "Partial assessment with several words.",
+          );
+        if (flags[0] === "--token-limit") {
+          expect(text).toContain("nextOffset");
+          expect(text).not.toContain("several words");
+        } else expect(text).toContain("Partial assessment");
+      }
+    },
+  );
+
+  test("reports flag errors without exposing the internal report envelope", async () => {
+    for (const flags of [
+      ["validate", "issue", "--full-output", "--format", "yaml"],
+      ["scans", "list", "--token-count"],
+    ]) {
+      const cli = createCliTest(main);
+      expect(await cli.runCli([...flags, "--unknown"], dependencies())).toBe(2);
+      expect(cli.stdout.text()).toBe("");
+      expect(cli.stderr.text()).toContain("--unknown");
+      expect(cli.stderr.text()).not.toContain('"meta"');
+    }
+  });
+
+  test("does not emit a success envelope for validation failure without a report", async () => {
+    const cli = createCliTest(main);
+    expect(
+      await cli.runCli(
+        ["validate", "issue", "--full-output"],
+        dependencies({ onCodex: () => 7 }),
+      ),
+    ).toBe(7);
+    expect(cli.stdout.text()).toBe("");
+  });
+
+  test("preserves split UTF-8 and validation prose on a late failure", async () => {
+    const cli = createCliTest(main);
+    expect(
+      await cli.runCli(
+        ["validate", "issue"],
+        dependencies({
+          onCodex: (_args, output) => {
+            const bytes = new TextEncoder().encode("é\u009f\n");
+            output!.stdout.write(bytes.subarray(0, 1));
+            output!.stdout.write(bytes.subarray(1));
+            throw new Error("Synthetic cleanup failure");
+          },
+        }),
+      ),
+    ).toBe(2);
+    expect(cli.stdout.text()).toBe("é\\u009f\n");
+    expect(cli.stderr.text()).toContain("Synthetic cleanup failure");
+  });
+
+  test("preserves filtered validation text with terminal controls", async () => {
+    const cli = createCliTest(main);
+    const report = "one\u001btwo\u009fthree\n";
+    expect(
+      await cli.runCli(
+        ["validate", "issue", "--filter-output", "report"],
+        dependencies({
+          onCodex: (_args, output) => {
+            output!.stdout.write(report);
+            return 0;
+          },
+        }),
+      ),
+    ).toBe(0);
+    expect(cli.stdout.text()).not.toMatch(/[\u001b\u009f]/u);
+    expect(JSON.parse(cli.stdout.text())).toBe(report);
+  });
+
+  test("counts and pages the escaped TOON validation report", async () => {
+    const deps = dependencies({
+      onCodex: (_args, output) => {
+        output!.stdout.write("\u007f".repeat(6));
+        return 0;
+      },
+    });
+    const run = async (...flags: string[]) => {
+      const cli = createCliTest(main);
+      expect(
+        await cli.runCli(
+          [
+            "validate",
+            "issue",
+            "--format",
+            "toon",
+            "--filter-output",
+            "report",
+            ...flags,
+          ],
+          deps,
+        ),
+      ).toBe(0);
+      return cli.stdout.text().trimEnd();
+    };
+    const text = await run();
+    const total = estimateTokenCount(text);
+    expect(JSON.parse(text)).toBe("\u007f".repeat(6));
+    expect(total).toBeGreaterThan(3);
+    expect(await run("--token-count")).toBe(String(total));
+    expect(await run("--token-limit", "3")).toBe(
+      `${sliceByTokens(text, 0, 3)}\n[truncated: showing tokens 0–3 of ${total}]`,
+    );
+  });
+
+  test("applies token limits to filtered, interrupted validation output", async () => {
+    const cli = createCliTest(main);
+    const report = "Start\u009f words here followed by more text at the end.";
+    expect(
+      await cli.runCli(
+        [
+          "validate",
+          "issue",
+          "--filter-output",
+          "report",
+          "--token-limit",
+          "4",
+        ],
+        dependencies({
+          onCodex: (_args, output) => {
+            output!.stdout.write(report);
+            return 130;
+          },
+        }),
+      ),
+    ).toBe(130);
+    expect(cli.stdout.text()).toContain("Start\\u009f");
+    expect(cli.stdout.text()).toContain("[truncated:");
+    expect(cli.stdout.text()).not.toContain("at the end.");
+  });
 
   test("escapes native validation launch failures at the CLI boundary", async () => {
     await using temp = await scopedTemporaryDirectory(
@@ -1346,7 +1550,7 @@ process.stdout.write(JSON.stringify({
       await runCli(
         ["validate", "Synthetic finding"],
         dependencies({
-          currentDirectory: directory,
+          currentDirectory: await skillState.temporaryDirectory(),
           environment: {
             PATH: process.env["PATH"],
             CODEX_HOME: join(directory, "home"),

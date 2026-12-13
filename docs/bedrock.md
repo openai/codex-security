@@ -88,7 +88,15 @@ own Codex sandbox check and conditional setup on supported GitHub-hosted VMs.
 
 The `amazon-bedrock` provider selects the Mantle Responses API endpoint for
 your region. Set `--model` to the exact ID provisioned for your account and
-`AWS_REGION` to a region listed for that ID.
+`AWS_REGION` to a region listed for that ID. Leave `--cyber-access-program`
+and `scan.cyber_access_program` unset. Bedrock uses the model ID to select
+the program, so the scanner rejects an explicit OpenAI program even when it
+matches the model.
+
+The native `amazon-bedrock-runtime` provider also uses AWS credentials.
+If you select it with `--codex "model_provider='amazon-bedrock-runtime'"`,
+use the Runtime inference profile ID listed on the AWS model card. The table
+below lists Mantle IDs.
 
 | Access        | Mantle model ID                    | Mantle region                | AWS model card                                                                                                      |
 | ------------- | ---------------------------------- | ---------------------------- | ------------------------------------------------------------------------------------------------------------------- |

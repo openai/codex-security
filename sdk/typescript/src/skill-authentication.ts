@@ -70,12 +70,10 @@ export function resolveSkillAuthentication(
       ? { method: "api_key", source: providerEnvKey, verified: false }
       : { method: "stored_credentials", verified: false };
   } else {
-    authentication = scanAuthentication(
-      processEnvironment,
-      options.auth,
-      provider,
+    authentication = scanAuthentication(processEnvironment, options.auth, {
+      modelProvider: provider,
       commandAuth,
-    );
+    });
   }
   if (
     authentication.method === "stored_credentials" &&
@@ -124,6 +122,7 @@ export function resolveSkillAuthentication(
     configOverrides = modelProviderConfigOverride(overrides);
   }
   return {
+    overrides,
     config,
     authentication,
     provider,

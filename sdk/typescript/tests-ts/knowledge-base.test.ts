@@ -53,12 +53,13 @@ async function document(name: string, contents: string | Uint8Array) {
   return source(await temporaryDirectory(), name, contents);
 }
 
-function docxBody(body: string): Uint8Array {
-  return zipSync({
-    "word/document.xml": strToU8(
-      `<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}</w:body></w:document>`,
-    ),
-  });
+function docxBody(body: string, utf16Order?: "LE" | "BE"): Uint8Array {
+  const xml = `<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}</w:body></w:document>`;
+  const bytes = utf16Order
+    ? Buffer.from("\uFEFF" + xml, "utf16le")
+    : Buffer.from(xml);
+  if (utf16Order === "BE") bytes.swap16();
+  return zipSync({ "word/document.xml": bytes });
 }
 
 function pdfContent(operators: string, form?: string): Uint8Array {
@@ -295,6 +296,17 @@ test("preserves PDF line breaks and separates words in a form", async () => {
   ]);
 });
 
+test.each(["LE", "BE"] as const)(
+  "reads UTF-16%s DOCX document XML",
+  async (order) => {
+    const path = await document(
+      "guide.docx",
+      docxBody("<w:p><w:r><w:t>Résumé &amp; 東京 📘</w:t></w:r></w:p>", order),
+    );
+    expect(await documents(path)).toEqual(["Résumé & 東京 📘\n"]);
+  },
+);
+
 test.each([
   [
     "ordinary and positional tabs, breaks, hyphens and paragraph tab stops",
@@ -366,7 +378,8 @@ test.each([
     "field markers in hidden runs",
     '<w:p xmlns:x="urn:extension"><w:r><w:rPr><w:vanish/></w:rPr><w:fldChar fldCharType="begin"><w:fldData>QUJD</w:fldData></w:fldChar></w:r>' +
       "<w:r><w:instrText>AUTHOR</w:instrText></w:r>" +
-      '<w:r><w:rPr><w:vanish/></w:rPr><w:fldChar x:fldCharType="begin" w:fldCharType="separate"/></w:r>' +
+      '<w:r><w:rPr><w:vanish/></w:rPr><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">' +
+      '<mc:Choice Requires="x"/><mc:Fallback><w:fldChar x:fldCharType="begin" w:fldCharType="separate"/></mc:Fallback></mc:AlternateContent></w:r>' +
       "<w:r><w:t>Policy owner</w:t></w:r>" +
       '<w:r><w:rPr><w:vanish/></w:rPr><w:fldChar w:fldCharType="end"/></w:r>' +
       "<w:r><w:t>.</w:t></w:r></w:p>",
@@ -637,6 +650,11 @@ test.each([
   [
     "incomplete.docx",
     zipSync({ "README.md": strToU8("not DOCX") }),
+    "Cannot extract text from knowledge base DOCX",
+  ],
+  [
+    "invalid-utf16.docx",
+    docxBody("<w:p><w:r><w:t>\uD800</w:t></w:r></w:p>", "LE"),
     "Cannot extract text from knowledge base DOCX",
   ],
   [

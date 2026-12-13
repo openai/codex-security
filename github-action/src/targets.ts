@@ -45,7 +45,7 @@ export function gitEnvironment(): NodeJS.ProcessEnv {
 }
 async function gitResult(repository: string, args: string[], acceptedExitCodes = [0]): Promise<ProcessResult> {
   const result = await runProcess('/usr/bin/git', [
-    '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false',
+    '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', '-c', 'core.warnAmbiguousRefs=true',
     '-c', 'credential.helper=', '-c', 'core.askPass=/bin/false', ...args,
   ], { cwd: repository, env: gitEnvironment(), timeoutMs: 30_000 });
   if (!acceptedExitCodes.includes(result.exitCode) || result.timedOut || result.interrupted || result.signal)
@@ -56,7 +56,11 @@ export async function git(repository: string, args: string[]): Promise<string> {
   return (await gitResult(repository, args)).stdout;
 }
 async function commit(repository: string, value: string): Promise<string> {
-  const sha = (await git(repository, ['rev-parse', '--verify', '--end-of-options', `${value}^{commit}`])).trim();
+  const result = await gitResult(repository, ['rev-parse', '--verify', '--end-of-options', `${value}^{commit}`]);
+  // Git can exit successfully after choosing a tag over a branch of the same name.
+  if (/\bis ambiguous\b/.test(result.stderr))
+    throw new Error('Git revision is ambiguous. Use a full ref name or commit ID.');
+  const sha = result.stdout.trim();
   if (!SHA.test(sha)) throw new Error('Git revision did not resolve to a commit ID.');
   return sha;
 }

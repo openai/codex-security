@@ -1,7 +1,7 @@
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { isRecord, safeSourcePath, assertSafeSarif } from './sarif.ts';
+import { isRecord, safeSourcePath, parseSarif } from './sarif.ts';
 
 export type Severity = 'critical' | 'high' | 'medium' | 'low' | 'informational';
 export type ScanStatus = 'completed' | 'failed' | 'skipped';
@@ -19,6 +19,7 @@ export interface ResultOptions {
   stdout: string;
   resultsDirectory: string;
   scannedSha: string;
+  diffBase?: string;
   exitCode: number | null;
   executionFailed?: boolean;
   publishable: boolean;
@@ -31,11 +32,13 @@ export interface ResultPaths {
   sarifPath: string;
 }
 export interface ScanResults {
+  reportIdentity?: {id: string; status: string; target: unknown};
   scanStatus: ScanStatus;
   policyStatus: PolicyStatus;
   reportStatus: ReportStatus;
   findings: Finding[];
   scopeLimitations?: string[];
+  deferredCount?: number;
   counts?: Record<Severity, number>;
   usage?: { input_tokens: number; cached_input_tokens: number; output_tokens: number };
   estimatedCost?: number;
@@ -97,15 +100,13 @@ export async function readReportFile(root: string, name: string): Promise<Buffer
   return processReportFile(root, name);
 }
 
-async function prepareSarif(root: string): Promise<void> {
+async function prepareSarif(root: string, scanId: string): Promise<void> {
   await processReportFile(root, 'exports/results.sarif', (bytes) => {
-    const sarif: unknown = JSON.parse(bytes.toString('utf8'));
-    assertSafeSarif(sarif);
+    const sarif = parseSarif(bytes);
     // Migrate older CLI scan IDs so upload-sarif can assign the workflow category.
-    if (!isRecord(sarif) || !Array.isArray(sarif.runs)) return;
     let changed = false;
     for (const run of sarif.runs) {
-      if (!isRecord(run) || run.automationDetails === undefined) continue;
+      if (run.automationDetails === undefined) continue;
       const details = run.automationDetails;
       if (isRecord(details) && typeof details.id === 'string') {
         const properties = isRecord(run.properties) ? run.properties : {};
@@ -114,6 +115,11 @@ async function prepareSarif(root: string): Promise<void> {
       }
       delete run.automationDetails;
       changed = true;
+    }
+    for (const run of sarif.runs) {
+      if (!isRecord(run) || !isRecord(run.properties)) continue;
+      const id = run.properties.codexSecurityScanId;
+      if (id !== undefined && id !== scanId) throw new Error('SARIF scan ID does not match the manifest.');
     }
     if (changed) return Buffer.from(JSON.stringify(sarif));
   });
@@ -141,10 +147,16 @@ export async function analyzeResults(options: ResultOptions): Promise<ScanResult
     result.errors.push('CLI report directory does not match the private output directory.');
     return result;
   }
-  const target = value.manifest.scan.target;
-  const revision = target.kind === 'git_diff' ? target.headRevision : target.kind === 'git_revision' ? target.revision : undefined;
-  if (revision !== options.scannedSha) {
-    result.errors.push('CLI scan revision does not match the requested checkout commit.');
+  const {id, status, target} = value.manifest.scan;
+  if (typeof id !== 'string' || !id || value.findings.scanId !== id || (value.coverage && value.coverage.scanId !== id)) {
+    result.errors.push('CLI scan reports do not identify the same scan.');
+    return result;
+  }
+  const matches = options.diffBase === undefined
+    ? target.kind === 'git_revision' && target.revision === options.scannedSha
+    : target.kind === 'git_diff' && target.baseRevision === options.diffBase && target.headRevision === options.scannedSha;
+  if (!matches) {
+    result.errors.push('CLI scan revision does not match the requested checkout commit or diff range.');
     return result;
   }
   try {
@@ -160,20 +172,34 @@ export async function analyzeResults(options: ResultOptions): Promise<ScanResult
     result.errors.push((error as Error).message);
     return result;
   }
+  const deferredCount = value.review?.deferredCount ?? value.manifest.scan.review?.deferredCount;
+  if (Number.isSafeInteger(deferredCount) && deferredCount >= 0) result.deferredCount = deferredCount;
+  else if (Array.isArray(value.coverage?.deferred)) result.deferredCount = value.coverage.deferred.length;
   const limitations = value.manifest.scan.scope?.limitations;
   if (Array.isArray(limitations)) result.scopeLimitations = limitations.filter((item: unknown) => typeof item === 'string');
   result.counts = { critical: 0, high: 0, medium: 0, low: 0, informational: 0 };
   for (const finding of result.findings) result.counts[finding.severity] += 1;
   const usage = value.turn?.usage;
-  result.usage = usage == null ? undefined : {...usage, cached_input_tokens: usage.cached_input_tokens ?? 0};
-  result.estimatedCost = value.cost?.estimatedUsd;
-  result.estimatedCostRange = value.cost?.estimatedUsdRange;
+  if (usage != null) {
+    const {input_tokens, cached_input_tokens, output_tokens} = usage;
+    if ([input_tokens, cached_input_tokens, output_tokens].every(count => Number.isSafeInteger(count) && count >= 0) &&
+        cached_input_tokens <= input_tokens) {
+      result.usage = {input_tokens, cached_input_tokens, output_tokens};
+    }
+  }
+  const estimate = value.cost?.estimatedUsd;
+  const range = value.cost?.estimatedUsdRange;
+  if (Number.isFinite(estimate) && estimate >= 0) result.estimatedCost = estimate;
+  if (Number.isFinite(range?.min) && range.min >= 0 &&
+      (range.max === null || (Number.isFinite(range.max) && range.max >= range.min)))
+    result.estimatedCostRange = range;
+  result.reportIdentity = {id, status, target};
   result.paths = {resultsDirectory: options.resultsDirectory, manifestPath: join(options.resultsDirectory, 'scan-manifest.json'),
     jsonPath: join(options.resultsDirectory, 'findings.json'), coveragePath: value.coverage ? join(options.resultsDirectory, 'coverage.json') : '', sarifPath: ''};
   const warnings: string[] = value.warnings ?? [];
   // Execution and severity-policy outcomes come from the CLI, not coverage notes.
   // Target-change warnings still prevent publication of a changed checkout.
-  if (options.executionFailed || value.manifest.scan.status !== 'completed' || warnings.length > 0 ||
+  if (options.executionFailed || status !== 'completed' || warnings.length > 0 ||
       (options.exitCode !== 0 && options.exitCode !== 1)) {
     result.errors.push('CLI did not complete successfully. See the CLI diagnostics.');
   } else {
@@ -185,9 +211,9 @@ export async function analyzeResults(options: ResultOptions): Promise<ScanResult
   if (value.sarifPath != null) {
     try {
       if (value.sarifPath !== sarifPath) throw new Error('SARIF path is outside the expected report location.');
-      await prepareSarif(options.resultsDirectory);
+      await prepareSarif(options.resultsDirectory, value.manifest.scan.id);
       result.paths.sarifPath = sarifPath;
-    } catch { result.errors.push('SARIF report is missing, unsafe, or unreadable.'); }
+    } catch { result.errors.push('SARIF report is missing, unsafe, unreadable, or from a different scan.'); }
   }
   result.reportStatus = result.paths.sarifPath ? 'ready' : 'partial';
   result.sarifUploadReady = result.scanStatus === 'completed' && result.reportStatus === 'ready' && options.publishable;

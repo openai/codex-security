@@ -4,12 +4,15 @@ import { delimiter, dirname, join } from "node:path";
 import { PluginBootstrapError } from "./errors.js";
 import { campaignExecutable } from "./trusted-executable.js";
 
+/** Build a Codex environment without the local embeddings credential. */
 export function definedEnvironment(
   environment: Readonly<NodeJS.ProcessEnv>,
 ): Record<string, string> {
   return Object.fromEntries(
     Object.entries(environment).filter(
-      (entry): entry is [string, string] => entry[1] !== undefined,
+      (entry): entry is [string, string] =>
+        entry[1] !== undefined &&
+        entry[0].toUpperCase() !== "CODEX_SECURITY_EMBEDDINGS_API_KEY",
     ),
   );
 }
@@ -31,6 +34,17 @@ export async function nativeCodexLaunch(
       CODEX_CLI_PATH: selected.executable,
     }),
   };
+}
+
+export function isBundledExecutable(command: string): boolean {
+  try {
+    return (
+      realpathSync.native(command) ===
+      realpathSync.native(resolveBundledCodexExecutable())
+    );
+  } catch {
+    return false; // An installation may supply only an external launcher.
+  }
 }
 
 export function bundledCodexSdkEnvironment(
