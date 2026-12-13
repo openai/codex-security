@@ -112,6 +112,8 @@ function runHelper(): void {
       "Usage: store-dedupe-groups\nReads a JSON object from stdin with an absolute stateDirectory and payload.groups containing arrays of finding IDs.",
     "list-dedupe-groups":
       "Usage: list-dedupe-groups\nReads a JSON object from stdin with an absolute stateDirectory and payload.findingId.",
+    "list-findings":
+      "Usage: list-findings\nReads stateDirectory, payload.scanId and page filters from JSON on stdin. Lists finding previews or returns requiresPython for unsupported history.",
     "list-global-findings":
       "Usage: list-global-findings\nReads stateDirectory and finding filters from JSON on stdin. Lists indexed findings or returns requiresPython for unsupported history.",
     "list-repositories":
@@ -122,6 +124,12 @@ function runHelper(): void {
       "Usage: rename-scan\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId and name. Changes only the scan's display name.",
     "get-scan-feedback":
       "Usage: get-scan-feedback\nReads stateDirectory and payload.scanId from JSON on stdin. Returns reviewed false positives or requiresPython for unsupported history.",
+    "get-scan":
+      "Usage: get-scan\nReads stateDirectory, payload.scanId, occurrenceId and includeCoverageDetails from JSON on stdin. Returns plain saved scan context or requiresPython.",
+    "get-scan-progress":
+      "Usage: get-scan-progress\nReads stateDirectory and payload.scanId from JSON on stdin. Returns current progress.",
+    "update-progress":
+      "Usage: update-progress\nReads stateDirectory and a modelUpdate payload from JSON on stdin. Deep Scan writes require Python.",
     "get-scan-recipe":
       "Usage: get-scan-recipe\nReads a JSON object from stdin with an absolute stateDirectory and payload.scanId. Returns the saved public launch recipe.",
     "set-scan-thread":

@@ -3479,6 +3479,7 @@ export class CodexSecurity {
           read: async (progressSignal) => {
             const progressOptions = {
               ...workbenchOptions,
+              protectedRoot: session.toolRoots,
               signal: AbortSignal.any([signal, progressSignal]),
             };
             if (trackScopedInventory) {
@@ -4982,6 +4983,7 @@ export class CodexSecurity {
                     {
                       python: session.python,
                       pluginRoot: request.runtime.pluginRoot,
+                      protectedRoot: session.toolRoots,
                       environment,
                     },
                     workbenchArgs("update-progress", {
