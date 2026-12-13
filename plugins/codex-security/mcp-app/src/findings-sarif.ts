@@ -41,19 +41,13 @@ function sortedUnique(values: Iterable<string>) {
 }
 
 function ruleScore(findings: Finding[]) {
-  // GitHub scores each shared rule. Keep the first tied
-  // score, including its integer/float distinction (8 versus 8.0).
+  // GitHub uses one numeric score string for all findings of a rule.
   let max = 0;
-  let decimal = false;
   for (const { severity } of findings) {
     const score = severity.score ?? severityDefaults[severity.level].score;
-    if (score <= max) continue;
-    max = score;
-    decimal = severity.score === undefined || isDecimalField(severity, "score");
+    max = Math.max(max, score);
   }
-  if (max === 0) return undefined;
-  if (max < 1e-4) return max.toExponential().replace(/e-(\d)$/u, "e-0$1");
-  return decimal && Number.isInteger(max) ? max.toFixed(1) : String(max);
+  return max > 0 ? String(max) : undefined;
 }
 
 function rule(id: string, findings: Finding[]) {

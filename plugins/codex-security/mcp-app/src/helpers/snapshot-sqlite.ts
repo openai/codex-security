@@ -1,65 +1,75 @@
 import {
   chmodSync,
   closeSync,
-  copyFileSync,
-  mkdtempSync,
-  rmSync,
   fchmodSync,
   mkdirSync,
   openSync,
+  rmSync,
   statSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname } from "node:path";
 import * as sqlite from "node:sqlite";
-import { expandHome } from "./resolve-security-md";
+import { fsPath, resolvedPathText } from "./helper-files";
 import { encodePosixPath } from "./posix-path";
+import { expandHome } from "./resolve-security-md";
 import { sqliteFilename } from "../windows-path";
 
-// Open the database through SQLite so committed WAL frames are included.
-// Replace the contents in place to preserve aliases to an existing snapshot.
+// Node 22.13 accepts string paths only. Pass native bytes on newer runtimes
+// instead of silently substituting U+FFFD for non-UTF-8 POSIX filenames.
+function filename(path: string) {
+  if (process.platform === "win32") return sqliteFilename(path);
+  return path.isWellFormed() ? path : encodePosixPath(path);
+}
+
 export async function snapshotSqlite(source: string, destination: string) {
-  const path = expandHome(source, process.env.HOME);
-  const input =
-    process.platform === "win32" ? sqliteFilename(path) : encodePosixPath(path);
-  const output = sqliteFilename(
-    resolve(expandHome(destination, process.env.HOME)),
+  // Resolve links before ".." and give SQLite absolute names, even for a
+  // literal file named ":memory:". The output's parents may not exist yet.
+  const input = filename(
+    resolvedPathText(expandHome(source, process.env.HOME)),
   );
+  const path = resolvedPathText(
+    expandHome(destination, process.env.HOME),
+    false,
+  );
+  const output = filename(path);
   const from = statSync(input, { bigint: true });
   const to = statSync(output, { bigint: true, throwIfNoEntry: false });
   if (from.dev === to?.dev && from.ino === to.ino)
     throw new Error(
       "Destination must not be the same file as source: " + destination,
     );
-  // Node 22.13 accepts string paths only. Preserve non-UTF-8 POSIX
-  // filenames on newer runtimes that accept native filename bytes.
-  const filename =
-    Buffer.isBuffer(input) && input.toString() === path ? path : input;
-  const db = new sqlite.DatabaseSync(filename, { readOnly: true });
+  const backup = sqlite.backup;
+  if (!backup && to)
+    throw new Error(
+      "Replacing an existing snapshot requires sqlite.backup. Choose a new destination.",
+    );
+  if (!backup && typeof output !== "string")
+    throw new Error("VACUUM INTO requires a UTF-8 destination path.");
+
+  const db = new sqlite.DatabaseSync(input, { readOnly: true });
   try {
-    mkdirSync(dirname(output), { recursive: true });
+    mkdirSync(fsPath(dirname(path)), { recursive: true });
     if (!to) {
-      const fd = openSync(output, "a", 0o600);
+      const fd = openSync(output, "wx", 0o600);
       try {
         fchmodSync(fd, 0o600);
       } finally {
         closeSync(fd);
       }
     }
-    if (typeof sqlite.backup === "function") {
-      await sqlite.backup(db, output);
+    if (backup) {
+      await backup(db, output);
+      chmodSync(output, 0o600);
     } else {
-      // Node 22.13 predates sqlite.backup. VACUUM INTO also sees committed
-      // WAL frames. Finish the snapshot before touching an existing output.
-      const directory = mkdtempSync(join(dirname(output), ".snapshot-"));
+      // On Node 22.13, VACUUM INTO reads committed WAL frames. Only use a
+      // fresh destination so an existing database's WAL cannot shadow it.
       try {
-        const temporary = join(directory, "snapshot.db");
-        db.prepare("VACUUM INTO ?").run(temporary);
-        copyFileSync(temporary, output);
-      } finally {
-        rmSync(directory, { recursive: true, force: true });
+        db.prepare("VACUUM INTO ?").run(output);
+      } catch (error) {
+        rmSync(output, { force: true });
+        throw error;
       }
     }
-    chmodSync(output, 0o600);
   } finally {
     db.close();
   }
