@@ -217,7 +217,9 @@ SDK callers can receive the same events through `onDiagnostic`. Observer
 failures do not interrupt reviews or discard completed results.
 
 Models must submit a validated decision. Invalid output and eligible transient
-failures are retried automatically; HTTP retries honor `Retry-After`.
+failures are retried automatically; HTTP retries honor `Retry-After`. For an absolute
+retry time, the SDK measures the delay from the response’s `Date` header when
+valid and falls back to the local clock otherwise.
 
 Cancellation, authentication/configuration errors, permanent HTTP errors, and
 required-source-access blockers are not retried. Refusals are not retried or
