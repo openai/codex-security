@@ -11,6 +11,7 @@ export {
   isSealedExport,
   digestSealedScanFiles,
   loadSealedContract,
+  matchesSavedArtifact,
   readSealedScanFile,
   requireSealedScanFile,
 } from "./src/sealed-contract.js";
