@@ -3027,10 +3027,9 @@ export async function main(
     id === "latest"
       ? (await latestScans(1, status, { preferWorktree: true }))?.[0]?.scanId
       : id;
-  type MatchingCliOptions = ModelCliOptions & { force?: boolean };
   const runMatching = async (
     operation: (options: ScanComparisonOptions) => Promise<JsonObject>,
-    selection: MatchingCliOptions,
+    selection: ModelCliOptions,
   ): Promise<JsonObject> => {
     const controller = new AbortController();
     const removeListeners = listenForAbort(dependencies, controller, (signal) =>
@@ -3078,20 +3077,21 @@ export async function main(
   const matchScanPair = async (
     beforeId: string,
     afterId: string,
-    selection: MatchingCliOptions,
+    selection: z.infer<typeof MATCHING_OPTIONS> & { skipModel?: boolean },
   ): Promise<JsonObject> =>
     runMatching(async (options) => {
+      const { force, skipModel } = selection;
       const { matchingCached, matchingInputs, ...comparison } =
         await dependencies.runWorkbench(
           workbenchArgs("compare-scans", {
             beforeScanId: beforeId,
             afterScanId: afterId,
-            includeMatchingInputs: selection.force ? true : "if-missing",
+            includeMatchingInputs: skipModel ? false : force || "if-missing",
           }),
           undefined,
           options.signal,
         );
-      if (matchingCached && !selection.force) return comparison;
+      if (skipModel || (matchingCached && !force)) return comparison;
       const { saveIfMissing, expectedReverseHash } = comparison;
       const input = matchingInputs as JsonObject & ScanComparisonInput;
       const matching = await dependencies.matchFindings(input, options);
@@ -3101,9 +3101,9 @@ export async function main(
           beforeScanId: beforeId,
           afterScanId: afterId,
           matchesJsonStdin: true,
-          saveIfMissing: saveIfMissing === true && !selection.force,
+          saveIfMissing: saveIfMissing === true && !force,
           expectedReverseHash:
-            !selection.force && typeof expectedReverseHash === "string"
+            !force && typeof expectedReverseHash === "string"
               ? expectedReverseHash
               : undefined,
         }),
@@ -3764,9 +3764,19 @@ export async function main(
           "Later saved scan identifier (default: latest completed).",
         ),
       }),
-      options: MATCHING_OPTIONS,
+      options: MATCHING_OPTIONS.extend({
+        skipModel: optInFlag(
+          "Use finding IDs and saved matches without calling a model or saving new decisions.",
+        ),
+      }),
       output: z.record(z.string(), z.unknown()).optional(),
       async run({ args, format, options }) {
+        const { skipModel, force, model, effort } = options;
+        if (skipModel && (force || model || effort)) {
+          throw new CodexSecurityError(
+            "--skip-model cannot be combined with --force, --model, or --effort.",
+          );
+        }
         let { beforeId, afterId } = args;
         if (beforeId === undefined) {
           const scans = await latestScans(2);
