@@ -23,7 +23,7 @@ import {
   type WorkbenchCommandOptions,
 } from "./runtime.js";
 
-type TargetRelation = "same-target" | "clone" | "shared-ancestor" | "unrelated";
+type TargetRelation = "same-target" | "clone";
 
 interface ScanTarget {
   id: string;
@@ -522,22 +522,12 @@ async function latestTargets(
       const origin = repositoryOrigin(identity.origin);
       for (const path of paths) {
         signal?.throwIfAborted();
-        if (identity.commonDirectory === null) break;
+        if (identity.commonDirectory === null || identity.relativePath === null)
+          break;
         if (related.has(path)) continue;
         const candidate = await gitHistoryIdentity(path, git, signal);
-        if (candidate.commonDirectory === null) {
-          const enclosing = await gitMarkerRoot(path, signal, "outermost");
-          if (enclosing === null) continue;
-          const ancestor = await gitHistoryIdentity(enclosing, git, signal);
-          if (
-            ancestor.commonDirectory !== null &&
-            (await sameFile(identity.commonDirectory, ancestor.commonDirectory))
-          )
-            related.set(path, "shared-ancestor");
-          continue;
-        }
         if (
-          identity.relativePath === null ||
+          candidate.commonDirectory === null ||
           candidate.relativePath !== identity.relativePath
         )
           continue;
@@ -554,12 +544,11 @@ async function latestTargets(
   const selected: ScanTarget[] = [];
   for (const scan of scans) {
     signal?.throwIfAborted();
-    const relation = related.get(scan.target_path) ?? "unrelated";
+    const relation = related.get(scan.target_path);
     // The caller-scoped workbench can recognize a saved generation after its
     // checkout moves. Related paths also constrain tool discovery.
     if (
-      relation === "same-target" ||
-      relation === "clone" ||
+      relation !== undefined ||
       (caller !== null && scan.repository_generation != null)
     )
       selected.push({ ...scan, relation });

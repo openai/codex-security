@@ -800,11 +800,7 @@ export async function projectSavedModel(
     signal?.throwIfAborted();
     const { dev, ino } = model.scanIdentity;
     await restoreScanArtifact(
-      [
-        resolve(scanDir),
-        String(BigInt.asUintN(64, dev)),
-        String(BigInt.asUintN(64, ino)),
-      ],
+      { directory: resolve(scanDir), dev, ino },
       name,
       model.contents,
       true,

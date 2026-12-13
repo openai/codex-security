@@ -1,6 +1,7 @@
 import { usesScanAdmissions } from "./database";
 import { hash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { dataVersion } from "./transaction";
 import { contractJson } from "../contract-json";
 import {
   prepareScanFinalization,
@@ -29,8 +30,7 @@ export async function backfillLegacyDetails(
   requested: string,
   access: Access = {},
 ) {
-  const version = () => db.prepare("PRAGMA data_version").get()!.data_version;
-  const before = version();
+  const before = dataVersion(db);
   const id =
     access.assignedOccurrence === undefined
       ? resolveScanId(db, requested)
@@ -117,7 +117,7 @@ export async function backfillLegacyDetails(
   try {
     // Do not refresh reports or pin history against changed authorization,
     // occurrence fields, directory ownership or manifest bytes.
-    if (before !== version()) return false;
+    if (before !== dataVersion(db)) return false;
     access.authorize?.(id);
     let versions;
     try {

@@ -1,5 +1,6 @@
 import { hash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { dataVersion } from "./transaction";
 import { parseJson } from "../helpers/json";
 import { SealedContractError } from "../contract-values";
 import { isRecord } from "../record";
@@ -96,8 +97,7 @@ export async function resumeCliScan(
   requested: string,
   allowUnavailable = false,
 ) {
-  const version = () => db.prepare("PRAGMA data_version").get()!.data_version;
-  const before = version();
+  const before = dataVersion(db);
   const id = resolveScanId(db, requested);
   // JSON strings preserve text after embedded NULs on Node 22.
   const query = db.prepare(`SELECT s.*, l.snapshot,p.scope_file_count,
@@ -154,7 +154,7 @@ export async function resumeCliScan(
   if (!checkout || checkout.revision !== scan.target_revision)
     return unavailable(changed);
   const digest = await checkout.digest(String(scan.target_snapshot_digest));
-  if (version() !== before) return unavailable(retry);
+  if (dataVersion(db) !== before) return unavailable(retry);
   if (!alive()) return unavailable(replaced);
   if (!digest || digest !== scan.target_snapshot_digest || !checkout.current())
     return unavailable(changed);
@@ -180,10 +180,10 @@ export async function resumeCliScan(
       publication = await resumePublication(scan);
     } catch (error) {
       const problem = resumeSealProblem(error);
-      if (version() !== before) return unavailable(retry);
+      if (dataVersion(db) !== before) return unavailable(retry);
       return unavailable("Cannot resume sealed scan: " + problem);
     }
-    if (version() !== before) return unavailable(retry);
+    if (dataVersion(db) !== before) return unavailable(retry);
     if (!alive()) return unavailable(replaced);
     if (!publication)
       return unavailable(

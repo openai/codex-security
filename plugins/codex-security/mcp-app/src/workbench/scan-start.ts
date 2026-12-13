@@ -27,7 +27,7 @@ import {
   diffSummary,
   type Setup,
 } from "./setup-inspection";
-import { transaction } from "./transaction";
+import { dataVersion, transaction } from "./transaction";
 import { targetBinding } from "./workspace-setup";
 
 export type ScanStart = Partial<Setup> & {
@@ -269,8 +269,7 @@ async function start(
   command: ScanStartName,
   args: ScanStart,
 ) {
-  const version = () => db.prepare("PRAGMA data_version").get()!.data_version;
-  const before = version();
+  const before = dataVersion(db);
   const saved = command === "start-scan";
   const headless = command === "start-headless-standard-scan";
   const workspaceId = saved
@@ -303,7 +302,7 @@ async function start(
       )
       .get(workspaceId);
   const checkCurrent = () => {
-    if (version() === before) return;
+    if (dataVersion(db) === before) return;
     if (
       workspace &&
       !active() &&

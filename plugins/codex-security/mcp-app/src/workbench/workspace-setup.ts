@@ -24,7 +24,7 @@ import {
   optionalText,
   type Setup,
 } from "./setup-inspection";
-import { transaction } from "./transaction";
+import { dataVersion, transaction } from "./transaction";
 
 type Inspected = NonNullable<Awaited<ReturnType<typeof inspectSetup>>>;
 
@@ -391,9 +391,7 @@ export async function workspaceCommand(
   return withWorkbenchDatabase(path, { deferred: true }, async (database) => {
     // Run Git probes in a read snapshot, without blocking progress writers.
     // Never write against a different set of checkout or workspace records.
-    const version = () =>
-      database.prepare("PRAGMA data_version").get()!.data_version;
-    const before = version();
+    const before = dataVersion(database);
     database.exec("BEGIN");
     let prepared;
     try {
@@ -412,7 +410,7 @@ export async function workspaceCommand(
       };
     }
     return transaction(database, "BEGIN IMMEDIATE", () => {
-      if (version() !== before)
+      if (dataVersion(database) !== before)
         throw new Error(
           "Codex Security setup changed while it was being saved. Try again.",
         );

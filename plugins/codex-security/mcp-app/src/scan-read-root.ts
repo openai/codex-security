@@ -343,11 +343,6 @@ export function openScanReadRoot(
   }
 
   return {
-    restorationIds() {
-      const { dev, ino } = verify();
-      // Node's bigint stats can represent unsigned inode numbers as negative.
-      return [dev, ino].map((id) => String(BigInt.asUintN(64, id)));
-    },
     // Both methods take validated portable relative paths.
     readOptionalDirectory(relativePath: string) {
       try {
@@ -685,23 +680,24 @@ export function scanRestorationIdentity(path: string) {
   if (!path.isWellFormed() || resolve(path) !== path) return null;
   const root = openScanReadRoot(path, true);
   try {
-    return [path, ...root.restorationIds()];
+    const { dev, ino } = root.verify();
+    return { directory: path, dev, ino };
   } finally {
     root.close();
   }
 }
 
 export async function restoreScanArtifact(
-  [directory, device, inode]: readonly [string, string, string],
+  expected: { directory: string; dev: bigint; ino: bigint },
   relativePath: string,
   contents: Uint8Array,
   ownerReadWrite = false,
 ) {
   const name = portableRelativePath(relativePath, "scan-local output");
-  const reader = openScanReadRoot(directory, true);
+  const reader = openScanReadRoot(expected.directory, true);
   try {
-    const [dev, ino] = reader.restorationIds();
-    if (dev !== device || ino !== inode)
+    const { dev, ino } = reader.verify();
+    if (dev !== expected.dev || ino !== expected.ino)
       throw new Error(
         "Scan directory changed after artifact restoration setup.",
       );

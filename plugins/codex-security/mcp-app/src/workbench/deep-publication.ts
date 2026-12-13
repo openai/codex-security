@@ -3,7 +3,7 @@ import { DeepStateUnavailable, type failDeepScan } from "./deep-coordinator";
 import { prepareDeepDeadline } from "./deep-deadline";
 import type { finishDeepScan } from "./deep-finish";
 import { prepareRetention, publishAfterStop } from "./scan-retention";
-import { transaction } from "./transaction";
+import { dataVersion, transaction } from "./transaction";
 
 export type DeepPublication = NonNullable<
   ReturnType<typeof finishDeepScan> | ReturnType<typeof failDeepScan>
@@ -18,16 +18,9 @@ export function deferPublication<T>(
   read: () => T,
 ) {
   if (plan.kind === "stopped") {
-    // Persist the cause with the staged manifest. A concurrent writer or
-    // unreadable draft must not leave the failed run appearing active.
-    plan.transition();
     return async () => {
       await publishAfterStop(db, scanId, async () => {
-        const publish = await prepareRetention(db, scanId, {
-          outcome: plan.outcome,
-          message: plan.cause,
-          completedAt: plan.now,
-        });
+        const publish = await prepareRetention(db, scanId, plan);
         if (!publish)
           throw new Error(
             "Saved scan results could not be published or verified.",
@@ -37,8 +30,7 @@ export function deferPublication<T>(
       return transaction(db, "BEGIN", read);
     };
   }
-  const version = () => db.prepare("PRAGMA data_version").get()!.data_version;
-  const before = version();
+  const before = dataVersion(db);
   return async () => {
     const publish = await prepareDeepDeadline(
       db,
@@ -50,7 +42,7 @@ export function deferPublication<T>(
     if (!publish) throw new DeepStateUnavailable();
     db.exec("BEGIN IMMEDIATE");
     try {
-      if (version() !== before) throw new DeepStateUnavailable();
+      if (dataVersion(db) !== before) throw new DeepStateUnavailable();
       // The unsealed checkpoint and coordinator success are one operation.
       await publish((verifyOutputs) => {
         plan.transition();

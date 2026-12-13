@@ -16,7 +16,7 @@ import { directoryContentDigest, checkoutGit } from "./checkout-digest";
 import { prepareTargetCheck } from "./checked-target";
 import { targetWarnings } from "./completion-target";
 import { stripScanText } from "./scan-text";
-import { transaction } from "./transaction";
+import { dataVersion, transaction } from "./transaction";
 import { costWarning, recordedEstimate } from "./usage-schema";
 import { parseUsageJson } from "./usage-values";
 
@@ -327,8 +327,7 @@ export async function findingWorkflow(db: DatabaseSync, payload: unknown) {
     throw new Error("workflowId must be a nonempty string.");
   const { id } = payload;
   const binding = isRecord(payload.binding) ? payload.binding : {};
-  const version = () => db.prepare("PRAGMA data_version").get()!.data_version;
-  const before = payload.replay === true ? version() : undefined;
+  const before = payload.replay === true ? dataVersion(db) : undefined;
   if (payload.replay === true) {
     const id = String(binding.scanId);
     const scan = db
@@ -354,7 +353,7 @@ export async function findingWorkflow(db: DatabaseSync, payload: unknown) {
   if (payload.action === "source") return source(db, payload);
   if (payload.action === "get") return { workflow: read(db, id) };
   return transaction(db, "BEGIN IMMEDIATE", () => {
-    if (payload.replay === true && version() !== before)
+    if (payload.replay === true && dataVersion(db) !== before)
       throw new Error(
         "The saved scan changed during verification. Retry this workflow.",
       );

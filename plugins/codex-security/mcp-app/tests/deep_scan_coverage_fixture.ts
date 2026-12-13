@@ -1,5 +1,6 @@
 import {
   createWorkbenchRunner,
+  createWorkerFixture,
   pluginRoot,
 } from "./workbench-command-fixture.ts";
 import { fileURLToPath } from "node:url";
@@ -261,72 +262,46 @@ export async function publishCoverageFixture(
       : undefined;
   }
   if (acceptedWorkers) {
-    const workers = [];
+    const workerIds = [];
     for (let index = 0; index < acceptedWorkers; index++) {
-      const workerRoot = path.join(
-        run.scanDir,
-        "artifacts",
-        "deep_discovery",
-        "workers",
-        `discovery-${String(index + 1).padStart(4, "0")}`,
+      const worker = await createWorkerFixture(
+        run,
+        `workers/discovery-${String(index + 1).padStart(4, "0")}`,
+        "discovery",
       );
-      const artifactDir = path.join(workerRoot, "output");
-      const worker = {
-        id: randomUUID(),
-        scanId: run.scanId,
-        kind: "discovery" as const,
-        promptPath: path.join(workerRoot, "prompt.md"),
-        artifactDir,
-        attempt: discovery[index].length,
-      };
+      worker.attempt = discovery[index].length;
       for (const _ of discovery[index]) {
-        const archive = await writeAttempt(index, artifactDir);
-        if (archive) await archiveDirectory(artifactDir, archive);
+        const archive = await writeAttempt(index, worker.artifactDir);
+        if (archive) await archiveDirectory(worker.artifactDir, archive);
       }
-      await writeFile(worker.promptPath, "Synthetic discovery prompt.\n");
       for (const status of ["queued", "running", "succeeded"] as const) {
         await store.updateWorker({
           ...worker,
           status,
           ...(status === "succeeded"
-            ? { resultManifestPath: path.join(artifactDir, "result.json") }
+            ? { resultManifestPath: worker.resultPath }
             : {}),
         });
       }
-      workers.push(worker);
+      workerIds.push(worker.id);
     }
-    const artifactDir = path.join(
-      run.scanDir,
-      "artifacts",
-      "deep_discovery",
+    const { id, scanId, resultPath } = await createWorkerFixture(
+      run,
+      "dedup/dedup-0001",
       "dedup",
-      "dedup-0001",
-      "output",
     );
-    const promptPath = path.join(path.dirname(artifactDir), "prompt.md");
-    await mkdir(artifactDir, { recursive: true });
-    await writeFile(promptPath, "Synthetic reducer prompt.\n");
-    const id = randomUUID();
-    const resultManifestPath = path.join(artifactDir, "result.json");
     // Legacy accepted reducers omitted coverage entirely.
-    const findings = acceptedFindings;
-    await writeFile(
-      resultManifestPath,
-      JSON.stringify({ scanId: run.scanId, findings }),
-    );
-    rawSources.set(
-      resultManifestPath,
-      await readFile(resultManifestPath, "utf8"),
-    );
+    const bytes = JSON.stringify({ scanId, findings: acceptedFindings });
+    await writeFile(resultPath, bytes);
+    rawSources.set(resultPath, bytes);
     await store.recordIteration({
       id,
-      scanId: run.scanId,
-      workerIds: workers.map((w) => w.id),
-      resultPath: resultManifestPath,
-      noNewStreak: findings.length ? 0 : workers.length,
+      scanId,
+      workerIds,
+      resultPath,
+      noNewStreak: acceptedFindings.length ? 0 : workerIds.length,
       consecutiveErrors: 0,
     });
-    run = await store.get(run.scanId, threadId);
   }
   let modelCalls = 0;
   const executor = {

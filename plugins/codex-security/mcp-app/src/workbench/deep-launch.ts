@@ -20,7 +20,7 @@ import {
 } from "./running-scan";
 import { existingDeepScan, concurrentConfirmation } from "./deep-admission";
 import { deepSetup, inspectSetup, optionalText } from "./setup-inspection";
-import { transaction } from "./transaction";
+import { dataVersion, transaction } from "./transaction";
 
 export const launch = begin.omit({ scanId: true }).extend({
   targetPath: z.string(),
@@ -62,10 +62,9 @@ async function attemptLaunch<T>(
 ) {
   const threadId = optionalText(args.threadId, 512);
   if (!threadId) throw new Error("thread-id is required.");
-  const version = () => db.prepare("PRAGMA data_version").get()!.data_version;
-  const before = version();
+  const before = dataVersion(db);
   const checkCurrent = () => {
-    if (before !== version())
+    if (before !== dataVersion(db))
       throw new RetryStart(
         "The selected scan target changed while the scan was starting. Try again.",
       );

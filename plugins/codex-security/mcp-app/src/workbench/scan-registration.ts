@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readdirSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { dataVersion } from "./transaction";
 import { isWithin } from "../trusted-executable";
 import { insertRunningScan, insertWorkspace, saved } from "./running-scan";
 import { normalizedScanRelativePath } from "../contract-values";
@@ -184,9 +185,7 @@ export async function registerCliScan(path: string, args: Registration) {
 }
 
 async function register(db: DatabaseSync, args: Registration) {
-  const dataVersion = () =>
-    db.prepare("PRAGMA data_version").get()!.data_version;
-  const before = dataVersion();
+  const before = dataVersion(db);
   const { scanDir } = args;
   const inspected = inspectTarget(args.repository, db);
   const repository = inspected.target.targetPath;
@@ -263,7 +262,7 @@ async function register(db: DatabaseSync, args: Registration) {
     args,
     now,
     (archive) => {
-      if (dataVersion() !== before)
+      if (dataVersion(db) !== before)
         throw new Error(
           "The selected scan target changed while the scan was starting. Try again.",
         );
