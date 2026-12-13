@@ -10,6 +10,7 @@ import {
 } from "./deep-coordinator";
 import { requireUuid, requireClaim, scanOwner } from "./scan-owner";
 import { prepareRetention, stoppedContext } from "./scan-retention";
+import { savedWorkers } from "./worker-observation";
 
 const recover = z.strictObject({ scanId: z.string() });
 const preserve = recover.extend({
@@ -91,13 +92,14 @@ export async function recoverResults(
     const version = () => db.prepare("PRAGMA data_version").get()!.data_version;
     const before = version();
     const owner = authorize(db, scanId, parsed.data, recovering);
-    if (
-      db.prepare("SELECT 1 FROM deep_scan_workers WHERE scan_id=?").get(scanId)
-    )
-      return defer;
     const scan = completionScan(db, scanId);
     try {
-      requireEmptyDrafts(db, scanId, String(scan.scan_dir), []);
+      requireEmptyDrafts(
+        db,
+        scanId,
+        String(scan.scan_dir),
+        savedWorkers(db, scanId),
+      );
       if (recovering)
         throw new Error(
           "No saved stopped-scan results were available to recover.",
