@@ -1861,6 +1861,8 @@ export async function prepareScanArtifactRestorer(
 ): Promise<ScanArtifactRestorer> {
   let helperPath: string;
   let restoreNative: ScanArtifactRestorer["restore"] | undefined;
+  let root: string;
+  const loadHelper = () => contractHelper(root).catch(() => null);
   let identity: [canonicalPath: string, dev: string, ino: string];
   async function run(args: string[], contents?: Uint8Array) {
     const setup = contents === undefined;
@@ -1882,7 +1884,7 @@ export async function prepareScanArtifactRestorer(
   }
   try {
     // Recovery uses the SDK-owned writer, even if the scan selected a custom plugin.
-    const root = await bundledPluginRoot();
+    root = await bundledPluginRoot();
     helperPath = join(root, "scripts/finalize_scan_contract.py");
     // Bind the writer before a follow-up can change sealed files. Never
     // switch interpreters after attempting to replace an artifact.
@@ -1893,10 +1895,7 @@ export async function prepareScanArtifactRestorer(
         () => true,
         () => false,
       ));
-    const helper =
-      native || purpose === "publish"
-        ? await contractHelper(root).catch(() => null)
-        : null;
+    const helper = native || purpose === "publish" ? await loadHelper() : null;
     throwIfSignalAborted(options.signal);
     const supportsNative =
       native && typeof helper?.restoreScanArtifact === "function";
@@ -1931,8 +1930,12 @@ export async function prepareScanArtifactRestorer(
   return {
     async restore(relativePath, contents) {
       try {
-        if (restoreNative) await restoreNative(relativePath, contents);
-        else await run([...identity, relativePath], contents);
+        if (restoreNative) return await restoreNative(relativePath, contents);
+        const reader = process.platform === "linux" ? await loadHelper() : null;
+        const matches = await reader
+          ?.matchesSavedArtifact?.(identity, relativePath, contents)
+          .catch(() => false);
+        if (!matches) await run([...identity, relativePath], contents);
       } catch (error) {
         throw new OutputDirectoryError(
           "Could not safely restore a completed scan artifact.",

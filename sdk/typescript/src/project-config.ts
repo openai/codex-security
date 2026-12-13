@@ -155,7 +155,10 @@ export async function readProjectConfig(
   let text: string;
   try {
     path = await resolveConfigParent(path);
-    text = await readFile(path, "utf8");
+    const bytes = await readFile(path);
+    if (!isUtf8(bytes))
+      throw new Error("Project configuration must be valid UTF-8.");
+    text = bytes.toString("utf8");
   } catch (error) {
     throw new ConfigurationError(
       `Cannot read project configuration at ${path}: ${errorMessage(error)}`,
