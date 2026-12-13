@@ -7,10 +7,11 @@ import { test, type TestContext } from "node:test";
 import { importSource } from "./import-module.ts";
 import { finding, apiSurface } from "./scan-draft-fixture.ts";
 import {
-  createWorkbenchFixture,
   createWorkerFixture,
   writePrivateFile,
   pluginRoot,
+  createDeepScan,
+  insertWorker,
 } from "./workbench-command-fixture.ts";
 const { deepScanCommand } = await importSource("src/workbench/deep-state.ts");
 const { completionCommand } = await importSource(
@@ -56,31 +57,17 @@ test("deadline checkpoints accept omitted bound paths but reject conflicting sco
 });
 
 async function fixture(t: TestContext, reduced = true) {
-  const { command, request, openDatabase, state } =
-    await createWorkbenchFixture(t);
-  const { deepScan: run } = await command("begin-deep-scan", request);
-  const { scanId, scanDir } = run;
+  const run = await createDeepScan(t);
+  const { scanId, scanDir, state, db } = run;
   const file = (name: string) => join(scanDir, name);
-  const db = openDatabase();
-  const add =
-    db.prepare(`INSERT INTO deep_scan_workers(id,scan_id,kind,status,artifact_dir,prompt_path,attempt,created_at,updated_at)
-    SELECT ?,scan_id,?,?,?,?,?,updated_at,updated_at FROM deep_scan_runs WHERE scan_id=?`);
   if (reduced) {
     const w = await createWorkerFixture(run, "accepted", "dedup");
-    add.run(w.id, "dedup", "succeeded", w.artifactDir, w.promptPath, 1, scanId);
+    insertWorker(db, w, "succeeded");
   }
   const originals = new Map<string, string>();
   async function worker(label: string, archived = false) {
     const w = await createWorkerFixture(run, label, "discovery");
-    add.run(
-      w.id,
-      "discovery",
-      "canceled",
-      w.artifactDir,
-      w.promptPath,
-      archived ? 2 : 1,
-      scanId,
-    );
+    insertWorker(db, w, "canceled", archived ? 2 : 1);
     const output = archived
       ? join(dirname(w.artifactDir), "attempts/attempt-1")
       : w.artifactDir;

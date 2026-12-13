@@ -455,7 +455,7 @@ export async function prepareScanFinalization(
       if (options.recoverUnsealed) {
         const { recoverUnsealedCoverage } =
           await import("./workbench/retained-coverage");
-        await recoverUnsealedCoverage(coverage, scanDir, warnings, discarded);
+        recoverUnsealedCoverage(coverage, scanDir, warnings, discarded);
       }
       populateReview(scan, coverage);
       if (options.recoverUnsealed || !("hardening" in scan)) {

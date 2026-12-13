@@ -644,6 +644,29 @@ test("moving a task stops blocking its former surface", async (t) => {
   assert.deepEqual(new Set(reviewState.surfaces), new Set([done, second]));
 });
 
+test("late progress after a terminal draft recovers an unnamed task only once", async (t) => {
+  const f = await fixture(t, "standard");
+  await f.writeReviewState({}, true);
+  await dateDraftFiles(f.root, 100);
+  await f.checkpoint(f.draft({ deferred: [generic] }));
+  const { input } = await draftApi.recoverSavedDraft(f.context, []);
+  assert.deepEqual(input.reviewState.deferred, [
+    { ...generic, id: "deferred-e08d2c674d5bfc89" },
+  ]);
+});
+
+test("recovery assigns the newest candidate task its ID without reopening stale work", async (t) => {
+  const f = await fixture(t, "standard");
+  const task = { candidateId: "C", reason: "review current change" };
+  await f.checkpoint(
+    f.draft({ deferred: [{ ...task, id: "C", reason: "previous" }] }),
+  );
+  await dateDraftFiles(f.root, 100);
+  await f.checkpoint(f.draft({ deferred: [task] }));
+  const { input } = await draftApi.recoverSavedDraft(f.context, []);
+  assert.deepEqual(input.reviewState.deferred, [{ ...task, id: "C" }]);
+});
+
 test("standard: a legacy ID-less checkpoint retains one closable task through host snapshots", async (t) => {
   const f = await fixture(t, "standard");
   await f.checkpoint(f.draft({ deferred: [generic] }));

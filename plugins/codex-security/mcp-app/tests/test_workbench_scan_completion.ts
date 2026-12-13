@@ -11,8 +11,10 @@ import {
 import { join } from "node:path";
 import { test } from "node:test";
 import { importSource } from "./import-module.ts";
+import { readJson } from "./support/json.ts";
 import {
   pluginRoot,
+  createDeepScan,
   createWorkbenchFixture,
 } from "./workbench-command-fixture.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
@@ -28,54 +30,18 @@ test(
     const {
       targetPath: repository,
       state,
-      scanRoot,
+      registerDraft,
       command,
       openDatabase,
     } = await createRepositoryHistory(t);
-    const scanDir = join(scanRoot, "standard");
-    await mkdir(scanDir, { recursive: true, mode: 0o700 });
-    const { scanId, contract } = await command(
-      "register-cli-scan",
-      { repository, scanDir, registrationJsonStdin: true },
-      JSON.stringify({
-        recipe: {
-          repository,
-          config: {},
-          mode: "standard",
-          target: { kind: "paths", paths: ["fixture.py"] },
-        },
-        surface: "sdk",
-      }),
-    );
+    const { scanId, scanDir, contract, findings, manifest } =
+      await registerDraft("standard");
     const db = openDatabase();
     const native = async (
       command: "complete-scan" | "prepare-scan-completion",
       extra = {},
     ) =>
       completionCommand(db, state, command, { scanId, ...extra }, pluginRoot);
-    const { findings } = JSON.parse(
-      await readFile(
-        join(pluginRoot, "examples/completed-scan/findings.json"),
-        "utf8",
-      ),
-    );
-    findings[0].locations[0].path = "fixture.py";
-    const manifest = join(scanDir, "scan-manifest.json");
-    await writeFile(
-      join(scanDir, "findings.json"),
-      JSON.stringify({ findings }),
-    );
-    await writeFile(
-      manifest,
-      JSON.stringify({
-        scan: {
-          target: { kind: contract.target.allowedKinds[0] },
-          scope: { includePaths: ["fixture.py"], excludePaths: [] },
-          mode: "scoped_path",
-          reviewState: { surfaces: [], deferred: [] },
-        },
-      }),
-    );
     await writeFile(
       join(scanDir, "scoped-source-input.receipt.json"),
       JSON.stringify({ scanId, repository, count: 3 }),
@@ -187,15 +153,12 @@ test(
   async (t) => {
     const {
       targetPath: repository,
-      state,
-      request,
       command,
-      openDatabase,
-    } = await createWorkbenchFixture(t);
-    const {
-      deepScan: { scanId, scanDir },
-    } = await command("begin-deep-scan", request);
-    const db = openDatabase();
+      state,
+      scanId,
+      scanDir,
+      db,
+    } = await createDeepScan(t);
     db.prepare("UPDATE scans SET recipe_json=? WHERE id=?").run(
       JSON.stringify({
         repository,
@@ -283,52 +246,15 @@ test(
   async (t) => {
     const {
       targetPath: repository,
-      state,
-      scanRoot,
       command,
+      state,
       openDatabase,
-      runWorkbench,
+      registerTypedDraft,
     } = await createWorkbenchFixture(t);
-    const { finding } = await import("./scan-draft-fixture.ts");
-    const { recordCodexSecurityScanDraftViaWorkbench } = await importSource(
-      "src/artifact-scan-draft.ts",
-    );
-    const scanDir = join(scanRoot, "typed");
-    await mkdir(scanDir, { recursive: true, mode: 0o700 });
-    const { scanId, contract } = await command(
-      "register-cli-scan",
-      { repository, scanDir, registrationJsonStdin: true },
-      JSON.stringify({
-        recipe: {
-          repository,
-          config: {},
-          mode: "standard",
-          target: { kind: "repository", paths: [] },
-        },
-        surface: "sdk",
-      }),
-    );
-    await recordCodexSecurityScanDraftViaWorkbench(
-      {
-        root: scanDir,
-        repoRoot: repository,
-        scanId,
-        layout: "scan",
-        mode: "standard",
-        scope: ".",
-        status: "running",
-        targetRevision: "unversioned",
-        targetContract: contract,
-        pluginRoot,
-      },
-      {
-        scanId,
-        complete: true,
-        findings: [finding("typed", "fixture.py")],
-        reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
-      },
-      runWorkbench,
-    );
+    const { scanDir, scanId } = await registerTypedDraft("typed", {
+      scope: ".",
+      complete: true,
+    });
     const db = openDatabase();
     const files = await readdir(join(scanDir, "checkpoints"));
     const head = await readFile(join(scanDir, "checkpoint-head.json"));
@@ -354,17 +280,15 @@ test(
       await readFile(join(scanDir, "checkpoint-head.json")),
       head,
     );
-    const { scan } = JSON.parse(
-      await readFile(join(scanDir, "scan-manifest.json"), "utf8"),
-    );
+    const { scan } = await readJson(scanDir, "scan-manifest.json");
     const [name] = await readdir(join(scanDir, "source-order"));
-    const { parentContext, sources } = JSON.parse(
-      await readFile(join(scanDir, "source-order", name), "utf8"),
+    const { parentContext, sources } = await readJson(
+      scanDir,
+      "source-order",
+      name,
     );
     assert.equal(scan.preservedCheckpointHeads["."], parentContext.head);
-    const reference = JSON.parse(
-      await readFile(join(scanDir, parentContext.head), "utf8"),
-    );
+    const reference = await readJson(scanDir, parentContext.head);
     assert.equal(reference.checkpoint, JSON.parse(head.toString()).checkpoint);
     for (const file of files) {
       const path = "checkpoints/" + file;

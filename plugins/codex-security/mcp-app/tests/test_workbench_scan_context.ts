@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { parseJson } from "../src/helpers/json.ts";
 import { workbenchArgs } from "../src/workbench-arguments.ts";
-import { helpersPath as helper } from "./support/commands.ts";
+import { bundledWorkbench } from "./support/commands.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 
 test(
@@ -15,13 +14,12 @@ test(
       await createWorkbenchFixture(t);
     assert.throws(
       () =>
-        execFileSync(process.execPath, [helper, "get-scan"], {
-          input: JSON.stringify({
-            stateDirectory: state,
-            payload: { scanId: "deadbeef" },
-          }),
-          stdio: "pipe",
-        }),
+        bundledWorkbench(
+          state,
+          "get-scan",
+          { scanId: "deadbeef" },
+          { stdio: "pipe" },
+        ),
       /scan not found/,
     );
     assert.equal(existsSync(state), false);
@@ -38,13 +36,7 @@ test(
     type Options = { occurrenceId?: string; includeCoverageDetails?: boolean };
     function get(options: Options) {
       return parseJson(
-        execFileSync(process.execPath, [helper, "get-scan"], {
-          encoding: "utf8",
-          input: JSON.stringify({
-            stateDirectory: state,
-            payload: { scanId, ...options },
-          }),
-        }),
+        bundledWorkbench(state, "get-scan", { scanId, ...options }),
       );
     }
     async function compare(options: Options = {}) {

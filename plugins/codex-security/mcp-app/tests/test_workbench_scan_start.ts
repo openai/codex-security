@@ -187,21 +187,9 @@ test(
   "Git submodules must match the recorded commit and have a clean worktree",
   linux,
   async (t) => {
-    const { git, targetPath, request, command } =
+    const { git, commit, targetPath, request, command } =
       await createRepositoryHistory(t);
-    const commit = (...args: string[]) =>
-      git(
-        "-c",
-        "user.name=Fixture",
-        "-c",
-        "user.email=fixture@example.invalid",
-        "commit",
-        "--no-gpg-sign",
-        "-qm",
-        "test",
-        ...args,
-      );
-    commit("--allow-empty");
+    commit("-qm", "test", "--allow-empty");
     git(
       "-c",
       "protocol.file.allow=always",
@@ -211,7 +199,7 @@ test(
       targetPath,
       "vendor/dependency",
     );
-    commit("-a");
+    commit("-qm", "test", "-a");
     const workspaceId = randomUUID();
     const options = {
       workspaceId,

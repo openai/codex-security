@@ -16,7 +16,7 @@ test(
   "scan file fields respect the checkout, manifest seal and saved review independently",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { start, targetPath, command, openDatabase, git } =
+    const { start, targetPath, command, openDatabase, commit } =
       await createRepositoryHistory(t);
     const scanId = await start(targetPath, "2026-06-01T00:00:00Z");
     const db = openDatabase();
@@ -111,17 +111,7 @@ test(
     manifest.scan.review.deferredCount = 2;
     await pin();
     await rm(findingsPath);
-    git(
-      "-c",
-      "user.name=Fixture",
-      "-c",
-      "user.email=fixture@example.invalid",
-      "commit",
-      "--allow-empty",
-      "--no-gpg-sign",
-      "-qm",
-      "changed",
-    );
+    commit("--allow-empty", "-qm", "changed");
     const history = await compare();
     assert.equal(history.remediationAvailable, false);
     assert.equal(history.coverage?.deferredCount, 2);

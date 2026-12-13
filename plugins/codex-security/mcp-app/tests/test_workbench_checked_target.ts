@@ -1,14 +1,10 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { importSource } from "./import-module.ts";
 import { pluginRoot } from "./workbench-command-fixture.ts";
-import {
-  createRepositoryHistory,
-  gitPath,
-} from "./workbench-repository-fixture.ts";
+import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 
 const { getScan } = await importSource("src/workbench/scan-context.ts");
 const { registerCliScan } = await importSource(
@@ -21,6 +17,7 @@ test(
   async (t) => {
     const {
       git,
+      commit,
       targetPath: repository,
       scanRoot,
       state,
@@ -57,13 +54,7 @@ test(
     await writeFile(tracked, "edited despite the index flag\n");
     await assert.rejects(committed.native(), /assume-unchanged changed/);
     await assert.rejects(committed.reference(), /assume-unchanged changed/);
-    assert.equal(
-      execFileSync(gitPath, ["ls-files", "-v", "fixture.py"], {
-        cwd: repository,
-        encoding: "utf8",
-      }),
-      "h fixture.py\n",
-    );
+    assert.equal(git("ls-files", "-v", "fixture.py"), "h fixture.py\n");
     await writeFile(tracked, original);
     git("update-index", "--no-assume-unchanged", "fixture.py");
     const untracked = join(repository, "new.txt");
@@ -75,16 +66,7 @@ test(
     await assert.rejects(local.native(), /contents changed/);
     await assert.rejects(local.reference(), /contents changed/);
     git("add", "new.txt");
-    git(
-      "-c",
-      "user.name=Fixture",
-      "-c",
-      "user.email=test@example.invalid",
-      "commit",
-      "--no-gpg-sign",
-      "-qm",
-      "changed HEAD",
-    );
+    commit("-qm", "changed HEAD");
     await assert.rejects(local.native(), /Repository HEAD changed/);
   },
 );

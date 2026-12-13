@@ -30,6 +30,7 @@ const { scanCoverage } = await importSource(
 );
 const {
   parsePersistedScanDraft,
+  recoverSavedDraft,
   retainRecordedReceiptOwnership,
   recordCodexSecurityWorkerScanDraft,
   saveScanDraftCheckpoint,
@@ -137,7 +138,7 @@ async function recoverCoverage(
   assert.deepEqual(coverage, replay);
   const refs = [...coverage.surfaces[0].receiptRefs];
   const warnings: string[] = [];
-  await recoverUnsealedCoverage(coverage, f.root, warnings, []);
+  recoverUnsealedCoverage(coverage, f.root, warnings, []);
   return { refs, surfaces: coverage.surfaces, warnings };
 }
 
@@ -208,21 +209,30 @@ for (const layout of ["flat", "output"]) {
   });
 }
 
-test("a forged shared owner cannot override a local receipt at direct admission", async () => {
+test("a forged owner cannot override a local receipt at admission or after recovery was frozen", async () => {
   const f = await fixture();
   const ref = "artifacts/evidence.txt";
   await receipt(f.workerRoot, ref, "Local evidence\n");
   await receipt(f.root, ref, "Unrelated shared evidence\n");
-  await writeFile(
-    path.join(f.workerRoot, "result.json"),
-    JSON.stringify(draft([ref], { provenance: { scanReceiptRefs: [ref] } })),
-  );
+  const value = draft([ref], { provenance: { scanReceiptRefs: [ref] } });
+  const contents = JSON.stringify(value);
+  await writeFile(path.join(f.workerRoot, "result.json"), contents);
   const coverage = await f.readCoverage();
   const [projected] = coverage.surfaces;
   assert.deepEqual(projected.receiptRefs, [`${f.prefix}/${ref}`]);
   assert.equal(
     await readFile(path.join(f.root, projected.receiptRefs[0]), "utf8"),
     "Local evidence\n",
+  );
+  await saveScanDraftCheckpoint(f.worker, value);
+  const { input } = await recoverSavedDraft(f.worker, [], {
+    result: { value, contents, modifiedMs: 1 },
+    checkpoints: [],
+    archives: new Map(),
+  });
+  assert.deepEqual(
+    input.reviewState.surfaces[0].receiptRefs,
+    projected.receiptRefs,
   );
 });
 

@@ -56,25 +56,19 @@ function observation(dir: string, input: string, allowHead: boolean) {
       "checkpoint-heads",
       "source-order",
     ]) {
-      try {
-        for (const entry of root.readDirectory(directory)) {
-          const name = entry.name.toString();
-          if (
-            directory !== "checkpoints" ||
-            head === undefined ||
-            !/^[a-f0-9]{64}\.json$/u.test(name)
-          )
-            return;
-          const path = "checkpoints/" + name,
-            time = mtime(path);
-          if (time === undefined)
-            throw new Error(
-              "Saved checkpoint changed after the accepted head.",
-            );
-          checkpoints.set(path, time);
-        }
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      for (const entry of root.readOptionalDirectory(directory)) {
+        const name = entry.name.toString();
+        if (
+          directory !== "checkpoints" ||
+          head === undefined ||
+          !/^[a-f0-9]{64}\.json$/u.test(name)
+        )
+          return;
+        const path = "checkpoints/" + name,
+          time = mtime(path);
+        if (time === undefined)
+          throw new Error("Saved checkpoint changed after the accepted head.");
+        checkpoints.set(path, time);
       }
     }
     let modified = mtime(input);

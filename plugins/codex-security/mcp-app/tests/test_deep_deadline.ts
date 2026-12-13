@@ -10,6 +10,7 @@ import {
   createWorkbenchFixture,
   createWorkerFixture,
   pluginRoot,
+  insertWorker,
 } from "./workbench-command-fixture.ts";
 
 const { deepScanCommand } = await importSource("src/workbench/deep-state.ts");
@@ -74,30 +75,13 @@ for (const stage of [
             },
           }),
         );
-      const add =
-        db.prepare(`INSERT INTO deep_scan_workers(id,scan_id,kind,status,artifact_dir,prompt_path,attempt,created_at,updated_at)
-    SELECT ?,scan_id,?,?,?,?,1,updated_at,updated_at FROM deep_scan_runs WHERE scan_id=?`);
-      add.run(
-        worker.id,
-        "discovery",
-        "canceled",
-        worker.artifactDir,
-        worker.promptPath,
-        scanId,
-      );
+      insertWorker(db, worker, "canceled");
       if (reduced) {
         const dedup = await createWorkerFixture(deepScan, "reduced", "dedup");
-        add.run(
-          dedup.id,
-          "dedup",
-          "succeeded",
-          dedup.artifactDir,
-          dedup.promptPath,
-          scanId,
-        );
+        insertWorker(db, dedup, "succeeded");
       }
       if (setupOnly) {
-        const setup = await createWorkerFixture(deepScan, "setup", "discovery");
+        const setup = await createWorkerFixture(deepScan, "setup", "setup");
         await writeFile(
           setup.resultPath,
           JSON.stringify({
@@ -106,14 +90,7 @@ for (const stage of [
             reviewState: {},
           }),
         );
-        add.run(
-          setup.id,
-          "setup",
-          "succeeded",
-          setup.artifactDir,
-          setup.promptPath,
-          scanId,
-        );
+        insertWorker(db, setup, "succeeded");
       }
       db.prepare(
         "UPDATE deep_scan_runs SET created_at='2000-01-01T00:00:00Z',completion_sequence=?",

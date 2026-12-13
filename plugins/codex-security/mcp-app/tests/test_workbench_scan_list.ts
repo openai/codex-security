@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join, sep } from "node:path";
 import { test } from "node:test";
-import { helpersPath as helper } from "./support/commands.ts";
+import { bundledWorkbench } from "./support/commands.ts";
 import { hash } from "node:crypto";
 import { importSource } from "./import-module.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
@@ -14,12 +13,7 @@ test("The helper and CLI list the same unscoped scan history and pages", async (
   const { command, state, openDatabase, scanRoot, targetPath } =
     await createWorkbenchFixture(t);
   function list(payload: Filters) {
-    return JSON.parse(
-      execFileSync(process.execPath, [helper, "list-scans"], {
-        input: JSON.stringify({ stateDirectory: state, payload }),
-        encoding: "utf8",
-      }),
-    );
+    return JSON.parse(bundledWorkbench(state, "list-scans", payload));
   }
   async function compare(filters: Filters, ids: string[]) {
     const result = list(filters);

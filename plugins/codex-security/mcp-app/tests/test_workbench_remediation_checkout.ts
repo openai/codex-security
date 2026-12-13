@@ -6,7 +6,7 @@ import { chmod, mkdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { importSource } from "./import-module.ts";
-import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
+import { createDeepScan } from "./workbench-command-fixture.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 
 const {
@@ -88,12 +88,7 @@ test(
   "ordinary directory snapshots preserve component order, links, permissions and scan exclusion",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { command, request, targetPath, openDatabase } =
-      await createWorkbenchFixture(t);
-    const {
-      deepScan: { scanId },
-    } = await command("begin-deep-scan", request);
-    const db = openDatabase();
+    const { scanId, db, targetPath } = await createDeepScan(t);
     const excluded = join(targetPath, "nested-output");
     db.prepare("UPDATE scans SET scan_dir=? WHERE id=?").run(excluded, scanId);
     await mkdir(excluded);
@@ -125,12 +120,7 @@ test(
   "patch integrity requires the original bytes under a trusted scan-local path",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { command, request, openDatabase, scanRoot } =
-      await createWorkbenchFixture(t);
-    const {
-      deepScan: { scanId, scanDir },
-    } = await command("begin-deep-scan", request);
-    const db = openDatabase();
+    const { scanId, scanDir, db, scanRoot } = await createDeepScan(t);
     const path = join(scanDir, "saved.diff");
     const patch = Buffer.alloc(100000, 255);
     const digest = "sha256:" + hash("sha256", patch);

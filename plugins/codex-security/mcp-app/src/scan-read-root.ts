@@ -236,6 +236,14 @@ export function openScanReadRoot(path: string, readable = false) {
       return [dev, ino].map((id) => String(BigInt.asUintN(64, id)));
     },
     // Both methods take validated portable relative paths.
+    readOptionalDirectory(relativePath: string) {
+      try {
+        return this.readDirectory(relativePath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+        throw error;
+      }
+    },
     readDirectory(relativePath: string) {
       const parents = [verify()];
       const parts = relativePath.split("/");

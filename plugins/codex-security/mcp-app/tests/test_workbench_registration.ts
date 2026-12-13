@@ -25,6 +25,7 @@ test(
       command,
       openDatabase,
       git,
+      commit,
       state,
     } = await createRepositoryHistory(t);
     const { inspectTarget } = await importSource(
@@ -35,16 +36,7 @@ test(
     );
     const inspected = inspectTarget(repository);
     git("mv", "fixture.py", "renamed.py");
-    git(
-      "-c",
-      "user.name=Fixture",
-      "-c",
-      "user.email=fixture@example.invalid",
-      "commit",
-      "--no-gpg-sign",
-      "-qm",
-      "rename",
-    );
+    commit("-qm", "rename");
     await assert.rejects(
       captureTarget(inspected, []),
       /changed while the scan was starting/,

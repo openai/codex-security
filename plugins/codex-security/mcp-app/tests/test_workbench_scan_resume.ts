@@ -16,6 +16,7 @@ import {
   createWorkbenchFixture,
   pluginRoot,
   writePrivateFile,
+  createDeepScan,
 } from "./workbench-command-fixture.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 
@@ -53,6 +54,7 @@ test(
     const {
       command,
       git,
+      commit,
       state,
       openDatabase,
       scanRoot,
@@ -94,17 +96,7 @@ test(
     // A clean digest is the same across commits. Resume must check HEAD
     // again after the asynchronous digest calculation.
     const pending = resumeCliScan(db, scanId, true);
-    git(
-      "-c",
-      "user.name=Fixture",
-      "-c",
-      "user.email=fixture@example.invalid",
-      "commit",
-      "--allow-empty",
-      "--no-gpg-sign",
-      "-qm",
-      "new head",
-    );
+    commit("--allow-empty", "-qm", "new head");
     assert.match((await pending).unavailable, /revision or contents changed/);
     git("checkout", "--quiet", "--detach", "HEAD~1");
     const extra = join(repository, "new.ts");
@@ -127,15 +119,12 @@ for (const inline of [false, true])
     linux,
     async (t) => {
       const {
+        scanId,
+        scanDir,
         command,
-        openDatabase,
-        request,
+        db,
         targetPath: repository,
-      } = await createWorkbenchFixture(t);
-      const {
-        deepScan: { scanId, scanDir },
-      } = await command("begin-deep-scan", request);
-      const db = openDatabase();
+      } = await createDeepScan(t);
       const compare = async () => {
         const actual = await resumeCliScan(db, scanId, true);
         const expected = await command("get-cli-scan-resume", {

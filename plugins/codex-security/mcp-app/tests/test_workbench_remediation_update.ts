@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { hash, randomUUID } from "node:crypto";
 import {
   existsSync,
@@ -14,40 +13,24 @@ import {
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { bundledMcpUrl } from "./import-module.ts";
-import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
+import { pipedWorkbench } from "./support/commands.ts";
+import { createRemediationHistory } from "./workbench-repository-fixture.ts";
 
-const helper = fileURLToPath(bundledMcpUrl("helpers"));
 type Fields = Record<string, string | number | boolean>;
 
 test(
   "worker updates verify ownership, sealed patch bytes and the exact Git edit",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { start, targetPath, command, state, openDatabase } =
-      await createRepositoryHistory(t);
-    const time = "2026-01-01T00:00:00Z";
-    const id = await start(targetPath, time);
-    const cliDb = openDatabase();
-    cliDb
-      .prepare(
-        `INSERT INTO findings(id,fingerprint,rule_id,identity_anchor,created_at,updated_at)
-    VALUES ('test','key','rule','anchor',?,?)`,
-      )
-      .run(time, time);
-    cliDb
-      .prepare(
-        `INSERT INTO finding_occurrences
-      (id,finding_id,scan_id,title,summary,severity,confidence,remediation,details_json,created_at)
-      VALUES ('test','test',?,'title','summary','high','high','fix','{"rootCause":"cause"}',?)`,
-      )
-      .run(id, time);
-    const scan = cliDb
-      .prepare("SELECT scan_dir,target_revision FROM scans WHERE id=?")
-      .get(id)!;
-    const dir = String(scan.scan_dir),
-      baseRevision = String(scan.target_revision);
+    const {
+      cliDb,
+      targetPath,
+      command,
+      state,
+      scanId: id,
+      scanDir: dir,
+      baseRevision,
+    } = await createRemediationHistory(t, "test", "cause");
     const grant = {
       occurrenceId: "test",
       requestId: randomUUID(),
@@ -89,20 +72,13 @@ test(
         const payload = bytes
           ? { ...fields, patchBase64: bytes.toString("base64") }
           : fields;
-        return JSON.parse(
-          execFileSync(process.execPath, [helper, name], {
-            // This fixture exercises ordinary Git text edits. Host-wide LFS
-            // or conversion filters require the conservative replay path.
-            env: {
-              ...process.env,
-              GIT_CONFIG_GLOBAL: "/dev/null",
-              GIT_CONFIG_NOSYSTEM: "1",
-            },
-            input: JSON.stringify({ stateDirectory: copy, payload }),
-            encoding: "utf8",
-            stdio: "pipe",
-          }),
-        );
+        // This fixture exercises ordinary Git text edits. Host-wide LFS
+        // or conversion filters require the conservative replay path.
+        return pipedWorkbench(copy, name, payload, {
+          ...process.env,
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_CONFIG_NOSYSTEM: "1",
+        });
       }
       function withoutClock(value: unknown) {
         return JSON.stringify(value, (key, v) =>

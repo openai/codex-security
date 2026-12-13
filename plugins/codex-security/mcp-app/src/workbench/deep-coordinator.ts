@@ -5,7 +5,8 @@ import * as z from "zod/v4";
 import { checkManifest } from "./deep-manifest";
 import { ledgerRecovery } from "./deep-ledger";
 import { openScanReadRoot } from "../scan-read-root";
-import { canonicalRoot, timestamp, upsert, type Worker } from "./deep-workers";
+import { requireScanDirectory } from "./scan-archive";
+import { timestamp, upsert, type Worker } from "./deep-workers";
 import { microsecondKey } from "./finding-groups";
 import { scanStartKey } from "./scan-summary";
 import { stripScanText } from "./scan-text";
@@ -61,7 +62,7 @@ export function requireGeneration(generation: number, requested?: number) {
 type Reader = ReturnType<typeof openScanReadRoot>;
 function inspect<T>(dir: string, action: (root: Reader) => T) {
   try {
-    canonicalRoot(dir);
+    requireScanDirectory(dir);
     const root = openScanReadRoot(dir, true);
     try {
       return action(root);
@@ -75,12 +76,9 @@ function inspect<T>(dir: string, action: (root: Reader) => T) {
 }
 
 function entries(root: Reader, directory: string) {
-  try {
-    return root.readDirectory(directory).map((entry) => entry.name.toString());
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
-  }
+  return root
+    .readOptionalDirectory(directory)
+    .map((entry) => entry.name.toString());
 }
 
 function heartbeat(dir: string, generation: number): string | undefined {
@@ -217,7 +215,7 @@ export function claimCoordinator(
     WHERE scan_id=? AND status='running'`,
   ).run(Number(requested === undefined), now, scanId);
   if (restore) {
-    canonicalRoot(dir);
+    requireScanDirectory(dir);
     const root = openScanReadRoot(dir, true);
     try {
       restore(root);

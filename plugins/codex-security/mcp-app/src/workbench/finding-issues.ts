@@ -12,7 +12,8 @@ import {
   requireSqliteText,
   withReadOnlyDatabase,
 } from "./database";
-import { canonicalRoot, timestamp } from "./deep-workers";
+import { requireScanDirectory } from "./scan-archive";
+import { timestamp } from "./deep-workers";
 import { iterateRows } from "./sqlite-rows";
 import { openScanReadRoot } from "../scan-read-root";
 import { verifySeal } from "./save-reviewed-patch";
@@ -86,7 +87,7 @@ function requireHistory(db: DatabaseSync, source: Source) {
   if (!scan.completed)
     throw new Error("Only completed scans can publish findings to Linear.");
   const directory: string = JSON.parse(String(scan.directory));
-  canonicalRoot(directory);
+  requireScanDirectory(directory);
   if (directory !== source.scanDirectory)
     throw new Error(
       "The selected scan directory does not match its local Codex Security scan history.",

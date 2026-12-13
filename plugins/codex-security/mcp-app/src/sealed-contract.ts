@@ -746,8 +746,12 @@ function validateCanonicalContract(
       );
     }
   }
-  const remote = manifest.scan.target.remote;
+  const remote = scan.target.remote;
   if (remote !== undefined) {
+    const invalidRemote =
+      "scan.target.remote: expected a sanitized canonical absolute URL.";
+    const forbiddenRemoteFields =
+      "scan.target.remote: remote URL must not contain credentials, query, or fragment.";
     const authority = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/([^/?#]+)/.exec(
       profile === "tracking" ? remote.replace(/^ +/u, "") : remote,
     )?.[1];
@@ -755,52 +759,26 @@ function validateCanonicalContract(
       remote.includes("\\") ||
       /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(remote) ||
       authority === undefined
-    ) {
-      throw new ContractValidationError(
-        "scan.target.remote: expected a sanitized canonical absolute URL.",
-      );
-    }
-    if (authority.includes("@")) {
-      throw new ContractValidationError(
-        "scan.target.remote: remote URL must not contain credentials, query, or fragment.",
-      );
-    }
+    )
+      throw new ContractValidationError(invalidRemote);
+    if (authority.includes("@"))
+      throw new ContractValidationError(forbiddenRemoteFields);
     if (profile === "tracking") {
-      if (!isTrackingRemoteAuthority(authority)) {
-        throw new ContractValidationError(
-          "scan.target.remote: expected a sanitized canonical absolute URL.",
-        );
-      }
-      if (/\?[^#]+|#./u.test(remote)) {
-        throw new ContractValidationError(
-          "scan.target.remote: remote URL must not contain credentials, query, or fragment.",
-        );
-      }
+      if (!isTrackingRemoteAuthority(authority))
+        throw new ContractValidationError(invalidRemote);
+      if (/\?[^#]+|#./u.test(remote))
+        throw new ContractValidationError(forbiddenRemoteFields);
     } else {
       let parsed: URL;
       try {
         parsed = new URL(remote);
-      } catch (error) {
-        throw new ContractValidationError(
-          "scan.target.remote: expected a sanitized canonical absolute URL.",
-          { cause: error },
-        );
+      } catch (cause) {
+        throw new ContractValidationError(invalidRemote, { cause });
       }
-      if (parsed.protocol.length === 0 || parsed.host.length === 0) {
-        throw new ContractValidationError(
-          "scan.target.remote: expected a sanitized canonical absolute URL.",
-        );
-      }
-      if (
-        parsed.username.length > 0 ||
-        parsed.password.length > 0 ||
-        parsed.search.length > 0 ||
-        parsed.hash.length > 0
-      ) {
-        throw new ContractValidationError(
-          "scan.target.remote: remote URL must not contain credentials, query, or fragment.",
-        );
-      }
+      if (!parsed.protocol || !parsed.host)
+        throw new ContractValidationError(invalidRemote);
+      if (parsed.username || parsed.password || parsed.search || parsed.hash)
+        throw new ContractValidationError(forbiddenRemoteFields);
     }
   }
 
@@ -837,14 +815,7 @@ function validateCanonicalContract(
     }
     for (const [pathIndex, path] of (deferred.paths ?? []).entries()) {
       const context = `coverage.deferred[${index}].paths[${pathIndex}]`;
-      try {
-        safeRelativePath(path, context, true);
-      } catch (error) {
-        throw new ContractValidationError(
-          `${context}: expected a safe repository-relative POSIX path.`,
-          { cause: error },
-        );
-      }
+      requirePath(path, context, true);
     }
   }
   if (profile === "tracking") {
@@ -869,6 +840,17 @@ function validateCanonicalContract(
     }
   }
   validateFindingRows(manifest.scan, findings.findings, profile);
+}
+
+function requirePath(path: string, context: string, allowDot = false) {
+  try {
+    safeRelativePath(path, context, allowDot);
+  } catch (cause) {
+    throw new ContractValidationError(
+      `${context}: expected a safe repository-relative POSIX path.`,
+      { cause },
+    );
+  }
 }
 
 function textValidator(profile: AdmissionProfile) {
@@ -913,14 +895,7 @@ export function validateFindingRows(
     }
     for (const [locationIndex, location] of finding.locations.entries()) {
       const locationContext = `${context}.locations[${locationIndex}]`;
-      try {
-        safeRelativePath(location.path, `${locationContext}.path`);
-      } catch (error) {
-        throw new ContractValidationError(
-          `${locationContext}.path: expected a safe repository-relative POSIX path.`,
-          { cause: error },
-        );
-      }
+      requirePath(location.path, `${locationContext}.path`);
       if ((location.endLine ?? location.startLine) < location.startLine) {
         throw new ContractValidationError(
           `${locationContext}.endLine: expected an integer >= startLine.`,
@@ -941,14 +916,7 @@ export function validateFindingRows(
         }
         evidenceIds.add(evidence.id);
       }
-      try {
-        safeRelativePath(evidence.path, `${evidenceContext}.path`);
-      } catch (error) {
-        throw new ContractValidationError(
-          `${evidenceContext}.path: expected a safe repository-relative POSIX path.`,
-          { cause: error },
-        );
-      }
+      requirePath(evidence.path, `${evidenceContext}.path`);
     }
 
     const { findingId, occurrenceId, fingerprints } = deriveFindingIdentity(

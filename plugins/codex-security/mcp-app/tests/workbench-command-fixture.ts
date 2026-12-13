@@ -6,11 +6,15 @@ import { DatabaseSync } from "node:sqlite";
 import type { TestContext } from "node:test";
 import { promisify } from "node:util";
 import type { WorkbenchDeepScanStore } from "../src/deep-scan/store.ts";
+import type { DeepScanWorkerKind } from "../src/deep-scan/types.ts";
 import {
   workbenchArgs,
   type WorkbenchFields,
 } from "../src/workbench-arguments.ts";
+import { importSource } from "./import-module.ts";
+import { finding } from "./scan-draft-fixture.ts";
 import { workbenchPath } from "./support/commands.ts";
+import { readJson, writeJson } from "./support/json.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
 const exec = promisify(execFile);
@@ -63,6 +67,37 @@ export async function createWorkbenchFixture(t: TestContext) {
   const config = join(root, "codex-home/codex-security/config.toml");
   const runWorkbench = createWorkbenchRunner(root);
   const state = join(root, "state");
+  const command = (
+    name: string,
+    fields: WorkbenchFields,
+    input?: string | Buffer,
+  ) => runWorkbench(workbenchArgs(name, fields), input);
+
+  async function registerStandard(
+    name: string,
+    target: object = {
+      kind: "paths",
+      paths: ["fixture.py"],
+    },
+  ) {
+    const scanDir = join(scanRoot, name);
+    await mkdir(scanDir, { recursive: true, mode: 0o700 });
+    const { scanId, contract } = await command(
+      "register-cli-scan",
+      { repository: targetPath, scanDir, registrationJsonStdin: true },
+      JSON.stringify({
+        recipe: {
+          repository: targetPath,
+          config: {},
+          mode: "standard",
+          target,
+        },
+        surface: "sdk",
+      }),
+    );
+    return { scanDir, scanId, contract };
+  }
+
   return {
     state,
     targetPath,
@@ -72,8 +107,74 @@ export async function createWorkbenchFixture(t: TestContext) {
       return (database ??= new DatabaseSync(join(state, "workbench.sqlite3")));
     },
     runWorkbench,
-    command: (name: string, fields: WorkbenchFields, input?: string | Buffer) =>
-      runWorkbench(workbenchArgs(name, fields), input),
+    command,
+    registerStandard,
+    async registerTypedDraft(
+      name: string,
+      { scope, complete }: { scope: "." | "fixture.py"; complete: boolean },
+    ) {
+      const { recordCodexSecurityScanDraftViaWorkbench } = await importSource(
+        "src/artifact-scan-draft.ts",
+      );
+      const { scanDir, scanId, contract } = await registerStandard(
+        name,
+        scope === "." ? { kind: "repository", paths: [] } : undefined,
+      );
+      await recordCodexSecurityScanDraftViaWorkbench(
+        {
+          root: scanDir,
+          repoRoot: targetPath,
+          scanId,
+          layout: "scan",
+          mode: "standard",
+          scope,
+          status: "running",
+          ...(scope === "." ? { targetRevision: "unversioned" } : {}),
+          targetContract: contract,
+          pluginRoot,
+        },
+        {
+          scanId,
+          complete,
+          findings: [finding("typed", "fixture.py")],
+          reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+        },
+        runWorkbench,
+      );
+      return { scanDir, scanId };
+    },
+    async registerDraft(name: string, diff?: "working_tree" | "refs") {
+      const scan = await registerStandard(
+        name,
+        diff
+          ? {
+              kind: diff,
+              paths: [],
+              base: diff === "refs" ? "HEAD~1" : "HEAD",
+              head: "HEAD",
+            }
+          : undefined,
+      );
+      const { findings } = await readJson(
+        pluginRoot,
+        "examples/completed-scan/findings.json",
+      );
+      findings[0].locations[0].path = "fixture.py";
+      const manifest = join(scan.scanDir, "scan-manifest.json");
+      await writeJson(join(scan.scanDir, "findings.json"), { findings });
+      await writeJson(manifest, {
+        scan: {
+          target: { kind: scan.contract.target.allowedKinds[0] },
+          scope: {
+            includePaths: diff ? ["."] : ["fixture.py"],
+            excludePaths: [],
+          },
+          mode: diff === "refs" ? "branch_diff" : (diff ?? "scoped_path"),
+          reviewState: { surfaces: [], deferred: [] },
+        },
+      });
+      return { ...scan, findings, manifest };
+    },
     writeConfig: (text: string) => writePrivateFile(config, text),
     async beginAndClaim(
       store: WorkbenchDeepScanStore,
@@ -89,10 +190,22 @@ export async function createWorkbenchFixture(t: TestContext) {
   };
 }
 
+type ScanLocation = { scanId: string; scanDir: string };
+
+export async function createDeepScan(t: TestContext) {
+  const fixture = await createWorkbenchFixture(t);
+  const { deepScan } = await fixture.command(
+    "begin-deep-scan",
+    fixture.request,
+  );
+  const { scanId, scanDir }: ScanLocation = deepScan;
+  return { ...fixture, scanId, scanDir, db: fixture.openDatabase() };
+}
+
 export async function createWorkerFixture(
-  run: import("../src/deep-scan/types.js").DeepScanRunState,
+  run: ScanLocation,
   label: string,
-  kind: "discovery" | "dedup",
+  kind: DeepScanWorkerKind,
 ) {
   const root = join(run.scanDir, "artifacts", "deep_discovery", label);
   const artifactDir = join(root, "output");
@@ -108,6 +221,27 @@ export async function createWorkerFixture(
     resultPath: join(artifactDir, "result.json"),
     attempt: 1,
   };
+}
+
+// Seed an attempt at the run timestamp, without a recorded result.
+export function insertWorker(
+  db: DatabaseSync,
+  worker: Awaited<ReturnType<typeof createWorkerFixture>>,
+  status: "succeeded" | "running" | "canceled",
+  attempt = worker.attempt,
+) {
+  db.prepare(
+    `INSERT INTO deep_scan_workers(id,scan_id,kind,status,prompt_path,artifact_dir,attempt,created_at,updated_at)
+     SELECT ?,scan_id,?,?,?,?,?,updated_at,updated_at FROM deep_scan_runs WHERE scan_id=?`,
+  ).run(
+    worker.id,
+    worker.kind,
+    status,
+    worker.promptPath,
+    worker.artifactDir,
+    attempt,
+    worker.scanId,
+  );
 }
 
 export async function writePrivateFile(filePath: string, content: string) {

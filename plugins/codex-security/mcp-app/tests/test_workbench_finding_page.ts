@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parseJson } from "../src/helpers/json.ts";
 import { workbenchArgs } from "../src/workbench-arguments.ts";
-import { helpersPath as helper } from "./support/commands.ts";
+import { bundledWorkbench } from "./support/commands.ts";
 import {
   createWorkbenchFixture,
   writePrivateFile,
@@ -77,12 +76,7 @@ test(
 
     type Filters = Record<string, string | number>;
     function list(fields: Filters) {
-      return parseJson(
-        execFileSync(process.execPath, [helper, "list-findings"], {
-          encoding: "utf8",
-          input: JSON.stringify({ stateDirectory: state, payload: fields }),
-        }),
-      );
+      return parseJson(bundledWorkbench(state, "list-findings", fields));
     }
     async function compare(filters: Filters, ids: string[]) {
       const fields = { scanId: scanId.slice(0, 12).toUpperCase(), ...filters };

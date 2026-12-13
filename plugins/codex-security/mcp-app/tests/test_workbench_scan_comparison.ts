@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { importSource } from "./import-module.ts";
 import { readJson } from "./support/json.ts";
 import { pluginRoot } from "./workbench-command-fixture.ts";
-import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
+import { createLinkedHistory } from "./workbench-repository-fixture.ts";
 
 const { compareScans, saveScanComparison, listUnmatchedScanPairs } =
   await importSource("src/workbench/scan-comparison.ts");
@@ -16,7 +16,7 @@ test(
   { skip: process.platform !== "linux" },
   async (t) => {
     const { start, targetPath, linked, command, openDatabase, state, git } =
-      await createRepositoryHistory(t);
+      await createLinkedHistory(t);
     const path = join(state, "workbench.sqlite3");
     const first = await start(targetPath, "2026-06-01T00:00:00Z");
     const second = await start(linked, "2026-06-02T00:00:00Z");

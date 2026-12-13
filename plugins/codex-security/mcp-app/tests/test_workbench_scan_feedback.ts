@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { helpersPath as helper } from "./support/commands.ts";
+import { bundledWorkbench } from "./support/commands.ts";
 import { parseJson } from "../src/helpers/json.ts";
 import { importSource } from "./import-module.ts";
-import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
+import {
+  createLinkedHistory,
+  createRepositoryHistory,
+} from "./workbench-repository-fixture.ts";
 
 test(
   "feedback follows matched decisions across linked checkouts",
@@ -20,7 +22,7 @@ test(
       linked,
       git,
       start,
-    } = await createRepositoryHistory(t);
+    } = await createLinkedHistory(t);
     const clone = targetPath + "-clone";
     git("clone", "--quiet", targetPath, clone);
     const unrelated = await start(clone, "2099-01-04T00:00:00Z");
@@ -80,10 +82,7 @@ test(
     const scanId = current.slice(0, 12).toUpperCase();
     function feedback() {
       return parseJson(
-        execFileSync(process.execPath, [helper, "get-scan-feedback"], {
-          input: JSON.stringify({ stateDirectory: state, payload: { scanId } }),
-          encoding: "utf8",
-        }),
+        bundledWorkbench(state, "get-scan-feedback", { scanId }),
       );
     }
     async function compare(ids: string[]) {

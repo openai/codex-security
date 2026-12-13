@@ -83,9 +83,7 @@ export function observeWorkers(
       if (row.kind !== "discovery") return;
       row.artifactDir = archivedPath(dir, row.artifactDir);
       row.resultManifestPath = archivedPath(dir, row.resultManifestPath);
-      const outputs = getWorkerOutputs(dir, row, (path) =>
-        root.readDirectory(path),
-      );
+      const outputs = getWorkerOutputs(dir, row, root);
       if (!outputs) return;
       if (
         row.resultManifestPath !== null &&

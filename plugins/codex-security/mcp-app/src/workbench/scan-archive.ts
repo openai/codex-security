@@ -52,8 +52,7 @@ export function requireScanDirectory(dir: string) {
       "Scan directory must be an existing canonical non-symlink directory.",
     );
   const uid = process.geteuid?.();
-  if (uid === undefined) return;
-  if (info.uid !== uid)
+  if (uid !== undefined && info.uid !== uid)
     throw new Error("Scan directory must be owned by the current user.");
   for (const parent of ancestors(dirname(dir))) {
     const reason = scanParentProblem(lstatSync(parent), uid);

@@ -53,13 +53,8 @@ function noParent(dir: string) {
       head.close();
       return false;
     }
-    for (const path of ["checkpoint-heads", "checkpoints"]) {
-      try {
-        if (root.readDirectory(path).length) return false;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      }
-    }
+    for (const path of ["checkpoint-heads", "checkpoints"])
+      if (root.readOptionalDirectory(path).length) return false;
     root.verify();
     return true;
   } finally {

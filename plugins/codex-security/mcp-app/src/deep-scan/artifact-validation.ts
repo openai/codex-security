@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { dirname, join, posix, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { workerAttemptsPath } from "../workbench/worker-archives.js";
 import { asRecord } from "../record.js";
 import type { JsonObject } from "../types.js";
 import { artifactSourcePath, type ArtifactContext } from "../artifact-io.js";
@@ -9,6 +10,7 @@ import {
   validateWorkerReport,
 } from "../coverage-publication.js";
 import {
+  recordedScanReceipts,
   parsePersistedScanDraft,
   scanDraftInputSchema,
   retainRecordedReceiptOwnership,
@@ -73,6 +75,7 @@ export async function validateDiscoveryArtifacts(
   const context = {
     root,
     repoRoot: root,
+    scanRoot: artifacts.scanDir,
     layout: "worker" as const,
     scanId: expectedScanId,
     scope: boundScope.scope,
@@ -117,7 +120,11 @@ export async function validateDiscoveryArtifacts(
   const receiptPaths = new Map<string, string>();
   for (const row of result.reviewState.surfaces as JsonObject[]) {
     for (const ref of (row.receiptRefs as string[] | undefined) ?? []) {
-      const location = workerCoverageReceiptLocation(context, row, ref);
+      const location = workerCoverageReceiptLocation(
+        context,
+        ref,
+        recordedScanReceipts(row).includes(ref),
+      );
       const normalized = relative(
         artifacts.workersRoot,
         join(location.context.root, ...location.components),
@@ -166,7 +173,7 @@ export function projectAcceptedReview(
   additionalModel?: ScanDraftInput["threatModel"],
 ): ScanDraftInput["reviewState"] {
   const archivePrefix =
-    artifactPrefix && `${posix.dirname(artifactPrefix)}/attempts/`;
+    artifactPrefix && workerAttemptsPath(artifactPrefix) + "/";
   const provenance = {
     workerId: worker.id,
     ...(worker.attempt === undefined ? {} : { attempt: worker.attempt }),
@@ -202,23 +209,22 @@ export function projectAcceptedReview(
   const surfaces = coverage.surfaces.map((surface, index) => {
     const id = `${prefix}-surface-${index + 1}`;
     if (!surfaceIds.has(surface.id)) surfaceIds.set(surface.id, id);
-    const shared = asRecord(surface.provenance)?.scanReceiptRefs as
-      string[] | undefined;
-    const scanRefs = new Set(shared);
+    const receipts = (surface.receiptRefs as string[] | undefined) ?? [];
+    const scanRefs = new Set(
+      artifactPrefix && receipts.length ? recordedScanReceipts(surface) : [],
+    );
     return {
       ...project(surface),
       id,
-      receiptRefs: ((surface.receiptRefs as string[] | undefined) ?? []).map(
-        (receipt) => {
-          const ref = posix.normalize(receipt);
-          return !artifactPrefix ||
-            (archivePrefix && ref.startsWith(archivePrefix)) ||
-            ref.startsWith(`${artifactPrefix}/`) ||
-            scanRefs.has(receipt)
-            ? ref
-            : `${artifactPrefix}/${ref}`;
-        },
-      ),
+      receiptRefs: receipts.map((receipt) => {
+        const ref = posix.normalize(receipt);
+        return !artifactPrefix ||
+          (archivePrefix && ref.startsWith(archivePrefix)) ||
+          ref.startsWith(`${artifactPrefix}/`) ||
+          scanRefs.has(receipt)
+          ? ref
+          : `${artifactPrefix}/${ref}`;
+      }),
     };
   });
   return {

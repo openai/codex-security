@@ -3,6 +3,7 @@ import { isAbsolute, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
   type FrozenDraft,
+  type FrozenDraftFile,
   buildFindings,
   findingCandidateId,
   preserveFindingDetails,
@@ -15,6 +16,7 @@ import {
   normalizedScanRelativePath,
   portableRelativePath,
 } from "../contract-values";
+import { surfaceDispositionSchema } from "../artifact-contracts";
 import { coverageReceiptComponents } from "../coverage-publication";
 import { isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
@@ -38,24 +40,16 @@ type RecoveryOptions = {
   projectWorkerCoverage?: boolean;
   ignoreInvalidParent?: boolean;
 };
-const dispositions = new Set([
-  "reported",
-  "no_issue_found",
-  "rejected",
-  "not_applicable",
-  "needs_follow_up",
-]);
+const dispositions = new Set<unknown>(surfaceDispositionSchema.options);
 
 // Salvage individual rows independently. A missing receipt can never support
 // a terminal disposition, even when other evidence on the same surface survives.
-export async function recoverUnsealedCoverage(
+export function recoverUnsealedCoverage(
   coverage: Fields,
   dir: string,
   warnings: string[],
   discardedFindings: string[],
-  workerDraft = false,
 ) {
-  const discarded = new Set<string>();
   if (
     coverage.mode === "deep_repository" &&
     coverage.inventoryStrategy !== "repository"
@@ -77,18 +71,14 @@ export async function recoverUnsealedCoverage(
       coverage[key] = saved;
       if (!Array.isArray(rows)) {
         warnings.push(`Skipped malformed ${label} records: expected an array.`);
-        discarded.add(key);
         continue;
       }
       for (const [index, row] of rows.entries()) {
         if (
           !isRecord(row) ||
           (key === "surfaces" &&
-            (typeof row.id !== "string" ||
-              !row.id.trim() ||
-              (!workerDraft && ids.has(row.id))))
+            (typeof row.id !== "string" || !row.id.trim() || ids.has(row.id)))
         ) {
-          discarded.add(key);
           warnings.push(`Skipped malformed ${label} ${index + 1}.`);
           continue;
         }
@@ -105,17 +95,15 @@ export async function recoverUnsealedCoverage(
           warnings.push(
             `Skipped malformed deferred coverage item ${index + 1}: expected safe repository-relative paths.`,
           );
-          discarded.add(key);
           continue;
         }
         if (key === "surfaces") {
           ids.add(String(row.id));
-          if (!dispositions.has(String(row.disposition))) {
+          if (!dispositions.has(row.disposition)) {
             warnings.push(
               `Recovered coverage surface ${index + 1}: the review disposition could not be verified.`,
             );
             row.disposition = "needs_follow_up";
-            discarded.add(key);
           }
           const refs: string[] = [];
           if (!Array.isArray(row.receiptRefs)) {
@@ -123,7 +111,6 @@ export async function recoverUnsealedCoverage(
               `Skipped malformed receipt references for coverage surface ${index + 1}: expected an array.`,
             );
             row.disposition = "needs_follow_up";
-            discarded.add(key);
           } else
             for (const [j, ref] of row.receiptRefs.entries()) {
               try {
@@ -145,20 +132,10 @@ export async function recoverUnsealedCoverage(
                   `Skipped malformed coverage receipt ${index + 1}.${j + 1}: ${error instanceof Error ? error.message : String(error)}.`,
                 );
                 row.disposition = "needs_follow_up";
-                discarded.add(key);
               }
             }
           row.receiptRefs = refs;
-          if (
-            discardedFindings.length &&
-            !(
-              workerDraft &&
-              row.candidateId &&
-              (row.disposition === "rejected" ||
-                row.disposition === "not_applicable")
-            )
-          )
-            row.disposition = "needs_follow_up";
+          if (discardedFindings.length) row.disposition = "needs_follow_up";
         }
         saved.push(row);
       }
@@ -171,7 +148,6 @@ export async function recoverUnsealedCoverage(
   } finally {
     root.close();
   }
-  return discarded;
 }
 
 // Match fs.Stats.mtimeMs for live drafts. Converting the entire nanosecond
@@ -190,7 +166,7 @@ export function frozenSelection(
   heads: Record<string, string | null>,
   pendingSnapshots?: ReadonlyMap<string, Buffer>,
 ) {
-  const files = new Map<string, { value: Fields; modifiedMs: number }>();
+  const files = new Map<string, FrozenDraftFile>();
   const orders: Fields[] = [];
   for (const [path, digest] of Object.entries(sources)) {
     // A new immutable head or order record can be checked before publication.
@@ -206,11 +182,14 @@ export function frozenSelection(
     if (value.scanId !== undefined && value.scanId !== scanId)
       throw new Error("Saved checkpoint belongs to another scan.");
     if (path.startsWith("source-order/")) orders.push(value);
-    else
+    else {
+      const contents = file.data.toString("utf8");
       files.set(path, {
-        value: JSON.parse(file.data.toString("utf8")),
+        contents,
+        value: JSON.parse(contents),
         modifiedMs: observedMillis(file.modified),
       });
+    }
   }
   let canonical: string | undefined;
   const times = new Map<string, string>();
@@ -344,26 +323,20 @@ export function observeDrafts(
     const directories = new Set(locations);
     for (const owner of locations) {
       if (!owner) continue;
-      const saved = workerArchives(owner, root.readDirectory);
+      const saved = workerArchives(owner, root);
       if (!saved) throw new Error("Invalid archived worker directory.");
       for (const archive of saved.archives) directories.add(archive.path);
     }
     for (const location of directories) {
       const prefix = location ? location + "/" : "";
-      let names: string[] = [];
-      try {
-        names = root
-          .readDirectory(prefix + "checkpoints")
-          .filter(
-            (item) =>
-              item.isFile() &&
-              /^[a-f0-9]{64}\.json$/u.test(item.name.toString()),
-          )
-          .map((item) => item.name.toString())
-          .sort();
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      }
+      const names = root
+        .readOptionalDirectory(prefix + "checkpoints")
+        .filter(
+          (item) =>
+            item.isFile() && /^[a-f0-9]{64}\.json$/u.test(item.name.toString()),
+        )
+        .map((item) => item.name.toString())
+        .sort();
       const head = readCompletionArtifact(dir, prefix + "checkpoint-head.json");
       if (
         previous &&

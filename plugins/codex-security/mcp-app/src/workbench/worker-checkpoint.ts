@@ -81,15 +81,10 @@ export function selectWorkerCheckpoint(
 ) {
   const deadlineWarnings = deadline ? warnings : undefined;
   function names(suffix: string) {
-    try {
-      return root
-        .readDirectory(path + "/" + suffix)
-        .map((item) => item.name.toString())
-        .sort();
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-      throw error;
-    }
+    return root
+      .readOptionalDirectory(path + "/" + suffix)
+      .map((item) => item.name.toString())
+      .sort();
   }
   const head = read(dir, path + "/checkpoint-head.json");
   const files = names("checkpoints");

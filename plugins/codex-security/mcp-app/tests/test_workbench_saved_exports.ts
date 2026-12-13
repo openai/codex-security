@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { hash } from "node:crypto";
 import {
   link,
-  mkdir,
   readFile,
   rename,
   symlink,
@@ -26,28 +25,12 @@ test(
   "saved exports preserve indexed triage in CSV, sealed findings in JSON/SARIF and bound models",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const {
-      state,
-      targetPath: repository,
-      scanRoot,
-      command,
-      openDatabase,
-    } = await createWorkbenchFixture(t);
-    const scanDir = join(scanRoot, "results");
-    await mkdir(scanDir, { recursive: true, mode: 0o700 });
-    const { scanId, contract } = await command(
-      "register-cli-scan",
-      { repository, scanDir, registrationJsonStdin: true },
-      JSON.stringify({
-        recipe: {
-          repository,
-          config: {},
-          mode: "standard",
-          target: { kind: "repository", paths: [] },
-        },
-        surface: "sdk",
-      }),
-    );
+    const { state, registerStandard, scanRoot, command, openDatabase } =
+      await createWorkbenchFixture(t);
+    const { scanId, scanDir, contract } = await registerStandard("results", {
+      kind: "repository",
+      paths: [],
+    });
     const native = (fields: Record<string, string | boolean>) =>
       savedExport(
         join(state, "workbench.sqlite3"),

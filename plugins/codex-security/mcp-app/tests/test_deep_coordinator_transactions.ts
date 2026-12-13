@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { rm, symlink, readFile, utimes } from "node:fs/promises";
 import { join } from "node:path";
 import { test, beforeEach } from "node:test";
+import { replaceEnvironment } from "./support/fake-codex-source.ts";
 import { importSource } from "./import-module.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 import {
@@ -19,16 +20,14 @@ const threadId = "owner";
 
 beforeEach((t) => {
   if (!("after" in t)) return;
-  const previous = process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH;
-  process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH = join(
-    import.meta.dirname,
-    "absent.toml",
+  t.after(
+    replaceEnvironment({
+      CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: join(
+        import.meta.dirname,
+        "absent.toml",
+      ),
+    }),
   );
-  t.after(() => {
-    if (previous === undefined)
-      delete process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH;
-    else process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH = previous;
-  });
 });
 
 test(

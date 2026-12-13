@@ -4,8 +4,12 @@ import { mkdir, rename, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { replaceEnvironment } from "./support/fake-codex-source.ts";
 import { importSource } from "./import-module.ts";
-import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
+import {
+  createLinkedHistory,
+  createRepositoryHistory,
+} from "./workbench-repository-fixture.ts";
 
 const linux = { skip: process.platform !== "linux" };
 
@@ -16,8 +20,8 @@ test(
     const { inspectSetup, inspectTarget } = await importSource(
       "src/workbench/setup-inspection.ts",
     );
-    const { targetPath, linked, git, command } =
-      await createRepositoryHistory(t);
+    const { targetPath, linked, git, commit, command } =
+      await createLinkedHistory(t);
     const subdir = join(targetPath, "part");
     await mkdir(subdir);
     await symlink(linked, join(targetPath, "escape"));
@@ -44,17 +48,7 @@ test(
       (await inspectSetup(first)).setup,
       await command("inspect-setup", first),
     );
-    git(
-      "-c",
-      "user.name=Fixture",
-      "-c",
-      "user.email=fixture@example.invalid",
-      "commit",
-      "--no-gpg-sign",
-      "--allow-empty",
-      "-qm",
-      "next",
-    );
+    commit("--allow-empty", "-qm", "next");
     for (const setup of [
       first,
       { ...first, diffTargetKind: "range", diffBaseRevision: "HEAD~" },
@@ -99,23 +93,13 @@ test(
     const { inspectSetup, inspectTarget } = await importSource(
       "src/workbench/setup-inspection.ts",
     );
-    const { targetPath, git, command } = await createRepositoryHistory(t);
+    const { targetPath, commit, command } = await createRepositoryHistory(t);
     const revision = () =>
       inspectTarget(targetPath).target.targetMetadata.revision;
     const parent = revision();
     const message = join(targetPath, "message");
     await writeFile(message, "next\n\n" + "x".repeat(16 * 1024 * 1024));
-    git(
-      "-c",
-      "user.name=Fixture",
-      "-c",
-      "user.email=fixture@example.invalid",
-      "commit",
-      "--no-gpg-sign",
-      "--allow-empty",
-      "-qF",
-      message,
-    );
+    commit("--allow-empty", "-qF", message);
     await writeFile(join(targetPath, ".git", "shallow"), revision() + "\n");
     const args = {
       targetPath,
@@ -138,7 +122,7 @@ test(
       "src/workbench/workspace-setup.ts",
     );
     const { command, openDatabase, state, targetPath, linked } =
-      await createRepositoryHistory(t);
+      await createLinkedHistory(t);
     const workspaceId = randomUUID();
     const path = join(state, "native.sqlite3");
     const compare = async (name: string, fields: Record<string, string>) => {
@@ -223,14 +207,10 @@ test(
     assert.deepEqual(rows(db), rows(openDatabase()));
     db.exec("DROP TRIGGER reject_setup");
     await compare("save-workspace", { ...basic, targetPath: plain });
-    const prior = process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH;
     const config = join(state, "config.toml");
-    process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH = config;
-    t.after(() => {
-      if (prior === undefined)
-        delete process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH;
-      else process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH = prior;
-    });
+    t.after(
+      replaceEnvironment({ CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: config }),
+    );
     const deep = {
       ...basic,
       mode: "deep",

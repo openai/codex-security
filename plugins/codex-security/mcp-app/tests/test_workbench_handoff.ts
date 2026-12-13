@@ -1,40 +1,29 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
-import { fileURLToPath } from "node:url";
-import { bundledMcpUrl } from "./import-module.ts";
-import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
-
-const helper = fileURLToPath(bundledMcpUrl("helpers"));
+import { pipedWorkbench } from "./support/commands.ts";
+import {
+  createWorkbenchFixture,
+  createDeepScan,
+} from "./workbench-command-fixture.ts";
 
 test(
   "handoff leases, thread ownership and investigation policy match the CLI",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { command, request, state, openDatabase } =
-      await createWorkbenchFixture(t);
-    const {
-      deepScan: { scanId, scanDir },
-    } = await command("begin-deep-scan", request);
-    const db = openDatabase();
+    const { scanId, scanDir, command, state, db } = await createDeepScan(t);
     const claimToken = randomUUID(),
       replacement = "recovery_" + randomUUID();
     const native = (name: string, fields: Record<string, unknown> = {}) =>
-      JSON.parse(
-        execFileSync(process.execPath, [helper, name], {
-          encoding: "utf8",
-          stdio: "pipe",
-          input: JSON.stringify({
-            stateDirectory: state,
-            payload: { scanId, ...fields },
-          }),
-          env: {
-            ...process.env,
-            CODEX_SECURITY_SCAN_DIR: scanDir,
-            CODEX_SECURITY_SCAN_ID: scanId,
-          },
-        }),
+      pipedWorkbench(
+        state,
+        name,
+        { scanId, ...fields },
+        {
+          ...process.env,
+          CODEX_SECURITY_SCAN_DIR: scanDir,
+          CODEX_SECURITY_SCAN_ID: scanId,
+        },
       );
     db.prepare(
       `UPDATE scans SET mode='standard',phase='preflight',handoff_status='pending',handoff_claim_token=NULL,continuation_thread_id=NULL,deep_scan_owner_thread_id=NULL WHERE id=?`,

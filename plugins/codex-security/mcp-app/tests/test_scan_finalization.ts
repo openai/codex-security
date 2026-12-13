@@ -447,12 +447,23 @@ test("stopped scans drop unsafe deferred paths and preserve the remaining review
   const path = join(directory, "coverage.json");
   const coverage = JSON.parse(await readFile(path, "utf8"));
   const valid = { id: "review", reason: "Review is incomplete", paths: ["."] };
+  const [validSurface] = coverage.surfaces;
+  coverage.surfaces.push(
+    { ...validSurface, id: "array", disposition: ["reported"] },
+    { ...validSurface, id: "object", disposition: { toString: 0 } },
+  );
   coverage.deferred = [
     { id: "invalid", reason: "Invalid", paths: ["../escape"] },
     valid,
   ];
   await writeFile(path, JSON.stringify(coverage));
   const prepared = await prepareScanFinalization(directory, stopped);
+  assert.deepEqual(
+    prepared.coverage.surfaces.map(
+      (row: { disposition: string }) => row.disposition,
+    ),
+    ["reported", "needs_follow_up", "needs_follow_up"],
+  );
   assert.deepEqual(prepared.coverage.deferred, [valid]);
   assert.match(prepared.warnings.join("\n"), /deferred coverage item/);
 });

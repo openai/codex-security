@@ -12,23 +12,24 @@ import {
 import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { importSource } from "./import-module.ts";
-import { assertRetained } from "./retention-reference.ts";
+import {
+  assertRetained,
+  captureWorkers,
+  completionScan,
+  stoppedBinding,
+  unchangedSelection,
+} from "./retention-reference.ts";
 import { apiSurface, finding, workerDraft } from "./scan-draft-fixture.ts";
 import {
-  createWorkbenchFixture,
   createWorkerFixture,
   pluginRoot,
+  createDeepScan,
+  insertWorker,
 } from "./workbench-command-fixture.ts";
 
 const { archiveDirectory } = await importSource("src/deep-scan/artifacts.ts");
 const { scanWriteCommand } = await importSource("src/workbench/scan-draft.ts");
-const { captureWorkers, unchangedSelection } = await importSource(
-  "src/workbench/retained-workers.ts",
-);
 const { deepScanCommand } = await importSource("src/workbench/deep-state.ts");
-const { completionScan, workbenchCompletionBinding } = await importSource(
-  "src/workbench/completion-binding.ts",
-);
 
 for (const retry of [true, false]) {
   test(
@@ -37,23 +38,13 @@ for (const retry of [true, false]) {
       : "interruption preserves a linked terminal parent publication",
     { skip: process.platform !== "linux" || !existsSync("/usr/bin/flock") },
     async (t) => {
-      const f = await createWorkbenchFixture(t);
-      const { deepScan } = await f.command("begin-deep-scan", f.request);
-      const { scanId, scanDir } = deepScan;
-      const db = f.openDatabase();
+      const f = await createDeepScan(t);
+      const { scanId, scanDir, db } = f;
       db.prepare(
         "UPDATE scans SET handoff_status='delivered', handoff_claim_token=NULL, continuation_thread_id='owner' WHERE id=?",
       ).run(scanId);
       const scan = () => completionScan(db, scanId);
-      const binding = {
-        ...workbenchCompletionBinding(
-          scan(),
-          new Date().toISOString(),
-          undefined,
-          pluginRoot,
-        ),
-        status: "interrupted",
-      };
+      const binding = stoppedBinding(scan(), "interrupted");
       const stage = join(scanDir, "drafts");
       await mkdir(stage, { recursive: true });
       const request = {
@@ -101,11 +92,7 @@ for (const retry of [true, false]) {
       assert.ok(input.publication.previousInputCheckpoint);
       let archive: string | undefined;
       if (retry) {
-        const worker = await createWorkerFixture(
-          deepScan,
-          "retry",
-          "discovery",
-        );
+        const worker = await createWorkerFixture(f, "retry", "discovery");
         const result = JSON.stringify({
           scanId,
           findings: [finding("archived", "fixture.py")],
@@ -157,10 +144,7 @@ for (const retry of [true, false]) {
             complete: false,
           }),
         );
-        db.prepare(
-          `INSERT INTO deep_scan_workers(id,scan_id,kind,status,prompt_path,artifact_dir,attempt,created_at,updated_at)
-        SELECT ?,scan_id,'discovery','running',?,?,2,updated_at,updated_at FROM deep_scan_runs WHERE scan_id=?`,
-        ).run(worker.id, worker.promptPath, worker.artifactDir, scanId);
+        insertWorker(db, worker, "running", 2);
       }
       const capture = () => captureWorkers(db, scan(), binding, manifest);
       const plan = capture();
