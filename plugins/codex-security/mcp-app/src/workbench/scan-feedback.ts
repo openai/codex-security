@@ -7,6 +7,9 @@ import { repositoryScope } from "./repository-scope";
 import { findingGroups } from "./finding-groups";
 import { resolveScanId } from "./scan-thread";
 
+const dismissal =
+  "t.status = 'closed' AND t.close_reason = 'false_positive' AND trim(t.note) != ''";
+
 // Rank every eligible occurrence before filtering. A newer, unreviewed
 // occurrence can displace an older dismissal of the same finding.
 const sources = `
@@ -41,8 +44,7 @@ const sources = `
   JOIN findings f ON f.id = r.finding_id
   JOIN finding_triage t ON t.occurrence_id = r.id
   JOIN finding_locations l ON l.id = r.location_id
-  WHERE r.rank = 1 AND t.status = 'closed' AND t.close_reason = 'false_positive'
-    AND trim(t.note) != ''
+  WHERE r.rank = 1 AND ${dismissal}
   ORDER BY r.updated DESC, r.completed DESC, r.scan_id DESC, r.finding_id DESC`;
 
 type Preview = {
@@ -122,6 +124,27 @@ function reviewedFeedback(
   return { scanId, targetId, falsePositives };
 }
 
+// With no repository generation, only completed scans of the same target
+// can contribute examples. Defer ranking if any dismissal could qualify.
+export function hasUnversionedFeedback(
+  database: DatabaseSync,
+  targetId: string,
+  excludeScanId: string,
+) {
+  return !!database
+    .prepare(
+      `
+    SELECT 1 FROM scans s
+    JOIN finding_occurrences o ON o.scan_id = s.id
+    JOIN finding_triage t ON t.occurrence_id = o.id
+    WHERE s.target_id = ? AND s.repository_generation IS NULL
+      AND s.id != ? AND s.status = 'complete' AND ${dismissal}
+    LIMIT 1
+  `,
+    )
+    .get(targetId, excludeScanId);
+}
+
 export function scanFeedback(path: string, requested: string) {
   if (process.platform !== "linux") return { requiresPython: true };
   return readHistory(path, true, (database) => {
@@ -131,7 +154,7 @@ export function scanFeedback(path: string, requested: string) {
       .prepare(
         `
       SELECT json_array(s.target_id, s.target_path, s.repository_generation) AS scan,
-        s.target_path = t.current_path AS current
+        s.target_path = t.current_path AS current, s.target_revision = 'unversioned' AS unversioned
       FROM scans s LEFT JOIN security_targets t ON t.id = s.target_id
       WHERE s.id = ?`,
       )
@@ -142,14 +165,15 @@ export function scanFeedback(path: string, requested: string) {
       string,
       string | null,
     ];
-    // With no saved decisions, no target or linked worktree can contribute
-    // an example. This also covers the first scan of a non-Git directory.
-    if (
-      row.current &&
-      !database.prepare("SELECT 1 FROM finding_triage LIMIT 1").get()
-    )
+    if (!row.current) return { requiresPython: true };
+    if (generation === null && row.unversioned) {
+      return hasUnversionedFeedback(database, targetId, scanId)
+        ? { requiresPython: true }
+        : { scanId, targetId, falsePositives: [] };
+    }
+    if (!database.prepare("SELECT 1 FROM finding_triage LIMIT 1").get())
       return { scanId, targetId, falsePositives: [] };
-    if (!row.current || !generation) return { requiresPython: true };
+    if (!generation) return { requiresPython: true };
     const decoder = databaseDecoder(database);
     const scope = repositoryScope(database, targetPath, decoder);
     if (scope?.generation !== generation) return { requiresPython: true };

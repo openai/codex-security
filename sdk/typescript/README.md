@@ -11,11 +11,14 @@ Use Node.js 22.x (22.13.0 or later), 24.x, or 26.x on macOS, Linux, or Windows.
 Install Python 3.10 or later for full feature and platform support. On Python
 3.10, install `tomli`.
 
-On Linux, the bundled Node.js plugin can run fresh scans and imports without
-Python when Node SQLite, `/usr/bin/flock` and `/proc/self/fd` are available.
-Some operations still need Python, including scan resume, archive replacement
-and recovery of complex worker histories. If a required helper cannot run,
-install Python and use the saved scan's recovery instructions. An explicit
+On Linux, the bundled plugin can run scans and imports without Python when
+Node SQLite, `/usr/bin/flock` and `/proc/self/fd` are available. This includes
+archiving existing output and resuming a running Standard or Deep Scan with
+its original checkout, output directory and session.
+
+Some older scans, complex worker histories and saved false-positive decisions
+for non-Git targets still need Python. If a required helper cannot run, install
+Python and follow the saved scan's recovery instructions. An explicit
 interpreter must be usable. External plugins keep their own requirements.
 
 ### Install the CLI

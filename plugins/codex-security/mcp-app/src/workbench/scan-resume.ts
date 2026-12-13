@@ -1,7 +1,21 @@
+import { hash } from "node:crypto";
 import { statSync } from "node:fs";
 import { relative } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { parseJson } from "../helpers/json";
+import { SealedContractError } from "../contract-values";
+import { isRecord } from "../record";
+import {
+  manifestIsSealed,
+  prepareScanFinalization,
+} from "../scan-finalization";
+import {
+  type CompletionScan,
+  readCompletionFile,
+  workbenchCompletionBinding,
+} from "./completion-binding";
+import { completionDocument } from "./completion-parent";
+import { finalizedReview } from "./scan-manifest";
 import { resolveScanId } from "./scan-thread";
 import { checkoutFailure } from "./scan-target";
 import { scanContract } from "./scan-contract";
@@ -19,6 +33,69 @@ const replaced =
   "Cannot resume: the original checkout is missing or was replaced.";
 const changed =
   "Cannot resume: the original checkout revision or contents changed.";
+
+// A successful coordinator can outlive its parent turn. A prepared seal pins
+// the original producer only after its binding and all receipts verify again.
+async function resumePublication(scan: CompletionScan) {
+  if (
+    scan.mode !== "deep" ||
+    scan.retained_source_digests_json !== null ||
+    scan.retained_checkpoint_heads_json !== null
+  )
+    return;
+  const dir = String(scan.scan_dir);
+  const path = "scan-manifest.json";
+  const bytes = readCompletionFile(dir, path);
+  const draft =
+    scan.seal_manifest_digest === null && scan.finalized_review_json === null
+      ? {}
+      : undefined;
+  if (!bytes) return draft;
+  const manifest = completionDocument(bytes);
+  if (!isRecord(manifest?.scan)) return;
+  if (!manifestIsSealed(manifest.scan)) return draft;
+  const binding = workbenchCompletionBinding(
+    scan,
+    String(scan.started_at),
+    manifest,
+  );
+  const digest = hash("sha256", bytes);
+  const expected = "sha256:" + digest;
+  if (
+    (scan.seal_manifest_digest !== null &&
+      scan.seal_manifest_digest !== expected) ||
+    (scan.finalized_review_json !== null &&
+      !finalizedReview({ ...scan, seal_manifest_digest: expected }))
+  )
+    return;
+  const prepared = await prepareScanFinalization(dir, {
+    completionBinding: binding,
+    expectedCoverageMode: binding.coverageMode,
+  });
+  if (
+    !prepared?.wasSealed ||
+    prepared.inputDigests.get(path) !== digest ||
+    !readCompletionFile(dir, path)?.equals(bytes)
+  )
+    return;
+  return { sealedProducerVersion: prepared.manifest.scan.producer.version };
+}
+
+// Only translate failures with the same meaning in both validators. Legacy
+// shapes and filesystem errors still need the original reader's diagnostics.
+function resumeSealProblem(error: unknown) {
+  if (!(error instanceof SealedContractError)) return;
+  const { message, rejection } = error;
+  if (rejection?.reason === "artifact_digest_mismatch")
+    return message.replace(/\.$/u, "");
+  if (rejection?.reason === "missing_artifact") return message.split(". ")[0];
+  if (message.startsWith("Coverage receipt is missing from sealed artifacts: "))
+    return message.replace(/^Coverage/u, "coverage");
+  if (message === "manifest.scan.producer: must match the workbench scan")
+    return "manifest.scan.producer: must match the workbench producer";
+  if (message === "manifest.scan.id: must match the workbench scan")
+    return message;
+}
 
 export async function resumeCliScan(
   db: DatabaseSync,
@@ -73,9 +150,7 @@ export async function resumeCliScan(
       !["running", "succeeded"].includes(String(scan.run_status)))
   )
     return unavailable("This Deep Scan has stopped and cannot resume.");
-  // A finished coordinator may already have sealed output. Reuse Python's
-  // complete seal and binding validation before returning producer metadata.
-  if (scan.run_status === "succeeded" || !scan.snapshot) return defer;
+  if (!scan.snapshot) return defer;
   const path = String(scan.target_path);
   const alive = () => checkoutFailure(path, scan.target_inode);
   const checkout = alive();
@@ -103,11 +178,9 @@ export async function resumeCliScan(
     );
   }
   if (!digest || alive() !== null || version() !== before) return defer;
-  if (
-    digest !== scan.target_snapshot_digest ||
-    (inspected.git("rev-parse", "--verify", "HEAD") ?? "unversioned") !==
-      revision
-  )
+  const currentRevision = () =>
+    inspected.git("rev-parse", "--verify", "HEAD") ?? "unversioned";
+  if (digest !== scan.target_snapshot_digest || currentRevision() !== revision)
     return unavailable(changed);
   let recipe: unknown;
   try {
@@ -123,7 +196,21 @@ export async function resumeCliScan(
     if (!(error instanceof Error) || "code" in error) throw error;
     return unavailable(error.message);
   }
+  let publication;
+  // Active coordinators can still be partway through a draft write.
+  if (scan.run_status === "succeeded") {
+    try {
+      publication = await resumePublication(scan);
+    } catch (error) {
+      const problem = resumeSealProblem(error);
+      if (!problem || version() !== before) return defer;
+      return unavailable("Cannot resume sealed scan: " + problem);
+    }
+    if (!publication || version() !== before || alive() !== null) return defer;
+    if (currentRevision() !== revision) return unavailable(changed);
+  }
   return {
+    ...publication,
     contract: scanContract(scan),
     lifecycle: parseJson(String(scan.snapshot)),
     recipe,
