@@ -27,12 +27,14 @@ afterEach(cleanup);
 
 function page(names: string[], next: string | null = null) {
   return {
-    nodes: names.map((nameWithOwner) => ({
+    nodes: names.map<{
+      nameWithOwner: string;
+      pushedAt: string | null;
+      defaultBranchRef: { target: { oid: string } | null } | null;
+    } | null>((nameWithOwner) => ({
       nameWithOwner,
       pushedAt: "2026-07-20T00:00:00Z",
-      defaultBranchRef: { target: { oid: REVISION } } as {
-        target: { oid: string };
-      } | null,
+      defaultBranchRef: { target: { oid: REVISION } },
     })),
     pageInfo: { hasNextPage: next !== null, endCursor: next },
   };
@@ -143,8 +145,14 @@ describe("bulk scan repository discovery", () => {
         : Response.json([{ login: "team" }]),
     );
     choices.push("team");
-    const first = page(["team/empty", "team/one"], "next-repositories");
+    const first = page(
+      ["team/empty", "team/one", "team/undated", "team/unresolved"],
+      "next-repositories",
+    );
     first.nodes[0]!.defaultBranchRef = null;
+    first.nodes[2]!.pushedAt = null;
+    first.nodes[3]!.defaultBranchRef = { target: null };
+    first.nodes.push(null);
     const second = page(["team/two", "team/old"], "too-old");
     second.nodes[0]!.pushedAt = "2026-04-23T12:00:00Z";
     second.nodes[1]!.pushedAt = "2026-04-23T11:59:59Z";
@@ -181,6 +189,8 @@ describe("bulk scan repository discovery", () => {
     );
     expect(csv).toContain("team--two");
     expect(csv).not.toContain("empty");
+    expect(csv).not.toContain("undated");
+    expect(csv).not.toContain("unresolved");
     expect(csv).not.toContain("old");
     expect(messages.join("")).toContain("Found 2 repositories");
   });
