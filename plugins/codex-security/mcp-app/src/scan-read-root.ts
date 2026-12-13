@@ -159,6 +159,11 @@ export function openScanReadRoot(path: string, readable = false) {
   }
 
   return {
+    restorationIds() {
+      const { dev, ino } = verify();
+      // Node's bigint stats can represent unsigned inode numbers as negative.
+      return [dev, ino].map((id) => String(BigInt.asUintN(64, id)));
+    },
     // Never follow a symlink in an output path. Stage, sync, then rename
     // through the same held parent after verifying the directory chain.
     publishFile(
@@ -315,9 +320,7 @@ export function scanRestorationIdentity(path: string) {
     return null;
   const root = openScanReadRoot(path, true);
   try {
-    const { dev, ino } = root.verify();
-    // Node's bigint stats can represent unsigned inode numbers as negative.
-    return [path, ...[dev, ino].map((id) => String(BigInt.asUintN(64, id)))];
+    return [path, ...root.restorationIds()];
   } finally {
     root.close();
   }
@@ -331,11 +334,8 @@ export async function restoreScanArtifact(
   const name = portableRelativePath(relativePath, "scan-local output");
   const reader = openScanReadRoot(directory, true);
   try {
-    const { dev, ino } = reader.verify();
-    if (
-      BigInt.asUintN(64, dev) !== BigInt(device) ||
-      BigInt.asUintN(64, ino) !== BigInt(inode)
-    )
+    const [dev, ino] = reader.restorationIds();
+    if (dev !== device || ino !== inode)
       throw new Error(
         "Scan directory changed after artifact restoration setup.",
       );
