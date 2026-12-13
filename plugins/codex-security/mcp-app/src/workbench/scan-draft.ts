@@ -26,7 +26,7 @@ import {
   type CompletionScan,
 } from "./completion-binding";
 import { withScanCompletionLock } from "./completion-lock";
-import { openWorkbenchDatabase, workbenchDatabasePath } from "./database";
+import { withWorkbenchDatabase, workbenchDatabasePath } from "./database";
 import { requireGeneration } from "./deep-coordinator";
 import { timestamp } from "./deep-workers";
 import { trustedRoot } from "./finding-artifacts";
@@ -439,9 +439,8 @@ export async function scanWriteCommand(
       ? draftRequest.parse(payload)
       : z.strictObject({ ...ids, ...save }).parse(payload);
   const id = requireUuid(req.scanId, "scan-id");
-  const db = await openWorkbenchDatabase(workbenchDatabasePath(state));
-  try {
-    return await withScanCompletionLock(state, id, async () => {
+  return withWorkbenchDatabase(workbenchDatabasePath(state), {}, (db) => {
+    return withScanCompletionLock(state, id, async () => {
       const owner = scanOwner(db, id);
       requireModelOwner(owner, req.modelThreadId);
       requireClaim(
@@ -476,7 +475,5 @@ export async function scanWriteCommand(
         root.close();
       }
     });
-  } finally {
-    db.close();
-  }
+  });
 }

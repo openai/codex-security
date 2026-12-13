@@ -22,7 +22,7 @@ import {
   readCompletionFile,
   verifyManifestBinding,
 } from "./completion-binding";
-import { openWorkbenchDatabase } from "./database";
+import { withWorkbenchDatabase } from "./database";
 import { transaction } from "./transaction";
 import {
   bindFinalizationInputs,
@@ -150,8 +150,7 @@ export async function savedExport(path: string, payload: unknown) {
     throw new Error("Markdown export requires --artifact threat-model.");
   if (!lstatSync(path, { throwIfNoEntry: false }))
     throw new Error("Codex Security scan not found.");
-  const db = await openWorkbenchDatabase(path);
-  try {
+  return withWorkbenchDatabase(path, {}, async (db) => {
     const id = resolveScanId(db, scanId);
     const scan = completionScan(db, id);
     if (
@@ -327,7 +326,5 @@ export async function savedExport(path: string, payload: unknown) {
         ...(count ? { deferredCount: count } : {}),
       },
     };
-  } finally {
-    db.close();
-  }
+  });
 }

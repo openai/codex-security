@@ -34,7 +34,7 @@ import {
 } from "./comparison-save";
 import {
   databaseDecoder,
-  openWorkbenchDatabase,
+  withWorkbenchDatabase,
   usesScanAdmissions,
 } from "./database";
 import { backfillLegacyDetails } from "./legacy-findings";
@@ -61,19 +61,14 @@ async function withHistory<T>(
   path: string,
   action: (db: DatabaseSync) => Promise<T>,
 ) {
-  let database: DatabaseSync | undefined;
   try {
-    database = await openWorkbenchDatabase(path, {
-      deferred: true,
+    return await withWorkbenchDatabase(path, { deferred: true }, (db) => {
+      // Admission histories have different reopening and comparison rules.
+      return usesScanAdmissions(db) ? defer : action(db);
     });
-    // Admission histories have different reopening and comparison rules.
-    if (usesScanAdmissions(database)) return defer;
-    return await action(database);
   } catch (error) {
     if (error instanceof ComparisonUnsupported) return defer;
     throw error;
-  } finally {
-    database?.close();
   }
 }
 

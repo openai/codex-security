@@ -5,7 +5,7 @@ import * as z from "zod/v4";
 import { parseJson } from "../helpers/json";
 import {
   databaseDecoder,
-  openWorkbenchDatabase,
+  withWorkbenchDatabase,
   workbenchDatabasePath,
 } from "./database";
 import { withScanCompletionLock } from "./completion-lock";
@@ -166,11 +166,18 @@ export async function deepScanCommand(
     command === "claim-deep-scan-coordinator" ||
     command === "finish-deep-scan" ||
     "message" in request;
-  const db = await openWorkbenchDatabase(
-    workbenchDatabasePath(stateDirectory),
-    { deferred: !writing },
-  );
   try {
+    return await withWorkbenchDatabase(
+      workbenchDatabasePath(stateDirectory),
+      { deferred: !writing },
+      run,
+    );
+  } catch (error) {
+    if (error instanceof DeepStateUnavailable)
+      return { requiresCompatibility: true };
+    throw error;
+  }
+  async function run(db: DatabaseSync) {
     const decode = databaseDecoder(db);
     let promotion: ReturnType<typeof promoteManifest> | undefined;
     const mutation = (
@@ -422,11 +429,5 @@ export async function deepScanCommand(
     return locked
       ? await withScanCompletionLock(stateDirectory, scanId, apply)
       : await apply();
-  } catch (error) {
-    if (error instanceof DeepStateUnavailable)
-      return { requiresCompatibility: true };
-    throw error;
-  } finally {
-    db.close();
   }
 }

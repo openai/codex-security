@@ -10,11 +10,12 @@ import {
   retryScanStart,
 } from "./scan-start";
 import { timestamp, upsert } from "./deep-workers";
-import { registrationTarget } from "./registration-target";
+import { captureTarget } from "./registration-target";
 import {
   createScanDirectory,
   filesystemId,
   insertRunningScan,
+  insertWorkspace,
   saved,
 } from "./running-scan";
 import { existingDeepScan, concurrentConfirmation } from "./deep-admission";
@@ -107,11 +108,7 @@ async function attemptLaunch<T>(
     return admission;
 
   const binding = launchBinding(db, inspected, checkCurrent);
-  const identity = await registrationTarget(
-    { target, tools, git },
-    { kind: "repository" },
-    [scope],
-  );
+  const identity = await captureTarget({ target, tools, git }, [scope]);
   if (!identity)
     throw new Error("Could not snapshot the selected working-tree changes.");
   let scanDir: string | undefined;
@@ -167,43 +164,26 @@ async function attemptLaunch<T>(
         workspaceId = randomUUID(),
         scanId = randomUUID();
       binding.register(now);
-      db.prepare(
-        `INSERT INTO workspaces(id,thread_id,target_id,target_path,target_title,default_scope,default_mode,
-        user_context,submitted,created_at,updated_at,deep_scan_config_json)
-        VALUES (?,?,?,?,?,?,'deep',?,1,?,?,?)`,
-      ).run(
-        workspaceId,
-        threadId,
-        binding.id,
-        repository,
-        target.displayName,
-        scope,
-        userContext,
-        now,
-        now,
-        JSON.stringify(config),
-      );
-      scanDir = createScanDirectory(
-        args.scanRoot,
-        repository,
-        identity.revision,
-        now,
-      );
-      insertRunningScan(db, {
-        scanId,
+      const submission = {
         workspaceId,
         repository,
         scope,
         mode: "deep",
         binding,
         identity,
-        scanDir,
         timestamp: now,
-        handoffStatus: "delivered",
         threadId,
+        userContext,
+      };
+      insertWorkspace(db, submission, JSON.stringify(config));
+      scanDir = createScanDirectory(args.scanRoot, submission);
+      insertRunningScan(db, {
+        ...submission,
+        scanId,
+        scanDir,
+        handoffStatus: "delivered",
         model,
         reasoningEffort: args.reasoningEffort,
-        userContext,
       });
       insertDeepRun(
         db,
