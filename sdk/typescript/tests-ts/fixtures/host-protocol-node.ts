@@ -40,7 +40,15 @@ if (scenario === "cli") {
     label: "Scan",
     requestMethod: "execution.run",
     awaitCancellationReceipt: true,
-    async run(_params, execute) {
+    async run(_params, execute, _signal, onProgress) {
+      if (scenario === "progress-burst") {
+        output.cork();
+        const before = output.listenerCount("close");
+        for (let i = 0; i < 24; i++) onProgress(i);
+        const addedCloseListeners = output.listenerCount("close") - before;
+        output.uncork();
+        return { status: "completed", addedCloseListeners };
+      }
       if (scenario === "queued-execution") {
         const execution = execute("request-1", {
           payload: "synthetic request",

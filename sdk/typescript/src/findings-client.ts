@@ -25,6 +25,7 @@ class FindingsHttpError extends CodexSecurityError {
     readonly status: number,
     readonly retryAfter: string | null,
     readonly code?: FindingsErrorCode,
+    readonly serverDate?: string | null,
   ) {
     super(message);
   }
@@ -53,6 +54,7 @@ class FindingsHttpError extends CodexSecurityError {
       response.status,
       response.headers.get("Retry-After"),
       error?.error,
+      response.headers.get("Date"),
     );
   }
 }
@@ -151,7 +153,7 @@ export class FindingsClient {
         const delay = retryDelay(
           attempt,
           this.retries.random,
-          error instanceof FindingsHttpError ? error.retryAfter : null,
+          error instanceof FindingsHttpError ? error : undefined,
         );
         await (this.retries.wait ?? waitForRetry)(delay, this.signal);
       }
