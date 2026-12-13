@@ -29,6 +29,16 @@ export type WorkerDraft = {
   review: Fields;
 };
 
+export type SavedWorker = {
+  id: string;
+  kind: string;
+  status: string;
+  attempt: number;
+  artifactDir: string;
+  resultManifestPath: string | null;
+  completedAt: string | null;
+};
+
 export function savedWorkers(db: DatabaseSync, scanId: string) {
   // Keep opaque IDs and paths intact across SQLite bindings.
   return db
@@ -38,18 +48,7 @@ export function savedWorkers(db: DatabaseSync, scanId: string) {
     FROM deep_scan_workers WHERE scan_id=? ORDER BY created_at,id`,
     )
     .all(scanId)
-    .map(
-      (row) =>
-        JSON.parse(String(row.item)) as {
-          id: string;
-          kind: string;
-          status: string;
-          attempt: number;
-          artifactDir: string;
-          resultManifestPath: string | null;
-          completedAt: string | null;
-        },
-    );
+    .map((row) => JSON.parse(String(row.item)) as SavedWorker);
 }
 
 // Only independent discovery results can be joined without reconciling

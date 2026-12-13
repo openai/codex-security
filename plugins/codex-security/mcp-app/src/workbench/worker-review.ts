@@ -2,7 +2,7 @@ import { basename, dirname } from "node:path";
 import { recordReceiptPath } from "../coverage-publication";
 import { isRecord } from "../record";
 import type { openScanReadRoot } from "../scan-read-root";
-import { trackingPortableRelativePath } from "../tracking-contract-compat";
+import { portableRelativePath } from "../contract-values";
 
 // Current receipts can refer to either the worker's private output or a
 // shared file rooted in the scan. Preserve an explicitly shared reference
@@ -79,7 +79,7 @@ export function prepareWorkerReview(
           if (
             typeof value !== "string" ||
             !value.startsWith("artifacts/") ||
-            trackingPortableRelativePath(value, "coverage receipt") !== value
+            portableRelativePath(value, "coverage receipt") !== value
           )
             throw new Error("expected a portable path under artifacts/");
           // A retry moves its predecessor's output and receipts together.

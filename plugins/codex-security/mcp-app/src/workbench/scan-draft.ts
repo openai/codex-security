@@ -56,7 +56,6 @@ const draftRequest = z.strictObject({
 });
 const manifestName = "scan-manifest.json";
 const documents = [manifestName, "findings.json", "coverage.json"];
-const defer = { requiresCompatibility: true };
 const checkpointName = (bytes: Buffer) => hash("sha256", bytes) + ".json";
 const encode = (data: unknown) => Buffer.from(contractJson(data));
 
@@ -422,7 +421,9 @@ export async function scanWriteCommand(
     process.platform !== "darwin" &&
     (process.platform !== "linux" || !existsSync("/proc/self/fd"))
   )
-    return defer;
+    throw new Error(
+      "Secure scan artifact writes are unavailable on this system.",
+    );
   if (command === "save-artifact") {
     const { artifactRoot, artifactPath, content } = z
       .strictObject({ ...save, artifactRoot: z.string() })
@@ -458,7 +459,8 @@ export async function scanWriteCommand(
             : "The scan stopped; its artifacts cannot be modified.",
         );
       const dir = String(scan.scan_dir);
-      if (!dir.isWellFormed() || resolve(dir) !== dir) return defer;
+      if (!dir.isWellFormed() || resolve(dir) !== dir)
+        throw new Error("Expected a canonical UTF-8 scan directory.");
       const root = openScanReadRoot(dir, true);
       try {
         if (!trustedRoot(dir, root))
