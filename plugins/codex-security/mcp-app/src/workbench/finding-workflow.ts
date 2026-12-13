@@ -12,7 +12,8 @@ import {
 import { isRecord } from "../record";
 import { setupTools } from "./repository-scope";
 import { directoryContentDigest, checkoutGit } from "./checkout-digest";
-import { remediationCheckoutSnapshot } from "./remediation-checkout";
+import { prepareTargetCheck } from "./checked-target";
+import { targetWarnings } from "./completion-target";
 import { stripScanText } from "./scan-text";
 import { transaction } from "./transaction";
 import { costWarning, recordedEstimate } from "./usage-schema";
@@ -327,31 +328,21 @@ export async function findingWorkflow(db: DatabaseSync, payload: unknown) {
     const id = String(binding.scanId);
     const scan = db
       .prepare(
-        `SELECT target_snapshot_digest,completion_warnings_json,diff_target_kind,mode
+        `SELECT completion_warnings_json
       FROM scans WHERE id=? AND status='complete'`,
       )
       .get(id);
     if (!scan)
       throw new Error("Cannot verify the saved scan. Use a new workflow ID.");
-    if (
-      scan.diff_target_kind !== null ||
-      scan.mode === "diff" ||
-      scan.completion_warnings_json !== "[]" ||
-      !scan.target_snapshot_digest
-    )
-      return defer;
+    const [warning] = targetWarnings(
+      JSON.parse(String(scan.completion_warnings_json)),
+    );
+    if (warning) throw new Error(warning + " Use a new workflow ID.");
     try {
-      if (
-        !(await remediationCheckoutSnapshot(
-          db,
-          id,
-          undefined,
-          String(scan.target_snapshot_digest),
-        ))
-      )
-        return defer;
-    } catch {
-      return defer;
+      if (!(await prepareTargetCheck(db, id)?.())) return defer;
+    } catch (error) {
+      if (!(error instanceof Error) || "code" in error) return defer;
+      throw new Error(error.message + " Use a new workflow ID.");
     }
   }
   if (payload.action === "source") {

@@ -97,6 +97,12 @@ function runHelper(): void {
   }
   const [command, ...args] = commandLine;
   const workbenchUsage: Record<string, string> = {
+    "write-scan-draft":
+      "Usage: write-scan-draft (reads stateDirectory and a staged draft payload from stdin)",
+    "save-scan-artifact":
+      "Usage: save-scan-artifact (reads stateDirectory, scanId, artifactPath and base64 content from stdin)",
+    "save-artifact":
+      "Usage: save-artifact (reads an artifactRoot, artifactPath and base64 content payload from stdin)",
     ...Object.fromEntries(
       findingActionNames.map((command) => [
         command,
@@ -188,7 +194,7 @@ function runHelper(): void {
     "get-scan-progress":
       "Usage: get-scan-progress\nReads stateDirectory and payload.scanId from JSON on stdin. Returns current progress.",
     "update-progress":
-      "Usage: update-progress\nReads stateDirectory and a progress payload from JSON on stdin. Model updates return the progress snapshot. Deep Scan coordinator writes return an acknowledgement.",
+      "Usage: update-progress\nReads stateDirectory and a progress payload from JSON on stdin. Model updates return the progress snapshot. Deep Scan coordinator writes may request ackOnly. refreshScopeFileCount checks the saved inventory receipt.",
     ...Object.fromEntries(
       scanStartNames.map((command) => [
         command,
@@ -219,6 +225,10 @@ function runHelper(): void {
       "Usage: finalize-scan-usage\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId, threadId, turnId and optional turnStatus. Requires Linux and /usr/bin/flock.",
     "cancel-scan":
       "Usage: cancel-scan\nReads stateDirectory and payload containing scanId, optional threadId and costJson from JSON on stdin.",
+    "preserve-scan-results":
+      "Usage: preserve-scan-results\nReads stateDirectory and payload containing scanId, optional threadId, claimToken and coordinatorGeneration from JSON on stdin.",
+    "recover-scan-results":
+      "Usage: recover-scan-results\nReads stateDirectory and payload.scanId from JSON on stdin.",
     "fail-scan":
       "Usage: fail-scan\nReads stateDirectory and payload containing scanId, message, optional modelThreadId, claimToken and costJson from JSON on stdin.",
     "severity-classification":
