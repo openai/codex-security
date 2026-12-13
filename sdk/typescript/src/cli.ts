@@ -157,7 +157,7 @@ import {
   environmentEntry,
   readCodexHomeConfig,
   OPENAI_KEY_VARIABLES,
-  withoutOpenAiApiKeys,
+  withoutProviderKeys,
 } from "./auth.js";
 import { definedEnvironment } from "./codex-sdk-environment.js";
 import { loadContract, sha256Text } from "./contract.js";
@@ -1705,7 +1705,7 @@ export async function hasStoredChatGPTSignIn(
   signal?: AbortSignal,
 ): Promise<boolean> {
   signal?.throwIfAborted();
-  const storedEnvironment = withoutOpenAiApiKeys(environment);
+  const storedEnvironment = withoutProviderKeys(environment);
   const command = resolveCodexCommand(storedEnvironment);
   if (existsSync(codexSecurityCredentialHome(environment))) {
     const home = await prepareCodexSecurityCredentialHome(environment);
