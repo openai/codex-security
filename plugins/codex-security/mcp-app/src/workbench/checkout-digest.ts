@@ -63,12 +63,14 @@ export async function fileHash(
 // A Git directory without a revision still has index entries and ignore rules.
 // Store the listed leaves separately so traversing a path does not add unlisted
 // parent directories to the snapshot.
-export function gitSelection(git: string, target: string) {
+export function gitSelection(git: string, target: string, replay = false) {
   const listing = checkoutGit(git, target, [
     "ls-files",
     "--cached",
     "--others",
-    "--exclude-standard",
+    // Replay already contains only selected leaves. A tracked file can also
+    // match an ignore rule, and the private repository has no original index.
+    ...(replay ? [] : ["--exclude-standard"]),
     "-z",
     "--",
     ".",
@@ -114,7 +116,7 @@ export async function directoryContentDigest(
     mode === "checkout" &&
     git &&
     checkoutGit(git, target, ["rev-parse", "--show-toplevel"]).status === 0
-      ? gitSelection(git, target)
+      ? gitSelection(git, target, !!replayModes)
       : undefined;
   const hash = createHash("sha256");
   field(hash, "format", "codex-security-directory/v1");
@@ -196,7 +198,7 @@ export async function directoryContentDigest(
             selection &&
             git &&
             lstatSync(join(child, ".git"), { throwIfNoEntry: false })
-              ? gitSelection(git, nested)
+              ? gitSelection(git, nested, !!replayModes)
               : undefined;
           if (!(await visit(child, relative, selected, relative + "/")))
             return false;

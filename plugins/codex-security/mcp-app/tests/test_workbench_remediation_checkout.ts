@@ -249,3 +249,61 @@ test(
     assert.ok(existsSync(added));
   },
 );
+
+for (const unborn of [true, false]) {
+  test(
+    `reverse verification uses the ${unborn ? "unborn" : "nested"} Git inventory`,
+    { skip: process.platform !== "linux" },
+    async (t) => {
+      const { appliedDigest } = await importSource(
+        "src/workbench/reviewed-patch.ts",
+      );
+      const { targetPath, command, request, openDatabase, git } =
+        await createRepositoryHistory(t);
+      if (unborn) git("checkout", "--quiet", "--orphan", "fresh");
+      const {
+        deepScan: { scanId, scanDir },
+      } = await command("begin-deep-scan", request);
+      const db = openDatabase();
+      await mkdir(join(targetPath, "src"));
+      const file = join(targetPath, "src/file");
+      await writeFile(file, "before\n");
+      git("add", "src/file");
+      const repo = unborn ? targetPath : join(targetPath, "nested", "child");
+      if (!unborn) {
+        git("init", "-q", "nested");
+        git("init", "-q", repo);
+      }
+      await mkdir(join(repo, "lib"));
+      const local = join(repo, "lib/local");
+      await writeFile(local, "present\n");
+      git("-C", repo, "add", "lib/local");
+      await writeFile(join(repo, ".gitignore"), "ignored\nlib/\n");
+      const ignored = join(repo, "ignored");
+      await writeFile(ignored, "cache\n");
+      const base = await snapshot(db, scanId);
+      assert.ok(base);
+      const patch = Buffer.from(
+        "--- a/src/file\n+++ b/src/file\n@@ -1 +1 @@\n-before\n+after\n",
+      );
+      await writeFile(join(scanDir, "change.patch"), patch);
+      const attempt = {
+        base_revision: base.revision,
+        base_content_digest: base.digest,
+        patch_path: "change.patch",
+        patch_digest: "sha256:" + hash("sha256", patch),
+      };
+      await writeFile(file, "after\n");
+      await writeFile(ignored, "changed cache\n");
+      assert.equal(
+        await appliedDigest(db, scanId, attempt),
+        (await snapshot(db, scanId))?.digest,
+      );
+      await writeFile(local, "unrelated edit\n");
+      await assert.rejects(
+        appliedDigest(db, scanId, attempt),
+        /outside the reviewed patch/,
+      );
+    },
+  );
+}
