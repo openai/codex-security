@@ -139,11 +139,9 @@ def test_check_committed_diff_target_rechecks_assume_unchanged_files(tmp_path: P
     (repository / ".git" / "info" / "attributes").write_text("README.md filter=fixture\n")
     clean_filter = tmp_path / "clean_filter.py"
     clean_filter.write_text(
-        "import os, sys\n"
+        "import sys\n"
         "from pathlib import Path\n"
-        "if os.environ.get('GIT_INDEX_FILE'):\n"
-        "    inherited = os.environ.get('GIT_CONFIG_VALUE_0') == 'synthetic-fixture-value'\n"
-        "    Path(__file__).with_suffix('.result').write_text('inherited' if inherited else 'isolated')\n"
+        "Path(__file__).with_suffix('.result').touch()\n"
         "sys.stdout.buffer.write(sys.stdin.buffer.read())\n"
     )
     configure_git_command(repository, "filter.fixture.clean", clean_filter)
@@ -153,14 +151,16 @@ def test_check_committed_diff_target_rechecks_assume_unchanged_files(tmp_path: P
     assert_stale(
         state_dir,
         scan_id,
-        "changed",
+        "clean filter",
         environment={
             "GIT_CONFIG_COUNT": "1",
             "GIT_CONFIG_KEY_0": "http.extraHeader",
             "GIT_CONFIG_VALUE_0": "synthetic-fixture-value",
         },
     )
-    assert clean_filter.with_suffix(".result").read_text() == "isolated"
+    assert not clean_filter.with_suffix(".result").exists()
+    git_in(repository, "config", "--unset", "filter.fixture.clean")
+    assert_stale(state_dir, scan_id, "changed")
     tracked = subprocess.check_output(["git", "ls-files", "-v", "--", source.name], cwd=repository)
     assert tracked.split(maxsplit=1)[0] == b"h"
     source.write_bytes(original)

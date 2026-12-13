@@ -39,7 +39,7 @@ type Fields = Record<string, unknown>;
 type Parent = Pick<
   NonNullable<ReturnType<typeof captureParent>>,
   "documents" | "publishCheckpoint"
->;
+> & { modelSource?: string };
 
 // An interrupted publication may already have frozen the source set. Do
 // not let mutable file-authored drafts outrank that selection on retry.
@@ -84,11 +84,11 @@ function frozenDraft(
   };
 }
 
-function sourceState(body: Fields) {
+function sourceState(body: Fields, workerModel?: string) {
   const sources = body.preservedSources as Fields;
-  const threatModelSource = Object.keys(sources).find((path) =>
-    path.startsWith("checkpoints/"),
-  );
+  const threatModelSource =
+    workerModel ??
+    Object.keys(sources).find((path) => path.startsWith("checkpoints/"));
   return JSON.stringify(
     isRecord(body.threatModel) ? { sources, threatModelSource } : sources,
   );
@@ -107,7 +107,12 @@ export async function prepareRetention(
 ) {
   const scan = completionScan(db, id),
     dir = String(scan.scan_dir);
-  if (scan.mode !== "standard" && scan.mode !== "deep") return;
+  if (scan.mode !== "standard" && scan.mode !== "deep" && scan.mode !== "diff")
+    return;
+  // A stopped diff must be bounded by the paths captured at registration,
+  // even if its checkout has since changed.
+  const findingScope = requestedFindingScope(scan);
+  if (scan.mode === "diff" && !("has" in findingScope)) return;
   const workers = db
     .prepare("SELECT 1 FROM deep_scan_workers WHERE scan_id=?")
     .get(id);
@@ -193,16 +198,23 @@ export async function prepareRetention(
   const prepared = await prepareScanFinalization(dir, {
     pluginRoot: options.pluginRoot,
     expectedCoverageMode: expectedCoverageMode(scan),
+    findingScope: parent || scan.mode === "diff" ? findingScope : undefined,
     ...(parent
       ? {
           completionBinding: binding,
           recoverUnsealed: true,
           draftDocuments: parent.documents,
-          findingScope: requestedFindingScope(scan),
         }
       : {}),
   });
   if (!prepared || prepared.wasSealed !== !parent) return;
+  if (
+    scan.mode === "diff" &&
+    parent &&
+    Array.isArray(parent.documents[1].findings) &&
+    parent.documents[1].findings.length !== prepared.findings.findings.length
+  )
+    return;
   if (!canPreviewFindings(db, id, prepared.findings)) return;
   verifyManifestBinding(scan, prepared.manifest);
   const body = prepared.manifest.scan as unknown as Fields;
@@ -213,8 +225,9 @@ export async function prepareRetention(
     return;
   const sources =
     hasSeal && parent
-      ? sourceState(body)
-      : (scan.retained_source_digests_json ?? sourceState(body));
+      ? sourceState(body, parent.modelSource)
+      : (scan.retained_source_digests_json ??
+        sourceState(body, parent?.modelSource));
   const heads = JSON.stringify(body.preservedCheckpointHeads);
   const stored = JSON.parse(String(scan.completion_warnings_json)) as string[];
   const warnings = stored.filter(
