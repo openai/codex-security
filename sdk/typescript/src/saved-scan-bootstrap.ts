@@ -1,5 +1,5 @@
 import { openSqliteDatabase } from "./sqlite.js";
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { scanUuid } from "./workbench-arguments.js";
 import { isRecord } from "./record.js";
 import type { JsonValue } from "./config.js";
@@ -308,7 +308,9 @@ export function readSavedScanLifecycle(
   );
 }
 
-type SnapshotDatabase = Pick<DatabaseSync, "prepare" | "exec" | "close">;
+type SnapshotDatabase = Pick<DatabaseSync, "exec" | "close"> & {
+  prepare(sql: string): Pick<StatementSync, "all"> & { finalize?(): void };
+};
 
 function openHistory(path: string): SnapshotDatabase {
   if (process.platform !== "darwin" || !process.versions["bun"])
@@ -438,7 +440,13 @@ function readRows<T>(
   sql: string,
   ...parameters: (string | number)[]
 ): T[] {
-  return database.prepare(sql).all(...parameters) as T[];
+  const statement = database.prepare(sql);
+  try {
+    return statement.all(...parameters) as T[];
+  } finally {
+    // Bun keeps the read lock until manually prepared statements are finalized.
+    statement.finalize?.();
+  }
 }
 
 function completedScans(database: SnapshotDatabase): ScanTarget[] {

@@ -72,6 +72,19 @@ function seedSavedLifecycle(filename: string): void {
   }
 }
 
+test("saved history releases the read lock before a schema upgrade", async () => {
+  const state = await temporaryDirectory();
+  const filename = join(state, "workbench.sqlite3");
+  seedSavedLifecycle(filename);
+  expect(
+    readSavedScanLifecycle({ CODEX_SECURITY_STATE_DIR: state }, "synthetic"),
+  ).toEqual({ completed: true });
+  using db = new DatabaseSync(filename);
+  db.exec(
+    "PRAGMA busy_timeout = 0; ALTER TABLE scan_lifecycles ADD COLUMN version INTEGER",
+  );
+});
+
 const legacyPathTest =
   "reads saved history when ordinary long Windows filenames are unavailable";
 test.skipIf(process.platform !== "win32")(legacyPathTest, async () => {
