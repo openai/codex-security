@@ -1,11 +1,10 @@
 import { createHash } from "node:crypto";
 import { dirname, posix, resolve } from "node:path";
-import { safeRelativePath } from "../contract-values";
+import { portableRelativePath, safeRelativePath } from "../contract-values";
 import { ancestors, lstat } from "../helpers/inventory-paths";
 import { decodeUtf8 } from "../helpers/utf8";
 import { isRecord } from "../record";
 import { openScanReadRoot, scanParentProblem } from "../scan-read-root";
-import { portableRelativePath } from "../contract-values";
 
 type Root = ReturnType<typeof openScanReadRoot>;
 type File = NonNullable<ReturnType<Root["openFile"]>>;
@@ -201,10 +200,19 @@ export function artifactPaths(
       // UTF-8 byte order preserves Unicode code-point order.
       entries.sort((a, b) => a.name.compare(b.name));
       for (const entry of entries) {
+        let path: string;
+        try {
+          path = portableRelativePath(
+            dir + "/" + decodeUtf8(entry.name),
+            "poc entry",
+          );
+        } catch {
+          // An unrepresentable name must not hide the report or its siblings.
+          continue;
+        }
         if (entry.isDirectory() && directories.length < 80) {
-          directories.push(dir + "/" + decodeUtf8(entry.name));
+          directories.push(path);
         } else if (entry.isFile()) {
-          const path = dir + "/" + decodeUtf8(entry.name);
           if (regular(root, path)) paths.push(path);
           if (paths.length === 40) return paths;
         }
