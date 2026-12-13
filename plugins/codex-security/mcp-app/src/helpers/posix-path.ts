@@ -59,14 +59,14 @@ export function resolvePosixPath(value: Buffer, strict = true): Buffer {
         "latin1",
       );
     } catch (error) {
-      if (
-        strict ||
-        (error as NodeJS.ErrnoException).code !== "ENOENT" ||
-        lstatSync(current, { throwIfNoEntry: false }) !== undefined
-      )
+      if (strict || (error as NodeJS.ErrnoException).code !== "ENOENT")
         throw error;
-      // Existing dangling links are rejected above; only absent components
-      // may be appended to a canonical existing ancestor.
+      // Another process may have just created this entry. Resolve it once
+      // in strict mode so a dangling symlink still fails.
+      if (lstatSync(current, { throwIfNoEntry: false })) {
+        strict = true;
+        continue;
+      }
       const path = current.toString("latin1");
       const name = posix.basename(path);
       // Cancelling an unresolved component can expose an unresolved symlink.
