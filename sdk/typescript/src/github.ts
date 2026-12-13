@@ -217,7 +217,15 @@ export async function importGitHubCodeScanningAlerts(
           ref,
           state: numbers.size > 0 || state === "all" ? undefined : state,
         });
+        if (!Array.isArray(response.data))
+          throw new CodexSecurityError(
+            "GitHub returned an invalid code scanning alert list.",
+          );
         for (const alert of response.data) {
+          if (!Number.isSafeInteger(alert?.number) || alert.number < 1)
+            throw new CodexSecurityError(
+              "GitHub returned an invalid code scanning alert number.",
+            );
           if (numbers.size && !numbers.has(alert.number)) continue;
           const instance = alert.most_recent_instance;
           if (ref && instance?.ref !== ref && instance?.ref !== fullRef)
@@ -277,7 +285,7 @@ async function fetchGitHubAlert(
     "GET /repos/{owner}/{repo}/code-scanning/alerts/{alert_number}",
     { ...params, alert_number: alertNumber },
   );
-  if (response.data.number !== alertNumber)
+  if (response.data?.number !== alertNumber)
     throw new CodexSecurityError(
       "GitHub returned a different code scanning alert number.",
     );
