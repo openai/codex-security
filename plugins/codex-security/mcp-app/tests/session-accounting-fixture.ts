@@ -51,16 +51,25 @@ const laterTurnUsage = { ...closedTurnUsage, updated: oneSecondLater };
 
 const cacheSnapshot = { outputTokens: 0, reasoningOutputTokens: 0 };
 const unreported = { ...cacheSnapshot, cacheWriteInputTokensReported: false };
-const baselineUsage = {
-  ...measured,
-  tokens: {
-    ...unreported,
-    inputTokens: 100,
-    cachedInputTokens: 20,
-    cacheWriteInputTokens: 30,
-    totalTokens: 100,
-  },
-};
+function cacheOnlyUsage(
+  snapshot: typeof cacheSnapshot,
+  inputTokens: number,
+  cachedInputTokens: number,
+  cacheWriteInputTokens: number,
+) {
+  return {
+    ...measured,
+    tokens: {
+      ...snapshot,
+      inputTokens,
+      cachedInputTokens,
+      cacheWriteInputTokens,
+      totalTokens: inputTokens,
+    },
+  };
+}
+
+const baselineUsage = cacheOnlyUsage(unreported, 100, 20, 30);
 const refined = {
   inputTokens: 150,
   outputTokens: 20,
@@ -256,61 +265,25 @@ export const sessionCases = [
     name: "cache baseline survives omitted fields[new-tokens]",
     options: parent,
     records: [0, 55, 57, 58],
-    expected: {
-      ...measured,
-      tokens: {
-        ...unreported,
-        inputTokens: 300,
-        cachedInputTokens: 40,
-        cacheWriteInputTokens: 60,
-        totalTokens: 300,
-      },
-    },
+    expected: cacheOnlyUsage(unreported, 300, 40, 60),
   },
   {
     name: "cache baseline survives omitted fields[alternating-omissions]",
     options: parent,
     records: [0, 55, 59, 60, 61],
-    expected: {
-      ...measured,
-      tokens: {
-        ...unreported,
-        inputTokens: 350,
-        cachedInputTokens: 35,
-        cacheWriteInputTokens: 45,
-        totalTokens: 350,
-      },
-    },
+    expected: cacheOnlyUsage(unreported, 350, 35, 45),
   },
   {
     name: "cache baseline survives omitted fields[epoch-reset]",
     options: parent,
     records: [0, 55, 62, 63],
-    expected: {
-      ...measured,
-      tokens: {
-        ...unreported,
-        inputTokens: 200,
-        cachedInputTokens: 30,
-        cacheWriteInputTokens: 45,
-        totalTokens: 200,
-      },
-    },
+    expected: cacheOnlyUsage(unreported, 200, 30, 45),
   },
   {
     name: "cache baseline survives omitted fields[explicit-decrease]",
     options: parent,
     records: [0, 55, 64, 65],
-    expected: {
-      ...measured,
-      tokens: {
-        ...cacheSnapshot,
-        inputTokens: 300,
-        cachedInputTokens: 27,
-        cacheWriteInputTokens: 42,
-        totalTokens: 300,
-      },
-    },
+    expected: cacheOnlyUsage(cacheSnapshot, 300, 27, 42),
   },
   {
     name: "cache baseline survives omitted fields[initial-omission]",
@@ -322,30 +295,14 @@ export const sessionCases = [
     name: "legacy cache write name is an explicit snapshot",
     options: parent,
     records: [0, 66, 67, 68],
-    expected: {
-      ...measured,
-      tokens: {
-        ...cacheSnapshot,
-        inputTokens: 300,
-        cachedInputTokens: 0,
-        cacheWriteInputTokens: 70,
-        totalTokens: 300,
-      },
-    },
+    expected: cacheOnlyUsage(cacheSnapshot, 300, 0, 70),
   },
   {
     name: "inconsistent partial cache snapshot cannot establish a baseline",
     options: parent,
     records: [0, 69, 70],
     expected: {
-      ...measured,
-      tokens: {
-        ...cacheSnapshot,
-        inputTokens: 100,
-        cachedInputTokens: 80,
-        cacheWriteInputTokens: 0,
-        totalTokens: 100,
-      },
+      ...cacheOnlyUsage(cacheSnapshot, 100, 80, 0),
       warnings: ["token_breakdown_unavailable"],
     },
   },
@@ -354,14 +311,7 @@ export const sessionCases = [
     options: parent,
     records: [0, 69, 70, 71],
     expected: {
-      ...measured,
-      tokens: {
-        ...cacheSnapshot,
-        inputTokens: 140,
-        cachedInputTokens: 80,
-        cacheWriteInputTokens: 60,
-        totalTokens: 140,
-      },
+      ...cacheOnlyUsage(cacheSnapshot, 140, 80, 60),
       warnings: ["token_breakdown_unavailable"],
     },
   },

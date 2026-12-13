@@ -34,12 +34,12 @@ import {
   resolveCodexCommand,
   runCodexCommand,
 } from "../src/runtime.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "codex-security-provider-profile-",
 );
-afterEach(cleanup);
 
 const provider = {
   name: "Synthetic",

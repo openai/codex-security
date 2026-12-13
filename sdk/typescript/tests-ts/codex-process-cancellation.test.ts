@@ -20,10 +20,9 @@ import { CodexReviewRunner } from "../src/deduplication/codex-review.js";
 import { sendFeedback } from "../src/feedback.js";
 import { runCodexCommand } from "../src/runtime.js";
 import { nodeCommand } from "./support/shell.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 const fixture = fileURLToPath(
   new URL("fixtures/inherited-codex-pipes.mjs", import.meta.url),
 );
