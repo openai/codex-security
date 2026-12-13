@@ -1,6 +1,7 @@
 import { hash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { dataVersion } from "./transaction";
+import { isDeepStrictEqual } from "node:util";
+import { dataVersion, transaction } from "./transaction";
 import { parseJson } from "../helpers/json";
 import { SealedContractError } from "../contract-values";
 import { isRecord } from "../record";
@@ -16,6 +17,7 @@ import { finalizedReview } from "./scan-manifest";
 import { resolveScanId } from "./scan-thread";
 import { scanContract } from "./scan-contract";
 import { inspectTarget } from "./setup-inspection";
+import { setupTools } from "./repository-scope";
 import { checkoutFailure } from "./scan-target";
 import { checkoutSnapshot } from "./registration-target";
 import { validateRecipe } from "./scan-registration";
@@ -150,11 +152,25 @@ export async function resumeCliScan(
   const alive = () =>
     checkoutFailure(path, scan.target_inode, scan.target_device, true) === null;
   if (!alive()) return unavailable(replaced);
-  const checkout = checkoutSnapshot(inspectTarget(path, db));
+  const inspected = inspectTarget(path, db);
+  const checkout = checkoutSnapshot(inspected);
   if (!checkout || checkout.revision !== scan.target_revision)
     return unavailable(changed);
+  // Other workers share this database. Recheck our inputs in one snapshot
+  // and throw on conflict: "unavailable" lets bulk recovery start a new scan.
+  const checkSavedScan = () => {
+    if (dataVersion(db) === before) return;
+    transaction(db, "BEGIN", () => {
+      if (
+        resolveScanId(db, requested) !== id ||
+        !isDeepStrictEqual(query.get(id), scan) ||
+        !isDeepStrictEqual(setupTools(path, db), inspected.tools)
+      )
+        throw new Error(retry);
+    });
+  };
   const digest = await checkout.digest(String(scan.target_snapshot_digest));
-  if (dataVersion(db) !== before) return unavailable(retry);
+  checkSavedScan();
   if (!alive()) return unavailable(replaced);
   if (!digest || digest !== scan.target_snapshot_digest || !checkout.current())
     return unavailable(changed);
@@ -179,11 +195,12 @@ export async function resumeCliScan(
     try {
       publication = await resumePublication(scan);
     } catch (error) {
-      const problem = resumeSealProblem(error);
-      if (dataVersion(db) !== before) return unavailable(retry);
-      return unavailable("Cannot resume sealed scan: " + problem);
+      return unavailable(
+        "Cannot resume sealed scan: " + resumeSealProblem(error),
+      );
+    } finally {
+      checkSavedScan();
     }
-    if (dataVersion(db) !== before) return unavailable(retry);
     if (!alive()) return unavailable(replaced);
     if (!publication)
       return unavailable(
