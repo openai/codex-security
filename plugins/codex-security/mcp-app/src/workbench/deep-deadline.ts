@@ -11,7 +11,7 @@ import {
   prepareScanFinalization,
 } from "../scan-finalization";
 import {
-  completionScan,
+  type CompletionScan,
   requestedFindingScope,
   verifyManifestBinding,
   workbenchCompletionBinding,
@@ -53,12 +53,12 @@ function markDeadline(
 
 export async function prepareDeepDeadline(
   db: DatabaseSync,
-  id: string,
+  scan: CompletionScan,
   now: string,
   preserveReduction: boolean,
   allowEmpty = false,
 ) {
-  const scan = completionScan(db, id);
+  const id = String(scan.id);
   const dir = String(scan.scan_dir);
   const draftInput = readCompletionDraft(scan);
   const { bytes, manifest } = draftInput;
