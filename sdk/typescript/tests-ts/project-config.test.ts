@@ -149,12 +149,15 @@ describe("project configuration input contract", () => {
     const yaml = join(root, "scan.yaml");
     const json = join(root, "scan.json");
     const input = {
-      scan: { deep: { subagents_per_worker: 0 } },
+      scan: {
+        deep: { subagents_per_worker: 0 },
+        exclude_paths: ["café", "caf\uFFFD"],
+      },
       codex: { synthetic_setting: "${LITERAL_VALUE}" },
     } satisfies ProjectConfigInput;
     await writeFile(
       yaml,
-      "scan:\n  deep:\n    subagents_per_worker: 0\ncodex:\n  synthetic_setting: ${LITERAL_VALUE}\n",
+      "scan:\n  deep:\n    subagents_per_worker: 0\n  exclude_paths: [café, caf\uFFFD]\ncodex:\n  synthetic_setting: ${LITERAL_VALUE}\n",
     );
     await writeFile(json, JSON.stringify(input));
     expect((await readProjectConfig(yaml)).input).toEqual(input);
@@ -212,11 +215,21 @@ describe("project configuration input contract", () => {
   });
 
   test.each([
+    [
+      "latin1.yaml",
+      Buffer.from("scan:\n  exclude_paths: [café]\n", "latin1"),
+      /latin1\.yaml.*UTF-8/,
+    ],
+    [
+      "latin1.json",
+      Buffer.from('{"scan":{"exclude_paths":["café"]}}', "latin1"),
+      /latin1\.json.*UTF-8/,
+    ],
     ["duplicate.yaml", "scan: {}\nscan: {}\n", "Map keys must be unique"],
     ["stream.yaml", "scan: {}\n---\nscan: {}\n", "multiple documents"],
     ["invalid.ts", "{}", "must be a .yaml, .yml, or .json"],
     ["unknown.yaml", "scan:\n  workres: 2\n", "Unknown key workres"],
-  ])(
+  ] as const)(
     "rejects an invalid selected file: %s",
     async (name, contents, message) => {
       const root = await temporaryDirectory();
