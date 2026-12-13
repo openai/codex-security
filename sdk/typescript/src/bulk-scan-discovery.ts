@@ -1,18 +1,14 @@
 import { createHash } from "node:crypto";
 import { lstat, mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { gitProtectionRoots } from "./targets.js";
 import { stdin } from "node:process";
 import { Writable } from "node:stream";
 import type { Octokit } from "@octokit/core";
 import Papa from "papaparse";
-import { campaignOutputPath } from "./multiscan.js";
 import { createAuthenticatedGitHub } from "./github.js";
-import {
-  requireModelSafeOutputDir,
-  resolveInputPath,
-  resolveScanOutputPath,
-} from "./runtime.js";
+import { campaignOutputPath } from "./multiscan.js";
+import { requireModelSafeOutputDir, resolveInputPath } from "./runtime.js";
+import { gitProtectionRoots } from "./targets.js";
 
 const GITHUB_REPOSITORIES_QUERY = `
   query($owner: String!, $cursor: String) {
@@ -141,11 +137,9 @@ export async function runBulkScanWizard(
   }
   signal?.throwIfAborted();
 
+  const directory = dependencies.currentDirectory();
   if (defaultOutputDir === undefined) {
-    const [root] = await gitProtectionRoots(
-      dependencies.currentDirectory(),
-      signal,
-    );
+    const [root] = await gitProtectionRoots(directory, signal);
     defaultOutputDir = root
       ? join(dirname(root), "security-scans")
       : "./security-scans";
@@ -174,17 +168,16 @@ export async function runBulkScanWizard(
     signal,
   );
 
-  const requested = await resolveScanOutputPath(
-    resolveInputPath(
-      await prompt.input(
-        "Where should scan results be saved?",
-        defaultOutputDir,
-        signal,
-      ),
-      dependencies.currentDirectory(),
-    ),
+  const requested = await prompt.input(
+    "Where should scan results be saved?",
+    defaultOutputDir,
+    signal,
   );
-  const outputDir = await campaignOutputPath(requested, [], signal);
+  const outputDir = await campaignOutputPath(
+    resolveInputPath(requested, directory),
+    [],
+    signal,
+  );
   const inputPath = join(outputDir, "repositories.csv");
   await validateWizardOutput(outputDir);
   prompt.write(

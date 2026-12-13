@@ -438,6 +438,15 @@ second,${source.path},${source.revision}
     const archive = join(paths.root, "archive");
     git(paths.root, "clone", "--bare", source.path, archive + ".git");
     await requireCanonical(archive);
+    const link = join(archive + ".git", "redirect");
+    await symlink(paths.root, link, "junction");
+    for (const parent of [archive + ".git", link]) {
+      const outputDir = join(parent, "campaign");
+      await expect(runMultiscan({ ...settings, outputDir })).rejects.toThrow(
+        "protected scan root",
+      );
+      await expect(access(outputDir)).rejects.toHaveProperty("code", "ENOENT");
+    }
     git(source.path, "config", "core.worktree", paths.root);
     await requireCanonical(source.path);
   });
@@ -601,7 +610,7 @@ second,${source.path},${source.revision}
   );
 
   testPosix(
-    "rejects a missing or non-directory parent even when a valid lexical sibling exists",
+    "isolates invalid source paths even when a valid lexical sibling exists",
     async () => {
       const { paths, source } = await repositoryFixture("repository");
       const file = join(paths.root, "file");
@@ -613,15 +622,47 @@ second,${source.path},${source.revision}
       );
       await writeFile(
         paths.input,
-        ["id,repository,revision", ...invalid].join("\n"),
+        [
+          "id,repository,revision",
+          ...invalid,
+          `long,${"x".repeat(256)}/repository,${source.revision}`,
+          `valid,repository,${source.revision}`,
+        ].join("\n"),
       );
       const run = mock(completeRun);
       expect(
         await runMultiscan(options(paths, client(run), { maxAttempts: 1 })),
-      ).toMatchObject({ completed: 0, failed: 4 });
-      expect(run).not.toHaveBeenCalled();
+      ).toMatchObject({ completed: 1, failed: 5 });
+      expect(run).toHaveBeenCalledTimes(1);
     },
   );
+
+  test("ignores CSV padding around remote repository URLs", async () => {
+    const paths = await fixture();
+    const remotes = ["https://example.test/repo", "git@example.test:org/repo"];
+    await writeFile(
+      paths.input,
+      [
+        "id,repository,revision",
+        ...remotes.map((remote, i) => `${i}, ${remote} ,${"a".repeat(40)}`),
+      ].join("\n"),
+    );
+    await expect(
+      runMultiscan({
+        ...options(paths, client(completeRun)),
+        createSecurity() {
+          throw new Error("Stop before fetch");
+        },
+      }),
+    ).rejects.toThrow("Stop before fetch");
+    const manifest = await readFile(
+      join(paths.output, "manifest.json"),
+      "utf8",
+    );
+    expect(JSON.parse(manifest).tasks).toMatchObject(
+      remotes.map((repository) => ({ repository })),
+    );
+  });
 
   test("parses quoted CSV fields, embedded delimiters, and Windows line endings", async () => {
     const paths = await fixture();

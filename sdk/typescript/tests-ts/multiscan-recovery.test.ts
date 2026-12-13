@@ -31,6 +31,7 @@ import {
   type SecurityClient,
   type MultiscanOptions,
   createMultiscanFixtures,
+  commit,
   git,
   repository,
   completedScan,
@@ -1269,6 +1270,7 @@ describe("multiscan", () => {
     ["completed", "malformed manifest", false],
     ["completed", "invalid manifest", false],
     ["completed", "replacement manifest", true],
+    ["completed", "different attempt path", true],
     ["completed", "different revision", true],
     ["completed", "changed findings", true],
     ["completed", "failed", true],
@@ -1286,7 +1288,14 @@ describe("multiscan", () => {
           JSON.stringify({ ...receipt, status, error: incomplete }) + "\n",
         );
       const manifest = join(scanDir, "scan-manifest.json");
-      if (problem === "replacement manifest") await appendFile(manifest, "\n");
+      if (problem === "different attempt path")
+        await writeFile(
+          ledger,
+          JSON.stringify({ ...receipt, outputDir: join(paths.root, "other") }) +
+            "\n",
+        );
+      else if (problem === "replacement manifest")
+        await appendFile(manifest, "\n");
       else if (problem === "malformed manifest") await writeFile(manifest, "{");
       else if (problem === "invalid manifest") await writeFile(manifest, "{}");
       else if (problem === "changed findings")
@@ -1348,6 +1357,7 @@ describe("multiscan", () => {
       if (legacy) {
         for (const row of receipts) {
           delete row["scanId"];
+          delete row["manifestDigest"];
           delete row["resolvedPaths"];
         }
         await writeFile(
@@ -1442,7 +1452,88 @@ describe("multiscan", () => {
     await reseal(scanDir);
   }
 
-  test.each(["checkout", "scope", "scan ID"])(
+  async function manifestDigest(scanDir: string) {
+    const contents = await readFile(
+      join(scanDir, "scan-manifest.json"),
+      "utf8",
+    );
+    return "sha256:" + contracts.sha256Text(contents);
+  }
+
+  async function completedHistory(scanDir: string, targetPath: string) {
+    const { scan } = JSON.parse(
+      await readFile(join(scanDir, "scan-manifest.json"), "utf8"),
+    );
+    return {
+      scanDir,
+      scanId: scan.id,
+      sealManifestDigest: await manifestDigest(scanDir),
+      mode: "standard",
+      progress: { status: "complete" },
+      targetPath,
+      targetId: scan.target.targetId,
+      targetRevision: scan.target.revision,
+    };
+  }
+
+  test("restores a sealed legacy retry after its shared checkout and receipt are gone", async () => {
+    const { paths } = await repositoryFixture("legacy");
+    const run = mock(completeRun).mockRejectedValueOnce(
+      new Error("Interrupted"),
+    );
+    const bulk = bulkCli(paths, run, [], async () => ({ scans: [scan], scan }));
+    const { summary } = await bulk(["--max-attempts", "2"]);
+    const [failure, completed] = await results(summary.resultsPath);
+    const scan = await completedHistory(
+      completed!["outputDir"] as string,
+      join(paths.output, "checkouts", "legacy"),
+    );
+    await writeFile(summary.resultsPath, JSON.stringify(failure) + "\n");
+    expect((await bulk(["--recover"])).summary.completed).toBe(1);
+    expect(run).toHaveBeenCalledTimes(2);
+    expect((await results(summary.resultsPath)).at(-1)).toMatchObject({
+      attempt: 2,
+      scanId: scan.scanId,
+    });
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "recovers an aliased scope after a failed receipt append",
+    async () => {
+      const { paths, source } = await repositoryFixture("scoped");
+      await symlink("src", join(source.path, "alias"));
+      const revision = commit(source.path);
+      await writeFile(
+        paths.input,
+        `id,repository,revision,scope\nscoped,${source.path},${revision},alias\n`,
+      );
+      const ledger = join(paths.output, "results.jsonl");
+      const run = mock(completeRun).mockImplementationOnce(async (...args) => {
+        const result = await completeRun(...args);
+        await mkdir(ledger);
+        return result;
+      });
+      const bulk = bulkCli(paths, run, [], async () => ({
+        scans: [scan],
+        scan,
+      }));
+      await bulk([], 2);
+      await rm(ledger, { recursive: true });
+      const checkout = join(paths.output, "checkouts", "scoped");
+      const scan = await completedHistory(
+        join(paths.output, "artifacts", "scoped", "attempt-1"),
+        checkout,
+      );
+      expect((await bulk(["--recover"])).summary.completed).toBe(1);
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(await results(ledger)).toMatchObject([
+        { attempt: 1, resolvedPaths: ["src"] },
+      ]);
+      await expect(lstat(checkout)).rejects.toHaveProperty("code", "ENOENT");
+    },
+  );
+
+  test.each(["checkout", "scope", "scan ID", "seal"])(
     "preserves a sealed replacement with a different %s and starts a fresh attempt",
     async (different) => {
       const { paths, source } = await repositoryFixture("custom");
@@ -1460,26 +1551,26 @@ describe("multiscan", () => {
           throw new Error("Interrupted");
         },
       );
-      const bulk = bulkCli(paths, run, ["--max-attempts", "1"], async () => ({
-        scans: [scan],
-      }));
+      const bulk = bulkCli(
+        paths,
+        run,
+        ["--max-attempts", "1"],
+        async ([command]): Promise<JsonObject> =>
+          command === "list-scans" ? { scans: [scan] } : { scan },
+      );
       await bulk([], 2);
       const scanDir = join(paths.output, "artifacts", "custom", "attempt-1");
-      const replacement = await completedScan(scanDir, undefined, [
+      await completedScan(scanDir, undefined, [
         different === "scope" ? "other" : "src",
       ]);
-      const scan = {
+      const scan = await completedHistory(
         scanDir,
-        scanId: replacement.manifest.scan.id,
-        mode: "standard",
-        progress: { status: "complete" },
-        targetPath:
-          different === "checkout"
-            ? source.path
-            : join(paths.output, "checkouts", "custom"),
-        targetId: replacement.manifest.scan.target.targetId,
-        targetRevision: source.revision,
-      };
+        different === "checkout"
+          ? source.path
+          : join(paths.output, "checkouts", "custom"),
+      );
+      if (different === "seal")
+        await appendFile(join(scanDir, "scan-manifest.json"), "\n");
       const original = await artifactBytes(scanDir);
       const { summary } = await bulk(["--recover"]);
       expect(summary.completed).toBe(1);
@@ -1492,7 +1583,7 @@ describe("multiscan", () => {
     },
   );
 
-  test.each(["complete", "running", "corrupt"])(
+  test.each(["complete", "running", "corrupt", "missing report"])(
     "uses the selected Python and plugin to recover a %s scan without a receipt",
     async (status) => {
       const { paths } = await repositoryFixture("custom");
@@ -1534,19 +1625,16 @@ describe("multiscan", () => {
         scanId,
         scanDir,
         mode: "deep",
-        progress: { status: status === "corrupt" ? "complete" : status },
+        progress: { status: status === "running" ? "running" : "complete" },
         targetId: target.targetId,
         targetRevision: target.revision,
         targetPath: join(paths.output, "checkouts", "custom"),
       };
       if (status === "complete") await useCustomCoverage(scanDir);
-      const sealManifestDigest =
-        "sha256:" +
-        contracts.sha256Text(
-          await readFile(join(scanDir, "scan-manifest.json"), "utf8"),
-        );
+      const sealManifestDigest = await manifestDigest(scanDir);
       if (status === "corrupt")
         await appendFile(join(scanDir, "findings.json"), "bad");
+      if (status === "missing report") await rm(join(scanDir, "report.md"));
       await rm(summary.resultsPath);
       expect((await bulk(["--recover"])).summary.completed).toBe(1);
       expect(commands).toEqual(
@@ -1570,11 +1658,7 @@ describe("multiscan", () => {
       ledger,
       JSON.stringify({
         ...receipt,
-        manifestDigest:
-          "sha256:" +
-          contracts.sha256Text(
-            await readFile(join(scanDir, "scan-manifest.json"), "utf8"),
-          ),
+        manifestDigest: await manifestDigest(scanDir),
       }) + "\n",
     );
     await expect(

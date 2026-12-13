@@ -160,7 +160,7 @@ import {
   withoutOpenAiApiKeys,
 } from "./auth.js";
 import { definedEnvironment } from "./codex-sdk-environment.js";
-import { ContractSchemaError, loadContract, sha256Text } from "./contract.js";
+import { loadContract, sha256Text } from "./contract.js";
 import type { DeepScanDiagnostic } from "./deep-scan.js";
 import {
   formatComponentFailures,
@@ -7088,7 +7088,6 @@ export async function main(
                       scan === undefined ||
                       (expected.scanId !== undefined &&
                         scan.scanId !== expected.scanId) ||
-                      scan["targetPath"] !== expected.checkout ||
                       scan["targetRevision"] !== expected.revision ||
                       scan["mode"] !== expected.mode ||
                       (isJsonObject(scan["lifecycle"]) &&
@@ -7096,6 +7095,15 @@ export async function main(
                     )
                       return undefined;
                     const status = (scan["progress"] as JsonObject)["status"];
+                    const legacyResult =
+                      status === "complete" &&
+                      expected.legacyCheckout !== undefined &&
+                      scan["targetPath"] === expected.legacyCheckout;
+                    if (
+                      scan["targetPath"] !== expected.checkout &&
+                      !legacyResult
+                    )
+                      return undefined;
                     if (status === "complete") {
                       const details = await readHistory(
                         workbenchArgs("get-scan", { scanId: scan.scanId }),
@@ -7104,26 +7112,20 @@ export async function main(
                       if (
                         !isJsonObject(saved) ||
                         saved["scanId"] !== scan.scanId ||
-                        typeof saved["sealManifestDigest"] !== "string" ||
-                        !saved["sealManifestDigest"]
+                        !isNonEmptyString(saved["sealManifestDigest"])
                       )
                         return undefined;
-                      const contract = await loadContract(scanDir, {
-                        pluginRoot:
-                          prompts.pluginRoot ?? (await bundledPluginRoot()),
-                        expectedScanId: scan.scanId,
-                        expectedManifestDigest: saved["sealManifestDigest"],
-                        signal: controller.signal,
-                      }).catch((error) => {
-                        controller.signal.throwIfAborted();
-                        if (error instanceof ContractSchemaError) throw error;
-                        return undefined;
-                      });
-                      if (!contract) return undefined;
+                      const contract = await expected.loadCompleted(
+                        scanDir,
+                        prompts.pluginRoot ?? (await bundledPluginRoot()),
+                        scan.scanId,
+                        saved["sealManifestDigest"],
+                        controller.signal,
+                      );
                       if (
+                        !contract ||
                         contract.manifest.scan.target.targetId !==
-                          scan["targetId"] ||
-                        !expected.matchesContract(contract)
+                          scan["targetId"]
                       )
                         return undefined;
                       return {
@@ -7145,12 +7147,14 @@ export async function main(
                         allowUnavailable: true,
                       }),
                     );
-                    if (typeof saved["unavailable"] === "string") {
+                    const retry = (reason: string) => {
                       writeProgress(
-                        `codex-security: ${scan.scanId}: ${saved["unavailable"]} Preserving this attempt and starting a new one.\n`,
+                        `codex-security: ${scan.scanId}: ${reason} Preserving this attempt and starting a new one.\n`,
                       );
                       return undefined;
-                    }
+                    };
+                    if (typeof saved["unavailable"] === "string")
+                      return retry(saved["unavailable"]);
                     const session =
                       typeof saved["threadId"] === "string"
                         ? await findScanSession(
@@ -7160,12 +7164,8 @@ export async function main(
                             saved["threadId"],
                           )
                         : null;
-                    if (session?.workingDirectory !== scanDir) {
-                      writeProgress(
-                        `codex-security: ${scan.scanId}: Original session logs are unavailable. Preserving this attempt and starting a new one.\n`,
-                      );
-                      return undefined;
-                    }
+                    if (session?.workingDirectory !== scanDir)
+                      return retry("Original session logs are unavailable.");
                     const recipe = await prepareScanArgumentsFromRecipe(
                       saved,
                       "resume",
