@@ -2614,6 +2614,24 @@ print(json.dumps({"args": sys.argv[1:], "payload": payload, "details": "x" * 500
     },
   );
 
+  test("wraps output link inspection errors but preserves validator failures", async () => {
+    const root = await temporaryDirectory();
+    const parent = join(root, "parent");
+    const output = join(parent, "scan");
+    await symlink(root, parent, "junction");
+    const failure = Object.assign(new Error("denied"), { code: "EACCES" });
+    await expect(
+      validateOutputDir(output, false, () => {
+        throw failure;
+      }),
+    ).rejects.toBe(failure);
+    using _lstat = spyOn(fsPromises, "lstat").mockRejectedValueOnce(failure);
+    await expect(validateOutputDir(output)).rejects.toMatchObject({
+      name: "OutputDirectoryError",
+      cause: failure,
+    });
+  });
+
   test("validates explicit output directories and creates private temporary paths", async () => {
     const root = await temporaryDirectory();
     const absent = join(root, "scan");
