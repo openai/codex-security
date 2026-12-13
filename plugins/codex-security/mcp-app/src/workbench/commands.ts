@@ -1,5 +1,10 @@
+import { startScan, type ScanStart } from "./scan-start";
 import { handoffCommand } from "./scan-handoff";
-import { isHandoffCommand, isFindingAction } from "../workbench-operations";
+import {
+  isHandoffCommand,
+  isFindingAction,
+  isScanStart,
+} from "../workbench-operations";
 import { assignedRemediation, findingAction } from "./finding-actions";
 import { lstatSync } from "node:fs";
 import { deepScanCommand } from "./deep-state";
@@ -81,6 +86,12 @@ export async function workbenchCommand(
     payload: unknown;
   };
   const { stateDirectory, payload } = request;
+  if (isScanStart(command))
+    return startScan(
+      workbenchDatabasePath(stateDirectory),
+      command,
+      payload as ScanStart,
+    );
   if (command === "register-cli-scan")
     return registerCliScan(
       workbenchDatabasePath(stateDirectory),
