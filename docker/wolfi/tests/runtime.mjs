@@ -38,7 +38,7 @@ db.close();
 console.log("PASS non-root account, state directories, Node SQLite and CA trust");
 
 const info = cli("info");
-const launcher = realpathSync(run("/bin/sh", ["-c", "command -v codex-security"]));
+const launcher = realpathSync("/usr/bin/codex-security");
 const pkg = dirname(dirname(launcher));
 const manifest = read(join(pkg, "package.json"));
 assert.equal(manifest.name, "@openai/codex-security");
