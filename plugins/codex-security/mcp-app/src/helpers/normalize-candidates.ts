@@ -2,7 +2,7 @@ import type { z } from "zod";
 import { artifactSchemaDocuments } from "../artifact-contracts.js";
 import { isRecord as object } from "../record.js";
 import { decodeUtf8 } from "./utf8";
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import { toNamespacedPath, isAbsolute, join, relative, sep } from "node:path";
 import { parseArgs } from "node:util";
 import {
@@ -343,7 +343,7 @@ function combine(groups: Map<string, Candidate[]>) {
           .join("\n");
       const result = {
         ...group[0]!,
-        candidate_id: `candidate-${createHash("sha256").update(key).digest("hex").slice(0, 16)}`,
+        candidate_id: `candidate-${hash("sha256", key).slice(0, 16)}`,
         summary: merged("summary"),
         evidence: merged("evidence"),
       };
@@ -501,10 +501,10 @@ export function normalizeCandidatesCommand(
       }
     }
     const combined = normalizer.finish();
-    function* contents() {
+    function* rows() {
       for (const row of combined) yield stableJson(row) + "\n";
     }
-    replaceFile(output, contents(), "normalize_candidates");
+    replaceFile(output, rows());
     console.log(
       `Combined ${rowCount} candidate rows into ${combined.length} rows in ${toNamespacedPath(output)}`,
     );
