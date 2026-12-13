@@ -218,7 +218,9 @@ export function replaceFile(path: string, chunks: Chunks): void {
     } catch (cleanup) {
       console.error(
         "Could not remove temporary file:",
-        filesystemErrorMessage(cleanup),
+        escapeControls(
+          cleanup instanceof Error ? cleanup.message : String(cleanup),
+        ),
       );
     }
     throw error;

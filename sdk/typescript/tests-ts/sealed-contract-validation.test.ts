@@ -203,12 +203,12 @@ const evidence = {
   explanation: "Example.",
 };
 
-test("both readers require valid, distinct evidence and tracking requires canonical fingerprints", async () => {
+test("both readers check evidence ranges while tracking requires distinct snippets and canonical fingerprints", async () => {
   const scan = await fixture();
   const finding = scan.findings.findings[0]!;
   finding.codeEvidence = [evidence, evidence];
   await scan.save();
-  await profiles(scan, "duplicate code-evidence id");
+  await profiles(scan, "duplicate code-evidence id", "accept");
   finding.codeEvidence = [{ ...evidence, endLine: evidence.startLine - 1 }];
   await scan.save();
   await profiles(
@@ -217,7 +217,7 @@ test("both readers require valid, distinct evidence and tracking requires canoni
   );
   finding.codeEvidence = [{ ...evidence, code: " \u001c" }];
   await scan.save();
-  await profiles(scan, ".code: expected a non-empty string");
+  await profiles(scan, ".code: expected a non-empty string", "accept");
   finding.codeEvidence = [evidence];
   finding.fingerprints["extra"] = "unexpected";
   await scan.save();

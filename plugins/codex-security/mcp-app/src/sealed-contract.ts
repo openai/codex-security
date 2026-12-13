@@ -886,15 +886,19 @@ export function validateFindingRows(
     }
     for (const [index, location] of finding.locations.entries())
       validateSourceRange(location, `${context}.locations[${index}]`);
-    const evidenceIds = new Set<string>();
+    // Publication can display historical snippets with repeated IDs or blank
+    // text. Tracking must bind each reference to one nonempty snippet.
+    const evidenceIds = profile === "tracking" ? new Set<string>() : undefined;
     for (const [index, evidence] of (finding.codeEvidence ?? []).entries()) {
       const evidenceContext = `${context}.codeEvidence[${index}]`;
-      requireText(evidence.code, `${evidenceContext}.code`);
-      if (evidenceIds.has(evidence.id))
-        throw new ContractValidationError(
-          `${evidenceContext}.id: duplicate code-evidence id.`,
-        );
-      evidenceIds.add(evidence.id);
+      if (evidenceIds) {
+        requireText(evidence.code, `${evidenceContext}.code`);
+        if (evidenceIds.has(evidence.id))
+          throw new ContractValidationError(
+            `${evidenceContext}.id: duplicate code-evidence id.`,
+          );
+        evidenceIds.add(evidence.id);
+      }
       validateSourceRange(evidence, evidenceContext);
     }
 
