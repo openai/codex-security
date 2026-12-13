@@ -23,7 +23,7 @@ export function scanFiles(
   const remediationUnavailableReason =
     reason === undefined ? "Could not verify the selected checkout." : reason;
   let present = false;
-  let resultsRecoveryNeeded = false;
+  let resultsRecoveryNeeded: boolean | Promise<boolean> = false;
   try {
     present =
       canonical && !!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory();
@@ -75,7 +75,7 @@ export function scanFiles(
         ? { ...artifacts, threatModel: fields.threatModelPath }
         : artifacts,
       ...fields,
-      resultsRecoveryNeeded,
+      resultsRecoveryNeeded: await resultsRecoveryNeeded,
       remediationAvailable: remediationUnavailableReason === null,
       remediationUnavailableReason,
       reportAvailable: Object.hasOwn(artifacts, "markdownReport"),
