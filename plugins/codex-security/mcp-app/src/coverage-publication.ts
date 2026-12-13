@@ -28,6 +28,13 @@ export function coverageReceiptComponents(value: string): string[] {
   }
 }
 
+export function recordReceiptPath(paths: Map<string, string>, name: string) {
+  const key = name.toLowerCase();
+  const previous = paths.get(key);
+  if (previous && previous !== name) throw new Error("duplicate artifact path");
+  paths.set(key, name);
+}
+
 export function validateWorkerReport(report: JsonObject): void {
   for (const field of ["findings", "scope", "threatModel"] as const)
     validateParsedJson(report[field], field, "publication");

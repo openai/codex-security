@@ -9,7 +9,7 @@ import { occurrenceColumns, type FindingOccurrence } from "./finding-page";
 import { renderFindings } from "./finding-result";
 import { requireFiniteNumbers } from "../helpers/json";
 import {
-  openWorkbenchDatabase,
+  withWorkbenchDatabase,
   readHistory,
   requireSqliteText,
 } from "./database";
@@ -130,8 +130,7 @@ export async function findingAction(
   const note = "status" in request ? closeNote(request) : null;
   const id = request.occurrenceId;
   requireSqliteText([id, note]);
-  const database = await openWorkbenchDatabase(path);
-  try {
+  return withWorkbenchDatabase(path, {}, async (database) => {
     if (!id) throw new Error("occurrence-id is required.");
     if ([...id].length > 256)
       throw new Error("Text value must be no longer than 256 characters.");
@@ -231,9 +230,7 @@ export async function findingAction(
         worker?.publication?.close();
       }
     }
-  } finally {
-    database.close();
-  }
+  });
 }
 
 const assigned = credential.extend({

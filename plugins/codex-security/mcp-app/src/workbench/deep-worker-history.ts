@@ -1,17 +1,12 @@
 import { isDeepStrictEqual } from "node:util";
 import {
+  closesCandidate,
   findingCandidateId,
   parseCurrentFindings,
 } from "../artifact-scan-draft";
 import { isRecord } from "../record";
 
 type Fields = Record<string, unknown>;
-type Observation = {
-  path: string;
-  value: Fields;
-  observedAtNs: string;
-  digest: string;
-};
 
 function validFinding(finding: Fields) {
   try {
@@ -35,15 +30,52 @@ function sameTask(a: Fields, b: Fields) {
   );
 }
 
+export function deadlineHistory(
+  drafts: { value: Fields; path: string }[],
+  warnings: string[],
+) {
+  const scanId = drafts.at(-1)!.value.scanId;
+  return drafts.map(({ value, path }) => {
+    if (value.scanId !== scanId)
+      throw new Error("Worker evidence belongs to a different scan.");
+    const invalid = "complete" in value && typeof value.complete !== "boolean";
+    if (invalid)
+      warnings.push(
+        `Invalid complete marker in ${path}. Retained earlier review evidence.`,
+      );
+    const raw = value.reviewState ?? value.coverage;
+    const review = isRecord(raw) ? raw : {};
+    return {
+      complete: !invalid && value.complete !== false,
+      review,
+      updates: rows(review.surfaces),
+      findings: value.findings,
+    };
+  });
+}
+
 // A partial checkpoint is additive. Only a complete, valid result can
 // replace all earlier findings from its own attempt. Explicit rejections
 // still close the named candidate, even during a partial review.
-export function deadlineHistory(history: Observation[], warnings: string[]) {
-  const selected = history.toSorted((a, b) =>
-    Number(BigInt(a.observedAtNs) - BigInt(b.observedAtNs)),
-  );
-  const latest = selected.at(-1)!;
-  let findings: Fields[] = [];
+export function readWorkerDraft(
+  payload: Fields,
+  history: ReturnType<typeof deadlineHistory> | undefined,
+  prepare: (review: Fields, paths?: Map<string, string>) => Fields | undefined,
+) {
+  if (!history) {
+    const raw =
+      "reviewState" in payload ? payload.reviewState : payload.coverage;
+    if (
+      !Array.isArray(payload.findings) ||
+      !payload.findings.every(isRecord) ||
+      !isRecord(raw)
+    )
+      return;
+    const review = prepare(raw);
+    if (review)
+      return { findings: payload.findings, complete: payload.complete, review };
+    return;
+  }
   const surfaces: Fields[] = [],
     deferred: Fields[] = [],
     resolvedDeferred: Fields[] = [];
@@ -54,38 +86,8 @@ export function deadlineHistory(history: Observation[], warnings: string[]) {
     openQuestions: [],
     explicitExclusions: [],
   };
-  let complete = false;
-  for (const { value, path } of selected) {
-    if (value.scanId !== latest.value.scanId)
-      throw new Error("Worker evidence belongs to a different scan.");
-    const invalid = "complete" in value && typeof value.complete !== "boolean";
-    if (invalid)
-      warnings.push(
-        `Invalid complete marker in ${path}. Retained earlier review evidence.`,
-      );
-    complete = !invalid && value.complete !== false;
-    const current = rows(value.findings);
-    const raw = value.reviewState ?? value.coverage;
-    const review = isRecord(raw) ? raw : {};
-    if (
-      complete &&
-      Array.isArray(value.findings) &&
-      current.length === value.findings.length &&
-      current.every(validFinding)
-    )
-      findings = [];
-    for (const finding of current) {
-      if (!findings.some((previous) => isDeepStrictEqual(previous, finding)))
-        findings.push(finding);
-    }
-    for (const row of rows(review.surfaces)) {
-      if (
-        row.candidateId &&
-        ["rejected", "not_applicable"].includes(String(row.disposition))
-      )
-        findings = findings.filter(
-          (item) => findingCandidateId(item) !== row.candidateId,
-        );
+  for (const { complete, review, updates } of history) {
+    for (const row of updates) {
       const previous = surfaces.findIndex(
         (item) => item.id === row.id && item.candidateId === row.candidateId,
       );
@@ -115,8 +117,40 @@ export function deadlineHistory(history: Observation[], warnings: string[]) {
             previous.push(item);
     }
   }
-  return {
-    ...latest,
-    value: { ...latest.value, findings, complete, reviewState } as Fields,
-  };
+  const prepared = prepare(reviewState);
+  if (!prepared) return;
+  const verified = prepared.surfaces as Fields[];
+  // Apply findings in chronological order. A later report can reopen a
+  // candidate, and a rejected surface with a missing receipt cannot close it.
+  let findings: Fields[] = [];
+  for (const { complete, findings: reported, updates } of history) {
+    const current = rows(reported);
+    if (
+      complete &&
+      Array.isArray(reported) &&
+      current.length === reported.length &&
+      current.every(validFinding)
+    )
+      findings = [];
+    for (const finding of current) {
+      if (!findings.some((previous) => isDeepStrictEqual(previous, finding)))
+        findings.push(finding);
+    }
+    for (const row of updates) {
+      if (!row.candidateId || !closesCandidate(row)) continue;
+      const remaining = findings.filter(
+        (item) => findingCandidateId(item) !== row.candidateId,
+      );
+      if (remaining.length === findings.length) continue;
+      const i = surfaces.indexOf(row);
+      // A superseded rejection must stand on its own receipts without
+      // reserving any paths in the projected review.
+      const checked =
+        i >= 0
+          ? verified[i]
+          : rows(prepare({ surfaces: [row] }, new Map())?.surfaces)[0];
+      if (checked && closesCandidate(checked)) findings = remaining;
+    }
+  }
+  return { findings, complete: history.at(-1)!.complete, review: prepared };
 }

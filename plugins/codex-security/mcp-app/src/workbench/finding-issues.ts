@@ -8,7 +8,7 @@ import { expandHome } from "../helpers/resolve-security-md";
 import { loadSealedContract } from "../sealed-contract";
 import { receiptSchema, sourceSchema } from "../server/finding-issue-tools";
 import {
-  openWorkbenchDatabase,
+  withWorkbenchDatabase,
   requireSqliteText,
   withReadOnlyDatabase,
 } from "./database";
@@ -347,15 +347,12 @@ export async function findingIssues(path: string, payload: unknown) {
       throw error;
     }
   }
-  const db = await openWorkbenchDatabase(path);
-  try {
+  return withWorkbenchDatabase(path, {}, (db) => {
     return transaction(db, "BEGIN IMMEDIATE", () => {
       if (data.requireHistory) requireHistory(db, source);
       return action === "prepare"
         ? result
         : { ...result, receipts: record(db, scanId, key, data.receipts!) };
     });
-  } finally {
-    db.close();
-  }
+  });
 }
