@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import childProcess, { execFileSync } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import syncFs, { promises as fs } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
@@ -23,6 +24,110 @@ const {
   saveCodexSecurityArtifact: save,
   standaloneArtifactContext,
 } = await importStorage();
+
+test(
+  "publication, rollback and recovery stay in the opened scan directory",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    // Exercise the cwd-based publisher on both POSIX CI platforms.
+    const {
+      openArtifactRoot,
+      openScanReadRoot,
+      ScanOutputChanged,
+      restoreScanArtifact,
+      scanRestorationIdentity,
+    } = await importSource("src/scan-read-root.ts", {
+      define: { "process.platform": JSON.stringify("darwin") },
+    });
+    const dirs = createTemporaryDirectories(true);
+    t.after(() => dirs.cleanup());
+    const root = await dirs.create("publication-");
+    const outside = await dirs.create("other-directory-");
+    const parent = path.join(root, "artifacts");
+    const reader = openArtifactRoot(root);
+    t.after(() => reader.close());
+    const name = "artifacts/-note";
+    const bytes = Buffer.from([0, 255, 1]);
+    const save = () =>
+      reader.publishFile(name, bytes, false, undefined, "parent");
+    const identity = scanRestorationIdentity(root);
+    const restore = () => restoreScanArtifact(identity, name, bytes);
+    const backup = "artifacts/backup";
+    const rename = () => reader.renameFile(name, backup);
+    const remove = () => reader.publishFile(name, null);
+    save();
+    assert.deepEqual(await fs.readFile(path.join(root, name)), bytes);
+    rename();
+    await restore();
+    assert.deepEqual(await fs.readFile(path.join(root, name)), bytes);
+    remove();
+    assert.equal(syncFs.existsSync(path.join(root, name)), false);
+    const modified = 1_700_000_000_000_000_000n;
+    reader.publishFile(name, Buffer.from("changed"), true, modified);
+    const info = await fs.stat(path.join(root, name), { bigint: true });
+    assert.equal(info.mtimeNs, modified);
+    assert.equal(info.mode & 0o777n, 0o600n);
+    assert.throws(
+      () => reader.renameFile(name, "other/backup"),
+      /destination directory/,
+    );
+    const versions = new Map([
+      [name, info],
+      [backup, reader.statFile(backup)],
+    ]);
+    const tracked = openScanReadRoot(root, true, versions);
+    t.after(() => tracked.close());
+    const source = reader.openFile(name);
+    try {
+      tracked.publishFile(backup, source);
+    } finally {
+      source.close();
+    }
+    tracked.verifyOutputs();
+    assert.equal(await fs.readFile(path.join(root, backup), "utf8"), "changed");
+    tracked.publishFile(backup, null);
+    tracked.verifyOutputs();
+    // An output created after the read must not be overwritten or removed.
+    await fs.writeFile(path.join(root, backup), bytes);
+    assert.throws(
+      () => tracked.publishFile(backup, Buffer.alloc(1024 * 1024)),
+      ScanOutputChanged,
+    );
+    assert.throws(() => tracked.publishFile(backup, null), ScanOutputChanged);
+
+    await fs.rename(parent, parent + ".old");
+    await fs.symlink(outside, parent);
+    assert.throws(save, /non-symlink/);
+    await fs.unlink(parent);
+    await fs.rename(parent + ".old", parent);
+
+    const spawn = childProcess.spawnSync;
+    const mock = t.mock.method(
+      childProcess,
+      "spawnSync",
+      (...args: Parameters<typeof spawn>) => {
+        syncFs.renameSync(root, root + ".old");
+        syncFs.symlinkSync(outside, root);
+        try {
+          return spawn(...args);
+        } finally {
+          syncFs.unlinkSync(root);
+          syncFs.renameSync(root + ".old", root);
+        }
+      },
+    );
+    syncBuiltinESMExports();
+    try {
+      for (const action of [save, remove, rename])
+        assert.throws(action, /Scan path changed/);
+      await assert.rejects(restore, /Scan path changed/);
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(await fs.readdir(outside), []);
+  },
+);
 
 const noWorkbench = () => assert.fail("unexpected workbench invocation");
 

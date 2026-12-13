@@ -80,7 +80,6 @@ import {
   codexSecurityHasStoredFileCredentials,
   codexSecurityStateDirectory,
   executablePathForSpawn,
-  isPythonPathCandidate,
   planOutputArchive,
   prepareCodexSecurityCredentialHome,
   preparePersistentOutputRoot,
@@ -1351,10 +1350,11 @@ for await (const line of createInterface({ input: process.stdin })) {
     await writeFile(join(scanDir, artifact), expected);
 
     const restorationSignal = new AbortController();
-    const restorer = await prepareScanArtifactRestorer(
-      scanDir,
-      restorationSignal.signal,
-    );
+    const restorer = await prepareScanArtifactRestorer(scanDir, {
+      pluginRoot: upgraded.installedRoot,
+      environment,
+      signal: restorationSignal.signal,
+    });
     await writeFile(join(scanDir, artifact), Buffer.from([9, 0, 8]));
     restorationSignal.abort();
     await restorer.restore(artifact, expected);
@@ -3113,14 +3113,6 @@ console.log(JSON.stringify({args,payload:input,details:"x".repeat(5_000_000)}));
       expect(existsSync(marker)).toBe(false);
     },
   );
-
-  test("recognizes Python paths using either platform separator", () => {
-    expect(isPythonPathCandidate("runtime/python3")).toBe(true);
-    expect(isPythonPathCandidate("runtime\\python.exe")).toBe(true);
-    expect(isPythonPathCandidate("./python3")).toBe(true);
-    expect(isPythonPathCandidate("python3")).toBe(false);
-    expect(isPythonPathCandidate(".python")).toBe(false);
-  });
 
   testPosix(
     "cancels an active workbench request and reaps the process",

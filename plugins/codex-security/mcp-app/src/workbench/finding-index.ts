@@ -5,10 +5,19 @@ import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
 import { truncateUtf8 } from "../helpers/source-preview";
 import { decodedRows, iterateRows } from "./sqlite-rows";
-import { databaseDecoder, readHistory, usesScanAdmissions } from "./database";
+import {
+  databaseDecoder,
+  readHistory,
+  requireSupportedHistory,
+} from "./database";
 import { findingGroups, indexedScans } from "./finding-groups";
 import { repositoryScope, repositoryScopeReader } from "./repository-scope";
-import { scanStartKey, scanSummary, scanSummaryColumns } from "./scan-summary";
+import {
+  registerScanTime,
+  scanStartKey,
+  scanSummary,
+  scanSummaryColumns,
+} from "./scan-summary";
 import { caseFold, folderName, stripScanText } from "./scan-text";
 
 type Filters = {
@@ -24,7 +33,6 @@ export type GlobalFindings = Filters & {
 };
 export type RepositoryList = Filters & { sort?: string };
 
-const defer = { requiresCompatibility: true };
 export const severityOrder = [
   "critical",
   "high",
@@ -40,7 +48,7 @@ function readIndex<T>(
   read: (database: DatabaseSync, decoder: TextDecoder) => T,
 ) {
   return readHistory(path, (database) => {
-    if (usesScanAdmissions(database)) return defer;
+    requireSupportedHistory(database);
     return read(database, databaseDecoder(database));
   });
 }
@@ -55,13 +63,10 @@ export function validPage({ limit = 20, offset = 0 }: Filters) {
 }
 
 function matches(query: string, ...fields: (string | null)[]) {
-  if (!query) return true;
-  for (const text of fields) {
-    if (text === null) continue;
-    const folded = caseFold(text);
-    if (folded.includes(query)) return true;
-  }
-  return false;
+  return (
+    !query ||
+    fields.some((field) => field !== null && caseFold(field).includes(query))
+  );
 }
 
 type Description = {
@@ -87,7 +92,7 @@ export async function listGlobalFindings(
     (request.repository !== undefined &&
       (request.targetId !== undefined || !isAbsolute(request.repository)))
   )
-    return defer;
+    throw new Error("Invalid finding filters or pagination.");
   const limit = Math.min(20, request.limit ?? 20);
   const offset = request.offset ?? 0;
   const empty = {
@@ -119,26 +124,27 @@ export async function listGlobalFindings(
         "Repository findings are unavailable because the checkout no longer matches its saved scan history.",
       );
     const index = findingGroups(database, scope);
-    if (!index) return defer;
     // A newer, empty scan counts too. Rank all complete scans once, in
     // completion order, before checking each connected set of findings.
     const latestScan = new Map<string, number>();
     const completed: string[] = [];
-    database.function("completion_time", { deterministic: true }, (value) =>
-      scanStartKey(String(value)),
-    );
+    registerScanTime(database, decoder);
     for (const row of iterateRows(
       database.prepare(
         `${indexedScans(scope)}
-        SELECT group_key,id FROM selected WHERE status='complete'
+        SELECT json_array(group_key,id) AS identity FROM selected WHERE status='complete'
         ORDER BY completion_sequence,
-          CASE WHEN completion_sequence IS NULL THEN coalesce(completion_time(completed_at),completion_time(started_at)) END,
+          CASE WHEN completion_sequence IS NULL THEN coalesce(scan_time(CAST(completed_at AS BLOB)),scan_time(CAST(started_at AS BLOB))) END,
           id`,
       ),
       scope?.values ?? [],
     )) {
-      latestScan.set(String(row.group_key), completed.length);
-      completed.push(String(row.id));
+      const [generation, id] = JSON.parse(String(row.identity)) as [
+        string,
+        string,
+      ];
+      latestScan.set(generation, completed.length);
+      completed.push(id);
     }
 
     // Load display fields only for the selected occurrence of each component.
@@ -178,10 +184,9 @@ export async function listGlobalFindings(
       .slice(offset, offset + limit)
       .map(({ group, item, status }) => {
         const { latest, decision } = group;
-        let latestRank = scope ? completed.length - 1 : -1;
-        if (!scope)
-          for (const key of group.generations)
-            latestRank = Math.max(latestRank, latestScan.get(key) ?? -1);
+        const latestRank = scope
+          ? completed.length - 1
+          : (latestScan.get(latest.generation) ?? -1);
         const scans = [...group.scans].sort(
           ([idA, a], [idB, b]) =>
             index.compare(a, b) || compareCodePoints(idA, idB),
@@ -232,9 +237,7 @@ type Repository = {
 };
 
 function repositorySummaries(database: DatabaseSync, decoder: TextDecoder) {
-  database.function("repository_start", { deterministic: true }, (value) =>
-    value === null ? null : scanStartKey(decoder.decode(value as Uint8Array)),
-  );
+  registerScanTime(database, decoder);
   const rows = database.prepare(`
     SELECT CAST(targets.id AS BLOB) AS repository_id,
       CAST(targets.display_name AS BLOB) AS display_name,
@@ -244,7 +247,7 @@ function repositorySummaries(database: DatabaseSync, decoder: TextDecoder) {
     LEFT JOIN scans ON scans.target_id=targets.id AND scans.id IN (SELECT scan_id FROM scan_progress)
     LEFT JOIN scan_progress progress ON progress.scan_id=scans.id
     LEFT JOIN scan_lifecycles lifecycle ON lifecycle.scan_id=scans.id
-    ORDER BY repository_start(CAST(scans.started_at AS BLOB)) DESC NULLS LAST, scans.id DESC, targets.id`);
+    ORDER BY scan_time(CAST(scans.started_at AS BLOB)) DESC NULLS LAST, scans.id DESC, targets.id`);
   rows.setReadBigInts(true);
   const repositories = new Map<string, Repository>();
   const sequence = new Map<string, bigint>();
@@ -300,7 +303,7 @@ export async function listRepositories(path: string, request: RepositoryList) {
     (status !== undefined &&
       !["scanned", "not_scanned", "open_findings"].includes(status))
   )
-    return defer;
+    throw new Error("Invalid repository filters or pagination.");
   function page(all: Repository[]) {
     if (limit === undefined) return { repositories: all };
     const end = offset + limit;
@@ -319,7 +322,7 @@ export async function listRepositories(path: string, request: RepositoryList) {
     const counts = new Map<string, number>();
     const scopeFor = repositoryScopeReader(database, decoder);
     function inspect(repository: Repository) {
-      if (repository.checkoutAvailable !== undefined) return true;
+      if (repository.checkoutAvailable !== undefined) return;
       const path = repository.targetPath;
       try {
         const expanded = expandHome(path, process.env.HOME);
@@ -331,22 +334,20 @@ export async function listRepositories(path: string, request: RepositoryList) {
       } catch {
         repository.checkoutAvailable = false;
       }
-      if (!repository.scanCount && !sort) return true;
+      if (!repository.scanCount && !sort) return;
       const scope = scopeFor(path);
       if (sort) repository.countsAvailable = !!scope;
-      if (!repository.scanCount || !scope) return true;
+      if (!repository.scanCount || !scope) return;
       const generation = JSON.stringify(scope.values);
       let count = counts.get(generation);
       if (count === undefined) {
         const index = findingGroups(database, scope);
-        if (!index) return false;
         count = 0;
         for (const group of index.groups.values())
           if (index.status(group) === "open") count++;
         counts.set(generation, count);
       }
       repository.openFindingsCount = count;
-      return true;
     }
     const selected = [];
     const keys = new Map<string, string>();
@@ -366,7 +367,7 @@ export async function listRepositories(path: string, request: RepositoryList) {
       if (!found) continue;
       if (status === "open_findings") {
         if (!repository.scanCount) continue;
-        if (!inspect(repository)) return defer;
+        inspect(repository);
         if (!repository.openFindingsCount) continue;
       }
       if (sort) {
@@ -389,8 +390,7 @@ export async function listRepositories(path: string, request: RepositoryList) {
       );
     }
     const result = page(selected);
-    for (const repository of result.repositories)
-      if (!inspect(repository)) return defer;
+    for (const repository of result.repositories) inspect(repository);
     return result;
   });
 }

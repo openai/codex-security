@@ -1,11 +1,9 @@
 import { hash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { hasRequiredFindingText } from "../contract-values";
-import { parseJsonNumbers, sortedJson } from "../helpers/json";
+import { parseJsonNumbers, rawJsonNumber } from "../helpers/json";
 import { isRecord } from "../record";
 import { databaseDecoder } from "./database";
-
-export class ComparisonUnsupported extends Error {}
 
 type Pair = {
   beforeOccurrenceId: string;
@@ -27,12 +25,12 @@ export type Comparison = {
 export function parseComparisons(beforeScanId: string, matchesJson: string) {
   let payload: unknown;
   try {
-    // Preserve the distinction between 1 and 1.0 in extension fields.
+    // Extension fields can contain exact integers and decimals. Keep their
+    // original tokens without imposing a separate number serialization format.
     payload = parseJsonNumbers(matchesJson, (number, token) => {
-      if (/^-?\d+$/u.test(token)) return BigInt(token);
-      if (typeof number !== "number" || !Number.isFinite(number))
+      if (typeof number === "number" && !Number.isFinite(number))
         throw new SyntaxError();
-      return number;
+      return rawJsonNumber(token);
     });
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
@@ -57,13 +55,13 @@ export function parseComparisons(beforeScanId: string, matchesJson: string) {
 }
 
 function text(value: unknown): value is string {
-  return typeof value === "string" && hasRequiredFindingText(value);
+  return hasRequiredFindingText(value) && value.isWellFormed();
 }
 
 export function validateComparison(
   payload: unknown,
-  beforeIds: Set<string>,
-  afterIds: Set<string>,
+  beforeIds: ReadonlyMap<string, unknown>,
+  afterIds: ReadonlyMap<string, unknown>,
 ): Comparison {
   if (
     !isRecord(payload) ||
@@ -81,7 +79,7 @@ export function validateComparison(
   const after = new Map<string, number>();
   function consume(
     ids: unknown,
-    allowed: Set<string>,
+    allowed: ReadonlyMap<string, unknown>,
     used: Map<string, number>,
     group: number,
   ) {
@@ -98,7 +96,6 @@ export function validateComparison(
       throw new Error(
         "Scan comparison matches must have high confidence and a reason.",
       );
-    if (!match.reason.isWellFormed()) throw new ComparisonUnsupported();
     consume(match.beforeOccurrenceIds, beforeIds, before, group);
     consume(match.afterOccurrenceIds, afterIds, after, group);
   }
@@ -136,6 +133,7 @@ export function validateComparison(
   return payload as Comparison;
 }
 
+// Hash the stored text verbatim, including comparisons saved by older versions.
 export function reverseHash(
   database: DatabaseSync,
   beforeId: string,
@@ -182,7 +180,7 @@ export function writeComparison(
       `INSERT INTO scan_comparisons (before_scan_id,after_scan_id,result_json,created_at,updated_at)
     VALUES (?,?,?,?,?)`,
     )
-    .run(beforeId, afterId, sortedJson(payload), timestamp, timestamp);
+    .run(beforeId, afterId, JSON.stringify(payload), timestamp, timestamp);
   const insert = database.prepare(`INSERT INTO scan_comparison_matches
     (before_scan_id,after_scan_id,before_occurrence_id,after_occurrence_id,reason) VALUES (?,?,?,?,?)`);
   for (const match of payload.matches)

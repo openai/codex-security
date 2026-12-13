@@ -2,7 +2,6 @@ import type { DatabaseSync } from "node:sqlite";
 import { stringifyJson } from "../helpers/json";
 import { isRecord } from "../record";
 import { iterateRows } from "./sqlite-rows";
-import { FindingAliases, matchedOccurrences } from "./finding-groups";
 import {
   matchingInput,
   occurrences,
@@ -12,7 +11,7 @@ import {
   type Scan,
 } from "./comparison-history";
 import { posixPath } from "./comparison-result";
-import { ComparisonUnsupported } from "./comparison-save";
+import { FindingAliases, matchedOccurrences } from "./finding-groups";
 
 type Input = Record<string, unknown>;
 type Site = { anchor: unknown; id: unknown };
@@ -29,7 +28,9 @@ function sites(findings: Input[]) {
     if (!Array.isArray(locations) || locations.length === 0)
       return new Map<string, Site | null>();
     if (!isRecord(identity) || !locations.every(isRecord))
-      throw new ComparisonUnsupported();
+      throw new Error(
+        "Matching requires valid finding identities and locations.",
+      );
     const location = locations.reduce((a, b) =>
       rank(a.role) <= rank(b.role) ? a : b,
     );
@@ -40,7 +41,9 @@ function sites(findings: Input[]) {
       !identity.anchor ||
       !startLine
     )
-      throw new ComparisonUnsupported();
+      throw new Error(
+        "Matching requires valid finding identities and locations.",
+      );
     const key = stringifyJson(
       [
         finding.ruleId,
