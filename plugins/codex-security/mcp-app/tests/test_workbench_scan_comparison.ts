@@ -367,7 +367,7 @@ test(
       "remote",
       "add",
       "origin",
-      "https://fixture:secret@example.invalid/owner/project.git",
+      "https://fixture:secret@git.bücher.example/owner/project.git",
     );
     const clone = targetPath + "-clone";
     git("clone", "--quiet", targetPath, clone);
@@ -384,7 +384,7 @@ test(
       "remote",
       "set-url",
       "origin",
-      "git@example.invalid:owner/other",
+      "git@git.bücher.example:owner/other",
     );
     await rejectCompare(explicit, /same repository target/);
     await assert.rejects(save(record), /same repository target/);
@@ -394,7 +394,7 @@ test(
       "remote",
       "set-url",
       "origin",
-      "git@EXAMPLE.INVALID:owner/project",
+      "git@GIT.BÜCHER.EXAMPLE:owner/project",
     );
     const comparison = await compare({
       ...explicit,
@@ -441,6 +441,8 @@ test("remote matching folds only host names and ignores credentials and default 
   for (const remote of [
     "https://user:secret@EXAMPLE.invalid:443/Org/project.git",
     "ssh://git@example.invalid:22/Org/project/",
+    "ssh://user@realm@example.invalid/Org/project",
+    "user@realm@example.invalid:Org/project",
   ])
     assert.equal(repositoryOrigin(remote), project);
   for (const remote of [
@@ -448,6 +450,32 @@ test("remote matching folds only host names and ignores credentials and default 
     "ssh://example.invalid:2022/Org/project.git",
   ])
     assert.notEqual(repositoryOrigin(remote), project);
+  const unicode = repositoryOrigin("git@git.bücher.example:Org/project");
+  assert.ok(unicode);
+  const escaped = repositoryOrigin(
+    "ssh://git@git.b%C3%BCcher.example/Org/project",
+  );
+  assert.ok(escaped);
+  assert.notEqual(escaped, unicode);
+  assert.equal(
+    repositoryOrigin("https://git.b%C3%BCcher.example/Org/project"),
+    escaped,
+  );
+  assert.equal(
+    repositoryOrigin("ssh://git@[::1]:22/Org/project"),
+    repositoryOrigin("https://[::1]/Org/project.git"),
+  );
+  for (const remote of [
+    "https://user:secret@GIT.BÜCHER.EXAMPLE:443/Org/project.git",
+    "ssh://git@git.bücher.example:22/Org/project/",
+  ])
+    assert.equal(repositoryOrigin(remote), unicode);
+  for (const remote of [
+    "https://git.xn--bcher-kva.example/Org/project",
+    "ssh://git.bücher.example:443/Org/project",
+    "https://git.bücher.example/Org/other/../project",
+  ])
+    assert.notEqual(repositoryOrigin(remote), unicode);
   for (const remote of [
     "local/path",
     "https://example.invalid/",
@@ -455,6 +483,9 @@ test("remote matching folds only host names and ignores credentials and default 
     "https://example.invalid/Org/project?private",
     "git@example.invalid:Org/project#head",
     "ssh://example.invalid:65536/Org/project",
+    "https://other.invalid\\@example.invalid/Org/project",
+    "https://user＠foo@example.invalid/Org/project",
+    "ssh://example.invalid:/Org/project",
   ])
     assert.equal(repositoryOrigin(remote), undefined);
 });
