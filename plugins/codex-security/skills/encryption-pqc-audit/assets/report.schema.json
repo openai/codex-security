@@ -1,32 +1,199 @@
 {
-  "$schema":"https://json-schema.org/draft/2020-12/schema",
-  "$id":"urn:encryption-pqc-review:1",
-  "title":"Evidence-backed encryption and PQC review",
-  "type":"object",
-  "required":["schema","review","sources","guidance","findings","key_management","decisions","architecture","standards","coverage_gaps","changes_applied"],
-  "additionalProperties":false,
-  "properties":{
-    "schema":{"const":"encryption-pqc-review/1"},
-    "review":{"type":"object","required":["id","title","created_at","scope","workflow"],"properties":{"id":{"type":"string"},"title":{"type":"string"},"created_at":{"type":"string","format":"date-time"},"scope":{"type":"string"},"workflow":{"type":"array","items":{"type":"string"}},"model":{"type":["string","null"]},"settings":{"type":"object"},"source_revision":{"type":["string","null"]}},"additionalProperties":false},
-    "sources":{"type":"array","items":{"$ref":"#/$defs/source"}},
-    "guidance":{"type":"array","items":{"type":"object","required":["catalog_id","url","revision","publication_status","authority_type","published_at","retrieved_at","scope","applicability","currency_status"],"properties":{"catalog_id":{"type":"string"},"url":{"type":"string"},"revision":{"type":"string"},"publication_status":{"type":"string"},"authority_type":{"type":"string"},"published_at":{"type":["string","null"]},"retrieved_at":{"type":["string","null"]},"scope":{"type":"string"},"applicability":{"type":"string"},"currency_status":{"type":"string"},"limitations":{"type":"array","items":{"type":"string"}}},"additionalProperties":false}},
-    "findings":{"type":"array","items":{"$ref":"#/$defs/finding"}},
-    "key_management":{"type":"array","minItems":10,"maxItems":10,"items":{"$ref":"#/$defs/key_coverage"}},
-    "decisions":{"type":"array","items":{"type":"object","required":["decision","finding_ids","owner","next_step","acceptance"],"properties":{"decision":{"type":"string"},"finding_ids":{"type":"array","items":{"type":"string"}},"owner":{"type":["string","null"]},"next_step":{"type":"string"},"acceptance":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"}},"rollback":{"type":["string","null"]}},"additionalProperties":false}},
-    "architecture":{"type":"object","required":["components","legs","omissions"],"properties":{"components":{"type":"array","items":{"$ref":"#/$defs/component"}},"legs":{"type":"array","items":{"$ref":"#/$defs/leg"}},"omissions":{"type":"array","items":{"type":"string"}},"options":{"type":"array","items":{"type":"object"}},"migration_plan":{"type":"array","items":{"type":"object"}}},"additionalProperties":false},
-    "standards":{"type":"array","items":{"type":"object","required":["source_id","revision","requirement_id","applicability","result","evidence_refs","next_check"],"properties":{"source_id":{"type":"string"},"revision":{"type":"string"},"requirement_id":{"type":"string"},"applicability":{"type":"string"},"result":{"enum":["observed-gap","evidence-supports-control","review-candidate","conflicting-evidence","not-assessed","human-review-required"]},"evidence_refs":{"type":"array","items":{"$ref":"#/$defs/reference"}},"next_check":{"type":"string"}},"additionalProperties":false}},
-    "coverage_gaps":{"type":"array","items":{"type":"object","required":["area","reason","next_check"],"properties":{"area":{"type":"string"},"reason":{"type":"string"},"next_check":{"type":"string"},"source_id":{"type":["string","null"]}},"additionalProperties":false}},
-    "changes_applied":{"const":false}
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:encryption-pqc-review:1",
+  "title": "Evidence-backed encryption and PQC review",
+  "type": "object", "additionalProperties": false,
+  "required": ["schema", "review", "sources", "guidance", "findings", "key_management", "decisions", "architecture", "standards", "coverage_gaps", "changes_applied"],
+  "properties": {
+    "schema": {"const": "encryption-pqc-review/1"},
+    "review": {
+      "type": "object", "additionalProperties": false, "required": ["id", "title", "created_at", "scope", "workflow"],
+      "properties": {
+        "id": {"type": "string"}, "title": {"type": "string"}, "created_at": {"type": "string", "format": "date-time"},
+        "scope": {"type": "string"}, "workflow": {"type": "array", "items": {"type": "string"}},
+        "model": {"type": ["string", "null"]}, "settings": {"type": "object"}, "source_revision": {"type": ["string", "null"]}
+      }
+    },
+    "sources": {"type": "array", "items": {"$ref": "#/$defs/source"}},
+    "guidance": {"type": "array", "items": {
+      "type": "object", "additionalProperties": false,
+      "required": ["catalog_id", "url", "revision", "publication_status", "authority_type", "published_at", "retrieved_at", "scope", "applicability", "currency_status"],
+      "properties": {
+        "catalog_id": {"type": "string", "pattern": "\\S"}, "url": {"type": "string", "pattern": "\\S"}, "revision": {"type": "string"},
+        "publication_status": {"type": "string"}, "authority_type": {"type": "string"}, "published_at": {"type": ["string", "null"]},
+        "retrieved_at": {"type": ["string", "null"], "format": "date-time"}, "currency_status": {"type": "string", "pattern": "\\S"},
+        "scope": {"type": "string"}, "applicability": {"type": "string"}, "limitations": {"type": "array", "items": {"type": "string"}}
+      }
+    }},
+    "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}},
+    "key_management": {
+      "type": "array", "minItems": 10, "maxItems": 10, "items": {"$ref": "#/$defs/key_coverage"},
+      "allOf": [
+        {"contains": {"properties": {"domain": {"const": "inventory-ownership"}}}},
+        {"contains": {"properties": {"domain": {"const": "generation-custody"}}}},
+        {"contains": {"properties": {"domain": {"const": "access-separation"}}}},
+        {"contains": {"properties": {"domain": {"const": "key-use-binding"}}}},
+        {"contains": {"properties": {"domain": {"const": "rotation-adoption"}}}},
+        {"contains": {"properties": {"domain": {"const": "historical-data"}}}},
+        {"contains": {"properties": {"domain": {"const": "backup-recovery"}}}},
+        {"contains": {"properties": {"domain": {"const": "revocation-retirement"}}}},
+        {"contains": {"properties": {"domain": {"const": "monitoring-response"}}}},
+        {"contains": {"properties": {"domain": {"const": "policy-validation"}}}}
+      ]
+    },
+    "decisions": {"type": "array", "items": {
+      "type": "object", "additionalProperties": false, "required": ["decision", "finding_ids", "owner", "next_step", "acceptance"],
+      "properties": {
+        "decision": {"type": "string"}, "finding_ids": {"type": "array", "items": {"type": "string"}}, "owner": {"type": ["string", "null"]},
+        "next_step": {"type": "string"}, "acceptance": {"type": "string"}, "rollback": {"type": ["string", "null"]},
+        "depends_on": {"type": "array", "items": {"type": "string"}}
+      }
+    }},
+    "architecture": {
+      "type": "object", "additionalProperties": false, "required": ["components", "legs", "omissions"],
+      "properties": {
+        "components": {"type": "array", "items": {"$ref": "#/$defs/component"}}, "legs": {"type": "array", "items": {"$ref": "#/$defs/leg"}},
+        "omissions": {"type": "array", "items": {"type": "string"}}, "options": {"type": "array", "items": {"type": "object"}},
+        "migration_plan": {"type": "array", "items": {"type": "object"}}
+      }
+    },
+    "standards": {"type": "array", "items": {
+      "type": "object", "additionalProperties": false,
+      "required": ["source_id", "revision", "requirement_id", "applicability", "result", "evidence_refs", "next_check"],
+      "properties": {
+        "source_id": {"type": "string"}, "revision": {"type": "string"}, "requirement_id": {"type": "string"}, "applicability": {"type": "string"},
+        "result": {"enum": ["observed-gap", "evidence-supports-control", "review-candidate", "conflicting-evidence", "not-assessed", "human-review-required"]},
+        "evidence_refs": {"$ref": "#/$defs/references"}, "next_check": {"type": "string"}
+      }
+    }},
+    "coverage_gaps": {"type": "array", "items": {
+      "type": "object", "additionalProperties": false, "required": ["area", "reason", "next_check"],
+      "properties": {
+        "area": {"type": "string"}, "reason": {"type": "string"}, "next_check": {"type": "string"}, "source_id": {"type": ["string", "null"]}
+      }
+    }},
+    "changes_applied": {"const": false}
   },
-  "$defs":{
-    "digest":{"type":["string","null"],"pattern":"^[0-9a-f]{64}$"},
-    "source":{"type":"object","required":["id","location","sha256","observed_at","role","limitations"],"properties":{"id":{"type":"string"},"location":{"type":"string"},"sha256":{"$ref":"#/$defs/digest"},"observed_at":{"type":["string","null"]},"revision":{"type":["string","null"]},"owner":{"type":["string","null"]},"role":{"type":"string"},"limitations":{"type":"array","items":{"type":"string"}}},"additionalProperties":false},
-    "reference":{"type":"object","required":["source_id","locator","sha256","evidence_role"],"properties":{"source_id":{"type":"string"},"locator":{"type":"string"},"sha256":{"$ref":"#/$defs/digest"},"evidence_role":{"enum":["configured","supported","offered","negotiated","authenticated","context","owner-attested","imported-claim","source-observation"]}},"additionalProperties":false},
-    "factor":{"type":"object","required":["level","rationale","evidence_refs"],"properties":{"level":{"enum":["Very Low","Low","Moderate","High","Very High"]},"rationale":{"type":"string","minLength":1},"evidence_refs":{"type":"array","minItems":1,"items":{"$ref":"#/$defs/reference"}}},"additionalProperties":false},
-    "component":{"type":"object","required":["id","name","role","owner","evidence_refs"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"role":{"type":"string"},"owner":{"type":["string","null"]},"product":{"type":["string","null"]},"version":{"type":["string","null"]},"build_sha256":{"$ref":"#/$defs/digest"},"evidence_refs":{"type":"array","items":{"$ref":"#/$defs/reference"}}},"additionalProperties":false},
-    "leg":{"type":"object","required":["id","from","to","protocol","owner","status","evidence_refs","unknowns"],"properties":{"id":{"type":"string"},"from":{"type":"string"},"to":{"type":"string"},"protocol":{"type":"string"},"owner":{"type":["string","null"]},"endpoint":{"type":["string","null"]},"status":{"type":"string"},"evidence_refs":{"type":"array","items":{"$ref":"#/$defs/reference"}},"unknowns":{"type":"array","items":{"type":"string"}}},"additionalProperties":false},
-    "finding":{"type":"object","required":["id","category","status","title","assertion","limit","evidence_refs","risk","recommended_action","owner","next_check"],"properties":{"id":{"type":"string"},"category":{"enum":["current-misconfiguration","implementation-review","pqc-migration","policy","coverage-gap"]},"status":{"enum":["observed","review-candidate","unknown","human-review-required","evidence-supports-condition","conflicting-evidence"]},"title":{"type":"string"},"assertion":{"type":"string"},"limit":{"type":"string"},"evidence_refs":{"type":"array","items":{"$ref":"#/$defs/reference"}},"risk":{"type":"object","required":["status","severity","basis"],"properties":{"status":{"enum":["rated","inconclusive","not-assessed"]},"severity":{"enum":[null,"Critical","High","Medium","Low"]},"basis":{"type":"string"},"nist_result":{"enum":[null,"Very Low","Low","Moderate","High","Very High"]},"scenario":{"type":"object"},"likelihood":{"type":"object","required":["initiation","adverse_impact","overall"],"properties":{"initiation":{"$ref":"#/$defs/factor"},"adverse_impact":{"$ref":"#/$defs/factor"},"overall":{"enum":["Very Low","Low","Moderate","High","Very High"]}},"additionalProperties":false},"impact":{"$ref":"#/$defs/factor"},"controls":{"type":"array","items":{"type":"object"}},"confidence":{"type":["object","null"]},"what_would_change_rating":{"type":"string"},"migration_priority":{"type":["string","null"]},"policy_status":{"type":["string","null"]},"assessment_record":{"type":"object"}},"additionalProperties":false,"allOf":[{"if":{"properties":{"status":{"const":"rated"}}},"then":{"properties":{"severity":{"enum":["Critical","High","Medium","Low"]},"nist_result":{"enum":["Very Low","Low","Moderate","High","Very High"]}},"required":["scenario","likelihood","impact","nist_result","confidence","what_would_change_rating"]},"else":{"properties":{"severity":{"const":null}}}}]},"recommended_action":{"type":["string","null"]},"owner":{"type":["string","null"]},"next_check":{"type":"string"},"original_tool_record":{"type":["string","null"]},"native_finding":{"$ref":"#/$defs/native_finding"}},"additionalProperties":false,"allOf":[{"if":{"properties":{"status":{"enum":["observed","evidence-supports-condition","conflicting-evidence"]}}},"then":{"properties":{"evidence_refs":{"minItems":1}}}}]},
-    "native_finding":{"type":"object","description":"Binding copied from a real, read canonical Codex Security finding; never fabricate this for a draft.","required":["source_artifact","finding_id","rule_id","severity","confidence"],"properties":{"source_artifact":{"type":"string","minLength":1},"source_sha256":{"$ref":"#/$defs/digest"},"finding_id":{"type":"string","minLength":1},"occurrence_id":{"type":"string","minLength":1},"rule_id":{"type":"string","minLength":1},"severity":{"enum":["critical","high","medium","low","informational"]},"confidence":{"enum":["high","medium","low"]}},"additionalProperties":false},
-    "key_coverage":{"type":"object","required":["domain","status","scope","statement","evidence_refs","limit","next_check"],"properties":{"domain":{"enum":["inventory-ownership","generation-custody","access-separation","key-use-binding","rotation-adoption","historical-data","backup-recovery","revocation-retirement","monitoring-response","policy-validation"]},"status":{"enum":["observed","owner-attested","unknown","not-assessed"]},"scope":{"type":"string"},"statement":{"type":"string"},"evidence_refs":{"type":"array","items":{"$ref":"#/$defs/reference"}},"limit":{"type":"string"},"next_check":{"type":"string"},"owner":{"type":["string","null"]},"attested_by":{"type":["string","null"]},"attested_at":{"type":["string","null"]}},"additionalProperties":false,"allOf":[{"if":{"properties":{"status":{"enum":["observed","owner-attested"]}}},"then":{"properties":{"evidence_refs":{"minItems":1}}}},{"if":{"properties":{"status":{"const":"owner-attested"}}},"then":{"required":["attested_by","attested_at"],"properties":{"attested_by":{"type":"string","minLength":1},"attested_at":{"type":"string","format":"date-time"}}}}]}
+  "$defs": {
+    "digest": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+    "source": {
+      "type": "object", "additionalProperties": false, "required": ["id", "location", "sha256", "observed_at", "role", "limitations"],
+      "properties": {
+        "id": {"type": "string", "pattern": "\\S"}, "location": {"type": "string", "pattern": "\\S"}, "sha256": {"$ref": "#/$defs/digest"},
+        "observed_at": {"type": ["string", "null"]}, "revision": {"type": ["string", "null"]}, "owner": {"type": ["string", "null"]},
+        "role": {"type": "string"}, "limitations": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "references": {"type": "array", "items": {"$ref": "#/$defs/reference"}},
+    "reference": {
+      "type": "object", "additionalProperties": false, "required": ["source_id", "locator", "sha256", "evidence_role"],
+      "properties": {
+        "source_id": {"type": "string", "pattern": "\\S"}, "locator": {"type": "string", "pattern": "\\S"}, "sha256": {"$ref": "#/$defs/digest"},
+        "evidence_role": {"enum": ["configured", "supported", "offered", "negotiated", "authenticated", "context", "owner-attested", "imported-claim", "source-observation"]}
+      }
+    },
+    "component": {
+      "type": "object", "additionalProperties": false, "required": ["id", "name", "role", "owner", "evidence_refs"],
+      "properties": {
+        "id": {"type": "string"}, "name": {"type": "string"}, "role": {"type": "string"}, "owner": {"type": ["string", "null"]},
+        "product": {"type": ["string", "null"]}, "version": {"type": ["string", "null"]},
+        "build_sha256": {"$ref": "#/$defs/digest"}, "evidence_refs": {"$ref": "#/$defs/references"}
+      }
+    },
+    "leg": {
+      "type": "object", "additionalProperties": false, "required": ["id", "from", "to", "protocol", "owner", "status", "evidence_refs", "unknowns"],
+      "properties": {
+        "id": {"type": "string"}, "from": {"type": "string"}, "to": {"type": "string"}, "protocol": {"type": "string"},
+        "owner": {"type": ["string", "null"]}, "endpoint": {"type": ["string", "null"]}, "status": {"type": "string"},
+        "evidence_refs": {"$ref": "#/$defs/references"}, "unknowns": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "finding": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "category", "status", "title", "assertion", "limit", "evidence_refs", "risk", "recommended_action", "owner", "next_check"],
+      "properties": {
+        "id": {"type": "string"}, "title": {"type": "string"}, "assertion": {"type": "string"}, "limit": {"type": "string"},
+        "category": {"enum": ["current-misconfiguration", "implementation-review", "pqc-migration", "policy", "coverage-gap"]},
+        "status": {"enum": ["observed", "review-candidate", "unknown", "human-review-required", "evidence-supports-condition", "conflicting-evidence"]},
+        "evidence_refs": {"$ref": "#/$defs/references"}, "risk": {"$ref": "#/$defs/risk"}, "native_finding": {"$ref": "#/$defs/native_finding"},
+        "recommended_action": {"type": ["string", "null"]}, "owner": {"type": ["string", "null"]}, "next_check": {"type": "string"},
+        "original_tool_record": {"type": ["string", "null"]}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"status": {"enum": ["observed", "evidence-supports-condition", "conflicting-evidence"]}}},
+          "then": {"properties": {"evidence_refs": {"minItems": 1}}}
+        },
+        {
+          "if": {"properties": {"risk": {"properties": {"status": {"const": "rated"}}}}},
+          "then": {"properties": {"status": {"const": "observed"}, "category": {"not": {"const": "coverage-gap"}}}}
+        }
+      ]
+    },
+    "factor": {
+      "type": "object", "additionalProperties": false, "required": ["level", "rationale", "evidence_refs"],
+      "properties": {
+        "level": {"enum": ["Very Low", "Low", "Moderate", "High", "Very High"]}, "rationale": {"type": "string", "pattern": "\\S"},
+        "evidence_refs": {"$ref": "#/$defs/references", "minItems": 1}
+      }
+    },
+    "risk": {
+      "type": "object", "additionalProperties": false, "required": ["status", "severity", "basis"],
+      "properties": {
+        "status": {"enum": ["rated", "inconclusive", "not-assessed"]}, "severity": {"enum": [null, "Critical", "High", "Medium", "Low"]},
+        "basis": {"type": "string"}, "nist_result": {"enum": [null, "Very Low", "Low", "Moderate", "High", "Very High"]},
+        "scenario": {"type": "object"}, "impact": {"$ref": "#/$defs/factor"}, "controls": {"type": "array", "items": {"type": "object"}},
+        "likelihood": {
+          "type": "object", "additionalProperties": false, "required": ["initiation", "adverse_impact", "overall"],
+          "properties": {
+            "initiation": {"$ref": "#/$defs/factor"}, "adverse_impact": {"$ref": "#/$defs/factor"},
+            "overall": {"enum": ["Very Low", "Low", "Moderate", "High", "Very High"]}
+          }
+        },
+        "confidence": {"type": ["object", "null"]}, "what_would_change_rating": {"type": "string"},
+        "migration_priority": {"type": ["string", "null"]}, "policy_status": {"type": ["string", "null"]}, "assessment_record": {"type": "object"}
+      },
+      "if": {"properties": {"status": {"const": "rated"}}},
+      "then": {
+        "required": ["scenario", "likelihood", "impact", "nist_result", "confidence", "what_would_change_rating"],
+        "properties": {
+          "severity": {"type": "string"}, "nist_result": {"type": "string"},
+          "scenario": {"minProperties": 1}, "confidence": {"type": "object", "minProperties": 1},
+          "basis": {"pattern": "\\S"}, "what_would_change_rating": {"pattern": "\\S"}
+        }
+      },
+      "else": {"properties": {"severity": {"type": "null"}, "nist_result": {"type": "null"}}}
+    },
+    "native_finding": {
+      "type": "object", "additionalProperties": false,
+      "description": "Copy the binding only from a canonical Codex Security finding you have read. Omit for drafts.",
+      "required": ["source_artifact", "finding_id", "rule_id", "severity", "confidence"],
+      "properties": {
+        "source_artifact": {"type": "string", "minLength": 1}, "source_sha256": {"$ref": "#/$defs/digest"},
+        "finding_id": {"type": "string", "minLength": 1}, "occurrence_id": {"type": ["string", "null"]}, "rule_id": {"type": "string", "minLength": 1},
+        "severity": {"enum": ["critical", "high", "medium", "low", "informational"]}, "confidence": {"enum": ["high", "medium", "low"]}
+      }
+    },
+    "key_coverage": {
+      "type": "object", "additionalProperties": false, "required": ["domain", "status", "scope", "statement", "evidence_refs", "limit", "next_check"],
+      "properties": {
+        "domain": {"enum": [
+          "inventory-ownership", "generation-custody", "access-separation", "key-use-binding", "rotation-adoption",
+          "historical-data", "backup-recovery", "revocation-retirement", "monitoring-response", "policy-validation"
+        ]},
+        "status": {"enum": ["observed", "owner-attested", "unknown", "not-assessed"]},
+        "scope": {"type": "string"}, "statement": {"type": "string"}, "evidence_refs": {"$ref": "#/$defs/references"},
+        "limit": {"type": "string"}, "next_check": {"type": "string"}, "owner": {"type": ["string", "null"]},
+        "attested_by": {"type": ["string", "null"]}, "attested_at": {"type": ["string", "null"]}
+      },
+      "if": {"properties": {"status": {"enum": ["observed", "owner-attested"]}}},
+      "then": {"properties": {"evidence_refs": {"minItems": 1}}},
+      "allOf": [{
+        "if": {"properties": {"status": {"const": "owner-attested"}}},
+        "then": {"required": ["attested_by", "attested_at"], "properties": {
+          "attested_by": {"type": "string", "minLength": 1}, "attested_at": {"type": "string", "format": "date-time"}
+        }}
+      }]
+    }
   }
 }

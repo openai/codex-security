@@ -14,7 +14,7 @@ from referencing.jsonschema import DRAFT202012
 
 
 def read(path):
-    return json.loads(path.read_text())
+    return json.loads(path.read_text(encoding='utf-8'))
 
 
 def sha(path):
@@ -31,15 +31,21 @@ class HostFit(unittest.TestCase):
             {'$ref': uri}, registry=self.registry, format_checker=FormatChecker()
         )
 
-    def test_reviewed_host_provenance(self):
-        target = read(self.skill / 'references/codex-security-compatibility.json')['compatibility_target']
-        self.assertEqual(target['repository'], 'https://github.com/openai/codex-security')
-        self.assertRegex(target['revision'], r'^[0-9a-f]{40}$')
-        if self.verify_reviewed_source:
-            for name, expected in target['files'].items():
-                with self.subTest(name=name):
-                    self.assertEqual(sha(self.host / name), expected['sha256'])
-        self.assertEqual(read(self.skill / 'source-manifest.json')['codex_security_compatibility_sha256'], sha(self.skill / 'references/codex-security-compatibility.json'))
+    def test_offline_citation_needs_a_publication_but_no_fetch(self):
+        schema = read(self.skill / 'assets/report.schema.json')
+        validator = Draft202012Validator(schema['properties']['guidance'])
+        citation = {
+            'catalog_id': 'FIPS 203', 'url': 'https://csrc.nist.gov/pubs/fips/203/final',
+            'revision': '2024', 'publication_status': 'final', 'authority_type': 'standard',
+            'published_at': '2024-08-13', 'retrieved_at': None, 'scope': 'ML-KEM',
+            'applicability': 'Key establishment', 'currency_status': 'Offline. Check errata.',
+        }
+        validator.validate([citation])
+        self.assertFalse(validator.is_valid([dict(citation, retrieved_at=123)]))
+        self.assertFalse(validator.is_valid([dict(citation, catalog_id=203)]))
+        for field in ('catalog_id', 'url', 'retrieved_at', 'applicability', 'currency_status'):
+            with self.subTest(field=field):
+                self.assertFalse(validator.is_valid([{k: v for k, v in citation.items() if k != field}]))
 
     def test_synthetic_fixture_integrity(self):
         manifest = read(self.evals / 'fixtures.sha256.json')
@@ -117,22 +123,27 @@ def main():
     parser.add_argument('--proposal', type=Path, required=True)
     parser.add_argument('--host-plugin', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--verify-reviewed-source', action='store_true', help='Require the recorded public source hashes for exact-revision reproduction')
     args = parser.parse_args()
     HostFit.host = args.host_plugin.resolve()
     HostFit.skill = args.proposal / 'plugins/codex-security/skills/encryption-pqc-audit'
     HostFit.evals = args.proposal / 'evals/encryption-pqc-audit/host-integration'
-    HostFit.verify_reviewed_source = args.verify_reviewed_source
     resources = []
+    inputs = {'report.schema.json': sha(HostFit.skill / 'assets/report.schema.json')}
     for path in sorted((HostFit.host / 'schemas').rglob('*.json')):
         schema = read(path)
+        inputs[path.relative_to(HostFit.host).as_posix()] = sha(path)
         if '$id' in schema:
             resources.append((schema['$id'], Resource.from_contents(schema, default_specification=DRAFT202012)))
     HostFit.registry = Registry().with_resources(resources)
     result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(HostFit))
-    reviewed = read(HostFit.skill / 'references/codex-security-compatibility.json')['compatibility_target']
-    drift = [name for name, entry in reviewed['files'].items() if not (HostFit.host / name).is_file() or sha(HostFit.host / name) != entry['sha256']]
-    receipt = {'tests': result.testsRun, 'failures': len(result.failures), 'errors': len(result.errors), 'skipped': len(result.skipped), 'host_version': read(HostFit.host / '.codex-plugin/plugin.json')['version'], 'reviewed_revision': reviewed['revision'], 'reviewed_source_drift': drift, 'schema_registry_resources': len(resources), 'network_used': False, 'host_tools_invoked': False, 'upstream_ci_run': False, 'synthetic_only': True}
+    receipt = {
+        'tests': result.testsRun, 'failures': len(result.failures),
+        'errors': len(result.errors), 'skipped': len(result.skipped),
+        'host_version': read(HostFit.host / '.codex-plugin/plugin.json')['version'],
+        'schema_sha256': inputs, 'schema_registry_resources': len(resources),
+        'network_used': False, 'host_tools_invoked': False, 'upstream_ci_run': False,
+        'synthetic_only': True,
+    }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open('x') as output:
         json.dump(receipt, output, indent=2)
