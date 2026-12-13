@@ -1,3 +1,4 @@
+import { iterateRows } from "./sqlite-rows";
 import { prepareTargetCheck } from "./checked-target";
 import { otherRunningDeepScans } from "./deep-admission";
 import { authorizeContext } from "./scan-owner";
@@ -43,8 +44,8 @@ const workspaceColumns = selectRow(`
 `);
 
 function updatedAt(database: DatabaseSync, scanId: string, ...times: string[]) {
-  const management = database
-    .prepare(
+  const management = iterateRows(
+    database.prepare(
       `
     SELECT json_quote(MAX(updated_at)) AS time FROM (
       SELECT t.updated_at FROM finding_triage t
@@ -55,8 +56,9 @@ function updatedAt(database: DatabaseSync, scanId: string, ...times: string[]) {
     )
     GROUP BY CASE WHEN updated_at GLOB '*T*Z' THEN length(updated_at) ELSE updated_at END
   `,
-    )
-    .iterate(scanId, scanId);
+    ),
+    [scanId, scanId],
+  );
   for (const row of management) times.push(JSON.parse(String(row.time)));
   let latest = "";
   for (const time of times) {
