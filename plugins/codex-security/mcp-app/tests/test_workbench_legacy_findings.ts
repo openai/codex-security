@@ -1,25 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { helpersPath as helper } from "./support/commands.ts";
-import {
-  pluginRoot,
-  createWorkbenchFixture,
-} from "./workbench-command-fixture.ts";
-
-function native(stateDirectory: string, command: string, payload: object) {
-  return JSON.parse(
-    execFileSync(process.execPath, [helper, command], {
-      input: JSON.stringify({ stateDirectory, payload }),
-      encoding: "utf8",
-      stdio: "pipe",
-    }),
-  );
-}
+import { pipedWorkbench as native } from "./support/commands.ts";
+import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 
 test("direct progress reads reject older schemas without creating migration receipts", async (t) => {
   const { state } = await createWorkbenchFixture(t);
@@ -42,48 +28,10 @@ test(
   "restores and pins matching sealed findings only after authorizing the reader",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const {
-      state,
-      targetPath: repository,
-      scanRoot,
-      command,
-      openDatabase,
-    } = await createWorkbenchFixture(t);
-    const example = join(pluginRoot, "examples/completed-scan/findings.json");
-    const { findings } = JSON.parse(await readFile(example, "utf8"));
-    findings[0].locations[0].path = "fixture.py";
+    const { state, registerDraft, command, openDatabase } =
+      await createWorkbenchFixture(t);
     const complete = async (name: string) => {
-      const scanDir = join(scanRoot, name);
-      await mkdir(scanDir, { recursive: true, mode: 0o700 });
-      const { scanId, contract } = await command(
-        "register-cli-scan",
-        { repository, scanDir, registrationJsonStdin: true },
-        JSON.stringify({
-          recipe: {
-            repository,
-            config: {},
-            mode: "standard",
-            target: { kind: "paths", paths: ["fixture.py"] },
-          },
-          surface: "sdk",
-        }),
-      );
-      await writeFile(
-        join(scanDir, "findings.json"),
-        JSON.stringify({ findings }),
-      );
-      const manifest = join(scanDir, "scan-manifest.json");
-      await writeFile(
-        manifest,
-        JSON.stringify({
-          scan: {
-            target: { kind: contract.target.allowedKinds[0] },
-            mode: "scoped_path",
-            scope: { includePaths: ["fixture.py"], excludePaths: [] },
-            reviewState: { surfaces: [], deferred: [] },
-          },
-        }),
-      );
+      const { scanDir, scanId, manifest } = await registerDraft(name);
       const { scan } = await command("complete-scan", { scanId });
       return {
         scanId,

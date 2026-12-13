@@ -47,11 +47,19 @@ export const scanSummaryColumns = `${textColumns},
 // offset. The fractional digits are already normalized without rounding.
 const firstSecond = Date.parse("0000-01-01T00:00:00Z") / 1000;
 
-export function scanStartKey(timestamp: string): string | null {
+export function scanStartKey(timestamp: unknown): string | null {
   const time = historicalTime(timestamp);
   if (time === null) return null;
   return (
     String(time.second - firstSecond).padStart(12, "0") + "." + time.fraction
+  );
+}
+
+export function completionKey(completed: unknown, started: unknown) {
+  return (
+    scanStartKey(completed) ??
+    scanStartKey(started) ??
+    scanStartKey("1970-01-01T00:00:00Z")!
   );
 }
 

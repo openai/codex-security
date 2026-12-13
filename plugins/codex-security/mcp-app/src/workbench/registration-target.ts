@@ -22,26 +22,26 @@ import {
 type Inspection = ReturnType<typeof inspectTarget>;
 type Diff = {
   kind: "range" | "commit" | "working_tree";
-  base: string;
-  head: string;
-  digest?: string;
+  baseRevision: string;
+  headRevision: string;
+  contentDigest?: string;
 };
 const objectId = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-function selectedDiff(
+export function selectedDiff(
   inspected: Inspection,
   target: Record<string, unknown>,
 ): Diff | undefined {
   if (target.kind !== "working_tree" && target.kind !== "refs") return;
   const current = requireDiffHead(inspected.target.targetMetadata);
   const commit = commitResolver(inspected.git);
-  const base = commit(target.base as string, "Base revision");
-  const head = commit(target.head as string, "Head revision");
-  if (target.kind === "refs") return { kind: "range", base, head };
-  if (head !== current)
+  const baseRevision = commit(target.base as string, "Base revision");
+  const headRevision = commit(target.head as string, "Head revision");
+  const kind = target.kind === "refs" ? "range" : "working_tree";
+  if (kind === "working_tree" && headRevision !== current)
     throw new Error("Working-tree HEAD changed before the scan started.");
-  return { kind: "working_tree", base, head };
+  return { kind, baseRevision, headRevision };
 }
 
 function changes(git: string, root: string, args: string[]) {
@@ -55,12 +55,13 @@ function changes(git: string, root: string, args: string[]) {
 }
 
 export function diffPaths(git: string, root: string, diff: Diff) {
+  const { baseRevision, headRevision } = diff;
   if (diff.kind !== "working_tree")
-    return changes(git, root, [diff.base + ".." + diff.head])?.map(
+    return changes(git, root, [baseRevision + ".." + headRevision])?.map(
       ([name]) => name,
     );
-  const staged = changes(git, root, ["--cached", diff.base]);
-  const current = changes(git, root, [diff.base]);
+  const staged = changes(git, root, ["--cached", baseRevision]);
+  const current = changes(git, root, [baseRevision]);
   if (!staged || !current) return;
   const files = worktreeDiff(staged, current);
   const untracked = untrackedNames(git, root);
@@ -91,14 +92,6 @@ export function diffPaths(git: string, root: string, diff: Diff) {
   return selected.sort((a, b) =>
     compareCodePoints(a.replaceAll("/", "\0"), b.replaceAll("/", "\0")),
   );
-}
-
-export async function registrationTarget(
-  inspected: Inspection,
-  target: Record<string, unknown>,
-  paths: string[],
-) {
-  return captureTarget(inspected, paths, selectedDiff(inspected, target));
 }
 
 // Git for Windows reports POSIX separators. Open untracked files under
@@ -146,12 +139,14 @@ export async function captureTarget(
   if (!checkout) return;
   const { root } = checkout;
   const { git } = inspected.tools;
-  const revision = diff?.head ?? checkout.revision;
+  const revision = diff?.headRevision ?? checkout.revision;
   const live = !diff || diff.kind === "working_tree";
   if (diff && (!root || !objectId.test(revision))) return;
-  const digest = live ? (diff?.digest ?? (await checkout.digest())) : null;
+  const digest = live
+    ? (diff?.contentDigest ?? (await checkout.digest()))
+    : null;
   if (live && !digest) return;
-  if (diff && digest) diff.digest = digest;
+  if (diff && digest) diff = { ...diff, contentDigest: digest };
   const scopes: SourceScopes = { version: 1, revision, scopes: [] };
   if (root) {
     try {
@@ -177,7 +172,7 @@ export async function captureTarget(
   }
   if (
     live &&
-    ((diff && (await checkout.digest(diff.digest)) !== digest) ||
+    ((diff && (await checkout.digest(diff.contentDigest)) !== digest) ||
       !checkout.current())
   )
     throw new Error(

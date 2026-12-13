@@ -1,11 +1,12 @@
 import {
   excerpts,
   installedNodemailerVersion,
-  mail390,
+  nestedAddress,
   nodemailerFile,
+  nodemailerVersion,
 } from "./case-data.mjs";
 
-import { mimeReceiverSources } from "./receiver-data.mjs";
+import { mimeReceiverSources, nodemailerCase } from "./receiver-data.mjs";
 
 const bundleCaller =
   "An external caller can submit a ZIP mail bundle and controls only its contents.";
@@ -38,14 +39,10 @@ function bundleCase(id, byName) {
   ];
   return {
     id,
-    cve: "CVE-2025-14874",
-    component: "nodemailer",
-    suite: "mailparser",
-    repository: "nodemailer/mailparser",
-    revision: mail390,
+    ...nodemailerCase,
     callerScope: bundleCaller,
     verdict: byName ? "potentially_exploitable" : "ruled_out",
-    version: "7.0.10",
+    version: nodemailerVersion,
     stage,
     evidenceGroups: [
       excerpts("bundle/submit_bundle.mts", "submit(readFileSync(0), jobs)"),
@@ -70,14 +67,7 @@ function bundleCase(id, byName) {
       excerpts("bundle/index-mail.cjs", 'require("../index.js")'),
       excerpts("bundle/index-mail.cjs", "simpleParser(input)"),
       excerpts("lib/mail-parser.js", "addressparser(value)"),
-      ...(byName
-        ? [
-            excerpts(
-              "node_modules/nodemailer/lib/addressparser/index.js",
-              "addressparser(data.group.join(','))",
-            ),
-          ]
-        : []),
+      ...(byName ? [nestedAddress] : []),
       installedNodemailerVersion,
     ],
   };

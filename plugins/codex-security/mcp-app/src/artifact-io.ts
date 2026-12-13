@@ -1,4 +1,4 @@
-import { fileFlags } from "./scan-read-root.js";
+import { readScanFile, type ScanFile } from "./scan-read-root.js";
 import { canonicalDirectory } from "./artifact-context.js";
 import type { ZodType, ZodError } from "zod/v4";
 import { randomUUID } from "node:crypto";
@@ -57,18 +57,20 @@ export async function readArtifactTextWithMetadata(
   components: readonly string[],
   label: string,
 ): Promise<{ contents: string; modifiedMs: number }> {
-  const canonical = await artifactSourcePath(context, components, label);
+  return readArtifactFile(context, components, label, (file) =>
+    file.readText(),
+  );
+}
+
+export async function readArtifactFile<T>(
+  context: ArtifactContext,
+  components: readonly string[],
+  label: string,
+  read: (file: ScanFile) => Promise<T>,
+) {
+  const { root } = await artifactSource(context, components, label);
   try {
-    const handle = await fs.open(canonical, fileFlags);
-    try {
-      if (!(await handle.stat()).isFile())
-        throw new Error("Expected a regular artifact file.");
-      const contents = await handle.readFile("utf8");
-      const metadata = await handle.stat();
-      return { contents, modifiedMs: Number(metadata.mtimeMs) };
-    } finally {
-      await handle.close();
-    }
+    return await readScanFile(root, components.join("/"), read);
   } catch (error) {
     throw new Error(
       `${label}: the requested artifact cannot be read: ${error instanceof Error ? error.message : String(error)}`,
@@ -77,11 +79,11 @@ export async function readArtifactTextWithMetadata(
   }
 }
 
-export async function artifactSourcePath(
+export async function artifactSource(
   context: ArtifactContext,
   components: readonly string[],
   label: string,
-): Promise<string> {
+) {
   validateArtifactComponents(components, label);
   const root = await requireArtifactRoot(context.root, label);
   let current = root;
@@ -106,7 +108,7 @@ export async function artifactSourcePath(
       label + ": the requested artifact escaped its bound context.",
     );
   }
-  return canonical;
+  return { root, path: canonical };
 }
 
 export async function readArtifactJsonObject(

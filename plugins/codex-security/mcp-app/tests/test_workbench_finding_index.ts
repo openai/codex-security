@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { basename, join } from "node:path";
 import { test } from "node:test";
-import { helpersPath as helper } from "./support/commands.ts";
-import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
+import { pipedWorkbench } from "./support/commands.ts";
+import { createLinkedHistory } from "./workbench-repository-fixture.ts";
 
 const findings = "list-global-findings";
 const repositories = "list-repositories";
@@ -15,15 +14,9 @@ test(
   { skip: process.platform !== "linux" },
   async (t) => {
     const { state, command, openDatabase, targetPath, linked, git, start } =
-      await createRepositoryHistory(t);
+      await createLinkedHistory(t);
     function native(name: string, payload: Filters = {}) {
-      return JSON.parse(
-        execFileSync(process.execPath, [helper, name], {
-          input: JSON.stringify({ stateDirectory: state, payload }),
-          encoding: "utf8",
-          stdio: "pipe",
-        }),
-      );
+      return pipedWorkbench(state, name, payload);
     }
     async function compare(name: string, filters: Filters = {}) {
       const page = native(name, filters);

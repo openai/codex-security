@@ -1,4 +1,4 @@
-export type CompletionTime = { second: number; fraction: string };
+type CompletionTime = { second: number; fraction: string };
 
 export function completionTime(value: unknown): CompletionTime | null {
   if (typeof value !== "string") return null;

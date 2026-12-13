@@ -3,6 +3,33 @@ import { compareCodePoints } from "../helpers/json";
 import { iterateRows } from "./sqlite-rows";
 import { microsecondKey, scanStartKey } from "./scan-summary";
 
+// Only children have a parent, so matching an ID to itself never creates a group.
+export class FindingAliases {
+  private parents = new Map<string, string>();
+  root(id: string) {
+    while (this.parents.has(id)) {
+      const parent = this.parents.get(id)!;
+      const next = this.parents.get(parent) ?? parent;
+      this.parents.set(id, next);
+      id = next;
+    }
+    return id;
+  }
+  link(a: string, b: string) {
+    const left = this.root(a),
+      right = this.root(b);
+    if (left !== right) this.parents.set(right, left);
+  }
+  groups() {
+    const groups = Map.groupBy(this.parents.keys(), (id) => this.root(id));
+    for (const [root, group] of groups) {
+      group.push(root);
+      group.sort(compareCodePoints);
+    }
+    return [...groups.values()].sort((a, b) => compareCodePoints(a[0], b[0]));
+  }
+}
+
 export type ScanFilter = { clause: string; values: string[] };
 
 // Infer a legacy scan's group only when every saved generation for its
@@ -20,36 +47,7 @@ export function indexedScans(scope?: ScanFilter) {
   )`;
 }
 
-export class FindingAliases {
-  private parents = new Map<string, string>();
-  root(id: string) {
-    while (this.parents.has(id)) {
-      const next = this.parents.get(id)!;
-      if (id === next) break;
-      const parent = this.parents.get(next)!;
-      this.parents.set(id, parent);
-      id = parent;
-    }
-    return id;
-  }
-  link(a: string, b: string) {
-    const left = this.root(a),
-      right = this.root(b);
-    this.parents.set(left, left);
-    this.parents.set(right, left);
-  }
-  groups() {
-    return [...Map.groupBy(this.parents.keys(), (id) => this.root(id)).values()]
-      .filter((group) => group.length > 1)
-      .map((group) => group.sort(compareCodePoints))
-      .sort((a, b) => compareCodePoints(a[0], b[0]));
-  }
-}
-
-// Foreign keys validate the pair and occurrences independently. Only use
-// links where each occurrence belongs to the recorded side of the pair.
-export const matchedOccurrences = `
-    FROM scan_comparison_matches m
+export const matchedOccurrences = `FROM scan_comparison_matches m
     JOIN finding_occurrences a ON a.id=m.before_occurrence_id AND a.scan_id=m.before_scan_id
     JOIN finding_occurrences b ON b.id=m.after_occurrence_id AND b.scan_id=m.after_scan_id`;
 
@@ -141,9 +139,8 @@ export function findingGroups(database: DatabaseSync, scope?: ScanFilter) {
       times.set(time, key);
       micros.set(time, microsecondKey(key));
     }
-    // An unbound decision can follow a same-target upgrade. Once a
-    // component spans multiple targets, only recorded generations can
-    // carry decisions between them.
+    // A legacy link cannot carry a decision between different checkouts.
+    // A recorded generation can still link worktrees of that checkout.
     const component = root(entry.generation, entry.finding);
     const key = linked.has(component)
       ? JSON.stringify([

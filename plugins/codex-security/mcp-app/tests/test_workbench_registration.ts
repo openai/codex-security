@@ -3,14 +3,11 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { importSource } from "./import-module.ts";
-import {
-  createWorkbenchFixture,
-  pluginRoot,
-} from "./workbench-command-fixture.ts";
+import { importPluginSource, importSource } from "./import-module.ts";
+import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 
-const { registerCliScan } = (await importSource(
+const { registerCliScan } = (await importPluginSource(
   "src/workbench/scan-registration.ts",
 )) as typeof import("../src/workbench/scan-registration.ts");
 const linux = { skip: process.platform !== "linux" };
@@ -25,6 +22,7 @@ test(
       command,
       openDatabase,
       git,
+      commit,
       state,
     } = await createRepositoryHistory(t);
     const { inspectTarget } = await importSource(
@@ -35,16 +33,7 @@ test(
     );
     const inspected = inspectTarget(repository);
     git("mv", "fixture.py", "renamed.py");
-    git(
-      "-c",
-      "user.name=Fixture",
-      "-c",
-      "user.email=fixture@example.invalid",
-      "commit",
-      "--no-gpg-sign",
-      "-qm",
-      "rename",
-    );
+    commit("-qm", "rename");
     await assert.rejects(
       captureTarget(inspected, []),
       /changed while the scan was starting/,
@@ -93,25 +82,29 @@ test(
       await mkdir(scanDir, { recursive: true, mode: 0o700 });
       await mkdir(reference, { mode: 0o700 });
       const scanId = randomUUID();
-      const actual = await registerCliScan(
-        join(state, "workbench.sqlite3"),
-        {
-          repository,
-          scanDir,
-          registration: JSON.stringify({ ...registration, scanId }),
-        },
-        pluginRoot,
-      );
+      const actual = await registerCliScan(join(state, "workbench.sqlite3"), {
+        repository,
+        scanDir,
+        registration: JSON.stringify({ ...registration, scanId }),
+      });
       assert.ok("scanId" in actual);
       const expected = await command(
         "register-cli-scan",
         { repository, scanDir: reference, registrationJsonStdin: true },
         JSON.stringify(registration),
       );
+      const query = openDatabase()
+        .prepare(`SELECT s.*, w.thread_id AS workspace_owner,
+        w.user_context AS workspace_context, w.diff_content_digest AS workspace_digest
+        FROM scans s JOIN workspaces w ON w.id=s.workspace_id WHERE s.id=?`);
+      query.setReadBigInts(true);
       const snapshot = (id: string) => {
-        const query = openDatabase().prepare("SELECT * FROM scans WHERE id=?");
-        query.setReadBigInts(true);
         const row = query.get(id)!;
+        assert.equal(row.workspace_owner, null);
+        assert.equal(row.workspace_context, null);
+        assert.equal(row.workspace_digest, row.diff_content_digest);
+        if (entry.target?.kind === "working_tree")
+          assert.ok(row.workspace_digest);
         for (const key of [
           "id",
           "workspace_id",
@@ -157,11 +150,11 @@ test(
       config: {},
     };
     const register = (value: unknown, output = scanDir) =>
-      registerCliScan(
-        join(state, "workbench.sqlite3"),
-        { repository, scanDir: output, registration: JSON.stringify(value) },
-        pluginRoot,
-      );
+      registerCliScan(join(state, "workbench.sqlite3"), {
+        repository,
+        scanDir: output,
+        registration: JSON.stringify(value),
+      });
     await symlink(scanRoot, join(repository, "outside"));
     for (const [edit, message] of [
       [{ mode: "unsupported" }, /mode must be/],
@@ -185,16 +178,12 @@ test(
     const count = () => db.prepare("SELECT count(*) AS n FROM scans").get()!.n;
     assert.equal(count(), 0);
     await assert.rejects(
-      registerCliScan(
-        join(state, "workbench.sqlite3"),
-        {
-          repository,
-          scanDir,
-          registration: JSON.stringify({ recipe }),
-          parentScanId: "",
-        },
-        pluginRoot,
-      ),
+      registerCliScan(join(state, "workbench.sqlite3"), {
+        repository,
+        scanDir,
+        registration: JSON.stringify({ recipe }),
+        parentScanId: "",
+      }),
       /parent-scan-id must be a UUID/,
     );
     assert.equal(count(), 0);

@@ -1,5 +1,5 @@
-import { mergeSavedResults } from "./support/retained-results.ts";
-import { importSource } from "./import-module.ts";
+import { mergeSavedResults } from "./support/saved-results.ts";
+import { importSource, syncBuiltinMocks } from "./import-module.ts";
 import {
   finding,
   type FixtureFinding,
@@ -11,7 +11,7 @@ import { runHelper } from "./support/commands.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import assert from "node:assert/strict";
 import { hash } from "node:crypto";
-import { promises as fsPromises } from "node:fs";
+import nativeFs, { promises as fsPromises } from "node:fs";
 import {
   mkdir,
   readFile,
@@ -366,44 +366,43 @@ for (const observation of ["checkpoint head", "worker result"]) {
     await utimes(replacementPath, 300, 300);
 
     let replaced = false;
-    const replaceOnce = async (destination: string) => {
+    const replaceOnce = (destination: string) => {
       if (replaced) return;
       // Windows can move the open result aside, but cannot overwrite its name.
       // Keep its original handle open while the pathname acquires the new mtime.
       if (process.platform === "win32" && destination === resultPath) {
-        await rename(resultPath, path.join(f.root, "previous-result.json"));
+        nativeFs.renameSync(
+          resultPath,
+          path.join(f.root, "previous-result.json"),
+        );
       }
-      await rename(replacementPath, destination);
+      nativeFs.renameSync(replacementPath, destination);
       replaced = true;
     };
     const originalLstat = fsPromises.lstat;
-    const originalOpen = fsPromises.open;
     if (observation === "checkpoint head") {
       t.mock.method(fsPromises, "lstat", (async (
         filename: Parameters<typeof originalLstat>[0],
         ...args: [options?: import("node:fs").StatOptions]
       ) => {
         const metadata = await originalLstat(filename, ...args);
-        if (filename === headPath) await replaceOnce(headPath);
+        if (filename === headPath) replaceOnce(headPath);
         return metadata;
       }) as typeof fsPromises.lstat);
     } else {
-      // Replace the path after reading. The timestamp must still belong to those bytes.
-      t.mock.method(fsPromises, "open", (async (
-        filename: Parameters<typeof originalOpen>[0],
-        ...args: [flags: string | number, mode?: string | number]
-      ) => {
-        const handle = await originalOpen(filename, ...args);
-        if (filename === resultPath) {
-          const read = handle.readFile.bind(handle);
-          handle.readFile = (async (...readArgs: Parameters<typeof read>) => {
-            const contents = await read(...readArgs);
-            await replaceOnce(resultPath);
-            return contents;
-          }) as typeof handle.readFile;
-        }
-        return handle;
-      }) as typeof fsPromises.open);
+      // Move the path between reading the contents and sampling the open file's clock.
+      const { fstatSync } = nativeFs;
+      const original = await stat(resultPath);
+      t.mock.method(
+        nativeFs,
+        "fstatSync",
+        (fd: number, options?: import("node:fs").StatOptions) => {
+          if (!options?.bigint && fstatSync(fd).ino === original.ino)
+            replaceOnce(resultPath);
+          return fstatSync(fd, options);
+        },
+      );
+      syncBuiltinMocks(t);
     }
     const result = await f.writeReviewState({}, true);
     assert.equal(replaced, true);
@@ -478,14 +477,15 @@ for (const headTime of [1, 2, 3]) {
     const [manifest, , reviewState] = await merge();
     const [, , replay] = await merge(manifest.scan.preservedSources);
     assert.deepEqual(replay, reviewState);
-    for (const [field, rows] of Object.entries(added)) {
+    const projected = {
+      ...added,
+      surfaces: [{ ...added.surfaces[0], id: "worker/newly-reviewed" }],
+    };
+    for (const [field, rows] of Object.entries(projected)) {
       assert.equal(
         (reviewState[field] ?? []).some((row: Record<string, unknown>) =>
           Object.entries(rows[0]).every(([key, value]) =>
-            isDeepStrictEqual(
-              row[key],
-              key === "id" ? "worker/" + value : value,
-            ),
+            isDeepStrictEqual(row[key], value),
           ),
         ),
         headTime >= 2,
@@ -642,6 +642,29 @@ test("moving a task stops blocking its former surface", async (t) => {
   const { reviewState } = await f.writeReviewState({}, true);
   assert.deepEqual(reviewState.deferred, [moved]);
   assert.deepEqual(new Set(reviewState.surfaces), new Set([done, second]));
+});
+
+test("late progress after a terminal draft recovers an unnamed task only once", async (t) => {
+  const f = await fixture(t, "standard");
+  await f.writeReviewState({}, true);
+  await dateDraftFiles(f.root, 100);
+  await f.checkpoint(f.draft({ deferred: [generic] }));
+  const { input } = await draftApi.recoverSavedDraft(f.context, []);
+  assert.deepEqual(input.reviewState.deferred, [
+    { ...generic, id: "deferred-e08d2c674d5bfc89" },
+  ]);
+});
+
+test("recovery assigns the newest candidate task its ID without reopening stale work", async (t) => {
+  const f = await fixture(t, "standard");
+  const task = { candidateId: "C", reason: "review current change" };
+  await f.checkpoint(
+    f.draft({ deferred: [{ ...task, id: "C", reason: "previous" }] }),
+  );
+  await dateDraftFiles(f.root, 100);
+  await f.checkpoint(f.draft({ deferred: [task] }));
+  const { input } = await draftApi.recoverSavedDraft(f.context, []);
+  assert.deepEqual(input.reviewState.deferred, [{ ...task, id: "C" }]);
 });
 
 test("standard: a legacy ID-less checkpoint retains one closable task through host snapshots", async (t) => {

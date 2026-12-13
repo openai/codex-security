@@ -12,7 +12,6 @@ import {
   createDeepScanArtifacts,
   ensureDeepScanDirectories,
   readJsonObject,
-  requireRegularFile,
   writeJsonAtomic,
 } from "./artifacts.js";
 import {
@@ -970,9 +969,8 @@ export class DeepScanCoordinator {
         throw new Error("Deep Scan is missing its saved iteration result.");
       return { scanId: this.state.scanId, findings: [] };
     }
-    await requireRegularFile(resultPath, this.artifacts.dedupRoot);
     const result = parseStoredScanDraft(
-      await readJsonObject(resultPath),
+      await readJsonObject(resultPath, this.artifacts.dedupRoot),
       "Saved Deep Scan iteration",
       this.state.scanId,
       parseScanUnion,

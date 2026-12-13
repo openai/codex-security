@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readdirSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { diffValues, insertRunningScan, saved } from "./running-scan";
+import { insertRunningScan, insertWorkspace, saved } from "./running-scan";
 import { normalizedScanRelativePath } from "../contract-values";
 import { resolvedPathText } from "../helpers/helper-files";
 import {
@@ -13,10 +13,10 @@ import {
 } from "./scan-archive";
 import { parseJson, requireFiniteNumbers } from "../helpers/json";
 import { isRecord } from "../record";
-import { openWorkbenchDatabase } from "./database";
+import { withWorkbenchDatabase } from "./database";
 import { expandHome } from "../helpers/resolve-security-md";
 import { registerWorkflowScan } from "./finding-workflow";
-import { registrationTarget } from "./registration-target";
+import { captureTarget, selectedDiff } from "./registration-target";
 import { scanContract } from "./scan-contract";
 import { inspectTarget, resolveScanTarget } from "./setup-inspection";
 import { requireUuid } from "./scan-owner";
@@ -155,11 +155,7 @@ function text(value: unknown) {
   return typeof value === "string" ? value : null;
 }
 
-export async function registerCliScan(
-  path: string,
-  args: Registration,
-  pluginRoot?: string,
-) {
+export async function registerCliScan(path: string, args: Registration) {
   if (
     Object.keys(args).some(
       (k) =>
@@ -177,30 +173,17 @@ export async function registerCliScan(
     typeof args.registration !== "string"
   )
     throw new Error("Invalid CLI scan registration arguments.");
-  const db = await openWorkbenchDatabase(path, {
-    deferred: true,
-  });
-  try {
+  return withWorkbenchDatabase(path, { deferred: true }, (db) => {
     const scanDir = expandHome(args.scanDir, process.env.HOME);
     const archivedScanDir =
       args.archivedScanDir === undefined
         ? undefined
         : expandHome(args.archivedScanDir, process.env.HOME);
-    return await register(
-      db,
-      { ...args, scanDir, archivedScanDir },
-      pluginRoot,
-    );
-  } finally {
-    db.close();
-  }
+    return register(db, { ...args, scanDir, archivedScanDir });
+  });
 }
 
-async function register(
-  db: DatabaseSync,
-  args: Registration,
-  pluginRoot?: string,
-) {
+async function register(db: DatabaseSync, args: Registration) {
   const dataVersion = () =>
     db.prepare("PRAGMA data_version").get()!.data_version;
   const before = dataVersion();
@@ -217,10 +200,10 @@ async function register(
   const launch = launchRecipe({ ...args, repository });
   const { registration, recipe, paths } = launch;
   const binding = targetBinding(db, target, tools);
-  const identity = await registrationTarget(inspected, launch.target, paths);
+  const diff = selectedDiff(inspected, launch.target);
+  const identity = await captureTarget(inspected, paths, diff);
   if (!identity)
     throw new Error("Could not snapshot the selected working-tree changes.");
-  const { diff, revision } = identity;
   const mode = diff ? "diff" : launch.mode;
   const kind = isRecord(recipe.import)
     ? "import"
@@ -259,7 +242,7 @@ async function register(
     )
   )
     throw new Error("Scan registration requires well-formed Unicode text.");
-  const workspace = randomUUID();
+  const workspaceId = randomUUID();
   const now = new Date().toISOString();
   const scope = paths.length === 1 ? paths[0] : ".";
   const standard = kind === "scan" && mode === "standard";
@@ -307,36 +290,23 @@ async function register(
       );
       const archivedScanDir = archive();
       binding.register(now);
-      db.prepare(
-        `
-      INSERT INTO workspaces(id,target_id,target_path,target_title,default_scope,default_mode,
-        diff_target_kind,diff_base_revision,diff_head_revision,diff_content_digest,submitted,created_at,updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,1,?,?)`,
-      ).run(
-        workspace,
-        binding.id,
-        repository,
-        target.displayName,
-        scope,
-        mode,
-        ...diffValues(identity),
-        now,
-        now,
-      );
-      insertRunningScan(db, {
-        scanId,
-        workspaceId: workspace,
+      const submission = {
+        workspaceId,
         repository,
         mode,
         scope,
         binding,
         identity,
-        scanDir,
         timestamp: now,
+      };
+      insertWorkspace(db, submission);
+      insertRunningScan(db, {
+        ...submission,
+        scanId,
+        scanDir,
         handoffStatus: "delivered",
         model,
         reasoningEffort: effort,
-        pluginRoot,
         cli: { kind, surface, packageVersion, hosted },
       });
       db.prepare(
@@ -361,7 +331,7 @@ async function register(
         scanId,
         scopeFileCount: null,
         targetId: binding.id,
-        targetRevision: revision,
+        targetRevision: identity.revision,
       };
     },
     resume,

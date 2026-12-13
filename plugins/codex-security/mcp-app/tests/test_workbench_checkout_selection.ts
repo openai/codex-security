@@ -14,6 +14,7 @@ import {
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { replaceEnvironment } from "./support/fake-codex-source.ts";
 import { open } from "./workbench-database-fixture.ts";
 import { importSource } from "./import-module.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
@@ -27,7 +28,11 @@ const { directoryContentDigest, worktreeContentDigest } = await importSource(
 );
 const { gitGeneration } = await importSource("src/workbench/git-generation.ts");
 const linux = { skip: process.platform !== "linux" };
-const working = { kind: "working_tree", base: "HEAD", head: "HEAD" };
+const working = {
+  kind: "working_tree",
+  baseRevision: "HEAD",
+  headRevision: "HEAD",
+};
 
 async function checkout(t: TestContext) {
   const dir = await temporaryDirectory("checkout-selection-", true);
@@ -260,12 +265,7 @@ async function registration(t: TestContext) {
   const { repositoryScope } = await importSource(
     "src/workbench/repository-scope.ts",
   );
-  const saved = process.env.CODEX_SECURITY_GIT;
-  process.env.CODEX_SECURITY_GIT = gitPath;
-  t.after(() => {
-    if (saved === undefined) delete process.env.CODEX_SECURITY_GIT;
-    else process.env.CODEX_SECURITY_GIT = saved;
-  });
+  t.after(replaceEnvironment({ CODEX_SECURITY_GIT: gitPath }));
   const now = "2099-01-01T00:00:00Z";
   const scope = (path: string) =>
     repositoryScope(db, path, new TextDecoder("utf-8", { fatal: true }));

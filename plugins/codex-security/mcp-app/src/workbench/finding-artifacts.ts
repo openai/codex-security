@@ -30,9 +30,18 @@ function withRoot<T>(scanDir: string, read: (root: Root) => T): T | undefined {
 
 // Remediation patches and top-level artifact paths require a trusted scan
 // directory. The writeup and feedback lists check only local file identity.
-export function trustedRoot(scanDir: string, root: Root) {
+export function trustedRoot(
+  scanDir: string,
+  root: Root,
+  expected?: { dev: bigint; ino: bigint },
+) {
   const uid = process.geteuid?.();
   const current = root.verify();
+  if (
+    expected &&
+    (current.dev !== expected.dev || current.ino !== expected.ino)
+  )
+    return false;
   if (uid !== undefined && current.uid !== BigInt(uid)) return false;
   for (const parent of ancestors(dirname(scanDir))) {
     if (scanParentProblem(lstat(parent), uid)) return false;
@@ -46,7 +55,6 @@ const previewBytes = 16000;
 function readPatch(file: File, expectedDigest: string) {
   const before = file.stat();
   const digest = createHash("sha256");
-  const buffer = Buffer.allocUnsafe(64 * 1024);
   const preview = Buffer.allocUnsafe(previewBytes);
   let size = 0;
   let additions = 0,
@@ -63,9 +71,7 @@ function readPatch(file: File, expectedDigest: string) {
     else if (prefix.startsWith("-")) deletions++;
     prefix = "";
   }
-  for (;;) {
-    const bytes = file.read(buffer);
-    if (!bytes.length) break;
+  for (const bytes of file.chunks(Buffer.allocUnsafe(64 * 1024))) {
     if (size < previewBytes) bytes.copy(preview, size);
     size += bytes.length;
     if (size > before.size) return;

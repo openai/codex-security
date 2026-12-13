@@ -1,18 +1,17 @@
-import { readFile } from "node:fs/promises";
 import * as z from "zod/v4";
 import { join } from "node:path";
 import {
   artifactDestination,
-  artifactSourcePath,
+  readArtifactFile,
   paginateArtifactRows,
   type ArtifactContext,
   type ArtifactPage,
 } from "./artifact-io.js";
 import { artifactSchemaDocuments } from "./artifact-contracts.js";
-import { decodeUtf8 } from "./helpers/utf8.js";
+import { decodeInventory } from "./helpers/normalize-candidates.js";
 import { runTool } from "./helpers/inventory-git";
 import { environmentValue } from "./helpers/helper-files";
-import { decodePosixBytes, encodePosixPath } from "./helpers/posix-path";
+import { encodePosixPath } from "./helpers/posix-path";
 
 const inventoryComponents = ["artifacts", "02_discovery", "in_scope_files.txt"];
 const label = "review_items";
@@ -134,20 +133,19 @@ export async function listCodexSecurityReviewItems(
   };
 }
 
+export async function readInventory(
+  context: ArtifactContext,
+  label: string,
+): Promise<Buffer> {
+  return readArtifactFile(context, inventoryComponents, label, (file) =>
+    file.readBytes(),
+  );
+}
+
 async function readReviewItems(
   context: ArtifactContext,
 ): Promise<ReviewItem[]> {
-  const path = await artifactSourcePath(context, inventoryComponents, label);
-  const contents = await readFile(path).catch((error: unknown) => {
-    throw new Error(
-      `${label}: the requested artifact cannot be read: ${error instanceof Error ? error.message : String(error)}`,
-      { cause: error },
-    );
-  });
-  const source =
-    process.platform === "win32"
-      ? decodeUtf8(contents)
-      : decodePosixBytes(contents);
+  const source = decodeInventory(await readInventory(context, label));
   const rows: ReviewItem[] = [];
 
   for (const [index, line] of source.split(/\r?\n/u).entries()) {

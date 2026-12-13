@@ -239,24 +239,10 @@ test("concurrent completion seals one snapshot and orders its findings by severi
   const {
     command,
     targetPath: repository,
-    scanRoot,
+    registerStandard,
     openDatabase,
   } = await createWorkbenchFixture(t);
-  const scanDir = join(scanRoot, "output");
-  await mkdir(scanDir, { recursive: true, mode: 0o700 });
-  const { scanId, contract } = await command(
-    "register-cli-scan",
-    { repository, scanDir, registrationJsonStdin: true },
-    JSON.stringify({
-      recipe: {
-        repository,
-        config: {},
-        mode: "standard",
-        target: { kind: "paths", paths: ["fixture.py"] },
-      },
-      surface: "sdk",
-    }),
-  );
+  const { scanId, scanDir, contract } = await registerStandard("output");
   const findings = ["informational", "low", "high", "critical", "low"].map(
     (level, i) => ({
       ...finding("case" + i, "fixture.py"),

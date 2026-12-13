@@ -26,7 +26,7 @@ import {
   type CompletionScan,
 } from "./completion-binding";
 import { withScanCompletionLock } from "./completion-lock";
-import { openWorkbenchDatabase, workbenchDatabasePath } from "./database";
+import { withWorkbenchDatabase, workbenchDatabasePath } from "./database";
 import { requireGeneration } from "./deep-coordinator";
 import { timestamp } from "./deep-workers";
 import { trustedRoot } from "./finding-artifacts";
@@ -251,7 +251,6 @@ async function writeDraft(
   root: Root,
   scan: CompletionScan,
   request: z.infer<typeof draftRequest>,
-  pluginRoot?: string,
 ) {
   const id = String(scan.id),
     dir = String(scan.scan_dir),
@@ -268,7 +267,7 @@ async function writeDraft(
       manifest,
       findings,
       coverage,
-      workbenchCompletionBinding(scan, timestamp(), undefined, pluginRoot),
+      workbenchCompletionBinding(scan, timestamp()),
     ),
   );
   const projectedName = checkpointName(projected);
@@ -416,7 +415,6 @@ export async function scanWriteCommand(
   state: string,
   command: "write-scan-draft" | "save-scan-artifact" | "save-artifact",
   payload: unknown,
-  pluginRoot?: string,
 ) {
   if (
     process.platform !== "win32" &&
@@ -442,9 +440,8 @@ export async function scanWriteCommand(
       ? draftRequest.parse(payload)
       : z.strictObject({ ...ids, ...save }).parse(payload);
   const id = requireUuid(req.scanId, "scan-id");
-  const db = await openWorkbenchDatabase(workbenchDatabasePath(state));
-  try {
-    return await withScanCompletionLock(state, id, async () => {
+  return withWorkbenchDatabase(workbenchDatabasePath(state), {}, (db) => {
+    return withScanCompletionLock(state, id, async () => {
       const owner = scanOwner(db, id);
       requireModelOwner(owner, req.modelThreadId);
       requireClaim(
@@ -474,13 +471,11 @@ export async function scanWriteCommand(
             "The scan is sealed; its artifacts cannot be modified.",
           );
         return "draftPath" in req
-          ? await writeDraft(db, root, scan, req, pluginRoot)
+          ? await writeDraft(db, root, scan, req)
           : saveFile(root, dir, req.artifactPath, req.content, id);
       } finally {
         root.close();
       }
     });
-  } finally {
-    db.close();
-  }
+  });
 }

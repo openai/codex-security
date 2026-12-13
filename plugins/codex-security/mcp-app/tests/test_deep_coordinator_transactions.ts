@@ -3,32 +3,32 @@ import { randomUUID } from "node:crypto";
 import { rm, symlink, readFile, utimes } from "node:fs/promises";
 import { join } from "node:path";
 import { test, beforeEach } from "node:test";
-import { importSource } from "./import-module.ts";
+import { replaceEnvironment } from "./support/fake-codex-source.ts";
+import { importPluginSource, importSource } from "./import-module.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 import {
-  pluginRoot,
   createWorkerFixture,
   createWorkbenchFixture,
   writePrivateFile,
 } from "./workbench-command-fixture.ts";
 
-const { deepScanCommand } = await importSource("src/workbench/deep-state.ts");
+const { deepScanCommand } = await importPluginSource(
+  "src/workbench/deep-state.ts",
+);
 const { WorkbenchDeepScanStore } = await importSource("src/deep-scan/store.ts");
 const linux = { skip: process.platform !== "linux" };
 const threadId = "owner";
 
 beforeEach((t) => {
   if (!("after" in t)) return;
-  const previous = process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH;
-  process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH = join(
-    import.meta.dirname,
-    "absent.toml",
+  t.after(
+    replaceEnvironment({
+      CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: join(
+        import.meta.dirname,
+        "absent.toml",
+      ),
+    }),
   );
-  t.after(() => {
-    if (previous === undefined)
-      delete process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH;
-    else process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH = previous;
-  });
 });
 
 test(
@@ -384,7 +384,6 @@ test(
         name,
         fixture.state,
         JSON.parse(JSON.stringify({ ...fields, userContext: stdin })),
-        pluginRoot,
       );
     const store = new WorkbenchDeepScanStore(fixture.runWorkbench, native);
     const args = {

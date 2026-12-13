@@ -1,18 +1,13 @@
-import { execFileSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { hash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { stringifyJson } from "../src/helpers/json.ts";
-import {
-  importSource,
-  bundledMcpDefine,
-  bundledMcpUrl,
-} from "./import-module.ts";
+import { importSource, bundledMcpDefine } from "./import-module.ts";
+import { pipedWorkbench } from "./support/commands.ts";
 import { writePrivateFile } from "./workbench-command-fixture.ts";
-import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
+import { createRemediationHistory } from "./workbench-repository-fixture.ts";
 
 const { findingAction } = await importSource(
   "src/workbench/finding-actions.ts",
@@ -23,29 +18,9 @@ test(
   "finding decisions and remediation ownership agree between the CLI and direct writes",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { start, targetPath, command, state, openDatabase } =
-      await createRepositoryHistory(t);
-    const time = "2026-01-01T00:00:00Z";
-    const scanId = await start(targetPath, time);
-    const cliDb = openDatabase();
-    cliDb
-      .prepare(
-        `INSERT INTO findings(id,fingerprint,rule_id,identity_anchor,created_at,updated_at)
-    VALUES('test','key','rule','anchor',?,?)`,
-      )
-      .run(time, time);
     const occurrenceId = "finding";
-    cliDb
-      .prepare(
-        `INSERT INTO finding_occurrences
-    (id,finding_id,scan_id,title,summary,severity,confidence,remediation,details_json,created_at)
-    VALUES (?,'test',?,'title','summary','high','high','fix','{"rootCause":{"summary":"cause"}}',?)`,
-      )
-      .run(occurrenceId, scanId, time);
-    const scanDir = String(
-      cliDb.prepare("SELECT scan_dir FROM scans WHERE id=?").get(scanId)!
-        .scan_dir,
-    );
+    const { cliDb, state, command, scanId, scanDir } =
+      await createRemediationHistory(t, occurrenceId, { summary: "cause" });
     const path = join(state, "other.sqlite3");
     cliDb.prepare("VACUUM INTO ?").run(path);
     const native = new DatabaseSync(path);
@@ -100,17 +75,7 @@ test(
     // bundled helper. A worker must see only its assignment and all criteria.
     const grant = { scanId, occurrenceId, ...request };
     function assigned(fields: Record<string, string> = grant) {
-      return JSON.parse(
-        execFileSync(
-          process.execPath,
-          [fileURLToPath(bundledMcpUrl("helpers")), "get-scan"],
-          {
-            input: JSON.stringify({ stateDirectory: state, payload: fields }),
-            encoding: "utf8",
-            stdio: "pipe",
-          },
-        ),
-      );
+      return pipedWorkbench(state, "get-scan", fields);
     }
     const remediationTests = Array.from(
       { length: 24 },

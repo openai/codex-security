@@ -30,10 +30,15 @@ test(
   { skip: process.platform === "win32" },
   async (t) => {
     // Exercise the cwd-based publisher on both POSIX CI platforms.
-    const { openArtifactRoot, restoreScanArtifact, scanRestorationIdentity } =
-      await importSource("src/scan-read-root.ts", {
-        define: { "process.platform": JSON.stringify("darwin") },
-      });
+    const {
+      openArtifactRoot,
+      openScanReadRoot,
+      ScanOutputChanged,
+      restoreScanArtifact,
+      scanRestorationIdentity,
+    } = await importSource("src/scan-read-root.ts", {
+      define: { "process.platform": JSON.stringify("darwin") },
+    });
     const dirs = createTemporaryDirectories(true);
     t.after(() => dirs.cleanup());
     const root = await dirs.create("publication-");
@@ -66,6 +71,30 @@ test(
       () => reader.renameFile(name, "other/backup"),
       /destination directory/,
     );
+    const versions = new Map([
+      [name, info],
+      [backup, reader.statFile(backup)],
+    ]);
+    const tracked = openScanReadRoot(root, true, versions);
+    t.after(() => tracked.close());
+    const source = reader.openFile(name);
+    try {
+      tracked.publishFile(backup, source);
+    } finally {
+      source.close();
+    }
+    tracked.verifyOutputs();
+    assert.equal(await fs.readFile(path.join(root, backup), "utf8"), "changed");
+    tracked.publishFile(backup, null);
+    tracked.verifyOutputs();
+    // An output created after the read must not be overwritten or removed.
+    await fs.writeFile(path.join(root, backup), bytes);
+    assert.throws(
+      () => tracked.publishFile(backup, Buffer.alloc(1024 * 1024)),
+      ScanOutputChanged,
+    );
+    assert.throws(() => tracked.publishFile(backup, null), ScanOutputChanged);
+
     await fs.rename(parent, parent + ".old");
     await fs.symlink(outside, parent);
     assert.throws(save, /non-symlink/);

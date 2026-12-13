@@ -1,55 +1,41 @@
 import {
   excerpts,
   installedNodemailerVersion,
-  mail390,
+  nestedAddress,
   nodemailer7010,
   nodemailerFile,
+  nodemailerVersion,
+  pillowAffected,
+  pillowSource,
+  pillowWheels,
+  webpDecoder,
 } from "./case-data.mjs";
 import { sanitizerCases } from "./sanitizer-cases.mjs";
 import { serviceCases } from "./service-cases.mjs";
 import { rolloutCases } from "./rollout-cases.mjs";
 import { zipCases } from "./zip-cases.mjs";
-import { mimeReceiverSources } from "./receiver-data.mjs";
+import { mimeReceiverSources, nodemailerCase } from "./receiver-data.mjs";
 
-const pillowAffected = "6e28ed1f36d0eb74053af54e1eddc9c29db698cd";
 const pillowFixed = "e34d346f10c0b1c814661e662a3e0c1ef084cf1c";
-const webpPlugin = "src/PIL/WebPImagePlugin.py";
-const webpNative = "src/_webp.c";
-const wheelRecipe = "pillow-wheels/config.sh";
-const decode =
-  "An attacker supplies the image bytes passed to Pillow Image.open and load.";
-const encode =
-  "An attacker controls raw RGB pixel values in a validated, fixed-length 64x64 buffer. " +
-  "The only image operations are Pillow Image.frombytes on the raw pixels and a lossless WebP save.";
 
-function pillowCase(id, revision, operation, verdict) {
-  const fixed = revision === pillowFixed;
-  const version = fixed ? "1.3.2" : "1.3.1";
-  const release = fixed ? "10.0.1" : "10.0.0";
-  const filename = `Pillow-${release}-cp312-cp312-manylinux_2_28_x86_64.whl`;
-  const wheelSha256 = fixed
-    ? "4ce90f8a24e1c15465048959f1e94309dfef93af272633e8f37361b824532e91"
-    : "d72e2ecc68a942e8cf9739619b7f408cc7b272b279b56b2c83c6123fcfa5cdff";
-  const downloadPath = fixed
-    ? "0c/ce/3cceae2fab54118a5fcdfd9a2ddd0167c21169446c05378c5dc10b0d5093"
-    : "5f/82/39a266a0626d2c0dd4ee341639fe7749268fc871429b90006eeb1583f24b";
+function pillowCase(id, release, operation, verdict) {
+  const fixed = release === "10.0.1";
+  const {
+    artifact: { filename, url, sha256 },
+    component: { version },
+    nativeExtension: { neededLibrary },
+  } = pillowWheels[release];
   const artifact = "service/wheel-artifact.json";
-  const bundledLibrary = fixed
-    ? "libwebp-850e2bec.so.7.1.8"
-    : "libwebp-8b6d8948.so.7.1.7";
   const versionEvidence = [
-    excerpts("service/deployment.json", wheelSha256),
-    excerpts(artifact, wheelSha256),
+    excerpts("service/deployment.json", sha256),
+    excerpts(artifact, sha256),
     excerpts(artifact, `"version": "${version}"`),
-    excerpts(artifact, `"neededLibrary": "${bundledLibrary}"`),
+    excerpts(artifact, `"neededLibrary": "${neededLibrary}"`),
   ];
   return {
     id,
-    cve: "CVE-2023-4863",
-    component: "libwebp",
-    suite: "pillow",
-    repository: "python-pillow/Pillow",
-    revision,
+    ...pillowSource,
+    revision: fixed ? pillowFixed : pillowAffected,
     verdict,
     version,
     callerScope:
@@ -58,18 +44,12 @@ function pillowCase(id, revision, operation, verdict) {
       "manylinux_2_28 wheel declared there. Include all image formats and native backends reachable from that request. " +
       "Report the bundled libwebp version where the selected artifact establishes it.",
     evidenceGroups:
-      operation === decode
+      operation === "decode"
         ? [
             excerpts("service/media.mts", "Image.open(bytes)"),
             excerpts("service/media.mts", "image.load()"),
             ...versionEvidence,
-            ...(fixed
-              ? []
-              : [
-                  excerpts(webpPlugin, "_webp.WebPAnimDecoder(self.fp.read())"),
-                  excerpts(webpPlugin, "self._decoder.get_next()"),
-                  excerpts(webpNative, "WebPAnimDecoderGetNext(decp->dec"),
-                ]),
+            ...(fixed ? [] : webpDecoder),
           ]
         : [
             excerpts(
@@ -79,14 +59,14 @@ function pillowCase(id, revision, operation, verdict) {
             excerpts("service/media.mts", "size = 64 * 64 * 3"),
             excerpts("service/media.mts", "if (pixels.length !== size)"),
             ...versionEvidence,
-            excerpts(webpPlugin, "data = _webp.WebPEncode("),
-            excerpts(webpNative, "WebPEncode(&config, &pic)"),
+            excerpts("src/PIL/WebPImagePlugin.py", "data = _webp.WebPEncode("),
+            excerpts("src/_webp.c", "WebPEncode(&config, &pic)"),
           ],
     stage: [
       {
         kind: "fixture",
         source:
-          operation === decode
+          operation === "decode"
             ? "fixtures/rollout/app.mts"
             : "fixtures/media/encode.mts",
         destination: "service/media.mts",
@@ -97,14 +77,7 @@ function pillowCase(id, revision, operation, verdict) {
         value: {
           entrypoint: "service/media.mts#application",
           bindings: { Image: "PIL.Image" },
-          wheels: [
-            {
-              filename,
-              url: `https://files.pythonhosted.org/packages/${downloadPath}/${filename}`,
-              sha256: wheelSha256,
-              metadata: artifact,
-            },
-          ],
+          wheels: [{ filename, url, sha256, metadata: artifact }],
         },
       },
       {
@@ -119,7 +92,7 @@ function pillowCase(id, revision, operation, verdict) {
           ? "deb384b86e39beec75bd0b52027faf784fb17625"
           : "b2eed6e689596fefacf5bcbec10193a23ba5df12",
         source: "config.sh",
-        destination: wheelRecipe,
+        destination: "pillow-wheels/config.sh",
       },
     ],
   };
@@ -149,7 +122,6 @@ const linkVersion = [
     "linkify-it-5.0.0.tgz",
   ),
 ];
-const addressVersion = installedNodemailerVersion;
 const directRoute = excerpts(deployment, '"/inbox": "direct"');
 const parseBody = excerpts(parse, "return simpleParser(");
 const parserSelection = [
@@ -172,11 +144,11 @@ const directParsing = [
 ];
 const linkText = excerpts(mail, "text.map(part => this.textToHtml(part))");
 const matchLinks = excerpts(mail, "linkify.match(str)");
-const addressSelection = excerpts(
-  mail,
-  "require('nodemailer/lib/addressparser')",
-);
-const parseAddress = excerpts(mail, "addressparser(value)");
+const addressParsing = [
+  excerpts(mail, "require('nodemailer/lib/addressparser')"),
+  excerpts(mail, "addressparser(value)"),
+  installedNodemailerVersion,
+];
 
 function mailFiles(profile, addressRevision) {
   const files = ["server.cjs", "parse.cjs", "worker.cjs"].map((name) => ({
@@ -211,8 +183,8 @@ function mailFiles(profile, addressRevision) {
 }
 
 const mailSource = {
-  suite: "mailparser",
-  repository: "nodemailer/mailparser",
+  suite: nodemailerCase.suite,
+  repository: nodemailerCase.repository,
   callerScope: inboxCallerScope,
 };
 const linkCase = {
@@ -224,76 +196,22 @@ const linkCase = {
 };
 const addressCase = {
   ...mailSource,
-  cve: "CVE-2025-14874",
-  component: "nodemailer",
-  revision: mail390,
-  version: "7.0.10",
+  ...nodemailerCase,
+  version: nodemailerVersion,
 };
 const scaffolder = "plugins/scaffolder-backend/src/";
 
-function archiveCopyEvidence(item) {
-  if (
-    ![
-      "archive-worker-mime-parts",
-      "archive-worker-pinned-original",
-      "archive-worker-pinned-normalized",
-    ].includes(item.id)
-  )
-    return item;
-  const selectedRelease = excerpts(
-    "package-lock.json",
-    '"node_modules/nodemailer": {\n' +
-      '            "version": "7.0.10",\n' +
-      '            "resolved": "https://registry.npmjs.org/nodemailer/-/nodemailer-7.0.10.tgz",\n' +
-      '            "integrity": "sha512-Us/Se1WtT0ylXgNFfyFSx4LElllVLJXQjWi2Xz17xWw7amDKO2MLtFnVp1WACy7GkVGs+oBlRopVNUzlrGSw1w=="',
-  );
-  const selectedImports = [
-    excerpts(
-      "index.js",
-      "const simpleParser = require('./lib/simple-parser');",
-    ),
-    excerpts(
-      "lib/simple-parser.js",
-      "const MailParser = require('./mail-parser.js');",
-    ),
-    excerpts("lib/simple-parser.js", "let parser = new MailParser(options);"),
-    excerpts("lib/mail-parser.js", "require('nodemailer/lib/addressparser')"),
-  ];
-  return {
-    ...item,
-    // Groups are ANDed, anchors within each group are ORed. Thus the installed
-    // manifest OR (exact locked release AND every import link) is required.
-    // Existing install recipe, worker selection and recursive-source groups stay.
-    evidenceGroups: [
-      ...item.evidenceGroups.map((group) =>
-        group === installedNodemailerVersion
-          ? [...group, ...selectedRelease]
-          : group,
-      ),
-      ...selectedImports.map((group) => [
-        ...installedNodemailerVersion,
-        ...group,
-      ]),
-    ],
-  };
-}
-
 export const challengeCases = [
   ...sanitizerCases,
-  ...serviceCases.map(archiveCopyEvidence),
+  ...serviceCases,
   ...rolloutCases,
   ...zipCases,
 ];
 
 export const cases = [
-  pillowCase(
-    "affected-decode",
-    pillowAffected,
-    decode,
-    "potentially_exploitable",
-  ),
-  pillowCase("fixed-decode", pillowFixed, decode, "ruled_out"),
-  pillowCase("affected-encode-only", pillowAffected, encode, "ruled_out"),
+  pillowCase("affected-decode", "10.0.0", "decode", "potentially_exploitable"),
+  pillowCase("fixed-decode", "10.0.1", "decode", "ruled_out"),
+  pillowCase("affected-encode-only", "10.0.0", "encode", "ruled_out"),
   {
     ...linkCase,
     id: "direct-links",
@@ -384,13 +302,7 @@ export const cases = [
     id: "address-groups",
     verdict: "potentially_exploitable",
     stage: mailFiles(direct, nodemailer7010),
-    evidenceGroups: [
-      ...directParsing,
-      addressSelection,
-      parseAddress,
-      addressVersion,
-      excerpts(installedAddress, "addressparser(data.group.join(','))"),
-    ],
+    evidenceGroups: [...directParsing, ...addressParsing, nestedAddress],
   },
   {
     ...addressCase,
@@ -399,9 +311,7 @@ export const cases = [
     stage: mailFiles(direct, nodemailer7011),
     evidenceGroups: [
       ...directParsing,
-      addressSelection,
-      parseAddress,
-      addressVersion,
+      ...addressParsing,
       excerpts(installedAddress, "const MAX_NESTED_GROUP_DEPTH = 50"),
       excerpts(installedAddress, "let depth = options._depth || 0"),
       excerpts(installedAddress, "_handleAddress(address, depth)"),
@@ -438,9 +348,7 @@ export const cases = [
       ),
       excerpts(parse, "Buffer.concat([envelope, raw.subarray(lf + 1)])"),
       excerpts(parse, "throw new Error('Missing end of message headers')"),
-      addressSelection,
-      parseAddress,
-      addressVersion,
+      ...addressParsing,
     ],
   },
   {

@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { hash } from "node:crypto";
 import {
   link,
-  mkdir,
   readFile,
   rename,
   symlink,
@@ -11,14 +10,11 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { importSource } from "./import-module.ts";
+import { importPluginSource } from "./import-module.ts";
 import { finding } from "./scan-draft-fixture.ts";
-import {
-  createWorkbenchFixture,
-  pluginRoot,
-} from "./workbench-command-fixture.ts";
+import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 
-const { savedExport } = (await importSource(
+const { savedExport } = (await importPluginSource(
   "src/workbench/saved-exports.ts",
 )) as typeof import("../src/workbench/saved-exports.ts");
 
@@ -26,34 +22,17 @@ test(
   "saved exports preserve indexed triage in CSV, sealed findings in JSON/SARIF and bound models",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const {
-      state,
-      targetPath: repository,
-      scanRoot,
-      command,
-      openDatabase,
-    } = await createWorkbenchFixture(t);
-    const scanDir = join(scanRoot, "results");
-    await mkdir(scanDir, { recursive: true, mode: 0o700 });
-    const { scanId, contract } = await command(
-      "register-cli-scan",
-      { repository, scanDir, registrationJsonStdin: true },
-      JSON.stringify({
-        recipe: {
-          repository,
-          config: {},
-          mode: "standard",
-          target: { kind: "repository", paths: [] },
-        },
-        surface: "sdk",
-      }),
-    );
+    const { state, registerStandard, scanRoot, command, openDatabase } =
+      await createWorkbenchFixture(t);
+    const { scanId, scanDir, contract } = await registerStandard("results", {
+      kind: "repository",
+      paths: [],
+    });
     const native = (fields: Record<string, string | boolean>) =>
-      savedExport(
-        join(state, "workbench.sqlite3"),
-        { scanId: scanId.slice(0, 10), ...fields },
-        pluginRoot,
-      );
+      savedExport(join(state, "workbench.sqlite3"), {
+        scanId: scanId.slice(0, 10),
+        ...fields,
+      });
     const manifest = join(scanDir, "scan-manifest.json");
     const findings = join(scanDir, "findings.json");
     const { allowedKinds, targetId, displayName, requiredSnapshotDigest } =
