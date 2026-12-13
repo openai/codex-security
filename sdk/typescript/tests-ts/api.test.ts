@@ -2817,7 +2817,7 @@ if __name__ == "__main__":
         },
       },
     );
-    const python = spyOn(runtime, "resolvePluginPython").mockResolvedValue(
+    const python = spyOn(runtime, "resolveScanPython").mockResolvedValue(
       "/managed/python",
     );
     try {

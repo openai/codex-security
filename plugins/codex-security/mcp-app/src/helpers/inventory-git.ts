@@ -1,3 +1,4 @@
+import { worktreeConfig } from "../git-worktree";
 import {
   environmentValue,
   isMissingPathError,
@@ -798,7 +799,8 @@ export function offlineGitEnvironment() {
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const name of Object.keys(env)) {
     const key = windows ? name.toUpperCase() : name;
-    if (repositoryEnvironment.includes(key)) delete env[name];
+    if (key === "GIT_CONFIG" || repositoryEnvironment.includes(key))
+      delete env[name];
   }
   env.GIT_LITERAL_PATHSPECS = "1";
   env.GIT_NO_LAZY_FETCH = "1";
@@ -936,8 +938,14 @@ const unavailableGit: ToolResult = {
   stderr: "",
 };
 
-export async function git(repo: string, args: string[]) {
+export async function git(repo: string, args: string[]): Promise<ToolResult> {
   try {
+    const config = worktreeConfig(args);
+    if (config) {
+      const cfg = await git(repo, config.query);
+      if (cfg.status !== 0) return cfg;
+      args = config.command(cfg.stdout);
+    }
     const execution = gitProcess(repo, args);
     if (execution) {
       execution.child.stdin!.end();
