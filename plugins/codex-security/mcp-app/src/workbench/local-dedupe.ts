@@ -1,3 +1,4 @@
+import { iterateRows } from "./sqlite-rows";
 import { createHash } from "node:crypto";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { resolvedPathText } from "../helpers/helper-files";
@@ -249,8 +250,9 @@ function prepare(
   );
   const cacheKeys = new Map<SQLOutputValue, string>();
   const findingsToEmbed: unknown[] = [];
-  for (const row of rows.iterate(
-    ...(payload.repositoryId === undefined ? [] : [payload.repositoryId]),
+  for (const row of iterateRows(
+    rows,
+    payload.repositoryId === undefined ? [] : [payload.repositoryId],
   )) {
     const [id, document, savedKey] = ["id", "details", "cache_key"].map(
       (name) => value(row, name),
