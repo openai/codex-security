@@ -537,6 +537,10 @@ export interface ValidationOptions extends Pick<
   workflowId?: string;
   /** Run supplemental validation in the host process. Omit for the unchanged Codex validator. */
   validationProvider?: ValidationProviderSettings | ValidationProvider;
+  /** Override the constructor's configured model for this validation. */
+  model?: string;
+  /** Overrides constructor effort. Support depends on the runtime, model, and provider. */
+  reasoningEffort?: string;
 }
 
 const validationResponseSchema = z.strictObject({
@@ -1312,8 +1316,8 @@ export class CodexSecurity {
             scope: {},
             scanId: options.scanId ?? null,
             stage: "scan-validation",
-            model: model.model,
-            effort: model.reasoningEffort,
+            model: options.model ?? model.model,
+            effort: options.reasoningEffort ?? model.reasoningEffort,
             settingsDigest: workflowDigest({
               configuration: session.effectiveConfig,
               cyberAccessProgram: options.cyberAccessProgram ?? null,
@@ -1466,9 +1470,10 @@ export class CodexSecurity {
           `permissions.${VALIDATION_PERMISSION_PROFILE}=${inlineToml(validationPermissions)}`,
         ],
       );
+      const configured = scanModelConfiguration(session.effectiveConfig);
       tracker = new ScanCostTracker({
         codexHome: runtime.codexHome,
-        model: scanModelConfiguration(session.effectiveConfig).model,
+        model: options.model ?? configured.model,
         pricingContext: session.pricingContext,
         repository: inputs.repository,
         onMeasurement: (measurement) => {
@@ -1481,6 +1486,9 @@ export class CodexSecurity {
         workingDirectory: outputDir,
         skipGitRepoCheck: true,
         approvalPolicy: "never",
+        model: options.model ?? configured.model,
+        modelReasoningEffort: (options.reasoningEffort ??
+          configured.reasoningEffort) as ModelReasoningEffort,
       });
       if (thread.id !== null) tracker.start(thread.id);
       preparedPrompt = await prepareFindingPrompt(finding, (findingData) =>

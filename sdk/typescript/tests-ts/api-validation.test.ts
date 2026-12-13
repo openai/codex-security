@@ -163,6 +163,25 @@ describe("CodexSecurity finding validation", () => {
     },
   );
 
+  test("uses a per-call model and reasoning effort for validation", async () => {
+    const { client: security, options, captured } = await validationClient();
+    await using client = security;
+    await client.validate({
+      ...options,
+      model: "synthetic-validation-model",
+      reasoningEffort: "low",
+    });
+    expect(captured.thread).toMatchObject({
+      model: "synthetic-validation-model",
+      modelReasoningEffort: "low",
+    });
+    await client.validate(options);
+    expect(captured.thread).toMatchObject({
+      model: "test-model",
+      modelReasoningEffort: "high",
+    });
+  });
+
   test("validates a literal path without a scan or implicit file reads", async () => {
     const {
       client: security,
