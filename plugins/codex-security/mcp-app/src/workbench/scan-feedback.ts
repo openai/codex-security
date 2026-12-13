@@ -1,3 +1,4 @@
+import { iterateRows } from "./sqlite-rows";
 import type { DatabaseSync } from "node:sqlite";
 import { parseJson } from "../helpers/json";
 import { truncateUtf8 } from "../helpers/source-preview";
@@ -82,7 +83,10 @@ function reviewedFeedback(
     (value) => times.get(String(value)) ?? null,
   );
   const falsePositives = [];
-  for (const row of database.prepare(sources).iterate(generation, scanId)) {
+  for (const row of iterateRows(database.prepare(sources), [
+    generation,
+    scanId,
+  ])) {
     // SQLite JSON quoting preserves text after embedded NULs on Node 22.
     const {
       anchor,

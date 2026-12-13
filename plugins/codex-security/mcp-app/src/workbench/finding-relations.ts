@@ -1,3 +1,4 @@
+import { iterateRows } from "./sqlite-rows";
 import { microsecondKey } from "./finding-groups";
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
@@ -81,9 +82,11 @@ export function findingRelations(
     occurrenceIds.map((id) => [id, new Map<string, Link>()]),
   );
   const starts = new Map<string, { timestamp: string; key: string }>();
-  for (const row of database
-    .prepare(linked)
-    .iterate(ids, scanId, sharedReason)) {
+  for (const row of iterateRows(database.prepare(linked), [
+    ids,
+    scanId,
+    sharedReason,
+  ])) {
     const [selected, timestamp, link] = JSON.parse(String(row.item)) as [
       string,
       string | null,
@@ -134,9 +137,10 @@ export function findingRelations(
       owners.length === 1 ? owners : [owners[0], owners.at(-1)!];
   }
 
-  for (const row of database
-    .prepare(related)
-    .iterate({ $scan: scanId, $ids: ids })) {
+  for (const row of iterateRows(database.prepare(related), {
+    $scan: scanId,
+    $ids: ids,
+  })) {
     const [selected, link] = JSON.parse(String(row.item)) as [string, Link];
     if (typeof link.reason !== "string") return;
     if (groups.get(selected)!.has(link.occurrenceId)) continue;
