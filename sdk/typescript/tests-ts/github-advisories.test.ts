@@ -26,6 +26,20 @@ function collect(
   );
 }
 
+test("recognizes a GitHub rate limit on HTTP 403 with retry-after", async () => {
+  const request = collect(() =>
+    Response.json(
+      { message: "synthetic response detail" },
+      {
+        status: 403,
+        headers: { "retry-after": "60" },
+      },
+    ),
+  );
+  await expect(request).rejects.toThrow("GitHub request was rate limited");
+  await expect(request).rejects.not.toThrow("synthetic response detail");
+});
+
 test.each([
   [403, "GitHub denied security advisory access"],
   [404, "GitHub repository or security advisory was not found"],

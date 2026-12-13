@@ -138,6 +138,20 @@ test("a selected number missing on the requested ref cannot fall back to the def
   ).rejects.toThrow("not found on the requested reference");
 });
 
+test("recognizes a GitHub rate limit on HTTP 403 with x-ratelimit-remaining", async () => {
+  const request = collect(() =>
+    Response.json(
+      { message: "synthetic response detail" },
+      {
+        status: 403,
+        headers: { "x-ratelimit-remaining": "0" },
+      },
+    ),
+  );
+  await expect(request).rejects.toThrow("GitHub request was rate limited");
+  await expect(request).rejects.not.toThrow("synthetic response detail");
+});
+
 test.each([
   [401, "authentication failed"],
   [403, "denied code scanning access"],
