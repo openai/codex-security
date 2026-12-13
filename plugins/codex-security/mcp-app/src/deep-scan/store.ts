@@ -130,8 +130,6 @@ export class WorkbenchDeepScanStore {
     stdin?: string,
   ) {
     const { scanId, workerId } = fields;
-    const fallback = () =>
-      this.runWorkbench(workbenchArgs(command, fields), stdin);
     const run = () =>
       this.savedCommand
         ? this.savedCommand(
@@ -139,10 +137,9 @@ export class WorkbenchDeepScanStore {
             command === "update-progress"
               ? { ...fields, ackOnly: true }
               : structuredClone(fields),
-            fallback,
             stdin,
           )
-        : fallback();
+        : this.runWorkbench(workbenchArgs(command, fields), stdin);
     return command === "get-deep-scan"
       ? run()
       : this.enqueueWrite({ operation: command, scanId, workerId }, run);
@@ -493,25 +490,33 @@ export class WorkbenchDeepScanStore {
 export function isTransientPersistenceError(error: unknown): boolean {
   if (error instanceof DeepScanNonRetryableError) return false;
 
-  const records = persistenceErrorRecords(error);
-  for (const record of records) {
+  // Permanent failures in any cause override a retryable outer error.
+  let retryable = false;
+  for (const record of persistenceErrorRecords(error)) {
     if (
       record.name === "AbortError" ||
       record.name === "CanceledError" ||
       record.name === "DeepScanNonRetryableError" ||
       record.code === "ABORT_ERR"
-    ) {
+    )
       return false;
-    }
     if (
-      typeof record.code === "string" &&
-      /^SQLITE_(?:CORRUPT|NOTADB|READONLY|AUTH|PERM|CONSTRAINT|MISUSE|CANTOPEN|FULL)(?:_[A-Z]+)?$/i.test(
-        record.code,
-      )
+      record.code === "ERR_SQLITE_ERROR" &&
+      typeof record.errcode === "number"
     ) {
-      return false;
+      // SQLite extended result codes keep BUSY (5), LOCKED (6) or IOERR (10) in the low byte.
+      if (![5, 6, 10].includes(record.errcode & 0xff)) return false;
+      retryable = true;
     }
-    for (const diagnostic of [record.message, record.stderr]) {
+    // A committed mutation can lose its response or return truncated JSON.
+    if (
+      record.name === "SyntaxError" ||
+      (record.killed === true && typeof record.signal === "string") ||
+      (typeof record.code === "string" &&
+        /^(?:EAGAIN|EBUSY|EINTR|ETIMEDOUT|ETIME)$/i.test(record.code))
+    )
+      retryable = true;
+    for (const diagnostic of [record.code, record.message, record.stderr]) {
       if (typeof diagnostic !== "string") continue;
       if (
         /\bSQLITE_(?:CORRUPT|NOTADB|READONLY|AUTH|PERM|CONSTRAINT|MISUSE|CANTOPEN|FULL)(?:_[A-Z]+)?\b/i.test(
@@ -520,53 +525,31 @@ export function isTransientPersistenceError(error: unknown): boolean {
         /\b(?:database disk image is malformed|file is not a database|no such table|attempt to write a readonly database|permission denied|operation not permitted)\b/i.test(
           diagnostic,
         )
-      ) {
-        return false;
-      }
-    }
-  }
-
-  for (const record of records) {
-    // A committed workbench mutation can lose or truncate its JSON stdout.
-    if (record.name === "SyntaxError") return true;
-    if (
-      typeof record.code === "string" &&
-      /^(?:SQLITE_BUSY(?:_[A-Z]+)?|SQLITE_LOCKED(?:_[A-Z]+)?|SQLITE_IOERR(?:_[A-Z]+)?|EAGAIN|EBUSY|EINTR|ETIMEDOUT|ETIME)$/i.test(
-        record.code,
       )
-    ) {
-      return true;
-    }
-    if (record.killed === true && typeof record.signal === "string") {
-      return true;
-    }
-    for (const diagnostic of [record.message, record.stderr]) {
-      if (typeof diagnostic !== "string") continue;
+        return false;
       if (
         /\bSQLITE_(?:BUSY|LOCKED|IOERR)(?:_[A-Z]+)?\b/i.test(diagnostic) ||
         /\bdatabase(?: table| schema)? is (?:locked|busy)\b/i.test(
           diagnostic,
         ) ||
+        /^disk I\/O error(?:\r?\n|$)/iu.test(diagnostic.trim()) ||
         /\b(?:timed? out|deadline exceeded)\b/i.test(diagnostic)
-      ) {
-        return true;
-      }
+      )
+        retryable = true;
     }
   }
-  return false;
+  return retryable;
 }
 
 function persistenceErrorRecords(error: unknown): JsonObject[] {
   const records: JsonObject[] = [];
   const observed = new Set<object>();
   let current = error;
-  for (let index = 0; index < 4; index += 1) {
-    if (
-      typeof current !== "object" ||
-      current === null ||
-      observed.has(current)
-    )
-      break;
+  while (
+    typeof current === "object" &&
+    current !== null &&
+    !observed.has(current)
+  ) {
     observed.add(current);
     const record = current as JsonObject;
     records.push(record);

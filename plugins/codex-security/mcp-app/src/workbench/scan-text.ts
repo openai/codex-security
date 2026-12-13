@@ -1,3 +1,4 @@
+import { parse, sep } from "node:path";
 import { hasRequiredFindingText } from "../contract-values";
 
 // Keep the historical whitespace set, including NEL and U+001C–U+001F. Preserve the BOM.
@@ -23,12 +24,8 @@ export function caseFold(value: string): string {
 
 export function folderName(path: string): string {
   // Preserve the empty final component after a separator.
-  if (process.platform === "win32") {
-    path = path.replaceAll("\\", "/");
-    if (path.startsWith("//")) {
-      // A UNC host and share together form a drive.
-      path = path.replace(/^\/\/(?:\?\/UNC\/)?[^/]*(?:\/[^/]*)?/iu, "");
-    } else if (path[1] === ":") path = path.slice(2);
-  }
-  return path.slice(path.lastIndexOf("/") + 1);
+  if (path.endsWith("/") || path.endsWith(sep)) return "";
+  // A namespaced UNC path and an ordinary UNC path share the same root.
+  if (sep === "\\") path = path.replace(/^[\\/]{2}\?[\\/]UNC[\\/]/iu, "//");
+  return parse(path).base;
 }

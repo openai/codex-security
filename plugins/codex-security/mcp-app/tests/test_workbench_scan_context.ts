@@ -84,14 +84,43 @@ test(
     await compareRead("get-scan", { scanId });
     db.prepare("UPDATE scans SET status='failed' WHERE id=?").run(other.scanId);
     db.exec("UPDATE finding_occurrences SET details_json='{}' WHERE id='20'");
+    // Equal-length timestamps can sort backwards as text across historical formats.
+    db.exec(`INSERT INTO finding_triage (occurrence_id,status,updated_at)
+      VALUES ('00','open','20990101T000000.123Z'),('01','open','2099-12-01T00:00:00Z')`);
     const legacy = parseJson(
       bundledWorkbench(state, "get-scan", { scanId, occurrenceId: "20" }),
     ) as {
-      scan: { findings: { occurrenceId: string; title: string }[] };
+      scan: {
+        findings: { occurrenceId: string; title: string }[];
+        updatedAt: string;
+      };
     };
+    assert.equal(legacy.scan.updatedAt, "2099-12-01T00:00:00Z");
     assert.equal(
       legacy.scan.findings.find((row) => row.occurrenceId === "20")?.title,
       "title",
+    );
+
+    // Node 22 truncates plain SQLite TEXT at NUL. Never attach an occurrence
+    // from a different scan whose stored ID starts with the requested UUID.
+    const foreignId = id + "\0other";
+    db.prepare(
+      `INSERT INTO scans (id,workspace_id,target_id,target_path,
+      target_revision,scope,mode,scan_dir,status,phase,started_at,created_at,updated_at)
+      SELECT ?,workspace_id,target_id,target_path,target_revision,scope,mode,
+        scan_dir || '-other',status,phase,started_at,created_at,updated_at
+      FROM scans WHERE id=?`,
+    ).run(foreignId, id);
+    occurrence.run("foreign", "20", foreignId, time);
+    assert.throws(
+      () =>
+        bundledWorkbench(
+          state,
+          "get-scan",
+          { scanId: id, occurrenceId: "foreign" },
+          { stdio: "pipe" },
+        ),
+      /does not belong/,
     );
   },
 );

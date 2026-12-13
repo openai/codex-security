@@ -1,11 +1,56 @@
+import { EOL } from "node:os";
+import { isNonEmptyString } from "../record";
 import {
   argumentsFor,
-  loadReviewRows,
   print,
   reportCommandError,
   worklistPath,
-  writeReviewRows,
-} from "./rank-worklists";
+} from "./command";
+import { readUtf8Lines, writeFile } from "./helper-files";
+import { compareCodePoints, formatDiagnostic, object, parseJson } from "./json";
+
+function loadRankRows(path: string) {
+  const fields = ["area", "path", "preview"];
+  const seen = new Set<string>(),
+    duplicates = new Set<string>();
+  const rows = Array.from(readUtf8Lines(path, "Rank input"), (line, index) => {
+    const fail = (message: string): never => {
+      throw new Error(`${path}:${index + 1}: ${message}`);
+    };
+    if (!line.trim()) fail("blank JSONL rows are not allowed");
+    let row: unknown;
+    try {
+      row = parseJson(line);
+    } catch (error) {
+      if (error instanceof SyntaxError) fail(`invalid JSON: ${error.message}`);
+      throw error;
+    }
+    if (!object(row)) return fail("expected a JSON object");
+    const missing = fields.filter((name) => !Object.hasOwn(row, name));
+    const unexpected = Object.keys(row)
+      .filter((name) => !fields.includes(name))
+      .sort(compareCodePoints);
+    const details: string[] = [];
+    if (missing.length)
+      details.push(`missing fields ${formatDiagnostic(missing)}`);
+    if (unexpected.length)
+      details.push(`unexpected fields ${formatDiagnostic(unexpected)}`);
+    if (details.length) fail(details.join("; "));
+    if (!isNonEmptyString(row.path))
+      return fail("path must be a non-empty string");
+    if (typeof row.area !== "string") return fail("area must be a string");
+    if (typeof row.preview !== "string")
+      return fail("preview must be a string");
+    if (seen.has(row.path)) duplicates.add(row.path);
+    seen.add(row.path);
+    return JSON.stringify({ path: row.path, area: row.area }) + EOL;
+  });
+  if (duplicates.size)
+    throw new Error(
+      `Rank input contains duplicate paths: ${formatDiagnostic([...duplicates].sort(compareCodePoints))}`,
+    );
+  return rows;
+}
 
 export function deepReviewInputCommand(
   args: string[],
@@ -21,9 +66,9 @@ export function deepReviewInputCommand(
       );
       return 0;
     }
-    const rows = loadReviewRows(worklistPath(values["rank-input"]!, posixHome));
+    const rows = loadRankRows(worklistPath(values["rank-input"]!, posixHome));
     const output = worklistPath(values.out!, posixHome);
-    writeReviewRows(output, rows);
+    writeFile(output, rows);
     print(`Copied ${rows.length} rows into ${output}`);
     return 0;
   } catch (error) {

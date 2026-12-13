@@ -20,7 +20,7 @@ import {
   checkoutGitFlags,
   offlineGitEnvironment,
 } from "../helpers/inventory-git";
-import { sameFile } from "../helpers/inventory-paths";
+import { gitPathResolver, sameFile } from "../helpers/inventory-paths";
 import { openScanReadRoot } from "../scan-read-root";
 
 const format = "codex-security-snapshot/v1";
@@ -81,12 +81,15 @@ export function gitSelection(
   const names = new Set<string>();
   const directories = new Set<string>();
   const nested = new Set<string>();
+  const resolvePath = gitPathResolver(
+    target,
+    checkoutGit(git, target, ["config", "--bool", "core.ignorecase"], env)
+      .stdout,
+  );
   for (const raw of listing.stdout.toString().split("\0")) {
     if (!raw) continue;
-    const name = raw.replace(/\/$/u, "");
-    const parts = name.split("/");
-    if (parts.some((part) => !part || part === ".." || part === "."))
-      throw new Error("Invalid file path in Git index.");
+    const parts = resolvePath(raw);
+    const name = parts.join("/");
     names.add(name);
     // Untracked repositories end in a slash. Indexed gitlinks do not.
     if (raw.endsWith("/")) nested.add(name);
