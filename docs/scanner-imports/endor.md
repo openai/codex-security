@@ -83,6 +83,8 @@ The local workbench keeps findings omitted from later exports. Use a separate
 source key if you want to retain both formats' evidence for a finding.
 [Imported finding identity and evidence](schema-guide.md)
 
+An invalid primary link excludes that SARIF result. A missing link is allowed.
+
 For SARIF, `source_finding_id` is the Endor finding UUID and `evidence.url`
 is the vendor's `finding-url` when supplied. Use the URL to open the finding in
 Endor. Use `locations` for direct repository paths and reported SAST or
