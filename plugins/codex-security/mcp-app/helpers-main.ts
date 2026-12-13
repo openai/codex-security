@@ -9,6 +9,7 @@ export { scanRestorationIdentity } from "./src/scan-read-root.js";
 export {
   digestSealedScanFiles,
   loadSealedContract,
+  matchesSavedArtifact,
   readSealedScanFile,
   requireSealedScanFile,
 } from "./src/sealed-contract.js";
