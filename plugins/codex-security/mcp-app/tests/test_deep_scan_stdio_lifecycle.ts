@@ -538,13 +538,7 @@ lifecycle(
 lifecycle(
   "a restarted host reuses the completed review and seals after its caller detaches",
   async (fixture) => {
-    for (const dir of [
-      "scripts",
-      "references",
-      "schemas",
-      "shared",
-      ".codex-plugin",
-    ])
+    for (const dir of ["scripts", "references", "schemas", ".codex-plugin"])
       await cp(path.join(pluginRoot, dir), path.join(fixture.installed, dir), {
         recursive: true,
       });
