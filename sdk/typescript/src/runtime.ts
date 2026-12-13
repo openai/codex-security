@@ -1130,6 +1130,7 @@ export async function runWorkbench(
     (input === undefined || args[0] === "save-scan-comparison") &&
     !options.skipBundledHistory &&
     ((args.length > 1 && isScanComparison(args[0])) ||
+      args[0] === "set-finding-triage" ||
       args[0] === "get-scan-feedback" ||
       (args[0] === "list-global-findings" && args[1] === "--target-id") ||
       args[0] === "get-scan" ||
@@ -1156,6 +1157,7 @@ export async function runWorkbench(
   ): Promise<string> => {
     const scanHistory =
       (isScanComparison(arguments_[0]) ||
+        arguments_[0] === "set-finding-triage" ||
         arguments_[0] === "get-scan-recipe" ||
         arguments_[0] === "get-scan-feedback" ||
         arguments_[0] === "list-findings" ||
@@ -1502,6 +1504,27 @@ export async function tryBundledScanHistory(
   if (isScanComparison(command)) {
     payload = comparisonPayload(args, input);
     if (!payload) return;
+  } else if (command === "set-finding-triage") {
+    // The CLI records a false-positive decision using a single quoted note.
+    if (
+      process.platform !== "linux" ||
+      args.length !== 8 ||
+      flag !== "--occurrence-id" ||
+      !value ||
+      value.startsWith("-") ||
+      args[3] !== "--status" ||
+      args[4] !== "closed" ||
+      args[5] !== "--close-reason" ||
+      args[6] !== "false_positive" ||
+      !args[7]?.startsWith("--note=")
+    )
+      return;
+    payload = {
+      occurrenceId: value.toWellFormed(),
+      status: "closed",
+      closeReason: "false_positive",
+      note: args[7].slice("--note=".length).toWellFormed(),
+    };
   } else if (command === "get-scan-recipe" || command === "get-scan-feedback") {
     if (command === "get-scan-feedback" && process.platform !== "linux") return;
     const scanId =
@@ -1569,12 +1592,25 @@ export async function tryBundledScanHistory(
       else if (args.length === 4 && args[3] === "--include-coverage-details")
         payload = { scanId, includeCoverageDetails: true };
       else if (
-        args.length === 5 &&
         args[3] === "--occurrence-id" &&
-        !args[4]!.startsWith("-")
-      )
-        payload = { scanId, occurrenceId: args[4]!.toWellFormed() };
-      else return;
+        args[4] &&
+        !args[4].startsWith("-")
+      ) {
+        const occurrenceId = args[4].toWellFormed();
+        if (args.length === 5) payload = { scanId, occurrenceId };
+        else if (
+          args.length === 9 &&
+          args[5] === "--request-id" &&
+          args[7] === "--action-token"
+        )
+          payload = {
+            scanId,
+            occurrenceId,
+            requestId: args[6]!,
+            actionToken: args[8]!,
+          };
+        else return;
+      } else return;
     } else if (
       command === "update-progress" &&
       args.length === 6 &&
