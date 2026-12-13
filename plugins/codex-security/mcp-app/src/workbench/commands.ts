@@ -1,5 +1,10 @@
+import { lstatSync } from "node:fs";
 import { parseJson } from "../helpers/json";
-import { openWorkbenchDatabase, workbenchDatabasePath } from "./database";
+import {
+  openWorkbenchDatabase,
+  withReadOnlyDatabase,
+  workbenchDatabasePath,
+} from "./database";
 import { localDedupe, type LocalDedupeRequest } from "./local-dedupe";
 import {
   listStoredFindings,
@@ -37,9 +42,11 @@ import {
   type RepositoryList,
 } from "./finding-index";
 import { listFindings, type FindingPageRequest } from "./finding-page";
+import { getScan, type ScanContextRequest } from "./scan-context";
 import { scanFeedback } from "./scan-feedback";
 import { listScans, type ScanList } from "./scan-list";
 import { readScanRecipe, renameScan } from "./scan-metadata";
+import { readProgress, updateProgress } from "./scan-progress";
 import { bindScanThread } from "./scan-thread";
 
 export async function workbenchCommand(
@@ -78,18 +85,44 @@ export async function workbenchCommand(
   }
   const metadata = payload as { scanId: string; name: string };
   if (
+    command === "get-scan" ||
     command === "get-scan-recipe" ||
+    command === "get-scan-progress" ||
     command === "rename-scan" ||
     command === "get-scan-feedback" ||
     command === "list-findings"
   ) {
     if (typeof metadata?.scanId !== "string")
       throw new Error(`${command} requires payload.scanId.`);
+    if (command === "get-scan") {
+      // Never treat an authenticated model request or a target recheck as
+      // a plain history read. Python owns those authorization checks.
+      if (
+        Object.keys(metadata).some(
+          (key) =>
+            !["scanId", "occurrenceId", "includeCoverageDetails"].includes(key),
+        )
+      )
+        return { requiresPython: true };
+      return getScan(
+        workbenchDatabasePath(stateDirectory),
+        payload as ScanContextRequest,
+      );
+    }
     if (command === "list-findings")
       return listFindings(
         workbenchDatabasePath(stateDirectory),
         payload as FindingPageRequest,
       );
+    if (command === "get-scan-progress") {
+      // Poll a registered SDK scan without migrating or taking a writer lock.
+      const path = workbenchDatabasePath(stateDirectory);
+      if (!lstatSync(path, { throwIfNoEntry: false }))
+        throw new Error("Codex Security scan not found.");
+      return withReadOnlyDatabase(path, (database) =>
+        readProgress(database, metadata.scanId),
+      );
+    }
     if (command === "get-scan-feedback")
       return scanFeedback(
         workbenchDatabasePath(stateDirectory),
@@ -211,6 +244,7 @@ export async function workbenchCommand(
       return listDedupeGroups(database, selection.findingId);
     if (command === "get-scan-recipe")
       return readScanRecipe(database, metadata.scanId);
+    if (command === "update-progress") return updateProgress(database, payload);
     if (command === "rename-scan")
       return renameScan(database, metadata.scanId, metadata.name);
     if (command === "set-scan-thread") return bindScanThread(database, payload);
