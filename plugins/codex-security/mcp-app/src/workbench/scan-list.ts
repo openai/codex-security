@@ -5,7 +5,7 @@ import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { sameFile } from "../helpers/inventory-paths";
 import { repositoryScope } from "./repository-scope";
 import { resolvedPathText } from "../helpers/helper-files";
-import { databaseEncoding, readHistory } from "./database";
+import { databaseDecoder, readHistory } from "./database";
 import { caseFold, folderName, stripScanText } from "./scan-text";
 import { scanStartKey, scanSummary, scanSummaryColumns } from "./scan-summary";
 
@@ -26,10 +26,7 @@ export type ScanList = {
 function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
   const filters: string[] = [];
   const values: SQLInputValue[] = [];
-  const decoder = new TextDecoder(databaseEncoding(database), {
-    fatal: true,
-    ignoreBOM: true,
-  });
+  const decoder = databaseDecoder(database);
   const scope = request.repository
     ? repositoryScope(database, request.repository, decoder)
     : undefined;

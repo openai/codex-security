@@ -93,10 +93,7 @@ export async function finalizeScanUsage(
         ];
       }
     }
-    const fields = mergeScanUsageFields(
-      { ...stored, costObservedAt: stored.costObservedAt ?? null },
-      { usage },
-    );
+    const fields = mergeScanUsageFields(stored, { usage });
     fields.usage.completion = usage.completion;
     const cost = encodeScanCost(fields);
     const write = db

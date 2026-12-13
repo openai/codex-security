@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
@@ -143,6 +143,22 @@ test(
     assert.deepEqual(details(), {});
     assert.equal(digest(), null);
     assert.equal(await readFile(report, "utf8"), "do not refresh");
+    await t.test(
+      "read-only history delegates without pinning or updating findings",
+      { skip: process.geteuid?.() === 0 },
+      async () => {
+        await chmod(scanDir, 0o500);
+        try {
+          assert.deepEqual(page(), { requiresPython: true });
+          assert.deepEqual(get(), { requiresPython: true });
+          assert.deepEqual(details(), {});
+          assert.equal(digest(), null);
+          assert.equal(await readFile(report, "utf8"), "do not refresh");
+        } finally {
+          await chmod(scanDir, 0o700);
+        }
+      },
+    );
     assert.deepEqual(page().findingsPage.findings, []);
     assert.deepEqual(details(), original);
     assert.equal(digest(), pin);

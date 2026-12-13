@@ -38,10 +38,12 @@ with tempfile.TemporaryDirectory() as temp:
 
 for (const stage of [
   "before reduction",
+  "with only setup completed",
   "after reduction",
   "without worker drafts",
 ]) {
-  const reduced = stage !== "before reduction";
+  const setupOnly = stage === "with only setup completed";
+  const reduced = stage !== "before reduction" && !setupOnly;
   test(
     `deadline ${stage} keeps unfinished reviews in a recoverable parent draft`,
     { skip: process.platform !== "linux" || !existsSync("/usr/bin/flock") },
@@ -61,7 +63,7 @@ for (const stage of [
           mode: "deep_repository",
           scope: { includePaths: ["."], excludePaths: [] },
           reviewState: { surfaces: [], deferred: [], explicitExclusions: [] },
-          complete: reduced,
+          complete: setupOnly ? undefined : reduced,
         },
       });
       await writeFile(manifestPath, parent);
@@ -114,6 +116,25 @@ for (const stage of [
           "succeeded",
           dedup.artifactDir,
           dedup.promptPath,
+          scanId,
+        );
+      }
+      if (setupOnly) {
+        const setup = await createWorkerFixture(deepScan, "setup", "discovery");
+        await writeFile(
+          setup.resultPath,
+          JSON.stringify({
+            scanId,
+            findings: [finding("ignored", "fixture.py")],
+            reviewState: {},
+          }),
+        );
+        add.run(
+          setup.id,
+          "setup",
+          "succeeded",
+          setup.artifactDir,
+          setup.promptPath,
           scanId,
         );
       }

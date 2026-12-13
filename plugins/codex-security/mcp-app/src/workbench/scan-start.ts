@@ -251,7 +251,6 @@ async function start(
   const workspaceId = saved
     ? requireUuid(args.workspaceId ?? "", "workspace-id")
     : randomUUID();
-  if (!workspaceId) return defer;
   const workspace = saved ? selectedWorkspace(db, workspaceId) : undefined;
   const setup = workspace ?? {
     ...args,

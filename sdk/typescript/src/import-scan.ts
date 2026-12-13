@@ -47,6 +47,7 @@ import {
   resolveScanPython,
   runWorkbench,
   validateOutputDir,
+  writeScanDraft,
   type ProcessEnvironment,
   type WorkbenchCommandOptions,
 } from "./runtime.js";
@@ -210,9 +211,7 @@ export async function importScan(
         protectedRoot: repository,
         signal,
       },
-      !options.archiveExisting && options.config?.pluginPath === undefined
-        ? pluginRoot
-        : undefined,
+      options.config?.pluginPath === undefined ? pluginRoot : undefined,
       dependencies.resolvePluginPython,
     );
     const outputRoot =
@@ -283,7 +282,7 @@ export async function importScan(
     const sourceRef = `artifacts/import/source.${options.format}`;
     await mkdir(join(scanDir, "artifacts", "import"), { recursive: true });
     await writeFile(join(scanDir, sourceRef), source, { flag: "wx", signal });
-    const documents: Record<string, unknown> = {
+    const documents = {
       "scan-manifest.json": {
         scan: {
           target: { kind: "directory_snapshot" },
@@ -319,13 +318,7 @@ export async function importScan(
       },
       "findings.json": { findings: bound },
     };
-    for (const [name, document] of Object.entries(documents)) {
-      await writeFile(
-        join(scanDir, name),
-        `${JSON.stringify(document, null, 2)}\n`,
-        { flag: "wx", signal },
-      );
-    }
+    await writeScanDraft(scanDir, documents, signal);
     await workbench(
       workbenchOptions,
       workbenchArgs("prepare-scan-completion", { scanId }),

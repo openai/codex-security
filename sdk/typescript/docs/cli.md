@@ -824,6 +824,10 @@ suffix, such as `results.previous-ab12cd34` for an output directory named
 the archive uses a short sibling name starting with `.previous-` and a hash of the
 original filename. Both the configured output directory and `--output-dir` support this option. Use `--dry-run` to preview the move. The summary shows the saved directory. Use `scans` to list saved runs and `findings` to list their findings.
 
+On Linux, [supported scans and imports](../README.md#install) can use
+`--archive-existing` without Python. You can still export the previous
+scan by its original ID after the move.
+
 Scans also attempt to write SARIF to `<scan-dir>/exports/results.sarif`. If that
 optional export fails, the scan can still complete. Use the
 [export command](#export-findings) to write or retry SARIF from the saved results.
@@ -2836,8 +2840,8 @@ If only a related checkout has a completed scan, rerun shows its ID, path, and
 revision. Pass that ID to run the saved recipe using the files currently at its
 saved checkout and context paths. Reruns do not reload project files.
 With the bundled plugin on Node.js, the CLI can read the recipe for an explicit
-scan ID without Python. Loading full scan details and launching a new scan
-still require Python.
+scan ID without Python. On Linux it can also load verified scan details and
+[launch supported scans](../README.md#install).
 
 The readable scan recipe records your authentication choice. A separate private
 replay profile stores explicit `openai_base_url`, `chatgpt_base_url`, and custom
@@ -2910,6 +2914,9 @@ launch recipe and its original session, it also shows the resume command to use 
 The scan must still be `running`, with its original checkout, output directory,
 and Codex session in the same state directory. Checkout identity, revision, and
 contents must match. Completed, failed, and canceled scans need a rerun instead.
+On Linux, the [bundled plugin](../README.md#install) can resume supported
+scans without Python. Older scans or complex worker histories may still
+require Python to verify and recover the saved results.
 
 On Windows, keep the protected `.codex-security-resume` directory in the scan
 output. It lets the workbench verify the original output even before the first
@@ -3052,9 +3059,10 @@ On Linux, Node.js also writes these formats and JSON to files. It falls
 back to Python if a path aliases the scan directory or the filesystem
 cannot use hard links to preserve an existing default output.
 
-Other platforms use Python for file output. Selecting a saved scan by ID
-or latest still requires Python. Supplying
-`--python` uses that interpreter.
+Other platforms use Python for file output. On Linux the bundled CLI can
+export by ID when it can verify the saved artifacts. Selecting the latest
+scan also requires a supported repository lookup. Supplying `--python`
+uses that interpreter.
 
 To select a saved scan by its ID and export JSON, run:
 
@@ -3149,8 +3157,9 @@ codex-security export /path/to/scan-results --artifact threat-model --output -
 ```
 
 On Linux, model files use the same atomic publication and Python fallbacks
-as findings. Other platforms use Python for file output. Saved-scan lookup
-and Windows model exports require Python. An explicit `--python` or SDK
+as findings, including lookup by ID for verified scans. Other platforms
+use Python for lookup by ID and file output. Windows model exports
+require Python. An explicit `--python` or SDK
 `pythonPath` also selects Python.
 
 To print a policy workflow's saved threat model, pass its results directory and

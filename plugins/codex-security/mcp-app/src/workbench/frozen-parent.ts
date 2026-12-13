@@ -3,7 +3,11 @@ import { isDeepStrictEqual } from "node:util";
 import { contractJson } from "../contract-json";
 import { isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
-import { readCompletionFile, type CompletionScan } from "./completion-binding";
+import {
+  readCompletionFile,
+  type CompletionScan,
+  type workbenchCompletionBinding,
+} from "./completion-binding";
 import { completionDocument, simpleParent } from "./completion-parent";
 import type { Observations, WorkerDraft } from "./worker-observation";
 
@@ -195,12 +199,41 @@ export function frozenParent(
   }
 }
 
-export function unchangedParent(scan: CompletionScan) {
-  if (!scan.seal_manifest_digest || !scan.retained_source_digests_json)
-    return false;
-  const bytes = readCompletionFile(String(scan.scan_dir), "scan-manifest.json");
+export function publishedSelection(scan: CompletionScan) {
+  if (
+    !scan.seal_manifest_digest ||
+    !scan.retained_source_digests_json ||
+    !scan.retained_checkpoint_heads_json
+  )
+    return;
+  const dir = String(scan.scan_dir);
+  const bytes = readCompletionFile(dir, "scan-manifest.json");
   if (!bytes || "sha256:" + hash("sha256", bytes) !== scan.seal_manifest_digest)
-    return false;
+    return;
   const body = completionDocument(bytes)?.scan;
-  return isRecord(body) && body.id === scan.id && !!frozenParent(scan, body);
+  if (
+    !isRecord(body) ||
+    body.id !== scan.id ||
+    !isRecord(body.preservedSources)
+  )
+    return;
+  return body;
+}
+
+export function unchangedParent(scan: CompletionScan) {
+  const body = publishedSelection(scan);
+  return !!body && !!frozenParent(scan, body);
+}
+
+export function retainedTarget(
+  binding: ReturnType<typeof workbenchCompletionBinding>,
+) {
+  const target = binding.target;
+  const kind =
+    binding.allowedTargetKinds[0] === "git_worktree" &&
+    !("snapshotDigest" in target) &&
+    binding.allowedTargetKinds.includes("git_revision")
+      ? "git_revision"
+      : binding.allowedTargetKinds[0];
+  return { kind, ...target };
 }
