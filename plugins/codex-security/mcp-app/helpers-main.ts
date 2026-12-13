@@ -132,6 +132,16 @@ function runHelper(): void {
       "Usage: rename-scan\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId and name. Changes only the scan's display name.",
     "get-scan-feedback":
       "Usage: get-scan-feedback\nReads stateDirectory and payload.scanId from JSON on stdin. Returns reviewed false positives or requiresPython for unsupported history.",
+    "inspect-target":
+      "Usage: inspect-target\nReads payload.targetPath from JSON on stdin. Returns directory and Git metadata.",
+    "inspect-setup":
+      "Usage: inspect-setup\nReads the selected setup from JSON on stdin. Returns validated setup or requiresPython.",
+    "create-workspace":
+      "Usage: create-workspace\nReads stateDirectory and a workspace setup payload from JSON on stdin.",
+    "get-workspace":
+      "Usage: get-workspace\nReads stateDirectory and workspaceId and threadId in the payload from JSON on stdin.",
+    "save-workspace":
+      "Usage: save-workspace\nReads stateDirectory and a workspace setup payload from JSON on stdin.",
     "get-scan":
       "Usage: get-scan\nReads stateDirectory, payload.scanId, occurrenceId and includeCoverageDetails from JSON on stdin. Returns plain saved scan context or requiresPython.",
     "get-scan-progress":
@@ -144,6 +154,10 @@ function runHelper(): void {
       "Usage: set-scan-thread\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId, threadId and optional timeBudgetStartedAt. Use the full scanId exactly as returned by scan registration, including case.",
     "set-scan-cost-limit":
       "Usage: set-scan-cost-limit\nReads a JSON object from stdin with an absolute stateDirectory and payload containing a full scanId and a higher maxCostUsd. Requires Linux and /usr/bin/flock.",
+    "read-scan-usage":
+      "Usage: read-scan-usage\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId, threadId and optional validationThreadId.",
+    "finalize-scan-usage":
+      "Usage: finalize-scan-usage\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId, threadId, turnId and optional turnStatus. Requires Linux and /usr/bin/flock.",
     "severity-classification":
       "Usage: severity-classification\nReads a JSON object from stdin with an absolute stateDirectory and payload describing the begin, save, or finish action.",
     "read-severity-classification":

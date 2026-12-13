@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, expect, test, onTestFinished } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -150,7 +151,7 @@ async function nodeReader({
   env,
   readArgs,
 }: Awaited<ReturnType<typeof setup>>) {
-  const dir = await mkdtemp(join(import.meta.dir, ".usage-reader-"));
+  const dir = await mkdtemp(join(import.meta.dir, "..", ".usage-reader-"));
   onTestFinished(() => rm(dir, { recursive: true, force: true }));
   const runtime = await buildNodeModule(
     join(import.meta.dir, "../src/runtime.ts"),
@@ -183,11 +184,18 @@ console.log(JSON.stringify(usage));`;
     if (key.toUpperCase() === "CODEX_MCP_NODE_PATH") delete childEnv[key];
     if (key.toUpperCase() === "PATH") childEnv[key] = "";
   }
-  const invoke = ["--input-type=module", "--eval", script, python()!, root];
-  return async (mode: "automatic" | "configured") => {
+  const invoke = ["--input-type=module", "--eval", script];
+  return async (
+    mode: "automatic" | "configured" | "bundled",
+    args = readArgs,
+  ) => {
+    const plugin =
+      mode === "bundled"
+        ? [join(root, "absent-python"), PLUGIN_ROOT]
+        : [python()!, root];
     const { stdout } = await promisify(execFile)(
       node,
-      [...invoke, mode, ...readArgs],
+      [...invoke, ...plugin, mode, ...args],
       { env: childEnv },
     );
     return JSON.parse(stdout);
@@ -221,6 +229,95 @@ test("reads complete compressed frames without PATH using the current or configu
     }
   }
 }, 30000);
+
+test.skipIf(process.platform !== "linux")(
+  "the bundled Node reader measures compressed usage without Python",
+  async () => {
+    const scan = await setup("compressed");
+    const path = join(scan.root, "compressed.jsonl");
+    indexRollouts(scan.native, [["compressed", path]]);
+    const bundled = await nodeReader(scan);
+    await writeFile(path + ".zst", Buffer.concat([firstFrame, laterFrame]));
+    expect(await bundled("bundled")).toMatchObject({
+      ...complete,
+      ...counts(30, 4),
+    });
+    await writeFile(
+      path + ".zst",
+      Buffer.concat([firstFrame, laterFrame.subarray(0, -3)]),
+    );
+    expect(await bundled("bundled")).toMatchObject({
+      coverage: "unavailable",
+      warnings: expect.arrayContaining(["rollout_unavailable"]),
+    });
+  },
+);
+
+test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/flock"))(
+  "Node finalizes the bound turn once and keeps later turns out of saved usage",
+  async () => {
+    const scan = await setup("owner");
+    const db = new Database(
+      join(scan.env.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
+    );
+    onTestFinished(() => db.close());
+    const completion = {
+      threadId: "owner",
+      turnId: "finish",
+      finalized: false,
+    };
+    const saved = JSON.stringify({
+      usage: {
+        completion,
+        source: "codex_rollout",
+        coverage: "unavailable",
+        threadCount: 0,
+      },
+    });
+    db.query(
+      "UPDATE scans SET status='complete', completed_at='2026-01-01T00:00:01Z',cost_json=?",
+    ).run(saved);
+    const path = join(scan.root, "owner.jsonl");
+    indexRollouts(scan.native, [["owner", path]]);
+    const task = (type: string, turn_id = "finish") => ({
+      type: "event_msg",
+      timestamp: "2026-01-01T00:00:02Z",
+      payload: { type, turn_id },
+    });
+    await appendRecords(path, [
+      { type: "session_meta", payload: { id: "owner" } },
+      task("task_started"),
+      token(10, 3),
+      task("task_complete"),
+      task("task_started", "later"),
+      token(900, 500),
+    ]);
+    const bundled = await nodeReader(scan);
+    const finalize = (turn: string) =>
+      bundled("bundled", [
+        "finalize-scan-usage",
+        ...scan.readArgs.slice(1),
+        "--turn-id",
+        turn,
+        "--turn-status",
+        "completed",
+      ]);
+    await expect(finalize("wrong")).rejects.toThrow(
+      "different completion turn",
+    );
+    const context = await finalize("finish");
+    expect(context.scan.usage).toMatchObject({
+      ...counts(10, 3),
+      completion: { ...completion, finalized: true },
+    });
+    expect(context.workspace.results.usage).toEqual(context.scan.usage);
+    expect((await finalize("finish")).scan.usage).toEqual(context.scan.usage);
+    // The existing Python projection must see the committed receipt too.
+    const read = workbenchCommand(python()!, () => scan.env);
+    const savedContext = await read(["get-scan", ...scan.readArgs.slice(1, 3)]);
+    expect(savedContext["scan"]).toMatchObject({ usage: context.scan.usage });
+  },
+);
 
 const jan1 = 1767225600;
 const earlier = jan1 - 86400;

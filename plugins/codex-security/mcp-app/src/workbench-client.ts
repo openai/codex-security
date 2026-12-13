@@ -76,6 +76,11 @@ async function resolveScanRoot(): Promise<string> {
 export async function savedScanCommand(
   command:
     | "get-scan"
+    | "inspect-target"
+    | "inspect-setup"
+    | "create-workspace"
+    | "save-workspace"
+    | "get-workspace"
     | "rename-scan"
     | "update-progress"
     | "list-scans"
@@ -87,7 +92,8 @@ export async function savedScanCommand(
     | "list-global-findings"
     | "list-repositories",
   fields: WorkbenchFields,
-  fallback: (args: string[]) => Promise<JsonObject> = runWorkbench,
+  fallback?: (args: string[]) => Promise<JsonObject>,
+  stdin?: string | Buffer,
 ): Promise<JsonObject> {
   const stateDirectory = bundledDirectory(process.env.CODEX_SECURITY_STATE_DIR);
   if (
@@ -98,7 +104,12 @@ export async function savedScanCommand(
     // Keep SQLite waits off the MCP event loop. Stdin preserves NUL and
     // matches the Python adapter's Unicode conversion.
     const input = JSON.stringify(
-      { stateDirectory, payload: fields },
+      {
+        stateDirectory,
+        payload: fields.userContextStdin
+          ? { ...fields, userContext: stdin?.toString() }
+          : fields,
+      },
       (_key, value) =>
         typeof value === "string" ? value.toWellFormed() : value,
     );
@@ -106,7 +117,8 @@ export async function savedScanCommand(
     if (command === "rename-scan" || result.requiresPython !== true)
       return result;
   }
-  return fallback(workbenchArgs(command, fields));
+  const args = workbenchArgs(command, fields);
+  return fallback ? fallback(args) : runWorkbench(args, stdin);
 }
 
 interface WorkbenchOptions {

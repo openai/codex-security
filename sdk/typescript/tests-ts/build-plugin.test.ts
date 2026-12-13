@@ -177,6 +177,7 @@ describe("bundled plugin build", () => {
       "shared",
       "plugin-files.json",
       "scripts/reserved_artifact_paths.json",
+      "scripts/deep_scan_defaults.json",
       "scripts/codex_profile.mjs",
       "scripts/codex_profile.d.mts",
       "scripts/codex_session.mjs",
