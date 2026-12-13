@@ -161,3 +161,25 @@ test("Windows worker paths and artifact output reject junctions, streams and sib
   );
   assert.deepEqual(readdirSync(sibling), []);
 });
+
+test("Windows tracks only the output it installed", async () => {
+  const { openScanReadRoot, ScanOutputChanged } = await importSource(
+    "src/scan-read-root.ts",
+    options,
+  );
+  const root = await tmp.create("tracked-publication-");
+  const name = "notes/result";
+  const file = join(root, name);
+  const tracked = openScanReadRoot(root, true, new Map([[name, undefined]]));
+  try {
+    tracked.publishFile(name, Buffer.from("original"));
+    tracked.verifyOutputs();
+    tracked.publishFile(name, Buffer.from("updated"));
+    tracked.verifyOutputs();
+    fs.writeFileSync(file, "another writer");
+    assert.throws(() => tracked.publishFile(name, null), ScanOutputChanged);
+    assert.equal(readFileSync(file, "utf8"), "another writer");
+  } finally {
+    tracked.close();
+  }
+});

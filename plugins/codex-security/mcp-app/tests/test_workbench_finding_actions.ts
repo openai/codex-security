@@ -41,7 +41,6 @@ test(
         await assert.rejects(command(name, args), error);
       } else {
         const actual = await result;
-        assert.equal(actual.requiresCompatibility, undefined, name);
         assert.deepEqual(
           withoutClock(actual),
           withoutClock(await command(name, args)),

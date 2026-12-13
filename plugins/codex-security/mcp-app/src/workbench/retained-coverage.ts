@@ -22,6 +22,7 @@ import {
   recordReceiptPath,
 } from "../coverage-publication";
 import { isRecord } from "../record";
+import type { FindingScope } from "../scan-finalization";
 import { openScanReadRoot } from "../scan-read-root";
 import { readCompletionArtifact } from "./completion-binding";
 import {
@@ -30,7 +31,7 @@ import {
   usesExternalCoverage,
 } from "./completion-parent";
 import { workerAttemptsPath, workerArchives } from "./worker-archives";
-import type { savedWorkers } from "./worker-observation";
+import type { SavedWorker } from "./worker-observation";
 import { archivedPath } from "./deep-manifest";
 import { retainedFinding, reviewRows } from "./worker-retention";
 import { selectReducer } from "./reducer-selection";
@@ -40,6 +41,7 @@ import { stripScanText } from "./scan-text";
 type Fields = Record<string, unknown>;
 type RecoveryOptions = {
   scanMode?: string;
+  findingScope?: FindingScope;
   frozenSourceDigests?: Record<string, string>;
   checkpointHeads?: Record<string, string | null>;
   pendingSnapshots?: ReadonlyMap<string, Buffer>;
@@ -198,14 +200,12 @@ export function frozenSelection(
     if (value.scanId !== undefined && value.scanId !== scanId)
       throw new Error("Saved checkpoint belongs to another scan.");
     if (path.startsWith("source-order/")) orders.push(value);
-    else {
-      const contents = file.data.toString("utf8");
+    else
       files.set(path, {
-        contents,
-        value: JSON.parse(contents),
+        contents: file.data.toString("utf8"),
+        value,
         modifiedMs: observedMillis(file.modified),
       });
-    }
   }
   let canonical: string | undefined;
   const times = new Map<string, string>();
@@ -544,7 +544,7 @@ function combineReports(
 
 export function savedInputs(
   dir: string,
-  workers: ReturnType<typeof savedWorkers>,
+  workers: SavedWorker[],
   frozen?: Record<string, string>,
 ) {
   const inputs = workers
@@ -592,7 +592,7 @@ export async function captureSavedResults(
   dir: string,
   scanId: string,
   binding: Fields,
-  workers: ReturnType<typeof savedWorkers>,
+  workers: SavedWorker[],
   warnings: string[],
   options: RecoveryOptions,
 ) {
@@ -608,7 +608,15 @@ export async function captureSavedResults(
     checkpointHeads = {},
     pendingSnapshots,
     scanMode,
+    findingScope,
   } = options;
+  const filePaths =
+    findingScope && "filePaths" in findingScope
+      ? findingScope.filePaths
+      : undefined;
+  // An excluded reduction must not absorb a discovery through sourceFindings.
+  const inScope = (rows: Fields[]) =>
+    findingsWithinScope(rows, includePaths, filePaths, excludePaths);
   const inputs = savedInputs(dir, workers, frozenSourceDigests);
   const locations = inputs.map(({ path }) => path);
   function readFrozen() {
@@ -688,11 +696,8 @@ export async function captureSavedResults(
         throw new Error("Invalid saved reduction.");
       // Only models salvaged from a discovery attempt have a recovered origin.
       selectModel(result.threatModel, source);
-      for (const row of result.findings)
-        if (
-          isRecord(row) &&
-          !parent.some((current) => sameObservation(current, row))
-        ) {
+      for (const row of inScope(result.findings.filter(isRecord)))
+        if (!parent.some((current) => sameObservation(current, row))) {
           delete provenance(row).deepScanRepairGroups;
           reduced.add(row);
           parent.push(row);
@@ -713,6 +718,7 @@ export async function captureSavedResults(
         mode: scanMode,
         layout: id ? "worker" : "scan",
         includePaths,
+        filePaths,
         excludePaths,
       },
       warnings,
@@ -736,12 +742,8 @@ export async function captureSavedResults(
         recovered.source ?? parentContext?.canonical,
         !!id,
       );
-    const rows = findingsWithinScope(
-      JSON.parse(JSON.stringify(input.findings)) as Fields[],
-      includePaths,
-      undefined,
-      excludePaths,
-    );
+    // Compare the published JSON representation, including -0 becoming 0.
+    const rows = inScope(JSON.parse(JSON.stringify(input.findings)));
     const reports: Fields[] = [];
     for (const row of rows) {
       const finding = retainedFinding(row, id);
