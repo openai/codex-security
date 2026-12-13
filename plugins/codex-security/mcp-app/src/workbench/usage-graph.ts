@@ -9,29 +9,19 @@ import { resolveScanId, scanThreads, threads } from "./scan-thread";
 import { previousSibling } from "./scan-archive";
 import { parseUsageJson, timestamp } from "./usage-values";
 
-export interface UsageScan {
-  id: string;
-  mode: string;
-  startedAt: string;
-  dedicated: boolean;
-  scanDir: string;
-  owner: string | null;
-  continuation: string | null;
-  parents: Set<string>;
-  roots: Set<string>;
-  directories: Map<string, boolean>;
-  warnings: Set<string>;
-}
+export type UsageScan = ReturnType<typeof usageScan>;
+export type UsageRequest = {
+  scanId: string;
+  threadId: string;
+  validationThreadId?: string;
+};
 
 export interface Session {
   parentThreadId?: string;
   path: string;
 }
 
-export function usageScan(
-  db: DatabaseSync,
-  request: { scanId: string; threadId: string; validationThreadId?: string },
-): UsageScan {
+export function usageScan(db: DatabaseSync, request: UsageRequest) {
   const id = resolveScanId(db, request.scanId);
   const row = db
     .prepare(
@@ -42,7 +32,11 @@ export function usageScan(
     )
     .get(id);
   if (!row) throw new Error("Codex Security scan not found.");
-  const data = JSON.parse(String(row.scan));
+  const data = JSON.parse(String(row.scan)) as {
+    mode: string;
+    scanDir: string;
+    startedAt: string;
+  };
   const { owners, workers, dedicated } = scanThreads(db, id);
   const [continuation, owner] = owners;
   const parents = threads([request.threadId, ...owners]);

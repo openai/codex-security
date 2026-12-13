@@ -4,6 +4,7 @@ import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { importPluginSource } from "./import-module.ts";
 import { pipedWorkbench as native } from "./support/commands.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 
@@ -67,9 +68,10 @@ test(
       native(state, "get-scan", { scanId, ...extra });
 
     clear();
-    db.prepare("UPDATE scans SET seal_manifest_digest=NULL WHERE id=?").run(
-      scanId,
+    const seal = db.prepare(
+      "UPDATE scans SET seal_manifest_digest=? WHERE id=?",
     );
+    seal.run(null, scanId);
     await writeFile(report, "do not refresh");
     assert.throws(
       () => get({ modelThreadId: "outsider" }),
@@ -136,6 +138,49 @@ test(
     clear();
     assert.deepEqual(compared, await command("compare-scans", load));
     assert.deepEqual(details(), original);
+    await t.test(
+      "comparison tolerates unrelated progress but rejects changed findings",
+      async (t) => {
+        const { compareScans } = await importPluginSource(
+          "src/workbench/scan-comparison.ts",
+        );
+        const compare = () =>
+          compareScans(join(state, "workbench.sqlite3"), load);
+        const active = await registerDraft("active");
+        const progress = db.prepare(
+          "UPDATE scan_progress SET reportable_findings_count=1 WHERE scan_id=?",
+        );
+        let write = () => title.run("stale", occurrenceId);
+        const exec = DatabaseSync.prototype.exec;
+        t.mock.method(
+          DatabaseSync.prototype,
+          "exec",
+          function (this: DatabaseSync, sql: string) {
+            if (sql === "BEGIN IMMEDIATE") assert.equal(write().changes, 1);
+            exec.call(this, sql);
+          },
+        );
+        clear();
+        await writeFile(report, "do not refresh");
+        const rejectsChange = async () => {
+          await assert.rejects(
+            compare(),
+            /Could not restore the sealed findings/,
+          );
+          assert.deepEqual(details(), {});
+          assert.equal(await readFile(report, "utf8"), "do not refresh");
+        };
+        await rejectsChange();
+        title.run(original.title, occurrenceId);
+        write = () => seal.run(null, scanId);
+        await rejectsChange();
+        assert.equal(digest(), null);
+        seal.run(pin, scanId);
+        write = () => progress.run(active.scanId);
+        assert.deepEqual(await compare(), compared);
+        assert.deepEqual(details(), original);
+      },
+    );
     const grant = {
       occurrenceId,
       requestId: randomUUID(),

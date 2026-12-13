@@ -1,8 +1,10 @@
+import { replaceableFailureKinds } from "../deep-scan/types.js";
+import type { DeepState } from "./deep-state";
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
-import { stripScanText } from "./scan-text";
+import { optionalText } from "./scan-text";
 import { linkedParent } from "../helpers/inventory-paths";
 import { windowsUnsafePathComponent } from "../windows-path";
 import { requireScanDirectory } from "./scan-archive";
@@ -33,9 +35,7 @@ export const upsert = z.strictObject({
   sdkThreadId: z.string().optional(),
   errorMessage: z.string().optional(),
   terminalFailure: z.boolean().optional(),
-  replaceableFailureKind: z
-    .enum(["policy_refusal", "transient_error", "invalid_discovery_artifacts"])
-    .optional(),
+  replaceableFailureKind: z.enum(replaceableFailureKinds).optional(),
 });
 export const iteration = z.strictObject({
   ...mutation,
@@ -111,12 +111,7 @@ export function upsertWorker(
   db: DatabaseSync,
   root: string,
   args: z.infer<typeof upsert>,
-  run: {
-    status: string;
-    dispatchedCount: number;
-    completionSequence: number;
-    config: { maxDiscoveryRuns: number };
-  },
+  run: DeepState,
   existing: Worker | undefined,
   requireRunning: () => void,
 ) {
@@ -130,7 +125,7 @@ export function upsertWorker(
     terminalFailure,
     replaceableFailureKind,
   } = args;
-  const error = stripScanText(args.errorMessage ?? "") || null;
+  const error = optionalText(args.errorMessage);
   if (terminalFailure && (status !== "failed" || !error))
     throw new Error(
       "A terminal worker failure requires failed status and an error message.",
@@ -163,9 +158,7 @@ export function upsertWorker(
   const attempt = args.attempt ?? existing?.attempt ?? (running ? 1 : 0);
   const current = attempt === existing?.attempt ? existing : undefined;
   const result = args.resultManifestPath ?? current?.resultManifestPath ?? null;
-  const thread = stripScanText(args.sdkThreadId ?? "") || null;
-  if (thread && Array.from(thread).length > 512)
-    throw new Error("Text value must be no longer than 512 characters.");
+  const thread = optionalText(args.sdkThreadId, 512);
   const attemptError =
     "A running Deep Scan worker attempt must be at least one.";
   if (!existing) {

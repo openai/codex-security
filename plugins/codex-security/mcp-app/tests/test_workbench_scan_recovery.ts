@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { hash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -7,9 +6,8 @@ import { test, type TestContext } from "node:test";
 import { finding } from "./scan-draft-fixture.ts";
 import { scanCommand } from "./support/commands.ts";
 import {
-  createWorkbenchFixture,
-  createWorkerFixture,
-  writePrivateFile,
+  createRunningWorker,
+  writeWorkerCheckpoint,
 } from "./workbench-command-fixture.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 
@@ -100,19 +98,12 @@ test(
   "canceling during a worker result write retains the last selected checkpoint",
   linux,
   async (t) => {
-    const { command, request } = await createWorkbenchFixture(t);
-    const { deepScan } = await command("begin-deep-scan", request);
+    const { command, request, deepScan, worker } = await createRunningWorker(
+      t,
+      "partial",
+    );
     const { scanId, scanDir } = deepScan;
-    const { id, artifactDir, promptPath, resultPath } =
-      await createWorkerFixture(deepScan, "partial", "discovery");
-    await command("upsert-deep-scan-worker", {
-      scanId,
-      workerId: id,
-      artifactDir,
-      promptPath,
-      kind: "discovery",
-      status: "running",
-    });
+    const { artifactDir, resultPath } = worker;
     const row = finding("checkpoint", "fixture.py");
     for (const summary of ["First draft.", "Selected draft."]) {
       const data = JSON.stringify({
@@ -126,15 +117,7 @@ test(
         },
         reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
       });
-      const checkpoint = hash("sha256", data) + ".json";
-      await writePrivateFile(
-        join(artifactDir, "checkpoints", checkpoint),
-        data,
-      );
-      await writePrivateFile(
-        join(artifactDir, "checkpoint-head.json"),
-        JSON.stringify({ checkpoint }),
-      );
+      await writeWorkerCheckpoint(artifactDir, data);
     }
     await writeFile(resultPath, "{incomplete");
     const { results } = await command("cancel-scan", {

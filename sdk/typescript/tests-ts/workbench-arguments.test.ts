@@ -56,13 +56,13 @@ test.each(["fail-scan", "cancel-scan"])(
     const scanDirectory = join(root, "scan");
     await mkdir(repository);
     await mkdir(scanDirectory, { mode: 0o700 });
-    const workbench = workbenchCommand(() => ({
+    const workbench = workbenchCommand({
       PATH: process.env["PATH"],
       CODEX_SECURITY_STATE_DIR: join(root, "state"),
       CODEX_HOME: join(root, "codex-home"),
       CODEX_SQLITE_HOME: join(root, "codex-sqlite"),
       CODEX_STATE_DB: "",
-    }));
+    });
     const registration = await workbench(
       scanRegistrationArguments(repository, scanDirectory),
     );

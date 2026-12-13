@@ -11,6 +11,13 @@ export function stripScanText(value: string): string {
   return value.slice(start, end);
 }
 
+export function optionalText(value: string | undefined, maximum?: number) {
+  const result = stripScanText(value ?? "");
+  if (maximum !== undefined && [...result].length > maximum)
+    throw new Error(`Text value must be no longer than ${maximum} characters.`);
+  return result || null;
+}
+
 export function caseFold(value: string): string {
   if (/^[\x00-\x7f]*$/u.test(value)) return value.toLowerCase();
   // Fold each non-ASCII character independently to avoid contextual final

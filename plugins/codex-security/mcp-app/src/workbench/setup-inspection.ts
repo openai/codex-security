@@ -21,7 +21,7 @@ import {
 } from "../helpers/inventory-git";
 import { sameFile } from "../helpers/inventory-paths";
 import { setupTools } from "./repository-scope";
-import { stripScanText } from "./scan-text";
+import { optionalText, stripScanText } from "./scan-text";
 
 export type Setup = {
   targetPath: string;
@@ -34,13 +34,6 @@ export type Setup = {
   validationProjectJson?: string;
   deepScanProjectJson?: string;
 };
-
-export function optionalText(value: string | undefined, maximum?: number) {
-  const result = stripScanText(value ?? "");
-  if (maximum !== undefined && [...result].length > maximum)
-    throw new Error(`Text value must be no longer than ${maximum} characters.`);
-  return result || null;
-}
 
 function gitReader(path: string, git: string) {
   return (...args: string[]) => {
