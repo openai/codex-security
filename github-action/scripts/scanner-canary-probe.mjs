@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { execFile } from 'node:child_process';
+import childProcess, { execFile } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import { appendFile, open, readFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 
@@ -32,6 +33,19 @@ if (process.argv[1] === process.env.CANARY_CLI) {
   await probe('scanner');
   // Model an installed dependency launching Node with its inherited environment.
   await promisify(execFile)(process.execPath, [import.meta.filename, 'dependency-child'], {timeout: 10000});
+  // Preload this probe inside bundled Node helpers. Keep the scanner's
+  // chosen executable, child environment, stdin and helper arguments intact.
+  const { spawn } = childProcess;
+  childProcess.spawn = (command, args, options) => {
+    if (command === process.execPath && Array.isArray(args) &&
+        args.find(arg => !arg.startsWith('-'))?.endsWith('/mcp/helpers.mjs')) {
+      return spawn(command, ['--import', import.meta.url, ...args], options);
+    }
+    return spawn(command, args, options);
+  };
+  syncBuiltinESMExports();
+} else if (process.argv[1]?.endsWith('/mcp/helpers.mjs')) {
+  await probe('workbench-helper');
 } else if (process.argv[2] === 'dependency-child') {
   await probe('dependency-child');
 } else {
