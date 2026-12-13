@@ -1,5 +1,6 @@
 import { parseArgs } from "node:util";
 import { filesystemErrorMessage, normalizePath } from "./helper-files";
+import { unicodeEscape } from "./json";
 import { encodePosixPath } from "./posix-path";
 import { expandHome } from "./resolve-security-md";
 
@@ -39,12 +40,7 @@ export function argumentsFor(
 
 export function print(message: string, stderr = false): void {
   let text = message + "\n";
-  if (stderr)
-    text = text.replace(
-      /[\ud800-\udfff]/gu,
-      (character) =>
-        `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`,
-    );
+  if (stderr) text = text.replace(/[\ud800-\udfff]/gu, unicodeEscape);
   (stderr ? process.stderr : process.stdout).write(
     process.platform === "win32"
       ? text.replaceAll("\n", "\r\n")

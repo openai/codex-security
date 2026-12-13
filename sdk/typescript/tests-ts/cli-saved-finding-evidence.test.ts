@@ -43,7 +43,7 @@ async function savedEvidence(git = false) {
     ...exportEnvironment(),
     CODEX_SECURITY_STATE_DIR: join(root, "state"),
   };
-  const workbench = workbenchCommand(() => environment);
+  const workbench = workbenchCommand(environment);
   await mkdir(join(repository, "src"), { recursive: true });
   const revision = git
     ? createRepository(repository, "example/repo")

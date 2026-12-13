@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { runWorkbench } from "../src/runtime.js";
@@ -64,7 +64,8 @@ const workflow=action=>runWorkbench(options,["finding-workflow"],JSON.stringify(
 await workflow("begin");
 const input = JSON.stringify({scanId, workflowId, recipe:{repository,providerProfile:{name:"saved-profile"},config:{},target:{kind:"repository",paths:[]},mode:"standard"}});
 const registration = await runWorkbench(options,args,input);
-if ((await workflow("get")).workflow.scanId!==scanId) throw Error("Missing workflow registration");
+assert.partialDeepStrictEqual(registration, { scanId, scanDir, phase: "threat_model" });
+assert.equal((await workflow("get")).workflow.scanId, scanId);
 // Cleanup must retain a profile referenced by an existing registration.
 const {scans} = await runWorkbench(options,["list-scans","--scan-root",scanDir]);
 assert.equal(scans[0].scanId,scanId);
@@ -75,8 +76,11 @@ assert.equal(selected.workflow.scanId,scanId);
 await assert.rejects(runWorkbench(options,["get-deep-scan","--scan-id",scanId,"--thread-id","foreign"]), /owning Codex thread/);
 const db = new DatabaseSync(join(state,"workbench.sqlite3"));
 const version = db.prepare("SELECT launch_plugin_version AS version FROM scans WHERE id=?").get(scanId).version;
+const manifest = readFileSync(join(pluginRoot, ".codex-plugin", "plugin.json"), "utf8");
+assert.equal(version, JSON.parse(manifest).version);
 db.prepare("UPDATE scans SET continuation_thread_id='owner' WHERE id=?").run(scanId);
 const resume=await runWorkbench(options,["get-cli-scan-resume","--scan-id",scanId]);
+assert.partialDeepStrictEqual(resume, { scanId, scanDir, threadId: "owner" });
 const stage = join(scanDir,"drafts");
 await mkdir(stage, {recursive:true});
 const draftPath = join(stage,"abc.json"), checkpointPath = join(stage,"def.checkpoint.json");
@@ -87,27 +91,29 @@ await writeFile(draftPath,JSON.stringify({
   findings:{findings:[]},reviewState:{...reviewState,inventoryStrategy:"repository"}
 }));
 const draft = await runWorkbench(options,["write-scan-draft","--scan-id",scanId,"--draft-path",draftPath,"--checkpoint-path",checkpointPath]);
-if (draft.status !== "draft_written") throw new Error("Checkpoint publication failed.");
+assert.equal(draft.status, "draft_written");
 const prepared = await runWorkbench(options,["prepare-scan-completion","--scan-id",scanId]);
+assert.equal(prepared.scan.progress.status, "running");
 const cost = {model:"test",inputTokens:1,cachedInputTokens:0,cacheWriteInputTokens:0,outputTokens:1,estimatedUsd:0.05};
 const completed = await runWorkbench(options,["complete-scan","--scan-id",scanId,"--cost-json",JSON.stringify(cost)]);
+assert.equal(completed.scan.progress.status, "complete");
+assert.equal(completed.scan.cost.estimatedUsd, 0.05);
 const checked=await runWorkbench(options,["get-scan","--scan-id",scanId,"--check-target"]);
-if (checked.scan.scanId!==scanId)throw new Error("checked another target");
+assert.equal(checked.scan.scanId, scanId);
 writeFileSync(join(scanDir,"output"),"retained");
 const archiveArgs=[...args,"--archive-existing","--parent-scan-id",scanId];
 const nextInput=JSON.stringify({...JSON.parse(input),workflowId:undefined,scanId:randomUUID()});
-try {
-  await runWorkbench({...options,signal:AbortSignal.abort()},archiveArgs,nextInput);
-  throw new Error("cancellation was ignored");
-} catch (error) {
-  if (error.name !== "AbortError") throw error;
-}
-if(readFileSync(join(scanDir,"output"),"utf8")!=="retained")throw new Error("output changed");
+await assert.rejects(
+  runWorkbench({ ...options, signal: AbortSignal.abort() }, archiveArgs, nextInput),
+  { name: "AbortError" },
+);
+assert.equal(readFileSync(join(scanDir, "output"), "utf8"), "retained");
 const archived=await runWorkbench({...options, signal:new AbortController().signal},archiveArgs,nextInput);
-const retained=readFileSync(join(archived.archivedScanDir,"output"),"utf8");
+assert.equal(readFileSync(join(archived.archivedScanDir, "output"), "utf8"), "retained");
 const restored=await runWorkbench(options,["restore-cli-scan-archive","--scan-dir",scanDir,"--archived-scan-dir",archived.archivedScanDir,"--previous-scan-id",scanId]);
-console.log(JSON.stringify({registration,version,resume,retained,restored,prepared:prepared.scan.progress.status,completed:completed.scan.progress.status,cost:completed.scan.cost}));
+assert.equal(restored.disposition, "already-recorded");
 db.close();
+console.log("ok");
 `;
     const result = await runCommand(
       "node",
@@ -124,35 +130,7 @@ db.close();
       { timeout: 90000 },
     );
     expect(result.status, result.stderr).toBe(0);
-    const {
-      registration,
-      version,
-      prepared,
-      completed,
-      cost,
-      resume,
-      retained,
-      restored,
-    } = JSON.parse(result.stdout);
-    expect(prepared).toBe("running");
-    expect(completed).toBe("complete");
-    expect(cost.estimatedUsd).toBe(0.05);
-    expect(resume).toMatchObject({ scanId, scanDir, threadId: "owner" });
-    expect(retained).toBe("retained");
-    expect(restored.disposition).toBe("already-recorded");
-    expect(registration).toMatchObject({
-      scanId,
-      scanDir,
-      phase: "threat_model",
-    });
-    expect(version).toBe(
-      JSON.parse(
-        await readFile(
-          join(PLUGIN_ROOT, ".codex-plugin", "plugin.json"),
-          "utf8",
-        ),
-      ).version,
-    );
+    expect(result.stdout).toBe("ok\n");
   },
   100000,
 );

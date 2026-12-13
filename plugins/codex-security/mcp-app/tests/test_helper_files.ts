@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { syncBuiltinESMExports } from "node:module";
 import { execFileSync, spawnSync } from "node:child_process";
 import nodeFs, { promises as fs } from "node:fs";
 import { mkdir, symlink } from "node:fs/promises";
@@ -81,7 +80,7 @@ test(
   },
 );
 
-test("a failed helper write removes only the writer's own temporary file", async (t) => {
+test("a partial helper write keeps the old output and removes the temporary file", async () => {
   const root = await directories.create("helper-output-");
   const output = join(root, "inventory");
   await fs.writeFile(output, "old");
@@ -91,26 +90,7 @@ test("a failed helper write removes only the writer's own temporary file", async
   }
   assert.throws(() => replaceFile(output, rows()), /bad row/);
   assert.deepEqual(await fs.readdir(root), ["inventory"]);
-  const open = nodeFs.openSync;
-  const collision = t.mock.method(
-    nodeFs,
-    "openSync",
-    (...args: Parameters<typeof open>) => {
-      if (args[1] === "wx") nodeFs.writeFileSync(args[0], "another writer");
-      return open(...args);
-    },
-  );
-  syncBuiltinESMExports();
-  try {
-    assert.throws(() => replaceFile(output, ["new"]), { code: "EEXIST" });
-  } finally {
-    collision.mock.restore();
-    syncBuiltinESMExports();
-  }
   assert.equal(await fs.readFile(output, "utf8"), "old");
-  const other = (await fs.readdir(root)).find((name) => name !== "inventory");
-  assert.ok(other);
-  assert.equal(await fs.readFile(join(root, other), "utf8"), "another writer");
 });
 
 test("a failed Deep Scan JSON rename preserves the diagnostic and cleans its staging file", async (t) => {

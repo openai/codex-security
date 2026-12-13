@@ -1,5 +1,7 @@
 /* Generated from plugin sqlite.ts. Run `pnpm generate:models`. */
+import { chmodSync } from "node:fs";
 import type { DatabaseSyncOptions } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 import { sqliteFilename } from "./windows-path.js";
 
 /** Load SQLite on demand so importing the SDK does not initialize the database runtime. */
@@ -26,4 +28,31 @@ export function sqliteBusy(error: unknown, includeLocked = false): boolean {
     return false;
   const code = error.errcode & 0xff;
   return code === 5 || (includeLocked && code === 6);
+}
+
+// A separate database per resource lets concurrent callers wait without
+// blocking the event loop. Closing the connection releases the OS lock.
+export async function withSqliteLock<T>(
+  path: string,
+  operation: () => T | Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  const guard = openSqliteDatabase(path);
+  try {
+    if (process.platform !== "win32") chmodSync(path, 0o600);
+    guard.exec("PRAGMA busy_timeout = 0");
+    for (;;) {
+      signal?.throwIfAborted();
+      try {
+        guard.exec("BEGIN EXCLUSIVE");
+        break;
+      } catch (error) {
+        if (!sqliteBusy(error)) throw error;
+        await delay(50, undefined, { signal });
+      }
+    }
+    return await operation();
+  } finally {
+    guard.close();
+  }
 }

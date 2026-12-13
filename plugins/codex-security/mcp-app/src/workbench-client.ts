@@ -6,9 +6,9 @@ import type { JsonObject } from "./types.js";
 import { isRecord } from "./record.js";
 import {
   unsupportedWorkbenchResponse,
-  workbenchArgs,
   type WorkbenchFields,
 } from "./workbench-arguments.js";
+import { workbenchRequest } from "./workbench-request.js";
 import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
 import { canonicalScanRoot, statePath } from "./workbench/state-path.js";
 
@@ -53,9 +53,8 @@ export async function savedScanCommand(
   signal?: AbortSignal,
 ): Promise<JsonObject> {
   if (!usesLoadedWorkbench()) {
-    // ackOnly selects a smaller response from the bundled helper only.
-    const { ackOnly, ...options } = fields;
-    return runWorkbench(workbenchArgs(command, options), stdin, { signal });
+    const [args, context] = workbenchRequest(command, fields);
+    return runWorkbench(args, context ?? stdin, { signal });
   }
   const { stateDirectory } = statePath(PLUGIN_ROOT);
   if (!stateDirectory.isWellFormed())
@@ -71,9 +70,7 @@ export async function savedScanCommand(
         fields.patchStdin &&
         stdin !== undefined
           ? { ...fields, patchBase64: Buffer.from(stdin).toString("base64") }
-          : fields.userContextStdin
-            ? { ...fields, userContext: stdin?.toString() }
-            : fields,
+          : fields,
     },
     (_key, value) => (typeof value === "string" ? value.toWellFormed() : value),
   );

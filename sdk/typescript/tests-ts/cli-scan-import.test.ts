@@ -197,7 +197,7 @@ describe("scan import", () => {
       CODEX_HOME: join(temp.path, "codex-home"),
       CODEX_SECURITY_STATE_DIR: join(temp.path, "state"),
     };
-    const workbench = workbenchCommand(() => environment);
+    const workbench = workbenchCommand(environment);
     const deps = dependencies({
       currentDirectory: temp.path,
       environment,

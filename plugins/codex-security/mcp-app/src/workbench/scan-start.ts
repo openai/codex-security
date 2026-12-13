@@ -1,3 +1,6 @@
+import { isDeepStrictEqual } from "node:util";
+import { setupTools } from "./repository-scope";
+import { optionalText } from "./scan-text";
 import { randomUUID } from "node:crypto";
 import { rmdirSync } from "node:fs";
 import { expandHome } from "../helpers/resolve-security-md";
@@ -10,12 +13,11 @@ import {
   workspaceVersion,
 } from "./deep-admission";
 import { withWorkbenchDatabase } from "./database";
-import { captureTarget } from "./registration-target";
+import { targetChanged, captureTarget } from "./registration-target";
 import {
   createScanDirectory,
   insertRunningScan,
   insertWorkspace,
-  filesystemId,
   diffValues,
 } from "./running-scan";
 import { requireModelOwner, requireUuid, scanOwner } from "./scan-owner";
@@ -23,12 +25,11 @@ import { scanContext } from "./scan-context";
 import {
   inspectSetup,
   inspectTarget,
-  optionalText,
   diffSummary,
   type Setup,
 } from "./setup-inspection";
 import { dataVersion, transaction } from "./transaction";
-import { targetBinding } from "./workspace-setup";
+import { savedSetup, targetBinding } from "./workspace-setup";
 
 export type ScanStart = Partial<Setup> & {
   workspaceId?: string;
@@ -74,18 +75,23 @@ export async function retryScanStart<T>(
     }
   }
 }
-const changed =
-  "The selected scan target changed while the scan was starting. Try again.";
 
 export function launchBinding(
   db: DatabaseSync,
   inspected: Awaited<ReturnType<typeof inspectSetup>>,
-  checkCurrent: () => void,
+  before: ReturnType<typeof dataVersion>,
 ) {
   // A concurrent first launch can register a checkout after setup saw no
   // target. Read ownership from the same database version as that lookup.
   return transaction(db, "BEGIN", () => {
-    checkCurrent();
+    if (
+      dataVersion(db) !== before &&
+      !isDeepStrictEqual(
+        setupTools(inspected.setup.target.targetPath, db),
+        inspected.tools,
+      )
+    )
+      throw new RetryStart(targetChanged);
     return targetBinding(db, inspected.setup.target, inspected.tools);
   });
 }
@@ -93,7 +99,7 @@ export function launchBinding(
 async function inspect(
   db: DatabaseSync,
   args: Setup,
-  checkCurrent: () => void,
+  before: ReturnType<typeof dataVersion>,
 ) {
   const inspected = await inspectSetup(args, db);
   const {
@@ -101,7 +107,7 @@ async function inspect(
     tools,
     git,
   } = inspected;
-  const binding = launchBinding(db, inspected, checkCurrent);
+  const binding = launchBinding(db, inspected, before);
   const identity = await captureTarget(
     { target, tools, git },
     [scope],
@@ -124,40 +130,8 @@ function sameTarget(first: Selection, second: Selection) {
     first.scope === second.scope &&
     first.identity.revision === second.identity.revision &&
     first.identity.snapshot === second.identity.snapshot &&
-    JSON.stringify(first.identity.diff) === JSON.stringify(second.identity.diff)
+    isDeepStrictEqual(first.identity.diff, second.identity.diff)
   );
-}
-
-function selectedWorkspace(db: DatabaseSync, id: string) {
-  // JSON avoids truncating context or title strings at an embedded NUL.
-  const row = db
-    .prepare(
-      `SELECT json_object(
-      'submitted',submitted,'threadId',thread_id,'targetPath',target_path,
-      'targetId',target_id,'updatedAt',updated_at,'mode',default_mode,'scope',default_scope,
-      'diffTargetKind',diff_target_kind,'diffBaseRevision',diff_base_revision,
-      'diffHeadRevision',diff_head_revision,'diffContentDigest',diff_content_digest,
-      'targetSummary',target_summary,'userContext',user_context
-    ) AS data FROM workspaces WHERE id=?`,
-    )
-    .get(id);
-  if (!row)
-    throw new Error(
-      "Codex Security workspace not found. Reopen it to continue.",
-    );
-  const workspace = JSON.parse(String(row.data), (_, v) =>
-    v === null ? undefined : v,
-  ) as Setup & {
-    submitted: number;
-    targetId: string;
-    updatedAt: string;
-    threadId?: string;
-    targetSummary?: string;
-    userContext?: string;
-  };
-  if (!workspace.submitted || !workspace.targetPath)
-    throw new Error("Save the Codex Security setup before starting the scan.");
-  return workspace;
 }
 
 function joinedScan(
@@ -198,8 +172,8 @@ function joinedScan(
       ...diffValues(identity),
       identity.revision,
       identity.snapshot,
-      filesystemId(binding.original.dev),
-      filesystemId(binding.original.ino),
+      binding.device,
+      binding.inode,
       Number(headless),
     );
   if (!row) return;
@@ -207,7 +181,7 @@ function joinedScan(
     row.target_id !== binding.id ||
     row.repository_generation !== binding.generation
   )
-    throw new Error(changed);
+    throw new Error(targetChanged);
   requireModelOwner(scanOwner(db, String(row.id)), thread);
   return String(row.id);
 }
@@ -229,11 +203,6 @@ function context(
   const validation = config ? JSON.parse(String(config)).validation : undefined;
   return async () => {
     const result = await load();
-    if (!result) {
-      if (disposition === "joined")
-        throw new Error("Could not load the selected scan.");
-      throw new Error("Could not load the newly registered scan.");
-    }
     return {
       ...(workspace
         ? result.workspace
@@ -275,15 +244,14 @@ async function start(
   const workspaceId = saved
     ? requireUuid(args.workspaceId ?? "", "workspace-id")
     : randomUUID();
-  const workspace = saved ? selectedWorkspace(db, workspaceId) : undefined;
-  const setup = workspace ?? {
-    ...args,
-    targetPath: args.targetPath!,
-    mode: headless ? ("standard" as const) : args.mode,
-  };
-  const { mode } = setup;
-  if (!setup.targetPath || !mode || (!saved && mode === "deep"))
+  const workspace = saved ? savedSetup(db, workspaceId) : undefined;
+  if (workspace && (!workspace.submitted || !workspace.targetPath))
+    throw new Error("Save the Codex Security setup before starting the scan.");
+  const fields = workspace ?? args;
+  const mode = headless ? ("standard" as const) : fields.mode;
+  if (!fields.targetPath || !mode || (!saved && mode === "deep"))
     throw new Error("A standard or diff scan target is required.");
+  const setup = { ...fields, targetPath: fields.targetPath, mode };
   const repository = resolvedPathText(
     expandHome(setup.targetPath, process.env.HOME),
     false,
@@ -301,18 +269,6 @@ async function start(
         "SELECT id,target_id,repository_generation FROM scans WHERE workspace_id=? AND status='running' AND canceled_at IS NULL",
       )
       .get(workspaceId);
-  const checkCurrent = () => {
-    if (dataVersion(db) === before) return;
-    if (
-      workspace &&
-      !active() &&
-      selectedWorkspace(db, workspaceId).updatedAt !== workspace.updatedAt
-    )
-      throw new Error(
-        "Codex Security setup changed while the scan was starting. Try again.",
-      );
-    throw new RetryStart(changed);
-  };
   const consent = () => {
     const pending = concurrentConfirmation(db, args.confirmedConcurrentScanId);
     return (
@@ -341,7 +297,7 @@ async function start(
         existing.target_id !== binding.id ||
         existing.repository_generation !== binding.generation
       )
-        throw new Error(changed);
+        throw new Error(targetChanged);
       return context(db, String(existing.id), true, "joined");
     }
     if (mode === "deep") {
@@ -367,7 +323,7 @@ async function start(
       newScanTarget: inspectTarget(setup.targetPath, db).target.targetPath,
     };
   }
-  const selected = await inspect(db, setup, checkCurrent);
+  const selected = await inspect(db, setup, before);
   const { binding, scope, identity } = selected;
   if (workspace && workspace.targetId !== binding.id)
     throw new Error(
@@ -382,14 +338,20 @@ async function start(
     // Recheck the checkout after waiting for writers. Never hold the write
     // lock while hashing or wait on it after the final snapshot.
     transaction(db, "BEGIN IMMEDIATE", () => {});
-    const current = await inspect(db, setup, checkCurrent);
-    if (!sameTarget(selected, current)) throw new Error(changed);
+    const current = await inspect(db, setup, before);
+    if (!sameTarget(selected, current)) throw new Error(targetChanged);
     db.exec("PRAGMA busy_timeout=0");
   }
   let scanDir: string | undefined;
   try {
     return transaction(db, "BEGIN IMMEDIATE", () => {
-      checkCurrent();
+      if (workspace && dataVersion(db) !== before) {
+        if (active()) throw new RetryStart(targetChanged);
+        if (!isDeepStrictEqual(savedSetup(db, workspaceId), workspace))
+          throw new Error(
+            "Codex Security setup changed while the scan was starting. Try again.",
+          );
+      }
       if (!workspace) {
         const existing = joinedScan(
           db,
@@ -401,7 +363,10 @@ async function start(
           targetSummary,
           headless,
         );
-        if (existing) return context(db, existing, false, "joined");
+        if (existing) {
+          binding.verify();
+          return context(db, existing, false, "joined");
+        }
         if (args.joinOnly) return { newScanTarget: repository };
       }
       if (mode === "deep") {

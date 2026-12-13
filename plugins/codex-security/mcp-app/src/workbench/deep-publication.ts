@@ -1,9 +1,12 @@
 import type { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
+import { completionScan } from "./completion-binding";
 import { DeepStateUnavailable, type failDeepScan } from "./deep-coordinator";
 import { prepareDeepDeadline } from "./deep-deadline";
 import type { finishDeepScan } from "./deep-finish";
+import { scanOwner } from "./scan-owner";
 import { prepareRetention, publishAfterStop } from "./scan-retention";
-import { dataVersion, transaction } from "./transaction";
+import { transaction } from "./transaction";
 
 export type DeepPublication = NonNullable<
   ReturnType<typeof finishDeepScan> | ReturnType<typeof failDeepScan>
@@ -30,11 +33,18 @@ export function deferPublication<T>(
       return transaction(db, "BEGIN", read);
     };
   }
-  const before = dataVersion(db);
+  // Other scans can commit progress while we read the drafts. Recheck only
+  // this scan's binding, ownership, coordinator lease and worker inputs.
+  const snapshot = () => ({
+    parent: completionScan(db, scanId),
+    owner: scanOwner(db, scanId),
+    run: read(),
+  });
+  const before = snapshot();
   return async () => {
     const publish = await prepareDeepDeadline(
       db,
-      scanId,
+      before.parent,
       plan.now,
       plan.preserveReduction,
       plan.allowEmpty,
@@ -42,7 +52,8 @@ export function deferPublication<T>(
     if (!publish) throw new DeepStateUnavailable();
     db.exec("BEGIN IMMEDIATE");
     try {
-      if (dataVersion(db) !== before) throw new DeepStateUnavailable();
+      if (!isDeepStrictEqual(before, snapshot()))
+        throw new DeepStateUnavailable();
       // The unsealed checkpoint and coordinator success are one operation.
       await publish((verifyOutputs) => {
         plan.transition();

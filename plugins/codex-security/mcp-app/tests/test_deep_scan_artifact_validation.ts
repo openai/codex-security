@@ -711,12 +711,12 @@ test("anonymous current reviews own their selected case on replay after closing 
 test("archived case collisions preserve the independent receipt while a linked task closes or a candidate becomes a report", async (t) => {
   const w = await worker(t);
   const retained = [
-    "artifacts/Reader.md",
+    "artifacts/Unavailable.md",
     "artifacts/writer.md",
     "artifacts/shared.md",
   ];
   const pending = [
-    "artifacts/reader.md",
+    "artifacts/unavailable.md",
     "artifacts/Writer.md",
     "artifacts/Shared.md",
   ];
@@ -740,13 +740,17 @@ test("archived case collisions preserve the independent receipt while a linked t
   const archive = await w.archive(1);
   const original = await snapshotFiles(archive);
   await w.put(replacement, "Replacement");
-  await w.record({
+  const { warnings } = await w.record({
     ...review(
       [reviewSurface("old-0", "Reader", "no_issue_found", [replacement])],
       { resolvedDeferred: [close("old-0")] },
     ),
     findings: [candidate("old-1"), candidate("old-2")],
   });
+  assert.match(
+    warnings.join("\n"),
+    /Replaced invalid archived coverage receipt/,
+  );
   const accepted = await w.validate();
   assert.deepEqual(
     accepted.findings.map((row: JsonObject) => row.title).sort(),
