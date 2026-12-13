@@ -1,4 +1,5 @@
-import { workbenchArgs } from "../workbench-arguments.js";
+import type { savedScanCommand } from "../workbench-client.js";
+import { workbenchArgs, type WorkbenchFields } from "../workbench-arguments.js";
 import { readDeepScanProjectConfig } from "./project-config.js";
 import { bindValidationProviderConfiguration } from "../validation-provider.js";
 import {
@@ -135,7 +136,27 @@ export class WorkbenchDeepScanStore {
     }
   >();
 
-  constructor(private readonly runWorkbench: WorkbenchRunner) {}
+  constructor(
+    private readonly runWorkbench: WorkbenchRunner,
+    private readonly savedCommand?: typeof savedScanCommand,
+  ) {}
+
+  private saved(
+    command:
+      | "get-deep-scan"
+      | "record-deep-scan-iteration"
+      | "upsert-deep-scan-worker",
+    fields: WorkbenchFields,
+  ) {
+    const args = workbenchArgs(command, fields);
+    const run = () =>
+      this.savedCommand
+        ? this.savedCommand(command, fields, this.runWorkbench)
+        : this.runWorkbench(args);
+    return command === "get-deep-scan"
+      ? run()
+      : this.enqueueWrite(args, undefined, run);
+  }
 
   async begin(input: {
     scanId?: string;
@@ -227,9 +248,7 @@ export class WorkbenchDeepScanStore {
 
   async get(scanId: string, threadId: string): Promise<DeepScanRunState> {
     const run = parseDeepScan(
-      await this.runWorkbench(
-        workbenchArgs("get-deep-scan", { scanId, threadId }),
-      ),
+      await this.saved("get-deep-scan", { scanId, threadId }),
     );
     const generation =
       this.coordinatorLeases.get(scanId)?.run.coordinatorGeneration;
@@ -311,25 +330,21 @@ export class WorkbenchDeepScanStore {
   async updateWorker(
     update: DeepScanWorkerMutation,
   ): Promise<PersistedDeepScanWorker> {
-    const result = await this.enqueueWrite([
-      ...workbenchArgs("upsert-deep-scan-worker", {
-        scanId: update.scanId,
-        workerId: update.id,
-        kind: update.kind,
-        status: update.status,
-        promptPath: update.promptPath,
-        artifactDir: update.artifactDir,
-        attempt: update.attempt,
-        coordinatorGeneration: this.coordinatorGeneration(update.scanId),
-        resultManifestPath: update.resultManifestPath || undefined,
-        sdkThreadId: update.threadId || undefined,
-      }),
-      ...(update.error ? [`--error-message=${update.error}`] : []),
-      ...(update.terminalFailure ? ["--terminal-failure"] : []),
-      ...(update.replaceableFailureKind
-        ? ["--replaceable-failure-kind", update.replaceableFailureKind]
-        : []),
-    ]);
+    const result = await this.saved("upsert-deep-scan-worker", {
+      scanId: update.scanId,
+      workerId: update.id,
+      kind: update.kind,
+      status: update.status,
+      promptPath: update.promptPath,
+      artifactDir: update.artifactDir,
+      attempt: update.attempt,
+      coordinatorGeneration: this.coordinatorGeneration(update.scanId),
+      resultManifestPath: update.resultManifestPath || undefined,
+      sdkThreadId: update.threadId || undefined,
+      errorMessage: update.error || undefined,
+      terminalFailure: update.terminalFailure,
+      replaceableFailureKind: update.replaceableFailureKind,
+    });
     return parseWorker(result, update.id);
   }
 
@@ -342,17 +357,15 @@ export class WorkbenchDeepScanStore {
     consecutiveErrors: number;
   }): Promise<DeepScanRunState> {
     return parseDeepScan(
-      await this.enqueueWrite(
-        workbenchArgs("record-deep-scan-iteration", {
-          scanId: input.scanId,
-          workerId: input.id,
-          inputWorkerId: input.workerIds,
-          resultManifestPath: input.resultPath,
-          noNewStreak: input.noNewStreak,
-          consecutiveErrors: input.consecutiveErrors,
-          coordinatorGeneration: this.coordinatorGeneration(input.scanId),
-        }),
-      ),
+      await this.saved("record-deep-scan-iteration", {
+        scanId: input.scanId,
+        workerId: input.id,
+        inputWorkerId: [...input.workerIds],
+        resultManifestPath: input.resultPath,
+        noNewStreak: input.noNewStreak,
+        consecutiveErrors: input.consecutiveErrors,
+        coordinatorGeneration: this.coordinatorGeneration(input.scanId),
+      }),
     );
   }
 
@@ -453,12 +466,16 @@ export class WorkbenchDeepScanStore {
    * other workbench processes. Reads remain concurrent and observe a committed
    * state before or after each mutation.
    */
-  private enqueueWrite(args: string[], input?: string): Promise<JsonObject> {
+  private enqueueWrite(
+    args: string[],
+    input?: string,
+    run = () => this.runWorkbench(args, input),
+  ): Promise<JsonObject> {
     const operation = this.writeTail.then(async () => {
       try {
         return RETRYABLE_PERSISTENCE_COMMANDS.has(args[0])
-          ? await this.runIdempotentPersistence(args)
-          : await this.runWorkbench(args, input);
+          ? await this.runIdempotentPersistence(args, run)
+          : await run();
       } catch (error) {
         const scanId = argumentValue(args, "--scan-id");
         const lease = scanId ? this.coordinatorLeases.get(scanId) : undefined;
@@ -490,11 +507,14 @@ export class WorkbenchDeepScanStore {
   }
 
   /** Replay only existing, same-identity workbench mutations after transient failures. */
-  private async runIdempotentPersistence(args: string[]): Promise<JsonObject> {
+  private async runIdempotentPersistence(
+    args: string[],
+    run: () => Promise<JsonObject>,
+  ): Promise<JsonObject> {
     const startedAt = Date.now();
     for (let attempt = 1; ; attempt += 1) {
       try {
-        return await this.runWorkbench(args);
+        return await run();
       } catch (error) {
         if (!isTransientPersistenceError(error)) {
           throw error;

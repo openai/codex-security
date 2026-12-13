@@ -1,0 +1,192 @@
+import { isDeepStrictEqual } from "node:util";
+import { compareCodePoints } from "../helpers/json";
+import { isRecord } from "../record";
+import { isSafeNonNegativeInteger } from "../token-usage";
+import { scanStartKey } from "./scan-summary";
+import { costWarning } from "./usage-schema";
+export { encodeScanCost } from "./usage-schema";
+import { tokenFields, UsageRequiresPython } from "./usage-values";
+
+type Fields = Record<string, unknown>;
+
+function time(value: unknown) {
+  const key = typeof value === "string" ? scanStartKey(value) : null;
+  if (key === "legacy") throw new UsageRequiresPython();
+  return key ?? "";
+}
+
+function count(value: unknown) {
+  if (!isSafeNonNegativeInteger(value)) throw new UsageRequiresPython();
+  return value;
+}
+
+function strings(value: unknown): string[] {
+  if (!Array.isArray(value) || !value.every((item) => typeof item === "string"))
+    throw new UsageRequiresPython();
+  return value;
+}
+function union(a: string[], b: string[]) {
+  return [...new Set([...a, ...b])].sort(compareCodePoints);
+}
+function hasCoverage(value: Fields) {
+  return value.coverage === "complete" || value.coverage === "partial";
+}
+
+function mergeCoverage(previous: Fields, observed: Fields): Fields {
+  if (isDeepStrictEqual(previous, observed)) return observed;
+  const earlier = time(previous.observedAt),
+    later = time(observed.observedAt);
+  if (earlier && later && earlier > later)
+    [previous, observed] = [observed, previous];
+  const before =
+    previous.coverageScope == null
+      ? undefined
+      : strings(previous.coverageScope);
+  const after =
+    observed.coverageScope == null
+      ? undefined
+      : strings(observed.coverageScope);
+  const selected = new Set(after);
+  const covered = before && after && before.every((id) => selected.has(id));
+  const gap = before && after && !covered;
+  const unresolved = gap || (previous.coverage === "partial" && !covered);
+  const merged = { ...observed };
+  if (unresolved) {
+    merged.coverage = "partial";
+    merged.missingThreadCount = Math.max(
+      count(previous.missingThreadCount ?? 0),
+      count(observed.missingThreadCount ?? 0),
+    );
+    const warnings = union(strings(previous.warnings ?? []), [
+      ...strings(observed.warnings ?? []),
+      ...(gap ? ["usage_scope_incomplete"] : []),
+    ]);
+    if (warnings.length) merged.warnings = warnings;
+    if (
+      isRecord(previous.completion) &&
+      previous.completion.finalized === false
+    )
+      merged.completion = previous.completion;
+  }
+  if (before && after) merged.coverageScope = union(before, after);
+  else if (before && observed.coverage === "complete")
+    merged.coverageScope = before;
+  else if (unresolved) delete merged.coverageScope;
+  return merged;
+}
+
+// Rank the subtotal independently of coverage. A fresh read of an older
+// rollout event must not undo a previously observed cache correction.
+function best(a: Fields, b: Fields) {
+  const total = (value: Fields) =>
+    "totalTokens" in value ? count(value.totalTokens) : -1;
+  const quality =
+    total(a) - total(b) ||
+    Number(a.cacheWriteInputTokensReported !== false) -
+      Number(b.cacheWriteInputTokensReported !== false);
+  if (quality) return quality > 0 ? a : b;
+  const first = time(a.tokensUpdatedAt),
+    second = time(b.tokensUpdatedAt);
+  if (first && second && first !== second) return first > second ? a : b;
+  return time(a.observedAt) > time(b.observedAt) ? a : b;
+}
+
+function priceMatches(cost: Fields, usage: Fields) {
+  const inputs = count(cost.inputTokens),
+    outputs = count(cost.outputTokens);
+  if (
+    inputs + outputs !== usage.totalTokens ||
+    inputs !== usage.inputTokens ||
+    outputs !== usage.outputTokens ||
+    count(cost.cachedInputTokens) !== usage.cachedInputTokens
+  )
+    return false;
+  const writes = count(cost.cacheWriteInputTokens);
+  return usage.cacheWriteInputTokensReported === false
+    ? writes >= count(usage.cacheWriteInputTokens)
+    : writes === usage.cacheWriteInputTokens;
+}
+
+// Finalization supplies a new usage observation without a new price.
+export function mergeScanUsageFields(
+  stored: Fields,
+  observed: { usage: Fields },
+): {
+  usage: Fields;
+  cost?: Fields;
+  costObservedAt?: unknown;
+} {
+  if ("cost" in observed || !isRecord(stored.usage))
+    throw new UsageRequiresPython();
+  const previous = stored.usage,
+    current = observed.usage;
+  const reading = (value: Fields) =>
+    "tokensObservedAt" in value
+      ? { ...value, observedAt: value.tokensObservedAt }
+      : value;
+  const selected = best(reading(previous), reading(current));
+  const coverage = hasCoverage(previous)
+    ? hasCoverage(current)
+      ? mergeCoverage(previous, current)
+      : previous
+    : hasCoverage(current)
+      ? current
+      : undefined;
+  const usage: Fields = { ...selected };
+  if (coverage && coverage !== selected) {
+    if (usage.observedAt != null && usage.observedAt !== coverage.observedAt)
+      usage.tokensObservedAt = usage.observedAt;
+    for (const field of [
+      "coverage",
+      "coverageScope",
+      "threadCount",
+      "missingThreadCount",
+      "warnings",
+      "observedAt",
+      "completion",
+      "byRole",
+    ]) {
+      if (field in coverage) usage[field] = coverage[field];
+      else delete usage[field];
+    }
+    if (tokenFields.some((key) => usage[key] !== coverage[key]))
+      delete usage.byRole;
+  }
+
+  const limits = new Map<string, Fields>();
+  for (const value of [previous, current]) {
+    const snapshots = value.accountRateLimits ?? [];
+    if (!Array.isArray(snapshots)) throw new UsageRequiresPython();
+    for (const limit of snapshots) {
+      if (!isRecord(limit) || typeof limit.limitId !== "string")
+        throw new UsageRequiresPython();
+      if (!limit.primary && !limit.secondary) continue;
+      const other = limits.get(limit.limitId);
+      if (!other || time(limit.observedAt) >= time(other.observedAt))
+        limits.set(limit.limitId, limit);
+    }
+  }
+  if (limits.size) usage.accountRateLimits = [...limits.values()];
+
+  const cost = stored.cost;
+  if (!isRecord(cost)) return { usage };
+  if (hasCoverage(usage) && "totalTokens" in usage) {
+    const warnings = new Set(strings(usage.warnings ?? []));
+    const stale = !priceMatches(cost, usage);
+    if (stale !== warnings.has(costWarning)) {
+      warnings.delete(costWarning);
+      usage.coverage =
+        warnings.size || usage.missingThreadCount ? "partial" : "complete";
+      if (stale) warnings.add(costWarning);
+      if (warnings.size) usage.warnings = [...warnings].sort(compareCodePoints);
+      else delete usage.warnings;
+    }
+  }
+  const pricedAt =
+    "costObservedAt" in stored ? stored.costObservedAt : previous.observedAt;
+  return {
+    usage,
+    cost,
+    ...(time(pricedAt) ? { costObservedAt: pricedAt } : {}),
+  };
+}
