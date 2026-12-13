@@ -1,12 +1,12 @@
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { Codex } from "@openai/codex-sdk";
+import { Codex, type TurnOptions } from "@openai/codex-sdk";
 import { afterEach, expect, test } from "bun:test";
 import { DiffTarget } from "../src/index.js";
 import { resolveCodexCommand } from "../src/runtime.js";
 import { initGitFixture } from "./git-fixture.js";
 import { TestClient } from "./support/api-client.js";
-import { scanRuntimeDependencies } from "./support/api-events.js";
+import { codexFactory, scanRuntimeDependencies } from "./support/api-events.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
 const { temporaryDirectory, cleanup } =
@@ -76,14 +76,9 @@ test.each([
         if (new URL(request.url).pathname !== "/v1/responses")
           return Response.json({});
         firstRequest ??= (await request.json()) as { tools: unknown };
-        return Response.json(
-          {
-            error: {
-              type: "invalid_request_error",
-              message: "Captured the model request",
-            },
-          },
-          { status: 400 },
+        return new Response(
+          'data: {"type":"response.completed","response":{"id":"synthetic","output":[]}}\n\n',
+          { headers: { "content-type": "text/event-stream" } },
         );
       },
     });
@@ -94,6 +89,8 @@ test.each([
       codexPathOverride: resolveCodexCommand({}).command,
       env: environment,
       config: {
+        // Marketplace sync can keep the temporary Codex home open on Windows.
+        features: { plugins: false },
         model_provider: "synthetic",
         model_providers: {
           synthetic: {
@@ -112,15 +109,17 @@ test.each([
     await using client = TestClient.withDependencies({
       environment: { CODEX_SECURITY_STATE_DIR: join(root, "state") },
       ...scanRuntimeDependencies(home, scanDir),
-      createCodex: () => ({
-        startThread: () =>
-          codex.startThread({
-            workingDirectory: repository,
-            skipGitRepoCheck: true,
-            model: "gpt-5.4",
-            approvalPolicy: "never",
-            sandboxMode: "read-only",
-          }),
+      createCodex: codexFactory(async (prompt: string, turn: TurnOptions) => {
+        const thread = codex.startThread({
+          workingDirectory: repository,
+          skipGitRepoCheck: true,
+          model: "gpt-5.4",
+          approvalPolicy: "never",
+          sandboxMode: "read-only",
+        });
+        // Drain the turn so Codex exits before cleanup removes its home.
+        await thread.run(prompt, turn);
+        throw new Error("Captured the model request");
       }),
     });
     await expect(client.run(repository, options)).rejects.toThrow(

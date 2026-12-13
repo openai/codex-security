@@ -352,6 +352,11 @@ export class DeepScanCoordinator {
 
       this.setupComplete = true;
       const loopResult = await this.runIterations();
+      // Recovery can reach publication without dispatching a worker.
+      await this.options.executor.prepareParentTurn?.(
+        this.state.scanDir,
+        this.abortController.signal,
+      );
       await this.checkParentRefusal();
       if (this.canceled || this.externallyFailed) return;
       this.abortController.signal.throwIfAborted();
@@ -816,15 +821,7 @@ export class DeepScanCoordinator {
         streak >= config.stopAfterNoNew ||
         dispatched >= config.maxDiscoveryRuns
       ) {
-        if (!resultPath && this.discoveryDeadlineReached) {
-          // A deadline can interrupt retry backoff before a failed worker is
-          // counted as exhausted. Do not publish an empty review in that case.
-          const error = this.discoveryWorkers.lastDiscoveryError(persisted);
-          if (error)
-            throw new Error(
-              `${NO_REVIEW_BEFORE_DEADLINE} Worker error: ${error}`,
-            );
-        } else if (!resultPath) {
+        if (!resultPath && !this.discoveryDeadlineReached) {
           throw new Error(
             "Deep Scan reached its configured discovery limit without accepting a complete discovery" +
               (failure
@@ -888,10 +885,10 @@ export class DeepScanCoordinator {
       result,
       batch,
       this.artifacts.scanDir,
-      async (prompt, schema) => {
+      async (prompt, schema, read) => {
         if (stop) throw stop;
         try {
-          return await this.compareReports(prompt, schema);
+          return await this.compareReports(prompt, schema, read);
         } catch (error) {
           // Finish checkpointing accepted workers before stopping discovery.
           if (error instanceof DeepScanNonRetryableError) stop = error;
@@ -910,10 +907,11 @@ export class DeepScanCoordinator {
     return { counts, stop };
   }
 
-  private async compareReports(
+  private async compareReports<T>(
     prompt: string,
     schema: Record<string, unknown>,
-  ): Promise<string> {
+    read: (response: string) => T,
+  ): Promise<T> {
     const { executor } = this.options;
     if (!executor.compareFindings)
       throw new Error("No Deep Scan finding comparison executor");
@@ -972,8 +970,9 @@ export class DeepScanCoordinator {
           },
         },
       );
+      const result = read(report);
       receipt.outcome = "succeeded";
-      return report;
+      return result;
     } catch (error) {
       receipt.outcome = signal.aborted ? "canceled" : "failed";
       throw error;

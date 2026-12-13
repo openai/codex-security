@@ -187,6 +187,17 @@ def test_legacy_receipts_are_read_without_migration_and_preserved_on_upgrade(
         ).fetchone() == (key,)
 
 
+def test_confirmed_issue_supersedes_handoff_only_receipt(source, issues):
+    directory, validated = source
+    receipt = receipt_for(validated)
+    handoff = {**receipt, "handoffOnly": True}
+    issues(directory, "record", receipts=[handoff])
+    assert issues(directory, "inspect")["receipts"][0]["handoffOnly"] is True
+    issues(directory, "record", receipts=[receipt])
+    issues(directory, "record", receipts=[handoff])
+    assert "handoffOnly" not in issues(directory, "inspect")["receipts"][0]
+
+
 def test_records_id_only_acceptance_and_preserves_url_across_readback(tmp_path, source, issues):
     directory, validated = source
     scan_id = validated["manifest"]["scan"]["id"]

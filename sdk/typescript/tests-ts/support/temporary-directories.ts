@@ -55,7 +55,7 @@ export async function scopedTemporaryDirectory(
   const path = await temporaryDirectory(prefix, canonicalize);
   return {
     path,
-    [Symbol.asyncDispose]: () => rm(path, { recursive: true, force: true }),
+    [Symbol.asyncDispose]: () => removeTemporaryDirectory(path),
   };
 }
 

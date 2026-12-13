@@ -77,30 +77,9 @@ type WorkerAttemptOutcome =
     }
   | { status: "canceled"; validated: boolean };
 
-// Workbench recovery refunds a canceled dispatch once and replaces this
-// marker with either the interrupted retry's diagnostic or the second marker.
-const SHUTDOWN = "coordinator_shutdown: mcp_transport_closed";
-const RECOVERED =
-  "coordinator_shutdown_recovered: replacement attempt required";
-
 /** Owns prompt rendering, retries, validation, and persistence for each worker. */
 export class DeepScanWorkerRunner {
-  private lastAttemptError?: string;
-
   constructor(private readonly options: DeepScanWorkerRunnerOptions) {}
-
-  lastDiscoveryError(persisted: readonly PersistedDeepScanWorker[]) {
-    return (
-      this.lastAttemptError ??
-      persisted.findLast(
-        ({ kind, status, error }) =>
-          kind === "discovery" &&
-          error &&
-          (status !== "canceled" ||
-            (error !== SHUTDOWN && error !== RECOVERED)),
-      )?.error
-    );
-  }
 
   async runDiscoveryWorker(
     workerId: string,
@@ -177,7 +156,6 @@ export class DeepScanWorkerRunner {
       persisted = await this.options.store.updateWorker({
         ...worker,
         status: "succeeded",
-        error: undefined,
         attempt: outcome.attempt,
         threadId: outcome.threadId,
         resultManifestPath: resultPath,
@@ -235,10 +213,6 @@ export class DeepScanWorkerRunner {
     let resumableThreadId: string | undefined;
     let continuationPrompt: string | undefined;
     let lastThreadId: string | undefined;
-    const recordError = (error: Error) => {
-      worker.error = deepScanErrorMessage(error);
-      this.lastAttemptError = worker.error;
-    };
     let executionPromptPath = promptPath;
     for (let attempt = 1; ; attempt += 1) {
       let outcome: WorkerAttemptOutcome["status"] = "failed";
@@ -336,17 +310,14 @@ export class DeepScanWorkerRunner {
           workingDirectory: artifactDir,
           subagents: run.config.subagents,
           signal,
-          onTurnFailed: (error) => {
+          onNonRetryableError: (error) => {
             if (signal.aborted || terminalFailure) return;
-            // A deadline or shutdown can arrive during executor cleanup.
-            recordError(error);
-            if (!(error instanceof DeepScanNonRetryableError)) return;
             terminalFailure = this.options.store
               .updateWorker({
                 ...baseMutation,
                 threadId: activeThreadId,
                 status: "failed",
-                error: worker.error,
+                error: deepScanErrorMessage(error),
                 terminalFailure: true,
               })
               .then(() => ({ status: "failed", error }));
@@ -432,7 +403,6 @@ export class DeepScanWorkerRunner {
         if (terminalFailure) return terminalFailure;
         if (signal.aborted) return await cancel(activeThreadId);
         const normalized = asError(error);
-        recordError(normalized);
         const retryable = !(normalized instanceof DeepScanNonRetryableError);
         if (!retryable || attempt === maximumAttempts) {
           const replaceableFailureKind = retryable
@@ -463,7 +433,7 @@ export class DeepScanWorkerRunner {
         }
         await this.options.store.updateWorker({
           ...baseMutation,
-          error: worker.error,
+          error: deepScanErrorMessage(normalized),
         });
         if (
           validationStarted &&
@@ -550,11 +520,9 @@ export class DeepScanWorkerRunner {
       status: "canceled",
       attempt,
       threadId,
-      // The first line refunds the dispatch on recovery. Retain the diagnostic
-      // after it so a replacement coordinator can report an interrupted retry.
-      error: coordinatorShutdown
-        ? [SHUTDOWN, worker.error].filter(Boolean).join("\n")
-        : worker.error,
+      ...(coordinatorShutdown
+        ? { error: "coordinator_shutdown: mcp_transport_closed" }
+        : {}),
     });
   }
 }

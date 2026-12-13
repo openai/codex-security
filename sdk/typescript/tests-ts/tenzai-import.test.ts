@@ -12,6 +12,7 @@ const source = {
   sourceRepositoryUrl: repositoryUrl,
 } as const;
 const finding = exampleFindings[0]!;
+const anotherId = "a0000000-0000-4000-8000-000000000002";
 
 function checkout() {
   return localReportFixture("tenzai.json", source, { remote: repositoryUrl });
@@ -27,6 +28,8 @@ test("Tenzai accepts a complete items page and rejects missing or inconsistent p
     await expect(read(incomplete)).rejects.toThrow("--paginate");
     await expect(read({ ...page, [field]: 2 })).rejects.toThrow("--paginate");
   }
+  await expect(read({ ...page, pages: 0 })).rejects.toThrow("--paginate");
+  expect((await read({ ...page, pages: 0, items: [], total: 0 })).read).toBe(0);
   await expect(read({ items: [finding] })).rejects.toThrow("--paginate");
   await expect(read({ error: "HTTP 403" })).rejects.toThrow(
     "Expected Tenzai Test findings",
@@ -39,17 +42,72 @@ test("Tenzai requires one Test and application, and excludes ambiguous finding i
     { ...finding, appId: "another-application" },
     { ...finding, testId: undefined, state: "OPEN" },
   ]) {
-    await expect(
-      read([finding, { ...other, id: "another-finding" }]),
-    ).rejects.toThrow(/Test|application/u);
+    await expect(read([finding, { ...other, id: anotherId }])).rejects.toThrow(
+      /Test|application/u,
+    );
   }
   const result = await read([
     finding,
     finding,
-    { ...finding, id: "unique", name: "" },
+    { ...finding, id: anotherId, name: "" },
   ]);
   expect(result.findings).toEqual([]);
   expect(result.excluded.map(({ position }) => position)).toEqual([1, 2, 3]);
+});
+
+test("Tenzai uses the canonical finding UUID and keeps the original record on replay", async () => {
+  const upper = { ...finding, id: anotherId.toUpperCase() };
+  const lower = { ...finding, id: anotherId };
+  const ambiguous = await read([upper, lower, { ...finding, id: "FIND-1" }]);
+  expect(ambiguous.findings).toEqual([]);
+  expect(ambiguous.excluded.map((row) => row.source_finding_id)).toEqual([
+    anotherId,
+    anotherId,
+    null,
+  ]);
+  expect(ambiguous.excluded[2]!.reason).toContain("UUID");
+
+  await using fixture = await checkout();
+  await fixture.writeJson(upper);
+  const { preview } = await fixture.prepare();
+  expect(preview.findings[0]!.source_finding_id).toBe(anotherId);
+  expect(preview.findings[0]!.evidence.source_data!["finding"]).toEqual(upper);
+  expect(
+    (await (await fixture.prepareNormalized(preview)).import()).counts.created,
+  ).toBe(1);
+  await fixture.writeJson(lower);
+  expect((await (await fixture.prepare()).import()).counts.updated).toBe(1);
+});
+
+test("Tenzai replays older uppercase UUIDs without changing stored keys", async () => {
+  await using fixture = await checkout();
+  const id = anotherId.toUpperCase();
+  const prior = await read({ ...finding, id });
+  prior.findings[0]!.source_finding_id = id;
+  const replay = () => fixture.prepareNormalized(prior);
+  expect((await (await replay()).import()).counts.created).toBe(1);
+  expect((await (await replay()).import()).counts.unchanged).toBe(1);
+  const [stored] = await fixture.read();
+  expect(stored!.sourceFindingId).toBe(id);
+  await fixture.writeJson({ ...finding, id });
+  expect((await (await fixture.prepare()).import()).counts.unchanged).toBe(1);
+  await fixture.writeJson({ ...finding, id: anotherId, name: "Revised" });
+  expect((await (await fixture.prepare()).import()).counts.updated).toBe(1);
+  expect(await fixture.read()).toMatchObject([
+    {
+      id: stored!.id,
+      sourceFindingId: id,
+      version: 2,
+      evidence: { title: "Revised" },
+    },
+  ]);
+
+  prior.read++;
+  prior.findings.push({
+    ...prior.findings[0]!,
+    source_finding_id: id.toLowerCase(),
+  });
+  await expect(replay()).rejects.toThrow(/duplicate source finding id/iu);
 });
 
 test("Tenzai keeps informational and unknown severities and does not substitute CVSS for severity", async () => {
@@ -60,7 +118,7 @@ test("Tenzai keeps informational and unknown severities and does not substitute 
       status: "FIXED",
       cve: "CVE-2026-12345",
     },
-    { ...finding, id: "unknown", severity: "UNRATED", cvss: { score: 9.8 } },
+    { ...finding, id: anotherId, severity: "UNRATED", cvss: { score: 9.8 } },
   ]);
   expect(findings[0]!.evidence).toMatchObject({
     severity: "informational",
@@ -114,6 +172,19 @@ test("Tenzai verifies the declared checkout even for empty reports and normalize
   const wrongId = structuredClone(preview);
   wrongId.findings[0]!.source_finding_id = "different-id";
   await expect(fixture.prepareNormalized(wrongId)).rejects.toThrow(/identity/u);
+  const wrongTest = structuredClone(preview);
+  wrongTest.findings[0]!.evidence.source_scan_id = "another-test";
+  await expect(fixture.prepareNormalized(wrongTest)).rejects.toThrow(
+    "Test and application",
+  );
+  for (const provider of ["wiz", "custom"])
+    await expect(
+      prepareNormalizedLocalImport(
+        preview,
+        { ...source, provider, repository: fixture.repository },
+        { environment: fixture.environment },
+      ),
+    ).rejects.toThrow(/tenzai provider/u);
   for (const field of ["testId", "appId"]) {
     const other = structuredClone(preview);
     other.report![field] = "foreign";
@@ -140,11 +211,41 @@ test("Tenzai verifies the declared checkout even for empty reports and normalize
     updated: 0,
     unchanged: 0,
   });
+});
+
+test("Tenzai keeps the SCM mapping and checks every retained repository", async () => {
+  const url = "https://git.example.test/team/project";
+  await using fixture = await localReportFixture(
+    "tenzai.json",
+    { ...source, sourceRepositoryUrl: url },
+    { remote: url },
+  );
+  await fixture.writeJson([finding]);
+  const { preview } = await fixture.prepare();
   await expect(
-    prepareNormalizedLocalImport(
-      preview,
-      { ...source, provider: "wiz", repository: fixture.repository },
-      { environment: fixture.environment },
-    ),
-  ).rejects.toThrow(/tenzai provider/u);
+    fixture.prepareNormalized(preview, {
+      sourceRepositories: [{ url: url + ".git" }],
+    }),
+  ).rejects.toThrow(/repository/u);
+  const conflicting = structuredClone(preview);
+  conflicting.findings[0]!.evidence.details = {
+    kind: "sast",
+    repository: { url: url + "/other" },
+  };
+  await expect(fixture.prepareNormalized(conflicting)).rejects.toThrow(
+    /repository/u,
+  );
+  fixture.git(
+    "remote",
+    "set-url",
+    "origin",
+    "git@git.example.test:team/project.git",
+  );
+  await expect(fixture.prepareNormalized(preview)).rejects.toThrow(
+    /fetch remote/u,
+  );
+  const plan = await fixture.prepareNormalized(preview, {
+    sourceRepositories: [{ url, platform: "github" }],
+  });
+  expect(plan.matchesRepositoryRemote).toBe(true);
 });

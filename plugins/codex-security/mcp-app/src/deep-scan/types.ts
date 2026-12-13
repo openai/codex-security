@@ -75,7 +75,7 @@ export interface CodexWorkerRequest extends WorkerTelemetryOptions {
   resumeThreadId?: string;
   continuationPrompt?: string;
   artifactContext?: CodexWorkerArtifactContext;
-  onTurnFailed?: (error: Error) => void;
+  onNonRetryableError?: (error: Error) => void;
 }
 
 export interface WorkerTelemetryOptions {
@@ -116,6 +116,7 @@ export interface CodexWorkerDiagnostic {
 export interface CodexWorkerExecutor {
   run(request: CodexWorkerRequest): Promise<CodexWorkerResult>;
   watchParentTurn?(threadId: string): void;
+  prepareParentTurn?(cwd: string, signal: AbortSignal): Promise<void>;
   readParentRefusal?(): Promise<string | undefined>;
   compareFindings?(
     prompt: string,
