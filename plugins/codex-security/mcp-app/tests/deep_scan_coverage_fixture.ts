@@ -90,7 +90,7 @@ export async function readFixtureCoverage(
   }
   const { workbenchCompletionBinding, completionScan, requestedFindingScope } =
     await importPluginSource("src/workbench/completion-binding.ts");
-  const { addStoppedReview, mergeSavedResults } =
+  const { addStoppedReview, captureSavedResults } =
     await import("./support/saved-results.ts");
   const { prepareScanFinalization } = await importPluginSource(
     "src/scan-finalization.ts",
@@ -105,7 +105,7 @@ export async function readFixtureCoverage(
     manifest,
   );
   const findingScope = requestedFindingScope(scan);
-  const documents = await mergeSavedResults(
+  const { documents } = await captureSavedResults(
     scanDir,
     summary.id,
     binding,
@@ -115,6 +115,7 @@ export async function readFixtureCoverage(
       frozenSourceDigests: summary.preservedSources,
       checkpointHeads: { ...summary.preservedCheckpointHeads },
       scanMode: scan.mode,
+      findingScope,
     },
   );
   if (summary.status !== "completed")

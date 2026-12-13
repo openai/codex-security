@@ -37,6 +37,20 @@ import type { ScanMode } from "./scan-modes.js";
 export type { ScanMode } from "./scan-modes.js";
 
 const execFile = promisify(execFileCallback);
+
+// Keep raw filenames until the caller decides which entries need valid UTF-8.
+// Bun drops Dirent metadata in buffer mode, so use lossless Latin-1 on POSIX.
+const direntEncoding = process.platform === "win32" ? "utf8" : "latin1";
+export function readTargetDirectory(path: string) {
+  return process.versions["bun"]
+    ? readdir(path, { withFileTypes: true, encoding: direntEncoding })
+    : readdir(path, { withFileTypes: true, encoding: "buffer" });
+}
+
+export function targetNameBytes(name: string | Buffer): Buffer {
+  return typeof name === "string" ? Buffer.from(name, direntEncoding) : name;
+}
+
 export const UNSUPPORTED_GIT_ENVIRONMENT: ReadonlySet<string> = new Set([
   "GIT_DIR",
   "GIT_WORK_TREE",

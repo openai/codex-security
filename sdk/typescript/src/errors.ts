@@ -48,7 +48,8 @@ export class ConfigurationError extends CodexSecurityError {}
 export class AuthenticationRequiredError extends CodexSecurityError {}
 export class PluginBootstrapError extends CodexSecurityError {}
 export class LocalPluginBootstrapError extends PluginBootstrapError {}
-export class PluginPythonUnavailableError extends PluginBootstrapError {}
+/** @deprecated Only thrown by resolvePluginPython. */
+export class PluginPythonUnavailableError extends LocalPluginBootstrapError {}
 export class SandboxUnavailableError extends CodexSecurityError {}
 export class InvalidTargetError extends CodexSecurityError {}
 export class OutputDirectoryError extends CodexSecurityError {}

@@ -20,7 +20,7 @@ import {
   requireScanParents,
   sameVersion,
 } from "../scan-read-root";
-import { trackingPortableRelativePath } from "../tracking-contract-compat";
+import { portableRelativePath } from "../contract-values";
 
 type Reader = ReturnType<typeof openScanReadRoot>;
 const directoryFlags =
@@ -124,7 +124,7 @@ export async function prepareReviewedPatch(
           ).fileDigests.get(manifest)
         : String(digest);
     const seal = verifySeal(root, pin);
-    const parts = trackingPortableRelativePath(path, "Patch path").split("/");
+    const parts = portableRelativePath(path, "Patch path").split("/");
     const name = parts.pop()!;
     let parent = directory;
     for (const part of ["", ...parts]) {
