@@ -256,7 +256,9 @@ test("the retry classifier recognizes nested contention and killed children but 
     );
   }
   assert.equal(
-    isTransientPersistenceError({ cause: { code: "SQLITE_LOCKED" } }),
+    isTransientPersistenceError({
+      cause: { code: "ERR_SQLITE_ERROR", errcode: 262 },
+    }),
     true,
   );
   assert.equal(
@@ -307,7 +309,8 @@ test("even a retryable command returns its original deterministic rejection afte
 test("an exhausted retry reports the affected scan and reducer before accepting the queued progress", async (t) => {
   const message = "database is locked";
   const cause = Object.assign(new Error(message), {
-    code: "SQLITE_BUSY",
+    code: "ERR_SQLITE_ERROR",
+    errcode: 5,
     exitCode: 1,
     signal: "SIGTERM",
     killed: true,
@@ -326,7 +329,7 @@ test("an exhausted retry reports the affected scan and reducer before accepting 
     scanId,
     workerId: iteration.id,
     attempts: 3,
-    code: "SQLITE_BUSY",
+    code: "ERR_SQLITE_ERROR",
     exitCode: 1,
     signal: "SIGTERM",
     killed: true,
