@@ -7,6 +7,7 @@ import { parseJson } from "../helpers/json";
 import { isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
 import {
+  comparisonReader,
   legacyModelPaths,
   loadSealedContract,
   readThreatModelExport,
@@ -97,6 +98,25 @@ export function manifestBound(scan: Row, saved: ObjectValue) {
       );
     })
   );
+}
+
+// A lost report can be reproduced from an intact seal without a new draft.
+// Comparison verifies the same inputs and linked files without rendering.
+export async function recoverableReport(scan: Row) {
+  try {
+    const { contract } = await comparisonReader()(
+      String(scan.scan_dir),
+      String(scan.id),
+      String(scan.seal_manifest_digest),
+    );
+    return (
+      contract.mode === expectedCoverageMode(scan) &&
+      manifestBound(scan, contract.manifest.scan)
+    );
+  } catch {
+    // Damaged evidence must not prevent reading or triaging saved findings.
+    return false;
+  }
 }
 
 export function finalizedReview(scan: Row) {
