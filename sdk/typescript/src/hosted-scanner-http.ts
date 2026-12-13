@@ -1,5 +1,8 @@
 import { retryAfterDateDelay, waitForRetry } from "./deduplication/retry.js";
-import { canonicalNumber } from "./external-import-contract.js";
+import {
+  canonicalNumber,
+  checkReportNumber,
+} from "./external-import-contract.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import { normalizeHostedGitRepositoryUrl } from "./hosted-git-repository.js";
 import { sortedJsonMembers } from "./record.js";
@@ -26,12 +29,20 @@ export function hostedResponseRecord(value: unknown, label: string) {
   return record(hostedNumberToken(value) ?? value, label);
 }
 
-/** Keep vendor numeric IDs and evidence exact when a response is saved as JSON. */
-export function parseHostedScannerJson(source: string): unknown {
+/** Keep wire numbers exact. Native SDK numbers must round-trip through JSON. */
+export function parseHostedScannerJson(
+  source: string,
+  numbers: "raw" | "native" = "raw",
+): unknown {
   return JSON.parse(
     source,
-    (_key: string, value: unknown, context?: { source?: string }) =>
-      typeof value === "number" ? wireJson.rawJSON(context!.source!) : value,
+    (_key: string, value: unknown, context?: { source?: string }) => {
+      if (typeof value !== "number") return value;
+      const raw = wireJson.rawJSON(context!.source!);
+      if (numbers === "raw") return raw;
+      checkReportNumber(raw);
+      return value;
+    },
   );
 }
 
@@ -185,6 +196,7 @@ async function scannerHttpError(
 export function hostedScannerHttp(
   dependencies: HostedScannerHttpOptions,
   callerSignal?: AbortSignal,
+  parse = parseHostedScannerJson,
 ) {
   const { signal: transportSignal } = dependencies;
   const signal =
@@ -216,7 +228,7 @@ export function hostedScannerHttp(
       response = await get();
     }
     if (!response.ok) throw await scannerHttpError(url, response, signal);
-    return parseHostedScannerJson(
+    return parse(
       new TextDecoder("utf-8", { fatal: true }).decode(
         await response.arrayBuffer(),
       ),
