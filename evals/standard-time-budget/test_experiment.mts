@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, open, readdir, readFile, rm } from "node:fs/promises";
@@ -32,6 +33,27 @@ const result = {
   report: gradeResult(semanticResult, preparedStub.fixture),
   semanticResult,
 };
+
+test("the staged account portal type-checks", async (context) => {
+  const repo = await mkdtemp(join(tmpdir(), "portal-types-"));
+  context.after(() => rm(repo, { recursive: true, force: true }));
+  await writeFixture(repo, {
+    files: {
+      ...preparedStub.fixture.files,
+      "tsconfig.json": JSON.stringify({
+        extends: join(import.meta.dirname, "../tsconfig.json"),
+        include: ["src/*.mts"],
+      }),
+    },
+  });
+  const tsc = join(
+    import.meta.dirname,
+    "../../sdk/typescript/node_modules/typescript/bin/tsc",
+  );
+  execFileSync(process.execPath, [tsc, "--project", repo], {
+    stdio: "inherit",
+  });
+});
 
 test("readers keep the last complete attempt list during an update", async (context) => {
   const root = await mkdtemp(join(tmpdir(), "time-budget-report-"));
