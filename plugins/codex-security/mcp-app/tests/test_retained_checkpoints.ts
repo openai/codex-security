@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { readdir, readFile, unlink, writeFile, utimes } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { importSource } from "./import-module.ts";
+import { importPluginSource, importSource } from "./import-module.ts";
 import { scanCommand } from "./support/commands.ts";
 import {
   assertRetained,
@@ -74,6 +74,29 @@ async function stoppedWorker(t: TestContext) {
     deepScan,
   };
 }
+
+test("a recovery extension cannot overwrite a replacement of the prior seal", async (t) => {
+  const { openDatabase, deepScan, original, manifest } = await stoppedWorker(t);
+  const db = openDatabase();
+  const { scanId, scanDir } = deepScan;
+  const { prepareRetention } = await importPluginSource(
+    "src/workbench/scan-retention.ts",
+  );
+  const scan = completionScan(db, scanId);
+  const publish = await prepareRetention(db, scanId, {
+    outcome: "failed",
+    completedAt: String(scan.completed_at),
+    recover: true,
+  });
+  assert.ok(publish);
+  await writeFile(join(scanDir, "scan-manifest.json"), original + "\n");
+  await assert.rejects(publish(), /changed/i);
+  assert.equal(await manifest(), original + "\n");
+  assert.equal(
+    completionScan(db, scanId).seal_manifest_digest,
+    scan.seal_manifest_digest,
+  );
+});
 
 test("only explicit recovery can extend a stopped worker's selected checkpoints", async (t) => {
   const { run, manifest, original, openDatabase, deepScan } =

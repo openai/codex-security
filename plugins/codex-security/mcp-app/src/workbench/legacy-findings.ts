@@ -13,6 +13,7 @@ import {
   readCompletionFile,
   verifyManifestBinding,
 } from "./completion-binding";
+import { verifyCompletionFiles } from "./completion-parent";
 import { resolveScanId } from "./scan-thread";
 
 type Access = {
@@ -118,8 +119,9 @@ export async function backfillLegacyDetails(
     // occurrence fields, directory ownership or manifest bytes.
     if (before !== version()) return false;
     access.authorize?.(id);
+    let versions;
     try {
-      await writePreparedScanFinalization(prepared);
+      versions = await writePreparedScanFinalization(prepared);
     } catch (error) {
       // Read-only archives retain their indexed occurrence summaries.
       const cause = error instanceof Error ? error.cause : undefined;
@@ -140,6 +142,7 @@ export async function backfillLegacyDetails(
     db.prepare(
       "UPDATE scans SET seal_manifest_digest=? WHERE id=? AND seal_manifest_digest IS NULL",
     ).run(digest, id);
+    verifyCompletionFiles(directory, prepared.identity, versions);
     db.exec("COMMIT");
     committed = true;
     return true;

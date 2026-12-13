@@ -4,7 +4,6 @@ import { Ajv2020 } from "ajv/dist/2020.js";
 import { readJson } from "./support/json.ts";
 import assert from "node:assert/strict";
 import nativeFs from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
 import fs, {
   chmod,
   mkdir,
@@ -16,7 +15,7 @@ import fs, {
 } from "node:fs/promises";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import path from "node:path";
-import { importSource } from "./import-module.ts";
+import { importSource, syncBuiltinMocks } from "./import-module.ts";
 
 const io = await importSource("src/artifact-io.ts");
 const contextApi = await importSource("src/artifact-context.ts");
@@ -269,7 +268,7 @@ test(async function testUnsafeArtifacts(t) {
     const file = path.join(context.root, "swapped.json");
     await writeFile(file, "initial");
     const { openSync } = nativeFs;
-    const swap = t.mock.method(
+    t.mock.method(
       nativeFs,
       "openSync",
       (...args: Parameters<typeof openSync>) => {
@@ -278,11 +277,7 @@ test(async function testUnsafeArtifacts(t) {
         return openSync(...args);
       },
     );
-    syncBuiltinESMExports();
-    t.after(() => {
-      swap.mock.restore();
-      syncBuiltinESMExports();
-    });
+    syncBuiltinMocks(t);
     await assert.rejects(
       io.readArtifactText(context, ["swapped.json"], "scan_manifest"),
       /cannot be read/,

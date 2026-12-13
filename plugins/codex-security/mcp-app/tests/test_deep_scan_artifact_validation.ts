@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+  link,
   mkdir,
   readFile,
   readdir,
@@ -453,6 +454,25 @@ test("unpublishable exclusions are rejected before replacing a valid checkpoint"
   assert.deepEqual(accepted.reviewState.explicitExclusions, [
     { ...exclusion, metrics: { samples: 1 } },
   ]);
+});
+
+test("retaining archived evidence replaces the destination without changing other links", async (t) => {
+  const w = await worker(t);
+  await w.put(receipt, "Original review");
+  await w.write(review([apiSurface("no_issue_found", [receipt])]));
+  await w.archive(1);
+  const copy = path.join(
+    w.output,
+    "artifacts/archived-receipts/attempt-01",
+    receipt,
+  );
+  const other = path.join(w.scanDir, "unrelated");
+  await mkdir(path.dirname(copy), { recursive: true });
+  await writeFile(other, "Unrelated evidence");
+  await link(other, copy);
+  await w.record(draft([]));
+  assert.equal(await readFile(copy, "utf8"), "Original review");
+  assert.equal(await readFile(other, "utf8"), "Unrelated evidence");
 });
 
 for (const validCheckpoint of [false, true]) {

@@ -5,6 +5,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { isRecord } from "../record";
 import {
+  manifestIsSealed,
   prepareScanFinalization,
   writePreparedScanFinalization,
 } from "../scan-finalization";
@@ -23,7 +24,7 @@ import {
 import {
   captureParent,
   checkpointSnapshot,
-  completionDocument,
+  readCompletionDraft,
   parentReview,
 } from "./completion-parent";
 import { timestamp } from "./deep-workers";
@@ -149,8 +150,8 @@ export async function prepareRetention(
   const hasWorkers = workers.length > 0;
   const retained = retainedEvidence(scan);
   const unchanged = () => unchangedSelection(db, scan, !options.recover);
-  const bytes = readCompletionFile(dir, "scan-manifest.json");
-  const savedManifest = bytes ? completionDocument(bytes) : undefined;
+  const draft = readCompletionDraft(scan);
+  const { bytes, manifest: savedManifest } = draft;
   const missingParent = bytes && !isRecord(savedManifest?.scan);
   if (missingParent && !hasWorkers) return;
   const manifest = missingParent ? undefined : savedManifest;
@@ -196,13 +197,7 @@ export async function prepareRetention(
       if (!extension) return;
     }
   } else {
-    if (
-      isRecord(manifest?.scan) &&
-      manifest.scan.artifacts != null &&
-      (!Array.isArray(manifest.scan.artifacts) ||
-        manifest.scan.artifacts.length)
-    )
-      return;
+    if (isRecord(manifest?.scan) && manifestIsSealed(manifest.scan)) return;
     if (hasWorkers && !retained) {
       parent = captureWorkers(db, scan, binding, manifest);
     } else if (retained && !hasWorkers) parent = frozenDraft(scan, binding);
@@ -312,6 +307,7 @@ export async function prepareRetention(
   return async () => {
     await publishStoppedOutputs(
       prepared,
+      draft.verify,
       async () => {
         if (parent) {
           const order =
@@ -348,8 +344,13 @@ export async function prepareRetention(
             "Stopped scan sources changed after terminal publication.",
           );
       },
-      async () => {
-        await writePreparedScanFinalization(prepared, undefined, warnings);
+      async (root, versions) => {
+        await writePreparedScanFinalization(
+          prepared,
+          undefined,
+          warnings,
+          versions,
+        );
         const digest = publishedManifestDigest(dir, prepared.manifest);
         if (!parent && digest !== scan.seal_manifest_digest)
           throw new Error(
@@ -383,6 +384,7 @@ export async function prepareRetention(
           db.prepare(
             "UPDATE deep_scan_runs SET publication_error_message=NULL,updated_at=? WHERE scan_id=? AND publication_error_message IS NOT NULL",
           ).run(now, id);
+          root.verifyOutputs();
         });
       },
     );

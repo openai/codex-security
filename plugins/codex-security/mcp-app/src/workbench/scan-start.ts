@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { rmdirSync } from "node:fs";
 import { expandHome } from "../helpers/resolve-security-md";
 import { resolvedPathText } from "../helpers/helper-files";
-import { basename } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { ScanStartName } from "./cli-options";
 import {
@@ -10,11 +9,12 @@ import {
   existingDeepScan,
   workspaceVersion,
 } from "./deep-admission";
-import { openWorkbenchDatabase } from "./database";
+import { withWorkbenchDatabase } from "./database";
 import { captureTarget } from "./registration-target";
 import {
   createScanDirectory,
   insertRunningScan,
+  insertWorkspace,
   filesystemId,
   diffValues,
 } from "./running-scan";
@@ -102,17 +102,11 @@ async function inspect(
     git,
   } = inspected;
   const binding = launchBinding(db, inspected, checkCurrent);
-  const diff = diffTarget
-    ? {
-        kind: diffTarget.kind,
-        base: diffTarget.baseRevision,
-        head: diffTarget.headRevision,
-        ...(diffTarget.kind === "working_tree"
-          ? { digest: diffTarget.contentDigest }
-          : {}),
-      }
-    : undefined;
-  const identity = await captureTarget({ target, tools, git }, [scope], diff);
+  const identity = await captureTarget(
+    { target, tools, git },
+    [scope],
+    diffTarget ?? undefined,
+  );
   if (!identity)
     throw new Error("Could not snapshot the selected working-tree changes.");
   const summary = diffTarget ? diffSummary(diffTarget) : null;
@@ -262,17 +256,12 @@ export async function startScan(
     expandHome(args.scanRoot, process.env.HOME),
     false,
   );
-  const db = await openWorkbenchDatabase(path, {
-    deferred: true,
-  });
-  try {
+  return withWorkbenchDatabase(path, { deferred: true }, async (db) => {
     const result = await retryScanStart(db, () =>
       start(db, command, { ...args, scanRoot }),
     );
     return typeof result === "function" ? await result() : result;
-  } finally {
-    db.close();
-  }
+  });
 }
 
 async function start(
@@ -427,49 +416,28 @@ async function start(
       const timestamp = new Date().toISOString(),
         scanId = randomUUID();
       binding.register(timestamp);
-      if (!workspace)
-        db.prepare(
-          `INSERT INTO workspaces(id,thread_id,target_id,target_path,target_title,target_summary,
-          default_scope,default_mode,user_context,diff_target_kind,diff_base_revision,diff_head_revision,
-          diff_content_digest,submitted,created_at,updated_at,deep_scan_config_json)
-          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?)`,
-        ).run(
-          workspaceId,
-          thread,
-          binding.id,
-          repository,
-          basename(repository),
-          targetSummary,
-          scope,
-          mode,
-          userContext,
-          ...diffValues(identity),
-          timestamp,
-          timestamp,
-          args.validationProjectJson ?? null,
-        );
-      scanDir = createScanDirectory(
-        args.scanRoot,
-        repository,
-        identity.revision,
-        timestamp,
-      );
-      insertRunningScan(db, {
-        scanId,
+      const submission = {
         workspaceId,
         repository,
         mode,
         scope,
         binding,
         identity,
-        scanDir,
         timestamp,
-        handoffStatus: workspace ? "pending" : "delivered",
-        model: optionalText(args.model, 200),
-        reasoningEffort: args.reasoningEffort,
         threadId: thread,
         targetSummary,
         userContext,
+      };
+      if (!workspace)
+        insertWorkspace(db, submission, args.validationProjectJson);
+      scanDir = createScanDirectory(args.scanRoot, submission);
+      insertRunningScan(db, {
+        ...submission,
+        scanId,
+        scanDir,
+        handoffStatus: workspace ? "pending" : "delivered",
+        model: optionalText(args.model, 200),
+        reasoningEffort: args.reasoningEffort,
       });
       if (headless) {
         const claim = db

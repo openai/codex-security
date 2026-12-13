@@ -22,15 +22,17 @@ import {
   readCompletionFile,
   verifyManifestBinding,
 } from "./completion-binding";
-import { openWorkbenchDatabase } from "./database";
+import { withWorkbenchDatabase } from "./database";
 import { transaction } from "./transaction";
 import {
+  bindFinalizationInputs,
   prepareScanFinalization,
   writePreparedScanFinalization,
 } from "../scan-finalization";
 import { trustedRoot } from "./finding-artifacts";
 import { scanResult, workspaceState } from "./scan-context";
 import { finalizedReview } from "./scan-manifest";
+import { verifyCompletionFiles } from "./completion-parent";
 import { resolveScanId } from "./scan-thread";
 
 const request = z.strictObject({
@@ -106,12 +108,7 @@ function publish(
   const name = paths[format];
   const reader = openScanReadRoot(dir, true);
   try {
-    const current = reader.verify();
-    if (
-      current.ino !== identity.ino ||
-      current.dev !== identity.dev ||
-      !trustedRoot(dir, reader)
-    )
+    if (!trustedRoot(dir, reader, identity))
       throw new Error("Scan directory changed during export.");
     const bytes = readCompletionFile(dir, "scan-manifest.json");
     if (!bytes || "sha256:" + hash("sha256", bytes) !== digest)
@@ -153,8 +150,7 @@ export async function savedExport(path: string, payload: unknown) {
     throw new Error("Markdown export requires --artifact threat-model.");
   if (!lstatSync(path, { throwIfNoEntry: false }))
     throw new Error("Codex Security scan not found.");
-  const db = await openWorkbenchDatabase(path);
-  try {
+  return withWorkbenchDatabase(path, {}, async (db) => {
     const id = resolveScanId(db, scanId);
     const scan = completionScan(db, id);
     if (
@@ -208,7 +204,9 @@ export async function savedExport(path: string, payload: unknown) {
       )
         throw new Error("The saved scan manifest changed during export.");
       verifyManifestBinding(scan, prepared.manifest);
-      if (!prepared.wasSealed) await writePreparedScanFinalization(prepared);
+      const versions = prepared.wasSealed
+        ? await bindFinalizationInputs(prepared)
+        : await writePreparedScanFinalization(prepared);
       manifest = prepared.manifest;
       body = manifest.scan;
       digest = publishedManifestDigest(dir, manifest);
@@ -225,6 +223,7 @@ export async function savedExport(path: string, payload: unknown) {
         db.prepare(
           "UPDATE scans SET seal_manifest_digest=? WHERE id=? AND seal_manifest_digest IS NULL",
         ).run(digest, id);
+        verifyCompletionFiles(dir, prepared.identity, versions);
       });
     } else if (
       artifact === "findings" &&
@@ -327,7 +326,5 @@ export async function savedExport(path: string, payload: unknown) {
         ...(count ? { deferredCount: count } : {}),
       },
     };
-  } finally {
-    db.close();
-  }
+  });
 }

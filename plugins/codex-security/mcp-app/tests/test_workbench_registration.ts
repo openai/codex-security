@@ -93,10 +93,18 @@ test(
         { repository, scanDir: reference, registrationJsonStdin: true },
         JSON.stringify(registration),
       );
+      const query = openDatabase()
+        .prepare(`SELECT s.*, w.thread_id AS workspace_owner,
+        w.user_context AS workspace_context, w.diff_content_digest AS workspace_digest
+        FROM scans s JOIN workspaces w ON w.id=s.workspace_id WHERE s.id=?`);
+      query.setReadBigInts(true);
       const snapshot = (id: string) => {
-        const query = openDatabase().prepare("SELECT * FROM scans WHERE id=?");
-        query.setReadBigInts(true);
         const row = query.get(id)!;
+        assert.equal(row.workspace_owner, null);
+        assert.equal(row.workspace_context, null);
+        assert.equal(row.workspace_digest, row.diff_content_digest);
+        if (entry.target?.kind === "working_tree")
+          assert.ok(row.workspace_digest);
         for (const key of [
           "id",
           "workspace_id",

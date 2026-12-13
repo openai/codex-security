@@ -1,4 +1,3 @@
-import { stripScanText } from "./scan-text";
 import { hash } from "node:crypto";
 import { basename, isAbsolute, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -18,18 +17,26 @@ import {
   portableRelativePath,
 } from "../contract-values";
 import { surfaceDispositionSchema } from "../artifact-contracts";
-import { coverageReceiptComponents } from "../coverage-publication";
+import {
+  coverageReceiptComponents,
+  recordReceiptPath,
+} from "../coverage-publication";
 import { isRecord } from "../record";
 import type { FindingScope } from "../scan-finalization";
 import { openScanReadRoot } from "../scan-read-root";
 import { readCompletionArtifact } from "./completion-binding";
-import { checkpointFiles, sourceOrder } from "./completion-parent";
+import {
+  checkpointFiles,
+  sourceOrder,
+  usesExternalCoverage,
+} from "./completion-parent";
 import { workerAttemptsPath, workerArchives } from "./worker-archives";
 import type { SavedWorker } from "./worker-observation";
 import { archivedPath } from "./deep-manifest";
 import { retainedFinding, reviewRows } from "./worker-retention";
 import { selectReducer } from "./reducer-selection";
 import { trustedRoot } from "./finding-artifacts";
+import { stripScanText } from "./scan-text";
 
 type Fields = Record<string, unknown>;
 type RecoveryOptions = {
@@ -41,6 +48,20 @@ type RecoveryOptions = {
   ignoreInvalidParent?: boolean;
 };
 const dispositions = new Set<unknown>(surfaceDispositionSchema.options);
+
+export function addStoppedReview(
+  review: Fields,
+  outcome: string,
+  message: unknown,
+) {
+  const deferred = Array.isArray(review.deferred) ? review.deferred : [];
+  const reason = stripScanText(
+    `Scan ${outcome}; saved findings and pending review were preserved. ${message ?? ""}`,
+  );
+  const item = { id: "scan-stopped", reason };
+  if (!deferred.some((row) => isDeepStrictEqual(row, item)))
+    review.deferred = [...deferred, item];
+}
 
 // Salvage individual rows independently. A missing receipt can never support
 // a terminal disposition, even when other evidence on the same surface survives.
@@ -122,10 +143,7 @@ export function recoverUnsealedCoverage(
                 const file = root.openFile(name);
                 if (!file) throw new Error("missing scan artifact");
                 file.close();
-                const previous = paths.get(name.toLowerCase());
-                if (previous && previous !== name)
-                  throw new Error("duplicate artifact path");
-                paths.set(name.toLowerCase(), name);
+                recordReceiptPath(paths, name);
                 refs.push(name);
               } catch (error) {
                 warnings.push(
@@ -398,7 +416,10 @@ export function observeDrafts(
         )
           throw new Error("Saved result belongs to a different scan.");
         if (!location && !name.startsWith("checkpoints/")) {
-          canonicalFiles.set(name, file);
+          canonicalFiles.set(name, {
+            data: file.data,
+            modified: file.modified,
+          });
           continue;
         }
         const digest = hash("sha256", contractJson(value));
@@ -407,10 +428,10 @@ export function observeDrafts(
         files.sources[path] = { digest, observedAtNs: String(file.modified) };
       }
     }
+    return { ...files, heads, canonicalFiles, identity: root.verify() };
   } finally {
     root.close();
   }
-  return { ...files, heads, canonicalFiles };
 }
 
 // Bind replaceable parent files to an immutable checkpoint before the
@@ -424,9 +445,7 @@ function recordParent(
   const body = parseContractJson(manifest.data);
   if (!isRecord(body) || !isRecord(body.scan))
     throw new Error("Invalid saved scan manifest.");
-  const legacy =
-    "coverageRef" in body.scan ||
-    !("review" in body.scan || "reviewState" in body.scan);
+  const legacy = usesExternalCoverage(body.scan);
   let modified = (legacy ? canonicalFiles.get("coverage.json") : manifest)!
     .modified;
   if (heads["."])
@@ -759,7 +778,10 @@ export async function captureSavedResults(
       }
       reports.push(finding);
     }
-    if (id)
+    if (!id) {
+      parent = reports;
+      parentTime = recovered.modifiedMs;
+    } else {
       findings.push(
         ...combineReports(
           parent,
@@ -769,11 +791,6 @@ export async function captureSavedResults(
           reduced,
         ),
       );
-    else {
-      parent = reports;
-      parentTime = recovered.modifiedMs;
-    }
-    if (id) {
       // A recorded success alone cannot promote a missing, partial or stale
       // result. Only the selected observation can own an accepted review.
       const digest = (name: string) =>
@@ -871,7 +888,7 @@ export async function captureSavedResults(
       }
       const root = openScanReadRoot(dir, true);
       try {
-        if (!trustedRoot(dir, root))
+        if (!trustedRoot(dir, root, before.identity))
           throw new Error("Untrusted scan directory during publication.");
         for (const [name, bytes] of before.writes) {
           const existing = readCompletionArtifact(dir, name);
@@ -894,18 +911,4 @@ export async function captureSavedResults(
       }
     },
   };
-}
-
-export function addStoppedReview(
-  review: Fields,
-  outcome: string,
-  message: unknown,
-) {
-  const deferred = Array.isArray(review.deferred) ? review.deferred : [];
-  const reason = stripScanText(
-    `Scan ${outcome}; saved findings and pending review were preserved. ${message ?? ""}`,
-  );
-  const item = { id: "scan-stopped", reason };
-  if (!deferred.some((row) => isDeepStrictEqual(row, item)))
-    review.deferred = [...deferred, item];
 }
