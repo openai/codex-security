@@ -1,0 +1,275 @@
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readSync,
+  readdirSync,
+  renameSync,
+  rmdirSync,
+  writeSync,
+} from "node:fs";
+import { basename, dirname, join, relative, resolve } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import { resolvedPathText } from "../helpers/helper-files";
+import { ancestors } from "../helpers/inventory-paths";
+import { scanParentProblem } from "../scan-read-root";
+import { transaction } from "./transaction";
+
+export function contains(parent: string, child: string) {
+  const path = relative(parent, child);
+  return path !== ".." && !path.startsWith("../");
+}
+
+export function requireScanDirectory(dir: string) {
+  const info = lstatSync(dir, { throwIfNoEntry: false });
+  if (!info?.isDirectory() || resolvedPathText(dir) !== dir)
+    throw new Error(
+      "Scan directory must be an existing canonical non-symlink directory.",
+    );
+  const uid = process.geteuid!();
+  if (info.uid !== uid)
+    throw new Error("Scan directory must be owned by the current user.");
+  for (const parent of ancestors(dirname(dir))) {
+    const reason = scanParentProblem(lstatSync(parent), uid);
+    if (reason) throw new Error(`Scan output parent ${reason}.`);
+  }
+}
+export type ArchiveOptions = {
+  scanDir: string;
+  archiveExisting?: boolean;
+  archivedScanDir?: string;
+  configuredState?: string;
+  confirmOutput?: boolean;
+};
+export type RestoreArchive = {
+  scanDir: string;
+  archivedScanDir: string;
+  previousScanId?: string;
+};
+const invalid =
+  "The archived scan must be a previous sibling of the scan directory.";
+
+function shortPrefix(path: string) {
+  return (
+    ".previous-" +
+    createHash("sha256").update(basename(path)).digest("hex").slice(0, 16) +
+    "-"
+  );
+}
+
+function owner(db: DatabaseSync, dir: string) {
+  return db.prepare("SELECT id,status FROM scans WHERE scan_dir=?").get(dir);
+}
+
+function relocate(
+  db: DatabaseSync,
+  id: string,
+  dir: string,
+  archive: string,
+  now: string,
+) {
+  db.prepare("UPDATE scans SET scan_dir=?,updated_at=? WHERE id=?").run(
+    archive,
+    now,
+    id,
+  );
+  db.prepare(
+    `UPDATE finding_workflows SET scan_dir=?,
+    results_json=CASE WHEN json_extract(results_json,'$.scan.sarifPath')=?
+      THEN json_set(results_json,'$.scan.sarifPath',?) ELSE results_json END
+    WHERE scan_id=? AND scan_dir=?`,
+  ).run(
+    archive,
+    join(dir, "exports/results.sarif"),
+    join(archive, "exports/results.sarif"),
+    id,
+    dir,
+  );
+  // Preserve lexical '..' components as pathlib does. Unrelated paths must
+  // stay untouched, even for files that no longer exist in the archive.
+  db.function("archive_path", (input) => {
+    if (typeof input !== "string" || input === "" || input.startsWith("//"))
+      return input;
+    const path = input.replace(/\/+(?:\.\/+)*/gu, "/").replace(/\/\.?$/u, "");
+    return path === dir || path.startsWith(dir + "/")
+      ? archive + path.slice(dir.length)
+      : input;
+  });
+  const tables = {
+    scan_artifacts: ["path"],
+    deep_scan_workers: ["prompt_path", "artifact_dir", "result_manifest_path"],
+    deep_scan_runs: [
+      "manifest_path",
+      "canonical_inventory_path",
+      "canonical_finding_report_path",
+      "canonical_candidates_path",
+      "dedupe_report_path",
+      "seed_research_path",
+      "work_ledger_path",
+      "raw_candidates_path",
+      "coverage_ledger_path",
+      "findings_dir",
+    ],
+  };
+  for (const [table, columns] of Object.entries(tables)) {
+    const updates = columns.map((c) => `${c}=archive_path(${c})`).join(",");
+    db.prepare(`UPDATE ${table} SET ${updates} WHERE scan_id=?`).run(id);
+  }
+}
+
+function protectState(db: DatabaseSync, dir: string, configured?: string) {
+  const paths = db
+    .prepare("PRAGMA database_list")
+    .all()
+    .filter((row) => row.file)
+    .map((row) => dirname(resolvedPathText(String(row.file))));
+  if (configured)
+    for (const path of ancestors(configured))
+      paths.push(resolvedPathText(path, false));
+  if (paths.some((path) => contains(dir, path)))
+    throw new Error(
+      "Cannot archive output containing the workbench state or active database.",
+    );
+}
+
+function acknowledge() {
+  const response = Buffer.alloc(1);
+  writeSync(3, Buffer.from("?"));
+  if (readSync(3, response, 0, 1, null) !== 1 || response.toString() !== "!")
+    throw new Error("Scan registration canceled before changing the output.");
+}
+
+function reserve(dir: string) {
+  // Python reserves eight random bytes in the filename, Node uses six.
+  const short = Buffer.byteLength(basename(dir) + ".previous-") + 8 > 255;
+  return mkdtempSync(
+    short ? join(dirname(dir), shortPrefix(dir)) : dir + ".previous-",
+  );
+}
+
+// Keep the writer lock through relocation and rollback. A supplied archive
+// belongs to the caller, so undo only moves performed by this invocation.
+export function archiveTransaction<T>(
+  db: DatabaseSync,
+  args: ArchiveOptions,
+  now: string,
+  register: (archive: () => string | undefined) => T,
+): T {
+  const { scanDir: dir, archiveExisting } = args;
+  let moved: string | undefined;
+  function archive() {
+    let sibling = args.archivedScanDir;
+    if (sibling !== undefined) {
+      requireScanDirectory(sibling);
+      if (
+        !archiveExisting ||
+        dirname(sibling) !== dirname(dir) ||
+        !(
+          sibling.startsWith(dir + ".previous-") ||
+          basename(sibling).startsWith(shortPrefix(dir))
+        )
+      )
+        throw new Error(invalid);
+    }
+    const previous = owner(db, dir);
+    if (previous && !archiveExisting)
+      throw new Error(
+        "The scan artifact directory belongs to an existing scan. Use --archive-existing to preserve that scan and start a new one.",
+      );
+    if (previous?.status === "running")
+      throw new Error("Cannot archive the output of a running scan.");
+    const occupied = readdirSync(dir).length !== 0;
+    if (occupied && (!archiveExisting || sibling))
+      throw new Error(
+        "The scan artifact directory must be empty before the scan starts.",
+      );
+    if (!previous && !occupied) return sibling;
+    if (!sibling) {
+      protectState(db, dir, args.configuredState);
+      if (
+        previous &&
+        !occupied &&
+        db
+          .prepare("SELECT 1 FROM scan_artifacts WHERE scan_id=? LIMIT 1")
+          .get(previous.id)
+      )
+        throw new Error(
+          "The archived scan directory is required to preserve existing scan artifacts.",
+        );
+      if (args.confirmOutput) {
+        const before = lstatSync(dir, { bigint: true });
+        acknowledge();
+        const after = lstatSync(dir, { bigint: true });
+        if (before.dev !== after.dev || before.ino !== after.ino)
+          throw new Error("Scan output changed before it could be archived.");
+      }
+      requireScanDirectory(dir);
+      sibling = reserve(dir);
+      // POSIX rename replaces our empty reservation atomically.
+      try {
+        renameSync(dir, sibling);
+      } catch (error) {
+        rmdirSync(sibling);
+        throw error;
+      }
+      moved = sibling;
+      mkdirSync(dir, { mode: 0o700 });
+      chmodSync(dir, 0o700);
+    }
+    if (previous) relocate(db, String(previous.id), dir, sibling, now);
+    return sibling;
+  }
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = register(archive);
+    db.exec("COMMIT");
+    return result;
+  } catch (error) {
+    try {
+      if (moved) {
+        if (lstatSync(dir, { throwIfNoEntry: false })) rmdirSync(dir);
+        renameSync(moved, dir);
+      }
+    } finally {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        /* SQLite can roll back after a storage failure. */
+      }
+    }
+    throw error;
+  }
+}
+
+export function restoreArchive(db: DatabaseSync, args: RestoreArchive) {
+  if (
+    process.platform !== "linux" ||
+    resolve(args.scanDir) !== args.scanDir ||
+    resolve(args.archivedScanDir) !== args.archivedScanDir
+  )
+    return { requiresPython: true };
+  return transaction(db, "BEGIN IMMEDIATE", () => {
+    const scanDir = resolvedPathText(args.scanDir, false);
+    const archivedScanDir = resolvedPathText(args.archivedScanDir, false);
+    const result = { scanDir, archivedScanDir };
+    if (owner(db, archivedScanDir))
+      return { ...result, disposition: "already-recorded" };
+    if (owner(db, scanDir)?.id !== args.previousScanId)
+      return { ...result, disposition: "ownership-changed" };
+    requireScanDirectory(args.archivedScanDir);
+    if (
+      scanDir !== args.scanDir ||
+      dirname(archivedScanDir) !== dirname(scanDir) ||
+      !archivedScanDir.startsWith(scanDir + ".previous-")
+    )
+      throw new Error(invalid);
+    protectState(db, archivedScanDir);
+    if (lstatSync(scanDir, { throwIfNoEntry: false }))
+      requireScanDirectory(scanDir);
+    // POSIX rename leaves nonempty destinations untouched on failure.
+    renameSync(archivedScanDir, scanDir);
+    return { ...result, disposition: "restored" };
+  });
+}

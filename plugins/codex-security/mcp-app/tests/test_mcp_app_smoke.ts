@@ -825,22 +825,120 @@ test("the packaged launcher starts without a system runtime and finds Python ins
     { mode: 0o755 },
   );
   await server.reject(
-    "inspect_codex_security_target",
-    { targetPath: emptyPath },
+    "inspect_codex_security_setup",
+    {
+      targetPath: emptyPath,
+      scope: ".",
+      mode: "diff",
+      diffTarget: { kind: "working_tree" },
+    },
     /late-managed-python/,
   );
+});
+
+test("the bundled app lists, renames and updates a saved scan without Python", async (t) => {
+  const { root, stateDir, connect } = await fixture(t);
+  const command = "rename_codex_security_scan";
+  const scanId = randomUUID();
+  const env = {
+    CODEX_SECURITY_PYTHON_COMMAND: path.join(root, "absent-python"),
+  };
+  await mkdir(stateDir);
+  const server = await connect({ env });
+  assert.deepEqual(await server.read(listScans), { scans: [] });
+  assert.deepEqual((await server.read(listRepositories)).repositories, []);
+  assert.deepEqual((await server.read(listGlobalFindings)).findings, []);
+  await server.reject(
+    command,
+    { scanId, name: "" },
+    /^Codex Security scan not found\.$/,
+  );
+  withDatabase(stateDir, (db) => {
+    db.exec(
+      "INSERT INTO workspaces (id,created_at,updated_at) VALUES ('w','created','updated')",
+    );
+    db.prepare(
+      `
+      INSERT INTO scans (id, workspace_id, target_path, target_revision, scope, mode,
+                         scan_dir, status, phase, started_at, created_at, updated_at)
+      VALUES (?, 'w', '/repo', 'r', '.', 'standard', '/scan', 'complete',
+              'reporting', 'started', 'created', 'updated')
+    `,
+    ).run(scanId);
+    db.prepare(
+      "INSERT INTO scan_progress(scan_id,updated_at) VALUES (?, 'updated')",
+    ).run(scanId);
+  });
+  const renamed = await server.call(command, {
+    scanId,
+    name: "--audit=λ\0\ud800\u0085",
+  });
+  const name = "--audit=λ\0\ufffd";
+  assert.equal(renamed.content[0].text, "Renamed Codex Security scan.");
+  assert.deepEqual(renamed.structuredContent, { scanId, name });
+  const page = await server.read(listScans, { sort: "started_desc", limit: 1 });
+  assert.equal(page.total, 1);
+  assert.equal(page.scans[0].name, name);
+  assert.deepEqual(
+    (await server.read(listFindings, { scanId })).findingsPage.findings,
+    [],
+  );
+  const matches = await server.read(listScans, {
+    query: "--AUDIT=Λ",
+    sort: "name_asc",
+    limit: 1,
+  });
+  assert.deepEqual(matches, page);
+  await server.reject(
+    command,
+    { scanId, name: "\u001c " },
+    /^Scan name cannot be empty\.$/,
+  );
+  const alternate = await connect({
+    env: { ...env, CODEX_SECURITY_PLUGIN_ROOT: root },
+  });
+  await alternate.reject(command, { scanId, name: "other" }, /absent-python/);
+  await alternate.reject(listScans, {}, /absent-python/);
+  const handoffClaimToken = randomUUID();
+  withDatabase(stateDir, (db) => {
+    db.prepare(
+      "UPDATE scans SET status='running', phase='preflight', handoff_claim_token=? WHERE id=?",
+    ).run(handoffClaimToken, scanId);
+  });
+  const progress = { scanId, handoffClaimToken, phase: "discovery" };
+  await alternate.reject(updateProgress, progress, /absent-python/);
+  assert.equal(
+    (await server.read(updateProgress, progress)).scan.progress.phase,
+    "discovery",
+  );
+  withDatabase(stateDir, (db) => {
+    const row = db
+      .prepare("SELECT hex(name) AS bytes FROM scans WHERE id = ?")
+      .get(scanId);
+    assert.equal(row?.bytes, Buffer.from(name).toString("hex").toUpperCase());
+  });
 });
 
 test("Python spawn errors distinguish missing and inaccessible executables and a broken stdin pipe is recoverable", async (t) => {
   const { root, connect } = await fixture(t);
   const python = path.join(root, "python");
   const server = await connect({
-    env: { PYTHON: python, CODEX_SECURITY_PYTHON_COMMAND: undefined },
+    // An external plugin deliberately uses the Python protocol for every action.
+    env: {
+      PYTHON: python,
+      CODEX_SECURITY_PYTHON_COMMAND: undefined,
+      CODEX_SECURITY_PLUGIN_ROOT: root,
+    },
   });
   const inspect = async (pattern: RegExp) => {
     const result = await server.reject(
-      "inspect_codex_security_target",
-      { targetPath: root },
+      "inspect_codex_security_setup",
+      {
+        targetPath: root,
+        scope: ".",
+        mode: "diff",
+        diffTarget: { kind: "working_tree" },
+      },
       pattern,
     );
     return result.content[0].text;
@@ -867,6 +965,66 @@ test("Python spawn errors distinguish missing and inaccessible executables and a
     await server.listTools();
   }
 });
+
+test(
+  "the bundled app inspects and submits setup without Python",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { root, stateDir, repository, connect } = await fixture(t);
+    const targetPath = await repository();
+    const server = await connect({
+      env: {
+        CODEX_SECURITY_GIT: "/usr/bin/git",
+        CODEX_SECURITY_PYTHON_COMMAND: path.join(root, "absent-python"),
+        CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: path.join(root, "absent.toml"),
+      },
+    });
+    const { target } = await server.read("inspect_codex_security_target", {
+      targetPath,
+    });
+    assert.equal(target.targetPath, targetPath);
+    const setup = { targetPath, mode: "deep", scope: "." };
+    const inspected = await server.read("inspect_codex_security_setup", setup);
+    assert.equal(inspected.setup.deepScanConfig.sources.workers, "default");
+    await assert.rejects(readFile(path.join(stateDir, "workbench.sqlite3")), {
+      code: "ENOENT",
+    });
+    const userContext = "--data\nprivate context";
+    const { workspace } = await server.read(
+      openWorkspace,
+      { targetPath, userContext },
+      owner,
+    );
+    assert.equal(workspace.userContext, userContext);
+    const session = { sessionId: workspace.id };
+    const saved = await server.read(submitSetup, {
+      ...setup,
+      ...session,
+      userContext,
+    });
+    assert.deepEqual(
+      saved.workspace.deepScanConfig,
+      inspected.setup.deepScanConfig,
+    );
+    assert.deepEqual(
+      (await server.read(openWorkspace, session, owner)).workspace,
+      saved.workspace,
+    );
+    const pending = await server.read(
+      "start_codex_security_scan",
+      session,
+      owner,
+    );
+    assert.equal(pending.workspace.results.handoffStatus, "pending");
+    const args = { targetPath, userContext };
+    const started = await server.read(startStandard, args, other);
+    assert.equal(started.startDisposition, "created");
+    const joined = await server.read(startStandard, args, other);
+    assert.equal(joined.startDisposition, "joined");
+    assert.equal(joined.scanId, started.scanId);
+    assert.equal(joined.handoffClaimToken, started.handoffClaimToken);
+  },
+);
 
 test("workspace setup, prompt launch and inventory preserve literal scope and target paths", async (t) => {
   const { root, connect } = await fixture(t);

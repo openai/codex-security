@@ -340,6 +340,7 @@ import {
   resolvePluginPython,
   resolveScanOutputPath,
   runWorkbench,
+  setScanCostLimit,
   setScanThread,
   setCodexSecurityCredentialLogout,
   type CodexCommand,
@@ -3326,12 +3327,10 @@ export class CodexSecurity {
                         "The new cost limit must exceed the current limit and estimated cost.",
                       );
                     }
-                    await workbench(
+                    await setScanCostLimit(
+                      workbench,
                       { ...activeScan.options, signal: budgetSignal },
-                      workbenchArgs("set-scan-cost-limit", {
-                        scanId: activeScan.id,
-                        maxCostUsd: String(next),
-                      }),
+                      { scanId: activeScan.id, maxCostUsd: next },
                     );
                     if (budgetSignal.aborted) return;
                     maxCostUsd = next;
@@ -3479,6 +3478,7 @@ export class CodexSecurity {
           read: async (progressSignal) => {
             const progressOptions = {
               ...workbenchOptions,
+              protectedRoot: session.toolRoots,
               signal: AbortSignal.any([signal, progressSignal]),
             };
             if (trackScopedInventory) {
@@ -4982,6 +4982,7 @@ export class CodexSecurity {
                     {
                       python: session.python,
                       pluginRoot: request.runtime.pluginRoot,
+                      protectedRoot: session.toolRoots,
                       environment,
                     },
                     workbenchArgs("update-progress", {
