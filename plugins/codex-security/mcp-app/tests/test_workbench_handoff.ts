@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
+import { DatabaseSync } from "node:sqlite";
+import { importPluginSource } from "./import-module.ts";
 import { pipedWorkbench } from "./support/commands.ts";
 import {
   createWorkbenchFixture,
@@ -275,4 +277,32 @@ test("concurrent target requests reuse the same launch and preserve its original
     threadId: "other",
   });
   assert.equal(pending.confirmationRequired, true);
+});
+
+test("an identical launch committed during admission is joined without a confirmation prompt", async (t) => {
+  const { state, request } = await createWorkbenchFixture(t);
+  const { deepScanCommand } = await importPluginSource(
+    "src/workbench/deep-state.ts",
+  );
+  const launch = { ...request, workflowVersion: "deep-scan-mcp/v1" };
+  const { prepare } = DatabaseSync.prototype;
+  let winner: string | undefined;
+  t.mock.method(
+    DatabaseSync.prototype,
+    "prepare",
+    function (this: DatabaseSync, sql: string) {
+      if (
+        !winner &&
+        sql.includes("FROM scans WHERE mode='deep' AND status='running'")
+      ) {
+        winner = pipedWorkbench(state, "begin-deep-scan", launch).deepScan
+          .scanId;
+      }
+      return prepare.call(this, sql);
+    },
+  );
+  const result = await deepScanCommand("begin-deep-scan", state, launch);
+  assert.ok(winner);
+  assert.equal(result.startDisposition, "joined");
+  assert.equal(result.deepScan.scanId, winner);
 });
