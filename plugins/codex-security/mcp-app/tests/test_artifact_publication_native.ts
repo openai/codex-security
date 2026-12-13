@@ -8,7 +8,7 @@ import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 
 const { openArtifactRoot } = await importSource("src/scan-read-root.ts");
 
-test("artifact publication holds the destination until replacement completes", async (t) => {
+test("artifact reads and writes hold the selected directory through file lookup", async (t) => {
   const dirs = createTemporaryDirectories(true);
   t.after(() => dirs.cleanup());
   const base = await dirs.create("publication-");
@@ -28,16 +28,19 @@ test("artifact publication holds the destination until replacement completes", a
     const other = openArtifactRoot(sibling);
     t.after(() => other.close());
     const rename = fs.renameSync;
+    function assertPinned() {
+      for (const dir of [base, root, parent, nested])
+        assert.throws(() => rename(dir, dir + ".moved"), {
+          code: /^(EBUSY|EPERM|EACCES)$/,
+        });
+    }
     const replace = t.mock.method(
       fs,
       "renameSync",
       (from: string, to: string) => {
         if (to === join(sibling, "report.md")) return rename(from, to);
         other.publishFile("report.md", Buffer.from("independent"));
-        for (const dir of [base, root, parent, nested])
-          assert.throws(() => rename(dir, dir + ".moved"), {
-            code: /^(EBUSY|EPERM|EACCES)$/,
-          });
+        assertPinned();
         rename(from, to);
       },
     );
@@ -50,6 +53,28 @@ test("artifact publication holds the destination until replacement completes", a
       );
     } finally {
       replace.mock.restore();
+      syncBuiltinESMExports();
+    }
+    const open = fs.openSync;
+    let checked = false;
+    const opening = t.mock.method(
+      fs,
+      "openSync",
+      (...args: Parameters<typeof open>) => {
+        if (String(args[0]).endsWith("worker.md")) {
+          assertPinned();
+          checked = true;
+        }
+        return open(...args);
+      },
+    );
+    syncBuiltinESMExports();
+    try {
+      const file = reader.openFile(name, "parent");
+      assert.equal((await file.readAndClose()).toString(), "updated");
+      assert.ok(checked);
+    } finally {
+      opening.mock.restore();
       syncBuiltinESMExports();
     }
   } else publish("updated");

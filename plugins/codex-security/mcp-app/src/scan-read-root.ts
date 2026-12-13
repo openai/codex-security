@@ -322,14 +322,16 @@ export function openScanReadRoot(path: string, readable = false) {
     parts: string[],
     parents: BigIntStats[],
     use: (path: string, locks?: Map<string, number>) => T,
-    operation: "read" | "write" | "remove" | "rename" = "read",
+    operation: "inspect" | "read" | "write" | "remove" | "rename" = "inspect",
     sharedLocks?: Map<string, number>,
   ): T {
     let current = path;
     let parent = rootFd;
     const locks =
       sharedLocks ??
-      (windows && operation !== "read" ? new Map<string, number>() : undefined);
+      (windows && operation !== "inspect"
+        ? new Map<string, number>()
+        : undefined);
     try {
       for (const [index, part] of parts.entries()) {
         const info = linux ? identity(parent!) : metadata(current);
@@ -597,13 +599,20 @@ export function openScanReadRoot(path: string, readable = false) {
       const parts = relativePath.split("/");
       let fd: number | undefined;
       try {
-        const leaf = withLeaf(parts, parents, (current) => {
-          const info = metadata(current);
-          if (!info.isFile())
-            throw new Error("Expected a regular non-symlink scan file");
-          fd = openSync(fsPath(current), fileFlags);
-          return info;
-        });
+        // Pin supplemental parents from the first leaf lookup through open.
+        // The stream then reads only the verified descriptor.
+        const leaf = withLeaf(
+          parts,
+          parents,
+          (current) => {
+            const info = metadata(current);
+            if (!info.isFile())
+              throw new Error("Expected a regular non-symlink scan file");
+            fd = openSync(fsPath(current), fileFlags);
+            return info;
+          },
+          binding === "parent" ? "read" : "inspect",
+        );
         const opened = identity(fd!);
         if (!opened.isFile())
           throw new Error("Expected a regular non-symlink scan file");
