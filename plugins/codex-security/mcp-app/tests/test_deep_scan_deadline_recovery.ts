@@ -144,6 +144,34 @@ async function fixture(t: TestContext, reduced = true) {
   return { worker, file, finish, parent, findings, dir: scanDir as string };
 }
 
+test(
+  "a result alone cannot claim a scan receipt over local evidence",
+  linux,
+  async (t) => {
+    const f = await fixture(t, false);
+    const ref = "artifacts/review.txt";
+    await writePrivateFile(f.file(ref), "shared");
+    const surface = {
+      ...apiSurface("no_issue_found", [ref]),
+      provenance: { scanReceiptRefs: [ref] },
+    };
+    const recorded = await f.worker("recorded");
+    const direct = await f.worker("direct", true);
+    for (const w of [recorded, direct])
+      await writePrivateFile(join(w.output, ref), "local");
+    await recorded.checkpoint([], { surfaces: [surface] });
+    await direct.result(false, [], { surfaces: [surface] });
+    const { review } = await f.finish();
+    const refs = (workerId: string) =>
+      review.surfaces.find((s: { workerId: string }) => s.workerId === workerId)
+        .receiptRefs;
+    assert.deepEqual(refs(recorded.id), [ref]);
+    assert.deepEqual(refs(direct.id), [
+      relative(f.dir, join(direct.output, ref)),
+    ]);
+  },
+);
+
 for (const reduced of [true, false])
   test(
     `A deadline ${reduced ? "after" : "before"} reduction keeps current and archived receipts bound to their own surfaces`,

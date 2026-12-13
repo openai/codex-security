@@ -582,69 +582,76 @@ export async function saveScanDraftCheckpoint(
   }
 }
 
-/** Read-only workers cannot author the checkpoints written by the draft tool. */
-async function hasScanDraftCheckpoint(
-  context: ArtifactContext,
-  input: JsonObject,
-  frozen?: FrozenDraft,
-): Promise<boolean> {
-  const name = scanDraftCheckpointName(input);
-  const saved = frozen
-    ? frozen.checkpoints.find((file) => file.name === name)
-    : await readOptionalArtifactTextWithMetadata(context, [
-        "checkpoints",
-        name,
-      ]);
-  const { handoffClaimToken: _claim, ...snapshot } = input;
-  if (saved?.contents === JSON.stringify(snapshot, null, 2) + "\n") return true;
-  const includePaths = context.includePaths ?? [context.scope || "."];
-  if (includePaths.includes(".") && !context.excludePaths?.length) return false;
-  // Older writers checkpointed inherited findings before applying the bound scope.
-  // Compare the entire projected payload, including every receipt ownership field.
-  const checkpoints = frozen
-    ? frozen.checkpoints.map(({ value }) => value)
-    : (await readSavedCheckpoints(context, "current")).map(
-        ({ snapshot }) => snapshot,
-      );
-  for (const recorded of checkpoints) {
-    const { handoffClaimToken: _recordedClaim, ...checkpoint } = recorded;
-    if (
-      isDeepStrictEqual(
-        {
-          ...checkpoint,
-          findings: findingsWithinScope(
-            checkpoint.findings as JsonObject[],
-            includePaths,
-            context.filePaths,
-            context.excludePaths,
-          ),
-        },
-        snapshot,
-      )
-    )
-      return true;
-  }
-  return false;
-}
-
-/** Direct result files do not establish the draft tool's receipt ownership. */
-export async function retainRecordedReceiptOwnership(
-  context: ArtifactContext,
-  input: JsonObject,
-  frozen?: FrozenDraft,
-): Promise<void> {
+/** Only a host checkpoint can bind a worker result to scan-level receipts. */
+export function workerReceiptClaim(input: JsonObject) {
   const coverage = input.reviewState ?? input.coverage;
   if (!isObject(coverage) || !Array.isArray(coverage.surfaces)) return;
   const owners = coverage.surfaces.flatMap((surface) =>
     isObject(surface) &&
     isObject(surface.provenance) &&
     "scanReceiptRefs" in surface.provenance
-      ? [surface.provenance]
+      ? [{ surface, provenance: surface.provenance }]
       : [],
   );
-  if (!owners.length || (await hasScanDraftCheckpoint(context, input, frozen)))
-    return;
-  for (const owner of owners) delete owner.scanReceiptRefs;
+  if (!owners.length) return;
+  const { handoffClaimToken: _claim, ...snapshot } = input;
+  return {
+    name: scanDraftCheckpointName(snapshot),
+    contents: JSON.stringify(snapshot, null, 2) + "\n",
+    discard() {
+      for (const { surface, provenance } of owners) {
+        delete provenance.scanReceiptRefs;
+        if (!Object.keys(provenance).length) delete surface.provenance;
+      }
+    },
+    // Older writers recorded inherited findings before applying the bound
+    // scope. Compare the entire projected payload, including ownership.
+    projection(
+      context: Pick<
+        ArtifactContext,
+        "includePaths" | "scope" | "excludePaths" | "filePaths"
+      >,
+    ) {
+      const paths = context.includePaths ?? [context.scope || "."];
+      if (paths.includes(".") && !context.excludePaths?.length) return;
+      return (recorded: JsonObject) => {
+        const { handoffClaimToken: _recorded, ...checkpoint } = recorded;
+        const findings = findingsWithinScope(
+          checkpoint.findings as JsonObject[],
+          paths,
+          context.filePaths,
+          context.excludePaths,
+        );
+        return isDeepStrictEqual({ ...checkpoint, findings }, snapshot);
+      };
+    },
+  };
+}
+
+export async function retainRecordedReceiptOwnership(
+  context: ArtifactContext,
+  input: JsonObject,
+  frozen?: FrozenDraft,
+): Promise<void> {
+  const claim = workerReceiptClaim(input);
+  if (!claim) return;
+  const saved = frozen
+    ? frozen.checkpoints.find((file) => file.name === claim.name)
+    : await readOptionalArtifactTextWithMetadata(context, [
+        "checkpoints",
+        claim.name,
+      ]);
+  if (saved?.contents === claim.contents) return;
+  const matches = claim.projection(context);
+  if (matches) {
+    const recorded = frozen
+      ? frozen.checkpoints.some(({ value }) => matches(value))
+      : (await readSavedCheckpoints(context, "current")).some(({ snapshot }) =>
+          matches(snapshot),
+        );
+    if (recorded) return;
+  }
+  claim.discard();
 }
 
 function workerPaths(context: ArtifactContext) {
