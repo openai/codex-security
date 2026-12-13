@@ -244,18 +244,21 @@ async function embeddingRequest(
 ): Promise<Response> {
   for (let attempt = 1; ; attempt++) {
     init.signal?.throwIfAborted();
-    let retryAfter: string | null = null;
+    let headers: Headers | undefined;
     try {
       const response = await fetch(url, init);
       if (attempt === 3 || !isRetryableHttpStatus(response.status))
         return response;
-      retryAfter = response.headers.get("Retry-After");
+      headers = response.headers;
       void response.body?.cancel().catch(() => undefined);
     } catch (error) {
       init.signal?.throwIfAborted();
       if (attempt === 3 || !(error instanceof TypeError)) throw error;
     }
-    const delay = retryDelay(attempt, Math.random, retryAfter);
+    const delay = retryDelay(attempt, Math.random, {
+      retryAfter: headers?.get("Retry-After"),
+      serverDate: headers?.get("Date"),
+    });
     await waitForRetry(delay, init.signal ?? undefined);
   }
 }

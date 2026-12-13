@@ -126,21 +126,14 @@ export async function runHostProtocol(
     if (output instanceof Writable) {
       if (output.destroyed) throw new Error("Host output is closed.");
       await new Promise<void>((resolve, reject) => {
-        let settled = false;
-        const settle = (error?: Error | null) => {
-          if (settled) return;
-          settled = true;
-          output.off("close", closed);
+        // The run's outputClosed listener handles closure even if a write never drains.
+        output.write(line, (error) => {
           // Node can emit error/close before the rejected Promise is observed.
           // Record the failed write now, so the selected result cannot win.
           if (error) outputError(error);
           else onFlushed?.();
           error ? reject(error) : resolve();
-        };
-        const closed = () =>
-          settle(new Error("Host output closed during write."));
-        output.once("close", closed);
-        output.write(line, settle);
+        });
       });
     } else {
       output.write(line);
