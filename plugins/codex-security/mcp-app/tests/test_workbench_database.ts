@@ -1317,35 +1317,25 @@ test("partial target schemas are repaired even when a checkout is missing", (t) 
     DROP INDEX scans_by_target;
     DELETE FROM schema_migrations WHERE version=16;
   `);
-  applyMigrations(database);
-  assertMigrationNames(database, 16, 67);
-  assert.ok(
-    database
-      .prepare("SELECT 1 FROM sqlite_master WHERE name='scans_by_target'")
-      .get(),
-  );
-  assert.ok(
-    database
-      .prepare(
-        "SELECT 1 FROM pragma_table_info('workspaces') WHERE name='target_id'",
-      )
-      .get(),
-  );
+  function applyAndCheck() {
+    applyMigrations(database);
+    assertMigrationNames(database, 16, 67);
+    assert.ok(
+      database
+        .prepare("SELECT 1 FROM sqlite_master WHERE name='scans_by_target'")
+        .get(),
+    );
+    assert.ok(
+      database
+        .prepare(
+          "SELECT 1 FROM pragma_table_info('workspaces') WHERE name='target_id'",
+        )
+        .get(),
+    );
+  }
+  applyAndCheck();
   database.exec("DELETE FROM security_targets");
-  applyMigrations(database);
-  assertMigrationNames(database, 16, 67);
-  assert.ok(
-    database
-      .prepare("SELECT 1 FROM sqlite_master WHERE name='scans_by_target'")
-      .get(),
-  );
-  assert.ok(
-    database
-      .prepare(
-        "SELECT 1 FROM pragma_table_info('workspaces') WHERE name='target_id'",
-      )
-      .get(),
-  );
+  applyAndCheck();
 });
 
 test("Node installs additive evidence columns without overwriting partially recorded values", (t) => {
