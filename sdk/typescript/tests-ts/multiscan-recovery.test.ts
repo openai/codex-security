@@ -422,31 +422,46 @@ describe("multiscan", () => {
     },
   );
 
-  test("canceling the recovery lookup leaves the interrupted attempt as the next candidate", async () => {
-    const { paths } = await repositoryFixture("cancel-lookup", "repo");
-    const configured = options(paths, client(rejecting("Stopped")), {
-      maxAttempts: 1,
-    });
-    await runMultiscan(configured);
-    const controller = new AbortController();
-    const reason = new Error("Canceled during lookup");
-    const onProgress = mock(() => {});
-    await expect(
-      runMultiscan({
-        ...configured,
-        signal: controller.signal,
-        onProgress,
-        recoverScan: async () => {
+  test.each(["lookup", "checkout setup"])(
+    "canceling recovery during %s keeps the interrupted attempt visible",
+    async (phase) => {
+      const { paths } = await repositoryFixture("cancel-lookup", "repo");
+      const configured = options(paths, client(rejecting("Stopped")), {
+        maxAttempts: 1,
+      });
+      await runMultiscan(configured);
+      const controller = new AbortController();
+      const reason = new Error(`Canceled during ${phase}`);
+      const onProgress = mock(() => {});
+      const resolve = filesystem.realpath;
+      using _resolve = spyOn(filesystem, "realpath").mockImplementation((async (
+        ...args: Parameters<typeof resolve>
+      ) => {
+        const path = await resolve(...args);
+        if (
+          phase === "checkout setup" &&
+          String(path).endsWith(join("recovery-checkouts", "repo"))
+        )
           controller.abort(reason);
-          return undefined;
-        },
-      }),
-    ).rejects.toBe(reason);
-    expect(await readdir(join(paths.output, "artifacts", "repo"))).toEqual([
-      "attempt-1",
-    ]);
-    expect(onProgress).not.toHaveBeenCalled();
-  });
+        return path;
+      }) as typeof resolve);
+      await expect(
+        runMultiscan({
+          ...configured,
+          signal: controller.signal,
+          onProgress,
+          recoverScan: async () => {
+            if (phase === "lookup") controller.abort(reason);
+            return undefined;
+          },
+        }),
+      ).rejects.toBe(reason);
+      expect(await readdir(join(paths.output, "artifacts", "repo"))).toEqual([
+        "attempt-1",
+      ]);
+      if (phase === "lookup") expect(onProgress).not.toHaveBeenCalled();
+    },
+  );
 
   test("canceled recovery retains the new checkout and attempt without appending a failure receipt", async () => {
     const { paths } = await repositoryFixture("cancel-recovery", "repo");

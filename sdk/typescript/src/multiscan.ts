@@ -719,6 +719,7 @@ async function runCampaign(
               );
               checkout = join(taskRoot, `attempt-${attempt}`);
               // Reserve both paths before starting work. An interrupted attempt is never replaced.
+              options.signal?.throwIfAborted();
               await mkdir(scanDir, { mode: 0o700 });
               await mkdir(checkout, { mode: 0o700 });
             } else {
