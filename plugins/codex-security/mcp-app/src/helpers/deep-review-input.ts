@@ -1,4 +1,5 @@
 import { EOL } from "node:os";
+import { isNonEmptyString } from "../record";
 import {
   argumentsFor,
   print,
@@ -9,7 +10,7 @@ import { readUtf8Lines, writeFile } from "./helper-files";
 import { compareCodePoints, formatDiagnostic, object, parseJson } from "./json";
 
 function loadRankRows(path: string) {
-  const fields = ["path", "area", "preview"];
+  const fields = ["area", "path", "preview"];
   const seen = new Set<string>(),
     duplicates = new Set<string>();
   const rows = Array.from(readUtf8Lines(path, "Rank input"), (line, index) => {
@@ -25,9 +26,8 @@ function loadRankRows(path: string) {
       throw error;
     }
     if (!object(row)) return fail("expected a JSON object");
-    const actual = Object.keys(row);
-    const missing = fields.filter((name) => !Object.hasOwn(row, name)).sort();
-    const unexpected = actual
+    const missing = fields.filter((name) => !Object.hasOwn(row, name));
+    const unexpected = Object.keys(row)
       .filter((name) => !fields.includes(name))
       .sort(compareCodePoints);
     const details: string[] = [];
@@ -36,7 +36,7 @@ function loadRankRows(path: string) {
     if (unexpected.length)
       details.push(`unexpected fields ${formatDiagnostic(unexpected)}`);
     if (details.length) fail(details.join("; "));
-    if (typeof row.path !== "string" || !row.path.trim())
+    if (!isNonEmptyString(row.path))
       return fail("path must be a non-empty string");
     if (typeof row.area !== "string") return fail("area must be a string");
     if (typeof row.preview !== "string")

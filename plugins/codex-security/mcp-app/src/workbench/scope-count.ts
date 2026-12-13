@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { canonicalRoot } from "./deep-workers";
-import { openScanReadRoot } from "../scan-read-root";
+import { readCompletionFile } from "./completion-binding";
 
 // Bound this optional receipt by the largest JSON the inventory writer
 // could produce, including ASCII escapes, spaces and newline.
@@ -33,35 +33,25 @@ export function scopeCount(db: DatabaseSync, id: string, dir: string) {
       ...repositories.map((repo) => maximumLength(id, repo)),
     );
     canonicalRoot(dir);
-    const root = openScanReadRoot(dir, true);
-    try {
-      const file = root.openFile("scoped-source-input.receipt.json");
-      if (!file) return null;
-      try {
-        if (file.stat().size > BigInt(max)) return null;
-        const bytes = file.read(Buffer.alloc(max + 1));
-        if (bytes.length > max || file.read(Buffer.alloc(1)).length)
-          return null;
-        root.verify();
-        const report = JSON.parse(
-          new TextDecoder("utf8", { fatal: true }).decode(bytes),
-          (key, item: unknown, context?: { source?: string }) =>
-            key === "count" && !/^-?\d+$/u.test(context?.source ?? "")
-              ? null
-              : item,
-        );
-        return report?.scanId === id &&
-          repositories.includes(report.repository) &&
-          Number.isSafeInteger(report.count) &&
-          report.count >= 0
-          ? Number(report.count)
-          : null;
-      } finally {
-        file.close();
-      }
-    } finally {
-      root.close();
-    }
+    const bytes = readCompletionFile(
+      dir,
+      "scoped-source-input.receipt.json",
+      max,
+    );
+    if (!bytes) return null;
+    const report = JSON.parse(
+      new TextDecoder("utf8", { fatal: true }).decode(bytes),
+      (key, item: unknown, context?: { source?: string }) =>
+        key === "count" && !/^-?\d+$/u.test(context?.source ?? "")
+          ? null
+          : item,
+    );
+    return report?.scanId === id &&
+      repositories.includes(report.repository) &&
+      Number.isSafeInteger(report.count) &&
+      report.count >= 0
+      ? Number(report.count)
+      : null;
   } catch {
     // Keep the previous estimate when the receipt is unusable.
     return null;

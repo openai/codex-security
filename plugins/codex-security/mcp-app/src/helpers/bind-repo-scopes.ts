@@ -10,6 +10,8 @@ import {
   worklistPath,
 } from "./command";
 
+const read = (path: string) => parseJson(decodeUtf8(readFile(path)));
+
 export function bindRepoScopesCommand(
   args: string[],
   posixHome = process.env.HOME,
@@ -26,11 +28,24 @@ export function bindRepoScopesCommand(
       return 0;
     }
     const scopesPath = worklistPath(values["scopes-file"]!, posixHome);
-    const scopes = loadScopes(scopesPath);
+    let scopes: unknown;
+    try {
+      scopes = read(scopesPath);
+    } catch {
+      throw new Error(`Unable to read scopes file: ${scopesPath}`);
+    }
+    if (
+      !Array.isArray(scopes) ||
+      scopes.length === 0 ||
+      scopes.some((scope: unknown) => typeof scope !== "string" || !scope)
+    )
+      throw new Error(
+        `Scopes file must contain a non-empty JSON string array: ${scopesPath}`,
+      );
     const manifestPath = worklistPath(values.manifest!, posixHome);
     let manifest: unknown;
     try {
-      manifest = parseJson(decodeUtf8(readFile(manifestPath)));
+      manifest = read(manifestPath);
       if (
         !object(manifest) ||
         !object(manifest.scan) ||

@@ -32,16 +32,35 @@ test(
     const scanDir = db
       .prepare("SELECT scan_dir FROM scans WHERE id=?")
       .get(scanId)!.scan_dir;
-    db.prepare("UPDATE scans SET status='complete',cost_json=? WHERE id=?").run(
-      JSON.stringify({ usage: { coverage: "partial" } }),
-      scanId,
+    const update = db.prepare(
+      "UPDATE scans SET status='complete',cost_json=? WHERE id=?",
     );
+    update.run(JSON.stringify({ usage: { coverage: "partial" } }), scanId);
     await cli({
       action: "bind",
       binding: { repositoryPath: repository, scanDir, scanId },
     });
     const replay = { action: "get", replay: true, binding: { scanId } };
     assert.deepEqual(await direct(replay), await cli(replay));
+    const recorded = async (json: string) => {
+      update.run(json, scanId);
+      const result = await direct({ action: "get" });
+      assert.ok("workflow" in result);
+      return result.workflow?.recordedCost;
+    };
+    const price = (input: string) => `{
+      "model":"x","inputTokens":${input},"outputTokens":2,"estimatedUsd":1,
+      "cachedInputTokens":0,"cacheWriteInputTokens":0,
+      "metadata":{"rawCount":1.0},"pricing":{"bad":1e500}
+    }`;
+    assert.partialDeepStrictEqual(await recorded(price("1")), {
+      estimatedUsd: 1,
+    });
+    assert.equal(await recorded(price("1.0")), undefined);
+    assert.equal(
+      await recorded('{"usage":{"coverage":"partial","threadCount":1.0}}'),
+      null,
+    );
     const extra = join(repository, "extra");
     await writeFile(extra, "edit");
     await assert.rejects(

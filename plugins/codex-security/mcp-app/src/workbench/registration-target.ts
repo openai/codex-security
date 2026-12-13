@@ -2,6 +2,8 @@ import { lstatSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { compareCodePoints } from "../helpers/json";
 import { resolvedPathText } from "../helpers/helper-files";
+import { diffArgs, diffEntries, worktreeDiff } from "../helpers/inventory-git";
+import { isSourceMetadata } from "../helpers/inventory-paths";
 import {
   checkoutGit,
   gitSelection,
@@ -43,31 +45,13 @@ function selectedDiff(
 }
 
 function changes(git: string, root: string, args: string[]) {
-  const result = checkoutGit(git, root, [
-    "diff",
-    "--ignore-submodules=all",
-    "--raw",
-    "-z",
-    "--diff-filter=ACMRDT",
-    ...args,
-    "--",
-  ]);
+  const result = checkoutGit(git, root, diffArgs(args));
   if (result.status !== 0) return;
   const fields = utf8.decode(result.stdout).split("\0");
-  const entries: [string, string][] = [];
-  for (let index = 0; index < fields.length - 1;) {
-    const [before, after, , , operation] = fields[index++].split(" ");
-    const status = operation[0];
-    const regular = before.startsWith(":100");
-    if (status === "R" && regular) entries.push([fields[index], "D"]);
-    if (status === "R" || status === "C") index++;
-    const name = fields[index++];
+  if (fields.at(-1) === "") fields.pop();
+  for (const name of fields)
     if (!name || name.startsWith("/") || name.split("/").includes("..")) return;
-    if (after.startsWith("100")) entries.push([name, status]);
-    else if (regular && (status === "D" || status === "T"))
-      entries.push([name, "D"]);
-  }
-  return entries;
+  return diffEntries(fields);
 }
 
 export function diffPaths(git: string, root: string, diff: Diff) {
@@ -78,18 +62,13 @@ export function diffPaths(git: string, root: string, diff: Diff) {
   const staged = changes(git, root, ["--cached", diff.base]);
   const current = changes(git, root, [diff.base]);
   if (!staged || !current) return;
-  // A staged deletion can be undone. Keep removals from the worktree view.
-  const files = new Map([
-    ...staged.filter(([, status]) => status !== "D"),
-    ...current,
-  ]);
+  const files = worktreeDiff(staged, current);
   const untracked = untrackedNames(git, root);
   if (!untracked) return;
   for (const name of untracked) files.set(name.replace(/\/$/u, ""), "A");
   const selected: string[] = [];
   for (const [name, status] of files) {
-    if (name.split("/").some((part) => part === ".git" || part === ".svn"))
-      continue;
+    if (isSourceMetadata(name)) continue;
     if (status !== "D") {
       const file = join(root, name);
       const parent = dirname(file);

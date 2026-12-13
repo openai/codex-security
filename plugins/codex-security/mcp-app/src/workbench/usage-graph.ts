@@ -1,9 +1,9 @@
 import { basename, dirname, join, relative, isAbsolute, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
-import { isRecord } from "../record";
 import { iterateRows } from "./sqlite-rows";
 import { rolloutLines, rolloutPath } from "./rollout-files";
+import { sessionMetadata } from "./rollout-usage";
 import { resolveScanId, scanThreads, threads } from "./scan-thread";
 import { previousSibling } from "./scan-archive";
 import { parseUsageJson, timestamp } from "./usage-values";
@@ -12,7 +12,6 @@ export interface UsageScan {
   id: string;
   mode: string;
   startedAt: string;
-  completedAt: string | null;
   dedicated: boolean;
   scanDir: string;
   owner: string | null;
@@ -24,7 +23,6 @@ export interface UsageScan {
 }
 
 export interface Session {
-  threadId: string;
   parentThreadId?: string;
   path: string;
 }
@@ -37,8 +35,8 @@ export function usageScan(
   const row = db
     .prepare(
       `
-    SELECT json_object('mode', mode, 'scanDir', scan_dir, 'startedAt', started_at,
-      'completedAt', completed_at) AS scan FROM scans WHERE id = ?
+    SELECT json_object('mode', mode, 'scanDir', scan_dir, 'startedAt', started_at)
+      AS scan FROM scans WHERE id = ?
   `,
     )
     .get(id);
@@ -110,18 +108,8 @@ const descendantQuery = `
   FROM children LEFT JOIN threads ON threads.id = child ORDER BY depth, child`;
 
 async function sessionCreatedAt(path: string, id: string) {
-  for await (const line of rolloutLines(path, false)) {
-    const event = parseUsageJson(line);
-    if (
-      !isRecord(event) ||
-      event.type !== "session_meta" ||
-      !isRecord(event.payload)
-    )
-      return;
-    const meta = event.payload;
-    if ((meta.id || meta.session_id) === id) return timestamp(meta.timestamp);
-    return;
-  }
+  for await (const line of rolloutLines(path, false))
+    return timestamp(sessionMetadata(parseUsageJson(line), id)?.timestamp);
   throw new Error("Missing session header.");
 }
 
@@ -254,7 +242,7 @@ export async function discoverRollouts(
       }
       if (cwd !== undefined)
         for (const source of sources.get(cwd) ?? []) unmatched.delete(source);
-      sessions.set(id, { threadId: id, path });
+      sessions.set(id, { path });
       for (const row of iterateRows(children, [id])) {
         const [parent, child, cycle, file] = JSON.parse(String(row.session));
         if (typeof child !== "string" || typeof parent !== "string") {
@@ -267,7 +255,6 @@ export async function discoverRollouts(
           if (!path) unavailable(child, "rollout_unavailable");
           else
             sessions.set(child, {
-              threadId: child,
               parentThreadId: parent,
               path,
             });
