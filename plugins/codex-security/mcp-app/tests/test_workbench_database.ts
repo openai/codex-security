@@ -112,10 +112,19 @@ test("thread binding resolves full scan IDs and unambiguous prefixes", async (t)
     id.replaceAll("-", ""),
     "urn:uuid:" + id,
     "{" + id + "}",
-    "{{" + id + "}}",
     "ABCDEF01",
   ]) {
     assert.deepEqual(bind(value, "first"), { scanId: id, threadId: "first" });
+  }
+  for (const invalid of [
+    "{{" + id + "}}",
+    "{" + id,
+    id.replace("-", "uuid:"),
+    id.replace("-", "urn:"),
+    id.replace("-", "--"),
+    "urn:uuid:{" + id + "}",
+  ]) {
+    assert.throws(() => bind(invalid, "second"), /not found/);
   }
   assert.throws(() => bind("abcdef0", "second"), /at least eight/);
   assert.throws(() => bind("ffffffff", "second"), /not found/);
