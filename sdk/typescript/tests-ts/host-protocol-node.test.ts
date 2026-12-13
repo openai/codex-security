@@ -96,6 +96,26 @@ test("Node output close after a successful terminal flush preserves success", as
   expect(await host.exited).toEqual([0, null]);
 });
 
+test("queued progress shares the host output close listener", async () => {
+  await using host = launch("progress-burst");
+  const lines = createInterface({ input: host.child.stdout });
+  host.send(run);
+  const frames = await Array.fromAsync(lines, (line) => JSON.parse(line));
+  expect(await host.exited).toEqual([0, null]);
+  expect(frames).toEqual([
+    ...Array.from({ length: 24 }, (_, event) => ({
+      jsonrpc: "2.0",
+      method: "scan.progress",
+      params: { id: run.id, event },
+    })),
+    {
+      jsonrpc: "2.0",
+      id: run.id,
+      result: { status: "completed", addedCloseListeners: 0 },
+    },
+  ]);
+});
+
 test.each(["cancel", "disconnect"])(
   "Node queued stdout execution write terminates on %s without recursive teardown",
   async (action) => {
