@@ -5,7 +5,8 @@ import {
   readdirSync,
   statSync,
 } from "node:fs";
-import { dirname, isAbsolute, parse, relative, sep } from "node:path";
+import { dirname, parse, relative, sep } from "node:path";
+import { relativeWithin } from "../trusted-executable.ts";
 import { decodePosixBytes } from "./posix-path.ts";
 import { append, fsPath, isMissingPathError } from "./helper-files.ts";
 
@@ -37,8 +38,8 @@ export function directory(path: string): boolean {
   }
 }
 export function inside(root: string, path: string): string {
-  const result = relative(root, path);
-  if (isAbsolute(result) || result === ".." || result.startsWith(`..${sep}`))
+  const result = relativeWithin(root, path);
+  if (result === undefined)
     throw new Error(`Scope must be inside repo: ${path}`);
   return result.split(sep).join("/") || ".";
 }

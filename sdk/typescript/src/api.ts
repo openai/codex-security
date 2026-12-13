@@ -6576,11 +6576,17 @@ function scanRecipe(
     knowledgeBasePaths?: string[];
     deepScan?: Required<DeepScanOptions>;
   },
-): JsonObject {
+): Partial<JsonObject> {
   const { repository, target, mode, repositoryRevision, pluginVersion } =
     expectation;
   const { config, options, knowledgeBasePaths, deepScan } = settings;
-  const optionalSettings = {
+  return {
+    repository,
+    target: { ...target, paths: [...target.paths] },
+    mode,
+    repositoryRevision: repositoryRevision ?? undefined,
+    pluginVersion,
+    config,
     excludePaths: options.excludePaths?.length
       ? options.excludePaths
       : undefined,
@@ -6591,19 +6597,6 @@ function scanRecipe(
     knowledgeBasePaths,
     maxCostUsd: options.maxCostUsd,
     maxTimeMinutes: options.maxTimeMinutes,
-  } satisfies Partial<JsonObject>;
-  return {
-    repository,
-    target: { ...target, paths: [...target.paths] },
-    mode,
-    ...(repositoryRevision === null ? {} : { repositoryRevision }),
-    pluginVersion,
-    config,
-    ...Object.fromEntries(
-      Object.entries(optionalSettings).filter(
-        ([, value]) => value !== undefined,
-      ),
-    ),
     ...(deepScan === undefined
       ? {}
       : { deepScan: { ...deepScan }, deepScanResolved: true }),
