@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
 import {
@@ -130,6 +131,69 @@ export function openArtifactRoot(path: string) {
   )
     throw new Error("Expected a canonical artifact root.");
   return openScanReadRoot(resolve(path), true);
+}
+
+// Darwin has no /proc/self/fd directory traversal and Node has no renameat.
+// A short-lived process can hold each directory as its working directory
+// without changing cwd for concurrent requests. Pass the opened root on fd 3,
+// the bytes on stdin, and individual validated names as arguments only.
+function publishFromDirectory(
+  root: string,
+  fd: number,
+  parts: string[],
+  contents: Buffer,
+) {
+  const script = `
+    const fs = require("node:fs");
+    const stat = name => fs.lstatSync(name, {bigint:true, throwIfNoEntry:false});
+    const check = (a,b) => {
+      if (!b || a.dev !== b.dev || a.ino !== b.ino) throw Error("Scan path changed while publishing");
+    };
+    check(fs.fstatSync(3, {bigint:true}), stat("."));
+    const parts = process.argv.slice(1);
+    const leaf = parts.pop();
+    for (const name of parts) {
+      if (!stat(name)) fs.mkdirSync(name, {mode:0o700});
+      const dir = stat(name);
+      if (!dir?.isDirectory()) throw Error("Expected a non-symlink scan file parent");
+      process.chdir(name);
+      check(dir, stat("."));
+    }
+    const existing = stat(leaf);
+    if (existing && !existing.isFile()) throw Error("Expected a regular non-symlink file");
+    const temp = ".codex-security-" + require("node:crypto").randomUUID();
+    const out = fs.openSync(temp, "wx", 0o600);
+    const held = fs.fstatSync(out,{bigint:true});
+    try {
+      fs.writeFileSync(out, fs.readFileSync(0));
+      fs.fsyncSync(out);
+      check(held, stat(temp));
+      fs.renameSync(temp, leaf);
+      check(held, stat(leaf));
+    } finally {
+      fs.closeSync(out);
+      const entry = stat(temp);
+      if (entry) {
+        check(held, entry);
+        fs.unlinkSync(temp);
+      }
+    }
+  `;
+  const result = spawnSync(
+    process.execPath,
+    ["--input-type=commonjs", "-e", script, "--", ...parts],
+    {
+      cwd: root,
+      env: {},
+      input: contents,
+      stdio: ["pipe", "ignore", "pipe", fd],
+    },
+  );
+  if (result.error) throw result.error;
+  if (result.status !== 0)
+    throw new Error(
+      result.stderr.toString().trim() || "Could not publish the scan artifact.",
+    );
 }
 
 export function openScanReadRoot(path: string, readable = false) {
@@ -315,6 +379,15 @@ export function openScanReadRoot(path: string, readable = false) {
         "scan-local output",
       ).split("/");
       const parents = [verify()];
+      if (
+        binding === "parent" &&
+        process.platform === "darwin" &&
+        contents !== null
+      ) {
+        publishFromDirectory(path, rootFd!, parts, contents);
+        verify();
+        return;
+      }
       withLeaf(
         parts,
         parents,
