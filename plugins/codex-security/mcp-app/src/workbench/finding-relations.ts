@@ -1,3 +1,4 @@
+import { iterateRows } from "./sqlite-rows";
 import { microsecondKey } from "./finding-groups";
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
@@ -94,10 +95,15 @@ export function findingRelations(
   if (!start || start === "legacy") return;
   starts.set(scanId, { timestamp: startedAt, key: microsecondKey(start) });
   const rows = proposed
-    ? database
-        .prepare(linked(proposedPage))
-        .iterate(JSON.stringify(page), sharedReason)
-    : database.prepare(linked(indexedPage)).iterate(ids, scanId, sharedReason);
+    ? iterateRows(database.prepare(linked(proposedPage)), [
+        JSON.stringify(page),
+        sharedReason,
+      ])
+    : iterateRows(database.prepare(linked(indexedPage)), [
+        ids,
+        scanId,
+        sharedReason,
+      ]);
   for (const row of rows) {
     const [selected, timestamp, link] = JSON.parse(String(row.item)) as [
       string,
@@ -149,9 +155,10 @@ export function findingRelations(
       owners.length === 1 ? owners : [owners[0], owners.at(-1)!];
   }
 
-  for (const row of database
-    .prepare(related)
-    .iterate({ $scan: scanId, $ids: ids })) {
+  for (const row of iterateRows(database.prepare(related), {
+    $scan: scanId,
+    $ids: ids,
+  })) {
     const [selected, link] = JSON.parse(String(row.item)) as [string, Link];
     if (typeof link.reason !== "string") return;
     if (groups.get(selected)!.has(link.occurrenceId)) continue;
