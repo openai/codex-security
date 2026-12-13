@@ -2,6 +2,7 @@ import { readdirSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
+import { ledgerRecovery } from "./deep-ledger";
 import { openScanReadRoot } from "../scan-read-root";
 import { canonicalRoot, timestamp, upsert, type Worker } from "./deep-workers";
 import { microsecondKey } from "./finding-groups";
@@ -134,18 +135,7 @@ function recover(
   legacy: boolean,
   now: string,
 ) {
-  inspect(dir, (root) => {
-    const files = entries(root, "artifacts/02_discovery");
-    if (
-      files.some(
-        (name) =>
-          name === "candidate_ledger.jsonl" ||
-          (name.startsWith(".candidate_ledger.jsonl.") &&
-            name.endsWith(".backup")),
-      )
-    )
-      throw new DeepRequiresPython();
-  });
+  const restore = inspect(dir, (root) => ledgerRecovery(root, db, scanId, dir));
   const stopped = `(status='canceled' AND (error_message LIKE 'coordinator_shutdown:%'
     OR (?=1 AND error_message IS NULL)))`;
   const interrupted = db
@@ -170,6 +160,28 @@ function recover(
     `UPDATE deep_scan_runs SET discovery_runs_dispatched=discovery_runs_dispatched-?,
     phase=CASE WHEN phase='setup' THEN 'setup' ELSE 'discovery' END WHERE scan_id=?`,
   ).run(interrupted, scanId);
+  return restore;
+}
+
+export function coordinatorLeaseLive(
+  db: DatabaseSync,
+  dir: string,
+  scanId: string,
+  state: { coordinatorGeneration: number; updatedAt: string },
+  now: string,
+) {
+  const generation = state.coordinatorGeneration;
+  if (generation === 1) {
+    const active = db
+      .prepare(
+        "SELECT 1 FROM deep_scan_workers WHERE scan_id=? AND status IN ('queued','running') LIMIT 1",
+      )
+      .get(scanId);
+    return Boolean(active) && live(state.updatedAt, now, 120);
+  }
+  if (live(state.updatedAt, now, 30)) return true;
+  const pulse = heartbeat(dir, generation);
+  return pulse !== undefined && live(pulse, now, 30);
 }
 
 export function claimCoordinator(
@@ -182,23 +194,13 @@ export function claimCoordinator(
   const generation = state.coordinatorGeneration;
   const now = timestamp();
   let disposition = "claimed";
+  let restore: ReturnType<typeof ledgerRecovery>;
   if (requested !== undefined) requireGeneration(generation, requested);
   else {
     const legacy = generation === 1;
-    if (legacy) {
-      const active = db
-        .prepare(
-          "SELECT 1 FROM deep_scan_workers WHERE scan_id=? AND status IN ('queued','running') LIMIT 1",
-        )
-        .get(scanId);
-      if (active && live(state.updatedAt, now, 120)) return "observing";
-    } else {
-      if (live(state.updatedAt, now, 30)) return "observing";
-      const pulse = heartbeat(dir, generation);
-      if (pulse && live(pulse, now, 30)) return "observing";
-    }
+    if (coordinatorLeaseLive(db, dir, scanId, state, now)) return "observing";
     if (!legacy || state.phase !== "setup") {
-      recover(db, scanId, dir, legacy, now);
+      restore = recover(db, scanId, dir, legacy, now);
       disposition = "adopted";
     }
   }
@@ -206,6 +208,15 @@ export function claimCoordinator(
     `UPDATE deep_scan_runs SET coordinator_generation=coordinator_generation+?,updated_at=?
     WHERE scan_id=? AND status='running'`,
   ).run(Number(requested === undefined), now, scanId);
+  if (restore) {
+    canonicalRoot(dir);
+    const root = openScanReadRoot(dir, true);
+    try {
+      restore(root);
+    } finally {
+      root.close();
+    }
+  }
   return disposition;
 }
 
