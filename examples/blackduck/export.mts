@@ -1,5 +1,5 @@
 /** Export a complete existing Black Duck SCA BOM-6 collection. */
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 
 const mediaType = "application/vnd.blackducksoftware.bill-of-materials-6+json";
 
@@ -19,23 +19,24 @@ function rowDigest(row: unknown) {
         )
       : value,
   );
-  return createHash("sha256").update(text).digest("hex");
+  return hash("sha256", text);
 }
 
 export async function exportBom(env: NodeJS.ProcessEnv, send = fetch) {
-  const base = env["BLACKDUCK_URL"]?.replace(/\/+$/u, "");
+  const base = env["BLACKDUCK_URL"] ?? "";
+  const parsed = URL.parse(base);
   if (
-    !base ||
+    !parsed ||
     !/^https:\/\/[^/?#@]+(?:\/[^?#]*)?$/iu.test(base) ||
-    /[\\\p{Cc}]/u.test(base)
+    /[\\\p{Cc}\u2028\u2029]/u.test(base)
   )
     throw new Error("Use your trusted HTTPS Black Duck URL");
-  const { origin, pathname } = new URL(base);
+  const { origin, pathname } = parsed;
   const project = uuid(env["BLACKDUCK_PROJECT_ID"] ?? "");
   const version = uuid(env["BLACKDUCK_VERSION_ID"] ?? "");
   const collection =
     project + "/versions/" + version + "/vulnerable-bom-components";
-  const api = origin + pathname.replace(/\/$/u, "") + "/api/";
+  const api = origin + pathname.replace(/\/+$/u, "") + "/api/";
   const href = api + "projects/" + collection;
   const token = env["BLACKDUCK_TOKEN"];
   if (!token) throw new Error("Set a read-only BLACKDUCK_TOKEN");

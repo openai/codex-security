@@ -80,7 +80,6 @@ import {
   codexSecurityHasStoredFileCredentials,
   codexSecurityStateDirectory,
   executablePathForSpawn,
-  isPythonPathCandidate,
   planOutputArchive,
   prepareCodexSecurityCredentialHome,
   preparePersistentOutputRoot,
@@ -3122,27 +3121,6 @@ console.log(JSON.stringify({args,payload:input,details:"x".repeat(5_000_000)}));
       expect(existsSync(marker)).toBe(false);
     },
   );
-
-  test("recognizes Python paths using either platform separator", () => {
-    expect(isPythonPathCandidate("runtime/python3")).toBe(true);
-    expect(isPythonPathCandidate("runtime\\python.exe")).toBe(true);
-    expect(isPythonPathCandidate("./python3")).toBe(true);
-    expect(isPythonPathCandidate("python3")).toBe(false);
-    expect(isPythonPathCandidate(".python")).toBe(false);
-  });
-
-  test("returns a targeted plugin diagnostic when Python is unavailable", async () => {
-    const root = await temporaryDirectory();
-    const emptyPath = join(root, "empty-path");
-    await mkdir(emptyPath);
-    await expect(
-      resolvePluginPython({
-        environment: { PATH: emptyPath },
-        homeDirectory: root,
-        managedRuntimeRoots: [],
-      }),
-    ).rejects.toThrow(PluginPythonUnavailableError);
-  });
 
   testPosix(
     "cancels an active workbench request and reaps the process",

@@ -563,7 +563,7 @@ function strictText(bytes: Buffer) {
   throw new Error(`'utf-8' codec can't decode ${location}: ${reason}`);
 }
 
-// Match the existing explorer's json.dumps(..., ensure_ascii=False) output.
+// The embedded model has a byte-stable JSON representation.
 // Integer tokens are bigints, so 1, 1.0 and large integers stay distinct.
 function modelJson(value: unknown): string {
   if (Array.isArray(value)) return "[" + value.map(modelJson).join(", ") + "]";
@@ -590,10 +590,6 @@ export function prepareExplorer(modelBytes: Buffer, bytes: Buffer) {
   const source = strictText(modelBytes).replace(/^\ufeff/, "");
   // Distinguish integer step and line numbers from decimal or exponent tokens (even 1.0).
   const model = parseJsonNumbers(source, (value, token) => {
-    if (!token)
-      fail(
-        "build-explorer requires Node.js 22.13.0 or later. Set CODEX_MCP_NODE_PATH to a supported Node executable.",
-      );
     return /^-?\d+$/.test(token) ? BigInt(token) : value;
   });
   const assessment = strictText(bytes);

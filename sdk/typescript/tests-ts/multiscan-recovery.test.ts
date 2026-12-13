@@ -403,14 +403,12 @@ describe("multiscan", () => {
         if (recovery) await save("# Updated model\n");
         throw new Error("Stopped after checkpoint");
       });
-      using python = spyOn(runtime, "resolvePluginPython");
       const { resultsPath } = await runMultiscan(
         options(paths, security, {
           ...settings,
           recoverScan: recovery ? async () => undefined : undefined,
         }),
       );
-      expect(python).not.toHaveBeenCalled();
       const receipt = (await results(resultsPath)).at(-1)!;
       expect(receipt).toMatchObject({
         status: "failed",
@@ -892,11 +890,9 @@ describe("multiscan", () => {
         // Older resumptions need a separate threat model lookup.
         return { manifest, findings, cost };
       });
-      using python = spyOn(runtime, "resolvePluginPython");
       expect(await runMultiscan({ ...configured, recoverScan })).toMatchObject({
         completed: 1,
       });
-      expect(python).not.toHaveBeenCalled();
       expect((await results(ledger)).at(-1)).toMatchObject({
         attempt: 1,
         outputDir: original,

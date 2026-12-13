@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
 import { iterateRows } from "./sqlite-rows";
-import { scanStartKey } from "./scan-summary";
+import { microsecondKey, scanStartKey } from "./scan-summary";
 
 export type ScanFilter = { clause: string; values: string[] };
 
@@ -20,35 +20,58 @@ export function indexedScans(scope?: ScanFilter) {
   )`;
 }
 
-// A comparison may connect different finding IDs through several scans.
-// Both endpoints must be in the verified repository generation.
-function matchedFindings(database: DatabaseSync, scope?: ScanFilter) {
-  const parents = new Map<string, string>();
-  function root(id: string): string {
-    while (parents.has(id)) {
-      const parent = parents.get(id)!;
-      const next = parents.get(parent) ?? parent;
-      parents.set(id, next);
-      id = next;
+export class FindingAliases {
+  private parents = new Map<string, string>();
+  root(id: string) {
+    while (this.parents.has(id)) {
+      const next = this.parents.get(id)!;
+      if (id === next) break;
+      const parent = this.parents.get(next)!;
+      this.parents.set(id, parent);
+      id = parent;
     }
     return id;
   }
-  const key = (scope: string, id: string) => root(JSON.stringify([scope, id]));
-  const matches = database.prepare(`
-    ${indexedScans(scope)} SELECT json_array(sa.group_key, a.finding_id, sb.group_key, b.finding_id) AS pair
+  link(a: string, b: string) {
+    const left = this.root(a),
+      right = this.root(b);
+    this.parents.set(left, left);
+    this.parents.set(right, left);
+  }
+  groups() {
+    return [...Map.groupBy(this.parents.keys(), (id) => this.root(id)).values()]
+      .filter((group) => group.length > 1)
+      .map((group) => group.sort(compareCodePoints))
+      .sort((a, b) => compareCodePoints(a[0], b[0]));
+  }
+}
+
+// Foreign keys validate the pair and occurrences independently. Only use
+// links where each occurrence belongs to the recorded side of the pair.
+export const matchedOccurrences = `
     FROM scan_comparison_matches m
-    JOIN finding_occurrences a ON a.id = m.before_occurrence_id
-    JOIN finding_occurrences b ON b.id = m.after_occurrence_id
+    JOIN finding_occurrences a ON a.id=m.before_occurrence_id AND a.scan_id=m.before_scan_id
+    JOIN finding_occurrences b ON b.id=m.after_occurrence_id AND b.scan_id=m.after_scan_id`;
+
+// A comparison may connect different finding IDs through several scans.
+// Require the same resolved group even on one target. A legacy scan has
+// no reliable generation when that target has been replaced. Cross-target
+// links also require explicit generations on both sides.
+function matchedFindings(database: DatabaseSync, scope?: ScanFilter) {
+  const aliases = new FindingAliases();
+  const key = (scope: string, id: string) => JSON.stringify([scope, id]);
+  const matches = database.prepare(`
+    ${indexedScans(scope)} SELECT json_array(sa.group_key, a.finding_id, b.finding_id) AS pair
+    ${matchedOccurrences}
     JOIN selected sa ON sa.id = a.scan_id
     JOIN selected sb ON sb.id = b.scan_id
-    WHERE coalesce(sa.repository_generation = sb.repository_generation,sa.target_id = sb.target_id)`);
+    WHERE sa.group_key = sb.group_key
+      AND (sa.target_id = sb.target_id OR sa.repository_generation = sb.repository_generation)`);
   for (const row of iterateRows(matches, scope?.values ?? [])) {
-    const [before, a, after, b] = JSON.parse(String(row.pair)) as string[];
-    const left = key(before, a),
-      right = key(after, b);
-    if (left !== right) parents.set(right, left);
+    const [generation, a, b] = JSON.parse(String(row.pair)) as string[];
+    aliases.link(key(generation, a), key(generation, b));
   }
-  return key;
+  return (scope: string, id: string) => aliases.root(key(scope, id));
 }
 
 type Occurrence = {
@@ -73,15 +96,7 @@ type Group = {
   count: number;
   findingIds: Set<string>;
   scans: Map<string, string>;
-  generations: Set<string>;
 };
-
-// The index compares datetime values at microsecond precision. Feedback
-// source ranking uses the original timestamps, including finer fractions.
-export function microsecondKey(key: string) {
-  const [seconds, fraction] = key.split(".");
-  return seconds + fraction.slice(0, 6).padEnd(6, "0");
-}
 
 export function findingGroups(database: DatabaseSync, scope?: ScanFilter) {
   const times = new Map<string, string>();
@@ -122,7 +137,7 @@ export function findingGroups(database: DatabaseSync, scope?: ScanFilter) {
     ]) {
       if (time === null || times.has(time)) continue;
       const key = scanStartKey(time);
-      if (!key) return;
+      if (!key) throw new Error("Could not order saved finding decisions.");
       times.set(time, key);
       micros.set(time, microsecondKey(key));
     }
@@ -143,12 +158,10 @@ export function findingGroups(database: DatabaseSync, scope?: ScanFilter) {
         count: 0,
         findingIds: new Set(),
         scans: new Map(),
-        generations: new Set(),
       };
       groups.set(key, group);
     }
     group.count++;
-    group.generations.add(entry.generation);
     group.findingIds.add(entry.finding);
     group.scans.set(entry.scanId, entry.started);
     const { latest, decision } = group;

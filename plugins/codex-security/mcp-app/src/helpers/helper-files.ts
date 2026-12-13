@@ -1,9 +1,13 @@
+import { randomUUID } from "node:crypto";
+import { dirname, sep } from "node:path";
 import {
   closeSync,
   mkdirSync,
   openSync,
   readFileSync,
   readSync,
+  renameSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { decodePosixBytes, encodePosixPath } from "./posix-path.ts";
@@ -40,6 +44,10 @@ export function normalizePath(path: string): string {
         .join("/") || "."
   );
 }
+
+// Preserve link/.. until the OS resolves the parent directory.
+export const append = (parent: string, child: string) =>
+  `${parent || "."}${parent.endsWith(sep) ? "" : sep}${child}`;
 
 export const fsPath = (path: string) =>
   process.platform === "win32" ? windowsPathForFs(path) : encodePosixPath(path);
@@ -100,7 +108,6 @@ export function isMissingPathError(error: unknown): boolean {
 }
 
 function readError(error: unknown, path: string, label?: string): never {
-  // Preserve pathlib.exists() diagnostics only for callers with missing-file labels.
   if (label !== undefined && isMissingPathError(error))
     throw new Error(`${label} missing: ${path}`);
   throw error;
@@ -113,6 +120,24 @@ export function readFile(path: string | number, label?: string): Buffer {
   } catch (error) {
     return readError(error, path, label);
   }
+}
+
+export function loadScopes(path: string): string[] {
+  let scopes: unknown;
+  try {
+    scopes = JSON.parse(decodeUtf8(readFile(path)));
+  } catch {
+    throw new Error(`Unable to read scopes file: ${path}`);
+  }
+  if (
+    !Array.isArray(scopes) ||
+    !scopes.length ||
+    scopes.some((scope: unknown) => typeof scope !== "string" || !scope)
+  )
+    throw new Error(
+      `Scopes file must contain a non-empty JSON string array: ${path}`,
+    );
+  return scopes as string[];
 }
 
 export function* readChunks(
@@ -164,19 +189,40 @@ export function mkdir(path: string): void {
   mkdirSync(fsPath(path), { recursive: true });
 }
 
-export function writeFile(
-  path: string,
-  chunks: Iterable<Buffer>,
-  exclusive = false,
-): void {
-  const descriptor = openSync(
-    fsPath(path),
-    exclusive ? "wx" : "w",
-    exclusive ? 0o600 : undefined,
-  );
+type Chunks = Iterable<Buffer | string>;
+
+function writeChunks(descriptor: number, chunks: Chunks): void {
   try {
     for (const chunk of chunks) writeFileSync(descriptor, chunk);
   } finally {
     closeSync(descriptor);
+  }
+}
+
+export function writeFile(path: string, chunks: Chunks): void {
+  mkdir(dirname(path));
+  writeChunks(openSync(fsPath(path), "w"), chunks);
+}
+
+export function replaceFile(path: string, chunks: Chunks): void {
+  const parent = dirname(path);
+  mkdir(parent);
+  const temporary = fsPath(append(parent, "." + randomUUID() + ".tmp"));
+  const descriptor = openSync(temporary, "wx", 0o600);
+  try {
+    writeChunks(descriptor, chunks);
+    renameSync(temporary, fsPath(path));
+  } catch (error) {
+    try {
+      rmSync(temporary, { force: true });
+    } catch (cleanup) {
+      console.error(
+        "Could not remove temporary file:",
+        escapeControls(
+          cleanup instanceof Error ? cleanup.message : String(cleanup),
+        ),
+      );
+    }
+    throw error;
   }
 }

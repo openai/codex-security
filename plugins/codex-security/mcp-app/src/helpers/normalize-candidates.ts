@@ -4,28 +4,15 @@ import { artifactSchemaDocuments } from "../artifact-contracts.js";
 import { discoveryLocationRoles } from "../discovery-location-roles.js";
 import { isRecord as object } from "../record.js";
 import { decodeUtf8 } from "./utf8";
-import { escapeControls } from "./json";
-import { createHash, randomBytes } from "node:crypto";
-import {
-  closeSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
-import {
-  toNamespacedPath,
-  dirname,
-  isAbsolute,
-  join,
-  relative,
-  sep,
-} from "node:path";
+import { hash } from "node:crypto";
+import { toNamespacedPath, isAbsolute, join, relative, sep } from "node:path";
 import { parseArgs } from "node:util";
-import { fsPath, resolvedPathText as resolvedPath } from "./helper-files";
+import {
+  readFile,
+  replaceFile,
+  resolvedPathText as resolvedPath,
+} from "./helper-files";
+import { stat, windows } from "./inventory-paths";
 import { decodePosixBytes } from "./posix-path";
 import { expandHome, windowsRelativePath } from "./resolve-security-md";
 
@@ -47,9 +34,6 @@ export function stableJson(value: unknown): string {
   return JSON.stringify(value, jsonFields);
 }
 
-const windows = process.platform === "win32";
-const readFile = (path: string) => readFileSync(fsPath(path));
-const stat = (path: string) => statSync(fsPath(path));
 export const pathKey = (value: string) =>
   windows ? value.toLowerCase() : value;
 
@@ -354,7 +338,7 @@ function combine(groups: Map<string, Candidate[]>) {
           .join("\n");
       const result = {
         ...group[0]!,
-        candidate_id: `candidate-${createHash("sha256").update(key).digest("hex").slice(0, 16)}`,
+        candidate_id: `candidate-${hash("sha256", key).slice(0, 16)}`,
         summary: merged("summary"),
         evidence: merged("evidence"),
       };
@@ -512,35 +496,10 @@ export function normalizeCandidatesCommand(
       }
     }
     const combined = normalizer.finish();
-    mkdirSync(fsPath(dirname(output)), { recursive: true });
-    const temporary = fsPath(
-      join(
-        dirname(output),
-        `.candidates-${randomBytes(6).toString("base64url")}.tmp`,
-      ),
-    );
-    let created = false;
-    try {
-      const descriptor = openSync(temporary, "wx", 0o600);
-      try {
-        created = true;
-        for (const row of combined)
-          writeFileSync(descriptor, stableJson(row) + "\n");
-      } finally {
-        closeSync(descriptor);
-      }
-      renameSync(temporary, fsPath(output));
-      created = false;
-    } finally {
-      try {
-        if (created) unlinkSync(temporary);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT")
-          console.error(
-            `normalize_candidates: Could not remove temporary file: ${escapeControls((error as Error).message)}`,
-          );
-      }
+    function* rows() {
+      for (const row of combined) yield stableJson(row) + "\n";
     }
+    replaceFile(output, rows());
     console.log(
       `Combined ${rowCount} candidate rows into ${combined.length} rows in ${toNamespacedPath(output)}`,
     );

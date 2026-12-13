@@ -9,7 +9,6 @@ import {
   summarizeOperationTelemetry,
 } from "../src/operation-telemetry.js";
 import { runWorkbench } from "../src/runtime.js";
-import * as runtime from "../src/runtime.js";
 import * as ownerArtifacts from "../src/scan-owner-suggestions.js";
 import { copyCompletedScan } from "./plugin-root.js";
 import { TestClient } from "./support/api-client.js";
@@ -153,12 +152,10 @@ test.each(["model interruption", "lost receipt"] as const)(
       original = (await run("scan")).toJSON();
       options.knowledgeBaseSnapshot = await snapshot();
     }
-    using python = spyOn(runtime, "resolvePluginPython");
     const result = await run("reload");
     expect(resolveProgram).toHaveBeenCalledTimes(1);
     expect(result.requestedCyberAccessProgram).toBe(program);
     expect(result.threatModelPath).toBeNull();
-    expect(python).not.toHaveBeenCalled();
     const scanId = registrations.at(-1)!;
     expect(result.manifest.scan.id).toBe(scanId);
     if (original) expect(result.toJSON()).toEqual(original);
