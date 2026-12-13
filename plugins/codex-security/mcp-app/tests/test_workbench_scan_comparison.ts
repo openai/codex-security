@@ -115,10 +115,12 @@ test(
       process.env.CODEX_SECURITY_MATCHING_PLAN_FORMAT = compact
         ? "compact"
         : "";
+      const result = await listUnmatchedScanPairs(path, { ...fields, compact });
       assert.deepEqual(
-        await listUnmatchedScanPairs(path, { ...fields, compact }),
+        result,
         await command("list-unmatched-scan-pairs", fields),
       );
+      return result;
     };
     const compare = async (
       fields: typeof pair & {
@@ -321,6 +323,31 @@ test(
     await rejectCompare(pair, /manifest changed after completion/);
     await assert.rejects(save(fields), /manifest changed after completion/);
     assert.equal(bytes(), undefined);
+
+    // A malformed seal in a linked worktree cannot block the healthy pair.
+    await writeFile(join(String(dir), "scan-manifest.json"), "{");
+    await rejectCompare(pair, /invalid JSON/);
+    await assert.rejects(save(fields), /invalid JSON/);
+    const pending = await plan({ force: true });
+    assert.equal(pending.unavailableScans, 1);
+    assert.equal(pending.batches.length, 1);
+    assert.equal(pending.batches[0].afterScanId, third);
+    assert.equal(pending.batches[0].beforeScans.length, 1);
+    assert.equal(pending.batches[0].beforeScans[0].scanId, first);
+
+    const brokenPlugin = await importSource(
+      "src/workbench/scan-comparison.ts",
+      {
+        define: {
+          "import.meta.url": JSON.stringify(join(state, "mcp/helpers.mjs")),
+        },
+      },
+    );
+    await assert.rejects(
+      brokenPlugin.listUnmatchedScanPairs(path, { repository: linked }),
+      { name: "SealedContractSchemaError" },
+    );
+
     db.prepare("UPDATE scans SET seal_manifest_digest=NULL WHERE id=?").run(
       third,
     );
