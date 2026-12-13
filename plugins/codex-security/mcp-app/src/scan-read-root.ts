@@ -49,9 +49,12 @@ function verifyIdentity(before: BigIntStats, after: BigIntStats) {
 // UV_FS_O_EXLOCK flag denies delete sharing, so ancestors cannot be replaced
 // between the identity check and the final rename or cleanup.
 const exclusive = 0x10000000;
-const temporaryFlags = windows
-  ? constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | exclusive
-  : "wx";
+const temporaryFlags =
+  constants.O_WRONLY |
+  constants.O_CREAT |
+  constants.O_EXCL |
+  (windows ? exclusive : 0);
+const deleteOnClose = 0x40; // libuv UV_FS_O_TEMPORARY on Windows
 function pinDirectory(
   name: string,
   expected: BigIntStats,
@@ -81,6 +84,24 @@ function pinDirectory(
     }
     throw new Error("Cannot securely lock the scan directory.");
   }
+}
+
+function renameInScan(
+  source: string,
+  target: string,
+  locks?: Map<string, number>,
+) {
+  const parent = dirname(target);
+  const directory = locks?.get(parent);
+  if (sep === "\\" && locks && directory !== undefined) {
+    // MoveFileEx needs write sharing on the destination directory. Windows
+    // also prevents moving a directory containing an open file, so acquire
+    // that protection before releasing the directory's exclusive handle.
+    const guard = join(parent, ".codex-security-" + randomUUID());
+    locks.set(parent, openSync(guard, temporaryFlags | deleteOnClose, 0o600));
+    closeSync(directory);
+  }
+  renameSync(source, target);
 }
 
 export function scanParentProblem(parent: Stats, uid: number | undefined) {
@@ -443,7 +464,7 @@ export function openScanReadRoot(path: string, readable = false) {
               if (!file.isFile() || (output && !output.isFile()))
                 throw new Error("Expected a regular non-symlink scan file");
               verify();
-              renameSync(src, dst);
+              renameInScan(src, dst, locks);
               verifyIdentity(file, metadata(dst));
               verify();
             },
@@ -493,7 +514,7 @@ export function openScanReadRoot(path: string, readable = false) {
       withLeaf(
         parts,
         parents,
-        (leaf) => {
+        (leaf, locks) => {
           const checkExisting = (current: string) => {
             const existing = lstatSync(current, {
               bigint: true,
@@ -548,7 +569,7 @@ export function openScanReadRoot(path: string, readable = false) {
             }
             check();
             checkFile(metadata(temp));
-            renameSync(temp, leaf);
+            renameInScan(temp, leaf, locks);
             checkFile(metadata(leaf));
             verify();
           } finally {
