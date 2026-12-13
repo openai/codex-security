@@ -10,7 +10,6 @@ import {
   createWorkerFixture,
   writePrivateFile,
 } from "./workbench-command-fixture.ts";
-import type { WorkbenchFields } from "../src/workbench-arguments.ts";
 
 test("bundled Deep Scan transactions replay, fence, and roll back against existing history", async (t) => {
   const fixture = await createWorkbenchFixture(t);
@@ -33,22 +32,22 @@ test("bundled Deep Scan transactions replay, fence, and roll back against existi
   const { WorkbenchDeepScanStore } = await importSource(
     "src/deep-scan/store.ts",
   );
-  const native = (command: string, fields: WorkbenchFields) =>
-    savedScanCommand(command, fields, (args: string[]) =>
-      (command === "claim-deep-scan-coordinator" ||
-        command === "begin-deep-scan") &&
-      process.platform !== "linux"
-        ? fixture.runWorkbench(args)
-        : assert.fail(`unexpected workbench fallback: ${command}`),
-    );
-  const store = new WorkbenchDeepScanStore(fixture.runWorkbench, native);
+  const store = new WorkbenchDeepScanStore(
+    fixture.runWorkbench,
+    savedScanCommand,
+  );
   const threadId = "owner";
   const { run } = await fixture.beginAndClaim(store, { threadId });
   const { scanId } = run;
   const db = fixture.openDatabase();
   const owner = { scanId, threadId };
+  // Replaying a rejected payload through argv would silently drop false flags.
+  await assert.rejects(
+    savedScanCommand("get-scan", { scanId, checkTarget: false }),
+    /Invalid get-scan request/,
+  );
   const compare = async () => {
-    const state = await native("get-deep-scan", owner);
+    const state = await savedScanCommand("get-deep-scan", owner);
     assert.deepEqual(state, await fixture.command("get-deep-scan", owner));
     return state.deepScan;
   };
@@ -171,16 +170,12 @@ test("bundled Deep Scan transactions replay, fence, and roll back against existi
   const pending = () =>
     db.prepare("SELECT pending_target_project_path FROM deep_scan_runs").get()!
       .pending_target_project_path;
-  await native("acknowledge-deep-scan-result", { scanId });
+  await savedScanCommand("acknowledge-deep-scan-result", { scanId });
   assert.equal(pending(), "pending");
   db.exec("UPDATE scans SET status = 'complete'");
-  await native("acknowledge-deep-scan-result", { scanId });
+  await savedScanCommand("acknowledge-deep-scan-result", { scanId });
   assert.equal(pending(), null);
   db.exec("UPDATE scans SET scan_dir = scan_dir || '.previous-archive'");
-  const archived = await savedScanCommand(
-    "get-deep-scan",
-    owner,
-    fixture.runWorkbench,
-  );
+  const archived = await savedScanCommand("get-deep-scan", owner);
   assert.deepEqual(archived, await fixture.command("get-deep-scan", owner));
 });

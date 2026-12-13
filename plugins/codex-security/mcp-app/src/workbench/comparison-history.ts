@@ -8,15 +8,14 @@ import {
 } from "../helpers/json";
 import { isRecord } from "../record";
 import { iterateRows } from "./sqlite-rows";
-import { ComparisonUnsupported } from "./comparison-save";
 import { checkoutGit } from "./checkout-digest";
 import {
   repositoryScopeReader,
   type RepositoryScope,
 } from "./repository-scope";
 import { databaseDecoder } from "./database";
-import { FindingAliases, microsecondKey } from "./finding-groups";
-import { completionKey, scanStartKey } from "./scan-summary";
+import { FindingAliases } from "./finding-groups";
+import { completionKey, microsecondKey, scanStartKey } from "./scan-summary";
 import { resolveScanId } from "./scan-thread";
 
 export type Scan = {
@@ -171,7 +170,8 @@ export function scanOrder(a: Scan, b: Scan, byCompletion = false) {
     // timestamps. Completion repair retains every fractional digit.
     if (byCompletion) return completionKey(scan.completed, scan.started);
     const time = scanStartKey(scan.started);
-    if (!time) throw new ComparisonUnsupported();
+    if (!time)
+      throw new Error("Cannot order scans with an invalid start time.");
     return microsecondKey(time);
   };
   return compareCodePoints(key(a), key(b)) || compareCodePoints(a.id, b.id);
@@ -220,13 +220,14 @@ export function occurrences(
 
 export function matchingInput(row: Occurrence): Record<string, unknown> {
   // Empty legacy details can trigger a write-back after seal validation.
-  if (!row.details || row.details === "{}") throw new ComparisonUnsupported();
+  if (!row.details || row.details === "{}")
+    throw new Error("Saved finding details are missing.");
   const finding = parseJson(row.details);
   if (
     !isRecord(finding) ||
     (finding.severity !== undefined && !isRecord(finding.severity))
   )
-    throw new ComparisonUnsupported();
+    throw new Error("Saved finding details are invalid.");
   requireFiniteNumbers(finding);
   return {
     ...finding,
@@ -248,9 +249,8 @@ export function confirmedAliases(database: DatabaseSync, ids: string[]) {
     CROSS JOIN scan_comparison_matches m ON m.before_occurrence_id=a.id OR m.after_occurrence_id=a.id
     CROSS JOIN finding_occurrences b ON b.id=CASE WHEN m.before_occurrence_id=a.id
       THEN m.after_occurrence_id ELSE m.before_occurrence_id END
-    WHERE CASE WHEN m.before_occurrence_id=a.id
-      THEN m.before_scan_id=a.scan_id AND m.after_scan_id=b.scan_id
-      ELSE m.after_scan_id=a.scan_id AND m.before_scan_id=b.scan_id END`;
+    WHERE (m.before_occurrence_id=a.id AND m.before_scan_id=a.scan_id AND m.after_scan_id=b.scan_id)
+       OR (m.after_occurrence_id=a.id AND m.after_scan_id=a.scan_id AND m.before_scan_id=b.scan_id)`;
   const aliases = new FindingAliases();
   for (const row of iterateRows(
     database.prepare(
