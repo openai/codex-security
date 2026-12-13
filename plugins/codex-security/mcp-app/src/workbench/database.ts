@@ -10,7 +10,8 @@ import { dirname, isAbsolute, join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { sqliteFilename } from "../windows-path";
 import { setTimeout } from "node:timers/promises";
-import { applyMigrations } from "./migrations";
+import { applyMigrations, DeferredRepositoryRepair } from "./migrations";
+import { transaction } from "./transaction";
 import { decodePosixBytes, encodePosixPath } from "../helpers/posix-path";
 
 export function databaseEncoding(database: DatabaseSync): string {
@@ -105,6 +106,21 @@ export function workbenchDatabasePath(state: string): string {
   return `${state}${sep}workbench.sqlite3`;
 }
 
+export function withReadOnlyDatabase<T>(
+  databasePath: string,
+  read: (database: DatabaseSync) => T,
+): T {
+  const database = new DatabaseSync(sqliteFilename(databasePath), {
+    readOnly: true,
+  });
+  try {
+    database.exec("PRAGMA busy_timeout = 5000");
+    return read(database);
+  } finally {
+    database.close();
+  }
+}
+
 export async function databaseInfo(
   state: string,
 ): Promise<{ databasePath: string }> {
@@ -121,4 +137,35 @@ export async function databaseInfo(
         );
   const databasePath = join(canonicalState, "workbench.sqlite3");
   return { databasePath };
+}
+
+export async function readHistory<T>(
+  path: string,
+  requireRepository: boolean,
+  read: (database: DatabaseSync) => T,
+) {
+  const database = await openWorkbenchDatabase(path, {
+    deferred: true,
+    requireRepository,
+  }).catch((error: unknown) => {
+    if (error instanceof DeferredRepositoryRepair) return undefined;
+    throw error;
+  });
+  if (!database) return { requiresPython: true };
+  try {
+    return transaction(database, "BEGIN", () => {
+      // Unscanned checkouts can defer target backfill to Python. Filtering before
+      // that repair would silently hide older scans in the same history.
+      if (
+        database
+          .prepare("SELECT 1 FROM scans WHERE target_id IS NULL LIMIT 1")
+          .get()
+      )
+        return { requiresPython: true };
+
+      return read(database);
+    });
+  } finally {
+    database.close();
+  }
 }
