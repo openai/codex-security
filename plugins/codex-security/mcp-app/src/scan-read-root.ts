@@ -136,37 +136,65 @@ export function openArtifactRoot(path: string) {
 // Darwin has no /proc/self/fd directory traversal and Node has no renameat.
 // A short-lived process can hold each directory as its working directory
 // without changing cwd for concurrent requests. Pass the opened root on fd 3,
-// the bytes on stdin, and individual validated names as arguments only.
-function publishFromDirectory(
+// the bytes on stdin, and validated names as arguments only.
+function mutateFromDirectory(
   root: string,
   fd: number,
   parts: string[],
-  contents: Buffer,
+  op:
+    | {
+        type: "write";
+        ownerReadWrite: boolean;
+        seconds?: number;
+        binding: "path" | "parent";
+      }
+    | { type: "remove" }
+    | { type: "rename"; source: string },
+  contents?: Buffer,
 ) {
-  const script = `
+  const script = `(() => {
     const fs = require("node:fs");
+    const {root, parts, op} = JSON.parse(process.argv[1]);
     const stat = name => fs.lstatSync(name, {bigint:true, throwIfNoEntry:false});
     const check = (a,b) => {
       if (!b || a.dev !== b.dev || a.ino !== b.ino) throw Error("Scan path changed while publishing");
     };
+    process.chdir(root);
     check(fs.fstatSync(3, {bigint:true}), stat("."));
-    const parts = process.argv.slice(1);
     const leaf = parts.pop();
     for (const name of parts) {
-      if (!stat(name)) fs.mkdirSync(name, {mode:0o700});
-      const dir = stat(name);
+      let dir = stat(name);
+      if (!dir && op.type === "write") {
+        fs.mkdirSync(name, {mode:0o700});
+        dir = stat(name);
+      }
       if (!dir?.isDirectory()) throw Error("Expected a non-symlink scan file parent");
       process.chdir(name);
       check(dir, stat("."));
     }
     const existing = stat(leaf);
-    if (existing && !existing.isFile()) throw Error("Expected a regular non-symlink file");
+    if (existing && !existing.isFile() && !(op.type === "remove" && existing.isSymbolicLink()))
+      throw Error("Expected a regular non-symlink file");
+    if (op.type === "remove") {
+      if (existing) fs.unlinkSync(leaf);
+      return;
+    }
+    if (op.type === "rename") {
+      const from = stat(op.source);
+      if (!from?.isFile()) throw Error("Expected a regular non-symlink file");
+      fs.renameSync(op.source, leaf);
+      check(from, stat(leaf));
+      return;
+    }
     const temp = ".codex-security-" + require("node:crypto").randomUUID();
     const out = fs.openSync(temp, "wx", 0o600);
     const held = fs.fstatSync(out,{bigint:true});
     try {
+      if (op.ownerReadWrite) fs.fchmodSync(out, 0o600);
       fs.writeFileSync(out, fs.readFileSync(0));
+      if (op.seconds !== undefined) fs.futimesSync(out, op.seconds, op.seconds);
       fs.fsyncSync(out);
+      if (op.binding === "path") check(stat("."), stat(require("node:path").join(root, ...parts)));
       check(held, stat(temp));
       fs.renameSync(temp, leaf);
       check(held, stat(leaf));
@@ -178,12 +206,14 @@ function publishFromDirectory(
         fs.unlinkSync(temp);
       }
     }
-  `;
+  })();`;
+  const request = JSON.stringify({ root, parts, op });
   const result = spawnSync(
     process.execPath,
-    ["--input-type=commonjs", "-e", script, "--", ...parts],
+    ["--input-type=commonjs", "-e", script, "--", request],
     {
-      cwd: root,
+      // Don't load runtime configuration from an untrusted scan directory.
+      cwd: "/",
       env: {},
       input: contents,
       stdio: ["pipe", "ignore", "pipe", fd],
@@ -273,7 +303,6 @@ export function openScanReadRoot(path: string, readable = false) {
             }
           }
           if (!linux) {
-            // A newly created child changes the parent ctime on Darwin.
             if (create) {
               const after = metadata(dirname(current));
               verifyIdentity(info, after);
@@ -338,11 +367,24 @@ export function openScanReadRoot(path: string, readable = false) {
         closeSync(fd);
       }
     },
-    // Recovery retains the original file and metadata. Hold both parent
-    // descriptors across the rename so a symlink cannot redirect either end.
+    // Recovery retains the original file and metadata. On macOS one working
+    // directory must anchor both ends of the rename.
     renameFile(source: string, target: string) {
       const from = portableRelativePath(source, "scan-local source").split("/");
       const to = portableRelativePath(target, "scan-local output").split("/");
+      if (process.platform === "darwin") {
+        verify();
+        if (from.slice(0, -1).join("/") !== to.slice(0, -1).join("/"))
+          throw new Error(
+            "Stage scan files in the destination directory for an atomic rename on macOS.",
+          );
+        mutateFromDirectory(path, rootFd!, to, {
+          type: "rename",
+          source: from.at(-1)!,
+        });
+        verify();
+        return;
+      }
       const origin = [verify()],
         destination = [verify()];
       withLeaf(from, origin, (src) =>
@@ -379,12 +421,21 @@ export function openScanReadRoot(path: string, readable = false) {
         "scan-local output",
       ).split("/");
       const parents = [verify()];
-      if (
-        binding === "parent" &&
-        process.platform === "darwin" &&
-        contents !== null
-      ) {
-        publishFromDirectory(path, rootFd!, parts, contents);
+      const seconds =
+        observedAtNs === undefined
+          ? undefined
+          : Number(observedAtNs / 1000n) / 1e6;
+      if (process.platform === "darwin") {
+        if (contents === null)
+          mutateFromDirectory(path, rootFd!, parts, { type: "remove" });
+        else
+          mutateFromDirectory(
+            path,
+            rootFd!,
+            parts,
+            { type: "write", ownerReadWrite, seconds, binding },
+            contents,
+          );
         verify();
         return;
       }
@@ -439,10 +490,7 @@ export function openScanReadRoot(path: string, readable = false) {
             // On Windows this clears the read-only attribute without changing the ACL.
             if (ownerReadWrite) fchmodSync(fd, 0o600);
             writeFileSync(fd, contents);
-            if (observedAtNs !== undefined) {
-              const seconds = Number(observedAtNs / 1000n) / 1e6;
-              futimesSync(fd, seconds, seconds);
-            }
+            if (seconds !== undefined) futimesSync(fd, seconds, seconds);
             fsyncSync(fd);
             check();
             checkFile(metadata(temp));

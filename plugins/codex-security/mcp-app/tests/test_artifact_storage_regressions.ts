@@ -26,13 +26,14 @@ const {
 } = await importStorage();
 
 test(
-  "supplemental publication rejects redirected roots and intermediate links",
+  "publication, rollback and recovery stay in the opened scan directory",
   { skip: process.platform === "win32" },
   async (t) => {
     // Exercise the cwd-based publisher on both POSIX CI platforms.
-    const { openArtifactRoot } = await importSource("src/scan-read-root.ts", {
-      define: { "process.platform": JSON.stringify("darwin") },
-    });
+    const { openArtifactRoot, restoreScanArtifact, scanRestorationIdentity } =
+      await importSource("src/scan-read-root.ts", {
+        define: { "process.platform": JSON.stringify("darwin") },
+      });
     const dirs = createTemporaryDirectories(true);
     t.after(() => dirs.cleanup());
     const root = await dirs.create("publication-");
@@ -44,11 +45,32 @@ test(
     const bytes = Buffer.from([0, 255, 1]);
     const save = () =>
       reader.publishFile(name, bytes, false, undefined, "parent");
+    const identity = scanRestorationIdentity(root);
+    const restore = () => restoreScanArtifact(identity, name, bytes);
+    const backup = "artifacts/backup";
+    const rename = () => reader.renameFile(name, backup);
+    const remove = () => reader.publishFile(name, null);
     save();
     assert.deepEqual(await fs.readFile(path.join(root, name)), bytes);
+    rename();
+    await restore();
+    assert.deepEqual(await fs.readFile(path.join(root, name)), bytes);
+    remove();
+    assert.equal(syncFs.existsSync(path.join(root, name)), false);
+    const modified = 1_700_000_000_000_000_000n;
+    reader.publishFile(name, Buffer.from("changed"), true, modified);
+    const info = await fs.stat(path.join(root, name), { bigint: true });
+    assert.equal(info.mtimeNs, modified);
+    assert.equal(info.mode & 0o777n, 0o600n);
+    assert.throws(
+      () => reader.renameFile(name, "other/backup"),
+      /destination directory/,
+    );
     await fs.rename(parent, parent + ".old");
     await fs.symlink(outside, parent);
     assert.throws(save, /non-symlink/);
+    await fs.unlink(parent);
+    await fs.rename(parent + ".old", parent);
 
     const spawn = childProcess.spawnSync;
     const mock = t.mock.method(
@@ -67,8 +89,9 @@ test(
     );
     syncBuiltinESMExports();
     try {
-      assert.throws(save, /Scan path changed/);
-      assert.equal(mock.mock.callCount(), 1);
+      for (const action of [save, remove, rename])
+        assert.throws(action, /Scan path changed/);
+      await assert.rejects(restore, /Scan path changed/);
     } finally {
       mock.mock.restore();
       syncBuiltinESMExports();
