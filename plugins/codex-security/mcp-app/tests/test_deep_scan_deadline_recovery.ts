@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { hash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
@@ -9,6 +8,7 @@ import { finding, apiSurface, reviewSurface } from "./scan-draft-fixture.ts";
 import {
   createWorkerFixture,
   writePrivateFile,
+  writeWorkerCheckpoint,
   createDeepScan,
   insertWorker,
 } from "./workbench-command-fixture.ts";
@@ -84,14 +84,8 @@ async function fixture(t: TestContext, reduced = true) {
           ...review,
         },
       });
-      const name = hash("sha256", data) + ".json";
-      const path = join(output, "checkpoints", name);
-      await writePrivateFile(path, data);
-      await writePrivateFile(
-        join(output, "checkpoint-head.json"),
-        JSON.stringify({ checkpoint: name }),
-      );
-      originals.set(path, data);
+      const name = await writeWorkerCheckpoint(output, data);
+      originals.set(join(output, "checkpoints", name), data);
     };
     const result = async (
       complete: unknown,

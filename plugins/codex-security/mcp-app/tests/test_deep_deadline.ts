@@ -9,7 +9,7 @@ import { readJson } from "./support/json.ts";
 import { importPluginSource, syncBuiltinMocks } from "./import-module.ts";
 import { finding, apiSurface } from "./scan-draft-fixture.ts";
 import {
-  createWorkbenchFixture,
+  createRunningWorker,
   createDeepScan,
   createWorkerFixture,
   insertWorker,
@@ -249,19 +249,9 @@ test(
   "interruption cancels active workers and seals their unfinished evidence",
   { skip: process.platform !== "linux" || !existsSync("/usr/bin/flock") },
   async (t) => {
-    const { state, request, command, openDatabase } =
-      await createWorkbenchFixture(t);
-    const { deepScan } = await command("begin-deep-scan", request);
+    const { state, command, openDatabase, deepScan, worker } =
+      await createRunningWorker(t, "pending");
     const { scanId, scanDir } = deepScan;
-    const worker = await createWorkerFixture(deepScan, "pending", "discovery");
-    await command("upsert-deep-scan-worker", {
-      scanId,
-      kind: "discovery",
-      workerId: worker.id,
-      status: "running",
-      promptPath: worker.promptPath,
-      artifactDir: worker.artifactDir,
-    });
     await writeFile(
       worker.resultPath,
       JSON.stringify({

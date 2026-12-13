@@ -18,7 +18,7 @@ import {
   applicationRoot as mcpAppRoot,
   buildTemporaryServer,
 } from "./build-server.ts";
-import { importModule } from "./import-module.ts";
+import { importDeepScanHost } from "./import-deep-scan-host.ts";
 import { readJson } from "./support/json.ts";
 import { withDatabase } from "./support/workbench-database.ts";
 import { readOnlyParentSandboxState } from "./sandbox-state.ts";
@@ -30,10 +30,6 @@ import type {
 } from "../src/deep-scan/types.ts";
 import type { ScanDraftInput } from "../src/artifact-scan-draft.ts";
 
-type HostModule = typeof import("../src/deep-scan/store.ts") &
-  typeof import("../src/deep-scan/coordinator.ts") &
-  typeof import("../src/artifact-context.ts") &
-  typeof import("../src/artifact-scan-draft.ts");
 type Client = Awaited<ReturnType<typeof startMcpClient>>;
 type ToolResult = Awaited<ReturnType<Client["request"]>>;
 type PublicationFixture = Awaited<ReturnType<typeof createFixture>>;
@@ -46,24 +42,13 @@ const reviewState: ScanDraftInput["reviewState"] = {
   explicitExclusions: [],
   deferred: [],
 };
-const host = (await importModule({
-  stdin: {
-    contents: [
-      'export { WorkbenchDeepScanStore } from "./src/deep-scan/store.ts";',
-      'export { DeepScanCoordinator } from "./src/deep-scan/coordinator.ts";',
-      'export { createScanArtifactContext } from "./src/artifact-context.ts";',
-      'export { recordCodexSecurityScanDraftViaWorkbench, recordCodexSecurityWorkerScanDraft } from "./src/artifact-scan-draft.ts";',
-    ].join("\n"),
-    resolveDir: mcpAppRoot,
-  },
-})) as HostModule;
 const {
   WorkbenchDeepScanStore,
   DeepScanCoordinator,
   createScanArtifactContext,
   recordCodexSecurityScanDraftViaWorkbench,
   recordCodexSecurityWorkerScanDraft,
-} = host;
+} = await importDeepScanHost();
 
 test("three Standard scans publish two distinct findings with their original evidence", async (t) => {
   const { run, store, completeScan, runWorkbench } = await createFixture(t, {

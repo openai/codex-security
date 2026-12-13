@@ -279,7 +279,7 @@ async function registeredWorkflow(differentDirectory = false) {
     SystemRoot: process.env["SystemRoot"],
     CODEX_SECURITY_STATE_DIR: join(root, "state"),
   };
-  const workbench = workbenchCommand(() => environment);
+  const workbench = workbenchCommand(environment);
   const registration = await workbench(
     scanRegistrationArguments(repository, localDir),
   );

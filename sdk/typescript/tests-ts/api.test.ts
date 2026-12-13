@@ -1731,7 +1731,7 @@ describe("CodexSecurity orchestration", () => {
         TMP: process.env["TMP"],
         CODEX_SECURITY_STATE_DIR: join(root, "state"),
       };
-      const workbench = workbenchCommand(() => environment);
+      const workbench = workbenchCommand(environment);
       const guardCreated =
         boundary === "fresh guard" || boundary === "empty archive guard";
       const deep = guardCreated || boundary === "before fresh guard";

@@ -65,10 +65,11 @@ async function directories() {
   };
 }
 
-test("Node rerun reads saved recipes and reports unavailable ones", async () => {
+async function savedRecipe(fields: JsonObject) {
   const { root, repository, scanDir, environment } = await directories();
   await mkdir(scanDir, { mode: 0o700 });
-  const saved = await workbenchCommand(() => environment)(
+  const workbench = workbenchCommand(environment);
+  const saved = await workbench(
     workbenchArgs("register-cli-scan", {
       repository,
       scanDir,
@@ -77,11 +78,17 @@ test("Node rerun reads saved recipes and reports unavailable ones", async () => 
         mode: "standard",
         target: { kind: "repository", paths: [] },
         config: {},
-        requiresScanPrompt: true,
+        ...fields,
       }),
     }),
   );
-  const scanId = saved["scanId"] as string;
+  return { root, environment, workbench, scanId: saved["scanId"] as string };
+}
+
+test("Node rerun reads saved recipes and reports unavailable ones", async () => {
+  const { root, environment, scanId } = await savedRecipe({
+    requiresScanPrompt: true,
+  });
   const cli = await buildNodeModule("src/cli.ts");
   const node = nodeCommand().command;
   const rerun = () =>
@@ -115,23 +122,9 @@ test("Node rerun reads saved recipes and reports unavailable ones", async () => 
 test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/flock"))(
   "Node raises a saved budget without discovering any executables",
   async () => {
-    const { root, repository, scanDir, environment } = await directories();
-    await mkdir(scanDir, { mode: 0o700 });
-    const workbench = workbenchCommand(() => environment);
-    const saved = await workbench(
-      workbenchArgs("register-cli-scan", {
-        repository,
-        scanDir,
-        recipeJson: JSON.stringify({
-          repository,
-          mode: "standard",
-          target: { kind: "repository", paths: [] },
-          config: {},
-          maxCostUsd: 1,
-        }),
-      }),
-    );
-    const scanId = saved["scanId"] as string;
+    const { root, environment, workbench, scanId } = await savedRecipe({
+      maxCostUsd: 1,
+    });
     const runtime = await buildNodeModule("src/runtime.ts");
     const script = `
       const [runtime, pluginRoot, ...args] = process.argv.slice(1);
@@ -211,7 +204,7 @@ type Launch = { config: JsonObject; providers: unknown; profile?: string };
 async function campaign(mode: Mode) {
   const dirs = await directories();
   const { root, repository, home, scanDir, environment } = dirs;
-  const command = workbenchCommand(() => environment);
+  const command = workbenchCommand(environment);
   let threads = 0;
   async function run(args: string[], overrides?: JsonObject) {
     const { runCli, stderr } = createCliTest(main);

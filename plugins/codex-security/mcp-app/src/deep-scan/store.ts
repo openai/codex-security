@@ -1,6 +1,7 @@
 import type { DeepScanCommand } from "../workbench/deep-state.js";
 import type { savedScanCommand } from "../workbench-client.js";
-import { workbenchArgs, type WorkbenchFields } from "../workbench-arguments.js";
+import type { WorkbenchFields } from "../workbench-arguments.js";
+import { workbenchRequest } from "../workbench-request.js";
 import { readDeepScanProjectConfig } from "./project-config.js";
 import { bindValidationProviderConfiguration } from "../validation-provider.js";
 import {
@@ -127,7 +128,6 @@ export class WorkbenchDeepScanStore {
   private saved(
     command: DeepScanCommand | "update-progress" | "preserve-scan-results",
     fields: WorkbenchFields & MutationIds,
-    stdin?: string,
   ) {
     const { scanId, workerId } = fields;
     const run = () =>
@@ -137,9 +137,8 @@ export class WorkbenchDeepScanStore {
             command === "update-progress"
               ? { ...fields, ackOnly: true }
               : structuredClone(fields),
-            stdin,
           )
-        : this.runWorkbench(workbenchArgs(command, fields), stdin);
+        : this.runWorkbench(...workbenchRequest(command, fields));
     return command === "get-deep-scan"
       ? run()
       : this.enqueueWrite({ operation: command, scanId, workerId }, run);
@@ -164,7 +163,6 @@ export class WorkbenchDeepScanStore {
     modelThreadId?: string;
     scanRoot: string;
   }): Promise<DeepScanRunState & { validationNotice?: string }> {
-    const userContext = input.userContext;
     const args = {
       threadId: input.threadId,
       modelThreadId: input.modelThreadId,
@@ -173,7 +171,7 @@ export class WorkbenchDeepScanStore {
       projectConfigPath: input.projectConfigPath,
       scope: input.scope || undefined,
       confirmedConcurrentScanId: input.confirmedConcurrentScanIds?.slice(),
-      userContextStdin: Boolean(userContext),
+      userContext: input.userContext || undefined,
       claimToken: input.handoffClaimToken || undefined,
       model: input.model || undefined,
       reasoningEffort: input.reasoningEffort || undefined,
@@ -185,7 +183,7 @@ export class WorkbenchDeepScanStore {
       ...args,
       joinOnly: input.projectConfigPath !== undefined,
     };
-    let result = await this.saved("begin-deep-scan", initial, userContext);
+    let result = await this.saved("begin-deep-scan", initial);
     if (
       input.projectConfigPath !== undefined &&
       typeof result.newScanTarget === "string"
@@ -196,15 +194,11 @@ export class WorkbenchDeepScanStore {
       );
       if (project?.validation)
         validationProviderFromConfiguration(project.validation);
-      result = await this.saved(
-        "begin-deep-scan",
-        {
-          ...args,
-          targetPath: input.scanId ? undefined : result.newScanTarget,
-          deepScanProjectJson: JSON.stringify(project),
-        },
-        userContext,
-      );
+      result = await this.saved("begin-deep-scan", {
+        ...args,
+        targetPath: input.scanId ? undefined : result.newScanTarget,
+        deepScanProjectJson: JSON.stringify(project),
+      });
     }
     if (
       result.confirmationRequired === true &&
