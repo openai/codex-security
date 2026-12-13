@@ -10,7 +10,7 @@ import { transaction } from "./transaction.ts";
 import {
   backfillTargets,
   normalizePreviewIdentities,
-  upgradeLinuxGenerations,
+  upgradeRepositoryGenerations,
 } from "./repository-migrations.ts";
 import { tableColumns } from "./sqlite-rows.ts";
 import { completionKey } from "./scan-summary.ts";
@@ -26,7 +26,7 @@ export interface Migration {
 // A new shared migration can require a data backfill in addition to its SQL.
 // Review each version before letting Node record that it was applied.
 export const migrations: readonly Migration[] = history.filter(
-  ({ version }) => version <= 72 || (version >= 81 && version <= 83),
+  ({ version }) => version <= 72 || (version >= 81 && version <= 84),
 );
 const migration = (version: number) =>
   migrations.find((item) => item.version === version)!;
@@ -263,8 +263,12 @@ export function applyMigrations(
           database,
           repairTargets || !applied.has(67),
         );
-      } else if (item.version === 68 && !applied.has(68)) {
-        upgradeLinuxGenerations(database);
+      } else if (
+        !applied.has(item.version) &&
+        ((item.version === 68 && process.platform === "linux") ||
+          (item.version === 84 && process.platform === "darwin"))
+      ) {
+        upgradeRepositoryGenerations(database);
       } else if ([69, 70, 71, 81, 82, 83].includes(item.version)) {
         // These releases only add columns. Keep partially recorded previews.
         repairSchema(database, item.version);

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, statSync } from "node:fs";
 import { rm } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename, join, resolve, win32 } from "node:path";
 import { test, type TestContext } from "node:test";
 import { historicalTime } from "../src/workbench/completion-time.ts";
 import { scanStartKey } from "../src/workbench/scan-summary.ts";
@@ -86,6 +86,29 @@ async function history(t: TestContext, shared: boolean | "all" = false) {
     findings,
   };
 }
+
+test("Windows scan root matches the directory and descendants across case and separator changes", async (t) => {
+  const { root, db, path } = await history(t);
+  const { listScans } = await importSource("src/workbench/scan-list.ts", {
+    define: { "process.platform": '"win32"' },
+  });
+  if (process.platform !== "win32") t.mock.method(win32, "resolve", resolve);
+  const scanRoot = join(root, "Scan Results");
+  mkdirSync(scanRoot);
+  const update = db.prepare("UPDATE scans SET scan_dir=? WHERE id=?");
+  update.run(scanRoot + "/first", ids[0]);
+  update.run(scanRoot + " Other", ids[1]);
+  update.run(scanRoot, ids[2]);
+  const page = await listScans(path, {
+    scanRoot: join(root, "SCAN RESULTS"),
+    limit: 2,
+  });
+  assert.equal(page.total, 2);
+  assert.deepEqual(
+    page.scans.map((row: { scanId: string }) => row.scanId),
+    [ids[0], ids[2]],
+  );
+});
 
 test("scan, repository and finding search, status and target filters precede pagination", async (t) => {
   const { scans, findings, repositories, db } = await history(t);
