@@ -1,4 +1,5 @@
 import { isSafeNonNegativeInteger, notify } from "./value.js";
+import { isUtf8 } from "node:buffer";
 import { execFile as execFileCallback } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { type BigIntStats, constants, realpathSync } from "node:fs";
@@ -202,8 +203,10 @@ export async function runMultiscan(
   if (!Number.isSafeInteger(options.maxAttempts) || options.maxAttempts < 1) {
     throw new Error("Multiscan max attempts must be a positive integer.");
   }
+  const inventory = await readFile(options.inputPath);
+  if (!isUtf8(inventory)) throw new Error("Multiscan CSV must be valid UTF-8.");
   const tasks = parseInventory(
-    await readFile(options.inputPath, "utf8"),
+    inventory.toString("utf8"),
     dirname(resolveTargetPath(options.inputPath)),
     options.mode,
   );

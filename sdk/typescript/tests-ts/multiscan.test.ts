@@ -618,12 +618,34 @@ second,${source.path},${source.revision}
     },
   );
 
+  test("rejects malformed UTF-8 before recording a bulk scan prompt", async () => {
+    const paths = await fixture();
+    const source = await repository(paths.root, "source");
+    await writeFile(
+      paths.input,
+      Buffer.concat([
+        Buffer.from(
+          `id,repository,revision,prompt\nrepo,${source.path},${source.revision},`,
+        ),
+        Buffer.from("Review café", "latin1"),
+      ]),
+    );
+    const run = mock(completeRun);
+    await expect(runMultiscan(options(paths, client(run)))).rejects.toThrow(
+      "UTF-8",
+    );
+    expect(run).not.toHaveBeenCalled();
+    await expect(access(paths.output)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  });
+
   test("parses quoted CSV fields, embedded delimiters, and Windows line endings", async () => {
     const paths = await fixture();
     const source = await repository(paths.root, "comma, quoted");
     await writeFile(
       paths.input,
-      `\uFEFF" id "," repository "," revision ","scope","mode","prompt","notes"\r\n"payments","${source.path}","${source.revision}","src","deep","Focus on authentication, authorization.","contains ""quotes"""\r\n\r\n`,
+      `\uFEFF" id "," repository "," revision ","scope","mode","prompt","notes"\r\n"payments","${source.path}","${source.revision}","src","deep","Check café, retain \uFFFD.","contains ""quotes"""\r\n\r\n`,
     );
 
     const summary = await runMultiscan(
@@ -633,7 +655,7 @@ second,${source.path},${source.revision}
           expect(scanOptions.target).toEqual([join(repository, "src")]);
           expect(scanOptions.mode).toBe("deep");
           expect(scanOptions.scanPrompt).toBe(
-            "Review boundaries.\n\nFocus on authentication, authorization.",
+            "Review boundaries.\n\nCheck café, retain \uFFFD.",
           );
           expect(scanOptions.postScanPrompt).toBe("Draft confirmed fixes.");
           expect(scanOptions.maxCostUsd).toBe(12.5);
@@ -660,9 +682,7 @@ second,${source.path},${source.revision}
       scanPrompt: "Review boundaries.",
       postScanPrompt: "Draft confirmed fixes.",
       maxCostUsd: 12.5,
-      tasks: [
-        { id: "payments", prompt: "Focus on authentication, authorization." },
-      ],
+      tasks: [{ id: "payments", prompt: "Check café, retain \uFFFD." }],
     });
   });
 
