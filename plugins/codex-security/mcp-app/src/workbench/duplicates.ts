@@ -1,7 +1,7 @@
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { DatabaseSync } from "node:sqlite";
-import { parseJson } from "../helpers/json";
+import { compareCodePoints, escapeNonAscii, parseJson } from "../helpers/json";
 import { iterateRows } from "./sqlite-rows";
 import { writeFindingState } from "./findings";
 import { transaction } from "./transaction";
@@ -184,16 +184,9 @@ export function storeDedupeGroups(
     for (const group of groups) {
       requireSqliteText(group);
       // Durable group IDs use code-point sorting and ASCII-escaped JSON.
-      const findingIds = [...new Set(group)].sort((left, right) =>
-        Buffer.compare(Buffer.from(left), Buffer.from(right)),
-      );
-      const encoded = JSON.stringify(findingIds).replace(
-        /[\u007f-\uffff]/g,
-        (character) =>
-          `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`,
-      );
-      const groupId =
-        "fdg_" + createHash("sha256").update(encoded).digest("hex");
+      const findingIds = [...new Set(group)].sort(compareCodePoints);
+      const encoded = escapeNonAscii(JSON.stringify(findingIds));
+      const groupId = "fdg_" + hash("sha256", encoded);
       insertGroup.run(groupId, timestamp);
       for (const findingId of findingIds) insertMember.run(groupId, findingId);
       stored.set(groupId, {

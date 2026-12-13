@@ -3,7 +3,7 @@ import { isUtf8 } from "node:buffer";
 import { hash } from "node:crypto";
 import { hasRequiredFindingText } from "../contract-values";
 import { isRecord } from "../record";
-import { parseJsonNumbers } from "./json";
+import { jsonFloat, parseJsonNumbers } from "./json";
 
 type Item = Record<string, unknown>;
 type Named = Item & { id: string };
@@ -548,7 +548,7 @@ function strictText(bytes: Buffer) {
   return bytes.toString("utf8");
 }
 
-// Match the existing explorer's json.dumps(..., ensure_ascii=False) output.
+// The explorer preserves insertion order and printable Unicode.
 // Integer tokens are bigints, so 1, 1.0 and large integers stay distinct.
 function modelJson(value: unknown): string {
   if (Array.isArray(value)) return "[" + value.map(modelJson).join(", ") + "]";
@@ -564,11 +564,7 @@ function modelJson(value: unknown): string {
   if (typeof value !== "number") return JSON.stringify(value);
   if (!Number.isFinite(value))
     fail("Out of range float values are not JSON compliant");
-  if (Object.is(value, -0)) return "-0.0";
-  const magnitude = Math.abs(value);
-  if (magnitude >= 1e16 || (magnitude > 0 && magnitude < 1e-4))
-    return value.toExponential().replace(/e-(\d)$/, "e-0$1");
-  return Number.isInteger(value) ? value.toFixed(1) : String(value);
+  return jsonFloat(value);
 }
 
 export function prepareExplorer(modelBytes: Buffer, bytes: Buffer) {

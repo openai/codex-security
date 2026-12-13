@@ -96,7 +96,7 @@ test(
     execFileSync("mkfifo", [join(run.targetPath, "pipe")]);
     for (const [selection, diagnostic] of [
       ["file/child", /ENOTDIR/],
-      ["pipe", /Errno 20/],
+      ["pipe", /Expected a regular file or directory/],
       ["missing", /ENOENT/],
     ] as const) {
       run.includePaths = ["file", selection];

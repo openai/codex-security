@@ -1,3 +1,5 @@
+import { escapeNonAscii, jsonFloat } from "./helpers/json.ts";
+
 // Preserve integral float spellings in retained documents (8.0 versus 8).
 const decimals = new WeakMap<object, Set<string>>();
 export function parseContractJson(bytes: Buffer): unknown {
@@ -19,7 +21,7 @@ export function normalizeIntegerField(row: object, key: string) {
   decimals.get(row)?.delete(key);
 }
 
-// Seal and checkpoint digests bind the exact bytes emitted by json.dumps.
+// Seal and checkpoint digests bind the exact serialized bytes.
 // JSON.stringify would reorder numeric member names after sorting.
 export function contractJson(
   value: unknown,
@@ -40,10 +42,8 @@ export function contractJson(
     if (typeof item === "number") {
       if (!Number.isFinite(item))
         throw new TypeError("Expected a finite JSON number.");
-      if (decimal && Number.isSafeInteger(item))
-        return Object.is(item, -0) ? "-0.0" : String(item) + ".0";
-      if (item && Math.abs(item) < 1e-4)
-        return item.toExponential().replace(/e-(\d)$/u, "e-0$1");
+      if (!Number.isInteger(item) || (decimal && Number.isSafeInteger(item)))
+        return jsonFloat(item);
       return JSON.stringify(item);
     }
     if (item === null || typeof item !== "object") return JSON.stringify(item);
@@ -69,10 +69,7 @@ export function contractJson(
       (array ? "]" : "}")
     );
   }
-  return write(value, 0).replace(
-    /[\u007f-\uffff]/g,
-    (unit) => "\\u" + unit.charCodeAt(0).toString(16).padStart(4, "0"),
-  );
+  return escapeNonAscii(write(value, 0));
 }
 
 export function canonicalManifestBytes(value: unknown): Buffer {

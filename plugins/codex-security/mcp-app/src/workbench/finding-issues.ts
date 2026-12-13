@@ -30,31 +30,22 @@ type Destination = z.infer<typeof sourceSchema>["destination"];
 type Source = Awaited<ReturnType<typeof loadSealedContract>>;
 
 function destinationKey(destination: Destination) {
-  if (!Object.values(destination).every(hasRequiredFindingText))
+  const values = Object.values(destination);
+  if (!values.every(hasRequiredFindingText))
     throw new Error(
       "Finding issue destination fields must be nonempty strings.",
     );
-  requireSqliteText(Object.values(destination));
-  switch (destination.type) {
-    case "linear":
-      return JSON.stringify([
-        destination.type,
-        destination.teamId,
-        destination.projectId ?? null,
-      ]);
-    case "jira":
-      return JSON.stringify([
-        destination.type,
-        destination.cloudId,
-        destination.projectId,
-      ]);
-    default:
-      return JSON.stringify([
-        destination.type,
-        destination.hostname,
-        destination.repository,
-      ]);
-  }
+  requireSqliteText(values);
+  const { type } = destination;
+  if (type === "linear")
+    return JSON.stringify([
+      type,
+      destination.teamId,
+      destination.projectId ?? null,
+    ]);
+  if (type === "jira")
+    return JSON.stringify([type, destination.cloudId, destination.projectId]);
+  return JSON.stringify([type, destination.hostname, destination.repository]);
 }
 
 function requireHistory(db: DatabaseSync, source: Source) {

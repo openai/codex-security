@@ -1,3 +1,4 @@
+import { sortedJson } from "./json.ts";
 import { decodeUtf8 } from "./utf8.ts";
 import {
   lstatSync,
@@ -253,14 +254,6 @@ function fileStat(path: Buffer): Stats | undefined {
   }
 }
 
-function asciiJson(value: string): string {
-  return JSON.stringify(value).replace(
-    /[\u007f-\uffff]/g,
-    (character) =>
-      `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`,
-  );
-}
-
 function directoryEntries(directory: Buffer) {
   return readdirSync(directory, {
     encoding: "buffer",
@@ -404,7 +397,7 @@ export function resolveSecurityMd(
     const source = decodePath(inside(policy, root, "SECURITY.md"))
       .split(sep)
       .join("/");
-    let section = `## SECURITY.md source: ${asciiJson(source)}\n\n${content}`;
+    let section = `## SECURITY.md source: ${sortedJson(source)}\n\n${content}`;
     if (!section.endsWith("\n")) section += "\n";
     sections.push(section);
   }
@@ -443,7 +436,7 @@ export function resolveSecurityMdCommand(
     }
     const repo = parsedPath(values.repo);
     const guidance = values.list
-      ? `[${listSecurityMd(repo, posixHome).map(asciiJson).join(", ")}]\n`
+      ? `${sortedJson(listSecurityMd(repo, posixHome))}\n`
       : resolveSecurityMd(repo, parsedPath(values.scope!), posixHome);
     const outputPath = parsedPath(values.out);
     if (outputPath === "-") {

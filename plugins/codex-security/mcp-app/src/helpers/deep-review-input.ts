@@ -1,11 +1,10 @@
 import {
   argumentsFor,
-  loadRankRows,
+  loadReviewRows,
   print,
   reportCommandError,
-  requireUniquePaths,
   worklistPath,
-  writeRankRows,
+  writeReviewRows,
 } from "./rank-worklists";
 
 export function deepReviewInputCommand(
@@ -22,13 +21,9 @@ export function deepReviewInputCommand(
       );
       return 0;
     }
-    const rows = loadRankRows(worklistPath(values["rank-input"]!, posixHome));
-    requireUniquePaths(rows, "Rank input");
+    const rows = loadReviewRows(worklistPath(values["rank-input"]!, posixHome));
     const output = worklistPath(values.out!, posixHome);
-    writeRankRows(
-      output,
-      rows.map(({ path, area }) => ({ path, area })),
-    );
+    writeReviewRows(output, rows);
     print(`Copied ${rows.length} rows into ${output}`);
     return 0;
   } catch (error) {

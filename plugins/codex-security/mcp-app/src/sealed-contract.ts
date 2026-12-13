@@ -1513,8 +1513,7 @@ async function loadContractValidators(
         profile !== "sdk" &&
           error instanceof ContractValidationError &&
           (error.cause instanceof SyntaxError ||
-            (error.cause instanceof Error &&
-              ("errno" in error.cause || "winerror" in error.cause)))
+            (error.cause instanceof Error && "errno" in error.cause))
           ? escapeControls(message)
           : message,
         { cause: error },

@@ -20,7 +20,7 @@ import {
 import { expandHome } from "./resolve-security-md";
 import { isWithin } from "../trusted-executable";
 import { decodePosixBytes, encodePosixPath } from "./posix-path";
-import { compareCodePoints, stringifyJson } from "./json";
+import { compareCodePoints, escapeNonAscii, stringifyJson } from "./json";
 import {
   argumentsFor,
   print,
@@ -488,10 +488,7 @@ export async function generateInventory(
     .sort((left, right) => compareCodePoints(left.path, right.path))
     .map((row) =>
       Buffer.from(
-        stringifyJson(row, 0).replace(
-          /[\u007f-\uffff]/g,
-          (unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`,
-        ) + (windows ? "\r\n" : "\n"),
+        escapeNonAscii(stringifyJson(row, 0)) + (windows ? "\r\n" : "\n"),
       ),
     );
   if (command === "make-hosted-repo-scope-input") {

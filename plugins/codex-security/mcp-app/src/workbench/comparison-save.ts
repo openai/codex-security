@@ -1,7 +1,7 @@
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { hasRequiredFindingText } from "../contract-values";
-import { compareCodePoints, parseJsonNumbers } from "../helpers/json";
+import { parseJsonNumbers, sortedJson } from "../helpers/json";
 import { isRecord } from "../record";
 import { databaseDecoder } from "./database";
 
@@ -136,32 +136,6 @@ export function validateComparison(
   return payload as Comparison;
 }
 
-// Reverse guards hash these exact bytes. Keep historical spaces, Unicode
-// code point order, decimal spellings and escaped UTF-16 units.
-function sortedJson(value: unknown): string {
-  if (typeof value === "bigint") return String(value);
-  if (typeof value === "number") {
-    if (Object.is(value, -0)) return "-0.0";
-    if (value && (Math.abs(value) < 1e-4 || Math.abs(value) >= 1e16))
-      return value.toExponential().replace(/e-(\d)$/u, "e-0$1");
-    return Number.isInteger(value) ? String(value) + ".0" : String(value);
-  }
-  if (Array.isArray(value)) return "[" + value.map(sortedJson).join(", ") + "]";
-  if (isRecord(value))
-    return (
-      "{" +
-      Object.keys(value)
-        .sort(compareCodePoints)
-        .map((key) => sortedJson(key) + ": " + sortedJson(value[key]))
-        .join(", ") +
-      "}"
-    );
-  return JSON.stringify(value).replace(
-    /[\u007f-\uffff]/g,
-    (char) => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"),
-  );
-}
-
 export function reverseHash(
   database: DatabaseSync,
   beforeId: string,
@@ -174,7 +148,7 @@ export function reverseHash(
     .get(afterId, beforeId);
   if (!row) return;
   const json = databaseDecoder(database).decode(row.result as Uint8Array);
-  return createHash("sha256").update(json).digest("hex");
+  return hash("sha256", json);
 }
 
 export function writeComparison(

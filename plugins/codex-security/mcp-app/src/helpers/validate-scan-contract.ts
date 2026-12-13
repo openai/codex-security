@@ -3,6 +3,7 @@ import { parseArgs } from "node:util";
 import { SealedContractError } from "../contract-values";
 import { loadSealedContract } from "../sealed-contract";
 import { filesystemErrorMessage, resolvedPathText } from "./helper-files";
+import { sortedJson } from "./json";
 import { expandHome } from "./resolve-security-md";
 
 // Rejections may include a public artifact or completion field, never an
@@ -19,16 +20,7 @@ const publicLocations = new Set([
 ]);
 
 function printReceipt(receipt: Record<string, string>) {
-  const pairs = Object.keys(receipt)
-    .sort()
-    .map((key) => JSON.stringify(key) + ": " + JSON.stringify(receipt[key]));
-  const line = "{" + pairs.join(", ") + "}";
-  console.log(
-    line.replace(
-      /[\u007f-\uffff]/g,
-      (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"),
-    ),
-  );
+  console.log(sortedJson(receipt));
 }
 
 export async function validateScanContractCommand(

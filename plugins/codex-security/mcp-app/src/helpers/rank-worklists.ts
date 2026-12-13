@@ -1,5 +1,6 @@
 import { dirname } from "node:path";
 import { parseArgs } from "node:util";
+import { isNonEmptyString } from "../record";
 import {
   filesystemErrorMessage,
   mkdir,
@@ -11,29 +12,17 @@ import { encodePosixPath } from "./posix-path";
 import { compareCodePoints, formatDiagnostic, object, parseJson } from "./json";
 import { expandHome } from "./resolve-security-md";
 
-export interface RankRow {
-  path: string;
-  area: string;
-  preview?: string;
-}
-const blank = (value: string) => value.trim().length === 0;
-function missingNames(
-  expected: Iterable<string>,
-  actual: Iterable<string>,
-): string[] {
-  const present = new Set(actual);
-  return Array.from(expected)
-    .filter((name) => !present.has(name))
-    .sort(compareCodePoints);
-}
+type ReviewRow = { path: string; area: string };
 
-export function loadRankRows(path: string): RankRow[] {
-  const fields = ["path", "area", "preview"];
+export function loadReviewRows(path: string): ReviewRow[] {
+  const fields = ["area", "path", "preview"];
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
   const rows = Array.from(readUtf8Lines(path, "Rank input"), (line, index) => {
     const fail = (message: string): never => {
       throw new Error(`${path}:${index + 1}: ${message}`);
     };
-    if (blank(line)) fail("blank JSONL rows are not allowed");
+    if (!line.trim()) fail("blank JSONL rows are not allowed");
     let row: unknown;
     try {
       row = parseJson(line);
@@ -42,43 +31,32 @@ export function loadRankRows(path: string): RankRow[] {
       throw error;
     }
     if (!object(row)) return fail("expected a JSON object");
-    const actual = Object.keys(row);
-    const missing = missingNames(fields, actual);
-    const unexpected = missingNames(actual, fields);
+    const missing = fields.filter((key) => !Object.hasOwn(row, key));
+    const unexpected = Object.keys(row)
+      .filter((key) => !fields.includes(key))
+      .sort(compareCodePoints);
     const details: string[] = [];
     if (missing.length)
       details.push(`missing fields ${formatDiagnostic(missing)}`);
     if (unexpected.length)
       details.push(`unexpected fields ${formatDiagnostic(unexpected)}`);
     if (details.length) fail(details.join("; "));
-    for (const field of fields) {
-      if (
-        typeof row[field] !== "string" ||
-        (field === "path" && blank(row[field]))
-      )
-        fail(
-          `${field} must be ${field === "path" ? "a non-empty string" : "a string"}`,
-        );
-    }
-    return row as unknown as RankRow;
+    const { path: name, area, preview } = row;
+    if (!isNonEmptyString(name)) return fail("path must be a non-empty string");
+    if (typeof area !== "string") return fail("area must be a string");
+    if (typeof preview !== "string") return fail("preview must be a string");
+    if (seen.has(name)) duplicates.add(name);
+    seen.add(name);
+    return { path: name, area };
   });
+  if (duplicates.size)
+    throw new Error(
+      `Rank input contains duplicate paths: ${formatDiagnostic([...duplicates].sort(compareCodePoints))}`,
+    );
   return rows;
 }
 
-export function requireUniquePaths(rows: RankRow[], label: string): void {
-  const seen = new Set<string>(),
-    duplicates = new Set<string>();
-  for (const row of rows) {
-    if (seen.has(row.path)) duplicates.add(row.path);
-    seen.add(row.path);
-  }
-  if (duplicates.size)
-    throw new Error(
-      `${label} contains duplicate paths: ${formatDiagnostic([...duplicates].sort(compareCodePoints))}`,
-    );
-}
-
-export function writeRankRows(output: string, rows: RankRow[]): void {
+export function writeReviewRows(output: string, rows: ReviewRow[]): void {
   mkdir(dirname(output));
   function* contents(): Iterable<Buffer> {
     for (const row of rows) {

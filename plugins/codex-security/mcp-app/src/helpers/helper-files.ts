@@ -31,7 +31,7 @@ export function defaultPluginRoot() {
 export function filesystemErrorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
   // Keep terminal controls in filesystem diagnostics escaped.
-  return error instanceof Error && ("errno" in error || "winerror" in error)
+  return error instanceof Error && "errno" in error
     ? escapeControls(message)
     : message;
 }

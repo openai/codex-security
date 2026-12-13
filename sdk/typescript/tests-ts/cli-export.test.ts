@@ -818,9 +818,8 @@ describe("CLI", () => {
       const cli = await expectCliExit(2, ["export", scan, "--output", output]);
       expect(cli.stdout).toBe("");
       expect(cli.stderr).toContain(
-        `scan directory ${escaped}: expected an existing non-symlink directory`,
+        `scan directory ${escaped}: expected an existing non-symlink directory: No such file or directory`,
       );
-      expect(cli.stderr).toContain("No such file or directory");
       expect(cli.stderr).not.toMatch(/[\u001b\u009b]/);
       await expect(
         exportArtifact({ source: { directory: scan }, output }),
@@ -843,8 +842,8 @@ describe("CLI", () => {
     ]);
     expect(await readFile(outside, "utf8")).toBe("unchanged\n");
     expect((await lstat(output)).isSymbolicLink()).toBe(true);
-    expect(stderr).toMatch(
-      /codex-security: results\.sarif: (?:expected a regular non-symlink file|\[Errno 22\] scan-local files must not be reparse points)/u,
+    expect(stderr).toContain(
+      "codex-security: results.sarif: expected a regular non-symlink file",
     );
   });
 
