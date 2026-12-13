@@ -309,6 +309,20 @@ test.each(["LE", "BE"] as const)(
 
 test.each([
   [
+    "indented Word XML with a split word and a preserved space",
+    `
+      <w:p>
+        <w:r><w:t>auth</w:t></w:r>
+        <w:r>
+          <w:rPr><w:b/></w:rPr>
+          <w:t>orization</w:t>
+        </w:r>
+        <w:r><w:t xml:space="preserve"> </w:t><w:t>policy</w:t></w:r>
+      </w:p>
+    `,
+    "authorization policy\n",
+  ],
+  [
     "ordinary and positional tabs, breaks, hyphens and paragraph tab stops",
     '<w:p><w:pPr><w:tabs>\n  <w:tab w:val="left" w:pos="1701"/>\n</w:tabs></w:pPr>' +
       '<w:r><w:t>A</w:t><w:br note="x > y"/><w:t>B</w:t><w:br></w:br><w:t>C</w:t><w:cr/>' +
