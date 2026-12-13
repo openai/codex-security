@@ -62,7 +62,16 @@ export async function launchDeepScan<T>(
     git,
   } = inspected;
   const repository = target.targetPath;
-  const existing = existingDeepScan(db, threadId, repository, scope);
+  const pending = () =>
+    args.joinOnly
+      ? { newScanTarget: repository }
+      : concurrentConfirmation(db, args.confirmedConcurrentScanId);
+  // A launch committed between these reads must not prompt its own thread
+  // for permission to run a second scan.
+  const { existing, admission } = transaction(db, "BEGIN", () => {
+    const existing = existingDeepScan(db, threadId, repository, scope);
+    return { existing, admission: existing ? undefined : pending() };
+  });
   if (existing) {
     return transaction(db, "BEGIN IMMEDIATE", () => {
       if (version() !== before) throw new DeepRequiresPython();
@@ -86,11 +95,6 @@ export async function launchDeepScan<T>(
   const userContext = optionalText(args.userContext);
   const projectPath = args.projectConfigPath ?? "";
   const match = [repository, scope, saved(userContext), projectPath, threadId];
-  const pending = () =>
-    args.joinOnly
-      ? { newScanTarget: repository }
-      : concurrentConfirmation(db, args.confirmedConcurrentScanId);
-  const admission = pending();
   if (admission && !db.prepare(`SELECT 1 ${terminal} LIMIT 1`).get(...match))
     return admission;
 
