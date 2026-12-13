@@ -16,8 +16,9 @@ import {
 import { requireEmptyDrafts } from "./deep-coordinator";
 import { unchangedSelection } from "./retained-workers";
 import { observeWorkers, savedWorkers } from "./worker-observation";
-import { publicationWarning } from "./frozen-parent";
+import { publicationWarning, retainedEvidence } from "./frozen-parent";
 import { setupTools } from "./repository-scope";
+import { recoverableReport } from "./scan-manifest";
 import { checkoutFailure } from "./scan-target";
 
 type Row = Record<string, SQLOutputValue>;
@@ -128,6 +129,18 @@ export function recoveryNeeded(database: DatabaseSync, scan: Row) {
     recoverableParent(dir, String(scan.id))
   )
     return true;
+  if (
+    scan.seal_manifest_digest !== null &&
+    !lstatSync(join(dir, "report.md"), { throwIfNoEntry: false })
+  ) {
+    if (unchangedSelection(database, scan, true))
+      return recoverableReport(scan);
+    try {
+      return retainedEvidence(scan)?.replayingRecovery ?? false;
+    } catch {
+      return false;
+    }
+  }
   if (scan.retained_source_digests_json !== null)
     return !unchangedSelection(database, scan);
   const workers = savedWorkers(database, String(scan.id));
