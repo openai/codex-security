@@ -1,5 +1,5 @@
+import { optionalText } from "./scan-text";
 import { randomUUID } from "node:crypto";
-import { realpathSync, statSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
 import { begin, beginRegistered, insertDeepRun } from "./deep-begin";
@@ -10,16 +10,15 @@ import {
   retryScanStart,
 } from "./scan-start";
 import { timestamp, upsert } from "./deep-workers";
-import { captureTarget } from "./registration-target";
+import { targetChanged, captureTarget } from "./registration-target";
 import {
   createScanDirectory,
-  filesystemId,
   insertRunningScan,
   insertWorkspace,
   saved,
 } from "./running-scan";
 import { existingDeepScan, concurrentConfirmation } from "./deep-admission";
-import { deepSetup, inspectSetup, optionalText } from "./setup-inspection";
+import { deepSetup, inspectSetup } from "./setup-inspection";
 import { dataVersion, transaction } from "./transaction";
 
 export const launch = begin.omit({ scanId: true }).extend({
@@ -64,10 +63,7 @@ async function attemptLaunch<T>(
   if (!threadId) throw new Error("thread-id is required.");
   const before = dataVersion(db);
   const checkCurrent = () => {
-    if (before !== dataVersion(db))
-      throw new RetryStart(
-        "The selected scan target changed while the scan was starting. Try again.",
-      );
+    if (before !== dataVersion(db)) throw new RetryStart(targetChanged);
   };
   const inspected = await inspectSetup({ ...args, mode: "deep" }, db);
   const {
@@ -113,17 +109,7 @@ async function attemptLaunch<T>(
   let scanDir: string | undefined;
   try {
     return transaction(db, "BEGIN IMMEDIATE", () => {
-      const metadata = statSync(repository, { bigint: true });
-      if (
-        metadata.dev !== binding.original.dev ||
-        metadata.ino !== binding.original.ino ||
-        !realpathSync
-          .native(repository, { encoding: "buffer" })
-          .equals(Buffer.from(repository))
-      )
-        throw new Error(
-          "The selected scan target changed while the scan was starting. Try again.",
-        );
+      if (!binding.current()) throw new Error(targetChanged);
       // A concurrent launch or checkout repair invalidates the admission and
       // owner checks. Retry through the workbench before publishing any state.
       checkCurrent();
@@ -138,8 +124,8 @@ async function attemptLaunch<T>(
           ...match,
           identity.revision,
           identity.snapshot,
-          filesystemId(metadata.dev),
-          filesystemId(metadata.ino),
+          binding.device,
+          binding.inode,
           threadId,
         );
       if (previous) {

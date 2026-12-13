@@ -1,3 +1,4 @@
+import { optionalText } from "./scan-text";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
 import { parseJson } from "../helpers/json";
@@ -7,7 +8,7 @@ import { timestamp, upsert } from "./deep-workers";
 import { repositoryScope } from "./repository-scope";
 import { saved } from "./running-scan";
 import { targetBinding } from "./workspace-setup";
-import { inspectTarget, deepSetup, optionalText } from "./setup-inspection";
+import { inspectTarget, deepSetup } from "./setup-inspection";
 import { requireModelOwner, scanOwner } from "./scan-owner";
 
 const text = z.string().optional();

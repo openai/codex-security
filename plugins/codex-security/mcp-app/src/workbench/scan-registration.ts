@@ -17,7 +17,11 @@ import { isRecord } from "../record";
 import { withWorkbenchDatabase } from "./database";
 import { expandHome } from "../helpers/resolve-security-md";
 import { registerWorkflowScan } from "./finding-workflow";
-import { captureTarget, selectedDiff } from "./registration-target";
+import {
+  targetChanged,
+  captureTarget,
+  selectedDiff,
+} from "./registration-target";
 import { scanContract } from "./scan-contract";
 import { inspectTarget, resolveScanTarget } from "./setup-inspection";
 import { requireUuid } from "./scan-owner";
@@ -262,10 +266,7 @@ async function register(db: DatabaseSync, args: Registration) {
     args,
     now,
     (archive) => {
-      if (dataVersion(db) !== before)
-        throw new Error(
-          "The selected scan target changed while the scan was starting. Try again.",
-        );
+      if (dataVersion(db) !== before) throw new Error(targetChanged);
       if (parent) {
         const previous = db
           .prepare(

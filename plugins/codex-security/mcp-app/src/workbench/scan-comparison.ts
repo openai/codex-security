@@ -1,3 +1,4 @@
+import * as z from "zod/v4";
 import { lstatSync } from "node:fs";
 import { resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -46,13 +47,13 @@ export type CompareRequest = {
   requireMatches?: boolean;
   includeMatchingInputs?: true | "if-missing" | "always";
 };
-export type SaveRequest = {
-  beforeScanId: string;
-  afterScanId: string;
-  saveIfMissing?: boolean;
-  expectedReverseHash?: string;
-  matchesJson: string;
-};
+export const saveComparisonRequest = z.strictObject({
+  beforeScanId: z.string(),
+  afterScanId: z.string(),
+  matchesJson: z.string(),
+  saveIfMissing: z.boolean().optional(),
+  expectedReverseHash: z.string().optional(),
+});
 
 async function withHistory<T>(
   path: string,
@@ -200,7 +201,10 @@ export async function compareScans(path: string, request: CompareRequest) {
   });
 }
 
-export async function saveScanComparison(path: string, request: SaveRequest) {
+export async function saveScanComparison(
+  path: string,
+  request: z.infer<typeof saveComparisonRequest>,
+) {
   return withHistory(path, async (db) => {
     const { batch, comparisons } = parseComparisons(
       request.beforeScanId,

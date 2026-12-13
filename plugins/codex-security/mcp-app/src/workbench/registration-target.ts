@@ -19,6 +19,9 @@ import {
   requireDiffHead,
 } from "./setup-inspection";
 
+export const targetChanged =
+  "The selected scan target changed while the scan was starting. Try again.";
+
 type Inspection = ReturnType<typeof inspectTarget>;
 type Diff = {
   kind: "range" | "commit" | "working_tree";
@@ -175,8 +178,6 @@ export async function captureTarget(
     ((diff && (await checkout.digest(diff.contentDigest)) !== digest) ||
       !checkout.current())
   )
-    throw new Error(
-      "The selected scan target changed while the scan was starting. Try again.",
-    );
+    throw new Error(targetChanged);
   return { diff, revision, snapshot: diff ? null : (digest ?? null), scopes };
 }

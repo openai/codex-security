@@ -5,7 +5,7 @@ import { mkdir, open } from "node:fs/promises";
 import { sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { openSqliteDatabase, sqliteBusy } from "../sqlite";
-import { scanUuid } from "../workbench-arguments";
+import { requireUuid } from "./scan-owner";
 
 // Use a separate SQLite file per scan so an asynchronous publication can
 // hold an OS lock without blocking unrelated workbench database writes.
@@ -40,8 +40,7 @@ export async function withScanCompletionLock<T>(
   scanId: string,
   action: () => T | Promise<T>,
 ): Promise<T> {
-  const id = scanUuid(scanId);
-  if (!id) throw new Error("scan-id must be a UUID.");
+  const id = requireUuid(scanId, "scan-id");
   const directory = `${stateDirectory}${sep}completion-locks`;
   await mkdir(directory, { recursive: true, mode: 0o700 });
   if (!lstatSync(directory).isDirectory())

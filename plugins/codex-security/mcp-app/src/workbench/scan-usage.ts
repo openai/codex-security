@@ -1,3 +1,4 @@
+import type { RateLimit } from "./usage-schema";
 import { readdirSync, realpathSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -16,6 +17,7 @@ import {
   usageScan,
   type Session,
   type UsageScan,
+  type UsageRequest,
 } from "./usage-graph";
 import { compareTokenQuality } from "./usage-merge";
 import {
@@ -26,16 +28,10 @@ import {
   timestamp,
   uncachedInput,
   UsageError,
-  type RateLimit,
   type Tokens,
 } from "./usage-values";
 
 type Receipt = { tokens: Tokens; updated: bigint };
-type Request = {
-  scanId: string;
-  threadId: string;
-  validationThreadId?: string;
-};
 
 async function workerReceipts(
   state: string,
@@ -139,7 +135,7 @@ function unavailable(
 export async function collectScanUsage(
   db: DatabaseSync,
   state: string,
-  request: Request,
+  request: UsageRequest,
   env: NodeJS.ProcessEnv,
   observed: bigint,
   completedAt?: string,
@@ -337,7 +333,7 @@ export async function readScanUsage(
   const usage = await collectScanUsage(
     db,
     state,
-    payload as Request,
+    payload as UsageRequest,
     process.env,
     BigInt(Date.now()) * 1000n,
   );

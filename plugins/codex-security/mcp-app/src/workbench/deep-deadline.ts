@@ -12,7 +12,6 @@ import {
 } from "../scan-finalization";
 import {
   completionScan,
-  expectedCoverageMode,
   requestedFindingScope,
   verifyManifestBinding,
   workbenchCompletionBinding,
@@ -78,7 +77,7 @@ export async function prepareDeepDeadline(
   const binding = workbenchCompletionBinding(scan, now);
   const options = {
     completionBinding: binding,
-    expectedCoverageMode: expectedCoverageMode(scan),
+    expectedCoverageMode: binding.coverageMode,
     allowMissingWriteups: preserveReduction,
   };
   if (preserveReduction && !(await prepareScanFinalization(dir, options)))

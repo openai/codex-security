@@ -1,3 +1,4 @@
+import { optionalText } from "./scan-text";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { expandHome } from "../helpers/resolve-security-md";
 import { resolvedPathText } from "../helpers/helper-files";
@@ -7,7 +8,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { ancestors } from "../helpers/inventory-paths";
 import { parseJson, requireFiniteNumbers } from "../helpers/json";
 import { withWorkbenchDatabase } from "./database";
-import { gitGeneration } from "./git-generation";
+import { filesystemId, gitGeneration } from "./git-generation";
 import { stableTargetId } from "./repository-migrations";
 import { repositoryOwner } from "./repository-scope";
 import { requireUuid } from "./scan-owner";
@@ -21,7 +22,6 @@ import {
   diffSummary,
   inspectSetup,
   inspectTarget,
-  optionalText,
   type Setup,
 } from "./setup-inspection";
 import { dataVersion, transaction } from "./transaction";
@@ -97,19 +97,25 @@ export function targetBinding(
     );
   }
   const { generation } = owner;
+  function current() {
+    const stat = statSync(path, { bigint: true });
+    return (
+      original.dev === stat.dev &&
+      original.ino === stat.ino &&
+      realpathSync
+        .native(path, { encoding: "buffer" })
+        .equals(Buffer.from(path))
+    );
+  }
   return {
     id,
     generation,
     original,
+    device: filesystemId(original.dev),
+    inode: filesystemId(original.ino),
+    current,
     register(timestamp: string) {
-      const current = statSync(path, { bigint: true });
-      if (
-        original.dev !== current.dev ||
-        original.ino !== current.ino ||
-        !realpathSync
-          .native(path, { encoding: "buffer" })
-          .equals(Buffer.from(path))
-      )
+      if (!current())
         throw new Error(
           "The repository target changed while it was being registered.",
         );

@@ -132,11 +132,6 @@ export function saved(value: unknown) {
   return escapeNonAscii(canonicalJson(value));
 }
 
-export function filesystemId(value: bigint) {
-  const id = BigInt.asUintN(64, value);
-  return id < 1n << 63n ? id : "stat:" + id.toString(16);
-}
-
 export function insertRunningScan(db: DatabaseSync, args: RunningScan) {
   const {
     scanId,
@@ -175,8 +170,8 @@ export function insertRunningScan(db: DatabaseSync, args: RunningScan) {
     repository,
     revision,
     snapshot,
-    filesystemId(binding.original.dev),
-    filesystemId(binding.original.ino),
+    binding.device,
+    binding.inode,
     saved(scopes),
     scope,
     mode,

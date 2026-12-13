@@ -1,3 +1,5 @@
+import * as z from "zod/v4";
+import { stripScanText } from "./scan-text";
 import type { DatabaseSync } from "node:sqlite";
 import { parseJson } from "../helpers/json";
 import {
@@ -7,11 +9,16 @@ import {
 import { selectRow } from "./sqlite-rows";
 import { timestamp } from "./usage-values";
 
-type Credential = {
-  occurrenceId: string;
-  requestId: string;
-  actionToken: string;
-};
+export const credential = z.strictObject({
+  occurrenceId: z.string().transform(stripScanText),
+  requestId: z.guid().toLowerCase(),
+  actionToken: z.guid().toLowerCase(),
+});
+export const action = credential.extend({
+  expectedVersion: z.int().positive(),
+  action: z.enum(["apply", "verify"]),
+});
+type Credential = z.infer<typeof credential>;
 export type Attempt = {
   request_id: string;
   occurrence_id: string;
@@ -159,10 +166,7 @@ function generate(
   return true;
 }
 
-type Action = Credential & {
-  action: "apply" | "verify";
-  expectedVersion: number;
-};
+type Action = z.infer<typeof action>;
 
 // Compute the checkout proof before acquiring the writer lock. The caller
 // rechecks the occurrence and its triage; the update compares the version.

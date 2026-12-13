@@ -1,3 +1,4 @@
+import { optionalText } from "./scan-text";
 import { randomUUID } from "node:crypto";
 import { rmdirSync } from "node:fs";
 import { expandHome } from "../helpers/resolve-security-md";
@@ -10,12 +11,11 @@ import {
   workspaceVersion,
 } from "./deep-admission";
 import { withWorkbenchDatabase } from "./database";
-import { captureTarget } from "./registration-target";
+import { targetChanged, captureTarget } from "./registration-target";
 import {
   createScanDirectory,
   insertRunningScan,
   insertWorkspace,
-  filesystemId,
   diffValues,
 } from "./running-scan";
 import { requireModelOwner, requireUuid, scanOwner } from "./scan-owner";
@@ -23,7 +23,6 @@ import { scanContext } from "./scan-context";
 import {
   inspectSetup,
   inspectTarget,
-  optionalText,
   diffSummary,
   type Setup,
 } from "./setup-inspection";
@@ -74,8 +73,6 @@ export async function retryScanStart<T>(
     }
   }
 }
-const changed =
-  "The selected scan target changed while the scan was starting. Try again.";
 
 export function launchBinding(
   db: DatabaseSync,
@@ -198,8 +195,8 @@ function joinedScan(
       ...diffValues(identity),
       identity.revision,
       identity.snapshot,
-      filesystemId(binding.original.dev),
-      filesystemId(binding.original.ino),
+      binding.device,
+      binding.inode,
       Number(headless),
     );
   if (!row) return;
@@ -207,7 +204,7 @@ function joinedScan(
     row.target_id !== binding.id ||
     row.repository_generation !== binding.generation
   )
-    throw new Error(changed);
+    throw new Error(targetChanged);
   requireModelOwner(scanOwner(db, String(row.id)), thread);
   return String(row.id);
 }
@@ -229,11 +226,6 @@ function context(
   const validation = config ? JSON.parse(String(config)).validation : undefined;
   return async () => {
     const result = await load();
-    if (!result) {
-      if (disposition === "joined")
-        throw new Error("Could not load the selected scan.");
-      throw new Error("Could not load the newly registered scan.");
-    }
     return {
       ...(workspace
         ? result.workspace
@@ -311,7 +303,7 @@ async function start(
       throw new Error(
         "Codex Security setup changed while the scan was starting. Try again.",
       );
-    throw new RetryStart(changed);
+    throw new RetryStart(targetChanged);
   };
   const consent = () => {
     const pending = concurrentConfirmation(db, args.confirmedConcurrentScanId);
@@ -341,7 +333,7 @@ async function start(
         existing.target_id !== binding.id ||
         existing.repository_generation !== binding.generation
       )
-        throw new Error(changed);
+        throw new Error(targetChanged);
       return context(db, String(existing.id), true, "joined");
     }
     if (mode === "deep") {
@@ -383,7 +375,7 @@ async function start(
     // lock while hashing or wait on it after the final snapshot.
     transaction(db, "BEGIN IMMEDIATE", () => {});
     const current = await inspect(db, setup, checkCurrent);
-    if (!sameTarget(selected, current)) throw new Error(changed);
+    if (!sameTarget(selected, current)) throw new Error(targetChanged);
     db.exec("PRAGMA busy_timeout=0");
   }
   let scanDir: string | undefined;
