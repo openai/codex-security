@@ -27,6 +27,13 @@ successful CI for the exact main commit before publication. Title and body edits
 leave source CI running. On an edit, CI checks the source result for the same
 pull request, base, head and test merge. It waits for a running source check and
 reports a verified result, including static checks, through the required checks.
+
+In a GitHub stack, the run title names the stack's destination branch. Each PR
+above the bottom one targets the preceding branch, but GitHub builds its test
+merge on the preceding PR's merge preview. CI verifies that preview and its
+branch tip before reusing checks and again at the final gate. Changing the
+target branch always runs the full suite.
+
 If the PR event reports an older base, CI can verify the edit on a newer test
 merge whose first parent is the current tip of that same branch. A stale merge
 or a retarget with different parents needs a fresh PR event after the merge ref
