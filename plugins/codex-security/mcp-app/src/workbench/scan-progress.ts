@@ -58,6 +58,7 @@ export function scanProgressResult(database: DatabaseSync, scanId: string) {
   return {
     reviewUpdatedAt: String(row.review_updated_at),
     progress: parseJson(String(row.progress_json)) as {
+      updatedAt: string;
       status: string;
       coverage: { filesTotal: number | bigint | null };
     },

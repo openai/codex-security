@@ -293,7 +293,7 @@ export async function loadSealedContract(
 }
 
 /** The Python tracking preflight validates this materialized coverage view for current manifests. */
-function trackingReviewState(scan: ScanManifest["scan"]) {
+export function trackingReviewState(scan: ScanManifest["scan"]) {
   const mode = scan.mode ?? "repository";
   return {
     surfaces: [],

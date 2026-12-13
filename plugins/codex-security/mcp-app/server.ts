@@ -2417,6 +2417,11 @@ function workbench(
   if (
     command === "list-scans" ||
     command === "rename-scan" ||
+    (command === "get-scan" &&
+      fields.modelThreadId === undefined &&
+      fields.contextClaimToken === undefined &&
+      fields.requestId === undefined &&
+      fields.actionToken === undefined) ||
     command === "list-findings" ||
     command === "list-global-findings" ||
     command === "list-repositories" ||
