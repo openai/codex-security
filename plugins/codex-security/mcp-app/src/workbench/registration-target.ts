@@ -76,9 +76,16 @@ export function diffPaths(git: string, root: string, diff: Diff) {
     if (status !== "D") {
       const file = join(root, name);
       const parent = dirname(file);
-      if (resolvedPathText(parent, false) !== parent) return;
-      const entry = lstatSync(file, { throwIfNoEntry: false });
-      if (!entry || entry.isSymbolicLink()) continue;
+      let entry;
+      try {
+        if (resolvedPathText(parent) !== parent) return;
+        entry = lstatSync(file);
+      } catch (error) {
+        // A staged file or one of its parent directories can be gone.
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT" || code === "ENOTDIR") continue;
+        throw error;
+      }
       // Git reports an untracked repository as a single directory. Expand it
       // using its own index and exclusions, including any nested repositories.
       if (entry.isDirectory() && status === "A") {
@@ -129,7 +136,7 @@ export function checkoutSnapshot(inspected: Inspection) {
     digest: (expected?: string) =>
       location
         ? worktreeContentDigest(git, location.root, location.prefix, expected)
-        : directoryContentDigest(targetPath, [], "checkout", git),
+        : directoryContentDigest(targetPath, [], "checkout", git, { expected }),
   };
 }
 

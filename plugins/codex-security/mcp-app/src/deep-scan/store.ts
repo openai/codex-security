@@ -1,3 +1,4 @@
+import { AsyncLock } from "../async-lock.js";
 import type { DeepScanCommand } from "../workbench/deep-state.js";
 import type { savedScanCommand } from "../workbench-client.js";
 import type { WorkbenchFields } from "../workbench-arguments.js";
@@ -117,7 +118,7 @@ function leaseLost(run: DeepScanRunState, lease: Lease) {
 }
 
 export class WorkbenchDeepScanStore {
-  private writeTail: Promise<void> = Promise.resolve();
+  private readonly writes = new AsyncLock();
   private readonly coordinatorLeases = new Map<string, Lease>();
 
   constructor(
@@ -411,20 +412,12 @@ export class WorkbenchDeepScanStore {
     return this.coordinatorLeases.get(scanId)?.generation;
   }
 
-  /**
-   * Run mutations in call order. Callers receive their own operation's result
-   * or error, while the stored tail always resolves so one failed write cannot
-   * prevent later persistence or cleanup from reaching the workbench.
-   *
-   * This orders one Node store instance; SQLite still provides transactions for
-   * other workbench processes. Reads remain concurrent and observe a committed
-   * state before or after each mutation.
-   */
+  // Serialize this store's mutations. Reads and lease renewals remain concurrent.
   private enqueueWrite(
     request: Mutation,
     run: () => Promise<JsonObject>,
   ): Promise<JsonObject> {
-    const operation = this.writeTail.then(async () => {
+    return this.writes.run(async () => {
       try {
         return RETRYABLE_PERSISTENCE_COMMANDS.has(request.operation)
           ? await this.runIdempotentPersistence(request, run)
@@ -444,11 +437,6 @@ export class WorkbenchDeepScanStore {
         throw error;
       }
     });
-    this.writeTail = operation.then(
-      () => undefined,
-      () => undefined,
-    );
-    return operation;
   }
 
   /** Replay only existing, same-identity workbench mutations after transient failures. */

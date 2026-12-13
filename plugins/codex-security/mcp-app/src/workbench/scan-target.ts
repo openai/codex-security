@@ -35,9 +35,9 @@ export function checkoutFailure(
       ? null
       : replaced;
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
+    const { code, errno } = error as NodeJS.ErrnoException;
     if (code === "ENOTDIR") return replaced;
-    if (code === "ENOENT")
+    if (typeof errno === "number")
       return "Remediation is unavailable because the selected checkout is no longer accessible.";
   }
 }

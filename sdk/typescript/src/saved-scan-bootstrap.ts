@@ -343,16 +343,18 @@ function readSnapshot<T>(
   }
 }
 
+// Node 22 truncates raw SQLite text at NUL. Both selectors need the full
+// identity before authorizing tool discovery for a checkout.
+const scanIdentity = "'id', scans.id, 'target_path', scans.target_path";
+
 function exactTargets(
   database: SnapshotDatabase,
   requestedId: string | { workflowId: string },
 ): ScanTarget[] {
-  // Node 22 truncates raw SQLite text at NUL. Read the full identity
-  // before authorizing tool discovery for this checkout.
   function select(where: string, ...parameters: (string | number)[]) {
     return readRows<{ target: string }>(
       database,
-      `SELECT json_object('id', scans.id, 'target_path', scans.target_path) AS target FROM scans ${where}`,
+      `SELECT json_object(${scanIdentity}) AS target FROM scans ${where}`,
       ...parameters,
     ).map(({ target }) => JSON.parse(target) as ScanTarget);
   }
@@ -450,27 +452,26 @@ function readRows<T>(
 
 function completedScans(database: SnapshotDatabase): ScanTarget[] {
   const columns = tableColumns(database, "scans");
-  return readRows<
-    ScanTarget & {
-      updated_at: string;
-      progress_updated_at: string;
-      started_at: string;
-    }
-  >(
+  return readRows<{ target: string }>(
     database,
-    `SELECT scans.id, scans.target_path, scans.updated_at, scans.started_at,
-        progress.updated_at AS progress_updated_at,
-        ${columns.has("repository_generation") ? "scans.repository_generation" : "NULL"} AS repository_generation
+    `SELECT json_object(${scanIdentity},
+        'repository_generation',${columns.has("repository_generation") ? "scans.repository_generation" : "NULL"},
+        'updated', CAST(scans.updated_at AS TEXT),
+        'started', CAST(scans.started_at AS TEXT),
+        'progress', CAST(progress.updated_at AS TEXT)) AS target
       FROM scans JOIN scan_progress AS progress ON progress.scan_id = scans.id
       WHERE scans.status = 'complete' ${columns.has("canceled_at") ? "AND scans.canceled_at IS NULL" : ""}`,
   )
-    .map((scan) => {
-      const updated = timestampOrderKey(scan.updated_at);
-      const progress = timestampOrderKey(scan.progress_updated_at);
+    .map(({ target }) => {
+      const { updated, started, progress, ...scan } = JSON.parse(
+        target,
+      ) as ScanTarget & Record<"updated" | "started" | "progress", string>;
+      const updateKey = timestampOrderKey(updated);
+      const progressKey = timestampOrderKey(progress);
       return {
         ...scan,
-        updatedKey: updated > progress ? updated : progress,
-        startedKey: timestampOrderKey(scan.started_at),
+        updatedKey: updateKey > progressKey ? updateKey : progressKey,
+        startedKey: timestampOrderKey(started),
       };
     })
     .sort(
