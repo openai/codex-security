@@ -26,7 +26,7 @@ import {
   configuredCodexHome,
   environmentEntry,
   readCodexHomeConfig,
-  withoutOpenAiApiKeys,
+  withoutProviderKeys,
 } from "./auth.js";
 import {
   DEFAULT_CODEX_CONFIG,
@@ -763,7 +763,7 @@ export async function withReadOnlyCodex<T>(
           ...codexOptions,
           ...(projectKey && {
             apiKey: undefined,
-            env: withoutOpenAiApiKeys(environment),
+            env: withoutProviderKeys(environment),
           }),
           config: workspacePolicyConfig(
             codexOptions.config,
@@ -1349,7 +1349,7 @@ export async function comparisonEnvironment(
   const effectiveConfig =
     config ?? (await readCodexHomeConfig(environment, signal));
   if (hasCommandAuth(effectiveConfig)) {
-    return withoutOpenAiApiKeys(environment);
+    return withoutProviderKeys(environment);
   }
   const provider = scanModelProvider(effectiveConfig) ?? "openai";
   if (
@@ -1362,7 +1362,7 @@ export async function comparisonEnvironment(
     );
   }
   if (auth === "chatgpt" && !isExternalModelProvider(provider)) {
-    environment = withoutOpenAiApiKeys(environment);
+    environment = withoutProviderKeys(environment);
   }
   if (environmentEntry(environment, "CODEX_SECURITY_SCAN_ID") !== undefined) {
     return environment;
@@ -1381,7 +1381,7 @@ export async function comparisonEnvironment(
     const canonicalCredentialHome = await prepareCredentialHome(source);
     signal?.throwIfAborted();
     const storedEnvironment = {
-      ...withoutCodexHome(withoutOpenAiApiKeys(environment)),
+      ...withoutCodexHome(withoutProviderKeys(environment)),
       CODEX_HOME: canonicalCredentialHome,
     };
     const status = await nativeAccountStatus(
@@ -1392,7 +1392,7 @@ export async function comparisonEnvironment(
     if (status.authenticated) return storedEnvironment;
   }
   if (existsSync(join(home, "auth.json"))) {
-    return withoutOpenAiApiKeys(environment);
+    return withoutProviderKeys(environment);
   }
   return environment;
 }
