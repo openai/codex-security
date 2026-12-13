@@ -321,6 +321,29 @@ test("stack edits verify the previous preview but identify runs by the stack des
     "failed",
   );
   assert.equal(await check([original, original]).check(), "full");
+  const cancelled = {
+    ...original,
+    id: 1,
+    run_number: 4,
+    conclusion: "cancelled",
+    updated_at: "2026-01-01T00:01:00Z",
+  };
+  const replacement = { ...original, created_at: "2026-01-01T00:00:30Z" };
+  const concurrent = check([cancelled, replacement]);
+  assert.equal(await concurrent.check(), 2);
+  await concurrent.finish(2);
+  assert.equal(
+    await check([cancelled, { ...replacement, conclusion: "failure" }]).check(),
+    "failed",
+  );
+  for (const earlier of [
+    { ...cancelled, updated_at: "2026-01-01T00:00:10Z" },
+    { ...cancelled, conclusion: "failure" },
+    { ...cancelled, run_attempt: 2 },
+    { ...cancelled, referenced_workflows: [] },
+    { ...cancelled, pull_requests: [pr] },
+  ])
+    assert.equal(await check([earlier, replacement]).check(), "full");
   assert.equal(await check([original], {}, { retarget: true }).check(), "full");
   assert.equal(
     await check([
