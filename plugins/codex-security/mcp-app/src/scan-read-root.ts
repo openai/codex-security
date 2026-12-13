@@ -86,11 +86,7 @@ function pinDirectory(
   }
 }
 
-function renameInScan(
-  source: string,
-  target: string,
-  locks?: Map<string, number>,
-) {
+function prepareRename(target: string, locks?: Map<string, number>) {
   const parent = dirname(target);
   const directory = locks?.get(parent);
   if (sep === "\\" && locks && directory !== undefined) {
@@ -101,7 +97,6 @@ function renameInScan(
     locks.set(parent, openSync(guard, temporaryFlags | deleteOnClose, 0o600));
     closeSync(directory);
   }
-  renameSync(source, target);
 }
 
 export function scanParentProblem(parent: Stats, uid: number | undefined) {
@@ -336,9 +331,6 @@ export function openScanReadRoot(path: string, readable = false) {
       sharedLocks ??
       (windows && operation !== "read" ? new Map<string, number>() : undefined);
     try {
-      if (locks && !sharedLocks)
-        for (const [name, expected] of [...ancestors].reverse())
-          pinDirectory(name, expected, locks);
       for (const [index, part] of parts.entries()) {
         const info = linux ? identity(parent!) : metadata(current);
         if (!info.isDirectory())
@@ -355,7 +347,13 @@ export function openScanReadRoot(path: string, readable = false) {
           if (process.platform === "darwin" && before.ctimeNs !== info.ctimeNs)
             throw new Error("Scan file parent changed while opening");
         } else parents.push(info);
-        if (locks) pinDirectory(current, info, locks);
+        if (locks) {
+          // An open descendant already prevents Windows from moving its
+          // ancestors. Recheck the chain after locking the scan root without
+          // taking exclusive locks on directories shared with other scans.
+          pinDirectory(current, info, locks);
+          if (index === 0) verify();
+        }
         current = join(linux ? "/proc/self/fd/" + parent : current, part);
         if (index < parts.length - 1) {
           if (
@@ -457,6 +455,7 @@ export function openScanReadRoot(path: string, readable = false) {
             to,
             destination,
             (dst) => {
+              prepareRename(dst, locks);
               const file = withLeaf(from, origin, metadata);
               const output = withLeaf(to, destination, (path) =>
                 lstatSync(path, { throwIfNoEntry: false }),
@@ -464,7 +463,7 @@ export function openScanReadRoot(path: string, readable = false) {
               if (!file.isFile() || (output && !output.isFile()))
                 throw new Error("Expected a regular non-symlink scan file");
               verify();
-              renameInScan(src, dst, locks);
+              renameSync(src, dst);
               verifyIdentity(file, metadata(dst));
               verify();
             },
@@ -562,14 +561,15 @@ export function openScanReadRoot(path: string, readable = false) {
               writeFileSync(fd, contents);
               if (seconds !== undefined) futimesSync(fd, seconds, seconds);
               fsyncSync(fd);
+              prepareRename(leaf, locks);
+              check();
             } finally {
               // MoveFileEx needs the exclusive temporary handle released. Keep
               // the directory chain pinned through rename and cleanup.
               if (windows) closeSync(fd);
             }
-            check();
             checkFile(metadata(temp));
-            renameInScan(temp, leaf, locks);
+            renameSync(temp, leaf);
             checkFile(metadata(leaf));
             verify();
           } finally {

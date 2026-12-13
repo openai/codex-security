@@ -11,7 +11,9 @@ const { openArtifactRoot } = await importSource("src/scan-read-root.ts");
 test("artifact publication holds the destination until replacement completes", async (t) => {
   const dirs = createTemporaryDirectories(true);
   t.after(() => dirs.cleanup());
-  const root = await dirs.create("publication-");
+  const base = await dirs.create("publication-");
+  const root = join(base, "scan");
+  fs.mkdirSync(root);
   const parent = join(root, "artifacts");
   const nested = join(parent, "notes");
   const name = "artifacts/notes/worker.md";
@@ -21,12 +23,18 @@ test("artifact publication holds the destination until replacement completes", a
     reader.publishFile(name, Buffer.from(text), false, undefined, "parent");
   publish("first");
   if (process.platform === "win32") {
+    const sibling = join(base, "other-scan");
+    fs.mkdirSync(sibling);
+    const other = openArtifactRoot(sibling);
+    t.after(() => other.close());
     const rename = fs.renameSync;
     const replace = t.mock.method(
       fs,
       "renameSync",
       (from: string, to: string) => {
-        for (const dir of [root, parent, nested])
+        if (to === join(sibling, "report.md")) return rename(from, to);
+        other.publishFile("report.md", Buffer.from("independent"));
+        for (const dir of [base, root, parent, nested])
           assert.throws(() => rename(dir, dir + ".moved"), {
             code: /^(EBUSY|EPERM|EACCES)$/,
           });
@@ -36,7 +44,10 @@ test("artifact publication holds the destination until replacement completes", a
     syncBuiltinESMExports();
     try {
       publish("updated");
-      assert.equal(replace.mock.callCount(), 1);
+      assert.equal(
+        fs.readFileSync(join(sibling, "report.md"), "utf8"),
+        "independent",
+      );
     } finally {
       replace.mock.restore();
       syncBuiltinESMExports();
