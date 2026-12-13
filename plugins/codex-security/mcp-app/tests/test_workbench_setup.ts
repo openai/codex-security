@@ -308,10 +308,18 @@ test(
     );
     const path = join(state, "workbench.sqlite3");
     const args = { workspaceId: workspace.id, threadId: request.threadId };
-    assert.deepEqual(
-      await workspaceCommand(path, "get-workspace", args),
-      await command("get-workspace", args),
+    const context = join(workspace.results.scanDir, "artifacts", "01_context");
+    await mkdir(context, { recursive: true });
+    const feedback = join(context, "false_positive_feedback.json");
+    await writeFile(feedback, "[]", { mode: 0o600 });
+    const { scanId } = workspace.results;
+    assert.equal(
+      (await command("get-scan", { scanId })).reviewerFeedbackPath,
+      feedback,
     );
+    const saved = await workspaceCommand(path, "get-workspace", args);
+    assert.equal(saved.results.reviewerFeedbackPath, undefined);
+    assert.deepEqual(saved, await command("get-workspace", args));
     await assert.rejects(
       workspaceCommand(path, "get-workspace", {
         ...args,

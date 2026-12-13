@@ -1199,7 +1199,6 @@ export function createCodexSecurityServer(): McpServer {
           registry: deepScanCoordinators,
           store: deepScanStore,
           runWorkbench,
-          savedScanCommand,
           ...modelSettings,
           parentSandbox,
           parentTurn: codexParentTurnFromExtra(extra),
@@ -1935,7 +1934,6 @@ export function createCodexSecurityServer(): McpServer {
   registerFindingIssueTools(server, runWorkbench);
   registerCompactArtifactTools(server, {
     runWorkbench,
-    savedScanCommand,
     threadIdFromExtra,
     pluginRoot: PLUGIN_ROOT,
     resolveScanRoot: scanRoot,

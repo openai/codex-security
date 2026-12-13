@@ -379,7 +379,6 @@ for (const observation of ["checkpoint head", "worker result"]) {
       replaced = true;
     };
     const originalLstat = fsPromises.lstat;
-    const originalReadFile = fsPromises.readFile;
     const originalOpen = fsPromises.open;
     if (observation === "checkpoint head") {
       t.mock.method(fsPromises, "lstat", (async (
@@ -391,15 +390,7 @@ for (const observation of ["checkpoint head", "worker result"]) {
         return metadata;
       }) as typeof fsPromises.lstat);
     } else {
-      // Replace after returning the old file's bytes, for both pathname and
-      // descriptor readers. Its observation time must still belong to those bytes.
-      t.mock.method(fsPromises, "readFile", (async (
-        ...args: Parameters<typeof originalReadFile>
-      ) => {
-        const contents = await originalReadFile(...args);
-        if (args[0] === resultPath) await replaceOnce(resultPath);
-        return contents;
-      }) as typeof fsPromises.readFile);
+      // Replace the path after reading. The timestamp must still belong to those bytes.
       t.mock.method(fsPromises, "open", (async (
         filename: Parameters<typeof originalOpen>[0],
         ...args: [flags: string | number, mode?: string | number]

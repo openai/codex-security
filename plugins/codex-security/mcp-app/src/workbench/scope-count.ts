@@ -1,5 +1,4 @@
 import type { DatabaseSync } from "node:sqlite";
-import { canonicalRoot } from "./deep-workers";
 import { readCompletionFile } from "./completion-binding";
 
 // Bound this optional receipt by the largest JSON the inventory writer
@@ -32,7 +31,6 @@ export function scopeCount(db: DatabaseSync, id: string, dir: string) {
     const max = Math.max(
       ...repositories.map((repo) => maximumLength(id, repo)),
     );
-    canonicalRoot(dir);
     const bytes = readCompletionFile(
       dir,
       "scoped-source-input.receipt.json",

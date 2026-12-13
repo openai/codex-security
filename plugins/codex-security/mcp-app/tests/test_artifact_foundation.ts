@@ -3,7 +3,7 @@ import * as z from "zod/v4";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { readJson } from "./support/json.ts";
 import assert from "node:assert/strict";
-import {
+import fs, {
   chmod,
   mkdir,
   readFile,
@@ -87,7 +87,6 @@ test(async function testScanContext() {
     runWorkbench,
     {
       requireRunning: true,
-      requireClaim: true,
       handoffClaimToken: "fixture-claim",
     },
   );
@@ -96,8 +95,11 @@ test(async function testScanContext() {
   assert.deepEqual(bound.targetContract, contract);
 
   await assert.rejects(
+    contextApi.createScanArtifactContext(scanId, runWorkbench),
+    /requires its current continuation claim/,
+  );
+  await assert.rejects(
     contextApi.createScanArtifactContext(scanId, runWorkbench, {
-      requireClaim: true,
       handoffClaimToken: "different-claim",
     }),
     /different continuation/,
@@ -216,7 +218,7 @@ test("competing ledger replacements publish complete rows despite a stale lock",
   );
 });
 
-test(async function testUnsafeArtifacts() {
+test(async function testUnsafeArtifacts(t) {
   for (const components of [
     [],
     ["..", "outside.json"],
@@ -260,6 +262,21 @@ test(async function testUnsafeArtifacts() {
     await readFile(outsideFile, "utf8"),
     "outside remains unchanged\n",
   );
+
+  if (process.platform === "linux" || process.platform === "darwin") {
+    const file = path.join(context.root, "swapped.json");
+    await writeFile(file, "initial");
+    const { open } = fs;
+    t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
+      await fs.rename(linkedFile, file);
+      return open(...args);
+    });
+    await assert.rejects(
+      io.readArtifactText(context, ["swapped.json"], "scan_manifest"),
+      /cannot be read/,
+    );
+    assert.equal(await fs.readlink(file), outsideFile);
+  }
 
   const linkedRoot = path.join(fixture, "linked-root");
   await symlink(context.root, linkedRoot);

@@ -34,16 +34,9 @@ const discoveryComponents = ["artifacts", "02_discovery"] as const;
 const discoveryLabel = "discovery candidates";
 const definitions =
   artifactSchemaDocuments["definitions/discovery-candidate"].$defs;
-export type RawDiscoveryLocationRole = z.infer<typeof definitions.locationRole>;
-export type RawDiscoveryLocation = z.infer<
-  typeof definitions.rawDiscoveryLocation
->;
-export type RawDiscoveryCandidate = z.infer<
-  typeof definitions.rawDiscoveryCandidate
->;
-export const compactDiscoveryCandidateSchema = definitions.discoveryCandidate;
+type RawDiscoveryCandidate = z.infer<typeof definitions.rawDiscoveryCandidate>;
 export type CompactDiscoveryCandidate = z.infer<
-  typeof compactDiscoveryCandidateSchema
+  typeof definitions.discoveryCandidate
 >;
 export const {
   workbenchRecordDiscoveryCandidatesInput:
@@ -237,7 +230,7 @@ export async function listCodexSecurityCandidates(
     context,
     [...discoveryComponents, "candidate_ledger.jsonl"],
     discoveryLabel,
-    compactDiscoveryCandidateSchema,
+    definitions.discoveryCandidate,
   );
   return paginateArtifactRows(rows, input, discoveryLabel);
 }

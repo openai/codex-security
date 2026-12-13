@@ -1,7 +1,5 @@
 import type { z } from "zod";
-import type { candidateSchemaV1 } from "../deep-scan/artifact-contracts.js";
 import { artifactSchemaDocuments } from "../artifact-contracts.js";
-import { discoveryLocationRoles } from "../discovery-location-roles.js";
 import { isRecord as object } from "../record.js";
 import { decodeUtf8 } from "./utf8";
 import { createHash } from "node:crypto";
@@ -16,14 +14,17 @@ import { stat, windows } from "./inventory-paths";
 import { decodePosixBytes } from "./posix-path";
 import { expandHome, windowsRelativePath } from "./resolve-security-md";
 
-const roles: readonly string[] = discoveryLocationRoles;
-const { discoveryCandidate, rawDiscoveryLocation } =
+const { discoveryCandidate, rawDiscoveryCandidate, rawDiscoveryLocation } =
   artifactSchemaDocuments["definitions/discovery-candidate"].$defs;
+const roles: readonly string[] = rawDiscoveryLocation.shape.role.options;
 const fields = new Set(Object.keys(discoveryCandidate.shape));
 const locationFields = new Set(Object.keys(rawDiscoveryLocation.shape));
 const jsonFields = [...fields, ...locationFields].sort();
 type Row = Record<string, unknown>;
-type Candidate = Omit<z.infer<typeof candidateSchemaV1>, "candidate_id">;
+type Candidate = Pick<
+  z.infer<typeof discoveryCandidate>,
+  keyof typeof rawDiscoveryCandidate.shape
+>;
 type Location = Candidate["locations"][number];
 
 function compare(left: string, right: string): number {

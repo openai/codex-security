@@ -127,7 +127,14 @@ test(
       await compare(triage, closed);
       await compare(triage, closed);
       await compare(generate, request, /Reopen this finding/);
+      for (const db of both) db.exec("UPDATE scans SET status='failed'");
       await compare(triage, { status: "open" });
+      await compare(generate, request, /successfully completed scans/);
+      assert.equal(
+        native.prepare("SELECT 1 FROM finding_remediation_attempts").get(),
+        undefined,
+      );
+      for (const db of both) db.exec("UPDATE scans SET status='complete'");
       await compare(generate, request);
       await compare(cancel, retry, /different action token/);
       await compare(cancel, request);

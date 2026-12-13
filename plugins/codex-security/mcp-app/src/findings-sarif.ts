@@ -5,24 +5,12 @@ import {
   explicitCandidateId,
   primaryLocation,
 } from "./contract-values.js";
-import type {
-  Finding,
-  FindingLocation,
-  SeverityLevel,
-  FindingsDocument,
-  ScanManifest,
-} from "./models.js";
+import type { Finding, SeverityLevel } from "./models.js";
+import type { loadSealedContract } from "./sealed-contract.js";
+import { sarifSourceHashes } from "./sarif-source.js";
 import { asRecord, isRecord } from "./record.js";
 
 type DecimalFields = ReadonlyMap<object, ReadonlySet<string>>;
-interface SealedFindingsExport {
-  manifest: ScanManifest;
-  findings: FindingsDocument;
-  mode: string;
-  decimalFields: DecimalFields;
-  deferredCount: number | undefined;
-  deferredReasons: string[];
-}
 
 const severityDefaults: Record<
   SeverityLevel,
@@ -252,19 +240,23 @@ function result(
   };
 }
 
-/** Project a validated, sealed scan without reading anything from its target. */
-export function findingsSarif(
+export async function findingsSarif(
   {
-    manifest,
-    findings,
-    mode,
+    contract: { manifest, findings, mode },
     decimalFields,
     deferredReasons,
-    deferredCount,
-  }: SealedFindingsExport,
+  }: Awaited<ReturnType<typeof loadSealedContract>>,
   savedDeferredCount?: number,
-  lineHashes?: ReadonlyMap<FindingLocation, string>,
-): Buffer {
+  sourceRoot?: Buffer,
+  signal?: AbortSignal,
+): Promise<Buffer> {
+  const lineHashes = sourceRoot
+    ? await sarifSourceHashes(
+        sourceRoot,
+        findings.findings.map(primaryLocation),
+        signal,
+      )
+    : undefined;
   const { scan } = manifest;
   const { target } = scan;
   const ordered = [...findings.findings].sort((a, b) =>
@@ -287,7 +279,10 @@ export function findingsSarif(
 
   const executionSuccessful = scan.status === "completed";
   const messages = [...deferredReasons];
-  const count = deferredCount ?? savedDeferredCount;
+  // Legacy external coverage already lists each deferred reason.
+  const count = scan.coverageRef
+    ? 0
+    : (scan.review?.deferredCount ?? savedDeferredCount);
   if (count) messages.push(`Deferred review items: ${count}`);
   for (const warning of scan.warnings ?? [])
     if (!messages.includes(warning)) messages.push(warning);

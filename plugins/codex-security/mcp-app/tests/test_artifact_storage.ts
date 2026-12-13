@@ -191,7 +191,6 @@ test("supplemental writes respect reserved files and a sealed scan awaiting acce
   );
   const admitted = await createScanArtifactContext(scanId, workbench, {
     requireRunning: true,
-    requireClaim: true,
     handoffClaimToken,
   });
   workbench(["prepare-scan-completion", ...credentials]);

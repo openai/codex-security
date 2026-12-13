@@ -406,9 +406,7 @@ export async function workspaceCommand(
     }
     if (typeof prepared !== "function") {
       if (!("saved" in prepared)) return prepared;
-      const files = await prepared.saved.loadFiles();
-      if (!files) throw new Error("Could not load the saved scan files.");
-      const results = { ...prepared.saved.result, ...files };
+      const { results } = await prepared.saved.load();
       requireFiniteNumbers(results);
       return {
         ...prepared.workspace,

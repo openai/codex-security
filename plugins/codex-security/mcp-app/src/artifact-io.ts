@@ -1,3 +1,4 @@
+import { fileFlags } from "./scan-read-root.js";
 import { canonicalDirectory } from "./artifact-context.js";
 import type { ZodType, ZodError } from "zod/v4";
 import { randomUUID } from "node:crypto";
@@ -47,15 +48,8 @@ export async function readArtifactText(
   components: readonly string[],
   label: string,
 ): Promise<string> {
-  const canonical = await artifactSourcePath(context, components, label);
-  try {
-    return await fs.readFile(canonical, "utf8");
-  } catch (error) {
-    throw new Error(
-      `${label}: the requested artifact cannot be read: ${error instanceof Error ? error.message : String(error)}`,
-      { cause: error },
-    );
-  }
+  return (await readArtifactTextWithMetadata(context, components, label))
+    .contents;
 }
 
 export async function readArtifactTextWithMetadata(
@@ -65,8 +59,10 @@ export async function readArtifactTextWithMetadata(
 ): Promise<{ contents: string; modifiedMs: number }> {
   const canonical = await artifactSourcePath(context, components, label);
   try {
-    const handle = await fs.open(canonical, "r");
+    const handle = await fs.open(canonical, fileFlags);
     try {
+      if (!(await handle.stat()).isFile())
+        throw new Error("Expected a regular artifact file.");
       const contents = await handle.readFile("utf8");
       const metadata = await handle.stat();
       return { contents, modifiedMs: Number(metadata.mtimeMs) };

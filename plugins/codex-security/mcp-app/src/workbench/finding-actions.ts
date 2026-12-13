@@ -21,6 +21,7 @@ import {
   requireOpen,
   updateClaim,
 } from "./remediation-requests";
+import { remediationStatusError } from "./scan-availability";
 import { scanContext } from "./scan-context";
 import { stripScanText } from "./scan-text";
 
@@ -87,48 +88,26 @@ async function setTriage(
       if (!proof) throw new Error("Could not verify the remediation checkout.");
     }
   }
+  const decision = { id, status, reason, note, time };
   database
     .prepare(
       `
     INSERT INTO finding_decisions(id,occurrence_id,status,close_reason,note,created_at)
-    SELECT ?,?,?,?,?,? WHERE NOT EXISTS (
-      SELECT 1 FROM finding_triage WHERE occurrence_id=? AND status=? AND close_reason IS ? AND note IS ?
+    SELECT :decisionId,:id,:status,:reason,:note,:time WHERE NOT EXISTS (
+      SELECT 1 FROM finding_triage WHERE occurrence_id=:id AND status=:status AND close_reason IS :reason AND note IS :note
     )
   `,
     )
-    .run(
-      randomUUID(),
-      id,
-      status,
-      reason,
-      note,
-      time,
-      id,
-      status,
-      reason,
-      note,
-    );
+    .run({ ...decision, decisionId: randomUUID() });
   database
     .prepare(
       `
     INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at)
-    VALUES (?,?,?,?,?) ON CONFLICT(occurrence_id) DO UPDATE SET status=excluded.status,
+    VALUES (:id,:status,:reason,:note,:time) ON CONFLICT(occurrence_id) DO UPDATE SET status=excluded.status,
       close_reason=excluded.close_reason,note=excluded.note,updated_at=excluded.updated_at
   `,
     )
-    .run(id, status, reason, note, time);
-  return true;
-}
-
-function scanForOccurrence(database: DatabaseSync, id: string) {
-  if (!id) throw new Error("occurrence-id is required.");
-  if ([...id].length > 256)
-    throw new Error("Text value must be no longer than 256 characters.");
-  const row = database
-    .prepare("SELECT scan_id FROM finding_occurrences WHERE id=?")
-    .get(id);
-  if (!row) throw new Error("Codex Security finding occurrence not found.");
-  return String(row.scan_id);
+    .run(decision);
 }
 
 export async function findingAction(
@@ -154,7 +133,24 @@ export async function findingAction(
   requireSqliteText([id, note]);
   const database = await openWorkbenchDatabase(path);
   try {
-    const scanId = scanForOccurrence(database, id);
+    if (!id) throw new Error("occurrence-id is required.");
+    if ([...id].length > 256)
+      throw new Error("Text value must be no longer than 256 characters.");
+    const occurrence = database.prepare(`
+      SELECT json_quote(o.scan_id) AS owner, s.status='complete' AS complete
+      FROM finding_occurrences o JOIN scans s ON s.id=o.scan_id WHERE o.id=?
+    `);
+    function scanForOccurrence(expected?: string) {
+      const row = occurrence.get(id);
+      if (!row) throw new Error("Codex Security finding occurrence not found.");
+      const owner = JSON.parse(String(row.owner)) as string;
+      if (expected !== undefined && owner !== expected)
+        throw new Error("The finding occurrence changed during this action.");
+      if (command !== "set-finding-triage" && !row.complete)
+        throw new Error(remediationStatusError);
+      return owner;
+    }
+    const scanId = scanForOccurrence();
     const worker =
       "state" in request
         ? await prepareWorker(database, scanId, request)
@@ -175,8 +171,7 @@ export async function findingAction(
     try {
       database.exec("BEGIN IMMEDIATE");
       active = true;
-      if (scanForOccurrence(database, id) !== scanId)
-        throw new Error("The finding occurrence changed during this action.");
+      scanForOccurrence(scanId);
       const time = new Date().toISOString();
       if ("status" in request) {
         await setTriage(database, scanId, request, note, time);

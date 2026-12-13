@@ -315,22 +315,14 @@ async function transition(
   }
   const workspace = workspaceState(database, String(row.workspace_id));
   if (!scan.active) return workspace;
-  const saved = scanResult(
-    database,
-    scan.active,
-    undefined,
-    undefined,
-    pluginRoot,
-  );
+  const saved = scanResult(database, scan.active, pluginRoot);
   if (!saved || saved.scan.workspace_id !== row.workspace_id)
     throw new Error("Codex Security scan not found.");
-  const files = await saved.loadFiles();
-  if (!files) return;
-  const { reviewerFeedbackPath, coverage, ...artifacts } = files;
+  const { results } = await saved.load();
   return {
     ...workspace,
-    userContext: saved.result.userContext,
-    results: { ...saved.result, ...artifacts },
+    userContext: results.userContext,
+    results,
   };
 }
 

@@ -14,7 +14,6 @@ import {
 import {
   deriveFindingIdentity,
   portableRelativePath,
-  primaryLocation,
   safeRelativePath,
   SealedContractError,
 } from "./contract-values";
@@ -28,7 +27,6 @@ import type {
   ScanManifest,
 } from "./models";
 import { asRecord, isRecord } from "./record";
-import { sarifSourceHashes } from "./sarif-source";
 import { openScanReadRoot, restoreScanArtifact } from "./scan-read-root";
 import { scanReport } from "./scan-report";
 import {
@@ -640,7 +638,6 @@ async function publishProjections(
   warnings?: string[],
 ) {
   const { scanDir, manifest, identity, pluginRoot } = prepared;
-  const { scan } = manifest;
   const sarif = "exports/results.sarif";
   try {
     if (!sealedOutput(root, prepared, sarif)) {
@@ -650,33 +647,15 @@ async function publishProjections(
         if (!statSync(source).isDirectory())
           throw new Error("source root: expected an existing directory");
       }
-      const { contract, decimalFields, deferredReasons } =
-        await loadSealedContract(scanDir, {
-          profile: "findings-export",
-          findingsFormat: "sarif",
-          pluginRoot,
-          schemaDirectory: prepared.schemaDirectory,
-        });
-      const hashes =
-        source &&
-        (await sarifSourceHashes(
-          source,
-          contract.findings.findings.map(primaryLocation),
-        ));
+      const sealed = await loadSealedContract(scanDir, {
+        profile: "findings-export",
+        findingsFormat: "sarif",
+        pluginRoot,
+        schemaDirectory: prepared.schemaDirectory,
+      });
+      const contents = await findingsSarif(sealed, undefined, source);
       assertIdentity(root, identity);
-      root.publishFile(
-        sarif,
-        findingsSarif(
-          {
-            ...contract,
-            decimalFields,
-            deferredReasons,
-            deferredCount: scan.coverageRef ? 0 : scan.review?.deferredCount,
-          },
-          undefined,
-          hashes,
-        ),
-      );
+      root.publishFile(sarif, contents);
     }
   } catch (error) {
     warn(

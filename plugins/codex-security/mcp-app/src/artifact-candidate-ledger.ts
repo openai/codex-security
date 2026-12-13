@@ -1,6 +1,5 @@
 import { asRecord } from "./record.js";
 import type * as z from "zod/v4";
-import { candidateSchemaV1 } from "./deep-scan/artifact-contracts.js";
 import {
   artifactDestination,
   readArtifactJsonl,
@@ -163,7 +162,21 @@ const components = [
   "02_discovery",
   "candidate_ledger.jsonl",
 ] as const;
-const rowSchema = candidateSchemaV1.passthrough();
+const { discoveryCandidate, normalizedDiscoveryLocation } =
+  artifactSchemaDocuments["definitions/discovery-candidate"].$defs;
+const rowSchema = discoveryCandidate.extend({
+  candidate_id: discoveryCandidate.shape.candidate_id.regex(
+    /\S/u,
+    "Must contain non-whitespace text",
+  ),
+  locations: normalizedDiscoveryLocation
+    .refine(({ start_line, end_line }) => end_line >= start_line, {
+      message: "end_line must be greater than or equal to start_line",
+      path: ["end_line"],
+    })
+    .array()
+    .min(1),
+});
 
 async function readCandidateLedger(
   context: ArtifactContext,

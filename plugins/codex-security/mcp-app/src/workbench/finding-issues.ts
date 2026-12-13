@@ -13,6 +13,7 @@ import {
   withReadOnlyDatabase,
 } from "./database";
 import { canonicalRoot, timestamp } from "./deep-workers";
+import { iterateRows } from "./sqlite-rows";
 import { openScanReadRoot } from "../scan-read-root";
 import { verifySeal } from "./save-reviewed-patch";
 import { transaction } from "./transaction";
@@ -107,21 +108,17 @@ function requireHistory(db: DatabaseSync, source: Source) {
   const expected = new Map(
     source.contract.findings.findings.map((f) => [f.occurrenceId, f.findingId]),
   );
-  const rows = db
-    .prepare(
-      "SELECT json_array(id, finding_id) AS pair FROM finding_occurrences WHERE scan_id=?",
-    )
-    .all(scanId);
-  if (
-    rows.length !== expected.size ||
-    rows.some((row) => {
-      const [id, findingId] = JSON.parse(String(row.pair));
-      return expected.get(id) !== findingId;
-    })
-  )
-    throw new Error(
-      "The completed scan findings do not exactly match local Codex Security scan history.",
-    );
+  const mismatch =
+    "The completed scan findings do not exactly match local Codex Security scan history.";
+  const rows = db.prepare(
+    "SELECT json_array(id, finding_id) AS pair FROM finding_occurrences WHERE scan_id=?",
+  );
+  for (const row of iterateRows(rows, [scanId])) {
+    const [id, findingId] = JSON.parse(String(row.pair));
+    if (expected.get(id) !== findingId) throw new Error(mismatch);
+    expected.delete(id);
+  }
+  if (expected.size) throw new Error(mismatch);
 }
 
 // SQLite's JSON encoding preserves embedded NULs in tracker IDs and URLs.

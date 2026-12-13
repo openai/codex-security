@@ -28,9 +28,11 @@ function currentRevision(database: DatabaseSync, scan: Row) {
   return head.status === 0 ? head.stdout.toString().trimEnd() : "unversioned";
 }
 
+export const remediationStatusError =
+  "Remediation is available only for successfully completed scans.";
+
 export function remediationReason(database: DatabaseSync, scan: Row) {
-  if (scan.status !== "complete")
-    return "Remediation is available only for successfully completed scans.";
+  if (scan.status !== "complete") return remediationStatusError;
   const path = String(scan.target_path);
   const failure = checkoutFailure(path, scan.target_inode, scan.target_device);
   if (failure !== null) return failure;

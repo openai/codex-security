@@ -1,5 +1,4 @@
 import { threatModelSchemas } from "./threat-model-schema.ts";
-import { discoveryLocationRoles } from "./discovery-location-roles.js";
 import * as z from "zod/v4";
 import { findingDetailSchemas } from "./finding-detail-schemas.ts";
 
@@ -56,7 +55,15 @@ const cweId = z
   .string()
   .regex(new RegExp("^\\s*[Cc][Ww][Ee]-0*[1-9][0-9]*\\s*$"));
 
-const locationRole = z.enum(discoveryLocationRoles);
+const locationRole = z.enum([
+  "entrypoint",
+  "entrypoint/wrapper",
+  "source",
+  "root_control",
+  "sink",
+  "concrete_implementation",
+  "evidence",
+]);
 
 const rawDiscoveryLocation = z.strictObject({
   path: nonEmptyTextWithoutMinimum,

@@ -438,6 +438,13 @@ test("a partial selection still requires every sealed occurrence in local histor
   expect(f.sql("SELECT external_id FROM finding_issue_receipts")).toEqual([
     { external_id: first.issueIdentifier },
   ]);
+  // A damaged index can repeat one occurrence in place of its missing sibling.
+  f.sql("ALTER TABLE finding_occurrences RENAME TO remaining");
+  f.sql(`CREATE TABLE finding_occurrences AS
+    SELECT * FROM remaining UNION ALL SELECT * FROM remaining`);
+  await expect(f.inspect(selected)).rejects.toThrow(
+    "do not exactly match local",
+  );
 });
 
 test("a conflicting second issue rolls back the first accepted receipt", async () => {

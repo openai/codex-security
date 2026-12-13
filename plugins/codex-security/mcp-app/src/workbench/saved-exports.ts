@@ -246,12 +246,12 @@ export async function savedExport(
         )
         .get(scan.workspace_id);
       const active = owner && JSON.parse(String(owner.id));
-      const saved = scanResult(db, id, undefined, undefined, pluginRoot);
+      const saved = scanResult(db, id, pluginRoot);
       const selected =
         active === id
           ? saved
           : typeof active === "string"
-            ? scanResult(db, active, undefined, undefined, pluginRoot)
+            ? scanResult(db, active, pluginRoot)
             : undefined;
       if (
         !saved ||
@@ -266,18 +266,11 @@ export async function savedExport(
         rows: format === "csv" ? indexedRows(db, id) : [],
       };
     });
-    const result = async (
-      snapshot: NonNullable<ReturnType<typeof scanResult>>,
-    ) => {
-      const files = await snapshot.loadFiles();
-      const { reviewerFeedbackPath, coverage, ...artifacts } = files;
-      return { ...snapshot.result, ...artifacts };
-    };
-    const current = await result(context.saved);
+    const current = (await context.saved.load()).results;
     const results =
       context.saved === context.selected
         ? current
-        : await result(context.selected);
+        : (await context.selected.load()).results;
     const response = {
       scan: current,
       workspace: {
@@ -305,14 +298,14 @@ export async function savedExport(
       );
       return { ...response, export: { artifact, format, path: output } };
     }
-    const { contract, scanIdentity, decimalFields, deferredReasons } =
-      await loadSealedContract(dir, {
-        pluginRoot,
-        expectedScanId: id,
-        expectedManifestDigest: digest,
-        profile: "findings-export",
-        findingsFormat: format,
-      });
+    const sealed = await loadSealedContract(dir, {
+      pluginRoot,
+      expectedScanId: id,
+      expectedManifestDigest: digest,
+      profile: "findings-export",
+      findingsFormat: format,
+    });
+    const { contract, scanIdentity } = sealed;
     if (!scanIdentity || contract.mode !== expectedCoverageMode(scan))
       throw new Error(
         "Saved scan coverage does not match the registered mode.",
@@ -330,15 +323,7 @@ export async function savedExport(
         scanIdentity,
       );
     if (format === "sarif") {
-      const contents = findingsSarif(
-        {
-          ...contract,
-          deferredReasons,
-          decimalFields,
-          deferredCount: body.coverageRef ? 0 : body.review?.deferredCount,
-        },
-        savedCount,
-      );
+      const contents = await findingsSarif(sealed, savedCount);
       publish(dir, format, contents, manifest, digest, scanIdentity);
       response.scan.artifacts = {
         ...response.scan.artifacts,

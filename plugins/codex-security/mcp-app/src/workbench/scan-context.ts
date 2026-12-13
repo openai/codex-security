@@ -122,9 +122,9 @@ export type ScanContextRequest = {
 export function scanResult(
   database: DatabaseSync,
   scanId: string,
+  pluginRoot?: string,
   occurrenceId?: string,
   includeCoverageDetails?: boolean,
-  pluginRoot?: string,
 ) {
   const row = database
     .prepare(`SELECT ${scanColumns} FROM scans WHERE id=?`)
@@ -189,7 +189,15 @@ export function scanResult(
     includeCoverageDetails,
     pluginRoot,
   );
-  return { scan, result, recipe, loadFiles };
+  const load = async () => {
+    const { coverage, reviewerFeedbackPath, ...artifacts } = await loadFiles();
+    return {
+      results: { ...result, ...artifacts },
+      coverage,
+      reviewerFeedbackPath,
+    };
+  };
+  return { scan, recipe, load };
 }
 
 export async function getScan(
@@ -252,30 +260,28 @@ export function scanContext(
   const saved = scanResult(
     database,
     scanId,
+    pluginRoot,
     occurrenceId,
     includeCoverageDetails,
-    pluginRoot,
   );
   if (!saved) return;
   const others = otherRunningDeepScans(database, scanId);
   const workspace = workspaceState(database, String(saved.scan.workspace_id));
-  const { scan, result, loadFiles, recipe } = saved;
+  const { scan, recipe, load } = saved;
   return async () => {
-    const files = await loadFiles();
-    const { coverage, reviewerFeedbackPath, ...artifacts } = files;
-    const full = { ...result, ...artifacts };
-    const filesTotal = result.progress.coverage.filesTotal;
+    const { results, coverage, reviewerFeedbackPath } = await load();
+    const filesTotal = results.progress.coverage.filesTotal;
     const context = {
       otherRunningDeepScans: others,
       ...(reviewerFeedbackPath ? { reviewerFeedbackPath } : {}),
       ...(includeCoverageDetails !== undefined &&
-      result.progress.status === "running" &&
+      results.progress.status === "running" &&
       scan.investigation_policy !== null
         ? { investigationPolicy: scan.investigation_policy }
         : {}),
       ...(recipe ? { recipe, parentScanId: scan.parent_scan_id } : {}),
       scan: {
-        ...full,
+        ...results,
         ...(coverage === undefined ? {} : { coverage }),
         ...(includeCoverageDetails &&
         scan.status === "complete" &&
@@ -288,15 +294,15 @@ export function scanContext(
       },
       workspace: {
         ...workspace,
-        userContext: result.userContext,
+        userContext: results.userContext,
         results:
-          result.findings.length > scanFindingLimit
+          results.findings.length > scanFindingLimit
             ? {
-                ...full,
-                findings: result.findings.slice(0, scanFindingLimit),
+                ...results,
+                findings: results.findings.slice(0, scanFindingLimit),
                 findingsTruncated: true,
               }
-            : full,
+            : results,
       },
     };
     requireFiniteNumbers(context);

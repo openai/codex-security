@@ -56,7 +56,6 @@ import {
 export interface CompactArtifactToolOptions {
   threadIdFromExtra: (requestContext: unknown) => string | undefined;
   runWorkbench: RunArtifactWorkbench;
-  savedScanCommand?: typeof import("../workbench-client.js").savedScanCommand;
   pluginRoot: string;
   resolveScanRoot: () => Promise<string>;
   resolveHandoffClaimToken?: (
@@ -363,10 +362,8 @@ async function scanContext(
   requestContext?: unknown,
 ): Promise<ArtifactContext> {
   return createScanArtifactContext(input.scanId, options.runWorkbench, {
-    savedScanCommand: options.savedScanCommand,
     requireRunning: access !== "read",
     command: access === "draft" ? "prepare-scan-draft" : "get-scan",
-    requireClaim: true,
     modelThreadId: options.threadIdFromExtra(requestContext) ?? "",
     handoffClaimToken:
       input.handoffClaimToken ??
