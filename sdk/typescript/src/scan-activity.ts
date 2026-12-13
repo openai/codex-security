@@ -4,8 +4,9 @@ import { parseJson } from "./value.js";
 const MAX_ACTIVITY_PATHS = 8;
 const MAX_PROSE_CHARACTERS = 1_000;
 const SHELL_TOKEN = /"(?:\\.|[^"\\])*"|'[^']*'|[^\s|;&<>]+/gu;
+// At a word boundary an unquoted # starts a comment through the next newline.
 const POSIX_TOKEN =
-  /(?:"(?:\\[\s\S]|[^"\\])*"|'[^']*'|\\[\s\S]|[^\s|;&<>'"\\])+/gu;
+  /#[^\n]*|(?:"(?:\\[\s\S]|[^"\\])*"|'[^']*'|\\[\s\S]|[^\s|;&<>'"\\])+/gu;
 const POSIX_SHELL = /(?:^|\/)(?:sh|bash|zsh)$/u;
 const POWERSHELL = /(?:^|[\\/])(?:pwsh|powershell)(?:\.exe)?$/iu;
 
@@ -499,6 +500,7 @@ function commandRepositoryPaths(
   ].map((root) => repositoryPathMatcher(root, posixPaths));
   for (const token of command.match(posixShell ? POSIX_TOKEN : SHELL_TOKEN) ??
     []) {
+    if (posixShell && token.startsWith("#")) continue;
     let value = token;
     const first = token[0]!;
     const quote =

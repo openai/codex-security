@@ -122,6 +122,16 @@ describe("scan activity", () => {
       expect(command(cmd, "/bin/bash", repository)?.paths).toEqual([...paths]),
   );
 
+  test("POSIX comments cannot claim paths in live or saved activity", () => {
+    const args = {
+      shell: "/bin/sh",
+      cmd: "cat /repo/a#b # skip '/repo/unused' /repo/other\ncat '/repo/#notes' /repo/end",
+    };
+    const paths = ["a#b", "#notes", "end"];
+    expect(command(args.cmd, args.shell)?.paths).toEqual(paths);
+    expect(call("exec_command", args)?.paths).toEqual(paths);
+  });
+
   test("live exec tools and saved commands use the recorded shell for escaped paths", () => {
     const args = { cmd: "cat /repo/my\\ file.txt", shell: "/bin/zsh" };
     const expected = {
