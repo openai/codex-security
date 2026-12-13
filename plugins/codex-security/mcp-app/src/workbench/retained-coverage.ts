@@ -140,9 +140,8 @@ export function recoverUnsealedCoverage(
                 const name = coverageReceiptComponents(ref).join("/");
                 if (!name.startsWith("artifacts/"))
                   throw new Error("expected a file under artifacts/");
-                const file = root.openFile(name);
-                if (!file) throw new Error("missing scan artifact");
-                file.close();
+                if (!root.hasFile(name))
+                  throw new Error("missing scan artifact");
                 recordReceiptPath(paths, name);
                 refs.push(name);
               } catch (error) {
@@ -472,6 +471,25 @@ function sameObservation(left: Fields, right: Fields) {
   );
 }
 
+function retainParentReport(reports: Fields[], finding: Fields) {
+  const original = provenance(finding).preservedIdentity;
+  let superseded = false;
+  for (const [i, existing] of reports.entries()) {
+    if (!sameObservation(existing, finding)) continue;
+    // Replacing the original takes priority over a reverse match.
+    if (isRecord(original) && isDeepStrictEqual(existing.identity, original)) {
+      reports[i] = finding;
+      return;
+    }
+    const prior = provenance(existing).preservedIdentity;
+    if (prior !== undefined && isDeepStrictEqual(prior, finding.identity)) {
+      if (!isRecord(original)) return;
+      superseded = true;
+    }
+  }
+  if (!superseded) reports.push(finding);
+}
+
 // Parent reports sometimes incorporate one worker observation in a larger
 // finding. Only the explicitly recorded source can be suppressed. A shared
 // candidate ID alone does not establish that two reports are the same.
@@ -497,7 +515,7 @@ function combineReports(
   latest: boolean,
   reduced: Set<Fields>,
 ) {
-  const claimed = new Set<Fields>();
+  const claimed = new Set<number>();
   const added: Fields[] = [];
   for (const observation of worker) {
     if (
@@ -516,17 +534,18 @@ function combineReports(
       )
     )
       continue;
-    const match = parent.find(
-      (row) =>
-        !claimed.has(row) &&
+    const index = parent.findIndex(
+      (row, i) =>
+        !claimed.has(i) &&
         provenance(row).workerId === id &&
         sameObservation(row, observation),
     );
-    if (!match) {
+    if (index === -1) {
       added.push(observation);
       continue;
     }
-    claimed.add(match);
+    claimed.add(index);
+    const match = parent[index];
     if (latest) {
       const revised = {
         ...observation,
@@ -535,8 +554,7 @@ function combineReports(
       const prior = provenance(match).preservedIdentity;
       if (prior !== undefined) provenance(revised).preservedIdentity ??= prior;
       preserveFindingDetails(revised, match);
-      parent[parent.indexOf(match)] = revised;
-      claimed.add(revised);
+      parent[index] = revised;
     } else preserveFindingDetails(match, observation);
   }
   return added;
@@ -751,32 +769,8 @@ export async function captureSavedResults(
         warnings.push(
           `Skipped worker-local writeup from ${path} during parent publication.`,
         );
-      const original = provenance(finding).preservedIdentity;
-      if (
-        !id &&
-        reports.some(
-          (existing) =>
-            sameObservation(existing, finding) &&
-            ((isRecord(original) &&
-              isDeepStrictEqual(existing.identity, original)) ||
-              (isDeepStrictEqual(
-                provenance(existing).preservedIdentity,
-                finding.identity,
-              ) &&
-                finding.identity !== undefined)),
-        )
-      ) {
-        if (isRecord(original)) {
-          const index = reports.findIndex(
-            (existing) =>
-              sameObservation(existing, finding) &&
-              isDeepStrictEqual(existing.identity, original),
-          );
-          if (index !== -1) reports[index] = finding;
-        }
-        continue;
-      }
-      reports.push(finding);
+      if (id) reports.push(finding);
+      else retainParentReport(reports, finding);
     }
     if (!id) {
       parent = reports;

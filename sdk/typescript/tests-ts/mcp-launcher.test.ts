@@ -11,9 +11,8 @@ import {
 import { dirname, join, parse } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
-const { temporaryDirectory, cleanup } = createApiTestFixtures("mcp-launcher-");
-afterEach(cleanup);
+import { useTestDirectory } from "./support/temporary-directories.js";
+const temporaryDirectory = useTestDirectory(afterEach, "mcp-launcher-");
 const node = Bun.which("node")!;
 
 async function installWindowsLauncher(plugin: string) {

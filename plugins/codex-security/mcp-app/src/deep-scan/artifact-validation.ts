@@ -173,11 +173,8 @@ export function projectAcceptedReview(
 ): ScanDraftInput["reviewState"] {
   const archivePrefix =
     artifactPrefix && workerAttemptsPath(artifactPrefix) + "/";
-  const provenance = {
-    workerId: worker.id,
-    ...(worker.attempt === undefined ? {} : { attempt: worker.attempt }),
-  };
-  const prefix = `${worker.id}-attempt-${worker.attempt ?? "unknown"}`;
+  const provenance = { workerId: worker.id, attempt: worker.attempt };
+  const prefix = `${worker.id}-attempt-${worker.attempt}`;
   const project = <T extends Record<string, unknown>>(item: T): T => {
     const result = structuredClone(item);
     const projected = asRecord(result.provenance) ?? {};

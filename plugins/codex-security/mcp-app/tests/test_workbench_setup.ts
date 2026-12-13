@@ -11,15 +11,18 @@ import {
   createRepositoryHistory,
 } from "./workbench-repository-fixture.ts";
 
+const { inspectSetup, inspectTarget } = await importSource(
+  "src/workbench/setup-inspection.ts",
+);
+const { workspaceCommand, inspectionCommand } = await importSource(
+  "src/workbench/workspace-setup.ts",
+);
 const linux = { skip: process.platform !== "linux" };
 
 test(
   "setup resolves only in-target directories and local commit changes",
   linux,
   async (t) => {
-    const { inspectSetup, inspectTarget } = await importSource(
-      "src/workbench/setup-inspection.ts",
-    );
     const { targetPath, linked, git, commit, command } =
       await createLinkedHistory(t);
     const subdir = join(targetPath, "part");
@@ -90,9 +93,6 @@ test(
   "commit review reads the raw first parent even for a large shallow commit",
   linux,
   async (t) => {
-    const { inspectSetup, inspectTarget } = await importSource(
-      "src/workbench/setup-inspection.ts",
-    );
     const { targetPath, commit, command } = await createRepositoryHistory(t);
     const revision = () =>
       inspectTarget(targetPath).target.targetMetadata.revision;
@@ -118,9 +118,6 @@ test(
   "workspace setup writes match the CLI and never rebind unresolved checkout history",
   linux,
   async (t) => {
-    const { workspaceCommand, inspectionCommand } = await importSource(
-      "src/workbench/workspace-setup.ts",
-    );
     const { command, openDatabase, state, targetPath, linked } =
       await createLinkedHistory(t);
     const workspaceId = randomUUID();
@@ -278,9 +275,6 @@ test(
   "only the owning thread can reopen an active workspace",
   linux,
   async (t) => {
-    const { workspaceCommand } = await importSource(
-      "src/workbench/workspace-setup.ts",
-    );
     const { command, request, state } = await createRepositoryHistory(t);
     const { workspace } = await command(
       "start-headless-standard-scan",

@@ -229,10 +229,8 @@ export async function recoverUnsealedFindings(
               );
               if (owners.has(path) && owners.get(path) !== canonical.findingId)
                 throw new Error("duplicate report path");
-              const file = root.openFile(path);
-              if (!file)
+              if (!root.hasFile(path))
                 throw new Error("expected a file inside the scan directory");
-              file.close();
             }
           } catch (error) {
             delete row[field];

@@ -14,11 +14,10 @@ import {
 } from "../src/version.js";
 import { throwing } from "./support/errors.js";
 import { feedbackServer } from "./support/feedback-server.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { writeSessionEvents } from "./support/usage-rollout.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures("feedback-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "feedback-");
 
 const cutoff = "2026-08-21T12:02:00Z";
 const scan = {
@@ -239,6 +238,8 @@ for (const [index, stderr] of [diagnostic, " \n\t", ""].entries()) {
     const split = bytes.indexOf(0xc3) + 1;
     let closed = false;
     const child = Object.assign(new EventEmitter(), {
+      exitCode: null,
+      signalCode: null,
       stdin: new PassThrough(),
       stdout: new PassThrough(),
       stderr: new PassThrough(),

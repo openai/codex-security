@@ -13,16 +13,9 @@ import {
 import { rejecting, throwing } from "./support/errors.js";
 import { createCliTest, captureCli, failingOutput } from "./support/cli-run.js";
 
-import { PLUGIN_ROOT } from "./plugin-root.js";
+import { LEGACY_FINDINGS_PATH } from "./plugin-root.js";
 import { csvHeader, csvRow } from "./support/cloud-publication.js";
 import { readJson } from "./support/json.js";
-
-const jsonSource = join(
-  PLUGIN_ROOT,
-  "examples",
-  "legacy-completed-scan",
-  "findings.json",
-);
 
 describe("scan import", () => {
   const args = [
@@ -128,7 +121,7 @@ describe("scan import", () => {
       await using temp = await scopedTemporaryDirectory("import-preview-");
       const path = join(temp.path, file);
       if (format === "csv") await writeFile(path, `${csvHeader}\n${csvRow}`);
-      else await copyFile(jsonSource, path);
+      else await copyFile(LEGACY_FINDINGS_PATH, path);
       const deps = dependencies({
         currentDirectory: temp.path,
         onConfig: throwing("unexpected model"),
@@ -211,7 +204,7 @@ describe("scan import", () => {
       onWorkbench: workbench,
       onConfig: throwing("Import must not start a scan"),
     });
-    await copyFile(jsonSource, join(temp.path, "source"));
+    await copyFile(LEGACY_FINDINGS_PATH, join(temp.path, "source"));
     const output = "saved scan";
     const manifestPath = join(temp.path, output, "scan-manifest.json");
     const savedId = async () =>

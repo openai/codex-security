@@ -5,8 +5,7 @@ import { resolvedPathText } from "../helpers/helper-files";
 import { checkoutGit } from "./checkout-digest";
 import { isRecord } from "../record";
 import type { ScanManifest } from "../models";
-import { trackingReviewState } from "../sealed-contract";
-import { manifestIsSealed } from "../scan-finalization";
+import { manifestIsSealed, trackingReviewState } from "../sealed-contract";
 import { readCompletionFile } from "./completion-binding";
 import {
   completionDocument,

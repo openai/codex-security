@@ -3,6 +3,8 @@ import { existsSync } from "node:fs";
 import { chmod, cp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { FindingsDocument } from "../src/models.js";
+import { readJson } from "./support/json.js";
 
 const bundledPlugin = new URL("../_bundled_plugin/", import.meta.url);
 const hasMonorepoSdk = existsSync(
@@ -10,6 +12,12 @@ const hasMonorepoSdk = existsSync(
 );
 
 export const PLUGIN_ROOT = fileURLToPath(bundledPlugin);
+export const LEGACY_FINDINGS_PATH = join(
+  PLUGIN_ROOT,
+  "examples/legacy-completed-scan/findings.json",
+);
+export const legacyFindings = () =>
+  readJson<FindingsDocument>(LEGACY_FINDINGS_PATH);
 
 // Credential tests run worker configuration and plugin refresh up to the Codex
 // client boundary, so copy the MCP descriptor and both platform launchers.

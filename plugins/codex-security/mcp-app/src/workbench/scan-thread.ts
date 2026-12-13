@@ -1,7 +1,6 @@
 import { scanUuid } from "../workbench-arguments";
 import { stripScanText } from "./scan-text";
 import type { DatabaseSync } from "node:sqlite";
-import statement from "../../../shared/workbench-bind-scan-thread.json";
 import * as z from "zod/v4";
 
 const binding = z.object({
@@ -29,21 +28,24 @@ export function resolveScanId(database: DatabaseSync, requested: string) {
   return JSON.parse(String(matches[0].id)) as string;
 }
 
+const bindThread = `UPDATE scans SET continuation_thread_id = CASE
+    WHEN json_extract(recipe_json, '$._codexSecurityHostedScanId') = id
+    THEN coalesce(continuation_thread_id, :threadId) ELSE :threadId END,
+    updated_at = :timestamp,
+    recipe_json = CASE WHEN :timeBudgetStartedAt IS NULL THEN recipe_json
+        ELSE json_insert(recipe_json, '$.timeBudgetStartedAt', :timeBudgetStartedAt) END
+WHERE id = :scanId RETURNING json_quote(continuation_thread_id) AS thread`;
+
 export function bindScanThread(database: DatabaseSync, payload: unknown) {
   const { scanId: id, threadId, timeBudgetStartedAt } = binding.parse(payload);
   const scanId = resolveScanId(database, id);
   // JSON quoting preserves embedded NULs when reading SQLite text on Node 22.
-  const row = database
-    .prepare(
-      statement.join("\n") +
-        " RETURNING json_quote(continuation_thread_id) AS thread",
-    )
-    .get({
-      scanId,
-      threadId,
-      timeBudgetStartedAt: timeBudgetStartedAt ?? null,
-      timestamp: new Date().toISOString(),
-    });
+  const row = database.prepare(bindThread).get({
+    scanId,
+    threadId,
+    timeBudgetStartedAt: timeBudgetStartedAt ?? null,
+    timestamp: new Date().toISOString(),
+  });
   if (!row) throw new Error("Codex Security scan not found.");
   return { scanId, threadId: JSON.parse(String(row.thread)) as string };
 }

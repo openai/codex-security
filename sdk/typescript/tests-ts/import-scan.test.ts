@@ -10,7 +10,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import * as filesystem from "node:fs/promises";
-import { readJson, writeJson } from "./support/json.js";
+import { writeJson } from "./support/json.js";
 import { basename, join } from "node:path";
 import { afterEach, expect, spyOn, test, mock } from "bun:test";
 import { loadContract } from "../src/contract.js";
@@ -25,7 +25,7 @@ import type { FindingsDocument } from "../src/models.js";
 import { ScanResult } from "../src/result.js";
 import { runWorkbench } from "../src/runtime.js";
 import { VERSION } from "../src/version.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
+import { legacyFindings, PLUGIN_ROOT } from "./plugin-root.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { rejecting } from "./support/errors.js";
@@ -82,9 +82,7 @@ async function fixture(format: "csv" | "json" = "csv") {
   };
   let source = csvSource();
   if (format === "json") {
-    const example = await readJson<FindingsDocument>(
-      join(PLUGIN_ROOT, "examples", "legacy-completed-scan", "findings.json"),
-    );
+    const example = await legacyFindings();
     const finding = example.findings[0]!;
     source = JSON.stringify({
       ...example,
