@@ -151,6 +151,18 @@ function sourceCandidate(
       run.display_title === (index === 0 ? source : edit)
     );
   }
+  // Updating both branches in a stack can start two source runs for the
+  // same preview. GitHub cancels the first when the second is queued.
+  const [prior, replacement] = runs;
+  if (
+    baseRef !== pr.base.ref &&
+    prior?.status === "completed" &&
+    prior.conclusion === "cancelled" &&
+    identified(prior, 0) &&
+    replacement?.display_title === source &&
+    Date.parse(replacement.created_at) <= Date.parse(prior.updated_at)
+  )
+    runs = runs.slice(1);
   if (!runs.length || !runs.every(identified)) return "full";
   const [first, ...later] = runs; // Oldest first.
   if (runs.some((r) => r.status !== "completed")) return "pending";
