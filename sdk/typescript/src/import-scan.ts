@@ -35,6 +35,7 @@ import {
   requireOutputOutsideRepository,
   requirePrivateOutputDirectory,
   requireSecureOutputAncestry,
+  requireWorkbenchCli,
   resolvePluginPath,
   runWorkbench,
   scanRegistrationArgs,
@@ -144,7 +145,10 @@ export async function importScan(
       );
     }
     signal?.throwIfAborted();
-    await validateOutputDir(options.outputDir, options.archiveExisting);
+    const requestedOutput = await validateOutputDir(
+      options.outputDir,
+      options.archiveExisting,
+    );
     if (options.dryRun) {
       return {
         dryRun: true,
@@ -155,6 +159,17 @@ export async function importScan(
     }
     const plugin = await pluginMetadata(pluginRoot);
     const stateDirectory = codexSecurityStateDirectory(environment);
+    if (options.config?.pluginPath !== undefined)
+      await requireWorkbenchCli({
+        pluginRoot,
+        environment,
+        protectedRoot: [
+          dirname(inputPath),
+          join(stateDirectory, "imports"),
+          requestedOutput ?? join(stateDirectory, "scans"),
+        ],
+        signal,
+      });
     // A retained input directory is the scan target, independent of the caller's repository.
     const repository = await preparePersistentOutputRoot(
       stateDirectory,
@@ -191,7 +206,7 @@ export async function importScan(
       options.archiveExisting,
     );
     const workbenchOptions: WorkbenchCommandOptions = {
-      protectedRoot: repository,
+      protectedRoot: [repository, scanDir],
       pluginRoot,
       environment: { ...environment, CODEX_SECURITY_STATE_DIR: stateDirectory },
       signal,

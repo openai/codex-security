@@ -11,7 +11,7 @@ import {
 } from "node:fs/promises";
 import * as filesystem from "node:fs/promises";
 import { writeJson } from "./support/json.js";
-import { basename, join } from "node:path";
+import { basename, delimiter, join } from "node:path";
 import { afterEach, expect, spyOn, test, mock } from "bun:test";
 import { loadContract } from "../src/contract.js";
 
@@ -162,6 +162,44 @@ const reload = (scanDir: string) =>
   loadContract(scanDir, { pluginRoot: PLUGIN_ROOT });
 const missing = (path: string) =>
   expect(stat(path)).rejects.toMatchObject({ code: "ENOENT" });
+
+test("incompatible plugins cannot retain sources or archive existing output", async () => {
+  const { root, run, stateDirectory, dependencies } = await fixture();
+  const pluginPath = join(root, "old-plugin");
+  const outputDir = await roots.create("import-existing-output-");
+  await mkdir(join(pluginPath, ".codex-plugin"), { recursive: true });
+  await writeJson(join(pluginPath, ".codex-plugin", "plugin.json"), {
+    name: "codex-security",
+    version: "0.1.95",
+  });
+  await mkdir(join(pluginPath, "mcp"));
+  const calls = join(root, "calls");
+  await writeFile(
+    join(pluginPath, "mcp", "helpers.mjs"),
+    `import {appendFileSync} from 'node:fs';
+     appendFileSync(${JSON.stringify(calls)}, process.argv.slice(2).join(' ') + '\\n');
+     console.error("Usage: launch_codex_security_mcp --helper ...");
+     process.exitCode = 2;`,
+  );
+  if (process.platform !== "win32") {
+    await writeFile(join(outputDir, "node"), "#!/bin/sh\nexit 1\n", {
+      mode: 0o700,
+    });
+    dependencies.environment.PATH = [outputDir, process.env["PATH"]].join(
+      delimiter,
+    );
+  }
+  await writeFile(join(outputDir, "existing"), "old results");
+  await expect(
+    run({ config: { pluginPath }, outputDir, archiveExisting: true }),
+  ).rejects.toThrow(/workbench-cli.*Update the custom plugin.*bundled plugin/);
+  expect(await readFile(calls, "utf8")).toBe("workbench-cli --help\n");
+  expect(await readFile(join(outputDir, "existing"), "utf8")).toBe(
+    "old results",
+  );
+  await missing(stateDirectory);
+});
+
 const linkDirectory = (path: string, alias: string) =>
   symlink(path, alias, process.platform === "win32" ? "junction" : "dir");
 const isolated = (name: string) =>
