@@ -13,6 +13,28 @@ import { temporaryDirectory } from "./support/temporary-directories.ts";
 const exec = promisify(execFile);
 const pluginRoot = path.dirname(applicationRoot);
 
+test("streamed SQLite rows survive garbage collection between reads", async () => {
+  const source = new URL("../src/workbench/sqlite-rows.ts", import.meta.url);
+  await exec(process.execPath, [
+    "--experimental-strip-types",
+    "--expose-gc",
+    "--input-type=module",
+    "--eval",
+    `
+      import assert from "node:assert/strict";
+      import { DatabaseSync } from "node:sqlite";
+      import { iterateRows } from ${JSON.stringify(source.href)};
+      const database = new DatabaseSync(":memory:");
+      const rows = iterateRows(database.prepare("SELECT ? AS n UNION ALL SELECT ?"), [1, 2]);
+      assert.equal(rows.next().value.n, 1);
+      global.gc();
+      assert.equal(rows.next().value.n, 2);
+      assert.equal(rows.next().done, true);
+      database.close();
+    `,
+  ]);
+});
+
 await test("returns an accepted 50-finding Unicode page through the MCP subprocess", async () => {
   const root = await temporaryDirectory("codex-security-large-findings-");
   const client = new Client({
