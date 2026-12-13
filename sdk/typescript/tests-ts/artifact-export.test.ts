@@ -855,6 +855,221 @@ describe("offline artifact export", () => {
     ).toBe(join(await realpath(reports), "results.sarif"));
   });
 
+  test.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
+    "prints a sealed model without Python and never prints an invalid seal",
+    async () => {
+      const root = await fixtures.temporaryDirectory();
+      const scanDir = join(root, "scan");
+      await cp(join(PLUGIN_ROOT, "examples", "completed-scan"), scanDir, {
+        recursive: true,
+      });
+      const manifestPath = join(scanDir, "scan-manifest.json");
+      const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+      const content = "# Model — 安全\r\n\r\nComponent boundaries.\n";
+      manifest.scan.threatModel = { format: "markdown", content };
+      Object.assign(manifest.scan.target, {
+        kind: "git_diff",
+        baseRevision: "base",
+        headRevision: "head",
+      });
+      manifest.scan.status = "interrupted";
+      manifest.scan.startedAt = "2026-05-31t17:30:00-00:30";
+      manifest.scan.completedAt = "2026-05-31t18:09:00.123456789z";
+      await writeFile(manifestPath, JSON.stringify(manifest));
+      await writeFile(join(scanDir, "threatmodel.md"), "stale projection");
+      await rm(join(scanDir, "report.md"), { force: true });
+      const args = {
+        scanDir,
+        artifact: "threat-model",
+        format: "md",
+        output: "-",
+      } as const;
+      const expected = await runArtifactExport({ ...args, pythonPath: PYTHON });
+      const spawn = spyOn(childProcess, "spawn");
+      try {
+        const stdout = new PassThrough();
+        await runArtifactExport(args, stdout);
+        const printed = stdout.read().toString("utf8");
+        expect(printed).toStartWith(content);
+        expect(printed).toBe(expected);
+        const controller = new AbortController();
+        let finishWrite!: (error?: Error) => void;
+        const blocked = new Writable({
+          write(_chunk, _encoding, callback) {
+            finishWrite = callback;
+            controller.abort(new Error("cancelled model export"));
+          },
+        });
+        await expect(
+          runArtifactExport({ ...args, signal: controller.signal }, blocked),
+        ).rejects.toThrow("cancelled model export");
+        // The caller's stream can still report a write error after cancellation.
+        const closed = new Promise<void>((resolve) =>
+          blocked.once("close", resolve),
+        );
+        finishWrite(new Error("pipe closed"));
+        await closed;
+        await filesystem.appendFile(join(scanDir, "findings.json"), "\n");
+        await expect(runArtifactExport(args, stdout)).rejects.toThrow(
+          "sealed artifact changed",
+        );
+        expect(stdout.read()).toBeNull();
+        expect(spawn).not.toHaveBeenCalled();
+      } finally {
+        spawn.mockRestore();
+      }
+    },
+  );
+
+  test.each(["snapshotDigest", "startedAt"] as const)(
+    "rejects an invalid %s before printing a sealed model",
+    async (field) => {
+      const root = await fixtures.temporaryDirectory();
+      const scanDir = join(root, "scan");
+      await cp(join(PLUGIN_ROOT, "examples", "completed-scan"), scanDir, {
+        recursive: true,
+      });
+      const path = join(scanDir, "scan-manifest.json");
+      const manifest = JSON.parse(await readFile(path, "utf8"));
+      manifest.scan.threatModel = { summary: "Service boundaries." };
+      if (field === "snapshotDigest")
+        manifest.scan.target.snapshotDigest += "\n";
+      else manifest.scan.startedAt = "2026-05-31T18:00:00+00:60";
+      await writeFile(path, JSON.stringify(manifest));
+      for (const pythonPath of [PYTHON, undefined]) {
+        const stdout = new PassThrough();
+        await expect(
+          runArtifactExport(
+            {
+              scanDir,
+              artifact: "threat-model",
+              format: "md",
+              output: "-",
+              pythonPath,
+            },
+            stdout,
+          ),
+        ).rejects.toThrow(field);
+        expect(stdout.read()).toBeNull();
+      }
+    },
+  );
+
+  test("stdout retains policy, draft and legacy model selection", async () => {
+    const root = await fixtures.temporaryDirectory();
+    const print = () =>
+      runArtifactExport({
+        scanDir: root,
+        artifact: "threat-model",
+        format: "md",
+        output: "-",
+      });
+    await writeFile(join(root, "threat_model.md"), "# Legacy\r\n");
+    expect(await print()).toBe("# Legacy\r\n");
+    await writeFile(
+      join(root, "policy-draft.json"),
+      JSON.stringify({
+        documentType: "codex-security.policy-draft",
+        threatModel: { format: "markdown", content: "# Policy" },
+      }),
+    );
+    expect(await print()).toStartWith("# Policy");
+    await writeFile(
+      join(root, "scan-manifest.json"),
+      JSON.stringify({
+        scan: {
+          status: "completed",
+          sealedAt: "legacy timestamp",
+          artifacts: [],
+          path: "\udcff",
+          threatModel: { format: "markdown", content: "# Draft" },
+        },
+      }),
+    );
+    expect(await print()).toStartWith("# Draft");
+  });
+
+  test
+    .skipIf(!native)
+    .each(["scan", "sealed Markdown", "draft", "policy", "legacy"])(
+    "matches Python %s model bytes and file provenance",
+    async (kind) => {
+      const root = await fixtures.temporaryDirectory();
+      const scanDir = join(root, "scan");
+      await mkdir(scanDir);
+      const threatModel = { summary: "Component boundary", assets: ["data"] };
+      const legacy = join(scanDir, "THREAT_MODEL.md");
+      const manifestPath = join(scanDir, "scan-manifest.json");
+      await writeFile(legacy, "\ufeff# Historical\r\n  \r\n");
+      if (kind === "scan" || kind === "sealed Markdown") {
+        await cp(join(PLUGIN_ROOT, "examples", "completed-scan"), scanDir, {
+          recursive: true,
+        });
+        const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+        if (kind === "scan") manifest.scan.threatModel = threatModel;
+        else
+          manifest.scan.artifacts.push({
+            path: "./THREAT_MODEL.md",
+            mediaType: "text/markdown",
+          });
+        await reseal(scanDir, manifest);
+        await writeFile(join(scanDir, "threatmodel.md"), "unindexed, stale");
+      } else if (kind === "draft") {
+        await writeFile(
+          manifestPath,
+          JSON.stringify({
+            scan: { threatModel, status: "completed", oldPath: "\udcff" },
+          }),
+        );
+      } else if (kind === "policy") {
+        await writeFile(
+          join(scanDir, "policy-draft.json"),
+          JSON.stringify({
+            documentType: "codex-security.policy-draft",
+            scope: "svc",
+            status: "pending",
+            threatModel,
+          }),
+        );
+      }
+      const args = { scanDir, artifact: "threat-model", format: "md" } as const;
+      const reference = join(root, "reference.md");
+      const expected = await exportArtifact({
+        source: { directory: scanDir },
+        artifact: "threat-model",
+        output: reference,
+        pythonPath: PYTHON,
+      });
+      const bytes = await readFile(reference);
+      using python = spyOn(runtime, "resolvePluginPython");
+      expect(await runArtifactExport({ ...args, output: "-" })).toBe(
+        bytes.toString("utf8"),
+      );
+      if (process.platform === "linux") {
+        const output = join(scanDir, "exports", "threatmodel.md");
+        const result = await exportArtifact({
+          source: { directory: scanDir },
+          artifact: "threat-model",
+          output,
+        });
+        expect(result).toEqual({ ...expected, path: output });
+        expect(await readFile(output)).toEqual(bytes);
+        expect((await stat(output)).mode & 0o777).toBe(0o600);
+        await expect(
+          runArtifactExport({ ...args, output, noClobber: true }),
+        ).rejects.toThrow("already exists");
+        if (kind === "sealed Markdown") {
+          await writeFile(legacy, "changed");
+          await expect(runArtifactExport({ ...args, output })).rejects.toThrow(
+            "sealed artifact changed",
+          );
+          expect(await readFile(output)).toEqual(bytes);
+        }
+      }
+      expect(python).not.toHaveBeenCalled();
+    },
+  );
+
   test("recognizes exact current and earlier diff model footers", async () => {
     const root = await fixtures.temporaryDirectory();
     const directory = await copyCompletedScan(root);
@@ -1055,5 +1270,13 @@ describe("offline artifact export", () => {
       process.platform === "win32" ? "junction" : "dir",
     );
     expect(await readThreatModelPath(source)).toBeNull();
+    await expect(
+      runArtifactExport({
+        scanDir: source,
+        artifact: "threat-model",
+        format: "md",
+        output: "-",
+      }),
+    ).rejects.toThrow();
   });
 });

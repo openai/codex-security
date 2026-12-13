@@ -214,6 +214,21 @@ export function safeScopePath(value: string): string {
   }
 }
 
+export async function readThreatModelExport(
+  scanDirectory: string,
+  signal?: AbortSignal,
+): Promise<{
+  scanIdentity: SealedFindingsExport["scanIdentity"];
+  contents: Buffer;
+  provenance: Record<string, unknown>;
+  threatModel: Record<string, unknown>;
+  unsealed: boolean;
+}> {
+  return translateContractError(signal, (helper) =>
+    helper.readThreatModelExport(scanDirectory, signal),
+  );
+}
+
 export async function readCompletedThreatModelPath(
   directory: string,
   manifest: ScanManifest,

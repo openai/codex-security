@@ -7,7 +7,8 @@ import { setImmediate } from "node:timers/promises";
 import Ajv2020, { type ErrorObject } from "ajv/dist/2020.js";
 import { regexes } from "zod";
 import { normalizePersistedFindingDetails } from "./finding-normalization.js";
-import { earlierUrlLiterals } from "./threat-model-format.js";
+import { isUtf8 } from "node:buffer";
+import { earlierUrlLiterals, nonblank } from "./threat-model-format.js";
 import { renderThreatModel } from "./threat-model-render.js";
 import { isRecord } from "./record.js";
 import {
@@ -59,6 +60,49 @@ export interface LoadedSealedContract {
   review: NonNullable<ScanManifest["scan"]["review"]>;
 }
 
+export function scanProvenance(
+  scan: Record<string, unknown>,
+  sealed: boolean,
+  legacyDiff = false,
+): Record<string, unknown> {
+  const target = "target" in scan ? scan.target : {};
+  if (!isRecord(target))
+    throw new ContractValidationError(
+      "manifest.scan.target: expected an object",
+    );
+  const base = !legacyDiff && target.kind === "git_diff" && target.baseRevision;
+  const status =
+    !sealed && scan.status === "completed" ? "draft" : (scan.status ?? null);
+  return {
+    source: "scan",
+    scanId: scan.id ?? null,
+    target: target.displayName ?? null,
+    ...(base ? { baseRevision: base } : {}),
+    revision:
+      (base
+        ? target.headRevision || target.revision
+        : target.revision || target.headRevision) ?? null,
+    snapshotDigest: target.snapshotDigest ?? null,
+    scanScope: scan.scope ?? null,
+    status,
+    provisional: status !== "completed",
+  };
+}
+
+function policyProvenance(
+  policy: Record<string, unknown>,
+): Record<string, unknown> {
+  const { status = "completed", scope } = policy;
+  return {
+    source: "policy",
+    target: policy.repository ?? null,
+    revision: policy.revision ?? null,
+    scanScope: scope ? { includePaths: [scope], excludePaths: [] } : null,
+    status,
+    provisional: status !== "completed",
+  };
+}
+
 async function readThreatModelPath(
   root: ScanRoot,
   scan: ScanManifest["scan"],
@@ -67,25 +111,13 @@ async function readThreatModelPath(
   const name = "threatmodel.md";
   const matches = (text: string) =>
     root.reader.matches(name, Buffer.from(text), signal);
-  const { target, threatModel } = scan;
-  const base = target.kind === "git_diff" && target.baseRevision;
+  const context = scanProvenance(scan, true);
   // Earlier diff documents omitted the base and preferred revision over headRevision.
-  for (const baseRevision of base ? [base, undefined] : [undefined]) {
-    const input = {
-      threatModel,
-      provenance: {
-        source: "scan",
-        scanId: scan.id,
-        target: target.displayName,
-        baseRevision,
-        revision: baseRevision
-          ? target.headRevision || target.revision
-          : target.revision || target.headRevision,
-        snapshotDigest: target.snapshotDigest,
-        scanScope: scan.scope,
-        status: scan.status,
-      },
-    };
+  const versions = context.baseRevision
+    ? [context, scanProvenance(scan, true, true)]
+    : [context];
+  for (const provenance of versions) {
+    const input = { threatModel: scan.threatModel, provenance };
     const current = renderThreatModel(input);
     if (await matches(current)) return join(root.path, name);
     // Compare complete documents. Older structured bodies left block markers
@@ -106,6 +138,129 @@ async function readThreatModelPath(
   return null;
 }
 
+const legacyModelPaths = [
+  "threatmodel.md",
+  "THREAT_MODEL.md",
+  "artifacts/01_context/threat_model.md",
+  "threat_model.md",
+];
+
+async function readOptional(
+  root: ScanRoot,
+  name: string,
+  signal?: AbortSignal,
+) {
+  try {
+    return await readHeldFile(root, name, name, signal);
+  } catch (error) {
+    throwIfAborted(signal);
+    if (
+      error instanceof ContractValidationError &&
+      nodeErrorCode(error.cause) === "ENOENT"
+    )
+      return undefined;
+    throw error;
+  }
+}
+
+export async function readThreatModelExport(
+  scanDirectory: string,
+  signal?: AbortSignal,
+) {
+  return withVerifiedScanRoot(scanDirectory, signal, readModel, "tracking");
+
+  async function readModel(root: ScanRoot) {
+    const scanIdentity = root.reader.verify();
+    const manifest = await readOptional(root, "scan-manifest.json", signal);
+    const document =
+      manifest ?? (await readOptional(root, "policy-draft.json", signal));
+    let seals: Map<string, string> | undefined;
+    let provenance: Record<string, unknown> | undefined;
+    if (document) {
+      const name = manifest ? "scan-manifest.json" : "policy-draft.json";
+      const data = parseJson(name, document, "model-draft");
+      const record = manifest ? data.scan : data;
+      if (!isRecord(record))
+        throw new ContractValidationError("manifest.scan: expected an object");
+      const index = record.artifacts;
+      // A nonempty or malformed index always requires full seal validation.
+      // Drafts can retain stale timestamps and non-Unicode source spellings.
+      if (
+        manifest &&
+        index != null &&
+        !(Array.isArray(index) && !index.length)
+      ) {
+        const loaded = await loadSealedContract(root.path, {
+          profile: "threat-model-export",
+          expectedManifestDigest: `sha256:${hash("sha256", document)}`,
+          signal,
+        });
+        seals = new Map(
+          loaded.contract.manifest.scan.artifacts.map(({ path, sha256 }) => [
+            portableContractPath(path, "sealed artifact path", root.profile),
+            sha256,
+          ]),
+        );
+      }
+      if (data.documentType === "codex-security.policy-draft")
+        provenance = policyProvenance(data);
+      else if (isRecord(data.scan))
+        provenance = scanProvenance(data.scan, seals !== undefined);
+      else
+        throw new ContractValidationError("manifest.scan: expected an object");
+      if ("threatModel" in record) {
+        const { threatModel } = record;
+        if (!isRecord(threatModel))
+          throw new ContractValidationError(
+            `${manifest ? "manifest.scan" : "policy draft"}.threatModel: expected an object`,
+          );
+        try {
+          const contents = Buffer.from(
+            renderThreatModel({ threatModel, provenance }),
+          );
+          return {
+            scanIdentity,
+            contents,
+            provenance,
+            threatModel,
+            unsealed: !seals,
+          };
+        } catch (cause) {
+          throw new ContractValidationError(
+            `threat model projection failed: ${cause instanceof Error ? cause.message : cause}`,
+            { cause },
+          );
+        }
+      }
+    }
+    for (const name of legacyModelPaths) {
+      if (seals && !seals.has(name)) continue;
+      const contents = await readOptional(root, name, signal);
+      if (seals && (!contents || hash("sha256", contents) !== seals.get(name)))
+        throw new ContractValidationError(`${name}: sealed artifact changed`);
+      if (!contents) continue;
+      if (!isUtf8(contents))
+        throw new ContractValidationError(`${name}: expected UTF-8 Markdown`);
+      const content = contents.toString("utf8");
+      if (nonblank(content))
+        return {
+          scanIdentity,
+          contents,
+          unsealed: !seals,
+          threatModel: { format: "markdown", content },
+          provenance: provenance ?? {
+            source: name,
+            status: "unknown",
+            provisional: true,
+          },
+        };
+    }
+    throw new ContractValidationError(
+      "No saved threat model is available for this result.",
+    );
+  }
+}
+
 export async function loadSealedContract(
   scanDirectory: string,
   options: {
@@ -114,7 +269,7 @@ export async function loadSealedContract(
     expectedManifestDigest?: string;
     signal?: AbortSignal;
     // Preserve the existing readers' admission rules without changing public SDK options.
-    profile?: ContractProfile | "findings-export";
+    profile?: ContractProfile | "findings-export" | "threat-model-export";
     findingsFormat?: "json" | "csv" | "servicenow-avit" | "sarif";
   } = {},
 ): Promise<{
@@ -167,21 +322,11 @@ async function readSealedContract(
   const format = options.findingsFormat ?? "json";
   const sarif = exporting && format === "sarif";
   const profile = operation === "sdk" ? "sdk" : "tracking";
-  const validators =
-    comparison?.validators ??
-    (await loadContractValidators(
-      options.pluginRoot ??
-        dirname(
-          dirname(
-            import.meta.url.startsWith("file:")
-              ? fileURLToPath(import.meta.url)
-              : import.meta.url,
-          ),
-        ),
-      options.signal,
-      exporting ? "sdk" : operation,
-    ));
-  if (comparison) comparison.validators = validators;
+  const validators = await loadContractValidators(
+    options.pluginRoot ?? defaultPluginRoot(),
+    options.signal,
+    exporting || operation === "threat-model-export" ? "sdk" : operation,
+  );
   return withVerifiedScanRoot(
     scanDirectory,
     options.signal,
@@ -216,7 +361,7 @@ async function readSealedContract(
       return parseJson(
         path,
         bytes,
-        operation,
+        operation === "threat-model-export" ? "threat-model" : operation,
         sarif && filename === "findings.json" ? decimalFields : undefined,
       );
     }
@@ -315,31 +460,6 @@ async function readSealedContract(
         `Scan artifacts do not match selected scan ${options.expectedScanId}.`,
       );
     }
-    if (
-      findings.scanId !== manifest.scan.id ||
-      (coverage !== undefined && coverage.scanId !== manifest.scan.id)
-    ) {
-      throw new ContractValidationError(
-        "Canonical contract scan IDs do not match.",
-      );
-    }
-    if (
-      coverage !== undefined &&
-      !sameArray(coverage.includePaths, manifest.scan.scope.includePaths)
-    ) {
-      throw new ContractValidationError(
-        "Coverage include paths do not match the manifest scope.",
-      );
-    }
-    if (
-      coverage !== undefined &&
-      !sameArray(coverage.excludePaths, manifest.scan.scope.excludePaths)
-    ) {
-      throw new ContractValidationError(
-        "Coverage exclude paths do not match the manifest scope.",
-      );
-    }
-
     validateCanonicalContract(manifest, findings, coverage, profile);
 
     await validateSeal(
@@ -423,12 +543,73 @@ function normalizeTrackingCoverage(payload: unknown): void {
   }
 }
 
+// Accept new documents only after schema and cross-document validation. The
+// returned validator is reused if completion adds warnings before publication.
+export async function validatePreparedDocuments(
+  manifest: ScanManifest,
+  findings: FindingsDocument,
+  coverage: CoverageDocument,
+  pluginRoot?: string,
+) {
+  const validators = await loadContractValidators(
+    pluginRoot ?? defaultPluginRoot(),
+  );
+  const documents = {
+    "scan-manifest.json": manifest,
+    "findings.json": findings,
+    "coverage.json": coverage,
+  };
+  const validate = () => {
+    for (const rule of validators) {
+      const value = documents[rule.filename as keyof typeof documents];
+      validateParsedJson(value, rule.filename);
+      if (rule.validate(value) !== true)
+        throw schemaError(rule.filename, rule.validate.errors ?? []);
+    }
+    validateCanonicalContract(manifest, findings, coverage, "tracking");
+    if (
+      manifest.scan.status === "completed" &&
+      manifest.scan.complete === false
+    )
+      throw new ContractValidationError(
+        "Cannot validate an incomplete scan as completed.",
+      );
+  };
+  validate();
+  return validate;
+}
+
 function validateCanonicalContract(
   manifest: ScanManifest,
   findings: FindingsDocument,
   coverage: CoverageDocument | undefined,
   profile: AdmissionProfile,
 ): void {
+  if (
+    findings.scanId !== manifest.scan.id ||
+    (coverage !== undefined && coverage.scanId !== manifest.scan.id)
+  ) {
+    throw new ContractValidationError(
+      "Canonical contract scan IDs do not match.",
+    );
+  }
+  if (
+    coverage !== undefined &&
+    !sameArray(coverage.includePaths, manifest.scan.scope.includePaths)
+  ) {
+    throw new ContractValidationError(
+      "Coverage include paths do not match the manifest scope.",
+    );
+  }
+  if (
+    coverage !== undefined &&
+    !sameArray(coverage.excludePaths, manifest.scan.scope.excludePaths)
+  ) {
+    throw new ContractValidationError(
+      "Coverage exclude paths do not match the manifest scope.",
+    );
+  }
+
   const requireText = (value: string | undefined, context: string) => {
     if (profile === "sdk" && value === undefined) return;
     if (!hasRequiredFindingText(value ?? "")) {
@@ -805,34 +986,30 @@ export async function isSealedExport(
   relativeOutput: string,
   output: { dev: bigint; ino: bigint } | undefined,
   signal?: AbortSignal,
+  unsealedModel = false,
 ): Promise<boolean> {
   return withVerifiedScanRoot(
     scanDirectory,
     signal,
     async (root) => {
       const name = "scan-manifest.json";
-      const bytes = await readHeldFile(root, name, name, signal);
+      const bytes = unsealedModel
+        ? await readOptional(root, name, signal)
+        : await readHeldFile(root, name, name, signal);
+      if (!bytes) return false;
       const manifest = parseJson(
         name,
         bytes,
-        "findings-export",
+        unsealedModel ? "model-draft" : "findings-export",
       ) as ScanManifest;
-      for (const { path } of manifest.scan.artifacts) {
-        const context = `sealed artifact ${path}`;
-        if (
-          portableContractPath(path, context, root.profile) === relativeOutput
-        )
-          return true;
-        if (!output) continue;
-        const file = openHeldFile(root, path, context, signal);
-        try {
-          const { dev, ino } = file.stat();
-          if (output.dev === dev && output.ino === ino) return true;
-        } finally {
-          file.close();
-        }
-      }
-      return false;
+      if (unsealedModel && manifest.scan.artifacts == null) return false;
+      return matchesSealedOutput(
+        root,
+        manifest,
+        relativeOutput,
+        output,
+        signal,
+      );
     },
     "tracking",
   );
@@ -1105,7 +1282,7 @@ async function readJson(
 function parseJson(
   path: string,
   bytes: Uint8Array,
-  profile: ContractProfile | "findings-export" = "sdk",
+  profile: ContractProfile | "findings-export" | "model-draft" = "sdk",
   sarifDecimals?: Map<object, Set<string>>,
 ): Record<string, unknown> {
   let text: string;
@@ -1157,7 +1334,11 @@ function parseJson(
   }
   const trackingFindings =
     profile !== "sdk" && payload["documentType"] === "codex-security.findings";
-  validateParsedJson(payload, path, !trackingFindings);
+  validateParsedJson(
+    payload,
+    path,
+    !trackingFindings && profile !== "model-draft",
+  );
   const findings = payload["findings"];
   if (!trackingFindings || !decimals.size || !Array.isArray(findings))
     return payload;
@@ -1335,4 +1516,37 @@ function nodeErrorCode(error: unknown): string | undefined {
   return typeof error === "object" && error !== null && "code" in error
     ? String(error.code)
     : undefined;
+}
+
+export function matchesSealedOutput(
+  root: ScanRoot,
+  manifest: ScanManifest,
+  relativeOutput: string,
+  output: { dev: bigint; ino: bigint } | undefined,
+  signal?: AbortSignal,
+) {
+  for (const { path } of manifest.scan.artifacts) {
+    const context = `sealed artifact ${path}`;
+    if (portableContractPath(path, context, root.profile) === relativeOutput)
+      return true;
+    if (!output) continue;
+    const file = openHeldFile(root, path, context, signal);
+    try {
+      const { dev, ino } = file.stat();
+      if (output.dev === dev && output.ino === ino) return true;
+    } finally {
+      file.close();
+    }
+  }
+  return false;
+}
+
+function defaultPluginRoot() {
+  return dirname(
+    dirname(
+      import.meta.url.startsWith("file:")
+        ? fileURLToPath(import.meta.url)
+        : import.meta.url,
+    ),
+  );
 }

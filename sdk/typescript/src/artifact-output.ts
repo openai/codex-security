@@ -8,6 +8,7 @@ import {
   readlink,
   realpath,
   rename,
+  rmdir,
   stat,
   unlink,
   type FileHandle,
@@ -58,7 +59,7 @@ function exists(output: string) {
 
 // Run only on Linux with procfs. All directory mutations use held descriptors.
 // Return false before publication when an exclusive rename needs Python.
-export async function writeFindingsOutput(
+export async function writeExportFile(
   {
     scanDir,
     format,
@@ -70,6 +71,7 @@ export async function writeFindingsOutput(
   localName: string,
   bytes: Buffer,
   scanIdentity: Identity,
+  unsealedModel = false,
 ): Promise<boolean> {
   const scan = resolve(scanDir);
   const path = resolve(output);
@@ -95,7 +97,7 @@ export async function writeFindingsOutput(
       !(await realpath(scan, { encoding: "buffer" })).equals(Buffer.from(scan))
     )
       throw new CodexSecurityError(
-        "Scan directory changed during findings export.",
+        "Scan directory changed during artifact export.",
       );
     return info;
   }
@@ -137,13 +139,26 @@ export async function writeFindingsOutput(
     if (inside) {
       const exports = join(descriptorPath(root), "exports");
       try {
-        await mkdir(exports, { mode: 0o700 }).catch(
+        const created = await mkdir(exports, { mode: 0o700 }).then(
+          () => true,
           (error: NodeJS.ErrnoException) => {
             if (error.code !== "EEXIST") throw error;
+            return false;
           },
         );
+        if (
+          created &&
+          format === "md" &&
+          ((await lstat(exports)).mode & 0o700) !== 0o700
+        ) {
+          await rmdir(exports);
+          throw new CodexSecurityError(
+            "exports: process umask prevents owner access to the new directory",
+          );
+        }
         parent = await open(exports, directoryFlags);
       } catch (cause) {
+        if (cause instanceof CodexSecurityError) throw cause;
         throw new CodexSecurityError(
           `${label}: expected a path inside the scan directory`,
           { cause },
@@ -154,7 +169,15 @@ export async function writeFindingsOutput(
     const existing = await lstat(destination, metadata).catch(missing);
     if (inside) {
       const helper = await contractHelper();
-      if (await helper.isSealedExport(scan, local, existing, signal))
+      if (
+        await helper.isSealedExport(
+          scan,
+          local,
+          existing,
+          signal,
+          unsealedModel,
+        )
+      )
         throw new CodexSecurityError(
           `${format.toUpperCase()} output path cannot overwrite a sealed scan artifact`,
         );
@@ -172,6 +195,7 @@ export async function writeFindingsOutput(
     );
     const file = await open(stage, "wx", 0o600);
     try {
+      if (format === "md") await file.chmod(0o600);
       await file.writeFile(bytes, { signal });
       await file.sync();
       if (avitTemplate) await checkTemplateOutput(avitTemplate, destination);
