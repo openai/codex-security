@@ -43,7 +43,7 @@ jobs:
           persist-credentials: false
       - name: Verify pull request source
         id: proof
-        if: &metadata-edit github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base == null
+        if: &pr-edit github.event_name == 'pull_request' && github.event.action == 'edited'
         env:
           GH_TOKEN: ${{ github.token }}
         run: node .github/scripts/verify-pr-source.mjs
@@ -508,7 +508,7 @@ jobs:
           CI_RESULTS: ${{ toJSON(needs) }}
         run: node .github/scripts/check-ci-results.mjs
       - name: Confirm pull request target
-        if: *metadata-edit
+        if: *pr-edit
         env:
           GH_TOKEN: ${{ github.token }}
           VERIFIED_SOURCE_RUN: ${{ needs.classify-changes.outputs.source-run }}
