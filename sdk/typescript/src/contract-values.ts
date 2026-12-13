@@ -48,7 +48,7 @@ export function normalizedScanRelativePath(
     /[\u0000-\u001f]/u.test(value)
   )
     return;
-  const normalized = posix.normalize(value).replace(/\/+$/, "");
+  const normalized = posix.normalize(value).replace(/\/$/, "");
   if (
     (!allowDot && normalized === ".") ||
     normalized.startsWith("../") ||
