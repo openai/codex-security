@@ -124,7 +124,7 @@ test.each([
       CODEX_SECURITY_STATE_DIR: join(root, "state"),
       OPENROUTER_API_KEY: "synthetic-api-key",
     };
-    const workbench = workbenchCommand(() => environment);
+    const workbench = workbenchCommand(environment);
     const controller = new AbortController();
     let submitted!: JsonObject;
     let privatePath!: string;

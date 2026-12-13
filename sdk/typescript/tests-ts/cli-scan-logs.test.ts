@@ -143,9 +143,9 @@ test("counts and pages the log payload before enveloping it", async () => {
   );
 });
 
-test("formats empty session and event lists", async () => {
+test("formats empty session and event lists", () => {
   const logs = { scanId, threadId, sessions: [], events: [] };
-  const chunks = await Array.fromAsync(scanLogsJson(logs));
+  const chunks = [...scanLogsJson(logs)];
   expect(Buffer.concat(chunks).toString()).toBe(
     JSON.stringify(logs, null, 2) + "\n",
   );

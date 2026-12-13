@@ -3,7 +3,10 @@ import { lstatSync, readdirSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 import { isWithin } from "../trusted-executable";
 import { fsPath, resolvedPathText } from "../helpers/helper-files";
-import { offlineGitEnvironment } from "../helpers/inventory-git";
+import {
+  checkoutGitFlags,
+  offlineGitEnvironment,
+} from "../helpers/inventory-git";
 import { parseJson } from "../helpers/json";
 import { decodePosixBytes } from "../helpers/posix-path";
 import { isRecord } from "../record";
@@ -92,23 +95,11 @@ function witnessed(
 function gitTreeReader(git: string, root: string) {
   const env = { ...offlineGitEnvironment(), GIT_NO_REPLACE_OBJECTS: "1" };
   function read(...args: string[]) {
-    return execFileSync(
-      git,
-      [
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "i18n.logOutputEncoding=UTF-8",
-        "-C",
-        root,
-        ...args,
-      ],
-      {
-        env,
-        stdio: ["ignore", "pipe", "ignore"],
-        maxBuffer: Infinity,
-      },
-    );
+    return execFileSync(git, [...checkoutGitFlags(root), ...args], {
+      env,
+      stdio: ["ignore", "pipe", "ignore"],
+      maxBuffer: Infinity,
+    });
   }
   const trees = new Map<string, Map<string, Entry[]>>();
   function tree(id: string) {

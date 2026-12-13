@@ -1,7 +1,7 @@
 /** Exercise source-scope capture and preview against an isolated Git repository. */
 import assert from "node:assert/strict";
 import childProcess, { execFileSync, spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { hash, randomUUID } from "node:crypto";
 import {
   existsSync,
   linkSync,
@@ -20,6 +20,10 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { beforeEach, test } from "node:test";
+import {
+  workbenchArgs,
+  type WorkbenchFields,
+} from "../src/workbench-arguments.ts";
 import { importSource, syncBuiltinMocks } from "./import-module.ts";
 import { replaceEnvironment } from "./support/fake-codex-source.ts";
 import { workbenchPath } from "./support/commands.ts";
@@ -27,24 +31,6 @@ import {
   applyMigrations,
   migrationsThrough,
 } from "./workbench-database-fixture.ts";
-
-const [, , scenario, ...args] = process.argv;
-
-if (scenario === "migrate") {
-  const [path, , step] = args;
-  const db = new DatabaseSync(path);
-  try {
-    const migrate = () =>
-      applyMigrations(db, step === "seed" ? migrationsThrough(42) : undefined);
-    if (step === "expect-conflict")
-      assert.throws(migrate, /unsupported source-scope migration history/);
-    else migrate();
-    db.exec("BEGIN; ROLLBACK");
-  } finally {
-    db.close();
-  }
-  process.exit(0);
-}
 
 const { captureSourceScopes } = (await importSource(
   "src/workbench/source-scopes.ts",
@@ -136,18 +122,23 @@ const location = (path: string, role: string | null = null) => ({
 const excerpt = (scan: Scan, path: string, root = repo) =>
   source(scan, root).excerpt([location(path)]);
 
-function command(args: string[], fail = false, env: NodeJS.ProcessEnv = {}) {
+function command(
+  name: string,
+  fields: WorkbenchFields,
+  options: { fail?: boolean; env?: NodeJS.ProcessEnv } = {},
+) {
+  const args = workbenchArgs(name, fields);
   const result = spawnSync(process.execPath, [workbenchPath, ...args], {
     encoding: "utf8",
     env: {
       ...process.env,
-      ...env,
+      ...options.env,
       CODEX_HOME: join(root, "codex-home"),
       CODEX_SECURITY_STATE_DIR: join(root, "state"),
     },
   });
   if (result.error) throw result.error;
-  if (fail) {
+  if (options.fail) {
     assert.notEqual(result.status, 0);
     return result.stderr;
   }
@@ -180,21 +171,90 @@ function register(
 ) {
   const recipe = { config: {}, mode: "standard", repository: repo, target };
   const result = command(
-    [
-      "register-cli-scan",
-      "--repository",
-      repo,
-      "--scan-dir",
-      mkdtempSync(join(root, "cli-scan-")),
-      "--recipe-json",
-      JSON.stringify({ ...recipe, ...extra }),
-    ],
-    false,
-    env,
+    "register-cli-scan",
+    {
+      repository: repo,
+      scanDir: mkdtempSync(join(root, "cli-scan-")),
+      recipeJson: JSON.stringify({ ...recipe, ...extra }),
+    },
+    { env },
   );
   const record = savedScan(result.scanId);
   return { record, result, recipe };
 }
+
+test("source-scope upgrade rolls back conflicting history and preserves version-42 scans", () => {
+  const path = join(root, "workbench.sqlite3");
+  function migrate(run = applyMigrations) {
+    const writer = new DatabaseSync(path);
+    try {
+      run(writer);
+      writer.exec("BEGIN; ROLLBACK");
+    } finally {
+      writer.close();
+    }
+  }
+
+  migrate((db) => applyMigrations(db, migrationsThrough(42)));
+  const db = new DatabaseSync(path, { enableForeignKeyConstraints: false });
+  try {
+    const timestamp = "2026-08-01T00:00:00Z";
+    db.prepare(
+      `INSERT INTO scans (id, workspace_id, target_path, target_revision, scope, mode, scan_dir,
+                       status, phase, started_at, created_at, updated_at)
+     VALUES ('synthetic-scan', 'synthetic-workspace', 'synthetic-target', 'synthetic-revision',
+             '.', 'standard', 'synthetic-output', 'complete', 'reporting', ?, ?, ?)`,
+    ).run(timestamp, timestamp, timestamp);
+    const snapshot = () => ({
+      history: db
+        .prepare("SELECT * FROM schema_migrations ORDER BY version")
+        .all(),
+      scans: db.prepare("SELECT * FROM scans").all(),
+      schema: db
+        .prepare("SELECT name, sql FROM sqlite_schema ORDER BY name")
+        .all(),
+    });
+
+    const original = snapshot();
+    assert.equal(original.history.at(-1)?.version, 42);
+    db.prepare(
+      "INSERT INTO schema_migrations VALUES (43, 'unrelated migration', ?)",
+    ).run(timestamp);
+    const conflicting = snapshot();
+    migrate((writer) =>
+      assert.throws(
+        () => applyMigrations(writer),
+        /unsupported source-scope migration history/,
+      ),
+    );
+    assert.deepEqual(snapshot(), conflicting);
+    db.exec("DELETE FROM schema_migrations WHERE version = 43");
+    assert.deepEqual(snapshot(), original);
+
+    migrate();
+    const upgraded = snapshot();
+    assert.deepEqual(
+      upgraded.history.slice(0, original.history.length),
+      original.history,
+    );
+    const names = new Map(
+      upgraded.history.map((row) => [row.version, row.name]),
+    );
+    assert.equal(names.get(43), "preserve severity assessments per scan");
+    assert.equal(names.get(50), "persist authorized source excerpt scopes");
+    assert.equal(upgraded.scans.length, 1);
+    assert.partialDeepStrictEqual(upgraded.scans[0], {
+      ...original.scans[0],
+      target_id:
+        "target_sha256_" + hash("sha256", "local-workspace\0synthetic-target"),
+      source_scopes_json: null,
+    });
+    migrate();
+    assert.deepEqual(snapshot(), upgraded);
+  } finally {
+    db.close();
+  }
+});
 
 test("reads only the immutable source objects selected for the scan", (t) => {
   for (const [path, content] of Object.entries({
@@ -611,59 +671,35 @@ function writer(kind: string) {
   write("src/public.ts", "public source\n");
   write("selected.ts", "selected file\n");
   const revision = commit();
-  const workspace = randomUUID();
-  const options = [
-    "--thread-id",
-    "synthetic-" + kind,
-    "--target-path",
-    repo,
-    "--scan-root",
-    scanRoot,
-  ];
+  const threadId = "synthetic-" + kind;
+  const options = { threadId, targetPath: repo, scanRoot };
   if (kind === "workspace") {
-    command([
-      "create-workspace",
-      "--workspace-id",
-      workspace,
-      "--thread-id",
-      "synthetic-workspace",
-    ]);
-    command([
-      "save-workspace",
-      "--workspace-id",
-      workspace,
-      "--target-path",
-      repo,
-      "--scope",
-      "src",
-      "--mode",
-      "standard",
-    ]);
-    command([
-      "start-scan",
-      "--workspace-id",
-      workspace,
-      "--scan-root",
-      scanRoot,
-    ]);
-  } else if (kind === "prompt" || kind === "headless") {
-    const prompt = kind === "prompt";
-    command([
-      prompt ? "start-prompt-only-scan" : "start-headless-standard-scan",
+    const workspaceId = randomUUID();
+    command("create-workspace", { workspaceId, threadId });
+    command("save-workspace", {
+      workspaceId,
+      targetPath: repo,
+      scope: "src",
+      mode: "standard",
+    });
+    command("start-scan", { workspaceId, scanRoot });
+  } else if (kind === "prompt") {
+    command("start-prompt-only-scan", {
       ...options,
-      "--scope",
-      "src",
-      ...(prompt ? ["--mode", "standard"] : []),
-    ]);
+      scope: "src",
+      mode: "standard",
+    });
+  } else if (kind === "headless") {
+    command("start-headless-standard-scan", { ...options, scope: "src" });
   } else if (kind === "deep") {
-    command(["begin-deep-scan", ...options]);
+    command("begin-deep-scan", options);
   } else if (kind === "cli") {
     const { result, recipe } = register(
       { kind: "paths", paths: ["src", "selected.ts"] },
       { _codexSecurityFileScopes: ["other.ts"] },
     );
     assert.deepEqual(
-      command(["get-scan-recipe", "--scan-id", result.scanId]).recipe,
+      command("get-scan-recipe", { scanId: result.scanId }).recipe,
       { ...recipe, scopeFilePaths: ["selected.ts"] },
     );
   } else throw Error("Unknown scan writer: " + kind);
@@ -683,7 +719,7 @@ function writer(kind: string) {
   else {
     assert.equal(row.recipe, null);
     assert.match(
-      command(["get-scan-recipe", "--scan-id", row.id], true),
+      command("get-scan-recipe", { scanId: row.id }, { fail: true }),
       /does not have a saved launch recipe/,
     );
   }

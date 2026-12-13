@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readdir, rm, stat, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { importPluginSource, importSource } from "./import-module.ts";
 import {
@@ -12,6 +13,52 @@ import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 
 const { startScan } = await importPluginSource("src/workbench/scan-start.ts");
 const linux = { skip: process.platform !== "linux" };
+
+test(
+  "progress from another scan cannot starve prompt or Deep Scan launches",
+  linux,
+  async (t) => {
+    const { state, request, registerStandard, openDatabase } =
+      await createWorkbenchFixture(t);
+    const { scanId } = await registerStandard("other");
+    const writer = openDatabase();
+    const progress = writer.prepare(
+      "UPDATE scan_progress SET scope_file_count=coalesce(scope_file_count,0)+1 WHERE scan_id=?",
+    );
+    const { deepScanCommand } = await importPluginSource(
+      "src/workbench/deep-state.ts",
+    );
+    const { exec } = DatabaseSync.prototype;
+    t.mock.method(
+      DatabaseSync.prototype,
+      "exec",
+      function (this: DatabaseSync, sql: string) {
+        if (sql === "BEGIN IMMEDIATE") progress.run(scanId);
+        return exec.call(this, sql);
+      },
+    );
+    await startScan(
+      join(state, "workbench.sqlite3"),
+      "start-prompt-only-scan",
+      { ...request, mode: "standard" },
+    );
+    const launch = () =>
+      deepScanCommand("begin-deep-scan", state, {
+        ...request,
+        workflowVersion: "deep-scan-mcp/v1",
+      });
+    const started = await launch();
+    assert.equal(started.startDisposition, "created");
+    assert.equal((await launch()).deepScan.scanId, started.deepScan.scanId);
+    assert.ok(
+      Number(
+        writer
+          .prepare("SELECT scope_file_count FROM scan_progress WHERE scan_id=?")
+          .get(scanId)!.scope_file_count,
+      ) > 0,
+    );
+  },
+);
 
 test(
   "prompt and headless launches join the same selection as the CLI",

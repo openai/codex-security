@@ -4,7 +4,6 @@ import { handoffCommand } from "./scan-handoff";
 import { isHandoffCommand, isFindingAction, isScanStart } from "./cli-options";
 import { assignedRemediation, findingAction } from "./finding-actions";
 import { lstatSync } from "node:fs";
-import * as z from "zod/v4";
 import type { DatabaseSync } from "node:sqlite";
 import { deepScanCommand, isDeepScanCommand } from "./deep-state";
 import { findingIssues } from "./finding-issues";
@@ -52,10 +51,11 @@ import {
   type RepositoryList,
 } from "./finding-index";
 import { listFindings, type FindingPageRequest } from "./finding-page";
-import { getScan } from "./scan-context";
+import { getScan, scanContextRequest } from "./scan-context";
 import {
   compareScans,
   listUnmatchedScanPairs,
+  saveComparisonRequest,
   saveScanComparison,
   type CompareRequest,
   type MatchingPlan,
@@ -97,23 +97,6 @@ export async function workbenchCommand(
     scanId,
   );
 }
-
-const comparison = z.strictObject({
-  beforeScanId: z.string(),
-  afterScanId: z.string(),
-  matchesJson: z.string(),
-  saveIfMissing: z.boolean().optional(),
-  expectedReverseHash: z.string().optional(),
-});
-
-const scanContext = z.strictObject({
-  scanId: z.string(),
-  occurrenceId: z.string().optional(),
-  includeCoverageDetails: z.boolean().optional(),
-  checkTarget: z.literal(true).optional(),
-  modelThreadId: z.string().optional(),
-  contextClaimToken: z.string().optional(),
-});
 
 export function pollProgress(path: string, id: string, upgrade = false) {
   if (!lstatSync(path, { throwIfNoEntry: false }))
@@ -194,7 +177,7 @@ export async function dispatchWorkbench(
     case "compare-scans":
       return compareScans(path, payload as CompareRequest);
     case "save-scan-comparison": {
-      const parsed = comparison.safeParse(payload);
+      const parsed = saveComparisonRequest.safeParse(payload);
       if (!parsed.success)
         throw new Error("Invalid save-scan-comparison request.");
       return saveScanComparison(path, parsed.data);
@@ -223,7 +206,7 @@ export async function dispatchWorkbench(
         return assignedRemediation(path, payload);
       }
       // Never ignore an unfamiliar authorization field or target recheck.
-      const parsed = scanContext.safeParse(payload);
+      const parsed = scanContextRequest.safeParse(payload);
       if (!parsed.success) throw new Error("Invalid get-scan request.");
       return getScan(path, parsed.data);
     }

@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { stringifyJson } from "../helpers/json";
 import { isRecord } from "../record";
 import { iterateRows } from "./sqlite-rows";
+import { FindingAliases, matchedOccurrences } from "./finding-groups";
 import {
   matchingInput,
   occurrences,
@@ -10,8 +11,7 @@ import {
   scans,
   type Scan,
 } from "./comparison-history";
-import { posixPath } from "./comparison-result";
-import { FindingAliases, matchedOccurrences } from "./finding-groups";
+import { normalizePosixPath } from "../helpers/posix-path";
 
 type Input = Record<string, unknown>;
 type Site = { anchor: unknown; id: unknown };
@@ -48,7 +48,7 @@ function sites(findings: Input[]) {
       [
         finding.ruleId,
         identity.instance ?? null,
-        posixPath(path),
+        normalizePosixPath(path),
         startLine,
         endLine,
       ],

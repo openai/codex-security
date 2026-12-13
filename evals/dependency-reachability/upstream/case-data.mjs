@@ -1,9 +1,22 @@
 import affectedWheel from "./fixtures/media/pillow-10.0.0-wheel.json" with { type: "json" };
 import fixedWheel from "./fixtures/media/pillow-10.0.1-wheel.json" with { type: "json" };
 
-// Each group accepts any of its source excerpts. All groups are required.
+export function fixture(source, destination) {
+  return { kind: "fixture", source: `fixtures/${source}`, destination };
+}
+
+export function json(destination, value) {
+  return { kind: "json", destination, value };
+}
+
+// A single evidence group accepts any of its markers.
 export function excerpts(path, ...markers) {
   return markers.map((contains) => ({ path, contains }));
+}
+
+// Put each marker in its own group to require all of them.
+export function required(path, ...markers) {
+  return markers.map((marker) => excerpts(path, marker));
 }
 
 export const pillowWheels = { "10.0.0": affectedWheel, "10.0.1": fixedWheel };
@@ -15,11 +28,11 @@ export const pillowSource = {
 };
 export const pillowAffected = "6e28ed1f36d0eb74053af54e1eddc9c29db698cd";
 export const webpDecoder = [
-  excerpts(
+  ...required(
     "src/PIL/WebPImagePlugin.py",
     "_webp.WebPAnimDecoder(self.fp.read())",
+    "self._decoder.get_next()",
   ),
-  excerpts("src/PIL/WebPImagePlugin.py", "self._decoder.get_next()"),
   excerpts("src/_webp.c", "WebPAnimDecoderGetNext(decp->dec"),
 ];
 

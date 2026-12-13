@@ -18,6 +18,7 @@ import {
   sep,
 } from "node:path";
 import {
+  checkoutGitFlags,
   offlineGitEnvironment,
   protectedHostPathResolver,
   toolHeader,
@@ -184,19 +185,7 @@ export function gitGeneration(
     return;
   const env = offlineGitEnvironment();
   const probe = (...args: string[]) =>
-    run(
-      git,
-      [
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "i18n.logOutputEncoding=UTF-8",
-        "-C",
-        path,
-        ...args,
-      ],
-      env,
-    );
+    run(git, [...checkoutGitFlags(path), ...args], env);
   try {
     const fields = probe(
       "rev-parse",
@@ -272,6 +261,17 @@ export function gitGeneration(
       generation,
       previous,
       legacy: digest(...legacyPrefix, directory.birth, scope),
+      // The Git store can be replaced while the checkout and HEAD stay put.
+      // Check the pinned directories without running Git under a writer lock.
+      current: () =>
+        evidence.every(({ path, dev, ino }) => {
+          const info = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+          return (
+            info?.isDirectory() &&
+            filesystemId(info.dev) === dev &&
+            filesystemId(info.ino) === ino
+          );
+        }),
       predates: (time: bigint) =>
         directory.birth <= time && objectsDir.birth <= time,
       matchesPreview(stored: string) {

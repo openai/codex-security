@@ -9,6 +9,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { join, sep } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import type { Registration } from "../src/workbench/scan-registration.ts";
 import {
@@ -114,6 +115,40 @@ test(
     assert.match((await compare()).unavailable, /replaced/);
     db.prepare("UPDATE scans SET status='failed' WHERE id=?").run(scanId);
     await assert.rejects(resumeCliScan(db, scanId), /requires a running scan/);
+  },
+);
+
+test(
+  "resume ignores other scans' writes but rejects changed sessions and protected tools",
+  linux,
+  async (t) => {
+    const { registerStandard, openDatabase, state } =
+      await createRepositoryHistory(t);
+    const { scanId } = await registerStandard("first");
+    const other = await registerStandard("second");
+    const db = openDatabase();
+    const writer = new DatabaseSync(join(state, "workbench.sqlite3"));
+    t.after(() => writer.close());
+    const bind = writer.prepare(
+      "UPDATE scans SET continuation_thread_id=? WHERE id=?",
+    );
+    bind.run("owner", scanId);
+    const resume = () => resumeCliScan(db, scanId.slice(0, 8), true);
+
+    // Each write commits while resume is awaiting the checkout digest.
+    const unrelated = resume();
+    bind.run("other", other.scanId);
+    assert.equal((await unrelated).threadId, "owner");
+
+    const rebound = resume();
+    bind.run("new-owner", scanId);
+    await assert.rejects(rebound, /saved scan changed/);
+
+    const protectedGit = resume();
+    writer.exec(
+      `UPDATE workspaces SET rejected_checkout_roots_json='["/usr/bin"]'`,
+    );
+    await assert.rejects(protectedGit, /saved scan changed/);
   },
 );
 

@@ -7,12 +7,8 @@ import { sourceForScan } from "./scan-source";
 import { databaseDecoder, readHistory } from "./database";
 import { severityOrder, validPage } from "./finding-index";
 import { findingRelations } from "./finding-relations";
-import {
-  locationLimit,
-  previewLocations,
-  renderFindings,
-} from "./finding-result";
-import { caseFold, stripScanText } from "./scan-text";
+import { renderFindings } from "./finding-result";
+import { caseFold, optionalText, stripScanText } from "./scan-text";
 import { resolveScanId } from "./scan-thread";
 
 export type FindingPageRequest = {
@@ -49,16 +45,15 @@ const rank = severityOrder
 
 export const scanFindingLimit = 20;
 
-// New occurrences share one timestamp. Probe the same first page and sites
-// renderFindings will read after indexing, before publishing the scan.
+// New occurrences share a timestamp. Check relations for the first page
+// before publishing. Source excerpts are optional and resolved at render time.
 export function canPreviewFindings(
   db: DatabaseSync,
   scanId: string,
   { findings }: FindingsDocument,
 ) {
   if (!findings.length) return true;
-  const source = sourceForScan(db, scanId);
-  if (!source) return false;
+  if (!sourceForScan(db, scanId)) return false;
   const page = [...findings]
     .sort(
       (a, b) =>
@@ -73,26 +68,10 @@ export function canPreviewFindings(
   const proposed = Object.fromEntries(
     page.map((row) => [row.occurrenceId, row.findingId]),
   );
-  if (
-    !scan ||
-    !findingRelations(db, scanId, JSON.parse(String(scan.started)), proposed)
-  )
-    return false;
-  return page.every(({ locations }) => {
-    const sites = [...locations]
-      .sort(
-        (a, b) =>
-          Number(b.role === "root_control") - Number(a.role === "root_control"),
-      )
-      .slice(0, locationLimit)
-      .map(({ path, role, startLine, endLine }) => ({
-        path,
-        role: role ?? null,
-        startLine,
-        endLine: endLine ?? startLine,
-      }));
-    return previewLocations(source, sites) !== undefined;
-  });
+  return Boolean(
+    scan &&
+    findingRelations(db, scanId, JSON.parse(String(scan.started)), proposed),
+  );
 }
 
 function pageRows(
@@ -128,10 +107,8 @@ export function scanFindings(
     0,
   );
   if (occurrenceId !== undefined) {
-    const id = stripScanText(occurrenceId);
+    const id = optionalText(occurrenceId, 256);
     if (!id) throw new Error("occurrence-id is required.");
-    if ([...id].length > 256)
-      throw new Error("Text value must be no longer than 256 characters.");
     if (!rows.some((row) => row.id === id)) {
       const selected = database
         .prepare(

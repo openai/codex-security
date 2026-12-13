@@ -1,3 +1,4 @@
+import * as z from "zod/v4";
 import { iterateRows, selectRow } from "./sqlite-rows";
 import { backfillLegacyDetails } from "./legacy-findings";
 import { prepareTargetCheck } from "./checked-target";
@@ -96,14 +97,14 @@ export function workspaceState(database: DatabaseSync, workspaceId: string) {
   };
 }
 
-export type ScanContextRequest = {
-  checkTarget?: boolean;
-  scanId: string;
-  occurrenceId?: string;
-  includeCoverageDetails?: boolean;
-  modelThreadId?: string;
-  contextClaimToken?: string;
-};
+export const scanContextRequest = z.strictObject({
+  scanId: z.string(),
+  occurrenceId: z.string().optional(),
+  includeCoverageDetails: z.boolean().optional(),
+  checkTarget: z.literal(true).optional(),
+  modelThreadId: z.string().optional(),
+  contextClaimToken: z.string().optional(),
+});
 
 // Capture the database snapshot synchronously. Only the optional artifact
 // reads run after the transaction closes.
@@ -177,7 +178,10 @@ export function scanResult(
   return { scan, recipe, load };
 }
 
-export async function getScan(path: string, request: ScanContextRequest) {
+export async function getScan(
+  path: string,
+  request: z.infer<typeof scanContextRequest>,
+) {
   // A missing history profile is an empty database. Never create it for a read.
   if (!lstatSync(path, { throwIfNoEntry: false })) {
     if ([...request.scanId].length < 8)

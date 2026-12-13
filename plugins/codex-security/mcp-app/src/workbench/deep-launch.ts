@@ -1,5 +1,5 @@
+import { optionalText } from "./scan-text";
 import { randomUUID } from "node:crypto";
-import { realpathSync, statSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
 import { begin, beginRegistered, insertDeepRun } from "./deep-begin";
@@ -10,17 +10,16 @@ import {
   retryScanStart,
 } from "./scan-start";
 import { timestamp, upsert } from "./deep-workers";
-import { captureTarget } from "./registration-target";
+import { targetChanged, captureTarget } from "./registration-target";
 import {
   createScanDirectory,
-  filesystemId,
   insertRunningScan,
   insertWorkspace,
   saved,
 } from "./running-scan";
 import { existingDeepScan, concurrentConfirmation } from "./deep-admission";
-import { deepSetup, inspectSetup, optionalText } from "./setup-inspection";
-import { transaction } from "./transaction";
+import { deepSetup, inspectSetup } from "./setup-inspection";
+import { dataVersion, transaction } from "./transaction";
 
 export const launch = begin.omit({ scanId: true }).extend({
   targetPath: z.string(),
@@ -62,14 +61,7 @@ async function attemptLaunch<T>(
 ) {
   const threadId = optionalText(args.threadId, 512);
   if (!threadId) throw new Error("thread-id is required.");
-  const version = () => db.prepare("PRAGMA data_version").get()!.data_version;
-  const before = version();
-  const checkCurrent = () => {
-    if (before !== version())
-      throw new RetryStart(
-        "The selected scan target changed while the scan was starting. Try again.",
-      );
-  };
+  const before = dataVersion(db);
   const inspected = await inspectSetup({ ...args, mode: "deep" }, db);
   const {
     setup: { target, scope },
@@ -89,7 +81,8 @@ async function attemptLaunch<T>(
   });
   if (existing) {
     return transaction(db, "BEGIN IMMEDIATE", () => {
-      checkCurrent();
+      if (existingDeepScan(db, threadId, repository, scope)?.id !== existing.id)
+        throw new RetryStart(targetChanged);
       const scanId = String(existing.id);
       const extra = beginRegistered(db, decode, {
         scanId,
@@ -111,27 +104,16 @@ async function attemptLaunch<T>(
   if (admission && !db.prepare(`SELECT 1 ${terminal} LIMIT 1`).get(...match))
     return admission;
 
-  const binding = launchBinding(db, inspected, checkCurrent);
+  const binding = launchBinding(db, inspected, before);
   const identity = await captureTarget({ target, tools, git }, [scope]);
   if (!identity)
     throw new Error("Could not snapshot the selected working-tree changes.");
   let scanDir: string | undefined;
   try {
     return transaction(db, "BEGIN IMMEDIATE", () => {
-      const metadata = statSync(repository, { bigint: true });
-      if (
-        metadata.dev !== binding.original.dev ||
-        metadata.ino !== binding.original.ino ||
-        !realpathSync
-          .native(repository, { encoding: "buffer" })
-          .equals(Buffer.from(repository))
-      )
-        throw new Error(
-          "The selected scan target changed while the scan was starting. Try again.",
-        );
-      // A concurrent launch or checkout repair invalidates the admission and
-      // owner checks. Retry through the workbench before publishing any state.
-      checkCurrent();
+      if (!binding.current()) throw new Error(targetChanged);
+      if (existingDeepScan(db, threadId, repository, scope))
+        throw new RetryStart(targetChanged);
       const previous = db
         .prepare(
           `SELECT s.id,s.target_id,w.deep_scan_config_json ${terminal}
@@ -143,11 +125,12 @@ async function attemptLaunch<T>(
           ...match,
           identity.revision,
           identity.snapshot,
-          filesystemId(metadata.dev),
-          filesystemId(metadata.ino),
+          binding.device,
+          binding.inode,
           threadId,
         );
       if (previous) {
+        binding.verify();
         if (previous.target_id !== binding.id)
           throw new Error(
             "The saved scan no longer matches the selected repository checkout.",

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { hash, randomUUID } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -243,6 +243,34 @@ export async function createWorkerFixture(
     resultPath: join(artifactDir, "result.json"),
     attempt: 1,
   };
+}
+
+export async function createRunningWorker(t: TestContext, label: string) {
+  const fixture = await createWorkbenchFixture(t);
+  const { deepScan } = await fixture.command(
+    "begin-deep-scan",
+    fixture.request,
+  );
+  const worker = await createWorkerFixture(deepScan, label, "discovery");
+  await fixture.command("upsert-deep-scan-worker", {
+    scanId: worker.scanId,
+    workerId: worker.id,
+    artifactDir: worker.artifactDir,
+    promptPath: worker.promptPath,
+    kind: worker.kind,
+    status: "running",
+  });
+  return { ...fixture, deepScan, worker };
+}
+
+export async function writeWorkerCheckpoint(dir: string, bytes: string) {
+  const checkpoint = hash("sha256", bytes) + ".json";
+  await writePrivateFile(join(dir, "checkpoints", checkpoint), bytes);
+  await writePrivateFile(
+    join(dir, "checkpoint-head.json"),
+    JSON.stringify({ checkpoint }),
+  );
+  return checkpoint;
 }
 
 // Seed an attempt at the run timestamp, without a recorded result.

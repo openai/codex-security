@@ -1,7 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
+import { completionScan } from "./completion-binding";
 import { DeepStateUnavailable, type failDeepScan } from "./deep-coordinator";
 import { prepareDeepDeadline } from "./deep-deadline";
 import type { finishDeepScan } from "./deep-finish";
+import { scanOwner } from "./scan-owner";
 import { prepareRetention, publishAfterStop } from "./scan-retention";
 import { transaction } from "./transaction";
 
@@ -18,16 +21,9 @@ export function deferPublication<T>(
   read: () => T,
 ) {
   if (plan.kind === "stopped") {
-    // Persist the cause with the staged manifest. A concurrent writer or
-    // unreadable draft must not leave the failed run appearing active.
-    plan.transition();
     return async () => {
       await publishAfterStop(db, scanId, async () => {
-        const publish = await prepareRetention(db, scanId, {
-          outcome: plan.outcome,
-          message: plan.cause,
-          completedAt: plan.now,
-        });
+        const publish = await prepareRetention(db, scanId, plan);
         if (!publish)
           throw new Error(
             "Saved scan results could not be published or verified.",
@@ -37,12 +33,18 @@ export function deferPublication<T>(
       return transaction(db, "BEGIN", read);
     };
   }
-  const version = () => db.prepare("PRAGMA data_version").get()!.data_version;
-  const before = version();
+  // Other scans can commit progress while we read the drafts. Recheck only
+  // this scan's binding, ownership, coordinator lease and worker inputs.
+  const snapshot = () => ({
+    parent: completionScan(db, scanId),
+    owner: scanOwner(db, scanId),
+    run: read(),
+  });
+  const before = snapshot();
   return async () => {
     const publish = await prepareDeepDeadline(
       db,
-      scanId,
+      before.parent,
       plan.now,
       plan.preserveReduction,
       plan.allowEmpty,
@@ -50,7 +52,8 @@ export function deferPublication<T>(
     if (!publish) throw new DeepStateUnavailable();
     db.exec("BEGIN IMMEDIATE");
     try {
-      if (version() !== before) throw new DeepStateUnavailable();
+      if (!isDeepStrictEqual(before, snapshot()))
+        throw new DeepStateUnavailable();
       // The unsealed checkpoint and coordinator success are one operation.
       await publish((verifyOutputs) => {
         plan.transition();

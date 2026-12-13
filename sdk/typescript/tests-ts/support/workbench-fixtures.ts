@@ -45,18 +45,6 @@ export async function createLegacyWorkbench(
   db.prepare("VACUUM main INTO ?").run(join(state, "workbench.sqlite3"));
 }
 
-/** Run fixture setup through the same parser and transitions as SDK clients. */
-export async function runWorkbenchFixtureCommands(
-  environment: NodeJS.ProcessEnv,
-  commands: readonly (readonly string[])[],
-): Promise<JsonObject[]> {
-  const run = workbenchCommand(() => environment);
-  const results: JsonObject[] = [];
-  for (const command of commands)
-    results.push((await run(command)) as JsonObject);
-  return results;
-}
-
 /** Give the example draft the identity of a real workbench registration. */
 export async function copyRegisteredDraft(
   scanDir: string,
@@ -94,25 +82,26 @@ export async function registerFixtureScans(
   scans: { target: string; scanDir: string }[],
 ) {
   for (const { scanDir } of scans) await mkdir(scanDir, { mode: 0o700 });
-  const registrations = await runWorkbenchFixtureCommands(
-    environment,
-    scans.map(({ target, scanDir }) =>
-      scanRegistrationArguments(target, scanDir),
-    ),
-  );
-  return scans.map((scan, index) => ({
-    ...scan,
-    registered: registrations[index]!,
-    scanId: registrations[index]!["scanId"] as string,
-  }));
+  const run = workbenchCommand(environment);
+  const registrations = [];
+  for (const scan of scans) {
+    const registered = await run(
+      scanRegistrationArguments(scan.target, scan.scanDir),
+    );
+    registrations.push({
+      ...scan,
+      registered,
+      scanId: registered["scanId"] as string,
+    });
+  }
+  return registrations;
 }
 
-export function completeFixtureScans(
+export async function completeFixtureScans(
   environment: NodeJS.ProcessEnv,
   scans: { scanId: string }[],
 ) {
-  return runWorkbenchFixtureCommands(
-    environment,
-    scans.map(({ scanId }) => ["complete-scan", "--scan-id", scanId]),
-  );
+  const run = workbenchCommand(environment);
+  for (const { scanId } of scans)
+    await run(["complete-scan", "--scan-id", scanId]);
 }
