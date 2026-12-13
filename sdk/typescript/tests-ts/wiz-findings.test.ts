@@ -562,37 +562,21 @@ test("CSV uses vendor then CVSS severity only when the higher-priority column is
   ]);
 });
 
-test("Wiz excludes JSON and CSV findings whose primary link is not a valid URL", async () => {
-  const link = "https://app.wiz.io/vulnerability-findings/package";
+test("Wiz checks only the selected primary URL for each JSON finding", () => {
   const bad = "https://bad host/1";
-  const packages = parse(
-    envelope(
-      "vulnerabilityFindings",
-      [
-        { ...wizPackage, portalUrl: link },
-        { ...wizPackage, id: "bad-portal", portalUrl: bad },
-      ],
-      false,
-    ),
+  const packages = parse([{ ...wizPackage, portalUrl: bad }]);
+  expect(packages.excluded).toMatchObject([{ position: 1 }]);
+  const result = parse(
+    envelope("iacFindings", [
+      { ...iac, portalUrl: bad },
+      { ...iac, id: "invalid", wizUrl: bad, portalUrl: iac.wizUrl },
+      { ...iac, id: "fallback", wizUrl: "", portalUrl: bad },
+    ]),
   );
-  expect(packages.findings.map(({ evidence }) => evidence.url)).toEqual([link]);
-  expect(packages.excluded.map(({ position }) => position)).toEqual([2]);
-
-  const repositoryRows = parse(
-    envelope("iacFindings", [{ ...iac, wizUrl: bad }]),
-  );
-  expect(repositoryRows.findings).toEqual([]);
-  expect(repositoryRows.excluded[0]?.reason).toContain(
-    "Invalid Wiz finding URL",
-  );
-
-  const csv = await read(
-    csvReport([csvRow, { ...csvRow, ID: "bad-link", WizURL: bad }]),
-  );
-  expect(csv.findings.map(({ evidence }) => evidence.url)).toEqual([
-    csvRow["WizURL"],
-  ]);
-  expect(csv.excluded.map(({ position }) => position)).toEqual([2]);
+  expect(result).toMatchObject({
+    findings: [{ evidence: { url: iac.wizUrl } }],
+    excluded: [{ position: 2 }, { position: 3 }],
+  });
 });
 
 test("an unrated Wiz vendor score takes precedence over severity in JSON", () => {

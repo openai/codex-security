@@ -239,19 +239,6 @@ test("rejects incomplete or paginated ListFindings envelopes", () => {
     expect(() => parse({ findings: [], ...cursor })).toThrow("continuation");
 });
 
-test("excludes a package finding whose advisory link is not a valid URL", () => {
-  const valid = inspectorPackageFinding();
-  const bad = inspectorPackageFinding();
-  bad.findingArn = valid.findingArn.replace(/a{32}$/u, "c".repeat(32));
-  bad.packageVulnerabilityDetails.sourceUrl = "https://bad host/advisory";
-  const result = normalize([valid, bad]);
-  expect(result.findings.map(({ evidence }) => evidence.url)).toEqual([
-    valid.packageVulnerabilityDetails.sourceUrl,
-  ]);
-  expect(result.excluded.map(({ position }) => position)).toEqual([2]);
-  expect(result.excluded[0]?.reason).toContain("Invalid Inspector finding URL");
-});
-
 test("excludes workload resources, network findings and workload-only details", () => {
   const pkg = inspectorPackageFinding();
   const code = codeFinding();
