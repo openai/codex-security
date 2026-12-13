@@ -15,7 +15,10 @@ export {
   bundledPluginCandidates,
   bundledPluginRoot,
 } from "./bundled-plugin.js";
-import { resolveBundledCodexExecutable } from "./codex-sdk-environment.js";
+import {
+  definedEnvironment,
+  resolveBundledCodexExecutable,
+} from "./codex-sdk-environment.js";
 import {
   abortable,
   gitProtectionRoots,
@@ -165,7 +168,6 @@ const SANDBOX_PROBE_TIMEOUT_MILLISECONDS = 10_000;
 const PLUGIN_HELPER_SECRET_ENVIRONMENT_VARIABLES = new Set([
   "OPENAI_API_KEY",
   "CODEX_API_KEY",
-  "CODEX_SECURITY_EMBEDDINGS_API_KEY",
   "OPENROUTER_API_KEY",
   "FIREWORKS_API_KEY",
   // Existing installations may still export the retired provider's key.
@@ -3026,12 +3028,12 @@ export function environmentWithGit(
 function pluginHelperEnvironment(
   environment: ProcessEnvironment,
 ): ProcessEnvironment {
-  return Object.fromEntries(
-    Object.entries(environment).filter(
-      ([name]) =>
-        !PLUGIN_HELPER_SECRET_ENVIRONMENT_VARIABLES.has(name.toUpperCase()),
-    ),
-  );
+  const child = definedEnvironment(environment);
+  for (const name of Object.keys(child)) {
+    if (PLUGIN_HELPER_SECRET_ENVIRONMENT_VARIABLES.has(name.toUpperCase()))
+      delete child[name];
+  }
+  return child;
 }
 
 export async function cleanupSdkDirectory(path: string): Promise<void> {
@@ -3148,7 +3150,7 @@ export async function runCodexCommand(
     [...(command.args ?? []), ...commandArgs],
     {
       cwd,
-      env: selected?.environment ?? environment,
+      env: definedEnvironment(selected?.environment ?? environment),
       stdio: registrationHandshake
         ? ["pipe", "pipe", "pipe", "pipe"]
         : ["pipe", "pipe", "pipe"],
