@@ -885,6 +885,8 @@ async function testTerminalReadFailureIsNotRecordedAsPublicationFailure() {
   assert.deepEqual(store.publicationFailureMessages, []);
 }
 
+const busy = "database is locked";
+
 async function testCoordinatorHeartbeatsStopAfterOwnershipChanges() {
   const fixture = await fixtureRun(twoRunConfig());
   const run = {
@@ -900,8 +902,7 @@ async function testCoordinatorHeartbeatsStopAfterOwnershipChanges() {
   let reads = 0;
   store.get = async () => {
     reads += 1;
-    if (reads === 1)
-      throw new Error("sqlite3.OperationalError: database is locked");
+    if (reads === 1) throw new Error(busy);
     if (reads === 3) store.run = { ...store.run, coordinatorGeneration: 3 };
     if (reads >= 4)
       store.run = {
@@ -999,7 +1000,6 @@ async function expiredObserver(t: TestContext) {
   t.mock.method(Date, "now", () => expired);
   return { store, observer };
 }
-const busy = "sqlite3.OperationalError: database is locked";
 
 test("a remote waiter survives a locked poll, a locked claim, and a lost race with cancellation", async (t) => {
   const { store, observer } = await expiredObserver(t);

@@ -26,8 +26,7 @@ function empty(value: unknown) {
 // checkpoints retain their local IDs, qualified by their owner on the parent.
 export function reviewRows(draft: WorkerDraft, coverage: Fields) {
   const { review, workerId, attempt, accepted } = draft;
-  const reported = (id: unknown) =>
-    draft.findings.some((value) => findingCandidateId(value) === id);
+  const reported = new Set<unknown>(draft.findings.map(findingCandidateId));
   if (accepted) {
     const result = scanDraftInputSchema.shape.reviewState.safeParse({
       surfaces: [],
@@ -40,7 +39,7 @@ export function reviewRows(draft: WorkerDraft, coverage: Fields) {
       if (
         surface.disposition === "reported" &&
         surface.candidateId &&
-        !reported(surface.candidateId)
+        !reported.has(surface.candidateId)
       )
         surface.disposition = "needs_follow_up";
     const projected = projectAcceptedReview(
@@ -90,7 +89,7 @@ export function reviewRows(draft: WorkerDraft, coverage: Fields) {
         if (
           key === "surfaces" &&
           item.disposition === "reported" &&
-          !reported(candidateId)
+          !reported.has(candidateId)
         ) {
           row.disposition = "needs_follow_up";
         }
@@ -131,24 +130,16 @@ export function reviewRows(draft: WorkerDraft, coverage: Fields) {
   return true;
 }
 
-// A parent projection is bound to the registered worker. A plain draft
-// merge preserves authored aliases and keeps its own writeup namespace.
-export function retainedFinding(
-  row: Fields,
-  workerId: string,
-  project = false,
-) {
+// Only the registered worker owns its reports. Its local writeups cannot be
+// resolved against the parent scan directory.
+export function retainedFinding(row: Fields, workerId: string) {
   const finding = { ...row };
   for (const key of ["findingId", "occurrenceId", "fingerprints"])
     delete finding[key];
   if (!workerId) return finding;
   const provenance = isRecord(row.provenance) ? row.provenance : {};
-  finding.provenance = {
-    source: "local_plugin",
-    ...provenance,
-    workerId: project ? workerId : (provenance.workerId ?? workerId),
-  };
-  if (project) delete finding.writeup;
+  finding.provenance = { source: "local_plugin", ...provenance, workerId };
+  delete finding.writeup;
   return finding;
 }
 
@@ -173,7 +164,7 @@ export function projectWorkers(
     );
     if (!reviewRows({ ...draft, findings: scoped }, documents[2])) return false;
     for (const value of scoped)
-      findings.push(retainedFinding(value, draft.workerId, true));
+      findings.push(retainedFinding(value, draft.workerId));
   }
   // The same semantic anchor can describe different source locations.
   // Reuse the reducer's collision policy for these independent reviews.

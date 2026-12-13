@@ -17,7 +17,6 @@ import {
   bundledMcpServerUrl,
   importModule,
   importPluginSource,
-  importSource,
 } from "./import-module.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
@@ -91,9 +90,8 @@ export async function readFixtureCoverage(
   }
   const { workbenchCompletionBinding, completionScan, requestedFindingScope } =
     await importPluginSource("src/workbench/completion-binding.ts");
-  const { mergeSavedResults } = await importSource(
-    "src/workbench/retained-coverage.ts",
-  );
+  const { addStoppedReview, captureSavedResults } =
+    await import("./support/saved-results.ts");
   const { prepareScanFinalization } = await importPluginSource(
     "src/scan-finalization.ts",
   );
@@ -107,23 +105,21 @@ export async function readFixtureCoverage(
     manifest,
   );
   const findingScope = requestedFindingScope(scan);
-  const documents = await mergeSavedResults(
+  const { documents } = await captureSavedResults(
     scanDir,
     summary.id,
     binding,
     workers,
     [],
     {
-      stoppedReason:
-        summary.status === "completed"
-          ? undefined
-          : `Scan ${summary.status}; saved findings and pending review were preserved. ${scan.failure_message ?? ""}`.trim(),
       frozenSourceDigests: summary.preservedSources,
       checkpointHeads: { ...summary.preservedCheckpointHeads },
       scanMode: scan.mode,
-      projectWorkerCoverage: scan.mode === "deep",
+      findingScope,
     },
   );
+  if (summary.status !== "completed")
+    addStoppedReview(documents[2], summary.status, scan.failure_message);
   const prepared = await prepareScanFinalization(scanDir, {
     completionBinding: { ...binding, status: summary.status },
     expectedCoverageMode: binding.coverageMode,
@@ -133,6 +129,7 @@ export async function readFixtureCoverage(
     findingScope,
   });
   assert.ok(prepared);
+  assert.equal(prepared.coverage.deferred.length, summary.review.deferredCount);
   return prepared.coverage;
 }
 

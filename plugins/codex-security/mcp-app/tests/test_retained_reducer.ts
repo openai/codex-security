@@ -3,7 +3,7 @@ import { hash } from "node:crypto";
 import { readFile, utimes } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { importSource } from "./import-module.ts";
+import { mergeSavedResults } from "./support/saved-results.ts";
 import { apiSurface } from "./scan-draft-fixture.ts";
 import {
   finding,
@@ -11,10 +11,6 @@ import {
   savedWorker,
 } from "./scan-identity-recovery-fixture.ts";
 import { writePrivateFile } from "./workbench-command-fixture.ts";
-
-const { mergeSavedResults } = await importSource(
-  "src/workbench/retained-coverage.ts",
-);
 
 function mergeFor(
   root: string,
@@ -28,7 +24,6 @@ function mergeFor(
   };
   return (selection = {}) =>
     mergeSavedResults(root, scanId, binding, workers, [], {
-      stoppedReason: "Stopped",
       scanMode: "deep",
       ...selection,
     });
@@ -89,6 +84,78 @@ for (const state of ["canceled", "checkpoint only", "incomplete", "complete"])
     }
   });
 
+test("registered files exclude descendant reports before merging reductions and assigning review dispositions", async (t) => {
+  const {
+    recovered: { root, context },
+  } = await recoveryPair(t, "deep");
+  const dir = join(root, "artifacts/deep_discovery/workers/discovery-1/output");
+  const retained = finding("Registered file", {
+    locations: [{ path: "src", startLine: 1 }],
+  });
+  const row = finding("Outside registered file");
+  row.provenance.candidateId = "outside";
+  await writePrivateFile(
+    join(dir, "result.json"),
+    JSON.stringify({
+      scanId: context.scanId,
+      findings: [row, retained],
+      reviewState: {
+        surfaces: [{ ...apiSurface("reported", []), candidateId: "outside" }],
+        deferred: [],
+        explicitExclusions: [],
+      },
+    }),
+  );
+  // An excluded reducer must not absorb an in-scope discovery via sourceFindings.
+  const reduction = join(root, "artifacts/deep_discovery/dedup-1/output");
+  const aggregate = finding("Outside aggregate");
+  aggregate.provenance.sourceFindings = [
+    { id: "registered:1", finding: retained },
+  ];
+  await writePrivateFile(
+    join(reduction, "result.json"),
+    JSON.stringify({
+      scanId: context.scanId,
+      findings: [aggregate],
+    }),
+  );
+  const workers = [
+    savedWorker(dir, "registered", "succeeded"),
+    { ...savedWorker(reduction, "reducer", "succeeded"), kind: "dedup" },
+  ];
+  const merge = (selection = {}) =>
+    mergeSavedResults(
+      root,
+      context.scanId,
+      {
+        coverageMode: "deep_repository",
+        scope: { includePaths: ["src"], excludePaths: [] },
+      },
+      workers,
+      [],
+      {
+        scanMode: "deep",
+        findingScope: { includePaths: ["src"], filePaths: ["src"] },
+        ...selection,
+      },
+    );
+  const live = await merge();
+  const [{ scan }, { findings }, review] = live;
+  assert.deepEqual(
+    findings.map((row: { title: string }) => row.title),
+    [retained.title],
+  );
+  assert.equal(findings[0].provenance.workerId, "registered");
+  assert.equal(review.surfaces[0].disposition, "needs_follow_up");
+  assert.deepEqual(
+    await merge({
+      frozenSourceDigests: scan.preservedSources,
+      checkpointHeads: scan.preservedCheckpointHeads,
+    }),
+    live,
+  );
+});
+
 for (const archived of [false, true]) {
   test(`a frozen reduction retains the latest numbered ${archived ? "archived" : "committed"} iteration`, async (t) => {
     const { recovered } = await recoveryPair(t, "deep");
@@ -107,11 +174,14 @@ for (const archived of [false, true]) {
       row.provenance.deepScanRepairGroups = [
         { order: 0, sources: ["worker:1"] },
       ];
-      const bytes = JSON.stringify({
-        scanId: context.scanId,
-        findings: [row],
-        threatModel: { summary: title },
-      });
+      // Live and frozen inputs must decode UTF-8 the same way.
+      const bytes =
+        (canceled ? "" : "\uFEFF") +
+        JSON.stringify({
+          scanId: context.scanId,
+          findings: [row],
+          threatModel: { summary: title },
+        });
       const destination = join(output, "result.json");
       await writePrivateFile(destination, bytes);
       if (canceled) {

@@ -4,7 +4,8 @@ import { lstat, mkdir, open, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { CodexSecurityError } from "./errors.js";
-import { validatePreparedOutputDir, sqliteDatabaseOpener } from "./runtime.js";
+import { validatePreparedOutputDir } from "./runtime.js";
+import { openSqliteDatabase, sqliteBusy } from "./sqlite.js";
 import { nullIfMissingFile } from "./targets.js";
 
 export async function writeAtomicJson(
@@ -38,7 +39,7 @@ export async function withPublicationLock<T>(
   const metadata = await lstat(path).catch(nullIfMissingFile);
   if (metadata && !metadata.isFile())
     throw new CodexSecurityError("The publication lock is not a regular file.");
-  const guard = sqliteDatabaseOpener()(path);
+  const guard = openSqliteDatabase(path);
   try {
     if (process.platform !== "win32") chmodSync(path, 0o600);
     guard.exec("PRAGMA busy_timeout = 0");
@@ -48,9 +49,7 @@ export async function withPublicationLock<T>(
         guard.exec("BEGIN EXCLUSIVE");
         break;
       } catch (error) {
-        const sqliteError = error as { code?: string; errcode?: number };
-        if (sqliteError.errcode !== 5 && sqliteError.code !== "SQLITE_BUSY")
-          throw error;
+        if (!sqliteBusy(error)) throw error;
         await delay(50, undefined, { signal });
       }
     }

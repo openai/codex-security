@@ -74,7 +74,7 @@ export function safeRelativePath(
 export function portableRelativePath(value: string, context: string): string {
   const normalized = safeRelativePath(value, context);
   if (
-    value.trim().length === 0 ||
+    !/[^\s\u0085]/u.test(value) ||
     value.split("/").some(isWindowsUnsafePathComponent)
   ) {
     throw new SealedContractError(

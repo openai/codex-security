@@ -1,3 +1,4 @@
+import { stripScanText } from "./scan-text";
 import { hash } from "node:crypto";
 import { basename, isAbsolute, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -19,11 +20,12 @@ import {
 import { surfaceDispositionSchema } from "../artifact-contracts";
 import { coverageReceiptComponents } from "../coverage-publication";
 import { isRecord } from "../record";
+import type { FindingScope } from "../scan-finalization";
 import { openScanReadRoot } from "../scan-read-root";
 import { readCompletionArtifact } from "./completion-binding";
 import { checkpointFiles, sourceOrder } from "./completion-parent";
 import { workerAttemptsPath, workerArchives } from "./worker-archives";
-import type { savedWorkers } from "./worker-observation";
+import type { SavedWorker } from "./worker-observation";
 import { archivedPath } from "./deep-manifest";
 import { retainedFinding, reviewRows } from "./worker-retention";
 import { selectReducer } from "./reducer-selection";
@@ -31,12 +33,11 @@ import { trustedRoot } from "./finding-artifacts";
 
 type Fields = Record<string, unknown>;
 type RecoveryOptions = {
-  stoppedReason?: string;
   scanMode?: string;
+  findingScope?: FindingScope;
   frozenSourceDigests?: Record<string, string>;
   checkpointHeads?: Record<string, string | null>;
   pendingSnapshots?: ReadonlyMap<string, Buffer>;
-  projectWorkerCoverage?: boolean;
   ignoreInvalidParent?: boolean;
 };
 const dispositions = new Set<unknown>(surfaceDispositionSchema.options);
@@ -181,14 +182,12 @@ export function frozenSelection(
     if (value.scanId !== undefined && value.scanId !== scanId)
       throw new Error("Saved checkpoint belongs to another scan.");
     if (path.startsWith("source-order/")) orders.push(value);
-    else {
-      const contents = file.data.toString("utf8");
+    else
       files.set(path, {
-        contents,
-        value: JSON.parse(contents),
+        contents: file.data.toString("utf8"),
+        value,
         modifiedMs: observedMillis(file.modified),
       });
-    }
   }
   let canonical: string | undefined;
   const times = new Map<string, string>();
@@ -526,7 +525,7 @@ function combineReports(
 
 export function savedInputs(
   dir: string,
-  workers: ReturnType<typeof savedWorkers>,
+  workers: SavedWorker[],
   frozen?: Record<string, string>,
 ) {
   const inputs = workers
@@ -574,7 +573,7 @@ export async function captureSavedResults(
   dir: string,
   scanId: string,
   binding: Fields,
-  workers: ReturnType<typeof savedWorkers>,
+  workers: SavedWorker[],
   warnings: string[],
   options: RecoveryOptions,
 ) {
@@ -589,9 +588,16 @@ export async function captureSavedResults(
     frozenSourceDigests,
     checkpointHeads = {},
     pendingSnapshots,
-    projectWorkerCoverage = true,
     scanMode,
+    findingScope,
   } = options;
+  const filePaths =
+    findingScope && "filePaths" in findingScope
+      ? findingScope.filePaths
+      : undefined;
+  // An excluded reduction must not absorb a discovery through sourceFindings.
+  const inScope = (rows: Fields[]) =>
+    findingsWithinScope(rows, includePaths, filePaths, excludePaths);
   const inputs = savedInputs(dir, workers, frozenSourceDigests);
   const locations = inputs.map(({ path }) => path);
   function readFrozen() {
@@ -671,11 +677,8 @@ export async function captureSavedResults(
         throw new Error("Invalid saved reduction.");
       // Only models salvaged from a discovery attempt have a recovered origin.
       selectModel(result.threatModel, source);
-      for (const row of result.findings)
-        if (
-          isRecord(row) &&
-          !parent.some((current) => sameObservation(current, row))
-        ) {
+      for (const row of inScope(result.findings.filter(isRecord)))
+        if (!parent.some((current) => sameObservation(current, row))) {
           delete provenance(row).deepScanRepairGroups;
           reduced.add(row);
           parent.push(row);
@@ -696,6 +699,7 @@ export async function captureSavedResults(
         mode: scanMode,
         layout: id ? "worker" : "scan",
         includePaths,
+        filePaths,
         excludePaths,
       },
       warnings,
@@ -719,16 +723,12 @@ export async function captureSavedResults(
         recovered.source ?? parentContext?.canonical,
         !!id,
       );
-    const rows = findingsWithinScope(
-      JSON.parse(JSON.stringify(input.findings)) as Fields[],
-      includePaths,
-      undefined,
-      excludePaths,
-    );
+    // Compare the published JSON representation, including -0 becoming 0.
+    const rows = inScope(JSON.parse(JSON.stringify(input.findings)));
     const reports: Fields[] = [];
     for (const row of rows) {
-      const finding = retainedFinding(row, id, projectWorkerCoverage);
-      if (id && projectWorkerCoverage && "writeup" in row)
+      const finding = retainedFinding(row, id);
+      if (id && "writeup" in row)
         warnings.push(
           `Skipped worker-local writeup from ${path} during parent publication.`,
         );
@@ -773,7 +773,7 @@ export async function captureSavedResults(
       parent = reports;
       parentTime = recovered.modifiedMs;
     }
-    if (id && projectWorkerCoverage) {
+    if (id) {
       // A recorded success alone cannot promote a missing, partial or stale
       // result. Only the selected observation can own an accepted review.
       const digest = (name: string) =>
@@ -830,7 +830,7 @@ export async function captureSavedResults(
           typeof record === "string" ? { question: record } : { ...record };
         if (id) {
           row.workerId = id;
-          if (row.id && projectWorkerCoverage) row.id = id + "/" + row.id;
+          if (row.id) row.id = id + "/" + row.id;
         }
         if (key === "surfaces") {
           row.receiptRefs ??= [];
@@ -840,11 +840,6 @@ export async function captureSavedResults(
       }
     }
   }
-  if (options.stoppedReason !== undefined)
-    (coverage.deferred as Fields[]).push({
-      id: "scan-stopped",
-      reason: options.stoppedReason,
-    });
   let orderBytes: Buffer | undefined;
   if (frozenSourceDigests) Object.assign(preservedSources, frozenSourceDigests);
   else {
@@ -901,10 +896,16 @@ export async function captureSavedResults(
   };
 }
 
-export async function mergeSavedResults(
-  ...args: Parameters<typeof captureSavedResults>
+export function addStoppedReview(
+  review: Fields,
+  outcome: string,
+  message: unknown,
 ) {
-  const captured = await captureSavedResults(...args);
-  await captured.publishCheckpoint();
-  return captured.documents;
+  const deferred = Array.isArray(review.deferred) ? review.deferred : [];
+  const reason = stripScanText(
+    `Scan ${outcome}; saved findings and pending review were preserved. ${message ?? ""}`,
+  );
+  const item = { id: "scan-stopped", reason };
+  if (!deferred.some((row) => isDeepStrictEqual(row, item)))
+    review.deferred = [...deferred, item];
 }

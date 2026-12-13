@@ -1,6 +1,4 @@
-const { mergeSavedResults } = await importSource(
-  "src/workbench/retained-coverage.ts",
-);
+import { mergeSavedResults } from "./support/saved-results.ts";
 import { importSource } from "./import-module.ts";
 import {
   finding,
@@ -479,11 +477,7 @@ for (const headTime of [1, 2, 3]) {
         binding,
         [worker],
         [],
-        {
-          stoppedReason: "interrupted",
-          projectWorkerCoverage: false,
-          frozenSourceDigests,
-        },
+        { frozenSourceDigests },
       );
     const [manifest, , reviewState] = await merge();
     const [, , replay] = await merge(manifest.scan.preservedSources);
@@ -492,7 +486,10 @@ for (const headTime of [1, 2, 3]) {
       assert.equal(
         (reviewState[field] ?? []).some((row: Record<string, unknown>) =>
           Object.entries(rows[0]).every(([key, value]) =>
-            isDeepStrictEqual(row[key], value),
+            isDeepStrictEqual(
+              row[key],
+              key === "id" ? "worker/" + value : value,
+            ),
           ),
         ),
         headTime >= 2,
@@ -500,7 +497,7 @@ for (const headTime of [1, 2, 3]) {
     }
     assert.ok(
       reviewState.surfaces.some(
-        (row: Record<string, unknown>) => row.id === "existing",
+        (row: Record<string, unknown>) => row.id === "worker/existing",
       ),
     );
     for (const [file, bytes] of originals)

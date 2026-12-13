@@ -4048,7 +4048,10 @@ export class CodexSecurity {
         );
         let artifactRestorer: ScanArtifactRestorer | null = null;
         try {
-          artifactRestorer = await prepareArtifactRestorer(scanDir, signal);
+          artifactRestorer = await prepareArtifactRestorer(
+            scanDir,
+            workbenchOptions,
+          );
           const followUpResult = await runScanEvents({
             ...eventOptions,
             events: (await followUp()).events,
@@ -4116,7 +4119,10 @@ export class CodexSecurity {
         try {
           const { writeScanOwnerSuggestions } =
             await import("./scan-owner-suggestions.js");
-          const writer = await prepareArtifactRestorer(scanDir, signal);
+          const writer = await prepareArtifactRestorer(
+            scanDir,
+            workbenchOptions,
+          );
           result.ownerSuggestionsPath = await writeScanOwnerSuggestions(
             repo,
             result,

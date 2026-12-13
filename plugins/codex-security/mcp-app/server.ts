@@ -56,7 +56,7 @@ import type {
 import {
   PLUGIN_ROOT,
   runWorkbench,
-  savedScanCommand,
+  savedScanCommand as workbench,
   scanRoot,
 } from "./src/workbench-client.js";
 import {
@@ -577,10 +577,7 @@ export function createCodexSecurityServer(): McpServer {
   >();
   // Serialize start-or-join so a scan creates only one coordinator.
   const deepScanStartLock = new AsyncLock();
-  const deepScanStore = new WorkbenchDeepScanStore(
-    runWorkbench,
-    savedScanCommand,
-  );
+  const deepScanStore = new WorkbenchDeepScanStore(runWorkbench, workbench);
   const authenticatedArtifactClaims = new Map<
     string,
     {
@@ -2409,14 +2406,6 @@ function logDeepScanEvent(event: DeepScanLogEvent): void {
   console.error(
     JSON.stringify({ component: "codex_security_deep_scan", ...event }),
   );
-}
-
-function workbench(
-  command: PayloadCommand,
-  fields: WorkbenchFields,
-  input?: string | Buffer,
-) {
-  return savedScanCommand(command, fields, undefined, input);
 }
 
 function workbenchAction(command: PayloadCommand, summary: string) {

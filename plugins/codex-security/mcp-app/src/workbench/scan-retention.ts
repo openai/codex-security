@@ -33,11 +33,10 @@ import {
   retainedTarget,
   publicationWarning,
 } from "./frozen-parent";
-import { stripScanText } from "./scan-text";
 import { publishStoppedOutputs } from "./stopped-outputs";
 import { transaction } from "./transaction";
 import { scanContext } from "./scan-context";
-import { captureSavedResults } from "./retained-coverage";
+import { addStoppedReview, captureSavedResults } from "./retained-coverage";
 import { savedWorkers } from "./worker-observation";
 import {
   captureWorkers,
@@ -229,6 +228,7 @@ export async function prepareRetention(
       warnings,
       {
         scanMode: String(scan.mode),
+        findingScope,
         ignoreInvalidParent: !!missingParent,
         ...(extension ?? retained),
         pendingSnapshots: retained?.pendingOrder
@@ -260,16 +260,12 @@ export async function prepareRetention(
       },
     };
   }
-  if (parent) {
-    const review = parent.documents[2];
-    const deferred = Array.isArray(review.deferred) ? review.deferred : [];
-    const reason = stripScanText(
-      `Scan ${outcome}; saved findings and pending review were preserved. ${options.message ?? scan.failure_message ?? ""}`,
+  if (parent)
+    addStoppedReview(
+      parent.documents[2],
+      outcome,
+      options.message ?? scan.failure_message,
     );
-    const item = { id: "scan-stopped", reason };
-    if (!deferred.some((row) => isDeepStrictEqual(row, item)))
-      review.deferred = [...deferred, item];
-  }
   const prepared = await prepareScanFinalization(dir, {
     expectedCoverageMode: expectedCoverageMode(scan),
     findingScope: parent || scan.mode === "diff" ? findingScope : undefined,

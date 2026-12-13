@@ -1,15 +1,16 @@
 import type { PayloadCommand } from "./workbench/cli-options.js";
-import { existsSync } from "node:fs";
 import { execFile } from "node:child_process";
-import { isBuiltin } from "node:module";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { JsonObject } from "./types.js";
 import { isRecord } from "./record.js";
-import { resolvedPathText } from "./helpers/helper-files.js";
-import { workbenchArgs, type WorkbenchFields } from "./workbench-arguments.js";
+import {
+  unsupportedWorkbenchResponse,
+  workbenchArgs,
+  type WorkbenchFields,
+} from "./workbench-arguments.js";
 import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
-import { statePath } from "./workbench/state-path.js";
+import { canonicalScanRoot, statePath } from "./workbench/state-path.js";
 
 const execFileAsync = promisify(execFile);
 const configuredScanRoot = process.env.CODEX_SECURITY_SCAN_ROOT;
@@ -31,34 +32,11 @@ export async function scanRoot(): Promise<string> {
   return root;
 }
 
-function bundledDirectory(override: string | undefined): string | undefined {
-  const windows = process.platform === "win32";
-  const home = windows ? process.env.USERPROFILE : process.env.HOME;
-  const base = override || process.env.CODEX_HOME || home;
-  // The workbench expands relative paths from PLUGIN_ROOT and follows links
-  // before '..'. Only handle normalized local absolute paths here.
-  if (
-    base &&
-    resolve(base) === base &&
-    !base.startsWith("\\") &&
-    usesLoadedWorkbench()
-  ) {
-    try {
-      if (!override) return statePath(PLUGIN_ROOT).stateDirectory;
-      // Windows non-strict realpath cannot follow a dangling junction.
-      return resolvedPathText(override, windows);
-    } catch {
-      // Temporary storage must still work if the persistent root is blocked.
-    }
-  }
-}
-
 async function resolveScanRoot(): Promise<string> {
-  const directory = bundledDirectory(
-    CONFIGURED_SCAN_ROOT || process.env.CODEX_SECURITY_STATE_DIR,
-  );
-  if (directory)
-    return CONFIGURED_SCAN_ROOT ? directory : join(directory, "scans");
+  if (usesLoadedWorkbench())
+    return CONFIGURED_SCAN_ROOT
+      ? canonicalScanRoot(CONFIGURED_SCAN_ROOT, true, PLUGIN_ROOT)
+      : join(statePath(PLUGIN_ROOT).stateDirectory, "scans");
   const result = await runWorkbench([
     "resolve-scan-root",
     ...(CONFIGURED_SCAN_ROOT ? [`--scan-root=${CONFIGURED_SCAN_ROOT}`] : []),
@@ -68,47 +46,38 @@ async function resolveScanRoot(): Promise<string> {
   return result.scanRoot;
 }
 
-function bundledWorkbenchStateDirectory() {
-  const directory = bundledDirectory(process.env.CODEX_SECURITY_STATE_DIR);
-  if (
-    directory?.isWellFormed() &&
-    isBuiltin("node:sqlite") &&
-    existsSync(join(__dirname, "helpers.mjs"))
-  )
-    return directory;
-}
-
 export async function savedScanCommand(
   command: PayloadCommand,
   fields: WorkbenchFields,
-  fallback?: (args: string[]) => Promise<JsonObject>,
   stdin?: string | Buffer,
   signal?: AbortSignal,
 ): Promise<JsonObject> {
-  const stateDirectory = bundledWorkbenchStateDirectory();
-  if (stateDirectory !== undefined) {
-    // Keep SQLite waits off the MCP event loop. Stdin preserves embedded NULs.
-    const input = JSON.stringify(
-      {
-        stateDirectory,
-        payload:
-          command === "set-finding-remediation" &&
-          fields.patchStdin &&
-          stdin !== undefined
-            ? { ...fields, patchBase64: Buffer.from(stdin).toString("base64") }
-            : fields.userContextStdin
-              ? { ...fields, userContext: stdin?.toString() }
-              : fields,
-      },
-      (_key, value) =>
-        typeof value === "string" ? value.toWellFormed() : value,
-    );
-    const result = await executeWorkbench([command], input, { signal });
-    if (command === "rename-scan" || result.requiresCompatibility !== true)
-      return result;
+  if (!usesLoadedWorkbench()) {
+    // ackOnly selects a smaller response from the bundled helper only.
+    const { ackOnly, ...options } = fields;
+    return runWorkbench(workbenchArgs(command, options), stdin, { signal });
   }
-  const args = workbenchArgs(command, fields);
-  return fallback ? fallback(args) : runWorkbench(args, stdin, { signal });
+  const { stateDirectory } = statePath(PLUGIN_ROOT);
+  if (!stateDirectory.isWellFormed())
+    throw new Error(
+      "The workbench state directory must resolve to a UTF-8 path.",
+    );
+  // Keep SQLite waits off the MCP event loop. Stdin preserves embedded NULs.
+  const input = JSON.stringify(
+    {
+      stateDirectory,
+      payload:
+        command === "set-finding-remediation" &&
+        fields.patchStdin &&
+        stdin !== undefined
+          ? { ...fields, patchBase64: Buffer.from(stdin).toString("base64") }
+          : fields.userContextStdin
+            ? { ...fields, userContext: stdin?.toString() }
+            : fields,
+    },
+    (_key, value) => (typeof value === "string" ? value.toWellFormed() : value),
+  );
+  return executeWorkbench([command], input, { signal });
 }
 
 interface WorkbenchOptions {
@@ -235,5 +204,9 @@ async function executeWorkbench(
   if (!isRecord(result)) {
     throw new Error("Codex Security workbench helper returned invalid JSON.");
   }
+  if (unsupportedWorkbenchResponse(result))
+    throw new Error(
+      "The Codex Security workbench does not support this operation on the saved state.",
+    );
   return result;
 }

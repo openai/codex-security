@@ -5,7 +5,7 @@ import { ancestors, lstat } from "../helpers/inventory-paths";
 import { decodeUtf8 } from "../helpers/utf8";
 import { isRecord } from "../record";
 import { openScanReadRoot, scanParentProblem } from "../scan-read-root";
-import { trackingPortableRelativePath } from "../tracking-contract-compat";
+import { portableRelativePath } from "../contract-values";
 
 type Root = ReturnType<typeof openScanReadRoot>;
 type File = NonNullable<ReturnType<Root["openFile"]>>;
@@ -108,7 +108,7 @@ function readPatch(file: File, expectedDigest: string) {
 
 function openFile(root: Root, path: string) {
   try {
-    return root.openFile(trackingPortableRelativePath(path, "scan artifact"));
+    return root.openFile(portableRelativePath(path, "scan artifact"));
   } catch {
     // Only include portable, scan-local regular files.
     return null;
@@ -178,7 +178,7 @@ export function artifactPaths(
       let entries;
       try {
         entries = root.readDirectory(
-          trackingPortableRelativePath(dir, "poc directory"),
+          portableRelativePath(dir, "poc directory"),
         );
       } catch (error) {
         if (

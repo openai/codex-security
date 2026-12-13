@@ -1,24 +1,24 @@
-import { hasRequiredFindingText, scanPathParts } from "./contract-values.js";
+import {
+  hasRequiredFindingText,
+  normalizedScanRelativePath,
+} from "./contract-values.js";
 import { validateParsedJson } from "./validate-json.js";
 import type { JsonObject } from "./types.js";
+import { isWindowsUnsafePathComponent } from "./windows-path.js";
 
-// Repository paths are not subject to portable artifact filename restrictions.
-const windowsUnsafeComponent =
-  /[<>:"|?*\x00-\x1f]|[ .]$|^(?:con|prn|aux|nul|con[iİı]n\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:\..*)?$/iu;
-
-function repositoryPathParts(value: string, label: string, allowDot: boolean) {
-  const parts = scanPathParts(value, allowDot);
-  if (!parts || !hasRequiredFindingText(value))
+function coveragePath(value: string, label: string, allowDot: boolean) {
+  const path = normalizedScanRelativePath(value, allowDot);
+  if (!path || !hasRequiredFindingText(value))
     throw new Error(`${label}: expected a safe repository-relative POSIX path`);
-  return parts;
+  return path;
 }
 
 export function coverageReceiptComponents(value: string): string[] {
   const label = "coverage receipt";
   try {
     validateParsedJson(value, label, "publication");
-    const parts = repositoryPathParts(value, label, false);
-    if (parts.some((part) => windowsUnsafeComponent.test(part)))
+    const parts = coveragePath(value, label, false).split("/");
+    if (parts.some(isWindowsUnsafePathComponent))
       throw new Error(`${label}: expected a safe scan-relative POSIX path`);
     return parts;
   } catch (error) {
@@ -45,6 +45,6 @@ export function validateRetainedCoverage(coverage: JsonObject): void {
   for (const [index, row] of (coverage.deferred as JsonObject[]).entries()) {
     if (Array.isArray(row.paths))
       for (const value of row.paths as string[])
-        repositoryPathParts(value, `coverage.deferred[${index}].paths`, true);
+        coveragePath(value, `coverage.deferred[${index}].paths`, true);
   }
 }
