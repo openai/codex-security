@@ -184,7 +184,12 @@ jobs:
           fi
           candidate=$RUNNER_TEMP/candidate
           mkdir "$candidate"
-          digest=$(node docker/wolfi/to-oci.mts "$out/image.tar" "$out/verification.json" "$candidate/layout")
+          # Default backfills build with a historical recipe. Convert its
+          # verified outputs with the tools from this workflow's revision.
+          tools=$RUNNER_TEMP/publication-tools
+          mkdir "$tools"
+          git archive "$GITHUB_SHA" docker/wolfi sdk/typescript/scripts/package-smoke-npm.mjs sdk/typescript/src/record.ts | tar -x -C "$tools"
+          digest=$(node "$tools/docker/wolfi/to-oci.mts" "$out/image.tar" "$out/verification.json" "$candidate/layout")
           manifest=$RUNNER_TEMP/wolfi-manifest.json
           skopeo inspect --raw "oci:$candidate/layout:wolfi" > "$manifest"
           printf '%s  %s\n' "${digest#sha256:}" "$manifest" | sha256sum -c -
@@ -202,7 +207,7 @@ jobs:
               jq -e --arg sha "$BASE_PAYLOAD_SHA" '.payload_sha256 == $sha' "$out/build-inputs.json" >/dev/null
             fi
           fi
-          node docker/wolfi/release-sbom.mts "$out/sbom/sbom-x86_64.spdx.json" "$out/public-components.json" "$candidate/sbom.spdx.json"
+          node "$tools/docker/wolfi/release-sbom.mts" "$out/sbom/sbom-x86_64.spdx.json" "$out/public-components.json" "$candidate/sbom.spdx.json"
           pdfjs=$(jq -er '.installed_npm[] | select(.path == "node_modules/pdfjs-dist") | .version' "$out/public-components.json")
           jq -e --arg purl "pkg:npm/pdfjs-dist@$pdfjs" 'any(.packages[].externalRefs[]?; .referenceLocator == $purl)' "$candidate/sbom.spdx.json" >/dev/null
           printf 'digest=%s\nsbom-sha=%s\n' "$digest" "$(sha256sum "$candidate/sbom.spdx.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
