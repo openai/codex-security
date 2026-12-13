@@ -110,8 +110,7 @@ async function stoppedCost(
     .prepare("SELECT json_quote(cost_json) AS cost FROM scans WHERE id=?")
     .get(id);
   const cost = JSON.parse(String(value!.cost)) as string | null;
-  const raw =
-    cost === null ? undefined : parseUsageJson(Buffer.from(cost), true);
+  const raw = cost === null ? undefined : parseUsageJson(cost, true);
   const previous = !isRecord(raw) ? {} : "usage" in raw ? raw : { cost: raw };
   const usage = await collectScanUsage(
     db,
@@ -119,7 +118,6 @@ async function stoppedCost(
     { scanId: id, threadId: "" },
     process.env,
     BigInt(Date.now()) * 1000n,
-    undefined,
     completedAt,
   );
   return encodeScanCost(mergeScanUsageFields(previous, { usage }, receipt));

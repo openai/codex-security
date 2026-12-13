@@ -115,7 +115,7 @@ async function measuredCost(
   const completed = scan.status === "complete";
   const value =
     completed && scan.cost_json
-      ? parseUsageJson(Buffer.from(String(scan.cost_json)), true)
+      ? parseUsageJson(String(scan.cost_json), true)
       : {};
   if (!isRecord(value)) throw new Error("Invalid saved scan usage.");
   const stored =
@@ -136,6 +136,7 @@ async function measuredCost(
     { scanId: req.scanId, threadId },
     process.env,
     BigInt(Date.parse(time)) * 1000n,
+    completed ? String(scan.completed_at) : undefined,
     completion?.finalized ? String(completion.turnId) : undefined,
   );
   const fields = mergeScanUsageFields(stored, { usage: measured }, receipt);

@@ -1,18 +1,12 @@
 export type CompletionTime = { second: number; fraction: string };
 
-export function completionTime(
-  value: unknown,
-): CompletionTime | "legacy" | null {
+export function completionTime(value: unknown): CompletionTime | null {
   if (typeof value !== "string") return null;
   const match =
     /^(\d{4}-\d\d-\d\d)[Tt ](\d\d:\d\d:\d\d)(?:\.(\d+))?([Zz]|[+-]\d\d:\d\d)$/u.exec(
       value,
     );
-  if (!match) {
-    // Older ISO timestamps can have compact or fractional
-    // offsets. Handle them separately when migrating saved history.
-    return /^\d{4}.{6,}(?:[Zz]|[+-][\d:.,]+)$/su.test(value) ? "legacy" : null;
-  }
+  if (!match) return null;
   const [, date, clock, fraction = "", zone] = match;
   const local = date + "T" + clock;
   const millis = Date.parse(local + "Z");
@@ -29,7 +23,7 @@ export function completionTime(
   if (minutes >= 24 * 60) return null;
   return {
     second: millis / 1000 + (zone[0] === "-" ? minutes : -minutes) * 60,
-    fraction: fraction.replace(/0+$/u, ""),
+    fraction: fraction.replace(/(?<!0)0+$/u, ""),
   };
 }
 
@@ -37,9 +31,9 @@ export function completionTime(
 // Keep these conversions local to persisted history, where exact ordering
 // matters even below the millisecond precision provided by Date.
 export function historicalTime(value: unknown): CompletionTime | null {
+  if (typeof value !== "string") return null;
   const result = completionTime(value);
-  if (result !== "legacy" || typeof value !== "string")
-    return result === "legacy" ? null : result;
+  if (result) return result;
   const parts =
     /^(\d{4})(-?)(\d\d)\2(\d\d).([\d:,.]+)([Zz]|[+-][\d:,.]+)$/su.exec(value);
   if (!parts) return null;
@@ -55,7 +49,7 @@ export function historicalTime(value: unknown): CompletionTime | null {
   const local = completionTime(
     `${year}-${month}-${day}T${hour}:${minute}:${second}Z`,
   );
-  if (!local || local === "legacy") return null;
+  if (!local) return null;
   const offset = Number(h) * 3600 + Number(m) * 60 + Number(s);
   if (offset >= 86400) return null;
   const micros = (digits: string) => Number(digits.slice(0, 6).padEnd(6, "0"));

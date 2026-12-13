@@ -4,7 +4,6 @@ import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { test } from "node:test";
 import { importSource } from "./import-module.ts";
-import { expectedResult } from "./support/expected.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 import { open, openRaw } from "./workbench-database-fixture.ts";
@@ -22,6 +21,109 @@ const tokens = {
   output_tokens: 2,
   total_tokens: 5,
   cache_write_tokens: 1,
+};
+
+const usageTimes = {
+  window: { startedAt: "2026-05-01T00:00:00.100001+00:00", endedAt: end },
+  observedAt: end,
+  tokensUpdatedAt: end,
+};
+const rolloutPair = {
+  inputTokens: 6,
+  cachedInputTokens: 0,
+  cacheWriteInputTokens: 2,
+  outputTokens: 4,
+  reasoningOutputTokens: 0,
+  totalTokens: 10,
+  threadCount: 2,
+};
+const completeRollout = {
+  ...usageTimes,
+  coverage: "complete",
+  source: "codex_rollout",
+  inputTokens: 12,
+  cachedInputTokens: 0,
+  cacheWriteInputTokens: 4,
+  outputTokens: 8,
+  reasoningOutputTokens: 0,
+  totalTokens: 20,
+  threadCount: 4,
+  coverageScope: [
+    "thread:child",
+    "thread:comparison",
+    "thread:owner",
+    "thread:validation",
+  ],
+  byRole: { parent: rolloutPair, workers: rolloutPair },
+  accountRateLimits: [
+    {
+      limitId: "codex",
+      observedAt: end,
+      primary: { usedPercent: 15, windowMinutes: 60, resetsAt: 100 },
+      secondary: null,
+    },
+  ],
+};
+const partialRuntime = {
+  ...completeRollout,
+  coverage: "partial",
+  source: "codex_runtime",
+  inputTokens: 17,
+  totalTokens: 25,
+  coverageScope: [
+    "thread:child",
+    "thread:comparison",
+    "thread:linked",
+    "thread:owner",
+    "thread:validation",
+    "worker-attempt:attempt",
+  ],
+  byRole: {
+    parent: rolloutPair,
+    workers: { ...rolloutPair, inputTokens: 11, totalTokens: 15 },
+  },
+  missingThreadCount: 3,
+  warnings: [
+    "rollout_unavailable",
+    "thread_lineage_cycle",
+    "worker_rollout_usage_incomplete",
+  ],
+};
+const sdkReceipt = {
+  inputTokens: 8,
+  cachedInputTokens: 0,
+  cacheWriteInputTokens: 1,
+  outputTokens: 2,
+  reasoningOutputTokens: 0,
+  totalTokens: 10,
+  threadCount: 1,
+};
+const sdkOnly = {
+  ...usageTimes,
+  ...sdkReceipt,
+  coverage: "partial",
+  source: "codex_runtime",
+  coverageScope: [
+    "thread:child",
+    "thread:owner",
+    "thread:validation",
+    "worker-attempt:attempt",
+  ],
+  byRole: {
+    parent: {
+      inputTokens: 0,
+      cachedInputTokens: 0,
+      cacheWriteInputTokens: 0,
+      outputTokens: 0,
+      reasoningOutputTokens: 0,
+      totalTokens: 0,
+      threadCount: 0,
+    },
+    workers: sdkReceipt,
+  },
+  accountRateLimits: [],
+  missingThreadCount: 3,
+  warnings: ["codex_state_unavailable", "worker_rollout_usage_incomplete"],
 };
 
 test(
@@ -59,18 +161,13 @@ test(
       threadId: "owner",
       validationThreadId: "validation",
     };
-    const expected = expectedResult("scan-usage");
-    async function compare(index: number) {
-      const result = await collectScanUsage(
-        db,
-        state,
-        request,
-        env,
-        BigInt(Date.parse(end)) * 1000n,
-      );
-      assert.deepEqual(result, expected[index]);
+    const observed = BigInt(Date.parse(end)) * 1000n;
+    const collect = (completedAt?: string) =>
+      collectScanUsage(db, state, request, env, observed, completedAt);
+    async function compare(expected: unknown) {
+      const result = await collect();
+      assert.deepEqual(result, expected);
       assert.ok(!JSON.stringify(result).includes("private content"));
-      return result;
     }
     async function session(
       name: string,
@@ -109,17 +206,33 @@ test(
         graph
           .prepare("INSERT INTO thread_spawn_edges VALUES (?, ?)")
           .run(parent, name);
+      return { path, body };
     }
     await session("owner");
     await session("validation", undefined, undefined, end);
     await session("child", "owner");
     const cwd = "/scan/artifacts/deep_discovery";
-    await session("comparison", undefined, cwd);
-    await session("outside", undefined, cwd, "2026-05-01T00:00:00.099999Z");
-    const complete = await compare(0);
-    assert.equal(complete.coverage, "complete");
-    assert.equal(complete.byRole.parent.threadCount, 2);
-    assert.equal(complete.byRole.workers.threadCount, 2);
+    const { path, body } = await session("comparison", undefined, cwd);
+    const earlier = "2026-05-01T00:00:00.099999Z";
+    await session("outside", undefined, cwd, earlier);
+    await compare(completeRollout);
+    // Live reads include validation after completion, retries do not.
+    assert.equal((await collect(begin)).totalTokens, 15);
+    // Session discovery and accounting must use the same identity fallback.
+    const events = body.slice(body.indexOf("\n"));
+    await writeFile(path, "null" + events);
+    const unowned = await collect();
+    assert.equal(unowned.totalTokens, 15);
+    assert.deepEqual(unowned.warnings, ["thread_identity_mismatch"]);
+    const historical = {
+      type: "session_meta",
+      payload: { id: [], session_id: "comparison", timestamp: earlier },
+    };
+    await writeFile(path, JSON.stringify(historical) + events);
+    const excluded = await collect();
+    assert.equal(excluded.coverage, "complete");
+    assert.equal(excluded.totalTokens, 15);
+    await writeFile(path, body);
     // Moving the scan after publication does not move cwd in the rollout index.
     for (const archived of [
       "/scan.previous-1",
@@ -127,15 +240,9 @@ test(
     ]) {
       db.prepare("UPDATE scans SET scan_dir=?").run(archived);
       graph.exec("UPDATE threads SET cwd='/scan' WHERE id='owner'");
-      await compare(0);
+      await compare(completeRollout);
       graph.exec("UPDATE threads SET cwd=NULL WHERE id='owner'");
-      const unbound = await collectScanUsage(
-        db,
-        state,
-        request,
-        env,
-        BigInt(Date.parse(end)) * 1000n,
-      );
+      const unbound = await collect();
       assert.equal(unbound.byRole.workers.threadCount, 1);
       assert.ok(!unbound.coverageScope.includes("thread:comparison"));
     }
@@ -164,27 +271,16 @@ test(
     graph.exec(
       "INSERT INTO thread_spawn_edges VALUES('owner','linked'), ('child','owner')",
     );
-    const partial = await compare(1);
-    assert.equal(partial.source, "codex_runtime");
-    assert.equal(partial.coverage, "partial");
-    assert.equal(partial.inputTokens, 17);
-    assert.ok(partial.warnings.includes("rollout_unavailable"));
-    assert.ok(partial.warnings.includes("thread_lineage_cycle"));
+    await compare(partialRuntime);
     env.CODEX_STATE_DB = join(state, "absent");
-    assert.equal((await compare(2)).inputTokens, 8);
+    await compare(sdkOnly);
     // Invalid siblings must not discard a valid SDK subtotal.
     await writeFile(join(receipts, "broken.json"), "private content");
     await symlink(
       join(receipts, "attempt.json"),
       join(receipts, "linked.json"),
     );
-    const damaged = await collectScanUsage(
-      db,
-      state,
-      request,
-      env,
-      BigInt(Date.parse(end)) * 1000n,
-    );
+    const damaged = await collect();
     assert.equal(damaged.inputTokens, 8);
     assert.equal(damaged.coverage, "partial");
     assert.ok(damaged.warnings.includes("worker_usage_receipt_unavailable"));

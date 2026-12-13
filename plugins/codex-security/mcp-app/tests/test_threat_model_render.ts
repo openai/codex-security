@@ -1,4 +1,5 @@
-import { expectedResult } from "./support/expected.ts";
+import scanMarkdown from "./fixtures/expected/threat-model-scan.json" with { type: "json" };
+import rendered from "./fixtures/expected/threat-model.json" with { type: "json" };
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -212,7 +213,6 @@ equivalent("BOM-only Markdown falls back to the structured model", {
 });
 
 test("authored and structured models preserve byte-exact Markdown projections", () => {
-  const rendered = expectedResult("threat-model");
   assert.equal(rendered.length, examples.length);
   for (const [i, { name, input }] of examples.entries())
     assert.equal(renderThreatModel(input), rendered[i], name);
@@ -293,5 +293,5 @@ test("provisional model Markdown matches the accepted scan projection", () => {
       scanScope: scan.scope,
     },
   });
-  assert.equal(markdown, expectedResult("threat-model-scan"));
+  assert.equal(markdown, scanMarkdown);
 });

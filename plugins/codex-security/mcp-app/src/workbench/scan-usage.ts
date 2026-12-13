@@ -17,6 +17,7 @@ import {
   type Session,
   type UsageScan,
 } from "./usage-graph";
+import { compareTokenQuality } from "./usage-merge";
 import {
   addTokens,
   emptyTokens,
@@ -35,14 +36,6 @@ type Request = {
   threadId: string;
   validationThreadId?: string;
 };
-
-function quality(a: Tokens, b: Tokens) {
-  return (
-    a.totalTokens - b.totalTokens ||
-    Number(a.cacheWriteInputTokensReported !== false) -
-      Number(b.cacheWriteInputTokensReported !== false)
-  );
-}
 
 async function workerReceipts(
   state: string,
@@ -114,7 +107,7 @@ async function workerReceipts(
       const previous = receipts.get(id);
       if (
         !previous ||
-        (quality(tokens, previous.tokens) ||
+        (compareTokenQuality(tokens, previous.tokens) ||
           (updated > previous.updated ? 1 : 0)) > 0
       )
         receipts.set(id, { tokens, updated });
@@ -149,21 +142,16 @@ export async function collectScanUsage(
   request: Request,
   env: NodeJS.ProcessEnv,
   observed: bigint,
-  completedTurnId?: string,
   completedAt?: string,
+  completedTurnId?: string,
 ) {
   const scan = transaction(db, "BEGIN", () => usageScan(db, request));
   const { warnings } = scan;
   const started = timestamp(scan.startedAt);
   if (started === undefined) return unavailable("scan_window_unavailable");
-  // Live reads include validation after completion. Finalization admits only
-  // the bound completion turn beyond the stored window.
-  let ended =
-    completedAt !== undefined
-      ? (timestamp(completedAt) ?? observed)
-      : completedTurnId === undefined
-        ? observed
-        : (timestamp(scan.completedAt) ?? observed);
+  // Live usage includes later validation. For a retry, bound rollout events
+  // by the saved end time except for the identified completion turn.
+  let ended = timestamp(completedAt) ?? observed;
   const runtime = await workerReceipts(state, scan, started, ended);
   let graph: string | undefined;
   try {
@@ -263,7 +251,7 @@ export async function collectScanUsage(
   let usedReceipt = false;
   for (const [id, receipt] of runtime.receipts) {
     const native = measured.get(id);
-    if (native && quality(receipt.tokens, native) <= 0) continue;
+    if (native && compareTokenQuality(receipt.tokens, native) <= 0) continue;
     usedReceipt = true;
     accepted.add(id);
     measure(id, receipt.tokens, receipt.updated);
