@@ -831,6 +831,89 @@ test("the packaged launcher starts without a system runtime and finds Python ins
   );
 });
 
+test("the bundled app lists, renames and updates a saved scan without Python", async (t) => {
+  const { root, stateDir, connect } = await fixture(t);
+  const command = "rename_codex_security_scan";
+  const scanId = randomUUID();
+  const env = {
+    CODEX_SECURITY_PYTHON_COMMAND: path.join(root, "absent-python"),
+  };
+  await mkdir(stateDir);
+  const server = await connect({ env });
+  assert.deepEqual(await server.read(listScans), { scans: [] });
+  assert.deepEqual((await server.read(listRepositories)).repositories, []);
+  assert.deepEqual((await server.read(listGlobalFindings)).findings, []);
+  await server.reject(
+    command,
+    { scanId, name: "" },
+    /^Codex Security scan not found\.$/,
+  );
+  withDatabase(stateDir, (db) => {
+    db.exec(
+      "INSERT INTO workspaces (id,created_at,updated_at) VALUES ('w','created','updated')",
+    );
+    db.prepare(
+      `
+      INSERT INTO scans (id, workspace_id, target_path, target_revision, scope, mode,
+                         scan_dir, status, phase, started_at, created_at, updated_at)
+      VALUES (?, 'w', '/repo', 'r', '.', 'standard', '/scan', 'complete',
+              'reporting', 'started', 'created', 'updated')
+    `,
+    ).run(scanId);
+    db.prepare(
+      "INSERT INTO scan_progress(scan_id,updated_at) VALUES (?, 'updated')",
+    ).run(scanId);
+  });
+  const renamed = await server.call(command, {
+    scanId,
+    name: "--audit=λ\0\ud800\u0085",
+  });
+  const name = "--audit=λ\0\ufffd";
+  assert.equal(renamed.content[0].text, "Renamed Codex Security scan.");
+  assert.deepEqual(renamed.structuredContent, { scanId, name });
+  const page = await server.read(listScans, { sort: "started_desc", limit: 1 });
+  assert.equal(page.total, 1);
+  assert.equal(page.scans[0].name, name);
+  assert.deepEqual(
+    (await server.read(listFindings, { scanId })).findingsPage.findings,
+    [],
+  );
+  const matches = await server.read(listScans, {
+    query: "--AUDIT=Λ",
+    sort: "name_asc",
+    limit: 1,
+  });
+  assert.deepEqual(matches, page);
+  await server.reject(
+    command,
+    { scanId, name: "\u001c " },
+    /^Scan name cannot be empty\.$/,
+  );
+  const alternate = await connect({
+    env: { ...env, CODEX_SECURITY_PLUGIN_ROOT: root },
+  });
+  await alternate.reject(command, { scanId, name: "other" }, /absent-python/);
+  await alternate.reject(listScans, {}, /absent-python/);
+  const handoffClaimToken = randomUUID();
+  withDatabase(stateDir, (db) => {
+    db.prepare(
+      "UPDATE scans SET status='running', phase='preflight', handoff_claim_token=? WHERE id=?",
+    ).run(handoffClaimToken, scanId);
+  });
+  const progress = { scanId, handoffClaimToken, phase: "discovery" };
+  await alternate.reject(updateProgress, progress, /absent-python/);
+  assert.equal(
+    (await server.read(updateProgress, progress)).scan.progress.phase,
+    "discovery",
+  );
+  withDatabase(stateDir, (db) => {
+    const row = db
+      .prepare("SELECT hex(name) AS bytes FROM scans WHERE id = ?")
+      .get(scanId);
+    assert.equal(row?.bytes, Buffer.from(name).toString("hex").toUpperCase());
+  });
+});
+
 test("Python spawn errors distinguish missing and inaccessible executables and a broken stdin pipe is recoverable", async (t) => {
   const { root, connect } = await fixture(t);
   const python = path.join(root, "python");

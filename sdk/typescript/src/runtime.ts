@@ -1078,16 +1078,13 @@ export async function preparePersistentOutputRoot(
 
 async function bundledWorkbenchStateDirectory(
   options: Omit<WorkbenchCommandOptions, "python">,
-  mode: "existing" | "create",
 ): Promise<string | undefined> {
   if (!(await sameFile(options.pluginRoot, await bundledPluginRoot()))) return;
   const state =
     options.stateDirectory ?? codexSecurityStateDirectory(options.environment);
-  const lookup = realpath(state, { encoding: "buffer" });
-  const path =
-    mode === "existing"
-      ? await lookup
-      : await lookup.catch(nullIfMissingFileError);
+  const path = await realpath(state, { encoding: "buffer" }).catch(
+    nullIfMissingFileError,
+  );
   // Python can open state directories whose resolved POSIX names contain raw bytes.
   if (path && !isUtf8(path)) return;
   return path?.toString() ?? state;
@@ -1121,10 +1118,27 @@ else:
 `;
 
 export async function runWorkbench(
-  options: Omit<WorkbenchCommandOptions, "python"> & { python?: string },
+  options: Omit<WorkbenchCommandOptions, "python"> & {
+    python?: string;
+    skipBundledHistory?: boolean;
+  },
   args: readonly string[],
   input?: string,
 ): Promise<JsonObject> {
+  if (
+    input === undefined &&
+    !options.skipBundledHistory &&
+    (args[0] === "get-scan-feedback" ||
+      (args[0] === "list-global-findings" && args[1] === "--target-id") ||
+      args[0] === "get-scan" ||
+      (args[0] === "update-progress" && args.includes("--model-update")))
+  ) {
+    // The SDK has already pinned Python for registration. Keep that
+    // interpreter for operations the bundled helper cannot handle.
+    const { python: _python, ...native } = options;
+    const result = await tryBundledScanHistory(native, args);
+    if (result !== undefined) return result;
+  }
   const script = join(options.pluginRoot, "scripts", "workbench_db.py");
   const signal = options.signal;
   // Explicitly selected external plugins retain their own workbench protocol.
@@ -1136,7 +1150,22 @@ export async function runWorkbench(
     input?: string,
     registrationHandshake = false,
   ): Promise<string> => {
+    const scanHistory =
+      (arguments_[0] === "get-scan-recipe" ||
+        arguments_[0] === "get-scan-feedback" ||
+        arguments_[0] === "list-findings" ||
+        arguments_[0] === "list-global-findings" ||
+        arguments_[0] === "get-scan" ||
+        arguments_[0] === "get-scan-progress" ||
+        arguments_[0] === "update-progress" ||
+        arguments_[0] === "list-scans") &&
+      arguments_.length === 1 &&
+      input !== undefined &&
+      options.python === undefined &&
+      !process.versions["bun"] &&
+      (await sameFile(options.pluginRoot, await bundledPluginRoot()));
     const native =
+      scanHistory ||
       nativeLocalDedupe ||
       [
         "database-info",
@@ -1186,7 +1215,11 @@ export async function runWorkbench(
     const result = await runCodexCommand(
       { command },
       native
-        ? [join(options.pluginRoot, "mcp", "helpers.mjs"), ...arguments_]
+        ? [
+            ...(scanHistory ? ["--disable-warning=ExperimentalWarning"] : []),
+            join(options.pluginRoot, "mcp", "helpers.mjs"),
+            ...arguments_,
+          ]
         : [
             "-I",
             "-X",
@@ -1257,10 +1290,7 @@ export async function runWorkbench(
       input !== undefined &&
       ["get-review", "save-review"].includes(JSON.parse(input)?.action)
     ) {
-      const stateDirectory = await bundledWorkbenchStateDirectory(
-        options,
-        "create",
-      );
+      const stateDirectory = await bundledWorkbenchStateDirectory(options);
       if (stateDirectory !== undefined) {
         options = { ...options, stateDirectory };
         args = ["finding-workflow-review"];
@@ -1314,6 +1344,149 @@ export async function runWorkbench(
   return result as JsonObject;
 }
 
+function scanListPayload(args: readonly string[]): JsonObject | undefined {
+  const payload: JsonObject = {};
+  for (let i = 1; i < args.length; i++) {
+    const flag = args[i];
+    if (flag === "--prefer-worktree") {
+      payload["preferWorktree"] = true;
+      continue;
+    }
+    const value = args[++i];
+    if (value === undefined) return;
+    if (flag === "--repository" || flag === "--scan-root") {
+      // Leave unresolved parent traversal to Python so symlink/.. keeps its meaning.
+      if (process.platform === "win32" || value !== resolve(value)) return;
+      if (flag === "--repository" && process.platform !== "linux") return;
+      payload[flag === "--repository" ? "repository" : "scanRoot"] =
+        value.toWellFormed();
+    } else if (flag === "--status" && value === "complete") {
+      payload["status"] = value;
+    } else if (
+      flag === "--sort" &&
+      (value === "started_desc" || value === "started_asc")
+    ) {
+      payload["sort"] = value;
+    } else if (flag === "--limit" && /^[1-9]\d*$/u.test(value)) {
+      const limit = Number(value);
+      if (!Number.isSafeInteger(limit)) return;
+      payload["limit"] = limit;
+    } else return;
+  }
+  if (
+    "repository" in payload ||
+    (args.length === 3 && ("status" in payload || "scanRoot" in payload))
+  )
+    return payload;
+}
+
+// The CLI and SDK page findings by scan, repository or saved target.
+function findingsPayload(args: readonly string[]): JsonObject | undefined {
+  const payload: JsonObject = {};
+  for (let i = 1; i < args.length; i += 2) {
+    const flag = args[i],
+      value = args[i + 1];
+    if (value === undefined || value.startsWith("-")) return;
+    if (flag === "--scan-id" && args[0] === "list-findings") {
+      payload["scanId"] = value.toWellFormed();
+    } else if (flag === "--repository" || flag === "--target-id") {
+      if (args[0] !== "list-global-findings") return;
+      if (
+        process.platform !== "linux" ||
+        "repository" in payload ||
+        "targetId" in payload
+      )
+        return;
+      if (flag === "--repository" && value !== resolve(value)) return;
+      payload[flag === "--repository" ? "repository" : "targetId"] =
+        value.toWellFormed();
+    } else if (flag === "--status" && value === "open") {
+      payload["status"] = value;
+    } else if (
+      (flag === "--offset" || flag === "--limit") &&
+      /^\d+$/u.test(value)
+    ) {
+      const n = Number(value);
+      if (!Number.isSafeInteger(n) || (flag === "--limit" && !n)) return;
+      payload[flag.slice(2)] = n;
+    } else return;
+  }
+  if (args[0] === "list-findings" && !("scanId" in payload)) return;
+  return payload;
+}
+
+export async function tryBundledScanHistory(
+  options: Omit<WorkbenchCommandOptions, "python" | "pluginRoot"> & {
+    pluginRoot?: string;
+  },
+  args: readonly string[],
+): Promise<JsonObject | undefined> {
+  if (process.versions["bun"]) return;
+  let [command, flag, value] = args;
+  let payload: JsonObject | undefined;
+  if (command === "get-scan-recipe" || command === "get-scan-feedback") {
+    if (command === "get-scan-feedback" && process.platform !== "linux") return;
+    const scanId =
+      args.length === 3 && flag === "--scan-id" && !value?.startsWith("-")
+        ? value
+        : args.length === 2 && flag?.startsWith("--scan-id=")
+          ? flag.slice("--scan-id=".length)
+          : undefined;
+    if (scanId === undefined) return;
+    payload = { scanId: scanId.toWellFormed() };
+  } else if (
+    command === "list-scans" ||
+    command === "list-findings" ||
+    command === "list-global-findings"
+  ) {
+    payload =
+      command === "list-scans" ? scanListPayload(args) : findingsPayload(args);
+    if (payload === undefined) return;
+  } else if (flag === "--scan-id" && value && !value.startsWith("-")) {
+    const scanId = value.toWellFormed();
+    if (
+      command === "get-scan" &&
+      args.length === 4 &&
+      args[3] === "--progress-only"
+    ) {
+      command = "get-scan-progress";
+      payload = { scanId };
+    } else if (command === "get-scan" && process.platform === "linux") {
+      if (args.length === 3) payload = { scanId };
+      else if (args.length === 4 && args[3] === "--include-coverage-details")
+        payload = { scanId, includeCoverageDetails: true };
+      else if (
+        args.length === 5 &&
+        args[3] === "--occurrence-id" &&
+        !args[4]!.startsWith("-")
+      )
+        payload = { scanId, occurrenceId: args[4]!.toWellFormed() };
+      else return;
+    } else if (
+      command === "update-progress" &&
+      args.length === 6 &&
+      args[3] === "--phase" &&
+      args[4] === "threat_model" &&
+      args[5] === "--model-update"
+    )
+      payload = { scanId, modelUpdate: true, phase: args[4] };
+    else return;
+  } else return;
+  const bundled = {
+    ...options,
+    pluginRoot: options.pluginRoot ?? (await bundledPluginRoot()),
+  };
+  const stateDirectory = await bundledWorkbenchStateDirectory(bundled);
+  if (stateDirectory === undefined) return;
+  const result = await runWorkbench(
+    { ...bundled, stateDirectory },
+    [command],
+    JSON.stringify(payload),
+  );
+  if (result["requiresPython"] === true) return;
+  return result;
+}
+
 export async function setScanThread(
   workbench: typeof runWorkbench,
   options: Parameters<typeof runWorkbench>[0],
@@ -1326,7 +1499,7 @@ export async function setScanThread(
   const command = "set-scan-thread";
   const stateDirectory = process.versions["bun"]
     ? undefined
-    : await bundledWorkbenchStateDirectory(options, "create");
+    : await bundledWorkbenchStateDirectory(options);
   return stateDirectory === undefined
     ? workbench(options, workbenchArgs(command, binding))
     : workbench(

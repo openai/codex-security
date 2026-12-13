@@ -1,3 +1,4 @@
+import { stripScanText } from "./scan-text";
 import type { DatabaseSync } from "node:sqlite";
 import statement from "../../../shared/workbench-bind-scan-thread.json";
 import * as z from "zod/v4";
@@ -8,7 +9,7 @@ const binding = z.object({
   timeBudgetStartedAt: z.string().optional(),
 });
 
-function resolveScanId(database: DatabaseSync, requested: string) {
+export function resolveScanId(database: DatabaseSync, requested: string) {
   // Match the workbench's full UUID spellings before looking for a prefix.
   const value = requested.replaceAll("urn:", "").replaceAll("uuid:", "");
   const compact = /^[{}]*([0-9a-f-]+)[{}]*$/i
@@ -18,11 +19,12 @@ function resolveScanId(database: DatabaseSync, requested: string) {
     return compact
       .toLowerCase()
       .replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
-  if (requested.length < 8)
+  const length = Array.from(requested).length;
+  if (length < 8)
     throw new Error("Scan ID prefixes must be at least eight characters.");
   const matches = database
     .prepare("SELECT id FROM scans WHERE substr(id, 1, ?) = ? LIMIT 2")
-    .all(requested.length, requested.toLowerCase());
+    .all(length, requested.toLowerCase());
   if (!matches.length) throw new Error("Codex Security scan not found.");
   if (matches.length > 1)
     throw new Error(
@@ -48,4 +50,45 @@ export function bindScanThread(database: DatabaseSync, payload: unknown) {
     });
   if (!row) throw new Error("Codex Security scan not found.");
   return { scanId, threadId: JSON.parse(String(row.thread)) as string };
+}
+
+export function scanThreadFields(database: DatabaseSync, scanId: string) {
+  const scan = database
+    .prepare(
+      `
+    SELECT json_array(s.continuation_thread_id,s.deep_scan_owner_thread_id,w.thread_id) AS owners,
+      s.mode, s.recipe_json IS NOT NULL AS dedicated
+    FROM scans s LEFT JOIN workspaces w ON w.id=s.workspace_id WHERE s.id=?
+  `,
+    )
+    .get(scanId)!;
+  const owners = JSON.parse(String(scan.owners)) as (string | null)[];
+  const workers =
+    scan.mode === "deep"
+      ? database
+          .prepare(
+            `
+      SELECT DISTINCT json_quote(sdk_thread_id) AS thread
+      FROM deep_scan_worker_threads WHERE scan_id=? ORDER BY sdk_thread_id
+    `,
+          )
+          .all(scanId)
+          .map((row) => JSON.parse(String(row.thread)) as string)
+      : [];
+  function threads(ids: (string | null)[]) {
+    return [
+      ...new Set(
+        ids.filter(
+          (id): id is string =>
+            typeof id === "string" && stripScanText(id) !== "",
+        ),
+      ),
+    ];
+  }
+  return {
+    threadIds: threads([...owners, ...workers]),
+    executionThreadIds: threads(
+      scan.dedicated ? [owners[0], ...workers] : workers,
+    ),
+  };
 }
