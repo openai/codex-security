@@ -5,10 +5,12 @@ import { basename } from "node:path";
 import { contractJson, parseContractJson } from "../contract-json";
 import type { ScanManifest } from "../models";
 import { asRecord, isRecord } from "../record";
-import { openScanReadRoot } from "../scan-read-root";
+import { openScanReadRoot, type FileVersions } from "../scan-read-root";
+import { manifestIsSealed } from "../scan-finalization";
 import { trackingReviewState } from "../sealed-contract";
 import {
   completionRecipe,
+  readCompletionArtifact,
   readCompletionFile,
   type CompletionScan,
 } from "./completion-binding";
@@ -33,23 +35,57 @@ export function checkpointSnapshot(folder: string, value: unknown) {
   return { name: folder + "/" + digest + ".json", digest, bytes };
 }
 
+export function checkpointFiles() {
+  const sources: Observations["sources"] = {};
+  const writes = new Map<string, Buffer>();
+  function snapshot(folder: string, value: Document, observedAtNs: string) {
+    const { name, digest, bytes } = checkpointSnapshot(folder, value);
+    writes.set(name, bytes);
+    // A canonical draft can reselect an earlier checkpoint with its own clock.
+    sources[name] ??= { digest, observedAtNs };
+    return name;
+  }
+  function recordHead(prefix: string, head: Document, modified: bigint) {
+    const { checkpoint, inputCheckpoint } = head;
+    const observedAtNs = String(modified);
+    return snapshot(
+      prefix + "checkpoint-heads",
+      { checkpoint, inputCheckpoint, observedAtNs },
+      observedAtNs,
+    );
+  }
+  return { sources, writes, snapshot, recordHead };
+}
+
+export function sourceOrder(
+  scanId: CompletionScan["id"],
+  sources: Observations["sources"],
+  parentContext?: Document,
+  workers?: Observations["sources"],
+) {
+  const order = checkpointSnapshot("source-order", {
+    scanId,
+    sources: workers ? { ...workers, ...sources } : sources,
+    parentContext,
+  });
+  // Only the digest list includes the order itself. Keep the parent first
+  // and worker sources last in the stored selection.
+  const preservedSources = Object.fromEntries(
+    Object.entries({ ...sources, [order.name]: order, ...workers }).map(
+      ([name, source]) => [name, source.digest],
+    ),
+  );
+  return { name: order.name, bytes: order.bytes, preservedSources };
+}
+
 // An accepted head takes precedence over a partially published canonical set.
 // Require canonical files written after the accepted head.
-function observation(dir: string, input: string, allowHead: boolean) {
+function observation(dir: string, input: string) {
   const root = openScanReadRoot(dir, true);
   try {
     if (!trustedRoot(dir, root)) return;
-    function mtime(name: string) {
-      const file = root.openFile(name);
-      if (!file) return;
-      try {
-        return file.stat().mtimeNs;
-      } finally {
-        file.close();
-      }
-    }
+    const mtime = (name: string) => root.statFile(name)?.mtimeNs;
     const head = mtime("checkpoint-head.json");
-    if (head !== undefined && !allowHead) return;
     const checkpoints = new Map<string, bigint>();
     for (const directory of [
       "checkpoints",
@@ -87,31 +123,87 @@ function observation(dir: string, input: string, allowHead: boolean) {
   }
 }
 
+export function usesExternalCoverage(scan: Document) {
+  return "coverageRef" in scan || !("review" in scan || "reviewState" in scan);
+}
+
+export function verifyCompletionFiles(
+  dir: string,
+  identity: { dev: bigint; ino: bigint },
+  versions: FileVersions,
+) {
+  const current = openScanReadRoot(dir, true, versions);
+  try {
+    if (!trustedRoot(dir, current, identity))
+      throw new Error("Scan directory changed during preparation.");
+    current.verifyOutputs();
+  } finally {
+    current.close();
+  }
+}
+
+// Bind an attempt to the actual draft, including files absent during budget
+// recovery. A retry takes its own snapshot, even when replaying a frozen order.
+export function readCompletionDraft(scan: CompletionScan) {
+  const dir = String(scan.scan_dir);
+  const versions: FileVersions = new Map();
+  const root = openScanReadRoot(dir, true);
+  try {
+    const identity = root.verify();
+    const file = readCompletionArtifact(dir, "scan-manifest.json");
+    const bytes = file?.data;
+    if (
+      scan.status === "complete" &&
+      scan.seal_manifest_digest != null &&
+      (!bytes ||
+        scan.seal_manifest_digest !== "sha256:" + hash("sha256", bytes))
+    )
+      throw new Error("The sealed scan manifest changed after completion.");
+    const manifest = bytes && completionDocument(bytes);
+    versions.set("scan-manifest.json", file?.stat);
+    versions.set("findings.json", root.statFile("findings.json"));
+    if (!isRecord(manifest?.scan) || !manifestIsSealed(manifest.scan)) {
+      // Inline publication removes stale coverage and may install a head.
+      for (const name of ["coverage.json", "checkpoint-head.json"])
+        versions.set(name, root.outputVersion(name));
+    } else if (usesExternalCoverage(manifest.scan))
+      versions.set("coverage.json", root.statFile("coverage.json"));
+    return {
+      bytes,
+      manifest,
+      versions,
+      verify: () => verifyCompletionFiles(dir, identity, versions),
+    };
+  } finally {
+    root.close();
+  }
+}
+
+export function isUnpublishedParent(scan: unknown): scan is Document {
+  return (
+    isRecord(scan) &&
+    !("preservedSources" in scan) &&
+    !("preservedCheckpointHeads" in scan) &&
+    !manifestIsSealed(scan)
+  );
+}
+
 /** Capture the canonical parent without inferring any receipt ownership. */
 export function captureParent(
   scan: CompletionScan,
   manifest: Document,
-  allowHead = false,
   workers?: Observations,
   validatedReduction = false,
   allowPendingProgress = false,
 ) {
   const dir = String(scan.scan_dir),
     body = manifest.scan;
-  if (
-    !isRecord(body) ||
-    "preservedSources" in body ||
-    "preservedCheckpointHeads" in body ||
-    (body.artifacts != null &&
-      !(Array.isArray(body.artifacts) && !body.artifacts.length))
-  )
-    return;
-  const legacy =
-    "coverageRef" in body || (!("review" in body) && !("reviewState" in body));
+  if (!isUnpublishedParent(body)) return;
+  const legacy = usesExternalCoverage(body);
   const input = legacy ? "coverage.json" : "scan-manifest.json";
-  const snapshot = observation(dir, input, allowHead);
-  if (!snapshot) return;
-  const { modified, head, checkpoints } = snapshot;
+  const observed = observation(dir, input);
+  if (!observed) return;
+  const { modified, head, checkpoints } = observed;
   const inputs = new Map<string, Buffer>();
   function read(name: string) {
     const bytes = readCompletionFile(dir, name);
@@ -162,14 +254,7 @@ export function captureParent(
     return;
   const scanId = String(scan.id),
     observedAtNs = String(modified);
-  const saved = new Map<string, Buffer>();
-  const preservedSources: Record<string, string> = {};
-  function record(directory: string, value: unknown) {
-    const { name, digest, bytes } = checkpointSnapshot(directory, value);
-    saved.set(name, bytes);
-    preservedSources[name] = digest;
-    return name;
-  }
+  const { sources, writes, snapshot, recordHead } = checkpointFiles();
   const current = {
     scanId,
     findings,
@@ -178,9 +263,8 @@ export function captureParent(
     complete: body.complete,
     threatModel: body.threatModel,
   };
-  const canonical = record("checkpoints", current);
-  let checkpoint = preservedSources[canonical] + ".json";
-  let inputCheckpoint: string | undefined;
+  const canonical = snapshot("checkpoints", current, observedAtNs);
+  let reference: string | undefined;
   let pendingProgress = false;
   if (head !== undefined) {
     const accepted = read("checkpoint-head.json");
@@ -196,8 +280,7 @@ export function captureParent(
       (!("inputCheckpoint" in accepted) && checkpoints.size > 2)
     )
       return;
-    checkpoint = accepted.checkpoint;
-    inputCheckpoint = accepted.inputCheckpoint as string | undefined;
+    const { checkpoint, inputCheckpoint } = accepted;
     const entries = new Map<string, Document>();
     for (const [path, modified] of checkpoints) {
       const payload = read(path);
@@ -226,50 +309,27 @@ export function captureParent(
           throw new Error("Saved checkpoint changed after the accepted head.");
         entries.set(name, payload);
       }
-      preservedSources[path] = digest;
-      saved.delete(path);
+      sources[path] = { digest, observedAtNs: String(modified) };
+      writes.delete(path);
     }
     if (!matchesParentCheckpoints(entries, accepted, current, body.reviewState))
       return;
-  }
-  const reference = record("checkpoint-heads", {
-    checkpoint,
-    inputCheckpoint,
-    observedAtNs: String(head ?? modified),
-  });
-  const order = record("source-order", {
+    reference = recordHead("", accepted, head);
+  } else recordHead("", { checkpoint: basename(canonical) }, modified);
+  const order = sourceOrder(
     scanId,
-    parentContext: {
-      canonical,
-      canonicalObservedAtNs: observedAtNs,
-      head: head === undefined ? undefined : reference,
-    },
-    sources: {
-      ...workers?.sources,
-      ...Object.fromEntries(
-        Object.entries(preservedSources).map(([name, digest]) => [
-          name,
-          {
-            digest,
-            observedAtNs: String(
-              checkpoints.get(name) ??
-                (name === reference ? head : undefined) ??
-                modified,
-            ),
-          },
-        ]),
-      ),
-    },
-  });
-  for (const [key, value] of Object.entries(workers?.sources ?? {}))
-    preservedSources[key] = value.digest;
+    sources,
+    { canonical, canonicalObservedAtNs: observedAtNs, head: reference },
+    workers?.sources,
+  );
+  writes.set(order.name, order.bytes);
   const registered = scanContract(scan).scope;
   const merged: Document = {
     ...body,
-    preservedSources,
+    preservedSources: order.preservedSources,
     preservedCheckpointHeads: {
       ...workers?.heads,
-      ...(head === undefined ? {} : { ".": reference }),
+      ...(reference && { ".": reference }),
     },
   };
   if (isRecord(body.scope))
@@ -287,7 +347,7 @@ export function captureParent(
   ];
   function verify() {
     if (
-      !isDeepStrictEqual(observation(dir, input, allowHead), snapshot) ||
+      !isDeepStrictEqual(observation(dir, input), observed) ||
       [...inputs].some(
         ([name, bytes]) => !readCompletionFile(dir, name)?.equals(bytes),
       )
@@ -296,22 +356,24 @@ export function captureParent(
   }
   return {
     documents,
-    order: saved.get(order),
+    order: order.bytes,
     pendingProgress,
     verify,
-    async publishCheckpoint() {
+    async publishCheckpoint(versions?: FileVersions) {
       verify();
-      const root = openScanReadRoot(dir, true);
+      const root = openScanReadRoot(dir, true, versions);
       try {
         if (!trustedRoot(dir, root))
           throw new Error("Scan directory changed during preparation.");
-        for (const [path, bytes] of saved)
+        for (const [path, bytes] of writes) {
+          if (versions && !versions.has(path)) versions.set(path, undefined);
           root.publishFile(
             path,
             bytes,
             true,
             path === canonical ? modified : undefined,
           );
+        }
       } finally {
         root.close();
       }

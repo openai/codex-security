@@ -1,14 +1,13 @@
-import { hash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { isRecord } from "../record";
-import { openScanReadRoot } from "../scan-read-root";
+import { openScanReadRoot, type FileVersions } from "../scan-read-root";
 import {
   readCompletionFile,
   type CompletionScan,
   type workbenchCompletionBinding,
 } from "./completion-binding";
-import { captureParent, checkpointSnapshot } from "./completion-parent";
+import { captureParent, sourceOrder } from "./completion-parent";
 import { trustedRoot } from "./finding-artifacts";
 import {
   retainedEvidence,
@@ -23,26 +22,12 @@ import {
 import {
   observeWorkers,
   savedWorkers,
-  type Observations,
   type SavedWorker,
 } from "./worker-observation";
 import { projectWorkers, type Draft } from "./worker-retention";
 
 type Fields = Record<string, unknown>;
 type Binding = ReturnType<typeof workbenchCompletionBinding>;
-
-function workerOrder(scan: CompletionScan, sources: Observations["sources"]) {
-  const {
-    bytes: data,
-    digest,
-    name,
-  } = checkpointSnapshot("source-order", { scanId: scan.id, sources });
-  const preservedSources: Record<string, string> = Object.fromEntries(
-    Object.entries(sources).map(([key, value]) => [key, value.digest]),
-  );
-  preservedSources[name] = digest;
-  return { name, data, preservedSources };
-}
 
 // A worker-only publication cannot displace an unselected parent head.
 function noParent(dir: string) {
@@ -171,9 +156,9 @@ export function extendWorkerSelection(
     ),
   );
   if (Object.keys(added).length) {
-    const order = workerOrder(scan, added);
+    const order = sourceOrder(scan.id, added);
     Object.assign(sources, order.preservedSources);
-    pendingSnapshots.set(order.name, order.data);
+    pendingSnapshots.set(order.name, order.bytes);
   } else if (isDeepStrictEqual(checkpointHeads, heads)) return;
   for (const [path, bytes] of current.writes)
     if (Object.hasOwn(added, path)) pendingSnapshots.set(path, bytes);
@@ -234,7 +219,6 @@ export function captureWorkers(
     captureParent(
       scan,
       manifest,
-      true,
       observations,
       preserveReduction,
       deadline && !preserveReduction && observed.drafts.length === 0,
@@ -277,18 +261,18 @@ export function captureWorkers(
   if (preserveReduction && !observed.drafts.length) {
     Object.assign(body, { preservedSources: {}, preservedCheckpointHeads: {} });
   } else if (!captured || preserveReduction) {
-    const { data, name, preservedSources } = workerOrder(
-      scan,
+    const { bytes, name, preservedSources } = sourceOrder(
+      scan.id,
       observations.sources,
     );
-    order = data;
+    order = bytes;
     Object.assign(body, {
       preservedSources,
       preservedCheckpointHeads: observations.heads,
     });
     const existing = readCompletionFile(dir, name);
-    if (existing && !existing.equals(data)) return;
-    if (!existing) files.set(name, data);
+    if (existing && !existing.equals(bytes)) return;
+    if (!existing) files.set(name, bytes);
   }
   const workerStart = Array.isArray(documents[1].findings)
     ? documents[1].findings.length
@@ -302,27 +286,7 @@ export function captureWorkers(
     )
   )
     return;
-  const selected = body.preservedSources as Record<string, string>;
-  const root = openScanReadRoot(dir, true);
-  const identity = root.verify();
-  root.close();
-  function checkedRoot() {
-    const root = openScanReadRoot(dir, true);
-    try {
-      const current = root.verify();
-      if (
-        current.ino !== identity.ino ||
-        current.dev !== identity.dev ||
-        !trustedRoot(dir, root)
-      )
-        throw new Error("Scan directory changed during preparation.");
-      return root;
-    } catch (error) {
-      root.close();
-      throw error;
-    }
-  }
-  const created = new Map<string, string>();
+  const identity = observed.identity;
   return {
     documents,
     order,
@@ -330,9 +294,11 @@ export function captureWorkers(
     modelSource: model?.source,
     workerStart,
     warnings: [...observed.warnings],
-    async publishCheckpoint() {
-      const root = checkedRoot();
+    async publishCheckpoint(versions?: FileVersions) {
+      const root = openScanReadRoot(dir, true, versions);
       try {
+        if (!trustedRoot(dir, root, identity))
+          throw new Error("Scan directory changed during preparation.");
         if (
           !isDeepStrictEqual(
             observed,
@@ -342,38 +308,16 @@ export function captureWorkers(
         )
           throw new Error("Saved worker evidence changed during preparation.");
         if (captured && preserveReduction) captured.verify();
-        else if (captured) {
-          for (const [name, digest] of Object.entries(selected))
-            if (
-              !name.startsWith("artifacts/") &&
-              !readCompletionFile(dir, name)
-            )
-              created.set(name, digest);
-          await captured.publishCheckpoint();
-        }
+        else if (captured) await captured.publishCheckpoint(versions);
         for (const [name, bytes] of files) {
           if (readCompletionFile(dir, name))
             throw new Error(
               "Saved worker snapshot changed during preparation.",
             );
+          versions?.set(name, undefined);
           root.publishFile(name, bytes, true);
-          created.set(name, hash("sha256", bytes));
         }
         root.verify();
-      } finally {
-        root.close();
-      }
-    },
-    rollbackCheckpoint() {
-      const root = checkedRoot();
-      try {
-        for (const [name, digest] of created) {
-          const data = readCompletionFile(dir, name);
-          if (!data) continue;
-          if (hash("sha256", data) !== digest)
-            throw new Error("Saved worker snapshot changed during rollback.");
-          root.publishFile(name, null);
-        }
       } finally {
         root.close();
       }

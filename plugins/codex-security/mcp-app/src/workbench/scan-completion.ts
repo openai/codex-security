@@ -5,6 +5,7 @@ import * as z from "zod/v4";
 import { SealedContractError } from "../contract-values";
 import { isRecord } from "../record";
 import {
+  manifestIsSealed,
   prepareScanFinalization,
   RecoverableContractError,
   writePreparedScanFinalization,
@@ -12,10 +13,8 @@ import {
 import {
   completionScan,
   expectedCoverageMode,
-  hasCompletionFile,
   indexScan,
   publishedManifestDigest,
-  readCompletionFile,
   requestedFindingScope,
   verifyManifestBinding,
   workbenchCompletionBinding,
@@ -25,7 +24,7 @@ import { budgetDraft } from "./completion-budget";
 import { withScanCompletionLock } from "./completion-lock";
 import { captureSavedResults } from "./retained-coverage";
 import { savedWorkers } from "./worker-observation";
-import { captureParent, completionDocument } from "./completion-parent";
+import { captureParent, readCompletionDraft } from "./completion-parent";
 import { targetWarning, targetWarnings } from "./completion-target";
 import { requireDeepScanWorkersFinished } from "./deep-finish";
 import { timestamp } from "./deep-workers";
@@ -161,7 +160,6 @@ async function completeLocked(
   state: string,
   command: CompletionCommand,
   req: Request,
-  pluginRoot?: string,
 ) {
   const id = req.scanId;
   const prepare = command === "prepare-scan-completion",
@@ -172,23 +170,14 @@ async function completeLocked(
   const completed = scan.status === "complete";
   const run = completed ? undefined : requireDiscovery(db, scan);
   const time = timestamp();
-  const bytes = readCompletionFile(dir, "scan-manifest.json");
-  if (
-    completed &&
-    scan.seal_manifest_digest != null &&
-    (!bytes || scan.seal_manifest_digest !== "sha256:" + hash("sha256", bytes))
-  )
-    throw new Error("The sealed scan manifest changed after completion.");
-  const manifest = bytes ? completionDocument(bytes) : undefined;
+  const draft = readCompletionDraft(scan);
+  const { bytes, manifest, versions } = draft;
   if (bytes && !manifest)
     throw new SealedContractError("scan-manifest.json: expected an object.");
   const body = manifest?.scan;
   if (manifest && !isRecord(body))
     throw new SealedContractError("manifest.scan: expected an object.");
-  const sealed =
-    isRecord(body) &&
-    body.artifacts != null &&
-    !(Array.isArray(body.artifacts) && body.artifacts.length === 0);
+  const sealed = isRecord(body) && manifestIsSealed(body);
   if (completed) {
     verifyManifestBinding(scan, manifest);
     if (!sealed)
@@ -212,7 +201,7 @@ async function completeLocked(
   if (!budget && !completed && scan.recipe_json !== null) {
     const missing = [];
     if (!bytes) missing.push("scan-manifest.json");
-    if (!hasCompletionFile(dir, "findings.json")) missing.push("findings.json");
+    if (!versions.get("findings.json")) missing.push("findings.json");
     if (missing.length)
       throw new SealedContractError(
         "Scan agent did not create required draft artifacts: " +
@@ -224,7 +213,7 @@ async function completeLocked(
     throw new SealedContractError(
       "scan-manifest.json: expected a file inside the scan directory.",
     );
-  const binding = workbenchCompletionBinding(scan, time, manifest, pluginRoot);
+  const binding = workbenchCompletionBinding(scan, time, manifest);
   const findingScope = completed ? undefined : requestedFindingScope(scan);
   const fresh = !!manifest && !completed && !sealed && scan.mode !== "deep";
   const workers = fresh ? savedWorkers(db, id) : [];
@@ -234,7 +223,7 @@ async function completeLocked(
         "documents" | "publishCheckpoint"
       >
     | undefined =
-    fresh && !workers.length ? captureParent(scan, manifest, true) : undefined;
+    fresh && !workers.length ? captureParent(scan, manifest) : undefined;
   if (fresh && !captured && scan.launch_kind === "import")
     throw new SealedContractError(
       "Could not verify the retained import source.",
@@ -250,10 +239,18 @@ async function completeLocked(
     throw new RecoverableContractError(
       "The latest saved scan draft is incomplete; continue the scan before completing it.",
     );
+  function fail(error: unknown) {
+    draft.verify();
+    return failScanLocked(db, state, {
+      scanId: id,
+      claimToken: req.claimToken,
+      costJson: req.costJson,
+      message: error instanceof Error ? error.message : String(error),
+    });
+  }
   let prepared;
   try {
     prepared = await prepareScanFinalization(dir, {
-      pluginRoot,
       expectedCoverageMode: expectedCoverageMode(scan),
       ...(!completed
         ? {
@@ -273,12 +270,7 @@ async function completeLocked(
       error instanceof SealedContractError &&
       !(error instanceof RecoverableContractError)
     )
-      await failScanLocked(db, state, {
-        scanId: id,
-        claimToken: req.claimToken,
-        costJson: req.costJson,
-        message: error.message,
-      });
+      await fail(error);
     throw error;
   }
   if (!prepared)
@@ -299,7 +291,7 @@ async function completeLocked(
   for (const message of prepared.warnings) warn(message);
   if (!completed) warn(await targetWarning(db, scan));
   if (
-    !scanContext(db, id, undefined, pluginRoot) ||
+    !scanContext(db, id) ||
     (!prepare &&
       !completed &&
       !canPreviewFindings(db, id, prepared.findings)) ||
@@ -328,13 +320,7 @@ async function completeLocked(
   };
   // Recheck ownership before publishing the prepared artifacts.
   current();
-  if (
-    budget &&
-    !bytes &&
-    (readCompletionFile(dir, "scan-manifest.json") ||
-      readCompletionFile(dir, "findings.json"))
-  )
-    throw new Error("Scan draft appeared during budget recovery.");
+  draft.verify();
   if (captured) await captured.publishCheckpoint();
   if (!completed)
     transaction(db, "BEGIN IMMEDIATE", () => {
@@ -355,15 +341,15 @@ async function completeLocked(
         ).run(prepared.coverage.surfaces.length, id);
     });
   try {
-    await writePreparedScanFinalization(prepared, undefined, warnings);
+    await writePreparedScanFinalization(
+      prepared,
+      undefined,
+      warnings,
+      versions,
+    );
   } catch (error) {
     if (!completed && run?.manifest_path !== join(dir, "scan-manifest.json"))
-      await failScanLocked(db, state, {
-        scanId: id,
-        claimToken: req.claimToken,
-        costJson: req.costJson,
-        message: error instanceof Error ? error.message : String(error),
-      });
+      await fail(error);
     throw error;
   }
   const digest = publishedManifestDigest(dir, prepared.manifest);
@@ -410,10 +396,9 @@ async function completeLocked(
         completed_scope_file_count=? WHERE id=?`,
       ).run(when, when, timestamp(), digest, cost, encoded, review, count, id);
     }
+    draft.verify();
   });
-  const read = transaction(db, "BEGIN", () =>
-    scanContext(db, id, undefined, pluginRoot),
-  );
+  const read = transaction(db, "BEGIN", () => scanContext(db, id));
   const result = await read?.();
   if (!result)
     throw new Error(
@@ -433,11 +418,10 @@ export function completionCommand(
   state: string,
   command: CompletionCommand,
   payload: unknown,
-  pluginRoot?: string,
 ) {
   const req = schemas[command].parse(payload);
   req.scanId = requireUuid(req.scanId, "scan-id");
   return withScanCompletionLock(state, req.scanId, () =>
-    completeLocked(database, state, command, req, pluginRoot),
+    completeLocked(database, state, command, req),
   );
 }

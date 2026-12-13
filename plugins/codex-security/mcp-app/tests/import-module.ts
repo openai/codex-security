@@ -1,3 +1,5 @@
+import { syncBuiltinESMExports } from "node:module";
+import type { TestContext } from "node:test";
 import { build, type BuildOptions } from "esbuild";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -53,6 +55,22 @@ export function importSource(entryPoint: string, options: BuildOptions = {}) {
     absWorkingDir: applicationRoot,
     entryPoints: [entryPoint],
     ...options,
+  });
+}
+
+// Give temporary source bundles the same plugin-relative layout as the installed helper.
+export function importPluginSource(entryPoint: string) {
+  const entry = new URL("../../mcp/helpers.mjs", import.meta.url);
+  return importSource(entryPoint, {
+    define: { "import.meta.url": JSON.stringify(entry.href) },
+  });
+}
+
+export function syncBuiltinMocks(t: TestContext) {
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
   });
 }
 

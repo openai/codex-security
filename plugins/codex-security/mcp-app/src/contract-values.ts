@@ -1,5 +1,5 @@
 import { createHash, hash } from "node:crypto";
-import { isAbsolute, posix } from "node:path";
+import { isAbsolute } from "node:path";
 import type { Finding, FindingLocation } from "./models.js";
 import { isWindowsUnsafePathComponent } from "./windows-path.js";
 
@@ -32,29 +32,29 @@ export function hasRequiredFindingText(value: unknown): value is string {
   );
 }
 
+/** @internal */
+export function scanPathParts(value: string, allowDot = false) {
+  if (
+    !value ||
+    value.startsWith("/") ||
+    /^[A-Za-z]:/u.test(value) ||
+    /[\\\u0000-\u001f]/u.test(value)
+  )
+    return;
+  const parts = value.split("/").filter((part) => part && part !== ".");
+  if ((allowDot || parts.length) && !parts.includes("..")) return parts;
+}
+
 /** Return canonical spelling for a valid scan-relative POSIX path. */
 export function normalizedScanRelativePath(
   value: string,
   allowDot = false,
 ): string | undefined {
-  if (
-    value.length === 0 ||
-    !value.isWellFormed() ||
-    value.startsWith("/") ||
-    /^[A-Za-z]:/.test(value) ||
-    value.split("/").includes("..") ||
-    value.includes("\\") ||
-    /[\u0000-\u001f]/u.test(value)
-  )
-    return;
-  const normalized = posix.normalize(value).replace(/\/$/, "");
-  if (
-    (!allowDot && normalized === ".") ||
-    normalized.startsWith("../") ||
-    isAbsolute(normalized)
-  )
-    return;
-  return normalized;
+  if (!value.isWellFormed()) return;
+  const parts = scanPathParts(value, allowDot);
+  if (!parts) return;
+  const normalized = parts.join("/") || ".";
+  if (!isAbsolute(normalized)) return normalized;
 }
 
 export function safeRelativePath(

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { importSource } from "./import-module.ts";
+import { importPluginSource } from "./import-module.ts";
 import { pipedWorkbench } from "./support/commands.ts";
 import {
   createWorkbenchFixture,
@@ -281,7 +281,9 @@ test("concurrent target requests reuse the same launch and preserve its original
 
 test("an identical launch committed during admission is joined without a confirmation prompt", async (t) => {
   const { state, request } = await createWorkbenchFixture(t);
-  const { deepScanCommand } = await importSource("src/workbench/deep-state.ts");
+  const { deepScanCommand } = await importPluginSource(
+    "src/workbench/deep-state.ts",
+  );
   const launch = { ...request, workflowVersion: "deep-scan-mcp/v1" };
   const { prepare } = DatabaseSync.prototype;
   let winner: string | undefined;

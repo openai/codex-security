@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { renameSync } from "node:fs";
 import { hash, randomUUID } from "node:crypto";
 import {
+  cp,
+  link,
   mkdir,
   readFile,
   readdir,
@@ -10,18 +13,82 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { importSource } from "./import-module.ts";
-import { readJson } from "./support/json.ts";
+import { importPluginSource, importSource } from "./import-module.ts";
+import { apiSurface } from "./scan-draft-fixture.ts";
+import { readJson, writeJson } from "./support/json.ts";
 import {
-  pluginRoot,
   createDeepScan,
   createWorkbenchFixture,
+  writePrivateFile,
 } from "./workbench-command-fixture.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
-const { completionCommand } = (await importSource(
+const { completionCommand } = (await importPluginSource(
   "src/workbench/scan-completion.ts",
 )) as typeof import("../src/workbench/scan-completion");
 const linux = { skip: process.platform !== "linux" };
+
+for (const [replacement, name] of [
+  [
+    "directory",
+    "failure handling cannot seal a replacement directory with the same draft",
+  ],
+  ["draft", "completion leaves newer parent findings untouched"],
+  [
+    "published",
+    "a late findings replacement rolls back the completion transition and index",
+  ],
+  [
+    "receipt",
+    "an identical receipt replacement rolls back completion and indexing",
+  ],
+] as const) {
+  test(name, linux, async (t) => {
+    const directory = replacement === "directory";
+    const receipt = replacement === "receipt" ? "artifacts/evidence.txt" : null;
+    const published = replacement === "published" || !!receipt;
+    const { registerDraft, openDatabase, state } =
+      await createWorkbenchFixture(t);
+    const { scanDir, scanId, manifest } = await registerDraft("replacement");
+    const path = directory
+      ? scanDir
+      : join(scanDir, receipt ?? "findings.json");
+    if (receipt) {
+      await writePrivateFile(path, "original evidence");
+      const draft = await readJson(manifest);
+      draft.scan.reviewState.explicitExclusions = [];
+      draft.scan.reviewState.surfaces = [
+        apiSurface("no_issue_found", [receipt]),
+      ];
+      await writeJson(manifest, draft);
+    }
+    const original = await readFile(manifest);
+    const newer = receipt ? await readFile(path, "utf8") : '{"findings":[]}';
+    if (directory) await cp(scanDir, scanDir + ".next", { recursive: true });
+    else await writeFile(path + ".next", newer);
+    const db = openDatabase();
+    db.function("replace_draft", () => {
+      renameSync(path, path + ".old");
+      renameSync(path + ".next", path);
+      return null;
+    });
+    db.exec(`CREATE TEMP TRIGGER swap AFTER UPDATE OF completion_warnings_json ON scans
+      WHEN NEW.status='${published ? "complete" : "running"}' BEGIN SELECT replace_draft(); END`);
+    await assert.rejects(
+      async () => completionCommand(db, state, "complete-scan", { scanId }),
+      /changed/i,
+    );
+    assert.equal(
+      db.prepare("SELECT status FROM scans WHERE id=?").get(scanId)?.status,
+      "running",
+    );
+    if (!published) assert.deepEqual(await readFile(manifest), original);
+    if (!directory) assert.equal(await readFile(path, "utf8"), newer);
+    assert.equal(
+      db.prepare("SELECT 1 FROM finding_occurrences").get(),
+      undefined,
+    );
+  });
+}
 
 test(
   "prepare preserves a scoped parent, then completion indexes once and refuses a changed seal",
@@ -40,8 +107,7 @@ test(
     const native = async (
       command: "complete-scan" | "prepare-scan-completion",
       extra = {},
-    ) =>
-      completionCommand(db, state, command, { scanId, ...extra }, pluginRoot);
+    ) => completionCommand(db, state, command, { scanId, ...extra });
     await writeFile(
       join(scanDir, "scoped-source-input.receipt.json"),
       JSON.stringify({ scanId, repository, count: 3 }),
@@ -111,6 +177,13 @@ test(
       3,
     );
     assert.deepEqual(await native("complete-scan"), completed);
+    const sarif = join(scanDir, "exports", "results.sarif");
+    const projection = await readFile(sarif);
+    await unlink(sarif);
+    await link(manifest, sarif);
+    assert.deepEqual(await native("complete-scan"), completed);
+    assert.deepEqual(await readFile(sarif), projection);
+    assert.deepEqual(await readFile(manifest), sealed);
     assert.deepEqual(completed, await command("complete-scan", { scanId }));
     // Legacy prices have no timestamp even when their token reading is newer.
     const cost = {
@@ -191,13 +264,10 @@ test(
       estimatedUsd: 2.12345678,
     });
     const native = async () =>
-      completionCommand(
-        db,
-        state,
-        "complete-budget-exhausted-scan",
-        { scanId, costJson },
-        pluginRoot,
-      );
+      completionCommand(db, state, "complete-budget-exhausted-scan", {
+        scanId,
+        costJson,
+      });
     await writeFile(ledger, record("other.py"));
     await assert.rejects(native(), /in-scope inventory/);
     assert.ok(!(await readdir(scanDir)).includes("scan-manifest.json"));
@@ -222,6 +292,31 @@ test(
       Number.MAX_VALUE,
     ])
       assert.ok(warning(price).includes(`estimated $${price};`));
+    // No draft existed when discovery reached its budget limit.
+    let file: string;
+    db.function("install_file", () => {
+      renameSync(file + ".next", file);
+      return null;
+    });
+    db.exec(
+      "CREATE TEMP TRIGGER late_draft AFTER UPDATE OF completion_warnings_json ON scans WHEN NEW.status='running' BEGIN SELECT install_file(); END",
+    );
+    for (const name of [
+      "coverage.json",
+      "checkpoint-head.json",
+      "findings.json",
+    ]) {
+      file = join(scanDir, name);
+      await writeFile(file + ".next", "{}");
+      await assert.rejects(native(), /changed/i, name);
+      assert.equal(await readFile(file, "utf8"), "{}");
+      assert.equal(
+        db.prepare("SELECT status FROM scans").get()!.status,
+        "running",
+      );
+      await unlink(file);
+    }
+    db.exec("DROP TRIGGER late_draft");
     const completed = await native();
     assert.ok("scan" in completed);
     assert.equal(completed.scan.progress.status, "complete");
@@ -261,7 +356,7 @@ test(
     const extra = join(scanDir, "checkpoints", "0".repeat(64) + ".json");
     await writeFile(extra, "{}");
     const complete = async () =>
-      completionCommand(db, state, "complete-scan", { scanId }, pluginRoot);
+      completionCommand(db, state, "complete-scan", { scanId });
     await assert.rejects(complete(), /checkpoint/);
     assert.ok(!(await readdir(scanDir)).includes("checkpoint-heads"));
     await unlink(extra);

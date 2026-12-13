@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { hash } from "node:crypto";
 import { chmod, mkdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { importSource } from "./import-module.ts";
 import { createDeepScan } from "./workbench-command-fixture.ts";
@@ -15,6 +16,7 @@ const {
 } = (await importSource(
   "src/workbench/remediation-checkout.ts",
 )) as typeof import("../src/workbench/remediation-checkout.ts");
+const { appliedDigest } = await importSource("src/workbench/reviewed-patch.ts");
 
 // Snapshot v1 hashes for these exact bytes and permissions, independent of umask.
 function checkout(revision: string, digest: string) {
@@ -182,38 +184,44 @@ test(
   },
 );
 
+async function review(db: DatabaseSync, scanId: string, patch: string) {
+  const scan = String(
+    db.prepare("SELECT scan_dir FROM scans WHERE id=?").get(scanId)!.scan_dir,
+  );
+  const base = await snapshot(db, scanId);
+  assert.ok(base);
+  await writeFile(join(scan, "change.patch"), patch);
+  return {
+    base_revision: base.revision,
+    base_content_digest: base.digest,
+    patch_path: "change.patch",
+    patch_digest: "sha256:" + hash("sha256", patch),
+  };
+}
+
 test(
   "reverse verification keeps a dirty base and untracked additions isolated from the checkout",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { appliedDigest } = await importSource(
-      "src/workbench/reviewed-patch.ts",
-    );
-    const { start, targetPath, openDatabase } =
+    const { start, targetPath, openDatabase, git } =
       await createRepositoryHistory(t);
     const scanId = await start(targetPath);
     const db = openDatabase();
-    const scan = String(
-      db.prepare("SELECT scan_dir FROM scans WHERE id=?").get(scanId)!.scan_dir,
-    );
+    const slot = join(targetPath, "slot");
+    await writeFile(slot, "staged");
+    git("add", "slot");
+    await rm(slot);
     const preexisting = join(targetPath, "local.txt");
     await writeFile(preexisting, "present before the review\n");
     const privateFile = join(targetPath, "private.txt");
     await writeFile(privateFile, "before\n", { mode: 0o600 });
     await writeFile(join(targetPath, "fixture.py"), "already changed\n");
-    const base = await snapshot(db, scanId);
-    assert.ok(base);
-    const patch = Buffer.from(
+    const attempt = await review(
+      db,
+      scanId,
       "--- /dev/null\n+++ b/added.txt\n@@ -0,0 +1 @@\n+new\n" +
         "--- a/private.txt\n+++ b/private.txt\n@@ -1 +1 @@\n-before\n+after\n",
     );
-    const attempt = {
-      base_revision: base.revision,
-      base_content_digest: base.digest,
-      patch_path: "change.patch",
-      patch_digest: "sha256:" + hash("sha256", patch),
-    };
-    await writeFile(join(scan, attempt.patch_path), patch);
     await assert.rejects(
       appliedDigest(db, scanId, attempt),
       /checkout is unchanged/,
@@ -225,6 +233,13 @@ test(
     assert.ok(observed);
     assert.equal(await appliedDigest(db, scanId, attempt), observed.digest);
     assert.deepEqual(await snapshot(db, scanId), observed);
+    await mkdir(slot);
+    await writeFile(join(slot, "extra"), "unrelated edit");
+    await assert.rejects(
+      appliedDigest(db, scanId, attempt),
+      /outside the reviewed patch/,
+    );
+    await rm(slot, { recursive: true });
     await chmod(privateFile, 0o640);
     await assert.rejects(
       appliedDigest(db, scanId, attempt),
@@ -240,14 +255,67 @@ test(
   },
 );
 
+for (const nested of [false, true])
+  test(
+    "reverse verification respects the Git index and ignores in " +
+      (nested
+        ? "an untracked repository"
+        : "an unborn repository subdirectory"),
+    { skip: process.platform !== "linux" },
+    async (t) => {
+      const { targetPath, start, openDatabase, git } =
+        await createRepositoryHistory(t);
+      const root = join(targetPath, "nested");
+      const scope = join(root, "scope");
+      const src = join(scope, "src");
+      git("init", "-q", root);
+      await mkdir(src, { recursive: true });
+      const tracked = join(src, "tracked.md");
+      await writeFile(tracked, "before\n");
+      git("-C", root, "add", "scope/src/tracked.md");
+      await writeFile(join(root, ".git/info/exclude"), "*.md\n");
+      const scanId = await start(nested ? targetPath : scope);
+      const db = openDatabase();
+      await symlink(Buffer.from([255]), join(src, "link"));
+      await writeFile(join(src, "removed.ts"), "old\n");
+      const prefix = nested ? "nested/scope/src" : "src";
+      await chmod(root, 0o555);
+      try {
+        const attempt = await review(
+          db,
+          scanId,
+          `--- a/${prefix}/tracked.md\n+++ b/${prefix}/tracked.md\n@@ -1 +1 @@\n-before\n+after\n` +
+            `--- /dev/null\n+++ b/${prefix}/added.ts\n@@ -0,0 +1 @@\n+new\n` +
+            `--- a/${prefix}/removed.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n`,
+        );
+        await writeFile(tracked, "after\n");
+        await writeFile(join(src, "added.ts"), "new\n");
+        await rm(join(src, "removed.ts"));
+        await writeFile(join(src, "ignored.md"), "ignored\n");
+        const indexTime = () =>
+          statSync(join(root, ".git/index"), { bigint: true }).ctimeNs;
+        const original = indexTime();
+        const observed = await snapshot(db, scanId);
+        assert.ok(observed);
+        assert.equal(await appliedDigest(db, scanId, attempt), observed.digest);
+        assert.deepEqual(await snapshot(db, scanId), observed);
+        await writeFile(join(src, "unrelated.ts"), "drift\n");
+        await assert.rejects(
+          appliedDigest(db, scanId, attempt),
+          /outside the reviewed patch/,
+        );
+        assert.equal(indexTime(), original);
+      } finally {
+        await chmod(root, 0o755);
+      }
+    },
+  );
+
 for (const unborn of [true, false]) {
   test(
     `reverse verification uses the ${unborn ? "unborn" : "nested"} Git inventory`,
     { skip: process.platform !== "linux" },
     async (t) => {
-      const { appliedDigest } = await importSource(
-        "src/workbench/reviewed-patch.ts",
-      );
       const { targetPath, command, request, openDatabase, git } =
         await createRepositoryHistory(t);
       if (unborn) git("checkout", "--quiet", "--orphan", "fresh");

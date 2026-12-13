@@ -8,13 +8,13 @@ import { expandHome } from "../helpers/resolve-security-md";
 import { loadSealedContract } from "../sealed-contract";
 import { receiptSchema, sourceSchema } from "../server/finding-issue-tools";
 import {
-  openWorkbenchDatabase,
+  withWorkbenchDatabase,
   requireSqliteText,
   withReadOnlyDatabase,
 } from "./database";
 import { requireScanDirectory } from "./scan-archive";
 import { timestamp } from "./deep-workers";
-import { iterateRows } from "./sqlite-rows";
+import { iterateRows, tableColumns } from "./sqlite-rows";
 import { openScanReadRoot } from "../scan-read-root";
 import { verifySeal } from "./save-reviewed-patch";
 import { transaction } from "./transaction";
@@ -57,18 +57,9 @@ function destinationKey(destination: Destination) {
   }
 }
 
-function columns(db: DatabaseSync, table: string) {
-  return new Set(
-    db
-      .prepare("SELECT name FROM pragma_table_info(?)")
-      .all(table)
-      .map((row) => row.name),
-  );
-}
-
 function requireHistory(db: DatabaseSync, source: Source) {
   const scanId = source.contract.manifest.scan.id;
-  const schema = columns(db, "scans");
+  const schema = tableColumns(db, "scans");
   const pin = schema.has("seal_manifest_digest")
     ? "seal_manifest_digest"
     : "NULL";
@@ -149,7 +140,7 @@ function inspect(
   const selection = JSON.stringify([...ids]);
   const filter =
     "AND finding_id IN (SELECT value FROM json_each(?)) ORDER BY id";
-  const schema = columns(db, "finding_issue_receipts");
+  const schema = tableColumns(db, "finding_issue_receipts");
   if (schema.size)
     return db
       .prepare(
@@ -158,7 +149,10 @@ function inspect(
       )
       .all(key, selection)
       .map(storedReceipt);
-  if (destination.type === "linear" && columns(db, "finding_publications").size)
+  if (
+    destination.type === "linear" &&
+    tableColumns(db, "finding_publications").size
+  )
     return db
       .prepare(
         `SELECT ${projection("linear")} FROM finding_publications
@@ -353,15 +347,12 @@ export async function findingIssues(path: string, payload: unknown) {
       throw error;
     }
   }
-  const db = await openWorkbenchDatabase(path);
-  try {
+  return withWorkbenchDatabase(path, {}, (db) => {
     return transaction(db, "BEGIN IMMEDIATE", () => {
       if (data.requireHistory) requireHistory(db, source);
       return action === "prepare"
         ? result
         : { ...result, receipts: record(db, scanId, key, data.receipts!) };
     });
-  } finally {
-    db.close();
-  }
+  });
 }

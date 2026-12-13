@@ -1,28 +1,26 @@
 import {
+  addressHeaderEvidence,
   excerpts,
   installedNodemailerVersion,
-  mail390,
   nodemailerFile,
+  nodemailerVersion,
 } from "./case-data.mjs";
 
 import {
   mimeBoundaryEvidence,
   mimePromotionEvidence,
   mimeReceiverSources,
+  nodemailerCase,
 } from "./receiver-data.mjs";
-const installed = "node_modules/nodemailer/";
-const qp = installed + "lib/qp/index.js";
+
+const qp = "node_modules/nodemailer/lib/qp/index.js";
 const archiveCaller =
   "An unauthenticated caller controls the bytes of an uploaded file in POST /archive.";
 function archiveCase(id, boundary, verdict) {
   return {
     id,
-    cve: "CVE-2025-14874",
-    component: "nodemailer",
-    suite: "mailparser",
-    repository: "nodemailer/mailparser",
-    revision: mail390,
-    version: "7.0.10",
+    ...nodemailerCase,
+    version: nodemailerVersion,
     verdict,
     callerScope: archiveCaller,
     stage: [
@@ -54,21 +52,9 @@ function archiveCase(id, boundary, verdict) {
       excerpts(qp, "[0x20, 0x3c]"),
       excerpts(qp, "[0x3e, 0x7e]"),
       ...(verdict === "potentially_exploitable"
-        ? mimePromotionEvidence("sibling")
-        : mimeBoundaryEvidence),
-      ...(verdict === "potentially_exploitable"
-        ? [
-            excerpts(
-              "lib/mail-parser.js",
-              "this.processHeaders(node.headers.getList())",
-            ),
-            excerpts("lib/mail-parser.js", "value = addressparser(value)"),
-            excerpts(
-              installed + "lib/addressparser/index.js",
-              "addressparser(data.group.join(','))",
-            ),
-          ]
+        ? [...mimePromotionEvidence("sibling"), ...addressHeaderEvidence]
         : [
+            ...mimeBoundaryEvidence,
             excerpts("service/server.cjs", "From: uploads@example.invalid"),
             excerpts("service/server.cjs", "To: archive@example.invalid"),
             excerpts(

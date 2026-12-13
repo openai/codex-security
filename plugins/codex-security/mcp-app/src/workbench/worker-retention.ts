@@ -130,30 +130,17 @@ export function reviewRows(draft: WorkerDraft, coverage: Fields) {
   return true;
 }
 
-// Parent findings belong to the registered worker. Worker-local writeups
-// cannot be resolved against the parent scan directory.
+// Only the registered worker owns its reports. Its local writeups cannot be
+// resolved against the parent scan directory.
 export function retainedFinding(row: Fields, workerId: string) {
   const finding = { ...row };
   for (const key of ["findingId", "occurrenceId", "fingerprints"])
     delete finding[key];
   if (!workerId) return finding;
   const provenance = isRecord(row.provenance) ? row.provenance : {};
-  finding.provenance = {
-    source: "local_plugin",
-    ...provenance,
-    workerId,
-  };
+  finding.provenance = { source: "local_plugin", ...provenance, workerId };
   delete finding.writeup;
   return finding;
-}
-
-// Registered files are exact matches, even when a saved worker names a
-// descendant. Apply this before computing which candidates were reported.
-export function registeredFilePaths(
-  scope?: ReturnType<typeof requestedFindingScope>,
-) {
-  if (!scope || "has" in scope) return;
-  return scope.filter(([, file]) => file).map(([path]) => path);
 }
 
 export function projectWorkers(
@@ -164,8 +151,6 @@ export function projectWorkers(
 ) {
   const scope = requestedFindingScope(scan);
   if ("has" in scope) return false;
-  const include = scope.map(([path]) => path),
-    files = registeredFilePaths(scope);
   const findings = documents[1].findings;
   if (!Array.isArray(findings)) return false;
   for (const draft of workers) {
@@ -173,8 +158,8 @@ export function projectWorkers(
     // force an instance suffix on a retained observation.
     const scoped = findingsWithinScope(
       draft.findings,
-      include,
-      files,
+      scope.includePaths,
+      scope.filePaths,
       excludePaths,
     );
     if (!reviewRows({ ...draft, findings: scoped }, documents[2])) return false;

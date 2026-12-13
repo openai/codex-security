@@ -11,7 +11,7 @@ import {
 } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
-import { importSource } from "./import-module.ts";
+import { importPluginSource, importSource } from "./import-module.ts";
 import {
   assertRetained,
   captureWorkers,
@@ -22,14 +22,17 @@ import {
 import { apiSurface, finding, workerDraft } from "./scan-draft-fixture.ts";
 import {
   createWorkerFixture,
-  pluginRoot,
   createDeepScan,
   insertWorker,
 } from "./workbench-command-fixture.ts";
 
 const { archiveDirectory } = await importSource("src/deep-scan/artifacts.ts");
-const { scanWriteCommand } = await importSource("src/workbench/scan-draft.ts");
-const { deepScanCommand } = await importSource("src/workbench/deep-state.ts");
+const { scanWriteCommand } = await importPluginSource(
+  "src/workbench/scan-draft.ts",
+);
+const { deepScanCommand } = await importPluginSource(
+  "src/workbench/deep-state.ts",
+);
 
 for (const retry of [true, false]) {
   test(
@@ -73,14 +76,7 @@ for (const retry of [true, false]) {
         await writeFile(request.checkpointPath, JSON.stringify(input));
         await writeFile(request.draftPath, JSON.stringify(draft));
         assert.equal(
-          (
-            await scanWriteCommand(
-              f.state,
-              "write-scan-draft",
-              request,
-              pluginRoot,
-            )
-          ).status,
+          (await scanWriteCommand(f.state, "write-scan-draft", request)).status,
           "draft_written",
         );
       }
@@ -182,8 +178,7 @@ for (const retry of [true, false]) {
         deepStatus: "interrupted",
         message: "interrupted",
       };
-      const fail = () =>
-        deepScanCommand("fail-deep-scan", f.state, args, pluginRoot);
+      const fail = () => deepScanCommand("fail-deep-scan", f.state, args);
       assert.equal(capture(), undefined);
       assert.equal(scan().status, "running");
       await unlink(orphanPath);

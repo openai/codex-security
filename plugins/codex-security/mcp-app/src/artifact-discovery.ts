@@ -1,8 +1,6 @@
-import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { Worker } from "node:worker_threads";
-import { decodeUtf8 } from "./helpers/utf8.js";
-import { decodePosixBytes } from "./helpers/posix-path.js";
+import { isMarkedAsUntransferable, Worker } from "node:worker_threads";
+import { readInventory } from "./artifact-inventory.js";
 import {
   changedPaths,
   decodeGitPath,
@@ -14,6 +12,7 @@ import {
   stableJson,
   sourceLineCount,
   candidateRelativePath,
+  decodeInventory,
   type CandidateNormalizationInput,
   type CandidateSource,
   type normalizeCandidateBatch,
@@ -25,7 +24,6 @@ import {
   type ArtifactPage,
   paginateArtifactRows,
   readArtifactJsonl,
-  artifactSourcePath,
   replaceArtifactText,
 } from "./artifact-io.js";
 import { artifactSchemaDocuments } from "./artifact-contracts.js";
@@ -57,12 +55,7 @@ export async function recordCodexSecurityDiscoveryCandidates(
   context: ArtifactContext,
 ) {
   const { candidates } = input;
-  const inventoryComponents = [...discoveryComponents, "in_scope_files.txt"];
-  const inventory = await artifactSourcePath(
-    context,
-    inventoryComponents,
-    "discovery review inventory",
-  );
+  const inventory = await readInventory(context, "discovery review inventory");
   const destination = await artifactDestination(
     context,
     [...discoveryComponents, "candidate_ledger.jsonl"],
@@ -70,7 +63,7 @@ export async function recordCodexSecurityDiscoveryCandidates(
   );
   const workerData: CandidateNormalizationInput = {
     repoRoot: context.repoRoot,
-    scopePath: inventory,
+    inventory,
     allowMissing: context.mode === "diff",
     sources:
       context.mode === "diff"
@@ -79,11 +72,18 @@ export async function recordCodexSecurityDiscoveryCandidates(
     candidates,
   };
   // Inventory traversal and source reads must not block other MCP requests.
+  const { buffer } = inventory;
   const rows = await new Promise<ReturnType<typeof normalizeCandidateBatch>>(
     (resolve, reject) => {
       const worker = new Worker(
         createRequire(import.meta.url).resolve("./helpers.mjs"),
-        { workerData },
+        {
+          workerData,
+          transferList:
+            buffer instanceof ArrayBuffer && !isMarkedAsUntransferable(buffer)
+              ? [buffer]
+              : [],
+        },
       );
       worker.once("message", resolve);
       worker.once("error", reject);
@@ -101,7 +101,7 @@ export async function recordCodexSecurityDiscoveryCandidates(
 
 async function diffCandidateSources(
   context: ArtifactContext,
-  inventory: string,
+  inventory: Buffer,
   candidates: RawDiscoveryCandidate[],
 ): Promise<Map<string, CandidateSource>> {
   const target = context.targetContract?.diffTarget as
@@ -120,12 +120,7 @@ async function diffCandidateSources(
   }
   const nativePath = (value: string) =>
     process.platform === "win32" ? value.replaceAll("\\", "/") : value;
-  const contents = await readFile(inventory);
-  const paths = (
-    process.platform === "win32"
-      ? decodeUtf8(contents)
-      : decodePosixBytes(contents)
-  )
+  const paths = decodeInventory(inventory)
     .split(/\r?\n/u)
     .filter(Boolean)
     .map(nativePath);

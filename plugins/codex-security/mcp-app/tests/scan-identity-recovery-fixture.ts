@@ -1,13 +1,12 @@
-import { mergeSavedResults } from "./support/retained-results.ts";
-const { prepareScanFinalization } = await importSource(
+import { mergeSavedResults } from "./support/saved-results.ts";
+const { prepareScanFinalization } = await importPluginSource(
   "src/scan-finalization.ts",
 );
 import assert from "node:assert/strict";
 import { readdir, stat, utimes } from "node:fs/promises";
 import path from "node:path";
 import { readJson } from "./support/json.ts";
-import { importSource } from "./import-module.ts";
-import { pluginRoot } from "./workbench-command-fixture.ts";
+import { importPluginSource } from "./import-module.ts";
 import type { TestContext } from "node:test";
 import { fixture, type draftFixture } from "./scan-draft-recovery-fixture.ts";
 
@@ -141,7 +140,6 @@ export async function recoverAndFinalize(
     Object.assign(documents[0].scan, completed, { id: scanId });
     for (const document of documents.slice(1)) document.scanId = scanId;
     const prepared = await prepareScanFinalization(dir, {
-      pluginRoot,
       completionBinding: binding,
       recoverUnsealed: true,
       draftDocuments: documents,

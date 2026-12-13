@@ -1,6 +1,9 @@
 import type { JsonObject } from "./types.js";
 import { contractJson } from "./contract-json.js";
-import { normalizedScanRelativePath } from "./contract-values.js";
+import {
+  normalizedScanRelativePath,
+  safeRelativePath,
+} from "./contract-values.js";
 import {
   coverageReceiptComponents,
   validateRetainedCoverage,
@@ -16,16 +19,17 @@ import type { ArtifactContext } from "./artifact-context.js";
 import type { RunArtifactWorkbench } from "./artifact-context.js";
 import {
   artifactDestination,
-  artifactSourcePath,
+  artifactSource,
   readArtifactJsonObject,
   readArtifactText,
   readArtifactTextWithMetadata,
   replaceArtifactJson,
 } from "./artifact-io.js";
+import { readScanFile } from "./scan-read-root.js";
 import { artifactSchemaDocuments } from "./artifact-contracts.js";
 import { projectArtifactToolSchema } from "./artifact-schema-loader.js";
 import { saveThreatModelDocument } from "./threat-model-document.js";
-import { requireRegularFile } from "./deep-scan/artifacts.js";
+import { hasReceipt } from "./deep-scan/artifacts.js";
 import coverageDocument from "../../schemas/coverage.schema.json" with { type: "json" };
 import findingsDocument from "../../schemas/findings.schema.json" with { type: "json" };
 import scanManifestDocument from "../../schemas/scan-manifest.schema.json" with { type: "json" };
@@ -458,32 +462,22 @@ export async function recordCodexSecurityWorkerScanDraft(
   }
   const previous = pendingWorkerDrafts.get(context.root) ?? Promise.resolve();
   const operation = previous.then(async () => {
-    const includePaths = context.includePaths ?? [context.scope || "."];
-    let scoped = {
+    const preserved = await preserveScanDraft(context, {
       ...parsed,
       findings: findingsWithinScope(
         parsed.findings,
-        includePaths,
+        context.includePaths ?? [context.scope || "."],
         context.filePaths,
         context.excludePaths,
       ),
-    };
-    const preserved = await preserveScanDraft(context, scoped);
-    scoped = preserved.input;
-    // Older checkpoints predate the coordinator's requested-path binding.
-    scoped.findings = findingsWithinScope(
-      scoped.findings,
-      includePaths,
-      context.filePaths,
-      context.excludePaths,
-    );
+    });
     const destination = await artifactDestination(
       context,
       ["result.json"],
       "worker scan draft",
     );
-    await replaceArtifactJson(destination, scoped);
-    return { scoped, warnings: preserved.warnings };
+    await replaceArtifactJson(destination, preserved.input);
+    return preserved;
   });
   const pending = operation.then(
     () => undefined,
@@ -493,7 +487,7 @@ export async function recordCodexSecurityWorkerScanDraft(
   let scoped: ScanDraftInput;
   let preservedWarnings: string[] | undefined;
   try {
-    ({ scoped, warnings: preservedWarnings } = await operation);
+    ({ input: scoped, warnings: preservedWarnings } = await operation);
   } finally {
     if (pendingWorkerDrafts.get(context.root) === pending)
       pendingWorkerDrafts.delete(context.root);
@@ -522,41 +516,32 @@ export async function recordCodexSecurityWorkerScanDraft(
 /** Keep findings with at least one location in the host's requested paths. */
 export function findingsWithinScope<Finding extends JsonObject>(
   findings: Finding[],
-  includePaths: readonly string[],
+  includePaths: readonly string[] | ReadonlySet<string>,
   filePaths: readonly string[] = [],
   excludePaths: readonly string[] = [],
 ): Finding[] {
-  const scopes = includePaths.map((scope) =>
-    posix.normalize(scope).replace(/\/$/u, ""),
-  );
-  const exclusions = excludePaths.map((scope) =>
-    posix.normalize(scope).replace(/\/$/u, ""),
-  );
-  if (scopes.includes(".") && exclusions.length === 0) return findings;
-  const files = new Set(
-    filePaths.map((path) => posix.normalize(path).replace(/\/$/u, "")),
-  );
-  const targets = scopes.map((scope) => ({
-    path: scope,
-    isFile: files.has(scope),
-  }));
+  const normalize = (scope: string) =>
+    posix.normalize(scope).replace(/\/$/u, "");
+  // A frozen diff inventory contains only exact paths, including deleted files.
+  const diff = "has" in includePaths;
+  const included = diff ? includePaths : new Set(includePaths.map(normalize));
+  const exclusions = excludePaths.map(normalize);
+  const all = !diff && included.has(".");
+  if (all && !exclusions.length) return findings;
+  const files = new Set(filePaths.map(normalize));
+  const directories = diff
+    ? []
+    : [...included].filter((path) => !files.has(path));
   return findings.filter((finding) =>
     (finding.locations as JsonObject[]).some((location) => {
-      const path = posix.normalize(location.path as string);
-      if (
-        exclusions.some(
-          (scope) =>
-            scope === "." || path === scope || path.startsWith(`${scope}/`),
-        )
-      )
-        return false;
+      const path = diff
+        ? safeRelativePath(location.path as string, "finding location")
+        : posix.normalize(location.path as string);
+      const within = (scope: string) =>
+        scope === "." || path === scope || path.startsWith(`${scope}/`);
       return (
-        scopes.includes(".") ||
-        targets.some(
-          (scope) =>
-            path === scope.path ||
-            (!scope.isFile && path.startsWith(`${scope.path}/`)),
-        )
+        (all || included.has(path) || directories.some(within)) &&
+        !exclusions.some(within)
       );
     }),
   );
@@ -697,6 +682,13 @@ function workerPaths(context: ArtifactContext) {
   };
 }
 
+export function closesCandidate(surface: Record<string, unknown>): boolean {
+  return (
+    surface.disposition === "rejected" ||
+    surface.disposition === "not_applicable"
+  );
+}
+
 export function recordedScanReceipts(surface: JsonObject): unknown[] {
   const refs = asRecord(surface.provenance)?.scanReceiptRefs ?? [];
   if (!Array.isArray(refs))
@@ -779,16 +771,9 @@ async function qualifyWorkerReceipts(
         const localRef = ref.startsWith(activePrefix)
           ? ref.slice(activePrefix.length)
           : ref;
-        try {
-          await requireRegularFile(
-            join(context.root, localRef),
-            context.root,
-            true,
-          );
+        // A newly written local receipt wins; otherwise retain its saved owner.
+        if (await hasReceipt(context.root, localRef))
           return `${activePrefix}${localRef}`;
-        } catch {
-          // A newly written local receipt wins; otherwise retain its saved owner.
-        }
         const retained = previousRefs.find((saved) => {
           if (previousShared.includes(saved)) return false;
           if (saved.startsWith(archivePrefix)) {
@@ -809,12 +794,7 @@ async function qualifyWorkerReceipts(
         });
         if (retained !== undefined) return retained;
         if (ref.startsWith(activePrefix)) return ref;
-        try {
-          await requireRegularFile(join(scanRoot, ref), scanRoot, true);
-          shared.add(ref);
-        } catch {
-          // Unrecorded references retain the existing local-first fallback.
-        }
+        if (await hasReceipt(scanRoot, ref)) shared.add(ref);
         return ref;
       }),
     );
@@ -1310,10 +1290,20 @@ async function preserveScanDraft(
       right.modifiedMs - left.modifiedMs ||
       Number(right.head ?? false) - Number(left.head ?? false),
   );
-  const archivedReceipts = new Map<
-    string,
-    { context: ArtifactContext; components: string[] }
-  >();
+  const archivedReceipts = new Map<string, string>();
+  const receiptName = (ref: string) =>
+    ref
+      .split("/")
+      .filter((part) => part && part !== ".")
+      .join("/");
+  function archivedReceipt(ref: string) {
+    const name = archivedReceipts.get(ref);
+    if (name)
+      return {
+        context: { ...context, root: scanRoot },
+        components: coverageReceiptComponents(name),
+      };
+  }
   const copiedArchiveRefs = new Map<string, string>();
   const { scanRoot, activePrefix, archivePrefix } = workerPaths(context);
   for (const source of archived) {
@@ -1326,12 +1316,7 @@ async function preserveScanDraft(
         // output owns the bytes used by this publication and future retries.
         const retained = `${activePrefix}artifacts/archived-receipts/${ref.slice(archivePrefix.length)}`;
         copiedArchiveRefs.set(ref, retained);
-        archivedReceipts.set(retained, {
-          context: { ...context, root: scanRoot },
-          components: ref
-            .split("/")
-            .filter((part) => part !== "" && part !== "."),
-        });
+        archivedReceipts.set(retained, receiptName(ref));
         return retained;
       });
     }
@@ -1689,18 +1674,15 @@ async function preserveScanDraft(
         for (const ref of previous.receiptRefs as string[]) {
           try {
             const location =
-              archivedReceipts.get(ref) ??
+              archivedReceipt(ref) ??
               workerCoverageReceiptLocation(
                 context,
                 ref,
                 recordedScanReceipts(previous).includes(ref),
               );
-            const components = coverageReceiptComponents(
-              location.components.join("/"),
-            );
-            await artifactSourcePath(
+            await artifactSource(
               location.context,
-              components,
+              location.components,
               "archived coverage receipt",
             );
             valid.push(ref);
@@ -1738,9 +1720,7 @@ async function preserveScanDraft(
     const deferred = result.reviewState.deferred as JsonObject[];
     const dispositions = (result.reviewState.surfaces as JsonObject[]).filter(
       (surface) =>
-        (surface.disposition === "rejected" ||
-          surface.disposition === "not_applicable") &&
-        typeof surface.candidateId === "string",
+        closesCandidate(surface) && typeof surface.candidateId === "string",
     );
     const candidateRows = [...deferred, ...dispositions];
     for (const pending of source.reviewState.deferred) {
@@ -1967,7 +1947,7 @@ async function preserveScanDraft(
     if (!currentReceipts.has(ref) || !archivedReceipts.has(ref)) continue;
     try {
       const { context, components } = receiptLocation(ref);
-      await artifactSourcePath(context, components, "saved coverage receipt");
+      await artifactSource(context, components, "saved coverage receipt");
       archivedReceipts.delete(ref);
     } catch {
       // A saved reference may outlive its copied receipt. Keep its archive
@@ -1983,16 +1963,14 @@ async function preserveScanDraft(
   );
   const receiptPaths = new Map<string, string>();
   for (const ref of retainedSelectedReceiptRefs) {
-    const origin = archivedReceipts.get(ref);
     let components: string[];
     try {
-      components = coverageReceiptComponents(ref);
-      const location = origin ?? receiptLocation(ref);
-      await artifactSourcePath(
-        location.context,
-        origin
-          ? coverageReceiptComponents(origin.components.join("/"))
-          : components,
+      const location = receiptLocation(ref);
+      components = location.components;
+      const source = archivedReceipt(ref) ?? location;
+      await artifactSource(
+        source.context,
+        source.components,
         "selected coverage receipt",
       );
     } catch {
@@ -2006,10 +1984,7 @@ async function preserveScanDraft(
   }
   for (const row of result.reviewState.surfaces as JsonObject[]) {
     for (const ref of (row.receiptRefs as string[] | undefined) ?? []) {
-      const normalized = ref
-        .split("/")
-        .filter((part) => part !== "" && part !== ".")
-        .join("/");
+      const normalized = receiptName(ref);
       const key = normalized.toLowerCase();
       const origin = archivedReceipts.get(ref);
       if (
@@ -2019,12 +1994,9 @@ async function preserveScanDraft(
         if (!receiptPaths.has(key)) receiptPaths.set(key, normalized);
         continue;
       }
-      let source: string;
+      let sourceRoot: string;
       try {
-        const location = origin ?? receiptLocation(ref);
-        const components = coverageReceiptComponents(
-          location.components.join("/"),
-        );
+        const location = archivedReceipt(ref) ?? receiptLocation(ref);
         // receiptLocation validated the literal ref for non-archived receipts.
         if (origin) coverageReceiptComponents(ref);
         const previous = receiptPaths.get(key);
@@ -2035,11 +2007,11 @@ async function preserveScanDraft(
             ),
             { code: "invalid_coverage_receipt_path" },
           );
-        source = await artifactSourcePath(
+        ({ root: sourceRoot } = await artifactSource(
           location.context,
-          components,
+          location.components,
           origin ? "archived coverage receipt" : "saved coverage receipt",
-        );
+        ));
       } catch (error) {
         const closesSavedSurface = [...resolvedSurfaces].some((surface) =>
           (surface.receiptRefs as string[] | undefined)?.includes(ref),
@@ -2096,11 +2068,11 @@ async function preserveScanDraft(
           try {
             for (const replacementRef of refs) {
               const location =
-                archivedReceipts.get(replacementRef) ??
+                archivedReceipt(replacementRef) ??
                 receiptLocation(replacementRef);
-              await artifactSourcePath(
+              await artifactSource(
                 location.context,
-                coverageReceiptComponents(location.components.join("/")),
+                location.components,
                 "replacement coverage receipt",
               );
             }
@@ -2122,7 +2094,7 @@ async function preserveScanDraft(
             // Missing historical evidence remains bound to its original owner.
             // Preserve progress for recovery; discovery admission still rejects it.
             row.receiptRefs = (row.receiptRefs as string[]).map((value) =>
-              value === ref ? origin.components.join("/") : value,
+              value === ref ? origin : value,
             );
             continue;
           }
@@ -2138,16 +2110,14 @@ async function preserveScanDraft(
       }
       if (origin && recovering) {
         row.receiptRefs = (row.receiptRefs as string[]).map((value) =>
-          value === ref ? origin.components.join("/") : value,
+          value === ref ? origin : value,
         );
       } else if (origin) {
-        const location = receiptLocation(ref);
-        const destination = await artifactDestination(
-          location.context,
-          location.components,
-          "retained coverage receipt",
+        // Both names are validated scan-relative paths. Replace the directory
+        // entry so another link to an older copy cannot be overwritten.
+        await readScanFile(sourceRoot, origin, (file, root) =>
+          root.publishFile(normalized, file),
         );
-        await fs.copyFile(source, destination);
       }
       receiptPaths.set(key, normalized);
     }
@@ -2176,11 +2146,7 @@ function completedCandidateIds(
       const id = findingCandidateId(finding);
       if (id !== undefined) completed.add(id);
     }
-    const dispositions = source.reviewState.surfaces.filter(
-      (surface) =>
-        surface.disposition === "rejected" ||
-        surface.disposition === "not_applicable",
-    );
+    const dispositions = source.reviewState.surfaces.filter(closesCandidate);
     for (const surface of dispositions) {
       const id = surface.candidateId;
       if (typeof id === "string" && !observed.has(id)) completed.add(id);
@@ -2931,50 +2897,30 @@ async function readArchivedWorkerCheckpoints(
       // Archive moves receipts with their attempt; preserve the checkpoint bytes.
       for (const surface of draft.input.reviewState.surfaces as JsonObject[]) {
         if (!Array.isArray(surface.receiptRefs)) continue;
+        const provenance = asRecord(surface.provenance) ?? {};
+        const refs = provenance.scanReceiptRefs ?? [];
+        // Malformed ownership must not grant access to shared receipts.
+        const shared = Array.isArray(refs) ? new Set(refs) : undefined;
+        const original = shared?.size;
         surface.receiptRefs = await Promise.all(
           (surface.receiptRefs as string[]).map(async (value) => {
             const ref = posix.normalize(value);
-            if (ref.startsWith(archivePrefix)) return ref;
+            if (ref.startsWith(archivePrefix) || shared?.has(ref)) return ref;
+            const active = ref.startsWith(activePrefix);
+            const archivedRef = `${archivePrefix}${attempt.name}/${active ? ref.slice(activePrefix.length) : ref}`;
             if (
-              isObject(surface.provenance) &&
-              Array.isArray(surface.provenance.scanReceiptRefs) &&
-              surface.provenance.scanReceiptRefs.includes(ref)
+              !shared ||
+              active ||
+              (await hasReceipt(attemptRoot, ref)) ||
+              !(await hasReceipt(scanRoot, ref))
             )
-              return ref;
-            if (!ref.startsWith(activePrefix)) {
-              try {
-                await requireRegularFile(
-                  join(attemptRoot, ref),
-                  attemptRoot,
-                  true,
-                );
-                return `${archivePrefix}${attempt.name}/${ref}`;
-              } catch {
-                // An explicit shared receipt remains at the scan root.
-              }
-              try {
-                await requireRegularFile(join(scanRoot, ref), scanRoot, true);
-                const provenance = isObject(surface.provenance)
-                  ? surface.provenance
-                  : {};
-                surface.provenance = {
-                  ...provenance,
-                  scanReceiptRefs: [
-                    ...new Set([
-                      ...((provenance.scanReceiptRefs as
-                        string[] | undefined) ?? []),
-                      ref,
-                    ]),
-                  ],
-                };
-                return ref;
-              } catch {
-                // Worker-output receipts moved with this archived attempt.
-              }
-            }
-            return `${archivePrefix}${attempt.name}/${ref.startsWith(activePrefix) ? ref.slice(activePrefix.length) : ref}`;
+              return archivedRef;
+            shared.add(ref);
+            return ref;
           }),
         );
+        if (shared && shared.size !== original)
+          surface.provenance = { ...provenance, scanReceiptRefs: [...shared] };
       }
       archived.push({
         ...draft,
