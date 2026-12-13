@@ -5,6 +5,7 @@ import {
   requireFiniteNumbers,
 } from "../helpers/json";
 import { isRecord } from "../record";
+import { iterateRows } from "./sqlite-rows";
 import { ComparisonUnsupported } from "./comparison-save";
 import { databaseEncoding } from "./database";
 import { microsecondKey } from "./finding-groups";
@@ -129,8 +130,8 @@ export function occurrences(
   evidence = false,
 ) {
   const text = decoder(database);
-  const rows = database
-    .prepare(
+  const rows = iterateRows(
+    database.prepare(
       `
     SELECT CAST(json_object('id',o.id,'findingId',o.finding_id,'title',o.title,'severity',o.severity,
       ${evidence ? "'details',o.details_json,'summary',o.summary,'remediation',o.remediation," : ""}
@@ -139,8 +140,9 @@ export function occurrences(
        ORDER BY CASE WHEN role='root_control' THEN 0 ELSE 1 END, sort_order LIMIT 1)) AS BLOB) AS item
     FROM finding_occurrences o LEFT JOIN finding_triage t ON t.occurrence_id=o.id
     WHERE o.scan_id=?`,
-    )
-    .iterate(scanId);
+    ),
+    [scanId],
+  );
   const result = new Map<string, Occurrence>();
   for (const row of rows) {
     const finding = JSON.parse(
@@ -214,15 +216,16 @@ export function confirmedAliases(database: DatabaseSync, ids: string[]) {
     CROSS JOIN finding_occurrences b ON b.id=CASE WHEN m.before_occurrence_id=a.id
       THEN m.after_occurrence_id ELSE m.before_occurrence_id END`;
   const aliases = new FindingAliases();
-  for (const row of database
-    .prepare(
+  for (const row of iterateRows(
+    database.prepare(
       `
     WITH RECURSIVE linked(id) AS (
       SELECT finding_id FROM finding_occurrences WHERE id IN (SELECT value FROM json_each(?))
       UNION SELECT b.finding_id ${edges}
     ) SELECT DISTINCT json_array(a.finding_id,b.finding_id) AS item ${edges}`,
-    )
-    .iterate(JSON.stringify(ids))) {
+    ),
+    [JSON.stringify(ids)],
+  )) {
     const [a, b] = JSON.parse(String(row.item));
     aliases.link(a, b);
   }
