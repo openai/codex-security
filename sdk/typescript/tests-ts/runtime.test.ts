@@ -103,7 +103,10 @@ import {
 } from "../src/runtime.js";
 import { inspectTrustedExecutable } from "../src/trusted-executable.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { runTestInSubprocess } from "./support/test-subprocess.js";
+import {
+  buildNodeModule,
+  runTestInSubprocess,
+} from "./support/test-subprocess.js";
 import {
   lowerUuid7Turn,
   ownedPythonUsage,
@@ -2214,6 +2217,70 @@ describe("runtime directories and plugin Python boundary", () => {
     },
   );
 
+  test.skipIf(process.platform !== "linux")(
+    "Node reads bundled feedback and keeps the pinned Python for deferred and external lookups",
+    async () => {
+      const root = await mkdtemp(join(import.meta.dir, "..", ".feedback-"));
+      temporaryDirectories.track(root);
+      const runtime = await buildNodeModule(
+        join(import.meta.dir, "../src/runtime.ts"),
+        root,
+      );
+      const bundled = join(root, "_bundled_plugin");
+      const external = join(root, "external");
+      const state = join(root, "state");
+      await mkdir(join(bundled, ".codex-plugin"), { recursive: true });
+      await writeFile(join(bundled, ".codex-plugin", "plugin.json"), "{}");
+      await mkdir(join(bundled, "mcp"));
+      await writeFile(
+        join(bundled, "mcp", "helpers.mjs"),
+        `
+        import { readFileSync } from "node:fs";
+        const request = JSON.parse(readFileSync(0));
+        console.log(JSON.stringify(request.payload.scanId === "legacy"
+          ? { requiresPython: true }
+          : { args: process.argv.slice(2), ...request }));
+      `,
+      );
+      for (const plugin of [bundled, external]) {
+        await mkdir(join(plugin, "scripts"), { recursive: true });
+        await writeFile(
+          join(plugin, "scripts", "workbench_db.py"),
+          "import json, sys\nprint(json.dumps({'args': sys.argv[1:]}))\n",
+        );
+      }
+      const script = `
+        const [runtime, python, bundled, external, state] = process.argv.slice(1);
+        const { runWorkbench } = await import(runtime);
+        const environment = { CODEX_SECURITY_STATE_DIR: state, PATH: "", PYTHON: "/missing" };
+        const lookup = (pluginRoot, id) => runWorkbench(
+          { pluginRoot, python, environment }, ["get-scan-feedback", "--scan-id", id]);
+        console.log(JSON.stringify([
+          await lookup(bundled, "current"), await lookup(bundled, "legacy"), await lookup(external, "current")
+        ]));
+      `;
+      const { stdout } = await promisify(execFile)(nodeCommand().command, [
+        "--input-type=module",
+        "-e",
+        script,
+        runtime,
+        pythonWithLauncher()!,
+        bundled,
+        external,
+        state,
+      ]);
+      expect(JSON.parse(stdout)).toEqual([
+        {
+          args: ["get-scan-feedback"],
+          stateDirectory: state,
+          payload: { scanId: "current" },
+        },
+        { args: ["get-scan-feedback", "--scan-id", "legacy"] },
+        { args: ["get-scan-feedback", "--scan-id", "current"] },
+      ]);
+    },
+  );
+
   test("sends long arguments and raw stdin to isolated custom plugins without forwarding credentials", async () => {
     const root = await temporaryDirectory();
     const script = join(root, "scripts", "workbench_db.py");
@@ -2317,6 +2384,55 @@ print(json.dumps({"args": sys.argv[1:], "payload": payload, "details": "x" * 500
       if (bound) expect(result["path"]).toBe(hostBin);
       expect(existsSync(marker)).toBe(false);
     }
+  });
+
+  test("Node dispatches and polls a bundled Standard scan without Python", async () => {
+    const root = await temporaryDirectory();
+    const repository = join(root, "repo");
+    const scanDir = join(root, "scan");
+    const state = join(root, "state");
+    await mkdir(repository);
+    await mkdir(scanDir, { mode: 0o700 });
+    const saved = await runWorkbench(
+      {
+        python: pythonWithLauncher()!,
+        pluginRoot: PLUGIN_ROOT,
+        environment: {
+          PATH: process.env["PATH"],
+          CODEX_SECURITY_STATE_DIR: state,
+        },
+      },
+      scanRegistrationArguments(repository, scanDir),
+    );
+    const bundle = await mkdtemp(join(import.meta.dir, "..", ".progress-"));
+    temporaryDirectories.track(bundle);
+    const runtime = await buildNodeModule(
+      join(import.meta.dir, "../src/runtime.ts"),
+      bundle,
+    );
+    const script = `
+      import { pathToFileURL } from "node:url";
+      const [runtime,pluginRoot,state,scanId,python] = process.argv.slice(1);
+      const {runWorkbench} = await import(pathToFileURL(runtime).href);
+      const options = {pluginRoot, python, environment:{CODEX_SECURITY_STATE_DIR: state}};
+      const id = ["--scan-id",scanId];
+      const updated = await runWorkbench(options, ["update-progress", ...id, "--phase", "threat_model", "--model-update"]);
+      const observed = await runWorkbench(options, ["get-scan", ...id, "--progress-only"]);
+      console.log(JSON.stringify([updated.scan.progress,observed.scan.progress]));
+    `;
+    const { stdout } = await promisify(execFile)(nodeCommand().command, [
+      "--input-type=module",
+      "-e",
+      script,
+      runtime,
+      PLUGIN_ROOT,
+      state,
+      String(saved["scanId"]),
+      join(root, "absent-python"),
+    ]);
+    const [updated, observed] = JSON.parse(stdout);
+    expect(updated.phase).toBe("threat_model");
+    expect(observed).toEqual(updated);
   });
 
   test("failed completion reports missing artifacts and keeps the draft open for retry", async () => {
