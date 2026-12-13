@@ -1,13 +1,29 @@
-import type { SealedFindingsExport } from "./contract.js";
+/* Generated from plugin findings-sarif.ts. Run `pnpm generate:models`. */
+import { canonicalManifestBytes } from "./contract-json.js";
 import {
   hasRequiredFindingText,
   normalizedScanRelativePath,
+  explicitCandidateId,
+  primaryLocation,
 } from "./contract-values.js";
-import { explicitCandidateId, primaryLocation } from "./findings-csv.js";
-import type { Finding, SeverityLevel } from "./models.js";
-import { asRecord, isRecord, sortedJsonMembers } from "./record.js";
+import type {
+  Finding,
+  FindingLocation,
+  SeverityLevel,
+  FindingsDocument,
+  ScanManifest,
+} from "./models.js";
+import { asRecord, isRecord } from "./record.js";
 
-type DecimalFields = SealedFindingsExport["decimalFields"];
+type DecimalFields = ReadonlyMap<object, ReadonlySet<string>>;
+interface SealedFindingsExport {
+  manifest: ScanManifest;
+  findings: FindingsDocument;
+  mode: string;
+  decimalFields: DecimalFields;
+  deferredCount: number | undefined;
+  deferredReasons: string[];
+}
 
 const severityDefaults: Record<
   SeverityLevel,
@@ -214,6 +230,7 @@ function result(
   finding: Finding,
   ruleIndex: number,
   decimalFields: DecimalFields,
+  primaryLocationLineHash?: string,
 ) {
   return {
     ruleId: finding.ruleId,
@@ -221,7 +238,10 @@ function result(
     level: severityDefaults[finding.severity.level].level,
     message: message(finding),
     locations: locations(finding, decimalFields),
-    partialFingerprints: { "codexSecurity/v1": finding.fingerprints.primary },
+    partialFingerprints: {
+      "codexSecurity/v1": finding.fingerprints.primary,
+      primaryLocationLineHash,
+    },
     properties: {
       category: finding.taxonomy.category,
       confidence: finding.confidence.level,
@@ -244,6 +264,7 @@ export function findingsSarif(
     deferredCount,
   }: SealedFindingsExport,
   savedDeferredCount?: number,
+  lineHashes?: ReadonlyMap<FindingLocation, string>,
 ): Buffer {
   const { scan } = manifest;
   const { target } = scan;
@@ -281,7 +302,12 @@ export function findingsSarif(
       },
     },
     results: ordered.map((f) =>
-      result(f, indexes.get(f.ruleId)!, decimalFields),
+      result(
+        f,
+        indexes.get(f.ruleId)!,
+        decimalFields,
+        lineHashes?.get(primaryLocation(f)),
+      ),
     ),
     properties: {
       codexSecuritySchemaVersion: manifest.schemaVersion,
@@ -311,16 +337,5 @@ export function findingsSarif(
     version: "2.1.0",
     runs: [run],
   };
-  // Match sorted, indented, ASCII-only JSON including surrogate-pair escapes.
-  const json = JSON.stringify(
-    report,
-    (_key, item: unknown) => sortedJsonMembers(item),
-    2,
-  );
-  return Buffer.from(
-    json.replace(
-      /[\u007f-\uffff]/g,
-      (unit) => "\\u" + unit.charCodeAt(0).toString(16).padStart(4, "0"),
-    ) + "\n",
-  );
+  return canonicalManifestBytes(report);
 }
