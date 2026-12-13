@@ -11,7 +11,7 @@ import { openScanReadRoot } from "../scan-read-root";
 import type { CompletionScan } from "./completion-binding";
 import { trustedRoot } from "./finding-artifacts";
 import { getWorkerOutputs } from "./worker-archives";
-import { selectWorkerCheckpoint } from "./worker-checkpoint";
+import { hasLocationPaths, selectWorkerCheckpoint } from "./worker-checkpoint";
 import { prepareWorkerReview } from "./worker-review";
 import { readWorkerDraft } from "./deep-worker-history";
 
@@ -109,7 +109,7 @@ export function observeWorkers(
           return;
         roots.push(path);
         const evidence = selectWorkerCheckpoint(
-          dir,
+          scan,
           root,
           path,
           observations,
@@ -159,10 +159,7 @@ export function observeWorkers(
             const { locations } = item;
             const valid =
               typeof item.title === "string" &&
-              Array.isArray(locations) &&
-              locations.every(
-                (entry) => isRecord(entry) && typeof entry.path === "string",
-              ) &&
+              hasLocationPaths(locations) &&
               (item.identity === undefined || isRecord(item.identity));
             if (!valid)
               warnings.push(
@@ -171,9 +168,8 @@ export function observeWorkers(
             if (
               valid &&
               !locations.some(
-                (location: Fields) =>
-                  normalizedScanRelativePath(location.path as string) !==
-                  undefined,
+                (location) =>
+                  normalizedScanRelativePath(location.path) !== undefined,
               )
             ) {
               warnings.push(`Skipped out-of-scope finding from ${path}.`);

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { join } from "node:path";
 import { hash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { execFileSync } from "node:child_process";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 import { open } from "./workbench-database-fixture.ts";
@@ -19,6 +20,7 @@ test(
   async (t) => {
     const {
       command,
+      state,
       targetPath: repository,
       openDatabase,
       start,
@@ -42,6 +44,29 @@ test(
     });
     const replay = { action: "get", replay: true, binding: { scanId } };
     assert.deepEqual(await direct(replay), await cli(replay));
+    const writer = new DatabaseSync(join(state, "workbench.sqlite3"));
+    t.after(() => writer.close());
+    const complete = () =>
+      direct({
+        ...replay,
+        action: "complete",
+        stage: "scan",
+        result: { scanId },
+      });
+    const pending = complete();
+    await findingWorkflow(writer, { id, action: "begin", stage: "publish" });
+    assert.partialDeepStrictEqual(await pending, {
+      workflow: {
+        stages: {
+          scan: { status: "completed", result: { scanId } },
+          publish: { status: "running" },
+        },
+      },
+    });
+    const stale = complete();
+    writer.prepare("UPDATE scans SET status='running' WHERE id=?").run(scanId);
+    await assert.rejects(stale, /saved scan changed/);
+    writer.prepare("UPDATE scans SET status='complete' WHERE id=?").run(scanId);
     const recorded = async (json: string) => {
       update.run(json, scanId);
       const result = await direct({ action: "get" });

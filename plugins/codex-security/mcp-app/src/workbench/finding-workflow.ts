@@ -318,6 +318,40 @@ function change(
   return { workflow: state };
 }
 
+async function verifyReplay(db: DatabaseSync, id: string) {
+  const query = db.prepare(`SELECT completion_warnings_json, target_path,
+    json_array(target_id, target_path, target_revision, target_device, target_inode,
+      repository_generation, scan_dir, mode, scope, diff_target_kind, diff_base_revision,
+      diff_head_revision, target_snapshot_digest, diff_content_digest, seal_manifest_digest) AS binding FROM scans WHERE id=? AND status='complete'`);
+  try {
+    const { version, scan, tools, check } = transaction(db, "BEGIN", () => {
+      const scan = query.get(id);
+      if (!scan) throw new Error("Cannot verify the saved scan.");
+      const [warning] = targetWarnings(
+        JSON.parse(String(scan.completion_warnings_json)),
+      );
+      if (warning) throw new Error(warning);
+      return {
+        version: dataVersion(db),
+        scan,
+        tools: setupTools(String(scan.target_path), db),
+        check: prepareTargetCheck(db, id),
+      };
+    });
+    if (!(await check?.())) throw new Error("Cannot verify the saved scan.");
+    // Concurrent stage updates are safe. Recheck the checkout binding and
+    // ownership without hashing its contents under the writer lock.
+    return () =>
+      dataVersion(db) === version ||
+      (isDeepStrictEqual(scan, query.get(id)) &&
+        isDeepStrictEqual(tools, setupTools(String(scan.target_path), db)) &&
+        !!prepareTargetCheck(db, id));
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    throw new Error(error.message + " Use a new workflow ID.");
+  }
+}
+
 export async function findingWorkflow(db: DatabaseSync, payload: unknown) {
   if (
     !isRecord(payload) ||
@@ -327,33 +361,14 @@ export async function findingWorkflow(db: DatabaseSync, payload: unknown) {
     throw new Error("workflowId must be a nonempty string.");
   const { id } = payload;
   const binding = isRecord(payload.binding) ? payload.binding : {};
-  const before = payload.replay === true ? dataVersion(db) : undefined;
-  if (payload.replay === true) {
-    const id = String(binding.scanId);
-    const scan = db
-      .prepare(
-        `SELECT completion_warnings_json
-      FROM scans WHERE id=? AND status='complete'`,
-      )
-      .get(id);
-    if (!scan)
-      throw new Error("Cannot verify the saved scan. Use a new workflow ID.");
-    const [warning] = targetWarnings(
-      JSON.parse(String(scan.completion_warnings_json)),
-    );
-    if (warning) throw new Error(warning + " Use a new workflow ID.");
-    try {
-      if (!(await prepareTargetCheck(db, id)?.()))
-        throw new Error("Cannot verify the saved scan.");
-    } catch (error) {
-      if (!(error instanceof Error)) throw error;
-      throw new Error(error.message + " Use a new workflow ID.");
-    }
-  }
+  const recheck =
+    payload.replay === true
+      ? await verifyReplay(db, String(binding.scanId))
+      : undefined;
   if (payload.action === "source") return source(db, payload);
   if (payload.action === "get") return { workflow: read(db, id) };
   return transaction(db, "BEGIN IMMEDIATE", () => {
-    if (payload.replay === true && dataVersion(db) !== before)
+    if (recheck && !recheck())
       throw new Error(
         "The saved scan changed during verification. Retry this workflow.",
       );

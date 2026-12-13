@@ -62,9 +62,6 @@ async function attemptLaunch<T>(
   const threadId = optionalText(args.threadId, 512);
   if (!threadId) throw new Error("thread-id is required.");
   const before = dataVersion(db);
-  const checkCurrent = () => {
-    if (before !== dataVersion(db)) throw new RetryStart(targetChanged);
-  };
   const inspected = await inspectSetup({ ...args, mode: "deep" }, db);
   const {
     setup: { target, scope },
@@ -84,7 +81,8 @@ async function attemptLaunch<T>(
   });
   if (existing) {
     return transaction(db, "BEGIN IMMEDIATE", () => {
-      checkCurrent();
+      if (existingDeepScan(db, threadId, repository, scope)?.id !== existing.id)
+        throw new RetryStart(targetChanged);
       const scanId = String(existing.id);
       const extra = beginRegistered(db, decode, {
         scanId,
@@ -106,7 +104,7 @@ async function attemptLaunch<T>(
   if (admission && !db.prepare(`SELECT 1 ${terminal} LIMIT 1`).get(...match))
     return admission;
 
-  const binding = launchBinding(db, inspected, checkCurrent);
+  const binding = launchBinding(db, inspected, before);
   const identity = await captureTarget({ target, tools, git }, [scope]);
   if (!identity)
     throw new Error("Could not snapshot the selected working-tree changes.");
@@ -114,9 +112,8 @@ async function attemptLaunch<T>(
   try {
     return transaction(db, "BEGIN IMMEDIATE", () => {
       if (!binding.current()) throw new Error(targetChanged);
-      // A concurrent launch or checkout repair invalidates the admission and
-      // owner checks. Retry through the workbench before publishing any state.
-      checkCurrent();
+      if (existingDeepScan(db, threadId, repository, scope))
+        throw new RetryStart(targetChanged);
       const previous = db
         .prepare(
           `SELECT s.id,s.target_id,w.deep_scan_config_json ${terminal}
@@ -133,6 +130,7 @@ async function attemptLaunch<T>(
           threadId,
         );
       if (previous) {
+        binding.verify();
         if (previous.target_id !== binding.id)
           throw new Error(
             "The saved scan no longer matches the selected repository checkout.",

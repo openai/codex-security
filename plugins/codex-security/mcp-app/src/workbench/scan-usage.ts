@@ -277,19 +277,25 @@ export async function collectScanUsage(
   const byRole = { parent: emptyRole(), workers: emptyRole() };
   const tokens = emptyTokens();
   const scope = runtime.scope;
-  for (const [id, count] of measured) {
-    const role = scan.parents.has(id) ? byRole.parent : byRole.workers;
-    role.threadCount++;
-    addTokens(role, count);
-    scope.add(`thread:${id}`);
-  }
-  for (const role of Object.values(byRole)) {
-    if (
-      uncachedInput(role) < 0 ||
-      role.totalTokens !== role.inputTokens + role.outputTokens
-    )
-      return unavailable(noBreakdown, warnings, accountRateLimits);
-    addTokens(tokens, role);
+  try {
+    for (const [id, count] of measured) {
+      const role = scan.parents.has(id) ? byRole.parent : byRole.workers;
+      role.threadCount++;
+      addTokens(role, count);
+      scope.add(`thread:${id}`);
+    }
+    for (const role of Object.values(byRole)) {
+      if (
+        uncachedInput(role) < 0 ||
+        role.totalTokens !== role.inputTokens + role.outputTokens
+      )
+        return unavailable(noBreakdown, warnings, accountRateLimits);
+      addTokens(tokens, role);
+    }
+  } catch (error) {
+    // Individually safe counters can overflow when combined across threads.
+    if (!(error instanceof UsageError)) throw error;
+    return unavailable(noBreakdown, warnings, accountRateLimits);
   }
   for (const id of missing)
     scope.add(id.startsWith("worker-attempt:") ? id : `thread:${id}`);
