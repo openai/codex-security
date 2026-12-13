@@ -158,7 +158,7 @@ export async function deepScanCommand(
   payload: unknown,
 ) {
   const parsed = requests[command].safeParse(payload);
-  if (!parsed.success) return { requiresCompatibility: true };
+  if (!parsed.success) throw new Error(`Invalid ${command} request.`);
   type Request = z.infer<(typeof requests)[DeepScanCommand]>;
   const request = parsed.data as Request;
   const writing = command !== "get-deep-scan";
@@ -166,17 +166,11 @@ export async function deepScanCommand(
     command === "claim-deep-scan-coordinator" ||
     command === "finish-deep-scan" ||
     "message" in request;
-  try {
-    return await withWorkbenchDatabase(
-      workbenchDatabasePath(stateDirectory),
-      { deferred: !writing },
-      run,
-    );
-  } catch (error) {
-    if (error instanceof DeepStateUnavailable)
-      return { requiresCompatibility: true };
-    throw error;
-  }
+  return withWorkbenchDatabase(
+    workbenchDatabasePath(stateDirectory),
+    { deferred: !writing },
+    run,
+  );
   async function run(db: DatabaseSync) {
     const decode = databaseDecoder(db);
     let promotion: ReturnType<typeof promoteManifest> | undefined;

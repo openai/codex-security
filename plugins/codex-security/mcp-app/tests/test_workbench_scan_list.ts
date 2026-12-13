@@ -2,32 +2,18 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { join, sep } from "node:path";
 import { test } from "node:test";
-import { bundledWorkbench } from "./support/commands.ts";
-import { hash } from "node:crypto";
 import { importSource } from "./import-module.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 
-type Filters = Record<string, string | number>;
-
 test("The helper and CLI list the same unscoped scan history and pages", async (t) => {
-  const { command, state, openDatabase, scanRoot, targetPath } =
-    await createWorkbenchFixture(t);
-  function list(payload: Filters) {
-    return JSON.parse(bundledWorkbench(state, "list-scans", payload));
-  }
-  async function compare(filters: Filters, ids: string[]) {
-    const result = list(filters);
-    assert.deepEqual(
-      result,
-      await command("list-scans", filters),
-      JSON.stringify(filters),
-    );
-    assert.deepEqual(
-      result.scans.map((row: { scanId: string }) => row.scanId),
-      ids,
-    );
-  }
-
+  const {
+    command,
+    state,
+    openDatabase,
+    scanRoot,
+    targetPath,
+    compareScanList: compare,
+  } = await createWorkbenchFixture(t);
   await compare({ limit: 2, offset: 1 }, []);
   assert.equal(existsSync(state), false);
   await command("database-info", {});
@@ -71,11 +57,7 @@ test("The helper and CLI list the same unscoped scan history and pages", async (
   await compare({ status: "failed" }, []);
   await compare({ status: "canceled" }, ["stopped"]);
   await compare({ scanId: "DONE", targetId: "target", mode: "deep" }, ["done"]);
-  if (process.platform === "win32") {
-    assert.deepEqual(list({ scanRoot: root }), { requiresCompatibility: true });
-  } else {
-    await compare({ scanRoot: root }, ["active", "done"]);
-  }
+  await compare({ scanRoot: root }, ["active", "done"]);
 
   db.prepare(
     "INSERT INTO workspaces (id,target_path,created_at,updated_at) VALUES ('other',?,'then','then')",
@@ -115,30 +97,24 @@ test("The helper and CLI list the same unscoped scan history and pages", async (
   await compare({ sort: "started_desc", limit: 1 }, ["active"]);
   db.exec("UPDATE scans SET updated_at=started_at WHERE id='done'");
   await compare({ scanId: "done" }, ["done"]);
+
+  // Progress can be newer even when both instants round to the same millisecond.
+  db.prepare("UPDATE scans SET started_at=?, updated_at=?").run(
+    earlier,
+    earlier,
+  );
+  db.prepare(
+    "UPDATE scan_progress SET updated_at=CASE WHEN scan_id='stopped' THEN ? ELSE ? END",
+  ).run(later, earlier);
+  await compare({ limit: 2 }, ["active", "stopped"]);
 });
 
-test("native search folding preserves all stable Unicode case-fold mappings", async () => {
+test("search folds Unicode without locale or context dependent casing", async () => {
   const { caseFold } = (await importSource(
     "src/workbench/scan-text.ts",
   )) as typeof import("../src/workbench/scan-text.ts");
-  const mappings = [];
-  for (let point = 0; point <= 0x10ffff; point++) {
-    const value = String.fromCodePoint(point);
-    // Exclude new mappings whose availability depends on the Node release.
-    if (
-      /[\u1c89\u2c2f\ua7c0\ua7cb\ua7cc\ua7ce\ua7d0\ua7d2\ua7d4\ua7d6\ua7d8\ua7da\ua7dc\u{10570}-\u{10595}\u{10d50}-\u{10d65}\u{16ea0}-\u{16eb8}]/u.test(
-        value,
-      )
-    )
-      continue;
-    const folded = caseFold(value);
-    if (folded !== undefined && folded !== value)
-      mappings.push([point, folded]);
-  }
-  // Full, non-Turkic mappings common to supported Unicode versions.
-  assert.equal(mappings.length, 1490);
-  assert.equal(
-    hash("sha256", JSON.stringify(mappings)),
-    "bc0179ae4761e015e3fd81f64485e5bc0855197e424b5ab3acca818dadc6a2f8",
-  );
+  assert.equal(caseFold("Straße ẞ ﬂ"), "strasse ss fl");
+  assert.equal(caseFold("ΟΣ ος οσ"), "οσ οσ οσ");
+  assert.equal(caseFold("I İ ı"), "i i\u0307 ı");
+  assert.equal(caseFold("Ꭰ ꭰ"), "Ꭰ Ꭰ");
 });

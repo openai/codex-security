@@ -3,7 +3,7 @@ import { parseArgs } from "node:util";
 import { SealedContractError } from "../contract-values";
 import { loadSealedContract } from "../sealed-contract";
 import { filesystemErrorMessage, resolvedPathText } from "./helper-files";
-import { sortedJson } from "./json";
+import { asciiJson } from "./json";
 import { expandHome } from "./resolve-security-md";
 
 // Rejections may include a public artifact or completion field, never an
@@ -18,10 +18,6 @@ const publicLocations = new Set([
   "manifest.scan.completedAt",
   "manifest.scan.status",
 ]);
-
-function printReceipt(receipt: Record<string, string>) {
-  console.log(sortedJson(receipt));
-}
 
 export async function validateScanContractCommand(
   args: string[],
@@ -57,24 +53,28 @@ export async function validateScanContractCommand(
       resolvedPathText(expandHome(directory, posixHome)),
       { profile: "validation" },
     );
-    printReceipt({
-      status: "valid",
-      scanDir,
-      manifestPath: join(scanDir, "scan-manifest.json"),
-      findingsPath: join(scanDir, contract.manifest.scan.findingsRef),
-      reportPath: join(scanDir, "report.md"),
-    });
+    console.log(
+      asciiJson({
+        status: "valid",
+        scanDir,
+        manifestPath: join(scanDir, "scan-manifest.json"),
+        findingsPath: join(scanDir, contract.manifest.scan.findingsRef),
+        reportPath: join(scanDir, "report.md"),
+      }),
+    );
     return 0;
   } catch (error) {
     if (jsonErrors) {
       const rejection =
         error instanceof SealedContractError ? error.rejection : undefined;
       const location = rejection?.location;
-      printReceipt({
-        status: "invalid",
-        reason: rejection?.reason ?? "validation_failed",
-        ...(location && publicLocations.has(location) ? { location } : {}),
-      });
+      console.log(
+        asciiJson({
+          status: "invalid",
+          reason: rejection?.reason ?? "validation_failed",
+          ...(location && publicLocations.has(location) ? { location } : {}),
+        }),
+      );
     }
     console.error(
       "scan contract validation failed: " + filesystemErrorMessage(error),
