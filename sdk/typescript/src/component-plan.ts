@@ -305,9 +305,7 @@ async function inventoryFiles(
         ".",
       ],
       signal,
-      undefined,
-      undefined,
-      "buffer",
+      { encoding: "buffer" },
     );
     const files: string[] = [];
     for (const path of stdout.toString("latin1").split("\0").filter(Boolean)) {

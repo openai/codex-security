@@ -95,7 +95,7 @@ export async function* completedEvents(
 export function runEvents(
   scanDir: string,
   events: AsyncGenerator<ThreadEvent>,
-  options: ScanEventOptions = {},
+  options: Partial<ScanEventOptions> = {},
   repositoryRevision = "deadbeef",
 ): ReturnType<typeof runScanEvents> {
   return runScanEvents({
@@ -103,6 +103,7 @@ export function runEvents(
     events,
     signal: (options.abortController ?? new AbortController()).signal,
     scanDir,
+    scanId: "scan_example_001",
     pluginRoot: PLUGIN_ROOT,
     model: "gpt-5.6-sol",
     ...options,

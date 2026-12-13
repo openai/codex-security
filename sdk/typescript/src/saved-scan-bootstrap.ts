@@ -125,7 +125,6 @@ export async function savedScanWorkbench(
           signal,
           protectedRoot: protectedRoots,
           allowPathLookup: checkouts.complete,
-          currentDirectory: options.currentDirectory,
           failureMessage: "Could not read Codex Security scan history",
         },
         command,

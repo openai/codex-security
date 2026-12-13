@@ -337,6 +337,10 @@ test.each(["csv", "json"] as const)(
       retained.sourcePath,
     ])
       expect(await readFile(path, "utf8")).toBe(context.source);
+    await rm(retained.sourcePath);
+    await symlink(context.sourcePath, retained.sourcePath, "file");
+    await expect(context.run()).rejects.toThrow("must be a regular file");
+    expect(storedScans(context)).toEqual(stored);
   },
 );
 test("CSV import retains literal fields without replaying source decisions", async () => {

@@ -429,7 +429,7 @@ export async function isGitMetadataDirectory(
           "core.repositoryformatversion",
         ],
         signal,
-        { LC_ALL: "C" },
+        { overrides: { LC_ALL: "C" } },
       );
       return /^\d+$/u.test(version);
     } catch (error) {
@@ -458,8 +458,7 @@ export async function isGitMetadataDirectory(
       repository,
       ["rev-parse", "--resolve-git-dir", repository],
       signal,
-      { LC_ALL: "C" },
-      dirname(repository),
+      { overrides: { LC_ALL: "C" }, workingDirectory: dirname(repository) },
     );
     return (
       relative(await realpath(directory), await realpath(repository)) === ""
@@ -840,14 +839,9 @@ async function requireCleanWorktree(
   }
 
   const tracked = (
-    await gitOutput(
-      repository,
-      ["ls-files", "-v", "--stage", "-z"],
-      signal,
-      undefined,
-      undefined,
-      "buffer",
-    )
+    await gitOutput(repository, ["ls-files", "-v", "--stage", "-z"], signal, {
+      encoding: "buffer",
+    })
   )
     .toString("latin1")
     .split("\0");
@@ -910,7 +904,7 @@ async function verifyAssumedUnchangedFiles(
         "--really-refresh",
       ],
       signal,
-      { GIT_INDEX_FILE: copy },
+      { overrides: { GIT_INDEX_FILE: copy } },
     );
   } catch (error) {
     if (error instanceof Error && "code" in error && error.code === 1) {
@@ -1082,35 +1076,36 @@ export async function trustedGitCommand(
   return command;
 }
 
+type GitOptions = {
+  overrides?: NodeJS.ProcessEnv;
+  workingDirectory?: string;
+  protectedRoots?: string | readonly string[];
+  sourceEnvironment?: NodeJS.ProcessEnv;
+};
+
 export function gitOutput(
   repository: string,
   args: readonly string[],
   signal?: AbortSignal,
-  environment?: NodeJS.ProcessEnv,
-  workingDirectory?: string,
-  encoding?: "utf8",
-  protectedRoots?: string | readonly string[],
-  sourceEnvironment?: NodeJS.ProcessEnv,
+  options?: GitOptions & { encoding?: "utf8" },
 ): Promise<string>;
 export function gitOutput(
   repository: string,
   args: readonly string[],
   signal: AbortSignal | undefined,
-  environment: NodeJS.ProcessEnv | undefined,
-  workingDirectory: string | undefined,
-  encoding: "buffer",
-  protectedRoots?: string | readonly string[],
-  sourceEnvironment?: NodeJS.ProcessEnv,
+  options: GitOptions & { encoding: "buffer" },
 ): Promise<Buffer>;
 export async function gitOutput(
   repository: string,
   args: readonly string[],
   signal?: AbortSignal,
-  environment: NodeJS.ProcessEnv = {},
-  workingDirectory = repository,
-  encoding: "utf8" | "buffer" = "utf8",
-  protectedRoots: string | readonly string[] = [],
-  sourceEnvironment: NodeJS.ProcessEnv = process.env,
+  {
+    overrides = {},
+    workingDirectory = repository,
+    encoding = "utf8",
+    protectedRoots = [],
+    sourceEnvironment = process.env,
+  }: GitOptions & { encoding?: "utf8" | "buffer" } = {},
 ): Promise<string | Buffer> {
   throwIfAborted(signal);
   const command = await trustedGitCommand(
@@ -1140,7 +1135,7 @@ export async function gitOutput(
   throwIfAborted(signal);
   const remoteUrl = args[0] === "remote" && args[1] === "get-url";
   const base = ["-c", "core.fsmonitor=false", "-C", workingDirectory];
-  const env = { ...command.environment, ...environment };
+  const env = { ...command.environment, ...overrides };
   const config = worktreeConfig(args);
   if (config) {
     const cfg = await execFile(command.executable, [...base, ...config.query], {

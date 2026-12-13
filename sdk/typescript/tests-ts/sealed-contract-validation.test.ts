@@ -291,10 +291,10 @@ test.each([
     const { manifest } = await loadContract(scan.scanDir, {
       pluginRoot: PLUGIN_ROOT,
     });
-    await writeThreatModel(scan.scanDir, { pluginRoot: PLUGIN_ROOT });
-    expect(
-      await readThreatModelPath(scan.scanDir, { manifest, bundled: true }),
-    ).toBe(join(scan.scanDir, "threatmodel.md"));
+    await writeThreatModel(scan.scanDir);
+    expect(await readThreatModelPath(scan.scanDir, { manifest })).toBe(
+      join(scan.scanDir, "threatmodel.md"),
+    );
   },
 );
 

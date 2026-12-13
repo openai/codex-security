@@ -1,3 +1,4 @@
+import { workbenchArgs } from "./workbench-arguments.js";
 import {
   configuredExecutableValue,
   isExplicitPathWithTrailingWhitespace,
@@ -210,7 +211,6 @@ export interface WorkbenchCommandOptions {
   stateDirectory?: string;
   protectedRoot?: string | readonly string[];
   allowPathLookup?: boolean;
-  currentDirectory?: string;
   signal?: AbortSignal;
   failureMessage?: string;
 }
@@ -1054,11 +1054,7 @@ async function workbenchNode(options: WorkbenchCommandOptions) {
   const roots = new Set(
     typeof protectedRoot === "string" ? [protectedRoot] : protectedRoot,
   );
-  for (const path of new Set([
-    process.cwd(),
-    options.currentDirectory ?? process.cwd(),
-    ...roots,
-  ])) {
+  for (const path of new Set([process.cwd(), ...roots])) {
     if (dirname(path) !== path) roots.add(path);
     for (const checkout of await gitProtectionRoots(path, options.signal))
       roots.add(checkout);
@@ -1191,6 +1187,38 @@ export async function runWorkbench(
   return result as JsonObject;
 }
 
+export function scanRegistrationArgs(
+  repository: string,
+  scanDir: string,
+  options: { archiveExisting?: boolean; parentScanId?: string },
+) {
+  return workbenchArgs("register-cli-scan", {
+    repository,
+    scanDir,
+    registrationJsonStdin: true,
+    archiveExisting: Boolean(options.archiveExisting),
+    parentScanId: options.parentScanId,
+  });
+}
+
+export function registrationIds(
+  registration: JsonObject,
+  scanDir: string,
+  kind: "mock" | "import",
+) {
+  const { scanId, targetId } = registration;
+  if (
+    typeof scanId !== "string" ||
+    typeof targetId !== "string" ||
+    registration["scanDir"] !== scanDir
+  ) {
+    throw new CodexSecurityError(
+      `The workbench returned an invalid ${kind} scan registration.`,
+    );
+  }
+  return { scanId, targetId };
+}
+
 export async function resolveScanOutputPath(
   outputDirectory: string,
   validateTraversalLink?: (path: string) => void,
@@ -1309,15 +1337,14 @@ export async function validateDirectoryLinks(
 }
 
 export async function prepareScanArtifactRestorer(
-  options: WorkbenchCommandOptions,
   scanDirectory: string,
-  _purpose: "rollback" | "publish" = "rollback",
+  signal?: AbortSignal,
 ): Promise<ScanArtifactRestorer> {
   try {
     // Bind the SDK-owned writer to this directory before follow-up work
     // can change any sealed files, even when using an external plugin.
     const helper = await contractHelper();
-    throwIfSignalAborted(options.signal);
+    throwIfSignalAborted(signal);
     const identity = helper.scanRestorationIdentity(scanDirectory);
     if (!identity)
       throw new Error("Artifact restoration setup returned invalid output.");
@@ -1334,7 +1361,7 @@ export async function prepareScanArtifactRestorer(
       },
     };
   } catch (error) {
-    if (options.signal?.aborted) throw error;
+    if (signal?.aborted) throw error;
     throw new OutputDirectoryError(
       "Could not securely prepare completed scan artifact restoration.",
       { cause: error },
@@ -3006,17 +3033,39 @@ export async function cleanupSdkDirectory(path: string): Promise<void> {
   await rm(path, { recursive: true, force: true });
 }
 
-// A child can finish or reject a request before the parent finishes writing it.
-export function isDisconnectedChildStdin(
-  error: NodeJS.ErrnoException,
-): boolean {
-  return [
-    "EPIPE",
-    "ECONNRESET",
-    "ENOTCONN",
-    "EOF",
-    "ERR_STREAM_DESTROYED",
-  ].includes(error.code ?? "");
+const disconnectedCodes = [
+  "EPIPE",
+  "ECONNRESET",
+  "ENOTCONN",
+  "EOF",
+  "ERR_STREAM_DESTROYED",
+];
+
+/** Read the captured output and last error when the child emits close. */
+export function captureCommandOutput(
+  child: ChildProcessWithoutNullStreams,
+  control?: Duplex,
+) {
+  const output: { stdout: string; stderr: string; error?: Error } = {
+    stdout: "",
+    stderr: "",
+  };
+  // The child can reject a request before the parent finishes writing it.
+  const inputError = (error: NodeJS.ErrnoException) => {
+    if (!disconnectedCodes.includes(error.code ?? "")) output.error = error;
+  };
+  control?.on("error", inputError);
+  child.stdout.setEncoding("utf8").on("data", (chunk) => {
+    output.stdout += chunk;
+  });
+  child.stderr.setEncoding("utf8").on("data", (chunk) => {
+    output.stderr += chunk;
+  });
+  child.once("error", (error) => {
+    output.error = error;
+  });
+  child.stdin.on("error", inputError);
+  return output;
 }
 
 export async function runCodexCommand(
@@ -3057,9 +3106,6 @@ export async function runCodexCommand(
       signal: commandSignal,
     },
   );
-  let stdout = "";
-  let stderr = "";
-  let processError: Error | undefined;
   const control = child.stdio[3] as Duplex | undefined;
   control?.once("data", () => {
     // The helper cannot change the output until the host allows the transaction.
@@ -3067,29 +3113,13 @@ export async function runCodexCommand(
     if (signal?.aborted) abort();
     else control.end("!");
   });
-  control?.on("error", (error: NodeJS.ErrnoException) => {
-    if (!isDisconnectedChildStdin(error)) processError = error;
-  });
-  child.stdout.setEncoding("utf8");
-  child.stderr.setEncoding("utf8");
-  child.stdout.on("data", (chunk: string) => {
-    stdout += chunk;
-  });
-  child.stderr.on("data", (chunk: string) => {
-    stderr += chunk;
-  });
+  const output = captureCommandOutput(child, control);
   const completion = new Promise<CodexCommandResult>((resolve, reject) => {
-    child.once("error", (error) => {
-      processError = error;
+    child.once("close", (exitCode) => {
+      const { stdout, stderr, error } = output;
+      if (error !== undefined) reject(error);
+      else resolve({ success: exitCode === 0, exitCode, stdout, stderr });
     });
-    child.stdin.on("error", (error: NodeJS.ErrnoException) => {
-      if (!isDisconnectedChildStdin(error)) processError = error;
-    });
-    child.once("close", (exitCode) =>
-      processError === undefined
-        ? resolve({ success: exitCode === 0, exitCode, stdout, stderr })
-        : reject(processError),
-    );
   });
   let forceTermination: ReturnType<typeof setTimeout> | undefined;
   const settleCanceledChild = () => {

@@ -6,6 +6,7 @@ import type { ScanCost } from "./cost-model.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import { findingsBaseUrl } from "./findings-client.js";
 import type { FindingSearchScope } from "./finding-retrieval.js";
+import { canonicalJson } from "./record.js";
 import {
   bundledPluginRoot,
   canonicalizeModelSafePath,
@@ -52,14 +53,7 @@ interface SourceSnapshotOptions {
 }
 
 export function workflowDigest(value: unknown): string {
-  const json = JSON.stringify(value, (_key, item: unknown) =>
-    item !== null && typeof item === "object" && !Array.isArray(item)
-      ? Object.fromEntries(
-          Object.entries(item).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
-        )
-      : item,
-  );
-  return createHash("sha256").update(json).digest("hex");
+  return createHash("sha256").update(canonicalJson(value)).digest("hex");
 }
 
 type ScanArtifacts = Pick<LoadedContract, "manifest" | "findings" | "review">;

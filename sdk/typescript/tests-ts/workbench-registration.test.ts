@@ -1,62 +1,53 @@
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { runWorkbench } from "../src/runtime.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { runCommand } from "./support/shell.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 test.each(["requiresCompatibility", "requiresPython"])(
   "rejects unhandled %s requests from a workbench helper",
   async (flag) => {
-    const fixtures = createApiTestFixtures();
-    try {
-      const pluginRoot = await fixtures.temporaryDirectory();
-      const directory = join(pluginRoot, "mcp");
-      await mkdir(directory);
-      await writeFile(
-        join(directory, "helpers.mjs"),
-        "console.log(JSON.stringify({" + flag + ":true}));",
-      );
-      await expect(
-        runWorkbench(
-          {
-            pluginRoot,
-            environment: {
-              CODEX_SECURITY_STATE_DIR: join(pluginRoot, "state"),
-            },
+    await using dir = await scopedTemporaryDirectory("codex-security-api-");
+    const pluginRoot = dir.path;
+    const directory = join(pluginRoot, "mcp");
+    await mkdir(directory);
+    await writeFile(
+      join(directory, "helpers.mjs"),
+      "console.log(JSON.stringify({" + flag + ":true}));",
+    );
+    await expect(
+      runWorkbench(
+        {
+          pluginRoot,
+          environment: {
+            CODEX_SECURITY_STATE_DIR: join(pluginRoot, "state"),
           },
-          ["finding-workflow"],
-          JSON.stringify({ action: "begin" }),
-        ),
-      ).rejects.toThrow("does not support this operation");
-    } finally {
-      await fixtures.cleanup();
-    }
+        },
+        ["finding-workflow"],
+        JSON.stringify({ action: "begin" }),
+      ),
+    ).rejects.toThrow("does not support this operation");
   },
 );
 
 test.skipIf(process.platform !== "linux")(
   "bundled Node registers, resumes, writes, seals and archives SDK scans without an interpreter",
   async () => {
-    const fixtures = createApiTestFixtures();
-    const bundle = await mkdtemp(join(import.meta.dir, "..", ".registration-"));
-    try {
-      const root = await fixtures.temporaryDirectory();
-      const repository = join(root, "target");
-      const scanDir = join(root, "scan");
-      const scanId = randomUUID();
-      await mkdir(repository);
-      await writeFile(join(repository, "file"), "fixture");
-      await mkdir(scanDir, { mode: 0o700 });
-      const module = await buildNodeModule(
-        join(import.meta.dir, "../src/runtime.ts"),
-        bundle,
-      );
-      const program = `
+    await using dir = await scopedTemporaryDirectory("codex-security-api-");
+    const root = dir.path;
+    const repository = join(root, "target");
+    const scanDir = join(root, "scan");
+    const scanId = randomUUID();
+    await mkdir(repository);
+    await writeFile(join(repository, "file"), "fixture");
+    await mkdir(scanDir, { mode: 0o700 });
+    const module = await buildNodeModule("src/runtime.ts");
+    const program = `
 import {runWorkbench} from ${JSON.stringify(pathToFileURL(module).href)};
 import {DatabaseSync} from "node:sqlite";
 import assert from "node:assert/strict";
@@ -118,54 +109,50 @@ const restored=await runWorkbench(options,["restore-cli-scan-archive","--scan-di
 console.log(JSON.stringify({registration,version,resume,retained,restored,prepared:prepared.scan.progress.status,completed:completed.scan.progress.status,cost:completed.scan.cost}));
 db.close();
 `;
-      const result = await runCommand(
-        "node",
-        [
-          "--input-type=module",
-          "--eval",
-          program,
-          PLUGIN_ROOT,
-          repository,
-          scanDir,
-          scanId,
-          join(root, "state"),
-        ],
-        { timeout: 90000 },
-      );
-      expect(result.status, result.stderr).toBe(0);
-      const {
-        registration,
-        version,
-        prepared,
-        completed,
-        cost,
-        resume,
-        retained,
-        restored,
-      } = JSON.parse(result.stdout);
-      expect(prepared).toBe("running");
-      expect(completed).toBe("complete");
-      expect(cost.estimatedUsd).toBe(0.05);
-      expect(resume).toMatchObject({ scanId, scanDir, threadId: "owner" });
-      expect(retained).toBe("retained");
-      expect(restored.disposition).toBe("already-recorded");
-      expect(registration).toMatchObject({
-        scanId,
+    const result = await runCommand(
+      "node",
+      [
+        "--input-type=module",
+        "--eval",
+        program,
+        PLUGIN_ROOT,
+        repository,
         scanDir,
-        phase: "threat_model",
-      });
-      expect(version).toBe(
-        JSON.parse(
-          await readFile(
-            join(PLUGIN_ROOT, ".codex-plugin", "plugin.json"),
-            "utf8",
-          ),
-        ).version,
-      );
-    } finally {
-      await fixtures.cleanup();
-      await rm(bundle, { recursive: true, force: true });
-    }
+        scanId,
+        join(root, "state"),
+      ],
+      { timeout: 90000 },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    const {
+      registration,
+      version,
+      prepared,
+      completed,
+      cost,
+      resume,
+      retained,
+      restored,
+    } = JSON.parse(result.stdout);
+    expect(prepared).toBe("running");
+    expect(completed).toBe("complete");
+    expect(cost.estimatedUsd).toBe(0.05);
+    expect(resume).toMatchObject({ scanId, scanDir, threadId: "owner" });
+    expect(retained).toBe("retained");
+    expect(restored.disposition).toBe("already-recorded");
+    expect(registration).toMatchObject({
+      scanId,
+      scanDir,
+      phase: "threat_model",
+    });
+    expect(version).toBe(
+      JSON.parse(
+        await readFile(
+          join(PLUGIN_ROOT, ".codex-plugin", "plugin.json"),
+          "utf8",
+        ),
+      ).version,
+    );
   },
   100000,
 );

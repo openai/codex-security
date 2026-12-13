@@ -1,8 +1,8 @@
 import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, expect, onTestFinished, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { parse, stringify } from "smol-toml";
 import { main } from "../src/cli.js";
 import { resolveCodexProfile, type JsonObject } from "../src/config.js";
@@ -66,7 +66,7 @@ async function directories() {
   };
 }
 
-test("Node rerun reads saved recipes and reports unavailable ones without Python", async () => {
+test("Node rerun reads saved recipes and reports unavailable ones", async () => {
   const { root, repository, scanDir, environment } = await directories();
   await mkdir(scanDir, { mode: 0o700 });
   const saved = await workbenchCommand(() => environment)(
@@ -83,18 +83,13 @@ test("Node rerun reads saved recipes and reports unavailable ones without Python
     }),
   );
   const scanId = saved["scanId"] as string;
-  const bundle = await mkdtemp(join(import.meta.dir, "..", ".recipe-reader-"));
-  onTestFinished(() => rm(bundle, { recursive: true, force: true }));
-  const cli = await buildNodeModule(
-    join(import.meta.dir, "../src/cli.ts"),
-    bundle,
-  );
+  const cli = await buildNodeModule("src/cli.ts");
   const node = nodeCommand().command;
   const rerun = () =>
     runCommand(node, [cli, "scans", "rerun", scanId.slice(0, 8), "--json"], {
       cwd: root,
       timeout: 30_000,
-      env: { ...environment, PATH: "", PYTHON: join(root, "missing-python") },
+      env: { ...environment, PATH: "" },
     });
   const replay = await rerun();
   expect(replay.status, replay.stderr).toBe(2);
@@ -138,14 +133,7 @@ test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/flock"))(
       }),
     );
     const scanId = saved["scanId"] as string;
-    const bundle = await mkdtemp(
-      join(import.meta.dir, "..", ".budget-writer-"),
-    );
-    onTestFinished(() => rm(bundle, { recursive: true, force: true }));
-    const runtime = await buildNodeModule(
-      join(import.meta.dir, "../src/runtime.ts"),
-      bundle,
-    );
+    const runtime = await buildNodeModule("src/runtime.ts");
     const script = `
       const [runtime, pluginRoot, ...args] = process.argv.slice(1);
       const { runWorkbench } = await import(runtime);
@@ -165,7 +153,7 @@ test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/flock"))(
       {
         cwd: root,
         timeout: 30_000,
-        env: { ...environment, PATH: "", PYTHON: join(root, "absent-python") },
+        env: { ...environment, PATH: "" },
       },
     );
     expect(result.status, result.stderr).toBe(0);

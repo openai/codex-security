@@ -81,13 +81,6 @@ export interface ArtifactExportResult {
   provenance: JsonObject | null;
 }
 
-interface HelperOptions {
-  /** @deprecated Ignored by the Node.js exporter. */
-  pythonPath?: string;
-  pluginRoot?: string;
-  signal?: AbortSignal;
-}
-
 export async function artifactSourceProtectionRoots(
   sourceRoot: string | undefined,
   directory = process.cwd(),
@@ -107,17 +100,21 @@ export function resolveArtifactFormat(
 
 export async function writeThreatModel(
   directory: string,
-  options: HelperOptions = {},
+  signal?: AbortSignal,
 ): Promise<string> {
-  options.signal?.throwIfAborted();
+  signal?.throwIfAborted();
   const helper = await contractHelper();
-  return helper.projectSavedModel(directory, options.signal);
+  return helper.projectSavedModel(directory, signal);
 }
 
 /** Read the current document path without making an optional projection required. */
 export async function readThreatModelPath(
   directory: string,
-  options: HelperOptions & { manifest?: ScanManifest; bundled?: boolean } = {},
+  options: {
+    manifest?: ScanManifest;
+    pluginRoot?: string;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<string | null> {
   try {
     options.signal?.throwIfAborted();

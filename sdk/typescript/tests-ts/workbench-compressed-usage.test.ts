@@ -3,7 +3,7 @@ import { afterEach, expect, test, onTestFinished } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -149,12 +149,7 @@ async function nodeReader({
   env,
   readArgs,
 }: Awaited<ReturnType<typeof setup>>) {
-  const dir = await mkdtemp(join(import.meta.dir, "..", ".usage-reader-"));
-  onTestFinished(() => rm(dir, { recursive: true, force: true }));
-  const runtime = await buildNodeModule(
-    join(import.meta.dir, "../src/runtime.ts"),
-    dir,
-  );
+  const runtime = await buildNodeModule("src/runtime.ts");
   // Observe the selected executable in the process that actually reads the rollout.
   const mcp = join(root, "mcp");
   await mkdir(mcp);

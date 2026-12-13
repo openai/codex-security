@@ -347,7 +347,6 @@ test("keeps a lower final reading separate from the component budget stop", asyn
 test("retains component models and failed usage without a scan event observer", async () => {
   const paths = await fixture();
   git(paths.repository, "init", "-q");
-  using python = spyOn(runtime, "resolvePluginPython");
   const observe = mock(throwing("optional measurement observer"));
   const summary = await scan(paths, {
     components: pair,
@@ -376,7 +375,6 @@ test("retains component models and failed usage without a scan event observer", 
       );
     }),
   });
-  expect(python).not.toHaveBeenCalled();
   const saved = await json(summary.summaryPath!);
   expect(observe).toHaveBeenCalledWith(measurement);
   expect(saved.components[1]).toMatchObject({
