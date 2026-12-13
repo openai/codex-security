@@ -19,6 +19,7 @@ import { resolveBundledCodexExecutable } from "./codex-sdk-environment.js";
 import {
   abortable,
   gitProtectionRoots,
+  nullIfMissingFile,
   nullIfMissingPath,
   pathAncestors,
   resolveTargetPath,
@@ -102,7 +103,7 @@ import {
   type ProtectedScanPathKind,
   SandboxUnavailableError,
   errorMessage,
-  abortReason,
+  throwIfAborted,
 } from "./errors.js";
 import {
   writeCodexConfig,
@@ -421,7 +422,7 @@ export async function acquireCodexSecurityCredentialHomeLock(
   codexHome: string,
   signal?: AbortSignal,
 ): Promise<() => Promise<void>> {
-  throwIfSignalAborted(signal);
+  throwIfAborted(signal);
   const homeMetadata = await requireSecureCredentialHome(codexHome);
   const checkHome = () =>
     requireSecureCredentialHome(codexHome, { expected: homeMetadata });
@@ -433,9 +434,8 @@ export async function acquireCodexSecurityCredentialHomeLock(
   const ownerPath = join(lock, "owner.json");
   const token = randomUUID();
   const databasePath = join(codexHome, CREDENTIAL_LOCK_DATABASE);
-  const existingDatabaseMetadata = await lstat(databasePath).catch(
-    nullIfMissingFileError,
-  );
+  const existingDatabaseMetadata =
+    await lstat(databasePath).catch(nullIfMissingFile);
   if (existingDatabaseMetadata !== null) {
     requireCredentialLockDatabaseFile(existingDatabaseMetadata, databasePath);
   }
@@ -464,7 +464,7 @@ export async function acquireCodexSecurityCredentialHomeLock(
 
     database.exec("PRAGMA busy_timeout = 0");
     while (true) {
-      throwIfSignalAborted(signal);
+      throwIfAborted(signal);
       await checkHome();
       try {
         database.exec("BEGIN EXCLUSIVE");
@@ -481,7 +481,7 @@ export async function acquireCodexSecurityCredentialHomeLock(
 
     // Hold the SQLite transaction while acquiring the directory lease used by older clients.
     while (true) {
-      if ((await lstat(lock).catch(nullIfMissingFileError)) === null) {
+      if ((await lstat(lock).catch(nullIfMissingFile)) === null) {
         await checkHome();
         try {
           await mkdir(lock, { mode: 0o700 });
@@ -491,7 +491,7 @@ export async function acquireCodexSecurityCredentialHomeLock(
         }
       }
       if (!(await recoverStaleCredentialHomeLock(lock))) await poll();
-      throwIfSignalAborted(signal);
+      throwIfAborted(signal);
       await checkHome();
     }
 
@@ -552,7 +552,7 @@ function requireCredentialLockDatabaseFile(
 }
 
 async function recoverStaleCredentialHomeLock(lock: string): Promise<boolean> {
-  const metadata = await lstat(lock).catch(nullIfMissingFileError);
+  const metadata = await lstat(lock).catch(nullIfMissingFile);
   if (metadata === null) return true;
   if (!metadata.isDirectory()) {
     throw new OutputDirectoryError(
@@ -643,7 +643,7 @@ async function hasSeparateAmbientLink(
 
 async function credentialHomeConfig(home: string): Promise<JsonObject> {
   const contents = await readFile(join(home, "config.toml"), "utf8").catch(
-    nullIfMissingFileError,
+    nullIfMissingFile,
   );
   return parse(contents ?? "", { integersAsBigInt: "asNeeded" }) as JsonObject;
 }
@@ -656,16 +656,12 @@ async function credentialStore(home: string): Promise<unknown> {
 }
 
 async function hasCredentialFile(home: string): Promise<boolean> {
-  const file = await lstat(join(home, "auth.json")).catch(
-    nullIfMissingFileError,
-  );
+  const file = await lstat(join(home, "auth.json")).catch(nullIfMissingFile);
   return file?.isFile() === true;
 }
 
 function savedKeyringHistory(home: string) {
-  return readFile(join(home, KEYRING_LOGIN), "utf8").catch(
-    nullIfMissingFileError,
-  );
+  return readFile(join(home, KEYRING_LOGIN), "utf8").catch(nullIfMissingFile);
 }
 
 function canUseKeyring(store: unknown): boolean {
@@ -819,7 +815,7 @@ export async function codexSecurityCredentialAllowsAmbientImport(
 ): Promise<boolean> {
   await requireSecureCredentialHome(codexHome);
   const marker = await lstat(join(codexHome, CREDENTIAL_LOGOUT_MARKER)).catch(
-    nullIfMissingFileError,
+    nullIfMissingFile,
   );
   if (marker === null) return true;
   if (!marker.isFile()) {
@@ -835,7 +831,7 @@ export async function codexSecurityHasStoredFileCredentials(
 ): Promise<boolean> {
   await requireSecureCredentialHome(codexHome);
   const path = join(codexHome, "auth.json");
-  const metadata = await lstat(path).catch(nullIfMissingFileError);
+  const metadata = await lstat(path).catch(nullIfMissingFile);
   if (metadata === null) return false;
   if (!metadata.isFile()) {
     throw new OutputDirectoryError(
@@ -953,7 +949,7 @@ export async function checkScanStorage(
 
     for (const name of ["scans", safePrefix(defaultOutputRepository)]) {
       root = join(root, name);
-      const metadata = await lstat(root).catch(nullIfMissingFileError);
+      const metadata = await lstat(root).catch(nullIfMissingFile);
       if (metadata !== null && !metadata.isDirectory()) {
         throw new OutputDirectoryError(
           `Persistent scan output must use real directories: ${root}`,
@@ -974,7 +970,7 @@ export async function checkScanStorage(
 }
 
 async function requireWritableDirectoryOrParent(path: string): Promise<void> {
-  const metadata = await lstat(path).catch(nullIfMissingFileError);
+  const metadata = await lstat(path).catch(nullIfMissingFile);
   if (metadata === null) {
     const parent = dirname(path);
     if (parent === path)
@@ -1068,7 +1064,7 @@ export async function runWorkbench(
     const configuredState =
       options.stateDirectory ?? codexSecurityStateDirectory(environment);
     const path = await realpath(configuredState, { encoding: "buffer" }).catch(
-      nullIfMissingFileError,
+      nullIfMissingFile,
     );
     if (path && !isUtf8(path))
       throw new Error("The workbench state directory must have a UTF-8 path.");
@@ -1294,9 +1290,7 @@ export async function validateDirectoryLinks(
     let directory = directories.pop()!;
     while (dirname(directory) !== directory && !visited.has(directory)) {
       visited.add(directory);
-      if (
-        (await lstat(directory).catch(nullIfMissingFileError))?.isSymbolicLink()
-      ) {
+      if ((await lstat(directory).catch(nullIfMissingFile))?.isSymbolicLink()) {
         const parent = await realpath(
           await resolveParentTraversal(dirname(directory)),
         );
@@ -1377,7 +1371,7 @@ export async function prepareScanArtifactRestorer(
     // Bind the SDK-owned writer to this directory before follow-up work
     // can change any sealed files, even when using an external plugin.
     const helper = await scanArtifactWriter(scanDirectory, options);
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
     const identity = await helper.scanRestorationIdentity(scanDirectory);
     if (!identity)
       throw new Error("Artifact restoration setup returned invalid output.");
@@ -1406,7 +1400,7 @@ export async function planOutputArchive(
   outputDirectory: string | null,
 ): Promise<string | null> {
   if (outputDirectory === null) return null;
-  const entries = await readdir(outputDirectory).catch(nullIfMissingFileError);
+  const entries = await readdir(outputDirectory).catch(nullIfMissingFile);
   if (entries === null || entries.length === 0) return null;
   const id = randomUUID().slice(0, 8);
   const archive = `${outputDirectory}${outputArchiveSuffix(id)}`;
@@ -1612,7 +1606,7 @@ async function prepareOutputDirectory(
   validateLocation?.(path);
   let createdRoot: string | undefined;
   try {
-    let existing = await lstat(path).catch(nullIfMissingFileError);
+    let existing = await lstat(path).catch(nullIfMissingFile);
     if (existing !== null && existingOutput === "archive") {
       const archiveDir = await planOutputArchive(path);
       if (archiveDir !== null) {
@@ -1893,14 +1887,14 @@ async function extractValidatedPluginZip(
   );
   let publishingOnWindows = false;
   try {
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
     let expandedSize = 0;
     const paths = new Set<string>();
     const checksums: Array<{ path: string; checksum: number }> = [];
     const zip = await openPluginZip(archivePath, signal);
     try {
       for await (const entry of zip.eachEntry()) {
-        throwIfSignalAborted(signal);
+        throwIfAborted(signal);
         if (zip.entryCount > MAX_ZIP_ENTRIES) {
           throw new PluginBootstrapError(
             `Plugin ZIP contains too many entries: ${zip.entryCount}.`,
@@ -1958,7 +1952,7 @@ async function extractValidatedPluginZip(
       zip.close();
     }
     for (const { path, checksum } of checksums) {
-      throwIfSignalAborted(signal);
+      throwIfAborted(signal);
       const bytes = await readFile(join(staging, ...path.split("/")));
       if (crc32(bytes) !== checksum) {
         throw new PluginBootstrapError(
@@ -1968,14 +1962,14 @@ async function extractValidatedPluginZip(
       digest?.update(createHash("sha256").update(bytes).digest());
     }
     const pluginRoot = await discoverPluginRoot(staging);
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
     const relativeRoot = relative(staging, pluginRoot);
     if (process.platform === "win32") {
       publishingOnWindows = true;
       await retryWindowsRename(
         async () => {
-          throwIfSignalAborted(signal);
-          if (await lstat(destination).catch(nullIfMissingFileError))
+          throwIfAborted(signal);
+          if (await lstat(destination).catch(nullIfMissingFile))
             throw new Error(`Destination already exists: ${destination}`);
           await rename(staging, destination);
         },
@@ -1994,7 +1988,7 @@ async function extractValidatedPluginZip(
         cleanupDiagnostic = `\nCould not remove staging directory ${staging}: ${errorMessage(cleanupError)}`;
       },
     );
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
     if (publishingOnWindows)
       throw new PluginBootstrapError(
         `Could not publish extracted plugin ZIP: ${errorMessage(error)}${cleanupDiagnostic}`,
@@ -2142,7 +2136,7 @@ export async function resolvePluginSource(
       };
     }
     if (metadata?.isDirectory()) {
-      throwIfSignalAborted(signal);
+      throwIfAborted(signal);
       return { root: await validatePluginRoot(path) };
     }
     throw new PluginBootstrapError(
@@ -2163,17 +2157,15 @@ export async function prepareWindowsScanPluginZip(
   validateLocation: (path: string) => void,
   signal?: AbortSignal,
 ): Promise<{ workspace: string; root: string } | undefined> {
-  throwIfSignalAborted(signal);
+  throwIfAborted(signal);
   const protectedPath = (path: string) =>
     protectedDirectories.some((directory) => isWithin(directory, path));
   if (protectedPath(source.path)) return;
-  const metadata = await lstat(source.path).catch(nullIfMissingFileError);
+  const metadata = await lstat(source.path).catch(nullIfMissingFile);
   if (metadata === null) return;
   const changed = "The selected plugin ZIP changed after runtime preparation.";
   if (!metadata.isFile()) throw new LocalPluginBootstrapError(changed);
-  const canonicalSource = await realpath(source.path).catch(
-    nullIfMissingFileError,
-  );
+  const canonicalSource = await realpath(source.path).catch(nullIfMissingFile);
   if (canonicalSource === null) return;
   if (protectedPath(canonicalSource))
     throw new LocalPluginBootstrapError(changed);
@@ -2190,7 +2182,7 @@ export async function prepareWindowsScanPluginZip(
   const length = (candidate: PromiseSettledResult<string>) =>
     candidate.status === "fulfilled" ? candidate.value.length : Infinity;
   for (const candidate of candidates.sort((a, b) => length(a) - length(b))) {
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
     try {
       if (candidate.status === "rejected") throw candidate.reason;
       const canonical = candidate.value;
@@ -2220,7 +2212,7 @@ export async function prepareWindowsScanPluginZip(
   // Keep existing plugin handling where neither scan input location is usable.
   if (workspace === undefined) return;
   try {
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
     const digest = createHash("sha256");
     const root = await extractValidatedPluginZip(
       source.path,
@@ -2228,7 +2220,7 @@ export async function prepareWindowsScanPluginZip(
       signal,
       digest,
     );
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
     if (digest.digest("hex") !== source.digest) {
       throw new LocalPluginBootstrapError(changed);
     }
@@ -2237,13 +2229,13 @@ export async function prepareWindowsScanPluginZip(
     try {
       await cleanupSdkDirectory(workspace);
     } catch (cleanupError) {
-      throwIfSignalAborted(signal);
+      throwIfAborted(signal);
       throw new LocalPluginBootstrapError(
         `${errorMessage(error)}\nCould not remove scan input directory ${workspace}: ${errorMessage(cleanupError)}`,
         { cause: error },
       );
     }
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
     const cause =
       error instanceof PluginBootstrapError ? error.cause : undefined;
     if (
@@ -2263,7 +2255,7 @@ export async function createMarketplace(
   signal?: AbortSignal,
 ): Promise<string> {
   try {
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
     const root = await realpath(pluginRoot);
     const marketplace = join(codexHome, "sdk-marketplace");
     const pluginDestination = join(marketplace, "plugins", PLUGIN_NAME);
@@ -2288,7 +2280,7 @@ async function writeMarketplaceManifest(
   marketplace: string,
   signal?: AbortSignal,
 ): Promise<void> {
-  throwIfSignalAborted(signal);
+  throwIfAborted(signal);
   const manifestPath = join(
     marketplace,
     ".agents",
@@ -2304,7 +2296,7 @@ async function writeMarketplaceManifest(
       mode: 0o600,
       signal,
     });
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
     try {
       await rename(temporary, manifestPath);
     } catch (error) {
@@ -2312,7 +2304,7 @@ async function writeMarketplaceManifest(
       const published = await readFile(manifestPath, "utf8").catch(() => null);
       if (published !== MARKETPLACE_MANIFEST) throw error;
     }
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
   } finally {
     await rm(temporary, { force: true });
   }
@@ -2351,8 +2343,7 @@ async function pluginRuntimeProjection(
   const files = new Map<string, ProjectedFile>();
   const path = join(root, ".mcp.json");
   // Keep the source link checks ahead of any configuration read.
-  if (!(await lstat(path).catch(nullIfMissingFileError))?.isFile())
-    return files;
+  if (!(await lstat(path).catch(nullIfMissingFile))?.isFile()) return files;
   const configuration: unknown = JSON.parse(
     await readFile(path, { encoding: "utf8", signal }),
   );
@@ -2485,7 +2476,7 @@ export async function bootstrapPlugin(
     },
   );
   const marketplace = join(codexHome, "sdk-marketplace");
-  throwIfSignalAborted(options.signal);
+  throwIfAborted(options.signal);
   const command =
     options.codexCommand ?? resolveCodexCommand(options.environment);
   const environment = {
@@ -2493,7 +2484,7 @@ export async function bootstrapPlugin(
     CODEX_HOME: codexHome,
   };
   const run = options.runCodex ?? runPluginCommand;
-  const existing = await lstat(marketplace).catch(nullIfMissingFileError);
+  const existing = await lstat(marketplace).catch(nullIfMissingFile);
   if (existing !== null && !existing.isDirectory()) {
     throw new LocalPluginBootstrapError(
       `Codex Security plugin marketplace path must be a directory: ${marketplace}`,
@@ -2545,13 +2536,13 @@ export async function bootstrapPlugin(
     (await readFile(
       join(marketplace, ".agents", "plugins", "marketplace.json"),
       "utf8",
-    ).catch(nullIfMissingFileError)) !== MARKETPLACE_MANIFEST
+    ).catch(nullIfMissingFile)) !== MARKETPLACE_MANIFEST
   ) {
     await writeMarketplaceManifest(marketplace, options.signal);
   }
 
   const config = await readFile(join(codexHome, "config.toml"), "utf8").catch(
-    nullIfMissingFileError,
+    nullIfMissingFile,
   );
   const configuration = parse(config ?? "");
   const registration = asRecord(configuration["marketplaces"])?.[
@@ -2642,24 +2633,24 @@ export async function bootstrapPlugin(
     output = await addPlugin();
   } catch (first) {
     if (!isRolledBackPluginActivation(first)) throw first;
-    throwIfSignalAborted(options.signal);
+    throwIfAborted(options.signal);
     if (!(await isBundledPluginInstaller(command))) throw first;
     // The bundled CLI restored the old cache. A short-lived Windows reader
     // of the new tree can release it before a fresh installation attempt.
     try {
       await delay(100, undefined, { signal: options.signal });
-      throwIfSignalAborted(options.signal);
+      throwIfAborted(options.signal);
       if (!(await matchesSelected(stagedRoot))) {
         throw new LocalPluginBootstrapError(
           "The selected plugin or its marketplace changed before the native installation could be retried.",
           { cause: first },
         );
       }
-      throwIfSignalAborted(options.signal);
+      throwIfAborted(options.signal);
       output = await addPlugin();
       retried = true;
     } catch (second) {
-      throwIfSignalAborted(options.signal);
+      throwIfAborted(options.signal);
       throw isRolledBackPluginActivation(second) ? first : second;
     }
   }
@@ -2688,7 +2679,7 @@ export async function bootstrapPlugin(
   const hasSourceMigration =
     bundledInstaller &&
     (
-      await lstat(migratedCommands(root)).catch(nullIfMissingFileError)
+      await lstat(migratedCommands(root)).catch(nullIfMissingFile)
     )?.isDirectory() === true;
   const nativeCommandMigration = hasSourceMigration
     ? await nativeMigration(installedRoot)
@@ -2742,7 +2733,7 @@ async function verifiedCommandMigration(
   const record = (...fields: (string | number)[]) =>
     digest.update(JSON.stringify(fields)).update("\n");
   async function visit(path: string, name: string): Promise<boolean> {
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
     const metadata = await lstat(path, { bigint: true });
     if (
       metadata.isSymbolicLink() ||
@@ -2784,9 +2775,9 @@ async function verifiedCommandMigration(
     }
     return true;
   }
-  throwIfSignalAborted(signal);
+  throwIfAborted(signal);
   const installation = await lstat(installedRoot, { bigint: true }).catch(
-    nullIfMissingFileError,
+    nullIfMissingFile,
   );
   if (
     !installation?.isDirectory() ||
@@ -2803,16 +2794,16 @@ async function verifiedCommandMigration(
     )
       return;
     const root = await lstat(directory, { bigint: true }).catch(
-      nullIfMissingFileError,
+      nullIfMissingFile,
     );
     if (root && (!root.isDirectory() || !(await visit(directory, "")))) return;
     // Native activation replaces the installed directory even at the same version.
     if (!sameInode(installation, await lstat(installedRoot, { bigint: true })))
       return;
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
     return root ? `sha256:${digest.digest("hex")}` : "absent";
   } catch (error) {
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
     if (
       !["ENOENT", "ENOTDIR", "ELOOP", "EISDIR", "EACCES", "EPERM"].includes(
         nodeErrorCode(error) ?? "",
@@ -2849,7 +2840,7 @@ function pluginContentsMatch(
     const destination =
       path === "." ? installedRoot : join(installedRoot, path);
 
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
     const metadata = fromSource ? await lstat(source) : undefined;
     const installed = await lstat(destination).catch((error: unknown) => {
       const code = nodeErrorCode(error);
@@ -2887,14 +2878,12 @@ function pluginContentsMatch(
       // The installer removes old command output before regenerating it. Resolve
       // its source spelling on volumes that preserve case but ignore it on lookup.
       const commandsPath = join(source, basename(commandDirectory));
-      const original = await lstat(commandsPath).catch(nullIfMissingFileError);
+      const original = await lstat(commandsPath).catch(nullIfMissingFile);
       if (original?.isSymbolicLink()) return false;
       if (original) {
         entries.delete(basename(await realpath(commandsPath)));
       }
-      const commands = await lstat(commandDirectory).catch(
-        nullIfMissingFileError,
-      );
+      const commands = await lstat(commandDirectory).catch(nullIfMissingFile);
       if (commands && !commands.isDirectory()) return false;
       nativeOutputs = commands ? 1 : 0;
     }
@@ -2954,7 +2943,7 @@ export async function pluginMetadata(
 export async function resolvePluginPython(
   options: PluginPythonOptions = {},
 ): Promise<string> {
-  throwIfSignalAborted(options.signal);
+  throwIfAborted(options.signal);
   const environment = options.environment ?? process.env;
   const inherited =
     options.configuredPath === undefined
@@ -2994,7 +2983,7 @@ export async function resolvePluginPython(
         environment,
         roots,
       );
-      throwIfSignalAborted(options.signal);
+      throwIfAborted(options.signal);
       if (selected) return selected.executable;
     }
   }
@@ -3360,7 +3349,7 @@ export async function copyPluginTree(
       recursive: true,
       force: false,
       filter: async (path) => {
-        throwIfSignalAborted(signal);
+        throwIfAborted(signal);
         const metadata = await lstat(path);
         if (
           (!metadata.isDirectory() && !metadata.isFile()) ||
@@ -3370,7 +3359,7 @@ export async function copyPluginTree(
             `Plugin contains an unsafe source path: ${path}`,
           );
         }
-        throwIfSignalAborted(signal);
+        throwIfAborted(signal);
         return true;
       },
     });
@@ -3389,7 +3378,7 @@ async function readExactly(
   const buffer = Buffer.alloc(length);
   let offset = 0;
   while (offset < length) {
-    throwIfSignalAborted(signal);
+    throwIfAborted(signal);
     const { bytesRead } = await promisify(readCallback)(
       fd,
       buffer,
@@ -3468,13 +3457,13 @@ export async function resolveParentTraversal(
   const before =
     parts.slice(0, parent).join(sep) || (isAbsolute(path) ? sep : ".");
   const directory = await resolveParentTraversal(before, { allowMissing });
-  if (allowMissing && !(await lstat(directory).catch(nullIfMissingFileError)))
+  if (allowMissing && !(await lstat(directory).catch(nullIfMissingFile)))
     return join(dirname(directory), ...parts.slice(parent + 1));
 
   const physical = dirname(await realpath(directory));
   const prefix = parts.slice(0, parent + 1).join(sep);
   const check =
-    allowMissing && !(await stat(prefix).catch(nullIfMissingFileError))
+    allowMissing && !(await stat(prefix).catch(nullIfMissingFile))
       ? `${directory}${sep}..`
       : prefix;
   if (!(await sameFile(check, physical)))
@@ -3533,15 +3522,6 @@ function nodeErrorCode(error: unknown): string | undefined {
   return isRecord(error) && typeof error["code"] === "string"
     ? error["code"]
     : undefined;
-}
-
-function throwIfSignalAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) throw abortReason(signal);
-}
-
-function nullIfMissingFileError(error: unknown): null {
-  if (nodeErrorCode(error) === "ENOENT") return null;
-  throw error;
 }
 
 /** @internal */

@@ -1,38 +1,10 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, constants, existsSync, lstatSync } from "node:fs";
+import { constants, existsSync, lstatSync } from "node:fs";
 import { mkdir, open } from "node:fs/promises";
 import { sep } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
-import { openSqliteDatabase, sqliteBusy } from "../sqlite";
+import { withSqliteLock } from "../sqlite";
 import { requireUuid } from "./scan-owner";
-
-// Use a separate SQLite file per scan so an asynchronous publication can
-// hold an OS lock without blocking unrelated workbench database writes.
-// Closing the connection (including process termination) releases the lock.
-async function withSqliteLock<T>(path: string, action: () => T | Promise<T>) {
-  const entry = lstatSync(path, { throwIfNoEntry: false });
-  if (entry && (!entry.isFile() || entry.nlink !== 1))
-    throw new Error("Scan completion lock must be a regular, unshared file.");
-  const guard = openSqliteDatabase(path);
-  try {
-    if (process.platform !== "win32") chmodSync(path, 0o600);
-    guard.exec("PRAGMA busy_timeout = 0");
-    for (;;) {
-      try {
-        guard.exec("BEGIN EXCLUSIVE");
-        break;
-      } catch (error) {
-        if (!sqliteBusy(error)) throw error;
-        // A caller in this same event loop may be holding the lock.
-        await delay(50);
-      }
-    }
-    return await action();
-  } finally {
-    guard.close();
-  }
-}
 
 /** Acquire the per-scan completion lock before entering a transaction. */
 export async function withScanCompletionLock<T>(
@@ -46,9 +18,13 @@ export async function withScanCompletionLock<T>(
   if (!lstatSync(directory).isDirectory())
     throw new Error("Expected a non-symlink scan lock directory.");
   const path = `${directory}${sep}${id}.lock`;
+  const lock = `${path}.sqlite`;
+  const entry = lstatSync(lock, { throwIfNoEntry: false });
+  if (entry && (!entry.isFile() || entry.nlink !== 1))
+    throw new Error("Scan completion lock must be a regular, unshared file.");
   // Coordinate across hosts and containers even when only one has flock.
   // Also honor the previous lock on Linux for callers still using it.
-  return withSqliteLock(`${path}.sqlite`, () =>
+  return withSqliteLock(lock, () =>
     process.platform === "linux" && existsSync("/usr/bin/flock")
       ? withFlock(path, action)
       : action(),

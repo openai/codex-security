@@ -167,9 +167,7 @@ export async function findingAction(
       else if (prepared) {
         requireOpen(database, id);
         prepared(time);
-      } else if (!updateClaim(database, scanId, command, request, time)) {
-        throw new Error("Unknown remediation claim action.");
-      }
+      } else updateClaim(database, scanId, command, request, time);
 
       // Render before commit. A context failure must leave no partial decision.
       const selected = "status" in request || worker ? id : undefined;

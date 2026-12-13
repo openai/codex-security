@@ -1,11 +1,11 @@
 import type { DatabaseSync } from "node:sqlite";
-import { sortedJson } from "../helpers/json";
+import { asciiJson } from "../helpers/json";
 import { readCompletionFile } from "./completion-binding";
 
-// Include historical receipts with ASCII escapes, spaces and a final newline.
+// Historical receipts allow a space after each colon and comma, then a newline.
 function maximumLength(scanId: string, repository: string) {
-  const count = BigInt(Number.MAX_SAFE_INTEGER);
-  return sortedJson({ scanId, repository, count }).length + 1;
+  const count = Number.MAX_SAFE_INTEGER;
+  return asciiJson({ scanId, repository, count }).length + 6;
 }
 
 export function scopeCount(db: DatabaseSync, id: string, dir: string) {
