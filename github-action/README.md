@@ -588,9 +588,11 @@ for VM setup and requirements for self-hosted runners and job containers.
 
 Install npm outside the checkout. The Action searches the runner's `PATH`,
 skipping checkout directories and symlinks that point npm or Node into the
-checkout. The development lock still pins CLI 0.6.0, which also needs Python
-3.11 or later on the runner. GitHub-hosted Ubuntu 24.04 supplies it. The
-release workflow updates the lock after verifying the published CLI.
+checkout. The development lock still pins CLI 0.6.0. For releases with the
+legacy database helper the Action checks for Python 3.11 or later outside
+the checkout and preserves the runner's library path. GitHub-hosted Ubuntu
+24.04 supplies Python. The release workflow updates the lock after verifying
+the published CLI. Node-only releases skip interpreter discovery.
 The runner's process tracking marker is retained by the scan coordinator and Deep Scan workers.
 See [inference providers](#inference-providers) for the environment variables
 to pass to the scan step.
