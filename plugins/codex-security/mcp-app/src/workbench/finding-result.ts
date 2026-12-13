@@ -1,3 +1,4 @@
+import { iterateRows } from "./sqlite-rows";
 import type { DatabaseSync } from "node:sqlite";
 import { parseJson } from "../helpers/json";
 import { truncateUtf8 } from "../helpers/source-preview";
@@ -62,7 +63,7 @@ export function renderFindings(
     const details = boundedFindingDetails(row.details_json);
     const locations = [];
     const citations: Location[] = [];
-    for (const site of sites.iterate(row.id)) {
+    for (const site of iterateRows(sites, [row.id])) {
       const location = parseJson(String(site.location)) as Location;
       const path = truncateUtf8(location.path, 2048);
       if (path === location.path) citations.push(location);
