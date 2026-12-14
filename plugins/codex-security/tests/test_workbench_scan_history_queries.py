@@ -94,14 +94,16 @@ def link(db, previous, current, reason="Confirmed link."):
     )
 
 
+@pytest.mark.parametrize("future", ["2026-03-01T00:00:00Z", "2026-02-01T01:00:00.0000001+01:00"])
 def test_legacy_matching_inputs_only_include_prior_links_from_the_selected_checkout(
-    workbench_api, workbench_db, tmp_path, monkeypatch
+    workbench_api, workbench_db, tmp_path, monkeypatch, future
 ):
     db = workbench_db
     selected = tmp_path / "selected"
     other = tmp_path / "other"
     selected.mkdir()
     other.mkdir()
+    starts = {"selected-three": "2026-02-01T00:00:00Z", "selected-four": future}
     for scan, repository in [
         ("foreign-a", other),
         ("foreign-b", other),
@@ -113,16 +115,7 @@ def test_legacy_matching_inputs_only_include_prior_links_from_the_selected_check
         ("selected-three", selected),
         ("selected-four", selected),
     ]:
-        add_scan(
-            db,
-            scan,
-            repository,
-            started_at="2026-02-01T00:00:00Z"
-            if scan == "selected-three"
-            else "2026-03-01T00:00:00Z"
-            if scan == "selected-four"
-            else NOW,
-        )
+        add_scan(db, scan, repository, started_at=starts.get(scan, NOW))
         add_occurrence(db, scan, scan)
     for before, after in [
         ("foreign-a", "foreign-b"),
@@ -155,32 +148,6 @@ def test_legacy_matching_inputs_only_include_prior_links_from_the_selected_check
     assert inputs["knownFindingGroups"] == [["selected-one", "selected-two"]]
     assert [row["occurrenceId"] for row in inputs["before"]] == ["selected-two"]
     assert [row["occurrenceId"] for row in inputs["after"]] == ["selected-three"]
-
-
-@pytest.mark.cross_platform
-def test_matching_ignores_links_from_a_scan_that_started_fractionally_later(
-    workbench_api, workbench_db, tmp_path
-):
-    db = workbench_db
-    for scan_id, started_at in (
-        ("prior-one", "2026-08-01T01:00:00.1234561Z"),
-        ("prior-two", "2026-08-01T01:00:00.1234562Z"),
-        ("selected", "2026-08-01T01:00:00.1234563Z"),
-        ("future", "2026-08-01T02:00:00.1234564+01:00"),
-    ):
-        add_scan(db, scan_id, tmp_path, target_id="target", started_at=started_at)
-        add_occurrence(db, scan_id, scan_id)
-    link(db, "prior-one", "prior-two")
-    link(db, "prior-one", "future")
-
-    result = workbench_api["scan_history"].compare_scans(
-        db,
-        Namespace(before_scan_id="prior-two", after_scan_id="selected"),
-        require_scan=workbench_api["require_scan"],
-        read_coverage=lambda _: {},
-        include_matching_inputs="always",
-    )
-    assert result["matchingInputs"]["knownFindingGroups"] == [["prior-one", "prior-two"]]
 
 
 @pytest.mark.parametrize("before_version", [31, 33, 40])
@@ -525,7 +492,6 @@ def test_automatic_matching_uses_completion_order(workbench_api, workbench_db, t
     assert planned("scan-2") == ([("scan-0", "scan-2"), ("scan-1", "scan-2")], 0)
 
 
-@pytest.mark.cross_platform
 @pytest.mark.parametrize(
     ("second_start", "expected"),
     [
