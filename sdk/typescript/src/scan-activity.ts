@@ -179,7 +179,7 @@ function unwrapCommand(command: string) {
     return { text: powershell[4]! };
   }
   const match =
-    /^((?:\/(?:usr\/)?bin\/)?(?:zsh|bash|sh))\s+(\S+)\s+(["'].*)$/su.exec(
+    /^((?:\/(?:usr\/)?bin\/)?(?:zsh|bash|sh))\s+(?:-[a-bd-zA-Z]+\s+)*(\S+)\s+(["'].*)$/su.exec(
       normalized,
     );
   if (match === null || !hasCommandFlag(match[1]!, match[2]!))

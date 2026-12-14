@@ -263,6 +263,7 @@ describe("scan activity", () => {
     const script = "cat /repo/my\\ file.ts";
     const expected = { description: script, paths: ["my file.ts"] };
     expect(command(`/bin/bash -Euc '${script}'`)).toMatchObject(expected);
+    expect(command(`bash -E -uc '${script}'`)).toMatchObject(expected);
     expect(command(`zsh -cEoNoRcs '${script}'`)).toMatchObject(expected);
     expect(call("exec_command", { cmd: `sh -Cec '${script}'` })).toMatchObject(
       expected,
