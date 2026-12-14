@@ -298,14 +298,12 @@ async function discoverGitHubRepositories(
         revision: repository.defaultBranchRef.target.oid.toLowerCase(),
       });
     }
-    if (!connection.pageInfo.hasNextPage) break;
+    if (!connection.pageInfo.hasNextPage) return repositories;
     cursor = connection.pageInfo.endCursor;
     if (!cursor || cursors.has(cursor))
       throw new Error("GitHub returned invalid repository pagination.");
     cursors.add(cursor);
   }
-
-  return repositories;
 }
 
 function repositoryId(fullName: string): string {

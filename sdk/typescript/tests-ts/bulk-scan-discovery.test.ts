@@ -330,11 +330,11 @@ describe("bulk scan repository discovery", () => {
     async (_, cursors) => {
       const root = await temporaryDirectory();
       const { dependencies, repositories } = wizard(root);
-      for (const cursor of cursors) {
-        const result = page(["acme/one"], cursor);
-        result.pageInfo.hasNextPage = true;
-        repositories.mockImplementationOnce(() => result);
-      }
+      for (const endCursor of cursors)
+        repositories.mockReturnValueOnce({
+          ...page(["acme/one"]),
+          pageInfo: { hasNextPage: true, endCursor },
+        });
       await expect(runBulkScanWizard(dependencies)).rejects.toThrow(
         "GitHub returned invalid repository pagination",
       );
