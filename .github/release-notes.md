@@ -68,6 +68,7 @@
 - reject config counts beyond the SDK's safe integers ([#2807](https://github.com/openai/codex-security/pull/2807))
 - identify inventory read errors during budget recovery ([#2620](https://github.com/openai/codex-security/pull/2620))
 - count remediation patch changes inside file hunks ([#2629](https://github.com/openai/codex-security/pull/2629))
+- identify replaced checkout parents on Windows ([#3607](https://github.com/openai/codex-security/pull/3607))
 
 </details>
 
