@@ -337,6 +337,28 @@ describe("bulk scan repository discovery", () => {
     },
   );
 
+  test.each([
+    ["missing", [null]],
+    ["empty", [""]],
+    ["cyclic", ["first", "second", "first"]],
+  ] as const)(
+    "stops before writing an inventory when the repository cursor is %s",
+    async (_, cursors) => {
+      const root = await temporaryDirectory();
+      const { dependencies, repositories } = wizard(root);
+      for (const endCursor of cursors)
+        repositories.mockReturnValueOnce({
+          ...page(["acme/one"]),
+          pageInfo: { hasNextPage: true, endCursor },
+        });
+      await expect(runBulkScanWizard(dependencies)).rejects.toThrow(
+        "GitHub returned invalid repository pagination",
+      );
+      expect(repositories).toHaveBeenCalledTimes(cursors.length);
+      expect(await readdir(root)).toEqual([]);
+    },
+  );
+
   test("requires an interactive terminal and honors cancellation", async () => {
     const root = await temporaryDirectory();
     const { dependencies, prompt, createGitHub } = wizard(root);
