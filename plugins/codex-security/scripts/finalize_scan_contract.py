@@ -2870,8 +2870,8 @@ def finding_candidate_id(finding: dict[str, Any]) -> str | None:
     )
 
 
-def _csv_candidate_id(finding: dict[str, Any]) -> str | None:
-    # Preserve literal CSV metadata, such as FEFF, that is not a canonical identity.
+def csv_candidate_id(finding: dict[str, Any]) -> str | None:
+    """Prefer a canonical candidate ID, with a fallback to literal CSV metadata."""
     return finding_candidate_id(finding) or next(
         (
             value
@@ -2913,7 +2913,7 @@ def build_csv_projection(findings: dict[str, Any], coverage: dict[str, Any]) -> 
             (
                 csv_cell(finding["occurrenceId"]),
                 csv_cell(finding["findingId"]),
-                *((csv_cell(_csv_candidate_id(finding)),) if deep_scan else ()),
+                *((csv_cell(csv_candidate_id(finding)),) if deep_scan else ()),
                 csv_cell(finding["title"]),
                 csv_cell(finding["summary"]),
                 csv_cell(finding["severity"]["level"]),
