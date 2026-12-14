@@ -372,6 +372,68 @@ export function inlineToml(value: JsonValue): string {
   return stringify({ value }).slice("value = ".length).trim();
 }
 
+/**
+ * Explicit policy names accepted by the native Codex CLI configuration
+ * resolver, plus granular policy tables such as
+ * `{ granular: { sandbox_approval: false, rules: false } }`.
+ * Verified against codex 0.175.0 ("Expected `untrusted`, `on-request`,
+ * `never`, or a granular policy.").
+ * @internal
+ */
+export const APPROVAL_POLICY_NAMES = [
+  "untrusted",
+  "on-request",
+  "never",
+] as const;
+
+function approvalPolicyLabel(context: { profile: unknown }): string {
+  return context.profile == null
+    ? ""
+    : ` in the selected profile ${inspect(context.profile)}`;
+}
+
+/**
+ * Validate explicitly configured `approval_policy` values when the
+ * configuration is loaded, instead of silently falling back to the scan
+ * default. Omitted values keep the default and valid values keep their
+ * precedence; only explicit unrecognized values are rejected.
+ *
+ * Checks the root setting and the selected profile's setting. Unselected
+ * profiles are ignored, matching the existing precedence rules.
+ *
+ * @throws {ConfigurationError} naming the invalid field and profile.
+ * @internal
+ */
+export function validateApprovalPolicyConfiguration(
+  config: Readonly<JsonObject>,
+): void {
+  const reject = (value: JsonValue, context: { profile: unknown }): never => {
+    throw new ConfigurationError(
+      `Invalid approval policy${approvalPolicyLabel(context)}: ` +
+        `approval_policy=${inspect(value)} is not a valid policy. ` +
+        `Expected one of ${APPROVAL_POLICY_NAMES.map((name) => inspect(name)).join(", ")} or a granular policy table.`,
+    );
+  };
+  const check = (
+    value: JsonValue | undefined,
+    context: { profile: unknown },
+  ): void => {
+    if (value === undefined || value === null) return;
+    if (isObject(value)) return; // granular policy table
+    if (
+      typeof value === "string" &&
+      APPROVAL_POLICY_NAMES.includes(
+        value as (typeof APPROVAL_POLICY_NAMES)[number],
+      )
+    )
+      return;
+    reject(value, context);
+  };
+  check(config["approval_policy"], { profile: undefined });
+  const profile = selectedScanProfile(config);
+  check(profile?.["approval_policy"], { profile: config["profile"] });
+}
+
 export function scanApprovalPolicy(
   config: Readonly<JsonObject>,
   onWarning?: (warning: string) => void,
