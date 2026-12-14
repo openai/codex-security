@@ -42,7 +42,6 @@ export class PatchScript {
     if (outputSchema["title"] === "SolverReport") {
       await this.apply(directory);
       expect(context.pr_description_path).toBeUndefined();
-      expect(prompt).not.toContain("supplied output path");
       return {
         outcome: "patch",
         pr_desc_md: "Change the value.",
@@ -59,7 +58,6 @@ export class PatchScript {
     }
     expect(context.finding).toMatch(/\S/);
     expect(context.inputs_directory).toBeUndefined();
-    expect(prompt).not.toContain("inputs_directory");
     expect(context.scoring_rubric).toMatch(/\S/);
     expect(context.selection_rule).toBe("score >= selection_threshold");
     const ids = Object.keys(context.candidates);

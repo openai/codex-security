@@ -1559,3 +1559,32 @@ test("resume after an interrupted commit refuses a branch moved locally", async 
   expect(resumed.result.error.message).toContain("branch has changed");
   expect(git(f.repository, "ls-remote", "origin")).toBe("");
 });
+
+test.each([true, false])(
+  "mixed first-round reports follow the judge verdict (%p) and replay without turns",
+  async (confirmed) => {
+    const f = await fixture();
+    f.script.scores = [6, 6, 6];
+    f.script.confirmExistingFix = confirmed;
+    let solvers = 0;
+    const runCodex: Run = async (args, output) => {
+      if (
+        output!.appServer!.patchSchema!["title"] === "SolverReport" &&
+        ++solvers === 1
+      )
+        return reportFixed(output!);
+      return f.codex(args, output);
+    };
+    const run = () => f.cli([...parallel, "--allow-no-patch"], { runCodex });
+    const first = await run();
+    expect(first.exitCode, first.stderr).toBe(confirmed ? 0 : 1);
+    expect(first.result.patches[0]).toMatchObject(
+      confirmed
+        ? { status: "already_fixed", rounds: 1 }
+        : { status: "failed", rounds: 3 },
+    );
+    expect(f.turns).toHaveLength(confirmed ? 6 : 16);
+    expect((await run()).result).toEqual(first.result);
+    expect(f.turns).toHaveLength(confirmed ? 6 : 16);
+  },
+);
