@@ -6,7 +6,7 @@ from contextlib import closing
 from datetime import datetime
 
 import pytest
-from test_workbench_scan_usage import _append, _rollout, _token_event, _tokens
+from test_workbench_scan_usage import _append, _response_event, _rollout, _token_event, _tokens
 from test_workbench_scan_usage import deep as deep
 
 
@@ -123,7 +123,17 @@ def test_legacy_matching_receipt_does_not_date_a_first_rollout(deep, save_first,
 @pytest.mark.parametrize("save_first", [False, True])
 @pytest.mark.parametrize("save_replay", [False, True])
 @pytest.mark.parametrize(
-    "case", ["sdk", "worker-b", "parent", "sibling", "replaced-a", "fresh-a", "new-parent"]
+    "case",
+    [
+        "sdk",
+        "worker-b",
+        "parent",
+        "sibling",
+        "sibling-repeat",
+        "replaced-a",
+        "fresh-a",
+        "new-parent",
+    ],
 )
 def test_legacy_complete_coverage_dates_only_the_latest_rollout(
     deep, save_first, save_replay, case
@@ -147,17 +157,25 @@ def test_legacy_complete_coverage_dates_only_the_latest_rollout(
         "worker-b", [_token_event(worker_at, 150, writes=None)], parent="scan-parent"
     )
     deep.receipt("worker-b", _tokens(150, writes=None), attempt=2, delay=2)
-    if case == "sibling":
-        deep.write_rollout(
+    if case in ("sibling", "sibling-repeat"):
+        sibling = deep.write_rollout(
             "worker-c", [_token_event(deep.at(2), 150, writes=None)], parent="scan-parent"
         )
-        deep.receipt("worker-c", _tokens(150, writes=None), attempt=3, delay=1)
+        deep.receipt(
+            "worker-c",
+            _tokens(150, writes=None),
+            attempt=3,
+            delay=2 if case == "sibling-repeat" else 1,
+        )
     usage = deep.fail()["scan"]["usage"]
     assert usage["coverage"] == "complete"
     assert usage["source"] == "codex_runtime"
     _save_runtime_usage(deep, usage)
     if save_first:
         assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == a_reads
+
+    if case == "sibling-repeat":
+        _append(sibling, _token_event(deep.at(3), 150, writes=None))
 
     # Neither of these reports existed at the saved time.
     if case in ("replaced-a", "fresh-a"):
@@ -185,7 +203,9 @@ def test_legacy_complete_coverage_dates_only_the_latest_rollout(
     for at in (deep.at(1), deep.at(4 if case == "fresh-a" else 3)):
         _append(path, _token_event(at, 150, cached_input_tokens=140, writes=None))
         retry = deep.fail()["scan"]["usage"]
-        assert retry["totalTokens"] == parent_tokens + (450 if case == "sibling" else 300)
+        assert retry["totalTokens"] == parent_tokens + (
+            450 if case in ("sibling", "sibling-repeat") else 300
+        )
         assert retry["cachedInputTokens"] == (140 if at > worker_at else 0)
 
 
@@ -239,10 +259,10 @@ def test_legacy_retry_keeps_the_native_split_when_worker_totals_match(deep, b_re
             assert deep.stored_cost()["rolloutTimes"]["thread:worker-c"] == deep.at(3).isoformat()
 
 
-@pytest.mark.parametrize("correct_c", [False, True])
+@pytest.mark.parametrize("report", ["stale", "repeat", "correction"])
 @pytest.mark.parametrize("save_replay", [False, True])
 @pytest.mark.parametrize("delay", [1, 3])
-def test_legacy_retry_dates_each_worker_after_a_replay(deep, save_replay, delay, correct_c):
+def test_legacy_retry_dates_each_worker_after_a_replay(deep, save_replay, delay, report):
     deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])
     deep.write_rollout(
         "worker-a", [_token_event(deep.started_at, 150, writes=None)], parent="scan-parent"
@@ -260,17 +280,19 @@ def test_legacy_retry_dates_each_worker_after_a_replay(deep, save_replay, delay,
         )
     _save_runtime_usage(deep, deep.fail()["scan"]["usage"])
 
-    # B's stale decrease offsets C's increase. Accept the increase only if
-    # C corrected its count after the saved report.
+    # A repeat on C cannot validate B's stale decrease. A correction on C
+    # changes only its own count.
     paths["worker-b"] = _rollout(
         deep.target.parent,
         "worker-b",
         [_token_event(deep.started_at, 150, writes=None)],
         parent_thread_id="scan-parent",
     )
-    if correct_c:
+    corrected_reads = 140 if report == "correction" else 0
+    if report != "stale":
         _append(
-            paths["worker-c"], _token_event(deep.at(3), 150, cached_input_tokens=140, writes=None)
+            paths["worker-c"],
+            _token_event(deep.at(3), 150, cached_input_tokens=corrected_reads, writes=None),
         )
     else:
         _rollout(
@@ -279,7 +301,7 @@ def test_legacy_retry_dates_each_worker_after_a_replay(deep, save_replay, delay,
             [_token_event(deep.started_at, 150, cached_input_tokens=140, writes=None)],
             parent_thread_id="scan-parent",
         )
-    expected = 280 if correct_c else 140
+    expected = 140 + corrected_reads
     if save_replay:
         assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == expected
     _append(
@@ -291,7 +313,45 @@ def test_legacy_retry_dates_each_worker_after_a_replay(deep, save_replay, delay,
         assert retry["cachedInputTokens"] == expected
         counts = deep.stored_cost()["rolloutCounts"]
         assert counts["thread:worker-b"]["cachedInputTokens"] == 140
-        assert counts["thread:worker-c"]["cachedInputTokens"] == (140 if correct_c else 0)
+        assert counts["thread:worker-c"]["cachedInputTokens"] == corrected_reads
+
+
+@pytest.mark.parametrize("decrease", [False, True])
+def test_legacy_retry_uses_the_accepted_count_before_a_response(deep, decrease):
+    deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])
+    deep.write_rollout(
+        "worker-a", [_token_event(deep.started_at, 150, writes=None)], parent="scan-parent"
+    )
+    deep.receipt("worker-a", _tokens(150, writes=0), delay=1)
+    deep.write_rollout(
+        "worker-b", [_token_event(deep.at(2), 150, writes=None)], parent="scan-parent"
+    )
+    deep.receipt("worker-b", _tokens(150, writes=None), attempt=2, delay=2)
+    # A decrease in a cumulative snapshot leaves the previous 140 reads intact.
+    path = deep.write_rollout(
+        "worker-c",
+        [
+            _token_event(deep.at(1), 150, cached_input_tokens=140, writes=0),
+            _token_event(deep.at(2), 150, cached_input_tokens=0 if decrease else 140, writes=0),
+        ],
+        parent="scan-parent",
+    )
+    deep.receipt("worker-c", _tokens(150, cached_input_tokens=140, writes=0), attempt=3, delay=1)
+    usage = deep.fail()["scan"]["usage"]
+    assert usage["cachedInputTokens"] == 140
+    _save_runtime_usage(deep, usage)
+
+    _rollout(
+        deep.target.parent,
+        "worker-b",
+        [_token_event(deep.started_at, 150, cached_input_tokens=140, writes=None)],
+        parent_thread_id="scan-parent",
+    )
+    _append(path, _response_event(deep.at(3), "worker-c", "only", 150, 0))
+    for _ in range(2):
+        retry = deep.fail()["scan"]["usage"]
+        assert retry["totalTokens"] == 550
+        assert retry["cachedInputTokens"] == 0
 
 
 @pytest.mark.parametrize("save_first", [False, True])

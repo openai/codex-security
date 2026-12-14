@@ -1705,6 +1705,11 @@ def _read_rollout_usage(
             and (completed_turn_id is None or turn_id != completed_turn_id)
         )
 
+    def remember_count(at: datetime) -> None:
+        if legacy is not None:
+            turn = response_usage if response_usage is not None else legacy_usage
+            legacy.record(session.thread_id, at, total, turn)
+
     with _rollout_lines(session.path, verify_end=True) as source:
         for line_number, raw_line in enumerate(source, start=1):
             if not raw_line.endswith(b"\n"):
@@ -1917,6 +1922,7 @@ def _read_rollout_usage(
                     ):
                         open_turns.intersection_update({current_turn_id})
                         closed_turns.difference_update(failed_turns - {current_turn_id})
+                remember_count(timestamp)
                 continue
             if event.get("type") != "event_msg" or payload.get("type") != "token_count":
                 continue
@@ -1981,11 +1987,10 @@ def _read_rollout_usage(
                 continue
             if completed_turn_id is not None and current_turn_id == completed_turn_id:
                 completed_turn_measured = True
-            if legacy is not None and timestamp == legacy.at:
-                legacy.snapshots[f"thread:{session.thread_id}"] = snapshot
             result.record_snapshot(timestamp, snapshot, legacy_usage, delta, reset=reset)
             delta["totalTokens"] = delta["inputTokens"] + delta["outputTokens"]
             if delta["totalTokens"] <= 0 and not refines_classification:
+                remember_count(timestamp)
                 continue
             cache_write_capacity = (
                 _uncached_input(legacy_usage) + delta["inputTokens"]
@@ -2025,6 +2030,7 @@ def _read_rollout_usage(
                 delta["reasoningOutputTokens"], delta["outputTokens"]
             )
             _add_token_usage(legacy_usage, delta)
+            remember_count(timestamp)
 
     _add_token_usage(total, response_usage if response_usage is not None else legacy_usage)
     result.finish_turn(response_usage)

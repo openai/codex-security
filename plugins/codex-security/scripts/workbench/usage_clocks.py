@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from functools import cached_property
 from typing import Any, Iterator, Mapping
 
 from workbench_target_state import _timestamp_ns
@@ -576,6 +577,30 @@ class LegacyUsage:
     receipts: dict[str, WorkerReceipt] = field(default_factory=dict)
     snapshots: dict[str, dict[str, int]] = field(default_factory=dict)
 
+    @cached_property
+    def matches(self) -> dict[tuple[str, tuple[int, ...]], datetime | None]:
+        # Receipts are loaded before rollouts. Only track counts that could
+        # explain the saved time, regardless of the length of the rollout.
+        return {
+            (receipt.thread, _breakdown(receipt.tokens)): None
+            for receipt in self.receipts.values()
+            if receipt.observed == self.at
+        }
+
+    def record(
+        self, thread: str, at: datetime, total: dict[str, int], turn: dict[str, int]
+    ) -> None:
+        if self.at is None or at > self.at:
+            return
+        counts = total.copy()
+        _add_token_usage(counts, turn)
+        if at == self.at:
+            self.snapshots[f"thread:{thread}"] = counts
+        else:
+            key = thread, _breakdown(counts)
+            if key in self.matches and self.matches[key] is None:
+                self.matches[key] = at
+
 
 def _legacy_receipt_clocks(
     legacy: LegacyUsage,
@@ -646,6 +671,7 @@ def _legacy_receipt_clocks(
         native_time = complete_coverage and latest not in candidates.values()
         # An unchanged parent or sibling can already explain the saved
         # time. Do not copy it to a worker with an earlier matching report.
+        date_earlier_match = False
         keep_split = False
         if native_time:
             at_saved_time = {
@@ -664,14 +690,14 @@ def _legacy_receipt_clocks(
             if len(candidates) == 1:
                 (winner,) = candidates
                 at_saved_time.pop(winner, None)
-            native_time = parents.isdisjoint(at_saved_time) and not any(
+            date_earlier_match = parents.isdisjoint(at_saved_time) and not any(
                 at_saved_time.get(f"thread:{thread}") == counts
                 for thread, (counts, _) in best.items()
             )
             # Different splits can explain the saved count only if an original
             # worker still reports at that time. A new worker or a later
             # correction must not cancel a stale change on another worker.
-            if native_time and any(f"thread:{thread}" in at_saved_time for thread in best):
+            if date_earlier_match and any(f"thread:{thread}" in at_saved_time for thread in best):
                 replay = {**_empty_token_usage(), "threadCount": 0}
                 for thread in best:
                     event = events.get(f"thread:{thread}")
@@ -692,7 +718,18 @@ def _legacy_receipt_clocks(
             ):
                 continue
             if not _preserves_sdk_count(event.counts, counts):
+                # A sibling may explain the saved time, but its later repeat
+                # cannot validate a conflicting older count on this worker.
                 if native_time and observed == latest:
+                    # If the worker already matched before its correction and
+                    # a sibling supplied the time, that correction is newer.
+                    match = legacy.matches.get((thread, _breakdown(counts)))
+                    if (
+                        not date_earlier_match
+                        and match is not None
+                        and _timestamp_ns(match.isoformat()) < _timestamp_ns(event.at)
+                    ):
+                        continue
                     if not keep_split:
                         retained[key] = RolloutEvent(updated_at, counts)
                     continue
@@ -700,7 +737,7 @@ def _legacy_receipt_clocks(
             # A higher write minimum fills in the saved read. An exact match
             # can be the first native report if the SDK could have won.
             if observed == latest and (
-                native_time
+                date_earlier_match
                 or event.counts["cacheWriteInputTokens"] > counts["cacheWriteInputTokens"]
             ):
                 retained[key] = event.confirmed(updated_at, None)
