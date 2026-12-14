@@ -262,24 +262,20 @@ export function snykFileRepositories(input: unknown) {
 /** @internal Read vendor evidence for the local and Cloud import entrypoints. */
 export async function readExternalFindings(
   path: string,
-  options: ExternalFindingsReaderOptions & { repository?: string },
+  options: ExternalFindingsReaderOptions,
   target: ExternalImportTarget = "cloud",
   references: readonly ExternalSourceRepository[] = [],
+  checkout?: string,
 ): Promise<ReadExternalFindings> {
-  const { provider } = options;
+  const { provider, sourceRepositoryUrl } = options;
   if (isLocalOnly(provider)) {
     if (target === "cloud") requireCloudReader(options);
     const { read } = LOCAL_ONLY_PROVIDERS[provider];
     return {
-      findings: await read(
-        path,
-        options.sourceRepositoryUrl,
-        references,
-        options.repository,
-      ),
+      findings: await read(path, sourceRepositoryUrl, references, checkout),
     };
   }
-  const url = options.sourceRepositoryUrl ?? "";
+  const url = sourceRepositoryUrl ?? "";
   if (provider === "sonar") {
     const findings = await readSonarFindings(path, url, target);
     const binding = findings.report?.["repositoryUrl"];

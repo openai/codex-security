@@ -61,17 +61,15 @@ async function modelLocator(
     );
   const path = posix.normalize(input);
   const entry = await checkoutEntry(checkout, path);
-  if (!entry)
+  if (!entry?.isFile() && !entry?.isDirectory())
     throw new CodexSecurityError(
-      "ModelScan input is outside or missing from the checkout.",
+      "ModelScan input must be a file or directory inside the checkout.",
     );
   const filename = entry.isFile() ? posix.basename(path) : undefined;
   const files = new Map<string, ModelFile>();
   return async (source: unknown) => {
     // ModelScan writes archive:member. Either component may itself contain colons.
     const name = sourcePath(source);
-    let file = files.get(name);
-    if (file) return file;
     if (rooted(name))
       throw new CodexSecurityError("ModelScan sources must be relative paths.");
     if (filename) {
@@ -81,6 +79,8 @@ async function modelLocator(
         );
       return { path, member: name.slice(filename.length + 1) || null };
     }
+    let file = files.get(name);
+    if (file) return file;
     for (const { index } of name.matchAll(/:|$/gu)) {
       const part = name.slice(0, index);
       if (process.platform === "win32" && part.includes(":")) break;
@@ -129,9 +129,7 @@ export async function readModelScanFindings(
     modelscan_version: text(summary["modelscan_version"]),
     input_path: summary["input_path"],
   };
-  const issues = array(document["issues"], "ModelScan issues").map((issue) =>
-    record(issue, "ModelScan issue"),
-  );
+  const issues = array(document["issues"], "ModelScan issues");
   const scanned = asRecord(summary["scanned"])?.["total_scanned"];
   const errors = optionalArray(document["errors"], "ModelScan errors");
   // ModelScan exits 3 when it scanned nothing, even if errors is empty.
@@ -152,7 +150,7 @@ export async function readModelScanFindings(
   const rows = [];
   // Identical findings occur for repeated Keras Lambda layers.
   for (const group of Map.groupBy(issues, canonicalJson).values()) {
-    const issue = group[0]!;
+    const issue = record(group[0], "ModelScan issue");
     const file = await locate(issue["source"]);
     rows.push({ issue, ...file, occurrences: group.length });
   }
