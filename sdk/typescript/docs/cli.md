@@ -1304,7 +1304,7 @@ CODEX_SECURITY_ENABLE_REMOTE_SEVERITY_RUBRIC=1 codex-security scan .
 codex-security scan . --mode deep --rubric ./severity.md
 ```
 
-An explicit Markdown file takes precedence and skips the lookup, even when
+An explicit UTF-8 Markdown file takes precedence and skips the lookup, even when
 opted in. The SDK accepts `rubricPath` or a `severityRubric` snapshot with
 `markdown`, a positive integer `revision`, and the SHA-256 of the exact UTF-8
 Markdown. A supplied snapshot takes precedence over a file.
