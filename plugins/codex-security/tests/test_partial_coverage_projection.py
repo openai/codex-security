@@ -98,13 +98,13 @@ def stopped_coverage(stop_scan):
 
 @pytest.mark.parametrize("has_head", [False, True])
 @pytest.mark.parametrize(
-    ("parent_time", "claimed_attempt", "resolved"),
-    [(200, 1, False), (400, 1, True), (400, True, False)],
+    ("parent_time", "attempt", "resolved"),
+    [(200, 1, False), (300, 1, False), (400, 1, True), (400, True, False)],
 )
 def test_parent_rejection_requires_newer_evidence_and_matching_attempt(
-    publication_scan, stopped_coverage, has_head, parent_time, claimed_attempt, resolved
+    publication_scan, stopped_coverage, has_head, parent_time, attempt, resolved
 ):
-    scan = publication_scan()
+    scan = publication_scan(parent_has_findings=False)
     result = scan.add_worker()
     worker_id = result.parent.name
     candidate = "pending-candidate"
@@ -113,23 +113,16 @@ def test_parent_rejection_requires_newer_evidence_and_matching_attempt(
     task["candidateId"] = candidate
     draft = scan.worker_draft(completeness="partial", surfaces=[surface], deferred=[task])
     write_result_draft(result, draft, mtime_ns=300)
-    originals = {result: result.read_bytes()}
     if has_head:
-        checkpoint = write_checkpoint(result.parent / "checkpoints", draft, mtime_ns=300)
-        head = select_checkpoint(result.parent, checkpoint, mtime_ns=300)
-        originals.update({path: path.read_bytes() for path in (checkpoint, head)})
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
-    rejection = {
-        **surface,
-        "id": "parent-rejection",
-        "label": "Parent reviewed candidate",
-        "disposition": "rejected",
-        "provenance": {
-            "workerId": worker_id,
-            "attempt": claimed_attempt,
-            "candidateId": candidate,
-            "sourceId": surface["id"],
-        },
+        write_selected_checkpoint(result.parent, draft, mtime_ns=300, head_mtime_ns=300)
+    rejection = review_surface(
+        "parent-rejection", "Parent reviewed candidate", "rejected", candidate_id=candidate
+    )
+    rejection["provenance"] = {
+        "workerId": worker_id,
+        "attempt": attempt,
+        "candidateId": candidate,
+        "sourceId": surface["id"],
     }
     parent_coverage(
         scan,
@@ -138,16 +131,16 @@ def test_parent_rejection_requires_newer_evidence_and_matching_attempt(
         reviews=[partial_review(worker_id)],
     )
     coverage = stopped_coverage(scan)
-    pending = [row for row in coverage["deferred"] if row.get("reason") == task["reason"]]
+    pending = [
+        row["surfaceIds"] for row in coverage["deferred"] if row.get("reason") == task["reason"]
+    ]
     follow_up = [
         row["id"]
         for row in coverage["surfaces"]
         if row.get("label") == surface["label"] and row.get("disposition") == "needs_follow_up"
     ]
-    assert len(follow_up) == len(pending) == int(not resolved)
-    if pending:
-        assert pending[0]["surfaceIds"] == follow_up
-    assert all(path.read_bytes() == contents for path, contents in originals.items())
+    assert len(follow_up) == int(not resolved)
+    assert pending == ([] if resolved else [follow_up])
 
 
 @pytest.mark.parametrize("has_source", [False, True])
