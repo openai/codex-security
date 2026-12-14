@@ -1,6 +1,7 @@
 import {
   lstat,
   mkdir,
+  readdir,
   readFile,
   realpath,
   symlink,
@@ -30,9 +31,7 @@ function page(names: string[], next: string | null = null) {
     nodes: names.map((nameWithOwner) => ({
       nameWithOwner,
       pushedAt: "2026-07-20T00:00:00Z",
-      defaultBranchRef: { target: { oid: REVISION } } as {
-        target: { oid: string };
-      } | null,
+      defaultBranchRef: { target: { oid: REVISION } },
     })),
     pageInfo: { hasNextPage: next !== null, endCursor: next },
   };
@@ -43,7 +42,8 @@ function wizard(root: string, firstPage = page(["personal/one"])) {
     Response.json([{ login: "acme" }]),
   );
   const repositories = mock(
-    (_query: string, _owner: string, _cursor: string | null) => firstPage,
+    (_query: string, _owner: string, _cursor: string | null): unknown =>
+      firstPage,
   );
   const createGitHub = mock(
     async (_host: string) =>
@@ -143,13 +143,19 @@ describe("bulk scan repository discovery", () => {
         : Response.json([{ login: "team" }]),
     );
     choices.push("team");
-    const first = page(["team/empty", "team/one"], "next-repositories");
-    first.nodes[0]!.defaultBranchRef = null;
+    const first = page(["team/one"], "next-repositories");
+    const node = first.nodes[0]!;
+    const sparse = [
+      null,
+      { ...node, defaultBranchRef: null },
+      { ...node, nameWithOwner: "team/undated", pushedAt: null },
+      { ...node, defaultBranchRef: { target: null } },
+    ];
     const second = page(["team/two", "team/old"], "too-old");
     second.nodes[0]!.pushedAt = "2026-04-23T12:00:00Z";
     second.nodes[1]!.pushedAt = "2026-04-23T11:59:59Z";
     repositories
-      .mockImplementationOnce(() => first)
+      .mockImplementationOnce(() => ({ ...first, nodes: [...sparse, node] }))
       .mockImplementationOnce(() => second);
     dependencies.githubHost = "github.acme.example";
     const result = await runBulkScanWizard(dependencies);
@@ -180,9 +186,20 @@ describe("bulk scan repository discovery", () => {
       `team--one,https://github.acme.example/team/one.git,${REVISION}`,
     );
     expect(csv).toContain("team--two");
-    expect(csv).not.toContain("empty");
+    expect(csv).not.toContain("undated");
     expect(csv).not.toContain("old");
     expect(messages.join("")).toContain("Found 2 repositories");
+  });
+
+  test("rejects an absent repository list before writing a partial inventory", async () => {
+    const root = await temporaryDirectory();
+    const { dependencies, repositories } = wizard(root);
+    repositories.mockReturnValueOnce(page(["acme/one"], "next"));
+    repositories.mockReturnValueOnce({ ...page([]), nodes: null });
+    await expect(runBulkScanWizard(dependencies)).rejects.toThrow(
+      "GitHub could not list repositories",
+    );
+    expect(await readdir(root)).toEqual([]);
   });
 
   test("queries the personal account directly when it has no organizations", async () => {
@@ -317,6 +334,28 @@ describe("bulk scan repository discovery", () => {
         "code",
         "ENOENT",
       );
+    },
+  );
+
+  test.each([
+    ["missing", [null]],
+    ["empty", [""]],
+    ["cyclic", ["first", "second", "first"]],
+  ] as const)(
+    "stops before writing an inventory when the repository cursor is %s",
+    async (_, cursors) => {
+      const root = await temporaryDirectory();
+      const { dependencies, repositories } = wizard(root);
+      for (const endCursor of cursors)
+        repositories.mockReturnValueOnce({
+          ...page(["acme/one"]),
+          pageInfo: { hasNextPage: true, endCursor },
+        });
+      await expect(runBulkScanWizard(dependencies)).rejects.toThrow(
+        "GitHub returned invalid repository pagination",
+      );
+      expect(repositories).toHaveBeenCalledTimes(cursors.length);
+      expect(await readdir(root)).toEqual([]);
     },
   );
 
