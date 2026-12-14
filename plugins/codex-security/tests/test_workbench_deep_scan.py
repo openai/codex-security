@@ -945,19 +945,21 @@ def test_unsafe_saved_count_fails_before_registration(tmp_path: Path, delivered:
 
 
 @pytest.mark.cross_platform
-def test_v53_workspace_validates_counts_when_project_overrides_are_known(tmp_path: Path) -> None:
+def test_v53_workspace_remains_editable_after_unsafe_count(tmp_path: Path) -> None:
     state, target = empty_target_paths(tmp_path)
     workspace = save_app_workspace(state, target, "owner")
     restore_v53_schema(state)
     write_deep_config(tmp_path, f"[deep_scan]\nmax_discovery_runs = {2**53}\n")
     env = deep_environment(tmp_path)
-    scan = start_delivered_scan(
-        state, workspace, "--scan-root", str(tmp_path / "scans"), environment=env
-    )
-    begin = partial(resume_deep_scan, state, scan["scanId"], "owner", environment=env)
-    reject("deep_scan.max_discovery_runs", begin)
+    launch = (state, workspace, "--scan-root", str(tmp_path / "scans"))
+    reject("deep_scan.max_discovery_runs", start_scan_command, *launch, environment=env)
+    with workbench_transaction(state) as db:
+        assert not db.execute("SELECT 1 FROM scans").fetchone()
     project = {"path": str(target / "security.yaml"), "settings": {"maxDiscoveryRuns": 5}}
-    retry = begin("--deep-scan-project-json", json.dumps(project))
+    selection = ("--deep-scan-project-json", json.dumps(project))
+    save_workspace(state, workspace, str(target), ".", "deep", *selection, environment=env)
+    scan = start_delivered_scan(*launch, environment=env)
+    retry = resume_deep_scan(state, scan["scanId"], "owner", environment=env)
     assert retry["deepScan"]["config"]["maxDiscoveryRuns"] == 5
 
 
