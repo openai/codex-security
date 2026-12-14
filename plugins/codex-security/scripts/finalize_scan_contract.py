@@ -2961,7 +2961,7 @@ def build_findings_export(
     if export_format == "json":
         return findings_bytes
     if export_format == "html":
-        return report_projection.build_html_projection(manifest, findings, coverage)
+        return report_projection.build_html_projection(manifest, findings, coverage, note)
     if export_format == "servicenow-avit":
         if avit_template is None:
             raise ContractError("--export-format servicenow-avit requires --avit-template")

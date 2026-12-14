@@ -491,7 +491,7 @@ describe("CLI", () => {
       scan: { scanDir, savedDeferredCount: 2 },
     });
     const note = "Deferred review items: 2";
-    for (const format of ["json", "csv", "sarif"]) {
+    for (const format of ["json", "csv", "html", "sarif"]) {
       const { runCli, stdout, stderr } = createCliTest(main);
       expect(
         await runCli([...args, "--export-format", format], deps),
@@ -505,7 +505,7 @@ describe("CLI", () => {
         expect(stderr.text()).toBe("");
       } else {
         expect(stderr.text().trim()).toBe("codex-security: warning: " + note);
-        expect(stdout.text()).not.toContain(note);
+        expect(stdout.text().includes(note)).toBe(format === "html");
       }
     }
   });

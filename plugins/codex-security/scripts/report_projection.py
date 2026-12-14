@@ -570,9 +570,8 @@ def _review_scope(
     }
     for label, key in (("Included paths", "includePaths"), ("Excluded paths", "excludePaths")):
         fields[label] = _path_list(coverage.get(key, scope.get(key, [])), path)
-    if note := deferred_review_note(scan):
-        label, _, value = note.partition(": ")
-        fields[label] = value
+    if markdown and (count := deferred_review_count(scan, {})):
+        fields["Deferred review items"] = str(count)
 
     fields["Artifacts reviewed"] = ", ".join(_strings(scope.get("artifactsReviewed"), text))
     fields["Scan context"] = text(scope.get("context"), "")
@@ -1005,10 +1004,9 @@ def build_report_markdown(
         )
     notice = _findings_notice(scan, findings, informational_note)
     if findings:
-        if notice:
-            lines.extend([notice, ""])
-        if informational_note:
-            lines.extend([informational_note, ""])
+        for message in (notice, informational_note):
+            if message:
+                lines.extend([message, ""])
         if deep_presentation:
             lines.extend(
                 [
@@ -1139,7 +1137,10 @@ def _html_details(heading_html: str, fields: dict[str, str], *, opened: bool = F
 
 
 def build_html_projection(
-    manifest: dict[str, Any], findings: dict[str, Any], coverage: dict[str, Any]
+    manifest: dict[str, Any],
+    findings: dict[str, Any],
+    coverage: dict[str, Any],
+    deferred_note: str | None,
 ) -> bytes:
     """Render a standalone HTML export from a validated, sealed scan."""
     scan = manifest["scan"]
@@ -1148,11 +1149,13 @@ def build_html_projection(
     revision = fields.pop("Revision range") or fields.pop("Revision")
     title = escape(scan["target"]["displayName"] + (f" · {revision}" if revision else ""))
     fields["Scope"] = scan["scope"].get("summary", "")
+    if deferred_note:
+        warnings.append(deferred_note)
     if "review" in scan and "reviewState" not in scan and "coverageRef" not in scan:
         warnings.append("The compact seal omits details of deferred review.")
     for item in coverage.get("deferred", []):
-        paths = _path_list(item["paths"], _path_label) + ": " if item.get("paths") else ""
-        warnings.append(paths + item["reason"])
+        target = _path_list(item["paths"], _path_label) if item.get("paths") else item["id"]
+        warnings.append(f"{target}: {item['reason']}")
     warnings.extend(scan.get("warnings", []))
     parts = [
         '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">',
@@ -1164,7 +1167,7 @@ def build_html_projection(
     ]
     if warnings:
         parts.append("<h2>Review limitations</h2><ul>")
-        parts.extend(f"<li>{escape(message)}</li>" for message in dict.fromkeys(warnings))
+        parts.extend(f"<li>{escape(message)}</li>" for message in warnings)
         parts.append("</ul>")
     parts.append(f"<h2>Finding records ({len(items)})</h2>")
     if notice := _findings_notice(scan, items):

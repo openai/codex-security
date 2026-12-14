@@ -696,55 +696,42 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.write_sealed_scan()
         canonical = self.scan_file_bytes(*CANONICAL_FILES, "report.md")
 
-        for export_format in ("json", "csv", "html", "sarif"):
-            with self.subTest(export_format=export_format):
-                result = self.run_finalizer("--export-format", export_format, text=False)
-                self.assertEqual(result.returncode, 0, result.stderr.decode())
-                if export_format == "json":
-                    self.assertEqual(result.stdout, canonical["findings.json"])
-                elif export_format == "html":
-                    html = result.stdout.decode()
-                    self.assertIn("<title>example/repo · deadbeef", html)
-                    self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html)
-                    self.assertNotIn("<script>", html)
-                    self.assertLess(
-                        html.index("src/extract.py:41-44"), html.index("src/support.py:4")
-                    )
-                elif export_format == "csv":
-                    reader = csv.DictReader(io.StringIO(result.stdout.decode(), newline=""))
-                    self.assertEqual(
-                        reader.fieldnames,
-                        [
-                            "occurrence_id",
-                            "finding_id",
-                            "title",
-                            "summary",
-                            "severity",
-                            "confidence",
-                            "status",
-                            "close_reason",
-                            "note",
-                            "remediation",
-                            "path",
-                            "start_line",
-                            "end_line",
-                        ],
-                    )
-                    row = next(reader)
-                    self.assertEqual(row["title"], "'=Unsafe archive extraction")
-                    self.assertEqual(row["status"], "open")
-                    self.assertEqual(row["path"], "src/extract.py")
-                    self.assertEqual(row["start_line"], "41")
-                    self.assertEqual(row["end_line"], "44")
-                else:
-                    sarif = json.loads(result.stdout)
-                    self.assertEqual(sarif["version"], "2.1.0")
-                    rule = sarif["runs"][0]["tool"]["driver"]["rules"][0]
-                    self.assertEqual(rule["id"], self.finding["ruleId"])
-                    self.assertIn(self.finding["remediation"], rule["help"]["markdown"])
-                    self.assertEqual(rule["properties"]["security-severity"], "8.1")
-                    self.assertIn("external/cwe/cwe-022", rule["properties"]["tags"])
-                self.assertEqual(canonical, self.scan_file_bytes(*canonical))
+        def export(format_name: str) -> bytes:
+            result = self.run_finalizer("--export-format", format_name, text=False)
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            self.assertEqual(canonical, self.scan_file_bytes(*canonical))
+            return result.stdout
+
+        self.assertEqual(export("json"), canonical["findings.json"])
+
+        html = export("html").decode()
+        self.assertIn("<title>example/repo · deadbeef", html)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html)
+        self.assertNotIn("<script>", html)
+        self.assertLess(html.index("src/extract.py:41-44"), html.index("src/support.py:4"))
+
+        reader = csv.DictReader(io.StringIO(export("csv").decode(), newline=""))
+        self.assertEqual(
+            reader.fieldnames,
+            (
+                "occurrence_id,finding_id,title,summary,severity,confidence,status,"
+                "close_reason,note,remediation,path,start_line,end_line"
+            ).split(","),
+        )
+        row = next(reader)
+        self.assertEqual(row["title"], "'=Unsafe archive extraction")
+        self.assertEqual(row["status"], "open")
+        self.assertEqual(row["path"], "src/extract.py")
+        self.assertEqual(row["start_line"], "41")
+        self.assertEqual(row["end_line"], "44")
+
+        sarif = json.loads(export("sarif"))
+        self.assertEqual(sarif["version"], "2.1.0")
+        rule = sarif["runs"][0]["tool"]["driver"]["rules"][0]
+        self.assertEqual(rule["id"], self.finding["ruleId"])
+        self.assertIn(self.finding["remediation"], rule["help"]["markdown"])
+        self.assertEqual(rule["properties"]["security-severity"], "8.1")
+        self.assertIn("external/cwe/cwe-022", rule["properties"]["tags"])
 
     @pytest.mark.cross_platform
     def test_informational_report_note_preserves_sealed_findings_and_exports(self) -> None:
@@ -932,6 +919,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.coverage["deferred"] = [
             {"id": name, "reason": "Pending.", "paths": [name + ".py"]} for name in ("a&b", "c")
         ]
+        self.coverage["deferred"].append({"id": "parser<1>", "reason": "Pending."})
         self.manifest["scan"]["warnings"] = ["Source unavailable."]
         self.write_scan()
         FINALIZER.finalize_scan(
@@ -942,6 +930,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         html = FINALIZER.build_findings_export(self.scan_dir, "html")
         self.assertIn(b"a&amp;b.py: Pending.", html)
         self.assertIn(b"c.py: Pending.", html)
+        self.assertIn(b"parser&lt;1&gt;: Pending.", html)
         self.assertIn(b"Source unavailable.", html)
         self.assertIn(b"No vulnerability conclusion can be drawn.", html)
 
