@@ -242,6 +242,37 @@ describe("scan navigation", () => {
   );
 
   test.each(["json", "jsonl", "yaml", "toon", "md"])(
+    "escapes terminal controls in the saved scan a false positive returns as %s",
+    async (format) => {
+      const title = "before\u009d0;test\u009cafter";
+      const summary = '"quoted", \u001b]0;test\u0007 and \u007f';
+      const result = { scan: { ...completed, findings: [{ title, summary }] } };
+      const deps = dependencies({ onWorkbench: () => result });
+      const cli = createCliTest(main, { stdout: true });
+      expect(
+        await cli.runCli(
+          [
+            "findings",
+            "false-positive",
+            "occurrence-1",
+            "--reason",
+            "Unreachable.",
+            "--format",
+            format,
+          ],
+          deps,
+        ),
+      ).toBe(0);
+      const text = cli.stdout.text();
+      expect(text).not.toMatch(/[\u001b\u0007\u007f-\u009f]/u);
+      if (format === "yaml") expect(parseYaml(text)).toEqual(result);
+      else if (format === "json" || format === "jsonl")
+        expect(JSON.parse(text)).toEqual(result);
+      else expect(text).toContain("\\u009d");
+    },
+  );
+
+  test.each(["json", "jsonl", "yaml", "toon", "md"])(
     "pages escaped fields of a full %s result",
     async (format) => {
       const scan = {
