@@ -64,6 +64,7 @@
 - detect Windows npm globals under a custom prefix ([#3786](https://github.com/openai/codex-security/pull/3786))
 - read BOM-prefixed project manifests during updates ([#3716](https://github.com/openai/codex-security/pull/3716))
 - recognize npm shrinkwrap in project update guidance ([#3775](https://github.com/openai/codex-security/pull/3775))
+- add encryption and PQC audit skill ([#3693](https://github.com/openai/codex-security/pull/3693))
 
 </details>
 
