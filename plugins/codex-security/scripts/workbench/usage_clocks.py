@@ -538,6 +538,52 @@ def _token_quality(usage: Mapping[str, Any]) -> tuple[int, bool]:
     return usage.get("totalTokens", -1), usage.get("cacheWriteInputTokensReported") is not False
 
 
+def _empty_token_usage() -> dict[str, int]:
+    return {field: 0 for field in TOKEN_FIELDS.values()}
+
+
+def _add_token_usage(target: dict[str, int], addition: Mapping[str, int]) -> None:
+    for key in TOKEN_FIELDS.values():
+        target[key] += addition[key]
+    if addition.get("cacheWriteInputTokensReported") is False:
+        target["cacheWriteInputTokensReported"] = False
+
+
+@dataclass(frozen=True)
+class WorkerReceipt:
+    thread: str
+    observed: datetime
+    tokens: dict[str, int]
+    writes_unreported: bool
+
+
+def _matches_saved_receipts(
+    receipts: list[WorkerReceipt], workers: Mapping[str, Any], updated_at: str
+) -> bool:
+    # Earlier collectors left omitted writes unknown even on fully cached inputs.
+    # Replay each rule across all attempts because the flag can change the winner.
+    for original_flags in (False, True):
+        best: dict[str, tuple[dict[str, int], datetime]] = {}
+        for receipt in receipts:
+            counts = receipt.tokens
+            if original_flags and receipt.writes_unreported:
+                counts = {**counts, "cacheWriteInputTokensReported": False}
+            prior = best.get(receipt.thread)
+            # Sorted attempts keep the first report on a microsecond tie.
+            if prior is None or (*_token_quality(counts), receipt.observed) > (
+                *_token_quality(prior[0]),
+                prior[1],
+            ):
+                best[receipt.thread] = counts, receipt.observed
+        subtotal = {**_empty_token_usage(), "threadCount": len(best)}
+        for counts, _ in best.values():
+            _add_token_usage(subtotal, counts)
+        latest = max(at for _, at in best.values())
+        if subtotal == workers and _timestamp_ns(latest.isoformat()) == _timestamp_ns(updated_at):
+            return True
+    return False
+
+
 def _prefer_usage(candidate: Mapping[str, Any], previous: Mapping[str, Any]) -> bool:
     current = _token_quality(candidate)
     prior = _token_quality(previous)

@@ -26,11 +26,15 @@ from workbench.usage_clocks import (
     RolloutEvent,
     RolloutEvents,
     RolloutUsage,
+    WorkerReceipt,
     WriteCounters,
+    _add_token_usage,
     _breakdown,
     _confirmed_counters,
     _confirmed_write_times,
     _corrects_count,
+    _empty_token_usage,
+    _matches_saved_receipts,
     _merge_rollout_clocks,
     _merge_write_counters,
     _newer_worker_minimum,
@@ -468,6 +472,14 @@ def _cost_matches_usage(cost: Mapping[str, Any], usage: Mapping[str, Any]) -> bo
     return all(usage.get(field) == cost[field] for field in fields)
 
 
+def _scope_gap(previous: Iterable[str], observed: list[str]) -> set[str]:
+    gap = set(previous).difference(observed)
+    # An attempt replaces the gap left by a failed receipt directory listing.
+    if "worker-receipts" in gap and any(key.startswith("worker-attempt:") for key in observed):
+        gap.remove("worker-receipts")
+    return gap
+
+
 def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) -> dict[str, Any]:
     if previous == observed:
         return observed
@@ -478,12 +490,7 @@ def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) ->
     previous_scope = previous.get("coverageScope")
     observed_scope = observed.get("coverageScope")
     both_scoped = previous_scope is not None and observed_scope is not None
-    scope_gap = set(previous_scope).difference(observed_scope) if both_scoped else set()
-    # A discovered worker attempt replaces the gap left by a failed directory listing.
-    if "worker-receipts" in scope_gap and any(
-        label.startswith("worker-attempt:") for label in observed_scope
-    ):
-        scope_gap.remove("worker-receipts")
+    scope_gap = _scope_gap(previous_scope, observed_scope) if both_scoped else set()
     unresolved_previous = bool(scope_gap) or (not both_scoped and previous["coverage"] == "partial")
     merged = {**observed}
     if unresolved_previous:
@@ -634,7 +641,7 @@ def collect_retry_usage(
         return stored, collect_scan_usage_safely(connection, scan, **options), False
 
     legacy = previous.get("source") == "codex_runtime" and not stored.get("rolloutTokenTime")
-    receipts: dict[str, tuple[str, dict[str, Any]]] = {}
+    receipts: dict[str, WorkerReceipt] = {}
     replaced: dict[str, str] = {}
     events = options.setdefault("rollout_events", {})
     parents: set[str] = set()
@@ -653,7 +660,7 @@ def collect_retry_usage(
     same_parent = roles["parent"] == parent or (
         parent is not None and roles["parent"]["totalTokens"] == parent["totalTokens"] == 0
     )
-    if not scope.issubset(current.get("coverageScope", [])) or not same_parent:
+    if not same_parent or _scope_gap(scope, current.get("coverageScope", [])):
         return stored, current, False
 
     # Remove only the replaced event. Other workers can share its timestamp.
@@ -920,26 +927,15 @@ def collect_retry_usage(
             [key for key in previous.get("coverageScope", []) if key.startswith("worker-attempt:")],
         )
     )
-    if not legacy or not attempts or not attempts.issubset(receipts):
-        return stored, current, False
-
-    # Only saved attempts count. A smaller one can share the parent's timestamp.
-    workers: dict[str, list[dict[str, Any]]] = {}
-    for key in sorted(attempts):
-        thread, reading = receipts[key]
-        workers.setdefault(thread, []).append(reading)
-    subtotal = {**_empty_token_usage(), "threadCount": len(workers)}
-    observed = []
-    for readings in workers.values():
-        # The old collector compared microseconds and kept the first
-        # sorted attempt on ties. It never borrowed another attempt's writes.
-        best = max(readings, key=lambda row: (*_token_quality(row), _timestamp(row["observedAt"])))
-        _add_token_usage(subtotal, best)
-        observed.append(_timestamp(best["observedAt"]))
-    # The old collector stored its latest contributing time at microsecond
-    # precision. Keep the saved event if either the totals or the time differ.
-    if subtotal == roles["workers"] and _timestamp_ns(max(observed).isoformat()) == _timestamp_ns(
-        previous["tokensUpdatedAt"]
+    if (
+        legacy
+        and attempts
+        and attempts.issubset(receipts)
+        and _matches_saved_receipts(
+            [receipts[key] for key in sorted(attempts)],
+            roles["workers"],
+            previous["tokensUpdatedAt"],
+        )
     ):
         previous = previous.copy()
         previous.pop("tokensUpdatedAt")
@@ -955,7 +951,7 @@ def collect_scan_usage(
     validation_thread_id: str | None = None,
     completed_at: str | None = None,
     completed_turn_id: str | None = None,
-    receipts_by_attempt: dict[str, tuple[str, dict[str, Any]]] | None = None,
+    receipts_by_attempt: dict[str, WorkerReceipt] | None = None,
     replaced_rollouts: dict[str, str] | None = None,
     parent_threads: set[str] | None = None,
     rollout_events: RolloutEvents | None = None,
@@ -1206,7 +1202,7 @@ def _worker_usage_receipts(
     started_at: datetime,
     completed_at: datetime,
     warnings: set[str],
-    receipts_by_attempt: dict[str, tuple[str, dict[str, Any]]] | None,
+    receipts_by_attempt: dict[str, WorkerReceipt] | None,
 ) -> tuple[dict[str, list[dict[str, Any]]], set[str], set[str]]:
     """Return usage by thread, missing identities, and all receipt identities in scope."""
     if scan["mode"] != "deep":
@@ -1257,7 +1253,9 @@ def _worker_usage_receipts(
                 continue
             reading = {**tokens, "observedAt": receipt["observedAt"]}
             if receipts_by_attempt is not None:
-                receipts_by_attempt[attempt] = thread_id, reading
+                receipts_by_attempt[attempt] = WorkerReceipt(
+                    thread_id, observed, tokens, _writes_unreported(receipt["usage"])
+                )
             readings.setdefault(thread_id, []).append(reading)
         except (OSError, ValueError, RecursionError) as exc:
             warnings.add("worker_usage_receipt_unavailable")
@@ -2177,6 +2175,12 @@ def _token_snapshot(payload: Mapping[str, Any]) -> dict[str, int] | None:
     return _usage_counts(info.get("total_token_usage"))
 
 
+def _writes_unreported(usage: Mapping[str, Any]) -> bool:
+    return usage.get("cache_write_input_tokens_reported") is False or (
+        usage.get("cache_write_input_tokens") is None and usage.get("cache_write_tokens") is None
+    )
+
+
 def _usage_counts(usage: object) -> dict[str, int] | None:
     required = {"input_tokens", "output_tokens", "total_tokens"}
     if not isinstance(usage, dict) or not required <= usage.keys():
@@ -2198,24 +2202,9 @@ def _usage_counts(usage: object) -> dict[str, int] | None:
     ):
         result["cacheWriteInputTokens"] = legacy_writes
     result["totalTokens"] = result["inputTokens"] + result["outputTokens"]
-    if result["inputTokens"] != result["cachedInputTokens"] and (
-        usage.get("cache_write_input_tokens_reported") is False
-        or usage.get("cache_write_input_tokens") is None
-        and usage.get("cache_write_tokens") is None
-    ):
+    if result["inputTokens"] != result["cachedInputTokens"] and _writes_unreported(usage):
         result["cacheWriteInputTokensReported"] = False
     return result
-
-
-def _empty_token_usage() -> dict[str, int]:
-    return {field: 0 for field in TOKEN_FIELDS.values()}
-
-
-def _add_token_usage(target: dict[str, int], addition: Mapping[str, int]) -> None:
-    for key in TOKEN_FIELDS.values():
-        target[key] += addition[key]
-    if addition.get("cacheWriteInputTokensReported") is False:
-        target["cacheWriteInputTokensReported"] = False
 
 
 def _timestamp(value: object) -> datetime | None:
