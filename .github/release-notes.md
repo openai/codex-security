@@ -44,6 +44,16 @@
 - keep known model keys out of Git clean filters during scans and patch staging ([#258](https://github.com/openai/codex-security/pull/258))
 - reject malformed Tenzai, Wiz, and Inspector finding links ([#3776](https://github.com/openai/codex-security/pull/3776))
 - check SARIF notification component names ([#3583](https://github.com/openai/codex-security/pull/3583))
+- reject invalid UTF-8 in scan prompt files ([#3773](https://github.com/openai/codex-security/pull/3773))
+- validate severity rubric bytes before hashing ([#3783](https://github.com/openai/codex-security/pull/3783))
+- reject malformed UTF-8 before parsing CSV inventories ([#3719](https://github.com/openai/codex-security/pull/3719))
+- reject malformed UTF-8 in validation context and schemas ([#3715](https://github.com/openai/codex-security/pull/3715))
+- use the configured npm registry for mixed-case environment keys ([#3717](https://github.com/openai/codex-security/pull/3717))
+- identify malformed feature manifests and lockfiles ([#2920](https://github.com/openai/codex-security/pull/2920))
+- keep unreadable worker receipts out of thread scope ([#2764](https://github.com/openai/codex-security/pull/2764))
+- recover sealed results after budget exhaustion ([#2623](https://github.com/openai/codex-security/pull/2623))
+- stop reading scanner errors at the diagnostic byte limit ([#3718](https://github.com/openai/codex-security/pull/3718))
+- parse Retry-After consistently and honor import polling delays ([#3714](https://github.com/openai/codex-security/pull/3714))
 
 </details>
 

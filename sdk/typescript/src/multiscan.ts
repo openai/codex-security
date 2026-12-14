@@ -48,7 +48,11 @@ import {
   readKnowledgeBaseSnapshot,
   type KnowledgeBaseSnapshot,
 } from "./knowledge-base.js";
-import { type DocumentRoots, resolveScanPrompts } from "./prompt-files.js";
+import {
+  decodeUtf8Input,
+  type DocumentRoots,
+  resolveScanPrompts,
+} from "./prompt-files.js";
 import {
   acquireSqliteExecutionLock,
   requirePrivateOutputDirectory,
@@ -90,6 +94,7 @@ const WINDOWS_DEVICE_PATH_NAME =
   /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu;
 
 class AttemptNumberExhaustedError extends Error {}
+class AttemptDeferred extends Error {}
 
 type MultiscanTask = ReturnType<typeof parseInventory>[number];
 
@@ -146,8 +151,7 @@ export interface MultiscanOptions extends ScanPromptSettings {
     scanDir: string,
     prompts: ScanPromptSettings &
       Pick<ScanOptions, "onMeasurement" | "onTelemetry" | "onWarning"> & {
-        maxTotalCostShareUsd?: number;
-        onResume(maxCostUsd: number | undefined): void;
+        startResume(settings: ScanSettings): ReturnType<typeof batchScanBudget>;
         pluginRoot?: string;
         knowledgeBaseSnapshot?: KnowledgeBaseSnapshot;
         /** @internal Preserve correlation when the resumed SDK has no saved binding. */
@@ -206,7 +210,7 @@ export async function runMultiscan(
     throw new Error("Multiscan max attempts must be a positive integer.");
   }
   const tasks = parseInventory(
-    await readFile(options.inputPath, "utf8"),
+    decodeUtf8Input(await readFile(options.inputPath), options.inputPath),
     dirname(resolveTargetPath(options.inputPath)),
     options.mode,
   );
@@ -619,16 +623,8 @@ async function runCampaign(
       }
       for (let retry = 0; retry < options.maxAttempts; retry += 1) {
         options.signal?.throwIfAborted();
-        const reservation = pool?.tryReserve(budget.maxCostUsd);
-        if (pool && !reservation) {
-          // A denied retry still leaves a real failure from the prior attempt.
-          if (retry > 0) failed += 1;
-          else deferred += 1;
-          break;
-        }
-        let attempt = maxAttempt;
-        if (options.recoverScan === undefined) attempt = nextAttempt();
-        else if (retry === 0) attempt = recoveryAttempt;
+        let reservation: ReturnType<BatchCostPool["tryReserve"]>;
+        let attempt = retry === 0 ? recoveryAttempt : maxAttempt;
         let scanDir = join(artifactRoot, `attempt-${attempt}`);
         let checkout: string | undefined;
         let protectedRoot = join(output, "checkouts", task.id);
@@ -671,15 +667,23 @@ async function runCampaign(
         let knowledgeBaseFailure = false;
         let checkoutOccupied = false;
         try {
-          const maxCostUsd = reservation?.maxCostUsd ?? budget.maxCostUsd;
-          await ensureOutputDirectory(artifactRoot);
-          const notifyStarted = (limit: number | undefined) =>
+          // Looking up a sealed attempt needs no model budget.
+          const startAttempt = (saved?: ScanSettings) => {
+            const limits = saved
+              ? batchScanBudget(pool && budget.maxCostUsd, saved)
+              : budget;
+            reservation = pool?.tryReserve(limits.maxCostUsd);
+            if (pool && !reservation) throw new AttemptDeferred();
+            if (!saved) attempt = nextAttempt();
+            const maxCostUsd = reservation?.maxCostUsd ?? limits.maxCostUsd;
             notifyProgress(options, {
               repository: task.id,
               attempt,
               status: "started",
-              maxCostUsd: limit,
+              maxCostUsd,
             });
+            return { ...limits, maxCostUsd };
+          };
           let result: BulkAttemptResult | undefined;
           if (
             options.recoverScan !== undefined &&
@@ -697,10 +701,7 @@ async function runCampaign(
                 `attempt-${attempt}`,
               );
               const retained = await lstat(retainedCheckout).catch(
-                (error: NodeJS.ErrnoException) => {
-                  if (error.code !== "ENOENT") throw error;
-                  return undefined;
-                },
+                undefinedIfMissingFile,
               );
               if (retained !== undefined) protectedRoot = retainedCheckout;
               attemptedResume = true;
@@ -710,14 +711,11 @@ async function runCampaign(
               }
               result = await options.recoverScan(scanDir, {
                 ...options,
-                onResume: notifyStarted,
+                startResume: startAttempt,
                 pluginRoot:
                   options.config.pluginPath === undefined
                     ? undefined
                     : await resumePluginRoot(),
-                ...(options.maxTotalCostUsd === undefined
-                  ? {}
-                  : { maxTotalCostShareUsd: maxCostUsd }),
                 knowledgeBaseSnapshot: knowledge?.snapshot,
                 ...observers,
                 onWarning,
@@ -729,9 +727,9 @@ async function runCampaign(
             }
           }
           if (result === undefined) {
-            if (options.recoverScan !== undefined) attempt = nextAttempt();
+            const limits = startAttempt();
             scanDir = join(artifactRoot, `attempt-${attempt}`);
-            notifyStarted(maxCostUsd);
+            await ensureOutputDirectory(artifactRoot);
             if (options.recoverScan === undefined)
               await validateOutputDir(scanDir);
             if (knowledge?.failure !== undefined) {
@@ -813,8 +811,7 @@ async function runCampaign(
               ...(options.postScanPrompt === undefined
                 ? {}
                 : { postScanPrompt: options.postScanPrompt }),
-              ...budget,
-              maxCostUsd,
+              ...limits,
               ...observers,
               onWarning,
               ...(options.signal === undefined
@@ -848,6 +845,12 @@ async function runCampaign(
             resolvedPaths = result.manifest.scan.scope.includePaths;
         } catch (error) {
           if (error instanceof AttemptNumberExhaustedError) throw error;
+          if (error instanceof AttemptDeferred) {
+            // A denied retry still leaves a real failure from the prior attempt.
+            if (retry > 0) failed += 1;
+            else deferred += 1;
+            break;
+          }
           // Recovery retains its resumable attempt and checkout; SDK telemetry records cancellation.
           if (options.signal?.aborted && options.recoverScan !== undefined)
             options.signal.throwIfAborted();

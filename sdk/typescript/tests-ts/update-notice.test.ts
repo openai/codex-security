@@ -32,12 +32,23 @@ const notice = {
 const info = ["info", "--json"];
 
 test("interactive update checks read the latest tag from the selected registry and keep JSON clean", async () => {
-  for (const registry of [undefined, "https://registry.example.test/npm"]) {
-    const environment = {
-      npm_command: "exec",
-      npm_config_registry: registry,
-      NPM_CONFIG_UPDATE_NOTIFIER: "true",
-    };
+  const environment: NodeJS.ProcessEnv = {
+    npm_command: "exec",
+    NPM_CONFIG_UPDATE_NOTIFIER: "true",
+  };
+  // Add competing settings in increasing order of precedence.
+  for (const key of [
+    undefined,
+    "Npm_Config_Registry",
+    "NPM_Config_Registry",
+    "NPM_CONFIG_REGISTRY",
+    "npm_config_registry",
+    "CODEX_SECURITY_NPM_REGISTRY",
+  ]) {
+    const registry = key
+      ? `https://registry.example.test/${key}`
+      : "https://registry.npmjs.org";
+    if (key) environment[key] = registry;
     const fetch = mock(async (_url: unknown) =>
       Response.json({ version: "0.2.0" }),
     );
@@ -49,8 +60,7 @@ test("interactive update checks read the latest tag from the selected registry a
     });
     expect(await cli.runCli(info, deps)).toBe(0);
     expect(fetch.mock.lastCall?.[0]?.toString()).toBe(
-      (registry ?? "https://registry.npmjs.org") +
-        "/%40openai%2Fcodex-security/latest",
+      registry + "/%40openai%2Fcodex-security/latest",
     );
     expect(JSON.parse(cli.stdout.text())).toHaveProperty("cliVersion");
     expect(cli.stderr.text()).toContain("0.1.0 → 0.2.0");
