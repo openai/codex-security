@@ -7,6 +7,7 @@ import {
 
 const request = {
   branch: "patch/example",
+  commit: "a".repeat(40),
   title: "Fix a synthetic issue",
   body: "Verified with a synthetic regression test.",
 };
@@ -19,7 +20,14 @@ test("recovers a closed GitLab merge request in the selected project after a los
   let closedRequest = "";
   const create = mock(async () => {
     expect(pushBranch).toHaveBeenCalledWith(request.branch);
-    closedRequest = url;
+    closedRequest = JSON.stringify([
+      {
+        web_url: url,
+        sha: request.commit,
+        source_project_id: 1,
+        target_project_id: 1,
+      },
+    ]);
     throw failure;
   });
   const publisher = createGitLabPatchPublisher({
@@ -104,7 +112,7 @@ test.each([
         return "";
       },
     );
-    await publisher.findExisting(request.branch);
+    await publisher.findExisting(request.branch, request.commit);
     await publisher.createDraft(request);
     expect(calls.map(({ args }) => args.slice(0, 2))).toEqual([
       ["mr", "list"],
@@ -147,5 +155,53 @@ test.each([{}, { GITLAB_HOST: "other.example.test" }])(
     for (const args of calls) expect(args).not.toContain("--repo");
     const create = calls[1]!;
     expect(create[create.indexOf("--body") + 1]).toBe(request.body);
+  },
+);
+
+test.each(["github", "gitlab"] as const)(
+  "does not reuse a %s review of another commit or a fork",
+  async (provider) => {
+    const pushBranch = mock(async (_branch: string) => {});
+    const url = "https://forge.example.test/new-review";
+    const publisher = resolvePatchReviewPublisher(
+      `https://${provider}.com/example/project`,
+      {},
+      async (_command, args) => {
+        if (args[1] === "create") return url;
+        return JSON.stringify(
+          provider === "github"
+            ? [
+                {
+                  url: "stale",
+                  headRefOid: "b".repeat(40),
+                  isCrossRepository: false,
+                },
+                {
+                  url: "fork",
+                  headRefOid: request.commit,
+                  isCrossRepository: true,
+                },
+              ]
+            : [
+                {
+                  web_url: "stale",
+                  sha: "b".repeat(40),
+                  source_project_id: 1,
+                  target_project_id: 1,
+                },
+                {
+                  web_url: "fork",
+                  sha: request.commit,
+                  source_project_id: 2,
+                  target_project_id: 1,
+                },
+              ],
+        );
+      },
+    );
+    expect(
+      await publishPatchReview({ ...request, publisher, pushBranch }),
+    ).toBe(url);
+    expect(pushBranch).toHaveBeenCalledWith(request.branch);
   },
 );

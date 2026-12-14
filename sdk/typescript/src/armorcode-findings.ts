@@ -8,6 +8,7 @@ import {
   normalizeRecords,
   record,
   requiredText,
+  scannerPrimaryUrl,
   text,
 } from "./scanner-import.js";
 
@@ -111,15 +112,7 @@ export function normalizeArmorCodeFindings(
           "ArmorCode SAST evidence requires its source repository. For a single-repository report, supply its verified --source-repository-url.",
         );
       const { url, findingUrl } = finding;
-      const primary = text(url ?? findingUrl);
-      // The shared evidence validator handles bracketed hosts, including
-      // scoped IPv6 and IPvFuture addresses that URL.canParse rejects.
-      if (
-        primary &&
-        !URL.canParse(primary) &&
-        !/^https?:\/\/\[/iu.test(primary.trimStart())
-      )
-        throw new Error("Invalid ArmorCode finding URL.");
+      const primary = scannerPrimaryUrl(url ?? findingUrl, "ArmorCode");
       const evidence = {
         title: requiredText(
           finding["title"] ?? finding["name"] ?? finding["findingName"],

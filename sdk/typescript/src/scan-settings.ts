@@ -77,16 +77,27 @@ export type DeepScanOptions = z.infer<typeof DeepScanSettingsSchema>;
 
 const inputPath = z.string().min(1);
 
+const validationOptions = {
+  wait_minutes: z.number().positive().max(240).optional(),
+  console_base_url: z.string().min(1).optional(),
+};
+
 export const ValidationProviderSettingsSchema = z.strictObject({
-  provider: z.string().min(1),
+  provider: z.string().min(1).optional(),
   continuum: z
     .strictObject({
       environment_id: z.string().min(1),
       aws_profile: z.string().min(1).optional(),
       aws_region: z.string().min(1).optional(),
       include_local_validation: z.boolean().optional(),
-      wait_minutes: z.number().positive().max(240).optional(),
-      console_base_url: z.string().min(1).optional(),
+      ...validationOptions,
+    })
+    .optional(),
+  tenzai: z
+    .strictObject({
+      target_url: z.string().min(1),
+      application_id: z.string().min(1),
+      ...validationOptions,
     })
     .optional(),
 });

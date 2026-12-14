@@ -281,7 +281,8 @@ function normalizeLocations(
       lineCounts.set(key, lines);
     }
     const count = selectedLineCount ?? lineCounts.get(key)!;
-    if (end > count)
+    // Empty files have a single file-level anchor at line 1.
+    if (end > Math.max(1, count))
       throw new Error(`line range ${start}-${end} exceeds ${name}:${count}`);
     if (typeof item.role !== "string" || !roles.includes(item.role))
       throw new Error(`role: unsupported value ${String(item.role)}`);
