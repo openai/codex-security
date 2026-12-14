@@ -39,6 +39,11 @@
 - allow saved scan comparisons without model calls ([#2646](https://github.com/openai/codex-security/pull/2646))
 - collect Tenzai Test findings for local import ([#2876](https://github.com/openai/codex-security/pull/2876))
 - validate findings with Tenzai runtime tests ([#3594](https://github.com/openai/codex-security/pull/3594))
+- keep a stalled supervisor exclusive until it exits ([#2798](https://github.com/openai/codex-security/pull/2798))
+- validate committed receipt metadata on resume ([#147](https://github.com/openai/codex-security/pull/147))
+- keep known model keys out of Git clean filters during scans and patch staging ([#258](https://github.com/openai/codex-security/pull/258))
+- reject malformed Tenzai, Wiz, and Inspector finding links ([#3776](https://github.com/openai/codex-security/pull/3776))
+- check SARIF notification component names ([#3583](https://github.com/openai/codex-security/pull/3583))
 
 </details>
 

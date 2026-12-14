@@ -17,6 +17,7 @@ import {
   readScannerJson,
   record,
   requiredText,
+  scannerPrimaryUrl,
   scannerSeverity,
   text,
 } from "./scanner-import.js";
@@ -204,7 +205,7 @@ export async function readTenzaiFindings(
           title: requiredText(finding["name"], "Tenzai finding name"),
           severity: scannerSeverity(text(finding["severity"])?.toLowerCase()),
           description: description || null,
-          url: text(finding["ui_link"]),
+          url: scannerPrimaryUrl(finding["ui_link"], "Tenzai"),
           advisory_ids: cve ? [cve] : [],
           packages: [],
           // Tenzai paths are relative to its source bundle, which may span repositories.
