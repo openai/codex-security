@@ -146,3 +146,33 @@ await test("shutdown preserves waiter detachment and cleanup joins", async () =>
     await coordinator.settled();
   }
 });
+
+for (const reason of [
+  "mcp_transport_closed",
+  "cli_interrupted",
+  "cli_engine_closed",
+]) {
+  test(`${reason} marks in-flight discovery as a coordinator shutdown`, async () => {
+    const fixture = await fixtureRun({ workers: 2, maxDiscoveryRuns: 2 });
+    const store = new FakeStore(fixture.run);
+    const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
+    const registry = new DeepScanCoordinatorRegistry();
+    const coordinator = registry.start({
+      ...fixture,
+      store,
+      executor,
+      clock: immediateClock,
+      threadId: "fixture-owner",
+    });
+    await executor.discoveryStarted.promise;
+    registry.shutdown(reason);
+    await coordinator.settled();
+    assert.equal(store.run.status, "running");
+    const canceled = store.workerUpdates.filter(
+      (update) => update.kind === "discovery" && update.status === "canceled",
+    );
+    assert.ok(canceled.length > 0);
+    for (const update of canceled)
+      assert.equal(update.error, `coordinator_shutdown: ${reason}`);
+  });
+}
