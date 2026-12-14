@@ -266,7 +266,7 @@ test("info warns on stderr when scans override a selected approval policy", asyn
 });
 
 test("info returns JSON when the approval warning fails to write", async () => {
-  const input = await fixture({ codex: { approval_policy: "nevre" } });
+  const input = await fixture({ codex: { approval_policy: "untrusted" } });
   const { stdout } = createCliTest(main);
   const stderr = failingOutput("async");
   const args = ["info", "-c", input.config, "--json"];

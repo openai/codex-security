@@ -10,10 +10,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, toNamespacedPath } from "node:path";
+import { inspect } from "node:util";
 import { afterEach, describe, expect, test } from "bun:test";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { parseJsonLines } from "./support/json.js";
-import { spawnDiagnostics } from "./support/subprocess-diagnostics.js";
 
 const node = Bun.which("node")!;
 const helper = join(PLUGIN_ROOT, "mcp", "helpers.mjs");
@@ -95,16 +95,15 @@ function invoke(
 function ledger(f: Fixture): Row[] {
   return parseJsonLines<Row>(readFileSync(f.output, "utf8"));
 }
-/**
- * Assert a helper exit status, printing status/signal/error/stdout/stderr in
- * the assertion message so Windows CI failures are diagnosable from the log.
- */
-function expectStatus(
-  result: ReturnType<typeof spawnSync>,
-  expected: number,
-  label = "normalize-candidates helper",
-): void {
-  expect(result.status, spawnDiagnostics(label, result)).toBe(expected);
+function expectStatus(result: ReturnType<typeof spawnSync>, expected: number) {
+  const { status, signal, error, stdout, stderr } = result;
+  expect(
+    status,
+    inspect(
+      { status, signal, error, stdout, stderr },
+      { maxStringLength: 4000 },
+    ),
+  ).toBe(expected);
 }
 afterEach(roots.cleanup);
 

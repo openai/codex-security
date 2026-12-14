@@ -239,11 +239,6 @@ function captureScanStart(
     throw stop;
   });
   let recipe: JsonObject | undefined;
-  /**
-   * When set, the scan is expected to be rejected by configuration
-   * validation with this message instead of reaching the captured turn.
-   */
-  let validationError: string | undefined;
   const client = new TestClient(config, {
     ...scanRuntimeDependencies(codexHome, scanDir),
     ...dependencies,
@@ -256,33 +251,14 @@ function captureScanStart(
     createCodex: turn.createCodex,
   });
   return {
-    setValidationError(message: string | undefined) {
-      validationError = message;
-    },
     async run(options: ScanOptions = {}) {
       recipe = undefined;
-      if (validationError) {
-        await expect(client.run(repository, options)).rejects.toThrow(
-          validationError,
-        );
-        return {
-          recipe,
-          // The captured turn never ran; the fields stay undefined at
-          // runtime and are only asserted so the return type matches the
-          // normal path (the test asserts they are undefined).
-          prompt: turn.captured.prompt!,
-          codex: turn.captured.codex!,
-          thread: turn.captured.thread!,
-          validationError,
-        };
-      }
       await expect(client.run(repository, options)).rejects.toThrow(stop);
       return {
         recipe,
         prompt: turn.captured.prompt!,
         codex: turn.captured.codex!,
         thread: turn.captured.thread!,
-        validationError: undefined,
       };
     },
     client,
@@ -468,14 +444,14 @@ describe("CodexSecurity orchestration", () => {
     ["never", undefined, "never"],
     ["on-request", "never", "never"],
     ["never", "on-request", "on-request"],
-    // Explicit invalid values are rejected at load time, naming the field and
-    // profile (issue #2743 §1), instead of silently falling back.
-    ["nevre", "never", undefined],
+    ["nevre", "never", "never"],
+    ["untrusted", undefined, "on-request"],
+    ["on-failure", undefined, "on-request"],
     ["nevre", undefined, undefined],
     ["never", "nevre", undefined],
     [Infinity, undefined, undefined],
   ] as const)(
-    "preserves approvals from root %s and profile %s in the thread and recipe",
+    "resolves approvals from root %s and profile %s consistently",
     async (root, selected, expected) => {
       const codexOverrides: JsonObject = { approval_policy: root };
       if (selected) {
@@ -483,31 +459,28 @@ describe("CodexSecurity orchestration", () => {
         codexOverrides["profiles"] = { review: { approval_policy: selected } };
       }
       const dirs = await scanDirectories();
-      const start = captureScanStart(dirs, { codexOverrides });
-      await using _ = start;
-      if (expected === undefined) {
-        // Invalid explicit value: the scan must fail fast with a message that
-        // names the offending field (and profile, when the profile is the
-        // selected one) rather than resolving a policy.
-        start.setValidationError("is not a valid policy");
-        const { thread, recipe, codex, validationError } = await start.run({});
-        expect(validationError).toBeDefined();
-        expect(thread).toBeUndefined();
-        expect(codex).toBeUndefined();
-        expect(recipe).toBeUndefined();
-        return;
-      }
+      await using start = captureScanStart(dirs, { codexOverrides });
       const warnings: string[] = [];
       const onWarning = (message: string) => {
         if (message.includes("approval_policy")) warnings.push(message);
       };
       await start.client.preflight(dirs.repository, { mock: true, onWarning });
       expect(warnings).toEqual([]);
+      if (!expected) {
+        const error = selected
+          ? /Invalid approval_policy=.*profile 'review'/
+          : /Invalid approval_policy=/;
+        await expect(start.client.preflight(dirs.repository)).rejects.toThrow(
+          error,
+        );
+        await expect(start.client.run(dirs.repository)).rejects.toThrow(error);
+        return;
+      }
       await start.client.preflight(dirs.repository, { onWarning });
       const preview = warnings.splice(0);
       const { thread, recipe, codex } = await start.run({ onWarning });
-      expect(thread!.approvalPolicy).toBe(expected);
-      expect(codex!.config?.["approval_policy"]).toBe(expected);
+      expect(thread.approvalPolicy).toBe(expected);
+      expect(codex.config?.["approval_policy"]).toBe(expected);
       expect(recipe?.["config"]).toMatchObject({ approval_policy: expected });
       const configured = selected ?? root;
       expect(warnings).toEqual(

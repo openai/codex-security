@@ -106,7 +106,6 @@ import {
   MODEL_FILE_SETTINGS,
   resolveNestedConfigPaths,
   scanApprovalPolicy,
-  validateApprovalPolicyConfiguration,
   scanPricingContext,
   scanCyberAccessConfig,
   scanModelConfiguration,
@@ -7406,7 +7405,6 @@ export function scanRuntimeCodexConfig(
   config: JsonObject,
   protectedCredentialHome?: string,
 ): JsonObject {
-  validateApprovalPolicyConfiguration(config);
   const approvalPolicy = scanApprovalPolicy(config);
   const hardened = structuredClone(config);
   delete hardened["sandbox_mode"];
