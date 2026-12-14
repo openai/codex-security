@@ -270,6 +270,23 @@ test("recognizes Windows globals through a linked Node directory", async () => {
   }
 });
 
+test("recognizes Windows npm globals under a custom prefix", async () => {
+  await using dir = await scopedTemporaryDirectory("custom-prefix-");
+  const prefix = join(dir.path, "npm-global");
+  const dist = join(prefix, "node_modules", name, "dist");
+  const entrypoint = join(dist, "version.js");
+  mkdirSync(dist, { recursive: true });
+  const node = "D:\\nodejs\\node.exe";
+  expect(updateCommand({}, entrypoint, node)).toBe("npm install " + latest);
+  // npm writes the package's command shims beside a Windows prefix's node_modules.
+  writeFileSync(join(prefix, "codex-security.cmd"), "");
+  expect(updateCommand({}, entrypoint, node)).toBe("npm install -g " + latest);
+  if (process.platform === "win32")
+    await expect(installUpdate({}, entrypoint)).rejects.toThrow(
+      `Use the installation at ${JSON.stringify(prefix)} to run npm install -g ${latest}.`,
+    );
+});
+
 test.skipIf(process.platform !== "linux")(
   "keeps local npm updates local in case-distinct Linux directories",
   () => {
