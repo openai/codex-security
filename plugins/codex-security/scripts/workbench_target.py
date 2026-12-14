@@ -738,9 +738,8 @@ def require_scan_target_unchanged(scan: sqlite3.Row) -> None:
         )
 
 
-def _sparse_omitted_entries(target: Path, hidden: list[bytes]) -> set[bytes]:
+def _sparse_omitted_entries(target: Path, skipped: list[bytes]) -> set[bytes]:
     # A skip-worktree bit alone does not establish that sparse rules omitted the path.
-    skipped = [entry for entry in hidden if entry.startswith((b"S ", b"s "))]
     if not skipped or git_output(target, "config", "--bool", "core.sparseCheckout") != "true":
         return set()
     repository, _ = git_worktree_context(target)
@@ -766,7 +765,9 @@ def _sparse_omitted_entries(target: Path, hidden: list[bytes]) -> set[bytes]:
         offline=True,
     )
     if included.returncode:
-        return set()
+        raise SystemExit(
+            "Cannot verify sparse paths. Check that Git supports sparse-checkout check-rules."
+        )
     return {missing[path] for path in missing.keys() - set(included.stdout.split(b"\0"))}
 
 
@@ -778,12 +779,13 @@ def require_no_hidden_changes(target: Path, *, committed_diff: bool = False) -> 
     hidden = [entry for entry in tracked.split(b"\0") if entry.startswith((b"S ", b"s ", b"h "))]
     if not hidden:
         return
-    if committed_diff and any(entry.startswith((b"S ", b"s ")) for entry in hidden):
+    skipped = [entry for entry in hidden if entry.startswith((b"S ", b"s "))]
+    if committed_diff and skipped:
         raise SystemExit(
             "Committed-diff scans require a full repository checkout. "
             "Sparse checkouts are not supported; materialize skipped tracked files and retry."
         )
-    omitted = _sparse_omitted_entries(target, hidden)
+    omitted = _sparse_omitted_entries(target, skipped)
     records = b"".join(entry[2:] + b"\0" for entry in hidden if entry not in omitted)
     if not records:
         return

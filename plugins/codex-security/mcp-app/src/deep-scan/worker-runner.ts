@@ -212,6 +212,8 @@ export class DeepScanWorkerRunner {
     const { artifacts, run, signal } = this.options;
     const { id: workerId, scanId, kind, artifactDir, promptPath } = worker;
     const identity = { scanId, workerId, kind };
+    const abortTakesPrecedence = (error: Error) =>
+      signal.aborted && !supersedesUsageLimit(run, signal.reason, error);
     const maximumAttempts = this.options.retryDelaysMs.length + 1;
     let resumableThreadId: string | undefined;
     let continuationPrompt: string | undefined;
@@ -314,12 +316,7 @@ export class DeepScanWorkerRunner {
           subagents: run.config.subagents,
           signal,
           onNonRetryableError: (error) => {
-            if (
-              terminalFailure ||
-              (signal.aborted &&
-                !supersedesUsageLimit(run, signal.reason, error))
-            )
-              return;
+            if (terminalFailure || abortTakesPrecedence(error)) return;
             terminalFailure = this.options.store
               .updateWorker({
                 ...baseMutation,
@@ -410,10 +407,7 @@ export class DeepScanWorkerRunner {
         if (confirmedOwnershipChange(error, run.scanId)) throw error;
         if (terminalFailure) return terminalFailure;
         const normalized = asError(error);
-        if (
-          signal.aborted &&
-          !supersedesUsageLimit(run, signal.reason, normalized)
-        )
+        if (abortTakesPrecedence(normalized))
           return await cancel(activeThreadId);
         const retryable = !(normalized instanceof DeepScanNonRetryableError);
         if (!retryable || attempt === maximumAttempts) {

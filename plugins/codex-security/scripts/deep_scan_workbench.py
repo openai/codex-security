@@ -1842,16 +1842,17 @@ def fail_deep_scan_locked(
             )
         elif recorded_manifest == str(Path(scan["scan_dir"]) / "scan-manifest.json"):
             manifest_path = recorded_manifest
+        # A policy or other permanent worker failure takes precedence over quota.
+        worker_error = run["error_message"] if run["status"] == "running" else None
+        resumable = can_pause_for_quota(scan)
+        permanent = worker_error is not None and not (
+            resumable and _is_usage_limit_failure(worker_error)
+        )
         pause = (
             args.deep_status == "usage_limit"
-            and can_pause_for_quota(scan)
+            and resumable
             and run["status"] in {"running", "interrupted"}
-            and (
-                run["status"] == "interrupted"
-                or run["error_message"] is None
-                or _is_usage_limit_failure(run["error_message"])
-            )
-            and not (manifest_path or recorded_manifest or args.staged_manifest_path)
+            and not (permanent or manifest_path or recorded_manifest or args.staged_manifest_path)
         )
         terminal_status = args.deep_status
         if terminal_status == "usage_limit":
@@ -1880,11 +1881,8 @@ def fail_deep_scan_locked(
         ] != "running":
             raise SystemExit("Only a running Deep Scan can be failed or interrupted.")
         # Cleanup can report a later error after a worker committed the terminal cause.
-        if run["status"] == "running" and run["error_message"] is not None:
-            if pause or not (
-                can_pause_for_quota(scan) and _is_usage_limit_failure(run["error_message"])
-            ):
-                message = run["error_message"]
+        if worker_error is not None and (permanent or pause):
+            message = worker_error
         if run["manifest_path"] not in {None, manifest_path}:
             raise SystemExit("Deep Scan coordinator manifest path is immutable.")
         if args.staged_manifest_path and manifest_path:
