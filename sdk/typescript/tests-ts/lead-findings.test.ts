@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { deriveFindingIdentity, loadContract } from "../src/contract.js";
 import { appendLeadFindings } from "../src/lead-findings.js";
 import type { FindingsDocument } from "../src/models.js";
+import { meetsSeverity } from "../src/scan-settings.js";
 import { workbenchArgs } from "../src/workbench-arguments.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { readJson, writeJson } from "./support/json.js";
@@ -162,15 +163,18 @@ test("alert review appends distinct findings to Standard and seals both together
   expect(compare).toHaveBeenCalledTimes(1);
   expect(await readReviewState(scanDir)).toEqual(review.reviewState);
   const sealed = await review.seal();
-  expect(sealed.findings.findings).toEqual([
+  expect(sealed.findings.findings).toMatchObject([
     review.standard,
-    expect.objectContaining({ ...distinct, title: finding.title }),
-    expect.objectContaining(sibling),
-    expect.objectContaining({
+    { ...distinct, title: finding.title },
+    {
+      title: sibling.title,
+      provenance: { preservedIdentity: sibling.identity },
+    },
+    {
       ...lead,
       identity: { ...finding.identity, instance: expect.any(String) },
       provenance: { ...lead.provenance, preservedIdentity: finding.identity },
-    }),
+    },
   ]);
   expect(await readFile(join(scanDir, "report.md"), "utf8")).toContain(
     lead.title,
@@ -202,9 +206,9 @@ test.each(["before", "after"])(
       ]),
     ).rejects.toThrow("Cannot validate a stale draft");
     const appended = await appendLeadFindings(review, [review.repeated]);
-    expect((await review.seal()).findings.findings).toEqual([
+    expect((await review.seal()).findings.findings).toMatchObject([
       review.standard,
-      expect.objectContaining(review.distinct),
+      review.distinct,
     ]);
     expect(appended).toBe(false);
     expect(review.warn).toHaveBeenCalledTimes(1);
@@ -227,7 +231,7 @@ test("a concurrent checkpoint wins over an in-flight comparison", async () => {
   expect((await review.seal()).findings.findings).toEqual([review.standard]);
 });
 
-test("exact and reworded alerts cite the sealed finding without adding or editing it", async () => {
+test("exact and reworded alerts retain their evidence and application ratings on one issue", async () => {
   await using tmp = await scopedTemporaryDirectory("codex-security-citations-");
   const review = await standardDraft(tmp.path);
   const { scanDir, finding, standard, repeated } = review;
@@ -238,20 +242,92 @@ test("exact and reworded alerts cite the sealed finding without adding or editin
     provenance: { source: "local_plugin", lead: first },
   };
   repeated.provenance = { source: "local_plugin", lead: second };
+  repeated.severity = {
+    level: "critical",
+    rationale: "Additional application impact",
+  };
   expect(
     await appendLeadFindings(review, [exact, repeated], async () => match()),
   ).toBe(true);
   expect(await appendLeadFindings(review, [exact])).toBe(false);
   const sealed = await review.seal();
-  expect(sealed.findings.findings).toEqual([standard]);
-  expect(sealed.manifest.scan["extensions"]).toEqual({
-    retained: true,
-    corroboratingLeads: { [standard.findingId]: [first, second] },
-  });
+  expect(sealed.findings.findings).toMatchObject([
+    {
+      ...standard,
+      severity: repeated.severity,
+      provenance: {
+        originalSeverity: standard.severity,
+        corroboratingLeads: [
+          { ...first, severity: exact.severity, locations: exact.locations },
+          {
+            ...second,
+            severity: repeated.severity,
+            locations: repeated.locations,
+          },
+        ],
+      },
+    },
+  ]);
   const report = await readFile(join(scanDir, "report.md"), "utf8");
   expect(report).toContain(`#1 ${standard.title}`);
   expect(report).toContain("runs[0].results[3]");
   expect(report).toContain("EXAMPLE\\|\\[link\\]");
+});
+
+test("swapping ratings and dropping a sibling preserve the CI decision and issue identity", async () => {
+  const identities = [];
+  for (const firstScan of [true, false]) {
+    await using tmp = await scopedTemporaryDirectory(
+      "codex-security-siblings-",
+    );
+    const review = await standardDraft(tmp.path);
+    const invoice = {
+      ...review.distinct,
+      locations: [{ path: "invoices.py", startLine: 6 }],
+      provenance: { source: "local_plugin", lead: { ruleId: "ALERT" } },
+    };
+    const low = { ...invoice, severity: { level: "low" as const } };
+    const avatar = {
+      ...low,
+      locations: [{ path: "avatars.py", startLine: 6 }],
+    };
+    await appendLeadFindings(
+      review,
+      firstScan ? [avatar, low, invoice] : [invoice, low],
+    );
+    const { findings } = (await review.seal()).findings;
+    const kept = findings.at(-1)!;
+    expect(kept.locations).toEqual(invoice.locations);
+    expect(meetsSeverity(kept, "high")).toBe(true);
+    expect(kept.provenance["corroboratingLeads"]).toMatchObject([
+      { severity: firstScan ? invoice.severity : low.severity },
+    ]);
+    if (firstScan) expect(kept.identity).not.toEqual(findings[1]!.identity);
+    identities.push(kept.identity);
+  }
+  expect(identities[0]).toEqual(identities[1]);
+});
+
+test("an incomplete review with no submissions is distinguishable in saved results", async () => {
+  await using tmp = await scopedTemporaryDirectory(
+    "codex-security-incomplete-leads-",
+  );
+  const review = await standardDraft(tmp.path);
+  const leadReview = {
+    status: "incomplete" as const,
+    reason: "Reviewer disconnected",
+    dependencies: { installed: 12, matched: 3, resolved: 2 },
+  };
+  await appendLeadFindings({ ...review, leadReview }, []);
+  const sealed = await review.seal();
+  expect(sealed.manifest.scan["extensions"]).toEqual({
+    retained: true,
+    leadReview,
+  });
+  expect(sealed.findings.findings).toEqual([review.standard]);
+  expect(await readFile(join(review.scanDir, "report.md"), "utf8")).toContain(
+    leadReview.reason,
+  );
 });
 
 test("a scoped caller survives when the original draft only cited an excluded library", async () => {

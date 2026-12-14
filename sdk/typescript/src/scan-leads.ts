@@ -2,6 +2,7 @@ import { hash } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
+import type { DependencyAlert } from "./dependency-leads.js";
 import type { DependencyResolution } from "./dependency-tools.js";
 import { ConfigurationError, errorMessage } from "./errors.js";
 import { readRegularInputFileBytes } from "./prompt-files.js";
@@ -37,7 +38,10 @@ export type LeadReport = {
     package?: string;
     versions?: string[];
   }[][];
-} & ({ sha256: string } | { hasScores: boolean });
+} & (
+  | { sha256: string }
+  | { hasScores: boolean; copies: DependencyAlert["copies"][] }
+);
 
 export type ScanLeads = NonNullable<
   Awaited<ReturnType<typeof prepareScanLeads>>
@@ -84,7 +88,7 @@ export async function prepareScanLeads(
     throw new ConfigurationError("Lead review requires a local Standard scan.");
   if (!LeadSettingsSchema.shape.leadWorkers.safeParse(leadWorkers).success)
     throw new ConfigurationError(
-      "--lead-workers must be a whole percentage such as 20%, 100% or 200%.",
+      "--lead-workers must be a positive integer, including the coordinator.",
     );
 
   const sources = new Set(resolveLeadSources(leadSources, process.cwd()));
@@ -152,6 +156,7 @@ async function dependencyReport(options: DependencyResolution) {
       })),
     ],
     hasScores: Boolean(scores),
+    copies: alerts.map((alert) => alert.copies),
   };
 }
 
@@ -194,6 +199,7 @@ function activeReport(bytes: Buffer) {
       throw new Error("Expected version 2.1.0.");
     let alerts = 0;
     let filtered = false;
+    let linked: boolean | undefined;
     const runs: LeadReport["runs"] = [];
     for (const value of array(report["runs"], "SARIF runs")) {
       const run = record(value, "SARIF run");
@@ -203,19 +209,25 @@ function activeReport(bytes: Buffer) {
       const results = optionalArray(run["results"], "SARIF results");
       const ids: LeadReport["runs"][number] = [];
       const ruleId = resultRuleId(tool);
-      const active = results.filter((value, index) => {
+      const active = [];
+      for (const [index, value] of results.entries()) {
         const result = record(value, "SARIF result");
-        if (!activeResult(result)) return false;
+        if (!activeResult(result)) {
+          // A SARIF link in any run can point into a different run. Leave
+          // inactive slots uncitable and strip their contents before staging.
+          linked ??= /sarif:\//iu.test(JSON.stringify(report));
+          if (linked)
+            active.push({ kind: "pass", message: { text: "Inactive" } });
+          filtered = true;
+          continue;
+        }
         // The reviewer sees filtered indexes. Preserve the input index as well.
-        ids.push({ result: index, ruleId: ruleId(result) });
-        return true;
-      });
-      runs.push(ids);
-      alerts += active.length;
-      if (active.length !== results.length) {
-        run["results"] = active;
-        filtered = true;
+        ids[active.length] = { result: index, ruleId: ruleId(result) };
+        active.push(result);
+        alerts++;
       }
+      runs.push(ids);
+      if (filtered) run["results"] = active;
     }
     return {
       alerts,
@@ -267,29 +279,40 @@ function leadReferences<T>(
       const name = alias(key, value);
       aliases.set(name, aliases.has(name) ? null : index);
     }
-    return select(entry);
+    return { label: text(entry[field]), value: select(entry) };
   });
   return (ref: Record<string, unknown>) => {
-    const matches = new Set<number | null | undefined>();
+    let match: number | null | undefined;
     const index = ref["index"];
     if (index !== undefined && index !== -1) {
       if (typeof index !== "number" || !Number.isInteger(index) || index < 0)
         throw new Error("Invalid SARIF reference index.");
-      matches.add(index + (field === "name" ? 1 : 0));
+      match = index + (field === "name" ? 1 : 0);
     }
-    for (const key of [field, "guid"]) {
-      if (ref[key] === undefined) continue;
-      const name = alias(key, requiredText(ref[key], `SARIF ${key}`));
-      // A rule ID may stand alone without a descriptor.
-      if (key === "id" && !aliases.has(name)) continue;
-      matches.add(aliases.get(name));
+    if (ref["guid"] !== undefined) {
+      const guid = requiredText(ref["guid"], "SARIF guid");
+      const byGuid = aliases.get(alias("guid", guid));
+      if (byGuid == null || (match !== undefined && match !== byGuid))
+        throw new Error("Invalid or ambiguous SARIF GUID.");
+      match = byGuid;
     }
-    if (!matches.size && field === "id") return;
-    if (!matches.size && index === -1) return entries[0];
-    const [match] = matches;
-    if (matches.size !== 1 || match == null || match >= entries.length)
+    // An index or GUID disambiguates duplicate labels. A standalone rule
+    // needs no descriptor, and an empty component selects the driver.
+    const label =
+      ref[field] === undefined
+        ? null
+        : requiredText(ref[field], `SARIF ${field}`);
+    if (match === undefined && label) match = aliases.get(alias(field, label));
+    if (match === undefined && field === "id") return;
+    if (
+      match === undefined &&
+      (ref["index"] === -1 || !Object.keys(ref).length)
+    )
+      match = 0;
+    const entry = match == null ? undefined : entries[match];
+    if (!entry || (label && entry.label !== label))
       throw new Error("Invalid or ambiguous SARIF reference.");
-    return entries[match];
+    return entry.value;
   };
 }
 
@@ -312,23 +335,26 @@ function resultRuleId(tool: Record<string, unknown>) {
     );
     const component = components(
       rule["toolComponent"] === undefined
-        ? { index: -1 }
+        ? {}
         : record(rule["toolComponent"], "SARIF tool component"),
     )!;
-    const ids = [result["ruleId"], rule["id"]]
-      .filter((id) => id !== undefined)
-      .map((id) => requiredText(id, "SARIF rule ID"));
+    const id =
+      result["ruleId"] === undefined
+        ? null
+        : requiredText(result["ruleId"], "SARIF rule ID");
+    const indexed = indexes.length > 0 || rule["guid"] !== undefined;
     const descriptor = component({
       index: indexes[0],
-      id: ids[0],
+      id: rule["id"] !== undefined || indexed ? rule["id"] : result["ruleId"],
       guid: rule["guid"],
     });
     if (descriptor === null || new Set(indexes).size > 1)
       throw new Error("Invalid SARIF rule reference.");
-    if (descriptor) ids.push(descriptor);
-    if (result["rule"] !== undefined && !ids.length)
+    const parent = descriptor ?? text(rule["id"]);
+    if (result["rule"] !== undefined && !id && !parent)
       throw new Error("Unresolved SARIF rule reference.");
-    if (new Set(ids).size > 1) throw new Error("SARIF rule IDs disagree.");
-    return ids[0] ?? null;
+    if (id && parent && id !== parent && !id.startsWith(parent + "/"))
+      throw new Error("SARIF rule IDs disagree.");
+    return id ?? parent;
   };
 }

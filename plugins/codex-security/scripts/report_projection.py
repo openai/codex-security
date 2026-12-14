@@ -528,35 +528,82 @@ def _finding_sort_key(finding: dict[str, Any]) -> tuple[int, str, str]:
     )
 
 
-def _corroborating_leads(scan: dict[str, Any], findings: list[dict[str, Any]]) -> list[str]:
+def _lead_review_rows(scan: dict[str, Any]) -> Iterator[str]:
     extensions = scan.get("extensions")
-    citations = extensions.get("corroboratingLeads") if isinstance(extensions, dict) else None
-    if not isinstance(citations, dict):
-        return []
+    review = extensions.get("leadReview") if isinstance(extensions, dict) else None
+    if not isinstance(review, dict):
+        return
+    yield f"| Lead review | {_cell(review.get('status'))} |"
+    if review.get("reason"):
+        yield f"| Review details | {_cell(review['reason'])} |"
+    counts = review.get("dependencies")
+    if not isinstance(counts, dict):
+        return
+    if all(isinstance(counts.get(k), int) for k in ("installed", "matched", "resolved")):
+        yield (
+            f"| Dependency versions | {counts['installed']} installed, "
+            f"{counts['matched']} matched, {counts['resolved']} with local source |"
+        )
+        if not counts["installed"]:
+            yield (
+                "| Coverage | No installed dependencies found. "
+                "Manifest and lockfile versions were not checked. |"
+            )
+    if isinstance(counts.get("inconclusive"), int) and counts["inconclusive"]:
+        example = counts.get("inconclusiveExample")
+        detail = f" ({_cell(example)})" if example else ""
+        yield f"| Inconclusive version comparisons | {counts['inconclusive']}{detail} |"
+
+
+def lead_citations(finding: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    provenance = finding.get("provenance")
+    if not isinstance(provenance, dict):
+        return
+    supporting = provenance.get("corroboratingLeads")
+    for lead in chain([provenance.get("lead")], supporting if isinstance(supporting, list) else []):
+        if (
+            isinstance(lead, dict)
+            and isinstance(lead.get("report"), str)
+            and isinstance(lead.get("run"), int)
+            and isinstance(lead.get("result"), int)
+        ):
+            yield lead
+
+
+def finding_summary(finding: dict[str, Any]) -> str:
+    """Index and export exact alert IDs independently of the authored summary."""
+    labels = dict.fromkeys(
+        lead["ruleId"]
+        if _has_identity_text(lead.get("ruleId"))
+        else f"{lead['report']} runs[{lead['run']}].results[{lead['result']}]"
+        for lead in lead_citations(finding)
+    )
+    summary = finding["summary"]
+    return summary + "\n\nLead alerts: " + ", ".join(labels) if labels else summary
+
+
+def _lead_evidence(findings: list[dict[str, Any]]) -> list[str]:
     rows = []
     for number, finding in enumerate(findings, 1):
-        leads = citations.get(finding.get("findingId"))
-        if not isinstance(leads, list):
-            continue
-        for lead in leads:
-            if not isinstance(lead, dict):
-                continue
-            run, result = lead.get("run"), lead.get("result")
-            if not isinstance(run, int) or not isinstance(result, int):
-                continue
+        for lead in lead_citations(finding):
+            original = finding["provenance"].get("originalSeverity", finding["severity"])
+            rating = lead.get("severity", original)
+            level = rating.get("level") if isinstance(rating, dict) else None
+            initial = original.get("level") if isinstance(original, dict) else None
+            comparison = f" (initial review: {_cell(initial)})" if level != initial else ""
             rows.append(
                 f"| [#{number} {_cell(finding['title'])}](#finding-{number}) "
-                f"| {_cell(lead.get('ruleId'))} "
-                f"| {_cell(lead.get('report'))} `runs[{run}].results[{result}]` |"
+                f"| {_cell(lead.get('ruleId'))} | {_cell(level)}{comparison} "
+                f"| {_cell(lead['report'])} `runs[{lead['run']}].results[{lead['result']}]` |"
             )
     if not rows:
         return []
     return [
         "",
-        "### Corroborating alerts",
+        "### Lead evidence",
         "",
-        "| Finding | Rule ID | SARIF result |",
-        "| --- | --- | --- |",
+        "| Finding | Rule ID | Reviewer severity | SARIF result |",
+        "| --- | --- | --- | --- |",
         *rows,
     ]
 
@@ -975,6 +1022,7 @@ def build_report_markdown(
             "| Field | Value |",
             "| --- | --- |",
             f"| Scan outcome | {scan.get('status', 'completed')} |",
+            *_lead_review_rows(scan),
             *summary_count_lines,
             f"| Validation mode | {_cell(scope.get('validationMode', 'not recorded'))} |",
             "",
@@ -1046,7 +1094,7 @@ def build_report_markdown(
                     f"| {finding_link} | {finding['severity']['level']} "
                     f"| {finding['confidence']['level']} | {writeup_link} |"
                 )
-        lines.extend(_corroborating_leads(scan, findings))
+        lines.extend(_lead_evidence(findings))
         lines.extend(
             [
                 "",

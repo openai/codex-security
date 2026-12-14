@@ -1,19 +1,32 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, hash, randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { join, posix } from "node:path";
-import { isDeepStrictEqual } from "node:util";
 import { contractHelper } from "./bundled-plugin.js";
 import type { JsonObject } from "./config.js";
-import { deriveFindingIdentity, readScanFile } from "./contract.js";
+import { readScanFile } from "./contract.js";
+import type { DependencySourceCounts } from "./dependency-tools.js";
 import { IncompleteScanError, errorMessage } from "./errors.js";
 import type { Finding } from "./models.js";
+import { asRecord, canonicalJson } from "./record.js";
+import { meetsSeverity } from "./scan-settings.js";
 import { matchScanFindingsInternal } from "./scan-comparison.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 
 export type DraftFinding = Partial<Finding> &
-  Pick<Finding, "ruleId" | "title" | "locations">;
+  Pick<
+    Finding,
+    "ruleId" | "identity" | "title" | "locations" | "severity" | "provenance"
+  >;
 
-function duplicateKey({ ruleId, identity, locations }: DraftFinding) {
+function duplicateKey({
+  ruleId,
+  identity,
+  locations,
+  provenance,
+}: DraftFinding) {
+  const original = provenance["lead"]
+    ? asRecord(provenance["preservedIdentity"])
+    : undefined;
   const ranges = locations.map(({ path, startLine, endLine }) => [
     posix.normalize(path),
     startLine,
@@ -24,25 +37,67 @@ function duplicateKey({ ruleId, identity, locations }: DraftFinding) {
     ruleId,
     ranges.sort(),
     identity?.anchor,
-    identity?.instance,
+    (original ?? identity)?.["instance"],
   ]);
 }
 
-function groupExactMatches(standard: DraftFinding[], leads: DraftFinding[]) {
-  const seen = new Map(standard.map((row) => [duplicateKey(row), row]));
-  const candidates: DraftFinding[] = [];
-  const citations = [];
-  for (const row of leads) {
-    const key = duplicateKey(row);
-    const prior = seen.get(key);
-    if (!prior) {
-      candidates.push(row);
-      seen.set(key, row);
+// Give even a single site the same ID it would get alongside siblings. A
+// positional suffix can transfer an earlier dismissal to the surviving site.
+function identifySite(finding: DraftFinding): DraftFinding {
+  const { identity, provenance } = finding;
+  return {
+    ...finding,
+    identity: {
+      ...identity,
+      instance: "site-" + hash("sha256", duplicateKey(finding)).slice(0, 24),
+    },
+    provenance: { ...provenance, preservedIdentity: identity },
+  };
+}
+
+function assessment({
+  provenance,
+  severity,
+  locations,
+  codeEvidence,
+  summary,
+}: DraftFinding) {
+  const lead = asRecord(provenance["lead"]);
+  if (lead)
+    return {
+      ...lead,
+      severity: provenance["originalSeverity"] ?? severity,
+      locations,
+      codeEvidence,
+      summary,
+    };
+}
+
+// Both exact and semantic matches retain each reviewer’s application rating.
+// Until validation revises it, CI uses the highest supported application severity.
+function corroborate(kept: DraftFinding, reviews: DraftFinding[]) {
+  const { provenance } = kept;
+  const existing = provenance["corroboratingLeads"];
+  const evidence: unknown[] = Array.isArray(existing) ? [...existing] : [];
+  const seen = new Set(evidence.map(canonicalJson));
+  const primary = assessment(kept);
+  if (primary) seen.add(canonicalJson(primary));
+  const prior = evidence.length;
+  for (const row of reviews) {
+    const value = assessment(row);
+    if (!value) continue;
+    const key = canonicalJson(value);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    evidence.push(value);
+    if (row.severity.level !== kept.severity.level) {
+      provenance["originalSeverity"] ??= kept.severity;
+      if (meetsSeverity(row, kept.severity.level)) kept.severity = row.severity;
     }
-    const lead = row.provenance?.["lead"];
-    if (lead) citations.push({ finding: prior ?? row, lead });
   }
-  return { candidates, citations };
+  if (prior === evidence.length) return false;
+  provenance["corroboratingLeads"] = evidence;
+  return true;
 }
 
 type CompareLeads = (prompt: string, schema: object) => Promise<string>;
@@ -100,6 +155,11 @@ export interface LeadDraft {
   scanDir: string;
   scanId: string;
   customValidation?: boolean;
+  leadReview?: {
+    status: "completed" | "incomplete" | "skipped";
+    reason?: string;
+    dependencies?: DependencySourceCounts;
+  };
   warn?(message: string): void;
   workbench(args: string[], input?: string): Promise<JsonObject>;
   signal?: AbortSignal;
@@ -200,13 +260,15 @@ export async function appendLeadFindings(
   const { draft, expectedDraftDigest } = savedDraft;
   const { scan } = draft.manifest;
   const helper = await contractHelper();
-  const standard: DraftFinding[] = helper.parseCanonicalScanDraft({
-    scanId,
-    ...draft,
-  }).findings;
+  // Keep the original documents and host IDs, which the semantic parser omits.
+  helper.parseCanonicalScanDraft({ scanId, ...draft });
+  const standard: DraftFinding[] = draft.findings.findings;
 
   let standardInScope = standard;
-  if (scan.mode !== "repository" || scan.scope?.excludePaths?.length) {
+  if (
+    leads.length &&
+    (scan.mode !== "repository" || scan.scope?.excludePaths?.length)
+  ) {
     // Compare only in-scope findings. Keep the full Standard draft for
     // custom validation and let the workbench apply its final filter.
     const locations = [...standard, ...leads].map((row) => row.locations);
@@ -220,7 +282,13 @@ export async function appendLeadFindings(
     leads = leads.filter((_, i) => included[standard.length + i]);
   }
 
-  const { candidates, citations } = groupExactMatches(standardInScope, leads);
+  const originals = new Map(
+    standardInScope.map((row) => [duplicateKey(row), row]),
+  );
+  const groups = Map.groupBy(leads, duplicateKey);
+  const candidates = [...groups].flatMap(([key, rows]) =>
+    originals.has(key) ? [] : [rows[0]!],
+  );
   let citationTargets = new Map<DraftFinding, DraftFinding[]>();
   if (compare && candidates.length) {
     try {
@@ -238,39 +306,32 @@ export async function appendLeadFindings(
     }
   }
 
-  // Independent teams may choose the same anchor at different sites.
-  // Use the workbench's sibling IDs, leaving the original draft intact.
-  const unmatched = candidates.filter((row) => !citationTargets.has(row));
-  const additions: DraftFinding[] = helper
-    .buildFindings([...standard, ...unmatched], { independentWorkers: true })
-    .slice(standard.length);
-  unmatched.forEach((row, i) => citationTargets.set(row, [additions[i]!]));
-
-  const savedCitations: Record<string, unknown[]> =
-    scan.extensions?.corroboratingLeads ?? {};
-  let corroboratingLeads: typeof savedCitations | undefined;
-  for (const { finding, lead } of citations) {
-    for (const kept of citationTargets.get(finding) ?? [finding]) {
-      if (!kept.identity || isDeepStrictEqual(lead, kept.provenance?.["lead"]))
-        continue;
-      const { findingId } = deriveFindingIdentity(
-        scanId,
-        scan.target.targetId,
-        kept.ruleId,
-        kept.identity,
-      );
-      const previous = (corroboratingLeads ?? savedCitations)[findingId] ?? [];
-      if (previous.some((value) => isDeepStrictEqual(value, lead))) continue;
-      corroboratingLeads ??= { ...savedCitations };
-      corroboratingLeads[findingId] = [...previous, lead];
+  const additions = [];
+  const reviewsByFinding = new Map<DraftFinding, DraftFinding[]>();
+  for (const [key, reviews] of groups) {
+    const first = reviews[0]!;
+    const exact = originals.get(key);
+    const targets = exact ? [exact] : (citationTargets.get(first) ?? []);
+    if (!targets.length) {
+      const addition = identifySite(first);
+      additions.push(addition);
+      if (reviews.length === 1) continue;
+      targets.push(addition);
+    }
+    for (const target of targets) {
+      const assessments = reviewsByFinding.get(target) ?? [];
+      for (const row of reviews) assessments.push(row);
+      reviewsByFinding.set(target, assessments);
     }
   }
-  if (!additions.length && !corroboratingLeads) return false;
+  let changed = false;
+  for (const [finding, reviews] of reviewsByFinding)
+    if (corroborate(finding, reviews)) changed = true;
+  if (!additions.length && !changed && !options.leadReview) return false;
 
-  // Keep the original documents and host IDs, which the semantic parser omits.
-  draft.findings.findings = [...draft.findings.findings, ...additions];
-  if (corroboratingLeads)
-    scan.extensions = { ...scan.extensions, corroboratingLeads };
+  draft.findings.findings = [...standard, ...additions];
+  if (options.leadReview)
+    scan.extensions = { ...scan.extensions, leadReview: options.leadReview };
   if (customValidation && additions.length) {
     const surfaces = additions.map(assignValidationSurface);
     draft.reviewState = {

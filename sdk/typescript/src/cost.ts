@@ -2307,20 +2307,6 @@ export class ScanCostTracker {
     }
   }
 
-  /** Exclude other coordinators, including lead reviews from earlier attempts. */
-  public async observedWorkerCount(): Promise<number> {
-    // Budget-only callers may never have tailed the session logs.
-    this.#pending = this.#pending
-      .then(() => this.#readSessions())
-      .catch((error) => this.#options.onObservationError?.(error));
-    await this.#pending;
-    const workers = new Set<string>();
-    for (const { parentThreadId, threadId } of this.#sessions.values())
-      if (threadId && parentThreadId && parentThreadId === this.#threadId)
-        workers.add(threadId);
-    return workers.size;
-  }
-
   public start(threadId: string): void {
     if (this.#threadId !== null) return;
     this.#threadId = threadId;

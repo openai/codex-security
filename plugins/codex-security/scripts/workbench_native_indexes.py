@@ -224,6 +224,7 @@ def _indexed_findings(
             (SELECT relative_path {PRIMARY_FINDING_LOCATION_SQL}) AS location_path,
     """
     )
+    recipe = "scans.recipe_json" if "recipe_json" in identities.scan_columns else "NULL"
     grouped: dict[tuple[tuple[str, str], str], list[sqlite3.Row]] = {}
     for row in connection.execute(
         f"""
@@ -237,6 +238,7 @@ def _indexed_findings(
             scans.target_id,
             {generation_sql("scans")} AS repository_generation,
             scans.updated_at,
+            CASE WHEN json_valid({recipe}) THEN json_array_length({recipe}, '$.leadSources') END AS has_leads,
             triage.status AS decision_status,
             triage.close_reason,
             triage.updated_at AS decision_updated_at
@@ -279,6 +281,23 @@ def _indexed_findings(
             key=lambda row: (parse_time(row["decision_updated_at"]), row["occurrence_id"]),
             default=None,
         )
+        # Older Leads scans numbered siblings in discovery order. Reusing an ID
+        # at a different application site must not silently dismiss that site.
+        if (
+            decision is not None
+            and decision["decision_status"] == "closed"
+            and decision["finding_id"] == latest["finding_id"]
+            and decision["occurrence_id"] != latest["occurrence_id"]
+            and (decision["has_leads"] or latest["has_leads"])
+        ):
+            sites = connection.execute(
+                f"""SELECT DISTINCT (SELECT json_array(relative_path, start_line)
+                        {PRIMARY_FINDING_LOCATION_SQL})
+                    FROM finding_occurrences AS occurrences WHERE id IN (?, ?)""",
+                (decision["occurrence_id"], latest["occurrence_id"]),
+            ).fetchall()
+            if len(sites) > 1:
+                decision = None
         status = decision["decision_status"] if decision is not None else "open"
         if (
             status == "closed"

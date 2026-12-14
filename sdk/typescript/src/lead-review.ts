@@ -1,12 +1,14 @@
 import { z } from "zod";
 import { contractHelper } from "./bundled-plugin.js";
 import { shellEnvironmentReference } from "./codex-prompt.js";
-import { IncompleteScanError } from "./errors.js";
+import type { DependencyAlert } from "./dependency-leads.js";
+import { IncompleteScanError, errorMessage } from "./errors.js";
 import type { DraftFinding } from "./lead-findings.js";
 import { startLeadTools, type LeadRun } from "./lead-tools.js";
 import { asRecord } from "./record.js";
 import type { LeadReport } from "./scan-leads.js";
 import { requiredText } from "./scanner-import.js";
+import { isWithin } from "./trusted-executable.js";
 
 // Sealing derives IDs and fingerprints from the reviewed semantic anchor.
 // Only the anchor and optional sibling instance may come from the reviewer.
@@ -74,19 +76,17 @@ function bindLead(
     ...alert,
     ...("sha256" in input && { sha256: input.sha256 }),
   };
-  // Keep arbitrary SARIF IDs in provenance. Published summaries can render Markdown.
-  const id =
-    ruleId && /^[\w./-]+$/u.test(ruleId)
-      ? ruleId
-      : `${report} runs[${run}].results[${alert.result}]`;
+  // Render the ID from the structured citation. Replace only echoed markup.
   let summary = requiredText(finding.summary, "Finding summary");
-  // Replace echoed markup, never arbitrary punctuation in the reviewer's text.
   if (ruleId && /(?:\]\(|:\/\/|<)\S/u.test(ruleId))
-    summary = summary.replaceAll(ruleId, id);
+    summary = summary.replaceAll(
+      ruleId,
+      `${report} runs[${run}].results[${alert.result}]`,
+    );
   return {
     ...finding,
     identity: semanticIdentity.parse(finding.identity),
-    summary: summary.includes(id) ? summary : `${summary} (${id})`,
+    summary,
     provenance: { source: "local_plugin", lead },
   };
 }
@@ -95,27 +95,73 @@ interface Review {
   run: LeadRun;
   signal: AbortSignal;
   reports: Map<string, LeadReport>;
-  percentage: string;
-  standardWorkers: number;
+  workers: number;
+  repository: string;
+  includePaths: readonly string[];
+  excludePaths: readonly string[];
+  warn(message: string): void;
   context: string;
 }
 
-export async function reviewLeads({
-  reports,
-  percentage,
-  standardWorkers,
-  context,
-  run,
-  signal,
-}: Review): Promise<DraftFinding[]> {
-  // The coordinator investigates too, even if the percentage rounds to zero.
-  const team = Math.max(
-    1,
-    Math.round((standardWorkers * parseInt(percentage, 10)) / 100),
+// Check the two ends of a dependency claim against the checkout. Whether
+// the caller actually triggers the bug is still the reviewer's judgment.
+async function dependencyEvidence(
+  review: Review,
+  finding: DraftFinding,
+  copies: DependencyAlert["copies"],
+) {
+  const { repository, excludePaths, includePaths, signal } = review;
+  const { ownsSource, readSource } = await import("./dependency-tools.js");
+  const evidence = finding.codeEvidence!;
+  const implementations = [];
+  let caller = false;
+  const files = Map.groupBy(
+    [...finding.locations, ...evidence],
+    (row) => row.path,
   );
-  const prompt = instructions(reports, team - 1, context);
+  for (const [path, ranges] of files) {
+    signal.throwIfAborted();
+    const file = await readSource(review, path);
+    if (!file)
+      throw new Error(`Check the dependency finding's source path: ${path}.`);
+    const lines =
+      file.text.split(/\r\n?|\n/u).length - Number(/[\r\n]$/u.test(file.text));
+    if (ranges.some((row) => (row.endLine ?? row.startLine) > lines))
+      throw new Error(
+        `Check the cited lines in ${path}. The file has ${lines} lines.`,
+      );
+    if (!evidence.some((row) => row.path === path)) continue;
+    let implementation = false;
+    for (const copy of copies) {
+      if (!(await ownsSource(copy, file.path, repository, excludePaths)))
+        continue;
+      implementations.push({ version: copy.version, path: file.path });
+      implementation = true;
+      break;
+    }
+    if (
+      !implementation &&
+      finding.locations.some((row) => row.path === path) &&
+      (!includePaths.length ||
+        includePaths.some((root) => isWithin(root, file.path)))
+    )
+      caller = true;
+  }
+  if (!implementations.length || !caller)
+    throw new Error(
+      "Include the in-scope application caller in locations and codeEvidence, and cite the matched implementation in codeEvidence.",
+    );
+  return {
+    implementations,
+    versions: [...new Set(implementations.map((file) => file.version))].sort(),
+  };
+}
+
+export async function reviewLeads(review: Review): Promise<DraftFinding[]> {
+  const { reports, workers, context, run, signal, warn } = review;
+  const prompt = instructions(reports, workers - 1, context);
   let findings: DraftFinding[] | undefined;
-  const bridge = await startLeadTools("leads", signal, {
+  const bridge = await startLeadTools(signal, {
     name: "submit_lead_findings",
     description:
       'After every delegated reviewer has finished, submit all confirmed findings once. Give the staged filename, zero-based run and result, original ruleId (null if absent), and inline semantic finding. If set, validation.disposition must be "reportable". Use an empty findings array if none.',
@@ -125,22 +171,40 @@ export async function reviewLeads({
         .parse(args)
         .findings.map((row, index) => bindLead(reports, row, index));
       const helper = await contractHelper();
+      const checked: DraftFinding[] = helper.parseCurrentFindings(rows);
+      for (const [index, finding] of checked.entries()) {
+        const lead = rows[index]!.provenance.lead;
+        const input = reports.get(lead.report)!;
+        if ("copies" in input) {
+          const evidence = await dependencyEvidence(
+            review,
+            finding,
+            input.copies[lead.result]!,
+          );
+          finding.provenance!["lead"] = { ...lead, ...evidence };
+        }
+      }
       if (findings) throw new Error("Lead findings already accepted.");
-      findings = helper.parseCurrentFindings(rows);
+      findings = checked;
       return { accepted: rows.length };
     },
   });
   try {
     await run(prompt, bridge.overrides, signal);
-    signal.throwIfAborted();
-    if (!findings)
-      throw new IncompleteScanError(
-        "The lead reviewer did not submit validated findings.",
-      );
-    return findings;
+  } catch (error) {
+    if (!findings || signal.aborted) throw error;
+    warn(
+      `Lead review ended after submission. Keeping accepted findings. ${errorMessage(error)}`,
+    );
   } finally {
     await bridge.close();
   }
+  signal.throwIfAborted();
+  if (!findings)
+    throw new IncompleteScanError(
+      "The lead reviewer did not submit validated findings.",
+    );
+  return findings;
 }
 
 function instructions(
@@ -167,7 +231,7 @@ function instructions(
   for (const [name, report] of reports) {
     if (!("hasScores" in report)) continue;
     paragraphs.push(
-      `For ${name}, use properties.advisories[].affected[].matches[] to locate the exact release. Check the local version metadata. Trace the application's call to the affected implementation and verify it loads that exact copy, accounting for overrides and patches. Verify the specific advisory conditions, including options, guards and attacker-controlled values. Cite the package and release with evidence from both caller and implementation. Leave an alert unconfirmed if either link is missing. A version or symbol match alone is insufficient.`,
+      `For ${name}, use properties.advisories[].affected[].matches[] to locate the exact release. Check the local version metadata. Trace the application's call to the affected implementation and verify it loads that exact copy, accounting for overrides and patches. Verify the specific advisory conditions, including options, guards and attacker-controlled values. Include the in-scope application caller in locations and codeEvidence. Cite the matched implementation in codeEvidence. Leave an alert unconfirmed if either link is missing. A version or symbol match alone is insufficient.`,
     );
     if (report.hasScores)
       paragraphs.push(

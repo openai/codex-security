@@ -1,16 +1,18 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { z } from "zod";
 import { readScanFile } from "./contract.js";
-import type { DependencyResolution } from "./dependency-tools.js";
+import type {
+  DependencyResolution,
+  DependencySourceCounts,
+} from "./dependency-tools.js";
 import { errorMessage } from "./errors.js";
 import { appendLeadFindings, type LeadDraft } from "./lead-findings.js";
 import { reviewLeads } from "./lead-review.js";
-import { startLeadTools, type LeadRun } from "./lead-tools.js";
-import { isRecord } from "./record.js";
+import type { LeadRun } from "./lead-tools.js";
+import { asRecord, isRecord } from "./record.js";
 import { disabledComparisonFeatures } from "./scan-comparison.js";
 import { stageScanLeads, type ScanLeads } from "./scan-leads.js";
 
-const teamSize = z.strictObject({ workers: z.int().nonnegative() });
+const threadLimit = "max_concurrent_threads_per_session";
 
 type LeadTurn =
   { kind: "inventory" | "review" } | { kind: "compare"; schema: object };
@@ -18,39 +20,54 @@ type LeadTurn =
 interface LeadSession extends Omit<DependencyResolution, "run"> {
   standardScanDir: string;
   context(): string;
-  observedWorkers(): Promise<number>;
+  includePaths: readonly string[];
+  features: unknown;
   warn(message: string): void;
   run(turn: LeadTurn, ...args: Parameters<LeadRun>): Promise<string>;
 }
 
-/** Standard can send one count. Its tool never waits for or returns lead output. */
+/** Resolve inputs before Standard starts. Only the independent reviewer sees alerts. */
 export async function startLeadTeam(
   leads: ScanLeads,
   reportDirectory: string,
   {
     run,
     context,
-    observedWorkers,
+    includePaths,
+    features,
     warn,
     standardScanDir,
     ...resolution
   }: LeadSession,
 ) {
   const { signal } = resolution;
+  const runtimeLimit = asRecord(asRecord(features)?.["multi_agent_v2"])?.[
+    threadLimit
+  ];
+  const requested = leads.recipe.leadWorkers;
+  const workers =
+    typeof runtimeLimit === "number"
+      ? Math.min(requested, runtimeLimit)
+      : requested;
+  const cap = (limit: number) =>
+    `features.multi_agent_v2.${threadLimit}=${limit}`;
+  let dependencies: DependencySourceCounts | undefined;
   const staged = await stageScanLeads(leads, reportDirectory, {
     ...resolution,
+    onSources(counts) {
+      dependencies = counts;
+      resolution.onSources(counts);
+    },
     warn: leads.preview.onLeadResolutionFailure === "warn" ? warn : undefined,
-    run: (...args) => run({ kind: "inventory" }, ...args),
+    run: (prompt, overrides, signal) =>
+      run({ kind: "inventory" }, prompt, [...overrides, cap(1)], signal),
   });
-  if (!staged) return;
-  const { reports, hasDependencies } = staged;
 
   const cancel = new AbortController();
   const reviewSignal = AbortSignal.any([signal, cancel.signal]);
   let standardFinished = false;
 
-  // Standard can announce its team before writing its first draft. Wait only
-  // in the dependency review, and read just the model from the latest draft.
+  // Wait only for the threat model. Standard keeps its usual prompt and tools.
   async function dependencyContext() {
     const file = "scan-manifest.json";
     for (;;) {
@@ -84,60 +101,53 @@ export async function startLeadTeam(
     }
   }
 
-  let pending: ReturnType<typeof reviewLeads> | undefined;
-  const review = async (announced?: number) => {
-    const standardWorkers = announced ?? (await observedWorkers());
-    reviewSignal.throwIfAborted();
-    if (announced === undefined)
-      warn(
-        `Standard did not announce a team size. Using ${standardWorkers} observed workers for lead review.`,
-      );
-    const priority = hasDependencies ? await dependencyContext() : "";
+  let outcome: NonNullable<LeadDraft["leadReview"]> = {
+    status: "completed",
+    ...(dependencies && { dependencies }),
+  };
+  async function review() {
+    if (!staged) {
+      outcome.status = "skipped";
+      outcome.reason = "No active alerts with available evidence.";
+      return [];
+    }
+    const priority = staged.hasDependencies ? await dependencyContext() : "";
     reviewSignal.throwIfAborted();
     return reviewLeads({
-      reports,
-      percentage: leads.recipe.leadWorkers,
-      standardWorkers,
+      reports: staged.reports,
+      workers,
+      repository: resolution.repository,
+      includePaths,
+      excludePaths: resolution.excludePaths,
+      warn,
       context: [context(), priority].filter(Boolean).join("\n"),
-      run: (...args) => run({ kind: "review" }, ...args),
+      run: (prompt, overrides, signal) =>
+        run({ kind: "review" }, prompt, [...overrides, cap(workers)], signal),
       signal: reviewSignal,
     });
-  };
-  function launch(announced?: number) {
-    pending ??= review(announced).catch((error: unknown) => {
-      if (!reviewSignal.aborted)
-        warn(`Lead review did not finish: ${errorMessage(error)}`);
-      return [];
-    });
-    return pending;
   }
-  const bridge = await startLeadTools("standard", reviewSignal, {
-    name: "announce_review_team_size",
-    description:
-      "Scan coordinator only. As soon as you choose your initial Standard review team, call once with the number of workers, including the independent reviewer and excluding yourself. Continue immediately.",
-    inputSchema: z.toJSONSchema(teamSize),
-    async run(args) {
-      void launch(teamSize.parse(args).workers);
-      return { acknowledged: true };
-    },
-  });
+
+  let pending: ReturnType<typeof review> | undefined;
+  function start() {
+    return (pending ??= review().catch((error: unknown) => {
+      if (!reviewSignal.aborted) {
+        outcome = {
+          ...outcome,
+          status: "incomplete",
+          reason: errorMessage(error),
+        };
+        warn(`Lead review did not finish: ${outcome.reason}`);
+      }
+      return [];
+    }));
+  }
+
   return {
-    overrides: bridge.overrides,
-    onProgress(filesCompleted: number, item: unknown) {
-      // Start on the coordinator's first reviewed file if it skipped the
-      // announcement. Ignore the initial inventory and any shell output.
-      if (
-        filesCompleted > 0 &&
-        isRecord(item) &&
-        item["type"] === "agent_message"
-      )
-        void launch();
-    },
+    start,
     async finish(draft: LeadDraft) {
       standardFinished = true;
-      const proposals = await launch();
+      const proposals = await start();
       signal.throwIfAborted();
-      if (!proposals.length) return false;
       const overrides = [
         'web_search="disabled"',
         "mcp_servers={}",
@@ -146,7 +156,7 @@ export async function startLeadTeam(
         ),
       ];
       return appendLeadFindings(
-        { ...draft, warn },
+        { ...draft, warn, leadReview: outcome },
         proposals,
         (prompt, schema) =>
           run({ kind: "compare", schema }, prompt, overrides, signal),
@@ -155,7 +165,6 @@ export async function startLeadTeam(
     async close() {
       cancel.abort();
       await pending;
-      await bridge.close();
     },
   };
 }

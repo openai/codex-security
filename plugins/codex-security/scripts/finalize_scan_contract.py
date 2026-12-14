@@ -2357,7 +2357,7 @@ def _sarif_finding_message(finding: dict[str, Any]) -> str:
     taxonomy = finding["taxonomy"]
     details = [
         finding["title"],
-        finding["summary"],
+        report_projection.finding_summary(finding),
         f"Severity: {finding['severity']['level']}",
         f"Category: {_sarif_label(taxonomy['category'])}",
     ]
@@ -2581,7 +2581,7 @@ def _sarif_result(
     rule_index: int,
     line_hash_cache: dict[tuple[Path, int], str | None] | None = None,
 ) -> dict[str, Any]:
-    properties = {
+    properties: dict[str, Any] = {
         "category": finding["taxonomy"]["category"],
         "confidence": finding["confidence"]["level"],
         "findingId": finding["findingId"],
@@ -2591,6 +2591,10 @@ def _sarif_result(
     explicit = report_projection.explicit_candidate_id_values(finding)
     if candidate_id := next(filter(_has_identity_text, explicit), None):
         properties["candidateId"] = candidate_id
+    if leads := list(report_projection.lead_citations(finding)):
+        # Keep alert references machine-readable without copying code excerpts into SARIF.
+        fields = ("report", "run", "result", "ruleId", "package", "versions", "sha256")
+        properties["leads"] = [{k: lead[k] for k in fields if k in lead} for lead in leads]
     partial_fingerprints = {
         "codexSecurity/v1": finding["fingerprints"]["primary"],
     }
@@ -2919,7 +2923,7 @@ def build_csv_projection(findings: dict[str, Any], coverage: dict[str, Any]) -> 
                 csv_cell(finding["findingId"]),
                 *((csv_cell(csv_candidate_id(finding)),) if deep_scan else ()),
                 csv_cell(finding["title"]),
-                csv_cell(finding["summary"]),
+                csv_cell(report_projection.finding_summary(finding)),
                 csv_cell(finding["severity"]["level"]),
                 csv_cell(finding["confidence"]["level"]),
                 "open",
@@ -2938,7 +2942,9 @@ def _avit_fields(finding: dict[str, Any]) -> dict[str, str]:
     attack_path = dict(finding.get("attackPath") or {})
     steps = "\n".join(legacy_strings(attack_path.get("steps")))
     return servicenow_avit.finding_fields(
-        finding, _sarif_primary_location(finding), csv_cell(steps)
+        {**finding, "summary": report_projection.finding_summary(finding)},
+        _sarif_primary_location(finding),
+        csv_cell(steps),
     )
 
 
@@ -3279,16 +3285,6 @@ def _prepare_scan_finalization(
         if inline_review:
             scan.update(inline_review)
             scan.pop("reviewState", None)
-        extensions = scan.get("extensions")
-        if isinstance(extensions, dict) and isinstance(
-            citations := extensions.get("corroboratingLeads"), dict
-        ):
-            # Custom validation or scope filtering can remove correlated findings.
-            retained = {row["findingId"] for row in findings["findings"]}
-            for removed in citations.keys() - retained:
-                del citations[removed]
-            if not citations:
-                del extensions["corroboratingLeads"]
         report_markdown_bytes = _generate_report_projection(manifest, findings, coverage)
         _validate_scan_local_output_path(scan_dir, scan_dir / "report.md", "report.md")
         scan["artifacts"] = [

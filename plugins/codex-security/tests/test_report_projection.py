@@ -50,6 +50,19 @@ def canonical_documents() -> tuple[dict[str, object], dict[str, object], dict[st
     return manifest, findings, coverage
 
 
+def test_empty_inventory_is_visible_in_a_scan_without_findings():
+    manifest, findings, coverage = canonical_documents()
+    findings["findings"] = []
+    manifest["scan"]["extensions"] = {
+        "leadReview": {
+            "status": "skipped",
+            "dependencies": {"installed": 0, "matched": 0, "resolved": 0},
+        }
+    }
+    report = PROJECTION.build_report_markdown(manifest, findings, coverage)
+    assert "skipped" in report and "0 installed" in report and "lockfile" in report
+
+
 @pytest.mark.parametrize("external", [False, True], ids=["inline", "coverage"])
 @pytest.mark.parametrize("distinct", [False, True], ids=["same-model", "additional-model"])
 def test_report_points_to_saved_distinct_worker_models(external, distinct):

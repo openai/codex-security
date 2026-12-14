@@ -10,7 +10,7 @@ export const SCAN_AUTH_MODES = ["auto", "chatgpt", "api-key"] as const;
 export type ScanAuthMode = (typeof SCAN_AUTH_MODES)[number];
 export const DEFAULT_SCAN_AUTH = "auto";
 export const DEFAULT_SCAN_MODE = "standard";
-export const DEFAULT_LEAD_WORKERS = "20%";
+export const DEFAULT_LEAD_WORKERS = 1;
 export const DEFAULT_ON_LEAD_RESOLUTION_FAILURE = "warn";
 export const REPORTABLE_SEVERITIES = [
   "critical",
@@ -115,13 +115,11 @@ export const LeadSettingsSchema = z.object({
     .describe(
       "List SARIF 2.1.0 files. Include 'dependencies' to check local package versions against OSV.",
     ),
-  leadWorkers: z
-    .string()
-    .regex(/^\d+%$/u, "Use a whole percentage such as 20%, 100% or 200%.")
-    .optional()
-    .describe(
-      `Size the extra review team as a percentage of Standard's initial workers (default ${DEFAULT_LEAD_WORKERS}). Its coordinator counts as one reviewer and runs even at 0%.`,
-    ),
+  leadWorkers: positiveInteger.optional().meta({
+    default: DEFAULT_LEAD_WORKERS,
+    description:
+      "Maximum concurrent lead reviewers, including the coordinator (default 1).",
+  }),
   onLeadResolutionFailure: z.enum(["fail", "warn"]).optional().meta({
     default: DEFAULT_ON_LEAD_RESOLUTION_FAILURE,
     description:
