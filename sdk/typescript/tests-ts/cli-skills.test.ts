@@ -114,7 +114,7 @@ describe("CLI skill commands", () => {
     async (_name, response, status) => {
       const directory = await skillState.temporaryDirectory();
       const context =
-        "Deployment: internal service.\nReviewer feedback: check the tenant guard.\n";
+        "Deployment: café \uFFFD.\nReviewer feedback: check the tenant guard.\n";
       const schemaPath = join(directory, "result schema.json");
       await writeFile(join(directory, "context.md"), context);
       await writeJson(schemaPath, {
@@ -184,13 +184,19 @@ describe("CLI skill commands", () => {
     ["--knowledge-base", "missing-directory"],
     ["--output-schema", "missing.json"],
     ["--output-schema", "invalid.json"],
+    ["--output-schema", "latin1.json"],
+    ["--context-file", "latin1.json"],
   ])(
     "rejects unreadable or malformed validation input (%s %s)",
     async (flag, file) => {
       const directory = await skillState.temporaryDirectory();
       await writeFile(join(directory, "invalid.json"), "{invalid");
+      await writeFile(
+        join(directory, "latin1.json"),
+        Buffer.from('{"const":"café"}', "latin1"),
+      );
       const onCodex = mock(() => 0);
-      const { stdout, runCli } = createCliTest(main);
+      const { stdout, stderr, runCli } = createCliTest(main);
       expect(
         await runCli(
           ["validate", "Candidate", flag!, file!],
@@ -202,6 +208,7 @@ describe("CLI skill commands", () => {
       ).toBe(2);
       expect(onCodex).not.toHaveBeenCalled();
       expect(stdout.text()).toBe("");
+      if (file === "latin1.json") expect(stderr.text()).toContain("UTF-8");
     },
   );
 

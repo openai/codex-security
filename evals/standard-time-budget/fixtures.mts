@@ -51,8 +51,7 @@ contact directly.
 Signed-in users follow portal links that specify the next page in a query
 parameter. These links should keep the browser on the portal's origin.
 
-The greeting API returns JSON. Users supply a display name in a query
-parameter. Only the portal operator can author templates.
+Users choose their display name. Only the portal operator can edit greeting templates.
 `,
     "src/app.py": `import os
 import sqlite3

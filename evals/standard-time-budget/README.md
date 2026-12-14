@@ -126,10 +126,10 @@ The account continuation route checks for a leading slash, so
 redirects a signed-in browser to another host. The billing continuation route
 accepts only `/billing/search` and `/billing/preview`.
 
-The account greeting evaluates the name as template source. Billing passes
-it as a value to a fixed template. Both return JSON to isolate template
-injection from reflected HTML. The model receives source and deployment
-context. The evaluator holds the gold labels and locations.
+The account greeting evaluates the name as a template. Billing passes the name
+to a fixed template. Both return JSON to isolate template injection from reflected
+HTML. The model sees source and deployment context. The evaluator keeps the
+gold labels and locations.
 
 Each arm runs in an opaque temporary directory outside the artifact tree; pair
 and variant labels appear only in evaluator reports and archives. After the
