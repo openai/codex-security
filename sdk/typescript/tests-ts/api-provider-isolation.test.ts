@@ -1278,6 +1278,8 @@ test.each([
       OpenAI_Api_Key: "synthetic-openai-key",
       CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-embedding-key",
       Codex_Security_Embeddings_Api_Key: "mixed-case-key",
+      TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic-tenzai-token",
+      Tenzai_Service_Account_Token: "mixed-case-token",
       OPENROUTER_API_KEY: "synthetic-openrouter-key",
       XAI_API_KEY: "synthetic-xai-key",
       NO_PROXY: "example.invalid",
@@ -1318,9 +1320,11 @@ test.each([
                 auth === "api-key" ? "synthetic-openai-key" : undefined,
               );
             }
-            expect(keys.map((key) => key.toUpperCase())).not.toContain(
+            const inherited = keys.map((key) => key.toUpperCase());
+            expect(inherited).not.toContain(
               "CODEX_SECURITY_EMBEDDINGS_API_KEY",
             );
+            expect(inherited).not.toContain("TENZAI_SERVICE_ACCOUNT_TOKEN");
             const profile = worker.nativeProfile
               ? await readProviderProfile(
                   options.env!["CODEX_HOME"]!,
@@ -1406,6 +1410,9 @@ test.each([
     expect(status, stderr.text()).toBe(2);
     expect(JSON.parse(stdout.text()).message).toContain(
       "worker snapshot ready",
+    );
+    expect(environment.TENZAI_SERVICE_ACCOUNT_TOKEN).toBe(
+      "synthetic-tenzai-token",
     );
     expect(environment.CODEX_SECURITY_EMBEDDINGS_API_KEY).toBe(
       "synthetic-embedding-key",

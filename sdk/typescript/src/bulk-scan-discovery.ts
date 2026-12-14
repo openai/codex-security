@@ -43,7 +43,7 @@ interface GitHubRepositoriesResponse {
         nameWithOwner: string;
         pushedAt: string | null;
         defaultBranchRef: { target: { oid: string } | null } | null;
-      } | null>;
+      } | null> | null;
       pageInfo: { hasNextPage: boolean; endCursor: string | null };
     };
   } | null;
@@ -284,7 +284,7 @@ async function discoverGitHubRepositories(
       { owner, cursor, request: { signal } },
     );
     const connection = result.repositoryOwner?.repositories;
-    if (connection === undefined) {
+    if (!connection?.nodes) {
       throw new Error("GitHub could not list repositories for this account.");
     }
 
