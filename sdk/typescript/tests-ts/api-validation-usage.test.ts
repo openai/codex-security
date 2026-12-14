@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 import type { ThreadEvent } from "@openai/codex-sdk";
 import { ScanInterruptedError } from "../src/errors.js";
 import type { OperationTelemetryEvent } from "../src/operation-telemetry.js";
@@ -14,7 +14,8 @@ const parentUsage = {
 };
 const childUsage = { ...parentUsage, input_tokens: 90, output_tokens: 7 };
 describe("standalone validation usage", () => {
-  const { validationClient, assessment } = createValidationFixtures();
+  const model = "gpt-5.6-sol";
+  const { validationClient, assessment } = createValidationFixtures(model);
   type ValidationEnding = "completed" | "failed" | "canceled" | "invalid";
 
   async function validationFixture({
@@ -78,8 +79,20 @@ describe("standalone validation usage", () => {
   test("includes native child threads in the terminal measurement", async () => {
     const fixture = await validationFixture();
     await using client = fixture.client;
-    expect(await client.validate(fixture.options)).toMatchObject(assessment);
-    expect(fixture.terminal()).toMatchObject({
+    const onCost = mock();
+    const onMeasurement = mock();
+    expect(
+      await client.validate({
+        ...fixture.options,
+        onCost,
+        onMeasurement,
+      }),
+    ).toMatchObject(assessment);
+    const terminal = fixture.terminal();
+    expect(onMeasurement).toHaveBeenCalledWith(terminal.measurement);
+    expect(onCost).toHaveBeenCalledWith(terminal.measurement?.cost);
+    expect(terminal.measurement?.cost?.model).toBe(model);
+    expect(terminal).toMatchObject({
       outcome: "completed",
       measurement: {
         coverage: "complete",
@@ -93,7 +106,9 @@ describe("standalone validation usage", () => {
   test("keeps parent usage partial when a known child has no usage", async () => {
     const fixture = await validationFixture({ child: {} });
     await using client = fixture.client;
-    expect(await client.validate(fixture.options)).toMatchObject(assessment);
+    const onCost = mock();
+    await client.validate({ ...fixture.options, onCost });
+    expect(onCost).not.toHaveBeenCalled();
     expect(fixture.terminal()).toMatchObject({
       outcome: "completed",
       measurement: {

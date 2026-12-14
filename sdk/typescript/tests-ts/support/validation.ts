@@ -16,7 +16,7 @@ import { preparedRuntime, completedTurn } from "./api-events.js";
 import { createApiTestFixtures } from "./temporary-directories.js";
 import { FindingWorkflow } from "../../src/finding-workflow.js";
 
-export function createValidationFixtures() {
+export function createValidationFixtures(model = "test-model") {
   const { cleanup, temporaryDirectory } = createApiTestFixtures();
 
   async function repositoryDirectories() {
@@ -106,7 +106,6 @@ export function createValidationFixtures() {
     pythonPath = "/managed/python",
     fixtureRoot?: string,
     environmentOverrides: Record<string, string> = {},
-    model = "test-model",
   ) {
     const root = fixtureRoot ?? (await temporaryDirectory());
     const repository = join(root, "repository");
