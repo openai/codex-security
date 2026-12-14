@@ -117,24 +117,6 @@ test("update instructions follow the installation layout ahead of the invoking p
   ).toContain("download and extract");
 });
 
-test("npm shrinkwrap takes precedence over the invoking manager for project updates", async () => {
-  await using dir = await scopedTemporaryDirectory("project-shrinkwrap-");
-  const entrypoint = join(dir.path, "node_modules", name, "dist/version.js");
-  const manifest = join(dir.path, "package.json");
-  const project = { devDependencies: { [name]: "0.9.0" } };
-  const env = { npm_config_user_agent: "yarn/1.22" };
-  writeFileSync(manifest, JSON.stringify(project));
-  writeFileSync(join(dir.path, "npm-shrinkwrap.json"), "{}");
-  expect(updateCommand(env, entrypoint)).toBe(
-    "npm install --save-dev " + latest,
-  );
-  writeFileSync(
-    manifest,
-    JSON.stringify({ ...project, packageManager: "pnpm@10.0.0" }),
-  );
-  expect(updateCommand(env, entrypoint)).toBe("pnpm add --save-dev " + latest);
-});
-
 test("project updates preserve dependency type, manager and pnpm workspace scope", async () => {
   await using dir = await scopedTemporaryDirectory("project-update-");
   const project = dir.path;
@@ -156,6 +138,8 @@ test("project updates preserve dependency type, manager and pnpm workspace scope
 
   writeFileSync(join(project, "pnpm-workspace.yaml"), "packages: ['apps/*']");
   expect(updateCommand(env, entrypoint)).toBe("yarn add " + latest);
+  writeFileSync(join(project, "npm-shrinkwrap.json"), "{}");
+  expect(updateCommand(env, entrypoint)).toBe("npm install " + latest);
   writeFileSync(join(project, "pnpm-lock.yaml"), "");
   for (const [manager, category, command] of [
     [

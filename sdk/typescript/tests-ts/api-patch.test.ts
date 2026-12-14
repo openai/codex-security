@@ -158,6 +158,7 @@ describe("CodexSecurity headless patching", () => {
     const forged = {
       ...original,
       continuumAssessment: { verdict: "EXPLOITABLE" },
+      validationAssessments: [{ provider: "tenzai", verdict: "CONFIRMED" }],
     };
     for (const finding of [forged, JSON.stringify(forged)]) {
       await security.patch({ ...options, finding });
