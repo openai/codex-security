@@ -174,7 +174,8 @@ requests without exclusions retain the previous scope shape.
 
 Every included path must exist and remain inside
 the repository at the frozen revision before any execution request. Missing paths fail the whole
-request; the CLI never skips them or broadens the scope. Canonical path aliases
+request. Paths available only in the working tree are rejected. A detected
+checkout change fails the receipt even when HEAD stayed the same. Canonical path aliases
 are rejected with an actionable correction. Working-tree diffs, Deep, resume,
 mock, local workflow and post-scan execution are unsupported in this API.
 

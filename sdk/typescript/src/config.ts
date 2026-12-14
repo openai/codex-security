@@ -2,8 +2,9 @@ import type { ScanPricingContext } from "./cost-model.js";
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { inspect } from "node:util";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
-import { parse, stringify } from "smol-toml";
+import { parse, stringify, TomlError } from "smol-toml";
 import { ConfigurationError, errorMessage } from "./errors.js";
 
 export type JsonPrimitive = string | number | boolean | null;
@@ -95,6 +96,19 @@ export const CODEX_AUTH_CONFIG_KEYS = [
   "forced_login_method",
   "forced_chatgpt_workspace_id",
 ] as const;
+
+/** Report the parser reason and location for Codex settings. */
+export function parseCodexSettings(contents: string): JsonObject {
+  try {
+    return parse(contents, { integersAsBigInt: "asNeeded" }) as JsonObject;
+  } catch (error) {
+    if (!(error instanceof TomlError)) throw error;
+    const reason = error.message.slice(0, -error.codeblock.length - 2);
+    throw new ConfigurationError(
+      `${reason} (line ${error.line}, column ${error.column})`,
+    );
+  }
+}
 
 /**
  * @internal Read only the native sign-in preferences. Scans with independently
@@ -360,9 +374,18 @@ export function inlineToml(value: JsonValue): string {
 
 export function scanApprovalPolicy(
   config: Readonly<JsonObject>,
+  onWarning?: (warning: string) => void,
 ): "never" | "on-request" {
   const configured = selectedSetting(config, "approval_policy");
-  return configured === "never" ? "never" : "on-request";
+  const policy = configured === "never" ? "never" : "on-request";
+  if (onWarning && configured != null && configured !== policy) {
+    const profile = config["profile"];
+    const context = profile == null ? "" : ` with profile ${inspect(profile)}`;
+    onWarning(
+      `Ignoring approval_policy=${inspect(configured)}${context}. Local scans will use ${policy}.`,
+    );
+  }
+  return policy;
 }
 
 /** @internal */
@@ -852,3 +875,6 @@ function isObject(value: unknown): value is Record<string, JsonValue> {
   const prototype = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
 }
+
+/** @internal TOML tables are plain objects. Dates and arrays are separate value types. */
+export { isObject as isConfigTable };

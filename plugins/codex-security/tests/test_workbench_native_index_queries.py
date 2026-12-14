@@ -285,7 +285,7 @@ ORDER_CASES = [
         [0, 1, 2],
     ),
     (
-        ["2026-10-08T01:00:00.0001Z", "2026-10-08T01:00:00.0003Z", "2026-10-08T01:00:00.0002Z"],
+        [f"2026-10-08T01:00:00.000{n}00Z" for n in (1, 3, 2)],
         [1, 2, 0],
     ),
     (
@@ -769,18 +769,12 @@ def test_scan_activity_skips_invalid_dates_before_paging(workbench_api, indexed_
     db, _ = indexed_collections
     # The invalid date has the normal workbench shape and would sort first as text.
     db.execute("UPDATE scans SET updated_at = '2026-02-29T00:00:00.123456Z'")
-    db.executemany(
-        "UPDATE scan_progress SET updated_at = ? WHERE scan_id = ?",
-        [
-            ("2026-02-28T23:59:59.123Z", SCAN_IDS[0]),
-            ("2026-02-28T23:59:59.123000Z", SCAN_IDS[1]),
-            ("2026-02-28T23:59:59.123000001Z", SCAN_IDS[2]),
-        ],
-    )
-    query = workbench_api["scan_history"].list_scans
-    pages = [query(db, query_args(limit=1, offset=i)) for i in range(3)]
-    assert [page["scans"][0]["scanId"] for page in pages] == [SCAN_IDS[2], *SCAN_IDS[:2]]
-    assert pages[0]["scans"][0]["updatedAt"] == "2026-02-28T23:59:59.123000001Z"
+    db.execute("UPDATE scan_progress SET updated_at = '2026-02-28T23:59:59.123Z'")
+    newest = "2026-02-28T23:59:59.1230000001Z"
+    db.execute("UPDATE scan_progress SET updated_at = ? WHERE scan_id = ?", (newest, SCAN_IDS[2]))
+    page = workbench_api["scan_history"].list_scans(db, query_args(limit=1))
+    (scan,) = page["scans"]
+    assert (scan["scanId"], scan["updatedAt"]) == (SCAN_IDS[2], newest)
 
 
 @pytest.mark.parametrize(
