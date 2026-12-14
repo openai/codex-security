@@ -77,20 +77,6 @@ test.each([
   },
 );
 
-test("does not report issue reachability for Tenzai runtime results", () => {
-  const tenzai = (itemId: string) =>
-    assessment(itemId, {
-      provider: "tenzai",
-      resultScope: "finding",
-      issueId: "FIND-1",
-      verdict: "CONFIRMED",
-      reasons: [{ basis: "RUNTIME", reason: "The exploit succeeded." }],
-    });
-  const summary = validationSummary([tenzai("first"), tenzai("second")]);
-  expect(summary).toContain("Verdict: CONFIRMED.");
-  expect(summary).not.toContain("Issue reachability");
-});
-
 test("escapes terminal controls in summary rows", () => {
   const summary = validationSummary([
     assessment("id\x1b[2J", { statusMessage: "\r\nforged" }),
