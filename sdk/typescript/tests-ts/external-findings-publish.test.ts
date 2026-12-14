@@ -1,3 +1,4 @@
+import * as timers from "node:timers/promises";
 import { sonarCapture } from "./support/sonar-import-fixtures.js";
 import {
   createPublicationFixture,
@@ -1119,6 +1120,7 @@ async function privateUploadFixture<
     interruptUpload: true,
     recoverUpload: false,
     status: "completed",
+    retryAfter: "0",
     sourceCheckpoint: undefined as string | undefined,
   };
   const uploads: { id: string; bytes: string }[] = [];
@@ -1128,7 +1130,10 @@ async function privateUploadFixture<
     "import_" + hash("sha256", jobs.at(-1)!.request_id).slice(0, 32);
   const receipt = (status: string) =>
     Response.json(privateJobReceipt(jobs.at(-1)!, jobId(), status), {
-      headers: { "Retry-After": "0" },
+      headers: {
+        Date: "Sat, 01 Jan 2000 00:00:00 GMT",
+        "Retry-After": inbox.retryAfter,
+      },
     });
   const fileId = "aifile_" + "a".repeat(32);
   const deps = {
@@ -5334,6 +5339,26 @@ for (const [provider, report, normalize] of [
   ["snyk", snykSarif, normalizeSnykSarif],
   ["endor", endorSarif, normalizeEndorFindings],
 ] as const) {
+  test(`${provider} checks an explicit repository for unbound SARIF`, async () => {
+    const f = await fixture(report());
+    const selected = { ...options, provider };
+    expect(
+      (
+        await f.prepareFile({
+          ...selected,
+          sourceRepositoryUrl: exampleRepository,
+        })
+      ).preview.findings,
+    ).toHaveLength(1);
+    await expect(
+      f.prepareFile({ ...selected, sourceRepositoryUrl: otherRepository }),
+    ).rejects.toThrow(/match/u);
+    for (const sourceRepositoryUrl of ["", `${exampleRepository}#main`])
+      await expect(
+        f.prepareFile({ ...selected, sourceRepositoryUrl }),
+      ).rejects.toThrow(/repository/iu);
+    expect(f.posts).toHaveLength(0);
+  });
   test(`${provider} checks empty SARIF runs before a fresh submission`, async () => {
     const source = report();
     const run = {
@@ -6529,6 +6554,35 @@ test("a private dry run shows the reviewed bytes and a changed inbox needs fresh
   expect(uploads).toHaveLength(0);
   expect(f.posts).toHaveLength(0);
 });
+
+test.each([
+  ["Sat, 01 Jan 2000 00:00:12 GMT", [12_000]],
+  ["2147484", [2_147_483_647, 353]],
+  ["later", [1_000]],
+] as const)(
+  "private import polling respects Retry-After %s",
+  async (hint, expected) => {
+    const { inbox, prepareFile, polls } = await privateUploadFixture(
+      sonarReport,
+      "sonar",
+      undefined,
+      3,
+    );
+    inbox.interruptUpload = false;
+    inbox.status = "queued";
+    inbox.retryAfter = hint;
+    const prepared = await prepareFile({
+      sourceRepositoryUrl: exampleRepository,
+    });
+    const wait = timers.setTimeout;
+    using delay = spyOn(timers, "setTimeout").mockImplementation((_, value) =>
+      wait(0, value),
+    );
+    const result = await prepared.publish();
+    expect(delay.mock.calls.map(([ms]) => ms)).toEqual([...expected]);
+    expect(polls).toEqual([result.privateJob!.id]);
+  },
+);
 
 test("a private import recovers lost upload and job responses on the original versioned route", async () => {
   const { f, inbox, uploads, jobs, polls, prepareFile } =

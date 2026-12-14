@@ -174,7 +174,8 @@ requests without exclusions retain the previous scope shape.
 
 Every included path must exist and remain inside
 the repository at the frozen revision before any execution request. Missing paths fail the whole
-request; the CLI never skips them or broadens the scope. Canonical path aliases
+request. Paths available only in the working tree are rejected. A detected
+checkout change fails the receipt even when HEAD stayed the same. Canonical path aliases
 are rejected with an actionable correction. Working-tree diffs, Deep, resume,
 mock, local workflow and post-scan execution are unsupported in this API.
 
@@ -332,7 +333,8 @@ After dispatch the CLI aborts its executor signal, emits
 before returning a canceled result. For a registered scan, the durable lifecycle
 and final scan receipt record cancellation even if the executor reports failure.
 The `execution` field retains that failure, its diagnostics, and any usage.
-A caller deadline expiring after registration records a failed scan, including
+A caller deadline during checkout verification returns a failed result without
+registering a scan. After registration it records a failed scan, including
 when the executor acknowledges the deadline with a canceled execution.
 If the executor reports `acceptance_unknown`, the local scan records `failed`
 and the host receives `acceptance_unknown` for reconciliation.

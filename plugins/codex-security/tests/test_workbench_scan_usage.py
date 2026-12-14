@@ -855,17 +855,18 @@ def test_only_price_warning_can_accompany_complete_token_coverage(workbench_api,
             workbench_api["parse_scan_cost"](json.dumps(value))
 
 
-@pytest.mark.parametrize("writes", [None, 0, 12])
-def test_completion_distinguishes_missing_cache_writes_from_zero(scan, writes):
+@pytest.mark.parametrize(("cached", "writes"), [(30, None), (30, 0), (30, 12), (120, None)])
+def test_completion_distinguishes_missing_cache_writes_from_zero(scan, cached, writes):
     scan.write_parent_rollout(
-        [_token_event(scan.started_at, 120, 15, cached_input_tokens=30, writes=writes)]
+        [_token_event(scan.started_at, 120, 15, cached_input_tokens=cached, writes=writes)]
     )
-    assert scan.read_usage()["cacheWriteInputTokensReported"] is (writes is not None)
+    known = writes is not None or cached == 120
+    assert scan.read_usage()["cacheWriteInputTokensReported"] is known
     usage = scan.complete()["scan"]["usage"]
     assert usage["coverage"] == "complete"
-    assert usage["cachedInputTokens"] == 30
+    assert usage["cachedInputTokens"] == cached
     assert usage["cacheWriteInputTokens"] == (writes or 0)
-    if writes is None:
+    if not known:
         assert usage["cacheWriteInputTokensReported"] is False
         assert usage["byRole"]["parent"]["cacheWriteInputTokensReported"] is False
     else:
@@ -2374,6 +2375,39 @@ def test_only_protected_receipts_for_this_scan_can_change_accounting(tmp_path, m
     assert ("worker_usage_receipt_unavailable" in foreign.get("warnings", [])) == (mode == "deep")
 
 
+@pytest.mark.parametrize("blocker", ["dangling-parent", "file"])
+def test_saved_worker_usage_recovers_after_receipt_directory_failure(deep, blocker):
+    path = deep.receipts.parent if blocker == "dangling-parent" else deep.receipts
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if blocker == "file":
+        path.touch()
+    else:
+        path.symlink_to(path.parent / "missing", target_is_directory=True)
+    deep.write_parent_rollout([_token_event(deep.started_at, 12)])
+    usage = deep.fail()["scan"]["usage"]
+    assert usage["coverage"] == "partial"
+    assert usage["totalTokens"] == 12
+    assert usage["missingThreadCount"] == 1
+    assert usage["coverageScope"] == ["thread:scan-parent", "worker-receipts"]
+
+    usage["coverageScope"].insert(1, "thread:worker-receipts")  # Legacy saved label.
+    path.unlink()
+    retry = deep.fail("--cost-json", json.dumps({"usage": usage}))["scan"]["usage"]
+    assert retry["coverage"] == "partial"
+
+    receipt = deep.receipt("worker", _tokens(100))
+    receipt.write_text("[" * 10_000 + "]" * 10_000)
+    unreadable = deep.fail()["scan"]["usage"]
+    assert unreadable["coverage"] == "partial"
+    assert unreadable["coverageScope"] == ["thread:scan-parent", f"worker-attempt:{receipt.stem}"]
+
+    deep.receipt("worker", _tokens(100))
+    deep.write_rollout("worker", [_token_event(deep.started_at, 100)], parent="scan-parent")
+    recovered = deep.fail()["scan"]["usage"]
+    assert recovered["coverage"] == "complete"
+    assert recovered["totalTokens"] == 112
+
+
 def test_cumulative_worker_receipts_count_once_without_native_database(deep):
     deep.receipt("receipt-worker", _tokens(100))
     deep.receipt("receipt-worker", _tokens(150), attempt=2)
@@ -3500,45 +3534,6 @@ def test_matching_thread_counts_do_not_transfer_a_coverage_limit(scan_usage, wor
         saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
         result = merge(saved, latest)
     assert merge(saved, smaller, low, high) == expected
-
-
-def test_native_worker_can_use_an_earlier_compatible_subtotal(deep):
-    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
-    deep.write_rollout(
-        "worker", [_token_event(deep.started_at, 150, writes=None)], parent="scan-parent"
-    )
-    for attempt, (reads, writes) in enumerate(((0, 12), (140, 0)), 1):
-        tokens = _tokens(150, cached_input_tokens=reads, writes=writes)
-        tokens["cache_write_input_tokens_reported"] = False
-        deep.receipt("worker", tokens, attempt=attempt, delay=attempt)
-        saved = deep.fail()["scan"]["usage"]
-    fresh = deep.read_usage()
-    assert saved["cachedInputTokens"] == fresh["cachedInputTokens"] == 0
-    assert saved["cacheWriteInputTokens"] == fresh["cacheWriteInputTokens"] == 12
-    assert saved["byRole"] == fresh["byRole"]
-
-
-def test_sdk_subtotal_does_not_advance_a_native_worker_event(deep):
-    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
-    worker = deep.write_rollout(
-        "worker", [_token_event(deep.started_at, 150, writes=None)], parent="scan-parent"
-    )
-    for attempt, (reads, writes) in enumerate(((0, 12), (140, 0)), 1):
-        tokens = _tokens(150, cached_input_tokens=reads, writes=writes)
-        tokens["cache_write_input_tokens_reported"] = False
-        deep.receipt("worker", tokens, attempt=attempt, delay=attempt + 1)
-    saved = deep.fail()["scan"]["usage"]
-    assert saved["cacheWriteInputTokens"] == 12
-
-    # The correction predates both SDK observations but follows the rollout.
-    at = deep.started_at + timedelta(microseconds=1)
-    _append(worker, _token_event(at, 150, cached_input_tokens=140, writes=None))
-    fresh = deep.read_usage()
-    retried = deep.fail()["scan"]["usage"]
-    assert fresh["cachedInputTokens"] == retried["cachedInputTokens"] == 140
-    assert fresh["cacheWriteInputTokens"] == retried["cacheWriteInputTokens"] == 0
-    assert datetime.fromisoformat(saved["tokensUpdatedAt"]) == deep.started_at
-    assert datetime.fromisoformat(retried["tokensUpdatedAt"]) == at
 
 
 def test_complete_alternate_keeps_its_matching_price(scan_usage, workbench_api):

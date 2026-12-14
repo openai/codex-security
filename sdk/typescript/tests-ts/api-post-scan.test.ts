@@ -13,7 +13,11 @@ import {
 import { join } from "node:path";
 import type { TurnOptions } from "@openai/codex-sdk";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { OutputDirectoryError, ScanInterruptedError } from "../src/index.js";
+import {
+  OutputDirectoryError,
+  ScanInterruptedError,
+  type ScanOptions,
+} from "../src/index.js";
 import * as runtime from "../src/runtime.js";
 import { writeThreatModel } from "../src/artifact-export.js";
 import { copyCompletedScan, PLUGIN_ROOT } from "./plugin-root.js";
@@ -28,7 +32,10 @@ import {
 } from "./support/api-events.js";
 import { PYTHON } from "./support/security-policy.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
-import { completedMessage } from "./support/usage-rollout.js";
+import {
+  completedMessage,
+  writeSessionEvents,
+} from "./support/usage-rollout.js";
 
 const { cleanup, temporaryDirectory } = createApiTestFixtures();
 afterEach(cleanup);
@@ -66,10 +73,12 @@ async function runPostScan(
   mutate: (scanDir: string) => Promise<void>,
   {
     end = "failure",
+    onMeasurement,
     pluginRoot = PLUGIN_ROOT,
   }: {
     end?: "success" | "failure" | "cancel" | "close";
     pluginRoot?: string;
+    onMeasurement?: ScanOptions["onMeasurement"];
   } = {},
 ) {
   const repository = join(root, "repository");
@@ -113,6 +122,7 @@ async function runPostScan(
   const warnings: string[] = [];
   const result = await client.run(repository, {
     signal: controller.signal,
+    onMeasurement,
     onWarning: (warning) => warnings.push(warning),
     postScanPrompt: "Draft confirmed fixes.",
     cyberAccessProgram: "daybreak_blue",
@@ -184,6 +194,7 @@ describe("completed scan follow-up instructions", () => {
       ];
       const originals = new Map<string, Buffer<ArrayBuffer>>();
       const coverage = join(root, "scan", "coverage.json");
+      let tokenCoverage: string | undefined;
       let before!: { dev: number; ino: number; mtimeMs: number };
       const run = runPostScan(
         root,
@@ -199,9 +210,13 @@ describe("completed scan follow-up instructions", () => {
             join(scanDir, "threatmodel.md"),
             "# Incorrect replacement\n",
           );
+          if (end === "cancel")
+            await writeSessionEvents(join(root, "codex-home"), "thread-1", [
+              { type: "event_msg", payload: { type: "turn_aborted" } },
+            ]);
           await rm(join(scanDir, "artifacts"), { recursive: true });
         },
-        { end },
+        { end, onMeasurement: (value) => (tokenCoverage = value.coverage) },
       );
       const scanDir = join(root, "scan");
       if (end === "cancel")
@@ -212,6 +227,7 @@ describe("completed scan follow-up instructions", () => {
         expect(result.scanDir).toBe(scanDir);
         expect(result.threatModelPath).toBe(join(scanDir, "threatmodel.md"));
       }
+      expect(tokenCoverage).toBe("complete");
       for (const name of files)
         expect(await readFile(join(scanDir, name)), name).toEqual(
           originals.get(name)!,
@@ -285,3 +301,25 @@ describe("completed scan follow-up instructions", () => {
     expect(await readFile(manifest, "utf8")).toBe("untouched");
   });
 });
+
+test.skipIf(process.platform !== "linux")(
+  "after writer preflight, recovery skips Python when the saved bytes match",
+  async () => {
+    const root = await temporaryDirectory();
+    const python = join(root, "python");
+    await symlink(PYTHON, python);
+    const restorer = await runtime.prepareScanArtifactRestorer(
+      { python, pluginRoot: PLUGIN_ROOT, environment: {} },
+      root,
+    );
+    await rm(python);
+    const bytes = Buffer.alloc(128 * 1024 + 1, 0xff);
+    await writeFile(join(root, "notes.bin"), bytes);
+    await restorer.restore("notes.bin", bytes);
+
+    bytes[bytes.length - 1] = 0;
+    await expect(restorer.restore("notes.bin", bytes)).rejects.toBeInstanceOf(
+      OutputDirectoryError,
+    );
+  },
+);

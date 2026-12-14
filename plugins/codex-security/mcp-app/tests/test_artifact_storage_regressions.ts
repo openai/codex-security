@@ -143,7 +143,12 @@ test("a repository can store persistent artifacts in a sibling, including one sh
     [repo, nested],
   ])
     await assert.rejects(context(target, dir), /must be outside the target/);
-  const temporary = await context(filesystemRoot, nested, "temporary");
+  const contained = await context(filesystemRoot, nested, "temporary");
+  await assert.rejects(
+    save(contained, { storage: "temporary" }, noWorkbench),
+    /must be outside the target/,
+  );
+  const temporary = await context(repo, nested, "temporary");
   const scratch = await save(temporary, { storage: "temporary" }, noWorkbench);
   dirs.track(scratch.directory);
   assert.deepEqual(await fs.readdir(repo), []);
@@ -155,7 +160,10 @@ test(
   async (t) => {
     const dirs = createTemporaryDirectories(true);
     t.after(() => dirs.cleanup());
-    const context = { root: await dirs.create("storage-owner-") };
+    const context = {
+      root: await dirs.create("storage-owner-"),
+      repoRoot: await dirs.create("storage-repo-"),
+    };
     const otherUid = process.geteuid!() + 1;
     t.mock.method(
       process as typeof process & { getuid: () => number },
@@ -245,7 +253,7 @@ for (const [operation, storage, replacement] of [
         saveCodexSecurityArtifact: save,
       } = externalStorage;
       const root = await dirs.create("storage-swap-");
-      const context = { root };
+      const context = { root, repoRoot: await dirs.create("storage-repo-") };
       const artifact = { storage, path: "artifacts/nested/proof.bin" };
       const { directory } = await save(context, { storage }, noWorkbench);
       if (storage === "temporary") dirs.track(directory);

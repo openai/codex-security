@@ -177,6 +177,45 @@ def test_unscoped_complete_observation_keeps_known_gap_identity(workbench_api) -
     assert not resolved["usage"].get("missingThreadCount")
 
 
+def test_native_worker_can_use_an_earlier_compatible_subtotal(deep):
+    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
+    deep.write_rollout(
+        "worker", [_token_event(deep.started_at, 150, writes=None)], parent="scan-parent"
+    )
+    for attempt, (reads, writes) in enumerate(((0, 12), (140, 0)), 1):
+        tokens = _tokens(150, cached_input_tokens=reads, writes=writes)
+        tokens["cache_write_input_tokens_reported"] = False
+        deep.receipt("worker", tokens, attempt=attempt, delay=attempt)
+        saved = deep.fail()["scan"]["usage"]
+    fresh = deep.read_usage()
+    assert saved["cachedInputTokens"] == fresh["cachedInputTokens"] == 0
+    assert saved["cacheWriteInputTokens"] == fresh["cacheWriteInputTokens"] == 12
+    assert saved["byRole"] == fresh["byRole"]
+
+
+def test_sdk_subtotal_does_not_advance_a_native_worker_event(deep):
+    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
+    worker = deep.write_rollout(
+        "worker", [_token_event(deep.started_at, 150, writes=None)], parent="scan-parent"
+    )
+    for attempt, (reads, writes) in enumerate(((0, 12), (140, 0)), 1):
+        tokens = _tokens(150, cached_input_tokens=reads, writes=writes)
+        tokens["cache_write_input_tokens_reported"] = False
+        deep.receipt("worker", tokens, attempt=attempt, delay=attempt + 1)
+    saved = deep.fail()["scan"]["usage"]
+    assert saved["cacheWriteInputTokens"] == 12
+
+    # The correction predates both SDK observations but follows the rollout.
+    at = deep.started_at + timedelta(microseconds=1)
+    _append(worker, _token_event(at, 150, cached_input_tokens=140, writes=None))
+    fresh = deep.read_usage()
+    retried = deep.fail()["scan"]["usage"]
+    assert fresh["cachedInputTokens"] == retried["cachedInputTokens"] == 140
+    assert fresh["cacheWriteInputTokens"] == retried["cacheWriteInputTokens"] == 0
+    assert datetime.fromisoformat(saved["tokensUpdatedAt"]) == deep.started_at
+    assert datetime.fromisoformat(retried["tokensUpdatedAt"]) == at
+
+
 @pytest.mark.parametrize("worker_exists", [False, True])
 def test_worker_keeps_sdk_writes_when_the_rollout_catches_up(deep, worker_exists):
     deep.write_parent_rollout([_token_event(deep.started_at, 0)])

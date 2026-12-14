@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "bun:test";
 import {
   parseProbe,
-  checkShell,
+  checkIdentity,
   checkShutdown,
   compare,
   differences,
@@ -68,17 +68,17 @@ test("rank passing pairs by app size and then dev size, keeping exact ties stabl
   assert.ok(smallerPair({ ...big, bytes: 699 }, small));
 });
 
-test("cleanup failures identify the operation and generated resources", () => {
+test("cleanup failures identify the operation and generated resources", async () => {
   const unavailable = () => {
     throw new Error("unavailable");
   };
-  assert.throws(
+  await assert.rejects(
     () =>
       withCleanup(
         () => remove("container", ["example"], unavailable),
         () => remove("volume", ["one", "two"], unavailable),
       ),
-    /Docker rm -fv example failed.*\nDocker volume rm one two failed/,
+    /Docker rm -fv example failed: unavailable\nDocker volume rm one two failed: unavailable/,
   );
 });
 
@@ -95,11 +95,26 @@ test("rejects crashes, forced shutdown and OOM kills", () => {
   }
 });
 
-test("all four shell UIDs must match the declared non-root user", () => {
-  checkShell("70 70 70 70", "70");
-  for (const status of ["", "ready", "70 0 70 70", "70 70 0 70", "1 1 1 1"]) {
-    assert.throws(() => checkShell(status, "70"), /UID mismatch/);
-  }
+test("the dev shell and service must keep all four non-root UIDs and GIDs", () => {
+  const uids = Array(4).fill("70");
+  const gids = Array(4).fill("80");
+  const identity = checkIdentity({ uids, gids }, { uid: "70" }, "Dev shell");
+  assert.deepEqual(identity, { uid: "70", gid: "80" });
+  checkIdentity({ uids, gids }, identity, "Runtime");
+  for (const ids of [[], ["70"], ["70", "0", "70", "70"], Array(4).fill("1")])
+    assert.throws(
+      () => checkIdentity({ uids: ids, gids }, identity, "Runtime"),
+      /UID mismatch/,
+    );
+  for (const ids of [[], ["80", "80", "0", "80"], Array(4).fill("0")])
+    assert.throws(
+      () => checkIdentity({ uids, gids: ids }, { uid: "70" }, "Dev shell"),
+      /GID/,
+    );
+  assert.throws(
+    () => checkIdentity({ uids, gids: uids }, identity, "Runtime"),
+    /GID/,
+  );
 });
 
 const entry = fileURLToPath(

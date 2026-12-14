@@ -2,6 +2,10 @@ import { afterEach, expect, test } from "bun:test";
 import { cp, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
+  readThreatModelPath,
+  writeThreatModel,
+} from "../src/artifact-export.js";
+import {
   loadContract,
   readScanFile,
   requireScanFile,
@@ -272,6 +276,27 @@ test("tracking uses the historical whitespace class for threat models", async ()
   await scan.save();
   await profiles(scan, "accept", "scan-manifest.json");
 });
+
+test.each([
+  ["\u0085", "41"],
+  ["# Model", "41.0"],
+] as const)(
+  "saved Markdown %j matches its Python projection with line %s",
+  async (content, line) => {
+    const scan = await fixture();
+    scan.manifest.scan.threatModel = { format: "markdown", content };
+    const finding = scan.findings.findings[0]!;
+    finding.locations = [{ path: evidence.path, startLine: 123456 }];
+    await scan.save(JSON.stringify(scan.findings).replace("123456", line));
+    const { manifest } = await loadContract(scan.scanDir, {
+      pluginRoot: PLUGIN_ROOT,
+    });
+    await writeThreatModel(scan.scanDir, { pluginRoot: PLUGIN_ROOT });
+    expect(
+      await readThreatModelPath(scan.scanDir, { manifest, bundled: true }),
+    ).toBe(join(scan.scanDir, "threatmodel.md"));
+  },
+);
 
 test.each([
   ["evidence ID", "/findings/0/codeEvidence/0/id"],

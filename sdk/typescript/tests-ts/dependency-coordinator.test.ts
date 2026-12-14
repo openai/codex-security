@@ -1,6 +1,13 @@
 import { expect, test } from "bun:test";
 import { PassThrough, Writable } from "node:stream";
-import { dependencyCoordinatorPermissionsMatch } from "../src/exploitability/analyzers/repository/coordinator.js";
+import { addTokenUsage } from "../src/cost.js";
+import { dependencyTokenUsageSchema } from "../src/exploitability/reachability.js";
+import type { ScanTokenUsage } from "../src/cost-model.js";
+import {
+  createDependencyCoordinatorSession,
+  type DependencyCoordinatorRecovery,
+  dependencyCoordinatorPermissionsMatch,
+} from "../src/exploitability/analyzers/repository/coordinator.js";
 import { readSkillCommandOutput } from "../src/cli.js";
 import type { JsonObject } from "../src/config.js";
 import {
@@ -113,6 +120,11 @@ test("the coordinator collects commands and linked evidence only from its own th
         notify("thread/tokenUsage/updated", {
           threadId: "child",
           tokenUsage: { total: { inputTokens: 7, outputTokens: 4 } },
+        });
+        // An older snapshot must not replace the final child total.
+        notify("thread/tokenUsage/updated", {
+          threadId: "child",
+          tokenUsage: { total: { inputTokens: 5, outputTokens: 3 } },
         });
         notify("item/completed", {
           threadId: "root",
@@ -231,3 +243,106 @@ test("native permission table merging cannot silently widen linked evidence sess
   expect(matches({ ...profile, filesystem })).toBe(false);
   expect(dependencyCoordinatorPermissionsMatch(config, [])).toBe(false);
 });
+
+function replayUsage() {
+  const deltas: ScanTokenUsage[] = [];
+  const recovery: DependencyCoordinatorRecovery = {
+    sent: true,
+    terminalError: false,
+    parents: new Map(),
+    pendingWrites: new Set(),
+    usage: new Map(),
+  };
+  function connect() {
+    const session = createDependencyCoordinatorSession(
+      { async item() {}, usage: (value) => deltas.push(value) },
+      () => {},
+      recovery,
+    );
+    session.register("root");
+    return session;
+  }
+  let session = connect();
+  function update(
+    inputTokens: number,
+    outputTokens: number,
+    cacheWriteInputTokens?: number,
+    cachedInputTokens = 0,
+  ) {
+    session.receive({
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId: "root",
+        tokenUsage: {
+          total: {
+            inputTokens,
+            outputTokens,
+            cacheWriteInputTokens,
+            cachedInputTokens,
+          },
+        },
+      },
+    });
+  }
+
+  function reconnect() {
+    session.close();
+    session = connect();
+  }
+  return { deltas, update, reconnect, close: () => session.close() };
+}
+
+test.each([0, 8])(
+  "coordinator recovery preserves %i measured writes at unchanged totals",
+  (writes) => {
+    const { deltas, update, reconnect, close } = replayUsage();
+    update(15, 4, writes);
+    reconnect();
+    update(15, 4);
+    if (writes > 0) update(15, 4, 5);
+    update(16, 5, writes === 0 ? 1 : writes);
+    close();
+    expect(deltas.map((delta) => delta.total_tokens)).toEqual([19, 2]);
+    expect(deltas[1]?.cache_write_input_tokens).toBe(writes === 0 ? 1 : 0);
+    expect(deltas[1]?.cache_write_input_tokens_reported).not.toBe(false);
+  },
+);
+
+test.each([
+  { reads: 0, stale: false, writes: 1 },
+  { reads: 0, stale: true, writes: 0 },
+  { reads: 2, stale: false, writes: 3 },
+])(
+  "coordinator bounds missing writes across reconnects %o",
+  ({ reads, stale, writes }) => {
+    const { deltas, update, reconnect, close } = replayUsage();
+    update(10, 2, 5);
+    update(12, 3, undefined, reads);
+    reconnect();
+    update(12, 3, undefined, reads);
+    if (stale) {
+      update(12, 3, 4, reads);
+      update(13, 3, undefined, reads);
+    }
+    update(15, 4, 8, reads);
+    reconnect();
+    update(15, 4, undefined, reads);
+    update(15, 4, 5, reads);
+    update(16, 5, 8, reads);
+    close();
+    expect(deltas.map((delta) => delta.total_tokens)).toEqual(
+      stale ? [12, 3, 1, 3, 2] : [12, 3, 4, 2],
+    );
+    expect(deltas.map((delta) => delta.cache_write_input_tokens)).toEqual(
+      stale ? [5, 0, 0, 0, 0] : [5, 0, writes, 0],
+    );
+    const total = deltas.reduce<ScanTokenUsage | null>(addTokenUsage, null);
+    expect(dependencyTokenUsageSchema.parse(total)).toMatchObject({
+      input_tokens: 16,
+      output_tokens: 5,
+      cached_input_tokens: reads,
+      cache_write_input_tokens: 5 + writes,
+      cache_write_input_tokens_reported: false,
+    });
+  },
+);
