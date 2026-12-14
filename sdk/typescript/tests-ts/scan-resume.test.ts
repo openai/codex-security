@@ -193,7 +193,6 @@ async function interruptedScan({
       status: "failed",
       attempt: 1,
       outputDir: scanDir,
-      checkoutOccupied: overrun || undefined,
       error: "Occupied attempt",
     });
   }
@@ -803,7 +802,9 @@ test("Standard resume preserves checkpoints through another disconnect and compl
           );
           if (attempts === 1)
             return {
-              events: failedEvents("Connection failed: error sending request"),
+              events: failedEvents(
+                "stream disconnected before completion: stream closed before response.completed",
+              ),
             };
           await saveDraft(true);
           return { events: completedEvents(id) };
@@ -1006,6 +1007,40 @@ test("canceling Standard resume keeps the scan canceled", async () => {
   );
 });
 
+test.each(["completed", "failed"])(
+  "bulk recovery records warnings from a %s resumed scan",
+  async (status) => {
+    const f = await interruptedScan({ bulk: true });
+    const warning = "Could not update repository findings.";
+    const deps = dependencies({
+      environment: f.environment,
+      currentDirectory: f.root,
+      onTurn: (_repo, options) => {
+        options.onWarning?.(warning);
+        if (status === "failed") throw new Error("Resume failed");
+      },
+    });
+    const { code, error, output } = await f.resume({
+      ...deps,
+      runWorkbench: f.command,
+    });
+    expect(code, error).toBe(status === "completed" ? 0 : 2);
+    expect(error).toContain(warning);
+    const summary = JSON.parse(output);
+    const receipts = await readJsonLines(summary.resultsPath);
+    expect(receipts.at(-1)).toMatchObject({
+      attempt: 1,
+      status,
+      warnings: [warning],
+    });
+    expect(summary.warnings).toEqual(
+      status === "completed"
+        ? [{ repository: "repo", warnings: [warning] }]
+        : undefined,
+    );
+  },
+);
+
 test.each([
   [3, 2],
   [1, 1],
@@ -1022,13 +1057,19 @@ test.each([
       currentDirectory: f.root,
       onTurn: (_repo, options) => seen.push(options),
     });
-    await f.resume(
+    const { error } = await f.resume(
       { ...deps, runWorkbench: f.command },
       "--max-attempts",
       "2",
       "--max-total-cost",
       "4",
     );
+    expect(
+      error.split("\n").filter((line) => line.includes("repo started")),
+    ).toEqual([
+      expect.stringContaining(`$${expected}.00 per repository attempt`),
+    ]);
+    expect(error.match(/Model-based finding matching/g)).toHaveLength(1);
     expect(seen).toMatchObject([
       {
         resumeScanId: f.scanId,
@@ -1232,39 +1273,38 @@ test("an already finished coordinator resumes with terminal progress and cleared
 
 test("bulk recovery registers a completed scan after exhausting the budget", async () => {
   const f = await interruptedScan({ bulk: true, overrun: true });
+  await mkdir(join(f.root, "artifacts", "overrun", "attempt-1"), {
+    recursive: true,
+    mode: 0o700,
+  });
   const cost = estimateScanCost("gpt-5.6-sol", basicUsage(10000, 2000))!;
+  const launches: string[] = [];
   const deps = dependencies({
     environment: f.environment,
     onWorkbench: f.command,
     onTurn: (_repo, { outputDir, maxCostUsd }) => {
+      launches.push(outputDir!);
       throw new ScanCostLimitExceededError(maxCostUsd!, cost, outputDir!);
     },
   });
-  const ledger = join(f.root, "results.jsonl");
-  const args = [
-    ...f.args.filter((arg) => arg !== "--recover"),
-    "--workers=1",
-    `--max-total-cost=${cost.estimatedUsd}`,
-  ];
-  const run = async (...flags: string[]) => {
-    await createCliTest(main).runCli([...args, ...flags], deps);
-    return (await readJsonLines(ledger)).at(-1);
+  const recover = async () => {
+    const { output } = await f.resume(
+      deps,
+      "--workers=1",
+      `--max-total-cost=${cost.estimatedUsd}`,
+    );
+    return JSON.parse(output);
   };
-  const denied = await run();
-  expect(denied).toMatchObject({ attempt: 1, reservationDenied: true });
-  // Earlier recovery wrote zero after a checkout collision. Ordinary retries advanced to two.
-  for (const attempt of [0, 2])
-    await appendRecord(ledger, {
-      ...denied,
-      reservationDenied: undefined,
-      attempt,
-      outputDir: join(dirname(f.scanDir), `attempt-${attempt}`),
-    });
-  expect(await run("--recover")).toMatchObject(denied);
-
+  expect(await recover()).toMatchObject({ failed: 1, deferred: 1 });
   await finishDiscovery(f);
   await f.scanCommand("complete-scan");
-  expect(await run("--recover")).toMatchObject({
+  expect(await recover()).toMatchObject({ failed: 1, completed: 1 });
+  expect(launches.map((dir) => dirname(dir))).toEqual(
+    Array(2).fill(join(f.root, "artifacts", "overrun")),
+  );
+  expect(
+    (await readJsonLines(join(f.root, "results.jsonl"))).at(-1),
+  ).toMatchObject({
     id: "repo",
     attempt: 1,
     outputDir: f.scanDir,
@@ -1295,8 +1335,10 @@ test("bulk resume restores a lost completion receipt for the original attempt an
   expect(receipts).toHaveLength(2);
   expect(receipts[1]).toMatchObject(receipt);
   await writeFile(resultsPath, JSON.stringify(receipts[0]) + "\n");
-  const restored = await f.resume(noLaunch(f));
+  const restored = await f.resume(noLaunch(f), "--max-total-cost", "6");
   expect(restored.code, restored.error).toBe(0);
+  expect(restored.error).not.toContain("repo started");
+  expect(restored.error).not.toContain("Model-based finding matching");
   expect(JSON.parse(restored.output)).toMatchObject({
     completed: 1,
     failed: 0,
@@ -1304,8 +1346,9 @@ test("bulk resume restores a lost completion receipt for the original attempt an
   const saved = await readJsonLines(resultsPath);
   expect(saved[1]).toMatchObject(receipt);
   expect(saved[1]).not.toHaveProperty("operationId");
-  const next = await f.resume(noLaunch(f));
+  const next = await f.resume(noLaunch(f), "--max-total-cost", "6");
   expect(next.code, next.error).toBe(0);
+  expect(next.error).not.toContain("Model-based finding matching");
   expect(JSON.parse(next.output)).toMatchObject({
     skipped: 1,
     completed: 1,

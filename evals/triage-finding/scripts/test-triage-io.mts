@@ -16,6 +16,7 @@ function finding(input_id: string, verdict: string, rank: number | null) {
     exploitability_stack_rank: {
       rank,
       rank_queue: rank === null ? null : verdict,
+      drivers: [],
     },
     affected_locations: [],
     reachable_path: [],
@@ -60,8 +61,17 @@ test("the benchmark label constrains the configured verdict even when the answer
     grade("negative", "confirmed, not_actionable"),
     /must be not_actionable/,
   );
+  rejects(
+    grade("positive", "confirmed", result({ input_id: "input" })),
+    /expected verdict confirmed/,
+  );
   const fixed = finding("input", "not_actionable", null);
   assert.equal(grade("negative", "not_actionable", result(fixed)).pass, true);
+  for (const drivers of [null, undefined, "", 42, {}, ["priority"]]) {
+    const rank = { ...fixed.exploitability_stack_rank, drivers };
+    const answer = result({ ...fixed, exploitability_stack_rank: rank });
+    rejects(grade("negative", "not_actionable", answer), /drivers/);
+  }
   assert.throws(
     () => triageIo("no json", { vars }),
     /parseable triage-finding/,

@@ -19,6 +19,8 @@ from workbench_target import (
     directory_content_digest,
     git_bytes,
     git_revision,
+    require_scan_target_unchanged,
+    saved_target_warnings,
 )
 from workbench_validation import _valid_legacy_scan_cost
 
@@ -31,6 +33,11 @@ WORKFLOW_BINDINGS = {
     "destination": "destination",
 }
 WORKFLOW_STAGES = ("scan", "publish", "dedupe")
+_REVIEW = json.loads(
+    (Path(__file__).resolve().parents[1] / "shared/workbench-local-reviews.json").read_text(
+        encoding="utf-8"
+    )
+)
 
 
 def _usable_cost_range(value: Any) -> bool:
@@ -48,14 +55,23 @@ def _usable_cost_range(value: Any) -> bool:
     )
 
 
-def _recorded_cost(value: str | None) -> dict[str, Any] | None:
+def _recorded_cost_fields(value: str | None) -> dict[str, Any]:
     """Recover the SDK cost fields that are usable from this historical receipt."""
     try:
-        cost = stored_scan_cost_fields(value).get("cost")
+        stored = stored_scan_cost_fields(value)
     except (TypeError, ValueError, RecursionError):
-        return None
+        return {}
+    usage = stored.get("usage")
+    if isinstance(usage, dict):
+        warnings = usage.get("warnings")
+        if usage.get("coverage") == "partial" or (
+            isinstance(warnings, list) and "cost_estimate_covers_earlier_usage" in warnings
+        ):
+            # A saved turn cannot fill in missing workers or price later usage.
+            return {"recordedCost": None}
+    cost = stored.get("cost")
     if not _valid_legacy_scan_cost(cost):
-        return None
+        return {}
 
     fields = (
         "model",
@@ -91,7 +107,7 @@ def _recorded_cost(value: str | None) -> dict[str, Any] | None:
                 details[field] = {key: rates[key] for key in rate_keys}
         if "usdPerMillionTokens" in details:
             result["pricing"] = details
-    return result
+    return {"recordedCost": result}
 
 
 def read_workflow(connection: sqlite3.Connection, workflow_id: str) -> dict[str, Any] | None:
@@ -106,8 +122,7 @@ def read_workflow(connection: sqlite3.Connection, workflow_id: str) -> dict[str,
     if row is None:
         return None
     state = {"id": row["id"], "stages": {}}
-    if (cost := _recorded_cost(row["cost_json"])) is not None:
-        state["recordedCost"] = cost
+    state.update(_recorded_cost_fields(row["cost_json"]))
     for field, column in WORKFLOW_BINDINGS.items():
         if row[column] is not None:
             state[field] = row[column]
@@ -213,6 +228,21 @@ def finding_workflow(
     workflow_id = payload["id"]
     if not isinstance(workflow_id, str) or not workflow_id.strip():
         raise SystemExit("workflowId must be a nonempty string.")
+    if payload.get("replay") is True:
+        # Recheck completed scans (including recovery after a lost receipt)
+        # before acquiring the write lock for the artifact binding.
+        scan = connection.execute(
+            "SELECT * FROM scans WHERE id = ? AND status = 'complete'",
+            (payload["binding"]["scanId"],),
+        ).fetchone()
+        if scan is None:
+            raise SystemExit("Cannot verify the saved scan. Use a new workflow ID.")
+        if warnings := saved_target_warnings(json.loads(scan["completion_warnings_json"])):
+            raise SystemExit(f"{warnings[0]} Use a new workflow ID.")
+        try:
+            require_scan_target_unchanged(scan)
+        except (OSError, SystemExit) as exc:
+            raise SystemExit(f"{exc} Use a new workflow ID.") from exc
     if payload["action"] == "get":
         return {"workflow": read_workflow(connection, workflow_id)}
     if payload["action"] == "source":
@@ -273,7 +303,7 @@ def finding_workflow(
         }
     if payload["action"] == "get-review":
         row = connection.execute(
-            "SELECT result_json FROM finding_workflow_reviews WHERE workflow_id = ? AND review_key = ?",
+            _REVIEW["get"],
             (workflow_id, payload["key"]),
         ).fetchone()
         return {"review": json.loads(row["result_json"]) if row is not None else None}
@@ -281,20 +311,9 @@ def finding_workflow(
         binding = payload["binding"]
         source = binding["source"]
         scope = binding["scope"]
-        on_conflict = (
-            "DO UPDATE SET result_json = excluded.result_json, created_at = excluded.created_at"
-            if payload.get("replace") is True and binding.get("stage") == "scan-validation"
-            else "DO NOTHING"
-        )
         with connection:
             connection.execute(
-                f"""INSERT INTO finding_workflow_reviews
-                (workflow_id, review_key, review_contract_version, codex_version,
-                 source_repository_path, source_revision, source_refs_digest, source_content_digest,
-                 scope_repository_id, scope_all_repositories, model, effort, settings_digest,
-                 prompt_digest, contract_digest, result_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(workflow_id, review_key) {on_conflict}""",
+                "\n".join(_REVIEW["save"]),
                 (
                     workflow_id,
                     payload["key"],
@@ -313,6 +332,8 @@ def finding_workflow(
                     binding["contractDigest"],
                     json.dumps(payload["result"], allow_nan=False),
                     timestamp,
+                    payload.get("replace") is True,
+                    binding.get("stage"),
                 ),
             )
         return {}
