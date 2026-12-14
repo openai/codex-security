@@ -356,11 +356,12 @@ def test_legacy_retry_keeps_the_native_split_when_worker_totals_match(deep, b_re
         ("worker-a", 140, 120),
     ],
 )
+@pytest.mark.parametrize("c_writes", [None, 0])
 def test_legacy_retry_preserves_other_workers_reads(
-    deep, save_first, worker, prior_reads, later_reads
+    deep, save_first, worker, prior_reads, later_reads, c_writes
 ):
     deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])
-    # Only A's SDK receipt reports writes, so it wins over A's native report.
+    # A's SDK receipt reports writes and its native report does not.
     update_a = worker == "worker-a"
     a_reads = prior_reads if update_a else 0
     path = deep.write_rollout(
@@ -373,14 +374,16 @@ def test_legacy_retry_preserves_other_workers_reads(
     for attempt, (thread, at, reads, delay) in enumerate(
         [("worker-b", deep.started_at, 140, 2), ("worker-c", deep.at(2), 0, 1)], start=2
     ):
+        # When C also reports writes, its native count still wins the tie.
+        writes = c_writes if thread == "worker-c" else None
         deep.write_rollout(
             thread,
-            [_token_event(at, 150, cached_input_tokens=reads, writes=None)],
+            [_token_event(at, 150, cached_input_tokens=reads, writes=writes)],
             parent="scan-parent",
         )
         deep.receipt(
             thread,
-            _tokens(150, cached_input_tokens=140 - reads, writes=None),
+            _tokens(150, cached_input_tokens=140 - reads, writes=writes),
             attempt=attempt,
             delay=delay,
         )

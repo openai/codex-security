@@ -724,7 +724,9 @@ def _legacy_receipt_clocks(
                     prior_count = legacy.snapshots.get(key) or legacy.earlier.get(key)
                     if prior_count is None:
                         break
-                    reported = prior_count
+                    # With several SDK receipts, replay the choice for each
+                    # worker. The native count still wins a tie.
+                    reported = counts if _prefer_usage(counts, prior_count) else prior_count
                 else:
                     reported = event.counts
                 if (key in at_saved_time or key in legacy.snapshots) and _breakdown(
