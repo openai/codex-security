@@ -140,10 +140,12 @@ export function hostedScannerToken(
 
 function retryAfterMs(response: Response): number | undefined {
   if (response.status !== 429) return;
-  const hint = response.headers.get("retry-after");
-  if (!hint) return;
-  const delay = retryAfterDelay(hint, response.headers.get("date"));
-  return delay <= 10_000 ? delay : undefined;
+  const { headers } = response;
+  const delay = retryAfterDelay(
+    headers.get("retry-after"),
+    headers.get("date"),
+  );
+  if (delay !== undefined && delay <= 10_000) return delay;
 }
 
 // A proxy's failure page can be arbitrarily large, including when chunked or compressed.

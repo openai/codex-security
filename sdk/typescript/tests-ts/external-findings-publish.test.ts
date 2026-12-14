@@ -6574,16 +6574,12 @@ test.each([
     const prepared = await prepareFile({
       sourceRepositoryUrl: exampleRepository,
     });
-    const delays: number[] = [];
     const wait = timers.setTimeout;
-    using _delay = spyOn(timers, "setTimeout").mockImplementation(
-      async (ms, value) => {
-        delays.push(ms!);
-        return wait(0, value);
-      },
+    using delay = spyOn(timers, "setTimeout").mockImplementation((_, value) =>
+      wait(0, value),
     );
     const result = await prepared.publish();
-    expect(delays).toEqual([...expected]);
+    expect(delay.mock.calls.map(([ms]) => ms)).toEqual([...expected]);
     expect(polls).toEqual([result.privateJob!.id]);
   },
 );

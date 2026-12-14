@@ -480,14 +480,11 @@ export function privateImportClient(
           await accepted(id);
         }
         const retry = retryAfterDelay(
-          response.headers.get("Retry-After") ?? "",
+          response.headers.get("Retry-After"),
           response.headers.get("Date"),
         );
         await waitForRetry(
-          Math.max(
-            Number.isFinite(retry) ? retry : 0,
-            (job.poll_after_seconds ?? 1) * 1000,
-          ),
+          Math.max(retry ?? 0, (job.poll_after_seconds ?? 1) * 1000),
           signal,
         );
         response = await request(`${jobs}/${id}`);
