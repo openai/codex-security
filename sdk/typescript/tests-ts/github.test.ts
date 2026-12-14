@@ -139,15 +139,18 @@ test("a selected number missing on the requested ref cannot fall back to the def
 });
 
 test.each([
-  [401, "authentication failed"],
-  [403, "denied code scanning access"],
-  [404, "not found or is not accessible"],
-  [429, "rate limited"],
+  [401, "authentication failed", {}],
+  [403, "denied code scanning access", {}],
+  [403, "denied code scanning access", { "retry-after": "nonsense" }],
+  [403, "rate limited", { "retry-after": "0" }],
+  [403, "rate limited", { "x-ratelimit-remaining": "0" }],
+  [404, "not found or is not accessible", {}],
+  [429, "rate limited", {}],
 ] as const)(
-  "replaces HTTP %i response details with guidance",
-  async (status, message) => {
+  "replaces HTTP %i response details with %s",
+  async (status, message, headers) => {
     const request = collect(() =>
-      Response.json({ message: "SYNTHETIC_GITHUB_TOKEN" }, { status }),
+      Response.json({ message: "SYNTHETIC_GITHUB_TOKEN" }, { status, headers }),
     );
     await expect(request).rejects.toThrow(message);
     await expect(request).rejects.not.toThrow("SYNTHETIC_GITHUB_TOKEN");
@@ -386,4 +389,25 @@ test("returns cancellation and removes signal handlers", async () => {
   expect(stderr.text()).toContain("canceled");
   expect(signals.listeners.get("SIGINT")?.size).toBe(0);
   expect(signals.listeners.get("SIGTERM")?.size).toBe(0);
+});
+
+test("rejects malformed successful alert lists before requesting details", async () => {
+  for (const body of [
+    "bad data",
+    [null],
+    [{}],
+    [{ number: "2" }],
+    [{ number: 0 }],
+  ]) {
+    let calls = 0;
+    await expect(
+      collect(() => {
+        calls++;
+        return typeof body === "string"
+          ? new Response(body)
+          : Response.json(body);
+      }),
+    ).rejects.toThrow("invalid code scanning alert");
+    expect(calls).toBe(1);
+  }
 });

@@ -1,3 +1,5 @@
+import { endorSarif } from "./support/endor-import-fixtures.js";
+import { snykJson } from "./support/snyk-import-fixtures.js";
 import { gzipSync } from "node:zlib";
 import { access, symlink, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -290,4 +292,27 @@ test("inventory provenance survives named and normalized findings, while JSONL n
   );
   expect((await hints.import()).counts.unchanged).toBe(3);
   expect(await f.read()).toEqual(initial);
+});
+
+test("unbound vendor files honor the declared source checkout", async () => {
+  await using f = await report("https://github.com/example/project.git");
+  for (const [provider, data] of [
+    ["endor", endorSarif()],
+    ["snyk", snykJson()],
+  ] as const) {
+    await f.writeJson(data);
+    const prepare = (repo: string) =>
+      prepareLocalExternalImport(
+        f.file,
+        {
+          ...selection,
+          provider,
+          repository: f.repository,
+          sourceRepositoryUrl: "https://github.com/example/" + repo,
+        },
+        { environment: f.environment },
+      );
+    expect((await prepare("project")).preview.findings).toHaveLength(1);
+    await expect(prepare("other")).rejects.toThrow(/match/u);
+  }
 });

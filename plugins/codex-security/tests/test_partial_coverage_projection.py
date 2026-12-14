@@ -115,20 +115,11 @@ def test_parent_rejection_requires_newer_evidence_and_matching_attempt(
     write_result_draft(result, draft, mtime_ns=300)
     if has_head:
         write_selected_checkpoint(result.parent, draft, mtime_ns=300, head_mtime_ns=300)
-    rejection = review_surface(
-        "parent-rejection", "Parent reviewed candidate", "rejected", candidate_id=candidate
-    )
-    rejection["provenance"] = {
-        "workerId": worker_id,
-        "attempt": attempt,
-        "candidateId": candidate,
-        "sourceId": surface["id"],
-    }
+    rejection = projected_row(worker_id, surface, "surface-1")
+    rejection["disposition"] = "rejected"
+    rejection["provenance"]["attempt"] = attempt
     parent_coverage(
-        scan,
-        mtime_ns=parent_time,
-        surfaces=[rejection],
-        reviews=[partial_review(worker_id)],
+        scan, mtime_ns=parent_time, surfaces=[rejection], reviews=[partial_review(worker_id)]
     )
     coverage = stopped_coverage(scan)
     pending = [

@@ -5,6 +5,8 @@ Use its security workflows in Codex, or automate them with the
 `@openai/codex-security` CLI and TypeScript SDK.
 
 - **In Codex:** [choose a security workflow](docs/agent-workflows.md).
+- [Review encryption and post-quantum migration needs](plugins/codex-security/skills/README.md#reviewing-encryption-and-pqc-readiness).
+- [Try the experimental container optimization skill](plugins/codex-security/skills/README.md#optimizing-a-container-image).
 - **In a terminal:** [install the CLI and scan your repository](#quick-start).
 - **In automation:** use the [TypeScript SDK](#typescript-sdk) or
   [GitHub Action](#github-actions).
@@ -236,6 +238,7 @@ for examples.
 - [Imported finding identity and evidence](docs/scanner-imports/schema-guide.md)
 - [Project configuration](docs/project-configuration.md)
 - [Validation providers](docs/validation-providers.md)
+- [Tenzai validation](docs/tenzai-validation.md)
 - [Examples](examples/README.md)
 
 To report a vulnerability privately, follow the [security policy](SECURITY.md).

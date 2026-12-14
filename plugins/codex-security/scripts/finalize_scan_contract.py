@@ -1558,9 +1558,9 @@ def _recover_unsealed_hardening(
     warnings: list[str],
 ) -> None:
     scan = _require_dict(manifest, "scan", "manifest")
-    if "hardening" not in scan:
-        return
-
+    # A portfolio can arrive after the draft. Apply the same file checks.
+    explicit = "hardening" in scan
+    scan.setdefault("hardening", {"portfolioPath": "hardening/hardening.md"})
     try:
         hardening = _require_dict(scan, "hardening", "manifest.scan")
         portfolio_path = _require_str(hardening, "portfolioPath", "manifest.scan.hardening")
@@ -1571,7 +1571,8 @@ def _recover_unsealed_hardening(
         _require_hardening_portfolio_file(scan_dir, scan)
     except ContractError as exc:
         scan.pop("hardening")
-        warnings.append(f"Skipped malformed hardening portfolio: {exc}.")
+        if explicit:
+            warnings.append(f"Skipped malformed hardening portfolio: {exc}.")
 
 
 def _validate_derived_finding_identities(
@@ -2869,8 +2870,8 @@ def finding_candidate_id(finding: dict[str, Any]) -> str | None:
     )
 
 
-def _csv_candidate_id(finding: dict[str, Any]) -> str | None:
-    # Preserve literal CSV metadata, such as FEFF, that is not a canonical identity.
+def csv_candidate_id(finding: dict[str, Any]) -> str | None:
+    """Prefer a canonical candidate ID, with a fallback to literal CSV metadata."""
     return finding_candidate_id(finding) or next(
         (
             value
@@ -2912,7 +2913,7 @@ def build_csv_projection(findings: dict[str, Any], coverage: dict[str, Any]) -> 
             (
                 csv_cell(finding["occurrenceId"]),
                 csv_cell(finding["findingId"]),
-                *((csv_cell(_csv_candidate_id(finding)),) if deep_scan else ()),
+                *((csv_cell(csv_candidate_id(finding)),) if deep_scan else ()),
                 csv_cell(finding["title"]),
                 csv_cell(finding["summary"]),
                 csv_cell(finding["severity"]["level"]),
@@ -3204,6 +3205,7 @@ def _prepare_scan_finalization(
         _populate_unsealed_finding_identities(manifest, findings)
     if not was_sealed and recover_unsealed:
         _recover_unsealed_coverage(coverage, schema_dir, scan_dir, warnings, discarded_findings)
+    if not was_sealed and (recover_unsealed or "hardening" not in scan):
         _recover_unsealed_hardening(manifest, scan_dir, warnings)
     if was_sealed or scan["status"] != "completed":
         _validate_findings(manifest, findings_for_validation)

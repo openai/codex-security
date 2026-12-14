@@ -90,7 +90,9 @@ test('inspector keyboard navigation preserves the selected route and detection b
     if (server?.listening) await new Promise(resolve => server.close(resolve));
     await rm(work, {recursive: true, force: true});
   });
-  const htmlPath = buildExplorer(work, fixture(), process.env.BROWSER_SMOKE_SKILL_DIR || undefined);
+  const input = fixture();
+  input.model.scenarios[0].title += ' ' + 'com.example.gateway.'.repeat(4);
+  const htmlPath = buildExplorer(work, input, process.env.BROWSER_SMOKE_SKILL_DIR || undefined);
   const downloadPath = join(work, 'downloads');
   await mkdir(downloadPath);
   const html = await readFile(htmlPath);
@@ -135,7 +137,7 @@ test('inspector keyboard navigation preserves the selected route and detection b
   const visibleFocus = () => evaluate(`(() => {
     const el = document.activeElement, box = el.getBoundingClientRect();
     const center = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
-    return el.contains(center) ? el.id || el.dataset.node || el.dataset.control : null;
+    return el.contains(center) ? el.id || el.dataset.node || el.dataset.control || el.dataset.step : null;
   })()`);
   await evaluate('document.querySelector("[data-node=gateway]").focus()');
   await press('Enter');
@@ -143,6 +145,22 @@ test('inspector keyboard navigation preserves the selected route and detection b
   await press(' ');
   assert.equal(await visibleFocus(), 'gateway');
   await click('[data-scenario="H1"]');
+  assert.equal(await evaluate(`['.workspace', '.rail button.active', '.detail-panel'].every(selector => {
+    const element = document.querySelector(selector);
+    return element.scrollWidth <= element.clientWidth;
+  })`), true);
+  await evaluate('document.querySelector("#next").focus()');
+  await press(' ');
+  assert.equal(await evaluate('document.activeElement.dataset.step'), '0');
+  assert.equal(await visibleFocus(), '0');
+  await evaluate('document.querySelector("#full").focus()');
+  await press(' ');
+  assert.equal(await visibleFocus(), 'next');
+  await click('[data-panel="controls"]');
+  await evaluate('document.querySelector("#next").focus()');
+  await press(' ');
+  assert.equal(await visibleFocus(), 'full');
+  await press(' ');
   for (const panel of ['trace', 'map']) {
     await evaluate(`document.querySelector('#${panel} [data-control-inspect="filter"]').focus()`);
     await press(panel === 'trace' ? ' ' : 'Enter');
