@@ -176,7 +176,7 @@ export async function stageScanLeads(
     });
     index.set(name, report);
   }
-  return index;
+  return { reports: index, hasDependencies: Boolean(dependencies) };
 }
 
 function inputDigest(inputs: LeadSourcePreview[]) {
