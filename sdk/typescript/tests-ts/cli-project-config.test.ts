@@ -1319,6 +1319,7 @@ test("a malformed selected file fails before constructing a client", async () =>
 
 test("dry-run uses the real SDK without initializing its runtime and reports provenance", async () => {
   const input = await fixture({
+    limits: { max_cost_usd_per_scan: 12 },
     scan: {
       mode: "deep",
       cyber_access_program: "daybreak_blue",
@@ -1368,6 +1369,10 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
     stopAfterNoNew: 5,
     stopAfterConsecutiveErrors: 2,
     maxDiscoveryRuns: 40,
+    maxCostUsd: 12,
+    costLimitNote: expect.stringMatching(
+      /scan\.review\.deferredCount.*scan-manifest\.json.*scans show SCAN_ID/,
+    ),
     maxTimeHours: 96,
     maxTimeMinutes: 5760,
     timeLimitNote: expect.stringMatching(/stops discovery.*merging/i),

@@ -9,14 +9,15 @@ import re
 import sqlite3
 import sys
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import finalize_scan_contract as finalizer
 import workbench_saved_results as saved_results
 from deep_scan_config import MAX_TIME_HOURS, resolve_deep_scan_setup
-from finalize_scan_contract import _read_scan_local_json, open_scan_local_file_descriptor
 from workbench.handoff import require_current_continuation, require_tokenless_scan_owner
 from workbench.storage import (
     archived_deep_path,
@@ -27,12 +28,7 @@ from workbench.storage import (
 from workbench_constants import PHASES
 from workbench_source_scopes import capture_source_scopes
 from workbench_target_state import require_scan_checkout_owner
-from workbench_validation import (
-    optional_text,
-    reject_non_finite_json,
-    require_uuid,
-    user_context_argument,
-)
+from workbench_validation import optional_text, require_uuid, user_context_argument
 
 DEEP_SCAN_COORDINATOR_LEASE_SECONDS = 30
 DEEP_SCAN_LEGACY_COORDINATOR_GRACE_SECONDS = 120
@@ -303,30 +299,30 @@ def canonical_discovery_artifacts(scan: sqlite3.Row) -> dict[str, str]:
 
 def budget_exhausted_candidates(scan: sqlite3.Row, scan_dir: Path) -> list[dict[str, Any]]:
     artifacts = canonical_discovery_artifacts(scan)
-    ledger = Path(artifacts["candidateLedgerPath"])
-    try:
-        inventory = Path(artifacts["inScopeFilesPath"])
-        inventory_descriptor = open_scan_local_file_descriptor(
-            scan_dir,
-            inventory.relative_to(scan_dir).as_posix(),
-            "Canonical Deep Scan in-scope inventory",
-        )
-        with os.fdopen(inventory_descriptor, "rb") as source:
-            lines = re.split(r"\r?\n", source.read().decode("utf-8"))
-            in_scope = {re.sub(r"^(?:\./)+", "", line) for line in lines if line}
-        descriptor = open_scan_local_file_descriptor(
-            scan_dir,
-            ledger.relative_to(scan_dir).as_posix(),
-            "Canonical Deep Scan candidate ledger",
-        )
-        with os.fdopen(descriptor, "r", encoding="utf-8") as source:
-            candidates = [
-                json.loads(line, parse_constant=reject_non_finite_json)
-                for line in source
-                if line.strip()
-            ]
-    except (OSError, ValueError) as exc:
-        raise SystemExit(f"Canonical Deep Scan candidate ledger is invalid: {exc}") from exc
+
+    @contextmanager
+    def open_input(key: str, name: str):
+        try:
+            relative = Path(artifacts[key]).relative_to(scan_dir).as_posix()
+            fd = finalizer.open_scan_local_file_descriptor(scan_dir, relative, relative)
+            with os.fdopen(fd, encoding="utf-8", newline="") as source:
+                yield source
+        except (OSError, ValueError, RecursionError) as exc:
+            reason = exc.__cause__ if isinstance(exc.__cause__, PermissionError) else exc
+            raise SystemExit(f"Canonical Deep Scan {name} is invalid: {reason}") from exc
+
+    with open_input("inScopeFilesPath", "in-scope inventory") as source:
+        lines = re.split(r"\r?\n", source.read())
+        in_scope = {re.sub(r"^(?:\./)+", "", line) for line in lines if line}
+
+    candidates = []
+    with open_input("candidateLedgerPath", "candidate ledger") as source:
+        for number, line in enumerate(source, 1):
+            try:
+                if line.strip():
+                    candidates.append(finalizer._loads_json(line.rstrip("\r\n")))
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"{exc.msg}: line {number} column {exc.colno}") from exc
 
     candidate_ids: set[str] = set()
     for candidate in candidates:
@@ -544,15 +540,6 @@ def deep_scan_result(
             if "validation" in configuration:
                 result["validationProviderConfiguration"] = configuration["validation"]
     return result
-
-
-def effective_deep_scan_config(
-    args: argparse.Namespace, workspace: sqlite3.Row | None = None
-) -> dict[str, Any]:
-    """Use persisted workspace settings when available, otherwise resolve the current launch configuration."""
-    if workspace is not None and workspace["deep_scan_config_json"] is not None:
-        return json.loads(workspace["deep_scan_config_json"])
-    return resolve_deep_scan_setup(project_json=args.deep_scan_project_json)
 
 
 def ensure_deep_scan_run(
@@ -775,7 +762,9 @@ def begin_deep_scan_for_scan(
     if existing is not None:
         return deep_scan_result(connection, scan_id, start_disposition="joined")
     workspace = dependencies().require_workspace(connection, scan["workspace_id"])
-    configuration = effective_deep_scan_config(args, workspace)
+    configuration = resolve_deep_scan_setup(
+        project_json=args.deep_scan_project_json, snapshot=workspace["deep_scan_config_json"]
+    )
     config = configuration["settings"]
     workflow_version = optional_text(args.workflow_version, maximum=256)
     if workflow_version is None:
@@ -894,7 +883,7 @@ def begin_deep_scan_for_target(
             (revision, target_snapshot_digest, target_device, target_inode),
             [scope],
         )
-        configuration = effective_deep_scan_config(args)
+        configuration = resolve_deep_scan_setup(project_json=args.deep_scan_project_json)
         config = configuration["settings"]
         workflow_version = optional_text(args.workflow_version, maximum=256)
         if workflow_version is None:
@@ -1029,7 +1018,7 @@ def coordinator_lease_is_live(
     heartbeat_time = _parse_timestamp(str(run["updated_at"]))
     heartbeat_path = f"artifacts/deep_discovery/coordinator-heartbeat-{generation}.json"
     try:
-        heartbeat = _read_scan_local_json(
+        heartbeat = finalizer._read_scan_local_json(
             Path(scan["scan_dir"]), heartbeat_path, "Coordinator heartbeat"
         )
         if heartbeat["coordinatorGeneration"] == generation:
