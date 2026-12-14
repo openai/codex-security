@@ -935,6 +935,7 @@ def collect_retry_usage(
             [receipts[key] for key in sorted(attempts)],
             roles["workers"],
             previous["tokensUpdatedAt"],
+            events,
         )
     ):
         previous = previous.copy()

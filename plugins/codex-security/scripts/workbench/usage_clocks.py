@@ -558,7 +558,10 @@ class WorkerReceipt:
 
 
 def _matches_saved_receipts(
-    receipts: list[WorkerReceipt], workers: Mapping[str, Any], updated_at: str
+    receipts: list[WorkerReceipt],
+    workers: Mapping[str, Any],
+    updated_at: str,
+    events: RolloutEvents,
 ) -> bool:
     # Earlier collectors left omitted writes unknown even on fully cached inputs.
     # Replay each rule across all attempts because the flag can change the winner.
@@ -579,8 +582,22 @@ def _matches_saved_receipts(
         for counts, _ in best.values():
             _add_token_usage(subtotal, counts)
         latest = max(at for _, at in best.values())
-        if subtotal == workers and _timestamp_ns(latest.isoformat()) == _timestamp_ns(updated_at):
-            return True
+        if subtotal != workers or _timestamp_ns(latest.isoformat()) != _timestamp_ns(updated_at):
+            continue
+        # A native rollout wins a tie. Its unused SDK receipt can reproduce
+        # the saved subtotal even when the retry replays an older rollout.
+        for thread, (counts, _) in best.items():
+            event = events.get(f"thread:{thread}")
+            if (
+                event is not None
+                and event.at is not None
+                and event.sdk_at is None
+                and _timestamp_ns(event.at) < _timestamp_ns(updated_at)
+                and _token_quality(event.counts) == _token_quality(counts)
+                and event.counts != counts
+            ):
+                return False
+        return True
     return False
 
 
