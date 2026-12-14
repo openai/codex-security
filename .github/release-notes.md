@@ -69,6 +69,8 @@
 - identify inventory read errors during budget recovery ([#2620](https://github.com/openai/codex-security/pull/2620))
 - count remediation patch changes inside file hunks ([#2629](https://github.com/openai/codex-security/pull/2629))
 - identify replaced checkout parents on Windows ([#3607](https://github.com/openai/codex-security/pull/3607))
+- explain Deep Scan cost-limit disk output in dry runs ([#3609](https://github.com/openai/codex-security/pull/3609))
+- ignore repository paths inside POSIX shell comments ([#3722](https://github.com/openai/codex-security/pull/3722))
 
 </details>
 
