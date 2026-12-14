@@ -609,9 +609,12 @@ def _legacy_receipt_clocks(
                 continue
             if not _preserves_sdk_count(event.counts, counts):
                 return None
-            # A larger partial minimum can fill in writes without moving
-            # the reads back in time. Never borrow a sibling's timestamp.
-            if observed == latest:
+            # Only a higher minimum fills in writes for the saved read.
+            # An exact match may be this worker's first native report.
+            if (
+                observed == latest
+                and event.counts["cacheWriteInputTokens"] > counts["cacheWriteInputTokens"]
+            ):
                 retained[key] = event.confirmed(updated_at, None)
         return retained
     return None

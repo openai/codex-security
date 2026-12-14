@@ -25,6 +25,12 @@ from test_workbench_scan_usage import deep as deep
 from workbench_test_support import usage_counts as _counts
 
 
+def _stored_cost(deep):
+    with closing(sqlite3.connect(deep.state_dir / "workbench.sqlite3")) as db:
+        (raw,) = db.execute("SELECT cost_json FROM scans WHERE id = ?", (deep.scan_id,)).fetchone()
+    return json.loads(raw)
+
+
 def scoped_usage(source, threads, seconds, input_tokens, output_tokens=0):
     return {
         "coverage": "complete",
@@ -327,11 +333,7 @@ def test_older_runtime_record_can_identify_an_sdk_observation(
         if interrupted == "corrected":
             deep.receipt("worker", _tokens(150, writes=3), attempt=2, delay=3)
         assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
-        with closing(sqlite3.connect(deep.state_dir / "workbench.sqlite3")) as db:
-            (raw,) = db.execute(
-                "SELECT cost_json FROM scans WHERE id = ?", (deep.scan_id,)
-            ).fetchone()
-        retained = json.loads(raw)
+        retained = _stored_cost(deep)
         assert retained["tokenAttempts"] == [f"worker-attempt:{receipt.stem}"]
         if interrupted == "corrected":
             assert (
@@ -398,9 +400,7 @@ def test_sdk_clock_marker_is_private_to_saved_usage(deep, workbench_api):
     public = deep.saved()
     assert "rolloutTokenTime" not in public
     assert "rolloutTokenTime" not in public["usage"]
-    with closing(sqlite3.connect(deep.state_dir / "workbench.sqlite3")) as db:
-        (raw,) = db.execute("SELECT cost_json FROM scans WHERE id = ?", (deep.scan_id,)).fetchone()
-    stored = json.loads(raw)
+    stored = _stored_cost(deep)
     assert stored["rolloutTokenTime"] is True
     times = stored["rolloutTimes"]
     assert times == {"thread:scan-parent": public["usage"]["tokensUpdatedAt"]}
@@ -855,9 +855,7 @@ def test_legacy_matching_receipt_preserves_native_worker_time(
         assert retry["cacheWriteInputTokens"] == expected
 
     # Coverage can describe the replay, so check the split saved with the winning count.
-    with closing(sqlite3.connect(deep.state_dir / "workbench.sqlite3")) as db:
-        (raw,) = db.execute("SELECT cost_json FROM scans WHERE id = ?", (deep.scan_id,)).fetchone()
-    stored = json.loads(raw)
+    stored = _stored_cost(deep)
     roles = stored.get("tokenRoles") or stored["usage"]["byRole"]
     assert roles["workers"]["cacheWriteInputTokens"] == expected
 
@@ -875,6 +873,28 @@ def test_legacy_single_worker_receipt_precedes_its_first_rollout(deep, save_firs
         retry = deep.fail()["scan"]["usage"]
         assert retry["totalTokens"] == 250
         assert retry["cacheWriteInputTokens"] == 3
+
+
+@pytest.mark.parametrize("save_first", [False, True])
+@pytest.mark.parametrize("writes", [None, 0])
+def test_legacy_matching_receipt_does_not_date_a_first_rollout(deep, save_first, writes):
+    deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])
+    deep.receipt("worker-a", _tokens(150, writes=None), delay=1)
+    deep.receipt("worker-b", _tokens(150, writes=writes), attempt=2, delay=2)
+    _save_runtime_usage(deep, deep.fail()["scan"]["usage"])
+    if save_first:
+        assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 0
+
+    path = deep.write_rollout(
+        "worker-b", [_token_event(deep.started_at, 150, writes=writes)], parent="scan-parent"
+    )
+    assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 0
+    _append(path, _token_event(deep.at(1), 150, cached_input_tokens=140, writes=writes))
+    for _ in range(2):
+        retry = deep.fail()["scan"]["usage"]
+        assert retry["totalTokens"] == 400
+        assert retry["cachedInputTokens"] == 140
+        assert datetime.fromisoformat(retry["tokensUpdatedAt"]) == deep.at(1)
 
 
 @pytest.mark.parametrize("save_first", [False, True])
@@ -1068,9 +1088,7 @@ def test_partial_usage_keeps_the_scope_of_the_winning_count(
     else:
         assert "coverageScope" not in saved
     assert "tokenScope" not in deep.saved() and "tokenScope" not in saved
-    with closing(sqlite3.connect(deep.state_dir / "workbench.sqlite3")) as db:
-        (raw,) = db.execute("SELECT cost_json FROM scans WHERE id = ?", (deep.scan_id,)).fetchone()
-    record = json.loads(raw)
+    record = _stored_cost(deep)
     assert set(record["tokenScope"]) == {"thread:scan-parent", "thread:worker"}
     with pytest.raises(SystemExit, match="invalid measured"):
         workbench_api["parse_scan_cost"](
@@ -3164,9 +3182,7 @@ def test_matching_rollout_keeps_its_time_after_another_worker_is_replaced(
     scan = deep.fail()["scan"]
     assert scan["usage"]["cachedInputTokens"] == 280
     assert "sdkConfirmations" not in scan and "sdkConfirmations" not in scan["usage"]
-    with closing(sqlite3.connect(deep.state_dir / "workbench.sqlite3")) as db:
-        (raw,) = db.execute("SELECT cost_json FROM scans WHERE id = ?", (deep.scan_id,)).fetchone()
-    stored = json.loads(raw)
+    stored = _stored_cost(deep)
     assert stored["sdkConfirmations"] == {"thread:second": deep.at(5).isoformat()}
     assert "sdkCutoffs" not in stored
     if fallback:
