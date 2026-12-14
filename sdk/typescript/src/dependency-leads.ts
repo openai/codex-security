@@ -4,6 +4,7 @@ import { ConfigurationError, errorMessage } from "./errors.js";
 import {
   affectedByOsvEntry,
   affectedSymbols,
+  groupOsvAliases,
   osvLeadRecord,
 } from "./exploitability/advisory.js";
 import {
@@ -17,7 +18,10 @@ export const packagePin = z.object({
   version: z.string().trim().min(1),
 });
 export type PackagePin = z.infer<typeof packagePin>;
-export type InstalledPackage = PackagePin & { locations: string[] };
+export type InstalledPackage = PackagePin & {
+  locations: string[];
+  roots?: string[];
+};
 export type LeadRequest = (url: string, init: RequestInit) => Promise<Response>;
 
 // Download by ecosystem so private package names and versions stay local.
@@ -69,6 +73,7 @@ export function packageKey({ ecosystem, name }: DependencyPackage) {
 export interface DependencyAlert {
   ruleId: string;
   versions: string[];
+  copies: (InstalledPackage & { source: string })[];
   message: { text: string };
   properties: { package: string; advisories: unknown[] };
 }
@@ -87,6 +92,8 @@ export async function matchDependencies(
   const releases = Map.groupBy(pins, packageKey);
   const matches = new Set<InstalledPackage>();
   const advisories: MatchedAdvisory[] = [];
+  let inconclusive = 0;
+  let inconclusiveExample: string | undefined;
   const ecosystems = new Set(pins.map((pin) => pin.ecosystem));
   for (const ecosystem of [...ecosystems].sort()) {
     for await (const record of fetchAdvisories(ecosystem, signal, request)) {
@@ -97,11 +104,18 @@ export async function matchDependencies(
         const key = packageKey(entry.package);
         const versions = releases.get(key);
         if (!versions) continue;
-        const affected = versions.filter((pin) =>
-          affectedByOsvEntry(ecosystem, pin.version, entry),
-        );
+        const affected = [];
+        for (const pin of versions) {
+          const match = affectedByOsvEntry(ecosystem, pin.version, entry);
+          if (match) {
+            affected.push(pin);
+            matches.add(pin);
+          } else if (match === undefined) {
+            inconclusive++;
+            inconclusiveExample ??= `${key}@${pin.version} against ${record.id}, ranges ${JSON.stringify(entry.ranges ?? [])}`;
+          }
+        }
         if (!affected.length) continue;
-        for (const pin of affected) matches.add(pin);
         const severity =
           entry.database_specific?.severity ??
           record.database_specific?.severity ??
@@ -120,6 +134,8 @@ export async function matchDependencies(
 
   return {
     matches: [...matches],
+    inconclusive,
+    inconclusiveExample,
     alerts: (sources: Map<InstalledPackage, string>) =>
       dependencyAlerts(advisories, sources),
   };
@@ -128,17 +144,17 @@ export async function matchDependencies(
 function dependencyAlerts(
   advisories: MatchedAdvisory[],
   sources: Map<InstalledPackage, string>,
-) {
-  const results = new Map<string, DependencyAlert>();
+): DependencyAlert[] {
+  const resolved = [];
   for (const { key, record, entries } of advisories) {
     const affected = [];
-    const versions = new Set<string>();
+    const copies = new Map<string, InstalledPackage & { source: string }>();
     for (const { severity, symbols, pins } of entries) {
       const matches = [];
       for (const pin of pins) {
         const source = sources.get(pin);
         if (!source) continue;
-        versions.add(pin.version);
+        copies.set(pin.version, { ...pin, source });
         matches.push({
           version: pin.version,
           source,
@@ -148,29 +164,37 @@ function dependencyAlerts(
       if (matches.length) affected.push({ severity, matches, symbols });
     }
     if (!affected.length) continue;
-
-    // Group aliases only when they affect the same package and versions.
-    const ids = [record.id, ...record.aliases].sort();
-    const ruleId =
-      ids.find((id) => id.startsWith("CVE-")) ??
-      ids.find((id) => id.startsWith("GHSA-")) ??
-      record.id;
-    const releases = [...versions].sort();
-    const group = JSON.stringify([key, releases, ruleId]);
-    const result: DependencyAlert = results.get(group) ?? {
-      ruleId,
-      versions: releases,
-      message: { text: record.summary || `${ruleId} affects ${key}` },
-      properties: { package: key, advisories: [] },
-    };
-    result.properties.advisories.push({
-      id: record.id,
-      aliases: record.aliases,
-      summary: record.summary,
-      details: record.details,
-      affected,
+    const versions = [...copies.keys()].sort();
+    const { id, aliases, summary, details } = record;
+    resolved.push({
+      key,
+      versions,
+      copies: versions.map((version) => copies.get(version)!),
+      advisory: { id, aliases, summary, details, affected },
     });
-    results.set(group, result);
   }
-  return [...results.values()];
+
+  // Group aliases only when they affect the same package and resolved releases.
+  const releases = Map.groupBy(resolved, ({ key, versions }) =>
+    JSON.stringify([key, versions]),
+  );
+  const alerts = [];
+  for (const group of releases.values()) {
+    const { key, versions, copies } = group[0]!;
+    const records = group.map((entry) => entry.advisory);
+    for (const { ids, advisories } of groupOsvAliases(records)) {
+      const ruleId =
+        ids.find((id) => id.startsWith("CVE-")) ??
+        ids.find((id) => id.startsWith("GHSA-")) ??
+        advisories[0]!.id;
+      alerts.push({
+        ruleId,
+        versions,
+        copies,
+        message: { text: advisories[0]!.summary || `${ruleId} affects ${key}` },
+        properties: { package: key, advisories },
+      });
+    }
+  }
+  return alerts;
 }

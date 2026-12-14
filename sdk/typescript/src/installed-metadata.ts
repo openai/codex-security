@@ -1,6 +1,8 @@
+import { posix } from "node:path";
 import semverValid from "semver/functions/valid.js";
 import { parse as parseToml } from "smol-toml";
-import type { PackagePin } from "./dependency-leads.js";
+import { normalizedScanRelativePath } from "./contract-values.js";
+import type { InstalledPackage, PackagePin } from "./dependency-leads.js";
 import { pythonVersionMatches } from "./exploitability/python-version.js";
 import { asRecord } from "./record.js";
 
@@ -48,9 +50,12 @@ function goModule(pair: string): PackagePin | undefined {
     return { ecosystem: "Go", name: match[1]!, version: match[2]! };
 }
 
-function goModules(text: string): PackagePin[] {
-  const pins: PackagePin[] = [];
-  let pending: { original: string; pin: PackagePin } | undefined;
+type Metadata = Omit<InstalledPackage, "locations">;
+
+function goModules(text: string, vendor: string): Metadata[] {
+  const pins: Metadata[] = [];
+  let pending:
+    { original: string; pin: PackagePin; roots: string[] } | undefined;
   for (const line of text.split(/\r?\n/u)) {
     if (line.startsWith("# ")) {
       pending = undefined;
@@ -58,15 +63,17 @@ function goModules(text: string): PackagePin[] {
       const original = goModule(left!);
       if (!original || extra !== undefined) continue;
       const pin = right ? goModule(right) : original;
-      if (pin) pending = { original: original.name, pin };
+      if (pin) pending = { original: original.name, pin, roots: [] };
     } else if (
       pending &&
-      (line === pending.original || line.startsWith(pending.original + "/"))
+      (line === pending.original || line.startsWith(pending.original + "/")) &&
+      normalizedScanRelativePath(line) === line
     ) {
       // Unused requirements have headers too. Vendored imports retain the
       // original module path even when the installed code is a replacement.
-      pins.push(pending.pin);
-      pending = undefined;
+      pending.roots.push(posix.join(vendor, line));
+      if (pending.roots.length === 1)
+        pins.push({ ...pending.pin, roots: pending.roots });
     }
   }
   return pins;
@@ -74,20 +81,22 @@ function goModules(text: string): PackagePin[] {
 
 export function installedMetadata(
   path: string,
-): ((text: string) => PackagePin[]) | undefined {
+): ((text: string) => Metadata[]) | undefined {
   if (
     /(?:^|\/)(?:node_modules|vendor)\/(?:@[^/]+\/)?[^@./][^/]*\/package\.json$/u.test(
       path,
     )
   )
-    return (text) => packageRelease("npm", JSON.parse(text));
+    return (text) =>
+      packageRelease("npm", JSON.parse(text.replace(/^\uFEFF/u, "")));
   if (
     /(?:^|\/)[^/]+\.(?:dist-info\/METADATA|egg-info\/(?:PKG-INFO|METADATA))$/u.test(
       path,
     )
   )
     return distribution;
-  if (/(?:^|\/)vendor\/modules\.txt$/u.test(path)) return goModules;
+  if (/(?:^|\/)vendor\/modules\.txt$/u.test(path))
+    return (text) => goModules(text, posix.dirname(path));
   if (
     /(?:^|\/)(?:vendor|registry\/src\/[^/]+)\/[^/]+\/Cargo\.toml$/u.test(path)
   )

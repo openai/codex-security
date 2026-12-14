@@ -1,3 +1,4 @@
+import { posix } from "node:path";
 import { addAbortSignal } from "node:stream";
 import { buffer } from "node:stream/consumers";
 import { crc32 } from "node:zlib";
@@ -38,7 +39,15 @@ function properties(bytes: Buffer) {
   );
 }
 
-function pomXml(bytes: Buffer) {
+export function isMavenPom(path: string) {
+  return (
+    /(?:^|\/)META-INF\/maven\/[^/]+\/[^/]+\/pom\.xml$/u.test(path) ||
+    (/(?:^|\/)(?:vendor|\.m2\/repository)\//u.test(path) &&
+      (path.endsWith("/pom.xml") || path.endsWith(".pom")))
+  );
+}
+
+function pomXml(pathname: string, bytes: Buffer) {
   const parser = new SaxesParser({ xmlns: true });
   const path: string[] = [];
   const fields = new Map<string, string>();
@@ -64,10 +73,18 @@ function pomXml(bytes: Buffer) {
     return [];
   }
   if (fields.get("project/packaging") === "pom") return [];
+  const artifact = fields.get("project/artifactId");
+  const version =
+    fields.get("project/version") ?? fields.get("project/parent/version");
+  if (
+    pathname.endsWith(".pom") &&
+    posix.basename(pathname) !== artifact + "-" + version + ".pom"
+  )
+    return [];
   return coordinates(
     fields.get("project/groupId") ?? fields.get("project/parent/groupId"),
-    fields.get("project/artifactId"),
-    fields.get("project/version") ?? fields.get("project/parent/version"),
+    artifact,
+    version,
   );
 }
 
@@ -78,7 +95,7 @@ export async function mavenPackages(
 ): Promise<PackagePin[]> {
   signal.throwIfAborted();
   if (Buffer.isBuffer(bytesOrFd)) {
-    if (path.endsWith("pom.xml")) return pomXml(bytesOrFd);
+    if (isMavenPom(path)) return pomXml(path, bytesOrFd);
     if (path.endsWith("pom.properties")) return properties(bytesOrFd);
   }
 

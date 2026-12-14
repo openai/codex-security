@@ -6,6 +6,7 @@ import {
   type InstalledPackage,
 } from "../src/dependency-leads.js";
 import {
+  ownsSource,
   resolveDependencies,
   type DependencyResolution,
 } from "../src/dependency-tools.js";
@@ -78,6 +79,37 @@ test("matches active OSV advisories at every severity for affected releases only
   ]);
 });
 
+test("an explicit OSV match wins even when Maven range comparisons are inconclusive", async () => {
+  const pkg = { ecosystem: "Maven", name: "org.example:codec" } as const;
+  const pins = ["15.10.12", "15.10.13", "15.10.14"].map((version) => ({
+    ...pkg,
+    version,
+    locations: [`vendor/codec-${version}.pom`],
+  }));
+  const { matches, inconclusive, inconclusiveExample } =
+    await matchDependencies(pins, new AbortController().signal, async () =>
+      osvArchive({
+        id: "GHSA-example",
+        affected: [
+          {
+            package: pkg,
+            versions: ["15.10.12"],
+            ranges: [
+              {
+                type: "ECOSYSTEM",
+                events: [{ introduced: "1.9M1" }, { fixed: "15.10.14" }],
+              },
+            ],
+          },
+        ],
+      }),
+    );
+  expect(matches).toEqual([pins[0]!]);
+  expect(inconclusive).toBe(2);
+  expect(inconclusiveExample).toContain("org.example:codec@15.10.13");
+  expect(inconclusiveExample).toContain("1.9M1");
+});
+
 test("groups aliases only for the same resolved versions", async () => {
   const old: InstalledPackage = {
     ecosystem: "PyPI",
@@ -96,26 +128,28 @@ test("groups aliases only for the same resolved versions", async () => {
     database_specific: { severity: "HIGH" },
     affected: [{ package: { ecosystem: "PyPI", name: "test-dep" }, versions }],
   });
-  const { matches, alerts } = await matchDependencies(
-    [old, next],
-    new AbortController().signal,
-    async () =>
-      osvArchive(
-        advisory("PYSEC-1", ["1.0", "2.0"]),
-        { ...advisory("GHSA-1", ["1.0"]), summary: "Requires legacy mode" },
-        advisory("PYSEC-2", ["2.0"]),
-      ),
-  );
+  const records = [
+    { ...advisory("PYSEC-1", ["1.0", "2.0"]), aliases: ["GHSA-1"] },
+    { ...advisory("GHSA-1", ["1.0"]), summary: "Requires legacy mode" },
+    advisory("PYSEC-2", ["2.0"]),
+  ];
+  const match = (input: typeof records) =>
+    matchDependencies([old, next], new AbortController().signal, async () =>
+      osvArchive(...input),
+    );
+  const { matches, alerts } = await match(records);
 
   expect(matches).toEqual([old, next]);
   const sources = new Map([[old, "vendor/test_dep/main.py"]]);
   const resolved = alerts(sources);
   expect(resolved).toHaveLength(1);
+  expect(resolved[0]!.ruleId).toBe("CVE-2099-1234");
+  expect((await match(records.toReversed())).alerts(sources)).toEqual(resolved);
   expect(resolved[0]!.properties).toMatchObject({
     package: "PyPI:test-dep",
     advisories: [
-      { id: "PYSEC-1" },
       { id: "GHSA-1", summary: "Requires legacy mode" },
+      { id: "PYSEC-1" },
     ],
   });
   sources.set(next, "vendor/v2/test_dep/main.py");
@@ -143,6 +177,10 @@ test("matches only installed copies and preserves every location for source revi
   await writeFile(join(repository, "broken", metadata), "{");
   await install(nested, "1.0.0");
   await install(second, "1.0.0");
+  await writeFile(
+    join(repository, second),
+    "\uFEFF" + JSON.stringify({ name, version: "1.0.0" }),
+  );
   await install("ignored/" + metadata, "1.0.1");
   await install("../outside/" + metadata, "1.0.2");
   await symlink(
@@ -218,11 +256,66 @@ test("matches only installed copies and preserves every location for source revi
     },
   ]);
 
+  await writeFile(join(repository, source), Buffer.from([0xff, 0xfe, 0xff]));
+  await expect(resolveDependencies(options)).rejects.toThrow("npm:codec@1.0.0");
   // A readable implementation from the fixed top-level copy is not evidence
   // for the vulnerable nested copy.
   source = "node_modules/codec/index.js";
   await writeFile(join(repository, source), "module.exports = {}");
   await expect(resolveDependencies(options)).rejects.toThrow("npm:codec@1.0.0");
+});
+
+test("ties implementations to installed releases across vendor trees", async () => {
+  await using tmp = await scopedTemporaryDirectory("source-ownership-");
+  const repository = tmp.path;
+  const add = async (name: string, contents: string) => {
+    const path = join(repository, name);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, contents);
+  };
+  for (const [copy, v] of [
+    ["old", "1.0.0"],
+    ["fixed", "2.0.0"],
+  ] as const) {
+    const dist = copy + "/site/codec-" + v + ".dist-info/";
+    await add(dist + "METADATA", "Name: codec\nVersion: " + v);
+    await add(dist + "RECORD", '"shared/lib,codec.py",,\n');
+    await add(
+      "mixed/codec-" + v + ".dist-info/METADATA",
+      "Name: codec\nVersion: " + v,
+    );
+    await add(
+      copy + "/vendor/codec/Cargo.toml",
+      '[package]\nname = "codec"\nversion = "' + v + '"',
+    );
+    await add(
+      copy + "/vendor/modules.txt",
+      "# demo.test/mod v1.0.0 => demo.test/fork v" +
+        v +
+        "\ndemo.test/mod/sub\n",
+    );
+  }
+  const packages = await installedPackages({
+    repository,
+    excludePaths: [],
+    signal: new AbortController().signal,
+  });
+  expect(packages).toHaveLength(6);
+  for (const [ecosystem, file] of [
+    ["Go", "vendor/demo.test/mod/sub/lib.go"],
+    ["PyPI", "site/shared/lib,codec.py"],
+    ["crates.io", "vendor/codec/src/lib.rs"],
+  ]) {
+    const pin = packages.find(
+      (pkg) => pkg.ecosystem === ecosystem && pkg.version.endsWith("1.0.0"),
+    )!;
+    expect(await ownsSource(pin, "old/" + file, repository)).toBe(true);
+    expect(await ownsSource(pin, "fixed/" + file, repository)).toBe(false);
+    expect(await ownsSource(pin, "mixed/codec/lib.py", repository)).toBe(false);
+    expect(
+      await ownsSource(pin, "old/site/codec/unlisted.py", repository),
+    ).toBe(false);
+  }
 });
 
 test.skipIf(process.platform !== "linux")(

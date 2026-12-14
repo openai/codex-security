@@ -1,26 +1,19 @@
 import { isUtf8 } from "node:buffer";
 import { readdir } from "node:fs/promises";
-import { join } from "node:path";
-import {
-  packageKey,
-  type InstalledPackage,
-  type PackagePin,
-} from "./dependency-leads.js";
-import { mavenPackages } from "./installed-maven.js";
+import { join, posix } from "node:path";
+import { packageKey, type InstalledPackage } from "./dependency-leads.js";
+import { isMavenPom, mavenPackages } from "./installed-maven.js";
 import { installedMetadata } from "./installed-metadata.js";
 import { withRegularInputFile } from "./prompt-files.js";
 import { isWithin } from "./trusted-executable.js";
 
-const archive = /\.(?:jar|war|ear)$/iu;
+export const mavenArchive = /\.(?:jar|war|ear)$/iu;
 
 export function isMavenArtifact(path: string) {
   return (
-    archive.test(path) ||
-    /(?:^|\/)META-INF\/maven\/[^/]+\/[^/]+\/pom\.(?:properties|xml)$/u.test(
-      path,
-    ) ||
-    (path.endsWith("/pom.xml") &&
-      /(?:^|\/)(?:vendor|\.m2\/repository)\//u.test(path))
+    mavenArchive.test(path) ||
+    isMavenPom(path) ||
+    /(?:^|\/)META-INF\/maven\/[^/]+\/[^/]+\/pom\.properties$/u.test(path)
   );
 }
 
@@ -47,6 +40,8 @@ export async function installedPackages({
   }
 
   const releases = new Map<string, InstalledPackage>();
+  const excluded = (path: string) =>
+    excludePaths.some((root) => isWithin(root, path));
   const directories = [""];
   while (directories.length) {
     signal.throwIfAborted();
@@ -67,7 +62,7 @@ export async function installedPackages({
       }
       if (name === ".git" || name === ".svn") continue;
       const path = directory ? directory + "/" + name : name;
-      if (excludePaths.some((root) => isWithin(root, path))) continue;
+      if (excluded(path)) continue;
       if (entry.isDirectory()) {
         directories.push(path);
         continue;
@@ -75,12 +70,22 @@ export async function installedPackages({
       if (!entry.isFile()) continue;
       const parse = installedMetadata(path);
       if (!parse && !isMavenArtifact(path)) continue;
+      // A cached POM alone is not an installed artifact.
+      if (path.endsWith(".pom")) {
+        const jar = name.slice(0, -4) + ".jar";
+        if (
+          excluded(path.slice(0, -4) + ".jar") ||
+          !entries.some((entry) => entry.name === jar && entry.isFile())
+        )
+          continue;
+      }
       signal.throwIfAborted();
       const packages = await withRegularInputFile(
         join(repository, path),
         repository,
-        async (file): Promise<PackagePin[]> => {
-          if (archive.test(path)) return mavenPackages(path, file.fd, signal);
+        async (file): Promise<Omit<InstalledPackage, "locations">[]> => {
+          if (mavenArchive.test(path))
+            return mavenPackages(path, file.fd, signal);
           const bytes = await file.readFile({ signal });
           if (!parse) return mavenPackages(path, bytes, signal);
           try {
@@ -92,13 +97,37 @@ export async function installedPackages({
         },
       ).catch(unreadable);
       for (const pin of packages) {
+        if (pin.roots) {
+          pin.roots = pin.roots.filter((root) => !excluded(root));
+          if (!pin.roots.length) continue;
+        }
         const key = JSON.stringify([packageKey(pin), pin.version]);
         const release = releases.get(key);
         if (!release) releases.set(key, { ...pin, locations: [path] });
-        else if (release.locations.at(-1) !== path)
-          release.locations.push(path);
+        else {
+          if (release.locations.at(-1) !== path) release.locations.push(path);
+          if (pin.roots)
+            for (const root of pin.roots) release.roots!.push(root);
+        }
       }
     }
   }
-  return [...releases.values()];
+  const packages = [...releases.values()];
+  // Stale Python metadata can name two releases for the same installed
+  // module. Keep both matches but only accept source from unambiguous sites.
+  const python = packages.filter((pkg) => pkg.ecosystem === "PyPI");
+  for (const versions of Map.groupBy(python, packageKey).values()) {
+    if (versions.length === 1) continue;
+    const owners = new Map<string, InstalledPackage | null>();
+    for (const pin of versions) {
+      pin.roots = [];
+      for (const path of pin.locations) {
+        const site = posix.dirname(posix.dirname(path));
+        const prior = owners.get(site);
+        owners.set(site, prior === undefined || prior === pin ? pin : null);
+      }
+    }
+    for (const [site, owner] of owners) owner?.roots!.push(site);
+  }
+  return packages;
 }

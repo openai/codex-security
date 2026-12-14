@@ -75,8 +75,17 @@ example.org/broken
       ecosystem: "Go",
       name: "example.org/codec",
       version: "v1.0.1-0.20250101120000-0123abcdefab",
+      roots: [
+        "service/vendor/example.org/codec/part",
+        "service/vendor/example.org/codec/other",
+      ],
     },
-    { ecosystem: "Go", name: "example.org/fork", version: "v1.1.0" },
+    {
+      ecosystem: "Go",
+      name: "example.org/fork",
+      version: "v1.1.0",
+      roots: ["service/vendor/example.org/old"],
+    },
   ]);
 });
 

@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
 import { zipSync } from "fflate";
-import { open, writeFile } from "node:fs/promises";
+import { mkdir, open, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { mavenPackages } from "../src/installed-maven.js";
+import { installedPackages } from "../src/installed-packages.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const signal = new AbortController().signal;
@@ -117,6 +118,23 @@ test("ignores unresolved coordinates, malformed XML and external entities", asyn
   ]) {
     expect(await mavenPackages(pom, Buffer.from(xml), signal)).toEqual([]);
   }
+});
+
+test("recognizes a Maven cache POM only with its matching in-scope JAR", async () => {
+  await using tmp = await scopedTemporaryDirectory("maven-");
+  const dir = ".m2/repository/org/example/codec/1.2.3.Final/";
+  const base = dir + "codec-1.2.3.Final";
+  await mkdir(join(tmp.path, dir), { recursive: true });
+  await writeFile(
+    join(tmp.path, base + ".pom"),
+    "<project><groupId>org.example</groupId><artifactId>codec</artifactId><version>1.2.3.Final</version></project>",
+  );
+  const inventory = (excludePaths: string[] = []) =>
+    installedPackages({ repository: tmp.path, excludePaths, signal });
+  expect(await inventory()).toEqual([]);
+  await writeFile(join(tmp.path, base + ".jar"), zipSync({}));
+  expect(await inventory()).toEqual([{ ...codec, locations: [base + ".pom"] }]);
+  expect(await inventory([base + ".jar"])).toEqual([]);
 });
 
 test("propagates cancellation even for invalid archives", async () => {
