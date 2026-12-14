@@ -1,4 +1,4 @@
-import { isSafeNonNegativeInteger, notify } from "./value.js";
+import { isNonEmptyString, isSafeNonNegativeInteger, notify } from "./value.js";
 import { execFile as execFileCallback } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { type BigIntStats, constants, realpathSync } from "node:fs";
@@ -398,15 +398,22 @@ async function runCampaign(
       knowledgeByMode[mode] = { failure: { error } };
     }
   }
-  await ensureManifest(manifest, tasks, options, knowledgeByMode);
+  const bindKnowledge = await ensureManifest(
+    manifest,
+    tasks,
+    options,
+    knowledgeByMode,
+  );
   const receipts = existing
     ? await readReceipts(
         ledger,
         existing,
-        new Set(tasks.map((task) => task.id.toLowerCase())),
+        new Map(tasks.map(({ id }) => [id.toLowerCase(), id])),
         options.recoverScan !== undefined,
       )
     : new Map<string, MultiscanHistory>();
+  // A corrupt receipt must not bind newly available knowledge to the campaign.
+  await bindKnowledge?.();
   const pending: MultiscanTask[] = [];
   const rejectedCompleted = new Set<string>();
   let completed = 0;
@@ -1288,7 +1295,7 @@ async function ensureManifest(
     | "config"
   >,
   knowledgeByMode: MultiscanKnowledge,
-): Promise<void> {
+): Promise<(() => Promise<void>) | undefined> {
   const knowledgeDigests: Partial<Record<ScanMode, string | null>> =
     Object.fromEntries(
       Object.entries(knowledgeByMode).map(([mode, knowledge]) => [
@@ -1362,7 +1369,8 @@ async function ensureManifest(
     if (Object.keys(boundDigests).length > 0)
       manifest.knowledgeBaseDigests = boundDigests;
     const bound = `${JSON.stringify(manifest, null, 2)}\n`;
-    if (bound !== existing) {
+    if (bound === existing) return;
+    return async () => {
       const temporary = `${path}.${randomUUID()}.tmp`;
       try {
         await writeFile(temporary, bound, { flag: "wx", mode: 0o600 });
@@ -1370,7 +1378,7 @@ async function ensureManifest(
       } finally {
         await rm(temporary, { force: true });
       }
-    }
+    };
   }
 }
 
@@ -1396,7 +1404,7 @@ function failsSeverityPolicy(
 async function readReceipts(
   path: string,
   selected: BigIntStats,
-  campaignIds: ReadonlySet<string>,
+  campaignIds: ReadonlyMap<string, string>,
   preserveInterrupted: boolean,
 ): Promise<Map<string, MultiscanHistory>> {
   const contents = await withLedger(
@@ -1415,7 +1423,8 @@ async function readReceipts(
       saved = JSON.parse(line);
       if (typeof saved?.id !== "string")
         throw new Error("Expected a receipt with a string id");
-      if (!campaignIds.has(saved.id.toLowerCase()))
+      const task = campaignIds.get(saved.id.toLowerCase());
+      if (!task)
         throw new Error("Receipt task id is absent from the campaign manifest");
       // Old budget denials after a pre-scan failure used zero because no scan ran.
       if (saved.attempt === 0) {
@@ -1425,21 +1434,56 @@ async function readReceipts(
       }
       if (!Number.isSafeInteger(saved.attempt) || saved.attempt < 1)
         throw new Error("Expected a positive integer receipt attempt");
+      const failed = saved.status === "failed";
+      if (
+        !failed &&
+        saved.status !== "completed" &&
+        saved.status !== "completed_with_incomplete_coverage"
+      )
+        throw new Error("Expected a completed or failed receipt status");
+      // Campaigns can move. Check the attempt suffix, never follow a saved path.
+      if (!failed || saved.outputDir !== undefined) {
+        const suffix = join("artifacts", task, `attempt-${saved.attempt}`);
+        if (
+          typeof saved.outputDir !== "string" ||
+          !isAbsolute(saved.outputDir) ||
+          saved.outputDir.includes("\0") ||
+          !saved.outputDir.endsWith(sep + suffix)
+        )
+          throw new Error(
+            "Expected outputDir to match the receipt task and attempt",
+          );
+      }
+      if (
+        saved.cleanupPending !== undefined &&
+        (failed ||
+          !["checkout", "recovery-checkout"].includes(saved.cleanupPending))
+      )
+        throw new Error("Invalid checkout cleanup marker");
+      for (const flag of ["knowledgeBaseFailure", "checkoutOccupied"]) {
+        const value = saved[flag];
+        if (
+          value !== undefined &&
+          (typeof value !== "boolean" || (value && !failed))
+        )
+          throw new Error(`Invalid ${flag} marker`);
+      }
     } catch (cause) {
       throw new Error(
         `${path}:${index + 1}: ${errorMessage(cause)}. Restore a complete ledger backup that includes every committed attempt, or start a separate campaign in a new --output-dir.`,
         { cause },
       );
     }
+    const warnings = Array.isArray(saved.warnings)
+      ? saved.warnings.filter(isNonEmptyString)
+      : [];
     if (saved.status === "completed_with_incomplete_coverage") {
       saved.status = "completed";
       // Older receipts stored the coverage warning separately from run warnings.
-      if (typeof saved.warning === "string" && saved.warning) {
-        const warnings = Array.isArray(saved.warnings) ? saved.warnings : [];
-        if (!warnings.includes(saved.warning)) warnings.push(saved.warning);
-        saved.warnings = warnings;
-      }
+      if (isNonEmptyString(saved.warning) && !warnings.includes(saved.warning))
+        warnings.push(saved.warning);
     }
+    saved.warnings = warnings;
     const receipt = saved as MultiscanReceipt;
     const id = receipt.id.toLowerCase();
     const previous = receipts.get(id);
