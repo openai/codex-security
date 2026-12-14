@@ -87,6 +87,13 @@ describe("project configuration input contract", () => {
           scope: { diff: { base: "HEAD" } },
           knowledge_base: [],
           validation_file: "validation.md",
+          validation: {
+            continuum: { environment_id: "env-1" },
+            tenzai: {
+              application_id: "00000000-0000-4000-8000-000000000001",
+              target_url: "https://staging.example.test/",
+            },
+          },
           deep: { workers: 4, subagents_per_worker: 0, max_time_hours: 96 },
         },
         codex: {

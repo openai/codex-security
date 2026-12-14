@@ -1184,7 +1184,7 @@ describe("CLI skill commands", () => {
     },
   );
 
-  test("preserves the selected Codex home and excludes the embedding key from copied environments", async () => {
+  test("preserves the selected Codex home and excludes host credentials from child environments", async () => {
     const configuredHome = "./synthetic home with spaces";
     const source = `
 process.stdout.write(JSON.stringify({
@@ -1195,6 +1195,7 @@ process.stdout.write(JSON.stringify({
       home: process.env.CODEX_HOME ?? null,
       homeKeys: Object.keys(process.env).filter((name) => name.toUpperCase() === "CODEX_HOME"),
       hasEmbeddingKey: "CODEX_SECURITY_EMBEDDINGS_API_KEY" in process.env,
+      hasTenzaiToken: "TENZAI_SERVICE_ACCOUNT_TOKEN" in process.env,
       other: process.env.SYNTHETIC_OTHER,
     }),
   },
@@ -1204,6 +1205,7 @@ process.stdout.write(JSON.stringify({
       const environment = Object.freeze({
         [name]: configuredHome,
         CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-embedding-key",
+        TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic-tenzai-token",
         SYNTHETIC_OTHER: "preserved",
       });
       const { status, stdout, stderr } = await runValidationChild(
@@ -1216,6 +1218,7 @@ process.stdout.write(JSON.stringify({
         home: selected ? resolve(configuredHome) : null,
         homeKeys: selected ? ["CODEX_HOME"] : [],
         hasEmbeddingKey: false,
+        hasTenzaiToken: false,
         other: "preserved",
       });
       expect(stderr).toBe("");
