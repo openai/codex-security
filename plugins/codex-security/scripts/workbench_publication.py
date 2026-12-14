@@ -20,9 +20,9 @@ from finalize_scan_contract import (
     ContractError,
     SealedArtifactError,
     build_threat_model_export,
+    csv_candidate_id,
     csv_cell,
     finalize_scan,
-    finding_candidate_id,
     finding_csv_columns,
     write_export_output,
     write_sarif_projection,
@@ -410,7 +410,7 @@ def write_csv_export(
             if not isinstance(finding, dict):
                 raise SystemExit("findings.json entries must be objects.")
             occurrence_id = finding.get("occurrenceId")
-            candidate_id = finding_candidate_id(finding)
+            candidate_id = csv_candidate_id(finding)
             if isinstance(occurrence_id, str) and isinstance(candidate_id, str):
                 candidate_ids_by_occurrence[occurrence_id] = candidate_id
     columns = finding_csv_columns(deep_scan)

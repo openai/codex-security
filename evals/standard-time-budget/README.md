@@ -422,21 +422,20 @@ behavior or establish that the workload and cache conditions matched.
 
 ## Interpretation and checks
 
-Compare two saved runs offline with the current grader. Retain each run’s
-`experiment.json`, `fixture.json`, `runs.json` and `pair-<number>-<variant>/result.json`
-for every attempt that produced a report.
+Regrade the saved reports with the current grader, retaining each run’s
+`experiment.json`, `fixture.json`, `runs.json` and per-attempt `result.json` files.
 
 ```sh
-node --experimental-strip-types evals/standard-time-budget/compare.mts /path/to/reference /path/to/candidate
+node --experimental-strip-types evals/standard-time-budget/compare.mts reference-dir candidate-dir
 ```
 
-`meanRecall` covers each full corpus. `comparableRecallDelta` measures candidate
-minus reference recall on completed attempts with unchanged case IDs, source
-files, line ranges and accepted CWEs. A missing comparison yields `null`.
-Inspect `caseRecall`, `comparableHitsPerRun`, failed and missing attempts.
-Divide `comparableSafeControlFindings` by `completed` to compare runs of
-different sizes. Check `corpus` for changes in surrounding files. Review failure
-messages for local paths and secrets before sharing the JSON.
+`comparableRecallDelta` measures candidate minus reference recall on completed
+attempts with unchanged case IDs, labeled files, line ranges and CWEs. It is
+`null` without comparable data. Check the experiment settings and
+`corpus.sourceFiles` for changes to the surrounding application or instructions.
+Check failed and missing attempts and divide
+`comparableSafeControlFindings` by `completed` before comparing different run
+sizes. Review failure messages for local paths and secrets before sharing.
 
 [Review findings](blind-review.md)
 without variant labels and compare grounded recall, adjudicated false

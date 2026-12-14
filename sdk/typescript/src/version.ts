@@ -89,9 +89,8 @@ function resolveUpdate(
   let manifest: Record<string, unknown> | undefined;
   if (modules >= 0) {
     try {
-      manifest = JSON.parse(
-        readFileSync(join(directory, "package.json"), "utf8"),
-      );
+      const text = readFileSync(join(directory, "package.json"), "utf8");
+      manifest = JSON.parse(text.replace(/^\uFEFF/u, ""));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
@@ -117,7 +116,11 @@ function resolveUpdate(
     (installRoot.endsWith("/lib/") && manifest === undefined) ||
     installRoot.endsWith("/appdata/roaming/npm/") ||
     (nodeModulesDirectory !== undefined &&
-      path.startsWith(`${nodeModulesDirectory}/`));
+      (path.startsWith(`${nodeModulesDirectory}/`) ||
+        // A custom npm prefix on Windows keeps command shims beside node_modules.
+        (modules >= 0 &&
+          manifest === undefined &&
+          existsSync(join(directory, "codex-security.cmd")))));
   if (!global && modules < 0)
     return { command: `npx ${LATEST_PACKAGE}` } as const;
 
@@ -133,6 +136,7 @@ function resolveUpdate(
       ["yarn.lock", "yarn"],
       ["bun.lock", "bun"],
       ["bun.lockb", "bun"],
+      ["npm-shrinkwrap.json", "npm"],
       ["package-lock.json", "npm"],
     ] as const;
     const selected =
@@ -307,6 +311,10 @@ export async function checkForUpdate({
       environment["CODEX_SECURITY_NPM_REGISTRY"] ??
       environment["npm_config_registry"] ??
       environment["NPM_CONFIG_REGISTRY"] ??
+      Object.entries(environment).findLast(
+        ([key, value]) =>
+          value !== undefined && key.toLowerCase() === "npm_config_registry",
+      )?.[1] ??
       PUBLIC_REGISTRY;
     const timeout = AbortSignal.timeout(3_000);
     const response = await fetchLatest(

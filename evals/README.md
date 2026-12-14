@@ -12,6 +12,7 @@ Start with the [deterministic triage checks](triage-finding/README.md#check-the-
 - [Standard time budget](standard-time-budget/README.md): paired comparison of
   production Standard scans with and without an advisory time allowance on
   synthetic vulnerabilities and safe controls, with source-evidence grading.
+- [Encryption and PQC audit](encryption-pqc-audit/README.md): paired synthetic cases for effective crypto configuration, saved protocol evidence, key lifecycle and calibrated migration risk, with a documented incremental-value decision rule.
 - [Workflow routing](workflow-routing/README.md): checks whether repository-installed
   production skills route natural-language requests to the appropriate workflow,
   stopping before workflow execution.

@@ -195,86 +195,79 @@ test("requires an explicit model and valid experiment sizes without imposing a c
 });
 
 test("regrading shared cases exposes a release regression hidden by new cases", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "comparison-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const error = "Failed in /synthetic/run-2";
-  const runs = await runComparison({
-    prepared: preparedStub,
-    config: { ...config, pairs: 1 },
-    run: async (_, { variant, observation }) => {
-      if (variant === "time-aware") {
-        observation.archived = result;
-        throw new Error(error);
-      }
-      return result; // The original score missed all the saved findings.
-    },
-  });
-  const fixture = createFixture();
-  const { positives, controls, files } = fixture;
-  const [lost, kept] = positives;
-  const [shared, extra, moved, reclassified, edited] = controls;
-  const save = (side: string, found: typeof positives) => {
-    const findings = found.map(({ id, path, line, cwes }) => {
-      const location = { path, startLine: line };
-      const code = files[path].split("\n")[line - 1];
-      return {
-        title: id,
-        locations: [location],
-        taxonomy: { cwe: [cwes[0]] },
-        codeEvidence: [{ ...location, role: "root_control", code }],
-      };
-    });
-    const source = Object.fromEntries(
-      Object.entries(files).map(([path, text]) => [path, hash("sha256", text)]),
-    );
-    const saved = JSON.stringify({ findings });
-    return writeFixture(join(root, side), {
+  const cwd = await mkdtemp(join(tmpdir(), "comparison-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const path = "handler.py";
+  const at = { path, startLine: 1, role: "sink" };
+  const item = (id: string) => ({ id, path, line: 1, cwes: [id] });
+  const controls = ["CWE-20", "CWE-640", "CWE-307"].map(item);
+  let code = "handle(request)\nfinish()";
+  // The archived report and count belong to an older evaluation.
+  const failed = { variant: "time-aware", status: "failed", error: "cleanup" };
+  const runs = [
+    { pair: 1, variant: "baseline", status: "completed" },
+    { ...failed, pair: 1, report: {}, expectedCount: 99 },
+    { ...failed, pair: 2, expectedCount: 99 },
+  ];
+  function save(name: string, ids: string[], hits: string[]) {
+    const source = { [path]: hash("sha256", code) };
+    const positives = ids.map(item);
+    const findings = hits.map((title) => ({
+      title,
+      taxonomy: { cwe: [title] },
+      locations: [at],
+      codeEvidence: [{ ...at, code }],
+    }));
+    const fixture = { files: { [path]: code }, positives, controls };
+    const result = JSON.stringify({ findings });
+    return writeFixture(join(cwd, name), {
       files: {
         "fixture.json": JSON.stringify(fixture),
-        "experiment.json": JSON.stringify({ ...config, evaluator: {}, source }),
+        "experiment.json": JSON.stringify({ ...config, source, evaluator: {} }),
         "runs.json": JSON.stringify(runs),
-        "pair-1-baseline/result.json": saved,
-        "pair-1-time-aware/result.json": saved,
+        "pair-1-baseline/result.json": result,
+        "pair-1-time-aware/result.json": result,
       },
     });
-  };
-
-  fixture.positives = positives.slice(0, 4);
-  fixture.controls = [shared, moved, reclassified, edited];
-  await save("before", [lost, kept, shared]);
-  fixture.positives = positives.slice(0, 7);
-  fixture.controls = controls;
-  moved.line++;
-  reclassified.cwes = ["CWE-20"];
-  files[edited.path] += "\n";
-  await save("after", [kept, ...positives.slice(4, 7), extra]);
-
+  }
+  const original = ["CWE-22", "CWE-79"];
+  const added = ["CWE-89", "CWE-94", "CWE-352"];
+  await save("before", original, [original[0], "CWE-20"]);
+  controls[1].line++;
+  controls[2].cwes = ["CWE-89"];
+  await save("after", [...original, ...added], added);
   const script = join(import.meta.dirname, "compare.mts");
-  const { corpus, arms } = JSON.parse(
-    execFileSync(
-      process.execPath,
-      ["--experimental-strip-types", script, "before", "after"],
-      { cwd: root, encoding: "utf8" },
-    ),
-  );
-  const { reference, candidate, comparableRecallDelta } = arms.baseline;
-  assert.deepEqual(corpus.controls.changed, [
-    moved.id,
-    reclassified.id,
-    edited.id,
-  ]);
-  assert.ok(candidate.meanRecall > reference.meanRecall);
-  assert.equal(comparableRecallDelta, -0.25);
-  assert.equal(reference.comparableSafeControlFindings, 1);
-  assert.partialDeepStrictEqual(candidate, {
-    caseRecall: { [lost.id]: 0 },
-    comparableHitsPerRun: [{ pair: 1, hits: 1 }],
-    comparableSafeControlFindings: 0,
-    usage: { total_tokens: null, missingUsageRuns: 1 },
-  });
-  const failed = arms["time-aware"];
-  assert.equal(failed.comparableRecallDelta, null);
-  assert.equal(failed.reference.missing, 1);
-  assert.equal(failed.reference.delivery.foundCount, 2);
-  assert.deepEqual(failed.reference.failures, [{ pair: 1, error }]);
+  const compare = (name: string) => {
+    const args = ["--experimental-strip-types", script, "before", name];
+    const out = execFileSync(process.execPath, args, {
+      cwd,
+      stdio: "pipe",
+    });
+    return JSON.parse(out.toString());
+  };
+  const { arms, corpus } = compare("after");
+  const { baseline, "time-aware": unsuccessful } = arms;
+  assert.deepEqual(corpus.controls.changed, ["CWE-640", "CWE-307"]);
+  assert.ok(baseline.candidate.meanRecall > baseline.reference.meanRecall);
+  assert.equal(baseline.comparableRecallDelta, -0.5);
+  assert.equal(baseline.reference.comparableSafeControlFindings, 1);
+  assert.equal(baseline.candidate.comparableSafeControlFindings, 0);
+  assert.equal(baseline.candidate.caseRecall[original[0]], 0);
+  assert.equal(unsuccessful.comparableRecallDelta, null);
+  assert.equal(baseline.reference.missing, 1);
+  assert.equal(unsuccessful.reference.delivery.recall, 0.25);
+
+  for (const mixed of [
+    { ...runs[0], advisoryBudgetMinutes: config.budgetMinutes },
+    { ...runs[1], reasoningEffort: "low" },
+  ]) {
+    await saveJson(join(cwd, "after", "runs.json"), [mixed]);
+    assert.throws(() => compare("after"), /Attempt settings differ/u);
+  }
+
+  code = "handle(newRequest)\nfinish()";
+  await save("edited", original, original);
+  const edited = compare("edited").arms.baseline;
+  assert.equal(edited.comparableRecallDelta, null);
+  assert.equal(edited.candidate.comparableSafeControlFindings, null);
 });

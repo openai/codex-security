@@ -1,66 +1,70 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import {
-  hashText,
-  isValidAttempt,
-  validateExperiment,
-  type RunRecord,
-  type Variant,
-} from "./experiment.mts";
+import { hashText, isValidAttempt, validateExperiment } from "./experiment.mts";
+import type { RunRecord, Variant } from "./experiment.mts";
 import type { Fixture, SourceCase } from "./fixtures.mts";
 import { gradeResult } from "./grade.mts";
 import { summarizeExperiment } from "./summary.mts";
 
-async function loadRun(directory: string) {
-  const json = async (path: string) =>
-    JSON.parse(await readFile(join(directory, path), "utf8"));
-  const experiment = await json("experiment.json");
-  const { source, evaluator, reasoningEffort } = experiment;
-  const config = validateExperiment(experiment);
-  const fixture: Fixture = await json("fixture.json");
+function load(directory: string) {
+  const read = (path: string) =>
+    JSON.parse(readFileSync(join(directory, path), "utf8"));
+  const saved = read("experiment.json");
+  const config = validateExperiment(saved);
+  const { source, evaluator, reasoningEffort } = saved;
+  const fixture: Fixture = read("fixture.json");
   const files = new Map(
     Object.entries(fixture.files).map(([path, text]) => [path, hashText(text)]),
   );
   assert.deepEqual(Object.fromEntries(files), source, "Fixture hashes changed");
 
-  const runs: RunRecord[] = await json("runs.json");
-  for (const run of runs) {
-    assert(isValidAttempt(run, config.pairs), "Invalid attempt in runs.json");
-    if (run.status === "failed" && !run.report) continue;
-    const { pair, variant } = run;
-    const result = await json(`pair-${pair}-${variant}/result.json`);
-    run.report = gradeResult(result, fixture);
-  }
-
-  function indexCases(cases: SourceCase[]) {
-    const index = new Map<string, object>();
+  function index(cases: SourceCase[]) {
+    const byId = new Map<string, object>();
     for (const { id, path, line, endLine, cwes } of cases) {
-      assert(!index.has(id), `Duplicate case: ${id}`);
+      assert(!byId.has(id), `Duplicate case: ${id}`);
       const hash = files.get(path);
       assert(hash, `Missing source file for ${id}`);
-      index.set(id, [path, hash, line, endLine ?? line, new Set(cwes)]);
+      byId.set(id, [path, hash, line, endLine ?? line, new Set(cwes)]);
     }
-    return index;
+    return byId;
   }
 
+  const runs: RunRecord[] = read("runs.json");
+  for (const run of runs) {
+    assert(isValidAttempt(run, config.pairs), "Invalid attempt in runs.json");
+    const budget = run.variant === "baseline" ? null : config.budgetMinutes;
+    assert(
+      run.reasoningEffort === reasoningEffort &&
+        (run.advisoryBudgetMinutes === undefined ||
+          run.advisoryBudgetMinutes === budget),
+      `Attempt settings differ from experiment.json: ${run.pair}/${run.variant}`,
+    );
+    if (run.status === "failed") {
+      // Delivery counts the same regraded corpus even when no report survived.
+      run.expectedCount = fixture.positives.length;
+      if (!run.report) continue;
+    }
+    const result = read(`pair-${run.pair}-${run.variant}/result.json`);
+    run.report = gradeResult(result, fixture);
+  }
   return {
     settings: {
       ...config,
       reasoningEffort: reasoningEffort ?? null,
-      fixturesSha256: evaluator["fixtures.mts"] ?? null,
-      originalGraderSha256: evaluator["grade.mts"] ?? null,
+      fixturesSha256: evaluator?.["fixtures.mts"] ?? null,
+      originalGraderSha256: evaluator?.["grade.mts"] ?? null,
     },
-    positives: indexCases(fixture.positives),
-    controls: indexCases(fixture.controls),
     files,
+    positives: index(fixture.positives),
+    controls: index(fixture.controls),
     runs,
-    summary: summarizeExperiment(runs, config.pairs),
+    ...summarizeExperiment(runs, config.pairs),
   };
 }
 
-function diffEntries<T>(before: Map<string, T>, after: Map<string, T>) {
+function diff<T>(before: Map<string, T>, after: Map<string, T>) {
   const comparable: string[] = [];
   const changed: string[] = [];
   const removed: string[] = [];
@@ -73,82 +77,72 @@ function diffEntries<T>(before: Map<string, T>, after: Map<string, T>) {
   return { comparable, added, removed, changed };
 }
 
-const [referenceDir, candidateDir] = process.argv.slice(2);
-if (!referenceDir || !candidateDir || process.argv.length !== 4) {
+const directories = process.argv.slice(2);
+if (directories.length !== 2 || directories.includes(""))
   throw new Error("Usage: compare.mts <reference-run-dir> <candidate-run-dir>");
-}
-const reference = await loadRun(referenceDir);
-const candidate = await loadRun(candidateDir);
-const positives = diffEntries(reference.positives, candidate.positives);
-const controls = diffEntries(reference.controls, candidate.controls);
+const [reference, candidate] = directories.map(load);
+const positives = diff(reference.positives, candidate.positives);
+const controls = diff(reference.controls, candidate.controls);
 const sharedControls = new Set(controls.comparable);
 
 function summarize(run: typeof reference, variant: Variant) {
-  const summary = run.summary.arms[variant]!;
+  const summary = run.arms[variant];
   const { completed } = summary;
   const found = new Map(positives.comparable.map((id) => [id, 0]));
   const failures = [];
   const comparableHitsPerRun = [];
   let total = 0;
   let controlFindings = 0;
-  for (const attempt of run.runs) {
-    if (attempt.variant !== variant) continue;
-    const { pair } = attempt;
-    if (attempt.status === "failed") {
-      failures.push({ pair, error: attempt.error });
+  for (const { variant: arm, pair, status, report, error } of run.runs) {
+    if (arm !== variant) continue;
+    if (status === "failed") {
+      failures.push({ pair, error });
       continue;
     }
-    const hits = attempt.report.matchedIds.filter((id) => found.has(id));
+    const hits = report.matchedIds.filter((id) => found.has(id));
     for (const id of hits) found.set(id, found.get(id)! + 1);
     total += hits.length;
     comparableHitsPerRun.push({ pair, hits: hits.length });
-    for (const { controlIds } of attempt.report.safeControlDetails) {
+    for (const { controlIds } of report.safeControlDetails) {
       if (controlIds.some((id) => sharedControls.has(id))) controlFindings++;
     }
   }
   const expected = found.size * completed;
+  const caseRecall = Object.fromEntries(
+    [...found].map(([id, count]) => [id, completed ? count / completed : null]),
+  );
   return {
     ...summary,
-    missing: run.summary.progress.missingResults[variant],
+    missing: run.progress.missingResults[variant],
     failures,
     comparableHitsPerRun,
+    caseRecall,
     comparableRecall: expected ? total / expected : null,
     comparableSafeControlFindings:
       sharedControls.size && completed ? controlFindings : null,
-    caseRecall: Object.fromEntries(
-      [...found].map(([id, count]) => [
-        id,
-        completed ? count / completed : null,
-      ]),
-    ),
   };
 }
 
-function compareArm(variant: Variant) {
+function compare(variant: Variant) {
   const before = summarize(reference, variant);
   const after = summarize(candidate, variant);
+  const base = before.comparableRecall;
+  const next = after.comparableRecall;
   return {
     reference: before,
     candidate: after,
-    comparableRecallDelta:
-      before.comparableRecall === null || after.comparableRecall === null
-        ? null
-        : after.comparableRecall - before.comparableRecall,
+    comparableRecallDelta: base === null || next === null ? null : next - base,
   };
 }
-const grader = await readFile(new URL("./grade.mts", import.meta.url));
 const report = {
-  graderSha256: hashText(grader),
+  graderSha256: hashText(readFileSync(new URL("./grade.mts", import.meta.url))),
   reference: reference.settings,
   candidate: candidate.settings,
   corpus: {
     positives,
     controls,
-    sourceFiles: diffEntries(reference.files, candidate.files),
+    sourceFiles: diff(reference.files, candidate.files),
   },
-  arms: {
-    baseline: compareArm("baseline"),
-    "time-aware": compareArm("time-aware"),
-  },
+  arms: { baseline: compare("baseline"), "time-aware": compare("time-aware") },
 };
 console.log(JSON.stringify(report, null, 2));
